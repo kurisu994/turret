@@ -657,15 +657,31 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         assert_eq!(repo_snapshot_err.code, AppErrorCode::InvalidInput);
 
         let golden = load_fixture(IPC_GOLDEN_FIXTURE);
+
+        // 10C.1 已接入真实 Git CLI 写引擎：未注册 repo-1 返回 InvalidInput
+        let stage_paths_err = dispatch_ipc_smoke(
+            "repo_stage_paths",
+            json!({ "request": golden["writeRequests"]["stagePaths"] }),
+            None,
+        )
+        .await
+        .expect_err(
+            "repo_stage_paths with unregistered repoId must return structured InvalidInput",
+        );
+        assert_eq!(stage_paths_err.code, AppErrorCode::InvalidInput);
+
+        let unstage_paths_err = dispatch_ipc_smoke(
+            "repo_unstage_paths",
+            json!({ "request": golden["writeRequests"]["unstagePaths"] }),
+            None,
+        )
+        .await
+        .expect_err(
+            "repo_unstage_paths with unregistered repoId must return structured InvalidInput",
+        );
+        assert_eq!(unstage_paths_err.code, AppErrorCode::InvalidInput);
+
         let unimplemented_cases: Vec<(&str, Value)> = vec![
-            (
-                "repo_stage_paths",
-                json!({ "request": golden["writeRequests"]["stagePaths"] }),
-            ),
-            (
-                "repo_unstage_paths",
-                json!({ "request": golden["writeRequests"]["unstagePaths"] }),
-            ),
             (
                 "repo_commit",
                 json!({ "request": golden["writeRequests"]["commit"] }),

@@ -15,6 +15,67 @@ pub mod ipc;
 pub mod platform;
 pub mod repo_manager;
 pub mod thresholds;
+pub mod watcher;
+
+/// 应用级共享后端状态（聚合环境修复、`RepoManager` 与 `RepoWatcherRegistry`）
+///
+/// 注：原生文件系统监听（`notify` crate）因本波次 `src-tauri/Cargo.toml` 冻结暂不新增，
+/// 留待冻结变更审批后再平滑接入；当前生产路径已通过 `RepoWatcherRegistry` 完成
+/// `repo_open` 自动启动监听、窗口回焦校验与 `repo_close` 停机回收接线。
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub env_fix: crate::env_fix::EnvFixState,
+    pub repo_manager: Arc<crate::repo_manager::RepoManager>,
+    pub watcher_registry: Arc<crate::watcher::RepoWatcherRegistry>,
+}
+
+impl AppState {
+    /// 获取进程级全局共享 `AppState`（与各子模块 `shared()` 单例同源，兼容无 Tauri 运行时的单测与冒烟入口）
+    pub fn shared() -> Self {
+        Self {
+            env_fix: crate::env_fix::EnvFixState::shared().clone(),
+            repo_manager: Arc::clone(crate::repo_manager::RepoManager::shared()),
+            watcher_registry: Arc::clone(crate::watcher::RepoWatcherRegistry::shared()),
+        }
+    }
+
+    /// 构造独立隔离的 `AppState` 实例（供测试验证打开/监听/关闭完整生命周期）
+    pub fn new(env_fix: crate::env_fix::EnvFixState) -> Self {
+        let repo_manager = crate::repo_manager::RepoManager::new_shared(env_fix.clone());
+        let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
+        Self {
+            env_fix,
+            repo_manager,
+            watcher_registry,
+        }
+    }
+
+    /// 打开本地仓库并在活跃 Tokio runtime 内自动注册并启动对应 `RepoWatcher`
+    pub async fn open_repo(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+        let (handle, snapshot) = self.repo_manager.open_repo_handle(path, None).await?;
+        // 仅在活跃 Tokio runtime 下自动启动后台监听，避免无 Tokio runtime 的纯同步路径受阻
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.watcher_registry
+                .watch_repo(handle, crate::watcher::WatchConfig::default())?;
+        }
+        Ok(snapshot)
+    }
+
+    /// 关闭指定已打开仓库：先调用 `stop_and_wait` 彻底停止并移除监听器，再从 `RepoManager` 注销仓库句柄
+    pub async fn close_repo(&self, repo_id: &str) -> Result<bool, ipc::AppError> {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() {
+            return Err(ipc::AppError::invalid_input(
+                "Repository id must not be empty",
+            ));
+        }
+        let _ = self.watcher_registry.unwatch_repo_and_wait(trimmed).await;
+        Ok(self.repo_manager.close_repo(trimmed))
+    }
+}
 
 /// 10P 占位及基础 IPC 命令子模块（避免 Tauri v2 命令宏在 crate root 与 pub fn 冲突）
 pub mod commands {
@@ -38,12 +99,23 @@ pub mod commands {
         crate::ipc::app_bootstrap(app).await
     }
 
-    /// 打开本地 Git 仓库并返回初始快照
+    /// 打开本地 Git 仓库、自动注册并启动对应仓库的 `RepoWatcher` 监听器，返回初始快照
+    ///
+    /// 注：原生 `notify` crate 因 `src-tauri/Cargo.toml` 冻结暂不新增，留待冻结变更审批；
+    /// 此入口同时由 Tauri async command 与无 Tauri 运行时的测试/冒烟路径复用 `AppState::shared()`。
     #[tauri::command]
     pub async fn repo_open(path: String) -> Result<RepoSnapshot, AppError> {
-        crate::repo_manager::RepoManager::shared()
-            .open_repo(std::path::Path::new(&path), None)
+        crate::AppState::shared()
+            .open_repo(std::path::Path::new(&path))
             .await
+    }
+
+    /// 关闭指定已打开仓库：通过 `stop_and_wait` 停止并移除对应 `RepoWatcher`，再从 `RepoManager` 注销句柄
+    ///
+    /// 注：10P 冻结契约 `tests/fixtures/contracts/ipc-commands.json` 固定 13 个 IPC 命令，
+    /// 暂不改动 `REGISTERED_IPC_COMMANDS`，先作为生产与测试统一的异步关闭生命周期入口。
+    pub async fn repo_close(repo_id: String) -> Result<bool, AppError> {
+        crate::AppState::shared().close_repo(&repo_id).await
     }
 
     /// 获取指定仓库的最新只读状态快照（实时只读刷新以感知外部变更）
@@ -54,18 +126,20 @@ pub mod commands {
             .await
     }
 
-    /// 暂存指定相对路径列表（10P 占位桩）
+    /// 暂存指定相对路径列表并返回最新仓库快照
     #[tauri::command]
-    pub fn repo_stage_paths(request: StagePathsRequest) -> Result<RepoSnapshot, AppError> {
-        let _ = request;
-        Err(git::not_implemented("repo_stage_paths", "10C.1"))
+    pub async fn repo_stage_paths(request: StagePathsRequest) -> Result<RepoSnapshot, AppError> {
+        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        git::cli_writer::stage_paths(&handle, request, None).await
     }
 
-    /// 取消暂存指定相对路径列表（10P 占位桩）
+    /// 取消暂存指定相对路径列表并返回最新仓库快照
     #[tauri::command]
-    pub fn repo_unstage_paths(request: UnstagePathsRequest) -> Result<RepoSnapshot, AppError> {
-        let _ = request;
-        Err(git::not_implemented("repo_unstage_paths", "10C.1"))
+    pub async fn repo_unstage_paths(
+        request: UnstagePathsRequest,
+    ) -> Result<RepoSnapshot, AppError> {
+        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        git::cli_writer::unstage_paths(&handle, request, None).await
     }
 
     /// 执行 Git 提交操作（10P 占位桩）
@@ -171,9 +245,11 @@ with_ipc_commands!(define_registered_ipc_commands);
 // 按函数名显式重导出以保持 crate root（如验收测试）调用兼容，避免通配重导出命令宏引发冲突
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message, layout_load, layout_save,
-    repo_commit, repo_get_diff, repo_get_snapshot, repo_open, repo_stage_paths, repo_unstage_paths,
+    repo_close, repo_commit, repo_get_diff, repo_get_snapshot, repo_open, repo_stage_paths,
+    repo_unstage_paths,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
+pub use watcher::RepoWatcherRegistry;
 
 static TAURI_VERSION_BRIDGE_LISTENER_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -210,11 +286,23 @@ pub fn attach_repo_version_bridge(
     Ok(handle)
 }
 
-/// 构造挂载完整 IPC 命令路由器与仓库版本广播桥接的 Tauri Builder
+/// 构造挂载完整 IPC 命令路由器、应用状态（含 `RepoWatcherRegistry`）与仓库版本广播桥接的 Tauri Builder
 pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
+    let app_state = AppState::shared();
     tauri::Builder::default()
-        .manage(crate::env_fix::EnvFixState::shared().clone())
-        .manage(crate::repo_manager::RepoManager::shared().clone())
+        .manage(app_state.env_fix.clone())
+        .manage(Arc::clone(&app_state.repo_manager))
+        .manage(Arc::clone(&app_state.watcher_registry))
+        .manage(app_state)
+        .on_window_event(|_window, event| {
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                tauri::async_runtime::spawn(async {
+                    let _ = crate::watcher::RepoWatcherRegistry::shared()
+                        .on_window_focus_all()
+                        .await;
+                });
+            }
+        })
         .setup(|app| {
             install_repo_version_bridge(app.handle().clone());
             Ok(())
@@ -342,11 +430,11 @@ pub async fn dispatch_ipc_smoke(
         }
         "repo_stage_paths" => {
             let args: StagePathsArgs = parse_args(payload)?;
-            to_json(commands::repo_stage_paths(args.request)?)
+            to_json(commands::repo_stage_paths(args.request).await?)
         }
         "repo_unstage_paths" => {
             let args: UnstagePathsArgs = parse_args(payload)?;
-            to_json(commands::repo_unstage_paths(args.request)?)
+            to_json(commands::repo_unstage_paths(args.request).await?)
         }
         "repo_commit" => {
             let args: CommitArgs = parse_args(payload)?;
@@ -623,8 +711,8 @@ pub fn run() {
         let app = builder
             .build(context)
             .expect("error while building tauri application");
-        app.run(move |app_handle, event| {
-            if let tauri::RunEvent::Ready = event {
+        app.run(move |app_handle, event| match event {
+            tauri::RunEvent::Ready => {
                 if !triggered.swap(true, Ordering::SeqCst) {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
@@ -632,23 +720,68 @@ pub fn run() {
                     });
                 }
             }
+            tauri::RunEvent::Exit => {
+                crate::watcher::RepoWatcherRegistry::shared().stop_all();
+            }
+            _ => {}
         });
     } else {
-        create_tauri_builder()
+        let app = create_tauri_builder()
             .setup(|app| {
                 install_repo_version_bridge(app.handle().clone());
                 crate::env_fix::EnvFixState::shared()
                     .ensure_background_refresh(std::time::Duration::from_secs(5));
                 Ok(())
             })
-            .run(context)
-            .expect("error while running tauri application");
+            .build(context)
+            .expect("error while building tauri application");
+        app.run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                crate::watcher::RepoWatcherRegistry::shared().stop_all();
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn run_test_git(cwd: &Path, args: &[&str]) {
+        let env_state = crate::env_fix::EnvFixState::new();
+        let program = env_state.resolve_git_program(None);
+        let null_cfg = if std::env::consts::OS == "windows" {
+            "NUL"
+        } else {
+            "/dev/null"
+        };
+        let mut cmd = Command::new(program);
+        crate::platform::strip_inherited_git_env(&mut cmd);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("PATH", env_state.merged_path_env())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_SYSTEM", null_cfg)
+            .env("GIT_AUTHOR_NAME", "Turret Test")
+            .env("GIT_AUTHOR_EMAIL", "test@turret.local")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_NAME", "Turret Test")
+            .env("GIT_COMMITTER_EMAIL", "test@turret.local")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let output = cmd.output().expect("spawn git helper");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn tauri_builder_compiles_with_all_13_registered_commands() {
@@ -663,5 +796,82 @@ mod tests {
         assert!(REPO_SNAPSHOT_UPDATED_EVENT
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '/' | ':' | '_')));
+    }
+
+    #[test]
+    fn repo_open_and_repo_close_wire_watcher_registry_lifecycle() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-watcher-lifecycle")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(&repo_dir, &["config", "user.name", "Turret Test"]);
+        run_test_git(&repo_dir, &["config", "user.email", "test@turret.local"]);
+        fs::write(repo_dir.join("README.md"), "hello turret\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            // 1. 通过生产入口 `commands::repo_open` 打开仓库应自动在 `RepoWatcherRegistry` 注册并启动监听
+            let snap = commands::repo_open(repo_dir.to_string_lossy().into_owned())
+                .await
+                .expect("commands::repo_open should succeed");
+            let watcher = RepoWatcherRegistry::shared()
+                .get_watcher(&snap.repo_id)
+                .expect("repo_open must register and start RepoWatcher");
+            assert!(watcher.is_running());
+            assert!(crate::repo_manager::RepoManager::shared()
+                .get_handle(&snap.repo_id)
+                .is_ok());
+
+            // 2. 通过 `commands::repo_close` 关闭仓库应调用 `stop_and_wait` 彻底停止并移除监听器与句柄
+            let closed = commands::repo_close(snap.repo_id.clone())
+                .await
+                .expect("commands::repo_close should succeed");
+            assert!(closed);
+            assert!(!watcher.is_running());
+            assert!(RepoWatcherRegistry::shared()
+                .get_watcher(&snap.repo_id)
+                .is_none());
+            assert!(crate::repo_manager::RepoManager::shared()
+                .get_handle(&snap.repo_id)
+                .is_err());
+
+            // 3. 重复关闭幂等返回 false，空 repo_id 返回 InvalidInput
+            assert!(!commands::repo_close(snap.repo_id)
+                .await
+                .expect("idempotent repo_close"));
+            let empty_err = commands::repo_close("   ".to_string())
+                .await
+                .expect_err("empty repo_id must fail");
+            assert_eq!(empty_err.code, ipc::AppErrorCode::InvalidInput);
+
+            // 4. 隔离 `AppState::new` 也具备完整打开/监听/关闭生命周期
+            let isolated = AppState::new(crate::env_fix::EnvFixState::new());
+            let iso_snap = isolated
+                .open_repo(&repo_dir)
+                .await
+                .expect("isolated open_repo");
+            let iso_watcher = isolated
+                .watcher_registry
+                .get_watcher(&iso_snap.repo_id)
+                .expect("isolated watcher registered");
+            assert!(iso_watcher.is_running());
+            assert!(isolated
+                .close_repo(&iso_snap.repo_id)
+                .await
+                .expect("isolated close_repo"));
+            assert!(!iso_watcher.is_running());
+            assert!(isolated
+                .watcher_registry
+                .get_watcher(&iso_snap.repo_id)
+                .is_none());
+        });
     }
 }
