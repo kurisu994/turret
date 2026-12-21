@@ -1,5 +1,6 @@
-//! AI Commit Message 生成模块占位入口（将在后续波次实现）
+//! AI Commit Message 生成模块入口
 
+pub mod context;
 pub mod keychain;
 
 use crate::ipc::AppError;
