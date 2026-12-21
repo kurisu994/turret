@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 pub mod ai;
+pub mod env_fix;
 pub mod git;
 pub mod ipc;
 pub mod platform;
@@ -172,7 +173,9 @@ pub use commands::{
 
 /// 构造挂载完整 IPC 命令路由器的 Tauri Builder
 pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
-    tauri::Builder::default().invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
+    tauri::Builder::default()
+        .manage(crate::env_fix::EnvFixState::shared().clone())
+        .invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
 }
 
 /// 非 GUI 双向 IPC 冒烟分发入口：按 Tauri 线格式反序列化参数并调用同一批命令实现
@@ -561,6 +564,8 @@ pub fn run() {
     if smoke_enabled {
         let triggered = Arc::new(AtomicBool::new(false));
         let builder = create_tauri_builder().setup(|app| {
+            crate::env_fix::EnvFixState::shared()
+                .ensure_background_refresh(std::time::Duration::from_secs(5));
             if app.get_webview_window("main").is_none() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -585,6 +590,11 @@ pub fn run() {
         });
     } else {
         create_tauri_builder()
+            .setup(|_app| {
+                crate::env_fix::EnvFixState::shared()
+                    .ensure_background_refresh(std::time::Duration::from_secs(5));
+                Ok(())
+            })
             .run(context)
             .expect("error while running tauri application");
     }

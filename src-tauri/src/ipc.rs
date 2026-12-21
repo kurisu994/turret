@@ -1,7 +1,6 @@
 //! 前后端 IPC 契约数据结构、诊断脱敏边界与异步引导命令
 
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -1172,6 +1171,32 @@ pub struct IpcEventEnvelope<T = serde_json::Value> {
 }
 
 async fn probe_git_version_async(target: PlatformTarget) -> (bool, Option<String>) {
+    let env_state = crate::env_fix::EnvFixState::shared().clone();
+    let runner = crate::env_fix::ProcessRunner::new(env_state.clone());
+    let std_cmd = build_git_version_probe_command(&env_state, target);
+
+    match runner
+        .run_command(
+            std_cmd,
+            None,
+            Some(Duration::from_millis(GIT_PROBE_TIMEOUT_MS)),
+        )
+        .await
+    {
+        Ok(output) if output.success => {
+            let text = output.stdout_lossy().trim().to_string();
+            let version = if text.is_empty() { None } else { Some(text) };
+            (true, version)
+        }
+        _ => (false, None),
+    }
+}
+
+fn build_git_version_probe_command(
+    env_state: &crate::env_fix::EnvFixState,
+    target: PlatformTarget,
+) -> std::process::Command {
+    let program = env_state.resolve_git_program_os(None);
     let spec = platform::build_git_command_spec(
         target,
         None,
@@ -1180,32 +1205,17 @@ async fn probe_git_version_async(target: PlatformTarget) -> (bool, Option<String
         AuthMode::BackgroundNonInteractive,
         PathResolutionMode::BuiltinFastPaths,
     );
-    let std_cmd = platform::build_std_command(&spec);
-    let mut async_cmd = tokio::process::Command::from(std_cmd);
-    async_cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = match async_cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => return (false, None),
+    let os_spec = platform::OsCommandSpec {
+        program,
+        args: spec
+            .args
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        cwd: None,
+        policy: spec.policy,
     };
-
-    match tokio::time::timeout(
-        Duration::from_millis(GIT_PROBE_TIMEOUT_MS),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let version = if text.is_empty() { None } else { Some(text) };
-            (true, version)
-        }
-        _ => (false, None),
-    }
+    platform::build_std_command_os(&os_spec)
 }
 
 /// IPC 基础连通性探测命令
@@ -1238,6 +1248,8 @@ pub async fn app_bootstrap_with_data_dir(
             "Resolved application data directory path is empty",
         ));
     }
+
+    crate::env_fix::EnvFixState::shared().ensure_background_refresh(Duration::from_secs(5));
 
     let target = platform::current_platform();
     let (git_available, git_version) = probe_git_version_async(target).await;
@@ -1431,5 +1443,20 @@ mod tests {
             assert_eq!(ok.app_name, "Turret");
             assert_eq!(ok.default_layout, LayoutSnapshot::default_main());
         });
+    }
+
+    #[test]
+    fn probe_git_version_command_preserves_controlled_git_env_and_strips_others() {
+        let env_state = crate::env_fix::EnvFixState::shared();
+        let cmd = build_git_version_probe_command(env_state, platform::current_platform());
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT") && v == Some(std::ffi::OsStr::new("0"))
+        }));
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("GIT_ASKPASS") && v == Some(std::ffi::OsStr::new(""))
+        }));
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new("GIT_DIR") && v.is_none()));
     }
 }
