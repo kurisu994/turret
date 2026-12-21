@@ -1,11 +1,11 @@
 # Turret 长任务进度
-运行 ID = turret-10p-run-001    序号 = 6    更新时间 = 2026-12-21T12:31:29Z
-工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / 31414ea77ce0ad20281b36d58482e5e7d79bed02    存量差异摘要 = 10P 已完成第 3 轮（封顶轮）全量 16 项门禁实跑 PASS，Codex R3 (gpt-6.3-astra ultra) 独立终验核销 11/20 项、剩余 9 项 + 3 项新发现给出 FAIL；按 3 轮封顶规则停止死循环，已将未收敛项登记为后续波次/灰宝决策清单并做 10P 小步基线提交（UTF-8 路径序总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d）
+运行 ID = turret-10a-run-001    序号 = 7    更新时间 = 2026-12-21T15:35:00Z
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / dcb87d7 (基线 10P)    存量差异摘要 = 10A 已完成第 3 轮（封顶轮）全部 11 项本地门禁全绿（Rust 70 passed/0 failed/1 ignored，前端 31/31，platform-branches 12/12 + 故障注入），Codex R3 (gpt-6.3-astra ultra) 独立复验核销 R2 12 项中的 4 项、余 8 OPEN + 4 新发现给出 FAIL；按 3 轮封顶规则停止死循环，已将未收敛项登记交灰宝拍板并完成 10A 小步提交（cb41456 / 0e87ace / e5c8ac8，候选摘要 aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945）
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.0    当前波次 = 10P    子步骤 = 第 3 轮封顶收口并完成 10P 小步提交，待灰宝确认跳过清单后启动 10A
+当前活跃阶段 = M1.0    当前波次 = 10A    子步骤 = 第 3 轮封顶收口并完成 10A 小步提交（cb41456 / 0e87ace / e5c8ac8），待灰宝确认 R3 未闭环清单后决定补修或推进 10B
 当前冻结契约版本 = v10P-3    冻结清单 SHA-256 = d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d
-最近一次绿灯检查点本地 Git Commit SHA = NONE
-检查点事务 = TX-10P-001 / 10P Wave Integration Gate / 31414ea77ce0ad20281b36d58482e5e7d79bed02 / d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d / CAPPED_R3_COMMITTED
+最近一次绿灯检查点本地 Git Commit SHA = e5c8ac8eb3508b1489874b6d4fdff380340f48fa
+检查点事务 = TX-10A-001 / 10A Wave Integration Gate / dcb87d7 / aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945 / CAPPED_R3_COMMITTED
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -62,11 +62,11 @@
 | 勾选 | 阶段 | 波次 | ID | 状态 | 负责人及写集 | 基线及隔离区 | 回报或失败复现 | 证据 |
 |---|---|---|---|---|---|---|---|---|
 | [x] | M1.0 | 10P | 10P | DONE_WITH_WAIVER | C / 10P 工程脚手架、IPC 与动作契约、平台适配、测试入口与 docs/PROGRESS.md | 31414ea77ce0ad20281b36d58482e5e7d79bed02 (main) | R1 FAIL -> v10P-2；R2 FAIL -> v10P-3；R3 16/16 门禁 PASS，Codex R3 (rollout-2026-12-21T20-21-53-01a2988d-0f99-7eb0-93f3-c94222f76879.jsonl) 核销 11/20 项、余 3 P0 / 5 P1 / 1 P2 + 3 新项给出 FAIL；达 3 轮封顶规则停止死循环，跳过项已登记并完成小步基线提交 | 16/16 本地门禁 PASS；UTF-8 序总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d；R3 报告 /tmp/turret-10p-r3-review.txt |
-| [ ] | M1.0 | 10A | 10A | PENDING | C / 10A 波次派发与 10A 后双端菜单/窗口/布局串行收口 | NONE | NONE | NONE |
-| [ ] | M1.0 | 10A | 10A.1 | PENDING | R / src-tauri/src/env_fix.rs | NONE | NONE | NONE |
-| [ ] | M1.0 | 10A | 10A.2 | PENDING | R / src-tauri/src/git/state.rs | NONE | NONE | NONE |
-| [ ] | M1.0 | 10A | 10A.3 | PENDING | T / src-tauri/tests/support/fixtures.rs, src-tauri/tests/support/sse.rs, tests/perf/support/seed.ts | NONE | NONE | NONE |
-| [ ] | M1.0 | 10A | 10A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [x] | M1.0 | 10A | 10A | DONE_WITH_WAIVER | C / 10A 波次派发与 10A 后双端菜单/窗口/布局串行收口 | dcb87d7 (main) | R1 FAIL (15项) -> R2 FAIL (6 CLOSED/9 OPEN/3 NEW) -> R3 11/11 本地门禁 PASS，Codex R3 (rollout-2026-12-21T23-21-38-01a29931-ab75-7ec3-82a8-1206080f498d.jsonl) 核销 4/12、余 8 OPEN + 4 NEW (3 P0 / 8 P1 / 1 P2) 给出 FAIL；达 3 轮封顶规则登记交灰宝拍板并完成小步提交 | 11/11 本地门禁 PASS；commits cb41456, 0e87ace, e5c8ac8；候选摘要 aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945；R3 报告 /tmp/turret-10a-r3-review.txt |
+| [x] | M1.0 | 10A | 10A.1 | DONE_WITH_WAIVER | R / src-tauri/src/env_fix.rs, src-tauri/src/platform.rs, src-tauri/src/lib.rs, src-tauri/src/ipc.rs | dcb87d7 (main) | R3 封顶：P1-02/P2-03 CLOSED；保留 P0-01、R3-NEW-P0-01、P1-03、NEW-P1-01、NEW-P1-03、R3-NEW-P1-01 交灰宝决策 | commit cb41456；cargo test/clippy 与 check:platform-branches 12/12 PASS |
+| [x] | M1.0 | 10A | 10A.2 | DONE_WITH_WAIVER | R / src-tauri/src/git/mod.rs, src-tauri/src/git/state.rs | cb41456 (main) | R3 封顶：R1 P1-04/05/07/P2-02 维持 CLOSED；保留 P0-02、P1-06、P1-08、R3-NEW-P1-02 交灰宝决策 | commit 0e87ace；lib 单测 51/51 PASS |
+| [x] | M1.0 | 10A | 10A.3 | DONE_WITH_WAIVER | T / src-tauri/tests/support/fixtures.rs, src-tauri/tests/support/sse.rs, src-tauri/tests/wave_10a.rs, tests/perf/support/seed.ts, tests/unit/10A.3.seed.test.ts | 0e87ace (main) | R3 封顶：P1-09、NEW-P1-02（18 份六格式三版本媒体完整解码）、P2-03 CLOSED；保留 P0-02、P1-10、R3-NEW-P2-01 交灰宝决策 | commit e5c8ac8；wave_10a 8/8 (+1 ignored)、acceptance 11/11、unit 15/15 PASS |
+| [x] | M1.0 | 10A | 10A.4 | DONE_WITH_WAIVER | X / 只读 (∅) | e5c8ac8 (main) | Codex (gpt-6.3-astra, ultra, -s read-only) 完成 R1/R2/R3 三轮独立审查，R3 达 3 轮封顶判定 FAIL（3 P0 / 8 P1 / 1 P2 未闭环） | R1 rollout-2026-12-21T21-03-44-01a298b3-5ea7-78f3-943e-16e83c33d657.jsonl；R2 rollout-2026-12-21T22-16-04-01a298f5-91f7-77a3-8256-60439d53d512.jsonl；R3 rollout-2026-12-21T23-21-38-01a29931-ab75-7ec3-82a8-1206080f498d.jsonl |
 | [ ] | M1.0 | 10B | 10B | PENDING | C / 10B 波次派发与打开到快照串行收口 | NONE | NONE | NONE |
 | [ ] | M1.0 | 10B | 10B.1 | PENDING | R / src-tauri/src/repo_manager.rs | NONE | NONE | NONE |
 | [ ] | M1.0 | 10B | 10B.2 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
@@ -182,11 +182,11 @@
 | 波次或 G-M* | 门 / 用例 / 变体 | 候选摘要 | 宿主与刷新率 | A 轨结论 | B 轨本地契约 | 实测通过数/总数与证据 | V 意见 |
 |---|---|---|---|---|---|---|---|
 | 10P | Wave Integration Gate (10P) | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS (本地 16/16) | PASS (6/6 dual-adapter + A1-A4/B1-B2) | 本地全量 16/16 门禁 PASS（前端 check/lint/build、unit 9/9、contract 12/12、ui 4/4、platform-branches、perf 10P exit 0 / P10 exit 1、cargo fmt/check/clippy/test 26/26、tauri build --no-bundle、TURRET_IPC_SMOKE=1） | FAIL_CAPPED_R3（Codex R3 核销 11/20；保留 P0-02 注释/参数静态对抗、P0-03 真实 WebView 反向 invoke、P0-04 金样版本标签、P1-02/03/05/07/NEW-P1-05、R3-NEW-P1-01/02、P2-02、R3-NEW-P2-01 转后续波次或灰宝决策） |
-| 10A | Exit Gate (10A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10A | Exit Gate (10A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10A | Exit Gate (10A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10A | Exit Gate (10A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10A | Wave Integration Gate (10A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10A | Exit Gate (10A.1) | v10A-R3 (cb41456) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS | PASS (12/12 dual-adapter + A1-A4/B1-B2) | cargo fmt/check/clippy -D warnings PASS；EnvFixState 启动接线与 platform 进程树监管单测 PASS | FAIL_CAPPED_R3（保留 P0-01、R3-NEW-P0-01、P1-03、NEW-P1-01、NEW-P1-03、R3-NEW-P1-01） |
+| 10A | Exit Gate (10A.2) | v10A-R3 (0e87ace) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS | PASS | cargo test --lib 51/51 PASS（含七态状态机、sequencer/am、packed-refs/reftable、原始字节 BOM 路径与漂移检测） | FAIL_CAPPED_R3（保留 P0-02、P1-06、P1-08、R3-NEW-P1-02） |
+| 10A | Exit Gate (10A.3) | v10A-R3 (e5c8ac8) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS | PASS | wave_10a 8/8 (+1 ignored)、acceptance 11/11、unit 15/15（含 10A.3.seed 6/6）、contract 12/12、ui 4/4、18 份媒体样本完整解码 | FAIL_CAPPED_R3（保留 P0-02 夹具 git 参数仓界、P1-10 Windows 取消断言与 ICO 三尺寸、R3-NEW-P2-01） |
+| 10A | Exit Gate (10A.4) | v10A-R3 (aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS (只读独立复验完成) | PASS (工作区范围与 10P 冻结契约零越界) | Codex R3 (gpt-6.3-astra ultra) 独立核验 R1 6 项无回归、R2 12 项核销 4 项、复算 10P 冻结摘要一致 | FAIL_CAPPED_R3（12 项未闭环/新发现：3 P0 / 8 P1 / 1 P2） |
+| 10A | Wave Integration Gate (10A) | v10A-R3 (aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS (本地 11/11) | PASS (12/12 dual-adapter + A1-A4/B1-B2) | 全部 11 项本地门禁 PASS：cargo fmt/check/clippy -D warnings、cargo test 70 passed/0 failed/1 ignored (lib 51 + acceptance 11 + wave_10a 8)、check:platform-branches 12/12 + 故障注入、pnpm check/lint (13 files, 0 violations)/build (120 modules, 462ms)、unit 15/15、contract 12/12、ui 4/4 | FAIL_CAPPED_R3（Codex R3 核销 R2 4/12，余 8 OPEN: P0-01/P0-02/P1-03/P1-06/P1-08/P1-10/NEW-P1-01/NEW-P1-03 + 4 NEW: R3-NEW-P0-01/R3-NEW-P1-01/R3-NEW-P1-02/R3-NEW-P2-01，按 3 轮封顶交灰宝拍板） |
 | 10B | Exit Gate (10B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
 | 10B | Exit Gate (10B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
 | 10B | Exit Gate (10B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
@@ -384,10 +384,15 @@
 | 第 1 轮 | `5544925fd3a0f6c980281b36d58482e5e7d79bed02` | `v10P-2` | 独立审查发现 10P 首版存在 P0(4)/P1(11)/P2(3) 缺口（IPC 契约、平台适配器、UI 壳层与文档基线未完全闭环），从初始脚手架升级为 `v10P-2` | 已完成 P0(4)/P1(11)/P2(3) 修复并更新至 `v10P-2`，随后提交第 2 轮独立复验 |
 | 第 2 轮 | `48382a9846173de4831e12a1568c17fbf9076cba616f8bed18a7d51d7de33cfe` | `v10P-3` | 第 2 轮复验发现：`lib.rs` 需单宏权威命令表与 `ai_generate_commit_message(..., on_event)`；`ipc-golden.json` 摘要模式 `diffResponse.lines` 必须为 `[]`、`totalChunks=7` 并拆分 `textDiffResponse`；需三栏比例字段与 900px 弹性防裁切及收紧右键/复制；`AppError::git_error`/`cancelled` 需携带重扫版本且 `sanitize_diagnostic` 覆盖 JSON/空格模式；需 `TURRET_IPC_SMOKE=1` 真实 Tauri 双向冒烟；`platform.rs` 需共用 `WindowsFlagsSink` 与 `\\?\UNC\`；`check-platform-branches.mjs` 需全量三元组差集与 3 项断线注入；`lint.mjs` 需 POSIX 路径；`perf.mjs` 需完整 `10P` 基线且 `P10`/`G-M*` 未采样必 exit 1；`PROGRESS.md` 头部/清单/表格/恢复指令存在自相矛盾 | 已完成第 3 轮（终极清零）代码、契约、测试与 `PROGRESS.md` 账本对齐修复（`v10P-3`，`d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d`）；外部执行器已实跑全部 16 项门禁（含 perf P10 预期 exit 1、cargo clippy -D warnings、cargo test 26/26、tauri build --no-bundle 与 TURRET_IPC_SMOKE=1 真实桌面二进制冒烟）全部 PASS，并已重算回填 45 个冻结文件 SHA-256（总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d），待 Codex R3 独立终验放行 |
 
+| 10A 第 1 轮 | dcb87d7 -> 10A-R1 | v10A-R2 | Codex R1 (rollout-2026-12-21T21-03-44-01a298b3-5ea7-78f3-943e-16e83c33d657.jsonl, gpt-6.3-astra / ultra) 判定 FAIL：共 2 P0 / 10 P1 / 3 P2 = 15 项（含进程树监管、Git 环境隔离、共享 EnvFixState、状态机与 SSE/媒体夹具） | agy /teamwork (gemini-4-neon-xhigh) 实施 R2 修复，全部 11 项本地门禁全绿后送 R2 复验 |
+| 10A 第 2 轮 | 10A-R2 | v10A-R3 | Codex R2 (rollout-2026-12-21T22-16-04-01a298f5-91f7-77a3-8256-60439d53d512.jsonl, gpt-6.3-astra / ultra) 判定 FAIL：R1 15 项关闭 6 项（P1-01/04/05/07、P2-01/02），余 9 OPEN（2 P0 / 6 P1 / 1 P2）+ 3 新增 P1（NEW-P1-01/02/03）共 12 项 | agy /teamwork (gemini-4-neon-xhigh) 实施 R3 封顶轮修复，修复 APFS 非 UTF-8 单测与 validate_git_args_within_root 顶层选项判断后，全部 11 项本地门禁 100% 全绿送 R3 终验 |
+| 10A 第 3 轮（封顶） | aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945 | v10A-R3 (CAPPED_R3_COMMITTED) | Codex R3 (rollout-2026-12-21T23-21-38-01a29931-ab75-7ec3-82a8-1206080f498d.jsonl, gpt-6.3-astra / ultra) 判定 FAIL：R1 已关闭 6 项无回归、10P 冻结契约零越界；R2 12 项关闭 4 项（P1-02/P1-09/P2-03/NEW-P1-02），余 8 OPEN（P0-01/P0-02/P1-03/P1-06/P1-08/P1-10/NEW-P1-01/NEW-P1-03）+ 4 新增（R3-NEW-P0-01/R3-NEW-P1-01/R3-NEW-P1-02/R3-NEW-P2-01）共 12 项（3 P0 / 8 P1 / 1 P2） | 达 3 轮封顶规则不再自动启动 R4；完成小步提交 cb41456 (10A.1)、0e87ace (10A.2)、e5c8ac8 (10A.3) 并登记未闭环清单交灰宝拍板 |
+
 ## 本地检查点与恢复
 | 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
 |---|---|---|---|---|---|---|
-| TX-10P-001 | 10P Wave Integration Gate | 31414ea77ce0ad20281b36d58482e5e7d79bed02 | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d) | CAPPED_R3_COMMITTED（R1 FAIL -> R2 FAIL -> R3 封顶，16/16 本地门禁 PASS，Codex R3 未关闭项已登记跳过清单） | PENDING | 拆分为 4 个小步提交后进入 M1.0 10A（并将 R3 跳过项排入 10A-10F / U10 顺带收敛） |
+| TX-10P-001 | 10P Wave Integration Gate | 31414ea77ce0ad20281b36d58482e5e7d79bed02 | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d) | CAPPED_R3_COMMITTED（R1 FAIL -> R2 FAIL -> R3 封顶，16/16 本地门禁 PASS，Codex R3 未关闭项已登记跳过清单） | dcb87d7 | 已完成 10P 小步提交并进入 M1.0 10A |
+| TX-10A-001 | 10A Wave Integration Gate | dcb87d7 | v10A-R3 (aefb1812ed73b42ce3ccc013fdfd1914efb37855be52dfd750d51d2158596945) | CAPPED_R3_COMMITTED（R1 FAIL -> R2 FAIL -> R3 封顶，11/11 本地门禁 PASS，Codex R3 核销 4/12，余 3 P0 / 8 P1 / 1 P2 登记交灰宝拍板） | cb41456, 0e87ace, e5c8ac8 | 待灰宝拍板：先补修 3 项 P0（P0-01/P0-02/R3-NEW-P0-01）或豁免进入 M1.0 10B |
 
-未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = 未交回写权限: NONE / 待接线 ID: 10A (10A.1-10A.4) / 失败现场: 10P 达 3 轮封顶（Codex R3 剩余 P0-02/P0-03/P0-04、P1-02/03/05/07/NEW-P1-05、R3-NEW-P1-01/02、P2-02、R3-NEW-P2-01 已登记跳过） / 重试条件: 灰宝确认后直接启动 M1.0 10A 或指定补修项
-下一波次唯一启动指令 = START M1.0 10A (10A.1 env_fix.rs, 10A.2 git/state.rs, 10A.3 fixtures/sse/seed, 10A.4 review) WITH 10P R3 WAIVER LIST
+未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = 未交回写权限: NONE / 待接线 ID: 10B (10B.1-10B.4) / 失败现场: 10A 达 3 轮封顶（Codex R3 剩余 3 P0: P0-01/P0-02/R3-NEW-P0-01；8 P1: P1-03/P1-06/P1-08/P1-10/NEW-P1-01/NEW-P1-03/R3-NEW-P1-01/R3-NEW-P1-02；1 P2: R3-NEW-P2-01 已登记） / 重试条件: 灰宝拍板决定先定点清零 10A 3 项 P0 或带豁免清单启动 M1.0 10B
+下一波次唯一启动指令 = AWAIT OWNER DECISION: FIX 10A R3 P0s (P0-01, P0-02, R3-NEW-P0-01) OR START M1.0 10B (10B.1 repo_manager.rs, 10B.2 git/reader.rs, 10B.3 Sidebar/focus, 10B.4 ai/keychain.rs) WITH 10A R3 WAIVER LIST
