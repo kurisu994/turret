@@ -3162,6 +3162,233 @@ pub mod os_adapter {
             .map_err(|err| format!("Non-UTF-8 git path pointer on Windows: {err}"))?;
         Ok(std::path::PathBuf::from(text))
     }
+
+    #[allow(dead_code)]
+    const CRED_TYPE_GENERIC: u32 = 1;
+    #[allow(dead_code)]
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    #[allow(dead_code)]
+    const ERROR_NOT_FOUND_WIN32: i32 = 1168;
+    #[allow(dead_code)]
+    const ERROR_NO_SUCH_LOGON_SESSION: i32 = 1312;
+    #[allow(dead_code)]
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    #[allow(dead_code)]
+    const ERROR_NOT_SUPPORTED_WIN32: i32 = 50;
+    #[allow(dead_code)]
+    const RPC_S_SERVER_UNAVAILABLE: i32 = 1722;
+    #[allow(dead_code)]
+    const ERROR_INVALID_PARAMETER_WIN32: i32 = 87;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct WinFileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: WinFileTime,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut std::ffi::c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[allow(dead_code)]
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredWriteW(credential: *mut CredentialW, flags: u32) -> i32;
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut std::ffi::c_void);
+    }
+
+    #[allow(dead_code)]
+    struct WinCredGuard(*mut CredentialW);
+
+    impl Drop for WinCredGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: 指针由 Win32 CredReadW 分配且仅在此释放一次
+                unsafe {
+                    CredFree(self.0.cast::<std::ffi::c_void>());
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    struct ZeroizeVecGuard(Vec<u8>);
+
+    impl Drop for ZeroizeVecGuard {
+        fn drop(&mut self) {
+            for byte in self.0.iter_mut() {
+                // SAFETY: byte 来自有效可变引用，write_volatile 防止编译器擦除优化
+                unsafe {
+                    std::ptr::write_volatile(std::ptr::from_mut(byte), 0u8);
+                }
+            }
+            for slot in self.0.spare_capacity_mut() {
+                // SAFETY: slot 指向已分配容量内的有效槽位
+                unsafe {
+                    std::ptr::write_volatile(slot.as_mut_ptr(), 0u8);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            self.0.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn map_win32_cred_error(code: i32) -> super::NativeKeychainError {
+        match code {
+            ERROR_NOT_FOUND_WIN32 => super::NativeKeychainError::NotFound,
+            ERROR_ACCESS_DENIED | ERROR_NO_SUCH_LOGON_SESSION | ERROR_PRIVILEGE_NOT_HELD => {
+                super::NativeKeychainError::AccessDenied(code)
+            }
+            ERROR_NOT_SUPPORTED_WIN32 | RPC_S_SERVER_UNAVAILABLE => {
+                super::NativeKeychainError::Unavailable(code)
+            }
+            other => super::NativeKeychainError::Io(other),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn last_win32_cred_error() -> super::NativeKeychainError {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        map_win32_cred_error(code)
+    }
+
+    #[allow(dead_code)]
+    fn encode_utf16_nul(raw: &str) -> Result<Vec<u16>, super::NativeKeychainError> {
+        if raw.contains('\0') {
+            return Err(super::NativeKeychainError::Io(
+                ERROR_INVALID_PARAMETER_WIN32,
+            ));
+        }
+        let mut wide: Vec<u16> = raw.encode_utf16().collect();
+        wide.push(0);
+        Ok(wide)
+    }
+
+    #[allow(dead_code)]
+    fn build_windows_cred_target(
+        service: &str,
+        account: &str,
+    ) -> Result<Vec<u16>, super::NativeKeychainError> {
+        let target = format!("{service}:{account}");
+        encode_utf16_nul(&target)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_set_secret(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), super::NativeKeychainError> {
+        let mut target_wide = build_windows_cred_target(service, account)?;
+        let mut user_wide = encode_utf16_nul(account)?;
+        let blob_size = u32::try_from(secret.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERROR_INVALID_PARAMETER_WIN32))?;
+        let mut blob_guard = ZeroizeVecGuard(secret.to_vec());
+        let blob_ptr = if blob_size == 0 {
+            std::ptr::null_mut()
+        } else {
+            blob_guard.0.as_mut_ptr()
+        };
+        let mut cred = CredentialW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target_wide.as_mut_ptr(),
+            comment: std::ptr::null_mut(),
+            last_written: WinFileTime::default(),
+            credential_blob_size: blob_size,
+            credential_blob: blob_ptr,
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: std::ptr::null_mut(),
+            target_alias: std::ptr::null_mut(),
+            user_name: user_wide.as_mut_ptr(),
+        };
+        // SAFETY: target_wide / user_wide 以 NUL 结尾，blob_guard 在 CredWriteW 返回后才 Drop 擦除
+        let ok = unsafe { CredWriteW(&mut cred, 0) };
+        let result = if ok != 0 {
+            Ok(())
+        } else {
+            Err(last_win32_cred_error())
+        };
+        drop(blob_guard);
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_get_secret(
+        service: &str,
+        account: &str,
+    ) -> Result<Vec<u8>, super::NativeKeychainError> {
+        let target_wide = build_windows_cred_target(service, account)?;
+        let mut cred_ptr: *mut CredentialW = std::ptr::null_mut();
+        // SAFETY: target_wide 为 NUL 结尾 UTF-16 串，输出指针由 WinCredGuard 保证释放
+        let ok = unsafe { CredReadW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = last_win32_cred_error();
+            let _guard = WinCredGuard(cred_ptr);
+            return Err(err);
+        }
+        let guard = WinCredGuard(cred_ptr);
+        if guard.0.is_null() {
+            return Err(super::NativeKeychainError::Io(
+                ERROR_INVALID_PARAMETER_WIN32,
+            ));
+        }
+        // SAFETY: CredReadW 成功返回非空 CREDENTIALW 指针，受 guard 生命周期保护
+        let cred = unsafe { &*guard.0 };
+        let len = usize::try_from(cred.credential_blob_size)
+            .map_err(|_| super::NativeKeychainError::Io(ERROR_INVALID_PARAMETER_WIN32))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if cred.credential_blob.is_null() {
+            return Err(super::NativeKeychainError::Io(
+                ERROR_INVALID_PARAMETER_WIN32,
+            ));
+        }
+        // SAFETY: credential_blob 非空且长度由 Win32 CredReadW 保证有效
+        let bytes = unsafe { std::slice::from_raw_parts(cred.credential_blob, len).to_vec() };
+        Ok(bytes)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_delete_secret(
+        service: &str,
+        account: &str,
+    ) -> Result<(), super::NativeKeychainError> {
+        let target_wide = build_windows_cred_target(service, account)?;
+        // SAFETY: target_wide 为有效 NUL 结尾 UTF-16 串
+        let ok = unsafe { CredDeleteW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(last_win32_cred_error())
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -4472,6 +4699,284 @@ pub mod os_adapter {
         use std::os::unix::ffi::OsStrExt;
         Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
+
+    #[allow(dead_code)]
+    const ERR_SEC_SUCCESS: i32 = 0;
+    #[allow(dead_code)]
+    const ERR_SEC_UNIMPLEMENTED: i32 = -4;
+    #[allow(dead_code)]
+    const ERR_SEC_PARAM: i32 = -50;
+    #[allow(dead_code)]
+    const ERR_SEC_WR_PERM: i32 = -61;
+    #[allow(dead_code)]
+    const ERR_SEC_USER_CANCELED: i32 = -128;
+    #[allow(dead_code)]
+    const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
+    #[allow(dead_code)]
+    const ERR_SEC_READ_ONLY: i32 = -25292;
+    #[allow(dead_code)]
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+    #[allow(dead_code)]
+    const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
+    #[allow(dead_code)]
+    const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+    #[allow(dead_code)]
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    #[allow(dead_code)]
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+    #[allow(dead_code)]
+    const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+
+    #[allow(dead_code)]
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecKeychainFindGenericPassword(
+            keychain_or_array: *const std::ffi::c_void,
+            service_name_length: u32,
+            service_name: *const std::ffi::c_char,
+            account_name_length: u32,
+            account_name: *const std::ffi::c_char,
+            password_length: *mut u32,
+            password_data: *mut *mut std::ffi::c_void,
+            item_ref: *mut *mut std::ffi::c_void,
+        ) -> i32;
+
+        fn SecKeychainAddGenericPassword(
+            keychain: *mut std::ffi::c_void,
+            service_name_length: u32,
+            service_name: *const std::ffi::c_char,
+            account_name_length: u32,
+            account_name: *const std::ffi::c_char,
+            password_length: u32,
+            password_data: *const std::ffi::c_void,
+            item_ref: *mut *mut std::ffi::c_void,
+        ) -> i32;
+
+        fn SecKeychainItemModifyAttributesAndData(
+            item_ref: *mut std::ffi::c_void,
+            attr_list: *const std::ffi::c_void,
+            length: u32,
+            data: *const std::ffi::c_void,
+        ) -> i32;
+
+        fn SecKeychainItemDelete(item_ref: *mut std::ffi::c_void) -> i32;
+
+        fn SecKeychainItemFreeContent(
+            attr_list: *mut std::ffi::c_void,
+            data: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    #[allow(dead_code)]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    #[allow(dead_code)]
+    struct SecItemRefGuard(*mut std::ffi::c_void);
+
+    impl Drop for SecItemRefGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: item_ref 由 Security.framework 持有引用返回且仅在此释放一次
+                unsafe {
+                    CFRelease(self.0.cast_const());
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    struct SecContentGuard(*mut std::ffi::c_void);
+
+    impl Drop for SecContentGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: data 指针由 SecKeychainFindGenericPassword 分配且仅在此释放一次
+                unsafe {
+                    let _ = SecKeychainItemFreeContent(std::ptr::null_mut(), self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn map_macos_sec_status(status: i32) -> super::NativeKeychainError {
+        match status {
+            ERR_SEC_ITEM_NOT_FOUND => super::NativeKeychainError::NotFound,
+            ERR_SEC_USER_CANCELED
+            | ERR_SEC_AUTH_FAILED
+            | ERR_SEC_INTERACTION_NOT_ALLOWED
+            | ERR_SEC_READ_ONLY
+            | ERR_SEC_WR_PERM
+            | ERR_SEC_MISSING_ENTITLEMENT => super::NativeKeychainError::AccessDenied(status),
+            ERR_SEC_NOT_AVAILABLE | ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_UNIMPLEMENTED => {
+                super::NativeKeychainError::Unavailable(status)
+            }
+            other => super::NativeKeychainError::Io(other),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_set_secret(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), super::NativeKeychainError> {
+        let service_len = u32::try_from(service.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let account_len = u32::try_from(account.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let secret_len = u32::try_from(secret.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let secret_ptr = if secret.is_empty() {
+            std::ptr::null()
+        } else {
+            secret.as_ptr().cast::<std::ffi::c_void>()
+        };
+
+        // SAFETY: 传入长度与有效切片指针精确匹配，Security.framework 仅同步只读访问输入缓冲
+        let add_status = unsafe {
+            SecKeychainAddGenericPassword(
+                std::ptr::null_mut(),
+                service_len,
+                service.as_ptr().cast::<std::ffi::c_char>(),
+                account_len,
+                account.as_ptr().cast::<std::ffi::c_char>(),
+                secret_len,
+                secret_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if add_status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if add_status != ERR_SEC_DUPLICATE_ITEM {
+            return Err(map_macos_sec_status(add_status));
+        }
+
+        let mut raw_item: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: 仅请求 item_ref 以执行原地更新，password_length 与 password_data 传空指针
+        let find_status = unsafe {
+            SecKeychainFindGenericPassword(
+                std::ptr::null(),
+                service_len,
+                service.as_ptr().cast::<std::ffi::c_char>(),
+                account_len,
+                account.as_ptr().cast::<std::ffi::c_char>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut raw_item,
+            )
+        };
+        let item_guard = SecItemRefGuard(raw_item);
+        if find_status != ERR_SEC_SUCCESS {
+            return Err(map_macos_sec_status(find_status));
+        }
+        if item_guard.0.is_null() {
+            return Err(super::NativeKeychainError::Io(ERR_SEC_ITEM_NOT_FOUND));
+        }
+        // SAFETY: item_guard.0 非空有效，secret_ptr 与 secret_len 对应调用期间有效只读切片
+        let modify_status = unsafe {
+            SecKeychainItemModifyAttributesAndData(
+                item_guard.0,
+                std::ptr::null(),
+                secret_len,
+                secret_ptr,
+            )
+        };
+        if modify_status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(map_macos_sec_status(modify_status))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_get_secret(
+        service: &str,
+        account: &str,
+    ) -> Result<Vec<u8>, super::NativeKeychainError> {
+        let service_len = u32::try_from(service.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let account_len = u32::try_from(account.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let mut password_len: u32 = 0;
+        let mut password_data: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: 传入有效长度与输出指针，password_data 由 SecContentGuard 确保释放
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                std::ptr::null(),
+                service_len,
+                service.as_ptr().cast::<std::ffi::c_char>(),
+                account_len,
+                account.as_ptr().cast::<std::ffi::c_char>(),
+                &mut password_len,
+                &mut password_data,
+                std::ptr::null_mut(),
+            )
+        };
+        let content_guard = SecContentGuard(password_data);
+        if status != ERR_SEC_SUCCESS {
+            return Err(map_macos_sec_status(status));
+        }
+        let len = usize::try_from(password_len)
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if content_guard.0.is_null() {
+            return Err(super::NativeKeychainError::Io(ERR_SEC_PARAM));
+        }
+        // SAFETY: status == ERR_SEC_SUCCESS 且 len > 0、指针非空，受 content_guard 生命周期保护
+        let bytes =
+            unsafe { std::slice::from_raw_parts(content_guard.0.cast::<u8>(), len).to_vec() };
+        Ok(bytes)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_delete_secret(
+        service: &str,
+        account: &str,
+    ) -> Result<(), super::NativeKeychainError> {
+        let service_len = u32::try_from(service.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let account_len = u32::try_from(account.len())
+            .map_err(|_| super::NativeKeychainError::Io(ERR_SEC_PARAM))?;
+        let mut raw_item: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: 仅获取 item_ref 用于删除，返回后由 SecItemRefGuard 调用 CFRelease 释放
+        let find_status = unsafe {
+            SecKeychainFindGenericPassword(
+                std::ptr::null(),
+                service_len,
+                service.as_ptr().cast::<std::ffi::c_char>(),
+                account_len,
+                account.as_ptr().cast::<std::ffi::c_char>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut raw_item,
+            )
+        };
+        let item_guard = SecItemRefGuard(raw_item);
+        if find_status != ERR_SEC_SUCCESS {
+            return Err(map_macos_sec_status(find_status));
+        }
+        if item_guard.0.is_null() {
+            return Err(super::NativeKeychainError::NotFound);
+        }
+        // SAFETY: item_guard.0 非空有效，删除后仍由 SecItemRefGuard 执行 CFRelease
+        let del_status = unsafe { SecKeychainItemDelete(item_guard.0) };
+        if del_status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(map_macos_sec_status(del_status))
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -5653,6 +6158,31 @@ pub mod os_adapter {
         use std::os::unix::ffi::OsStrExt;
         Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_set_secret(
+        _service: &str,
+        _account: &str,
+        _secret: &[u8],
+    ) -> Result<(), super::NativeKeychainError> {
+        Err(super::NativeKeychainError::Unavailable(-1))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_get_secret(
+        _service: &str,
+        _account: &str,
+    ) -> Result<Vec<u8>, super::NativeKeychainError> {
+        Err(super::NativeKeychainError::Unavailable(-1))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn keychain_delete_secret(
+        _service: &str,
+        _account: &str,
+    ) -> Result<(), super::NativeKeychainError> {
+        Err(super::NativeKeychainError::Unavailable(-1))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -6043,6 +6573,44 @@ pub fn is_executable_file(path: &std::path::Path) -> bool {
 /// 无损切分操作系统 `PATH` 原始字节序列（POSIX 按 `b':'` 保留非 UTF-8 路径，Windows 按 `split_paths`）
 pub fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
     os_adapter::split_os_path_bytes(bytes)
+}
+
+/// 操作系统原生进程内凭据 API 的受控错误分类与数字状态码（零系统诊断原文透传）
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeKeychainError {
+    AccessDenied(i32),
+    NotFound,
+    Unavailable(i32),
+    Io(i32),
+}
+
+/// 通过操作系统原生进程内凭据 API 写入或覆盖密钥（零子进程、零命令行参数、零环境变量传递）
+#[allow(dead_code)]
+pub(crate) fn os_keychain_set_secret(
+    service: &str,
+    account: &str,
+    secret: &[u8],
+) -> Result<(), NativeKeychainError> {
+    os_adapter::keychain_set_secret(service, account, secret)
+}
+
+/// 通过操作系统原生进程内凭据 API 读取密钥（零子进程）
+#[allow(dead_code)]
+pub(crate) fn os_keychain_get_secret(
+    service: &str,
+    account: &str,
+) -> Result<Vec<u8>, NativeKeychainError> {
+    os_adapter::keychain_get_secret(service, account)
+}
+
+/// 通过操作系统原生进程内凭据 API 删除密钥（零子进程）
+#[allow(dead_code)]
+pub(crate) fn os_keychain_delete_secret(
+    service: &str,
+    account: &str,
+) -> Result<(), NativeKeychainError> {
+    os_adapter::keychain_delete_secret(service, account)
 }
 
 /// 将原始文本归一化为 LF 内容并逐行记录原始行尾（无损支持 LF / CRLF / 混合行尾）
