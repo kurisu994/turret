@@ -1,5 +1,6 @@
 //! AI Commit Message 生成模块入口
 
+pub mod client;
 pub mod context;
 pub mod keychain;
 
