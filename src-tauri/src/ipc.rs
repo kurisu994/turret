@@ -1,0 +1,1435 @@
+//! 前后端 IPC 契约数据结构、诊断脱敏边界与异步引导命令
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::Manager;
+
+use crate::platform::{self, AuthMode, PathResolutionMode, PlatformTarget};
+use crate::thresholds;
+
+/// 冷启动 Git 版本探测超时上限（毫秒），避免阻塞应用冷启动首帧
+pub const GIT_PROBE_TIMEOUT_MS: u64 = 1_500;
+
+/// 统一默认主窗口布局常量（与前端和共享契约金样同源）
+pub const DEFAULT_LAYOUT_VERSION: u32 = 1;
+pub const DEFAULT_LAYOUT_WIDTH: u32 = 1_280;
+pub const DEFAULT_LAYOUT_HEIGHT: u32 = 800;
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 240;
+pub const DEFAULT_RIGHT_PANEL_WIDTH: u32 = 480;
+pub const DEFAULT_WORKING_COPY_COMPOSER_RATIO: f64 = 0.28;
+
+/// 三栏比例默认契约与最小窗口防裁切约束（240 / 560 / 480 -> 0.1875 / 0.4375 / 0.375）
+pub const DEFAULT_SIDEBAR_RATIO: f64 = 0.1875;
+pub const DEFAULT_MIDDLE_RATIO: f64 = 0.4375;
+pub const DEFAULT_RIGHT_RATIO: f64 = 0.375;
+pub const MIN_WINDOW_WIDTH: u32 = 900;
+pub const MIN_SIDEBAR_WIDTH: u32 = 160;
+pub const MIN_MIDDLE_WIDTH: u32 = 280;
+pub const MIN_RIGHT_PANEL_WIDTH: u32 = 260;
+pub const SPLITTER_TOTAL_WIDTH: u32 = 2;
+
+/// 细分结构化 IPC 错误码
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum AppErrorCode {
+    NotImplemented,
+    ExternalLock,
+    StaleState,
+    RepoConflict,
+    AuthFailed,
+    HookFailed,
+    GitCliFailed,
+    Cancelled,
+    InvalidInput,
+    IoError,
+    SerializationError,
+    Internal,
+}
+
+/// 跨边界统一错误响应
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: AppErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_state_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_index_version: Option<u64>,
+}
+
+/// 对错误消息与 stderr 诊断文本执行统一凭据脱敏（屏蔽 Bearer、URL user:pass、token/password、sk-/ghp_ 等密钥）
+pub fn sanitize_diagnostic(raw: &str) -> String {
+    let step1 = redact_url_credentials(raw);
+    let step2 = redact_auth_schemes(&step1);
+    let step3 = redact_kv_secrets(&step2);
+    redact_token_prefixes(&step3)
+}
+
+fn is_url_userinfo_terminator(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b' ' | b'\t' | b'\r' | b'\n'
+    )
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = input[cursor..].find("://") {
+        let scheme_end = cursor + rel + 3;
+        out.push_str(&input[cursor..scheme_end]);
+
+        let bytes = input.as_bytes();
+        let mut scan = scheme_end;
+        let mut at_pos = None;
+        while scan < bytes.len() {
+            let b = bytes[scan];
+            if b == b'@' {
+                at_pos = Some(scan);
+                break;
+            }
+            if is_url_userinfo_terminator(b) {
+                break;
+            }
+            scan += 1;
+        }
+
+        if let Some(at) = at_pos {
+            let userinfo = &input[scheme_end..at];
+            if userinfo.contains(':') {
+                out.push_str("***:***@");
+            } else if !userinfo.is_empty() {
+                out.push_str("***@");
+            } else {
+                out.push('@');
+            }
+            cursor = at + 1;
+        } else {
+            cursor = scheme_end;
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_')
+}
+
+fn redact_auth_schemes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let matched = if is_word_boundary_before(bytes, idx)
+            && bytes.len() - idx >= 7
+            && bytes[idx..idx + 7].eq_ignore_ascii_case(b"bearer ")
+        {
+            Some(("Bearer", 7usize))
+        } else if is_word_boundary_before(bytes, idx)
+            && bytes.len() - idx >= 6
+            && bytes[idx..idx + 6].eq_ignore_ascii_case(b"basic ")
+        {
+            Some(("Basic", 6usize))
+        } else {
+            None
+        };
+
+        if let Some((scheme_label, prefix_len)) = matched {
+            let mut val_start = idx + prefix_len;
+            while val_start < bytes.len() && bytes[val_start] == b' ' {
+                val_start += 1;
+            }
+            let mut val_end = val_start;
+            while val_end < bytes.len()
+                && !bytes[val_end].is_ascii_whitespace()
+                && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';')
+            {
+                val_end += 1;
+            }
+            if val_end > val_start {
+                out.push_str(scheme_label);
+                out.push_str(" [REDACTED]");
+                idx = val_end;
+                continue;
+            }
+        }
+
+        let ch = input[idx..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn match_secret_key(
+    bytes: &[u8],
+    idx: usize,
+    secret_keys: &[&'static [u8]],
+) -> Option<(&'static [u8], usize)> {
+    // 1. 匹配转义引号键（如日志或嵌套 JSON 中的 \"token\"）
+    if bytes[idx..].starts_with(b"\\\"") {
+        let key_start = idx + 2;
+        for &key in secret_keys {
+            let key_end = key_start + key.len();
+            if key_end + 2 <= bytes.len()
+                && bytes[key_start..key_end].eq_ignore_ascii_case(key)
+                && &bytes[key_end..key_end + 2] == b"\\\""
+            {
+                return Some((key, key_end + 2));
+            }
+        }
+        return None;
+    }
+
+    // 2. 匹配标准单/双引号键（如 JSON 中的 "apiKey" 或 'secret'）
+    if matches!(bytes[idx], b'"' | b'\'') && (idx == 0 || bytes[idx - 1] != b'\\') {
+        let quote = bytes[idx];
+        let key_start = idx + 1;
+        for &key in secret_keys {
+            let key_end = key_start + key.len();
+            if key_end < bytes.len()
+                && bytes[key_start..key_end].eq_ignore_ascii_case(key)
+                && bytes[key_end] == quote
+            {
+                return Some((key, key_end + 1));
+            }
+        }
+        return None;
+    }
+
+    // 3. 匹配无引号键（如 CLI / env / header 中的 token = ... 或 api_key: ...）
+    if is_word_boundary_before(bytes, idx) {
+        for &key in secret_keys {
+            let key_end = idx + key.len();
+            if key_end <= bytes.len() && bytes[idx..key_end].eq_ignore_ascii_case(key) {
+                let boundary_after = key_end == bytes.len()
+                    || (!bytes[key_end].is_ascii_alphanumeric() && bytes[key_end] != b'_');
+                if boundary_after {
+                    return Some((key, key_end));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_unquoted_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(byte, b'&' | b';' | b',' | b'}' | b']' | b')' | b'"' | b'\'')
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const SECRET_KEYS: &[&[u8]] = &[
+        b"access_token",
+        b"accesstoken",
+        b"refresh_token",
+        b"refreshtoken",
+        b"client_secret",
+        b"clientsecret",
+        b"api_key",
+        b"apikey",
+        b"authorization",
+        b"password",
+        b"passwd",
+        b"secret",
+        b"token",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if let Some((key, after_key)) = match_secret_key(bytes, idx, SECRET_KEYS) {
+            let mut sep_idx = after_key;
+            while sep_idx < bytes.len() && matches!(bytes[sep_idx], b' ' | b'\t') {
+                sep_idx += 1;
+            }
+
+            if sep_idx < bytes.len() && matches!(bytes[sep_idx], b'=' | b':') {
+                let mut val_start = sep_idx + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+
+                if val_start < bytes.len() {
+                    // 情况 A：转义双引号包裹的值 \"...\"
+                    if bytes[val_start..].starts_with(b"\\\"") {
+                        let mut scan = val_start + 2;
+                        let mut closed = false;
+                        while scan < bytes.len() {
+                            if matches!(bytes[scan], b'\n' | b'\r') {
+                                break;
+                            }
+                            if bytes[scan..].starts_with(b"\\\"") {
+                                scan += 2;
+                                closed = true;
+                                break;
+                            }
+                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                scan += 2;
+                            } else {
+                                scan += 1;
+                            }
+                        }
+                        out.push_str(&input[idx..val_start]);
+                        out.push_str("\\\"[REDACTED]");
+                        if closed {
+                            out.push_str("\\\"");
+                        }
+                        idx = scan;
+                        continue;
+                    }
+
+                    // 情况 B：普通单/双引号包裹的值 "..." 或 '...'
+                    if matches!(bytes[val_start], b'"' | b'\'') {
+                        let quote = bytes[val_start];
+                        let mut scan = val_start + 1;
+                        let mut closed = false;
+                        while scan < bytes.len() {
+                            if matches!(bytes[scan], b'\n' | b'\r') {
+                                break;
+                            }
+                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                scan += 2;
+                            } else if bytes[scan] == quote {
+                                scan += 1;
+                                closed = true;
+                                break;
+                            } else {
+                                scan += 1;
+                            }
+                        }
+                        out.push_str(&input[idx..val_start]);
+                        out.push(quote as char);
+                        out.push_str("[REDACTED]");
+                        if closed {
+                            out.push(quote as char);
+                        }
+                        idx = scan;
+                        continue;
+                    }
+
+                    // 情况 C：无引号值（支持 authorization = Scheme Credential 双词形式）
+                    let mut val_end = val_start;
+                    while val_end < bytes.len() && !is_unquoted_value_delimiter(bytes[val_end]) {
+                        val_end += 1;
+                    }
+                    if key.eq_ignore_ascii_case(b"authorization") && val_end > val_start {
+                        let mut next = val_end;
+                        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                            next += 1;
+                        }
+                        if next > val_end && next < bytes.len() {
+                            let mut second_end = next;
+                            while second_end < bytes.len()
+                                && !is_unquoted_value_delimiter(bytes[second_end])
+                            {
+                                second_end += 1;
+                            }
+                            if second_end > next
+                                && !bytes[next..second_end].contains(&b'=')
+                                && !bytes[next..second_end].contains(&b':')
+                            {
+                                val_end = second_end;
+                            }
+                        }
+                    }
+
+                    if val_end > val_start {
+                        out.push_str(&input[idx..val_start]);
+                        out.push_str("[REDACTED]");
+                        idx = val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = input[idx..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_token_body_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn redact_token_prefixes(input: &str) -> String {
+    const PREFIXES: &[(&[u8], usize, &str)] = &[
+        (b"github_pat_", 10, "[REDACTED_TOKEN]"),
+        (b"ghp_", 10, "[REDACTED_TOKEN]"),
+        (b"gho_", 10, "[REDACTED_TOKEN]"),
+        (b"ghu_", 10, "[REDACTED_TOKEN]"),
+        (b"ghs_", 10, "[REDACTED_TOKEN]"),
+        (b"ghr_", 10, "[REDACTED_TOKEN]"),
+        (b"glpat-", 10, "[REDACTED_TOKEN]"),
+        (b"sk-", 8, "[REDACTED_KEY]"),
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let mut matched: Option<(usize, &str)> = None;
+        if is_word_boundary_before(bytes, idx) {
+            for &(prefix, min_suffix, replacement) in PREFIXES {
+                if bytes.len() - idx >= prefix.len() + min_suffix
+                    && &bytes[idx..idx + prefix.len()] == prefix
+                {
+                    let mut end = idx + prefix.len();
+                    while end < bytes.len() && is_token_body_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - (idx + prefix.len()) >= min_suffix {
+                        matched = Some((end, replacement));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((end, replacement)) = matched {
+            out.push_str(replacement);
+            idx = end;
+            continue;
+        }
+
+        let ch = input[idx..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+impl AppError {
+    /// 构造未实现功能的显式错误，附带功能名与计划波次
+    pub fn not_implemented(feature: impl Into<String>, planned_wave: impl Into<String>) -> Self {
+        let feature = feature.into();
+        let planned_wave = planned_wave.into();
+        Self {
+            code: AppErrorCode::NotImplemented,
+            message: format!(
+                "Feature '{feature}' is not implemented yet (planned for wave {planned_wave})"
+            ),
+            retryable: false,
+            details: Some(serde_json::json!({
+                "feature": feature,
+                "plannedWave": planned_wave,
+            })),
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造外部进程持有 Git 锁的可重试错误
+    pub fn external_lock(message: impl Into<String>, lock_path: Option<String>) -> Self {
+        Self {
+            code: AppErrorCode::ExternalLock,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: true,
+            details: lock_path.map(|path| serde_json::json!({ "lockPath": path })),
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造预期版本过期错误并附带最新版本号
+    pub fn stale_state(
+        message: impl Into<String>,
+        operation_id: Option<String>,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        Self {
+            code: AppErrorCode::StaleState,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: true,
+            details: None,
+            operation_id,
+            latest_state_version,
+            latest_index_version,
+        }
+    }
+
+    /// 构造仓库冲突阻塞错误
+    pub fn repo_conflict(
+        message: impl Into<String>,
+        operation_id: Option<String>,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        Self {
+            code: AppErrorCode::RepoConflict,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details: None,
+            operation_id,
+            latest_state_version,
+            latest_index_version,
+        }
+    }
+
+    /// 构造凭据或远端认证失败错误（经脱敏边界）
+    pub fn auth_failed(message: impl Into<String>, stderr: Option<String>) -> Self {
+        let sanitized_stderr = stderr.map(|s| sanitize_diagnostic(&s));
+        Self {
+            code: AppErrorCode::AuthFailed,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: true,
+            details: sanitized_stderr.map(|s| serde_json::json!({ "stderr": s })),
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造本地 Git Hook 失败错误（经脱敏边界并可附带重扫版本）
+    pub fn hook_failed(
+        message: impl Into<String>,
+        exit_code: Option<i32>,
+        stderr: Option<String>,
+        operation_id: Option<String>,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        let sanitized_stderr = stderr.map(|s| sanitize_diagnostic(&s));
+        let details = if exit_code.is_some() || sanitized_stderr.is_some() {
+            Some(serde_json::json!({
+                "exitCode": exit_code,
+                "stderr": sanitized_stderr,
+            }))
+        } else {
+            None
+        };
+        Self {
+            code: AppErrorCode::HookFailed,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details,
+            operation_id,
+            latest_state_version,
+            latest_index_version,
+        }
+    }
+
+    /// 构造参数校验错误
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self {
+            code: AppErrorCode::InvalidInput,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details: None,
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造 Git CLI 执行失败错误（强制经过诊断脱敏边界，并可附带操作 ID 与重扫版本）
+    pub fn git_error(
+        message: impl Into<String>,
+        exit_code: Option<i32>,
+        stderr: Option<String>,
+        operation_id: Option<String>,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        let sanitized_message = sanitize_diagnostic(&message.into());
+        let sanitized_stderr = stderr.map(|s| sanitize_diagnostic(&s));
+        let details = if exit_code.is_some() || sanitized_stderr.is_some() {
+            Some(serde_json::json!({
+                "exitCode": exit_code,
+                "stderr": sanitized_stderr,
+            }))
+        } else {
+            None
+        };
+        Self {
+            code: AppErrorCode::GitCliFailed,
+            message: sanitized_message,
+            retryable: false,
+            details,
+            operation_id,
+            latest_state_version,
+            latest_index_version,
+        }
+    }
+
+    /// 构造操作被用户取消的可重试状态错误（并可附带重扫版本）
+    pub fn cancelled(
+        operation_id: Option<String>,
+        message: impl Into<String>,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        Self {
+            code: AppErrorCode::Cancelled,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: true,
+            details: None,
+            operation_id,
+            latest_state_version,
+            latest_index_version,
+        }
+    }
+
+    /// 构造本地文件系统 IO 错误
+    pub fn io_error(message: impl Into<String>) -> Self {
+        Self {
+            code: AppErrorCode::IoError,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details: None,
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造序列化或反序列化错误
+    pub fn serialization_error(message: impl Into<String>) -> Self {
+        Self {
+            code: AppErrorCode::SerializationError,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details: None,
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 构造内部不可预期错误
+    pub fn internal_error(message: impl Into<String>) -> Self {
+        Self {
+            code: AppErrorCode::Internal,
+            message: sanitize_diagnostic(&message.into()),
+            retryable: false,
+            details: None,
+            operation_id: None,
+            latest_state_version: None,
+            latest_index_version: None,
+        }
+    }
+
+    /// 为失败/取消终态补充重扫后的最新仓库版本
+    pub fn with_latest_versions(
+        mut self,
+        latest_state_version: Option<u64>,
+        latest_index_version: Option<u64>,
+    ) -> Self {
+        self.latest_state_version = latest_state_version;
+        self.latest_index_version = latest_index_version;
+        self
+    }
+}
+
+/// 仓库 HEAD 引用状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum HeadKind {
+    Normal,
+    Unborn,
+    Detached,
+}
+
+/// 仓库正在进行的合并/变基等状态机类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum RepoOperationKind {
+    None,
+    Merging,
+    Rebasing,
+    CherryPicking,
+    Reverting,
+}
+
+/// 单侧文件变更状态（Index 与 Worktree 分别独立表达）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum FileChangeStatus {
+    Unmodified,
+    Untracked,
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Conflicted,
+}
+
+/// 工作区单文件状态条目（区分暂存区状态与工作区状态）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStatusEntry {
+    pub repo_path: String,
+    pub display_path: String,
+    pub index_status: FileChangeStatus,
+    pub worktree_status: FileChangeStatus,
+    pub old_path: Option<String>,
+    pub is_conflicted: bool,
+}
+
+/// 后端计算的仓库可用操作权限集合（hasStagedChanges 与 canCommit 显式分离）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedActions {
+    pub has_staged_changes: bool,
+    pub can_commit: bool,
+    pub can_stage: bool,
+    pub can_unstage: bool,
+    pub can_continue_operation: bool,
+    pub can_skip_operation: bool,
+    pub can_abort_operation: bool,
+    pub can_create_branch_at_head: bool,
+}
+
+/// 单仓库状态快照（携带单调递增版本号用于前端防乱序）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoSnapshot {
+    pub repo_id: String,
+    pub worktree_path: String,
+    pub git_dir_path: String,
+    pub state_version: u64,
+    pub index_version: u64,
+    pub head_kind: HeadKind,
+    pub head_branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub operation_kind: RepoOperationKind,
+    pub operation_step: Option<u32>,
+    pub operation_total: Option<u32>,
+    pub conflict_count: u32,
+    pub conflicted_paths: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<FileStatusEntry>,
+    pub allowed_actions: AllowedActions,
+}
+
+/// 应用窗口类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowKind {
+    Main,
+    Bookmarks,
+}
+
+/// 按当前视口宽度解析出的三栏精确像素宽度（三栏与分隔线之和严格等于视口宽度，防 900px 窗口裁切）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutColumnWidths {
+    pub sidebar_width: u32,
+    pub middle_width: u32,
+    pub right_width: u32,
+    pub splitter_width: u32,
+}
+
+/// 窗口与三栏/提交面板分割比例持久化快照
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutSnapshot {
+    pub version: u32,
+    pub repo_id: Option<String>,
+    pub window_kind: WindowKind,
+    pub display_id: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub sidebar_width: u32,
+    pub right_panel_width: u32,
+    pub sidebar_ratio: f64,
+    pub middle_ratio: f64,
+    pub right_ratio: f64,
+    pub working_copy_composer_ratio: f64,
+}
+
+impl LayoutSnapshot {
+    /// 生成主窗口默认布局快照（与共享契约常量同源）
+    pub fn default_main() -> Self {
+        Self {
+            version: DEFAULT_LAYOUT_VERSION,
+            repo_id: None,
+            window_kind: WindowKind::Main,
+            display_id: None,
+            x: 0,
+            y: 0,
+            width: DEFAULT_LAYOUT_WIDTH,
+            height: DEFAULT_LAYOUT_HEIGHT,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
+            sidebar_ratio: DEFAULT_SIDEBAR_RATIO,
+            middle_ratio: DEFAULT_MIDDLE_RATIO,
+            right_ratio: DEFAULT_RIGHT_RATIO,
+            working_copy_composer_ratio: DEFAULT_WORKING_COPY_COMPOSER_RATIO,
+        }
+    }
+
+    /// 校验三栏比例是否均为有限正数且归一化后之和接近 1.0
+    pub fn has_valid_column_ratios(&self) -> bool {
+        let valid_values = self.sidebar_ratio.is_finite()
+            && self.middle_ratio.is_finite()
+            && self.right_ratio.is_finite()
+            && self.sidebar_ratio > 0.0
+            && self.middle_ratio > 0.0
+            && self.right_ratio > 0.0;
+        if !valid_values {
+            return false;
+        }
+        let sum = self.sidebar_ratio + self.middle_ratio + self.right_ratio;
+        (sum - 1.0).abs() <= 1e-6
+    }
+
+    /// 对三栏比例执行安全校验与归一化；遇到非有限或非正值时回退到默认比例
+    pub fn normalized_column_ratios(&self) -> (f64, f64, f64) {
+        if self.sidebar_ratio.is_finite()
+            && self.middle_ratio.is_finite()
+            && self.right_ratio.is_finite()
+            && self.sidebar_ratio > 0.0
+            && self.middle_ratio > 0.0
+            && self.right_ratio > 0.0
+        {
+            let sum = self.sidebar_ratio + self.middle_ratio + self.right_ratio;
+            if sum.is_finite() && sum > 0.0 {
+                return (
+                    self.sidebar_ratio / sum,
+                    self.middle_ratio / sum,
+                    self.right_ratio / sum,
+                );
+            }
+        }
+        (
+            DEFAULT_SIDEBAR_RATIO,
+            DEFAULT_MIDDLE_RATIO,
+            DEFAULT_RIGHT_RATIO,
+        )
+    }
+
+    /// 根据视口宽度按比例换算三栏像素宽度并施加最小宽度钳位（`viewport_width >= 900` 时绝不裁切右栏）
+    pub fn resolve_column_widths(&self, viewport_width: u32) -> LayoutColumnWidths {
+        let (r_side, _r_mid, r_right) = self.normalized_column_ratios();
+        let splitter_width = SPLITTER_TOTAL_WIDTH.min(viewport_width);
+        let available = viewport_width.saturating_sub(splitter_width);
+        let min_total = MIN_SIDEBAR_WIDTH + MIN_MIDDLE_WIDTH + MIN_RIGHT_PANEL_WIDTH;
+
+        if available < min_total {
+            let side = ((available as f64) * r_side).round() as u32;
+            let side = side.min(available);
+            let right = ((available as f64) * r_right).round() as u32;
+            let right = right.min(available.saturating_sub(side));
+            let middle = available.saturating_sub(side).saturating_sub(right);
+            return LayoutColumnWidths {
+                sidebar_width: side,
+                middle_width: middle,
+                right_width: right,
+                splitter_width,
+            };
+        }
+
+        let extra = available - min_total;
+        let raw_side = ((available as f64) * r_side).round() as u32;
+        let raw_right = ((available as f64) * r_right).round() as u32;
+        let want_side = raw_side.saturating_sub(MIN_SIDEBAR_WIDTH);
+        let want_right = raw_right.saturating_sub(MIN_RIGHT_PANEL_WIDTH);
+
+        let (side_extra, right_extra) = if want_side + want_right <= extra {
+            (want_side, want_right)
+        } else {
+            let total_want = (want_side + want_right) as f64;
+            let scaled_side = ((extra as f64) * (want_side as f64) / total_want).round() as u32;
+            let scaled_side = scaled_side.min(extra);
+            let scaled_right = extra - scaled_side;
+            (scaled_side, scaled_right)
+        };
+        let mid_extra = extra - side_extra - right_extra;
+
+        LayoutColumnWidths {
+            sidebar_width: MIN_SIDEBAR_WIDTH + side_extra,
+            middle_width: MIN_MIDDLE_WIDTH + mid_extra,
+            right_width: MIN_RIGHT_PANEL_WIDTH + right_extra,
+            splitter_width,
+        }
+    }
+}
+
+/// Diff 内容展现类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum DiffKind {
+    Text,
+    Image,
+    ModeOnly,
+    RenameOnly,
+    Binary,
+}
+
+/// Diff 比较基准
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum DiffBasis {
+    Unstaged,
+    Staged,
+    Commit,
+}
+
+/// 大体积 Diff 触发摘要模式的阈值原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum DiffTruncatedReason {
+    MaxLines,
+    MaxBytes,
+    MaxLineChars,
+}
+
+/// 文本 Diff 行类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum DiffLineKind {
+    Context,
+    Addition,
+    Deletion,
+    NoNewline,
+}
+
+/// 文本 Diff 单行结构（含原始旧新行号与稳定 hunkId）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub hunk_id: String,
+    pub old_line_number: Option<u32>,
+    pub new_line_number: Option<u32>,
+    pub content: String,
+}
+
+/// 分块切片定位元信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffChunkSlice {
+    pub hunk_id: String,
+    pub hunk_index: u32,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub offset_lines: usize,
+    pub offset_bytes: usize,
+    pub line_count: usize,
+    pub byte_size: usize,
+}
+
+/// 单侧图片预览元信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSideMetadata {
+    pub fingerprint: String,
+    pub preview_handle: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub format: String,
+}
+
+/// 图片 Diff 两侧对比元信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageDiffMetadata {
+    pub old_side: Option<ImageSideMetadata>,
+    pub new_side: Option<ImageSideMetadata>,
+}
+
+/// 向前端公开的 Diff 体积保护阈值配置
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffThresholds {
+    pub max_diff_lines: usize,
+    pub max_diff_bytes: usize,
+    pub max_diff_line_chars: usize,
+    pub diff_chunk_max_lines: usize,
+    pub diff_chunk_max_bytes: usize,
+}
+
+/// 请求单文件或单 Hunk Diff 的入参
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffRequest {
+    pub repo_id: String,
+    pub repo_path: String,
+    pub basis: DiffBasis,
+    pub ignore_whitespace: bool,
+    pub state_version: u64,
+    pub index_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_index: Option<u32>,
+}
+
+/// 单文件 Diff 响应（含行号、hunkId、分块定位及图片两侧预览元数据）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffResponse {
+    pub repo_id: String,
+    pub repo_path: String,
+    pub display_path: String,
+    pub basis: DiffBasis,
+    pub kind: DiffKind,
+    pub state_version: u64,
+    pub index_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub ignore_whitespace: bool,
+    pub source_fingerprint: String,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub max_line_chars: usize,
+    pub summary_only: bool,
+    pub truncated_reasons: Vec<DiffTruncatedReason>,
+    pub old_mode: Option<String>,
+    pub new_mode: Option<String>,
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub hunk_count: u32,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub offset_lines: usize,
+    pub offset_bytes: usize,
+    #[serde(default)]
+    pub lines: Vec<DiffLine>,
+    #[serde(default)]
+    pub chunks: Vec<DiffChunkSlice>,
+    pub content_text: Option<String>,
+    pub image_diff: Option<ImageDiffMetadata>,
+}
+
+/// 暂存指定路径请求 DTO（绑定操作标识与写前预期版本）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagePathsRequest {
+    pub repo_id: String,
+    pub paths: Vec<String>,
+    pub operation_id: String,
+    pub expected_state_version: u64,
+    pub expected_index_version: u64,
+}
+
+/// 取消暂存指定路径请求 DTO（绑定操作标识与写前预期版本）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnstagePathsRequest {
+    pub repo_id: String,
+    pub paths: Vec<String>,
+    pub operation_id: String,
+    pub expected_state_version: u64,
+    pub expected_index_version: u64,
+}
+
+/// 执行 Git 提交请求 DTO（绑定操作标识与写前预期版本）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRequest {
+    pub repo_id: String,
+    pub subject: String,
+    pub body: String,
+    pub amend: bool,
+    pub no_verify: bool,
+    pub operation_id: String,
+    pub expected_state_version: u64,
+    pub expected_index_version: u64,
+}
+
+/// AI 生成提交模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiCommitMode {
+    Normal,
+    Amend,
+}
+
+/// AI 生成 Commit Message 请求 DTO（冻结 1:1 requestId/operationId 及草稿修订号）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiGenerateCommitRequest {
+    pub repo_id: String,
+    pub request_id: String,
+    pub operation_id: String,
+    pub index_version: u64,
+    pub commit_mode: AiCommitMode,
+    pub base_oid: Option<String>,
+    pub draft_revision: u64,
+}
+
+/// IPC 连通性探测请求
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingRequest {
+    pub nonce: String,
+}
+
+/// IPC 连通性探测响应
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingResponse {
+    pub pong: String,
+    pub nonce: String,
+    pub server_time_ms: u64,
+    pub platform: PlatformTarget,
+}
+
+/// 应用启动引导信息
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBootstrapResponse {
+    pub app_name: String,
+    pub app_version: String,
+    pub platform: PlatformTarget,
+    pub arch: String,
+    pub app_data_dir: String,
+    pub default_layout: LayoutSnapshot,
+    pub diff_thresholds: DiffThresholds,
+    pub git_available: bool,
+    pub git_version: Option<String>,
+}
+
+/// Tauri Channel 流式帧联合体
+/// 关联规则：每次流式任务绑定唯一的 `(requestId, operationId)` 组合，
+/// 所有 `Delta` / `Completed` / `Failed` / `Cancelled` 帧必须同时携带两者且保持 `seq` 严格递增。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum IpcStreamFrame {
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        operation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        seq: u64,
+        phase: String,
+        percent: Option<u8>,
+        message: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Delta {
+        request_id: String,
+        operation_id: String,
+        seq: u64,
+        chunk: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Completed {
+        request_id: String,
+        operation_id: String,
+        seq: u64,
+        state_version: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        request_id: String,
+        operation_id: String,
+        seq: u64,
+        error: AppError,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cancelled {
+        request_id: String,
+        operation_id: String,
+        seq: u64,
+    },
+}
+
+/// 带仓库与版本上下文的通用事件信封
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcEventEnvelope<T = serde_json::Value> {
+    pub event_name: String,
+    pub repo_id: Option<String>,
+    pub state_version: Option<u64>,
+    pub seq: u64,
+    pub payload: T,
+}
+
+async fn probe_git_version_async(target: PlatformTarget) -> (bool, Option<String>) {
+    let spec = platform::build_git_command_spec(
+        target,
+        None,
+        &["--version"],
+        None,
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    let std_cmd = platform::build_std_command(&spec);
+    let mut async_cmd = tokio::process::Command::from(std_cmd);
+    async_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match async_cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return (false, None),
+    };
+
+    match tokio::time::timeout(
+        Duration::from_millis(GIT_PROBE_TIMEOUT_MS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let version = if text.is_empty() { None } else { Some(text) };
+            (true, version)
+        }
+        _ => (false, None),
+    }
+}
+
+/// IPC 基础连通性探测命令
+pub fn ping(request: PingRequest) -> Result<PingResponse, AppError> {
+    let server_time_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    Ok(PingResponse {
+        pong: "pong".to_string(),
+        nonce: request.nonce,
+        server_time_ms,
+        platform: platform::current_platform(),
+    })
+}
+
+/// 可测试的异步引导核心逻辑：显式要求合法的应用数据目录，绝不静默回退到相对路径 `.turret-data`
+pub async fn app_bootstrap_with_data_dir(
+    app_data_dir: Result<PathBuf, String>,
+) -> Result<AppBootstrapResponse, AppError> {
+    let resolved_dir = app_data_dir.map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to resolve application data directory: {err}"
+        ))
+    })?;
+
+    if resolved_dir.as_os_str().is_empty() {
+        return Err(AppError::io_error(
+            "Resolved application data directory path is empty",
+        ));
+    }
+
+    let target = platform::current_platform();
+    let (git_available, git_version) = probe_git_version_async(target).await;
+
+    Ok(AppBootstrapResponse {
+        app_name: "Turret".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: target,
+        arch: std::env::consts::ARCH.to_string(),
+        app_data_dir: resolved_dir.to_string_lossy().into_owned(),
+        default_layout: LayoutSnapshot::default_main(),
+        diff_thresholds: thresholds::current_diff_thresholds(),
+        git_available,
+        git_version,
+    })
+}
+
+/// 应用冷启动基础环境与默认配置引导命令（异步非阻塞主线程，含超时 Git 探测）
+pub async fn app_bootstrap(app: tauri::AppHandle) -> Result<AppBootstrapResponse, AppError> {
+    let app_data_dir = app.path().app_data_dir().map_err(|err| err.to_string());
+    app_bootstrap_with_data_dir(app_data_dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_diagnostic_redacts_all_credential_patterns() {
+        let samples = [
+            "fatal: unable to access 'https://alice:s3cr3tPass@github.com/org/repo.git/': 403",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
+            "http header Basic dXNlcjpwYXNz failed",
+            "remote error token=tok_live_123456 and password=\"p@ss!word\" and api_key: secret_val",
+            "OpenAI key sk-proj-1234567890abcdef rejected",
+            "GitHub token ghp_1234567890abcdefghij1234 and github_pat_11ABCDEF1234567890",
+        ];
+
+        let sensitive_literals = [
+            "s3cr3tPass",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
+            "dXNlcjpwYXNz",
+            "tok_live_123456",
+            "p@ss!word",
+            "secret_val",
+            "sk-proj-1234567890abcdef",
+            "ghp_1234567890abcdefghij1234",
+            "github_pat_11ABCDEF1234567890",
+        ];
+
+        for sample in samples {
+            let err = AppError::git_error(
+                sample,
+                Some(128),
+                Some(sample.to_string()),
+                Some("op-git-sanitize".to_string()),
+                Some(11),
+                Some(4),
+            );
+            assert_eq!(err.code, AppErrorCode::GitCliFailed);
+            assert_eq!(err.operation_id.as_deref(), Some("op-git-sanitize"));
+            assert_eq!(err.latest_state_version, Some(11));
+            assert_eq!(err.latest_index_version, Some(4));
+            let stderr_text = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("stderr"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            for secret in sensitive_literals {
+                assert!(
+                    !err.message.contains(secret),
+                    "Secret {secret} leaked in err.message: {}",
+                    err.message
+                );
+                assert!(
+                    !stderr_text.contains(secret),
+                    "Secret {secret} leaked in stderr: {stderr_text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_json_credentials_and_spaced_assignments() {
+        let json_payload = r#"{"token": "tok_json_1", "password" : "pw_json_2", "apiKey": "ak_json_3", "api_key" : 'ak_json_4', "secret": "sec_json_5", "clientSecret": "cs_json_6", "authorization": "Bearer jwt_json_7", "accessToken": "at_json_8", "refreshToken": "rt_json_9", \"token\": \"tok_esc_10\"}"#;
+        let cleaned_json = sanitize_diagnostic(json_payload);
+        for secret in [
+            "tok_json_1",
+            "pw_json_2",
+            "ak_json_3",
+            "ak_json_4",
+            "sec_json_5",
+            "cs_json_6",
+            "jwt_json_7",
+            "at_json_8",
+            "rt_json_9",
+            "tok_esc_10",
+        ] {
+            assert!(
+                !cleaned_json.contains(secret),
+                "JSON secret {secret} leaked in: {cleaned_json}"
+            );
+        }
+
+        let spaced = "token = tok_eq_1 password = \"pw_eq_2\" api_key = ak_eq_3 apiKey : 'ak_colon_4' secret = sec_eq_5 authorization = Token auth_eq_6 tokenizer = safe_word token_count = 7";
+        let cleaned_spaced = sanitize_diagnostic(spaced);
+        for secret in [
+            "tok_eq_1",
+            "pw_eq_2",
+            "ak_eq_3",
+            "ak_colon_4",
+            "sec_eq_5",
+            "auth_eq_6",
+        ] {
+            assert!(
+                !cleaned_spaced.contains(secret),
+                "Spaced assignment secret {secret} leaked in: {cleaned_spaced}"
+            );
+        }
+        assert!(cleaned_spaced.contains("tokenizer = safe_word"));
+        assert!(cleaned_spaced.contains("token_count = 7"));
+    }
+
+    #[test]
+    fn layout_snapshot_resolves_column_widths_without_overflow_at_900px() {
+        let layout = LayoutSnapshot::default_main();
+        assert!(layout.has_valid_column_ratios());
+        assert_eq!(layout.sidebar_ratio, 0.1875);
+        assert_eq!(layout.middle_ratio, 0.4375);
+        assert_eq!(layout.right_ratio, 0.375);
+        const {
+            assert!(
+                MIN_SIDEBAR_WIDTH + MIN_MIDDLE_WIDTH + MIN_RIGHT_PANEL_WIDTH + SPLITTER_TOTAL_WIDTH
+                    <= 880
+            );
+        }
+
+        for width in [900_u32, 1024, 1280, 1440] {
+            let cols = layout.resolve_column_widths(width);
+            assert!(cols.sidebar_width >= MIN_SIDEBAR_WIDTH);
+            assert!(cols.middle_width >= MIN_MIDDLE_WIDTH);
+            assert!(cols.right_width >= MIN_RIGHT_PANEL_WIDTH);
+            assert_eq!(
+                cols.sidebar_width + cols.middle_width + cols.right_width + cols.splitter_width,
+                width
+            );
+        }
+    }
+
+    #[test]
+    fn app_error_git_error_and_cancelled_carry_rescan_versions() {
+        let git_err = AppError::git_error(
+            "git commit failed",
+            Some(128),
+            Some("fatal: lock".to_string()),
+            Some("op-commit-7".to_string()),
+            Some(22),
+            Some(11),
+        );
+        assert_eq!(git_err.code, AppErrorCode::GitCliFailed);
+        assert_eq!(git_err.operation_id.as_deref(), Some("op-commit-7"));
+        assert_eq!(git_err.latest_state_version, Some(22));
+        assert_eq!(git_err.latest_index_version, Some(11));
+
+        let cancel_err = AppError::cancelled(
+            Some("op-cancel-8".to_string()),
+            "cancelled by user",
+            Some(23),
+            Some(12),
+        );
+        assert_eq!(cancel_err.code, AppErrorCode::Cancelled);
+        assert_eq!(cancel_err.operation_id.as_deref(), Some("op-cancel-8"));
+        assert_eq!(cancel_err.latest_state_version, Some(23));
+        assert_eq!(cancel_err.latest_index_version, Some(12));
+    }
+
+    #[test]
+    fn app_bootstrap_with_data_dir_rejects_missing_dir_without_relative_fallback() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime must initialize");
+        rt.block_on(async {
+            let err = app_bootstrap_with_data_dir(Err("platform dir unavailable".to_string()))
+                .await
+                .expect_err("missing app_data_dir must fail explicitly");
+            assert_eq!(err.code, AppErrorCode::IoError);
+            assert!(!err.message.contains(".turret-data"));
+
+            let ok = app_bootstrap_with_data_dir(Ok(std::env::temp_dir()))
+                .await
+                .expect("valid app_data_dir should succeed");
+            assert_eq!(ok.app_name, "Turret");
+            assert_eq!(ok.default_layout, LayoutSnapshot::default_main());
+        });
+    }
+}
