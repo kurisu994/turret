@@ -1,0 +1,1087 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_DIFF_THRESHOLDS,
+  DEFAULT_MAIN_LAYOUT,
+  IPC_COMMANDS,
+  MIN_MIDDLE_WIDTH,
+  MIN_RIGHT_PANEL_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  MIN_WINDOW_WIDTH,
+  SPLITTER_TOTAL_WIDTH,
+  isCommandError,
+  resolveLayoutColumnWidths,
+  type AiCommitMode,
+  type AllowedActions,
+  type AppBootstrapResponse,
+  type CommandError,
+  type CommitRequest,
+  type DiffBasis,
+  type DiffChunkSlice,
+  type DiffKind,
+  type DiffLine,
+  type DiffLineKind,
+  type DiffRequest,
+  type DiffResponse,
+  type DiffThresholds,
+  type DiffTruncatedReason,
+  type FileChangeStatus,
+  type FileStatusEntry,
+  type HeadKind,
+  type ImageDiffMetadata,
+  type ImageSideMetadata,
+  type IpcEventEnvelope,
+  type IpcStreamFrame,
+  type LayoutSnapshot,
+  type PingRequest,
+  type PingResponse,
+  type PlatformTarget,
+  type RepoOperationKind,
+  type RepoSnapshot,
+  type StagePathsRequest,
+  type UnstagePathsRequest,
+  type WindowKind,
+} from '$lib/ipc';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const FIXTURES_DIR = path.resolve(__dirname, '../fixtures/contracts');
+
+const PLATFORM_TARGETS: readonly PlatformTarget[] = ['windows', 'macos', 'linux'];
+const WINDOW_KINDS: readonly WindowKind[] = ['main', 'bookmarks'];
+const HEAD_KINDS: readonly HeadKind[] = ['Normal', 'Unborn', 'Detached'];
+const REPO_OPERATION_KINDS: readonly RepoOperationKind[] = [
+  'None',
+  'Merging',
+  'Rebasing',
+  'CherryPicking',
+  'Reverting',
+];
+const FILE_CHANGE_STATUSES: readonly FileChangeStatus[] = [
+  'Unmodified',
+  'Untracked',
+  'Added',
+  'Modified',
+  'Deleted',
+  'Renamed',
+  'Copied',
+  'TypeChanged',
+  'Conflicted',
+];
+const DIFF_BASES: readonly DiffBasis[] = ['Unstaged', 'Staged', 'Commit'];
+const DIFF_KINDS: readonly DiffKind[] = [
+  'Text',
+  'Image',
+  'ModeOnly',
+  'RenameOnly',
+  'Binary',
+];
+const DIFF_TRUNCATED_REASONS: readonly DiffTruncatedReason[] = [
+  'MaxLines',
+  'MaxBytes',
+  'MaxLineChars',
+];
+const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
+  'Context',
+  'Addition',
+  'Deletion',
+  'NoNewline',
+];
+const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
+
+const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
+  ping: ['request'],
+  app_bootstrap: [],
+  repo_open: ['path'],
+  repo_get_snapshot: ['repoId'],
+  repo_stage_paths: ['request'],
+  repo_unstage_paths: ['request'],
+  repo_commit: ['request'],
+  repo_get_diff: ['request'],
+  ai_generate_commit_message: ['request', 'onEvent'],
+  ai_cancel_generation: ['requestId'],
+  layout_save: ['layout'],
+  layout_load: ['repoId', 'windowKind'],
+  action_dispatch: ['actionId', 'repoId'],
+};
+
+function loadJsonUnknown(fileName: string): unknown {
+  const fullPath = path.join(FIXTURES_DIR, fileName);
+  return JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function expectRecord(value: unknown, label: string): Record<string, unknown> {
+  expect(isRecord(value), `${label} must be an object`).toBe(true);
+  if (!isRecord(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value;
+}
+
+function expectArray(value: unknown, label: string): unknown[] {
+  expect(Array.isArray(value), `${label} must be an array`).toBe(true);
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+  return value;
+}
+
+function expectString(value: unknown, label: string): string {
+  expect(typeof value, `${label} must be a string`).toBe('string');
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string`);
+  }
+  return value;
+}
+
+function expectNonEmptyString(value: unknown, label: string): string {
+  const str = expectString(value, label);
+  expect(str.length, `${label} must be non-empty`).toBeGreaterThan(0);
+  return str;
+}
+
+function expectNullableString(value: unknown, label: string): string | null {
+  if (value === null) {
+    return null;
+  }
+  return expectString(value, label);
+}
+
+function expectOptionalNullableString(
+  value: unknown,
+  label: string,
+): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return expectNullableString(value, label);
+}
+
+function expectBoolean(value: unknown, label: string): boolean {
+  expect(typeof value, `${label} must be a boolean`).toBe('boolean');
+  if (typeof value !== 'boolean') {
+    throw new Error(`${label} must be a boolean`);
+  }
+  return value;
+}
+
+function expectSafeInt(value: unknown, label: string, min = 0): number {
+  expect(typeof value, `${label} must be a number`).toBe('number');
+  if (typeof value !== 'number') {
+    throw new Error(`${label} must be a number`);
+  }
+  expect(Number.isSafeInteger(value), `${label} must be a safe integer`).toBe(true);
+  expect(value, `${label} must be >= ${min}`).toBeGreaterThanOrEqual(min);
+  return value;
+}
+
+function expectNullableSafeInt(
+  value: unknown,
+  label: string,
+  min = 0,
+): number | null {
+  if (value === null) {
+    return null;
+  }
+  return expectSafeInt(value, label, min);
+}
+
+function expectOptionalNullableSafeInt(
+  value: unknown,
+  label: string,
+  min = 0,
+): number | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return expectNullableSafeInt(value, label, min);
+}
+
+function expectFiniteNumber(value: unknown, label: string): number {
+  expect(typeof value, `${label} must be a number`).toBe('number');
+  if (typeof value !== 'number') {
+    throw new Error(`${label} must be a number`);
+  }
+  expect(Number.isFinite(value), `${label} must be finite`).toBe(true);
+  return value;
+}
+
+function expectStringArray(value: unknown, label: string): string[] {
+  const arr = expectArray(value, label);
+  return arr.map((item, idx) => expectString(item, `${label}[${idx}]`));
+}
+
+function expectEnum<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  label: string,
+): T {
+  const str = expectString(value, label);
+  const matched = allowed.find((candidate) => candidate === str);
+  expect(
+    matched !== undefined,
+    `${label}="${str}" must be one of [${allowed.join(', ')}]`,
+  ).toBe(true);
+  if (matched === undefined) {
+    throw new Error(`${label} invalid enum value "${str}"`);
+  }
+  return matched;
+}
+
+function validateLayoutSnapshot(raw: unknown, label: string): LayoutSnapshot {
+  const obj = expectRecord(raw, label);
+  const sidebarRatio = expectFiniteNumber(obj.sidebarRatio, `${label}.sidebarRatio`);
+  const middleRatio = expectFiniteNumber(obj.middleRatio, `${label}.middleRatio`);
+  const rightRatio = expectFiniteNumber(obj.rightRatio, `${label}.rightRatio`);
+  expect(sidebarRatio).toBeGreaterThan(0);
+  expect(middleRatio).toBeGreaterThan(0);
+  expect(rightRatio).toBeGreaterThan(0);
+  expect(Math.abs(sidebarRatio + middleRatio + rightRatio - 1.0)).toBeLessThanOrEqual(
+    1e-6,
+  );
+
+  const composerRatio = expectFiniteNumber(
+    obj.workingCopyComposerRatio,
+    `${label}.workingCopyComposerRatio`,
+  );
+  expect(composerRatio).toBeGreaterThan(0);
+  expect(composerRatio).toBeLessThan(1);
+
+  return {
+    version: expectSafeInt(obj.version, `${label}.version`, 1),
+    repoId: expectNullableString(obj.repoId, `${label}.repoId`),
+    windowKind: expectEnum(obj.windowKind, WINDOW_KINDS, `${label}.windowKind`),
+    displayId: expectNullableString(obj.displayId, `${label}.displayId`),
+    x: expectSafeInt(obj.x, `${label}.x`, Number.MIN_SAFE_INTEGER),
+    y: expectSafeInt(obj.y, `${label}.y`, Number.MIN_SAFE_INTEGER),
+    width: expectSafeInt(obj.width, `${label}.width`, 1),
+    height: expectSafeInt(obj.height, `${label}.height`, 1),
+    sidebarWidth: expectSafeInt(obj.sidebarWidth, `${label}.sidebarWidth`, 0),
+    rightPanelWidth: expectSafeInt(
+      obj.rightPanelWidth,
+      `${label}.rightPanelWidth`,
+      0,
+    ),
+    sidebarRatio,
+    middleRatio,
+    rightRatio,
+    workingCopyComposerRatio: composerRatio,
+  };
+}
+
+function validateDiffThresholds(raw: unknown, label: string): DiffThresholds {
+  const obj = expectRecord(raw, label);
+  return {
+    maxDiffLines: expectSafeInt(obj.maxDiffLines, `${label}.maxDiffLines`, 1),
+    maxDiffBytes: expectSafeInt(obj.maxDiffBytes, `${label}.maxDiffBytes`, 1),
+    maxDiffLineChars: expectSafeInt(
+      obj.maxDiffLineChars,
+      `${label}.maxDiffLineChars`,
+      1,
+    ),
+    diffChunkMaxLines: expectSafeInt(
+      obj.diffChunkMaxLines,
+      `${label}.diffChunkMaxLines`,
+      1,
+    ),
+    diffChunkMaxBytes: expectSafeInt(
+      obj.diffChunkMaxBytes,
+      `${label}.diffChunkMaxBytes`,
+      1,
+    ),
+  };
+}
+
+function validateBootstrap(raw: unknown, label: string): AppBootstrapResponse {
+  const obj = expectRecord(raw, label);
+  return {
+    appName: expectNonEmptyString(obj.appName, `${label}.appName`),
+    appVersion: expectNonEmptyString(obj.appVersion, `${label}.appVersion`),
+    platform: expectEnum(obj.platform, PLATFORM_TARGETS, `${label}.platform`),
+    arch: expectNonEmptyString(obj.arch, `${label}.arch`),
+    appDataDir: expectNonEmptyString(obj.appDataDir, `${label}.appDataDir`),
+    defaultLayout: validateLayoutSnapshot(
+      obj.defaultLayout,
+      `${label}.defaultLayout`,
+    ),
+    diffThresholds: validateDiffThresholds(
+      obj.diffThresholds,
+      `${label}.diffThresholds`,
+    ),
+    gitAvailable: expectBoolean(obj.gitAvailable, `${label}.gitAvailable`),
+    gitVersion: expectNullableString(obj.gitVersion, `${label}.gitVersion`),
+  };
+}
+
+function validateFileStatusEntry(raw: unknown, label: string): FileStatusEntry {
+  const obj = expectRecord(raw, label);
+  return {
+    repoPath: expectNonEmptyString(obj.repoPath, `${label}.repoPath`),
+    displayPath: expectNonEmptyString(obj.displayPath, `${label}.displayPath`),
+    indexStatus: expectEnum(
+      obj.indexStatus,
+      FILE_CHANGE_STATUSES,
+      `${label}.indexStatus`,
+    ),
+    worktreeStatus: expectEnum(
+      obj.worktreeStatus,
+      FILE_CHANGE_STATUSES,
+      `${label}.worktreeStatus`,
+    ),
+    oldPath: expectNullableString(obj.oldPath, `${label}.oldPath`),
+    isConflicted: expectBoolean(obj.isConflicted, `${label}.isConflicted`),
+  };
+}
+
+function validateAllowedActions(raw: unknown, label: string): AllowedActions {
+  const obj = expectRecord(raw, label);
+  return {
+    hasStagedChanges: expectBoolean(
+      obj.hasStagedChanges,
+      `${label}.hasStagedChanges`,
+    ),
+    canCommit: expectBoolean(obj.canCommit, `${label}.canCommit`),
+    canStage: expectBoolean(obj.canStage, `${label}.canStage`),
+    canUnstage: expectBoolean(obj.canUnstage, `${label}.canUnstage`),
+    canContinueOperation: expectBoolean(
+      obj.canContinueOperation,
+      `${label}.canContinueOperation`,
+    ),
+    canSkipOperation: expectBoolean(
+      obj.canSkipOperation,
+      `${label}.canSkipOperation`,
+    ),
+    canAbortOperation: expectBoolean(
+      obj.canAbortOperation,
+      `${label}.canAbortOperation`,
+    ),
+    canCreateBranchAtHead: expectBoolean(
+      obj.canCreateBranchAtHead,
+      `${label}.canCreateBranchAtHead`,
+    ),
+  };
+}
+
+function validateRepoSnapshot(raw: unknown, label: string): RepoSnapshot {
+  const obj = expectRecord(raw, label);
+  const filesArr = expectArray(obj.files, `${label}.files`);
+  return {
+    repoId: expectNonEmptyString(obj.repoId, `${label}.repoId`),
+    worktreePath: expectNonEmptyString(obj.worktreePath, `${label}.worktreePath`),
+    gitDirPath: expectNonEmptyString(obj.gitDirPath, `${label}.gitDirPath`),
+    stateVersion: expectSafeInt(obj.stateVersion, `${label}.stateVersion`, 0),
+    indexVersion: expectSafeInt(obj.indexVersion, `${label}.indexVersion`, 0),
+    headKind: expectEnum(obj.headKind, HEAD_KINDS, `${label}.headKind`),
+    headBranch: expectNullableString(obj.headBranch, `${label}.headBranch`),
+    headOid: expectNullableString(obj.headOid, `${label}.headOid`),
+    operationKind: expectEnum(
+      obj.operationKind,
+      REPO_OPERATION_KINDS,
+      `${label}.operationKind`,
+    ),
+    operationStep: expectNullableSafeInt(
+      obj.operationStep,
+      `${label}.operationStep`,
+      0,
+    ),
+    operationTotal: expectNullableSafeInt(
+      obj.operationTotal,
+      `${label}.operationTotal`,
+      0,
+    ),
+    conflictCount: expectSafeInt(obj.conflictCount, `${label}.conflictCount`, 0),
+    conflictedPaths: expectStringArray(
+      obj.conflictedPaths,
+      `${label}.conflictedPaths`,
+    ),
+    files: filesArr.map((f, idx) =>
+      validateFileStatusEntry(f, `${label}.files[${idx}]`),
+    ),
+    allowedActions: validateAllowedActions(
+      obj.allowedActions,
+      `${label}.allowedActions`,
+    ),
+  };
+}
+
+function validateDiffRequest(raw: unknown, label: string): DiffRequest {
+  const obj = expectRecord(raw, label);
+  return {
+    repoId: expectNonEmptyString(obj.repoId, `${label}.repoId`),
+    repoPath: expectNonEmptyString(obj.repoPath, `${label}.repoPath`),
+    basis: expectEnum(obj.basis, DIFF_BASES, `${label}.basis`),
+    ignoreWhitespace: expectBoolean(
+      obj.ignoreWhitespace,
+      `${label}.ignoreWhitespace`,
+    ),
+    stateVersion: expectSafeInt(obj.stateVersion, `${label}.stateVersion`, 0),
+    indexVersion: expectSafeInt(obj.indexVersion, `${label}.indexVersion`, 0),
+    requestId: expectOptionalNullableString(obj.requestId, `${label}.requestId`),
+    hunkIndex: expectOptionalNullableSafeInt(obj.hunkIndex, `${label}.hunkIndex`, 0),
+    chunkIndex: expectOptionalNullableSafeInt(
+      obj.chunkIndex,
+      `${label}.chunkIndex`,
+      0,
+    ),
+  };
+}
+
+function validateDiffLine(raw: unknown, label: string): DiffLine {
+  const obj = expectRecord(raw, label);
+  return {
+    kind: expectEnum(obj.kind, DIFF_LINE_KINDS, `${label}.kind`),
+    hunkId: expectNonEmptyString(obj.hunkId, `${label}.hunkId`),
+    oldLineNumber: expectNullableSafeInt(
+      obj.oldLineNumber,
+      `${label}.oldLineNumber`,
+      1,
+    ),
+    newLineNumber: expectNullableSafeInt(
+      obj.newLineNumber,
+      `${label}.newLineNumber`,
+      1,
+    ),
+    content: expectString(obj.content, `${label}.content`),
+  };
+}
+
+function validateDiffChunkSlice(raw: unknown, label: string): DiffChunkSlice {
+  const obj = expectRecord(raw, label);
+  return {
+    hunkId: expectNonEmptyString(obj.hunkId, `${label}.hunkId`),
+    hunkIndex: expectSafeInt(obj.hunkIndex, `${label}.hunkIndex`, 0),
+    chunkIndex: expectSafeInt(obj.chunkIndex, `${label}.chunkIndex`, 0),
+    totalChunks: expectSafeInt(obj.totalChunks, `${label}.totalChunks`, 1),
+    offsetLines: expectSafeInt(obj.offsetLines, `${label}.offsetLines`, 0),
+    offsetBytes: expectSafeInt(obj.offsetBytes, `${label}.offsetBytes`, 0),
+    lineCount: expectSafeInt(obj.lineCount, `${label}.lineCount`, 0),
+    byteSize: expectSafeInt(obj.byteSize, `${label}.byteSize`, 0),
+  };
+}
+
+function validateImageSideMetadata(
+  raw: unknown,
+  label: string,
+): ImageSideMetadata | null {
+  if (raw === null) {
+    return null;
+  }
+  const obj = expectRecord(raw, label);
+  return {
+    fingerprint: expectNonEmptyString(obj.fingerprint, `${label}.fingerprint`),
+    previewHandle: expectNullableString(
+      obj.previewHandle,
+      `${label}.previewHandle`,
+    ),
+    width: expectSafeInt(obj.width, `${label}.width`, 0),
+    height: expectSafeInt(obj.height, `${label}.height`, 0),
+    byteSize: expectSafeInt(obj.byteSize, `${label}.byteSize`, 0),
+    format: expectNonEmptyString(obj.format, `${label}.format`),
+  };
+}
+
+function validateImageDiffMetadata(
+  raw: unknown,
+  label: string,
+): ImageDiffMetadata | null {
+  if (raw === null) {
+    return null;
+  }
+  const obj = expectRecord(raw, label);
+  return {
+    oldSide: validateImageSideMetadata(obj.oldSide, `${label}.oldSide`),
+    newSide: validateImageSideMetadata(obj.newSide, `${label}.newSide`),
+  };
+}
+
+function validateDiffResponse(raw: unknown, label: string): DiffResponse {
+  const obj = expectRecord(raw, label);
+  const reasonsRaw = expectArray(
+    obj.truncatedReasons,
+    `${label}.truncatedReasons`,
+  );
+  const linesRaw = expectArray(obj.lines, `${label}.lines`);
+  const chunksRaw = expectArray(obj.chunks, `${label}.chunks`);
+
+  return {
+    repoId: expectNonEmptyString(obj.repoId, `${label}.repoId`),
+    repoPath: expectNonEmptyString(obj.repoPath, `${label}.repoPath`),
+    displayPath: expectNonEmptyString(obj.displayPath, `${label}.displayPath`),
+    basis: expectEnum(obj.basis, DIFF_BASES, `${label}.basis`),
+    kind: expectEnum(obj.kind, DIFF_KINDS, `${label}.kind`),
+    stateVersion: expectSafeInt(obj.stateVersion, `${label}.stateVersion`, 0),
+    indexVersion: expectSafeInt(obj.indexVersion, `${label}.indexVersion`, 0),
+    requestId: expectOptionalNullableString(obj.requestId, `${label}.requestId`),
+    ignoreWhitespace: expectBoolean(
+      obj.ignoreWhitespace,
+      `${label}.ignoreWhitespace`,
+    ),
+    sourceFingerprint: expectNonEmptyString(
+      obj.sourceFingerprint,
+      `${label}.sourceFingerprint`,
+    ),
+    totalLines: expectSafeInt(obj.totalLines, `${label}.totalLines`, 0),
+    totalBytes: expectSafeInt(obj.totalBytes, `${label}.totalBytes`, 0),
+    maxLineChars: expectSafeInt(obj.maxLineChars, `${label}.maxLineChars`, 0),
+    summaryOnly: expectBoolean(obj.summaryOnly, `${label}.summaryOnly`),
+    truncatedReasons: reasonsRaw.map((r, idx) =>
+      expectEnum(
+        r,
+        DIFF_TRUNCATED_REASONS,
+        `${label}.truncatedReasons[${idx}]`,
+      ),
+    ),
+    oldMode: expectNullableString(obj.oldMode, `${label}.oldMode`),
+    newMode: expectNullableString(obj.newMode, `${label}.newMode`),
+    oldPath: expectNullableString(obj.oldPath, `${label}.oldPath`),
+    newPath: expectNullableString(obj.newPath, `${label}.newPath`),
+    hunkCount: expectSafeInt(obj.hunkCount, `${label}.hunkCount`, 0),
+    chunkIndex: expectSafeInt(obj.chunkIndex, `${label}.chunkIndex`, 0),
+    totalChunks: expectSafeInt(obj.totalChunks, `${label}.totalChunks`, 1),
+    offsetLines: expectSafeInt(obj.offsetLines, `${label}.offsetLines`, 0),
+    offsetBytes: expectSafeInt(obj.offsetBytes, `${label}.offsetBytes`, 0),
+    lines: linesRaw.map((line, idx) =>
+      validateDiffLine(line, `${label}.lines[${idx}]`),
+    ),
+    chunks: chunksRaw.map((chunk, idx) =>
+      validateDiffChunkSlice(chunk, `${label}.chunks[${idx}]`),
+    ),
+    contentText: expectNullableString(obj.contentText, `${label}.contentText`),
+    imageDiff: validateImageDiffMetadata(obj.imageDiff, `${label}.imageDiff`),
+  };
+}
+
+function validateStagePathsRequest(
+  raw: unknown,
+  label: string,
+): StagePathsRequest {
+  const obj = expectRecord(raw, label);
+  return {
+    repoId: expectNonEmptyString(obj.repoId, `${label}.repoId`),
+    paths: expectStringArray(obj.paths, `${label}.paths`),
+    operationId: expectNonEmptyString(obj.operationId, `${label}.operationId`),
+    expectedStateVersion: expectSafeInt(
+      obj.expectedStateVersion,
+      `${label}.expectedStateVersion`,
+      0,
+    ),
+    expectedIndexVersion: expectSafeInt(
+      obj.expectedIndexVersion,
+      `${label}.expectedIndexVersion`,
+      0,
+    ),
+  };
+}
+
+function validateUnstagePathsRequest(
+  raw: unknown,
+  label: string,
+): UnstagePathsRequest {
+  return validateStagePathsRequest(raw, label);
+}
+
+function validateCommitRequest(raw: unknown, label: string): CommitRequest {
+  const obj = expectRecord(raw, label);
+  return {
+    repoId: expectNonEmptyString(obj.repoId, `${label}.repoId`),
+    subject: expectNonEmptyString(obj.subject, `${label}.subject`),
+    body: expectString(obj.body, `${label}.body`),
+    amend: expectBoolean(obj.amend, `${label}.amend`),
+    noVerify: expectBoolean(obj.noVerify, `${label}.noVerify`),
+    operationId: expectNonEmptyString(obj.operationId, `${label}.operationId`),
+    expectedStateVersion: expectSafeInt(
+      obj.expectedStateVersion,
+      `${label}.expectedStateVersion`,
+      0,
+    ),
+    expectedIndexVersion: expectSafeInt(
+      obj.expectedIndexVersion,
+      `${label}.expectedIndexVersion`,
+      0,
+    ),
+  };
+}
+
+function validateCommandError(raw: unknown, label: string): CommandError {
+  expect(isCommandError(raw), `${label} must satisfy isCommandError`).toBe(true);
+  if (!isCommandError(raw)) {
+    throw new Error(`${label} is not a valid CommandError`);
+  }
+  if (raw.latestStateVersion !== undefined) {
+    expectSafeInt(
+      raw.latestStateVersion,
+      `${label}.latestStateVersion`,
+      0,
+    );
+  }
+  if (raw.latestIndexVersion !== undefined) {
+    expectSafeInt(
+      raw.latestIndexVersion,
+      `${label}.latestIndexVersion`,
+      0,
+    );
+  }
+  return raw;
+}
+
+function validateStreamFrame(raw: unknown, label: string): IpcStreamFrame {
+  const obj = expectRecord(raw, label);
+  const kind = expectString(obj.kind, `${label}.kind`);
+  const operationId = expectNonEmptyString(
+    obj.operationId,
+    `${label}.operationId`,
+  );
+  const seq = expectSafeInt(obj.seq, `${label}.seq`, 1);
+
+  if (kind === 'progress') {
+    return {
+      kind: 'progress',
+      operationId,
+      requestId: expectOptionalNullableString(obj.requestId, `${label}.requestId`),
+      seq,
+      phase: expectNonEmptyString(obj.phase, `${label}.phase`),
+      percent: expectNullableSafeInt(obj.percent, `${label}.percent`, 0),
+      message: expectNullableString(obj.message, `${label}.message`),
+    };
+  }
+
+  const requestId = expectNonEmptyString(obj.requestId, `${label}.requestId`);
+
+  if (kind === 'delta') {
+    return {
+      kind: 'delta',
+      requestId,
+      operationId,
+      seq,
+      chunk: expectString(obj.chunk, `${label}.chunk`),
+    };
+  }
+
+  if (kind === 'completed') {
+    return {
+      kind: 'completed',
+      requestId,
+      operationId,
+      seq,
+      stateVersion: expectSafeInt(obj.stateVersion, `${label}.stateVersion`, 0),
+    };
+  }
+
+  if (kind === 'failed') {
+    return {
+      kind: 'failed',
+      requestId,
+      operationId,
+      seq,
+      error: validateCommandError(obj.error, `${label}.error`),
+    };
+  }
+
+  if (kind === 'cancelled') {
+    return {
+      kind: 'cancelled',
+      requestId,
+      operationId,
+      seq,
+    };
+  }
+
+  throw new Error(`${label}.kind unexpected variant "${kind}"`);
+}
+
+function validateEventEnvelope(
+  raw: unknown,
+  label: string,
+): IpcEventEnvelope<Record<string, unknown>> {
+  const obj = expectRecord(raw, label);
+  return {
+    eventName: expectNonEmptyString(obj.eventName, `${label}.eventName`),
+    repoId: expectNullableString(obj.repoId, `${label}.repoId`),
+    stateVersion: expectNullableSafeInt(
+      obj.stateVersion,
+      `${label}.stateVersion`,
+      0,
+    ),
+    seq: expectSafeInt(obj.seq, `${label}.seq`, 0),
+    payload: expectRecord(obj.payload, `${label}.payload`),
+  };
+}
+
+function evaluateDiffLimitsTs(lines: number, bytes: number, maxLineChars: number) {
+  const reasons: string[] = [];
+  if (lines > DEFAULT_DIFF_THRESHOLDS.maxDiffLines) reasons.push('MaxLines');
+  if (bytes > DEFAULT_DIFF_THRESHOLDS.maxDiffBytes) reasons.push('MaxBytes');
+  if (maxLineChars > DEFAULT_DIFF_THRESHOLDS.maxDiffLineChars) {
+    reasons.push('MaxLineChars');
+  }
+  return { summaryOnly: reasons.length > 0, reasons };
+}
+
+function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
+  return (
+    lines > DEFAULT_DIFF_THRESHOLDS.diffChunkMaxLines ||
+    bytes > DEFAULT_DIFF_THRESHOLDS.diffChunkMaxBytes
+  );
+}
+
+describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
+  it('matches ipc-commands.json with zero bidirectional diff and exact argKeys for all 13 commands', () => {
+    const rawFixture = expectRecord(
+      loadJsonUnknown('ipc-commands.json'),
+      'ipc-commands.json',
+    );
+    expectNonEmptyString(rawFixture.version, 'ipc-commands.version');
+    const commandsRaw = expectArray(
+      rawFixture.commands,
+      'ipc-commands.commands',
+    );
+    expect(commandsRaw).toHaveLength(13);
+
+    const parsedCommands = commandsRaw.map((entry, idx) => {
+      const obj = expectRecord(entry, `commands[${idx}]`);
+      return {
+        name: expectNonEmptyString(obj.name, `commands[${idx}].name`),
+        implementedInWave: expectNonEmptyString(
+          obj.implementedInWave,
+          `commands[${idx}].implementedInWave`,
+        ),
+        argKeys: expectStringArray(obj.argKeys, `commands[${idx}].argKeys`),
+      };
+    });
+
+    const fixtureNames = new Set(parsedCommands.map((c) => c.name));
+    const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
+    const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
+
+    expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
+    expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
+    expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
+    expect([...fixtureNames].filter((n) => !expectedNames.has(n))).toEqual([]);
+
+    for (const cmd of parsedCommands) {
+      const expectedKeys = EXPECTED_COMMAND_ARG_KEYS[cmd.name];
+      expect(expectedKeys, `missing expected argKeys for ${cmd.name}`).toBeDefined();
+      expect(cmd.argKeys, `argKeys mismatch for ${cmd.name}`).toEqual([
+        ...expectedKeys,
+      ]);
+    }
+
+    const aiCmd = parsedCommands.find(
+      (cmd) => cmd.name === IPC_COMMANDS.AI_GENERATE_COMMIT_MESSAGE,
+    );
+    expect(aiCmd?.argKeys).toEqual(['request', 'onEvent']);
+  });
+
+  it('matches thresholds.json constants, Unicode scalar semantics, and all boundary samples', () => {
+    const rawFixture = expectRecord(
+      loadJsonUnknown('thresholds.json'),
+      'thresholds.json',
+    );
+    expectNonEmptyString(rawFixture.version, 'thresholds.version');
+
+    const diffThresholds = validateDiffThresholds(
+      rawFixture.diffThresholds,
+      'thresholds.diffThresholds',
+    );
+    expect(DEFAULT_DIFF_THRESHOLDS).toEqual(diffThresholds);
+
+    const semantics = expectRecord(
+      rawFixture.charCountSemantics,
+      'thresholds.charCountSemantics',
+    );
+    expectNonEmptyString(semantics.unit, 'charCountSemantics.unit');
+    const exampleText = expectString(
+      semantics.exampleText,
+      'charCountSemantics.exampleText',
+    );
+    const exampleScalarCount = expectSafeInt(
+      semantics.exampleScalarCount,
+      'charCountSemantics.exampleScalarCount',
+      1,
+    );
+    const exampleUtf16CodeUnits = expectSafeInt(
+      semantics.exampleUtf16CodeUnits,
+      'charCountSemantics.exampleUtf16CodeUnits',
+      1,
+    );
+    expect(Array.from(exampleText)).toHaveLength(exampleScalarCount);
+    expect(exampleText.length).toBe(exampleUtf16CodeUnits);
+
+    const boundarySamples = expectRecord(
+      rawFixture.boundarySamples,
+      'thresholds.boundarySamples',
+    );
+    const diffLimits = expectRecord(
+      boundarySamples.diffLimits,
+      'boundarySamples.diffLimits',
+    );
+    for (const key of ['lines', 'bytes', 'lineChars']) {
+      const group = expectArray(diffLimits[key], `diffLimits.${key}`);
+      expect(group).toHaveLength(3);
+      for (const [idx, item] of group.entries()) {
+        const sample = expectRecord(item, `diffLimits.${key}[${idx}]`);
+        const lines = expectSafeInt(sample.lines, `diffLimits.${key}[${idx}].lines`, 0);
+        const bytes = expectSafeInt(sample.bytes, `diffLimits.${key}[${idx}].bytes`, 0);
+        const maxLineChars = expectSafeInt(
+          sample.maxLineChars,
+          `diffLimits.${key}[${idx}].maxLineChars`,
+          0,
+        );
+        const summaryOnly = expectBoolean(
+          sample.summaryOnly,
+          `diffLimits.${key}[${idx}].summaryOnly`,
+        );
+        const reasons = expectStringArray(
+          sample.reasons,
+          `diffLimits.${key}[${idx}].reasons`,
+        );
+
+        const evalResult = evaluateDiffLimitsTs(lines, bytes, maxLineChars);
+        expect(evalResult.summaryOnly).toBe(summaryOnly);
+        expect(evalResult.reasons).toEqual(reasons);
+      }
+    }
+
+    const chunkLimits = expectRecord(
+      boundarySamples.chunkLimits,
+      'boundarySamples.chunkLimits',
+    );
+    for (const key of ['lines', 'bytes']) {
+      const group = expectArray(chunkLimits[key], `chunkLimits.${key}`);
+      expect(group).toHaveLength(3);
+      for (const [idx, item] of group.entries()) {
+        const sample = expectRecord(item, `chunkLimits.${key}[${idx}]`);
+        const lines = expectSafeInt(sample.lines, `chunkLimits.${key}[${idx}].lines`, 0);
+        const bytes = expectSafeInt(sample.bytes, `chunkLimits.${key}[${idx}].bytes`, 0);
+        const exceedsChunkLimit = expectBoolean(
+          sample.exceedsChunkLimit,
+          `chunkLimits.${key}[${idx}].exceedsChunkLimit`,
+        );
+        expect(evaluateChunkLimitsTs(lines, bytes)).toBe(exceedsChunkLimit);
+      }
+    }
+  });
+
+  it('validates all shared golden DTO payloads from ipc-golden.json with runtime schema & integer bounds', () => {
+    const rawGolden = expectRecord(
+      loadJsonUnknown('ipc-golden.json'),
+      'ipc-golden.json',
+    );
+    expectNonEmptyString(rawGolden.version, 'ipc-golden.version');
+
+    const defaultLayout = validateLayoutSnapshot(
+      rawGolden.defaultLayout,
+      'ipc-golden.defaultLayout',
+    );
+    expect(DEFAULT_MAIN_LAYOUT).toEqual(defaultLayout);
+
+    // 校验三栏比例与 900px/1280px 最小宽度换算不裁切
+    const widths1280 = resolveLayoutColumnWidths(defaultLayout, 1280);
+    expect(
+      widths1280.sidebarWidth +
+        widths1280.middleWidth +
+        widths1280.rightWidth +
+        widths1280.splitterWidth,
+    ).toBe(1280);
+    expect(widths1280.splitterWidth).toBe(SPLITTER_TOTAL_WIDTH);
+
+    const widths900 = resolveLayoutColumnWidths(defaultLayout, MIN_WINDOW_WIDTH);
+    expect(widths900.sidebarWidth).toBeGreaterThanOrEqual(MIN_SIDEBAR_WIDTH);
+    expect(widths900.middleWidth).toBeGreaterThanOrEqual(MIN_MIDDLE_WIDTH);
+    expect(widths900.rightWidth).toBeGreaterThanOrEqual(MIN_RIGHT_PANEL_WIDTH);
+    expect(
+      widths900.sidebarWidth +
+        widths900.middleWidth +
+        widths900.rightWidth +
+        widths900.splitterWidth,
+    ).toBe(MIN_WINDOW_WIDTH);
+
+    const pingReqObj = expectRecord(
+      rawGolden.pingRequest,
+      'ipc-golden.pingRequest',
+    );
+    const pingRequest: PingRequest = {
+      nonce: expectNonEmptyString(pingReqObj.nonce, 'pingRequest.nonce'),
+    };
+
+    const pingResObj = expectRecord(
+      rawGolden.pingResponse,
+      'ipc-golden.pingResponse',
+    );
+    const pingResponse: PingResponse = {
+      pong: expectNonEmptyString(pingResObj.pong, 'pingResponse.pong'),
+      nonce: expectNonEmptyString(pingResObj.nonce, 'pingResponse.nonce'),
+      serverTimeMs: expectSafeInt(
+        pingResObj.serverTimeMs,
+        'pingResponse.serverTimeMs',
+        0,
+      ),
+      platform: expectEnum(
+        pingResObj.platform,
+        PLATFORM_TARGETS,
+        'pingResponse.platform',
+      ),
+    };
+    expect(pingRequest.nonce).toBe(pingResponse.nonce);
+    expect(pingResponse.pong).toBe('pong');
+
+    const bootstrap = validateBootstrap(
+      rawGolden.bootstrap,
+      'ipc-golden.bootstrap',
+    );
+    expect(bootstrap.defaultLayout).toEqual(DEFAULT_MAIN_LAYOUT);
+    expect(bootstrap.diffThresholds).toEqual(DEFAULT_DIFF_THRESHOLDS);
+
+    const repoSnapshot = validateRepoSnapshot(
+      rawGolden.repoSnapshot,
+      'ipc-golden.repoSnapshot',
+    );
+    expect(repoSnapshot.files.length).toBeGreaterThan(0);
+    expect(repoSnapshot.allowedActions.hasStagedChanges).toBe(true);
+    expect(repoSnapshot.allowedActions.canCommit).toBe(false);
+
+    validateDiffRequest(rawGolden.diffRequest, 'ipc-golden.diffRequest');
+
+    // 摘要模式 diffResponse：summaryOnly=true 时 lines 必须为空，totalChunks 必须为 7
+    const summaryDiff = validateDiffResponse(
+      rawGolden.diffResponse,
+      'ipc-golden.diffResponse',
+    );
+    expect(summaryDiff.summaryOnly).toBe(true);
+    expect(summaryDiff.lines).toEqual([]);
+    expect(summaryDiff.totalLines).toBe(3001);
+    expect(summaryDiff.totalBytes).toBe(524289);
+    expect(summaryDiff.maxLineChars).toBe(2001);
+    expect(summaryDiff.totalChunks).toBe(7);
+    expect(summaryDiff.truncatedReasons).toEqual([
+      'MaxLines',
+      'MaxBytes',
+      'MaxLineChars',
+    ]);
+    expect(summaryDiff.chunks).toHaveLength(1);
+    expect(summaryDiff.chunks[0].hunkId).toBe('hunk-0');
+    expect(summaryDiff.chunks[0].chunkIndex).toBe(0);
+    expect(summaryDiff.chunks[0].totalChunks).toBe(7);
+
+    // 独立非摘要正文样本 textDiffResponse：summaryOnly=false，含 3 行正文，totalChunks=1
+    const textDiff = validateDiffResponse(
+      rawGolden.textDiffResponse,
+      'ipc-golden.textDiffResponse',
+    );
+    expect(textDiff.summaryOnly).toBe(false);
+    expect(textDiff.truncatedReasons).toEqual([]);
+    expect(textDiff.totalLines).toBe(3);
+    expect(textDiff.totalBytes).toBe(72);
+    expect(textDiff.maxLineChars).toBe(24);
+    expect(textDiff.totalChunks).toBe(1);
+    expect(textDiff.lines).toHaveLength(3);
+    expect(textDiff.lines.map((l) => l.kind)).toEqual([
+      'Context',
+      'Deletion',
+      'Addition',
+    ]);
+    for (const line of textDiff.lines) {
+      expect(line.hunkId).toBe('hunk-0');
+    }
+    expect(textDiff.chunks).toEqual([]);
+
+    const imageDiff = validateDiffResponse(
+      rawGolden.imageDiffResponse,
+      'ipc-golden.imageDiffResponse',
+    );
+    expect(imageDiff.kind).toBe('Image');
+    expect(imageDiff.summaryOnly).toBe(false);
+    expect(imageDiff.imageDiff?.oldSide?.width).toBe(128);
+    expect(imageDiff.imageDiff?.newSide?.width).toBe(256);
+
+    const writeReqObj = expectRecord(
+      rawGolden.writeRequests,
+      'ipc-golden.writeRequests',
+    );
+    validateStagePathsRequest(
+      writeReqObj.stagePaths,
+      'ipc-golden.writeRequests.stagePaths',
+    );
+    validateUnstagePathsRequest(
+      writeReqObj.unstagePaths,
+      'ipc-golden.writeRequests.unstagePaths',
+    );
+    validateCommitRequest(
+      writeReqObj.commit,
+      'ipc-golden.writeRequests.commit',
+    );
+
+    const aiReqObj = expectRecord(
+      rawGolden.aiGenerateCommitRequest,
+      'ipc-golden.aiGenerateCommitRequest',
+    );
+    const aiCommitMode = expectEnum(
+      aiReqObj.commitMode,
+      AI_COMMIT_MODES,
+      'aiGenerateCommitRequest.commitMode',
+    );
+    expect(aiCommitMode).toBe('normal');
+    expectNonEmptyString(
+      aiReqObj.repoId,
+      'aiGenerateCommitRequest.repoId',
+    );
+    expectNonEmptyString(
+      aiReqObj.requestId,
+      'aiGenerateCommitRequest.requestId',
+    );
+    expectNonEmptyString(
+      aiReqObj.operationId,
+      'aiGenerateCommitRequest.operationId',
+    );
+    expectSafeInt(
+      aiReqObj.indexVersion,
+      'aiGenerateCommitRequest.indexVersion',
+      0,
+    );
+    expectNullableString(
+      aiReqObj.baseOid,
+      'aiGenerateCommitRequest.baseOid',
+    );
+    expectSafeInt(
+      aiReqObj.draftRevision,
+      'aiGenerateCommitRequest.draftRevision',
+      0,
+    );
+
+    const appErrorsRaw = expectArray(
+      rawGolden.appErrors,
+      'ipc-golden.appErrors',
+    );
+    expect(appErrorsRaw).toHaveLength(12);
+    for (const [idx, errRaw] of appErrorsRaw.entries()) {
+      validateCommandError(errRaw, `ipc-golden.appErrors[${idx}]`);
+    }
+
+    const framesRaw = expectArray(
+      rawGolden.streamFrames,
+      'ipc-golden.streamFrames',
+    );
+    expect(framesRaw).toHaveLength(5);
+    for (const [idx, frameRaw] of framesRaw.entries()) {
+      const frame = validateStreamFrame(
+        frameRaw,
+        `ipc-golden.streamFrames[${idx}]`,
+      );
+      expect(typeof frame.operationId).toBe('string');
+      if (frame.kind !== 'progress') {
+        expect(typeof frame.requestId).toBe('string');
+      }
+    }
+
+    validateEventEnvelope(
+      rawGolden.eventEnvelope,
+      'ipc-golden.eventEnvelope',
+    );
+  });
+});

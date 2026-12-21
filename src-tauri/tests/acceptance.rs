@@ -1,0 +1,720 @@
+//! 10P 跨平台边界、前后端共享契约金样与双向 IPC 冒烟验收测试
+
+use std::collections::BTreeSet;
+
+use serde_json::{json, Value};
+use turret_lib::ipc::{
+    ping, sanitize_diagnostic, AiGenerateCommitRequest, AppBootstrapResponse, AppError,
+    AppErrorCode, CommitRequest, DiffRequest, DiffResponse, DiffThresholds, DiffTruncatedReason,
+    HeadKind, IpcEventEnvelope, IpcStreamFrame, LayoutSnapshot, PingRequest, PingResponse,
+    RepoOperationKind, RepoSnapshot, StagePathsRequest, UnstagePathsRequest, WindowKind,
+    DEFAULT_MIDDLE_RATIO, DEFAULT_RIGHT_RATIO, DEFAULT_SIDEBAR_RATIO, MIN_MIDDLE_WIDTH,
+    MIN_RIGHT_PANEL_WIDTH, MIN_SIDEBAR_WIDTH, MIN_WINDOW_WIDTH, SPLITTER_TOTAL_WIDTH,
+};
+use turret_lib::platform::{
+    apply_platform_process_flags, build_git_command_spec, build_std_command,
+    configure_command_with_adapter, current_platform, default_git_program, format_display_path,
+    normalize_git_path, normalize_os_path, normalize_text, restore_text, AuthMode,
+    CancellationPolicy, GitRawPath, LineEnding, PathResolutionMode, PlatformTarget,
+    RecordingCommandAdapter, CREATE_NO_WINDOW,
+};
+use turret_lib::thresholds::{
+    count_line_chars, current_diff_thresholds, evaluate_chunk_limits, evaluate_diff_limits,
+    DIFF_CHUNK_MAX_BYTES, DIFF_CHUNK_MAX_LINES, MAX_DIFF_BYTES, MAX_DIFF_LINES,
+    MAX_DIFF_LINE_CHARS,
+};
+use turret_lib::{dispatch_ipc_smoke, execute_ipc_smoke_report, REGISTERED_IPC_COMMANDS};
+
+const IPC_COMMANDS_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/ipc-commands.json");
+const IPC_GOLDEN_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/ipc-golden.json");
+const THRESHOLDS_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/thresholds.json");
+const ACTIONS_EXPECTED_FIXTURE: &str =
+    include_str!("../../tests/fixtures/contracts/actions-expected.json");
+
+fn load_fixture(raw: &str) -> Value {
+    serde_json::from_str(raw).expect("shared contract fixture must be valid JSON")
+}
+
+fn has_env(envs: &[(String, String)], key: &str, value: &str) -> bool {
+    envs.iter().any(|(k, v)| k == key && v == value)
+}
+
+#[test]
+fn contract_platform_line_endings_lf_crlf_and_mixed_roundtrip() {
+    let cases = [
+        ("", LineEnding::Lf, false),
+        ("single line", LineEnding::Lf, false),
+        ("alpha\nbeta", LineEnding::Lf, false),
+        ("alpha\nbeta\n", LineEnding::Lf, true),
+        ("alpha\r\nbeta", LineEnding::Crlf, false),
+        ("alpha\r\nbeta\r\n", LineEnding::Crlf, true),
+        ("\n", LineEnding::Lf, true),
+        ("\r\n", LineEnding::Crlf, true),
+        ("a\r\nb\nc", LineEnding::Mixed, false),
+        ("a\nb\r\nc\r\n", LineEnding::Mixed, true),
+    ];
+
+    for (raw, expected_ending, expected_trailing) in cases {
+        let norm = normalize_text(raw);
+        assert_eq!(norm.line_ending, expected_ending);
+        assert_eq!(norm.has_trailing_newline, expected_trailing);
+        assert!(!norm.content.contains("\r\n"));
+        assert_eq!(restore_text(&norm), raw);
+    }
+}
+
+#[test]
+fn contract_platform_paths_chinese_and_spaces() {
+    let raw_win = "工作区\\功能 模块\\提交 说明.md";
+    let win = normalize_git_path(raw_win, PlatformTarget::Windows);
+    assert_eq!(win.git_path, "工作区/功能 模块/提交 说明.md");
+    assert_eq!(win.display_path, "工作区\\功能 模块\\提交 说明.md");
+    assert_eq!(win.target, PlatformTarget::Windows);
+
+    let raw_posix = "工作区/功能 模块/提交 说明.md";
+    for target in [PlatformTarget::MacOs, PlatformTarget::Linux] {
+        let norm = normalize_git_path(raw_posix, target);
+        assert_eq!(norm.git_path, "工作区/功能 模块/提交 说明.md");
+        assert_eq!(norm.display_path, "工作区/功能 模块/提交 说明.md");
+        assert_eq!(norm.target, target);
+    }
+}
+
+#[test]
+fn contract_platform_paths_windows_drive_extended_root_unc_and_git_raw_path() {
+    let drive_file = normalize_os_path(
+        "C:\\Users\\Dev\\My Repo//src\\main.rs\\",
+        PlatformTarget::Windows,
+    );
+    assert_eq!(drive_file.git_path, "C:/Users/Dev/My Repo/src/main.rs");
+    assert_eq!(
+        drive_file.display_path,
+        "C:\\Users\\Dev\\My Repo\\src\\main.rs"
+    );
+
+    let drive_root = normalize_os_path("D:\\", PlatformTarget::Windows);
+    assert_eq!(drive_root.git_path, "D:/");
+    assert_eq!(drive_root.display_path, "D:\\");
+
+    let ext_drive_root = normalize_os_path("\\\\?\\C:\\", PlatformTarget::Windows);
+    assert_eq!(ext_drive_root.git_path, "//?/C:/");
+    assert_eq!(ext_drive_root.display_path, "\\\\?\\C:\\");
+
+    let ext_drive_sub = normalize_os_path("\\\\?\\C:\\work\\repo\\", PlatformTarget::Windows);
+    assert_eq!(ext_drive_sub.git_path, "//?/C:/work/repo");
+    assert_eq!(ext_drive_sub.display_path, "\\\\?\\C:\\work\\repo");
+
+    let unc_root = normalize_os_path("\\\\fileserver\\share\\", PlatformTarget::Windows);
+    assert_eq!(unc_root.git_path, "//fileserver/share/");
+    assert_eq!(unc_root.display_path, "\\\\fileserver\\share\\");
+
+    let unc = normalize_os_path(
+        "\\\\fileserver\\share//team\\docs/spec.md",
+        PlatformTarget::Windows,
+    );
+    assert_eq!(unc.git_path, "//fileserver/share/team/docs/spec.md");
+    assert_eq!(
+        unc.display_path,
+        "\\\\fileserver\\share\\team\\docs\\spec.md"
+    );
+    assert_eq!(
+        format_display_path("src/ui/App.svelte", PlatformTarget::Windows),
+        "src\\ui\\App.svelte"
+    );
+
+    // Git 原始路径标识严禁将字面 a\b 替换合并为 a/b
+    let raw_backslash = GitRawPath::from_git_str("a\\b");
+    let raw_slash = GitRawPath::from_git_str("a/b");
+    assert_ne!(raw_backslash, raw_slash);
+    assert_ne!(raw_backslash.raw_bytes_hex, raw_slash.raw_bytes_hex);
+    assert_eq!(raw_backslash.to_bytes().unwrap(), b"a\\b");
+    assert_eq!(raw_slash.to_bytes().unwrap(), b"a/b");
+}
+
+#[test]
+fn contract_platform_paths_posix_literal_backslash_preserved() {
+    let raw = "docs//中文 路径/file\\with\\backslash.txt/";
+    for target in [PlatformTarget::MacOs, PlatformTarget::Linux] {
+        let norm = normalize_os_path(raw, target);
+        assert_eq!(norm.git_path, "docs/中文 路径/file\\with\\backslash.txt");
+        assert_eq!(
+            norm.display_path,
+            "docs/中文 路径/file\\with\\backslash.txt"
+        );
+        assert_eq!(
+            format_display_path(&norm.git_path, target),
+            "docs/中文 路径/file\\with\\backslash.txt"
+        );
+    }
+
+    let root = normalize_os_path("///", PlatformTarget::MacOs);
+    assert_eq!(root.git_path, "/");
+    assert_eq!(root.display_path, "/");
+}
+
+#[test]
+fn contract_platform_process_policy_dual_targets_and_adapters() {
+    assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    assert_eq!(default_git_program(PlatformTarget::Windows), "git.exe");
+    assert_eq!(default_git_program(PlatformTarget::MacOs), "git");
+    assert_eq!(default_git_program(PlatformTarget::Linux), "git");
+
+    let win_bg = build_git_command_spec(
+        PlatformTarget::Windows,
+        None,
+        &["status", "--porcelain=v2"],
+        Some("C:\\repo"),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    assert_eq!(win_bg.program, "git.exe");
+    assert_eq!(win_bg.policy.creation_flags, Some(CREATE_NO_WINDOW));
+    assert_eq!(win_bg.policy.cancellation, CancellationPolicy::ProcessTree);
+    assert!(win_bg.policy.suppress_terminal_prompt);
+    assert!(has_env(
+        &win_bg.policy.env_overrides,
+        "GIT_TERMINAL_PROMPT",
+        "0"
+    ));
+
+    let mac_fg = build_git_command_spec(
+        PlatformTarget::MacOs,
+        Some("/opt/homebrew/bin/git"),
+        &["pull"],
+        None,
+        AuthMode::ForegroundInteractive,
+        PathResolutionMode::AsyncLoginShell,
+    );
+    assert_eq!(mac_fg.program, "/opt/homebrew/bin/git");
+    assert_eq!(mac_fg.policy.creation_flags, None);
+    assert!(!mac_fg.policy.suppress_terminal_prompt);
+    assert!(mac_fg.policy.env_overrides.is_empty());
+
+    let host_spec = build_git_command_spec(
+        current_platform(),
+        None,
+        &["--version"],
+        Some("/tmp/repo"),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+
+    let recorded: RecordingCommandAdapter = configure_command_with_adapter::<
+        turret_lib::platform::os_adapter::CurrentOsAdapter,
+        RecordingCommandAdapter,
+    >(&host_spec);
+    assert_eq!(recorded.program, host_spec.program);
+    assert_eq!(recorded.args, vec!["--version"]);
+    assert_eq!(recorded.cwd.as_deref(), Some("/tmp/repo"));
+    assert_eq!(recorded.apply_count, 1);
+    assert_eq!(recorded.creation_flags, host_spec.policy.creation_flags);
+    assert!(has_env(&recorded.env, "GIT_TERMINAL_PROMPT", "0"));
+
+    let mut std_cmd = build_std_command(&host_spec);
+    apply_platform_process_flags(&mut std_cmd, &host_spec.policy);
+    let applied_prompt = std_cmd.get_envs().any(|(key, val)| {
+        key == std::ffi::OsStr::new("GIT_TERMINAL_PROMPT") && val == Some(std::ffi::OsStr::new("0"))
+    });
+    assert!(applied_prompt);
+}
+
+#[test]
+fn contract_ipc_command_registry_and_action_events_match_shared_fixtures() {
+    let commands_doc = load_fixture(IPC_COMMANDS_FIXTURE);
+    let fixture_names: BTreeSet<String> = commands_doc["commands"]
+        .as_array()
+        .expect("commands array")
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .expect("command name string")
+                .to_string()
+        })
+        .collect();
+    let rust_names: BTreeSet<String> = REGISTERED_IPC_COMMANDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    assert_eq!(fixture_names.len(), 13);
+    assert_eq!(
+        rust_names, fixture_names,
+        "Rust REGISTERED_IPC_COMMANDS and shared fixture ipc-commands.json must have empty bidirectional diff"
+    );
+
+    let actions_doc = load_fixture(ACTIONS_EXPECTED_FIXTURE);
+    let actions = actions_doc["actions"].as_array().expect("actions array");
+    assert_eq!(
+        actions.len(),
+        actions_doc["expectedCount"].as_u64().unwrap() as usize
+    );
+    for action in actions {
+        let event_id = action["eventId"].as_str().expect("eventId string");
+        assert!(
+            !event_id.contains('.'),
+            "Tauri 2.13.1 forbids '.' in event name: {event_id}"
+        );
+        assert!(
+            event_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | ':' | '_')),
+            "Illegal Tauri event char in {event_id}"
+        );
+    }
+}
+
+#[test]
+fn contract_ipc_shared_golden_json_roundtrips() {
+    let golden = load_fixture(IPC_GOLDEN_FIXTURE);
+
+    // 1. Default layout
+    let golden_layout: LayoutSnapshot =
+        serde_json::from_value(golden["defaultLayout"].clone()).expect("defaultLayout");
+    assert_eq!(golden_layout.window_kind, WindowKind::Main);
+    assert_eq!(golden_layout, LayoutSnapshot::default_main());
+    assert_eq!(golden_layout.sidebar_ratio, DEFAULT_SIDEBAR_RATIO);
+    assert_eq!(golden_layout.middle_ratio, DEFAULT_MIDDLE_RATIO);
+    assert_eq!(golden_layout.right_ratio, DEFAULT_RIGHT_RATIO);
+    assert_eq!(
+        golden_layout.sidebar_ratio + golden_layout.middle_ratio + golden_layout.right_ratio,
+        1.0
+    );
+
+    // 2. Ping & Bootstrap
+    let ping_req: PingRequest =
+        serde_json::from_value(golden["pingRequest"].clone()).expect("pingRequest");
+    let ping_golden_res: PingResponse =
+        serde_json::from_value(golden["pingResponse"].clone()).expect("pingResponse");
+    assert_eq!(ping_req.nonce, ping_golden_res.nonce);
+    assert_eq!(ping_golden_res.pong, "pong");
+
+    let live_ping = ping(ping_req).expect("ping command should succeed");
+    assert_eq!(live_ping.pong, "pong");
+    assert_eq!(live_ping.nonce, ping_golden_res.nonce);
+    assert_eq!(live_ping.platform, current_platform());
+
+    let bootstrap_golden: AppBootstrapResponse =
+        serde_json::from_value(golden["bootstrap"].clone()).expect("bootstrap");
+    assert_eq!(
+        bootstrap_golden.default_layout,
+        LayoutSnapshot::default_main()
+    );
+    assert_eq!(bootstrap_golden.diff_thresholds, current_diff_thresholds());
+    assert_eq!(
+        serde_json::to_value(&bootstrap_golden).unwrap(),
+        golden["bootstrap"]
+    );
+
+    // 3. RepoSnapshot (with independent indexStatus/worktreeStatus & separated hasStagedChanges/canCommit)
+    let snapshot: RepoSnapshot =
+        serde_json::from_value(golden["repoSnapshot"].clone()).expect("repoSnapshot");
+    assert_eq!(
+        serde_json::to_value(&snapshot).unwrap(),
+        golden["repoSnapshot"]
+    );
+    assert!(snapshot.allowed_actions.has_staged_changes);
+    assert!(!snapshot.allowed_actions.can_commit);
+    assert_eq!(snapshot.files.len(), 2);
+
+    for (kind, wire) in [
+        (HeadKind::Unborn, "Unborn"),
+        (HeadKind::Detached, "Detached"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
+    }
+    for (op, wire) in [
+        (RepoOperationKind::None, "None"),
+        (RepoOperationKind::Merging, "Merging"),
+        (RepoOperationKind::CherryPicking, "CherryPicking"),
+        (RepoOperationKind::Reverting, "Reverting"),
+    ] {
+        assert_eq!(serde_json::to_value(op).unwrap(), json!(wire));
+    }
+
+    // 4. DiffRequest, summary DiffResponse, text DiffResponse & image DiffResponse
+    let diff_req: DiffRequest =
+        serde_json::from_value(golden["diffRequest"].clone()).expect("diffRequest");
+    assert_eq!(
+        serde_json::to_value(&diff_req).unwrap(),
+        golden["diffRequest"]
+    );
+
+    let diff_res: DiffResponse =
+        serde_json::from_value(golden["diffResponse"].clone()).expect("diffResponse");
+    assert_eq!(
+        serde_json::to_value(&diff_res).unwrap(),
+        golden["diffResponse"]
+    );
+    assert!(diff_res.summary_only);
+    assert!(diff_res.lines.is_empty());
+    assert_eq!(diff_res.total_chunks, 7);
+    assert_eq!(diff_res.chunks.len(), 1);
+    assert_eq!(diff_res.chunks[0].total_chunks, 7);
+
+    let text_diff_res: DiffResponse =
+        serde_json::from_value(golden["textDiffResponse"].clone()).expect("textDiffResponse");
+    assert_eq!(
+        serde_json::to_value(&text_diff_res).unwrap(),
+        golden["textDiffResponse"]
+    );
+    assert!(!text_diff_res.summary_only);
+    assert!(text_diff_res.truncated_reasons.is_empty());
+    assert_eq!(text_diff_res.total_chunks, 1);
+    assert_eq!(text_diff_res.lines.len(), 3);
+
+    let img_res: DiffResponse =
+        serde_json::from_value(golden["imageDiffResponse"].clone()).expect("imageDiffResponse");
+    assert_eq!(
+        serde_json::to_value(&img_res).unwrap(),
+        golden["imageDiffResponse"]
+    );
+    let img_meta = img_res.image_diff.expect("imageDiff metadata");
+    assert!(img_meta.old_side.is_some() && img_meta.new_side.is_some());
+
+    // 5. Write Requests & AiGenerateCommitRequest
+    let stage_req: StagePathsRequest =
+        serde_json::from_value(golden["writeRequests"]["stagePaths"].clone()).expect("stagePaths");
+    assert_eq!(
+        serde_json::to_value(&stage_req).unwrap(),
+        golden["writeRequests"]["stagePaths"]
+    );
+    let unstage_req: UnstagePathsRequest =
+        serde_json::from_value(golden["writeRequests"]["unstagePaths"].clone())
+            .expect("unstagePaths");
+    assert_eq!(
+        serde_json::to_value(&unstage_req).unwrap(),
+        golden["writeRequests"]["unstagePaths"]
+    );
+    let commit_req: CommitRequest =
+        serde_json::from_value(golden["writeRequests"]["commit"].clone()).expect("commit");
+    assert_eq!(
+        serde_json::to_value(&commit_req).unwrap(),
+        golden["writeRequests"]["commit"]
+    );
+
+    let ai_req: AiGenerateCommitRequest =
+        serde_json::from_value(golden["aiGenerateCommitRequest"].clone())
+            .expect("aiGenerateCommitRequest");
+    assert_eq!(
+        serde_json::to_value(&ai_req).unwrap(),
+        golden["aiGenerateCommitRequest"]
+    );
+
+    // 6. All AppError variants
+    let error_values = golden["appErrors"].as_array().expect("appErrors array");
+    assert_eq!(error_values.len(), 12);
+    for err_val in error_values {
+        let decoded: AppError =
+            serde_json::from_value(err_val.clone()).expect("AppError golden decode");
+        assert_eq!(&serde_json::to_value(&decoded).unwrap(), err_val);
+    }
+
+    // 7. Stream frames (unified requestId + operationId) & EventEnvelope
+    for frame_val in golden["streamFrames"].as_array().expect("streamFrames") {
+        let frame: IpcStreamFrame =
+            serde_json::from_value(frame_val.clone()).expect("IpcStreamFrame decode");
+        assert_eq!(&serde_json::to_value(&frame).unwrap(), frame_val);
+    }
+
+    let env: IpcEventEnvelope =
+        serde_json::from_value(golden["eventEnvelope"].clone()).expect("eventEnvelope");
+    assert_eq!(serde_json::to_value(&env).unwrap(), golden["eventEnvelope"]);
+}
+
+#[test]
+fn contract_thresholds_shared_fixture_and_boundary_samples() {
+    let fixture = load_fixture(THRESHOLDS_FIXTURE);
+    let fixture_thresholds: DiffThresholds =
+        serde_json::from_value(fixture["diffThresholds"].clone()).expect("diffThresholds");
+    assert_eq!(fixture_thresholds, current_diff_thresholds());
+    assert_eq!(fixture_thresholds.max_diff_lines, MAX_DIFF_LINES);
+    assert_eq!(fixture_thresholds.max_diff_bytes, MAX_DIFF_BYTES);
+    assert_eq!(fixture_thresholds.max_diff_line_chars, MAX_DIFF_LINE_CHARS);
+    assert_eq!(
+        fixture_thresholds.diff_chunk_max_lines,
+        DIFF_CHUNK_MAX_LINES
+    );
+    assert_eq!(
+        fixture_thresholds.diff_chunk_max_bytes,
+        DIFF_CHUNK_MAX_BYTES
+    );
+
+    let example_text = fixture["charCountSemantics"]["exampleText"]
+        .as_str()
+        .expect("exampleText");
+    let expected_scalars = fixture["charCountSemantics"]["exampleScalarCount"]
+        .as_u64()
+        .expect("exampleScalarCount") as usize;
+    assert_eq!(count_line_chars(example_text), expected_scalars);
+
+    for group_key in ["lines", "bytes", "lineChars"] {
+        let samples = fixture["boundarySamples"]["diffLimits"][group_key]
+            .as_array()
+            .expect("diffLimits sample array");
+        assert_eq!(samples.len(), 3);
+        for sample in samples {
+            let eval = evaluate_diff_limits(
+                sample["lines"].as_u64().unwrap() as usize,
+                sample["bytes"].as_u64().unwrap() as usize,
+                sample["maxLineChars"].as_u64().unwrap() as usize,
+            );
+            assert_eq!(eval.summary_only, sample["summaryOnly"].as_bool().unwrap());
+            let expected_reasons: Vec<DiffTruncatedReason> =
+                serde_json::from_value(sample["reasons"].clone()).unwrap();
+            assert_eq!(eval.reasons, expected_reasons);
+        }
+    }
+
+    for group_key in ["lines", "bytes"] {
+        let samples = fixture["boundarySamples"]["chunkLimits"][group_key]
+            .as_array()
+            .expect("chunkLimits sample array");
+        assert_eq!(samples.len(), 3);
+        for sample in samples {
+            let exceeds = evaluate_chunk_limits(
+                sample["lines"].as_u64().unwrap() as usize,
+                sample["bytes"].as_u64().unwrap() as usize,
+            );
+            assert_eq!(exceeds, sample["exceedsChunkLimit"].as_bool().unwrap());
+        }
+    }
+}
+
+#[test]
+fn contract_layout_column_ratios_and_900px_no_clipping() {
+    assert_eq!(MIN_WINDOW_WIDTH, 900);
+    const {
+        assert!(
+            MIN_SIDEBAR_WIDTH + MIN_MIDDLE_WIDTH + MIN_RIGHT_PANEL_WIDTH + SPLITTER_TOTAL_WIDTH
+                <= 880
+        );
+    }
+
+    let default_layout = LayoutSnapshot::default_main();
+    assert!(default_layout.has_valid_column_ratios());
+    assert_eq!(default_layout.sidebar_ratio, 0.1875);
+    assert_eq!(default_layout.middle_ratio, 0.4375);
+    assert_eq!(default_layout.right_ratio, 0.375);
+
+    let cols_900 = default_layout.resolve_column_widths(MIN_WINDOW_WIDTH);
+    assert!(cols_900.sidebar_width >= MIN_SIDEBAR_WIDTH);
+    assert!(cols_900.middle_width >= MIN_MIDDLE_WIDTH);
+    assert!(cols_900.right_width >= MIN_RIGHT_PANEL_WIDTH);
+    assert_eq!(cols_900.splitter_width, SPLITTER_TOTAL_WIDTH);
+    assert_eq!(
+        cols_900.sidebar_width
+            + cols_900.middle_width
+            + cols_900.right_width
+            + cols_900.splitter_width,
+        MIN_WINDOW_WIDTH
+    );
+
+    // 极端比例与非法比例回退也必须在 >= 900px 下保证不溢出且不裁切右栏
+    for (s, m, r) in [
+        (0.60, 0.05, 0.35),
+        (0.05, 0.90, 0.05),
+        (-1.0, 0.5, f64::NAN),
+    ] {
+        let mut custom = LayoutSnapshot::default_main();
+        custom.sidebar_ratio = s;
+        custom.middle_ratio = m;
+        custom.right_ratio = r;
+        for width in [900_u32, 1024, 1280] {
+            let cols = custom.resolve_column_widths(width);
+            assert!(cols.sidebar_width >= MIN_SIDEBAR_WIDTH);
+            assert!(cols.middle_width >= MIN_MIDDLE_WIDTH);
+            assert!(cols.right_width >= MIN_RIGHT_PANEL_WIDTH);
+            assert_eq!(
+                cols.sidebar_width + cols.middle_width + cols.right_width + cols.splitter_width,
+                width
+            );
+        }
+    }
+}
+
+#[test]
+fn contract_ipc_diagnostic_sanitization_redacts_secrets() {
+    let raw = "fatal: 'https://user:supersecret@example.com/repo.git' Bearer abc.def.ghi token=tok123 sk-proj-abcdef123456 ghp_abcdef1234567890";
+    let cleaned = sanitize_diagnostic(raw);
+    for secret in [
+        "supersecret",
+        "abc.def.ghi",
+        "tok123",
+        "sk-proj-abcdef123456",
+        "ghp_abcdef1234567890",
+    ] {
+        assert!(
+            !cleaned.contains(secret),
+            "leaked secret {secret} in {cleaned}"
+        );
+    }
+
+    // JSON 凭据模式与带空格赋值模式脱敏
+    let extended_raw = r#"{"token":"tok_j1","password": "pw_j2","apiKey" : "ak_j3",'secret': 'sec_j4',"clientSecret":"cs_j5","accessToken":"at_j6","refreshToken":"rt_j7","authorization":"Bearer jwt_j8",\"api_key\":\"ak_j9\"} token = tok_s1 password = "pw_s2" api_key : ak_s3 authorization = Token auth_s4 tokenizer = safe_tok"#;
+    let extended_cleaned = sanitize_diagnostic(extended_raw);
+    for secret in [
+        "tok_j1", "pw_j2", "ak_j3", "sec_j4", "cs_j5", "at_j6", "rt_j7", "jwt_j8", "ak_j9",
+        "tok_s1", "pw_s2", "ak_s3", "auth_s4",
+    ] {
+        assert!(
+            !extended_cleaned.contains(secret),
+            "leaked secret {secret} in {extended_cleaned}"
+        );
+    }
+    assert!(extended_cleaned.contains("tokenizer = safe_tok"));
+
+    let err = AppError::git_error(
+        raw,
+        Some(128),
+        Some(raw.to_string()),
+        Some("op-git-1".to_string()),
+        Some(14),
+        Some(9),
+    );
+    assert_eq!(err.code, AppErrorCode::GitCliFailed);
+    assert!(!err.message.contains("supersecret"));
+    assert_eq!(err.operation_id.as_deref(), Some("op-git-1"));
+    assert_eq!(err.latest_state_version, Some(14));
+    assert_eq!(err.latest_index_version, Some(9));
+    let err_json = serde_json::to_value(&err).unwrap();
+    assert_eq!(err_json["latestStateVersion"], json!(14));
+    assert_eq!(err_json["latestIndexVersion"], json!(9));
+    assert_eq!(serde_json::from_value::<AppError>(err_json).unwrap(), err);
+
+    let cancel_err = AppError::cancelled(
+        Some("op-cancel-1".to_string()),
+        "user cancelled",
+        Some(15),
+        Some(10),
+    );
+    assert_eq!(cancel_err.code, AppErrorCode::Cancelled);
+    assert_eq!(cancel_err.operation_id.as_deref(), Some("op-cancel-1"));
+    assert_eq!(cancel_err.latest_state_version, Some(15));
+    assert_eq!(cancel_err.latest_index_version, Some(10));
+    let cancel_json = serde_json::to_value(&cancel_err).unwrap();
+    assert_eq!(cancel_json["latestStateVersion"], json!(15));
+    assert_eq!(cancel_json["latestIndexVersion"], json!(10));
+    assert_eq!(
+        serde_json::from_value::<AppError>(cancel_json).unwrap(),
+        cancel_err
+    );
+}
+
+#[test]
+fn contract_ipc_bidirectional_smoke_dispatch() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime must initialize");
+    rt.block_on(async {
+        let ping_out = dispatch_ipc_smoke(
+            "ping",
+            json!({ "request": { "nonce": "smoke-bidir-1" } }),
+            None,
+        )
+        .await
+        .expect("ping smoke must succeed");
+        assert_eq!(ping_out["pong"], json!("pong"));
+        assert_eq!(ping_out["nonce"], json!("smoke-bidir-1"));
+
+        let bootstrap_out =
+            dispatch_ipc_smoke("app_bootstrap", json!({}), Some(std::env::temp_dir()))
+                .await
+                .expect("app_bootstrap smoke with valid dir must succeed");
+        assert_eq!(bootstrap_out["appName"], json!("Turret"));
+        assert_eq!(bootstrap_out["defaultLayout"]["sidebarWidth"], json!(240));
+        assert_eq!(
+            bootstrap_out["defaultLayout"]["rightPanelWidth"],
+            json!(480)
+        );
+        assert_eq!(
+            bootstrap_out["defaultLayout"]["sidebarRatio"],
+            json!(0.1875)
+        );
+        assert_eq!(bootstrap_out["defaultLayout"]["middleRatio"], json!(0.4375));
+        assert_eq!(bootstrap_out["defaultLayout"]["rightRatio"], json!(0.375));
+
+        let bootstrap_err = dispatch_ipc_smoke("app_bootstrap", json!({}), None)
+            .await
+            .expect_err("app_bootstrap without app_data_dir must return structured IoError");
+        assert_eq!(bootstrap_err.code, AppErrorCode::IoError);
+
+        let golden = load_fixture(IPC_GOLDEN_FIXTURE);
+        let unimplemented_cases: Vec<(&str, Value)> = vec![
+            ("repo_open", json!({ "path": "/tmp/nonexistent" })),
+            ("repo_get_snapshot", json!({ "repoId": "repo-1" })),
+            (
+                "repo_stage_paths",
+                json!({ "request": golden["writeRequests"]["stagePaths"] }),
+            ),
+            (
+                "repo_unstage_paths",
+                json!({ "request": golden["writeRequests"]["unstagePaths"] }),
+            ),
+            (
+                "repo_commit",
+                json!({ "request": golden["writeRequests"]["commit"] }),
+            ),
+            ("repo_get_diff", json!({ "request": golden["diffRequest"] })),
+            (
+                "ai_generate_commit_message",
+                json!({
+                    "request": golden["aiGenerateCommitRequest"],
+                    "onEvent": { "kind": "channel" }
+                }),
+            ),
+            ("ai_cancel_generation", json!({ "requestId": "ai-req-1" })),
+            ("layout_save", json!({ "layout": golden["defaultLayout"] })),
+            (
+                "layout_load",
+                json!({ "repoId": null, "windowKind": "main" }),
+            ),
+            (
+                "action_dispatch",
+                json!({ "actionId": "view.working_copy", "repoId": null }),
+            ),
+        ];
+
+        for (cmd, payload) in unimplemented_cases {
+            let err = dispatch_ipc_smoke(cmd, payload, None)
+                .await
+                .expect_err("10P unimplemented command must return NotImplemented");
+            assert_eq!(
+                err.code,
+                AppErrorCode::NotImplemented,
+                "unexpected error code for {cmd}"
+            );
+        }
+
+        // 缺少 onEvent 参数时必须触发 SerializationError（验证 argKeys: ["request", "onEvent"] 契约）
+        let missing_channel_err = dispatch_ipc_smoke(
+            "ai_generate_commit_message",
+            json!({ "request": golden["aiGenerateCommitRequest"] }),
+            None,
+        )
+        .await
+        .expect_err("ai_generate_commit_message without onEvent must fail deserialization");
+        assert_eq!(missing_channel_err.code, AppErrorCode::SerializationError);
+
+        // 验证共享 IPC 冒烟报告生成函数（供 TURRET_IPC_SMOKE=1 真实运行路径共用）
+        let report = execute_ipc_smoke_report(
+            Ok(std::env::temp_dir()),
+            Some("main".to_string()),
+            "acceptance-test",
+        )
+        .await
+        .expect("execute_ipc_smoke_report must succeed");
+        assert!(report.passed);
+        assert_eq!(report.registered_command_count, 13);
+        assert_eq!(report.main_window_label.as_deref(), Some("main"));
+        assert_eq!(report.ping.pong, "pong");
+        assert_eq!(report.bootstrap.app_name, "Turret");
+        assert_eq!(report.repo_commit_error_code, AppErrorCode::NotImplemented);
+        assert_eq!(report.ai_generate_error_code, AppErrorCode::NotImplemented);
+        assert_eq!(
+            report.layout_900px.sidebar_width
+                + report.layout_900px.middle_width
+                + report.layout_900px.right_width
+                + report.layout_900px.splitter_width,
+            MIN_WINDOW_WIDTH
+        );
+    });
+}

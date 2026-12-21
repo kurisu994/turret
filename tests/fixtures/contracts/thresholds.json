@@ -1,0 +1,50 @@
+{
+  "version": "v10P-2",
+  "diffThresholds": {
+    "maxDiffLines": 3000,
+    "maxDiffBytes": 524288,
+    "maxDiffLineChars": 2000,
+    "diffChunkMaxLines": 500,
+    "diffChunkMaxBytes": 131072
+  },
+  "charCountSemantics": {
+    "unit": "unicode_scalar_value",
+    "rustMethod": "str::chars().count()",
+    "tsMethod": "Array.from(line).length",
+    "note": "按 Unicode 标量值统计单行字符数，而非 UTF-16 码元或 UTF-8 字节数；例如单个 Emoji '🚀' 计为 1 个字符（UTF-16 length 为 2，UTF-8 为 4 字节）。",
+    "exampleText": "a🚀b",
+    "exampleScalarCount": 3,
+    "exampleUtf16CodeUnits": 4
+  },
+  "boundarySamples": {
+    "diffLimits": {
+      "lines": [
+        { "lines": 2999, "bytes": 1024, "maxLineChars": 80, "summaryOnly": false, "reasons": [] },
+        { "lines": 3000, "bytes": 1024, "maxLineChars": 80, "summaryOnly": false, "reasons": [] },
+        { "lines": 3001, "bytes": 1024, "maxLineChars": 80, "summaryOnly": true, "reasons": ["MaxLines"] }
+      ],
+      "bytes": [
+        { "lines": 10, "bytes": 524287, "maxLineChars": 80, "summaryOnly": false, "reasons": [] },
+        { "lines": 10, "bytes": 524288, "maxLineChars": 80, "summaryOnly": false, "reasons": [] },
+        { "lines": 10, "bytes": 524289, "maxLineChars": 80, "summaryOnly": true, "reasons": ["MaxBytes"] }
+      ],
+      "lineChars": [
+        { "lines": 10, "bytes": 1024, "maxLineChars": 1999, "summaryOnly": false, "reasons": [] },
+        { "lines": 10, "bytes": 1024, "maxLineChars": 2000, "summaryOnly": false, "reasons": [] },
+        { "lines": 10, "bytes": 1024, "maxLineChars": 2001, "summaryOnly": true, "reasons": ["MaxLineChars"] }
+      ]
+    },
+    "chunkLimits": {
+      "lines": [
+        { "lines": 499, "bytes": 1024, "exceedsChunkLimit": false },
+        { "lines": 500, "bytes": 1024, "exceedsChunkLimit": false },
+        { "lines": 501, "bytes": 1024, "exceedsChunkLimit": true }
+      ],
+      "bytes": [
+        { "lines": 10, "bytes": 131071, "exceedsChunkLimit": false },
+        { "lines": 10, "bytes": 131072, "exceedsChunkLimit": false },
+        { "lines": 10, "bytes": 131073, "exceedsChunkLimit": true }
+      ]
+    }
+  }
+}

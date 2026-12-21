@@ -1,0 +1,425 @@
+{
+  "version": "v10P-2",
+  "defaultLayout": {
+    "version": 1,
+    "repoId": null,
+    "windowKind": "main",
+    "displayId": null,
+    "x": 0,
+    "y": 0,
+    "width": 1280,
+    "height": 800,
+    "sidebarWidth": 240,
+    "rightPanelWidth": 480,
+    "sidebarRatio": 0.1875,
+    "middleRatio": 0.4375,
+    "rightRatio": 0.375,
+    "workingCopyComposerRatio": 0.28
+  },
+  "pingRequest": {
+    "nonce": "nonce-10p"
+  },
+  "pingResponse": {
+    "pong": "pong",
+    "nonce": "nonce-10p",
+    "serverTimeMs": 1700000000000,
+    "platform": "macos"
+  },
+  "bootstrap": {
+    "appName": "Turret",
+    "appVersion": "0.1.0",
+    "platform": "macos",
+    "arch": "aarch64",
+    "appDataDir": "/Users/dev/Library/Application Support/dev.turret.app",
+    "defaultLayout": {
+      "version": 1,
+      "repoId": null,
+      "windowKind": "main",
+      "displayId": null,
+      "x": 0,
+      "y": 0,
+      "width": 1280,
+      "height": 800,
+      "sidebarWidth": 240,
+      "rightPanelWidth": 480,
+      "sidebarRatio": 0.1875,
+      "middleRatio": 0.4375,
+      "rightRatio": 0.375,
+      "workingCopyComposerRatio": 0.28
+    },
+    "diffThresholds": {
+      "maxDiffLines": 3000,
+      "maxDiffBytes": 524288,
+      "maxDiffLineChars": 2000,
+      "diffChunkMaxLines": 500,
+      "diffChunkMaxBytes": 131072
+    },
+    "gitAvailable": true,
+    "gitVersion": "git version 2.54.0"
+  },
+  "repoSnapshot": {
+    "repoId": "repo-1",
+    "worktreePath": "/Users/dev/turret",
+    "gitDirPath": "/Users/dev/turret/.git",
+    "stateVersion": 7,
+    "indexVersion": 3,
+    "headKind": "Normal",
+    "headBranch": "main",
+    "headOid": "0123456789abcdef0123456789abcdef01234567",
+    "operationKind": "Rebasing",
+    "operationStep": 2,
+    "operationTotal": 5,
+    "conflictCount": 1,
+    "conflictedPaths": ["src/main.rs"],
+    "files": [
+      {
+        "repoPath": "src/main.rs",
+        "displayPath": "src/main.rs",
+        "indexStatus": "Modified",
+        "worktreeStatus": "Conflicted",
+        "oldPath": null,
+        "isConflicted": true
+      },
+      {
+        "repoPath": "README.md",
+        "displayPath": "README.md",
+        "indexStatus": "Modified",
+        "worktreeStatus": "Unmodified",
+        "oldPath": null,
+        "isConflicted": false
+      }
+    ],
+    "allowedActions": {
+      "hasStagedChanges": true,
+      "canCommit": false,
+      "canStage": true,
+      "canUnstage": true,
+      "canContinueOperation": true,
+      "canSkipOperation": true,
+      "canAbortOperation": true,
+      "canCreateBranchAtHead": false
+    }
+  },
+  "diffRequest": {
+    "repoId": "repo-1",
+    "repoPath": "src/lib.rs",
+    "basis": "Unstaged",
+    "ignoreWhitespace": true,
+    "stateVersion": 4,
+    "indexVersion": 2,
+    "requestId": "diff-req-1",
+    "hunkIndex": 0,
+    "chunkIndex": 0
+  },
+  "diffResponse": {
+    "repoId": "repo-1",
+    "repoPath": "bundle/app.min.js",
+    "displayPath": "bundle\\app.min.js",
+    "basis": "Commit",
+    "kind": "Text",
+    "stateVersion": 5,
+    "indexVersion": 3,
+    "requestId": "diff-req-2",
+    "ignoreWhitespace": false,
+    "sourceFingerprint": "sha256:deadbeef",
+    "totalLines": 3001,
+    "totalBytes": 524289,
+    "maxLineChars": 2001,
+    "summaryOnly": true,
+    "truncatedReasons": ["MaxLines", "MaxBytes", "MaxLineChars"],
+    "oldMode": "100644",
+    "newMode": "100755",
+    "oldPath": null,
+    "newPath": null,
+    "hunkCount": 1,
+    "chunkIndex": 0,
+    "totalChunks": 7,
+    "offsetLines": 0,
+    "offsetBytes": 0,
+    "lines": [],
+    "chunks": [
+      {
+        "hunkId": "hunk-0",
+        "hunkIndex": 0,
+        "chunkIndex": 0,
+        "totalChunks": 7,
+        "offsetLines": 0,
+        "offsetBytes": 0,
+        "lineCount": 500,
+        "byteSize": 65536
+      }
+    ],
+    "contentText": null,
+    "imageDiff": null
+  },
+  "textDiffResponse": {
+    "repoId": "repo-1",
+    "repoPath": "src/main.ts",
+    "displayPath": "src/main.ts",
+    "basis": "Unstaged",
+    "kind": "Text",
+    "stateVersion": 5,
+    "indexVersion": 3,
+    "requestId": "diff-req-text-1",
+    "ignoreWhitespace": false,
+    "sourceFingerprint": "sha256:text-sample",
+    "totalLines": 3,
+    "totalBytes": 72,
+    "maxLineChars": 24,
+    "summaryOnly": false,
+    "truncatedReasons": [],
+    "oldMode": "100644",
+    "newMode": "100644",
+    "oldPath": null,
+    "newPath": null,
+    "hunkCount": 1,
+    "chunkIndex": 0,
+    "totalChunks": 1,
+    "offsetLines": 0,
+    "offsetBytes": 0,
+    "lines": [
+      {
+        "kind": "Context",
+        "hunkId": "hunk-0",
+        "oldLineNumber": 10,
+        "newLineNumber": 10,
+        "content": "const version = 1;"
+      },
+      {
+        "kind": "Deletion",
+        "hunkId": "hunk-0",
+        "oldLineNumber": 11,
+        "newLineNumber": null,
+        "content": "const mode = 'legacy';"
+      },
+      {
+        "kind": "Addition",
+        "hunkId": "hunk-0",
+        "oldLineNumber": null,
+        "newLineNumber": 11,
+        "content": "const mode = 'turret';"
+      }
+    ],
+    "chunks": [],
+    "contentText": null,
+    "imageDiff": null
+  },
+  "imageDiffResponse": {
+    "repoId": "repo-1",
+    "repoPath": "assets/logo.png",
+    "displayPath": "assets/logo.png",
+    "basis": "Unstaged",
+    "kind": "Image",
+    "stateVersion": 5,
+    "indexVersion": 3,
+    "requestId": "diff-req-img-1",
+    "ignoreWhitespace": false,
+    "sourceFingerprint": "sha256:img-pair",
+    "totalLines": 0,
+    "totalBytes": 4096,
+    "maxLineChars": 0,
+    "summaryOnly": false,
+    "truncatedReasons": [],
+    "oldMode": "100644",
+    "newMode": "100644",
+    "oldPath": null,
+    "newPath": null,
+    "hunkCount": 0,
+    "chunkIndex": 0,
+    "totalChunks": 1,
+    "offsetLines": 0,
+    "offsetBytes": 0,
+    "lines": [],
+    "chunks": [],
+    "contentText": null,
+    "imageDiff": {
+      "oldSide": {
+        "fingerprint": "sha256:old-png",
+        "previewHandle": "preview://repo-1/old/assets/logo.png",
+        "width": 128,
+        "height": 128,
+        "byteSize": 1820,
+        "format": "png"
+      },
+      "newSide": {
+        "fingerprint": "sha256:new-png",
+        "previewHandle": "preview://repo-1/new/assets/logo.png",
+        "width": 256,
+        "height": 256,
+        "byteSize": 4096,
+        "format": "png"
+      }
+    }
+  },
+  "writeRequests": {
+    "stagePaths": {
+      "repoId": "repo-1",
+      "paths": ["src/main.rs"],
+      "operationId": "op-stage-1",
+      "expectedStateVersion": 7,
+      "expectedIndexVersion": 3
+    },
+    "unstagePaths": {
+      "repoId": "repo-1",
+      "paths": ["src/main.rs"],
+      "operationId": "op-unstage-1",
+      "expectedStateVersion": 7,
+      "expectedIndexVersion": 3
+    },
+    "commit": {
+      "repoId": "repo-1",
+      "subject": "feat: add golden fixtures",
+      "body": "Keep IPC payloads identical across Rust and TypeScript.",
+      "amend": false,
+      "noVerify": false,
+      "operationId": "op-commit-1",
+      "expectedStateVersion": 7,
+      "expectedIndexVersion": 3
+    }
+  },
+  "aiGenerateCommitRequest": {
+    "repoId": "repo-1",
+    "requestId": "ai-req-1",
+    "operationId": "op-ai-1",
+    "indexVersion": 3,
+    "commitMode": "normal",
+    "baseOid": "0123456789abcdef0123456789abcdef01234567",
+    "draftRevision": 4
+  },
+  "appErrors": [
+    {
+      "code": "NotImplemented",
+      "message": "Feature 'repo_open' is not implemented yet (planned for wave 10B.1)",
+      "retryable": false,
+      "details": { "feature": "repo_open", "plannedWave": "10B.1" }
+    },
+    {
+      "code": "ExternalLock",
+      "message": "lock held",
+      "retryable": true,
+      "details": { "lockPath": ".git/index.lock" }
+    },
+    {
+      "code": "StaleState",
+      "message": "repository state changed before write",
+      "retryable": true,
+      "details": { "expectedStateVersion": 7, "actualStateVersion": 8 },
+      "operationId": "op-stage-1",
+      "latestStateVersion": 8,
+      "latestIndexVersion": 4
+    },
+    {
+      "code": "RepoConflict",
+      "message": "merge conflicts must be resolved before commit",
+      "retryable": false,
+      "details": { "conflictCount": 1 },
+      "operationId": "op-commit-1",
+      "latestStateVersion": 7,
+      "latestIndexVersion": 3
+    },
+    {
+      "code": "AuthFailed",
+      "message": "remote authentication failed",
+      "retryable": true,
+      "details": null
+    },
+    {
+      "code": "HookFailed",
+      "message": "pre-commit hook exited with status 1",
+      "retryable": false,
+      "details": { "exitCode": 1, "stderr": "lint failed" },
+      "operationId": "op-commit-2",
+      "latestStateVersion": 8,
+      "latestIndexVersion": 4
+    },
+    {
+      "code": "GitCliFailed",
+      "message": "git failed",
+      "retryable": false,
+      "details": { "exitCode": 128, "stderr": "fatal" }
+    },
+    {
+      "code": "Cancelled",
+      "message": "user cancelled",
+      "retryable": true,
+      "details": null,
+      "operationId": "op-99",
+      "latestStateVersion": 9,
+      "latestIndexVersion": 5
+    },
+    {
+      "code": "InvalidInput",
+      "message": "subject required",
+      "retryable": false,
+      "details": null
+    },
+    {
+      "code": "IoError",
+      "message": "permission denied",
+      "retryable": false,
+      "details": null
+    },
+    {
+      "code": "SerializationError",
+      "message": "invalid payload",
+      "retryable": false,
+      "details": null
+    },
+    {
+      "code": "Internal",
+      "message": "unexpected state",
+      "retryable": false,
+      "details": null
+    }
+  ],
+  "streamFrames": [
+    {
+      "kind": "progress",
+      "operationId": "op-1",
+      "requestId": "req-1",
+      "seq": 1,
+      "phase": "fetching",
+      "percent": 45,
+      "message": "receiving objects"
+    },
+    {
+      "kind": "delta",
+      "requestId": "ai-1",
+      "operationId": "op-ai-1",
+      "seq": 2,
+      "chunk": "feat: "
+    },
+    {
+      "kind": "completed",
+      "requestId": "ai-1",
+      "operationId": "op-ai-1",
+      "seq": 3,
+      "stateVersion": 9
+    },
+    {
+      "kind": "failed",
+      "requestId": "ai-2",
+      "operationId": "op-ai-2",
+      "seq": 4,
+      "error": {
+        "code": "InvalidInput",
+        "message": "empty message",
+        "retryable": false,
+        "details": null
+      }
+    },
+    {
+      "kind": "cancelled",
+      "requestId": "ai-3",
+      "operationId": "op-ai-3",
+      "seq": 5
+    }
+  ],
+  "eventEnvelope": {
+    "eventName": "turret:repo:updated",
+    "repoId": "repo-1",
+    "stateVersion": 12,
+    "seq": 1,
+    "payload": { "changed": true }
+  }
+}

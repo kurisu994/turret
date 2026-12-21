@@ -1,0 +1,807 @@
+{
+  "version": "v10P-2",
+  "tauriEventName": "turret:action",
+  "expectedCount": 43,
+  "actions": [
+    {
+      "order": 1,
+      "id": "app.about",
+      "category": "application",
+      "macMenuPath": ["Turret", "About Turret"],
+      "winMenuPath": ["Help", "About Turret"],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:app/about",
+      "cancellable": false
+    },
+    {
+      "order": 2,
+      "id": "app.settings",
+      "category": "settings",
+      "macMenuPath": ["Turret", "Settings..."],
+      "winMenuPath": ["File", "Settings..."],
+      "macosShortcut": "Cmd+,",
+      "windowsShortcut": "Ctrl+,",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10D.4",
+      "eventId": "turret:action:app/settings",
+      "cancellable": false
+    },
+    {
+      "order": 3,
+      "id": "app.quick_actions",
+      "category": "application",
+      "macMenuPath": ["View", "Quick Actions..."],
+      "winMenuPath": ["View", "Quick Actions..."],
+      "macosShortcut": "Cmd+Shift+A",
+      "windowsShortcut": "Alt+Shift+A",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "30A.3",
+      "eventId": "turret:action:app/quick_actions",
+      "cancellable": true
+    },
+    {
+      "order": 4,
+      "id": "app.quit",
+      "category": "application",
+      "macMenuPath": ["Turret", "Quit Turret"],
+      "winMenuPath": ["File", "Exit"],
+      "macosShortcut": "Cmd+Q",
+      "windowsShortcut": "Alt+F4",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:app/quit",
+      "cancellable": false
+    },
+    {
+      "order": 5,
+      "id": "repo.open_quickly",
+      "category": "file",
+      "macMenuPath": ["File", "Open Quickly..."],
+      "winMenuPath": ["File", "Open Quickly..."],
+      "macosShortcut": "Cmd+Shift+O",
+      "windowsShortcut": "Ctrl+O",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "11B.1",
+      "eventId": "turret:action:repo/open_quickly",
+      "cancellable": true
+    },
+    {
+      "order": 6,
+      "id": "file.open_repo",
+      "category": "file",
+      "macMenuPath": ["File", "Open Repository..."],
+      "winMenuPath": ["File", "Open Repository..."],
+      "macosShortcut": "Cmd+O",
+      "windowsShortcut": "Ctrl+Shift+O",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10E.3",
+      "eventId": "turret:action:file/open_repo",
+      "cancellable": true
+    },
+    {
+      "order": 7,
+      "id": "file.clone_repo",
+      "category": "file",
+      "macMenuPath": ["File", "Clone Repository..."],
+      "winMenuPath": ["File", "Clone Repository..."],
+      "macosShortcut": "Cmd+Shift+N",
+      "windowsShortcut": "Ctrl+Shift+N",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "11D.1",
+      "eventId": "turret:action:file/clone_repo",
+      "cancellable": true
+    },
+    {
+      "order": 8,
+      "id": "file.init_repo",
+      "category": "file",
+      "macMenuPath": ["File", "New Local Repository..."],
+      "winMenuPath": ["File", "New Local Repository..."],
+      "macosShortcut": "Cmd+Alt+N",
+      "windowsShortcut": "Ctrl+Alt+N",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "11A.3",
+      "eventId": "turret:action:file/init_repo",
+      "cancellable": false
+    },
+    {
+      "order": 9,
+      "id": "file.close_window",
+      "category": "file",
+      "macMenuPath": ["File", "Close Window"],
+      "winMenuPath": ["File", "Close Window"],
+      "macosShortcut": "Cmd+W",
+      "windowsShortcut": "Ctrl+W",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:file/close_window",
+      "cancellable": false
+    },
+    {
+      "order": 10,
+      "id": "edit.undo",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Undo"],
+      "winMenuPath": ["Edit", "Undo"],
+      "macosShortcut": "Cmd+Z",
+      "windowsShortcut": "Ctrl+Z",
+      "focusScope": ["global", "text_input"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "20C.3",
+      "eventId": "turret:action:edit/undo",
+      "cancellable": false
+    },
+    {
+      "order": 11,
+      "id": "edit.redo",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Redo"],
+      "winMenuPath": ["Edit", "Redo"],
+      "macosShortcut": "Cmd+Shift+Z",
+      "windowsShortcut": "Ctrl+Y",
+      "focusScope": ["global", "text_input"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "20C.3",
+      "eventId": "turret:action:edit/redo",
+      "cancellable": false
+    },
+    {
+      "order": 12,
+      "id": "edit.cut",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Cut"],
+      "winMenuPath": ["Edit", "Cut"],
+      "macosShortcut": "Cmd+X",
+      "windowsShortcut": "Ctrl+X",
+      "focusScope": ["text_input"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:edit/cut",
+      "cancellable": false
+    },
+    {
+      "order": 13,
+      "id": "edit.copy",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Copy"],
+      "winMenuPath": ["Edit", "Copy"],
+      "macosShortcut": "Cmd+C",
+      "windowsShortcut": "Ctrl+C",
+      "focusScope": ["text_input", "diff_viewer", "commit_list"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:edit/copy",
+      "cancellable": false
+    },
+    {
+      "order": 14,
+      "id": "edit.paste",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Paste"],
+      "winMenuPath": ["Edit", "Paste"],
+      "macosShortcut": "Cmd+V",
+      "windowsShortcut": "Ctrl+V",
+      "focusScope": ["text_input"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:edit/paste",
+      "cancellable": false
+    },
+    {
+      "order": 15,
+      "id": "edit.select_all",
+      "category": "edit",
+      "macMenuPath": ["Edit", "Select All"],
+      "winMenuPath": ["Edit", "Select All"],
+      "macosShortcut": "Cmd+A",
+      "windowsShortcut": "Ctrl+A",
+      "focusScope": ["text_input", "file_list", "diff_viewer"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "native_first",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:edit/select_all",
+      "cancellable": false
+    },
+    {
+      "order": 16,
+      "id": "view.working_copy",
+      "category": "view",
+      "macMenuPath": ["View", "Working Copy"],
+      "winMenuPath": ["View", "Working Copy"],
+      "macosShortcut": "Cmd+1",
+      "windowsShortcut": "Ctrl+1",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:view/working_copy",
+      "cancellable": false
+    },
+    {
+      "order": 17,
+      "id": "view.history",
+      "category": "view",
+      "macMenuPath": ["View", "History"],
+      "winMenuPath": ["View", "History"],
+      "macosShortcut": "Cmd+2",
+      "windowsShortcut": "Ctrl+2",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "11B.2",
+      "eventId": "turret:action:view/history",
+      "cancellable": false
+    },
+    {
+      "order": 18,
+      "id": "view.stashes",
+      "category": "view",
+      "macMenuPath": ["View", "Stashes"],
+      "winMenuPath": ["View", "Stashes"],
+      "macosShortcut": "Cmd+3",
+      "windowsShortcut": "Ctrl+3",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "12B.4",
+      "eventId": "turret:action:view/stashes",
+      "cancellable": false
+    },
+    {
+      "order": 19,
+      "id": "view.diff_unified",
+      "category": "view",
+      "macMenuPath": ["View", "Diff", "Unified"],
+      "winMenuPath": ["View", "Diff", "Unified"],
+      "macosShortcut": "Cmd+Alt+1",
+      "windowsShortcut": "Ctrl+Alt+1",
+      "focusScope": ["global", "diff_viewer"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "10E.1",
+      "eventId": "turret:action:view/diff_unified",
+      "cancellable": false
+    },
+    {
+      "order": 20,
+      "id": "view.diff_split",
+      "category": "view",
+      "macMenuPath": ["View", "Diff", "Split"],
+      "winMenuPath": ["View", "Diff", "Split"],
+      "macosShortcut": "Cmd+Alt+2",
+      "windowsShortcut": "Ctrl+Alt+2",
+      "focusScope": ["global", "diff_viewer"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "12A.3",
+      "eventId": "turret:action:view/diff_split",
+      "cancellable": false
+    },
+    {
+      "order": 21,
+      "id": "view.ignore_whitespace",
+      "category": "view",
+      "macMenuPath": ["View", "Diff", "Ignore Whitespace"],
+      "winMenuPath": ["View", "Diff", "Ignore Whitespace"],
+      "macosShortcut": "Cmd+Alt+W",
+      "windowsShortcut": "Ctrl+Alt+W",
+      "focusScope": ["global", "diff_viewer"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": true,
+      "implementedInWave": "10E.1",
+      "eventId": "turret:action:view/ignore_whitespace",
+      "cancellable": false
+    },
+    {
+      "order": 22,
+      "id": "view.toggle_sidebar",
+      "category": "view",
+      "macMenuPath": ["View", "Toggle Sidebar"],
+      "winMenuPath": ["View", "Toggle Sidebar"],
+      "macosShortcut": "Cmd+Alt+S",
+      "windowsShortcut": "Ctrl+Alt+S",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": true,
+      "implementedInWave": "10F.1",
+      "eventId": "turret:action:view/toggle_sidebar",
+      "cancellable": false
+    },
+    {
+      "order": 23,
+      "id": "working_copy.stage_all",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Stage All"],
+      "winMenuPath": ["Repository", "Stage All"],
+      "macosShortcut": "Cmd+Shift+E",
+      "windowsShortcut": "Ctrl+Shift+A",
+      "focusScope": ["global", "working_copy", "file_list"],
+      "when": {
+        "requiresRepo": true,
+        "requiresUnstagedChanges": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10C.1",
+      "eventId": "turret:action:working_copy/stage_all",
+      "cancellable": false
+    },
+    {
+      "order": 24,
+      "id": "working_copy.unstage_all",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Unstage All"],
+      "winMenuPath": ["Repository", "Unstage All"],
+      "macosShortcut": "Cmd+Shift+U",
+      "windowsShortcut": "Ctrl+Shift+U",
+      "focusScope": ["global", "working_copy", "file_list"],
+      "when": {
+        "requiresRepo": true,
+        "requiresStagedChanges": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10C.1",
+      "eventId": "turret:action:working_copy/unstage_all",
+      "cancellable": false
+    },
+    {
+      "order": 25,
+      "id": "working_copy.toggle_stage_selected",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Stage / Unstage Selected"],
+      "winMenuPath": ["Repository", "Stage / Unstage Selected"],
+      "macosShortcut": "Space",
+      "windowsShortcut": "Space",
+      "focusScope": ["file_list"],
+      "when": {
+        "requiresRepo": true,
+        "requiresNonEmptySelection": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10B.3",
+      "eventId": "turret:action:working_copy/toggle_stage_selected",
+      "cancellable": false
+    },
+    {
+      "order": 26,
+      "id": "repo.refresh",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Refresh"],
+      "winMenuPath": ["Repository", "Refresh"],
+      "macosShortcut": "Cmd+R",
+      "windowsShortcut": "F5",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10E.3",
+      "eventId": "turret:action:repo/refresh",
+      "cancellable": true
+    },
+    {
+      "order": 27,
+      "id": "repo.commit",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Commit"],
+      "winMenuPath": ["Repository", "Commit"],
+      "macosShortcut": "Cmd+Enter",
+      "windowsShortcut": "Ctrl+Enter",
+      "focusScope": ["working_copy", "composer"],
+      "when": {
+        "requiresRepo": true,
+        "requiresStagedChanges": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10D.2",
+      "eventId": "turret:action:repo/commit",
+      "cancellable": true
+    },
+    {
+      "order": 28,
+      "id": "composer.ai_generate",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Generate Commit Message with AI"],
+      "winMenuPath": ["Repository", "Generate Commit Message with AI"],
+      "macosShortcut": "Cmd+Shift+G",
+      "windowsShortcut": "Ctrl+Shift+G",
+      "focusScope": ["working_copy", "composer"],
+      "when": {
+        "requiresRepo": true,
+        "requiresStagedChanges": true
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10E.2",
+      "eventId": "turret:action:composer/ai_generate",
+      "cancellable": true
+    },
+    {
+      "order": 29,
+      "id": "repo.amend_toggle",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Amend Last Commit"],
+      "winMenuPath": ["Repository", "Amend Last Commit"],
+      "macosShortcut": "Cmd+Shift+M",
+      "windowsShortcut": "Ctrl+Shift+M",
+      "focusScope": ["working_copy", "composer"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "app_handles",
+      "checkable": true,
+      "implementedInWave": "11B.3",
+      "eventId": "turret:action:repo/amend_toggle",
+      "cancellable": false
+    },
+    {
+      "order": 30,
+      "id": "repo.stash_save",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Save Stash..."],
+      "winMenuPath": ["Repository", "Save Stash..."],
+      "macosShortcut": "Cmd+Shift+S",
+      "windowsShortcut": "Ctrl+Shift+S",
+      "focusScope": ["global", "working_copy"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "12B.4",
+      "eventId": "turret:action:repo/stash_save",
+      "cancellable": true
+    },
+    {
+      "order": 31,
+      "id": "repo.operation_continue",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Continue Operation"],
+      "winMenuPath": ["Repository", "Continue Operation"],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global", "working_copy"],
+      "when": {
+        "requiresRepo": true,
+        "requiresActiveOperation": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10C.1",
+      "eventId": "turret:action:repo/operation_continue",
+      "cancellable": true
+    },
+    {
+      "order": 32,
+      "id": "repo.operation_skip",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Skip Current Step"],
+      "winMenuPath": ["Repository", "Skip Current Step"],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global", "working_copy"],
+      "when": {
+        "requiresRepo": true,
+        "requiresActiveOperation": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10C.1",
+      "eventId": "turret:action:repo/operation_skip",
+      "cancellable": true
+    },
+    {
+      "order": 33,
+      "id": "repo.operation_abort",
+      "category": "repository",
+      "macMenuPath": ["Repository", "Abort Operation"],
+      "winMenuPath": ["Repository", "Abort Operation"],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global", "working_copy"],
+      "when": {
+        "requiresRepo": true,
+        "requiresActiveOperation": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "10C.1",
+      "eventId": "turret:action:repo/operation_abort",
+      "cancellable": false
+    },
+    {
+      "order": 34,
+      "id": "branch.new",
+      "category": "branch",
+      "macMenuPath": ["Branch", "New Branch..."],
+      "winMenuPath": ["Branch", "New Branch..."],
+      "macosShortcut": "Cmd+B",
+      "windowsShortcut": "Ctrl+B",
+      "focusScope": ["global", "sidebar"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "11C.1",
+      "eventId": "turret:action:branch/new",
+      "cancellable": false
+    },
+    {
+      "order": 35,
+      "id": "branch.checkout",
+      "category": "branch",
+      "macMenuPath": ["Branch", "Checkout..."],
+      "winMenuPath": ["Branch", "Checkout..."],
+      "macosShortcut": "Cmd+Shift+B",
+      "windowsShortcut": "Ctrl+Shift+B",
+      "focusScope": ["global", "sidebar"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "11C.1",
+      "eventId": "turret:action:branch/checkout",
+      "cancellable": true
+    },
+    {
+      "order": 36,
+      "id": "tag.new",
+      "category": "branch",
+      "macMenuPath": ["Branch", "New Tag..."],
+      "winMenuPath": ["Branch", "New Tag..."],
+      "macosShortcut": "Cmd+T",
+      "windowsShortcut": "Ctrl+T",
+      "focusScope": ["global", "sidebar", "commit_list"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "12E.2",
+      "eventId": "turret:action:tag/new",
+      "cancellable": false
+    },
+    {
+      "order": 37,
+      "id": "remote.fetch",
+      "category": "remote",
+      "macMenuPath": ["Remote", "Fetch"],
+      "winMenuPath": ["Remote", "Fetch"],
+      "macosShortcut": "Cmd+Alt+F",
+      "windowsShortcut": "Ctrl+Alt+F",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "11C.3",
+      "eventId": "turret:action:remote/fetch",
+      "cancellable": true
+    },
+    {
+      "order": 38,
+      "id": "remote.pull",
+      "category": "remote",
+      "macMenuPath": ["Remote", "Pull..."],
+      "winMenuPath": ["Remote", "Pull..."],
+      "macosShortcut": "Cmd+Shift+L",
+      "windowsShortcut": "Ctrl+Shift+L",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true,
+        "requiresUpstream": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "11C.3",
+      "eventId": "turret:action:remote/pull",
+      "cancellable": true
+    },
+    {
+      "order": 39,
+      "id": "remote.push",
+      "category": "remote",
+      "macMenuPath": ["Remote", "Push..."],
+      "winMenuPath": ["Remote", "Push..."],
+      "macosShortcut": "Cmd+Shift+P",
+      "windowsShortcut": "Ctrl+Shift+P",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": true,
+        "disabledDuringBusy": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "11C.3",
+      "eventId": "turret:action:remote/push",
+      "cancellable": true
+    },
+    {
+      "order": 40,
+      "id": "remote.manage",
+      "category": "remote",
+      "macMenuPath": ["Remote", "Manage Remotes..."],
+      "winMenuPath": ["Remote", "Manage Remotes..."],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global", "sidebar"],
+      "when": {
+        "requiresRepo": true
+      },
+      "textInputPriority": "disabled_in_text_input",
+      "checkable": false,
+      "implementedInWave": "12D.3",
+      "eventId": "turret:action:remote/manage",
+      "cancellable": false
+    },
+    {
+      "order": 41,
+      "id": "window.minimize",
+      "category": "window",
+      "macMenuPath": ["Window", "Minimize"],
+      "winMenuPath": ["Window", "Minimize"],
+      "macosShortcut": "Cmd+M",
+      "windowsShortcut": null,
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:window/minimize",
+      "cancellable": false
+    },
+    {
+      "order": 42,
+      "id": "window.bookmarks",
+      "category": "window",
+      "macMenuPath": ["Window", "Bookmarks"],
+      "winMenuPath": ["Window", "Bookmarks"],
+      "macosShortcut": "Cmd+0",
+      "windowsShortcut": "Ctrl+0",
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "11B.1",
+      "eventId": "turret:action:window/bookmarks",
+      "cancellable": false
+    },
+    {
+      "order": 43,
+      "id": "help.documentation",
+      "category": "help",
+      "macMenuPath": ["Help", "Turret Documentation"],
+      "winMenuPath": ["Help", "Turret Documentation"],
+      "macosShortcut": null,
+      "windowsShortcut": null,
+      "focusScope": ["global"],
+      "when": {
+        "requiresRepo": false
+      },
+      "textInputPriority": "app_handles",
+      "checkable": false,
+      "implementedInWave": "10P",
+      "eventId": "turret:action:help/documentation",
+      "cancellable": false
+    }
+  ]
+}

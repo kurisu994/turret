@@ -1,0 +1,70 @@
+{
+  "version": "v10P-2",
+  "commands": [
+    {
+      "name": "ping",
+      "implementedInWave": "10P",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "app_bootstrap",
+      "implementedInWave": "10P",
+      "argKeys": []
+    },
+    {
+      "name": "repo_open",
+      "implementedInWave": "10B.1",
+      "argKeys": ["path"]
+    },
+    {
+      "name": "repo_get_snapshot",
+      "implementedInWave": "10B.1",
+      "argKeys": ["repoId"]
+    },
+    {
+      "name": "repo_stage_paths",
+      "implementedInWave": "10C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_unstage_paths",
+      "implementedInWave": "10C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_commit",
+      "implementedInWave": "10D.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_get_diff",
+      "implementedInWave": "10E.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "ai_generate_commit_message",
+      "implementedInWave": "10E.2",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "ai_cancel_generation",
+      "implementedInWave": "10E.2",
+      "argKeys": ["requestId"]
+    },
+    {
+      "name": "layout_save",
+      "implementedInWave": "10F.1",
+      "argKeys": ["layout"]
+    },
+    {
+      "name": "layout_load",
+      "implementedInWave": "10F.1",
+      "argKeys": ["repoId", "windowKind"]
+    },
+    {
+      "name": "action_dispatch",
+      "implementedInWave": "10F.1",
+      "argKeys": ["actionId", "repoId"]
+    }
+  ]
+}
