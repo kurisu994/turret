@@ -1,0 +1,44 @@
+{
+  "name": "turret",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
+    "lint": "node scripts/lint.mjs && svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
+    "test:unit": "vitest run --dir tests/unit",
+    "test:contract": "vitest run --dir tests/contract",
+    "test:ui": "vitest run --dir tests/ui",
+    "perf": "node scripts/perf.mjs",
+    "check:platform-branches": "node scripts/check-platform-branches.mjs",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.5.0",
+    "@tanstack/svelte-virtual": "^3.13.0",
+    "shiki": "^3.0.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.0",
+    "@tailwindcss/vite": "^4.0.0",
+    "@tauri-apps/cli": "^2.5.0",
+    "@types/node": "^22.10.0",
+    "svelte": "^5.50.0",
+    "svelte-check": "^4.1.0",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0",
+    "vitest": "^3.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

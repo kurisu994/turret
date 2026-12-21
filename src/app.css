@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+/* 亮色默认主题与布局设计 Token（栏宽与比例与 Rust LayoutSnapshot::default_main 同源） */
+:root {
+  color-scheme: light dark;
+
+  --bg-app: #f3f4f6;
+  --bg-toolbar: #eceef2;
+  --bg-sidebar: #e7eaef;
+  --bg-panel: #ffffff;
+  --bg-surface: #f8f9fb;
+  --bg-surface-hover: #edf0f5;
+  --bg-selected: #dbeafe;
+  --bg-input: #ffffff;
+
+  --border-subtle: #d6dae2;
+  --border-strong: #b6bdc9;
+  --splitter-color: #cfd4dd;
+
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+
+  --accent-primary: #2563eb;
+  --accent-contrast: #ffffff;
+  --diff-add-bg: #dcfce7;
+  --diff-add-text: #166534;
+  --diff-del-bg: #fee2e2;
+  --diff-del-text: #991b1b;
+
+  --status-warning-bg: #fef3c7;
+  --status-warning-text: #92400e;
+  --status-error-bg: #fee2e2;
+  --status-error-text: #991b1b;
+  --status-success-bg: #dcfce7;
+  --status-success-text: #166534;
+
+  --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.35);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* 统一桌面布局与间距 Token */
+  --toolbar-height: 44px;
+  --statusbar-height: 26px;
+  --sidebar-width: 240px;
+  --sidebar-min-width: 160px;
+  --center-min-width: 280px;
+  --right-panel-width: 480px;
+  --right-panel-min-width: 260px;
+  --sidebar-ratio: 0.1875;
+  --middle-ratio: 0.4375;
+  --right-ratio: 0.375;
+  --working-copy-composer-ratio: 0.28;
+  --composer-min-height: 130px;
+  --meta-label-width: 96px;
+  --splitter-size: 1px;
+
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --line-height-base: 1.4;
+  --letter-spacing-heading: 0.04em;
+
+  --space-hairline: 1px;
+  --space-half: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-pill: 999px;
+}
+
+/* 跟随系统深色主题 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-app: #16181d;
+    --bg-toolbar: #1e2128;
+    --bg-sidebar: #1b1e24;
+    --bg-panel: #14161a;
+    --bg-surface: #1d2027;
+    --bg-surface-hover: #262a33;
+    --bg-selected: #1e3a5f;
+    --bg-input: #111317;
+
+    --border-subtle: #2c313c;
+    --border-strong: #3e4554;
+    --splitter-color: #2c313c;
+
+    --text-primary: #f3f4f6;
+    --text-secondary: #b4bcc8;
+    --text-muted: #848d9d;
+
+    --accent-primary: #3b82f6;
+    --accent-contrast: #ffffff;
+    --diff-add-bg: rgba(22, 101, 52, 0.28);
+    --diff-add-text: #86efac;
+    --diff-del-bg: rgba(153, 27, 27, 0.28);
+    --diff-del-text: #fca5a5;
+
+    --status-warning-bg: rgba(146, 64, 14, 0.28);
+    --status-warning-text: #fcd34d;
+    --status-error-bg: rgba(153, 27, 27, 0.3);
+    --status-error-text: #fca5a5;
+    --status-success-bg: rgba(22, 101, 52, 0.28);
+    --status-success-text: #86efac;
+
+    --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
+  }
+}
+
+/* 显式强制深色主题 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-app: #16181d;
+  --bg-toolbar: #1e2128;
+  --bg-sidebar: #1b1e24;
+  --bg-panel: #14161a;
+  --bg-surface: #1d2027;
+  --bg-surface-hover: #262a33;
+  --bg-selected: #1e3a5f;
+  --bg-input: #111317;
+
+  --border-subtle: #2c313c;
+  --border-strong: #3e4554;
+  --splitter-color: #2c313c;
+
+  --text-primary: #f3f4f6;
+  --text-secondary: #b4bcc8;
+  --text-muted: #848d9d;
+
+  --accent-primary: #3b82f6;
+  --accent-contrast: #ffffff;
+  --diff-add-bg: rgba(22, 101, 52, 0.28);
+  --diff-add-text: #86efac;
+  --diff-del-bg: rgba(153, 27, 27, 0.28);
+  --diff-del-text: #fca5a5;
+
+  --status-warning-bg: rgba(146, 64, 14, 0.28);
+  --status-warning-text: #fcd34d;
+  --status-error-bg: rgba(153, 27, 27, 0.3);
+  --status-error-text: #fca5a5;
+  --status-success-bg: rgba(22, 101, 52, 0.28);
+  --status-success-text: #86efac;
+
+  --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
+}
+
+/* 显式强制亮色主题 */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* 桌面端原生行为基础约束：禁止橡皮筋回弹与控件区误选 */
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+  line-height: var(--line-height-base);
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
+/* 严格收窄文本复制区域：仅对输入控件、Diff 内容与 Commit 详情开放选择 */
+input,
+textarea,
+[contenteditable="true"],
+.diff-content,
+.commit-details-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
