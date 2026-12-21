@@ -3,13 +3,11 @@
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Notify;
 
 use crate::ipc::{sanitize_diagnostic, AppError};
@@ -464,6 +462,9 @@ fn take_sink_bytes(sink: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
 async fn poll_stream_task(
     task: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     deadline: tokio::time::Instant,
+    abort_on_timeout: bool,
+    is_eof: impl Fn() -> bool,
+    mark_failed: impl Fn(),
 ) -> Result<bool, AppError> {
     let Some(handle) = task.as_mut() else {
         return Ok(false);
@@ -477,22 +478,52 @@ async fn poll_stream_task(
         Ok(joined) => {
             let _ = task.take();
             match joined {
-                Ok(res) => {
-                    res.map_err(|err| {
-                        AppError::io_error(format!("Failed reading process stream: {err}"))
-                    })?;
+                Ok(Ok(())) => {
+                    if !is_eof() {
+                        mark_failed();
+                        return Err(AppError::io_error(
+                            "Process stream reader exited without observing EOF",
+                        ));
+                    }
                     Ok(false)
                 }
-                Err(join_err) if join_err.is_cancelled() => Ok(false),
-                Err(join_err) => Err(AppError::io_error(format!(
-                    "Failed joining stream reader: {join_err}"
-                ))),
+                Ok(Err(err)) => {
+                    mark_failed();
+                    Err(AppError::io_error(format!(
+                        "Failed reading process stream: {err}"
+                    )))
+                }
+                Err(join_err) if join_err.is_cancelled() => {
+                    if !is_eof() {
+                        mark_failed();
+                    }
+                    if abort_on_timeout {
+                        Ok(false)
+                    } else {
+                        Err(AppError::io_error(
+                            "Process stream reader was cancelled before observing EOF",
+                        ))
+                    }
+                }
+                Err(join_err) => {
+                    if !is_eof() {
+                        mark_failed();
+                    }
+                    Err(AppError::io_error(format!(
+                        "Failed joining stream reader: {join_err}"
+                    )))
+                }
             }
         }
         Err(_) => {
-            if let Some(h) = task.take() {
-                h.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(25), h).await;
+            if abort_on_timeout {
+                if let Some(h) = task.take() {
+                    h.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(25), h).await;
+                }
+                if !is_eof() {
+                    mark_failed();
+                }
             }
             Ok(true)
         }
@@ -502,11 +533,27 @@ async fn poll_stream_task(
 async fn drain_streams_bounded(
     stdout_task: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     stderr_task: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    pipe_monitor: &platform::PipeEofMonitor,
     timeout: Duration,
+    abort_on_timeout: bool,
 ) -> Result<DrainOutcome, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let res_out = poll_stream_task(stdout_task, deadline).await;
-    let res_err = poll_stream_task(stderr_task, deadline).await;
+    let res_out = poll_stream_task(
+        stdout_task,
+        deadline,
+        abort_on_timeout,
+        || pipe_monitor.is_stdout_eof(),
+        || pipe_monitor.mark_stdout_failed(),
+    )
+    .await;
+    let res_err = poll_stream_task(
+        stderr_task,
+        deadline,
+        abort_on_timeout,
+        || pipe_monitor.is_stderr_eof(),
+        || pipe_monitor.mark_stderr_failed(),
+    )
+    .await;
     let out_timed_out = res_out?;
     let err_timed_out = res_err?;
     Ok(DrainOutcome {
@@ -622,7 +669,6 @@ impl ProcessRunner {
 
         let program_label = cmd.get_program().to_string_lossy().into_owned();
         platform::strip_unconfigured_inherited_git_env(&mut cmd);
-        let mut tree = platform::ProcessTreeHandle::prepare(&mut cmd);
         let is_windows = platform::current_platform() == PlatformTarget::Windows;
         let has_explicit_path = cmd.get_envs().any(|(k, _)| {
             if is_windows {
@@ -635,32 +681,25 @@ impl ProcessRunner {
             cmd.env("PATH", self.env_state.merged_path_env());
         }
 
-        let mut tokio_cmd = tokio::process::Command::from(cmd);
-        tokio_cmd
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = tokio_cmd.spawn().map_err(|err| {
+        let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
             AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
         })?;
 
-        if let Some(pid) = child.id() {
-            tree.attach_pid(pid);
-        }
-
         let stdout_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipe_monitor = platform::PipeEofMonitor::new(true, true);
 
-        let mut stdout_task = child
-            .stdout
-            .take()
-            .map(|stdout| tokio::spawn(read_stream_into(stdout, Arc::clone(&stdout_sink))));
-        let mut stderr_task = child
-            .stderr
-            .take()
-            .map(|stderr| tokio::spawn(read_stream_into(stderr, Arc::clone(&stderr_sink))));
+        let mut stdout_task =
+            child.spawn_stdout_reader(Arc::clone(&stdout_sink), pipe_monitor.clone());
+        if stdout_task.is_none() {
+            pipe_monitor.mark_stdout_eof();
+        }
+        let mut stderr_task =
+            child.spawn_stderr_reader(Arc::clone(&stderr_sink), pipe_monitor.clone());
+        if stderr_task.is_none() {
+            pipe_monitor.mark_stderr_eof();
+        }
+        tree.set_pipe_eof_monitor(pipe_monitor.clone());
 
         let mut guard = ProcessTreeGuard {
             tree: Some(tree),
@@ -735,7 +774,9 @@ impl ProcessRunner {
                 let mut drain_fut = std::pin::pin!(drain_streams_bounded(
                     &mut stdout_task,
                     &mut stderr_task,
+                    &pipe_monitor,
                     PIPE_DRAIN_TIMEOUT,
+                    false,
                 ));
 
                 std::future::poll_fn(|cx| {
@@ -759,6 +800,11 @@ impl ProcessRunner {
         }
 
         if cancelled || timed_out || stream_drain_timed_out {
+            if status_opt.is_none() {
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    status_opt = Some(exit_status);
+                }
+            }
             let root_exited_early = status_opt.is_some();
             let term_outcome = if let Some(tree) = guard.tree.as_mut() {
                 tree.terminate_tree_async(
@@ -783,11 +829,21 @@ impl ProcessRunner {
                 platform::TerminationOutcome::TerminationFailed(detail)
                 | platform::TerminationOutcome::ExitUnconfirmed(detail) => {
                     let _ = child.start_kill();
+                    if status_opt.is_none() {
+                        let reap_timeout = Duration::from_millis(100);
+                        let _ = tokio::time::timeout(reap_timeout, child.wait()).await;
+                    }
                     if let Some(handle) = stdout_task.take() {
                         handle.abort();
+                        if !pipe_monitor.is_stdout_eof() {
+                            pipe_monitor.mark_stdout_failed();
+                        }
                     }
                     if let Some(handle) = stderr_task.take() {
                         handle.abort();
+                        if !pipe_monitor.is_stderr_eof() {
+                            pipe_monitor.mark_stderr_failed();
+                        }
                     }
                     guard.completed_cleanly = true;
                     return Err(AppError::io_error(format!(
@@ -803,13 +859,27 @@ impl ProcessRunner {
                     status_opt = Some(status);
                 }
             }
-            let post_drain =
-                drain_streams_bounded(&mut stdout_task, &mut stderr_task, PIPE_DRAIN_TIMEOUT)
-                    .await?;
+            let post_drain = drain_streams_bounded(
+                &mut stdout_task,
+                &mut stderr_task,
+                &pipe_monitor,
+                PIPE_DRAIN_TIMEOUT,
+                true,
+            )
+            .await?;
             if post_drain.timed_out {
                 stream_drain_timed_out = true;
                 timed_out = true;
             }
+        }
+
+        if pipe_monitor.has_read_failure() {
+            guard.completed_cleanly = true;
+            return Err(AppError::io_error(format!(
+                "Pipe read failure prevented verifying EOF for '{program_label}' (stdout_failed={}, stderr_failed={})",
+                pipe_monitor.is_stdout_failed(),
+                pipe_monitor.is_stderr_failed()
+            )));
         }
 
         guard.completed_cleanly = true;
@@ -965,32 +1035,6 @@ fn join_paths_lossy(paths: &[PathBuf]) -> OsString {
         .filter(|path| std::env::join_paths(std::iter::once(*path)).is_ok())
         .collect();
     std::env::join_paths(valid).unwrap_or_default()
-}
-
-async fn read_stream_into<R: AsyncRead + Unpin>(
-    mut reader: R,
-    sink: Arc<std::sync::Mutex<Vec<u8>>>,
-) -> std::io::Result<()> {
-    let mut buf = [0u8; 8192];
-    loop {
-        let mut read_buf = ReadBuf::new(&mut buf);
-        let res =
-            std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut read_buf)).await;
-        match res {
-            Ok(()) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    return Ok(());
-                }
-                let mut guard = sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.extend_from_slice(filled);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 async fn extract_login_shell_paths_with_runner(
@@ -2203,5 +2247,114 @@ mod tests {
             !platform::is_process_alive(grandchild_pid),
             "ProcessTreeGuard::drop must synchronously kill descendant {grandchild_pid} even when single-threaded runtime is immediately dropped"
         );
+    }
+
+    #[test]
+    fn poll_stream_task_marks_failure_never_eof_on_error_cancel_or_missing_eof() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // 1. 读取错误：标记失败且绝不置 EOF
+            let err_monitor = platform::PipeEofMonitor::new(true, false);
+            let mut err_task = Some(tokio::spawn(async {
+                Err::<(), std::io::Error>(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected async stream read error",
+                ))
+            }));
+            let err = poll_stream_task(
+                &mut err_task,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                false,
+                || err_monitor.is_stdout_eof(),
+                || err_monitor.mark_stdout_failed(),
+            )
+            .await
+            .expect_err("stream read error must return IoError");
+            assert_eq!(err.code, AppErrorCode::IoError);
+            assert!(!err_monitor.is_stdout_eof());
+            assert!(err_monitor.is_stdout_failed());
+            assert!(err_monitor.has_read_failure());
+            assert!(!err_monitor.all_pipes_eof());
+
+            // 2. 未达真实 EOF 却提前返回 Ok(())：标记失败且报错
+            let premature_monitor = platform::PipeEofMonitor::new(true, false);
+            let mut premature_task = Some(tokio::spawn(async { Ok::<(), std::io::Error>(()) }));
+            let premature_err = poll_stream_task(
+                &mut premature_task,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                false,
+                || premature_monitor.is_stdout_eof(),
+                || premature_monitor.mark_stdout_failed(),
+            )
+            .await
+            .expect_err("reader finishing without EOF must fail");
+            assert_eq!(premature_err.code, AppErrorCode::IoError);
+            assert!(!premature_monitor.is_stdout_eof());
+            assert!(premature_monitor.is_stdout_failed());
+            assert!(!premature_monitor.all_pipes_eof());
+
+            // 3. 任务被意外取消（abort_on_timeout=false）：标记失败且报错
+            let cancel_monitor = platform::PipeEofMonitor::new(false, true);
+            let handle = tokio::spawn(async {
+                std::future::pending::<()>().await;
+                Ok::<(), std::io::Error>(())
+            });
+            handle.abort();
+            let mut cancel_task = Some(handle);
+            let cancel_err = poll_stream_task(
+                &mut cancel_task,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                false,
+                || cancel_monitor.is_stderr_eof(),
+                || cancel_monitor.mark_stderr_failed(),
+            )
+            .await
+            .expect_err("unexpected task cancellation must return IoError");
+            assert_eq!(cancel_err.code, AppErrorCode::IoError);
+            assert!(!cancel_monitor.is_stderr_eof());
+            assert!(cancel_monitor.is_stderr_failed());
+            assert!(!cancel_monitor.all_pipes_eof());
+
+            // 4. 超时并主动 abort（abort_on_timeout=true）：标记失败而非 EOF
+            let timeout_monitor = platform::PipeEofMonitor::new(true, false);
+            let mut hanging_task = Some(tokio::spawn(async {
+                std::future::pending::<()>().await;
+                Ok::<(), std::io::Error>(())
+            }));
+            let timed_out = poll_stream_task(
+                &mut hanging_task,
+                tokio::time::Instant::now() + Duration::from_millis(20),
+                true,
+                || timeout_monitor.is_stdout_eof(),
+                || timeout_monitor.mark_stdout_failed(),
+            )
+            .await
+            .expect("abort_on_timeout returns Ok(true)");
+            assert!(timed_out);
+            assert!(!timeout_monitor.is_stdout_eof());
+            assert!(timeout_monitor.is_stdout_failed());
+            assert!(!timeout_monitor.all_pipes_eof());
+
+            // 5. 真正观测到 EOF 后返回 Ok(())：保持 EOF 且无失败
+            let ok_monitor = platform::PipeEofMonitor::new(true, false);
+            let ok_monitor_clone = ok_monitor.clone();
+            let mut ok_task = Some(tokio::spawn(async move {
+                ok_monitor_clone.mark_stdout_eof();
+                Ok::<(), std::io::Error>(())
+            }));
+            let ok_timed_out = poll_stream_task(
+                &mut ok_task,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                false,
+                || ok_monitor.is_stdout_eof(),
+                || ok_monitor.mark_stdout_failed(),
+            )
+            .await
+            .expect("true EOF must succeed");
+            assert!(!ok_timed_out);
+            assert!(ok_monitor.is_stdout_eof());
+            assert!(!ok_monitor.is_stdout_failed());
+            assert!(ok_monitor.all_pipes_eof());
+        });
     }
 }

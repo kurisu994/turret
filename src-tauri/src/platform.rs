@@ -362,6 +362,119 @@ pub fn strip_unconfigured_inherited_git_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// 检测 `std::process::Command` 是否已调用 `env_clear()`（利用标准库清空态下 `env_remove` 不保留删除项的语义）
+pub fn is_command_env_cleared(cmd: &mut std::process::Command) -> bool {
+    let mut suffix = 0u32;
+    let probe_key = loop {
+        let candidate = format!("__TURRET_ENV_CLEAR_PROBE_{suffix}__");
+        let in_cmd = cmd.get_envs().any(|(k, _)| {
+            k.as_encoded_bytes()
+                .eq_ignore_ascii_case(candidate.as_bytes())
+        });
+        let in_parent = std::env::var_os(&candidate).is_some();
+        if !in_cmd && !in_parent {
+            break candidate;
+        }
+        suffix = suffix.wrapping_add(1);
+    };
+    cmd.env_remove(&probe_key);
+    !cmd.get_envs().any(|(k, v)| {
+        k.as_encoded_bytes()
+            .eq_ignore_ascii_case(probe_key.as_bytes())
+            && v.is_none()
+    })
+}
+
+#[allow(dead_code)]
+fn wide_to_uppercase(wide: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(wide.len());
+    for res in char::decode_utf16(wide.iter().copied()) {
+        match res {
+            Ok(ch) => {
+                for upper in ch.to_uppercase() {
+                    let mut buf = [0u16; 2];
+                    out.extend_from_slice(upper.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => out.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn is_git_env_key_wide(wide: &[u16]) -> bool {
+    wide.len() >= 4
+        && (wide[0] == u16::from(b'G') || wide[0] == u16::from(b'g'))
+        && (wide[1] == u16::from(b'I') || wide[1] == u16::from(b'i'))
+        && (wide[2] == u16::from(b'T') || wide[2] == u16::from(b't'))
+        && wide[3] == u16::from(b'_')
+}
+
+/// 根据是否已调用 `env_clear()` 构造 Windows UTF-16 环境块并提取有效 `PATH`：
+/// - `env_cleared == true`：不继承父进程环境，仅写入显式设置的环境变量；
+/// - `env_cleared == false`：继承父进程环境并自动过滤全部 `GIT_*` 变量，再按大小写无关叠加显式设置与删除项。
+#[allow(dead_code)]
+fn build_windows_env_block_from_wide(
+    parent_env: impl IntoIterator<Item = (Vec<u16>, Vec<u16>)>,
+    cmd_env: impl IntoIterator<Item = (Vec<u16>, Option<Vec<u16>>)>,
+    env_cleared: bool,
+) -> std::io::Result<(Vec<u16>, Option<Vec<u16>>)> {
+    use std::collections::BTreeMap;
+
+    let mut env_map: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
+
+    if !env_cleared {
+        for (k_w, v_w) in parent_env {
+            if k_w.is_empty()
+                || k_w
+                    .get(1..)
+                    .is_some_and(|rest| rest.contains(&u16::from(b'=')))
+                || is_git_env_key_wide(&k_w)
+            {
+                continue;
+            }
+            let upper = wide_to_uppercase(&k_w);
+            env_map.insert(upper, (k_w, v_w));
+        }
+    }
+
+    for (k_w, v_opt) in cmd_env {
+        if k_w.is_empty() || k_w.contains(&u16::from(b'=')) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid Windows environment variable key",
+            ));
+        }
+        let upper = wide_to_uppercase(&k_w);
+        match v_opt {
+            Some(v_w) => {
+                env_map.insert(upper, (k_w, v_w));
+            }
+            None => {
+                env_map.remove(&upper);
+            }
+        }
+    }
+
+    let path_upper: Vec<u16> = "PATH".encode_utf16().collect();
+    let effective_path = env_map.get(&path_upper).map(|(_, v_w)| v_w.clone());
+
+    let mut block = Vec::new();
+    for (_, (k_w, v_w)) in env_map {
+        block.extend_from_slice(&k_w);
+        block.push(u16::from(b'='));
+        block.extend_from_slice(&v_w);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+
+    Ok((block, effective_path))
+}
+
 /// 使用无损 `OsString` / `PathBuf` 参数构造的跨平台命令描述
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsCommandSpec {
@@ -390,6 +503,182 @@ impl TerminationOutcome {
     /// 判断进程树是否已严格确认完全退出
     pub fn is_confirmed_exited(&self) -> bool {
         matches!(self, Self::ConfirmedExited)
+    }
+}
+
+/// 输出管道 EOF 与读取失败观测状态（严格区分真实 EOF 与读取异常，作为整树退出确认前置条件）
+#[derive(Debug, Clone)]
+pub struct PipeEofMonitor {
+    stdout_eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stderr_eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stdout_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stderr_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PipeEofMonitor {
+    /// 按 stdout/stderr 管道存在性初始化观测器（未连接管道的通道默认视为已 EOF 且未失败）
+    pub fn new(has_stdout: bool, has_stderr: bool) -> Self {
+        Self {
+            stdout_eof: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!has_stdout)),
+            stderr_eof: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!has_stderr)),
+            stdout_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stderr_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// 构造无输出管道的默认观测器（双通道默认已 EOF 且未失败）
+    pub fn unpiped() -> Self {
+        Self::new(false, false)
+    }
+
+    /// 返回 stdout 真实 EOF 原子标记句柄
+    pub fn stdout_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.stdout_eof)
+    }
+
+    /// 返回 stderr 真实 EOF 原子标记句柄
+    pub fn stderr_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.stderr_eof)
+    }
+
+    /// 返回 stdout 读取失败原子标记句柄
+    pub fn stdout_failed_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.stdout_failed)
+    }
+
+    /// 返回 stderr 读取失败原子标记句柄
+    pub fn stderr_failed_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.stderr_failed)
+    }
+
+    /// 标记 stdout 已观测到真实 EOF（仅应在 `read()` 返回 `Ok(0)` 时调用）
+    pub fn mark_stdout_eof(&self) {
+        self.stdout_eof
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 标记 stderr 已观测到真实 EOF（仅应在 `read()` 返回 `Ok(0)` 时调用）
+    pub fn mark_stderr_eof(&self) {
+        self.stderr_eof
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 标记 stdout 发生读取失败或读取任务异常退出（绝不置位 EOF）
+    pub fn mark_stdout_failed(&self) {
+        self.stdout_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 标记 stderr 发生读取失败或读取任务异常退出（绝不置位 EOF）
+    pub fn mark_stderr_failed(&self) {
+        self.stderr_failed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// 检查 stdout 是否已观测到真实 EOF 且未发生读取失败
+    pub fn is_stdout_eof(&self) -> bool {
+        self.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .stdout_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 检查 stderr 是否已观测到真实 EOF 且未发生读取失败
+    pub fn is_stderr_eof(&self) -> bool {
+        self.stderr_eof.load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .stderr_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 检查 stdout 是否发生读取失败
+    pub fn is_stdout_failed(&self) -> bool {
+        self.stdout_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 检查 stderr 是否发生读取失败
+    pub fn is_stderr_failed(&self) -> bool {
+        self.stderr_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 检查任一受监管输出管道是否发生读取失败
+    pub fn has_read_failure(&self) -> bool {
+        self.is_stdout_failed() || self.is_stderr_failed()
+    }
+
+    /// 严格检查所有受监管输出管道均已观测到真实 EOF 且无任何读取失败
+    pub fn all_pipes_eof(&self) -> bool {
+        self.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
+            && self.stderr_eof.load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .stdout_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .stderr_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    fn failed_channels_label(&self) -> &'static str {
+        match (self.is_stdout_failed(), self.is_stderr_failed()) {
+            (true, true) => "stdout and stderr",
+            (true, false) => "stdout",
+            (false, true) => "stderr",
+            (false, false) => "none",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn read_failure_diagnostic(&self, platform_label: &str, pid: u32) -> String {
+        format!(
+            "{platform_label} process tree pid {pid} exit unconfirmed: pipe read failure on {} prevented verifying pipe EOF",
+            self.failed_channels_label()
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn eof_timeout_diagnostic(
+        &self,
+        platform_label: &str,
+        pid: u32,
+        timeout_ms: u128,
+    ) -> String {
+        format!(
+            "{platform_label} process tree pid {pid} exit unconfirmed: all tracked processes exited, but stdout/stderr pipes did not reach EOF within {timeout_ms}ms (stdout_eof={}, stderr_eof={}, untracked descendants may still hold pipes)",
+            self.is_stdout_eof(),
+            self.is_stderr_eof()
+        )
+    }
+}
+
+/// 结合输出管道观测状态收敛最终整树终止结果（凡管道失败或未达真实 EOF 一律降级为 `ExitUnconfirmed`）
+#[allow(dead_code)]
+fn finalize_termination_with_pipes(
+    outcome: TerminationOutcome,
+    platform_label: &str,
+    pid: u32,
+    pipe_monitor: &PipeEofMonitor,
+    timeout_ms: u128,
+) -> TerminationOutcome {
+    match outcome {
+        TerminationOutcome::ConfirmedExited => {
+            if pipe_monitor.has_read_failure() {
+                TerminationOutcome::ExitUnconfirmed(
+                    pipe_monitor.read_failure_diagnostic(platform_label, pid),
+                )
+            } else if pipe_monitor.all_pipes_eof() {
+                TerminationOutcome::ConfirmedExited
+            } else {
+                TerminationOutcome::ExitUnconfirmed(pipe_monitor.eof_timeout_diagnostic(
+                    platform_label,
+                    pid,
+                    timeout_ms,
+                ))
+            }
+        }
+        other => other,
     }
 }
 
@@ -441,10 +730,17 @@ pub fn start_windows_termination_step<O: WindowsSupervisionOps>(
             Err(err) => Some(TerminationOutcome::TerminationFailed(format!(
                 "Failed to terminate Windows process tree fallback for pid {pid}: {err}"
             ))),
-            Ok(_) if policy.root_exited_early => Some(TerminationOutcome::ExitUnconfirmed(format!(
-                "Root process pid {pid} exited before Job Object assignment; descendant exit unconfirmed"
-            ))),
-            Ok(_) => None,
+            Ok(ProcessSignalOutcome::AlreadyExited) => Some(TerminationOutcome::ExitUnconfirmed(
+                format!(
+                    "Windows process pid {pid} already exited without Job Object supervision; descendant exit unconfirmed"
+                ),
+            )),
+            Ok(ProcessSignalOutcome::Signaled) if policy.root_exited_early => {
+                Some(TerminationOutcome::ExitUnconfirmed(format!(
+                    "Root process pid {pid} exited before Job Object assignment; descendant exit unconfirmed"
+                )))
+            }
+            Ok(ProcessSignalOutcome::Signaled) => None,
         }
     }
 }
@@ -701,53 +997,295 @@ fn parse_ps_tree_output(raw: &[u8]) -> Vec<PsTreeRow> {
     rows
 }
 
+const PROCESS_TREE_ID_ENV: &str = "TURRET_PROCESS_TREE_ID";
+const PROCESS_TREE_NONCE_ENV: &str = "TURRET_PROCESS_TREE_NONCE";
+
+/// 进程树高熵双因子追踪令牌（同时注入子进程环境并在扫描时联合精确校验）
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-fn line_contains_exact_env_token(line: &str, tree_id: &str) -> bool {
-    let needle = format!("TURRET_PROCESS_TREE_ID={tree_id}");
-    let bytes = line.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = line[start..].find(&needle) {
-        let abs_start = start + rel;
-        let before_ok = abs_start == 0 || bytes[abs_start - 1].is_ascii_whitespace();
-        let abs_end = abs_start + needle.len();
-        let after_ok = abs_end == bytes.len() || bytes[abs_end].is_ascii_whitespace();
-        if before_ok && after_ok {
+pub(crate) struct ProcessTreeToken {
+    pub(crate) tree_id: String,
+    pub(crate) nonce: String,
+}
+
+fn mix_entropy_u64(domain: u64, seq: u64) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+
+    let state = std::collections::hash_map::RandomState::new();
+    let mut hasher = state.build_hasher();
+    hasher.write_u64(domain);
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(now_nanos);
+    let stack_probe = 0u8;
+    hasher.write_usize(std::ptr::addr_of!(stack_probe) as usize);
+    hasher.finish()
+}
+
+fn next_process_tree_token() -> ProcessTreeToken {
+    let pid = std::process::id();
+    let seq = PROCESS_TREE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id_hi = mix_entropy_u64(0x5455_5252_4554_4944, seq);
+    let id_lo = mix_entropy_u64(0x4944_5f4c_4f5f_3031, seq);
+    let nonce_hi = mix_entropy_u64(0x5455_5252_4554_4e43, seq);
+    let nonce_lo = mix_entropy_u64(0x4e43_5f4c_4f5f_3032, seq);
+    ProcessTreeToken {
+        tree_id: format!("{pid}-{seq}-{id_hi:016x}{id_lo:016x}"),
+        nonce: format!("{nonce_hi:016x}{nonce_lo:016x}"),
+    }
+}
+
+/// POSIX 进程启动时间戳（用于防 PID 复用误杀及过滤早于根进程的无关进程）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+enum ProcessStartTime {
+    /// macOS `proc_bsdinfo` 启动时间（Unix 纪元秒 + 微秒）
+    MacOs { sec: u64, usec: u64 },
+    /// Linux `/proc/<pid>/stat` 第 22 字段 `starttime`（jiffies）
+    LinuxJiffies(u64),
+}
+
+impl ProcessStartTime {
+    /// 校验候选后代进程启动时间是否不早于根进程（macOS 允许 1 秒抖动，Linux 严格 `>=`）
+    #[allow(dead_code)]
+    fn is_not_older_than_root(self, root_start: Self) -> bool {
+        match (self, root_start) {
+            (Self::MacOs { sec: cand_sec, .. }, Self::MacOs { sec: root_sec, .. }) => {
+                cand_sec >= root_sec.saturating_sub(1)
+            }
+            (Self::LinuxJiffies(cand), Self::LinuxJiffies(root)) => cand >= root,
+            _ => false,
+        }
+    }
+}
+
+/// 校验待发信号目标 PID 的当前启动时间是否与追踪记录完全一致（不一致或读取失败一律拒绝发信号）
+#[allow(dead_code)]
+fn verify_process_identity_before_signal(
+    recorded_start: ProcessStartTime,
+    current_start: Option<ProcessStartTime>,
+) -> bool {
+    current_start == Some(recorded_start)
+}
+
+/// 判断是否允许向指定 PGID 发送进程组信号：
+/// 仅允许对原始根进程组 `root_pid` 发送（且根 PID 未被复用、非自身/当前进程组）；
+/// 任何脱组后代（`pgid != root_pid`）严禁发送进程组信号。
+#[allow(dead_code)]
+fn should_signal_root_pgid(
+    pgid: u32,
+    root_pid: u32,
+    self_pid: u32,
+    own_pgid: Option<u32>,
+    root_start_time: Option<ProcessStartTime>,
+    current_root_start_time: Option<ProcessStartTime>,
+) -> bool {
+    if pgid <= 1 || pgid != root_pid || pgid == self_pid || own_pgid == Some(pgid) {
+        return false;
+    }
+    match (root_start_time, current_root_start_time) {
+        // 根进程已退出但同组子进程仍在占位原 PGID 时内核不会复用该 PID
+        (_, None) => true,
+        // 根 PID 仍存在时必须与记录启动时间完全一致（否则说明 PID 已被无关进程复用）
+        (Some(expected), Some(actual)) => expected == actual,
+        (None, Some(_)) => false,
+    }
+}
+
+/// 解析 Linux `/proc/<pid>/stat` 第 22 字段 `starttime`（跳过含空格或嵌套括号的 `comm` 后取 0-based 第 19 项）
+#[allow(dead_code)]
+fn parse_linux_proc_stat_starttime(raw: &str) -> Option<u64> {
+    let close_paren = raw.rfind(')')?;
+    let after_comm = raw.get(close_paren + 1..)?;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// 校验单个 envp 条目是否为合法 `KEY=VALUE`（键非空、不以 `-` 开头且不含空白或控制字符）
+#[allow(dead_code)]
+fn is_valid_envp_entry(entry: &[u8]) -> bool {
+    let Some(eq_idx) = entry.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    if eq_idx == 0 {
+        return false;
+    }
+    let key = &entry[..eq_idx];
+    if key[0] == b'-' {
+        return false;
+    }
+    key.iter().all(|&b| b > 0x20 && b != 0x7f && b != b'=')
+}
+
+/// 严格解析 macOS `KERN_PROCARGS2` 缓冲：跳过 `exec_path\0`、填充 `\0` 与 `argc` 个 `argv`，
+/// 并在合法 `KEY=VALUE` 序列中要求 `TURRET_PROCESS_TREE_ID` 与 `TURRET_PROCESS_TREE_NONCE` 同时精确命中。
+#[allow(dead_code)]
+fn parse_macos_procargs2_has_tree_tokens(buf: &[u8], tree_id: &str, nonce: &str) -> bool {
+    if tree_id.is_empty() || nonce.is_empty() || buf.len() < 4 {
+        return false;
+    }
+    let argc = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return false;
+    }
+    let mut idx = 4usize;
+
+    let Some(exec_nul) = buf[idx..].iter().position(|&b| b == 0) else {
+        return false;
+    };
+    idx += exec_nul + 1;
+
+    while idx < buf.len() && buf[idx] == 0 {
+        idx += 1;
+    }
+
+    for _ in 0..argc {
+        let Some(arg_nul) = buf[idx..].iter().position(|&b| b == 0) else {
+            return false;
+        };
+        idx += arg_nul + 1;
+    }
+
+    let id_needle = format!("{PROCESS_TREE_ID_ENV}={tree_id}");
+    let nonce_needle = format!("{PROCESS_TREE_NONCE_ENV}={nonce}");
+    let id_bytes = id_needle.as_bytes();
+    let nonce_bytes = nonce_needle.as_bytes();
+    let mut found_id = false;
+    let mut found_nonce = false;
+
+    while idx < buf.len() {
+        let Some(rel_nul) = buf[idx..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let entry = &buf[idx..idx + rel_nul];
+        if entry.is_empty() {
+            break;
+        }
+        if !is_valid_envp_entry(entry) {
+            return false;
+        }
+        if entry == id_bytes {
+            found_id = true;
+        } else if entry == nonce_bytes {
+            found_nonce = true;
+        }
+        if found_id && found_nonce {
             return true;
         }
-        start = abs_end;
+        idx += rel_nul + 1;
     }
     false
 }
 
+/// 严格解析 Linux `/proc/<pid>/environ`：匹配完成前所有条目必须均为合法 `KEY=VALUE`，
+/// 且同时精确存在 `TURRET_PROCESS_TREE_ID` 与 `TURRET_PROCESS_TREE_NONCE`。
 #[allow(dead_code)]
-fn parse_ps_env_token_pids(raw: &[u8], tree_id: &str) -> Vec<u32> {
-    if tree_id.is_empty() {
-        return Vec::new();
+fn parse_proc_environ_has_tree_tokens(buf: &[u8], tree_id: &str, nonce: &str) -> bool {
+    if tree_id.is_empty() || nonce.is_empty() {
+        return false;
     }
-    let text = String::from_utf8_lossy(raw);
-    let mut pids = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let mut split_idx = 0usize;
-        for (idx, ch) in trimmed.char_indices() {
-            if ch.is_ascii_digit() {
-                split_idx = idx + ch.len_utf8();
-            } else {
-                break;
+    let id_needle = format!("{PROCESS_TREE_ID_ENV}={tree_id}");
+    let nonce_needle = format!("{PROCESS_TREE_NONCE_ENV}={nonce}");
+    let id_bytes = id_needle.as_bytes();
+    let nonce_bytes = nonce_needle.as_bytes();
+    let mut found_id = false;
+    let mut found_nonce = false;
+
+    for entry in buf.split(|&b| b == 0) {
+        if entry.is_empty() {
+            break;
+        }
+        if !is_valid_envp_entry(entry) {
+            return false;
+        }
+        if entry == id_bytes {
+            found_id = true;
+        } else if entry == nonce_bytes {
+            found_nonce = true;
+        }
+        if found_id && found_nonce {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+fn read_tokio_stream_into<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> impl std::future::Future<Output = std::io::Result<()>> {
+    struct StreamAbortGuard {
+        failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saw_eof: bool,
+    }
+
+    impl StreamAbortGuard {
+        fn mark_eof(&mut self) {
+            self.saw_eof = true;
+        }
+    }
+
+    impl Drop for StreamAbortGuard {
+        fn drop(&mut self) {
+            if !self.saw_eof {
+                self.failed_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
-        if split_idx == 0 {
-            continue;
-        }
-        let Ok(pid) = trimmed[..split_idx].parse::<u32>() else {
-            continue;
-        };
-        let rest = &trimmed[split_idx..];
-        if line_contains_exact_env_token(rest, tree_id) {
-            pids.push(pid);
-        }
     }
-    pids
+
+    // 在进入 async 状态机前构造守卫，确保即便任务在首次 poll 前被 abort/Drop 也能可靠置位读取失败
+    let mut guard = StreamAbortGuard {
+        failed_flag,
+        saw_eof: false,
+    };
+
+    async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = std::future::poll_fn(|cx| {
+                let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+                match std::pin::Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                    }
+                    std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+
+            match n {
+                Ok(0) => {
+                    guard.mark_eof();
+                    eof_flag.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                Ok(count) => {
+                    let mut sink_guard = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sink_guard.extend_from_slice(&buf[..count]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    guard
+                        .failed_flag
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+        drop(guard);
+        Ok(())
+    }
 }
 
 #[allow(dead_code)]
@@ -935,23 +1473,45 @@ pub fn apply_posix_os_policy<C: ProcessCommandAdapter>(_cmd: &mut C, _policy: &P
 
 #[cfg(target_os = "windows")]
 pub mod os_adapter {
-    use std::os::windows::process::CommandExt;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::process::{CommandExt, ExitStatusExt};
 
     use super::{
         apply_windows_os_policy_to, PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter,
-        ProcessPolicy,
+        ProcessPolicy, WindowsSupervisionOps,
     };
 
-    type WinHandle = *mut std::ffi::c_void;
+    type WinHandle = RawHandle;
     const INVALID_HANDLE_VALUE: WinHandle = (-1isize) as WinHandle;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: u32 = 1;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     // PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000)
     const PROCESS_ASSIGN_JOB_ACCESS: u32 = 0x0010_0101;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    #[allow(dead_code)]
+    const INFINITE: u32 = u32::MAX;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    static SPAWN_HANDLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct JobObjectBasicLimitInformation {
         per_process_user_time_limit: i64,
         per_job_user_time_limit: i64,
@@ -966,6 +1526,7 @@ pub mod os_adapter {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct IoCounters {
         read_operation_count: u64,
         write_operation_count: u64,
@@ -977,6 +1538,7 @@ pub mod os_adapter {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct JobObjectExtendedLimitInformation {
         basic_limit_information: JobObjectBasicLimitInformation,
         io_info: IoCounters,
@@ -988,6 +1550,7 @@ pub mod os_adapter {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct JobObjectBasicAccountingInformation {
         total_user_time: i64,
         total_kernel_time: i64,
@@ -997,6 +1560,53 @@ pub mod os_adapter {
         total_processes: u32,
         active_processes: u32,
         total_terminated_processes: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut std::ffi::c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: WinHandle,
+        h_std_output: WinHandle,
+        h_std_error: WinHandle,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut std::ffi::c_void,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcessInformation {
+        h_process: WinHandle,
+        h_thread: WinHandle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
     }
 
     #[link(name = "kernel32")]
@@ -1026,9 +1636,88 @@ pub mod os_adapter {
             dw_process_id: u32,
         ) -> WinHandle;
         fn CloseHandle(h_object: WinHandle) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: WinHandle,
+        ) -> WinHandle;
+        fn CreatePipe(
+            h_read_pipe: *mut WinHandle,
+            h_write_pipe: *mut WinHandle,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: WinHandle, dw_mask: u32, dw_flags: u32) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut std::ffi::c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut std::ffi::c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *const std::ffi::c_void,
+            cb_size: usize,
+            lp_previous_value: *mut std::ffi::c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut std::ffi::c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const SecurityAttributes,
+            lp_thread_attributes: *const SecurityAttributes,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const u16,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoExW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(h_thread: WinHandle) -> u32;
+        fn TerminateProcess(h_process: WinHandle, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: WinHandle, dw_milliseconds: u32) -> u32;
+        #[allow(dead_code)]
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const WinHandle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn GetExitCodeProcess(h_process: WinHandle, lp_exit_code: *mut u32) -> i32;
+        #[allow(dead_code)]
+        fn CreateEventW(
+            lp_event_attributes: *const SecurityAttributes,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> WinHandle;
+        #[allow(dead_code)]
+        fn SetEvent(h_event: WinHandle) -> i32;
     }
 
     struct OwnedWinHandle(WinHandle);
+
+    unsafe impl Send for OwnedWinHandle {}
+    unsafe impl Sync for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        fn raw(&self) -> WinHandle {
+            self.0
+        }
+
+        fn into_raw(mut self) -> WinHandle {
+            let raw = self.0;
+            self.0 = std::ptr::null_mut();
+            raw
+        }
+    }
 
     impl Drop for OwnedWinHandle {
         fn drop(&mut self) {
@@ -1037,6 +1726,24 @@ pub mod os_adapter {
                     let _ = CloseHandle(self.0);
                 }
                 self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct AttrListGuard {
+        storage: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    DeleteProcThreadAttributeList(
+                        self.storage.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    );
+                }
+                self.initialized = false;
             }
         }
     }
@@ -1132,6 +1839,755 @@ pub mod os_adapter {
         }
     }
 
+    fn os_str_to_wide_no_nul(s: &std::ffi::OsStr) -> std::io::Result<Vec<u16>> {
+        let wide: Vec<u16> = s.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows process argument/environment contains embedded NUL",
+            ));
+        }
+        Ok(wide)
+    }
+
+    fn os_str_to_wide_nul(s: &std::ffi::OsStr) -> std::io::Result<Vec<u16>> {
+        let mut wide = os_str_to_wide_no_nul(s)?;
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn push_windows_quoted_arg(out: &mut Vec<u16>, units: &[u16]) {
+        out.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for &u in units {
+            if u == b'\\' as u16 {
+                backslashes += 1;
+                out.push(u);
+            } else if u == b'"' as u16 {
+                for _ in 0..=backslashes {
+                    out.push(b'\\' as u16);
+                }
+                out.push(u);
+                backslashes = 0;
+            } else {
+                backslashes = 0;
+                out.push(u);
+            }
+        }
+        for _ in 0..backslashes {
+            out.push(b'\\' as u16);
+        }
+        out.push(b'"' as u16);
+    }
+
+    fn build_windows_command_line(cmd: &std::process::Command) -> std::io::Result<Vec<u16>> {
+        let mut out = Vec::new();
+        let prog_wide = os_str_to_wide_no_nul(cmd.get_program())?;
+        if prog_wide.contains(&(b'"' as u16)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows executable path contains embedded quote",
+            ));
+        }
+        let prog_needs_quotes = prog_wide.is_empty()
+            || prog_wide
+                .iter()
+                .any(|&u| u == b' ' as u16 || u == b'\t' as u16);
+        if prog_needs_quotes {
+            push_windows_quoted_arg(&mut out, &prog_wide);
+        } else {
+            out.extend_from_slice(&prog_wide);
+        }
+
+        for arg in cmd.get_args() {
+            out.push(b' ' as u16);
+            let arg_wide = os_str_to_wide_no_nul(arg)?;
+            let needs_quotes = arg_wide.is_empty()
+                || arg_wide
+                    .iter()
+                    .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+            if needs_quotes {
+                push_windows_quoted_arg(&mut out, &arg_wide);
+            } else {
+                out.extend_from_slice(&arg_wide);
+            }
+        }
+        out.push(0);
+        Ok(out)
+    }
+
+    fn build_windows_environment_block(
+        cmd: &std::process::Command,
+        env_cleared: bool,
+    ) -> std::io::Result<(Vec<u16>, Option<std::ffi::OsString>)> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let parent_env: Vec<(Vec<u16>, Vec<u16>)> = if env_cleared {
+            Vec::new()
+        } else {
+            std::env::vars_os()
+                .filter_map(|(k, v)| {
+                    let k_w = os_str_to_wide_no_nul(&k).ok()?;
+                    let v_w = os_str_to_wide_no_nul(&v).ok()?;
+                    Some((k_w, v_w))
+                })
+                .collect()
+        };
+
+        let mut cmd_env = Vec::new();
+        for (k, v_opt) in cmd.get_envs() {
+            let k_w = os_str_to_wide_no_nul(k)?;
+            let v_w = v_opt.map(os_str_to_wide_no_nul).transpose()?;
+            cmd_env.push((k_w, v_w));
+        }
+
+        let (block, effective_path_wide) =
+            super::build_windows_env_block_from_wide(parent_env, cmd_env, env_cleared)?;
+        let effective_path = effective_path_wide.map(|v_w| std::ffi::OsString::from_wide(&v_w));
+        Ok((block, effective_path))
+    }
+
+    fn resolve_windows_program_path(
+        program: &std::ffi::OsStr,
+        cwd: Option<&std::path::Path>,
+        effective_path: Option<&std::ffi::OsStr>,
+    ) -> Option<std::path::PathBuf> {
+        let prog_wide: Vec<u16> = program.encode_wide().collect();
+        let has_sep_or_drive = prog_wide
+            .iter()
+            .any(|&u| u == b'/' as u16 || u == b'\\' as u16 || u == b':' as u16);
+        if has_sep_or_drive {
+            let prog_path = std::path::Path::new(program);
+            let candidate = if prog_path.is_relative() {
+                match cwd {
+                    Some(dir) => dir.join(prog_path),
+                    None => prog_path.to_path_buf(),
+                }
+            } else {
+                prog_path.to_path_buf()
+            };
+            if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                return Some(candidate);
+            }
+            if candidate.extension().is_none() {
+                let mut with_exe = candidate.into_os_string();
+                with_exe.push(".exe");
+                let exe_path = std::path::PathBuf::from(with_exe);
+                if std::fs::metadata(&exe_path).is_ok_and(|m| m.is_file()) {
+                    return Some(exe_path);
+                }
+            }
+            return None;
+        }
+
+        let has_dot = prog_wide.contains(&(b'.' as u16));
+        let mut search_dirs: Vec<std::path::PathBuf> = effective_path
+            .map(std::env::split_paths)
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            if !sys_root.is_empty() {
+                search_dirs.push(std::path::PathBuf::from(sys_root).join("System32"));
+            }
+        }
+        for dir in search_dirs {
+            let direct = dir.join(program);
+            if std::fs::metadata(&direct).is_ok_and(|m| m.is_file()) {
+                return Some(direct);
+            }
+            if !has_dot {
+                let mut with_exe = std::ffi::OsString::from(program);
+                with_exe.push(".exe");
+                let exe_path = dir.join(with_exe);
+                if std::fs::metadata(&exe_path).is_ok_and(|m| m.is_file()) {
+                    return Some(exe_path);
+                }
+            }
+        }
+        None
+    }
+
+    struct WindowsSpawnedProcess {
+        h_process: OwnedWinHandle,
+        pid: u32,
+        job: WindowsJobHandle,
+        stdout_file: std::fs::File,
+        stderr_file: std::fs::File,
+    }
+
+    fn spawn_windows_suspended_and_assign_job(
+        cmd: &std::process::Command,
+        env_cleared: bool,
+    ) -> std::io::Result<WindowsSpawnedProcess> {
+        let job = WindowsJobHandle::create_kill_on_close()?;
+        let (env_block, effective_path) = build_windows_environment_block(cmd, env_cleared)?;
+        let app_name_wide = resolve_windows_program_path(
+            cmd.get_program(),
+            cmd.get_current_dir(),
+            effective_path.as_deref(),
+        )
+        .map(|resolved| os_str_to_wide_nul(resolved.as_os_str()))
+        .transpose()?;
+        let mut cmd_line_wide = build_windows_command_line(cmd)?;
+        let cwd_wide = cmd
+            .get_current_dir()
+            .map(|dir| os_str_to_wide_nul(dir.as_os_str()))
+            .transpose()?;
+
+        let non_inherit_sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 0,
+        };
+        let nul_wide: Vec<u16> = "\\\\.\\NUL\0".encode_utf16().collect();
+        let raw_stdin = unsafe {
+            CreateFileW(
+                nul_wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &non_inherit_sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_stdin.is_null() || raw_stdin == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let h_stdin = OwnedWinHandle(raw_stdin);
+
+        let mut stdout_read_raw: WinHandle = std::ptr::null_mut();
+        let mut stdout_write_raw: WinHandle = std::ptr::null_mut();
+        if unsafe {
+            CreatePipe(
+                &mut stdout_read_raw,
+                &mut stdout_write_raw,
+                &non_inherit_sa,
+                0,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stdout_read = OwnedWinHandle(stdout_read_raw);
+        let stdout_write = OwnedWinHandle(stdout_write_raw);
+
+        let mut stderr_read_raw: WinHandle = std::ptr::null_mut();
+        let mut stderr_write_raw: WinHandle = std::ptr::null_mut();
+        if unsafe {
+            CreatePipe(
+                &mut stderr_read_raw,
+                &mut stderr_write_raw,
+                &non_inherit_sa,
+                0,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stderr_read = OwnedWinHandle(stderr_read_raw);
+        let stderr_write = OwnedWinHandle(stderr_write_raw);
+
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        let create_result = {
+            let _spawn_guard = SPAWN_HANDLE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            for h in [h_stdin.raw(), stdout_write.raw(), stderr_write.raw()] {
+                let ok =
+                    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+
+            let mut handle_list: [WinHandle; 3] =
+                [h_stdin.raw(), stdout_write.raw(), stderr_write.raw()];
+            let mut attr_size: usize = 0;
+            let size_ok = unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size)
+            };
+            if size_ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) || attr_size == 0 {
+                    return Err(err);
+                }
+            }
+            let word_len = attr_size.div_ceil(std::mem::size_of::<usize>()).max(1);
+            let mut attr_guard = AttrListGuard {
+                storage: vec![0usize; word_len],
+                initialized: false,
+            };
+            let list_ptr = attr_guard.storage.as_mut_ptr().cast::<std::ffi::c_void>();
+            if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut attr_size) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            attr_guard.initialized = true;
+
+            let attr_ok = unsafe {
+                UpdateProcThreadAttribute(
+                    list_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handle_list.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    std::mem::size_of_val(&handle_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if attr_ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let startup_info = StartupInfoExW {
+                startup_info: StartupInfoW {
+                    cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                    lp_reserved: std::ptr::null_mut(),
+                    lp_desktop: std::ptr::null_mut(),
+                    lp_title: std::ptr::null_mut(),
+                    dw_x: 0,
+                    dw_y: 0,
+                    dw_x_size: 0,
+                    dw_y_size: 0,
+                    dw_x_count_chars: 0,
+                    dw_y_count_chars: 0,
+                    dw_fill_attribute: 0,
+                    dw_flags: STARTF_USESTDHANDLES,
+                    w_show_window: 0,
+                    cb_reserved2: 0,
+                    lp_reserved2: std::ptr::null_mut(),
+                    h_std_input: h_stdin.raw(),
+                    h_std_output: stdout_write.raw(),
+                    h_std_error: stderr_write.raw(),
+                },
+                lp_attribute_list: list_ptr,
+            };
+
+            let creation_flags = CREATE_SUSPENDED
+                | super::CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT;
+
+            let ok = unsafe {
+                CreateProcessW(
+                    app_name_wide
+                        .as_ref()
+                        .map_or(std::ptr::null(), |v| v.as_ptr()),
+                    cmd_line_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    creation_flags,
+                    env_block.as_ptr(),
+                    cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                    &startup_info,
+                    &mut pi,
+                )
+            };
+            let res = if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            drop(attr_guard);
+            drop(h_stdin);
+            drop(stdout_write);
+            drop(stderr_write);
+            res
+        };
+        create_result?;
+
+        let h_process = OwnedWinHandle(pi.h_process);
+        let h_thread = OwnedWinHandle(pi.h_thread);
+
+        if unsafe { AssignProcessToJobObject(job.handle, h_process.raw()) } == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(h_process.raw(), 1);
+            }
+            return Err(err);
+        }
+
+        if unsafe { ResumeThread(h_thread.raw()) } == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(h_process.raw(), 1);
+            }
+            return Err(err);
+        }
+        drop(h_thread);
+
+        let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read.into_raw()) };
+        let stderr_file = unsafe { std::fs::File::from_raw_handle(stderr_read.into_raw()) };
+
+        Ok(WindowsSpawnedProcess {
+            h_process,
+            pid: pi.dw_process_id,
+            job,
+            stdout_file,
+            stderr_file,
+        })
+    }
+
+    fn try_wait_win_handle(
+        h_process: WinHandle,
+        cached: &mut Option<std::process::ExitStatus>,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(status) = *cached {
+            return Ok(Some(status));
+        }
+        let wait_rc = unsafe { WaitForSingleObject(h_process, 0) };
+        if wait_rc == WAIT_OBJECT_0 {
+            let mut code: u32 = 0;
+            if unsafe { GetExitCodeProcess(h_process, &mut code) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let status = std::process::ExitStatus::from_raw(code);
+            *cached = Some(status);
+            Ok(Some(status))
+        } else if wait_rc == WAIT_TIMEOUT {
+            Ok(None)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn kill_win_handle(
+        h_process: WinHandle,
+        cached: &Option<std::process::ExitStatus>,
+    ) -> std::io::Result<()> {
+        if cached.is_some() || unsafe { WaitForSingleObject(h_process, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        if unsafe { TerminateProcess(h_process, 1) } != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+            && unsafe { WaitForSingleObject(h_process, 0) } == WAIT_OBJECT_0
+        {
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedStdChild {
+        h_process: OwnedWinHandle,
+        pid: u32,
+        stdout_file: Option<std::fs::File>,
+        stderr_file: Option<std::fs::File>,
+        exit_status: Option<std::process::ExitStatus>,
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_std(
+        mut cmd: std::process::Command,
+        _token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedStdChild, OsProcessTreeState)> {
+        let env_cleared = super::is_command_env_cleared(&mut cmd);
+        let spawned = spawn_windows_suspended_and_assign_job(&cmd, env_cleared)?;
+        let state = OsProcessTreeState::from_assigned_job(spawned.pid, spawned.job);
+        let child = OsSupervisedStdChild {
+            h_process: spawned.h_process,
+            pid: spawned.pid,
+            stdout_file: Some(spawned.stdout_file),
+            stderr_file: Some(spawned.stderr_file),
+            exit_status: None,
+        };
+        Ok((child, state))
+    }
+
+    #[allow(dead_code)]
+    impl OsSupervisedStdChild {
+        pub(crate) fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub(crate) fn take_stdout(&mut self) -> Option<std::fs::File> {
+            self.stdout_file.take()
+        }
+
+        pub(crate) fn take_stderr(&mut self) -> Option<std::fs::File> {
+            self.stderr_file.take()
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            try_wait_win_handle(self.h_process.raw(), &mut self.exit_status)
+        }
+
+        pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+            kill_win_handle(self.h_process.raw(), &self.exit_status)
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedAsyncChild {
+        h_process: std::sync::Arc<OwnedWinHandle>,
+        pid: u32,
+        stdout_file: Option<std::fs::File>,
+        stderr_file: Option<std::fs::File>,
+        exit_status: Option<std::process::ExitStatus>,
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_async(
+        mut cmd: std::process::Command,
+        _token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+        let env_cleared = super::is_command_env_cleared(&mut cmd);
+        let spawned = spawn_windows_suspended_and_assign_job(&cmd, env_cleared)?;
+        let state = OsProcessTreeState::from_assigned_job(spawned.pid, spawned.job);
+        let child = OsSupervisedAsyncChild {
+            h_process: std::sync::Arc::new(spawned.h_process),
+            pid: spawned.pid,
+            stdout_file: Some(spawned.stdout_file),
+            stderr_file: Some(spawned.stderr_file),
+            exit_status: None,
+        };
+        Ok((child, state))
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    fn spawn_dedicated_file_reader(
+        thread_name: &'static str,
+        mut file: std::fs::File,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let thread_eof = std::sync::Arc::clone(&eof_flag);
+        let thread_failed = std::sync::Arc::clone(&failed_flag);
+        let spawn_res = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                use std::io::Read;
+
+                struct ThreadFailGuard {
+                    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    saw_eof: bool,
+                }
+
+                impl Drop for ThreadFailGuard {
+                    fn drop(&mut self) {
+                        if !self.saw_eof {
+                            self.failed_flag
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+
+                let mut guard = ThreadFailGuard {
+                    failed_flag: thread_failed,
+                    saw_eof: false,
+                };
+                let mut buf = [0u8; 8192];
+                let outcome = loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => {
+                            guard.saw_eof = true;
+                            thread_eof.store(true, std::sync::atomic::Ordering::Release);
+                            break Ok(());
+                        }
+                        Ok(n) => {
+                            let mut sink_guard = sink
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            sink_guard.extend_from_slice(&buf[..n]);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            guard
+                                .failed_flag
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            break Err(err);
+                        }
+                    }
+                };
+                let _ = tx.send(outcome);
+            });
+
+        match spawn_res {
+            Ok(_join_handle) => {
+                struct TaskAbortGuard {
+                    eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    completed: bool,
+                }
+
+                impl Drop for TaskAbortGuard {
+                    fn drop(&mut self) {
+                        if !self.completed
+                            && !self.eof_flag.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            self.failed_flag
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+
+                let mut abort_guard = TaskAbortGuard {
+                    eof_flag,
+                    failed_flag: std::sync::Arc::clone(&failed_flag),
+                    completed: false,
+                };
+                tokio::spawn(async move {
+                    let result = match rx.await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            failed_flag.store(true, std::sync::atomic::Ordering::Release);
+                            Err(std::io::Error::other(
+                                "Windows pipe reader thread exited without reporting EOF",
+                            ))
+                        }
+                    };
+                    abort_guard.completed = true;
+                    result
+                })
+            }
+            Err(err) => {
+                failed_flag.store(true, std::sync::atomic::Ordering::Release);
+                tokio::spawn(async move {
+                    Err(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "Failed to spawn dedicated Windows reader thread '{thread_name}': {err}"
+                        ),
+                    ))
+                })
+            }
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    impl OsSupervisedAsyncChild {
+        pub(crate) fn id(&self) -> Option<u32> {
+            Some(self.pid)
+        }
+
+        pub(crate) fn spawn_stdout_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let file = self.stdout_file.take()?;
+            Some(spawn_dedicated_file_reader(
+                "turret-win-stdout",
+                file,
+                sink,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            ))
+        }
+
+        pub(crate) fn spawn_stderr_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let file = self.stderr_file.take()?;
+            Some(spawn_dedicated_file_reader(
+                "turret-win-stderr",
+                file,
+                sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ))
+        }
+
+        pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            if let Some(status) = self.exit_status {
+                return Ok(status);
+            }
+            let raw_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if raw_event.is_null() || raw_event == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let abort_event = std::sync::Arc::new(OwnedWinHandle(raw_event));
+
+            struct WaitAbortGuard {
+                abort_event: std::sync::Arc<OwnedWinHandle>,
+                completed: bool,
+            }
+            impl Drop for WaitAbortGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        unsafe {
+                            let _ = SetEvent(self.abort_event.raw());
+                        }
+                    }
+                }
+            }
+
+            let mut drop_guard = WaitAbortGuard {
+                abort_event: std::sync::Arc::clone(&abort_event),
+                completed: false,
+            };
+            let h_process = std::sync::Arc::clone(&self.h_process);
+            let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<u32>>();
+            std::thread::Builder::new()
+                .name("turret-win-wait".to_string())
+                .spawn(move || {
+                    let handles = [h_process.raw(), abort_event.raw()];
+                    let wait_rc =
+                        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    let res = if wait_rc == WAIT_OBJECT_0 {
+                        let mut code: u32 = 0;
+                        if unsafe { GetExitCodeProcess(h_process.raw(), &mut code) } == 0 {
+                            Err(std::io::Error::last_os_error())
+                        } else {
+                            Ok(code)
+                        }
+                    } else if wait_rc == WAIT_OBJECT_0 + 1 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "Windows process wait aborted",
+                        ))
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    };
+                    let _ = tx.send(res);
+                })
+                .map_err(|err| {
+                    std::io::Error::new(
+                        err.kind(),
+                        format!("Failed to spawn dedicated Windows wait thread: {err}"),
+                    )
+                })?;
+
+            let wait_res = rx.await.map_err(|_| {
+                std::io::Error::other("Windows process wait thread exited without result")
+            })?;
+
+            drop_guard.completed = true;
+            let code = wait_res?;
+            let status = std::process::ExitStatus::from_raw(code);
+            self.exit_status = Some(status);
+            Ok(status)
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            try_wait_win_handle(self.h_process.raw(), &mut self.exit_status)
+        }
+
+        pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
+            kill_win_handle(self.h_process.raw(), &self.exit_status)
+        }
+    }
+
     pub(crate) struct OsProcessTreeState {
         job: Option<WindowsJobHandle>,
         job_assigned: bool,
@@ -1142,7 +2598,7 @@ pub mod os_adapter {
         state: &'a mut OsProcessTreeState,
     }
 
-    impl super::WindowsSupervisionOps for WindowsSyncOps<'_> {
+    impl WindowsSupervisionOps for WindowsSyncOps<'_> {
         fn terminate_job(&mut self) -> std::io::Result<super::ProcessSignalOutcome> {
             let Some(job) = self.state.job.as_ref() else {
                 return Err(std::io::Error::new(
@@ -1195,11 +2651,19 @@ pub mod os_adapter {
     }
 
     impl OsProcessTreeState {
-        pub(crate) fn new(_tree_id: String) -> Self {
+        pub(crate) fn new(_token: super::ProcessTreeToken) -> Self {
             Self {
                 job: WindowsJobHandle::create_kill_on_close().ok(),
                 job_assigned: false,
                 root_pid: None,
+            }
+        }
+
+        fn from_assigned_job(pid: u32, job: WindowsJobHandle) -> Self {
+            Self {
+                job: Some(job),
+                job_assigned: true,
+                root_pid: Some(pid),
             }
         }
 
@@ -1223,11 +2687,18 @@ pub mod os_adapter {
             root_exited_early: bool,
             _grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 0) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "Windows",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let policy = super::WindowsSupervisionPolicy {
                 root_exited_early,
@@ -1236,12 +2707,109 @@ pub mod os_adapter {
                 poll_interval: std::time::Duration::from_millis(15),
             };
             let mut ops = WindowsSyncOps { state: self };
-            let outcome = super::execute_windows_termination_policy(&mut ops, pid, policy, |dur| {
+
+            if let Some(outcome) = super::start_windows_termination_step(&mut ops, pid, policy) {
+                if outcome == super::TerminationOutcome::ConfirmedExited {
+                    if pipe_monitor.has_read_failure() {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("Windows", pid),
+                        );
+                    }
+                    if pipe_monitor.all_pipes_eof() {
+                        try_reap();
+                        return super::TerminationOutcome::ConfirmedExited;
+                    }
+                    let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
+                    let start = std::time::Instant::now();
+                    let mut last_probe_err: Option<String> = None;
+                    loop {
+                        try_reap();
+                        if pipe_monitor.has_read_failure() {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("Windows", pid),
+                            );
+                        }
+                        let alive = ops.is_tree_alive(pid);
+                        if matches!(alive, Ok(false)) && pipe_monitor.all_pipes_eof() {
+                            try_reap();
+                            return super::TerminationOutcome::ConfirmedExited;
+                        }
+                        if let Err(err) = alive {
+                            last_probe_err = Some(err.to_string());
+                        }
+                        let elapsed = start.elapsed();
+                        if elapsed >= pipe_deadline {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                match last_probe_err {
+                                    Some(detail) => format!(
+                                        "Windows process tree pid {pid} exit unconfirmed: {detail}"
+                                    ),
+                                    None => pipe_monitor.eof_timeout_diagnostic(
+                                        "Windows",
+                                        pid,
+                                        pipe_deadline.as_millis(),
+                                    ),
+                                },
+                            );
+                        }
+                        let remaining = pipe_deadline.saturating_sub(elapsed);
+                        std::thread::sleep(policy.poll_interval.min(remaining));
+                    }
+                }
                 try_reap();
-                std::thread::sleep(dur);
-            });
-            try_reap();
-            outcome
+                return outcome;
+            }
+
+            let start = std::time::Instant::now();
+            let mut last_probe_err = None;
+            loop {
+                try_reap();
+                let elapsed = start.elapsed();
+                match super::poll_windows_termination_step(
+                    &mut ops,
+                    pid,
+                    policy,
+                    elapsed,
+                    &mut last_probe_err,
+                ) {
+                    super::WindowsPollDecision::Done(
+                        super::TerminationOutcome::ConfirmedExited,
+                    ) => {
+                        if pipe_monitor.has_read_failure() {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("Windows", pid),
+                            );
+                        }
+                        if pipe_monitor.all_pipes_eof() {
+                            try_reap();
+                            return super::TerminationOutcome::ConfirmedExited;
+                        }
+                        if elapsed >= confirm_timeout {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.eof_timeout_diagnostic(
+                                    "Windows",
+                                    pid,
+                                    confirm_timeout.as_millis(),
+                                ),
+                            );
+                        }
+                        let remaining = confirm_timeout.saturating_sub(elapsed);
+                        std::thread::sleep(policy.poll_interval.min(remaining));
+                    }
+                    super::WindowsPollDecision::Done(outcome) => {
+                        try_reap();
+                        return outcome;
+                    }
+                    super::WindowsPollDecision::ContinueAfter(dur) => {
+                        std::thread::sleep(dur);
+                    }
+                }
+            }
         }
 
         #[cfg(not(platform_branch_harness))]
@@ -1250,11 +2818,18 @@ pub mod os_adapter {
             root_exited_early: bool,
             _grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 0) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "Windows",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let policy = super::WindowsSupervisionPolicy {
                 root_exited_early,
@@ -1267,6 +2842,57 @@ pub mod os_adapter {
                 let mut ops = WindowsSyncOps { state: self };
                 if let Some(outcome) = super::start_windows_termination_step(&mut ops, pid, policy)
                 {
+                    if outcome == super::TerminationOutcome::ConfirmedExited {
+                        if pipe_monitor.has_read_failure() {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("Windows", pid),
+                            );
+                        }
+                        if pipe_monitor.all_pipes_eof() {
+                            try_reap();
+                            return super::TerminationOutcome::ConfirmedExited;
+                        }
+                        let pipe_deadline =
+                            confirm_timeout.min(std::time::Duration::from_millis(200));
+                        let start = tokio::time::Instant::now();
+                        let mut last_probe_err: Option<String> = None;
+                        loop {
+                            try_reap();
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("Windows", pid),
+                                );
+                            }
+                            let alive = ops.is_tree_alive(pid);
+                            if matches!(alive, Ok(false)) && pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
+                            if let Err(err) = alive {
+                                last_probe_err = Some(err.to_string());
+                            }
+                            let elapsed = start.elapsed();
+                            if elapsed >= pipe_deadline {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    match last_probe_err {
+                                        Some(detail) => format!(
+                                            "Windows process tree pid {pid} exit unconfirmed: {detail}"
+                                        ),
+                                        None => pipe_monitor.eof_timeout_diagnostic(
+                                            "Windows",
+                                            pid,
+                                            pipe_deadline.as_millis(),
+                                        ),
+                                    },
+                                );
+                            }
+                            let remaining = pipe_deadline.saturating_sub(elapsed);
+                            tokio::time::sleep(policy.poll_interval.min(remaining)).await;
+                        }
+                    }
                     try_reap();
                     return outcome;
                 }
@@ -1274,13 +2900,37 @@ pub mod os_adapter {
                 let mut last_probe_err = None;
                 let outcome = loop {
                     try_reap();
+                    let elapsed = start.elapsed();
                     match super::poll_windows_termination_step(
                         &mut ops,
                         pid,
                         policy,
-                        start.elapsed(),
+                        elapsed,
                         &mut last_probe_err,
                     ) {
+                        super::WindowsPollDecision::Done(
+                            super::TerminationOutcome::ConfirmedExited,
+                        ) => {
+                            if pipe_monitor.has_read_failure() {
+                                break super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("Windows", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                break super::TerminationOutcome::ConfirmedExited;
+                            }
+                            if elapsed >= confirm_timeout {
+                                break super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.eof_timeout_diagnostic(
+                                        "Windows",
+                                        pid,
+                                        confirm_timeout.as_millis(),
+                                    ),
+                                );
+                            }
+                            let remaining = confirm_timeout.saturating_sub(elapsed);
+                            tokio::time::sleep(policy.poll_interval.min(remaining)).await;
+                        }
                         super::WindowsPollDecision::Done(outcome) => break outcome,
                         super::WindowsPollDecision::ContinueAfter(dur) => {
                             tokio::time::sleep(dur).await;
@@ -1309,21 +2959,24 @@ pub mod os_adapter {
                         "Timed out invoking taskkill fallback for pid {pid}"
                     ));
                 }
-                Ok(Ok(_)) if root_exited_early => {
+                Ok(Ok(super::ProcessSignalOutcome::AlreadyExited)) => {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(format!(
+                        "Windows process pid {pid} already exited without Job Object supervision; descendant exit unconfirmed"
+                    ));
+                }
+                Ok(Ok(super::ProcessSignalOutcome::Signaled)) if root_exited_early => {
                     try_reap();
                     return super::TerminationOutcome::ExitUnconfirmed(format!(
                         "Root process pid {pid} exited before Job Object assignment; descendant exit unconfirmed"
                     ));
-                }
-                Ok(Ok(super::ProcessSignalOutcome::AlreadyExited)) => {
-                    try_reap();
-                    return super::TerminationOutcome::ConfirmedExited;
                 }
                 Ok(Ok(super::ProcessSignalOutcome::Signaled)) => {}
             }
 
             let start = tokio::time::Instant::now();
             let mut last_probe_err: Option<String> = None;
+            let mut last_observed_exited = false;
             loop {
                 try_reap();
                 match tokio::time::timeout(
@@ -1333,27 +2986,54 @@ pub mod os_adapter {
                 .await
                 {
                     Ok(Ok(false)) => {
-                        try_reap();
-                        return super::TerminationOutcome::ConfirmedExited;
+                        last_observed_exited = true;
+                        last_probe_err = None;
+                        if pipe_monitor.has_read_failure() {
+                            try_reap();
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("Windows", pid),
+                            );
+                        }
+                        if pipe_monitor.all_pipes_eof() {
+                            try_reap();
+                            return super::TerminationOutcome::ConfirmedExited;
+                        }
                     }
-                    Ok(Ok(true)) => {}
+                    Ok(Ok(true)) => {
+                        last_observed_exited = false;
+                    }
                     Ok(Err(err)) => {
+                        last_observed_exited = false;
                         last_probe_err = Some(err.to_string());
                     }
                     Err(_) => {
+                        last_observed_exited = false;
                         last_probe_err = Some("tasklist probe timed out".to_string());
                     }
                 }
                 let elapsed = start.elapsed();
                 if elapsed >= confirm_timeout {
                     try_reap();
+                    if pipe_monitor.has_read_failure() && last_observed_exited {
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("Windows", pid),
+                        );
+                    }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
                             "Windows process tree pid {pid} liveness probe failed persistently: {detail}"
                         ),
+                        None if last_observed_exited && !pipe_monitor.all_pipes_eof() => {
+                            pipe_monitor.eof_timeout_diagnostic(
+                                "Windows",
+                                pid,
+                                confirm_timeout.as_millis(),
+                            )
+                        }
                         None => format!(
-                            "Windows process tree pid {pid} remained alive after {}ms confirmation timeout",
-                            confirm_timeout.as_millis()
+                            "Windows process tree pid {pid} exit unconfirmed after {}ms confirmation timeout (pipes_eof={})",
+                            confirm_timeout.as_millis(),
+                            pipe_monitor.all_pipes_eof()
                         ),
                     });
                 }
@@ -1499,6 +3179,49 @@ pub mod os_adapter {
     const X_OK: std::ffi::c_int = 1;
     const ESRCH: i32 = 3;
     const EPERM: i32 = 1;
+    const ENOMEM: i32 = 12;
+    const CTL_KERN: std::ffi::c_int = 1;
+    const KERN_PROCARGS2: std::ffi::c_int = 49;
+    const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+
+    /// macOS `<sys/proc_info.h>` 中 `struct proc_bsdinfo` 的精确 ABI 布局（固定 136 字节，aarch64/x86_64 零偏差）
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [u8; 16],
+        pbi_name: [u8; 32],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_pid) == 12);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_comm) == 48);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_name) == 64);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_nfiles) == 96);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_nice) == 116);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_start_tvsec) == 120);
+        assert!(std::mem::offset_of!(ProcBsdInfo, pbi_start_tvusec) == 128);
+    };
 
     extern "C" {
         fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
@@ -1506,6 +3229,58 @@ pub mod os_adapter {
         fn getpgrp() -> std::ffi::c_int;
         fn getpgid(pid: std::ffi::c_int) -> std::ffi::c_int;
         fn geteuid() -> u32;
+        fn sysctl(
+            name: *mut std::ffi::c_int,
+            namelen: u32,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+        fn proc_pidinfo(
+            pid: std::ffi::c_int,
+            flavor: std::ffi::c_int,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    fn read_process_start_time(pid: u32) -> Option<super::ProcessStartTime> {
+        let raw_pid = std::ffi::c_int::try_from(pid).ok()?;
+        if raw_pid <= 0 {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+        let expected_size = std::mem::size_of::<ProcBsdInfo>() as std::ffi::c_int;
+        let rc = unsafe {
+            proc_pidinfo(
+                raw_pid,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast::<std::ffi::c_void>(),
+                expected_size,
+            )
+        };
+        if rc != expected_size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pid != pid {
+            return None;
+        }
+        Some(super::ProcessStartTime::MacOs {
+            sec: info.pbi_start_tvsec,
+            usec: info.pbi_start_tvusec,
+        })
+    }
+
+    fn current_wall_start_time() -> Option<super::ProcessStartTime> {
+        let sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some(super::ProcessStartTime::MacOs { sec, usec: 0 })
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -1608,11 +3383,88 @@ pub mod os_adapter {
         probe_raw(raw)
     }
 
-    fn snapshot_descendants_filtered(
-        root_pid: u32,
-        tree_id: &str,
+    fn probe_pid_alive_with_identity(
+        pid: u32,
+        recorded_start: super::ProcessStartTime,
+    ) -> std::io::Result<bool> {
+        let alive = probe_pid_alive(pid)?;
+        if !alive {
+            return Ok(false);
+        }
+        match read_process_start_time(pid) {
+            Some(current_start) => Ok(super::verify_process_identity_before_signal(
+                recorded_start,
+                Some(current_start),
+            )),
+            None => {
+                // 再次探活确保无非预期系统调用错误；若仍无法验证启动时间（刚退出或跨用户 PID 复用），按原进程已退出处理且绝不再发信号
+                let _ = probe_pid_alive(pid)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn macos_pid_has_tree_tokens(pid: u32, token: &super::ProcessTreeToken) -> bool {
+        if token.tree_id.is_empty() || token.nonce.is_empty() {
+            return false;
+        }
+        let Ok(raw_pid) = std::ffi::c_int::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 1 {
+            return false;
+        }
+        let mut mib = [CTL_KERN, KERN_PROCARGS2, raw_pid];
+        let mut size: usize = 0;
+        let rc = unsafe {
+            sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return false;
+        }
+        let mut buf_size = size;
+        for attempt in 0..2 {
+            let mut buf = vec![0u8; buf_size];
+            let mut actual_size = buf.len();
+            let rc2 = unsafe {
+                sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    &mut actual_size,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc2 == 0 {
+                let used = actual_size.min(buf.len());
+                buf.truncate(used);
+                return super::parse_macos_procargs2_has_tree_tokens(
+                    &buf,
+                    &token.tree_id,
+                    &token.nonce,
+                );
+            }
+            let err = std::io::Error::last_os_error();
+            if attempt == 0 && err.raw_os_error() == Some(ENOMEM) {
+                buf_size = buf_size.saturating_mul(2).max(4096);
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn snapshot_ps_tree_rows(
         timeout: std::time::Duration,
-    ) -> std::io::Result<Vec<u32>> {
+    ) -> std::io::Result<Vec<super::PsTreeRow>> {
         let tree_cmd = {
             let mut c = std::process::Command::new("/bin/ps");
             c.args(["-ax", "-o", "pid=,ppid=,pgid="])
@@ -1627,26 +3479,39 @@ pub mod os_adapter {
                 tree_out.status.code()
             )));
         }
-        let rows = super::parse_ps_tree_output(&tree_out.stdout);
+        Ok(super::parse_ps_tree_output(&tree_out.stdout))
+    }
 
-        let env_cmd = {
-            let mut c = std::process::Command::new("/bin/ps");
-            c.args(["eww", "-ax", "-o", "pid=,command="])
-                .env("LC_ALL", "C")
-                .env("LANG", "C");
-            c
+    fn snapshot_descendants_with_identity(
+        root_pid: u32,
+        root_start_bound: Option<super::ProcessStartTime>,
+        token: &super::ProcessTreeToken,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Vec<(u32, super::ProcessStartTime)>> {
+        let Some(root_start) = root_start_bound else {
+            return Ok(Vec::new());
         };
-        let env_out = super::run_command_output_bounded(env_cmd, timeout)?;
-        if !env_out.status.success() {
-            return Err(std::io::Error::other(format!(
-                "ps eww failed with {:?}",
-                env_out.status.code()
-            )));
-        }
-        let env_pids = super::parse_ps_env_token_pids(&env_out.stdout, tree_id);
-
+        let rows = snapshot_ps_tree_rows(timeout)?;
         let self_pid = std::process::id();
         let own_pgid = current_pgrp();
+        let mut env_pids = Vec::new();
+        if !token.tree_id.is_empty() && !token.nonce.is_empty() {
+            for &row in &rows {
+                if row.pid <= 1 || row.pid == self_pid || own_pgid == Some(row.pgid) {
+                    continue;
+                }
+                let Some(cand_start) = read_process_start_time(row.pid) else {
+                    continue;
+                };
+                if !cand_start.is_not_older_than_root(root_start) {
+                    continue;
+                }
+                if macos_pid_has_tree_tokens(row.pid, token) {
+                    env_pids.push(row.pid);
+                }
+            }
+        }
+
         let candidates =
             super::compute_posix_descendants(&rows, &env_pids, root_pid, self_pid, own_pgid);
         let mut filtered = Vec::with_capacity(candidates.len());
@@ -1654,28 +3519,172 @@ pub mod os_adapter {
             if pid <= 1 || pid == self_pid {
                 continue;
             }
-            if let Some(pg) = getpgid_checked(pid) {
-                if own_pgid == Some(pg) {
-                    continue;
-                }
-                filtered.push(pid);
+            let Some(pg) = getpgid_checked(pid) else {
+                continue;
+            };
+            if own_pgid == Some(pg) {
+                continue;
             }
+            let Some(start_time) = read_process_start_time(pid) else {
+                continue;
+            };
+            if !start_time.is_not_older_than_root(root_start) {
+                continue;
+            }
+            filtered.push((pid, start_time));
         }
         Ok(filtered)
     }
 
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedStdChild {
+        child: std::process::Child,
+        stdout: Option<std::fs::File>,
+        stderr: Option<std::fs::File>,
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_std(
+        mut cmd: std::process::Command,
+        token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedStdChild, OsProcessTreeState)> {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut state = OsProcessTreeState::new(token);
+        state.attach_pid(child.id());
+        let stdout = child
+            .stdout
+            .take()
+            .map(|s| std::fs::File::from(std::os::unix::io::OwnedFd::from(s)));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|s| std::fs::File::from(std::os::unix::io::OwnedFd::from(s)));
+        Ok((
+            OsSupervisedStdChild {
+                child,
+                stdout,
+                stderr,
+            },
+            state,
+        ))
+    }
+
+    #[allow(dead_code)]
+    impl OsSupervisedStdChild {
+        pub(crate) fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        pub(crate) fn take_stdout(&mut self) -> Option<std::fs::File> {
+            self.stdout.take()
+        }
+
+        pub(crate) fn take_stderr(&mut self) -> Option<std::fs::File> {
+            self.stderr.take()
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child.try_wait()
+        }
+
+        pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+            self.child.kill()
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedAsyncChild {
+        child: tokio::process::Child,
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_async(
+        cmd: std::process::Command,
+        token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        tokio_cmd
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = tokio_cmd.spawn()?;
+        let mut state = OsProcessTreeState::new(token);
+        if let Some(pid) = child.id() {
+            state.attach_pid(pid);
+        }
+        Ok((OsSupervisedAsyncChild { child }, state))
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    impl OsSupervisedAsyncChild {
+        pub(crate) fn id(&self) -> Option<u32> {
+            self.child.id()
+        }
+
+        pub(crate) fn spawn_stdout_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let stream = self.child.stdout.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_into(
+                stream,
+                sink,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stderr_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let stream = self.child.stderr.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_into(
+                stream,
+                sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            )))
+        }
+
+        pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.child.wait().await
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child.try_wait()
+        }
+
+        pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
+            self.child.start_kill()
+        }
+    }
+
     pub(crate) struct OsProcessTreeState {
         root_pid: Option<u32>,
-        tree_id: String,
-        tracked_pids: std::collections::BTreeSet<u32>,
+        root_start_time: Option<super::ProcessStartTime>,
+        fallback_root_start_time: Option<super::ProcessStartTime>,
+        token: super::ProcessTreeToken,
+        tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
 
     impl OsProcessTreeState {
-        pub(crate) fn new(tree_id: String) -> Self {
+        pub(crate) fn new(token: super::ProcessTreeToken) -> Self {
             Self {
                 root_pid: None,
-                tree_id,
-                tracked_pids: std::collections::BTreeSet::new(),
+                root_start_time: None,
+                fallback_root_start_time: current_wall_start_time(),
+                token,
+                tracked_pids: std::collections::BTreeMap::new(),
             }
         }
 
@@ -1685,13 +3694,24 @@ pub mod os_adapter {
 
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
+            self.root_start_time = read_process_start_time(pid);
+        }
+
+        fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
+            self.root_start_time.or(self.fallback_root_start_time)
         }
 
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return Ok(Vec::new());
             };
-            snapshot_descendants_filtered(pid, &self.tree_id, std::time::Duration::from_millis(200))
+            snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                std::time::Duration::from_millis(200),
+            )
+            .map(|items| items.into_iter().map(|(desc, _)| desc).collect())
         }
 
         fn signal_tree(&mut self, root_pid: u32, sig: std::ffi::c_int) -> std::io::Result<()> {
@@ -1699,39 +3719,50 @@ pub mod os_adapter {
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            if root_pid > 1 && root_pid != self_pid && own_pgid != Some(root_pid) {
+            let current_root_start = read_process_start_time(root_pid);
+            if super::should_signal_root_pgid(
+                root_pid,
+                root_pid,
+                self_pid,
+                own_pgid,
+                self.root_start_time,
+                current_root_start,
+            ) {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
                     first_err = Some(err);
                 }
             }
 
-            let pids: Vec<u32> = self.tracked_pids.iter().copied().collect();
-            for desc in pids {
+            // 脱组后代严禁发送进程组信号；仅对经 (pid, start_time) 严格复核的单个 PID 发信号
+            let targets: Vec<(u32, super::ProcessStartTime)> =
+                self.tracked_pids.iter().map(|(&p, &s)| (p, s)).collect();
+            let mut stale_pids = Vec::new();
+            for (desc, recorded_start) in targets {
                 if desc <= 1 || desc == self_pid {
+                    stale_pids.push(desc);
                     continue;
                 }
                 let Some(pgid) = getpgid_checked(desc) else {
+                    stale_pids.push(desc);
                     continue;
                 };
                 if own_pgid == Some(pgid) {
+                    stale_pids.push(desc);
                     continue;
                 }
-                if pgid > 1
-                    && pgid != self_pid
-                    && own_pgid != Some(pgid)
-                    && (pgid == desc || self.tracked_pids.contains(&pgid))
-                {
-                    if let Err(err) = send_signal_pgid(pgid, sig) {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
+                let current_start = read_process_start_time(desc);
+                if !super::verify_process_identity_before_signal(recorded_start, current_start) {
+                    stale_pids.push(desc);
+                    continue;
                 }
                 if let Err(err) = send_signal_pid(desc, sig) {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
                 }
+            }
+            for stale in stale_pids {
+                self.tracked_pids.remove(&stale);
             }
 
             match first_err {
@@ -1745,23 +3776,35 @@ pub mod os_adapter {
             root_pid: u32,
             last_probe_err: &mut Option<String>,
         ) -> bool {
-            let pgid_alive = match probe_pgid_alive(root_pid) {
-                Ok(alive) => alive,
-                Err(err) => {
-                    *last_probe_err = Some(err.to_string());
-                    true
+            let current_root_start = read_process_start_time(root_pid);
+            let pgid_alive = if !super::should_signal_root_pgid(
+                root_pid,
+                root_pid,
+                std::process::id(),
+                current_pgrp(),
+                self.root_start_time,
+                current_root_start,
+            ) {
+                false
+            } else {
+                match probe_pgid_alive(root_pid) {
+                    Ok(alive) => alive,
+                    Err(err) => {
+                        *last_probe_err = Some(err.to_string());
+                        true
+                    }
                 }
             };
-            let mut still_alive = std::collections::BTreeSet::new();
-            for &desc in &self.tracked_pids {
-                match probe_pid_alive(desc) {
+            let mut still_alive = std::collections::BTreeMap::new();
+            for (&desc, &recorded_start) in &self.tracked_pids {
+                match probe_pid_alive_with_identity(desc, recorded_start) {
                     Ok(true) => {
-                        still_alive.insert(desc);
+                        still_alive.insert(desc, recorded_start);
                     }
                     Ok(false) => {}
                     Err(err) => {
                         *last_probe_err = Some(err.to_string());
-                        still_alive.insert(desc);
+                        still_alive.insert(desc, recorded_start);
                     }
                 }
             }
@@ -1774,20 +3817,32 @@ pub mod os_adapter {
             _root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(descendants) => {
-                    for d in descendants {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in descendants {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -1796,9 +3851,80 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            if self.check_all_targets_exited(pid, &mut probe_err) && scan_err.is_none() {
-                try_reap();
-                return super::TerminationOutcome::ConfirmedExited;
+            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            if scan_err.is_none() {
+                scan_err = probe_err;
+            }
+
+            if initial_exited && scan_err.is_none() {
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                if pipe_monitor.all_pipes_eof() {
+                    try_reap();
+                    return super::TerminationOutcome::ConfirmedExited;
+                }
+                let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
+                let pipe_start = std::time::Instant::now();
+                loop {
+                    try_reap();
+                    if pipe_monitor.has_read_failure() {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                        );
+                    }
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
+                        Ok(more) if more.is_empty() => {
+                            let mut fast_probe_err = None;
+                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
+                                if pipe_monitor.has_read_failure() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ExitUnconfirmed(
+                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                    );
+                                }
+                                if pipe_monitor.all_pipes_eof() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ConfirmedExited;
+                                }
+                            } else {
+                                scan_err = fast_probe_err;
+                                break;
+                            }
+                        }
+                        Ok(more) => {
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            scan_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                    let elapsed = pipe_start.elapsed();
+                    if elapsed >= pipe_deadline {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.eof_timeout_diagnostic(
+                                "POSIX",
+                                pid,
+                                pipe_deadline.as_millis(),
+                            ),
+                        );
+                    }
+                    std::thread::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)));
+                }
             }
 
             let term_err = self.signal_tree(pid, SIGTERM).err();
@@ -1808,20 +3934,37 @@ pub mod os_adapter {
                 try_reap();
                 let mut loop_err = None;
                 if self.check_all_targets_exited(pid, &mut loop_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            scan_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            scan_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                         }
                         Err(err) => {
                             scan_err = Some(err.to_string());
                         }
                     }
+                } else if loop_err.is_some() {
+                    scan_err = loop_err;
                 }
                 let elapsed = grace_start.elapsed();
                 if elapsed >= grace {
@@ -1830,10 +3973,15 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(more) => {
-                    for d in more {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in more {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -1857,15 +4005,31 @@ pub mod os_adapter {
             loop {
                 try_reap();
                 let mut iter_probe_err = None;
-                if self.check_all_targets_exited(pid, &mut iter_probe_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                if targets_exited {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            last_probe_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            last_probe_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                             if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
                                 try_reap();
@@ -1885,16 +4049,34 @@ pub mod os_adapter {
                 let elapsed = confirm_start.elapsed();
                 if elapsed >= confirm_timeout {
                     try_reap();
+                    if targets_exited && last_probe_err.is_none() {
+                        if pipe_monitor.has_read_failure() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                            );
+                        }
+                        if !pipe_monitor.all_pipes_eof() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.eof_timeout_diagnostic(
+                                    "POSIX",
+                                    pid,
+                                    confirm_timeout.as_millis(),
+                                ),
+                            );
+                        }
+                    }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
                             "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
                             confirm_timeout.as_millis()
                         ),
-                        None => format!(
-                            "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={:?})",
-                            confirm_timeout.as_millis(),
-                            self.tracked_pids
-                        ),
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
                     });
                 }
                 std::thread::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)));
@@ -1907,20 +4089,32 @@ pub mod os_adapter {
             _root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(descendants) => {
-                    for d in descendants {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in descendants {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -1929,9 +4123,81 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            if self.check_all_targets_exited(pid, &mut probe_err) && scan_err.is_none() {
-                try_reap();
-                return super::TerminationOutcome::ConfirmedExited;
+            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            if scan_err.is_none() {
+                scan_err = probe_err;
+            }
+
+            if initial_exited && scan_err.is_none() {
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                if pipe_monitor.all_pipes_eof() {
+                    try_reap();
+                    return super::TerminationOutcome::ConfirmedExited;
+                }
+                let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
+                let pipe_start = tokio::time::Instant::now();
+                loop {
+                    try_reap();
+                    if pipe_monitor.has_read_failure() {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                        );
+                    }
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
+                        Ok(more) if more.is_empty() => {
+                            let mut fast_probe_err = None;
+                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
+                                if pipe_monitor.has_read_failure() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ExitUnconfirmed(
+                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                    );
+                                }
+                                if pipe_monitor.all_pipes_eof() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ConfirmedExited;
+                                }
+                            } else {
+                                scan_err = fast_probe_err;
+                                break;
+                            }
+                        }
+                        Ok(more) => {
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            scan_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                    let elapsed = pipe_start.elapsed();
+                    if elapsed >= pipe_deadline {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.eof_timeout_diagnostic(
+                                "POSIX",
+                                pid,
+                                pipe_deadline.as_millis(),
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)))
+                        .await;
+                }
             }
 
             let term_err = self.signal_tree(pid, SIGTERM).err();
@@ -1941,20 +4207,37 @@ pub mod os_adapter {
                 try_reap();
                 let mut loop_err = None;
                 if self.check_all_targets_exited(pid, &mut loop_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            scan_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            scan_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                         }
                         Err(err) => {
                             scan_err = Some(err.to_string());
                         }
                     }
+                } else if loop_err.is_some() {
+                    scan_err = loop_err;
                 }
                 let elapsed = grace_start.elapsed();
                 if elapsed >= grace {
@@ -1963,10 +4246,15 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(more) => {
-                    for d in more {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in more {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -1990,15 +4278,31 @@ pub mod os_adapter {
             loop {
                 try_reap();
                 let mut iter_probe_err = None;
-                if self.check_all_targets_exited(pid, &mut iter_probe_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                if targets_exited {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            last_probe_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            last_probe_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                             if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
                                 try_reap();
@@ -2018,16 +4322,34 @@ pub mod os_adapter {
                 let elapsed = confirm_start.elapsed();
                 if elapsed >= confirm_timeout {
                     try_reap();
+                    if targets_exited && last_probe_err.is_none() {
+                        if pipe_monitor.has_read_failure() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                            );
+                        }
+                        if !pipe_monitor.all_pipes_eof() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.eof_timeout_diagnostic(
+                                    "POSIX",
+                                    pid,
+                                    confirm_timeout.as_millis(),
+                                ),
+                            );
+                        }
+                    }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
                             "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
                             confirm_timeout.as_millis()
                         ),
-                        None => format!(
-                            "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={:?})",
-                            confirm_timeout.as_millis(),
-                            self.tracked_pids
-                        ),
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
                     });
                 }
                 tokio::time::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)))
@@ -2041,13 +4363,26 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            if pid != self_pid && own_pgid != Some(pid) {
+            let current_root_start = read_process_start_time(pid);
+            if super::should_signal_root_pgid(
+                pid,
+                pid,
+                self_pid,
+                own_pgid,
+                self.root_start_time,
+                current_root_start,
+            ) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
             let scan_timeout = std::time::Duration::from_millis(120);
-            if let Ok(more) = snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
-                for d in more {
-                    self.tracked_pids.insert(d);
+            if let Ok(more) = snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
+                for (d, ts) in more {
+                    self.tracked_pids.insert(d, ts);
                 }
             }
             let _ = self.signal_tree(pid, SIGKILL);
@@ -2263,29 +4598,70 @@ pub mod os_adapter {
         probe_raw(raw)
     }
 
-    fn scan_proc_environ_pids(rows: &[super::PsTreeRow], tree_id: &str) -> Vec<u32> {
-        let needle = format!("TURRET_PROCESS_TREE_ID={tree_id}");
-        let needle_bytes = needle.as_bytes();
+    fn read_process_start_time(pid: u32) -> Option<super::ProcessStartTime> {
+        if pid == 0 {
+            return None;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let starttime = super::parse_linux_proc_stat_starttime(&stat)?;
+        Some(super::ProcessStartTime::LinuxJiffies(starttime))
+    }
+
+    fn probe_pid_alive_with_identity(
+        pid: u32,
+        recorded_start: super::ProcessStartTime,
+    ) -> std::io::Result<bool> {
+        let alive = probe_pid_alive(pid)?;
+        if !alive {
+            return Ok(false);
+        }
+        match read_process_start_time(pid) {
+            Some(current_start) => Ok(super::verify_process_identity_before_signal(
+                recorded_start,
+                Some(current_start),
+            )),
+            None => {
+                // 再次探活确保无非预期系统调用错误；若仍无法验证启动时间（刚退出或跨用户 PID 复用），按原进程已退出处理且绝不再发信号
+                let _ = probe_pid_alive(pid)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn scan_proc_environ_pids(
+        rows: &[super::PsTreeRow],
+        root_start: super::ProcessStartTime,
+        token: &super::ProcessTreeToken,
+        self_pid: u32,
+        own_pgid: Option<u32>,
+    ) -> Vec<u32> {
+        if token.tree_id.is_empty() || token.nonce.is_empty() {
+            return Vec::new();
+        }
         let mut matched = Vec::new();
-        for row in rows {
+        for &row in rows {
+            if row.pid <= 1 || row.pid == self_pid || own_pgid == Some(row.pgid) {
+                continue;
+            }
+            let Some(cand_start) = read_process_start_time(row.pid) else {
+                continue;
+            };
+            if !cand_start.is_not_older_than_root(root_start) {
+                continue;
+            }
             let Ok(env_bytes) = std::fs::read(format!("/proc/{}/environ", row.pid)) else {
                 continue;
             };
-            if env_bytes
-                .split(|&b| b == 0)
-                .any(|entry| entry == needle_bytes)
-            {
+            if super::parse_proc_environ_has_tree_tokens(&env_bytes, &token.tree_id, &token.nonce) {
                 matched.push(row.pid);
             }
         }
         matched
     }
 
-    fn snapshot_descendants_filtered(
-        root_pid: u32,
-        tree_id: &str,
+    fn snapshot_ps_tree_rows(
         timeout: std::time::Duration,
-    ) -> std::io::Result<Vec<u32>> {
+    ) -> std::io::Result<Vec<super::PsTreeRow>> {
         let tree_cmd = {
             let mut c = std::process::Command::new("ps");
             c.args(["-ax", "-o", "pid=,ppid=,pgid="])
@@ -2300,27 +4676,23 @@ pub mod os_adapter {
                 tree_out.status.code()
             )));
         }
-        let rows = super::parse_ps_tree_output(&tree_out.stdout);
+        Ok(super::parse_ps_tree_output(&tree_out.stdout))
+    }
 
-        let env_cmd = {
-            let mut c = std::process::Command::new("ps");
-            c.args(["eww", "-ax", "-o", "pid=,command="])
-                .env("LC_ALL", "C")
-                .env("LANG", "C");
-            c
+    fn snapshot_descendants_with_identity(
+        root_pid: u32,
+        root_start_bound: Option<super::ProcessStartTime>,
+        token: &super::ProcessTreeToken,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Vec<(u32, super::ProcessStartTime)>> {
+        let Some(root_start) = root_start_bound else {
+            return Ok(Vec::new());
         };
-        let mut env_pids = match super::run_command_output_bounded(env_cmd, timeout) {
-            Ok(env_out) if env_out.status.success() => {
-                super::parse_ps_env_token_pids(&env_out.stdout, tree_id)
-            }
-            _ => Vec::new(),
-        };
-        if env_pids.is_empty() && !tree_id.is_empty() {
-            env_pids = scan_proc_environ_pids(&rows, tree_id);
-        }
-
+        let rows = snapshot_ps_tree_rows(timeout)?;
         let self_pid = std::process::id();
         let own_pgid = current_pgrp();
+        let env_pids = scan_proc_environ_pids(&rows, root_start, token, self_pid, own_pgid);
+
         let candidates =
             super::compute_posix_descendants(&rows, &env_pids, root_pid, self_pid, own_pgid);
         let mut filtered = Vec::with_capacity(candidates.len());
@@ -2328,28 +4700,172 @@ pub mod os_adapter {
             if pid <= 1 || pid == self_pid {
                 continue;
             }
-            if let Some(pg) = getpgid_checked(pid) {
-                if own_pgid == Some(pg) {
-                    continue;
-                }
-                filtered.push(pid);
+            let Some(pg) = getpgid_checked(pid) else {
+                continue;
+            };
+            if own_pgid == Some(pg) {
+                continue;
             }
+            let Some(start_time) = read_process_start_time(pid) else {
+                continue;
+            };
+            if !start_time.is_not_older_than_root(root_start) {
+                continue;
+            }
+            filtered.push((pid, start_time));
         }
         Ok(filtered)
     }
 
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedStdChild {
+        child: std::process::Child,
+        stdout: Option<std::fs::File>,
+        stderr: Option<std::fs::File>,
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_std(
+        mut cmd: std::process::Command,
+        token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedStdChild, OsProcessTreeState)> {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut state = OsProcessTreeState::new(token);
+        state.attach_pid(child.id());
+        let stdout = child
+            .stdout
+            .take()
+            .map(|s| std::fs::File::from(std::os::unix::io::OwnedFd::from(s)));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|s| std::fs::File::from(std::os::unix::io::OwnedFd::from(s)));
+        Ok((
+            OsSupervisedStdChild {
+                child,
+                stdout,
+                stderr,
+            },
+            state,
+        ))
+    }
+
+    #[allow(dead_code)]
+    impl OsSupervisedStdChild {
+        pub(crate) fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        pub(crate) fn take_stdout(&mut self) -> Option<std::fs::File> {
+            self.stdout.take()
+        }
+
+        pub(crate) fn take_stderr(&mut self) -> Option<std::fs::File> {
+            self.stderr.take()
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child.try_wait()
+        }
+
+        pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+            self.child.kill()
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) struct OsSupervisedAsyncChild {
+        child: tokio::process::Child,
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_supervised_async(
+        cmd: std::process::Command,
+        token: super::ProcessTreeToken,
+    ) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        tokio_cmd
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = tokio_cmd.spawn()?;
+        let mut state = OsProcessTreeState::new(token);
+        if let Some(pid) = child.id() {
+            state.attach_pid(pid);
+        }
+        Ok((OsSupervisedAsyncChild { child }, state))
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
+    impl OsSupervisedAsyncChild {
+        pub(crate) fn id(&self) -> Option<u32> {
+            self.child.id()
+        }
+
+        pub(crate) fn spawn_stdout_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let stream = self.child.stdout.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_into(
+                stream,
+                sink,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stderr_reader(
+            &mut self,
+            sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+            let stream = self.child.stderr.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_into(
+                stream,
+                sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            )))
+        }
+
+        pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.child.wait().await
+        }
+
+        pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.child.try_wait()
+        }
+
+        pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
+            self.child.start_kill()
+        }
+    }
+
     pub(crate) struct OsProcessTreeState {
         root_pid: Option<u32>,
-        tree_id: String,
-        tracked_pids: std::collections::BTreeSet<u32>,
+        root_start_time: Option<super::ProcessStartTime>,
+        fallback_root_start_time: Option<super::ProcessStartTime>,
+        token: super::ProcessTreeToken,
+        tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
 
     impl OsProcessTreeState {
-        pub(crate) fn new(tree_id: String) -> Self {
+        pub(crate) fn new(token: super::ProcessTreeToken) -> Self {
             Self {
                 root_pid: None,
-                tree_id,
-                tracked_pids: std::collections::BTreeSet::new(),
+                root_start_time: None,
+                fallback_root_start_time: read_process_start_time(std::process::id()),
+                token,
+                tracked_pids: std::collections::BTreeMap::new(),
             }
         }
 
@@ -2359,13 +4875,24 @@ pub mod os_adapter {
 
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
+            self.root_start_time = read_process_start_time(pid);
+        }
+
+        fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
+            self.root_start_time.or(self.fallback_root_start_time)
         }
 
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return Ok(Vec::new());
             };
-            snapshot_descendants_filtered(pid, &self.tree_id, std::time::Duration::from_millis(200))
+            snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                std::time::Duration::from_millis(200),
+            )
+            .map(|items| items.into_iter().map(|(desc, _)| desc).collect())
         }
 
         fn signal_tree(&mut self, root_pid: u32, sig: std::ffi::c_int) -> std::io::Result<()> {
@@ -2373,39 +4900,50 @@ pub mod os_adapter {
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            if root_pid > 1 && root_pid != self_pid && own_pgid != Some(root_pid) {
+            let current_root_start = read_process_start_time(root_pid);
+            if super::should_signal_root_pgid(
+                root_pid,
+                root_pid,
+                self_pid,
+                own_pgid,
+                self.root_start_time,
+                current_root_start,
+            ) {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
                     first_err = Some(err);
                 }
             }
 
-            let pids: Vec<u32> = self.tracked_pids.iter().copied().collect();
-            for desc in pids {
+            // 脱组后代严禁发送进程组信号；仅对经 (pid, start_time) 严格复核的单个 PID 发信号
+            let targets: Vec<(u32, super::ProcessStartTime)> =
+                self.tracked_pids.iter().map(|(&p, &s)| (p, s)).collect();
+            let mut stale_pids = Vec::new();
+            for (desc, recorded_start) in targets {
                 if desc <= 1 || desc == self_pid {
+                    stale_pids.push(desc);
                     continue;
                 }
                 let Some(pgid) = getpgid_checked(desc) else {
+                    stale_pids.push(desc);
                     continue;
                 };
                 if own_pgid == Some(pgid) {
+                    stale_pids.push(desc);
                     continue;
                 }
-                if pgid > 1
-                    && pgid != self_pid
-                    && own_pgid != Some(pgid)
-                    && (pgid == desc || self.tracked_pids.contains(&pgid))
-                {
-                    if let Err(err) = send_signal_pgid(pgid, sig) {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
+                let current_start = read_process_start_time(desc);
+                if !super::verify_process_identity_before_signal(recorded_start, current_start) {
+                    stale_pids.push(desc);
+                    continue;
                 }
                 if let Err(err) = send_signal_pid(desc, sig) {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
                 }
+            }
+            for stale in stale_pids {
+                self.tracked_pids.remove(&stale);
             }
 
             match first_err {
@@ -2419,23 +4957,35 @@ pub mod os_adapter {
             root_pid: u32,
             last_probe_err: &mut Option<String>,
         ) -> bool {
-            let pgid_alive = match probe_pgid_alive(root_pid) {
-                Ok(alive) => alive,
-                Err(err) => {
-                    *last_probe_err = Some(err.to_string());
-                    true
+            let current_root_start = read_process_start_time(root_pid);
+            let pgid_alive = if !super::should_signal_root_pgid(
+                root_pid,
+                root_pid,
+                std::process::id(),
+                current_pgrp(),
+                self.root_start_time,
+                current_root_start,
+            ) {
+                false
+            } else {
+                match probe_pgid_alive(root_pid) {
+                    Ok(alive) => alive,
+                    Err(err) => {
+                        *last_probe_err = Some(err.to_string());
+                        true
+                    }
                 }
             };
-            let mut still_alive = std::collections::BTreeSet::new();
-            for &desc in &self.tracked_pids {
-                match probe_pid_alive(desc) {
+            let mut still_alive = std::collections::BTreeMap::new();
+            for (&desc, &recorded_start) in &self.tracked_pids {
+                match probe_pid_alive_with_identity(desc, recorded_start) {
                     Ok(true) => {
-                        still_alive.insert(desc);
+                        still_alive.insert(desc, recorded_start);
                     }
                     Ok(false) => {}
                     Err(err) => {
                         *last_probe_err = Some(err.to_string());
-                        still_alive.insert(desc);
+                        still_alive.insert(desc, recorded_start);
                     }
                 }
             }
@@ -2448,20 +4998,32 @@ pub mod os_adapter {
             _root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(descendants) => {
-                    for d in descendants {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in descendants {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -2470,9 +5032,80 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            if self.check_all_targets_exited(pid, &mut probe_err) && scan_err.is_none() {
-                try_reap();
-                return super::TerminationOutcome::ConfirmedExited;
+            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            if scan_err.is_none() {
+                scan_err = probe_err;
+            }
+
+            if initial_exited && scan_err.is_none() {
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                if pipe_monitor.all_pipes_eof() {
+                    try_reap();
+                    return super::TerminationOutcome::ConfirmedExited;
+                }
+                let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
+                let pipe_start = std::time::Instant::now();
+                loop {
+                    try_reap();
+                    if pipe_monitor.has_read_failure() {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                        );
+                    }
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
+                        Ok(more) if more.is_empty() => {
+                            let mut fast_probe_err = None;
+                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
+                                if pipe_monitor.has_read_failure() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ExitUnconfirmed(
+                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                    );
+                                }
+                                if pipe_monitor.all_pipes_eof() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ConfirmedExited;
+                                }
+                            } else {
+                                scan_err = fast_probe_err;
+                                break;
+                            }
+                        }
+                        Ok(more) => {
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            scan_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                    let elapsed = pipe_start.elapsed();
+                    if elapsed >= pipe_deadline {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.eof_timeout_diagnostic(
+                                "POSIX",
+                                pid,
+                                pipe_deadline.as_millis(),
+                            ),
+                        );
+                    }
+                    std::thread::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)));
+                }
             }
 
             let term_err = self.signal_tree(pid, SIGTERM).err();
@@ -2482,20 +5115,37 @@ pub mod os_adapter {
                 try_reap();
                 let mut loop_err = None;
                 if self.check_all_targets_exited(pid, &mut loop_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            scan_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            scan_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                         }
                         Err(err) => {
                             scan_err = Some(err.to_string());
                         }
                     }
+                } else if loop_err.is_some() {
+                    scan_err = loop_err;
                 }
                 let elapsed = grace_start.elapsed();
                 if elapsed >= grace {
@@ -2504,10 +5154,15 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(more) => {
-                    for d in more {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in more {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -2531,15 +5186,31 @@ pub mod os_adapter {
             loop {
                 try_reap();
                 let mut iter_probe_err = None;
-                if self.check_all_targets_exited(pid, &mut iter_probe_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                if targets_exited {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            last_probe_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            last_probe_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                             if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
                                 try_reap();
@@ -2559,16 +5230,34 @@ pub mod os_adapter {
                 let elapsed = confirm_start.elapsed();
                 if elapsed >= confirm_timeout {
                     try_reap();
+                    if targets_exited && last_probe_err.is_none() {
+                        if pipe_monitor.has_read_failure() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                            );
+                        }
+                        if !pipe_monitor.all_pipes_eof() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.eof_timeout_diagnostic(
+                                    "POSIX",
+                                    pid,
+                                    confirm_timeout.as_millis(),
+                                ),
+                            );
+                        }
+                    }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
                             "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
                             confirm_timeout.as_millis()
                         ),
-                        None => format!(
-                            "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={:?})",
-                            confirm_timeout.as_millis(),
-                            self.tracked_pids
-                        ),
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
                     });
                 }
                 std::thread::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)));
@@ -2581,20 +5270,32 @@ pub mod os_adapter {
             _root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
-                return super::TerminationOutcome::ConfirmedExited;
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
             };
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(descendants) => {
-                    for d in descendants {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in descendants {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -2603,9 +5304,81 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            if self.check_all_targets_exited(pid, &mut probe_err) && scan_err.is_none() {
-                try_reap();
-                return super::TerminationOutcome::ConfirmedExited;
+            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            if scan_err.is_none() {
+                scan_err = probe_err;
+            }
+
+            if initial_exited && scan_err.is_none() {
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                if pipe_monitor.all_pipes_eof() {
+                    try_reap();
+                    return super::TerminationOutcome::ConfirmedExited;
+                }
+                let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
+                let pipe_start = tokio::time::Instant::now();
+                loop {
+                    try_reap();
+                    if pipe_monitor.has_read_failure() {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                        );
+                    }
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
+                        Ok(more) if more.is_empty() => {
+                            let mut fast_probe_err = None;
+                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
+                                if pipe_monitor.has_read_failure() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ExitUnconfirmed(
+                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                    );
+                                }
+                                if pipe_monitor.all_pipes_eof() {
+                                    try_reap();
+                                    return super::TerminationOutcome::ConfirmedExited;
+                                }
+                            } else {
+                                scan_err = fast_probe_err;
+                                break;
+                            }
+                        }
+                        Ok(more) => {
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            scan_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                    let elapsed = pipe_start.elapsed();
+                    if elapsed >= pipe_deadline {
+                        try_reap();
+                        return super::TerminationOutcome::ExitUnconfirmed(
+                            pipe_monitor.eof_timeout_diagnostic(
+                                "POSIX",
+                                pid,
+                                pipe_deadline.as_millis(),
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)))
+                        .await;
+                }
             }
 
             let term_err = self.signal_tree(pid, SIGTERM).err();
@@ -2615,20 +5388,37 @@ pub mod os_adapter {
                 try_reap();
                 let mut loop_err = None;
                 if self.check_all_targets_exited(pid, &mut loop_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            scan_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            scan_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                         }
                         Err(err) => {
                             scan_err = Some(err.to_string());
                         }
                     }
+                } else if loop_err.is_some() {
+                    scan_err = loop_err;
                 }
                 let elapsed = grace_start.elapsed();
                 if elapsed >= grace {
@@ -2637,10 +5427,15 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
-            match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+            match snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
                 Ok(more) => {
-                    for d in more {
-                        self.tracked_pids.insert(d);
+                    for (d, ts) in more {
+                        self.tracked_pids.insert(d, ts);
                     }
                 }
                 Err(err) => {
@@ -2664,15 +5459,31 @@ pub mod os_adapter {
             loop {
                 try_reap();
                 let mut iter_probe_err = None;
-                if self.check_all_targets_exited(pid, &mut iter_probe_err) {
-                    match snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
+                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                if targets_exited {
+                    match snapshot_descendants_with_identity(
+                        pid,
+                        self.effective_root_start_bound(),
+                        &self.token,
+                        scan_timeout,
+                    ) {
                         Ok(more) if more.is_empty() => {
-                            try_reap();
-                            return super::TerminationOutcome::ConfirmedExited;
+                            last_probe_err = None;
+                            if pipe_monitor.has_read_failure() {
+                                try_reap();
+                                return super::TerminationOutcome::ExitUnconfirmed(
+                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                                );
+                            }
+                            if pipe_monitor.all_pipes_eof() {
+                                try_reap();
+                                return super::TerminationOutcome::ConfirmedExited;
+                            }
                         }
                         Ok(more) => {
-                            for d in more {
-                                self.tracked_pids.insert(d);
+                            last_probe_err = None;
+                            for (d, ts) in more {
+                                self.tracked_pids.insert(d, ts);
                             }
                             if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
                                 try_reap();
@@ -2692,16 +5503,34 @@ pub mod os_adapter {
                 let elapsed = confirm_start.elapsed();
                 if elapsed >= confirm_timeout {
                     try_reap();
+                    if targets_exited && last_probe_err.is_none() {
+                        if pipe_monitor.has_read_failure() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                            );
+                        }
+                        if !pipe_monitor.all_pipes_eof() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                pipe_monitor.eof_timeout_diagnostic(
+                                    "POSIX",
+                                    pid,
+                                    confirm_timeout.as_millis(),
+                                ),
+                            );
+                        }
+                    }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
                             "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
                             confirm_timeout.as_millis()
                         ),
-                        None => format!(
-                            "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={:?})",
-                            confirm_timeout.as_millis(),
-                            self.tracked_pids
-                        ),
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live processes after {}ms SIGKILL confirmation timeout (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
                     });
                 }
                 tokio::time::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)))
@@ -2715,13 +5544,26 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            if pid != self_pid && own_pgid != Some(pid) {
+            let current_root_start = read_process_start_time(pid);
+            if super::should_signal_root_pgid(
+                pid,
+                pid,
+                self_pid,
+                own_pgid,
+                self.root_start_time,
+                current_root_start,
+            ) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
             let scan_timeout = std::time::Duration::from_millis(120);
-            if let Ok(more) = snapshot_descendants_filtered(pid, &self.tree_id, scan_timeout) {
-                for d in more {
-                    self.tracked_pids.insert(d);
+            if let Ok(more) = snapshot_descendants_with_identity(
+                pid,
+                self.effective_root_start_bound(),
+                &self.token,
+                scan_timeout,
+            ) {
+                for (d, ts) in more {
+                    self.tracked_pids.insert(d, ts);
                 }
             }
             let _ = self.signal_tree(pid, SIGKILL);
@@ -2944,23 +5786,35 @@ pub fn build_std_command_os(spec: &OsCommandSpec) -> std::process::Command {
 /// 跨平台子进程树监管句柄（POSIX 联合管控 PGID 与脱离进程组的后代，Windows 绑定 Job Object）
 pub struct ProcessTreeHandle {
     inner: os_adapter::OsProcessTreeState,
+    pipe_monitor: PipeEofMonitor,
 }
 
 impl ProcessTreeHandle {
-    /// 为待启动命令注入进程树追踪标识并准备独立进程组
+    /// 为待启动命令注入高熵双因子进程树追踪令牌并准备独立进程组
     pub fn prepare(cmd: &mut std::process::Command) -> Self {
-        let seq = PROCESS_TREE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tree_id = format!("{}-{seq}", std::process::id());
-        cmd.env("TURRET_PROCESS_TREE_ID", &tree_id);
+        let token = next_process_tree_token();
+        cmd.env(PROCESS_TREE_ID_ENV, &token.tree_id);
+        cmd.env(PROCESS_TREE_NONCE_ENV, &token.nonce);
         prepare_process_group(cmd);
         Self {
-            inner: os_adapter::OsProcessTreeState::new(tree_id),
+            inner: os_adapter::OsProcessTreeState::new(token),
+            pipe_monitor: PipeEofMonitor::unpiped(),
         }
     }
 
     /// 绑定已启动根进程的 PID（Windows 立即通过 `OpenProcess` 挂载到 Job Object）
     pub fn attach_pid(&mut self, pid: u32) {
         self.inner.attach_pid(pid);
+    }
+
+    /// 绑定输出管道 EOF 观测器（作为整树退出确认前置条件）
+    pub fn set_pipe_eof_monitor(&mut self, monitor: PipeEofMonitor) {
+        self.pipe_monitor = monitor;
+    }
+
+    /// 返回当前关联的输出管道 EOF 观测器引用
+    pub fn pipe_eof_monitor(&self) -> &PipeEofMonitor {
+        &self.pipe_monitor
     }
 
     /// 返回当前已绑定的根进程 PID
@@ -2981,8 +5835,13 @@ impl ProcessTreeHandle {
         confirm_timeout: std::time::Duration,
         try_reap: impl FnMut(),
     ) -> TerminationOutcome {
-        self.inner
-            .terminate_tree_sync(root_exited_early, grace, confirm_timeout, try_reap)
+        self.inner.terminate_tree_sync(
+            root_exited_early,
+            grace,
+            confirm_timeout,
+            &self.pipe_monitor,
+            try_reap,
+        )
     }
 
     /// 异步终止整棵进程树并返回严格三态结果（探活前后持续调用 `try_reap` 防止 POSIX 僵尸死锁）
@@ -2995,13 +5854,126 @@ impl ProcessTreeHandle {
         try_reap: impl FnMut(),
     ) -> TerminationOutcome {
         self.inner
-            .terminate_tree_async(root_exited_early, grace, confirm_timeout, try_reap)
+            .terminate_tree_async(
+                root_exited_early,
+                grace,
+                confirm_timeout,
+                &self.pipe_monitor,
+                try_reap,
+            )
             .await
     }
 
     /// Drop 阶段的同步 OS 级强杀兜底（零异步运行时依赖）
     pub fn drop_kill_sync(&mut self) {
         self.inner.drop_kill_sync();
+    }
+}
+
+/// 受监管的同步子进程封装（Windows 在挂起态绑定 Job Object 后再恢复主线程，彻底消除竞态空窗）
+#[allow(dead_code)]
+pub(crate) struct SupervisedStdChild {
+    inner: os_adapter::OsSupervisedStdChild,
+}
+
+/// 启动受监管同步子进程并原子绑定进程树句柄
+#[allow(dead_code)]
+pub(crate) fn spawn_supervised_std(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(SupervisedStdChild, ProcessTreeHandle)> {
+    let token = next_process_tree_token();
+    cmd.env(PROCESS_TREE_ID_ENV, &token.tree_id);
+    cmd.env(PROCESS_TREE_NONCE_ENV, &token.nonce);
+    prepare_process_group(&mut cmd);
+    let (inner, state) = os_adapter::spawn_supervised_std(cmd, token)?;
+    let tree = ProcessTreeHandle {
+        inner: state,
+        pipe_monitor: PipeEofMonitor::unpiped(),
+    };
+    Ok((SupervisedStdChild { inner }, tree))
+}
+
+#[allow(dead_code)]
+impl SupervisedStdChild {
+    pub(crate) fn id(&self) -> u32 {
+        self.inner.id()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<std::fs::File> {
+        self.inner.take_stdout()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<std::fs::File> {
+        self.inner.take_stderr()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        self.inner.kill()
+    }
+}
+
+/// 受监管的异步子进程封装（Windows 基于 `CreateProcessW(CREATE_SUSPENDED)` + Job Object 零空窗启动）
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+pub(crate) struct SupervisedAsyncChild {
+    inner: os_adapter::OsSupervisedAsyncChild,
+}
+
+/// 启动受监管异步子进程并原子绑定进程树句柄
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+pub(crate) fn spawn_supervised_async(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(SupervisedAsyncChild, ProcessTreeHandle)> {
+    let token = next_process_tree_token();
+    cmd.env(PROCESS_TREE_ID_ENV, &token.tree_id);
+    cmd.env(PROCESS_TREE_NONCE_ENV, &token.nonce);
+    prepare_process_group(&mut cmd);
+    let (inner, state) = os_adapter::spawn_supervised_async(cmd, token)?;
+    let tree = ProcessTreeHandle {
+        inner: state,
+        pipe_monitor: PipeEofMonitor::unpiped(),
+    };
+    Ok((SupervisedAsyncChild { inner }, tree))
+}
+
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+impl SupervisedAsyncChild {
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.inner.id()
+    }
+
+    pub(crate) fn spawn_stdout_reader(
+        &mut self,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        monitor: PipeEofMonitor,
+    ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+        self.inner.spawn_stdout_reader(sink, monitor)
+    }
+
+    pub(crate) fn spawn_stderr_reader(
+        &mut self,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        monitor: PipeEofMonitor,
+    ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+        self.inner.spawn_stderr_reader(sink, monitor)
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.inner.wait().await
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
+        self.inner.start_kill()
     }
 }
 
@@ -3798,6 +6770,309 @@ mod platform_args {
         };
         let out6 = execute_windows_termination_policy(&mut ops6, 4242, base_policy, |_| {});
         assert!(matches!(out6, TerminationOutcome::ExitUnconfirmed(_)));
+
+        // 7. 未绑定 Job Object 且 taskkill 返回 AlreadyExited（无论 root_exited_early 真假）-> 保守返回 ExitUnconfirmed
+        for root_exited in [false, true] {
+            let mut ops7 = MockWinOps {
+                terminate_job_results: [].into(),
+                fallback_results: [Ok(ProcessSignalOutcome::AlreadyExited)].into(),
+                alive_results: [].into(),
+                job_calls: 0,
+                fallback_calls: 0,
+                alive_calls: 0,
+            };
+            let out7 = execute_windows_termination_policy(
+                &mut ops7,
+                4242,
+                WindowsSupervisionPolicy {
+                    job_assigned: false,
+                    root_exited_early: root_exited,
+                    ..base_policy
+                },
+                |_| {},
+            );
+            assert!(
+                matches!(out7, TerminationOutcome::ExitUnconfirmed(_)),
+                "Expected ExitUnconfirmed when !job_assigned and AlreadyExited (root_exited_early={root_exited}), got {out7:?}"
+            );
+            assert_eq!(ops7.job_calls, 0);
+            assert_eq!(ops7.fallback_calls, 1);
+        }
+    }
+
+    #[test]
+    fn pipe_eof_monitor_tracks_stdout_and_stderr_completion() {
+        assert!(PipeEofMonitor::unpiped().all_pipes_eof());
+        assert!(!PipeEofMonitor::unpiped().has_read_failure());
+        assert!(PipeEofMonitor::new(false, false).all_pipes_eof());
+
+        let monitor = PipeEofMonitor::new(true, true);
+        assert!(!monitor.all_pipes_eof());
+        assert!(!monitor.is_stdout_eof());
+        assert!(!monitor.is_stderr_eof());
+        assert!(!monitor.has_read_failure());
+
+        monitor.mark_stdout_eof();
+        assert!(monitor.is_stdout_eof());
+        assert!(!monitor.is_stderr_eof());
+        assert!(!monitor.all_pipes_eof());
+
+        monitor.mark_stderr_eof();
+        assert!(monitor.is_stderr_eof());
+        assert!(monitor.all_pipes_eof());
+        assert!(!monitor.has_read_failure());
+
+        let stdout_only = PipeEofMonitor::new(true, false);
+        assert!(!stdout_only.all_pipes_eof());
+        stdout_only
+            .stdout_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(stdout_only.all_pipes_eof());
+    }
+
+    #[test]
+    fn pipe_eof_monitor_distinguishes_read_failure_from_real_eof() {
+        // 1. 纯读取失败绝不能置位 EOF 或通过 all_pipes_eof
+        let fail_both = PipeEofMonitor::new(true, true);
+        fail_both.mark_stdout_failed();
+        assert!(fail_both.has_read_failure());
+        assert!(fail_both.is_stdout_failed());
+        assert!(!fail_both.is_stdout_eof());
+        assert!(!fail_both.all_pipes_eof());
+        fail_both.mark_stderr_failed();
+        assert!(fail_both.is_stderr_failed());
+        assert!(!fail_both.all_pipes_eof());
+
+        // 2. 单通 EOF + 单通失败：绝不能视为全部 EOF 或 ConfirmedExited
+        let one_eof_one_fail = PipeEofMonitor::new(true, true);
+        one_eof_one_fail.mark_stdout_eof();
+        one_eof_one_fail.mark_stderr_failed();
+        assert!(one_eof_one_fail.is_stdout_eof());
+        assert!(!one_eof_one_fail.is_stderr_eof());
+        assert!(one_eof_one_fail.has_read_failure());
+        assert!(!one_eof_one_fail.all_pipes_eof());
+
+        let finalized_fail = finalize_termination_with_pipes(
+            TerminationOutcome::ConfirmedExited,
+            "Windows",
+            4242,
+            &one_eof_one_fail,
+            200,
+        );
+        match finalized_fail {
+            TerminationOutcome::ExitUnconfirmed(detail) => {
+                assert!(detail.contains("exit unconfirmed"), "got: {detail}");
+                assert!(detail.contains("pipe read failure"), "got: {detail}");
+                assert!(detail.contains("stderr"), "got: {detail}");
+            }
+            other => panic!("expected ExitUnconfirmed on stderr read failure, got {other:?}"),
+        }
+
+        // 3. 防御性检查：即使某通道同时存在 EOF 与失败标记，all_pipes_eof 与 is_stdout_eof 仍为 false
+        let defensive = PipeEofMonitor::new(true, true);
+        defensive.mark_stdout_eof();
+        defensive.mark_stderr_eof();
+        defensive
+            .stdout_failed_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(defensive.has_read_failure());
+        assert!(!defensive.is_stdout_eof());
+        assert!(!defensive.all_pipes_eof());
+
+        // 4. 异常 Drop 场景（读取守卫在未达 Ok(0) 时提前析构仅标记失败，绝不置 EOF）
+        let dropped_monitor = PipeEofMonitor::new(true, true);
+        dropped_monitor.mark_stderr_eof();
+        {
+            struct EarlyDropReaderGuard {
+                monitor: PipeEofMonitor,
+                saw_eof: bool,
+            }
+            impl Drop for EarlyDropReaderGuard {
+                fn drop(&mut self) {
+                    if !self.saw_eof {
+                        self.monitor.mark_stdout_failed();
+                    }
+                }
+            }
+            let _guard = EarlyDropReaderGuard {
+                monitor: dropped_monitor.clone(),
+                saw_eof: false,
+            };
+        }
+        assert!(dropped_monitor.has_read_failure());
+        assert!(!dropped_monitor.is_stdout_eof());
+        assert!(!dropped_monitor.all_pipes_eof());
+
+        // 5. 未达 EOF 且无读取失败 -> 超时收敛为 ExitUnconfirmed（含 pipe/EOF 诊断）
+        let pending_monitor = PipeEofMonitor::new(true, true);
+        pending_monitor.mark_stdout_eof();
+        let finalized_timeout = finalize_termination_with_pipes(
+            TerminationOutcome::ConfirmedExited,
+            "POSIX",
+            4242,
+            &pending_monitor,
+            200,
+        );
+        match finalized_timeout {
+            TerminationOutcome::ExitUnconfirmed(detail) => {
+                assert!(detail.contains("exit unconfirmed"), "got: {detail}");
+                assert!(
+                    detail.contains("stdout/stderr pipes did not reach EOF"),
+                    "got: {detail}"
+                );
+            }
+            other => panic!("expected ExitUnconfirmed on pending pipe EOF, got {other:?}"),
+        }
+
+        // 6. 真实 POSIX 同步终止路径：即便短命子进程已退出，只要存在管道读取失败也绝不返回 ConfirmedExited
+        if matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"]);
+            let mut tree = ProcessTreeHandle::prepare(&mut cmd);
+            let mut child = cmd.spawn().expect("spawn short sh for pipe failure check");
+            tree.attach_pid(child.id());
+            tree.set_pipe_eof_monitor(dropped_monitor);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let outcome = tree.terminate_tree_sync(
+                true,
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(300),
+                || {
+                    let _ = child.try_wait();
+                },
+            );
+            match outcome {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(detail.contains("exit unconfirmed"), "got: {detail}");
+                    assert!(detail.contains("pipe read failure"), "got: {detail}");
+                }
+                other => {
+                    panic!("expected ExitUnconfirmed when pipe read failed, got {other:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[test]
+    fn async_stream_reader_marks_failure_on_error_and_abort_never_eof() {
+        struct ErrorStream(std::io::ErrorKind);
+        impl tokio::io::AsyncRead for ErrorStream {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(self.0, "injected read error")))
+            }
+        }
+
+        struct PendingStream(Option<tokio::sync::oneshot::Sender<()>>);
+        impl tokio::io::AsyncRead for PendingStream {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        struct EofStream;
+        impl tokio::io::AsyncRead for EofStream {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // 1. BrokenPipe 读取错误只标记 failed，绝不置 EOF
+            let mon_bp = PipeEofMonitor::new(true, false);
+            let sink_bp = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let res_bp = read_tokio_stream_into(
+                ErrorStream(std::io::ErrorKind::BrokenPipe),
+                sink_bp,
+                mon_bp.stdout_flag(),
+                mon_bp.stdout_failed_flag(),
+            )
+            .await;
+            assert!(res_bp.is_err());
+            assert!(mon_bp.has_read_failure());
+            assert!(!mon_bp.is_stdout_eof());
+            assert!(!mon_bp.all_pipes_eof());
+
+            // 2. 普通 I/O 读取错误只标记 failed，绝不置 EOF
+            let mon_io = PipeEofMonitor::new(true, false);
+            let sink_io = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let res_io = read_tokio_stream_into(
+                ErrorStream(std::io::ErrorKind::Other),
+                sink_io,
+                mon_io.stdout_flag(),
+                mon_io.stdout_failed_flag(),
+            )
+            .await;
+            assert!(res_io.is_err());
+            assert!(mon_io.has_read_failure());
+            assert!(!mon_io.is_stdout_eof());
+            assert!(!mon_io.all_pipes_eof());
+
+            // 3a. Future 在首次 poll 前被直接 Drop，守卫仍可靠标记 failed，绝不置 EOF
+            let mon_drop = PipeEofMonitor::new(true, false);
+            let sink_drop = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let unpolled_fut = read_tokio_stream_into(
+                PendingStream(None),
+                sink_drop,
+                mon_drop.stdout_flag(),
+                mon_drop.stdout_failed_flag(),
+            );
+            drop(unpolled_fut);
+            assert!(mon_drop.has_read_failure());
+            assert!(!mon_drop.is_stdout_eof());
+            assert!(!mon_drop.all_pipes_eof());
+
+            // 3b. 任务进入 poll 后被 abort，守卫可靠标记 failed，绝不置 EOF
+            let mon_abort = PipeEofMonitor::new(true, false);
+            let sink_abort = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(read_tokio_stream_into(
+                PendingStream(Some(polled_tx)),
+                sink_abort,
+                mon_abort.stdout_flag(),
+                mon_abort.stdout_failed_flag(),
+            ));
+            let _ = polled_rx.await;
+            handle.abort();
+            let _ = handle.await;
+            assert!(mon_abort.has_read_failure());
+            assert!(!mon_abort.is_stdout_eof());
+            assert!(!mon_abort.all_pipes_eof());
+
+            // 4. 真实 Ok(0) 仅置 EOF，不置 failed
+            let mon_ok = PipeEofMonitor::new(true, false);
+            let sink_ok = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let res_ok = read_tokio_stream_into(
+                EofStream,
+                sink_ok,
+                mon_ok.stdout_flag(),
+                mon_ok.stdout_failed_flag(),
+            )
+            .await;
+            assert!(res_ok.is_ok());
+            assert!(!mon_ok.has_read_failure());
+            assert!(mon_ok.is_stdout_eof());
+            assert!(mon_ok.all_pipes_eof());
+        });
     }
 
     #[test]
@@ -3820,10 +7095,7 @@ mod platform_args {
         let rows = parse_ps_tree_output(ps_tree);
         assert_eq!(rows.len(), 5);
 
-        let ps_env = b" 200 /bin/sh -c sleep 10 TURRET_PROCESS_TREE_ID=99-1\n 999 /bin/sh TURRET_PROCESS_TREE_ID=99-10\n";
-        let env_pids = parse_ps_env_token_pids(ps_env, "99-1");
-        assert_eq!(env_pids, vec![200]);
-
+        let env_pids = vec![200];
         let descendants = compute_posix_descendants(&rows, &env_pids, 100, 99, Some(500));
         // 200 与 300 应被纳入，而 400（pgid == own_pgid 500）、1（pid<=1）、99（self_pid）被严格排除
         assert_eq!(descendants, vec![200, 300]);
@@ -3853,5 +7125,439 @@ mod platform_args {
             assert_eq!(outcome, TerminationOutcome::ConfirmedExited);
             assert!(reaped);
         }
+    }
+
+    #[test]
+    fn posix_native_env_parsers_require_dual_tokens_and_valid_envp_boundary() {
+        fn build_procargs2(
+            argc: i32,
+            exec_path: &[u8],
+            padding_nuls: usize,
+            argv: &[&[u8]],
+            envp: &[&[u8]],
+        ) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&argc.to_le_bytes());
+            buf.extend_from_slice(exec_path);
+            buf.push(0);
+            buf.resize(buf.len() + padding_nuls, 0);
+            for arg in argv {
+                buf.extend_from_slice(arg);
+                buf.push(0);
+            }
+            for env in envp {
+                buf.extend_from_slice(env);
+                buf.push(0);
+            }
+            buf
+        }
+
+        // 1. 高熵双令牌生成器连续调用返回唯一非空令牌
+        let tok1 = next_process_tree_token();
+        let tok2 = next_process_tree_token();
+        assert_ne!(tok1.tree_id, tok2.tree_id);
+        assert_ne!(tok1.nonce, tok2.nonce);
+        assert!(tok1.tree_id.len() >= 32);
+        assert_eq!(tok1.nonce.len(), 32);
+
+        // 2. macOS argc=2 原地拆分 argv 伪造反例（缺少 NONCE）绝不命中
+        let split_argv_decoy = build_procargs2(
+            2,
+            b"/usr/bin/viewer",
+            2,
+            &[b"viewer", b"--option"],
+            &[b"TURRET_PROCESS_TREE_ID=99-1", b"PATH=/usr/bin"],
+        );
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &split_argv_decoy,
+            "99-1",
+            "deadbeef01234567"
+        ));
+
+        // 3. argv 含伪装串且 envp 仅含不同前缀 99-10 -> 99-1 绝不命中
+        let decoy_buf = build_procargs2(
+            3,
+            b"/usr/bin/viewer",
+            3,
+            &[
+                b"viewer",
+                b"TURRET_PROCESS_TREE_ID=99-1",
+                b"TURRET_PROCESS_TREE_NONCE=nonce-a",
+            ],
+            &[
+                b"PATH=/usr/bin",
+                b"TURRET_PROCESS_TREE_ID=99-10",
+                b"TURRET_PROCESS_TREE_NONCE=nonce-a",
+            ],
+        );
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &decoy_buf, "99-1", "nonce-a"
+        ));
+        assert!(parse_macos_procargs2_has_tree_tokens(
+            &decoy_buf, "99-10", "nonce-a"
+        ));
+
+        // 4. 仅含单个变量（仅 ID 或仅 NONCE）绝不命中
+        let only_id = build_procargs2(
+            1,
+            b"/bin/sh",
+            1,
+            &[b"sh"],
+            &[b"PATH=/usr/bin", b"TURRET_PROCESS_TREE_ID=99-1"],
+        );
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &only_id, "99-1", "nonce-a"
+        ));
+        let only_nonce = build_procargs2(
+            1,
+            b"/bin/sh",
+            1,
+            &[b"sh"],
+            &[b"PATH=/usr/bin", b"TURRET_PROCESS_TREE_NONCE=nonce-a"],
+        );
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &only_nonce,
+            "99-1",
+            "nonce-a"
+        ));
+
+        // 5. 匹配项之前含非法 argv 残片（无 '='、空 key、以 '-' 开头选项、键含空格）绝不命中
+        for illegal in [
+            b"leftover_arg".as_slice(),
+            b"=empty_key".as_slice(),
+            b"--flag=val".as_slice(),
+            b"bad key=val".as_slice(),
+        ] {
+            let poisoned = build_procargs2(
+                2,
+                b"/usr/bin/viewer",
+                2,
+                &[b"viewer", b"--option"],
+                &[
+                    illegal,
+                    b"TURRET_PROCESS_TREE_ID=99-1",
+                    b"TURRET_PROCESS_TREE_NONCE=nonce-a",
+                ],
+            );
+            assert!(
+                !parse_macos_procargs2_has_tree_tokens(&poisoned, "99-1", "nonce-a"),
+                "illegal prefix {:?} must invalidate macOS envp match",
+                String::from_utf8_lossy(illegal)
+            );
+
+            let mut linux_poisoned = Vec::new();
+            linux_poisoned.extend_from_slice(b"PATH=/usr/bin\0");
+            linux_poisoned.extend_from_slice(illegal);
+            linux_poisoned.push(0);
+            linux_poisoned.extend_from_slice(
+                b"TURRET_PROCESS_TREE_ID=99-1\0TURRET_PROCESS_TREE_NONCE=nonce-a\0",
+            );
+            assert!(
+                !parse_proc_environ_has_tree_tokens(&linux_poisoned, "99-1", "nonce-a"),
+                "illegal prefix {:?} must invalidate Linux environ match",
+                String::from_utf8_lossy(illegal)
+            );
+        }
+
+        // 6. 完整双变量真实 envp（任意顺序）精确命中
+        let hit_buf = build_procargs2(
+            2,
+            b"/bin/sh",
+            2,
+            &[b"sh", b"-c"],
+            &[
+                b"HOME=/tmp",
+                b"TURRET_PROCESS_TREE_ID=99-1",
+                b"TERM=xterm",
+                b"TURRET_PROCESS_TREE_NONCE=nonce-a",
+            ],
+        );
+        assert!(parse_macos_procargs2_has_tree_tokens(
+            &hit_buf, "99-1", "nonce-a"
+        ));
+
+        let hit_reversed = build_procargs2(
+            0,
+            b"/bin/sh",
+            1,
+            &[],
+            &[
+                b"TURRET_PROCESS_TREE_NONCE=nonce-a",
+                b"TURRET_PROCESS_TREE_ID=99-1",
+            ],
+        );
+        assert!(parse_macos_procargs2_has_tree_tokens(
+            &hit_reversed,
+            "99-1",
+            "nonce-a"
+        ));
+
+        // 边界情况：空令牌、截断缓冲
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &hit_buf, "", "nonce-a"
+        ));
+        assert!(!parse_macos_procargs2_has_tree_tokens(&hit_buf, "99-1", ""));
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &[1, 0, 0],
+            "99-1",
+            "nonce-a"
+        ));
+        assert!(!parse_macos_procargs2_has_tree_tokens(
+            &hit_buf[..12],
+            "99-1",
+            "nonce-a"
+        ));
+
+        // 7. Linux /proc/<pid>/environ 双变量精确匹配与单变量拒绝
+        let environ_decoy =
+            b"PATH=/usr/bin\0ARG=TURRET_PROCESS_TREE_ID=99-1\0TURRET_PROCESS_TREE_ID=99-10\0TURRET_PROCESS_TREE_NONCE=nonce-a\0";
+        assert!(!parse_proc_environ_has_tree_tokens(
+            environ_decoy,
+            "99-1",
+            "nonce-a"
+        ));
+        assert!(parse_proc_environ_has_tree_tokens(
+            environ_decoy,
+            "99-10",
+            "nonce-a"
+        ));
+
+        let environ_single = b"PATH=/usr/bin\0TURRET_PROCESS_TREE_ID=99-1\0";
+        assert!(!parse_proc_environ_has_tree_tokens(
+            environ_single,
+            "99-1",
+            "nonce-a"
+        ));
+
+        let environ_hit =
+            b"PATH=/usr/bin\0TURRET_PROCESS_TREE_NONCE=nonce-a\0TURRET_PROCESS_TREE_ID=99-1\0";
+        assert!(parse_proc_environ_has_tree_tokens(
+            environ_hit,
+            "99-1",
+            "nonce-a"
+        ));
+        assert!(!parse_proc_environ_has_tree_tokens(
+            environ_hit,
+            "",
+            "nonce-a"
+        ));
+        assert!(!parse_proc_environ_has_tree_tokens(environ_hit, "99-1", ""));
+    }
+
+    #[test]
+    fn posix_process_identity_rejects_pid_reuse_and_detached_group_signals() {
+        let mac_root = ProcessStartTime::MacOs {
+            sec: 1_700_000_100,
+            usec: 500_000,
+        };
+        let mac_same = ProcessStartTime::MacOs {
+            sec: 1_700_000_100,
+            usec: 500_000,
+        };
+        let mac_reused = ProcessStartTime::MacOs {
+            sec: 1_700_000_100,
+            usec: 500_001,
+        };
+        let mac_jitter_ok = ProcessStartTime::MacOs {
+            sec: 1_700_000_099,
+            usec: 0,
+        };
+        let mac_too_old = ProcessStartTime::MacOs {
+            sec: 1_700_000_098,
+            usec: 999_999,
+        };
+
+        // 1. PID 复用或读取失败一律拒绝发信号
+        assert!(verify_process_identity_before_signal(
+            mac_root,
+            Some(mac_same)
+        ));
+        assert!(!verify_process_identity_before_signal(
+            mac_root,
+            Some(mac_reused)
+        ));
+        assert!(!verify_process_identity_before_signal(mac_root, None));
+
+        let linux_root = ProcessStartTime::LinuxJiffies(50_000);
+        assert!(verify_process_identity_before_signal(
+            linux_root,
+            Some(ProcessStartTime::LinuxJiffies(50_000))
+        ));
+        assert!(!verify_process_identity_before_signal(
+            linux_root,
+            Some(ProcessStartTime::LinuxJiffies(50_001))
+        ));
+        assert!(!verify_process_identity_before_signal(linux_root, None));
+
+        // 2. 启动时间不早于根进程过滤（macOS 允许 1 秒抖动，Linux 严格 >=）
+        assert!(mac_same.is_not_older_than_root(mac_root));
+        assert!(mac_jitter_ok.is_not_older_than_root(mac_root));
+        assert!(!mac_too_old.is_not_older_than_root(mac_root));
+        assert!(ProcessStartTime::LinuxJiffies(50_000).is_not_older_than_root(linux_root));
+        assert!(ProcessStartTime::LinuxJiffies(50_001).is_not_older_than_root(linux_root));
+        assert!(!ProcessStartTime::LinuxJiffies(49_999).is_not_older_than_root(linux_root));
+
+        // 3. 脱组后代（pgid != root_pid）严禁发送进程组信号；仅允许未复用的原始 root_pgid
+        assert!(!should_signal_root_pgid(
+            200,
+            100,
+            99,
+            Some(99),
+            Some(mac_root),
+            Some(mac_root)
+        ));
+        assert!(!should_signal_root_pgid(
+            100,
+            100,
+            99,
+            Some(99),
+            Some(mac_root),
+            Some(mac_reused)
+        ));
+        assert!(!should_signal_root_pgid(
+            99,
+            99,
+            99,
+            Some(99),
+            Some(mac_root),
+            Some(mac_root)
+        ));
+        assert!(!should_signal_root_pgid(
+            1,
+            1,
+            99,
+            Some(99),
+            Some(mac_root),
+            Some(mac_root)
+        ));
+        assert!(should_signal_root_pgid(
+            100,
+            100,
+            99,
+            Some(99),
+            Some(mac_root),
+            Some(mac_same)
+        ));
+        // 根进程已退出但同组子进程仍在占位 PGID 时允许向原 root_pgid 发信号
+        assert!(should_signal_root_pgid(
+            100,
+            100,
+            99,
+            Some(99),
+            Some(mac_root),
+            None
+        ));
+    }
+
+    #[test]
+    fn linux_proc_stat_parser_handles_spaces_and_nested_parens_in_comm() {
+        // comm 含空格与多层括号，字段 22（')' 后 0-based 第 19 项）为 987654321
+        let stat_nested =
+            "12345 (my (app) 1) S 100 100 100 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 12345 100\n";
+        assert_eq!(
+            parse_linux_proc_stat_starttime(stat_nested),
+            Some(987654321)
+        );
+
+        let stat_simple = "42 (git) R 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 424242 4096 10";
+        assert_eq!(parse_linux_proc_stat_starttime(stat_simple), Some(424242));
+
+        // 缺失 ')'、字段不足、非数字均返回 None
+        assert_eq!(
+            parse_linux_proc_stat_starttime("12345 no_paren S 1 2 3"),
+            None
+        );
+        assert_eq!(
+            parse_linux_proc_stat_starttime("12345 (short) S 1 2 3"),
+            None
+        );
+        let stat_bad_num = "42 (git) R 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 not_a_num 4096 10";
+        assert_eq!(parse_linux_proc_stat_starttime(stat_bad_num), None);
+    }
+
+    #[test]
+    fn windows_env_block_respects_env_clear_and_strips_inherited_git_vars() {
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().collect()
+        }
+
+        fn decode_env_block(block: &[u16]) -> Vec<String> {
+            let mut entries = Vec::new();
+            let mut start = 0usize;
+            for (idx, &unit) in block.iter().enumerate() {
+                if unit == 0 {
+                    if idx == start {
+                        break;
+                    }
+                    entries.push(String::from_utf16_lossy(&block[start..idx]));
+                    start = idx + 1;
+                }
+            }
+            entries
+        }
+
+        // 1. 检测 Command::env_clear() 语义（包括后续调用 strip_unconfigured_inherited_git_env 与 cmd.env 后仍准确识别）
+        let mut normal_cmd = std::process::Command::new("git");
+        normal_cmd.env("KEEP", "1");
+        assert!(!is_command_env_cleared(&mut normal_cmd));
+
+        let mut cleared_cmd = std::process::Command::new("git");
+        cleared_cmd.env_clear();
+        strip_unconfigured_inherited_git_env(&mut cleared_cmd);
+        cleared_cmd.env(PROCESS_TREE_ID_ENV, "tok");
+        assert!(is_command_env_cleared(&mut cleared_cmd));
+
+        // 2. env_cleared == true：严禁继承父进程 GIT_* 或任意其他变量，仅写入显式设置的变量
+        let parent_env = vec![
+            (to_wide("GIT_DIR"), to_wide("C:\\evil\\.git")),
+            (to_wide("git_index_file"), to_wide("C:\\evil\\index")),
+            (to_wide("PATH"), to_wide("C:\\Windows\\System32")),
+            (to_wide("SECRET_PARENT"), to_wide("leak")),
+        ];
+        let cmd_env_cleared = vec![
+            (to_wide("ONLY_EXPLICIT"), Some(to_wide("yes"))),
+            (to_wide("GIT_TERMINAL_PROMPT"), Some(to_wide("0"))),
+        ];
+        let (cleared_block, cleared_path) =
+            build_windows_env_block_from_wide(parent_env.clone(), cmd_env_cleared, true)
+                .expect("build cleared windows env block");
+        let cleared_entries = decode_env_block(&cleared_block);
+        assert_eq!(
+            cleared_entries,
+            vec!["GIT_TERMINAL_PROMPT=0", "ONLY_EXPLICIT=yes"]
+        );
+        assert_eq!(cleared_path, None);
+
+        // env_cleared == true 且无任何显式变量 -> 返回合法双 NUL 空块
+        let (empty_block, empty_path) =
+            build_windows_env_block_from_wide(parent_env.clone(), Vec::new(), true)
+                .expect("build empty cleared windows env block");
+        assert_eq!(empty_block, vec![0, 0]);
+        assert_eq!(empty_path, None);
+
+        // 3. env_cleared == false：继承父进程非 GIT_* 变量，自动剥离全部继承 GIT_*，并按大小写无关应用显式增删
+        let cmd_env_inherit = vec![
+            (to_wide("GIT_TERMINAL_PROMPT"), Some(to_wide("0"))),
+            (to_wide("secret_parent"), None),
+            (to_wide("CUSTOM"), Some(to_wide("ok"))),
+        ];
+        let (inherit_block, inherit_path) =
+            build_windows_env_block_from_wide(parent_env, cmd_env_inherit, false)
+                .expect("build inherited windows env block");
+        let inherit_entries = decode_env_block(&inherit_block);
+        assert!(inherit_entries.contains(&"CUSTOM=ok".to_string()));
+        assert!(inherit_entries.contains(&"GIT_TERMINAL_PROMPT=0".to_string()));
+        assert!(inherit_entries.contains(&"PATH=C:\\Windows\\System32".to_string()));
+        assert!(!inherit_entries.iter().any(|e| e.starts_with("GIT_DIR=")));
+        assert!(!inherit_entries
+            .iter()
+            .any(|e| e.to_ascii_lowercase().starts_with("git_index_file=")));
+        assert!(!inherit_entries
+            .iter()
+            .any(|e| e.to_ascii_uppercase().starts_with("SECRET_PARENT=")));
+        assert_eq!(
+            inherit_path.map(|w| String::from_utf16_lossy(&w)),
+            Some("C:\\Windows\\System32".to_string())
+        );
     }
 }
