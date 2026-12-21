@@ -681,11 +681,17 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         );
         assert_eq!(unstage_paths_err.code, AppErrorCode::InvalidInput);
 
+        // 10D.2 已接入真实 repo_commit 写引擎：未注册 repo-1 返回 InvalidInput
+        let commit_err = dispatch_ipc_smoke(
+            "repo_commit",
+            json!({ "request": golden["writeRequests"]["commit"] }),
+            None,
+        )
+        .await
+        .expect_err("repo_commit with unregistered repoId must return structured InvalidInput");
+        assert_eq!(commit_err.code, AppErrorCode::InvalidInput);
+
         let unimplemented_cases: Vec<(&str, Value)> = vec![
-            (
-                "repo_commit",
-                json!({ "request": golden["writeRequests"]["commit"] }),
-            ),
             ("repo_get_diff", json!({ "request": golden["diffRequest"] })),
             (
                 "ai_generate_commit_message",
@@ -740,7 +746,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         assert_eq!(report.main_window_label.as_deref(), Some("main"));
         assert_eq!(report.ping.pong, "pong");
         assert_eq!(report.bootstrap.app_name, "Turret");
-        assert_eq!(report.repo_commit_error_code, AppErrorCode::NotImplemented);
+        assert_eq!(report.repo_commit_error_code, AppErrorCode::InvalidInput);
         assert_eq!(report.ai_generate_error_code, AppErrorCode::NotImplemented);
         assert_eq!(
             report.layout_900px.sidebar_width

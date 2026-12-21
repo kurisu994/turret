@@ -1371,18 +1371,19 @@ fn wave_10c_a04_a06_a09_lock_unselected_bytes_full_message_hooks_and_ipc() {
             serde_json::from_value(smoke_unstaged_val).expect("decode unstaged snapshot");
         assert!(!ipc_unstaged.allowed_actions.has_staged_changes);
 
-        let commit_stub_err = commands::repo_commit(CommitRequest {
+        let commit_err = commands::repo_commit(CommitRequest {
             repo_id: ipc_open.repo_id.clone(),
-            subject: "stub check".to_string(),
+            subject: "empty staged check".to_string(),
             body: String::new(),
             amend: false,
             no_verify: false,
-            operation_id: "op-ipc-commit-stub".to_string(),
+            operation_id: "op-ipc-commit-empty".to_string(),
             expected_state_version: ipc_unstaged.state_version,
             expected_index_version: ipc_unstaged.index_version,
         })
-        .expect_err("commands::repo_commit must remain NotImplemented in wave 10C");
-        assert_eq!(commit_stub_err.code, AppErrorCode::NotImplemented);
+        .await
+        .expect_err("commands::repo_commit without staged changes must fail");
+        assert_eq!(commit_err.code, AppErrorCode::InvalidInput);
 
         assert!(RepoManager::shared().close_repo(&ipc_open.repo_id));
     });

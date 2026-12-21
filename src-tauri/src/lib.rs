@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -142,11 +142,26 @@ pub mod commands {
         git::cli_writer::unstage_paths(&handle, request, None).await
     }
 
-    /// 执行 Git 提交操作（10P 占位桩）
+    /// 在单仓串行写队列内执行 Git 提交操作，实时通过共享 Hook 输出桥接转发脱敏日志并返回最新仓库快照
     #[tauri::command]
-    pub fn repo_commit(request: CommitRequest) -> Result<RepoSnapshot, AppError> {
-        let _ = request;
-        Err(git::not_implemented("repo_commit", "10D.2"))
+    pub async fn repo_commit(request: CommitRequest) -> Result<RepoSnapshot, AppError> {
+        repo_commit_with_hook_sink(request, None).await
+    }
+
+    /// 执行 `repo_commit` 并允许额外注入局部 `HookOutputSink`（同时保留共享监听器与 Tauri 事件实时转发）
+    pub async fn repo_commit_with_hook_sink(
+        request: CommitRequest,
+        extra_sink: Option<git::cli_writer::HookOutputSink>,
+    ) -> Result<RepoSnapshot, AppError> {
+        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        let sink = crate::build_commit_hook_sink(
+            request.repo_id.clone(),
+            request.operation_id.clone(),
+            extra_sink,
+        );
+        git::cli_writer::commit(&handle, request, Some(sink), None)
+            .await
+            .map(|outcome| outcome.snapshot)
     }
 
     /// 获取指定文件或 Hunk 的结构化 Diff（10P 占位桩）
@@ -245,13 +260,127 @@ with_ipc_commands!(define_registered_ipc_commands);
 // 按函数名显式重导出以保持 crate root（如验收测试）调用兼容，避免通配重导出命令宏引发冲突
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message, layout_load, layout_save,
-    repo_close, repo_commit, repo_get_diff, repo_get_snapshot, repo_open, repo_stage_paths,
-    repo_unstage_paths,
+    repo_close, repo_commit, repo_commit_with_hook_sink, repo_get_diff, repo_get_snapshot,
+    repo_open, repo_stage_paths, repo_unstage_paths,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 pub use watcher::RepoWatcherRegistry;
 
+/// Tauri 提交 Hook 实时脱敏输出事件名（严格符合 Tauri v2 事件命名规范，不含 `.`）
+pub const REPO_COMMIT_HOOK_OUTPUT_EVENT: &str = "turret:repo-commit-hook-output";
+
+/// `repo_commit` 实时转发的脱敏 Hook 输出事件载荷（按仓库、操作身份与单调序号封装）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitHookOutputEvent {
+    pub repo_id: String,
+    pub operation_id: String,
+    pub seq: u64,
+    pub line: String,
+}
+
+fn lock_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+type CommitHookListenerCallback = Arc<dyn Fn(CommitHookOutputEvent) + Send + Sync>;
+
+struct RegisteredCommitHookListener {
+    id: u64,
+    callback: CommitHookListenerCallback,
+}
+
+/// 进程级提交 Hook 实时输出集线器（锁内仅克隆回调 Arc 列表，锁外派发，绝不跨 await 持锁）
+#[derive(Default)]
+struct CommitHookListenerHub {
+    next_id: AtomicU64,
+    listeners: StdMutex<Vec<RegisteredCommitHookListener>>,
+}
+
+impl CommitHookListenerHub {
+    fn shared() -> &'static Self {
+        static HUB: OnceLock<CommitHookListenerHub> = OnceLock::new();
+        HUB.get_or_init(CommitHookListenerHub::default)
+    }
+
+    fn register<F>(&self, listener: F) -> u64
+    where
+        F: Fn(CommitHookOutputEvent) + Send + Sync + 'static,
+    {
+        let id = self
+            .next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let mut guard = lock_mutex(&self.listeners);
+        guard.push(RegisteredCommitHookListener {
+            id,
+            callback: Arc::new(listener),
+        });
+        id
+    }
+
+    fn unregister(&self, listener_id: u64) -> bool {
+        let mut guard = lock_mutex(&self.listeners);
+        let before = guard.len();
+        guard.retain(|item| item.id != listener_id);
+        guard.len() < before
+    }
+
+    fn notify(&self, event: CommitHookOutputEvent) {
+        let callbacks: Vec<CommitHookListenerCallback> = {
+            let guard = lock_mutex(&self.listeners);
+            guard
+                .iter()
+                .map(|item| Arc::clone(&item.callback))
+                .collect()
+        };
+        for callback in callbacks {
+            callback(event.clone());
+        }
+    }
+}
+
+/// 注册进程级提交 Hook 实时脱敏输出监听器，返回用于注销的唯一 `listener_id`
+pub fn register_commit_hook_listener<F>(listener: F) -> u64
+where
+    F: Fn(CommitHookOutputEvent) + Send + Sync + 'static,
+{
+    CommitHookListenerHub::shared().register(listener)
+}
+
+/// 注销指定 `listener_id` 对应的提交 Hook 实时输出监听器
+pub fn unregister_commit_hook_listener(listener_id: u64) -> bool {
+    CommitHookListenerHub::shared().unregister(listener_id)
+}
+
+/// 为单次提交请求构造真实 `HookOutputSink`，逐行脱敏并通过共享集线器与可选局部 sink 实时转发
+fn build_commit_hook_sink(
+    repo_id: String,
+    operation_id: String,
+    extra_sink: Option<git::cli_writer::HookOutputSink>,
+) -> git::cli_writer::HookOutputSink {
+    let seq = Arc::new(AtomicU64::new(0));
+    Arc::new(move |raw_line: &str| {
+        let sanitized = ipc::sanitize_diagnostic(raw_line);
+        let next_seq = seq.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let event = CommitHookOutputEvent {
+            repo_id: repo_id.clone(),
+            operation_id: operation_id.clone(),
+            seq: next_seq,
+            line: sanitized.clone(),
+        };
+        CommitHookListenerHub::shared().notify(event);
+        if let Some(sink) = extra_sink.as_ref() {
+            sink(&sanitized);
+        }
+    })
+}
+
 static TAURI_VERSION_BRIDGE_LISTENER_ID: AtomicU64 = AtomicU64::new(0);
+static TAURI_COMMIT_HOOK_BRIDGE_LISTENER_ID: AtomicU64 = AtomicU64::new(0);
 
 /// 将共享 `RepoManager` 的仓库快照版本变更广播挂载到 Tauri `AppHandle`（幂等替换旧监听，避免重复发射）
 pub fn install_repo_version_bridge(app: tauri::AppHandle) -> u64 {
@@ -262,6 +391,25 @@ pub fn install_repo_version_bridge(app: tauri::AppHandle) -> u64 {
     let prev_id = TAURI_VERSION_BRIDGE_LISTENER_ID.swap(new_id, Ordering::SeqCst);
     if prev_id != 0 {
         let _ = manager.unregister_version_listener(prev_id);
+    }
+    new_id
+}
+
+/// 将共享提交 Hook 实时脱敏输出流挂载到 Tauri `AppHandle`（幂等替换旧监听，避免重复发射）
+pub fn install_commit_hook_bridge(app: tauri::AppHandle) -> u64 {
+    let new_id = register_commit_hook_listener(move |event| {
+        let envelope = ipc::IpcEventEnvelope {
+            event_name: REPO_COMMIT_HOOK_OUTPUT_EVENT.to_string(),
+            repo_id: Some(event.repo_id.clone()),
+            state_version: None,
+            seq: event.seq,
+            payload: event,
+        };
+        let _ = app.emit(REPO_COMMIT_HOOK_OUTPUT_EVENT, envelope);
+    });
+    let prev_id = TAURI_COMMIT_HOOK_BRIDGE_LISTENER_ID.swap(new_id, Ordering::SeqCst);
+    if prev_id != 0 {
+        let _ = unregister_commit_hook_listener(prev_id);
     }
     new_id
 }
@@ -305,6 +453,7 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
         })
         .setup(|app| {
             install_repo_version_bridge(app.handle().clone());
+            install_commit_hook_bridge(app.handle().clone());
             Ok(())
         })
         .invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
@@ -438,7 +587,7 @@ pub async fn dispatch_ipc_smoke(
         }
         "repo_commit" => {
             let args: CommitArgs = parse_args(payload)?;
-            to_json(commands::repo_commit(args.request)?)
+            to_json(commands::repo_commit(args.request).await?)
         }
         "repo_get_diff" => {
             let args: DiffArgs = parse_args(payload)?;
@@ -563,12 +712,12 @@ pub async fn execute_ipc_smoke_report(
     {
         Ok(_) => {
             return Err(AppError::internal_error(
-                "repo_commit unexpectedly succeeded in 10P smoke",
+                "repo_commit unexpectedly succeeded for unregistered smoke repo",
             ))
         }
         Err(err) => err,
     };
-    if repo_commit_err.code != AppErrorCode::NotImplemented {
+    if repo_commit_err.code != AppErrorCode::InvalidInput {
         return Err(repo_commit_err);
     }
 
@@ -649,9 +798,10 @@ async fn run_real_tauri_ipc_smoke(app_handle: tauri::AppHandle) {
             operation_id: "smoke-op-direct".to_string(),
             expected_state_version: 1,
             expected_index_version: 1,
-        });
+        })
+        .await;
         match direct_commit {
-            Err(err) if err.code == ipc::AppErrorCode::NotImplemented => {}
+            Err(err) if err.code == ipc::AppErrorCode::InvalidInput => {}
             Err(err) => return Err(err),
             Ok(_) => {
                 return Err(ipc::AppError::internal_error(
@@ -697,6 +847,7 @@ pub fn run() {
         let triggered = Arc::new(AtomicBool::new(false));
         let builder = create_tauri_builder().setup(|app| {
             install_repo_version_bridge(app.handle().clone());
+            install_commit_hook_bridge(app.handle().clone());
             crate::env_fix::EnvFixState::shared()
                 .ensure_background_refresh(std::time::Duration::from_secs(5));
             if app.get_webview_window("main").is_none() {
@@ -729,6 +880,7 @@ pub fn run() {
         let app = create_tauri_builder()
             .setup(|app| {
                 install_repo_version_bridge(app.handle().clone());
+                install_commit_hook_bridge(app.handle().clone());
                 crate::env_fix::EnvFixState::shared()
                     .ensure_background_refresh(std::time::Duration::from_secs(5));
                 Ok(())
@@ -872,6 +1024,291 @@ mod tests {
                 .watcher_registry
                 .get_watcher(&iso_snap.repo_id)
                 .is_none());
+        });
+    }
+
+    #[test]
+    fn repo_commit_command_rejects_unregistered_and_commits_staged_file() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-repo-commit")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        let hooks_dir = tmp.path().join("empty-hooks");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        fs::create_dir_all(&hooks_dir).expect("create empty hooks dir");
+
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(&repo_dir, &["config", "user.name", "Turret Test"]);
+        run_test_git(&repo_dir, &["config", "user.email", "test@turret.local"]);
+        run_test_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        let hooks_dir_str = hooks_dir.to_string_lossy().into_owned();
+        run_test_git(&repo_dir, &["config", "core.hooksPath", &hooks_dir_str]);
+        fs::write(repo_dir.join("README.md"), "hello turret\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+        fs::write(repo_dir.join("notes.txt"), "staged via ipc\n").expect("write notes.txt");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            // 1. 未注册 repoId 必须返回 InvalidInput（而非 NotImplemented）
+            let missing_err = commands::repo_commit(ipc::CommitRequest {
+                repo_id: "unregistered-repo-10d2".to_string(),
+                subject: "feat: should fail".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-commit-missing".to_string(),
+                expected_state_version: 1,
+                expected_index_version: 1,
+            })
+            .await
+            .expect_err("unregistered repo_id must fail with InvalidInput");
+            assert_eq!(missing_err.code, ipc::AppErrorCode::InvalidInput);
+
+            // 2. 通过生产命令打开仓库 -> 暂存文件 -> 提交并返回最新快照
+            let open_snap = commands::repo_open(repo_dir.to_string_lossy().into_owned())
+                .await
+                .expect("commands::repo_open should succeed");
+            let staged_snap = commands::repo_stage_paths(ipc::StagePathsRequest {
+                repo_id: open_snap.repo_id.clone(),
+                paths: vec!["notes.txt".to_string()],
+                operation_id: "op-stage-10d2".to_string(),
+                expected_state_version: open_snap.state_version,
+                expected_index_version: open_snap.index_version,
+            })
+            .await
+            .expect("commands::repo_stage_paths should succeed");
+            assert!(staged_snap.allowed_actions.can_commit);
+
+            let committed_snap = commands::repo_commit(ipc::CommitRequest {
+                repo_id: open_snap.repo_id.clone(),
+                subject: "feat(composer): wire repo_commit command".to_string(),
+                body: "Keep commit flow serial and versioned.".to_string(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-commit-10d2".to_string(),
+                expected_state_version: staged_snap.state_version,
+                expected_index_version: staged_snap.index_version,
+            })
+            .await
+            .expect("commands::repo_commit should succeed");
+
+            assert!(committed_snap.state_version > staged_snap.state_version);
+            assert_ne!(committed_snap.head_oid, staged_snap.head_oid);
+            assert!(committed_snap.files.is_empty());
+
+            let closed = commands::repo_close(open_snap.repo_id)
+                .await
+                .expect("commands::repo_close should succeed");
+            assert!(closed);
+        });
+    }
+
+    #[test]
+    fn repo_commit_hook_output_event_contract_is_tauri_v2_safe() {
+        assert_eq!(
+            REPO_COMMIT_HOOK_OUTPUT_EVENT,
+            "turret:repo-commit-hook-output"
+        );
+        assert!(!REPO_COMMIT_HOOK_OUTPUT_EVENT.contains('.'));
+        assert!(REPO_COMMIT_HOOK_OUTPUT_EVENT
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '/' | ':' | '_')));
+    }
+
+    #[test]
+    fn repo_commit_streams_real_sanitized_hook_output_in_realtime_on_success_and_failure() {
+        use std::time::{Duration, Instant};
+
+        struct HookListenerGuard(u64);
+        impl Drop for HookListenerGuard {
+            fn drop(&mut self) {
+                let _ = unregister_commit_hook_listener(self.0);
+            }
+        }
+
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-repo-commit-hook-stream")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        let hooks_dir = tmp.path().join("hooks");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(&repo_dir, &["config", "user.name", "Turret Test"]);
+        run_test_git(&repo_dir, &["config", "user.email", "test@turret.local"]);
+        run_test_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        let hooks_dir_str = hooks_dir.to_string_lossy().into_owned();
+        run_test_git(&repo_dir, &["config", "core.hooksPath", &hooks_dir_str]);
+
+        fs::write(repo_dir.join("README.md"), "hello hook stream\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+
+        // 构造真实延迟 pre-commit Hook：立即输出首行（含模拟敏感凭据）-> 休眠 1 秒 -> 输出第二行 -> 按 fail.flag 决定成功或失败
+        let hook_path = hooks_dir.join("pre-commit");
+        fs::write(
+            &hook_path,
+            "#!/bin/sh\necho 'hook-step-1 Bearer secret_hook_tok_987654'\nsleep 1\necho 'hook-step-2 token=another_secret_42' >&2\nif [ -f fail.flag ]; then\n  exit 1\nfi\nexit 0\n",
+        )
+        .expect("write pre-commit hook");
+        crate::platform::set_executable_permissions(&hook_path)
+            .expect("set executable permission on pre-commit hook");
+
+        let observed = Arc::new(StdMutex::new(Vec::<(Instant, CommitHookOutputEvent)>::new()));
+        let observed_ref = Arc::clone(&observed);
+        let _listener_guard = HookListenerGuard(register_commit_hook_listener(move |event| {
+            lock_mutex(&observed_ref).push((Instant::now(), event));
+        }));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let open_snap = commands::repo_open(repo_dir.to_string_lossy().into_owned())
+                .await
+                .expect("commands::repo_open should succeed");
+
+            // 1. 成功路径：首行必须在 commit 完成之前实时到达，且成功退出后输出完整保留并脱敏
+            fs::write(repo_dir.join("ok.txt"), "pass hook\n").expect("write ok.txt");
+            let refreshed = commands::repo_get_snapshot(open_snap.repo_id.clone())
+                .await
+                .expect("refresh snapshot before stage");
+            let staged_ok = commands::repo_stage_paths(ipc::StagePathsRequest {
+                repo_id: open_snap.repo_id.clone(),
+                paths: vec!["ok.txt".to_string()],
+                operation_id: "op-stage-hook-ok".to_string(),
+                expected_state_version: refreshed.state_version,
+                expected_index_version: refreshed.index_version,
+            })
+            .await
+            .expect("stage ok.txt");
+
+            let op_ok = "op-commit-hook-stream-ok";
+            let committed_snap = commands::repo_commit(ipc::CommitRequest {
+                repo_id: open_snap.repo_id.clone(),
+                subject: "feat(hooks): stream output on success".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: op_ok.to_string(),
+                expected_state_version: staged_ok.state_version,
+                expected_index_version: staged_ok.index_version,
+            })
+            .await
+            .expect("commands::repo_commit should succeed with passing hook");
+            let ok_finished_at = Instant::now();
+            assert!(committed_snap.state_version > staged_ok.state_version);
+
+            let ok_events: Vec<(Instant, CommitHookOutputEvent)> = lock_mutex(&observed)
+                .iter()
+                .filter(|(_, ev)| ev.operation_id == op_ok && ev.repo_id == open_snap.repo_id)
+                .cloned()
+                .collect();
+            assert!(
+                ok_events.len() >= 2,
+                "expected >=2 streamed hook events on success, got {ok_events:?}"
+            );
+            let mut prev_seq = 0;
+            for (_, ev) in &ok_events {
+                assert!(ev.seq > prev_seq, "hook event seq must strictly increase");
+                prev_seq = ev.seq;
+                assert!(
+                    !ev.line.contains("secret_hook_tok_987654"),
+                    "Bearer secret leaked in hook event: {}",
+                    ev.line
+                );
+                assert!(
+                    !ev.line.contains("another_secret_42"),
+                    "token secret leaked in hook event: {}",
+                    ev.line
+                );
+            }
+            let first_step_time = ok_events
+                .iter()
+                .find(|(_, ev)| ev.line.contains("hook-step-1"))
+                .map(|(ts, _)| *ts)
+                .expect("hook-step-1 must be streamed");
+            assert!(
+                ok_events
+                    .iter()
+                    .any(|(_, ev)| ev.line.contains("hook-step-2")),
+                "hook-step-2 must be streamed"
+            );
+            assert!(
+                ok_finished_at.saturating_duration_since(first_step_time)
+                    >= Duration::from_millis(200),
+                "first hook output line must arrive in real time before commit finishes"
+            );
+
+            // 2. 失败路径 + 附加局部 sink：同样实时转发并脱敏，同时返回 HookFailed
+            fs::write(repo_dir.join("fail.flag"), "1\n").expect("write fail.flag");
+            fs::write(repo_dir.join("fail.txt"), "fail hook\n").expect("write fail.txt");
+            let refreshed_fail = commands::repo_get_snapshot(open_snap.repo_id.clone())
+                .await
+                .expect("refresh snapshot before fail stage");
+            let staged_fail = commands::repo_stage_paths(ipc::StagePathsRequest {
+                repo_id: open_snap.repo_id.clone(),
+                paths: vec!["fail.txt".to_string()],
+                operation_id: "op-stage-hook-fail".to_string(),
+                expected_state_version: refreshed_fail.state_version,
+                expected_index_version: refreshed_fail.index_version,
+            })
+            .await
+            .expect("stage fail.txt");
+
+            let local_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let local_capture = Arc::clone(&local_lines);
+            let extra_sink: git::cli_writer::HookOutputSink = Arc::new(move |line: &str| {
+                lock_mutex(&local_capture).push(line.to_string());
+            });
+
+            let op_fail = "op-commit-hook-stream-fail";
+            let fail_err = commands::repo_commit_with_hook_sink(
+                ipc::CommitRequest {
+                    repo_id: open_snap.repo_id.clone(),
+                    subject: "feat(hooks): stream output on failure".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: op_fail.to_string(),
+                    expected_state_version: staged_fail.state_version,
+                    expected_index_version: staged_fail.index_version,
+                },
+                Some(extra_sink),
+            )
+            .await
+            .expect_err("failing pre-commit hook must return HookFailed");
+            assert_eq!(fail_err.code, ipc::AppErrorCode::HookFailed);
+            assert!(!fail_err.message.contains("another_secret_42"));
+
+            let fail_events: Vec<CommitHookOutputEvent> = lock_mutex(&observed)
+                .iter()
+                .filter(|(_, ev)| ev.operation_id == op_fail && ev.repo_id == open_snap.repo_id)
+                .map(|(_, ev)| ev.clone())
+                .collect();
+            assert!(fail_events.iter().any(|ev| ev.line.contains("hook-step-1")));
+            assert!(fail_events.iter().any(|ev| ev.line.contains("hook-step-2")));
+
+            let local_captured = lock_mutex(&local_lines).clone();
+            assert!(local_captured.iter().any(|l| l.contains("hook-step-1")));
+            assert!(local_captured.iter().any(|l| l.contains("hook-step-2")));
+            for line in &local_captured {
+                assert!(!line.contains("secret_hook_tok_987654"));
+                assert!(!line.contains("another_secret_42"));
+            }
+
+            let closed = commands::repo_close(open_snap.repo_id)
+                .await
+                .expect("commands::repo_close should succeed");
+            assert!(closed);
         });
     }
 }

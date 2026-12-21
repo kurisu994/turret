@@ -1239,7 +1239,7 @@ fn wave_10b_lib_ipc_wiring_external_write_invalidation_and_smoke_report() {
         let not_impl = AppErrorCode::NotImplemented;
         assert!(report.passed);
         assert_eq!(report.registered_command_count, 13);
-        assert_eq!(report.repo_commit_error_code, not_impl);
+        assert_eq!(report.repo_commit_error_code, AppErrorCode::InvalidInput);
         assert_eq!(report.ai_generate_error_code, not_impl);
     });
 }
