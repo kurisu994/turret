@@ -5,15 +5,22 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunner};
 use crate::git::state;
 use crate::ipc::{
-    sanitize_diagnostic, AppError, FileChangeStatus, FileStatusEntry, HeadKind, RepoOperationKind,
-    RepoSnapshot,
+    sanitize_diagnostic, AppError, DiffBasis, DiffChunkSlice, DiffKind, DiffLine, DiffLineKind,
+    DiffRequest, DiffResponse, DiffTruncatedReason, FileChangeStatus, FileStatusEntry, HeadKind,
+    RepoOperationKind, RepoSnapshot,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, GitRawPath, PathResolutionMode};
+use crate::repo_manager::RepoHandle;
+use crate::thresholds::{
+    count_line_chars, evaluate_chunk_limits, evaluate_diff_limits, DIFF_CHUNK_MAX_BYTES,
+};
 
 /// Git SHA-1 空树对象 OID（用于 Unborn 空仓库首次提交前的 Staged Diff 基准）
 pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -60,8 +67,22 @@ const MAX_ATTRIBUTES_WALK_ENTRIES: usize = 4_096;
 const MAX_WORKTREE_FINGERPRINT_FULL_BYTES: u64 = 4 * 1024 * 1024;
 const WORKTREE_FINGERPRINT_SAMPLE_BYTES: usize = 64 * 1024;
 
-/// 未跟踪文件与固定快照 blob 只读 Diff 的单文件体积上限（16 MiB）
+/// 未跟踪文件与固定快照 blob 只读 Diff 的单文件内存全量读取上限（16 MiB）
 const MAX_READONLY_DIFF_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 超大未跟踪纯文本按需流式建索引与单分片寻址上限（64 MiB；超过该体积仍返回有界摘要而非报错）
+const MAX_OVERSIZED_UNTRACKED_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 扫描期每仓库单文件工作区指纹表上限与 Diff 会话缓存有界预算
+const MAX_SCAN_WORKTREE_REPOS: usize = 64;
+const MAX_SCAN_WORKTREE_TRACKED_FILES: usize = 16_384;
+const MAX_DIFF_SOURCE_ANCHORS: usize = 256;
+const MAX_CACHED_FILE_DIFFS: usize = 16;
+const MAX_CACHED_FILE_DIFF_SINGLE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_FILE_DIFF_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+
+/// Unified Diff 标准无末尾换行标记文本
+const NO_NEWLINE_TEXT: &str = "\\ No newline at end of file";
 
 /// 全只读 Git 命令固定全局参数（严禁写可选锁、禁用隐式刷新 Index、强制字面量 pathspec、禁色、禁用 fsmonitor/C 转义/自动 GC）
 const READONLY_GIT_GLOBAL_ARGS: &[&str] = &[
@@ -137,7 +158,7 @@ pub struct RepoScanResult {
 }
 
 /// 原始 Diff 基准
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RawDiffBasis {
     Staged,
     Unstaged,
@@ -324,6 +345,7 @@ pub async fn scan_repo_snapshot(
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
         check_cancelled(cancel, "Repository scan cancelled")?;
+        let scan_start_seq = NEXT_SCAN_WORKTREE_SEQ.fetch_add(1, Ordering::SeqCst);
 
         // 1. 扫描前边界：采集规范仓库身份、HEAD、流程状态与 Index 指纹
         let (before_paths, before_anchor) =
@@ -392,19 +414,24 @@ pub async fn scan_repo_snapshot(
 
         check_cancelled(cancel, "Repository scan cancelled")?;
 
-        // 4. 计算当前工作区变更文件确定性内容指纹（支持感知同一 Modified 文件的连续编辑）
+        // 4. 计算当前工作区变更文件确定性内容指纹（支持感知同一 Modified 文件的连续编辑与 P1-05 实时一致性校验）
         let wt_root_for_fp = before_anchor.canonical_worktree_root.clone();
         let files_for_fp = parsed.files.clone();
         let cancel_for_fp = cancel.cloned();
-        let worktree_fingerprint = tokio::task::spawn_blocking(move || {
-            compute_worktree_fingerprint(&wt_root_for_fp, &files_for_fp, cancel_for_fp.as_ref())
-        })
-        .await
-        .map_err(|err| {
-            AppError::internal_error(format!(
-                "Failed joining worktree fingerprint calculation: {err}"
-            ))
-        })??;
+        let (worktree_fingerprint, scan_per_file_worktree) =
+            tokio::task::spawn_blocking(move || {
+                compute_worktree_fingerprint_with_targets(
+                    &wt_root_for_fp,
+                    &files_for_fp,
+                    cancel_for_fp.as_ref(),
+                )
+            })
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining worktree fingerprint calculation: {err}"
+                ))
+            })??;
 
         check_cancelled(cancel, "Repository scan cancelled")?;
 
@@ -451,6 +478,20 @@ pub async fn scan_repo_snapshot(
             after_anchor.head_oid.as_deref(),
             &after_anchor.index_fingerprint,
             &fixed_entries,
+        );
+
+        record_scan_worktree_targets(
+            repo_id,
+            ScanWorktreeRecord {
+                start_seq: scan_start_seq,
+                canonical_worktree_root: after_anchor.canonical_worktree_root.clone(),
+                canonical_git_dir: after_anchor.canonical_git_dir.clone(),
+                head_kind: after_anchor.head_kind,
+                head_branch: after_anchor.head_branch.clone(),
+                head_oid: after_anchor.head_oid.clone(),
+                index_fingerprint_hash: after_anchor.index_fingerprint.content_hash.clone(),
+                per_file: scan_per_file_worktree,
+            },
         );
 
         let snapshot = RepoSnapshot {
@@ -1677,11 +1718,8 @@ struct ValidatedRepoPath {
     os_path_spec: OsString,
 }
 
-/// 解码 `repo_path` 并严格校验为仓内合法相对路径（拒绝空路径、NUL、绝对路径、盘符前缀、`..` 段、以及穿过符号链接目录越界）
-fn validate_and_resolve_repo_path(
-    canonical_worktree_root: &Path,
-    encoded_repo_path: &str,
-) -> Result<ValidatedRepoPath, AppError> {
+/// 解码并纯词法校验 `repo_path` 是否为仓内合法相对路径（拒绝空路径、NUL、绝对路径、盘符前缀与 `..`/`.` 段）
+fn validate_repo_path_syntax(encoded_repo_path: &str) -> Result<(Vec<u8>, PathBuf), AppError> {
     if encoded_repo_path.is_empty() {
         return Err(AppError::invalid_input("Repository path cannot be empty"));
     }
@@ -1753,6 +1791,16 @@ fn validate_and_resolve_repo_path(
     if comp_count == 0 {
         return Err(AppError::invalid_input("Repository path cannot be empty"));
     }
+
+    Ok((raw_bytes, rel_path))
+}
+
+/// 解码 `repo_path` 并严格校验为仓内合法相对路径（拒绝空路径、NUL、绝对路径、盘符前缀、`..` 段、以及穿过符号链接目录越界）
+fn validate_and_resolve_repo_path(
+    canonical_worktree_root: &Path,
+    encoded_repo_path: &str,
+) -> Result<ValidatedRepoPath, AppError> {
+    let (raw_bytes, rel_path) = validate_repo_path_syntax(encoded_repo_path)?;
 
     // 检查祖先目录段是否存在指向仓外的符号链接穿越（Git 中符号链接只能作为叶节点，不能作为目录前缀穿越）
     ensure_no_symlink_parent_traversal(canonical_worktree_root, &rel_path)?;
@@ -2111,12 +2159,22 @@ fn compute_fixed_snapshot_id(
     format!("snap-{}", hasher.finalize_hex())
 }
 
-/// 对当前存在工作区侧变更（非 `Unmodified` 且非 `Deleted`）的条目计算确定性内容指纹（受体积与仓内普通文件边界保护）
-fn compute_worktree_fingerprint(
+/// 对当前存在工作区侧变更（非 `Unmodified` 且非 `Deleted`）的条目计算确定性内容指纹，
+/// 并同步产出供 P1-05 实时来源一致性校验使用的单文件工作区磁盘指纹表（含 `Deleted` -> `Missing`）
+fn compute_worktree_fingerprint_with_targets(
     canonical_worktree_root: &Path,
     files: &[FileStatusEntry],
     cancel: Option<&CancellationToken>,
-) -> Result<String, AppError> {
+) -> Result<(String, HashMap<String, WorktreeTargetFingerprint>), AppError> {
+    let mut per_file: HashMap<String, WorktreeTargetFingerprint> = HashMap::new();
+    for entry in files {
+        if entry.worktree_status == FileChangeStatus::Deleted
+            && per_file.len() < MAX_SCAN_WORKTREE_TRACKED_FILES
+        {
+            per_file.insert(entry.repo_path.clone(), WorktreeTargetFingerprint::Missing);
+        }
+    }
+
     let mut targets: Vec<&FileStatusEntry> = files
         .iter()
         .filter(|e| {
@@ -2128,7 +2186,7 @@ fn compute_worktree_fingerprint(
         .collect();
 
     if targets.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), per_file));
     }
 
     targets.sort_by(|a, b| a.repo_path.cmp(&b.repo_path));
@@ -2148,59 +2206,54 @@ fn compute_worktree_fingerprint(
             continue;
         };
 
-        let full_path = canonical_worktree_root.join(&validated.rel_path);
-        match fs::symlink_metadata(&full_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    hasher.update(b"L");
-                    if let Ok(link_target) = fs::read_link(&full_path) {
-                        let target_bytes = link_target.as_os_str().as_encoded_bytes();
-                        hasher.update(&(target_bytes.len() as u64).to_be_bytes());
-                        hasher.update(target_bytes);
-                    }
-                } else if meta.is_file() {
-                    // 确认真实路径仍位于工作区根目录内再读取内容
-                    let Ok(canon_file) = fs::canonicalize(&full_path) else {
-                        hasher.update(b"E");
-                        continue;
-                    };
-                    if !canon_file.starts_with(canonical_worktree_root) {
-                        hasher.update(b"X");
-                        continue;
-                    }
-                    let file_len = meta.len();
-                    let mtime_nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0u128, |d| d.as_nanos());
-                    hasher.update(b"F");
-                    hasher.update(&file_len.to_be_bytes());
-                    hasher.update(&mtime_nanos.to_be_bytes());
+        let target_fp =
+            probe_worktree_target_fingerprint(canonical_worktree_root, &validated.rel_path);
+        if per_file.len() < MAX_SCAN_WORKTREE_TRACKED_FILES {
+            per_file.insert(entry.repo_path.clone(), target_fp.clone());
+        }
 
-                    if let Ok(file_digest) = hash_regular_file_bounded(&canon_file, file_len) {
-                        hasher.update(&file_digest);
-                    } else {
-                        hasher.update(b"R");
-                    }
-                } else if meta.is_dir() {
-                    hasher.update(b"D");
-                } else {
-                    // FIFO / socket / device：绝不打开，防止阻塞
-                    hasher.update(b"O");
+        match target_fp {
+            WorktreeTargetFingerprint::Symlink { target_bytes } => {
+                hasher.update(b"L");
+                if let Some(bytes) = target_bytes {
+                    hasher.update(&(bytes.len() as u64).to_be_bytes());
+                    hasher.update(&bytes);
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            WorktreeTargetFingerprint::Regular {
+                len,
+                modified_nanos,
+                content_digest,
+            } => {
+                hasher.update(b"F");
+                hasher.update(&len.to_be_bytes());
+                hasher.update(&modified_nanos.unwrap_or(0u128).to_be_bytes());
+                if let Some(digest) = content_digest {
+                    hasher.update(&digest);
+                } else {
+                    hasher.update(b"R");
+                }
+            }
+            WorktreeTargetFingerprint::Dir => {
+                hasher.update(b"D");
+            }
+            WorktreeTargetFingerprint::Other => {
+                hasher.update(b"O");
+            }
+            WorktreeTargetFingerprint::Missing => {
                 hasher.update(b"M");
             }
-            Err(_) => {
+            WorktreeTargetFingerprint::Escaped => {
+                hasher.update(b"X");
+            }
+            WorktreeTargetFingerprint::IoError => {
                 hasher.update(b"E");
             }
         }
         hasher.update(b"\0");
     }
 
-    Ok(hasher.finalize_hex())
+    Ok((hasher.finalize_hex(), per_file))
 }
 
 fn worktree_status_tag(status: FileChangeStatus) -> u8 {
@@ -2813,10 +2866,20 @@ async fn read_git_object_size(
     oid: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<u64>, AppError> {
+    read_git_object_size_os(runner, worktree_root, OsStr::new(oid), cancel).await
+}
+
+/// 纯只读查询对象或 `HEAD:<path>` 规范的字节大小（独立参数 + `--no-optional-locks`，对象不存在时返回 `Ok(None)`）
+async fn read_git_object_size_os(
+    runner: &ProcessRunner,
+    worktree_root: &Path,
+    object_spec: &OsStr,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<u64>, AppError> {
     let args = [
         OsString::from("cat-file"),
         OsString::from("-s"),
-        OsString::from(oid),
+        object_spec.to_os_string(),
     ];
     let output = run_readonly_git(
         runner,
@@ -4626,6 +4689,3434 @@ impl Sha256 {
     }
 }
 
+// ============================================================================
+// 10D.1：纯只读双基准文本/二进制 Unified Diff 引擎与三维阈值分块切片
+// ============================================================================
+
+/// 单个工作区目标路径的实时磁盘指纹（用于 P1-05 读前/读后及跨分片来源一致性校验）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorktreeTargetFingerprint {
+    Missing,
+    Regular {
+        len: u64,
+        modified_nanos: Option<u128>,
+        content_digest: Option<[u8; 32]>,
+    },
+    Symlink {
+        target_bytes: Option<Vec<u8>>,
+    },
+    Dir,
+    Other,
+    Escaped,
+    IoError,
+}
+
+/// 扫描期单仓库工作区文件磁盘指纹记录（供 P1-05 检测未刷新前的外部工作区修改）
+struct ScanWorktreeRecord {
+    start_seq: u64,
+    canonical_worktree_root: PathBuf,
+    canonical_git_dir: PathBuf,
+    head_kind: HeadKind,
+    head_branch: Option<String>,
+    head_oid: Option<String>,
+    index_fingerprint_hash: String,
+    per_file: HashMap<String, WorktreeTargetFingerprint>,
+}
+
+/// Staged 基准下目标路径在 Index 中的规范条目签名（stage、mode 与 blob OID）
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StagedIndexEntrySig {
+    stage: u8,
+    mode: u32,
+    blob_oid: String,
+}
+
+/// 单文件 Diff 目标侧的实时来源锚点（Unstaged 绑定工作区文件 mtime+len+内容摘要；Staged 绑定 Index blob OID）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveDiffTargetAnchor {
+    Unstaged(WorktreeTargetFingerprint),
+    Staged(Vec<StagedIndexEntrySig>),
+}
+
+/// 10D.1 单文件 Diff 实时来源一致性锚点（读前、读后与跨分片会话统一核对）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveDiffSourceAnchor {
+    canonical_worktree_root: PathBuf,
+    canonical_git_dir: PathBuf,
+    canonical_common_dir: PathBuf,
+    is_linked_worktree: bool,
+    head_kind: HeadKind,
+    head_branch: Option<String>,
+    head_oid: Option<String>,
+    index_exists: bool,
+    index_byte_len: u64,
+    index_content_hash: String,
+    target: LiveDiffTargetAnchor,
+}
+
+/// Diff 来源锚点会话绑定键（同版本同路径同基准下的摘要与所有后续分片共享同一来源绑定）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiffSourceAnchorKey {
+    repo_id: String,
+    state_version: u64,
+    index_version: u64,
+    canonical_repo_path: String,
+    basis: RawDiffBasis,
+}
+
+/// Diff 解析产物会话缓存键（避免多片拉取重复执行 `git diff` 与全量行解析）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiffSessionCacheKey {
+    repo_id: String,
+    state_version: u64,
+    index_version: u64,
+    canonical_repo_path: String,
+    basis: RawDiffBasis,
+    ignore_whitespace: bool,
+}
+
+/// 单个 Hunk 切分后的完整切片元数据与对应的有界分片行列表（所有分片严格满足 `<= 500 行` 且 `<= 128 KiB`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuiltHunkChunks {
+    slices: Vec<DiffChunkSlice>,
+    chunk_lines: Vec<Vec<DiffLine>>,
+}
+
+/// 超大未跟踪文本文件（16 MiB ~ 64 MiB）的单个按需分片磁盘区间索引
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OversizedChunkSpan {
+    slice: DiffChunkSlice,
+    file_start: u64,
+    file_end: u64,
+    start_line_no: u32,
+    is_continuation_fragment: bool,
+    append_no_newline: bool,
+}
+
+/// 缓存后的单文件结构化 Diff 载荷形态
+enum CachedFileDiffPayload {
+    Binary {
+        summary_text: String,
+    },
+    InMemoryText {
+        hunks: Vec<BuiltHunkChunks>,
+        all_chunks: Vec<DiffChunkSlice>,
+    },
+    OversizedUntracked {
+        canonical_file: PathBuf,
+        spans: Vec<OversizedChunkSpan>,
+        all_chunks: Vec<DiffChunkSlice>,
+    },
+    GiantTextSummary {
+        summary_text: String,
+    },
+}
+
+/// 单文件结构化 Diff 会话缓存条目（携带首次绑定的实时来源锚点与完整统计元数据）
+struct CachedFileDiff {
+    canonical_repo_path: String,
+    display_path: String,
+    source_anchor: LiveDiffSourceAnchor,
+    source_fingerprint: String,
+    kind: DiffKind,
+    total_lines: usize,
+    total_bytes: usize,
+    max_line_chars: usize,
+    summary_only: bool,
+    truncated_reasons: Vec<DiffTruncatedReason>,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    hunk_count: u32,
+    approx_memory_bytes: usize,
+    payload: CachedFileDiffPayload,
+}
+
+/// 有界 Diff 会话缓存表
+#[derive(Default)]
+struct DiffSessionCacheStore {
+    entries: HashMap<DiffSessionCacheKey, (u64, Arc<CachedFileDiff>)>,
+    total_bytes: usize,
+}
+
+static NEXT_SCAN_WORKTREE_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+static SCAN_WORKTREE_CACHE: OnceLock<StdMutex<HashMap<String, ScanWorktreeRecord>>> =
+    OnceLock::new();
+static DIFF_SOURCE_ANCHOR_CACHE: OnceLock<
+    StdMutex<HashMap<DiffSourceAnchorKey, (u64, LiveDiffSourceAnchor)>>,
+> = OnceLock::new();
+static DIFF_SESSION_CACHE: OnceLock<StdMutex<DiffSessionCacheStore>> = OnceLock::new();
+
+fn lock_std_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// 纯只读探测工作区单个相对路径的磁盘指纹（不跟随符号链接、检查父目录越界、含 len/mtime/有界 SHA-256）
+fn probe_worktree_target_fingerprint(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+) -> WorktreeTargetFingerprint {
+    if ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path).is_err() {
+        return WorktreeTargetFingerprint::Escaped;
+    }
+    let full_path = canonical_worktree_root.join(rel_path);
+    match fs::symlink_metadata(&full_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let target_bytes = fs::read_link(&full_path)
+                    .ok()
+                    .map(|target| target.into_os_string().into_encoded_bytes());
+                WorktreeTargetFingerprint::Symlink { target_bytes }
+            } else if meta.is_file() {
+                let Ok(canon_file) = fs::canonicalize(&full_path) else {
+                    return WorktreeTargetFingerprint::IoError;
+                };
+                if !canon_file.starts_with(canonical_worktree_root) {
+                    return WorktreeTargetFingerprint::Escaped;
+                }
+                let len = meta.len();
+                let modified_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                let content_digest = hash_regular_file_bounded(&canon_file, len).ok();
+                WorktreeTargetFingerprint::Regular {
+                    len,
+                    modified_nanos,
+                    content_digest,
+                }
+            } else if meta.is_dir() {
+                WorktreeTargetFingerprint::Dir
+            } else {
+                WorktreeTargetFingerprint::Other
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => WorktreeTargetFingerprint::Missing,
+        Err(_) => WorktreeTargetFingerprint::IoError,
+    }
+}
+
+fn record_scan_worktree_targets(repo_id: &str, record: ScanWorktreeRecord) {
+    let cache = SCAN_WORKTREE_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = lock_std_mutex(cache);
+    if let Some(existing) = map.get(repo_id) {
+        if existing.start_seq > record.start_seq {
+            return;
+        }
+    }
+    if !map.contains_key(repo_id) && map.len() >= MAX_SCAN_WORKTREE_REPOS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, val)| val.start_seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(repo_id.to_string(), record);
+}
+
+fn lookup_scan_worktree_target_fp(
+    snapshot: &RepoSnapshot,
+    fixed: &FixedIndexSnapshot,
+    canonical_worktree_root: &Path,
+    canonical_git_dir: &Path,
+    canonical_repo_path: &str,
+) -> Option<WorktreeTargetFingerprint> {
+    let cache = SCAN_WORKTREE_CACHE.get()?;
+    let map = lock_std_mutex(cache);
+    let record = map.get(&snapshot.repo_id)?;
+    let same_scan_basis = record.canonical_worktree_root == canonical_worktree_root
+        && record.canonical_git_dir == canonical_git_dir
+        && record.head_kind == snapshot.head_kind
+        && record.head_branch == snapshot.head_branch
+        && record.head_oid == snapshot.head_oid
+        && record.index_fingerprint_hash == fixed.index_fingerprint.content_hash;
+    if !same_scan_basis {
+        return None;
+    }
+    record.per_file.get(canonical_repo_path).cloned()
+}
+
+fn verify_bound_source_anchor(
+    key: &DiffSourceAnchorKey,
+    live_anchor: &LiveDiffSourceAnchor,
+) -> bool {
+    let Some(cache) = DIFF_SOURCE_ANCHOR_CACHE.get() else {
+        return true;
+    };
+    let mut map = lock_std_mutex(cache);
+    if let Some((seq, bound)) = map.get_mut(key) {
+        if bound != live_anchor {
+            return false;
+        }
+        *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+fn bind_source_anchor(key: DiffSourceAnchorKey, anchor: LiveDiffSourceAnchor) {
+    let cache = DIFF_SOURCE_ANCHOR_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = lock_std_mutex(cache);
+    map.retain(|k, _| k.repo_id != key.repo_id || k.state_version >= key.state_version);
+    if !map.contains_key(&key) && map.len() >= MAX_DIFF_SOURCE_ANCHORS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    let seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    map.insert(key, (seq, anchor));
+}
+
+fn evict_diff_caches_for_path(
+    repo_id: &str,
+    state_version: u64,
+    index_version: u64,
+    canonical_repo_path: &str,
+    basis: RawDiffBasis,
+) {
+    if let Some(session_cache) = DIFF_SESSION_CACHE.get() {
+        let mut store = lock_std_mutex(session_cache);
+        let mut removed_bytes = 0usize;
+        store.entries.retain(|k, (_, v)| {
+            let matches = k.repo_id == repo_id
+                && k.state_version == state_version
+                && k.index_version == index_version
+                && k.canonical_repo_path == canonical_repo_path
+                && k.basis == basis;
+            if matches {
+                removed_bytes = removed_bytes.saturating_add(v.approx_memory_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        store.total_bytes = store.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
+fn get_cached_file_diff(key: &DiffSessionCacheKey) -> Option<Arc<CachedFileDiff>> {
+    let cache = DIFF_SESSION_CACHE.get()?;
+    let mut store = lock_std_mutex(cache);
+    if let Some((seq, entry)) = store.entries.get_mut(key) {
+        *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        return Some(Arc::clone(entry));
+    }
+    None
+}
+
+fn insert_cached_file_diff(key: DiffSessionCacheKey, entry: Arc<CachedFileDiff>) {
+    if entry.approx_memory_bytes > MAX_CACHED_FILE_DIFF_SINGLE_BYTES {
+        return;
+    }
+    let cache = DIFF_SESSION_CACHE.get_or_init(|| StdMutex::new(DiffSessionCacheStore::default()));
+    let mut store = lock_std_mutex(cache);
+
+    // 清理同仓库旧版本号缓存条目，避免陈旧快照占用预算
+    let mut pruned_bytes = 0usize;
+    store.entries.retain(|k, (_, v)| {
+        if k.repo_id == key.repo_id && k.state_version < key.state_version {
+            pruned_bytes = pruned_bytes.saturating_add(v.approx_memory_bytes);
+            false
+        } else {
+            true
+        }
+    });
+    store.total_bytes = store.total_bytes.saturating_sub(pruned_bytes);
+
+    if let Some((_, old)) = store.entries.remove(&key) {
+        store.total_bytes = store.total_bytes.saturating_sub(old.approx_memory_bytes);
+    }
+
+    while store.entries.len() >= MAX_CACHED_FILE_DIFFS
+        || store.total_bytes.saturating_add(entry.approx_memory_bytes)
+            > MAX_CACHED_FILE_DIFF_TOTAL_BYTES
+    {
+        let Some(oldest_key) = store
+            .entries
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some((_, evicted)) = store.entries.remove(&oldest_key) {
+            store.total_bytes = store
+                .total_bytes
+                .saturating_sub(evicted.approx_memory_bytes);
+        }
+    }
+
+    store.total_bytes = store.total_bytes.saturating_add(entry.approx_memory_bytes);
+    let seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    store.entries.insert(key, (seq, entry));
+}
+
+/// 统一构造携带当前仓库最新版本号的 `StaleState` 错误
+fn make_stale_state_error(handle: &RepoHandle, message: impl Into<String>) -> AppError {
+    let (latest_state, latest_index) = handle.current_versions();
+    AppError::stale_state(message, None, None, None)
+        .with_latest_versions(Some(latest_state), Some(latest_index))
+}
+
+/// 拒绝指向 Git 管理目录（`.git` 或任意 `.git/...` 子路径，大小写不敏感）的 Diff 请求
+fn ensure_not_git_admin_path(raw_bytes: &[u8]) -> Result<(), AppError> {
+    if raw_bytes
+        .split(|&b| b == b'/' || b == b'\\')
+        .any(|seg| seg.eq_ignore_ascii_case(b".git"))
+    {
+        return Err(AppError::invalid_input(
+            "Refusing to read diff for Git administrative directory path (.git)",
+        ));
+    }
+    Ok(())
+}
+
+/// 阻塞校验实时仓库规范路径身份是否仍与 `RepoHandle` 完全一致（漂移或不可用时明确返回 `StaleState`）
+fn verify_live_repo_paths_match_handle_sync(
+    expected_worktree: &Path,
+    expected_git_dir: &Path,
+    expected_common_dir: &Path,
+    expected_linked: bool,
+    repo_id: &str,
+    versions: (u64, u64),
+) -> Result<(state::RepoGitPaths, PathBuf, PathBuf, PathBuf), AppError> {
+    let make_drift = |detail: String| {
+        AppError::stale_state(detail, None, None, None)
+            .with_latest_versions(Some(versions.0), Some(versions.1))
+    };
+
+    let paths = state::resolve_git_paths(expected_worktree).map_err(|err| {
+        make_drift(format!(
+            "Repository identity drifted or became unavailable at '{}': {}",
+            expected_worktree.display(),
+            err.message
+        ))
+    })?;
+    let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root").map_err(|err| {
+        make_drift(format!(
+            "Worktree root identity drifted for '{}': {}",
+            repo_id, err.message
+        ))
+    })?;
+    let canon_git = canonicalize_path(&paths.git_dir, "git_dir").map_err(|err| {
+        make_drift(format!(
+            "Git dir identity drifted for '{}': {}",
+            repo_id, err.message
+        ))
+    })?;
+    let canon_common = canonicalize_path(&paths.common_dir, "common_dir").map_err(|err| {
+        make_drift(format!(
+            "Git common_dir identity drifted for '{}': {}",
+            repo_id, err.message
+        ))
+    })?;
+
+    if canon_wt != expected_worktree
+        || canon_git != expected_git_dir
+        || canon_common != expected_common_dir
+        || paths.is_linked_worktree != expected_linked
+    {
+        return Err(make_drift(format!(
+            "Repository identity drifted for '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+            repo_id,
+            expected_worktree.display(),
+            expected_git_dir.display(),
+            expected_common_dir.display(),
+            expected_linked,
+            canon_wt.display(),
+            canon_git.display(),
+            canon_common.display(),
+            paths.is_linked_worktree,
+        )));
+    }
+
+    Ok((paths, canon_wt, canon_git, canon_common))
+}
+
+fn expected_staged_index_entries(
+    fixed: &FixedIndexSnapshot,
+    canonical_repo_path: &str,
+) -> Vec<StagedIndexEntrySig> {
+    let mut sigs: Vec<StagedIndexEntrySig> = fixed
+        .entries
+        .iter()
+        .filter(|entry| entry.repo_path == canonical_repo_path)
+        .map(|entry| StagedIndexEntrySig {
+            stage: entry.stage,
+            mode: entry.mode,
+            blob_oid: entry.blob_oid.clone(),
+        })
+        .collect();
+    sigs.sort();
+    sigs
+}
+
+/// 纯只读读取指定路径在实时 `.git/index` 中的规范条目签名（stage、mode 与 blob OID）
+async fn probe_live_staged_index_entries(
+    runner: &ProcessRunner,
+    canonical_worktree_root: &Path,
+    path_spec: &OsStr,
+    canonical_repo_path: &str,
+) -> Result<Vec<StagedIndexEntrySig>, AppError> {
+    let args = [
+        OsString::from("ls-files"),
+        OsString::from("-s"),
+        OsString::from("-z"),
+        OsString::from("--"),
+        path_spec.to_os_string(),
+    ];
+    let output = run_readonly_git(
+        runner,
+        canonical_worktree_root,
+        &[],
+        &args,
+        None,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Staged index blob OID verification cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!(
+                "git ls-files -s -z failed while verifying staged target in {}",
+                canonical_worktree_root.display()
+            ),
+            None,
+        ));
+    }
+    let parsed = parse_ls_files_stage_z(&output.stdout)?;
+    let mut sigs: Vec<StagedIndexEntrySig> = parsed
+        .into_iter()
+        .filter(|entry| entry.repo_path == canonical_repo_path)
+        .map(|entry| StagedIndexEntrySig {
+            stage: entry.stage,
+            mode: entry.mode,
+            blob_oid: entry.blob_oid,
+        })
+        .collect();
+    sigs.sort();
+    Ok(sigs)
+}
+
+/// 实时来源一致性探针上下文
+struct LiveAnchorProbeCtx<'a> {
+    handle: &'a RepoHandle,
+    runner: &'a ProcessRunner,
+    snapshot: &'a RepoSnapshot,
+    fixed: &'a FixedIndexSnapshot,
+    validated: &'a ValidatedRepoPath,
+    canonical_repo_path: &'a str,
+    basis: RawDiffBasis,
+}
+
+/// 实时重验规范 git_dir、HEAD 指向、`.git/index` 指纹及目标文件来源（Unstaged 工作区 mtime+len+内容摘要 / Staged Index blob OID）
+async fn probe_and_verify_live_source_anchor(
+    ctx: &LiveAnchorProbeCtx<'_>,
+) -> Result<(state::RepoGitPaths, LiveDiffSourceAnchor), AppError> {
+    let expected_wt = ctx.handle.worktree_root().to_path_buf();
+    let expected_git = ctx.handle.git_dir().to_path_buf();
+    let expected_common = ctx.handle.common_dir().to_path_buf();
+    let expected_linked = ctx.handle.is_linked_worktree();
+    let repo_id = ctx.snapshot.repo_id.clone();
+    let versions = ctx.handle.current_versions();
+    let rel_for_wt = ctx.validated.rel_path.clone();
+    let is_unstaged = ctx.basis == RawDiffBasis::Unstaged;
+
+    let (live_paths, canon_wt, canon_git, canon_common, live_index_fp, live_wt_fp) =
+        tokio::task::spawn_blocking(move || {
+            let (paths, canon_wt, canon_git, canon_common) =
+                verify_live_repo_paths_match_handle_sync(
+                    &expected_wt,
+                    &expected_git,
+                    &expected_common,
+                    expected_linked,
+                    &repo_id,
+                    versions,
+                )?;
+            let index_fp = compute_index_fingerprint(&canon_git).map_err(|err| {
+                AppError::stale_state(
+                    format!(
+                        "Git index became unreadable while reading diff for '{}': {}",
+                        repo_id, err.message
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_latest_versions(Some(versions.0), Some(versions.1))
+            })?;
+            let wt_fp = if is_unstaged {
+                Some(probe_worktree_target_fingerprint(&canon_wt, &rel_for_wt))
+            } else {
+                None
+            };
+            Ok::<_, AppError>((paths, canon_wt, canon_git, canon_common, index_fp, wt_fp))
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!(
+                "Failed joining live diff source consistency probe: {err}"
+            ))
+        })??;
+
+    // 校验实时 `.git/index` 内容指纹是否仍与当前快照固定 Index 一致
+    if !live_index_fp.content_equals(&ctx.fixed.index_fingerprint) {
+        return Err(make_stale_state_error(
+            ctx.handle,
+            format!(
+                "Git index changed externally while reading diff for '{}'; refresh repository snapshot before retrying",
+                ctx.canonical_repo_path
+            ),
+        ));
+    }
+
+    // 校验实时 HEAD 指向（kind / branch / oid）是否仍与当前快照一致
+    let (live_head_kind, live_head_branch, live_head_oid) =
+        match probe_head_state_readonly(ctx.runner, &live_paths, None).await {
+            Ok(head) => head,
+            Err(err) => {
+                return Err(make_stale_state_error(
+                    ctx.handle,
+                    format!(
+                    "Repository HEAD became unreadable or drifted while reading diff for '{}': {}",
+                    ctx.canonical_repo_path, err.message
+                ),
+                ));
+            }
+        };
+    if live_head_kind != ctx.snapshot.head_kind
+        || live_head_branch != ctx.snapshot.head_branch
+        || live_head_oid != ctx.snapshot.head_oid
+    {
+        return Err(make_stale_state_error(
+            ctx.handle,
+            format!(
+                "Repository HEAD changed externally while reading diff for '{}'; refresh repository snapshot before retrying",
+                ctx.canonical_repo_path
+            ),
+        ));
+    }
+
+    let target = match ctx.basis {
+        RawDiffBasis::Staged => {
+            let expected_sigs = expected_staged_index_entries(ctx.fixed, ctx.canonical_repo_path);
+            let live_sigs = probe_live_staged_index_entries(
+                ctx.runner,
+                &canon_wt,
+                &ctx.validated.os_path_spec,
+                ctx.canonical_repo_path,
+            )
+            .await?;
+            if live_sigs != expected_sigs {
+                return Err(make_stale_state_error(
+                    ctx.handle,
+                    format!(
+                        "Staged index blob OID changed externally for '{}'; refresh repository snapshot before retrying",
+                        ctx.canonical_repo_path
+                    ),
+                ));
+            }
+            LiveDiffTargetAnchor::Staged(live_sigs)
+        }
+        RawDiffBasis::Unstaged => {
+            let wt_fp = live_wt_fp.expect("Unstaged probe always populates worktree fingerprint");
+            if let Some(scan_wt_fp) = lookup_scan_worktree_target_fp(
+                ctx.snapshot,
+                ctx.fixed,
+                &canon_wt,
+                &canon_git,
+                ctx.canonical_repo_path,
+            ) {
+                if wt_fp != scan_wt_fp {
+                    return Err(make_stale_state_error(
+                        ctx.handle,
+                        format!(
+                            "Worktree file '{}' changed externally since snapshot was captured; refresh repository snapshot before retrying",
+                            ctx.canonical_repo_path
+                        ),
+                    ));
+                }
+            }
+            LiveDiffTargetAnchor::Unstaged(wt_fp)
+        }
+    };
+
+    let anchor = LiveDiffSourceAnchor {
+        canonical_worktree_root: canon_wt,
+        canonical_git_dir: canon_git,
+        canonical_common_dir: canon_common,
+        is_linked_worktree: live_paths.is_linked_worktree,
+        head_kind: live_head_kind,
+        head_branch: live_head_branch,
+        head_oid: live_head_oid,
+        index_exists: live_index_fp.exists,
+        index_byte_len: live_index_fp.byte_len,
+        index_content_hash: live_index_fp.content_hash,
+        target,
+    };
+
+    Ok((live_paths, anchor))
+}
+
+/// 纯只读读取单文件结构化 Diff（默认使用进程级共享 `EnvFixState`）
+pub async fn read_file_diff(
+    handle: &RepoHandle,
+    request: DiffRequest,
+) -> Result<DiffResponse, AppError> {
+    read_file_diff_with_env(handle, request, EnvFixState::shared()).await
+}
+
+/// 纯只读读取单文件结构化 Diff（支持 Staged / Unstaged 双基准、忽略空白、二进制摘要、三维阈值与按 Hunk/Chunk 切片）
+pub async fn read_file_diff_with_env(
+    handle: &RepoHandle,
+    request: DiffRequest,
+    env_state: &EnvFixState,
+) -> Result<DiffResponse, AppError> {
+    let snapshot = handle.latest_snapshot();
+    let fixed = handle.latest_fixed_index_snapshot();
+    let (cur_state, cur_index) = handle.current_versions();
+
+    if request.repo_id.trim().is_empty() || request.repo_id != snapshot.repo_id {
+        return Err(AppError::invalid_input(format!(
+            "Repository id mismatch: requested '{}', handle has '{}'",
+            request.repo_id, snapshot.repo_id
+        )));
+    }
+
+    // 先做纯内存词法安全校验与 `.git` 管理目录阻断，提前拦截空路径、绝对路径、盘符前缀、`..` 穿越与 `.git/`
+    let (raw_syntax_bytes, _) = validate_repo_path_syntax(&request.repo_path)?;
+    ensure_not_git_admin_path(&raw_syntax_bytes)?;
+
+    let raw_basis = match request.basis {
+        DiffBasis::Staged => RawDiffBasis::Staged,
+        DiffBasis::Unstaged => RawDiffBasis::Unstaged,
+        DiffBasis::Commit => {
+            return Err(AppError::not_implemented("read_file_diff(Commit)", "11B"));
+        }
+    };
+
+    if request.hunk_index.is_none() && request.chunk_index.is_some_and(|ci| ci > 0) {
+        return Err(AppError::invalid_input(
+            "chunk_index requires hunk_index to be specified when non-zero",
+        ));
+    }
+
+    if request.state_version != snapshot.state_version
+        || request.index_version != snapshot.index_version
+        || cur_state != snapshot.state_version
+        || cur_index != snapshot.index_version
+    {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Stale diff request for '{}': requested (state={}, index={}), current (state={}, index={})",
+                request.repo_path,
+                request.state_version,
+                request.index_version,
+                cur_state,
+                cur_index,
+            ),
+        ));
+    }
+
+    // 校验目标路径不穿过符号链接父目录且不逃出工作区（同时校验实时仓库规范身份）
+    let expected_wt = handle.worktree_root().to_path_buf();
+    let expected_git = handle.git_dir().to_path_buf();
+    let expected_common = handle.common_dir().to_path_buf();
+    let expected_linked = handle.is_linked_worktree();
+    let repo_id_owned = snapshot.repo_id.clone();
+    let repo_path_owned = request.repo_path.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        let (_paths, canon_wt, _canon_git, _canon_common) =
+            verify_live_repo_paths_match_handle_sync(
+                &expected_wt,
+                &expected_git,
+                &expected_common,
+                expected_linked,
+                &repo_id_owned,
+                (cur_state, cur_index),
+            )?;
+        validate_and_resolve_repo_path(&canon_wt, &repo_path_owned)
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!("Failed joining diff path validation: {err}"))
+    })??;
+
+    let (canonical_repo_path, display_path) = format_repo_and_display_path(&validated.raw_bytes);
+    let target_git_path = format_git_diff_path(&validated.raw_bytes);
+
+    // P1-04：按当前快照的可往返路径标识精确校验目标范围（拒绝目录、被忽略的未跟踪文件、快照外未跟踪文件；保留已跟踪忽略文件）
+    let in_fixed_index = fixed
+        .entries
+        .iter()
+        .any(|entry| entry.repo_path == canonical_repo_path);
+    let snapshot_entry = snapshot
+        .files
+        .iter()
+        .find(|entry| entry.repo_path == canonical_repo_path);
+    if !in_fixed_index && snapshot_entry.is_none() {
+        return Err(AppError::invalid_input(format!(
+            "Target path '{}' is not within the tracked or snapshot-scoped changed/untracked file set",
+            request.repo_path
+        )));
+    }
+    let is_snapshot_untracked = !in_fixed_index
+        && snapshot_entry.is_some_and(|entry| entry.worktree_status == FileChangeStatus::Untracked);
+
+    let runner = ProcessRunner::new(env_state.clone());
+    let anchor_probe_ctx = LiveAnchorProbeCtx {
+        handle,
+        runner: &runner,
+        snapshot: &snapshot,
+        fixed: &fixed,
+        validated: &validated,
+        canonical_repo_path: &canonical_repo_path,
+        basis: raw_basis,
+    };
+
+    // P1-05 读前实时来源一致性校验：核对规范 git_dir、HEAD、.git/index 指纹与目标文件来源
+    let (paths, before_anchor) = probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
+
+    let anchor_key = DiffSourceAnchorKey {
+        repo_id: snapshot.repo_id.clone(),
+        state_version: snapshot.state_version,
+        index_version: snapshot.index_version,
+        canonical_repo_path: canonical_repo_path.clone(),
+        basis: raw_basis,
+    };
+    if !verify_bound_source_anchor(&anchor_key, &before_anchor) {
+        evict_diff_caches_for_path(
+            &snapshot.repo_id,
+            snapshot.state_version,
+            snapshot.index_version,
+            &canonical_repo_path,
+            raw_basis,
+        );
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Diff source changed since initial summary for '{}' at version (state={}, index={})",
+                request.repo_path, snapshot.state_version, snapshot.index_version
+            ),
+        ));
+    }
+
+    let cache_key = DiffSessionCacheKey {
+        repo_id: snapshot.repo_id.clone(),
+        state_version: snapshot.state_version,
+        index_version: snapshot.index_version,
+        canonical_repo_path: canonical_repo_path.clone(),
+        basis: raw_basis,
+        ignore_whitespace: request.ignore_whitespace,
+    };
+
+    // P1-08：命中同来源缓存时直接按片返回，避免每次分片展开重复执行 `git diff` 与全量行解析
+    if let Some(cached) = get_cached_file_diff(&cache_key) {
+        if cached.source_anchor != before_anchor {
+            evict_diff_caches_for_path(
+                &snapshot.repo_id,
+                snapshot.state_version,
+                snapshot.index_version,
+                &canonical_repo_path,
+                raw_basis,
+            );
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Cached diff source drifted for '{}'; refresh repository snapshot before retrying",
+                    request.repo_path
+                ),
+            ));
+        }
+        let needs_post_disk_recheck = matches!(
+            cached.payload,
+            CachedFileDiffPayload::OversizedUntracked { .. }
+        ) && request.hunk_index.is_some();
+        let response = build_response_from_cached(&cached, &snapshot, &request, handle).await?;
+        if needs_post_disk_recheck {
+            let (_after_paths, after_anchor) =
+                probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
+            if after_anchor != before_anchor {
+                return Err(make_stale_state_error(
+                    handle,
+                    format!(
+                        "Target source changed while reading diff chunk for '{}'",
+                        request.repo_path
+                    ),
+                ));
+            }
+        }
+        let (after_state, after_index) = handle.current_versions();
+        if after_state != snapshot.state_version || after_index != snapshot.index_version {
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository state changed while reading diff for '{}': requested (state={}, index={}), current (state={}, index={})",
+                    request.repo_path,
+                    request.state_version,
+                    request.index_version,
+                    after_state,
+                    after_index,
+                ),
+            ));
+        }
+        return Ok(response);
+    }
+
+    // 缓存未命中：按分支构造结构化 Diff（未跟踪文件直构结构化 Diff，不拼接假补丁头二次解析）
+    let built_cached = if raw_basis == RawDiffBasis::Unstaged && is_snapshot_untracked {
+        let wt_owned = before_anchor.canonical_worktree_root.clone();
+        let rel_owned = validated.rel_path.clone();
+        let untracked = tokio::task::spawn_blocking(move || {
+            read_untracked_structured_diff_direct(&wt_owned, &rel_owned)
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!(
+                "Failed joining direct untracked diff build task: {err}"
+            ))
+        })??;
+
+        build_cached_from_untracked(
+            &snapshot,
+            &request,
+            canonical_repo_path.clone(),
+            display_path,
+            &target_git_path,
+            before_anchor.clone(),
+            untracked,
+        )
+    } else if raw_basis == RawDiffBasis::Unstaged && !in_fixed_index {
+        // 暂存删除且快照认定工作区不存在（非未跟踪）：校验工作区仍为缺失状态，若外部重新创建则报 StaleState
+        if !matches!(
+            before_anchor.target,
+            LiveDiffTargetAnchor::Unstaged(WorktreeTargetFingerprint::Missing)
+        ) {
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Staged-deleted file '{}' reappeared in worktree after snapshot was captured",
+                    request.repo_path
+                ),
+            ));
+        }
+        let empty_parsed = ParsedUnifiedDiff {
+            kind: DiffKind::Text,
+            old_mode: None,
+            new_mode: None,
+            old_path: None,
+            new_path: None,
+            hunks: Vec::new(),
+            binary_notice: None,
+        };
+        build_cached_from_parsed(
+            &snapshot,
+            &request,
+            canonical_repo_path.clone(),
+            display_path,
+            before_anchor.clone(),
+            empty_parsed,
+            None,
+            DiffFingerprintPayload::RawDiffBytes(Vec::new()),
+        )
+    } else {
+        let fetch_ctx = TrackedDiffFetchCtx {
+            runner: &runner,
+            paths: &paths,
+            canonical_worktree_root: &before_anchor.canonical_worktree_root,
+            snapshot: &snapshot,
+            validated: &validated,
+            canonical_repo_path: &canonical_repo_path,
+        };
+        let raw_bytes =
+            fetch_tracked_file_diff_payload(&fetch_ctx, raw_basis, request.ignore_whitespace)
+                .await?;
+
+        // 若快照认定目标文件在工作区未修改，而实时 Unstaged diff 非空，则说明工作区在未刷新前已被外部修改
+        let snapshot_worktree_unmodified = snapshot_entry
+            .is_none_or(|entry| entry.worktree_status == FileChangeStatus::Unmodified);
+        if raw_basis == RawDiffBasis::Unstaged
+            && snapshot_worktree_unmodified
+            && !raw_bytes.is_empty()
+        {
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Tracked file '{}' was modified externally in worktree after snapshot was captured",
+                    request.repo_path
+                ),
+            ));
+        }
+
+        let parsed = parse_single_file_unified_diff(&raw_bytes, &target_git_path, false);
+        let known_binary_bytes = if parsed.kind == DiffKind::Binary {
+            probe_binary_byte_size_readonly(
+                &runner,
+                &before_anchor.canonical_worktree_root,
+                &snapshot,
+                &fixed,
+                &validated,
+                &canonical_repo_path,
+                raw_basis,
+            )
+            .await
+        } else {
+            None
+        };
+
+        build_cached_from_parsed(
+            &snapshot,
+            &request,
+            canonical_repo_path.clone(),
+            display_path,
+            before_anchor.clone(),
+            parsed,
+            known_binary_bytes,
+            DiffFingerprintPayload::RawDiffBytes(raw_bytes),
+        )
+    };
+
+    let cached_arc = Arc::new(built_cached);
+    let response = build_response_from_cached(&cached_arc, &snapshot, &request, handle).await?;
+
+    // P1-05 读后二次实时来源一致性校验 + 内存版本号复核，严禁跨状态拼接或返回过期差异
+    let (_after_paths, after_anchor) =
+        probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
+    if after_anchor != before_anchor {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository or target source changed while reading diff for '{}'; refresh repository snapshot before retrying",
+                request.repo_path
+            ),
+        ));
+    }
+
+    let (after_state, after_index) = handle.current_versions();
+    if after_state != snapshot.state_version || after_index != snapshot.index_version {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository state changed while reading diff for '{}': requested (state={}, index={}), current (state={}, index={})",
+                request.repo_path,
+                request.state_version,
+                request.index_version,
+                after_state,
+                after_index,
+            ),
+        ));
+    }
+
+    // 读前读后来源均一致后，绑定会话锚点并写入有界缓存供后续分片复用
+    bind_source_anchor(anchor_key, before_anchor);
+    insert_cached_file_diff(cache_key, cached_arc);
+
+    Ok(response)
+}
+
+/// 已跟踪单文件结构化 Diff 读取上下文
+struct TrackedDiffFetchCtx<'a> {
+    runner: &'a ProcessRunner,
+    paths: &'a state::RepoGitPaths,
+    canonical_worktree_root: &'a Path,
+    snapshot: &'a RepoSnapshot,
+    validated: &'a ValidatedRepoPath,
+    canonical_repo_path: &'a str,
+}
+
+/// 未跟踪工作区文件的直接结构化读取结果（严禁先拼接未转义假补丁再二次解析）
+enum UntrackedDirectOutcome {
+    Missing,
+    Text {
+        mode: u32,
+        bytes: Vec<u8>,
+        content_hash: String,
+    },
+    OversizedText {
+        mode: u32,
+        canonical_file: PathBuf,
+        byte_len: u64,
+        content_hash: String,
+        total_lines: usize,
+        total_bytes: usize,
+        max_line_chars: usize,
+        spans: Vec<OversizedChunkSpan>,
+    },
+    GiantTextSummary {
+        mode: u32,
+        byte_len: u64,
+        content_hash: String,
+    },
+    Binary {
+        mode: u32,
+        byte_len: usize,
+        content_hash: String,
+    },
+}
+
+/// 解析后的单个 Hunk（含稳定 `hunk_id` 与全部行）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedDiffHunk {
+    hunk_id: String,
+    hunk_index: u32,
+    lines: Vec<DiffLine>,
+}
+
+/// 解析后的单文件 Unified Diff 结构
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUnifiedDiff {
+    kind: DiffKind,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    hunks: Vec<ParsedDiffHunk>,
+    binary_notice: Option<String>,
+}
+
+/// 单个 `diff --git` 区块的中间解析结果
+struct RawParsedSection {
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    diff_header_matches_target: bool,
+    saw_new_file_mode: bool,
+    saw_deleted_file_mode: bool,
+    has_diff_header: bool,
+    is_rename: bool,
+    is_binary: bool,
+    binary_notice: Option<String>,
+    hunks: Vec<ParsedDiffHunk>,
+}
+
+/// 纯只读读取已跟踪单文件原始差异（绝不运行 `git add -N` 或任何写入 Index/工作区的操作）
+async fn fetch_tracked_file_diff_payload(
+    ctx: &TrackedDiffFetchCtx<'_>,
+    basis: RawDiffBasis,
+    ignore_whitespace: bool,
+) -> Result<Vec<u8>, AppError> {
+    // 复用既有属性过滤驱动发现与精准只读 Filter 降级恢复逻辑
+    let detected_filters = discover_attributes_filters(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        basis,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        None,
+    )
+    .await?;
+
+    let mut path_specs = Vec::with_capacity(2);
+    let mut detect_copies = false;
+    if basis == RawDiffBasis::Staged {
+        if let Some(entry) = ctx
+            .snapshot
+            .files
+            .iter()
+            .find(|item| item.repo_path == ctx.canonical_repo_path)
+        {
+            if matches!(
+                entry.index_status,
+                FileChangeStatus::Renamed | FileChangeStatus::Copied
+            ) {
+                detect_copies = entry.index_status == FileChangeStatus::Copied;
+                if let Some(old_path_encoded) = entry.old_path.as_deref() {
+                    if let Ok(validated_old) = validate_and_resolve_repo_path(
+                        ctx.canonical_worktree_root,
+                        old_path_encoded,
+                    ) {
+                        path_specs.push(validated_old.os_path_spec);
+                    }
+                }
+            }
+        }
+    }
+    path_specs.push(ctx.validated.os_path_spec.clone());
+
+    let empty_tree_oid = select_empty_tree_oid(&ctx.paths.git_dir, &ctx.paths.common_dir);
+    let diff_args = build_structured_diff_args(
+        basis,
+        ctx.snapshot.head_kind,
+        empty_tree_oid,
+        ignore_whitespace,
+        detect_copies,
+        &path_specs,
+    );
+
+    let recovered = run_readonly_git_with_filter_recovery(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        &diff_args,
+        &detected_filters,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        basis,
+        None,
+        READONLY_GIT_TIMEOUT,
+        "git diff",
+    )
+    .await?;
+
+    Ok(recovered.output.stdout)
+}
+
+/// 组装 10D.1 结构化单文件只读 `git diff` 参数（显式锁定 `a/`/`b/` 前缀，支持 `-w`、Unborn 空树与重命名探测）
+fn build_structured_diff_args(
+    basis: RawDiffBasis,
+    head_kind: HeadKind,
+    empty_tree_oid: &str,
+    ignore_whitespace: bool,
+    detect_copies: bool,
+    path_specs: &[OsString],
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("diff")];
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from("--cached"));
+    }
+    args.push(OsString::from("--no-color"));
+    args.push(OsString::from("--no-ext-diff"));
+    args.push(OsString::from("--no-textconv"));
+    args.push(OsString::from("--src-prefix=a/"));
+    args.push(OsString::from("--dst-prefix=b/"));
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from(if detect_copies { "-C" } else { "-M" }));
+    }
+    if ignore_whitespace {
+        args.push(OsString::from("-w"));
+    }
+    if basis == RawDiffBasis::Staged && head_kind == HeadKind::Unborn {
+        args.push(OsString::from(empty_tree_oid));
+    }
+    if !path_specs.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(path_specs.iter().cloned());
+    }
+    args
+}
+
+/// 纯只读直接读取未跟踪工作区普通文件（支持 <=16 MiB 内存直构、16~64 MiB 流式分片建索引、>64 MiB 有界摘要及任意体积二进制摘要）
+fn read_untracked_structured_diff_direct(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+) -> Result<UntrackedDirectOutcome, AppError> {
+    ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path)?;
+    let full_path = canonical_worktree_root.join(rel_path);
+
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(UntrackedDirectOutcome::Missing);
+        }
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "Failed to inspect untracked worktree file {}: {err}",
+                full_path.display()
+            )));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to follow symbolic link for untracked file diff: {}",
+            rel_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Target path for untracked file diff is not a regular file: {}",
+            rel_path.display()
+        )));
+    }
+
+    let canonical_file = fs::canonicalize(&full_path).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to canonicalize untracked file {}: {err}",
+            full_path.display()
+        ))
+    })?;
+    if !canonical_file.starts_with(canonical_worktree_root) {
+        return Err(AppError::invalid_input(
+            "Target file escapes repository worktree root",
+        ));
+    }
+
+    let mode = if platform::is_executable_file(&canonical_file) {
+        0o100755
+    } else {
+        0o100644
+    };
+    let file_len = meta.len();
+
+    // 超出 64 MiB：有界嗅探并产出二进制或超大文本摘要，不再无界分配内存或硬拒绝文本文件
+    if file_len > MAX_OVERSIZED_UNTRACKED_INDEX_BYTES {
+        let mut file = fs::File::open(&canonical_file).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to open oversized untracked file {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        let mut head = [0u8; BINARY_SNIFF_LEN];
+        let n = read_up_to(&mut file, &mut head).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to sniff oversized untracked file {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        let bounded_digest = hash_regular_file_bounded(&canonical_file, file_len).ok();
+        let mut hasher = Sha256::new();
+        hasher.update(b"giant-untracked-v1\0");
+        hasher.update(&file_len.to_be_bytes());
+        hasher.update(&head[..n]);
+        if let Some(digest) = bounded_digest {
+            hasher.update(&digest);
+        }
+        let content_hash = hasher.finalize_hex();
+        if head[..n].contains(&0) {
+            return Ok(UntrackedDirectOutcome::Binary {
+                mode,
+                byte_len: usize::try_from(file_len).unwrap_or(usize::MAX),
+                content_hash,
+            });
+        }
+        return Ok(UntrackedDirectOutcome::GiantTextSummary {
+            mode,
+            byte_len: file_len,
+            content_hash,
+        });
+    }
+
+    // 16 MiB ~ 64 MiB：流式恒定内存建索引，支持按片 O(1) 磁盘寻址（同时检测全量是否含 NUL）
+    if file_len > MAX_READONLY_DIFF_FILE_BYTES {
+        return index_oversized_untracked_file(&canonical_file, mode, file_len);
+    }
+
+    let file = fs::File::open(&canonical_file).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to open untracked worktree file {}: {err}",
+            canonical_file.display()
+        ))
+    })?;
+    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024) as usize);
+    let mut limited = file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to read untracked worktree file {}: {err}",
+            canonical_file.display()
+        ))
+    })?;
+    if (bytes.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES {
+        // 文件在读取瞬间膨胀超过 16 MiB：转交有界流式索引处理（若继续变化则由读后 P1-05 锚点拦截）
+        return index_oversized_untracked_file(
+            &canonical_file,
+            mode,
+            MAX_OVERSIZED_UNTRACKED_INDEX_BYTES,
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let content_hash = hasher.finalize_hex();
+
+    if bytes.contains(&0) {
+        return Ok(UntrackedDirectOutcome::Binary {
+            mode,
+            byte_len: bytes.len(),
+            content_hash,
+        });
+    }
+
+    Ok(UntrackedDirectOutcome::Text {
+        mode,
+        bytes,
+        content_hash,
+    })
+}
+
+/// 超大未跟踪文本流式分片索引构造器（单分片严格满足 `<= 500 行` 与 `<= 128 KiB`）
+struct OversizedChunkBuilder {
+    spans: Vec<OversizedChunkSpan>,
+    active_whole: Option<(u64, u64, u32, usize, usize)>,
+    running_offset_lines: usize,
+    running_offset_bytes: usize,
+}
+
+impl OversizedChunkBuilder {
+    fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            active_whole: None,
+            running_offset_lines: 0,
+            running_offset_bytes: 0,
+        }
+    }
+
+    fn flush_active_whole(&mut self) {
+        if let Some((file_start, file_end, start_line_no, line_count, byte_size)) =
+            self.active_whole.take()
+        {
+            self.spans.push(OversizedChunkSpan {
+                slice: DiffChunkSlice {
+                    hunk_id: "hunk-0".to_string(),
+                    hunk_index: 0,
+                    chunk_index: 0,
+                    total_chunks: 0,
+                    offset_lines: self.running_offset_lines,
+                    offset_bytes: self.running_offset_bytes,
+                    line_count,
+                    byte_size,
+                },
+                file_start,
+                file_end,
+                start_line_no,
+                is_continuation_fragment: false,
+                append_no_newline: false,
+            });
+            self.running_offset_lines = self.running_offset_lines.saturating_add(line_count);
+            self.running_offset_bytes = self.running_offset_bytes.saturating_add(byte_size);
+        }
+    }
+
+    fn push_whole_line(
+        &mut self,
+        line_file_start: u64,
+        line_file_end: u64,
+        line_no: u32,
+        lossy_bytes: usize,
+    ) {
+        let appended =
+            if let Some((_, cur_end, _, cur_lines, cur_bytes)) = self.active_whole.as_mut() {
+                let candidate_lines = *cur_lines + 1;
+                let candidate_bytes = cur_bytes.saturating_add(lossy_bytes);
+                if *cur_end == line_file_start
+                    && !evaluate_chunk_limits(candidate_lines, candidate_bytes)
+                {
+                    *cur_end = line_file_end;
+                    *cur_lines = candidate_lines;
+                    *cur_bytes = candidate_bytes;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        if appended {
+            return;
+        }
+        self.flush_active_whole();
+        self.active_whole = Some((line_file_start, line_file_end, line_no, 1, lossy_bytes));
+    }
+
+    fn push_continuation_fragment(
+        &mut self,
+        frag_file_start: u64,
+        frag_file_end: u64,
+        line_no: u32,
+        lossy_bytes: usize,
+    ) {
+        self.flush_active_whole();
+        self.spans.push(OversizedChunkSpan {
+            slice: DiffChunkSlice {
+                hunk_id: "hunk-0".to_string(),
+                hunk_index: 0,
+                chunk_index: 0,
+                total_chunks: 0,
+                offset_lines: self.running_offset_lines,
+                offset_bytes: self.running_offset_bytes,
+                line_count: 1,
+                byte_size: lossy_bytes,
+            },
+            file_start: frag_file_start,
+            file_end: frag_file_end,
+            start_line_no: line_no,
+            is_continuation_fragment: true,
+            append_no_newline: false,
+        });
+        self.running_offset_lines = self.running_offset_lines.saturating_add(1);
+        self.running_offset_bytes = self.running_offset_bytes.saturating_add(lossy_bytes);
+    }
+
+    fn push_no_newline(&mut self) {
+        let nn_bytes = NO_NEWLINE_TEXT.len();
+        if let Some((file_start, file_end, start_line_no, line_count, byte_size)) =
+            self.active_whole.take()
+        {
+            if !evaluate_chunk_limits(line_count + 1, byte_size.saturating_add(nn_bytes)) {
+                self.spans.push(OversizedChunkSpan {
+                    slice: DiffChunkSlice {
+                        hunk_id: "hunk-0".to_string(),
+                        hunk_index: 0,
+                        chunk_index: 0,
+                        total_chunks: 0,
+                        offset_lines: self.running_offset_lines,
+                        offset_bytes: self.running_offset_bytes,
+                        line_count: line_count + 1,
+                        byte_size: byte_size.saturating_add(nn_bytes),
+                    },
+                    file_start,
+                    file_end,
+                    start_line_no,
+                    is_continuation_fragment: false,
+                    append_no_newline: true,
+                });
+                self.running_offset_lines =
+                    self.running_offset_lines.saturating_add(line_count + 1);
+                self.running_offset_bytes = self
+                    .running_offset_bytes
+                    .saturating_add(byte_size.saturating_add(nn_bytes));
+                return;
+            }
+            self.active_whole = Some((file_start, file_end, start_line_no, line_count, byte_size));
+            self.flush_active_whole();
+        }
+        self.spans.push(OversizedChunkSpan {
+            slice: DiffChunkSlice {
+                hunk_id: "hunk-0".to_string(),
+                hunk_index: 0,
+                chunk_index: 0,
+                total_chunks: 0,
+                offset_lines: self.running_offset_lines,
+                offset_bytes: self.running_offset_bytes,
+                line_count: 1,
+                byte_size: nn_bytes,
+            },
+            file_start: 0,
+            file_end: 0,
+            start_line_no: 0,
+            is_continuation_fragment: true,
+            append_no_newline: true,
+        });
+        self.running_offset_lines = self.running_offset_lines.saturating_add(1);
+        self.running_offset_bytes = self.running_offset_bytes.saturating_add(nn_bytes);
+    }
+
+    fn finalize(mut self) -> Vec<OversizedChunkSpan> {
+        self.flush_active_whole();
+        let total_chunks = u32::try_from(self.spans.len()).unwrap_or(u32::MAX);
+        for (idx, span) in self.spans.iter_mut().enumerate() {
+            span.slice.chunk_index = u32::try_from(idx).unwrap_or(u32::MAX);
+            span.slice.total_chunks = total_chunks;
+        }
+        self.spans
+    }
+}
+
+/// 在原始字节前缀中查找最大合法切片，使其经 `String::from_utf8_lossy` 后的字节长度严格 `<= max_lossy_bytes` 且绝不切裂 UTF-8 字符
+fn safe_raw_prefix_within_lossy_limit(raw: &[u8], max_lossy_bytes: usize) -> (usize, usize) {
+    let mut raw_pos = 0usize;
+    let mut lossy_len = 0usize;
+    while raw_pos < raw.len() {
+        match std::str::from_utf8(&raw[raw_pos..]) {
+            Ok(valid) => {
+                let rem_budget = max_lossy_bytes.saturating_sub(lossy_len);
+                let take = floor_utf8_char_boundary(valid, rem_budget);
+                raw_pos += take;
+                lossy_len += take;
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&raw[raw_pos..raw_pos + valid_len])
+                        .expect("valid_up_to prefix must be valid UTF-8");
+                    let rem_budget = max_lossy_bytes.saturating_sub(lossy_len);
+                    if valid.len() > rem_budget {
+                        let take = floor_utf8_char_boundary(valid, rem_budget);
+                        raw_pos += take;
+                        lossy_len += take;
+                        break;
+                    }
+                    raw_pos += valid_len;
+                    lossy_len += valid_len;
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        if lossy_len + 3 > max_lossy_bytes {
+                            break;
+                        }
+                        raw_pos += invalid_len;
+                        lossy_len += 3;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    (raw_pos, lossy_len)
+}
+
+struct OversizedLineCounters {
+    current_line_chars: usize,
+    total_lines: usize,
+    total_bytes: usize,
+    max_line_chars: usize,
+}
+
+fn flush_oversized_completed_line(
+    line_buf: &mut Vec<u8>,
+    line_buf_file_start: u64,
+    line_record_file_end: u64,
+    line_no: u32,
+    already_split: bool,
+    counters: &mut OversizedLineCounters,
+    builder: &mut OversizedChunkBuilder,
+) {
+    if line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
+    }
+
+    if !already_split {
+        let lossy = String::from_utf8_lossy(line_buf);
+        if lossy.len() <= DIFF_CHUNK_MAX_BYTES {
+            let line_chars = count_line_chars(&lossy);
+            counters.total_lines = counters.total_lines.saturating_add(1);
+            counters.total_bytes = counters.total_bytes.saturating_add(lossy.len());
+            counters.max_line_chars = counters.max_line_chars.max(line_chars);
+            builder.push_whole_line(
+                line_buf_file_start,
+                line_record_file_end,
+                line_no,
+                lossy.len(),
+            );
+            return;
+        }
+    }
+
+    let mut offset = 0usize;
+    while offset < line_buf.len() {
+        let rem = &line_buf[offset..];
+        let (mut take_raw, mut lossy_len) =
+            safe_raw_prefix_within_lossy_limit(rem, DIFF_CHUNK_MAX_BYTES);
+        if take_raw == 0 {
+            take_raw = rem.len();
+            lossy_len = String::from_utf8_lossy(rem).len();
+        }
+        let frag = &rem[..take_raw];
+        let frag_chars = count_line_chars(&String::from_utf8_lossy(frag));
+        counters.current_line_chars = counters.current_line_chars.saturating_add(frag_chars);
+        counters.total_bytes = counters.total_bytes.saturating_add(lossy_len);
+        let frag_start = line_buf_file_start + offset as u64;
+        let frag_end = frag_start + take_raw as u64;
+        builder.push_continuation_fragment(frag_start, frag_end, line_no, lossy_len);
+        offset += take_raw;
+    }
+
+    counters.total_lines = counters.total_lines.saturating_add(1);
+    counters.max_line_chars = counters.max_line_chars.max(counters.current_line_chars);
+}
+
+/// 流式恒定内存扫描超大未跟踪文件（16 MiB ~ 64 MiB）：产出精确 `OversizedChunkSpan` 索引或二进制摘要
+fn index_oversized_untracked_file(
+    canonical_file: &Path,
+    mode: u32,
+    expected_max_bytes: u64,
+) -> Result<UntrackedDirectOutcome, AppError> {
+    let mut file = fs::File::open(canonical_file).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to open oversized untracked file {}: {err}",
+            canonical_file.display()
+        ))
+    })?;
+    let mut read_buf = vec![0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    let mut file_offset: u64 = 0;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4 * 1024);
+    let mut line_buf_file_start: u64 = 0;
+    let mut current_line_split = false;
+    let mut current_line_no: u32 = 1;
+    let mut last_byte_was_newline = false;
+    let mut found_nul = false;
+    let mut counters = OversizedLineCounters {
+        current_line_chars: 0,
+        total_lines: 0,
+        total_bytes: 0,
+        max_line_chars: 0,
+    };
+    let mut builder = OversizedChunkBuilder::new();
+    let hard_cap = expected_max_bytes.max(MAX_OVERSIZED_UNTRACKED_INDEX_BYTES);
+
+    loop {
+        let n = match file.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "Failed to stream oversized untracked file {}: {err}",
+                    canonical_file.display()
+                )));
+            }
+        };
+
+        let chunk = &read_buf[..n];
+        hasher.update(chunk);
+
+        if file_offset.saturating_add(n as u64) > hard_cap {
+            let grown_len = file_offset.saturating_add(n as u64);
+            let content_hash = hasher.finalize_hex();
+            if found_nul || chunk.contains(&0) {
+                return Ok(UntrackedDirectOutcome::Binary {
+                    mode,
+                    byte_len: usize::try_from(grown_len).unwrap_or(usize::MAX),
+                    content_hash,
+                });
+            }
+            return Ok(UntrackedDirectOutcome::GiantTextSummary {
+                mode,
+                byte_len: grown_len,
+                content_hash,
+            });
+        }
+
+        if found_nul {
+            file_offset = file_offset.saturating_add(n as u64);
+            continue;
+        }
+
+        if chunk.contains(&0) {
+            found_nul = true;
+            line_buf.clear();
+            line_buf.shrink_to_fit();
+            builder = OversizedChunkBuilder::new();
+            file_offset = file_offset.saturating_add(n as u64);
+            continue;
+        }
+
+        let mut pos = 0usize;
+        while pos < n {
+            let rest = &chunk[pos..n];
+            if let Some(rel_nl) = rest.iter().position(|&b| b == b'\n') {
+                let seg = &rest[..rel_nl];
+                let seg_file_start = file_offset + pos as u64;
+                let nl_file_end = seg_file_start + rel_nl as u64 + 1;
+
+                if line_buf.is_empty() && !current_line_split {
+                    line_buf_file_start = seg_file_start;
+                }
+                line_buf.extend_from_slice(seg);
+                flush_oversized_completed_line(
+                    &mut line_buf,
+                    line_buf_file_start,
+                    nl_file_end,
+                    current_line_no,
+                    current_line_split,
+                    &mut counters,
+                    &mut builder,
+                );
+                line_buf.clear();
+                line_buf_file_start = nl_file_end;
+                current_line_split = false;
+                counters.current_line_chars = 0;
+                current_line_no = current_line_no.saturating_add(1);
+                last_byte_was_newline = true;
+                pos += rel_nl + 1;
+            } else {
+                let seg_file_start = file_offset + pos as u64;
+                if line_buf.is_empty() && !current_line_split {
+                    line_buf_file_start = seg_file_start;
+                }
+                line_buf.extend_from_slice(rest);
+                last_byte_was_newline = false;
+                // 留出 4 字节尾缓冲以防切裂行尾 `\r` 或多字节 UTF-8 字符
+                while line_buf.len() >= DIFF_CHUNK_MAX_BYTES + 4 {
+                    let safe_window = line_buf.len() - 4;
+                    let (take_raw, lossy_len) = safe_raw_prefix_within_lossy_limit(
+                        &line_buf[..safe_window],
+                        DIFF_CHUNK_MAX_BYTES,
+                    );
+                    if take_raw == 0 {
+                        break;
+                    }
+                    let frag_chars =
+                        count_line_chars(&String::from_utf8_lossy(&line_buf[..take_raw]));
+                    counters.current_line_chars =
+                        counters.current_line_chars.saturating_add(frag_chars);
+                    counters.total_bytes = counters.total_bytes.saturating_add(lossy_len);
+                    let frag_end = line_buf_file_start + take_raw as u64;
+                    builder.push_continuation_fragment(
+                        line_buf_file_start,
+                        frag_end,
+                        current_line_no,
+                        lossy_len,
+                    );
+                    line_buf.drain(..take_raw);
+                    line_buf_file_start = frag_end;
+                    current_line_split = true;
+                }
+                break;
+            }
+        }
+        file_offset = file_offset.saturating_add(n as u64);
+    }
+
+    let content_hash = hasher.finalize_hex();
+    if found_nul {
+        return Ok(UntrackedDirectOutcome::Binary {
+            mode,
+            byte_len: usize::try_from(file_offset).unwrap_or(usize::MAX),
+            content_hash,
+        });
+    }
+
+    if !line_buf.is_empty() || current_line_split {
+        flush_oversized_completed_line(
+            &mut line_buf,
+            line_buf_file_start,
+            file_offset,
+            current_line_no,
+            current_line_split,
+            &mut counters,
+            &mut builder,
+        );
+    }
+
+    if file_offset > 0 && !last_byte_was_newline {
+        counters.total_lines = counters.total_lines.saturating_add(1);
+        counters.total_bytes = counters.total_bytes.saturating_add(NO_NEWLINE_TEXT.len());
+        counters.max_line_chars = counters
+            .max_line_chars
+            .max(count_line_chars(NO_NEWLINE_TEXT));
+        builder.push_no_newline();
+    }
+
+    let spans = builder.finalize();
+    Ok(UntrackedDirectOutcome::OversizedText {
+        mode,
+        canonical_file: canonical_file.to_path_buf(),
+        byte_len: file_offset,
+        content_hash,
+        total_lines: counters.total_lines,
+        total_bytes: counters.total_bytes,
+        max_line_chars: counters.max_line_chars,
+        spans,
+    })
+}
+
+/// 按磁盘字节区间按需读取超大未跟踪文本文件的单个分片（单次仅读取 `<= 128 KiB` 级别字节）
+fn read_oversized_untracked_chunk_span(
+    canonical_file: &Path,
+    span: &OversizedChunkSpan,
+) -> Result<Vec<DiffLine>, AppError> {
+    let raw_len = span.file_end.saturating_sub(span.file_start);
+    let raw_len_usize = usize::try_from(raw_len)
+        .map_err(|_| AppError::internal_error("Oversized chunk byte span overflows usize"))?;
+    let mut buf = vec![0u8; raw_len_usize];
+    if raw_len_usize > 0 {
+        let mut file = fs::File::open(canonical_file).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to open untracked file chunk {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        file.seek(SeekFrom::Start(span.file_start)).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to seek untracked file chunk {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        let read_n = read_up_to(&mut file, &mut buf).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to read untracked file chunk {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        if read_n != raw_len_usize {
+            return Err(AppError::stale_state(
+                format!(
+                    "Untracked file truncated while reading diff chunk {} (expected {} bytes, read {} bytes)",
+                    span.slice.chunk_index, raw_len_usize, read_n
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+    }
+
+    let hunk_id = span.slice.hunk_id.clone();
+    let mut lines = Vec::with_capacity(span.slice.line_count);
+    if span.is_continuation_fragment {
+        if !buf.is_empty() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Addition,
+                hunk_id: hunk_id.clone(),
+                old_line_number: None,
+                new_line_number: Some(span.start_line_no),
+                content: String::from_utf8_lossy(&buf).into_owned(),
+            });
+        }
+    } else {
+        for (idx, line_bytes) in split_raw_lines(&buf).into_iter().enumerate() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Addition,
+                hunk_id: hunk_id.clone(),
+                old_line_number: None,
+                new_line_number: Some(
+                    span.start_line_no
+                        .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX)),
+                ),
+                content: String::from_utf8_lossy(line_bytes).into_owned(),
+            });
+        }
+    }
+    if span.append_no_newline {
+        lines.push(DiffLine {
+            kind: DiffLineKind::NoNewline,
+            hunk_id,
+            old_line_number: None,
+            new_line_number: None,
+            content: NO_NEWLINE_TEXT.to_string(),
+        });
+    }
+    Ok(lines)
+}
+
+/// 直接按行构造未跟踪纯文本文件的结构化 `ParsedUnifiedDiff`（P1-10：绝不拼接未转义假补丁头二次解析）
+fn build_untracked_text_parsed_diff(
+    target_git_path: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> ParsedUnifiedDiff {
+    let mut hunks = Vec::new();
+    if !bytes.is_empty() {
+        let raw_lines = split_raw_lines(bytes);
+        let has_trailing_newline = bytes.ends_with(b"\n");
+        let mut lines = Vec::with_capacity(raw_lines.len() + usize::from(!has_trailing_newline));
+        let hunk_id = "hunk-0".to_string();
+        for (idx, line_bytes) in raw_lines.into_iter().enumerate() {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Addition,
+                hunk_id: hunk_id.clone(),
+                old_line_number: None,
+                new_line_number: Some(u32::try_from(idx + 1).unwrap_or(u32::MAX)),
+                content: String::from_utf8_lossy(line_bytes).into_owned(),
+            });
+        }
+        if !has_trailing_newline {
+            lines.push(DiffLine {
+                kind: DiffLineKind::NoNewline,
+                hunk_id: hunk_id.clone(),
+                old_line_number: None,
+                new_line_number: None,
+                content: NO_NEWLINE_TEXT.to_string(),
+            });
+        }
+        hunks.push(ParsedDiffHunk {
+            hunk_id,
+            hunk_index: 0,
+            lines,
+        });
+    }
+
+    ParsedUnifiedDiff {
+        kind: DiffKind::Text,
+        old_mode: None,
+        new_mode: Some(format!("{mode:06o}")),
+        old_path: None,
+        new_path: Some(target_git_path.to_string()),
+        hunks,
+        binary_notice: None,
+    }
+}
+
+/// 纯只读探测已跟踪二进制文件的字节大小用于摘要提示（P2-01：暂存删除二进制文件通过 `git cat-file -s HEAD:<path>` 读取旧 blob 实际字节数）
+async fn probe_binary_byte_size_readonly(
+    runner: &ProcessRunner,
+    canonical_worktree_root: &Path,
+    snapshot: &RepoSnapshot,
+    fixed: &FixedIndexSnapshot,
+    validated: &ValidatedRepoPath,
+    canonical_repo_path: &str,
+    basis: RawDiffBasis,
+) -> Option<usize> {
+    if basis == RawDiffBasis::Unstaged {
+        let wt_owned = canonical_worktree_root.to_path_buf();
+        let rel_owned = validated.rel_path.clone();
+        let wt_size = tokio::task::spawn_blocking(move || {
+            let candidate = wt_owned.join(rel_owned);
+            let meta = fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            Some(usize::try_from(meta.len()).unwrap_or(usize::MAX))
+        })
+        .await
+        .ok()
+        .flatten();
+        if wt_size.is_some() {
+            return wt_size;
+        }
+    }
+
+    if let Some(entry) = fixed
+        .entries
+        .iter()
+        .find(|item| item.stage == 0 && item.repo_path == canonical_repo_path)
+    {
+        if entry.mode != 0o160000 && entry.mode != 0o120000 {
+            if let Ok(Some(size)) =
+                read_git_object_size(runner, canonical_worktree_root, &entry.blob_oid, None).await
+            {
+                return Some(usize::try_from(size).unwrap_or(usize::MAX));
+            }
+        }
+    }
+
+    if basis == RawDiffBasis::Staged && snapshot.head_kind != HeadKind::Unborn {
+        let mut head_spec_bytes = Vec::with_capacity(5 + validated.raw_bytes.len());
+        head_spec_bytes.extend_from_slice(b"HEAD:");
+        head_spec_bytes.extend_from_slice(&validated.raw_bytes);
+        if let Ok(head_spec_path) = platform::path_buf_from_raw_bytes(&head_spec_bytes) {
+            let head_spec_os = head_spec_path.into_os_string();
+            if let Ok(Some(size)) =
+                read_git_object_size_os(runner, canonical_worktree_root, &head_spec_os, None).await
+            {
+                return Some(usize::try_from(size).unwrap_or(usize::MAX));
+            }
+        }
+    }
+
+    None
+}
+
+/// 将原始字节按 `\n` 拆分为逐行切片并剥离末尾 `\r`（避免尾部换行产生虚假空行）
+fn split_raw_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let mut end = idx;
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            out.push(&bytes[start..end]);
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        let mut end = bytes.len();
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        out.push(&bytes[start..end]);
+    }
+    out
+}
+
+/// 按 `diff --git ` 边界拆分原始差异为单文件区块列表
+fn split_diff_sections(raw_bytes: &[u8]) -> Vec<Vec<&[u8]>> {
+    let lines = split_raw_lines(raw_bytes);
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut sections: Vec<Vec<&[u8]>> = Vec::new();
+    for line in lines {
+        if line.starts_with(b"diff --git ") {
+            sections.push(vec![line]);
+        } else if let Some(last) = sections.last_mut() {
+            last.push(line);
+        } else {
+            sections.push(vec![line]);
+        }
+    }
+    sections
+}
+
+fn is_target_deleted_section(section: &RawParsedSection, target_path: &str) -> bool {
+    section.saw_deleted_file_mode
+        && !section.is_rename
+        && (section.old_path.as_deref() == Some(target_path) || section.diff_header_matches_target)
+}
+
+fn is_target_new_section(section: &RawParsedSection, target_path: &str) -> bool {
+    section.saw_new_file_mode
+        && !section.is_rename
+        && (section.new_path.as_deref() == Some(target_path) || section.diff_header_matches_target)
+}
+
+fn find_typechange_section_pair(
+    sections: &[RawParsedSection],
+    target_path: &str,
+) -> Option<(usize, usize)> {
+    let del_idx = sections
+        .iter()
+        .position(|sec| is_target_deleted_section(sec, target_path))?;
+    let new_idx = sections
+        .iter()
+        .enumerate()
+        .position(|(idx, sec)| idx != del_idx && is_target_new_section(sec, target_path))?;
+    Some((del_idx, new_idx))
+}
+
+/// 合并同一逻辑路径的 TypeChange 删除区段与新增区段（保留双侧 mode/path/hunks 并连续重编 `hunk_index` 与 `hunk_id`）
+fn merge_typechange_sections(
+    del_sec: RawParsedSection,
+    new_sec: RawParsedSection,
+    target_path: &str,
+) -> RawParsedSection {
+    let mut merged_hunks = Vec::with_capacity(del_sec.hunks.len() + new_sec.hunks.len());
+    for mut hunk in del_sec.hunks.into_iter().chain(new_sec.hunks) {
+        let next_index = u32::try_from(merged_hunks.len()).unwrap_or(u32::MAX);
+        let next_id = format!("hunk-{next_index}");
+        hunk.hunk_index = next_index;
+        hunk.hunk_id = next_id.clone();
+        for line in &mut hunk.lines {
+            line.hunk_id = next_id.clone();
+        }
+        merged_hunks.push(hunk);
+    }
+
+    let binary_notice = match (del_sec.binary_notice, new_sec.binary_notice) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    RawParsedSection {
+        old_mode: del_sec.old_mode.or(new_sec.old_mode),
+        new_mode: new_sec.new_mode.or(del_sec.new_mode),
+        old_path: del_sec.old_path.or_else(|| Some(target_path.to_string())),
+        new_path: new_sec.new_path.or_else(|| Some(target_path.to_string())),
+        diff_header_matches_target: true,
+        saw_new_file_mode: false,
+        saw_deleted_file_mode: false,
+        has_diff_header: del_sec.has_diff_header || new_sec.has_diff_header,
+        is_rename: false,
+        is_binary: del_sec.is_binary || new_sec.is_binary,
+        binary_notice,
+        hunks: merged_hunks,
+    }
+}
+
+/// 解析单文件 Unified Diff（识别 Text / Binary / ModeOnly / RenameOnly，支持 P1-09 同路径 TypeChange 双区段合并与连续重编 Hunk）
+fn parse_single_file_unified_diff(
+    raw_bytes: &[u8],
+    target_path: &str,
+    forced_binary: bool,
+) -> ParsedUnifiedDiff {
+    let sections = split_diff_sections(raw_bytes);
+    if sections.is_empty() {
+        return ParsedUnifiedDiff {
+            kind: if forced_binary {
+                DiffKind::Binary
+            } else {
+                DiffKind::Text
+            },
+            old_mode: None,
+            new_mode: None,
+            old_path: None,
+            new_path: None,
+            hunks: Vec::new(),
+            binary_notice: None,
+        };
+    }
+
+    let mut parsed_sections: Vec<RawParsedSection> = sections
+        .iter()
+        .map(|sec_lines| parse_diff_section_raw(sec_lines, target_path, forced_binary))
+        .collect();
+
+    // P1-09：同路径 TypeChange（删除 + 新增两区段）合并双方元数据与行并连续重编 hunk_index；
+    // 否则按目标路径匹配（覆盖 Staged 重命名传入新旧双路径且旧路径也被新建的场景）
+    let mut chosen = if parsed_sections.len() > 1 {
+        if let Some((del_idx, new_idx)) =
+            find_typechange_section_pair(&parsed_sections, target_path)
+        {
+            if del_idx > new_idx {
+                let del_sec = parsed_sections.remove(del_idx);
+                let new_sec = parsed_sections.remove(new_idx);
+                merge_typechange_sections(del_sec, new_sec, target_path)
+            } else {
+                let new_sec = parsed_sections.remove(new_idx);
+                let del_sec = parsed_sections.remove(del_idx);
+                merge_typechange_sections(del_sec, new_sec, target_path)
+            }
+        } else {
+            let chosen_idx = parsed_sections
+                .iter()
+                .position(|s| s.new_path.as_deref() == Some(target_path))
+                .or_else(|| {
+                    parsed_sections
+                        .iter()
+                        .position(|s| s.diff_header_matches_target)
+                })
+                .or_else(|| {
+                    parsed_sections
+                        .iter()
+                        .position(|s| s.old_path.as_deref() == Some(target_path))
+                })
+                .unwrap_or(0);
+            parsed_sections.swap_remove(chosen_idx)
+        }
+    } else {
+        parsed_sections.swap_remove(0)
+    };
+
+    if chosen.has_diff_header
+        || chosen.is_binary
+        || chosen.is_rename
+        || chosen.old_mode.is_some()
+        || chosen.new_mode.is_some()
+    {
+        if chosen.old_path.is_none() && !chosen.saw_new_file_mode {
+            chosen.old_path = Some(target_path.to_string());
+        }
+        if chosen.new_path.is_none() && !chosen.saw_deleted_file_mode {
+            chosen.new_path = Some(target_path.to_string());
+        }
+    }
+
+    let kind = if chosen.is_binary {
+        chosen.hunks.clear();
+        DiffKind::Binary
+    } else if !chosen.hunks.is_empty() {
+        DiffKind::Text
+    } else if chosen.is_rename {
+        DiffKind::RenameOnly
+    } else if chosen.old_mode.is_some()
+        && chosen.new_mode.is_some()
+        && chosen.old_mode != chosen.new_mode
+    {
+        DiffKind::ModeOnly
+    } else {
+        DiffKind::Text
+    };
+
+    ParsedUnifiedDiff {
+        kind,
+        old_mode: chosen.old_mode,
+        new_mode: chosen.new_mode,
+        old_path: chosen.old_path,
+        new_path: chosen.new_path,
+        hunks: chosen.hunks,
+        binary_notice: chosen.binary_notice,
+    }
+}
+
+/// 解析单个 `diff --git` 区块的头信息、二进制标记与所有 Hunk 行
+fn parse_diff_section_raw(
+    lines: &[&[u8]],
+    target_path: &str,
+    forced_binary: bool,
+) -> RawParsedSection {
+    let contains_nul = lines.iter().any(|line| line.contains(&0));
+    let mut section = RawParsedSection {
+        old_mode: None,
+        new_mode: None,
+        old_path: None,
+        new_path: None,
+        diff_header_matches_target: false,
+        saw_new_file_mode: false,
+        saw_deleted_file_mode: false,
+        has_diff_header: false,
+        is_rename: false,
+        is_binary: forced_binary || contains_nul,
+        binary_notice: None,
+        hunks: Vec::new(),
+    };
+
+    let mut in_hunk = false;
+    let mut rem_old = 0u32;
+    let mut rem_new = 0u32;
+    let mut old_line_no = 0u32;
+    let mut new_line_no = 0u32;
+    let mut current_hunk: Option<ParsedDiffHunk> = None;
+
+    for &line_bytes in lines {
+        if !in_hunk {
+            let line = String::from_utf8_lossy(line_bytes);
+            if let Some((os, oc, ns, nc)) = parse_hunk_header(&line) {
+                let hunk_index = u32::try_from(section.hunks.len()).unwrap_or(u32::MAX);
+                in_hunk = true;
+                rem_old = oc;
+                rem_new = nc;
+                old_line_no = os;
+                new_line_no = ns;
+                current_hunk = Some(ParsedDiffHunk {
+                    hunk_id: format!("hunk-{hunk_index}"),
+                    hunk_index,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
+
+            if line.starts_with("diff --git ") {
+                section.has_diff_header = true;
+                if diff_git_header_targets_path(&line, target_path) {
+                    section.diff_header_matches_target = true;
+                }
+            } else if let Some(mode) = line.strip_prefix("old mode ") {
+                section.old_mode = Some(mode.trim().to_string());
+            } else if let Some(mode) = line.strip_prefix("new mode ") {
+                section.new_mode = Some(mode.trim().to_string());
+            } else if let Some(mode) = line.strip_prefix("new file mode ") {
+                section.old_mode = None;
+                section.new_mode = Some(mode.trim().to_string());
+                section.saw_new_file_mode = true;
+            } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
+                section.old_mode = Some(mode.trim().to_string());
+                section.new_mode = None;
+                section.saw_deleted_file_mode = true;
+            } else if let Some(rest) = line.strip_prefix("index ") {
+                let mut parts = rest.split_ascii_whitespace();
+                let _oids = parts.next();
+                if let Some(mode_tok) = parts.next() {
+                    if !section.saw_new_file_mode
+                        && !section.saw_deleted_file_mode
+                        && section.old_mode.is_none()
+                        && section.new_mode.is_none()
+                    {
+                        section.old_mode = Some(mode_tok.to_string());
+                        section.new_mode = Some(mode_tok.to_string());
+                    }
+                }
+            } else if let Some(path) = line.strip_prefix("rename from ") {
+                section.old_path = Some(unquote_git_diff_path(path));
+                section.is_rename = true;
+            } else if let Some(path) = line.strip_prefix("rename to ") {
+                section.new_path = Some(unquote_git_diff_path(path));
+                section.is_rename = true;
+            } else if let Some(path) = line.strip_prefix("copy from ") {
+                section.old_path = Some(unquote_git_diff_path(path));
+            } else if let Some(path) = line.strip_prefix("copy to ") {
+                section.new_path = Some(unquote_git_diff_path(path));
+            } else if let Some(path) = line.strip_prefix("--- ") {
+                if section.old_path.is_none() {
+                    section.old_path = parse_minus_plus_path(path, "a/");
+                }
+            } else if let Some(path) = line.strip_prefix("+++ ") {
+                if section.new_path.is_none() {
+                    section.new_path = parse_minus_plus_path(path, "b/");
+                }
+            } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
+                section.is_binary = true;
+                section.binary_notice = Some(line.into_owned());
+                if line_bytes.starts_with(b"Binary files /dev/null and ") {
+                    section.saw_new_file_mode = true;
+                }
+                if line_bytes.ends_with(b" and /dev/null differ") {
+                    section.saw_deleted_file_mode = true;
+                }
+            } else if line == "GIT binary patch" {
+                section.is_binary = true;
+                if section.binary_notice.is_none() {
+                    section.binary_notice = Some("GIT binary patch".to_string());
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Hunk 体内遇到下一个 `@@ -... @@` 时切入新 Hunk
+        if line_bytes.starts_with(b"@@ -") {
+            let line_str = String::from_utf8_lossy(line_bytes);
+            if let Some((os, oc, ns, nc)) = parse_hunk_header(&line_str) {
+                if let Some(finished) = current_hunk.take() {
+                    section.hunks.push(finished);
+                }
+                let hunk_index = u32::try_from(section.hunks.len()).unwrap_or(u32::MAX);
+                rem_old = oc;
+                rem_new = nc;
+                old_line_no = os;
+                new_line_no = ns;
+                current_hunk = Some(ParsedDiffHunk {
+                    hunk_id: format!("hunk-{hunk_index}"),
+                    hunk_index,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
+        }
+
+        if section.is_binary {
+            continue;
+        }
+
+        let Some(hunk) = current_hunk.as_mut() else {
+            continue;
+        };
+
+        if let Some((&prefix, rest)) = line_bytes.split_first() {
+            match prefix {
+                b' ' => {
+                    hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Context,
+                        hunk_id: hunk.hunk_id.clone(),
+                        old_line_number: Some(old_line_no),
+                        new_line_number: Some(new_line_no),
+                        content: String::from_utf8_lossy(rest).into_owned(),
+                    });
+                    old_line_no = old_line_no.saturating_add(1);
+                    new_line_no = new_line_no.saturating_add(1);
+                    rem_old = rem_old.saturating_sub(1);
+                    rem_new = rem_new.saturating_sub(1);
+                }
+                b'+' => {
+                    hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Addition,
+                        hunk_id: hunk.hunk_id.clone(),
+                        old_line_number: None,
+                        new_line_number: Some(new_line_no),
+                        content: String::from_utf8_lossy(rest).into_owned(),
+                    });
+                    new_line_no = new_line_no.saturating_add(1);
+                    rem_new = rem_new.saturating_sub(1);
+                }
+                b'-' => {
+                    hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Deletion,
+                        hunk_id: hunk.hunk_id.clone(),
+                        old_line_number: Some(old_line_no),
+                        new_line_number: None,
+                        content: String::from_utf8_lossy(rest).into_owned(),
+                    });
+                    old_line_no = old_line_no.saturating_add(1);
+                    rem_old = rem_old.saturating_sub(1);
+                }
+                b'\\' => {
+                    hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::NoNewline,
+                        hunk_id: hunk.hunk_id.clone(),
+                        old_line_number: None,
+                        new_line_number: None,
+                        content: String::from_utf8_lossy(line_bytes).into_owned(),
+                    });
+                }
+                _ => {
+                    if rem_old == 0 && rem_new == 0 {
+                        in_hunk = false;
+                    }
+                }
+            }
+        } else if rem_old > 0 && rem_new > 0 {
+            // 兼容空上下文行缺失前导空格的非标准输出
+            hunk.lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                hunk_id: hunk.hunk_id.clone(),
+                old_line_number: Some(old_line_no),
+                new_line_number: Some(new_line_no),
+                content: String::new(),
+            });
+            old_line_no = old_line_no.saturating_add(1);
+            new_line_no = new_line_no.saturating_add(1);
+            rem_old = rem_old.saturating_sub(1);
+            rem_new = rem_new.saturating_sub(1);
+        }
+    }
+
+    if let Some(finished) = current_hunk {
+        section.hunks.push(finished);
+    }
+
+    section
+}
+
+/// 判断 `diff --git a/... b/...` 头行目标侧是否命中目标相对路径
+fn diff_git_header_targets_path(header_line: &str, target_path: &str) -> bool {
+    let suffix = format!(" b/{target_path}");
+    if header_line.ends_with(&suffix) {
+        return true;
+    }
+    if let Some(last_quote_start) = header_line.rfind(" \"") {
+        let candidate = unquote_git_diff_path(&header_line[last_quote_start + 1..]);
+        if candidate.strip_prefix("b/") == Some(target_path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析标准 Unified Diff Hunk 头 `@@ -old_start[,old_count] +new_start[,new_count] @@`
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end_idx = rest.find(" @@")?;
+    let range_part = &rest[..end_idx];
+    let (old_part, new_with_plus) = range_part.split_once(' ')?;
+    let new_part = new_with_plus.strip_prefix('+')?;
+    let (old_start, old_count) = parse_hunk_range(old_part)?;
+    let (new_start, new_count) = parse_hunk_range(new_part)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn parse_hunk_range(part: &str) -> Option<(u32, u32)> {
+    if let Some((start_str, count_str)) = part.split_once(',') {
+        Some((
+            start_str.parse::<u32>().ok()?,
+            count_str.parse::<u32>().ok()?,
+        ))
+    } else {
+        Some((part.parse::<u32>().ok()?, 1))
+    }
+}
+
+/// 解析 `--- ` / `+++ ` 路径（`/dev/null` 返回 `None`，其余剥离 `a/` / `b/` 前缀并反解 C 转义）
+fn parse_minus_plus_path(raw: &str, expected_prefix: &str) -> Option<String> {
+    if raw == "/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_git_diff_path(raw);
+    if unquoted == "/dev/null" {
+        return None;
+    }
+    Some(
+        unquoted
+            .strip_prefix(expected_prefix)
+            .unwrap_or(&unquoted)
+            .to_string(),
+    )
+}
+
+/// 反解 Git 在路径含引号、反斜杠或控制字符时输出的 C 风格双引号路径
+fn unquote_git_diff_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return raw.to_string();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 1;
+            match inner[i] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 1;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 1;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 1;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 1;
+                }
+                b'0'..=b'3'
+                    if i + 2 < inner.len()
+                        && (b'0'..=b'7').contains(&inner[i + 1])
+                        && (b'0'..=b'7').contains(&inner[i + 2]) =>
+                {
+                    let val = ((inner[i] - b'0') << 6)
+                        | ((inner[i + 1] - b'0') << 3)
+                        | (inner[i + 2] - b'0');
+                    out.push(val);
+                    i += 3;
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 在不超过 `max_bytes` 的前提下寻找最大合法 UTF-8 字符边界字节偏移
+fn floor_utf8_char_boundary(text: &str, max_bytes: usize) -> usize {
+    if max_bytes >= text.len() {
+        return text.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// P1-07：将单个 Hunk 的逻辑行展开为每条字节数严格 `<= DIFF_CHUNK_MAX_BYTES` 的 UTF-8 字符边界安全片段序列；
+/// 超过 128 KiB 的单行拆分为多条共享同一 `(kind, hunk_id, old_line_number, new_line_number)` 的连续行内续片
+fn expand_hunk_lines_utf8_safe(lines: &[DiffLine]) -> Vec<DiffLine> {
+    let mut expanded = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.content.len() <= DIFF_CHUNK_MAX_BYTES {
+            expanded.push(line.clone());
+            continue;
+        }
+
+        let mut remaining = line.content.as_str();
+        while !remaining.is_empty() {
+            let split_at = floor_utf8_char_boundary(remaining, DIFF_CHUNK_MAX_BYTES);
+            let take = if split_at == 0 {
+                remaining
+                    .chars()
+                    .next()
+                    .map_or(remaining.len(), char::len_utf8)
+            } else {
+                split_at
+            };
+            let (head, tail) = remaining.split_at(take);
+            expanded.push(DiffLine {
+                kind: line.kind,
+                hunk_id: line.hunk_id.clone(),
+                old_line_number: line.old_line_number,
+                new_line_number: line.new_line_number,
+                content: head.to_string(),
+            });
+            remaining = tail;
+        }
+    }
+    expanded
+}
+
+/// 将单个 Hunk 按分片硬上限（`evaluate_chunk_limits`：500 行 / 128 KiB）切分为连续无重无漏的 `BuiltHunkChunks`
+/// （严格遵守 128 KiB 硬上限，不豁免任何超长单行）
+fn slice_hunk_into_chunks(
+    hunk_index: u32,
+    hunk_id: &str,
+    logical_lines: &[DiffLine],
+) -> BuiltHunkChunks {
+    let bounded_lines = expand_hunk_lines_utf8_safe(logical_lines);
+    if bounded_lines.is_empty() {
+        return BuiltHunkChunks {
+            slices: vec![DiffChunkSlice {
+                hunk_id: hunk_id.to_string(),
+                hunk_index,
+                chunk_index: 0,
+                total_chunks: 1,
+                offset_lines: 0,
+                offset_bytes: 0,
+                line_count: 0,
+                byte_size: 0,
+            }],
+            chunk_lines: vec![Vec::new()],
+        };
+    }
+
+    let mut chunk_lines: Vec<Vec<DiffLine>> = Vec::new();
+    let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut offset_bytes = 0usize;
+
+    while cursor < bounded_lines.len() {
+        let range_start = cursor;
+        let mut count_lines = 0usize;
+        let mut count_bytes = 0usize;
+
+        while cursor < bounded_lines.len() {
+            let line_bytes = bounded_lines[cursor].content.len();
+            let candidate_lines = count_lines + 1;
+            let candidate_bytes = count_bytes.saturating_add(line_bytes);
+
+            // 每条展开片段已保证 <= DIFF_CHUNK_MAX_BYTES，严格执行分片硬上限，不再豁免单行越界
+            if evaluate_chunk_limits(candidate_lines, candidate_bytes) {
+                break;
+            }
+
+            count_lines = candidate_lines;
+            count_bytes = candidate_bytes;
+            cursor += 1;
+        }
+
+        debug_assert!(cursor > range_start);
+        debug_assert!(!evaluate_chunk_limits(count_lines, count_bytes));
+
+        chunk_lines.push(bounded_lines[range_start..cursor].to_vec());
+        ranges.push((range_start, count_lines, offset_bytes, count_bytes));
+        offset_bytes = offset_bytes.saturating_add(count_bytes);
+    }
+
+    let total_chunks = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
+    let slices = ranges
+        .into_iter()
+        .enumerate()
+        .map(
+            |(idx, (offset_lines, line_count, chunk_offset_bytes, byte_size))| DiffChunkSlice {
+                hunk_id: hunk_id.to_string(),
+                hunk_index,
+                chunk_index: u32::try_from(idx).unwrap_or(u32::MAX),
+                total_chunks,
+                offset_lines,
+                offset_bytes: chunk_offset_bytes,
+                line_count,
+                byte_size,
+            },
+        )
+        .collect();
+
+    BuiltHunkChunks {
+        slices,
+        chunk_lines,
+    }
+}
+
+/// 来源指纹输入载荷（区分已跟踪原始 diff 字节与未跟踪文件直接内容哈希）
+enum DiffFingerprintPayload {
+    RawDiffBytes(Vec<u8>),
+    UntrackedContentHash {
+        mode: u32,
+        byte_len: u64,
+        sha256_hex: String,
+    },
+}
+
+/// 来源指纹元数据视图
+struct DiffFingerprintMeta<'a> {
+    kind: DiffKind,
+    old_mode: Option<&'a str>,
+    new_mode: Option<&'a str>,
+    old_path: Option<&'a str>,
+    new_path: Option<&'a str>,
+}
+
+/// 计算单文件 Diff 的确定性来源指纹（绑定基准、忽略空白、路径、版本、元数据与原始内容）
+fn compute_diff_source_fingerprint(
+    snapshot: &RepoSnapshot,
+    request: &DiffRequest,
+    canonical_repo_path: &str,
+    meta: &DiffFingerprintMeta<'_>,
+    payload: &DiffFingerprintPayload,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"turret-file-diff-v2\0");
+
+    let basis_tag: &[u8] = match request.basis {
+        DiffBasis::Staged => b"staged",
+        DiffBasis::Unstaged => b"unstaged",
+        DiffBasis::Commit => b"commit",
+    };
+    hasher.update(basis_tag);
+    hasher.update(b"\0");
+    hasher.update(if request.ignore_whitespace {
+        b"1\0"
+    } else {
+        b"0\0"
+    });
+    hasher.update(&(canonical_repo_path.len() as u64).to_be_bytes());
+    hasher.update(canonical_repo_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&snapshot.state_version.to_be_bytes());
+    hasher.update(&snapshot.index_version.to_be_bytes());
+
+    let kind_tag: &[u8] = match meta.kind {
+        DiffKind::Text => b"text",
+        DiffKind::Image => b"image",
+        DiffKind::ModeOnly => b"mode",
+        DiffKind::RenameOnly => b"rename",
+        DiffKind::Binary => b"binary",
+    };
+    hasher.update(kind_tag);
+    hasher.update(b"\0");
+
+    for opt in [meta.old_mode, meta.new_mode, meta.old_path, meta.new_path] {
+        match opt {
+            Some(val) => {
+                hasher.update(b"1");
+                hasher.update(&(val.len() as u64).to_be_bytes());
+                hasher.update(val.as_bytes());
+            }
+            None => hasher.update(b"0"),
+        }
+        hasher.update(b"\0");
+    }
+
+    match payload {
+        DiffFingerprintPayload::RawDiffBytes(raw_bytes) => {
+            hasher.update(b"raw\0");
+            hasher.update(&(raw_bytes.len() as u64).to_be_bytes());
+            hasher.update(raw_bytes);
+        }
+        DiffFingerprintPayload::UntrackedContentHash {
+            mode,
+            byte_len,
+            sha256_hex,
+        } => {
+            hasher.update(b"untracked\0");
+            hasher.update(&mode.to_be_bytes());
+            hasher.update(&byte_len.to_be_bytes());
+            hasher.update(&(sha256_hex.len() as u64).to_be_bytes());
+            hasher.update(sha256_hex.as_bytes());
+        }
+    }
+
+    format!("sha256:{}", hasher.finalize_hex())
+}
+
+/// 组装二进制文件摘要文案（P2-01：明确区分已知真实字节数与未知大小，绝不误用补丁头长度）
+fn format_binary_summary_text(
+    display_path: &str,
+    known_binary_bytes: Option<usize>,
+    binary_notice: Option<&str>,
+) -> String {
+    let size_label = match known_binary_bytes {
+        Some(bytes) => format!("{bytes} bytes"),
+        None => "unknown size".to_string(),
+    };
+    match binary_notice {
+        Some(notice) => format!("Binary file '{display_path}' ({size_label}): {notice}"),
+        None => format!(
+            "Binary file '{display_path}' ({size_label}); binary content is omitted from text diff"
+        ),
+    }
+}
+
+/// 将已解析的 `ParsedUnifiedDiff` 构建为可缓存、可按片切片的 `CachedFileDiff`
+#[allow(clippy::too_many_arguments)]
+fn build_cached_from_parsed(
+    snapshot: &RepoSnapshot,
+    request: &DiffRequest,
+    canonical_repo_path: String,
+    display_path: String,
+    source_anchor: LiveDiffSourceAnchor,
+    parsed: ParsedUnifiedDiff,
+    known_binary_bytes: Option<usize>,
+    fp_payload: DiffFingerprintPayload,
+) -> CachedFileDiff {
+    let fp_meta = DiffFingerprintMeta {
+        kind: parsed.kind,
+        old_mode: parsed.old_mode.as_deref(),
+        new_mode: parsed.new_mode.as_deref(),
+        old_path: parsed.old_path.as_deref(),
+        new_path: parsed.new_path.as_deref(),
+    };
+    let source_fingerprint = compute_diff_source_fingerprint(
+        snapshot,
+        request,
+        &canonical_repo_path,
+        &fp_meta,
+        &fp_payload,
+    );
+
+    if parsed.kind == DiffKind::Binary {
+        let summary_text = format_binary_summary_text(
+            &display_path,
+            known_binary_bytes,
+            parsed.binary_notice.as_deref(),
+        );
+        let approx_memory_bytes = summary_text.len().saturating_add(512);
+        return CachedFileDiff {
+            canonical_repo_path,
+            display_path,
+            source_anchor,
+            source_fingerprint,
+            kind: DiffKind::Binary,
+            total_lines: 0,
+            total_bytes: known_binary_bytes.unwrap_or(0),
+            max_line_chars: 0,
+            summary_only: true,
+            truncated_reasons: Vec::new(),
+            old_mode: parsed.old_mode,
+            new_mode: parsed.new_mode,
+            old_path: parsed.old_path,
+            new_path: parsed.new_path,
+            hunk_count: 0,
+            approx_memory_bytes,
+            payload: CachedFileDiffPayload::Binary { summary_text },
+        };
+    }
+
+    let mut total_lines = 0usize;
+    let mut total_bytes = 0usize;
+    let mut max_line_chars = 0usize;
+    for hunk in &parsed.hunks {
+        for line in &hunk.lines {
+            total_lines = total_lines.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(line.content.len());
+            max_line_chars = max_line_chars.max(count_line_chars(&line.content));
+        }
+    }
+
+    let limit_eval = evaluate_diff_limits(total_lines, total_bytes, max_line_chars);
+
+    let mut hunks: Vec<BuiltHunkChunks> = Vec::with_capacity(parsed.hunks.len());
+    let mut all_chunks: Vec<DiffChunkSlice> = Vec::new();
+    let mut emitted_line_entries = 0usize;
+    for hunk in &parsed.hunks {
+        let built = slice_hunk_into_chunks(hunk.hunk_index, &hunk.hunk_id, &hunk.lines);
+        for slice in &built.slices {
+            emitted_line_entries = emitted_line_entries.saturating_add(slice.line_count);
+            all_chunks.push(slice.clone());
+        }
+        hunks.push(built);
+    }
+
+    let hunk_count = u32::try_from(hunks.len()).unwrap_or(u32::MAX);
+    let approx_memory_bytes = total_bytes
+        .saturating_add(emitted_line_entries.saturating_mul(64))
+        .saturating_add(all_chunks.len().saturating_mul(96))
+        .saturating_add(512);
+
+    CachedFileDiff {
+        canonical_repo_path,
+        display_path,
+        source_anchor,
+        source_fingerprint,
+        kind: parsed.kind,
+        total_lines,
+        total_bytes,
+        max_line_chars,
+        summary_only: limit_eval.summary_only,
+        truncated_reasons: limit_eval.reasons,
+        old_mode: parsed.old_mode,
+        new_mode: parsed.new_mode,
+        old_path: parsed.old_path,
+        new_path: parsed.new_path,
+        hunk_count,
+        approx_memory_bytes,
+        payload: CachedFileDiffPayload::InMemoryText { hunks, all_chunks },
+    }
+}
+
+/// 将未跟踪文件的直接只读结构化结果构造成 `CachedFileDiff`（P1-10 + P1-08）
+fn build_cached_from_untracked(
+    snapshot: &RepoSnapshot,
+    request: &DiffRequest,
+    canonical_repo_path: String,
+    display_path: String,
+    target_git_path: &str,
+    source_anchor: LiveDiffSourceAnchor,
+    untracked: UntrackedDirectOutcome,
+) -> CachedFileDiff {
+    match untracked {
+        UntrackedDirectOutcome::Missing => {
+            let empty_parsed = ParsedUnifiedDiff {
+                kind: DiffKind::Text,
+                old_mode: None,
+                new_mode: None,
+                old_path: None,
+                new_path: None,
+                hunks: Vec::new(),
+                binary_notice: None,
+            };
+            build_cached_from_parsed(
+                snapshot,
+                request,
+                canonical_repo_path,
+                display_path,
+                source_anchor,
+                empty_parsed,
+                None,
+                DiffFingerprintPayload::RawDiffBytes(Vec::new()),
+            )
+        }
+        UntrackedDirectOutcome::Binary {
+            mode,
+            byte_len,
+            content_hash,
+        } => {
+            let binary_parsed = ParsedUnifiedDiff {
+                kind: DiffKind::Binary,
+                old_mode: None,
+                new_mode: Some(format!("{mode:06o}")),
+                old_path: None,
+                new_path: Some(target_git_path.to_string()),
+                hunks: Vec::new(),
+                binary_notice: Some(format!(
+                    "Binary files /dev/null and b/{target_git_path} differ"
+                )),
+            };
+            build_cached_from_parsed(
+                snapshot,
+                request,
+                canonical_repo_path,
+                display_path,
+                source_anchor,
+                binary_parsed,
+                Some(byte_len),
+                DiffFingerprintPayload::UntrackedContentHash {
+                    mode,
+                    byte_len: byte_len as u64,
+                    sha256_hex: content_hash,
+                },
+            )
+        }
+        UntrackedDirectOutcome::Text {
+            mode,
+            bytes,
+            content_hash,
+        } => {
+            let byte_len = bytes.len() as u64;
+            let parsed = build_untracked_text_parsed_diff(target_git_path, mode, &bytes);
+            build_cached_from_parsed(
+                snapshot,
+                request,
+                canonical_repo_path,
+                display_path,
+                source_anchor,
+                parsed,
+                None,
+                DiffFingerprintPayload::UntrackedContentHash {
+                    mode,
+                    byte_len,
+                    sha256_hex: content_hash,
+                },
+            )
+        }
+        UntrackedDirectOutcome::OversizedText {
+            mode,
+            canonical_file,
+            byte_len,
+            content_hash,
+            total_lines,
+            total_bytes,
+            max_line_chars,
+            spans,
+        } => {
+            let new_mode = Some(format!("{mode:06o}"));
+            let new_path = Some(target_git_path.to_string());
+            let fp_meta = DiffFingerprintMeta {
+                kind: DiffKind::Text,
+                old_mode: None,
+                new_mode: new_mode.as_deref(),
+                old_path: None,
+                new_path: new_path.as_deref(),
+            };
+            let source_fingerprint = compute_diff_source_fingerprint(
+                snapshot,
+                request,
+                &canonical_repo_path,
+                &fp_meta,
+                &DiffFingerprintPayload::UntrackedContentHash {
+                    mode,
+                    byte_len,
+                    sha256_hex: content_hash,
+                },
+            );
+            let limit_eval = evaluate_diff_limits(total_lines, total_bytes, max_line_chars);
+            let all_chunks: Vec<DiffChunkSlice> = spans.iter().map(|s| s.slice.clone()).collect();
+            let hunk_count = u32::from(!spans.is_empty());
+            let approx_memory_bytes = spans.len().saturating_mul(192).saturating_add(512);
+            let truncated_reasons = if limit_eval.reasons.is_empty() {
+                vec![DiffTruncatedReason::MaxBytes]
+            } else {
+                limit_eval.reasons
+            };
+            CachedFileDiff {
+                canonical_repo_path,
+                display_path,
+                source_anchor,
+                source_fingerprint,
+                kind: DiffKind::Text,
+                total_lines,
+                total_bytes,
+                max_line_chars,
+                summary_only: true,
+                truncated_reasons,
+                old_mode: None,
+                new_mode,
+                old_path: None,
+                new_path,
+                hunk_count,
+                approx_memory_bytes,
+                payload: CachedFileDiffPayload::OversizedUntracked {
+                    canonical_file,
+                    spans,
+                    all_chunks,
+                },
+            }
+        }
+        UntrackedDirectOutcome::GiantTextSummary {
+            mode,
+            byte_len,
+            content_hash,
+        } => {
+            let new_mode = Some(format!("{mode:06o}"));
+            let new_path = Some(target_git_path.to_string());
+            let fp_meta = DiffFingerprintMeta {
+                kind: DiffKind::Text,
+                old_mode: None,
+                new_mode: new_mode.as_deref(),
+                old_path: None,
+                new_path: new_path.as_deref(),
+            };
+            let source_fingerprint = compute_diff_source_fingerprint(
+                snapshot,
+                request,
+                &canonical_repo_path,
+                &fp_meta,
+                &DiffFingerprintPayload::UntrackedContentHash {
+                    mode,
+                    byte_len,
+                    sha256_hex: content_hash,
+                },
+            );
+            let summary_text = format!(
+                "Untracked text file '{display_path}' ({byte_len} bytes) exceeds on-demand chunk indexing limit ({MAX_OVERSIZED_UNTRACKED_INDEX_BYTES} bytes); full content is omitted"
+            );
+            let approx_memory_bytes = summary_text.len().saturating_add(512);
+            CachedFileDiff {
+                canonical_repo_path,
+                display_path,
+                source_anchor,
+                source_fingerprint,
+                kind: DiffKind::Text,
+                total_lines: 0,
+                total_bytes: usize::try_from(byte_len).unwrap_or(usize::MAX),
+                max_line_chars: 0,
+                summary_only: true,
+                truncated_reasons: vec![DiffTruncatedReason::MaxBytes],
+                old_mode: None,
+                new_mode,
+                old_path: None,
+                new_path,
+                hunk_count: 0,
+                approx_memory_bytes,
+                payload: CachedFileDiffPayload::GiantTextSummary { summary_text },
+            }
+        }
+    }
+}
+
+/// 基于已构建的 `CachedFileDiff` 组装最终 `DiffResponse`（P1-06：摘要返回全文件目录，单片响应仅返回目标 Hunk 目录）
+async fn build_response_from_cached(
+    cached: &CachedFileDiff,
+    snapshot: &RepoSnapshot,
+    request: &DiffRequest,
+    handle: &RepoHandle,
+) -> Result<DiffResponse, AppError> {
+    match &cached.payload {
+        CachedFileDiffPayload::Binary { summary_text } => {
+            if request.hunk_index.is_some() {
+                return Err(AppError::invalid_input(format!(
+                    "Binary diff for '{}' has no hunks to slice",
+                    request.repo_path
+                )));
+            }
+            Ok(DiffResponse {
+                repo_id: snapshot.repo_id.clone(),
+                repo_path: cached.canonical_repo_path.clone(),
+                display_path: cached.display_path.clone(),
+                basis: request.basis,
+                kind: DiffKind::Binary,
+                state_version: snapshot.state_version,
+                index_version: snapshot.index_version,
+                request_id: request.request_id.clone(),
+                ignore_whitespace: request.ignore_whitespace,
+                source_fingerprint: cached.source_fingerprint.clone(),
+                total_lines: 0,
+                total_bytes: cached.total_bytes,
+                max_line_chars: 0,
+                summary_only: true,
+                truncated_reasons: Vec::new(),
+                old_mode: cached.old_mode.clone(),
+                new_mode: cached.new_mode.clone(),
+                old_path: cached.old_path.clone(),
+                new_path: cached.new_path.clone(),
+                hunk_count: 0,
+                chunk_index: 0,
+                total_chunks: 0,
+                offset_lines: 0,
+                offset_bytes: 0,
+                lines: Vec::new(),
+                chunks: Vec::new(),
+                content_text: Some(summary_text.clone()),
+                image_diff: None,
+            })
+        }
+        CachedFileDiffPayload::GiantTextSummary { summary_text } => {
+            if let Some(hi) = request.hunk_index {
+                return Err(AppError::invalid_input(format!(
+                    "Requested hunk_index {hi} is out of bounds (hunk_count=0)"
+                )));
+            }
+            Ok(DiffResponse {
+                repo_id: snapshot.repo_id.clone(),
+                repo_path: cached.canonical_repo_path.clone(),
+                display_path: cached.display_path.clone(),
+                basis: request.basis,
+                kind: DiffKind::Text,
+                state_version: snapshot.state_version,
+                index_version: snapshot.index_version,
+                request_id: request.request_id.clone(),
+                ignore_whitespace: request.ignore_whitespace,
+                source_fingerprint: cached.source_fingerprint.clone(),
+                total_lines: 0,
+                total_bytes: cached.total_bytes,
+                max_line_chars: 0,
+                summary_only: true,
+                truncated_reasons: cached.truncated_reasons.clone(),
+                old_mode: cached.old_mode.clone(),
+                new_mode: cached.new_mode.clone(),
+                old_path: cached.old_path.clone(),
+                new_path: cached.new_path.clone(),
+                hunk_count: 0,
+                chunk_index: 0,
+                total_chunks: 0,
+                offset_lines: 0,
+                offset_bytes: 0,
+                lines: Vec::new(),
+                chunks: Vec::new(),
+                content_text: Some(summary_text.clone()),
+                image_diff: None,
+            })
+        }
+        CachedFileDiffPayload::InMemoryText { hunks, all_chunks } => {
+            if let Some(hi) = request.hunk_index {
+                let hi_usize = hi as usize;
+                let Some(built_hunk) = hunks.get(hi_usize) else {
+                    return Err(AppError::invalid_input(format!(
+                        "Requested hunk_index {hi} is out of bounds (hunk_count={})",
+                        cached.hunk_count
+                    )));
+                };
+                let ci = request.chunk_index.unwrap_or(0);
+                let ci_usize = ci as usize;
+                let Some(target_slice) = built_hunk.slices.get(ci_usize) else {
+                    return Err(AppError::invalid_input(format!(
+                        "Requested chunk_index {ci} is out of bounds for hunk {hi} (total_chunks={})",
+                        built_hunk.slices.len()
+                    )));
+                };
+                let slice_lines = built_hunk.chunk_lines[ci_usize].clone();
+                // P1-06：单片响应的 `chunks` 目录仅包含目标 Hunk `hi` 的目录项，严格对齐 `repoStore.applyDiffResponse`
+                return Ok(DiffResponse {
+                    repo_id: snapshot.repo_id.clone(),
+                    repo_path: cached.canonical_repo_path.clone(),
+                    display_path: cached.display_path.clone(),
+                    basis: request.basis,
+                    kind: cached.kind,
+                    state_version: snapshot.state_version,
+                    index_version: snapshot.index_version,
+                    request_id: request.request_id.clone(),
+                    ignore_whitespace: request.ignore_whitespace,
+                    source_fingerprint: cached.source_fingerprint.clone(),
+                    total_lines: cached.total_lines,
+                    total_bytes: cached.total_bytes,
+                    max_line_chars: cached.max_line_chars,
+                    summary_only: false,
+                    truncated_reasons: cached.truncated_reasons.clone(),
+                    old_mode: cached.old_mode.clone(),
+                    new_mode: cached.new_mode.clone(),
+                    old_path: cached.old_path.clone(),
+                    new_path: cached.new_path.clone(),
+                    hunk_count: cached.hunk_count,
+                    chunk_index: target_slice.chunk_index,
+                    total_chunks: target_slice.total_chunks,
+                    offset_lines: target_slice.offset_lines,
+                    offset_bytes: target_slice.offset_bytes,
+                    lines: slice_lines,
+                    chunks: built_hunk.slices.clone(),
+                    content_text: None,
+                    image_diff: None,
+                });
+            }
+
+            let all_chunks_count = u32::try_from(all_chunks.len()).unwrap_or(u32::MAX);
+            if cached.summary_only {
+                return Ok(DiffResponse {
+                    repo_id: snapshot.repo_id.clone(),
+                    repo_path: cached.canonical_repo_path.clone(),
+                    display_path: cached.display_path.clone(),
+                    basis: request.basis,
+                    kind: cached.kind,
+                    state_version: snapshot.state_version,
+                    index_version: snapshot.index_version,
+                    request_id: request.request_id.clone(),
+                    ignore_whitespace: request.ignore_whitespace,
+                    source_fingerprint: cached.source_fingerprint.clone(),
+                    total_lines: cached.total_lines,
+                    total_bytes: cached.total_bytes,
+                    max_line_chars: cached.max_line_chars,
+                    summary_only: true,
+                    truncated_reasons: cached.truncated_reasons.clone(),
+                    old_mode: cached.old_mode.clone(),
+                    new_mode: cached.new_mode.clone(),
+                    old_path: cached.old_path.clone(),
+                    new_path: cached.new_path.clone(),
+                    hunk_count: cached.hunk_count,
+                    chunk_index: 0,
+                    total_chunks: all_chunks_count,
+                    offset_lines: 0,
+                    offset_bytes: 0,
+                    lines: Vec::new(),
+                    chunks: all_chunks.clone(),
+                    content_text: None,
+                    image_diff: None,
+                });
+            }
+
+            let mut all_lines = Vec::with_capacity(cached.total_lines);
+            for built_hunk in hunks {
+                for chunk in &built_hunk.chunk_lines {
+                    all_lines.extend(chunk.iter().cloned());
+                }
+            }
+
+            Ok(DiffResponse {
+                repo_id: snapshot.repo_id.clone(),
+                repo_path: cached.canonical_repo_path.clone(),
+                display_path: cached.display_path.clone(),
+                basis: request.basis,
+                kind: cached.kind,
+                state_version: snapshot.state_version,
+                index_version: snapshot.index_version,
+                request_id: request.request_id.clone(),
+                ignore_whitespace: request.ignore_whitespace,
+                source_fingerprint: cached.source_fingerprint.clone(),
+                total_lines: cached.total_lines,
+                total_bytes: cached.total_bytes,
+                max_line_chars: cached.max_line_chars,
+                summary_only: false,
+                truncated_reasons: cached.truncated_reasons.clone(),
+                old_mode: cached.old_mode.clone(),
+                new_mode: cached.new_mode.clone(),
+                old_path: cached.old_path.clone(),
+                new_path: cached.new_path.clone(),
+                hunk_count: cached.hunk_count,
+                chunk_index: 0,
+                total_chunks: all_chunks_count,
+                offset_lines: 0,
+                offset_bytes: 0,
+                lines: all_lines,
+                chunks: all_chunks.clone(),
+                content_text: None,
+                image_diff: None,
+            })
+        }
+        CachedFileDiffPayload::OversizedUntracked {
+            canonical_file,
+            spans,
+            all_chunks,
+        } => {
+            if let Some(hi) = request.hunk_index {
+                if hi >= cached.hunk_count {
+                    return Err(AppError::invalid_input(format!(
+                        "Requested hunk_index {hi} is out of bounds (hunk_count={})",
+                        cached.hunk_count
+                    )));
+                }
+                let ci = request.chunk_index.unwrap_or(0);
+                let ci_usize = ci as usize;
+                let Some(span) = spans.get(ci_usize).cloned() else {
+                    return Err(AppError::invalid_input(format!(
+                        "Requested chunk_index {ci} is out of bounds for hunk {hi} (total_chunks={})",
+                        spans.len()
+                    )));
+                };
+                let file_owned = canonical_file.clone();
+                let span_for_read = span.clone();
+                let slice_lines = tokio::task::spawn_blocking(move || {
+                    read_oversized_untracked_chunk_span(&file_owned, &span_for_read)
+                })
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining oversized untracked chunk read: {err}"
+                    ))
+                })?
+                .map_err(|err| {
+                    let (latest_state, latest_index) = handle.current_versions();
+                    err.with_latest_versions(Some(latest_state), Some(latest_index))
+                })?;
+
+                return Ok(DiffResponse {
+                    repo_id: snapshot.repo_id.clone(),
+                    repo_path: cached.canonical_repo_path.clone(),
+                    display_path: cached.display_path.clone(),
+                    basis: request.basis,
+                    kind: DiffKind::Text,
+                    state_version: snapshot.state_version,
+                    index_version: snapshot.index_version,
+                    request_id: request.request_id.clone(),
+                    ignore_whitespace: request.ignore_whitespace,
+                    source_fingerprint: cached.source_fingerprint.clone(),
+                    total_lines: cached.total_lines,
+                    total_bytes: cached.total_bytes,
+                    max_line_chars: cached.max_line_chars,
+                    summary_only: false,
+                    truncated_reasons: cached.truncated_reasons.clone(),
+                    old_mode: cached.old_mode.clone(),
+                    new_mode: cached.new_mode.clone(),
+                    old_path: cached.old_path.clone(),
+                    new_path: cached.new_path.clone(),
+                    hunk_count: cached.hunk_count,
+                    chunk_index: span.slice.chunk_index,
+                    total_chunks: span.slice.total_chunks,
+                    offset_lines: span.slice.offset_lines,
+                    offset_bytes: span.slice.offset_bytes,
+                    lines: slice_lines,
+                    chunks: all_chunks.clone(),
+                    content_text: None,
+                    image_diff: None,
+                });
+            }
+
+            let all_chunks_count = u32::try_from(all_chunks.len()).unwrap_or(u32::MAX);
+            Ok(DiffResponse {
+                repo_id: snapshot.repo_id.clone(),
+                repo_path: cached.canonical_repo_path.clone(),
+                display_path: cached.display_path.clone(),
+                basis: request.basis,
+                kind: DiffKind::Text,
+                state_version: snapshot.state_version,
+                index_version: snapshot.index_version,
+                request_id: request.request_id.clone(),
+                ignore_whitespace: request.ignore_whitespace,
+                source_fingerprint: cached.source_fingerprint.clone(),
+                total_lines: cached.total_lines,
+                total_bytes: cached.total_bytes,
+                max_line_chars: cached.max_line_chars,
+                summary_only: true,
+                truncated_reasons: cached.truncated_reasons.clone(),
+                old_mode: cached.old_mode.clone(),
+                new_mode: cached.new_mode.clone(),
+                old_path: cached.old_path.clone(),
+                new_path: cached.new_path.clone(),
+                hunk_count: cached.hunk_count,
+                chunk_index: 0,
+                total_chunks: all_chunks_count,
+                offset_lines: 0,
+                offset_bytes: 0,
+                lines: Vec::new(),
+                chunks: all_chunks.clone(),
+                content_text: None,
+                image_diff: None,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -6159,5 +9650,1404 @@ mod tests {
             fs::read(root.join("vault.secret")).expect("read secret after"),
             secret_bytes_before
         );
+    }
+
+    // ========================================================================
+    // 10D.1 单元测试：双基准 Unified Diff、忽略空白、二进制、元数据与三维阈值分块
+    // ========================================================================
+
+    fn make_diff_request(
+        snapshot: &RepoSnapshot,
+        repo_path: &str,
+        basis: DiffBasis,
+        ignore_whitespace: bool,
+    ) -> DiffRequest {
+        DiffRequest {
+            repo_id: snapshot.repo_id.clone(),
+            repo_path: repo_path.to_string(),
+            basis,
+            ignore_whitespace,
+            state_version: snapshot.state_version,
+            index_version: snapshot.index_version,
+            request_id: Some("req-10d1-test".to_string()),
+            hunk_index: None,
+            chunk_index: None,
+        }
+    }
+
+    #[test]
+    fn file_diff_dual_basis_abc_unborn_untracked_and_ignore_whitespace_are_readonly() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-dual-basis");
+        let root = repo.path();
+        let git_dir = root.join(".git");
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+
+        // 1. Unborn HEAD：暂存首文件应相对空树产出 Staged 新增差异，且未跟踪文件只读不写 Index
+        write_file_rel(root, "first.txt", b"unborn line 1\n\tindented line 2\n");
+        assert_git_ok(root, &["add", "first.txt"]);
+        write_file_rel(root, "untracked.txt", b"  leading spaces\nsecond line");
+
+        let (handle, snap_unborn) =
+            block_on(manager.open_repo_handle(root, None)).expect("open unborn repo");
+        assert_eq!(snap_unborn.head_kind, HeadKind::Unborn);
+        let fp_unborn_before = compute_index_fingerprint(&git_dir).expect("fp before unborn diff");
+
+        let unborn_staged = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_unborn, "first.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("unborn staged diff");
+        assert_eq!(unborn_staged.kind, DiffKind::Text);
+        assert_eq!(unborn_staged.hunk_count, 1);
+        assert_eq!(unborn_staged.lines.len(), 2);
+        assert_eq!(unborn_staged.lines[0].kind, DiffLineKind::Addition);
+        assert_eq!(unborn_staged.lines[0].hunk_id, "hunk-0");
+        assert_eq!(unborn_staged.lines[0].old_line_number, None);
+        assert_eq!(unborn_staged.lines[0].new_line_number, Some(1));
+        assert_eq!(unborn_staged.lines[0].content, "unborn line 1");
+        assert_eq!(unborn_staged.lines[1].content, "\tindented line 2");
+        assert_eq!(unborn_staged.old_mode, None);
+        assert_eq!(unborn_staged.new_mode.as_deref(), Some("100644"));
+
+        // 未跟踪文件在 Unstaged 下生成虚拟新增行且含 NoNewline，同时不改动 Index
+        let untracked_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_unborn, "untracked.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("untracked unstaged diff");
+        assert_eq!(untracked_diff.kind, DiffKind::Text);
+        assert_eq!(untracked_diff.lines.len(), 3);
+        assert_eq!(untracked_diff.lines[0].content, "  leading spaces");
+        assert_eq!(untracked_diff.lines[1].content, "second line");
+        assert_eq!(untracked_diff.lines[2].kind, DiffLineKind::NoNewline);
+        assert_eq!(untracked_diff.lines[2].old_line_number, None);
+        assert_eq!(untracked_diff.lines[2].new_line_number, None);
+
+        let untracked_staged = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_unborn, "untracked.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("untracked staged diff should be empty");
+        assert_eq!(untracked_staged.kind, DiffKind::Text);
+        assert_eq!(untracked_staged.total_lines, 0);
+        assert!(untracked_staged.lines.is_empty());
+
+        assert_eq!(
+            compute_index_fingerprint(&git_dir).expect("fp after unborn diff"),
+            fp_unborn_before,
+            "readonly diffs must never mutate .git/index"
+        );
+
+        // 2. a07 核心场景：HEAD=A，Index=B，Worktree=C（先提交空白基线，再暂存 abc.txt 避免被一并提交）
+        write_file_rel(root, "ws.txt", b"let value = 1;\n");
+        assert_git_ok(root, &["add", "ws.txt"]);
+        assert_git_ok(root, &["commit", "-m", "commit ws baseline"]);
+        write_file_rel(root, "ws.txt", b"let    value   =   1;\n");
+
+        write_file_rel(root, "abc.txt", b"A\n");
+        assert_git_ok(root, &["add", "abc.txt"]);
+        assert_git_ok(root, &["commit", "-m", "commit A"]);
+        write_file_rel(root, "abc.txt", b"B\n");
+        assert_git_ok(root, &["add", "abc.txt"]);
+        write_file_rel(root, "abc.txt", b"C\n");
+
+        let snap_abc = block_on(handle.refresh_snapshot(None)).expect("refresh snapshot");
+        let fp_before = compute_index_fingerprint(&git_dir).expect("fp before abc diff");
+
+        let staged_abc = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_abc, "abc.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("staged abc diff");
+        assert_eq!(staged_abc.kind, DiffKind::Text);
+        assert_eq!(staged_abc.lines.len(), 2);
+        assert_eq!(staged_abc.lines[0].kind, DiffLineKind::Deletion);
+        assert_eq!(staged_abc.lines[0].old_line_number, Some(1));
+        assert_eq!(staged_abc.lines[0].new_line_number, None);
+        assert_eq!(staged_abc.lines[0].content, "A");
+        assert_eq!(staged_abc.lines[1].kind, DiffLineKind::Addition);
+        assert_eq!(staged_abc.lines[1].old_line_number, None);
+        assert_eq!(staged_abc.lines[1].new_line_number, Some(1));
+        assert_eq!(staged_abc.lines[1].content, "B");
+        assert!(!staged_abc.lines.iter().any(|l| l.content == "C"));
+
+        let unstaged_abc = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_abc, "abc.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("unstaged abc diff");
+        assert_eq!(unstaged_abc.kind, DiffKind::Text);
+        assert_eq!(unstaged_abc.lines.len(), 2);
+        assert_eq!(unstaged_abc.lines[0].kind, DiffLineKind::Deletion);
+        assert_eq!(unstaged_abc.lines[0].content, "B");
+        assert_eq!(unstaged_abc.lines[1].kind, DiffLineKind::Addition);
+        assert_eq!(unstaged_abc.lines[1].content, "C");
+        assert!(!unstaged_abc.lines.iter().any(|l| l.content == "A"));
+        assert_ne!(
+            staged_abc.source_fingerprint,
+            unstaged_abc.source_fingerprint
+        );
+
+        // 3. 忽略空白开关切换
+        let ws_raw = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_abc, "ws.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("whitespace diff without -w");
+        assert_eq!(ws_raw.hunk_count, 1);
+        assert_eq!(ws_raw.total_lines, 2);
+        assert!(!ws_raw.ignore_whitespace);
+
+        let ws_ignored = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap_abc, "ws.txt", DiffBasis::Unstaged, true),
+            &env_state,
+        ))
+        .expect("whitespace diff with -w");
+        assert_eq!(ws_ignored.hunk_count, 0);
+        assert_eq!(ws_ignored.total_lines, 0);
+        assert!(ws_ignored.lines.is_empty());
+        assert!(ws_ignored.ignore_whitespace);
+        assert_ne!(ws_raw.source_fingerprint, ws_ignored.source_fingerprint);
+
+        assert_eq!(
+            compute_index_fingerprint(&git_dir).expect("fp after abc diff"),
+            fp_before
+        );
+    }
+
+    #[test]
+    fn file_diff_rejects_stale_state_invalid_inputs_and_commit_basis() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-guards");
+        let root = repo.path();
+        write_file_rel(root, "doc.txt", b"v1\n");
+        assert_git_ok(root, &["add", "doc.txt"]);
+        assert_git_ok(root, &["commit", "-m", "init"]);
+        write_file_rel(root, "doc.txt", b"v2\n");
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap1) =
+            block_on(manager.open_repo_handle(root, None)).expect("open guard repo");
+
+        // Commit 基准明确返回 NotImplemented("11B")
+        let commit_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap1, "doc.txt", DiffBasis::Commit, false),
+            &env_state,
+        ))
+        .expect_err("Commit basis must return NotImplemented");
+        assert_eq!(commit_err.code, AppErrorCode::NotImplemented);
+        assert!(commit_err.message.contains("11B"));
+
+        // repo_id 不一致返回 InvalidInput
+        let mut wrong_repo_req = make_diff_request(&snap1, "doc.txt", DiffBasis::Unstaged, false);
+        wrong_repo_req.repo_id = "repo-other".to_string();
+        assert_eq!(
+            block_on(read_file_diff_with_env(&handle, wrong_repo_req, &env_state))
+                .expect_err("mismatched repo_id")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // 空路径、路径穿越、绝对路径返回 InvalidInput
+        for bad_path in ["", "../outside.txt", "a/../b.txt", "/etc/passwd", "C:\\x"] {
+            let err = block_on(read_file_diff_with_env(
+                &handle,
+                make_diff_request(&snap1, bad_path, DiffBasis::Unstaged, false),
+                &env_state,
+            ))
+            .expect_err("unsafe path must fail");
+            assert_eq!(
+                err.code,
+                AppErrorCode::InvalidInput,
+                "path '{bad_path}' should be rejected as InvalidInput"
+            );
+        }
+
+        // 旧 state_version 或旧 index_version 返回 StaleState 并携带最新版本号
+        let mut stale_state_req = make_diff_request(&snap1, "doc.txt", DiffBasis::Unstaged, false);
+        stale_state_req.state_version = snap1.state_version.saturating_add(99);
+        let stale_state_err = block_on(read_file_diff_with_env(
+            &handle,
+            stale_state_req,
+            &env_state,
+        ))
+        .expect_err("mismatched state_version must fail");
+        assert_eq!(stale_state_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            stale_state_err.latest_state_version,
+            Some(snap1.state_version)
+        );
+        assert_eq!(
+            stale_state_err.latest_index_version,
+            Some(snap1.index_version)
+        );
+
+        // 外部推进 Index 与版本后，沿用旧快照版本号请求必须返回 StaleState
+        assert_git_ok(root, &["add", "doc.txt"]);
+        let snap2 = block_on(handle.refresh_snapshot(None)).expect("refresh after stage");
+        assert!(snap2.state_version > snap1.state_version);
+        assert!(snap2.index_version > snap1.index_version);
+
+        let stale_after_stage = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap1, "doc.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect_err("old snapshot version must be rejected after refresh");
+        assert_eq!(stale_after_stage.code, AppErrorCode::StaleState);
+        assert_eq!(
+            stale_after_stage.latest_state_version,
+            Some(snap2.state_version)
+        );
+        assert_eq!(
+            stale_after_stage.latest_index_version,
+            Some(snap2.index_version)
+        );
+
+        // 验证默认包装入口 `read_file_diff` 使用共享环境也可正常工作
+        let ok_via_default = block_on(read_file_diff(
+            &handle,
+            make_diff_request(&snap2, "doc.txt", DiffBasis::Staged, false),
+        ))
+        .expect("read_file_diff default wrapper should succeed");
+        assert_eq!(ok_via_default.kind, DiffKind::Text);
+        assert_eq!(ok_via_default.state_version, snap2.state_version);
+        assert_eq!(ok_via_default.index_version, snap2.index_version);
+    }
+
+    #[test]
+    fn file_diff_detects_binary_mode_only_and_rename_only() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-kinds");
+        let root = repo.path();
+        write_file_rel(
+            root,
+            "blob.bin",
+            &[0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02],
+        );
+        write_file_rel(root, "script.sh", b"#!/bin/sh\necho hi\n");
+        write_file_rel(root, "old_name.txt", b"unchanged content\n");
+        assert_git_ok(root, &["add", "."]);
+        assert_git_ok(root, &["commit", "-m", "baseline"]);
+
+        // 1. 已跟踪二进制修改 + 未跟踪二进制文件
+        write_file_rel(
+            root,
+            "blob.bin",
+            &[0x89, 0x50, 0x4e, 0x47, 0x00, 0x09, 0x0a, 0x0b],
+        );
+        write_file_rel(root, "new_raw.bin", &[0x01, 0x02, 0x00, 0x03, 0x04]);
+        // 2. 纯 Mode 变更（跨平台统一通过 Index 权限位构造）
+        assert_git_ok(root, &["update-index", "--chmod=+x", "script.sh"]);
+        // 3. 纯重命名
+        assert_git_ok(root, &["mv", "old_name.txt", "new_name.txt"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open kinds repo");
+
+        let tracked_bin = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "blob.bin", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("tracked binary diff");
+        assert_eq!(tracked_bin.kind, DiffKind::Binary);
+        assert!(tracked_bin.summary_only);
+        assert!(tracked_bin.lines.is_empty());
+        assert!(tracked_bin.chunks.is_empty());
+        assert_eq!(tracked_bin.hunk_count, 0);
+        assert_eq!(tracked_bin.total_chunks, 0);
+        let tracked_summary = tracked_bin
+            .content_text
+            .as_deref()
+            .expect("binary summary text");
+        assert!(tracked_summary.contains("blob.bin"));
+        assert!(tracked_summary.contains("8 bytes"));
+
+        // 二进制文件请求指定 hunk_index 越界返回 InvalidInput
+        let mut bin_hunk_req = make_diff_request(&snap, "blob.bin", DiffBasis::Unstaged, false);
+        bin_hunk_req.hunk_index = Some(0);
+        assert_eq!(
+            block_on(read_file_diff_with_env(&handle, bin_hunk_req, &env_state))
+                .expect_err("binary hunk_index must fail")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        let untracked_bin = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "new_raw.bin", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("untracked binary diff");
+        assert_eq!(untracked_bin.kind, DiffKind::Binary);
+        assert!(untracked_bin.summary_only);
+        assert_eq!(untracked_bin.total_bytes, 5);
+        assert!(untracked_bin
+            .content_text
+            .as_deref()
+            .is_some_and(|s| s.contains("new_raw.bin") && s.contains("5 bytes")));
+
+        // 验证解析器同样识别 GIT binary patch
+        let git_bin_patch =
+            b"diff --git a/p.bin b/p.bin\nindex 1111111..2222222 100644\nGIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n";
+        let parsed_bin_patch = parse_single_file_unified_diff(git_bin_patch, "p.bin", false);
+        assert_eq!(parsed_bin_patch.kind, DiffKind::Binary);
+        assert!(parsed_bin_patch.hunks.is_empty());
+
+        // 纯 Mode 变更
+        let mode_only = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "script.sh", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("mode only diff");
+        assert_eq!(mode_only.kind, DiffKind::ModeOnly);
+        assert_eq!(mode_only.old_mode.as_deref(), Some("100644"));
+        assert_eq!(mode_only.new_mode.as_deref(), Some("100755"));
+        assert_eq!(mode_only.hunk_count, 0);
+        assert!(mode_only.lines.is_empty());
+
+        // 纯重命名
+        let rename_only = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "new_name.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("rename only diff");
+        assert_eq!(rename_only.kind, DiffKind::RenameOnly);
+        assert_eq!(rename_only.old_path.as_deref(), Some("old_name.txt"));
+        assert_eq!(rename_only.new_path.as_deref(), Some("new_name.txt"));
+        assert_eq!(rename_only.hunk_count, 0);
+        assert!(rename_only.lines.is_empty());
+    }
+
+    #[test]
+    fn file_diff_thresholds_cover_below_exact_over_and_all_three_reasons() {
+        use std::fmt::Write as _;
+
+        use crate::ipc::DiffTruncatedReason;
+        use crate::repo_manager::RepoManager;
+        use crate::thresholds::{MAX_DIFF_BYTES, MAX_DIFF_LINES, MAX_DIFF_LINE_CHARS};
+
+        let repo = init_fixture_repo("turret-reader-10d1-thresholds");
+        let root = repo.path();
+
+        // 1. 行数维度：2999 / 3000 / 3001
+        let mk_lines = |count: usize| -> Vec<u8> {
+            let mut buf = String::with_capacity(count * 8);
+            for i in 0..count {
+                let _ = writeln!(buf, "l{i}");
+            }
+            buf.into_bytes()
+        };
+        write_file_rel(root, "lines_below.txt", &mk_lines(MAX_DIFF_LINES - 1));
+        write_file_rel(root, "lines_exact.txt", &mk_lines(MAX_DIFF_LINES));
+        write_file_rel(root, "lines_over.txt", &mk_lines(MAX_DIFF_LINES + 1));
+
+        // 2. 总字节维度（每行 <= 1024 字节，共 512 行，严格控制总行内容字节数）：524287 / 524288 / 524289
+        let mk_exact_bytes = |target_bytes: usize| -> Vec<u8> {
+            let full_lines = target_bytes / 1024;
+            let rem = target_bytes % 1024;
+            let mut out = Vec::with_capacity(target_bytes + full_lines + 2);
+            let row = [b'b'; 1024];
+            for _ in 0..full_lines {
+                out.extend_from_slice(&row);
+                out.push(b'\n');
+            }
+            if rem > 0 {
+                out.extend(std::iter::repeat_n(b'b', rem));
+                out.push(b'\n');
+            }
+            out
+        };
+        write_file_rel(root, "bytes_below.txt", &mk_exact_bytes(MAX_DIFF_BYTES - 1));
+        write_file_rel(root, "bytes_exact.txt", &mk_exact_bytes(MAX_DIFF_BYTES));
+        write_file_rel(root, "bytes_over.txt", &mk_exact_bytes(MAX_DIFF_BYTES + 1));
+
+        // 3. 单行字符数维度（含多字节 Unicode 标量值 `🚀`）：1999 / 2000 / 2001
+        let mk_unicode_line = |chars: usize| -> Vec<u8> {
+            let mut s = String::with_capacity(chars + 8);
+            s.push('🚀');
+            for _ in 1..chars {
+                s.push('x');
+            }
+            s.push('\n');
+            s.into_bytes()
+        };
+        write_file_rel(
+            root,
+            "chars_below.txt",
+            &mk_unicode_line(MAX_DIFF_LINE_CHARS - 1),
+        );
+        write_file_rel(
+            root,
+            "chars_exact.txt",
+            &mk_unicode_line(MAX_DIFF_LINE_CHARS),
+        );
+        write_file_rel(
+            root,
+            "chars_over.txt",
+            &mk_unicode_line(MAX_DIFF_LINE_CHARS + 1),
+        );
+
+        // 4. 三维度同时超限
+        let mut all_over = String::with_capacity(MAX_DIFF_BYTES + 4096);
+        for _ in 0..(MAX_DIFF_LINE_CHARS + 5) {
+            all_over.push('z');
+        }
+        all_over.push('\n');
+        let pad_line = "p".repeat(200);
+        for _ in 0..MAX_DIFF_LINES {
+            all_over.push_str(&pad_line);
+            all_over.push('\n');
+        }
+        write_file_rel(root, "all_over.txt", all_over.as_bytes());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open threshold repo");
+
+        let read = |path: &str| {
+            block_on(read_file_diff_with_env(
+                &handle,
+                make_diff_request(&snap, path, DiffBasis::Unstaged, false),
+                &env_state,
+            ))
+            .expect("read threshold file diff")
+        };
+
+        let lb = read("lines_below.txt");
+        assert!(!lb.summary_only);
+        assert!(lb.truncated_reasons.is_empty());
+        assert_eq!(lb.total_lines, MAX_DIFF_LINES - 1);
+        assert_eq!(lb.lines.len(), MAX_DIFF_LINES - 1);
+
+        let le = read("lines_exact.txt");
+        assert!(!le.summary_only);
+        assert!(le.truncated_reasons.is_empty());
+        assert_eq!(le.total_lines, MAX_DIFF_LINES);
+        assert_eq!(le.lines.len(), MAX_DIFF_LINES);
+
+        let lo = read("lines_over.txt");
+        assert!(lo.summary_only);
+        assert_eq!(lo.truncated_reasons, vec![DiffTruncatedReason::MaxLines]);
+        assert_eq!(lo.total_lines, MAX_DIFF_LINES + 1);
+        assert!(lo.lines.is_empty());
+        assert_eq!(lo.total_chunks, 7);
+
+        let bb = read("bytes_below.txt");
+        assert!(!bb.summary_only);
+        assert_eq!(bb.total_bytes, MAX_DIFF_BYTES - 1);
+
+        let be = read("bytes_exact.txt");
+        assert!(!be.summary_only);
+        assert_eq!(be.total_bytes, MAX_DIFF_BYTES);
+
+        let bo = read("bytes_over.txt");
+        assert!(bo.summary_only);
+        assert_eq!(bo.truncated_reasons, vec![DiffTruncatedReason::MaxBytes]);
+        assert_eq!(bo.total_bytes, MAX_DIFF_BYTES + 1);
+        assert!(bo.lines.is_empty());
+
+        let cb = read("chars_below.txt");
+        assert!(!cb.summary_only);
+        assert_eq!(cb.max_line_chars, MAX_DIFF_LINE_CHARS - 1);
+
+        let ce = read("chars_exact.txt");
+        assert!(!ce.summary_only);
+        assert_eq!(ce.max_line_chars, MAX_DIFF_LINE_CHARS);
+
+        let co = read("chars_over.txt");
+        assert!(co.summary_only);
+        assert_eq!(
+            co.truncated_reasons,
+            vec![DiffTruncatedReason::MaxLineChars]
+        );
+        assert_eq!(co.max_line_chars, MAX_DIFF_LINE_CHARS + 1);
+        assert!(co.lines.is_empty());
+
+        let ao = read("all_over.txt");
+        assert!(ao.summary_only);
+        assert_eq!(
+            ao.truncated_reasons,
+            vec![
+                DiffTruncatedReason::MaxLines,
+                DiffTruncatedReason::MaxBytes,
+                DiffTruncatedReason::MaxLineChars,
+            ]
+        );
+        assert!(ao.lines.is_empty());
+    }
+
+    #[test]
+    fn file_diff_chunk_slicing_reassembles_100_percent_including_oversized_single_line() {
+        use std::fmt::Write as _;
+
+        use crate::repo_manager::RepoManager;
+        use crate::thresholds::{DIFF_CHUNK_MAX_BYTES, DIFF_CHUNK_MAX_LINES, MAX_DIFF_LINES};
+
+        let repo = init_fixture_repo("turret-reader-10d1-chunks");
+        let root = repo.path();
+
+        // 构造超过总行数阈值的多行文件，验证跨 7 个分片的完整拼接还原
+        let total_expected = MAX_DIFF_LINES + 25;
+        let mut expected_contents: Vec<String> = Vec::with_capacity(total_expected);
+        let mut big_buf = String::with_capacity(total_expected * 16);
+        for i in 0..total_expected {
+            let row = format!("row-{i:04}-payload");
+            big_buf.push_str(&row);
+            big_buf.push('\n');
+            expected_contents.push(row);
+        }
+        write_file_rel(root, "many_lines.txt", big_buf.as_bytes());
+
+        // 构造单行超过 128 KiB（DIFF_CHUNK_MAX_BYTES）且前后有普通行的文件，验证单行推进无死循环且拼接 100% 完整
+        let giant_line = "G".repeat(DIFF_CHUNK_MAX_BYTES + 256);
+        let giant_expected = [
+            "prefix-line".to_string(),
+            giant_line.clone(),
+            "suffix-line".to_string(),
+        ];
+        let giant_text = format!("prefix-line\n{giant_line}\nsuffix-line\n");
+        write_file_rel(root, "giant_single_line.txt", giant_text.as_bytes());
+
+        // 构造小型多 Hunk 文件，验证非摘要模式同样支持按 hunk_index 精确切片与越界拒绝
+        let mut base_multi = String::new();
+        for i in 1..=20 {
+            let _ = writeln!(base_multi, "base-{i}");
+        }
+        write_file_rel(root, "multi_hunk.txt", base_multi.as_bytes());
+        assert_git_ok(root, &["add", "multi_hunk.txt"]);
+        assert_git_ok(root, &["commit", "-m", "base multi hunk"]);
+        let modified_multi = base_multi
+            .replace("base-2\n", "changed-2\n")
+            .replace("base-19\n", "changed-19\n");
+        write_file_rel(root, "multi_hunk.txt", modified_multi.as_bytes());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open chunk repo");
+
+        // A. 超大行数文件按 chunks 目录逐片拉取并 100% 还原
+        let summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "many_lines.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("many_lines summary");
+        assert!(summary.summary_only);
+        assert!(summary.lines.is_empty());
+        assert_eq!(summary.hunk_count, 1);
+        assert_eq!(summary.total_lines, total_expected);
+        assert_eq!(summary.chunks.len(), summary.total_chunks as usize);
+        assert!(summary.chunks.len() > 1);
+        assert_eq!(summary.chunks[0].line_count, DIFF_CHUNK_MAX_LINES);
+
+        let mut reassembled: Vec<DiffLine> = Vec::with_capacity(total_expected);
+        let mut running_lines = 0usize;
+        let mut running_bytes = 0usize;
+        for slice in &summary.chunks {
+            assert_eq!(slice.offset_lines, running_lines);
+            assert_eq!(slice.offset_bytes, running_bytes);
+
+            let mut req = make_diff_request(&snap, "many_lines.txt", DiffBasis::Unstaged, false);
+            req.hunk_index = Some(slice.hunk_index);
+            req.chunk_index = Some(slice.chunk_index);
+            let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                .expect("fetch chunk slice");
+            assert!(!part.summary_only);
+            assert_eq!(part.source_fingerprint, summary.source_fingerprint);
+            assert_eq!(part.chunk_index, slice.chunk_index);
+            assert_eq!(part.total_chunks, slice.total_chunks);
+            assert_eq!(part.offset_lines, slice.offset_lines);
+            assert_eq!(part.offset_bytes, slice.offset_bytes);
+            assert_eq!(part.lines.len(), slice.line_count);
+            assert_eq!(part.chunks, summary.chunks);
+
+            let part_bytes: usize = part.lines.iter().map(|l| l.content.len()).sum();
+            assert_eq!(part_bytes, slice.byte_size);
+            running_lines += slice.line_count;
+            running_bytes += slice.byte_size;
+            reassembled.extend(part.lines);
+        }
+
+        assert_eq!(running_lines, summary.total_lines);
+        assert_eq!(running_bytes, summary.total_bytes);
+        let reassembled_contents: Vec<String> =
+            reassembled.iter().map(|l| l.content.clone()).collect();
+        assert_eq!(reassembled_contents, expected_contents);
+        for (idx, line) in reassembled.iter().enumerate() {
+            assert_eq!(line.kind, DiffLineKind::Addition);
+            assert_eq!(line.hunk_id, "hunk-0");
+            assert_eq!(line.new_line_number, Some((idx + 1) as u32));
+        }
+
+        // 越界 hunk_index / chunk_index 均返回 InvalidInput
+        let mut bad_hunk = make_diff_request(&snap, "many_lines.txt", DiffBasis::Unstaged, false);
+        bad_hunk.hunk_index = Some(summary.hunk_count);
+        assert_eq!(
+            block_on(read_file_diff_with_env(&handle, bad_hunk, &env_state))
+                .expect_err("out-of-bounds hunk_index")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+        let mut bad_chunk = make_diff_request(&snap, "many_lines.txt", DiffBasis::Unstaged, false);
+        bad_chunk.hunk_index = Some(0);
+        bad_chunk.chunk_index = Some(summary.total_chunks);
+        assert_eq!(
+            block_on(read_file_diff_with_env(&handle, bad_chunk, &env_state))
+                .expect_err("out-of-bounds chunk_index")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // B. 单行超过 128 KiB（P1-07）：严格遵守 128 KiB 分片硬上限，行内续片拼接后与原行 100% 一致
+        let giant_summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "giant_single_line.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("giant line summary");
+        assert!(giant_summary.summary_only);
+        assert_eq!(giant_summary.total_lines, 3);
+        assert_eq!(
+            giant_summary.total_bytes,
+            "prefix-line".len() + giant_line.len() + "suffix-line".len()
+        );
+        assert!(giant_summary.chunks.len() >= 3);
+        let mut giant_raw_lines = Vec::new();
+        for slice in &giant_summary.chunks {
+            assert!(
+                slice.byte_size <= DIFF_CHUNK_MAX_BYTES,
+                "every chunk slice must strictly obey 128 KiB cap, got {}",
+                slice.byte_size
+            );
+            let mut req =
+                make_diff_request(&snap, "giant_single_line.txt", DiffBasis::Unstaged, false);
+            req.hunk_index = Some(slice.hunk_index);
+            req.chunk_index = Some(slice.chunk_index);
+            let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                .expect("fetch giant chunk");
+            let part_bytes: usize = part.lines.iter().map(|l| l.content.len()).sum();
+            assert_eq!(part_bytes, slice.byte_size);
+            assert!(part_bytes <= DIFF_CHUNK_MAX_BYTES);
+            assert_eq!(part.lines.len(), slice.line_count);
+            giant_raw_lines.extend(part.lines);
+        }
+        let giant_logical = reassemble_continuation_lines(giant_raw_lines);
+        let giant_reassembled: Vec<String> =
+            giant_logical.iter().map(|l| l.content.clone()).collect();
+        assert_eq!(giant_reassembled, giant_expected);
+        assert_eq!(
+            giant_logical
+                .iter()
+                .map(|l| l.new_line_number)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3)]
+        );
+
+        // C. 非摘要多 Hunk 文件：全量读取与按 Hunk 切片结果 100% 一致，且单片响应 chunks 仅含目标 Hunk（P1-06）
+        let full_multi = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "multi_hunk.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("full multi hunk diff");
+        assert!(!full_multi.summary_only);
+        assert_eq!(full_multi.hunk_count, 2);
+        assert_eq!(full_multi.chunks.len(), 2);
+
+        let mut stitched_multi = Vec::new();
+        for slice in &full_multi.chunks {
+            let mut req = make_diff_request(&snap, "multi_hunk.txt", DiffBasis::Unstaged, false);
+            req.hunk_index = Some(slice.hunk_index);
+            req.chunk_index = Some(slice.chunk_index);
+            let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                .expect("fetch small hunk slice");
+            assert_eq!(part.source_fingerprint, full_multi.source_fingerprint);
+            assert_eq!(part.chunks.len(), 1);
+            assert!(
+                part.chunks
+                    .iter()
+                    .all(|c| c.hunk_index == slice.hunk_index && c.hunk_id == slice.hunk_id),
+                "single-hunk response chunks must only contain slices for target hunk {}",
+                slice.hunk_index
+            );
+            assert!(part.lines.iter().all(|l| l.hunk_id == slice.hunk_id));
+            stitched_multi.extend(part.lines);
+        }
+        assert_eq!(stitched_multi, full_multi.lines);
+    }
+
+    /// 测试辅助：按 `(kind, hunk_id, old_line_number, new_line_number)` 顺序合并超长单行的行内续片
+    fn reassemble_continuation_lines(lines: Vec<DiffLine>) -> Vec<DiffLine> {
+        let mut merged: Vec<DiffLine> = Vec::with_capacity(lines.len());
+        for line in lines {
+            let is_continuation = merged.last().is_some_and(|prev| {
+                prev.kind != DiffLineKind::NoNewline
+                    && prev.kind == line.kind
+                    && prev.hunk_id == line.hunk_id
+                    && prev.old_line_number == line.old_line_number
+                    && prev.new_line_number == line.new_line_number
+            });
+            if is_continuation {
+                if let Some(last) = merged.last_mut() {
+                    last.content.push_str(&line.content);
+                }
+            } else {
+                merged.push(line);
+            }
+        }
+        merged
+    }
+
+    #[test]
+    fn file_diff_p1_04_enforces_snapshot_scope_and_preserves_tracked_ignored_files() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p104-scope");
+        let root = repo.path();
+        write_file_rel(root, ".gitignore", b"*.ignored\n*.secret\n");
+        write_file_rel(root, "assets/tracked.txt", b"asset v1\n");
+        write_file_rel(root, "tracked.secret", b"secret v1\n");
+        assert_git_ok(root, &["add", ".gitignore", "assets/tracked.txt"]);
+        assert_git_ok(root, &["add", "-f", "tracked.secret"]);
+        assert_git_ok(
+            root,
+            &["commit", "-m", "baseline with tracked ignored file"],
+        );
+
+        // 修改已跟踪但被 .gitignore 匹配的文件，同时写入被忽略未跟踪文件
+        write_file_rel(root, "tracked.secret", b"secret v2\n");
+        write_file_rel(root, "untracked.ignored", b"should never be read\n");
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p104 repo");
+
+        // 快照之后外部新写入的未跟踪文件（不在当前快照集合内）
+        write_file_rel(root, "out_of_snapshot.txt", b"appeared after snapshot\n");
+
+        // 1. 拒绝 .git 管理目录（含大小写变体与子路径）、目录路径、被忽略未跟踪文件与快照外未跟踪文件
+        for disallowed in [
+            ".git/HEAD",
+            ".git/config",
+            ".GIT/HEAD",
+            "assets/.git/HEAD",
+            "assets",
+            "untracked.ignored",
+            "out_of_snapshot.txt",
+        ] {
+            for basis in [DiffBasis::Unstaged, DiffBasis::Staged] {
+                let err = match block_on(read_file_diff_with_env(
+                    &handle,
+                    make_diff_request(&snap, disallowed, basis, false),
+                    &env_state,
+                )) {
+                    Ok(ok) => panic!(
+                        "disallowed path '{disallowed}' ({basis:?}) must be rejected, got Ok({ok:?})"
+                    ),
+                    Err(err) => err,
+                };
+                assert_eq!(
+                    err.code,
+                    AppErrorCode::InvalidInput,
+                    "path '{disallowed}' ({basis:?}) should fail with InvalidInput, got {:?}",
+                    err
+                );
+            }
+        }
+
+        // 2. 保留已跟踪但被 .gitignore 忽略文件的正常 Diff 读取能力
+        let tracked_ignored = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "tracked.secret", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("tracked ignored file diff must still succeed");
+        assert_eq!(tracked_ignored.kind, DiffKind::Text);
+        assert!(tracked_ignored
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content == "secret v1"));
+        assert!(tracked_ignored
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition && l.content == "secret v2"));
+    }
+
+    #[test]
+    fn file_diff_p1_05_detects_live_worktree_index_head_and_identity_drift() {
+        use std::fmt::Write as _;
+
+        use crate::repo_manager::RepoManager;
+        use crate::thresholds::MAX_DIFF_LINES;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p105-stale");
+        let root = repo.path();
+
+        // 准备大文件（触发摘要 + 后续分片）与已暂存文件
+        let mut big = String::new();
+        for i in 0..(MAX_DIFF_LINES + 20) {
+            let _ = writeln!(big, "orig-line-{i:04}");
+        }
+        write_file_rel(root, "chunked.txt", big.as_bytes());
+        write_file_rel(root, "staged.txt", b"v1\n");
+        assert_git_ok(root, &["add", "staged.txt"]);
+        assert_git_ok(root, &["commit", "-m", "base"]);
+        write_file_rel(root, "staged.txt", b"v2\n");
+        assert_git_ok(root, &["add", "staged.txt"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap1) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p105 repo");
+
+        // 1. 先获取分块摘要（绑定来源），再在未刷新快照的情况下外部修改工作区文件 -> 拉取后续分片必返 StaleState
+        let summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap1, "chunked.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("initial summary succeeds");
+        assert!(summary.summary_only);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let mutated_big = big.replace("orig-line-0000", "mutated-line-0000");
+        write_file_rel(root, "chunked.txt", mutated_big.as_bytes());
+
+        let mut chunk_req = make_diff_request(&snap1, "chunked.txt", DiffBasis::Unstaged, false);
+        chunk_req.hunk_index = Some(0);
+        chunk_req.chunk_index = Some(0);
+        let wt_drift_err = block_on(read_file_diff_with_env(&handle, chunk_req, &env_state))
+            .expect_err("external worktree edit between summary and chunk must fail");
+        assert_eq!(wt_drift_err.code, AppErrorCode::StaleState);
+        assert_eq!(wt_drift_err.latest_state_version, Some(snap1.state_version));
+        assert_eq!(wt_drift_err.latest_index_version, Some(snap1.index_version));
+
+        // 2. 刷新后外部改写 .git/index（未刷新 handle）-> Staged 读取必返 StaleState
+        let snap2 = block_on(handle.refresh_snapshot(None)).expect("refresh after wt edit");
+        write_file_rel(root, "staged.txt", b"v3-external-index\n");
+        assert_git_ok(root, &["add", "staged.txt"]);
+
+        let idx_drift_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap2, "staged.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect_err("external index mutation without refresh must return StaleState");
+        assert_eq!(idx_drift_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            idx_drift_err.latest_state_version,
+            Some(snap2.state_version)
+        );
+        assert_eq!(
+            idx_drift_err.latest_index_version,
+            Some(snap2.index_version)
+        );
+
+        // 3. 刷新后外部推进 HEAD（空提交不改 Index 内容但移动 HEAD）-> Staged 读取必返 StaleState
+        let snap3 = block_on(handle.refresh_snapshot(None)).expect("refresh after index edit");
+        assert_git_ok(
+            root,
+            &["commit", "--allow-empty", "-m", "external head move"],
+        );
+
+        let head_drift_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap3, "staged.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect_err("external HEAD move without refresh must return StaleState");
+        assert_eq!(head_drift_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            head_drift_err.latest_state_version,
+            Some(snap3.state_version)
+        );
+        assert_eq!(
+            head_drift_err.latest_index_version,
+            Some(snap3.index_version)
+        );
+
+        // 4. 工作区根路径 `.git` 被移除/破坏（身份漂移）-> 必返 StaleState
+        let snap4 = block_on(handle.refresh_snapshot(None)).expect("refresh after head move");
+        fs::rename(root.join(".git"), root.join(".git-moved-away")).expect("move .git away");
+        let identity_drift_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap4, "staged.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect_err("missing/replaced .git identity must return StaleState");
+        assert_eq!(identity_drift_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            identity_drift_err.latest_state_version,
+            Some(snap4.state_version)
+        );
+        assert_eq!(
+            identity_drift_err.latest_index_version,
+            Some(snap4.index_version)
+        );
+    }
+
+    #[test]
+    fn file_diff_p1_06_multi_hunk_summary_and_slice_directories_match_repo_store_contract() {
+        use std::fmt::Write as _;
+
+        use crate::repo_manager::RepoManager;
+        use crate::thresholds::DIFF_CHUNK_MAX_LINES;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p106-multihunk");
+        let root = repo.path();
+
+        // 构造双 Hunk 超大文件（中间隔 20 行未修改上下文，每侧各修改 > 600 行，每个 Hunk 至少跨 2 个分片）
+        let mut base = String::new();
+        for i in 0..700 {
+            let _ = writeln!(base, "top-old-{i:04}");
+        }
+        for i in 0..20 {
+            let _ = writeln!(base, "stable-middle-context-{i:02}");
+        }
+        for i in 0..900 {
+            let _ = writeln!(base, "bot-old-{i:04}");
+        }
+        write_file_rel(root, "two_large_hunks.txt", base.as_bytes());
+        assert_git_ok(root, &["add", "two_large_hunks.txt"]);
+        assert_git_ok(root, &["commit", "-m", "base two large hunks"]);
+
+        let mut modified = String::new();
+        for i in 0..700 {
+            let _ = writeln!(modified, "top-new-{i:04}");
+        }
+        for i in 0..20 {
+            let _ = writeln!(modified, "stable-middle-context-{i:02}");
+        }
+        for i in 0..900 {
+            let _ = writeln!(modified, "bot-new-{i:04}");
+        }
+        write_file_rel(root, "two_large_hunks.txt", modified.as_bytes());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p106 repo");
+
+        // 摘要包（hunk_index == None）：返回全文件双 Hunk chunks 目录
+        let summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "two_large_hunks.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("multi-hunk summary");
+        assert!(summary.summary_only);
+        assert_eq!(summary.hunk_count, 2);
+        let h0_slices: Vec<DiffChunkSlice> = summary
+            .chunks
+            .iter()
+            .filter(|c| c.hunk_index == 0)
+            .cloned()
+            .collect();
+        let h1_slices: Vec<DiffChunkSlice> = summary
+            .chunks
+            .iter()
+            .filter(|c| c.hunk_index == 1)
+            .cloned()
+            .collect();
+        assert!(h0_slices.len() >= 2);
+        assert!(h1_slices.len() >= 2);
+        assert_eq!(h0_slices[0].offset_lines, 0);
+        assert_eq!(h1_slices[0].offset_lines, 0);
+
+        // 单片响应（hunk_index == Some(hi)）：chunks 仅包含目标 hunk hi 的目录项，完全对齐 repoStore.applyDiffResponse
+        for (target_hi, expected_dir) in [(0u32, &h0_slices), (1u32, &h1_slices)] {
+            let mut hunk_offset_lines = 0usize;
+            let mut hunk_offset_bytes = 0usize;
+            for slice in expected_dir {
+                assert_eq!(slice.offset_lines, hunk_offset_lines);
+                assert_eq!(slice.offset_bytes, hunk_offset_bytes);
+                assert!(slice.line_count <= DIFF_CHUNK_MAX_LINES);
+                assert!(slice.byte_size <= DIFF_CHUNK_MAX_BYTES);
+
+                let mut req =
+                    make_diff_request(&snap, "two_large_hunks.txt", DiffBasis::Unstaged, false);
+                req.hunk_index = Some(target_hi);
+                req.chunk_index = Some(slice.chunk_index);
+                let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                    .expect("fetch multi-hunk chunk");
+                assert_eq!(part.source_fingerprint, summary.source_fingerprint);
+                assert_eq!(part.chunks, *expected_dir);
+                assert!(part
+                    .chunks
+                    .iter()
+                    .all(|c| c.hunk_index == target_hi && c.hunk_id == slice.hunk_id));
+                assert!(part.lines.iter().all(|l| l.hunk_id == slice.hunk_id));
+                assert_eq!(part.lines.len(), slice.line_count);
+                hunk_offset_lines += slice.line_count;
+                hunk_offset_bytes += slice.byte_size;
+            }
+        }
+    }
+
+    #[test]
+    fn file_diff_p1_07_utf8_multibyte_giant_lines_split_safely_within_128kib_cap() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p107-utf8");
+        let root = repo.path();
+
+        // 1 字节 ASCII 前缀 + 40,000 个 4 字节 emoji（160,001 字节），使 128 KiB（131,072）恰好落在 4 字节字符内部
+        let emoji_line = format!("a{}", "🚀".repeat(40_000));
+        // 50,000 个 3 字节汉字（150,000 字节），使 128 KiB 落在 3 字节汉字内部
+        let cjk_line = "中".repeat(50_000);
+        assert!(emoji_line.len() > DIFF_CHUNK_MAX_BYTES);
+        assert!(cjk_line.len() > DIFF_CHUNK_MAX_BYTES);
+        let content = format!("{emoji_line}\n{cjk_line}\n");
+        write_file_rel(root, "utf8_giant.txt", content.as_bytes());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p107 repo");
+
+        let summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "utf8_giant.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("utf8 giant summary");
+        assert!(summary.summary_only);
+        assert_eq!(summary.total_lines, 2);
+        assert_eq!(summary.total_bytes, emoji_line.len() + cjk_line.len());
+
+        let mut all_emitted = Vec::new();
+        for slice in &summary.chunks {
+            assert!(slice.byte_size <= DIFF_CHUNK_MAX_BYTES);
+            let mut req = make_diff_request(&snap, "utf8_giant.txt", DiffBasis::Unstaged, false);
+            req.hunk_index = Some(slice.hunk_index);
+            req.chunk_index = Some(slice.chunk_index);
+            let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                .expect("fetch utf8 continuation chunk");
+            let part_bytes: usize = part.lines.iter().map(|l| l.content.len()).sum();
+            assert_eq!(part_bytes, slice.byte_size);
+            assert!(part_bytes <= DIFF_CHUNK_MAX_BYTES);
+            for line in &part.lines {
+                assert!(
+                    !line.content.contains('\u{FFFD}'),
+                    "UTF-8 continuation slice must never split multi-byte characters"
+                );
+            }
+            all_emitted.extend(part.lines);
+        }
+
+        let logical = reassemble_continuation_lines(all_emitted);
+        assert_eq!(logical.len(), 2);
+        assert_eq!(logical[0].content, emoji_line);
+        assert_eq!(logical[0].new_line_number, Some(1));
+        assert_eq!(logical[1].content, cjk_line);
+        assert_eq!(logical[1].new_line_number, Some(2));
+    }
+
+    #[test]
+    fn file_diff_p1_08_oversized_untracked_text_over_16mib_returns_bounded_summary_and_chunks() {
+        use crate::repo_manager::RepoManager;
+        use crate::thresholds::DIFF_CHUNK_MAX_LINES;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p108-oversized");
+        let root = repo.path();
+
+        // 构造略大于 16 MiB 的未跟踪纯文本（16,400 条 1024 字节常规行 + 尾部 150 KiB 多字节超长单行，无末尾换行）
+        let regular_count = 16_400usize;
+        let row_pad = "x".repeat(1013);
+        let mut payload = Vec::with_capacity(17 * 1024 * 1024);
+        for i in 0..regular_count {
+            let line = format!("R{i:05}_{row_pad}\n");
+            payload.extend_from_slice(line.as_bytes());
+        }
+        let giant_tail_line = format!("T{}", "🚀".repeat(38_000));
+        assert!(giant_tail_line.len() > DIFF_CHUNK_MAX_BYTES);
+        payload.extend_from_slice(giant_tail_line.as_bytes());
+        assert!((payload.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES);
+        write_file_rel(root, "huge_untracked.txt", &payload);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p108 repo");
+
+        let summary = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "huge_untracked.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect(">16 MiB untracked text must return bounded summary instead of InvalidInput");
+        assert_eq!(summary.kind, DiffKind::Text);
+        assert!(summary.summary_only);
+        assert!(summary.lines.is_empty());
+        assert_eq!(summary.hunk_count, 1);
+        // 总逻辑行数 = regular_count + 1 条尾部超长行 + 1 条 NoNewline
+        assert_eq!(summary.total_lines, regular_count + 2);
+        assert!(!summary.chunks.is_empty());
+        for slice in &summary.chunks {
+            assert!(slice.line_count <= DIFF_CHUNK_MAX_LINES);
+            assert!(slice.byte_size <= DIFF_CHUNK_MAX_BYTES);
+        }
+
+        // 读取首片并校验首行内容与行号
+        let mut first_req =
+            make_diff_request(&snap, "huge_untracked.txt", DiffBasis::Unstaged, false);
+        first_req.hunk_index = Some(0);
+        first_req.chunk_index = Some(0);
+        let first_part = block_on(read_file_diff_with_env(&handle, first_req, &env_state))
+            .expect("fetch first oversized chunk");
+        assert_eq!(first_part.lines[0].new_line_number, Some(1));
+        assert_eq!(first_part.lines[0].content, format!("R00000_{row_pad}"));
+
+        // 读取末尾 3 片（包含 150 KiB 超长续片 + NoNewline）并验证无损拼接还原
+        let total_chunks = summary.chunks.len();
+        let start_tail = total_chunks.saturating_sub(3);
+        let mut tail_lines = Vec::new();
+        for ci in start_tail..total_chunks {
+            let mut req =
+                make_diff_request(&snap, "huge_untracked.txt", DiffBasis::Unstaged, false);
+            req.hunk_index = Some(0);
+            req.chunk_index = Some(ci as u32);
+            let part = block_on(read_file_diff_with_env(&handle, req, &env_state))
+                .expect("fetch oversized tail chunk");
+            let part_bytes: usize = part.lines.iter().map(|l| l.content.len()).sum();
+            assert!(part_bytes <= DIFF_CHUNK_MAX_BYTES);
+            tail_lines.extend(part.lines);
+        }
+        let logical_tail = reassemble_continuation_lines(tail_lines);
+        assert!(logical_tail.iter().any(|l| {
+            l.kind == DiffLineKind::Addition
+                && l.new_line_number == Some((regular_count + 1) as u32)
+                && l.content == giant_tail_line
+        }));
+        assert_eq!(
+            logical_tail.last().map(|l| l.kind),
+            Some(DiffLineKind::NoNewline)
+        );
+    }
+
+    #[test]
+    fn file_diff_p1_09_merges_same_path_typechange_sections_and_renumbers_hunks() {
+        use crate::repo_manager::RepoManager;
+
+        // 1. 解析器单测：普通文件替换为符号链接的两区段 diff 必须完整合并并连续重编 hunk
+        let typechange_patch = concat!(
+            "diff --git a/typed.txt b/typed.txt\n",
+            "deleted file mode 100644\n",
+            "index 1111111..0000000\n",
+            "--- a/typed.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-old regular line 1\n",
+            "-old regular line 2\n",
+            "diff --git a/typed.txt b/typed.txt\n",
+            "new file mode 120000\n",
+            "index 0000000..2222222\n",
+            "--- /dev/null\n",
+            "+++ b/typed.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+targets/real_dest.txt\n",
+            "\\ No newline at end of file\n",
+        );
+        let parsed =
+            parse_single_file_unified_diff(typechange_patch.as_bytes(), "typed.txt", false);
+        assert_eq!(parsed.kind, DiffKind::Text);
+        assert_eq!(parsed.old_mode.as_deref(), Some("100644"));
+        assert_eq!(parsed.new_mode.as_deref(), Some("120000"));
+        assert_eq!(parsed.old_path.as_deref(), Some("typed.txt"));
+        assert_eq!(parsed.new_path.as_deref(), Some("typed.txt"));
+        assert_eq!(parsed.hunks.len(), 2);
+        assert_eq!(parsed.hunks[0].hunk_index, 0);
+        assert_eq!(parsed.hunks[0].hunk_id, "hunk-0");
+        assert!(parsed.hunks[0]
+            .lines
+            .iter()
+            .all(|l| l.hunk_id == "hunk-0" && l.kind == DiffLineKind::Deletion));
+        assert_eq!(parsed.hunks[1].hunk_index, 1);
+        assert_eq!(parsed.hunks[1].hunk_id, "hunk-1");
+        assert!(parsed.hunks[1].lines.iter().all(|l| l.hunk_id == "hunk-1"));
+        assert_eq!(parsed.hunks[1].lines[0].content, "targets/real_dest.txt");
+
+        // 确认重命名 + 旧路径新建两区段不会被误合并，仍精准选中目标新路径区段
+        let rename_plus_recreate = concat!(
+            "diff --git a/old.txt b/new.txt\n",
+            "similarity index 100%\n",
+            "rename from old.txt\n",
+            "rename to new.txt\n",
+            "diff --git a/old.txt b/old.txt\n",
+            "new file mode 100644\n",
+            "index 0000000..3333333\n",
+            "--- /dev/null\n",
+            "+++ b/old.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+unrelated recreated content\n",
+        );
+        let parsed_rename =
+            parse_single_file_unified_diff(rename_plus_recreate.as_bytes(), "new.txt", false);
+        assert_eq!(parsed_rename.kind, DiffKind::RenameOnly);
+        assert_eq!(parsed_rename.old_path.as_deref(), Some("old.txt"));
+        assert_eq!(parsed_rename.new_path.as_deref(), Some("new.txt"));
+        assert!(parsed_rename.hunks.is_empty());
+
+        // 2. 真实 Git 仓库 Staged TypeChange（跨平台通过 update-index --cacheinfo 120000 构造）端到端验证
+        let repo = init_fixture_repo("turret-reader-10d1-p109-typechange");
+        let root = repo.path();
+        write_file_rel(root, "typed.txt", b"regular line 1\nregular line 2\n");
+        assert_git_ok(root, &["add", "typed.txt"]);
+        assert_git_ok(root, &["commit", "-m", "commit regular file"]);
+
+        let blob_tmp = ExclusiveTempDir::new_or_panic("turret-reader-p109-blob");
+        let target_payload_path = blob_tmp.path().join("link_target");
+        fs::write(&target_payload_path, b"targets/symlink_dest.txt").expect("write target blob");
+        let target_oid = assert_git_ok(
+            root,
+            &[
+                "hash-object",
+                "-w",
+                target_payload_path.to_str().expect("temp path utf-8"),
+            ],
+        )
+        .trim()
+        .to_string();
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{target_oid},typed.txt"),
+            ],
+        );
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p109 repo");
+
+        let diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "typed.txt", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("staged typechange diff");
+        assert_eq!(diff.kind, DiffKind::Text);
+        assert_eq!(diff.old_mode.as_deref(), Some("100644"));
+        assert_eq!(diff.new_mode.as_deref(), Some("120000"));
+        assert_eq!(diff.hunk_count, 2);
+        assert!(diff.lines.iter().any(|l| l.hunk_id == "hunk-0"
+            && l.kind == DiffLineKind::Deletion
+            && l.content == "regular line 1"));
+        assert!(diff.lines.iter().any(|l| l.hunk_id == "hunk-1"
+            && l.kind == DiffLineKind::Addition
+            && l.content == "targets/symlink_dest.txt"));
+    }
+
+    #[test]
+    fn file_diff_p1_10_untracked_direct_builder_is_immune_to_patch_header_injection() {
+        use crate::repo_manager::RepoManager;
+
+        // 1. 直接测试含换行及伪造 `Binary files ... differ` 的恶意文件名不会触发误分类或丢行
+        let tricky_name = "evil\nBinary files /dev/null and b/evil differ\n@@ -1 +1 @@\nname.txt";
+        let file_body =
+            b"diff --git a/fake b/fake\nBinary files /dev/null and b/fake differ\nreal line 3\n";
+        let parsed = build_untracked_text_parsed_diff(tricky_name, 0o100644, file_body);
+        assert_eq!(parsed.kind, DiffKind::Text);
+        assert_eq!(parsed.new_path.as_deref(), Some(tricky_name));
+        assert_eq!(parsed.new_mode.as_deref(), Some("100644"));
+        assert_eq!(parsed.hunks.len(), 1);
+        assert_eq!(parsed.hunks[0].lines.len(), 3);
+        assert_eq!(parsed.hunks[0].lines[0].content, "diff --git a/fake b/fake");
+        assert_eq!(
+            parsed.hunks[0].lines[1].content,
+            "Binary files /dev/null and b/fake differ"
+        );
+        assert_eq!(parsed.hunks[0].lines[2].content, "real line 3");
+
+        // 2. 真实仓库未跟踪文本文件正文包含补丁头与 Binary 标记时端到端保持完整文本行
+        let repo = init_fixture_repo("turret-reader-10d1-p110-untracked");
+        let root = repo.path();
+        write_file_rel(root, "patch_like.txt", file_body);
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p110 repo");
+        let diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "patch_like.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("untracked patch-like text diff");
+        assert_eq!(diff.kind, DiffKind::Text);
+        assert_eq!(diff.total_lines, 3);
+        assert_eq!(
+            diff.lines[1].content,
+            "Binary files /dev/null and b/fake differ"
+        );
+    }
+
+    #[test]
+    fn file_diff_p2_01_staged_deleted_binary_reports_real_head_blob_size_and_unknown_fallback() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-10d1-p201-bin-del");
+        let root = repo.path();
+        let mut bin_payload = vec![0xab; 256 * 1024];
+        bin_payload[0] = 0x89;
+        bin_payload[4] = 0x00;
+        write_file_rel(root, "assets/deleted.bin", &bin_payload);
+        assert_git_ok(root, &["add", "assets/deleted.bin"]);
+        assert_git_ok(root, &["commit", "-m", "add 256 KiB binary"]);
+
+        // 暂存删除该二进制文件
+        assert_git_ok(root, &["rm", "assets/deleted.bin"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p201 repo");
+
+        let diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "assets/deleted.bin", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("staged deleted binary diff");
+        assert_eq!(diff.kind, DiffKind::Binary);
+        assert!(diff.summary_only);
+        assert_eq!(diff.total_bytes, 256 * 1024);
+        let summary_text = diff
+            .content_text
+            .as_deref()
+            .expect("binary summary content_text");
+        assert!(
+            summary_text.contains("262144 bytes"),
+            "expected HEAD blob size 262144 bytes in summary, got: {summary_text}"
+        );
+
+        // 无法获取体积时明确标识 unknown size，不误报补丁头长度或 0 bytes
+        let unknown_text = format_binary_summary_text("ghost.bin", None, None);
+        assert!(unknown_text.contains("unknown size"));
+        assert!(!unknown_text.contains("0 bytes"));
     }
 }
