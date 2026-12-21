@@ -1,0 +1,393 @@
+# Turret 长任务进度
+运行 ID = turret-10p-run-001    序号 = 6    更新时间 = 2026-12-21T12:31:29Z
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / 31414ea77ce0ad20281b36d58482e5e7d79bed02    存量差异摘要 = 10P 已完成第 3 轮（封顶轮）全量 16 项门禁实跑 PASS，Codex R3 (gpt-6.3-astra ultra) 独立终验核销 11/20 项、剩余 9 项 + 3 项新发现给出 FAIL；按 3 轮封顶规则停止死循环，已将未收敛项登记为后续波次/灰宝决策清单并做 10P 小步基线提交（UTF-8 路径序总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d）
+宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
+当前活跃阶段 = M1.0    当前波次 = 10P    子步骤 = 第 3 轮封顶收口并完成 10P 小步提交，待灰宝确认跳过清单后启动 10A
+当前冻结契约版本 = v10P-3    冻结清单 SHA-256 = d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d
+最近一次绿灯检查点本地 Git Commit SHA = NONE
+检查点事务 = TX-10P-001 / 10P Wave Integration Gate / 31414ea77ce0ad20281b36d58482e5e7d79bed02 / d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d / CAPPED_R3_COMMITTED
+
+## 冻结清单
+| 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
+|---|---|---|---|
+| docs/PROJECT_SPEC.md | 输入 / 规格基线 | 01412aed6d40884d7fc76405a50291ba983d450ba245ed58e25f151872f4c506 | 产品需求与架构规范（只读基线：`PROJECT_SPEC.md §1–§6`） |
+| docs/IMPLEMENTATION_PLAN.md | 输入 / 实施计划 | 6f137bf8452959676b32b4ffc157393c775eb67371f09a9b4cb7a27ebf63037b | 多子代理实施计划（只读基线：`IMPLEMENTATION_PLAN.md §1–§6`） |
+| .gitignore | 10P 冻结 / v10P-3 | 604f82f80d39950dee807ab83ae6897a09e29c2c021a1dc9f195498738fdca2a | `IMPLEMENTATION_PLAN.md §1.5` 忽略清单（保留 `docs/PROGRESS.md`） |
+| .node-version | 10P 冻结 / v10P-3 | 38d8d1f43fc6a2759abe574ea7a05eae49e3b894110006ec85dba94603c5e226 | `IMPLEMENTATION_PLAN.md §1.2, §4.1` Node 24.12.0 版本锁定 |
+| index.html | 10P 冻结 / v10P-3 | 93db0ebdf7ba76388f96a5bc8888cda6f069c87d1fa34e8fd29a45f283d710f0 | `IMPLEMENTATION_PLAN.md §2` 前端 HTML5 挂载入口 `#app` |
+| package.json | 10P 冻结 / v10P-3 | 77dc15348f461d8a278d1b3435a333c2bdaf02feab881aef75bddf4c6a26703a | `IMPLEMENTATION_PLAN.md §1.2, §4.1` 依赖与 `check`/`lint`/`test:*`/`perf`/`check:platform-branches` 入口 |
+| pnpm-lock.yaml | 10P 冻结锁文件 / v10P-3 | dbedfb1f39aa5d187a86a88913fef6529e0ece0641edd5f826317ea4e0129c12 | `IMPLEMENTATION_PLAN.md §1.2, §4.1` 已生成 pnpm 锁文件（已实跑锁文件门禁并回填 SHA-256） |
+| scripts/check-platform-branches.mjs | 10P 冻结 / v10P-3 | faad0e9acae769570d21356114ef751c426e5832937ddea26833ed5dfa9bbe04 | `IMPLEMENTATION_PLAN.md §5` B 轨图标、全量 `src-tauri/` `(file, cfg, item)` 三元组双向差集与断线故障注入门禁 |
+| scripts/lint.mjs | 10P 冻结 / v10P-3 | e49ed892fc26670d9ec6cdd3c137e0cbc51a0a5988850a016d24845e48b3fe14 | `IMPLEMENTATION_PLAN.md §4.1` 静态规范检查（POSIX 相对路径、禁 `as unknown as`、越层导入、非法事件名） |
+| scripts/perf.mjs | 10P 冻结 / v10P-3 | 1c5072551eff911e5c629ae01a42e0520e87c3a46ea5129fc31acb351a08ac1e | `IMPLEMENTATION_PLAN.md §4.1, §5.7` 性能门禁入口（`10P` 完整宿主基线 exit 0，`P10`/`G-M*` 未采样正式阶段 exit 1） |
+| src-tauri/Cargo.lock | 10P 冻结锁文件 / v10P-3 | 45552d7bf553af1172862eaa4122f90e8698198d9c12742e4c1bb4aaf5543492 | `IMPLEMENTATION_PLAN.md §1.2, §4.1` 已生成 Cargo 锁文件（已实跑锁文件门禁并回填 SHA-256） |
+| src-tauri/Cargo.toml | 10P 冻结 / v10P-3 | c2e58044e1819ed1a0aa0b79b5609d191cc59bacabbd2e6d0d4245acf1d6008b | `PROJECT_SPEC.md §5` & `IMPLEMENTATION_PLAN.md §1.2` Rust/Tauri 依赖清单（`rust-version = "1.92"`） |
+| src-tauri/build.rs | 10P 冻结 / v10P-3 | 6aeeab41bc35efde4e3c2b644a6248f7fc06d24ae30b75c0d33491cbb0c1fa31 | `IMPLEMENTATION_PLAN.md §2` Tauri `tauri_build::build()` 构建脚本 |
+| src-tauri/capabilities/default.json | 10P 冻结 / v10P-3 | a00e62815a93b2f75d064c4173abbeab04e0542f039f1b68f3c91f2f3a151508 | `IMPLEMENTATION_PLAN.md §1.2, §2` 主窗口最小权限能力 |
+| src-tauri/icons/.gitkeep | 10P 冻结 / v10P-3 | e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 | `IMPLEMENTATION_PLAN.md §2` 图标目录占位 |
+| src-tauri/icons/icon.ico | 10P 冻结 / v10P-3 | 98952d16347ed212564eae23979cd34f24e63affd4daf10f49bab261bd78b64c | `tauri.conf.json bundle.icon` Windows 多尺寸图标（32x32 + 128x128 RGBA） |
+| src-tauri/icons/icon.png | 10P 冻结 / v10P-3 | 35960033849126c0655e035f25b11e2f39c80ee2e538d9016bf5729011ea8496 | `tauri.conf.json bundle.icon` macOS/通用应用图标（128x128 RGBA） |
+| src-tauri/src/ai/mod.rs | 10P 冻结 / v10P-3 | c607e07a7d284ce5b882365365d8b612f5915331d747575083a81e667f340a5b | `IMPLEMENTATION_PLAN.md §3.1` AI 模块未接入入口 (`ai::not_implemented`) |
+| src-tauri/src/git/mod.rs | 10P 冻结 / v10P-3 | 1df7868e67166168bea93d072ce164705104dfe556a3b026f5dc7404963290d6 | `IMPLEMENTATION_PLAN.md §3.1` Git 模块未接入入口 (`git::not_implemented`) |
+| src-tauri/src/ipc.rs | 10P 冻结 / v10P-3 | 3c7c99a3632066a1fe0c66504e4f7bcc7ff49b81bd9ca66b0ce15dc0b4461a77 | `IMPLEMENTATION_PLAN.md §1.2, §3.1` IPC DTO、三栏比例与 900px 钳位、`AppError` 重扫版本、全覆盖脱敏与 `app_bootstrap_with_data_dir()` |
+| src-tauri/src/lib.rs | 10P 冻结 / v10P-3 | 9b4bd8d6ae72736421552f6a15f46acab8ddf7407bac2e475fa373c4d97e3f6f | `IMPLEMENTATION_PLAN.md §2, §3.1` 单宏权威 `REGISTERED_IPC_COMMANDS`、`ai_generate_commit_message(request, on_event)` 与 `TURRET_IPC_SMOKE=1` 真实 Tauri 冒烟 |
+| src-tauri/src/main.rs | 10P 冻结 / v10P-3 | f78f0443b7628fcfd1a050539ab270d89f92306f0451333d6bd9406c00a1ea3b | `PROJECT_SPEC.md §5` 桌面二进制入口 (`turret_lib::run()`) |
+| src-tauri/src/platform.rs | 10P 冻结 / v10P-3 | e8da0aa5ce5a3b3fa221c79abda9bec4c4a88f543ac073d7d7c73b86779bf094 | `PROJECT_SPEC.md §3.3` & `IMPLEMENTATION_PLAN.md §3.1, §5` `WindowsFlagsSink` 共用生产策略、`\\?\UNC\` 路径规范化与 `GitRawPath` |
+| src-tauri/src/thresholds.rs | 10P 冻结 / v10P-3 | 52ca9411b59bf235af4056da0163d83a4cc6760819f3de21c40280888281daba | `PROJECT_SPEC.md §3.2` & `IMPLEMENTATION_PLAN.md §3.1` `evaluate_diff_limits()` / `evaluate_chunk_limits()` / `count_line_chars()` |
+| src-tauri/tauri.conf.json | 10P 冻结 / v10P-3 | 073a7f652eede4f75149d95a975d57e186b1e2b11555ab6aa259d2bf671cf33e | `IMPLEMENTATION_PLAN.md §1.2, §2` Tauri v2 窗口（`minWidth: 900`）、构建入口与 `bundle.icon` |
+| src-tauri/tests/acceptance.rs | 10P 冻结 / v10P-3 | f10a4907b836202e9e2d9ec58cab5a798080401c9777fd169069f3c1b95a5a0d | `IMPLEMENTATION_PLAN.md §4.2, §5` 消费共享契约金样的 Rust 跨端校验、900px 比例换算与双向 IPC 冒烟测试 |
+| src/App.svelte | 10P 冻结 / v10P-3 | 16c18cd867d283ba0e2844b878d553cfb9d49009f623c4366859ccb787bdc8b7 | `PROJECT_SPEC.md §2.1, §3.2` 三栏比例布局（900px 防裁切）、Working Copy 分栏、收紧右键/复制策略与统一 Token |
+| src/app.css | 10P 冻结 / v10P-3 | b913f3539b75ce3004f74fb51215bdcbccdb0fcf1869eac81440de439c53180d | `IMPLEMENTATION_PLAN.md §1.2, §2` 明暗主题、三栏比例 CSS 变量与字号/间距/宽度 Token |
+| src/lib/actions.ts | 10P 冻结 / v10P-3 | 5be451eac0f4f4143d7f1222de1cc450648edf03cc00aa088acf1308dc622966 | `PROJECT_SPEC.md §2.1` & `IMPLEMENTATION_PLAN.md §1.2` `ACTION_CATALOG`（43 项）与无 `.` 合法 `eventId` |
+| src/lib/ipc.ts | 10P 冻结 / v10P-3 | e684d51080726949a781a41f608bdea6fc73b6184a0978b6fd6e9a10aebbb80e | `IMPLEMENTATION_PLAN.md §1.2, §2` TS IPC DTO（含 `onEvent`）、安全 `createIpcChannel()`、三栏比例与 `resolveLayoutColumnWidths()` |
+| src/main.ts | 10P 冻结 / v10P-3 | 9a8df72944d0d5f04a79bdfa252fe044e344497b6b34d6b47b12c6b0891681cc | `PROJECT_SPEC.md §3.2` 前端入口与 `shouldAllowContextMenu()` 统一右键策略 |
+| src/stores/actions.svelte.ts | 10P 冻结 / v10P-3 | 882c36c66fce4832aff980e041086e237fd767b3a5571f236ca0c23c7594e2ec | `IMPLEMENTATION_PLAN.md §1.2, §2` 处理器强约束、视图互斥与焦点优先级 Runes Store |
+| src/stores/repo.svelte.ts | 10P 冻结 / v10P-3 | 134e074ed1a9dde88eadc3bef69e4db3d8925b0984ee227786dedd809b18d903 | `IMPLEMENTATION_PLAN.md §1.2, §2` 严格 ping 校验、不倒退版本守卫与活跃 Diff 请求防护 |
+| src/vite-env.d.ts | 10P 冻结 / v10P-3 | 65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5 | `IMPLEMENTATION_PLAN.md §2` Vite 客户端环境类型声明 |
+| svelte.config.js | 10P 冻结 / v10P-3 | 38f4ed7a7ec5e5c793b4f3809b8f85876ce2ee232392e56c25c2d076e30370a4 | `IMPLEMENTATION_PLAN.md §1.2` Svelte 预处理器配置 |
+| tests/contract/actions.contract.test.ts | 10P 冻结 / v10P-3 | 3d7bfc28b710a421196d9aeaac584f7306228d6170f6708786ccd3696764d966 | `IMPLEMENTATION_PLAN.md §5` 消费 `actions-expected.json` 的动作全集双向差集与行为测试 |
+| tests/contract/ipc.contract.test.ts | 10P 冻结 / v10P-3 | 9a150c81bec6feddb78d3a6a6c2fa105ad6c37713e298b5cba1ba59818ad6245 | `IMPLEMENTATION_PLAN.md §4.2, §5` 消费共享金样（含 `diffResponse`/`textDiffResponse`/三栏比例）的前后端 IPC 契约测试 |
+| tests/fixtures/contracts/actions-expected.json | 10P 冻结 / v10P-3 | 586beb4ce2ef91fc63daa1b9fc7dd5cad41113880246a9ab085db12c7f143c86 | `IMPLEMENTATION_PLAN.md §1.2, §5` 43 项动作独立期望表共享金样 |
+| tests/fixtures/contracts/ipc-commands.json | 10P 冻结 / v10P-3 | 15529381fd33782096d3892cbf0e265651f4dae296d490c693d12f31f506ed7e | `IMPLEMENTATION_PLAN.md §1.2, §4.2` 13 条已注册 IPC 命令与参数键（含 `onEvent`）共享清单 |
+| tests/fixtures/contracts/ipc-golden.json | 10P 冻结 / v10P-3 | f7b64815e5e454deb6ecaaf167ce765959923b84454b7c9d770c750fe141a889 | `IMPLEMENTATION_PLAN.md §1.2, §4.2` 前后端共用 DTO（含摘要 `diffResponse` 与正文 `textDiffResponse`、三栏比例、脱敏与错误）金样 |
+| tests/fixtures/contracts/thresholds.json | 10P 冻结 / v10P-3 | fd65595b88f3ff342f17496b71716c4f7fbef5c4238d88b701e1da6fedc9335a | `PROJECT_SPEC.md §3.2` & `IMPLEMENTATION_PLAN.md §3.1` 阈值、标量口径与分块边界共享样本 |
+| tests/ui/10P.smoke.test.ts | 10P 冻结 / v10P-3 | 8d04054bad12d3bfdf2d7029ca3cc6f11dfc01220b03dbde7a5384bf67a1f4cb | `IMPLEMENTATION_PLAN.md §4.1` 10P UI 壳层、900px 弹性防裁切、右键策略与焦点冒烟测试 |
+| tests/unit/10P.contract.test.ts | 10P 冻结 / v10P-3 | 3aee96e658d9c184d5ad2f5a22f0bbca1f2b8baefde3ffb4421f841392733187 | `IMPLEMENTATION_PLAN.md §3.1, §4.1` IPC、安全 Channel、`resolveLayoutColumnWidths()`、ping 握手与 RepoStore 竞态测试 |
+| tsconfig.json | 10P 冻结 / v10P-3 | 3521f12fedf534260604f2f6747eb95af7bfa7e6e8bd065f8a964a38623dc02f | `IMPLEMENTATION_PLAN.md §1.2` TypeScript 严格模式配置 |
+| vite.config.ts | 10P 冻结 / v10P-3 | a3f4ac863f69b010a88d60491b5db07bd610d07145a53fbd3ac35424ed0b227e | `IMPLEMENTATION_PLAN.md §1.2` Vite + Tailwind + Svelte + Vitest 配置 |
+
+> 冻结清单 SHA-256 口径：严格按 IMPLEMENTATION_PLAN.md §1.5.1 对全部 45 个冻结文件按相对路径 UTF-8 字节序排序，逐行以 <sha256>  <path>\n 拼接计算总摘要 = d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d（45/45 单文件哈希均经 Codex R3 独立复算吻合）。
+
+## 波次与任务卡
+| 勾选 | 阶段 | 波次 | ID | 状态 | 负责人及写集 | 基线及隔离区 | 回报或失败复现 | 证据 |
+|---|---|---|---|---|---|---|---|---|
+| [x] | M1.0 | 10P | 10P | DONE_WITH_WAIVER | C / 10P 工程脚手架、IPC 与动作契约、平台适配、测试入口与 docs/PROGRESS.md | 31414ea77ce0ad20281b36d58482e5e7d79bed02 (main) | R1 FAIL -> v10P-2；R2 FAIL -> v10P-3；R3 16/16 门禁 PASS，Codex R3 (rollout-2026-12-21T20-21-53-01a2988d-0f99-7eb0-93f3-c94222f76879.jsonl) 核销 11/20 项、余 3 P0 / 5 P1 / 1 P2 + 3 新项给出 FAIL；达 3 轮封顶规则停止死循环，跳过项已登记并完成小步基线提交 | 16/16 本地门禁 PASS；UTF-8 序总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d；R3 报告 /tmp/turret-10p-r3-review.txt |
+| [ ] | M1.0 | 10A | 10A | PENDING | C / 10A 波次派发与 10A 后双端菜单/窗口/布局串行收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10A | 10A.1 | PENDING | R / src-tauri/src/env_fix.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10A | 10A.2 | PENDING | R / src-tauri/src/git/state.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10A | 10A.3 | PENDING | T / src-tauri/tests/support/fixtures.rs, src-tauri/tests/support/sse.rs, tests/perf/support/seed.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10A | 10A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | M1.0 | 10B | 10B | PENDING | C / 10B 波次派发与打开到快照串行收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10B | 10B.1 | PENDING | R / src-tauri/src/repo_manager.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10B | 10B.2 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10B | 10B.3 | PENDING | F / src/components/sidebar/Sidebar.svelte, src/stores/focus.svelte.ts, tests/unit/10B.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10B | 10B.4 | PENDING | A / src-tauri/src/ai/keychain.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10C | 10C | PENDING | C / 10C 波次派发与文件往返、首提与监听边界收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10C | 10C.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10C | 10C.2 | PENDING | R / src-tauri/src/watcher.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10C | 10C.3 | PENDING | F / src/components/working-copy/StatusBanner.svelte, src/components/working-copy/FileList.svelte, tests/unit/10C.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10C | 10C.4 | PENDING | A / src-tauri/src/ai/context.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10D | 10D | PENDING | C / 10D 波次派发与 Rust→TS 流事件回放收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10D | 10D.1 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10D | 10D.2 | PENDING | F / src/components/working-copy/Composer.svelte, src/stores/draft.svelte.ts, tests/unit/10D.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10D | 10D.3 | PENDING | A / src-tauri/src/ai/client.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10D | 10D.4 | PENDING | F / src/components/settings/GeneralSettings.svelte, src/components/settings/AiSettings.svelte, tests/unit/10D.4.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10E | 10E | PENDING | C / 10E 波次派发与菜单路由、预览句柄及文本高亮收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10E | 10E.1 | PENDING | F / src/components/diff-viewer/DiffViewer.svelte, src/components/diff-viewer/UnifiedDiff.svelte, src/components/diff-viewer/shiki.worker.ts, tests/unit/10E.1.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10E | 10E.2 | PENDING | F / src/components/working-copy/AiControls.svelte, src/stores/draft.svelte.ts, tests/unit/10E.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10E | 10E.3 | PENDING | F / src/components/toolbar/Toolbar.svelte, src/components/toolbar/Activity.svelte, tests/unit/10E.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10E | 10E.4 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.0 | 10F | 10F | PENDING | C / 10F 波次派发与布局、分隔、媒体槽接线及清桩收口 | NONE | NONE | NONE |
+| [ ] | M1.0 | 10F | 10F.1 | PENDING | F / src/stores/layout.svelte.ts, src/components/working-copy/WorkingCopySplit.svelte, tests/unit/10F.1.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10F | 10F.2 | PENDING | F / src/components/diff-viewer/ImageDiff.svelte, src/components/diff-viewer/MetadataDiff.svelte, tests/unit/10F.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10F | 10F.3 | PENDING | T / src-tauri/tests/cases/a.rs, tests/ui/a.test.ts, tests/perf/a.ts | NONE | NONE | NONE |
+| [ ] | M1.0 | 10I | 10I | PENDING | C + V / M1.0 端到端集成验收与 G-M1.0 前序收口 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11P | 11P | PENDING | C / M1.1 串行前置：冻结书签、聚焦、Clone 进度、单仓身份、历史、Amend 与同步契约 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11A | 11A | PENDING | C / 11A 波次派发与注册、聚焦、关闭释放及 Open Quickly 串行收口 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11A | 11A.1 | PENDING | R / src-tauri/src/repo_manager.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11A | 11A.2 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11A | 11A.3 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11A | 11A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | M1.1 | 11B | 11B | PENDING | C / 11B 波次派发与切仓、历史、Amend 及同步串行收口 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11B | 11B.1 | PENDING | F / src/components/bookmarks/Bookmarks.svelte, src/components/bookmarks/OpenQuickly.svelte, tests/unit/11B.1.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11B | 11B.2 | PENDING | F / src/components/commit-list/CommitList.svelte, src/components/commit-list/CommitDetails.svelte, tests/unit/11B.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11B | 11B.3 | PENDING | F / src/components/working-copy/Composer.svelte, src/stores/draft.svelte.ts, tests/unit/11B.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11B | 11B.4 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11C | 11C | PENDING | C / 11C 波次派发与菜单/工具栏统一及并发多窗不串流校验 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11C | 11C.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11C | 11C.2 | PENDING | F / src/components/sidebar/Branches.svelte, src/components/sidebar/RefTree.svelte, tests/unit/11C.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11C | 11C.3 | PENDING | F / src/components/toolbar/Sync.svelte, src/components/toolbar/Branch.svelte, src/components/toolbar/Push.svelte, tests/unit/11C.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11C | 11C.4 | PENDING | T / src-tauri/tests/cases/b.rs, tests/ui/b.test.ts, tests/perf/b.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11D | 11D | PENDING | C / 11D 波次派发与 Clone 及单仓身份接线与三目录隔离核验 | NONE | NONE | NONE |
+| [ ] | M1.1 | 11D | 11D.1 | PENDING | F / src/components/bookmarks/CloneDialog.svelte, src/components/bookmarks/CloneProgress.svelte, tests/unit/11D.1.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11D | 11D.2 | PENDING | F / src/components/settings/RepoIdentity.svelte, tests/unit/11D.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11D | 11D.3 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.1 | 11D | 11D.4 | PENDING | T / src-tauri/tests/cases/b.rs, tests/ui/b.test.ts | NONE | NONE | NONE |
+| [ ] | M1.1 | 11I | 11I | PENDING | C + V / M1.1 端到端集成验收与 G-M1.1 前序收口 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12P | 12P | PENDING | C / M1.2 串行前置：冻结原始 Patch、Hunk 动作、废纸篓、Ignore、Stash、历史动作、lease、RemoteSpec 与 TagSpec | NONE | NONE | NONE |
+| [ ] | M1.2 | 12A | 12A | PENDING | C / 12A 波次派发与原始来源金样交付 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12A | 12A.1 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12A | 12A.2 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12A | 12A.3 | PENDING | F / src/components/diff-viewer/SplitDiff.svelte, src/components/diff-viewer/alignedRows.ts, tests/unit/12A.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12A | 12A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | M1.2 | 12B | 12B | PENDING | C / 12B 波次派发与真实 Patch 往返、外部保存拒绝与 Stash 冲突收口 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12B | 12B.1 | PENDING | R / src-tauri/src/git/patcher.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12B | 12B.2 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12B | 12B.3 | PENDING | F / src/components/working-copy/FileMenu.svelte, src/components/diff-viewer/HunkActions.svelte, tests/unit/12B.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12B | 12B.4 | PENDING | F / src/components/stash-view/StashList.svelte, src/components/stash-view/StashDetails.svelte, src/components/toolbar/Stash.svelte, tests/unit/12B.4.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12C | 12C | PENDING | C / 12C 波次派发与历史动作及显式 lease argv 核查 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12C | 12C.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12C | 12C.2 | PENDING | F / src/components/commit-list/HistoryMenu.svelte, src/components/commit-list/ResetDialog.svelte, tests/unit/12C.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12C | 12C.3 | PENDING | F / src/components/toolbar/Push.svelte, tests/unit/12C.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12C | 12C.4 | PENDING | T / src-tauri/tests/cases/c.rs, tests/ui/c.test.ts, tests/perf/c.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12D | 12D | PENDING | C / 12D 波次派发与远端管理、引用树及书签刷新收口 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12D | 12D.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12D | 12D.2 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12D | 12D.3 | PENDING | F / src/components/sidebar/Remotes.svelte, src/components/sidebar/RemoteDialog.svelte, tests/unit/12D.3.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12E | 12E | PENDING | C / 12E 波次派发与双入口标签、原生菜单接线及待接线清零 | NONE | NONE | NONE |
+| [ ] | M1.2 | 12E | 12E.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | M1.2 | 12E | 12E.2 | PENDING | F / src/components/sidebar/Tags.svelte, src/components/sidebar/TagDialog.svelte, tests/unit/12E.2.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12E | 12E.3 | PENDING | T / src-tauri/tests/cases/c.rs, tests/ui/c.test.ts | NONE | NONE | NONE |
+| [ ] | M1.2 | 12I | 12I | PENDING | C + V / M1.2 端到端集成验收与 G-M1.2 前序收口 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20P | 20P | PENDING | C / M2 串行前置：冻结行选区、泳道游标、过滤键、拖放意图表、撤销预览与后台调度 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20A | 20A | PENDING | C / 20A 波次派发与行级、撤销及跨页样例签发 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20A | 20A.1 | PENDING | R / src-tauri/src/git/patcher.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20A | 20A.2 | PENDING | R / src-tauri/src/undo_stack.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20A | 20A.3 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20A | 20A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20B | 20B | PENDING | C / 20B 波次派发与字节回归、撤销保护及图筛选挂载 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20B | 20B.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20B | 20B.2 | PENDING | F / src/components/diff-viewer/LineSelection.svelte, src/components/diff-viewer/LineActions.svelte, tests/unit/20B.2.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20B | 20B.3 | PENDING | F / src/components/commit-list/CommitGraph.svelte, src/components/commit-list/FilterBar.svelte, src/components/commit-list/FileHistory.svelte, src/components/commit-list/Blame.svelte, tests/unit/20B.3.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20B | 20B.4 | PENDING | F / src/stores/drag.svelte.ts, src/components/quick-actions/DragLayer.svelte, tests/unit/20B.4.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20C | 20C | PENDING | C / 20C 波次派发与调度、前台操作与 lease 隔离收口 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20C | 20C.1 | PENDING | R / src-tauri/src/repo_manager.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20C | 20C.2 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20C | 20C.3 | PENDING | F / src/stores/undo.svelte.ts, src/components/working-copy/UndoPreview.svelte, tests/unit/20C.3.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20C | 20C.4 | PENDING | F / src/components/sidebar/BranchDrop.svelte, src/components/sidebar/RemoteDrop.svelte, src/components/stash-view/StashDrop.svelte, tests/unit/20C.4.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20D | 20D | PENDING | C / 20D 波次派发与拖放槽、全局撤销、设置与全源/目标回放收口 | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20D | 20D.1 | PENDING | F / src/components/settings/FetchSettings.svelte, src/components/toolbar/FetchStatus.svelte, src/components/toolbar/AutoStash.svelte, tests/unit/20D.1.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20D | 20D.2 | PENDING | F / src/components/working-copy/FileList.svelte, src/components/working-copy/FileMenu.svelte, src/components/commit-list/CommitList.svelte, tests/unit/20D.2.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20D | 20D.3 | PENDING | T / src-tauri/tests/cases/d.rs, tests/ui/d.test.ts, tests/perf/d.ts | NONE | NONE | NONE |
+| [ ] | Milestone 2 | 20I | 20I | PENDING | C + V / Milestone 2 端到端集成验收与 G-M2 前序收口 | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30P | 30P | PENDING | C / M3 串行前置：冻结变基、冲突来源、子模块、动作目录、深浅 Token 与 .github/workflows/desktop.yml | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30A | 30A | PENDING | C / 30A 波次派发与来源、动作可用性、系统主题及全局 Token 接线 | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30A | 30A.1 | PENDING | R / src-tauri/src/git/state.rs | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30A | 30A.2 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30A | 30A.3 | PENDING | F / src/components/quick-actions/QuickActions.svelte, src/components/quick-actions/ActionResults.svelte, tests/unit/30A.3.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30A | 30A.4 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30B | 30B | PENDING | C / 30B 波次派发与临时仓重写核实及本机预构建包生成 | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30B | 30B.1 | PENDING | R / src-tauri/src/git/cli_writer.rs | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30B | 30B.2 | PENDING | F / src/components/commit-list/RebaseEditor.svelte, src/components/commit-list/RebaseStep.svelte, tests/unit/30B.2.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30B | 30B.3 | PENDING | F / src/components/conflict-wizard/ConflictWizard.svelte, src/components/conflict-wizard/ConflictBlock.svelte, src/components/conflict-wizard/MergeTool.svelte, tests/unit/30B.3.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30B | 30B.4 | PENDING | F / src/components/sidebar/Submodules.svelte, src/components/sidebar/SubmoduleDialog.svelte, src/components/bookmarks/FolderDrag.svelte, tests/unit/30B.4.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30C | 30C | PENDING | C / 30C 波次派发、权限回收、主题与流水线修订及受影响产物重建 | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30C | 30C.1 | PENDING | T / src-tauri/tests/cases/e.rs, tests/ui/e.test.ts, tests/perf/e.ts, tests/ui/install.test.ts | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30C | 30C.2 | PENDING | V / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30C | 30C.3 | PENDING | X / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30C | 30C.4 | PENDING | V / 只读 (∅) | NONE | NONE | NONE |
+| [ ] | Milestone 3 | 30I | 30I | PENDING | C + V / 最终本机安装包重建、干净安装/升级/卸载验收与 G-M3 收口 | NONE | NONE | NONE |
+
+## 门禁与本机证据
+| 波次或 G-M* | 门 / 用例 / 变体 | 候选摘要 | 宿主与刷新率 | A 轨结论 | B 轨本地契约 | 实测通过数/总数与证据 | V 意见 |
+|---|---|---|---|---|---|---|---|
+| 10P | Wave Integration Gate (10P) | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d) | macOS 27.3 (26C62) arm64 @ 60.00Hz | PASS (本地 16/16) | PASS (6/6 dual-adapter + A1-A4/B1-B2) | 本地全量 16/16 门禁 PASS（前端 check/lint/build、unit 9/9、contract 12/12、ui 4/4、platform-branches、perf 10P exit 0 / P10 exit 1、cargo fmt/check/clippy/test 26/26、tauri build --no-bundle、TURRET_IPC_SMOKE=1） | FAIL_CAPPED_R3（Codex R3 核销 11/20；保留 P0-02 注释/参数静态对抗、P0-03 真实 WebView 反向 invoke、P0-04 金样版本标签、P1-02/03/05/07/NEW-P1-05、R3-NEW-P1-01/02、P2-02、R3-NEW-P2-01 转后续波次或灰宝决策） |
+| 10A | Exit Gate (10A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10A | Exit Gate (10A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10A | Exit Gate (10A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10A | Exit Gate (10A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10A | Wave Integration Gate (10A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10B | Exit Gate (10B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10B | Exit Gate (10B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10B | Exit Gate (10B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10B | Exit Gate (10B.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10B | Wave Integration Gate (10B) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10C | Exit Gate (10C.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10C | Exit Gate (10C.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10C | Exit Gate (10C.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10C | Exit Gate (10C.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10C | Wave Integration Gate (10C) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10D | Exit Gate (10D.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10D | Exit Gate (10D.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10D | Exit Gate (10D.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10D | Exit Gate (10D.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10D | Wave Integration Gate (10D) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Exit Gate (10E.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Exit Gate (10E.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Exit Gate (10E.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Exit Gate (10E.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Wave Integration Gate (10E) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10F | Exit Gate (10F.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10F | Exit Gate (10F.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10F | Exit Gate (10F.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10F | Wave Integration Gate (10F) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10I | Wave Integration Gate (10I) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | Promotion Gate 总评 (G-M1.0) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a01 (慢 Shell / Windows CREATE_NO_WINDOW / 整树取消) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a02 (Normal / Unborn / Detached HEAD 与原地建分支) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a03 (Merge / Rebase / Cherry-pick / Revert 冲突出口) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a04 (并发打开 / 写锁队列 / index.lock / 版本不倒退) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a05 (定向监听 / 风暴防护 / 已追踪忽略项 / 纯读不改 Index) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a06 (两列状态 / 半选 / Space / Stage All / Unstage 往返) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a07 (Staged vs Unstaged 双基准 / 忽略空白 / 迟到响应丢弃) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a08 (三维阈值摘要与分块 / 二进制 / LFS 兜底 / Shiki Worker) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a09 (长标题正文不截断 / Hooks / --no-verify / 失败留全稿) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a10 (AI 上下文范围 / 均衡预算 / 凭据按需读取与零回读) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a11 (OpenAI 兼容 SSE / UTF-8 分片 / 外层 Fence / 超时) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a12 (AI 取消 / 手改优先 / 换仓与 Index 变更竞争 / 唯一终态) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a13 (窗口尺寸位置 / 三栏宽度 / Working Copy 上下比例 / 拔屏钳位) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a14 (macOS Menu Bar 与 Windows 原生菜单动作表 / 焦点优先级) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a15 (PNG / JPG / SVG / WebP / GIF / ICO 预览、宽高与安全) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | a16 (纯 Mode 100644/100755 / 纯重命名元数据卡 / 混合变更) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | U10 (本机 Tower 配对操作与 Turret AI 独验) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | Q0 + Q10 (纯粹工具审计与 M1.0 审计) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | P10 (冷启 < 500ms / 外部刷新 < 200ms / AI 本地处理 < 50ms / 内存 <= 150MB) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.0 | B 轨本地契约 (contract_platform_ / test:contract / platform_args / check:platform-branches) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11P | Wave Integration Gate (11P) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11A | Exit Gate (11A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11A | Exit Gate (11A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11A | Exit Gate (11A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11A | Exit Gate (11A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11A | Wave Integration Gate (11A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11B | Exit Gate (11B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11B | Exit Gate (11B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11B | Exit Gate (11B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11B | Exit Gate (11B.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11B | Wave Integration Gate (11B) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11C | Exit Gate (11C.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11C | Exit Gate (11C.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11C | Exit Gate (11C.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11C | Exit Gate (11C.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11C | Wave Integration Gate (11C) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11D | Exit Gate (11D.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11D | Exit Gate (11D.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11D | Exit Gate (11D.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11D | Exit Gate (11D.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11D | Wave Integration Gate (11D) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 11I | Wave Integration Gate (11I) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | Promotion Gate 总评 (G-M1.1, 含 G-M1.0 累计回归: a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b01 (Bookmarks / Init / Clone / 窗口聚焦 / linked worktree) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b02 (Refs 层级 / 差值 / 单击浏览 History / 双击 Checkout) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b03 (历史分页 / 连选 / Parent Diff / 根提交与合并提交) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b04 (Amend 原稿可逆 / 仅改说明 / 已推送提示 / 切换停 AI) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b05 (Fetch / Pull Merge / Pull Rebase / Push / Publish / 拒推) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b06 (前台 SSH / Askpass / GCM / GPG 与 SSH 签名 / LFS / Hooks) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b07 (分支新建 / 重命名 / 删除 / Checkout / Merge / Rebase) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b08 (Clone 实时阶段百分比解析 / 取消整树清半成品 / 交付竞争) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | b09 (单仓 git config --local 读写清除 user.name / user.email / commit.gpgSign) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | U11 (本机 Tower 配对操作, 含 U10 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | Q0 + Q11 (纯粹工具审计与 M1.1 审计, 含 Q10 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | P11 (Bookmarks 冷启 / 10,000 条基础历史滚动帧标准, 含 P10 累计复测) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.1 | B 轨本地契约 (contract_platform_ / test:contract / platform_args / check:platform-branches) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12P | Wave Integration Gate (12P) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12A | Exit Gate (12A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12A | Exit Gate (12A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12A | Exit Gate (12A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12A | Exit Gate (12A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12A | Wave Integration Gate (12A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12B | Exit Gate (12B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12B | Exit Gate (12B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12B | Exit Gate (12B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12B | Exit Gate (12B.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12B | Wave Integration Gate (12B) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12C | Exit Gate (12C.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12C | Exit Gate (12C.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12C | Exit Gate (12C.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12C | Exit Gate (12C.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12C | Wave Integration Gate (12C) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12D | Exit Gate (12D.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12D | Exit Gate (12D.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12D | Exit Gate (12D.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12D | Wave Integration Gate (12D) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12E | Exit Gate (12E.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12E | Exit Gate (12E.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12E | Exit Gate (12E.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12E | Wave Integration Gate (12E) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 12I | Wave Integration Gate (12I) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | Promotion Gate 总评 (G-M1.2, 含 G-M1.0 与 G-M1.1 累计回归: a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, b01, b02, b03, b04, b05, b06, b07, b08, b09) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c01 (Unified / Split 切换 / 虚拟对齐行 / 忽略空白禁写) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c02 (Hunk 级 git apply --cached / --reverse 与 CRLF / 无尾换行) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c03 (写前来源指纹校验 / 外部同长度修改拒写与刷新) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c04 (Discard 确认 / 未跟踪废纸篓 / Ignore 追加规则) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c05 (Stash 创建含 -u / 列表预览 / Apply / Pop / Drop 身份校验) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c06 (历史 Checkout / 建分支与 Tag / 复制 SHA / Revert / 三种 Reset) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c07 (显式 --force-with-lease=<ref>:<expected_oid> 过期必拒) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c08 (Remotes Add / Edit Fetch & Push URL / Rename / Prune / Delete) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | c09 (Tags 轻量与签名附注创建 / Checkout / 本地远端删除 / Push Tags) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | U12 (本机 Tower 配对操作, 含 U10, U11 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | Q0 + Q12 (纯粹工具审计与 M1.2 审计, 含 Q10, Q11 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | P12 (500+ 变更 Split / 超大 Diff 展开与切换帧标准, 含 P10, P11 累计复测) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M1.2 | B 轨本地契约 (contract_platform_ / test:contract / platform_args / check:platform-branches) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20P | Wave Integration Gate (20P) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20A | Exit Gate (20A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20A | Exit Gate (20A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20A | Exit Gate (20A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20A | Exit Gate (20A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20A | Wave Integration Gate (20A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20B | Exit Gate (20B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20B | Exit Gate (20B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20B | Exit Gate (20B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20B | Exit Gate (20B.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20B | Wave Integration Gate (20B) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20C | Exit Gate (20C.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20C | Exit Gate (20C.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20C | Exit Gate (20C.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20C | Exit Gate (20C.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20C | Wave Integration Gate (20C) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20D | Exit Gate (20D.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20D | Exit Gate (20D.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20D | Exit Gate (20D.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20D | Wave Integration Gate (20D) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 20I | Wave Integration Gate (20I) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | Promotion Gate 总评 (G-M2, 含 G-M1.0, G-M1.1, G-M1.2 累计回归: a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, b01, b02, b03, b04, b05, b06, b07, b08, b09, c01, c02, c03, c04, c05, c06, c07, c08, c09) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d01 (行级选区 / Stage, Unstage, Discard Lines / 占位行与外写失效) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d02 (彩色泳道提交图 / 跨页父边 / 多维过滤 / File History 与 Blame) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d03 (Pointer Events 六类跨栏拖放与方向确认 / 取消零写) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d04 (多操作撤销栈 / 二次修改预览 / 文本撤销不触发仓库命令) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d05 (定时后台 Fetch / GIT_TERMINAL_PROMPT=0 / 与前台 lease 竞态) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | d06 (切分支与 Pull Auto-Stash / 失败定位与防重复应用) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | U20 (本机 Tower 配对操作, 含 U10, U11, U12 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | Q0 + Q20 (纯粹工具审计与 M2 审计, 含 Q10, Q11, Q12 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | P20 (10,000 条拓扑滚动 / 过滤滚动 / 行拖选与并发 Fetch 帧标准, 含 P10, P11, P12 累计复测) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M2 | B 轨本地契约 (contract_platform_ / test:contract / platform_args / check:platform-branches) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30P | Wave Integration Gate (30P) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30A | Exit Gate (30A.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30A | Exit Gate (30A.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30A | Exit Gate (30A.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30A | Exit Gate (30A.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30A | Wave Integration Gate (30A) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30B | Exit Gate (30B.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30B | Exit Gate (30B.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30B | Exit Gate (30B.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30B | Exit Gate (30B.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30B | Wave Integration Gate (30B) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30C | Exit Gate (30C.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30C | Exit Gate (30C.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30C | Exit Gate (30C.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30C | Exit Gate (30C.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30C | Wave Integration Gate (30C) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 30I | Wave Integration Gate (30I) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | Promotion Gate 总评 (G-M3, 含全部前序累计回归: a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, b01, b02, b03, b04, b05, b06, b07, b08, b09, c01, c02, c03, c04, c05, c06, c07, c08, c09, d01, d02, d03, d04, d05, d06) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | e01 (交互变基重排 / Squash / Fixup / Reword / Edit / Drop / 过期计划保护) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | e02 (冲突向导 / 动态来源语义 / 文件与区块选边 / 外部合并工具回读) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | e03 (子模块添加、初始化、更新、脏提示 / 书签跨组拖拽持久化) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | e04 (Quick Actions Cmd+Shift+A / Alt+Shift+A 与深浅色 Token 全覆盖) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | e05 (本机安装升级卸载 / CI 矩阵本地契约 / 跨端制品签收分离) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | U30 (安装版全量重走 U10, U11, U12, U20 与 U30 配对回放) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | Q0 + Q30 (纯粹工具审计与 M3 审计, 含 Q10, Q11, Q12, Q20 累计复查) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | P30 (本机最终安装版全量复跑 P10, P11, P12, P20 与包体 <= 15MB 验收) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| G-M3 | B 轨本地契约 (contract_platform_ / test:contract / platform_args / check:platform-branches / check:packages) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+
+## DEFERRED_CROSS_HOST 待异构实机签收清单
+| 来源门与用例 | 系统/架构/Hz 或 CI 目标 | 候选与产物摘要 | 未验原因 | 签收步骤及必交证据 | 责任人 | 状态 | 回执与日期 |
+|---|---|---|---|---|---|---|---|
+| 10P / G-M1.0 / G-M3 (a01, a14, U10, e05) | macOS 14+ Apple Silicon (arm64, 60Hz/120Hz) | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d, 当前宿主 macOS 27.3 26C62 arm64 @ 60.00Hz) | 60.00Hz 在当前开发宿主实测；120Hz 互补档位留待高刷显示器签收 | 在 macOS Apple Silicon 原生安装并运行 cargo test --locked --test acceptance、pnpm run test:contract、U10/U11/U12/U20/U30 与 P10/P11/P12/P20/P30 实机验收 | V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+| 10P / G-M1.0 / G-M3 (a01, a14, U10, e05) | macOS 14+ Intel (x86_64, 60Hz/120Hz) | PENDING_EXECUTOR | 缺少 macOS Intel 原生主机链接与实机安装环境 | 在 macOS Intel 原生安装 Universal DMG，复跑全量夹具、异步 PATH、Keychain、U10/U11/U12/U20/U30 与 P10/P11/P12/P20/P30 | V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+| 10P / G-M1.0 / G-M1.1 / G-M3 (a01, a14, b06, e05) | Windows 10 (x86_64, MSI/EXE, 60Hz/120Hz) | PENDING_EXECUTOR | 缺少 Windows 10 物理机与 MSVC SDK 原生运行时环境 | 在 Windows 10 安装 MSI 与 EXE，实测 WebView2、CREATE_NO_WINDOW 无黑框、GCM、Ctrl+Shift+A/Alt+Shift+A、U10/U11/U12/U20/U30 与 P10/P11/P12/P20/P30 | V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+| 10P / G-M1.0 / G-M1.1 / G-M3 (a01, a14, b06, e05) | Windows 11 (x86_64, MSI/EXE, 60Hz/120Hz) | PENDING_EXECUTOR | 缺少 Windows 11 物理机与 MSVC SDK 原生运行时环境 | 在 Windows 11 安装 MSI 与 EXE，实测 WebView2、CREATE_NO_WINDOW 无黑框、GCM、Ctrl+Shift+A/Alt+Shift+A、U10/U11/U12/U20/U30 与 P10/P11/P12/P20/P30 | V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+| G-M1.0 / G-M1.1 / G-M1.2 / G-M2 / G-M3 (P10, P11, P12, P20, P30) | 非当前宿主显示刷新率档位 (60Hz / 120Hz 互补档) | PENDING_EXECUTOR | 单台开发宿主仅具备单一原生刷新率，待实测补齐互补档位 | 在真实 60Hz 与 120Hz 显示器上分别记录 30 秒连续滚动帧间隔轨迹、p95 帧间隔与录屏证据 | V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+| 30P / G-M3 (e05, .github/workflows/desktop.yml) | GitHub Actions (macOS Universal .dmg, Windows .msi / .exe) | PENDING_EXECUTOR | 缺少远端 CI 执行权限且未触发远端流水线 | 获授权后触发 desktop.yml，核对运行 ID、源提交、产物 SHA-256、Universal 双架构与 Windows 安装包校验 | C / V (跨宿主签收) | DEFERRED_CROSS_HOST (PENDING) | NONE |
+
+## 审查与变更记录
+| 轮次 | 输入候选摘要 | 目标版本 | 审查失败现场与变更原因 | 闭环修复与复验步骤 |
+|---|---|---|---|---|
+| 第 1 轮 | `5544925fd3a0f6c980281b36d58482e5e7d79bed02` | `v10P-2` | 独立审查发现 10P 首版存在 P0(4)/P1(11)/P2(3) 缺口（IPC 契约、平台适配器、UI 壳层与文档基线未完全闭环），从初始脚手架升级为 `v10P-2` | 已完成 P0(4)/P1(11)/P2(3) 修复并更新至 `v10P-2`，随后提交第 2 轮独立复验 |
+| 第 2 轮 | `48382a9846173de4831e12a1568c17fbf9076cba616f8bed18a7d51d7de33cfe` | `v10P-3` | 第 2 轮复验发现：`lib.rs` 需单宏权威命令表与 `ai_generate_commit_message(..., on_event)`；`ipc-golden.json` 摘要模式 `diffResponse.lines` 必须为 `[]`、`totalChunks=7` 并拆分 `textDiffResponse`；需三栏比例字段与 900px 弹性防裁切及收紧右键/复制；`AppError::git_error`/`cancelled` 需携带重扫版本且 `sanitize_diagnostic` 覆盖 JSON/空格模式；需 `TURRET_IPC_SMOKE=1` 真实 Tauri 双向冒烟；`platform.rs` 需共用 `WindowsFlagsSink` 与 `\\?\UNC\`；`check-platform-branches.mjs` 需全量三元组差集与 3 项断线注入；`lint.mjs` 需 POSIX 路径；`perf.mjs` 需完整 `10P` 基线且 `P10`/`G-M*` 未采样必 exit 1；`PROGRESS.md` 头部/清单/表格/恢复指令存在自相矛盾 | 已完成第 3 轮（终极清零）代码、契约、测试与 `PROGRESS.md` 账本对齐修复（`v10P-3`，`d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d`）；外部执行器已实跑全部 16 项门禁（含 perf P10 预期 exit 1、cargo clippy -D warnings、cargo test 26/26、tauri build --no-bundle 与 TURRET_IPC_SMOKE=1 真实桌面二进制冒烟）全部 PASS，并已重算回填 45 个冻结文件 SHA-256（总 SHA-256=d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d），待 Codex R3 独立终验放行 |
+
+## 本地检查点与恢复
+| 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
+|---|---|---|---|---|---|---|
+| TX-10P-001 | 10P Wave Integration Gate | 31414ea77ce0ad20281b36d58482e5e7d79bed02 | v10P-3 (d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d) | CAPPED_R3_COMMITTED（R1 FAIL -> R2 FAIL -> R3 封顶，16/16 本地门禁 PASS，Codex R3 未关闭项已登记跳过清单） | PENDING | 拆分为 4 个小步提交后进入 M1.0 10A（并将 R3 跳过项排入 10A-10F / U10 顺带收敛） |
+
+未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = 未交回写权限: NONE / 待接线 ID: 10A (10A.1-10A.4) / 失败现场: 10P 达 3 轮封顶（Codex R3 剩余 P0-02/P0-03/P0-04、P1-02/03/05/07/NEW-P1-05、R3-NEW-P1-01/02、P2-02、R3-NEW-P2-01 已登记跳过） / 重试条件: 灰宝确认后直接启动 M1.0 10A 或指定补修项
+下一波次唯一启动指令 = START M1.0 10A (10A.1 env_fix.rs, 10A.2 git/state.rs, 10A.3 fixtures/sse/seed, 10A.4 review) WITH 10P R3 WAIVER LIST
