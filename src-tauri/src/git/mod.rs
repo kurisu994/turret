@@ -1,4 +1,6 @@
-//! Git 读写引擎模块占位入口（将在后续波次实现）
+//! Git 读写引擎模块入口
+
+pub mod state;
 
 use crate::ipc::AppError;
 
