@@ -2,17 +2,18 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub mod ai;
 pub mod env_fix;
 pub mod git;
 pub mod ipc;
 pub mod platform;
+pub mod repo_manager;
 pub mod thresholds;
 
 /// 10P 占位及基础 IPC 命令子模块（避免 Tauri v2 命令宏在 crate root 与 pub fn 冲突）
@@ -37,18 +38,20 @@ pub mod commands {
         crate::ipc::app_bootstrap(app).await
     }
 
-    /// 打开本地 Git 仓库并返回初始快照（10P 占位桩）
+    /// 打开本地 Git 仓库并返回初始快照
     #[tauri::command]
-    pub fn repo_open(path: String) -> Result<RepoSnapshot, AppError> {
-        let _ = path;
-        Err(git::not_implemented("repo_open", "10B.1"))
+    pub async fn repo_open(path: String) -> Result<RepoSnapshot, AppError> {
+        crate::repo_manager::RepoManager::shared()
+            .open_repo(std::path::Path::new(&path), None)
+            .await
     }
 
-    /// 获取指定仓库的最新只读状态快照（10P 占位桩）
+    /// 获取指定仓库的最新只读状态快照（实时只读刷新以感知外部变更）
     #[tauri::command]
-    pub fn repo_get_snapshot(repo_id: String) -> Result<RepoSnapshot, AppError> {
-        let _ = repo_id;
-        Err(git::not_implemented("repo_get_snapshot", "10B.1"))
+    pub async fn repo_get_snapshot(repo_id: String) -> Result<RepoSnapshot, AppError> {
+        crate::repo_manager::RepoManager::shared()
+            .get_snapshot(&repo_id, None)
+            .await
     }
 
     /// 暂存指定相对路径列表（10P 占位桩）
@@ -170,11 +173,52 @@ pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message, layout_load, layout_save,
     repo_commit, repo_get_diff, repo_get_snapshot, repo_open, repo_stage_paths, repo_unstage_paths,
 };
+pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 
-/// 构造挂载完整 IPC 命令路由器的 Tauri Builder
+static TAURI_VERSION_BRIDGE_LISTENER_ID: AtomicU64 = AtomicU64::new(0);
+
+/// 将共享 `RepoManager` 的仓库快照版本变更广播挂载到 Tauri `AppHandle`（幂等替换旧监听，避免重复发射）
+pub fn install_repo_version_bridge(app: tauri::AppHandle) -> u64 {
+    let manager = crate::repo_manager::RepoManager::shared();
+    let new_id = manager.register_version_listener(move |event| {
+        let _ = app.emit(REPO_SNAPSHOT_UPDATED_EVENT, event);
+    });
+    let prev_id = TAURI_VERSION_BRIDGE_LISTENER_ID.swap(new_id, Ordering::SeqCst);
+    if prev_id != 0 {
+        let _ = manager.unregister_version_listener(prev_id);
+    }
+    new_id
+}
+
+/// 为指定已打开仓库启动独立的 Tauri 版本变更转发桥接任务（通过 `watch` 订阅按单调版本向前端发射事件）
+pub fn attach_repo_version_bridge(
+    app: tauri::AppHandle,
+    repo_id: String,
+) -> Result<tauri::async_runtime::JoinHandle<()>, ipc::AppError> {
+    let mut rx = crate::repo_manager::RepoManager::shared().subscribe(&repo_id)?;
+    let handle = tauri::async_runtime::spawn(async move {
+        let mut last_emitted_version = rx.borrow().state_version;
+        while rx.changed().await.is_ok() {
+            let snapshot = rx.borrow_and_update().clone();
+            if snapshot.state_version > last_emitted_version {
+                last_emitted_version = snapshot.state_version;
+                let event = RepoSnapshotUpdatedEvent::from_snapshot(snapshot);
+                let _ = app.emit(REPO_SNAPSHOT_UPDATED_EVENT, event);
+            }
+        }
+    });
+    Ok(handle)
+}
+
+/// 构造挂载完整 IPC 命令路由器与仓库版本广播桥接的 Tauri Builder
 pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(crate::env_fix::EnvFixState::shared().clone())
+        .manage(crate::repo_manager::RepoManager::shared().clone())
+        .setup(|app| {
+            install_repo_version_bridge(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
 }
 
@@ -290,11 +334,11 @@ pub async fn dispatch_ipc_smoke(
         }
         "repo_open" => {
             let args: RepoOpenArgs = parse_args(payload)?;
-            to_json(commands::repo_open(args.path)?)
+            to_json(commands::repo_open(args.path).await?)
         }
         "repo_get_snapshot" => {
             let args: RepoGetSnapshotArgs = parse_args(payload)?;
-            to_json(commands::repo_get_snapshot(args.repo_id)?)
+            to_json(commands::repo_get_snapshot(args.repo_id).await?)
         }
         "repo_stage_paths" => {
             let args: StagePathsArgs = parse_args(payload)?;
@@ -564,6 +608,7 @@ pub fn run() {
     if smoke_enabled {
         let triggered = Arc::new(AtomicBool::new(false));
         let builder = create_tauri_builder().setup(|app| {
+            install_repo_version_bridge(app.handle().clone());
             crate::env_fix::EnvFixState::shared()
                 .ensure_background_refresh(std::time::Duration::from_secs(5));
             if app.get_webview_window("main").is_none() {
@@ -590,7 +635,8 @@ pub fn run() {
         });
     } else {
         create_tauri_builder()
-            .setup(|_app| {
+            .setup(|app| {
+                install_repo_version_bridge(app.handle().clone());
                 crate::env_fix::EnvFixState::shared()
                     .ensure_background_refresh(std::time::Duration::from_secs(5));
                 Ok(())
@@ -608,5 +654,14 @@ mod tests {
     fn tauri_builder_compiles_with_all_13_registered_commands() {
         assert_eq!(REGISTERED_IPC_COMMANDS.len(), 13);
         let _builder = create_tauri_builder();
+    }
+
+    #[test]
+    fn repo_snapshot_updated_event_contract_is_tauri_v2_safe() {
+        assert_eq!(REPO_SNAPSHOT_UPDATED_EVENT, "turret:repo-snapshot-updated");
+        assert!(!REPO_SNAPSHOT_UPDATED_EVENT.contains('.'));
+        assert!(REPO_SNAPSHOT_UPDATED_EVENT
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '/' | ':' | '_')));
     }
 }

@@ -637,10 +637,27 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
             .expect_err("app_bootstrap without app_data_dir must return structured IoError");
         assert_eq!(bootstrap_err.code, AppErrorCode::IoError);
 
+        // 10B.1 已接入真实 RepoManager：不存在路径与未注册 repoId 均返回 InvalidInput
+        // （10P 契约无 NotFound 变体，未注册 repoId 按 RepoManager::get_handle 规范返回 InvalidInput）
+        let repo_open_err =
+            dispatch_ipc_smoke("repo_open", json!({ "path": "/tmp/nonexistent" }), None)
+                .await
+                .expect_err("repo_open with nonexistent path must return structured InvalidInput");
+        assert_eq!(repo_open_err.code, AppErrorCode::InvalidInput);
+
+        let repo_snapshot_err = dispatch_ipc_smoke(
+            "repo_get_snapshot",
+            json!({ "repoId": "repo-1" }),
+            None,
+        )
+        .await
+        .expect_err(
+            "repo_get_snapshot with unregistered repoId must return structured InvalidInput",
+        );
+        assert_eq!(repo_snapshot_err.code, AppErrorCode::InvalidInput);
+
         let golden = load_fixture(IPC_GOLDEN_FIXTURE);
         let unimplemented_cases: Vec<(&str, Value)> = vec![
-            ("repo_open", json!({ "path": "/tmp/nonexistent" })),
-            ("repo_get_snapshot", json!({ "repoId": "repo-1" })),
             (
                 "repo_stage_paths",
                 json!({ "request": golden["writeRequests"]["stagePaths"] }),
