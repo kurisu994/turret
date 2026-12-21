@@ -1,5 +1,6 @@
 //! Git 读写引擎模块入口
 
+pub mod reader;
 pub mod state;
 
 use crate::ipc::AppError;
