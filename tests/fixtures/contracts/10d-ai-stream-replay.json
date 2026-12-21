@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "producer": "src-tauri/tests/wave_10d.rs::stream_commit_message",
+  "cases": [
+    {
+      "id": "utf8-nested-fence-completed",
+      "description": "真实 stream_commit_message 跨字节 UTF-8 多字节切片与外层 ```gitcommit 围栏内嵌同宽 ```rust 代码块完整回放",
+      "identity": {
+        "requestId": "req-replay-utf8-fence-1",
+        "operationId": "op-replay-utf8-fence-1",
+        "repoId": "repo-wave-10d-replay",
+        "indexVersion": 7,
+        "draftRevision": 1
+      },
+      "stateVersion": 42,
+      "initialDraft": {
+        "subject": "wip: keep user original draft",
+        "body": "用户正在编辑中的原稿正文，回放期间绝不可被静默覆盖。"
+      },
+      "frames": [
+        {
+          "kind": "delta",
+          "requestId": "req-replay-utf8-fence-1",
+          "operationId": "op-replay-utf8-fence-1",
+          "seq": 1,
+          "chunk": "\n```gitcommit\nfeat(ai): 修复跨字节 UTF-8 解码与提交消息解析 🚀✨🎉\n\n"
+        },
+        {
+          "kind": "delta",
+          "requestId": "req-replay-utf8-fence-1",
+          "operationId": "op-replay-utf8-fence-1",
+          "seq": 2,
+          "chunk": "第一段说明：完整保留中文字符与表情符号，杜绝替换乱码。\n\n"
+        },
+        {
+          "kind": "delta",
+          "requestId": "req-replay-utf8-fence-1",
+          "operationId": "op-replay-utf8-fence-1",
+          "seq": 3,
+          "chunk": "第二段包含内部代码块示例：\n```rust\nfn preserve_inner_code_block() {\n    println!(\"保留内部围栏\");\n}\n```\n\n"
+        },
+        {
+          "kind": "delta",
+          "requestId": "req-replay-utf8-fence-1",
+          "operationId": "op-replay-utf8-fence-1",
+          "seq": 4,
+          "chunk": "第三段总结：多段正文与换行结构完全一致。\n```\n"
+        },
+        {
+          "kind": "completed",
+          "requestId": "req-replay-utf8-fence-1",
+          "operationId": "op-replay-utf8-fence-1",
+          "seq": 5,
+          "stateVersion": 42
+        }
+      ],
+      "expected": {
+        "terminalKind": "completed",
+        "subject": "feat(ai): 修复跨字节 UTF-8 解码与提交消息解析 🚀✨🎉",
+        "body": "第一段说明：完整保留中文字符与表情符号，杜绝替换乱码。\n\n第二段包含内部代码块示例：\n```rust\nfn preserve_inner_code_block() {\n    println!(\"保留内部围栏\");\n}\n```\n\n第三段总结：多段正文与换行结构完全一致。",
+        "lastSeq": 5,
+        "preservesUserDraft": true
+      }
+    },
+    {
+      "id": "midstream-cancelled",
+      "description": "真实 stream_commit_message 收到首帧安全 Delta 后立即触发流中取消并释放连接，发射唯一 Cancelled 终态帧",
+      "identity": {
+        "requestId": "req-replay-midstream-cancel-2",
+        "operationId": "op-replay-midstream-cancel-2",
+        "repoId": "repo-wave-10d-replay",
+        "indexVersion": 7,
+        "draftRevision": 1
+      },
+      "stateVersion": 42,
+      "initialDraft": {
+        "subject": "wip: draft preserved across midstream cancel",
+        "body": "流中取消时用户原草稿必须原样保留且不可采纳半截预览。"
+      },
+      "frames": [
+        {
+          "kind": "delta",
+          "requestId": "req-replay-midstream-cancel-2",
+          "operationId": "op-replay-midstream-cancel-2",
+          "seq": 1,
+          "chunk": "feat(ai): 流式生成前半段内容\n"
+        },
+        {
+          "kind": "cancelled",
+          "requestId": "req-replay-midstream-cancel-2",
+          "operationId": "op-replay-midstream-cancel-2",
+          "seq": 2
+        }
+      ],
+      "expected": {
+        "terminalKind": "cancelled",
+        "lastSeq": 2,
+        "preservesUserDraft": true,
+        "canAdoptPreview": false
+      }
+    },
+    {
+      "id": "cross-chunk-secret-leak-blocked",
+      "description": "真实 stream_commit_message 在 HTTP 200 连续 Delta 间拦截拆分回传的当前 API 密钥，零明文回传并发射唯一脱敏 Failed 终态帧",
+      "identity": {
+        "requestId": "req-replay-secret-leak-3",
+        "operationId": "op-replay-secret-leak-3",
+        "repoId": "repo-wave-10d-replay",
+        "indexVersion": 7,
+        "draftRevision": 1
+      },
+      "stateVersion": 42,
+      "forbiddenSubstrings": [
+        "sk-replay-cross-chunk-secret-77665544"
+      ],
+      "initialDraft": {
+        "subject": "wip: draft preserved when secret leak blocked",
+        "body": "检测到跨分片密钥回传并阻断时，原草稿保持不变且不可采纳预览。"
+      },
+      "frames": [
+        {
+          "kind": "delta",
+          "requestId": "req-replay-secret-leak-3",
+          "operationId": "op-replay-secret-leak-3",
+          "seq": 1,
+          "chunk": "feat(ai): 安全前置分片，不含任何敏感凭据。\n"
+        },
+        {
+          "kind": "failed",
+          "requestId": "req-replay-secret-leak-3",
+          "operationId": "op-replay-secret-leak-3",
+          "seq": 2,
+          "error": {
+            "code": "IoError",
+            "message": "检测到 AI 响应流包含当前 API 密钥，已立即中止传输并拦截输出",
+            "retryable": false,
+            "details": {
+              "reason": "secret_leak_blocked"
+            },
+            "operationId": "op-replay-secret-leak-3"
+          }
+        }
+      ],
+      "expected": {
+        "terminalKind": "failed",
+        "errorCode": "IoError",
+        "lastSeq": 2,
+        "preservesUserDraft": true,
+        "canAdoptPreview": false
+      }
+    }
+  ]
+}
