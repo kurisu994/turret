@@ -3,13 +3,12 @@
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::env_fix::EnvFixState;
 use crate::ipc::{AllowedActions, AppError, HeadKind, RepoOperationKind};
-use crate::platform::{self, AuthMode, GitRawPath, PathResolutionMode};
+use crate::platform::{self, AuthMode, GitRawPath, PathResolutionMode, PipeEofMonitor};
 
 /// 符号引用最大解析深度，防止环形引用导致无限循环
 const MAX_SYMBOLIC_REF_DEPTH: usize = 8;
@@ -877,13 +876,13 @@ fn probe_head_via_git_cli(
     env_state: &EnvFixState,
     invalid_placeholder_without_backend: bool,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
-    let mut sym_cmd = build_isolated_readonly_git_command(
+    let sym_cmd = build_isolated_readonly_git_command(
         worktree_root,
         env_state,
         &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"],
     );
     let sym_out = run_std_command_with_timeout(
-        &mut sym_cmd,
+        sym_cmd,
         GIT_READONLY_PROBE_TIMEOUT,
         &format!("git symbolic-ref in {}", worktree_root.display()),
     )?;
@@ -921,13 +920,13 @@ fn probe_head_via_git_cli(
         ));
     };
 
-    let mut rev_cmd = build_isolated_readonly_git_command(
+    let rev_cmd = build_isolated_readonly_git_command(
         worktree_root,
         env_state,
         &["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"],
     );
     let rev_out = run_std_command_with_timeout(
-        &mut rev_cmd,
+        rev_cmd,
         GIT_READONLY_PROBE_TIMEOUT,
         &format!("git rev-parse in {}", worktree_root.display()),
     )?;
@@ -1219,50 +1218,113 @@ struct StreamCollector {
     err: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum PipeStreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl PipeStreamKind {
+    fn mark_eof(self, monitor: &PipeEofMonitor) {
+        match self {
+            Self::Stdout => monitor.mark_stdout_eof(),
+            Self::Stderr => monitor.mark_stderr_eof(),
+        }
+    }
+
+    fn mark_failed(self, monitor: &PipeEofMonitor) {
+        match self {
+            Self::Stdout => monitor.mark_stdout_failed(),
+            Self::Stderr => monitor.mark_stderr_failed(),
+        }
+    }
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     mut reader: R,
+    pipe_monitor: PipeEofMonitor,
+    stream_kind: PipeStreamKind,
 ) -> Arc<(Mutex<StreamCollector>, Condvar)> {
     let shared = Arc::new((Mutex::new(StreamCollector::default()), Condvar::new()));
     let thread_shared = Arc::clone(&shared);
-    std::thread::spawn(move || {
-        struct DoneGuard(Arc<(Mutex<StreamCollector>, Condvar)>);
-        impl Drop for DoneGuard {
-            fn drop(&mut self) {
-                let (lock, cvar) = &*self.0;
-                let mut guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !guard.done {
-                    guard.done = true;
-                    cvar.notify_all();
+    let thread_pipe_monitor = pipe_monitor.clone();
+    let thread_name = match stream_kind {
+        PipeStreamKind::Stdout => "turret-git-stdout",
+        PipeStreamKind::Stderr => "turret-git-stderr",
+    };
+    let spawn_res = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            struct DoneGuard {
+                shared: Arc<(Mutex<StreamCollector>, Condvar)>,
+                pipe_monitor: PipeEofMonitor,
+                stream_kind: PipeStreamKind,
+                saw_eof: bool,
+            }
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    if !self.saw_eof {
+                        self.stream_kind.mark_failed(&self.pipe_monitor);
+                    }
+                    let (lock, cvar) = &*self.shared;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !guard.done {
+                        if !self.saw_eof && guard.err.is_none() {
+                            guard.err = Some("pipe reader exited before observing EOF".to_string());
+                        }
+                        guard.done = true;
+                        cvar.notify_all();
+                    }
                 }
             }
-        }
 
-        let _done_guard = DoneGuard(Arc::clone(&thread_shared));
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let (lock, _) = &*thread_shared;
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.buf.extend_from_slice(&chunk[..n]);
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    let (lock, _) = &*thread_shared;
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.err = Some(err.to_string());
-                    break;
+            let mut done_guard = DoneGuard {
+                shared: Arc::clone(&thread_shared),
+                pipe_monitor: thread_pipe_monitor,
+                stream_kind,
+                saw_eof: false,
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => {
+                        done_guard.saw_eof = true;
+                        done_guard.stream_kind.mark_eof(&done_guard.pipe_monitor);
+                        break;
+                    }
+                    Ok(n) => {
+                        let (lock, _) = &*thread_shared;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        done_guard.stream_kind.mark_failed(&done_guard.pipe_monitor);
+                        let (lock, _) = &*thread_shared;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.err = Some(err.to_string());
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
+
+    if let Err(err) = spawn_res {
+        stream_kind.mark_failed(&pipe_monitor);
+        let (lock, cvar) = &*shared;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.err = Some(format!("failed to spawn pipe reader thread: {err}"));
+        guard.done = true;
+        cvar.notify_all();
+    }
     shared
 }
 
@@ -1292,8 +1354,8 @@ fn wait_stream_until_deadline(
     (guard.done, guard.buf.clone(), guard.err.clone())
 }
 
-fn reap_child_bounded(
-    child: &mut std::process::Child,
+fn reap_with_try_wait(
+    mut try_wait_fn: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
     exit_status: &mut Option<std::process::ExitStatus>,
     max_wait: Duration,
 ) {
@@ -1303,7 +1365,7 @@ fn reap_child_bounded(
     let deadline = Instant::now() + max_wait;
     let mut poll_sleep = Duration::from_millis(1);
     loop {
-        match child.try_wait() {
+        match try_wait_fn() {
             Ok(Some(status)) => {
                 *exit_status = Some(status);
                 return;
@@ -1319,6 +1381,23 @@ fn reap_child_bounded(
             Err(_) => return,
         }
     }
+}
+
+fn reap_supervised_child_bounded(
+    child: &mut platform::SupervisedStdChild,
+    exit_status: &mut Option<std::process::ExitStatus>,
+    max_wait: Duration,
+) {
+    reap_with_try_wait(|| child.try_wait(), exit_status, max_wait);
+}
+
+#[cfg(test)]
+fn reap_child_bounded(
+    child: &mut std::process::Child,
+    exit_status: &mut Option<std::process::ExitStatus>,
+    max_wait: Duration,
+) {
+    reap_with_try_wait(|| child.try_wait(), exit_status, max_wait);
 }
 
 #[cfg(test)]
@@ -1448,23 +1527,22 @@ fn build_unified_timeout_error(
 
 /// 在同步或 Tokio 上下文中安全执行只读子进程：统一 `overall_deadline` 贯穿根进程等待、双流排空、整树终止与有界回收
 fn run_std_command_with_timeout(
-    cmd: &mut std::process::Command,
+    cmd: std::process::Command,
     timeout: Duration,
     context: &str,
 ) -> Result<std::process::Output, AppError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut tree = platform::ProcessTreeHandle::prepare(cmd);
     let overall_deadline = Instant::now() + timeout;
-    let mut child = cmd
-        .spawn()
+    let (mut child, mut tree) = platform::spawn_supervised_std(cmd)
         .map_err(|err| AppError::io_error(format!("Failed to execute {context}: {err}")))?;
-    tree.attach_pid(child.id());
 
-    let stdout_collector = child.stdout.take().map(spawn_pipe_reader);
-    let stderr_collector = child.stderr.take().map(spawn_pipe_reader);
+    let stdout_file = child.take_stdout();
+    let stderr_file = child.take_stderr();
+    let pipe_monitor = PipeEofMonitor::new(stdout_file.is_some(), stderr_file.is_some());
+    let stdout_collector = stdout_file
+        .map(|file| spawn_pipe_reader(file, pipe_monitor.clone(), PipeStreamKind::Stdout));
+    let stderr_collector = stderr_file
+        .map(|file| spawn_pipe_reader(file, pipe_monitor.clone(), PipeStreamKind::Stderr));
+    tree.set_pipe_eof_monitor(pipe_monitor);
 
     let mut poll_sleep = Duration::from_millis(1);
     let mut timed_out = false;
@@ -1487,8 +1565,14 @@ fn run_std_command_with_timeout(
                 poll_sleep = (poll_sleep * 2).min(Duration::from_millis(10));
             }
             Err(err) => {
+                if exit_status.is_none() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exit_status = Some(status);
+                    }
+                }
+                let root_exited_early = exit_status.is_some();
                 let outcome = tree.terminate_tree_sync(
-                    false,
+                    root_exited_early,
                     Duration::from_millis(200),
                     Duration::from_millis(500),
                     || {
@@ -1501,8 +1585,12 @@ fn run_std_command_with_timeout(
                 );
                 if exit_status.is_none() {
                     let _ = child.kill();
-                    reap_child_bounded(&mut child, &mut exit_status, Duration::from_millis(200));
                 }
+                reap_supervised_child_bounded(
+                    &mut child,
+                    &mut exit_status,
+                    Duration::from_millis(200),
+                );
                 let stderr_bytes = stderr_collector
                     .as_ref()
                     .map(|c| {
@@ -1547,8 +1635,13 @@ fn run_std_command_with_timeout(
     }
 
     if timed_out {
+        if exit_status.is_none() {
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_status = Some(status);
+            }
+        }
         let root_exited_early = exit_status.is_some();
-        let outcome = tree.terminate_tree_sync(
+        let mut outcome = tree.terminate_tree_sync(
             root_exited_early,
             Duration::from_millis(200),
             Duration::from_millis(500),
@@ -1562,8 +1655,8 @@ fn run_std_command_with_timeout(
         );
         if exit_status.is_none() {
             let _ = child.kill();
-            reap_child_bounded(&mut child, &mut exit_status, Duration::from_millis(200));
         }
+        reap_supervised_child_bounded(&mut child, &mut exit_status, Duration::from_millis(200));
 
         let drain_budget = if outcome.is_confirmed_exited() {
             Duration::from_millis(150)
@@ -1571,8 +1664,50 @@ fn run_std_command_with_timeout(
             Duration::from_millis(30)
         };
         if let Some(ref c) = stderr_collector {
-            stderr = wait_stream_until_deadline(c, Instant::now() + drain_budget).1;
+            let (_, bytes, read_err) = wait_stream_until_deadline(c, Instant::now() + drain_budget);
+            stderr = bytes;
+            if stderr_read_err.is_none() {
+                stderr_read_err = read_err;
+            }
         }
+        if stdout_read_err.is_none() {
+            stdout_read_err = stdout_collector
+                .as_ref()
+                .and_then(|c| wait_stream_until_deadline(c, Instant::now()).2);
+        }
+
+        let pipe_failed = tree.pipe_eof_monitor().has_read_failure();
+        if pipe_failed || stdout_read_err.is_some() || stderr_read_err.is_some() {
+            let mut details = Vec::new();
+            if let Some(err) = stdout_read_err {
+                details.push(format!("stdout: {err}"));
+            }
+            if let Some(err) = stderr_read_err {
+                details.push(format!("stderr: {err}"));
+            }
+            if details.is_empty() {
+                details.push("pipe read failure prevented verifying pipe EOF".to_string());
+            }
+            let read_detail = details.join("; ");
+            outcome = match outcome {
+                platform::TerminationOutcome::ConfirmedExited => {
+                    platform::TerminationOutcome::ExitUnconfirmed(format!(
+                        "pipe read failure prevented verifying pipe EOF ({read_detail})"
+                    ))
+                }
+                platform::TerminationOutcome::ExitUnconfirmed(detail) => {
+                    platform::TerminationOutcome::ExitUnconfirmed(format!(
+                        "{detail}; pipe read error: {read_detail}"
+                    ))
+                }
+                platform::TerminationOutcome::TerminationFailed(detail) => {
+                    platform::TerminationOutcome::TerminationFailed(format!(
+                        "{detail}; pipe read error: {read_detail}"
+                    ))
+                }
+            };
+        }
+
         return Err(build_unified_timeout_error(
             context,
             timeout,
@@ -1582,15 +1717,42 @@ fn run_std_command_with_timeout(
         ));
     }
 
-    if let Some(err_msg) = stdout_read_err {
-        return Err(AppError::io_error(format!(
-            "Failed reading {context} stdout: {err_msg}"
-        )));
-    }
-    if let Some(err_msg) = stderr_read_err {
-        return Err(AppError::io_error(format!(
-            "Failed reading {context} stderr: {err_msg}"
-        )));
+    if stdout_read_err.is_some()
+        || stderr_read_err.is_some()
+        || tree.pipe_eof_monitor().has_read_failure()
+    {
+        let root_exited_early = exit_status.is_some();
+        let cleanup_outcome = tree.terminate_tree_sync(
+            root_exited_early,
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+            || {
+                if exit_status.is_none() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exit_status = Some(status);
+                    }
+                }
+            },
+        );
+        if exit_status.is_none() {
+            let _ = child.kill();
+        }
+        reap_supervised_child_bounded(&mut child, &mut exit_status, Duration::from_millis(200));
+
+        let mut msg = match (stdout_read_err, stderr_read_err) {
+            (Some(out_err), Some(err_err)) => {
+                format!("Failed reading {context} stdout ({out_err}) and stderr ({err_err})")
+            }
+            (Some(out_err), None) => format!("Failed reading {context} stdout: {out_err}"),
+            (None, Some(err_err)) => format!("Failed reading {context} stderr: {err_err}"),
+            (None, None) => {
+                format!("Failed reading {context} output pipe before observing EOF")
+            }
+        };
+        if !cleanup_outcome.is_confirmed_exited() {
+            msg.push_str(&format!("; process-tree cleanup: {cleanup_outcome:?}"));
+        }
+        return Err(AppError::io_error(msg));
     }
 
     let status = exit_status.ok_or_else(|| {
@@ -1608,7 +1770,7 @@ fn run_readonly_porcelain_status(
     worktree_root: &Path,
     env_state: &EnvFixState,
 ) -> Result<PorcelainStatusSummary, AppError> {
-    let mut cmd = build_isolated_readonly_git_command(
+    let cmd = build_isolated_readonly_git_command(
         worktree_root,
         env_state,
         &[
@@ -1622,7 +1784,7 @@ fn run_readonly_porcelain_status(
         ],
     );
     let output = run_std_command_with_timeout(
-        &mut cmd,
+        cmd,
         GIT_READONLY_PROBE_TIMEOUT,
         &format!("git status in {}", worktree_root.display()),
     )?;
@@ -1700,25 +1862,1532 @@ pub(crate) fn parse_porcelain_z(stdout: &[u8]) -> Result<PorcelainStatusSummary,
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+
     use super::*;
     use crate::ipc::AppErrorCode;
 
-    fn is_git_init_args(args: &[&str]) -> bool {
-        let mut iter = args.iter().copied();
-        while let Some(arg) = iter.next() {
-            if matches!(
-                arg,
-                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-            ) {
-                let _ = iter.next();
+    const MAX_SYMLINK_DEPTH: usize = 32;
+
+    struct ParsedGitInvocation<'a> {
+        effective_cwd: PathBuf,
+        explicit_git_dir: Option<OsString>,
+        explicit_work_tree: Option<OsString>,
+        subcommand: Option<&'a [u8]>,
+        init_target_dir: Option<PathBuf>,
+        init_separate_git_dir: Option<PathBuf>,
+    }
+
+    /// 将长选项参数拆分为 `(不含 `--` 的选项名, 可选 `=val` 切片)`；非长选项或裸 `--` 返回 `None`
+    fn split_long_option(arg: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+        let rest = arg.strip_prefix(b"--")?;
+        if rest.is_empty() {
+            return None;
+        }
+        match rest.iter().position(|&b| b == b'=') {
+            Some(pos) => Some((&rest[..pos], Some(&rest[pos + 1..]))),
+            None => Some((rest, None)),
+        }
+    }
+
+    /// 判断长选项名 `opt_name` 是否为 `full_name` 且至少包含最短唯一前缀 `min_prefix` 的合法缩写
+    fn matches_long_opt_prefix(opt_name: &[u8], full_name: &[u8], min_prefix: &[u8]) -> bool {
+        opt_name.len() >= min_prefix.len()
+            && opt_name.len() <= full_name.len()
+            && full_name.starts_with(opt_name)
+    }
+
+    fn resolve_and_verify_path_within_root(
+        canonical_root: &Path,
+        base_dir: &Path,
+        target: &Path,
+        reject_leaf_symlink: bool,
+    ) -> Result<PathBuf, String> {
+        if target.as_os_str().is_empty() {
+            return Err("empty path is not allowed".to_string());
+        }
+        let canonical_base = fs::canonicalize(base_dir).map_err(|err| {
+            format!(
+                "failed to canonicalize base directory {}: {err}",
+                base_dir.display()
+            )
+        })?;
+        if !canonical_base.starts_with(canonical_root) {
+            return Err(format!(
+                "base directory {} escaped root {}",
+                canonical_base.display(),
+                canonical_root.display()
+            ));
+        }
+        resolve_components_with_depth(
+            canonical_root,
+            &canonical_base,
+            target,
+            reject_leaf_symlink,
+            !target.is_absolute(),
+            true,
+            MAX_SYMLINK_DEPTH,
+        )
+    }
+
+    fn resolve_components_with_depth(
+        canonical_root: &Path,
+        base_dir: &Path,
+        target: &Path,
+        reject_leaf_symlink: bool,
+        enforce_root_immediately: bool,
+        enforce_final_root: bool,
+        depth_left: usize,
+    ) -> Result<PathBuf, String> {
+        if depth_left == 0 {
+            return Err(format!(
+                "symlink resolution depth exceeded {MAX_SYMLINK_DEPTH} at {}",
+                target.display()
+            ));
+        }
+        let is_abs = target.is_absolute();
+        let mut cur = if is_abs {
+            PathBuf::new()
+        } else {
+            base_dir.to_path_buf()
+        };
+        let mut entered_root = if is_abs {
+            false
+        } else {
+            enforce_root_immediately
+        };
+
+        let comps: Vec<Component<'_>> = target.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            let is_leaf = comps[idx + 1..]
+                .iter()
+                .all(|next| matches!(next, Component::CurDir));
+            match comp {
+                Component::Prefix(p) => {
+                    if !is_abs {
+                        return Err(format!(
+                            "unexpected path prefix in relative path {}",
+                            target.display()
+                        ));
+                    }
+                    cur.push(p.as_os_str());
+                }
+                Component::RootDir => {
+                    if !is_abs {
+                        return Err(format!(
+                            "unexpected root dir in relative path {}",
+                            target.display()
+                        ));
+                    }
+                    cur.push(comp.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !cur.pop() {
+                        return Err(format!(
+                            "path {} escaped filesystem root via '..'",
+                            target.display()
+                        ));
+                    }
+                    if entered_root && !cur.starts_with(canonical_root) {
+                        return Err(format!(
+                            "path {} escaped root {} via '..'",
+                            target.display(),
+                            canonical_root.display()
+                        ));
+                    }
+                }
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            if reject_leaf_symlink && is_leaf {
+                                return Err(format!(
+                                    "symlink leaf {} is not allowed",
+                                    cur.display()
+                                ));
+                            }
+                            let link_target = fs::read_link(&cur).map_err(|err| {
+                                format!("failed to read symlink {}: {err}", cur.display())
+                            })?;
+                            let link_parent = cur.parent().ok_or_else(|| {
+                                format!("symlink {} has no parent directory", cur.display())
+                            })?;
+                            cur = resolve_components_with_depth(
+                                canonical_root,
+                                link_parent,
+                                &link_target,
+                                false,
+                                entered_root,
+                                entered_root,
+                                depth_left - 1,
+                            )?;
+                            if entered_root && !cur.starts_with(canonical_root) {
+                                return Err(format!(
+                                    "symlink target {} escaped root {}",
+                                    cur.display(),
+                                    canonical_root.display()
+                                ));
+                            }
+                        }
+                        Ok(_) => {
+                            let canon = fs::canonicalize(&cur).map_err(|err| {
+                                format!("failed to canonicalize {}: {err}", cur.display())
+                            })?;
+                            if entered_root && !canon.starts_with(canonical_root) {
+                                return Err(format!(
+                                    "resolved path {} escaped root {}",
+                                    canon.display(),
+                                    canonical_root.display()
+                                ));
+                            }
+                            cur = canon;
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            if entered_root && !cur.starts_with(canonical_root) {
+                                return Err(format!(
+                                    "path {} escaped root {}",
+                                    cur.display(),
+                                    canonical_root.display()
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            return Err(format!("failed to inspect path {}: {err}", cur.display()));
+                        }
+                    }
+                    if !entered_root && cur.starts_with(canonical_root) {
+                        entered_root = true;
+                    }
+                }
+            }
+        }
+
+        if enforce_final_root && !cur.starts_with(canonical_root) {
+            return Err(format!(
+                "resolved path {} escaped root {}",
+                cur.display(),
+                canonical_root.display()
+            ));
+        }
+        Ok(cur)
+    }
+
+    fn validate_flag_path_within_root(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        raw_path_bytes: &[u8],
+        flag_name: &str,
+        reject_leaf_symlink: bool,
+    ) -> Result<PathBuf, String> {
+        let raw_path = platform::path_buf_from_raw_bytes(raw_path_bytes)
+            .map_err(|err| format!("invalid path bytes in git flag {flag_name}: {err}"))?;
+        resolve_and_verify_path_within_root(
+            canonical_root,
+            effective_cwd,
+            &raw_path,
+            reject_leaf_symlink,
+        )
+        .map_err(|err| format!("git flag {flag_name} rejected: {err}"))
+    }
+
+    fn os_string_from_raw_bytes(bytes: &[u8]) -> Result<OsString, String> {
+        platform::path_buf_from_raw_bytes(bytes).map(PathBuf::into_os_string)
+    }
+
+    fn is_protected_git_config_key(key_lower: &str) -> bool {
+        matches!(
+            key_lower,
+            "format.outputdirectory"
+                | "core.worktree"
+                | "core.gitdir"
+                | "core.hookspath"
+                | "init.templatedir"
+                | "core.fsmonitor"
+                | "core.sshcommand"
+                | "core.excludesfile"
+                | "core.attributesfile"
+                | "include.path"
+        ) || key_lower.starts_with("includeif.")
+    }
+
+    fn is_unconditionally_forbidden_git_config_key(key_lower: &str) -> bool {
+        matches!(key_lower, "core.fsmonitor" | "core.sshcommand")
+            || key_lower.starts_with("includeif.")
+    }
+
+    fn validate_config_path_value(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        val_bytes: &[u8],
+        key_lower: &str,
+    ) -> Result<(), String> {
+        if val_bytes.starts_with(b"~") || val_bytes.starts_with(b"%(") {
+            return Err(format!(
+                "git config {key_lower} home/prefix path interpolation is not allowed"
+            ));
+        }
+        let reject_leaf_symlink = key_lower == "format.outputdirectory";
+        validate_flag_path_within_root(
+            canonical_root,
+            effective_cwd,
+            val_bytes,
+            &format!("config {key_lower}"),
+            reject_leaf_symlink,
+        )?;
+        Ok(())
+    }
+
+    fn validate_config_override(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        raw_bytes: &[u8],
+        is_env: bool,
+    ) -> Result<(), String> {
+        let (key_bytes, val_opt) = match raw_bytes.iter().position(|&b| b == b'=') {
+            Some(pos) => (&raw_bytes[..pos], Some(&raw_bytes[pos + 1..])),
+            None => (raw_bytes, None),
+        };
+        let key_str = std::str::from_utf8(key_bytes)
+            .map_err(|_| "git config key is not valid UTF-8".to_string())?;
+        let key_lower = key_str.trim().to_ascii_lowercase();
+        if !is_protected_git_config_key(&key_lower) {
+            return Ok(());
+        }
+        if is_env {
+            return Err(format!(
+                "git --config-env for protected config key {key_lower} is forbidden"
+            ));
+        }
+        if is_unconditionally_forbidden_git_config_key(&key_lower) {
+            return Err(format!(
+                "git -c for forbidden config key {key_lower} is not allowed"
+            ));
+        }
+        let Some(val_bytes) = val_opt else {
+            return Err(format!(
+                "protected git config key {key_lower} requires '=' value"
+            ));
+        };
+        if !val_bytes.is_empty() {
+            validate_config_path_value(canonical_root, effective_cwd, val_bytes, &key_lower)?;
+        }
+        Ok(())
+    }
+
+    fn validate_git_args_within_root<'a>(
+        canonical_root: &Path,
+        dir: &Path,
+        args: &[&'a OsStr],
+    ) -> Result<ParsedGitInvocation<'a>, String> {
+        let mut effective_cwd = dir.to_path_buf();
+        let mut explicit_git_dirs: Vec<OsString> = Vec::new();
+        let mut explicit_work_trees: Vec<OsString> = Vec::new();
+        let mut explicit_exec_paths: Vec<OsString> = Vec::new();
+        let mut deferred_configs: Vec<(OsString, bool)> = Vec::new();
+        let mut subcommand: Option<&'a [u8]> = None;
+        let mut subcommand_args_start = args.len();
+
+        let mut i = 0usize;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if bytes == b"-C" {
+                let next = args
+                    .get(i + 1)
+                    .ok_or_else(|| "git -C flag requires path argument".to_string())?;
+                effective_cwd = validate_flag_path_within_root(
+                    canonical_root,
+                    &effective_cwd,
+                    next.as_encoded_bytes(),
+                    "-C",
+                    false,
+                )?;
+                i += 2;
                 continue;
             }
-            if arg.starts_with('-') {
+            if let Some(val) = bytes.strip_prefix(b"-C").filter(|v| !v.is_empty()) {
+                effective_cwd = validate_flag_path_within_root(
+                    canonical_root,
+                    &effective_cwd,
+                    val,
+                    "-C<dir>",
+                    false,
+                )?;
+                i += 1;
                 continue;
             }
-            return arg == "init";
+            if bytes == b"-c" {
+                let next = args
+                    .get(i + 1)
+                    .ok_or_else(|| "git -c flag requires key=value argument".to_string())?;
+                deferred_configs.push(((*next).to_os_string(), false));
+                i += 2;
+                continue;
+            }
+            if let Some(val) = bytes.strip_prefix(b"-c").filter(|v| !v.is_empty()) {
+                deferred_configs.push((os_string_from_raw_bytes(val)?, false));
+                i += 1;
+                continue;
+            }
+            if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                if matches_long_opt_prefix(opt_name, b"git-dir", b"gi") {
+                    if let Some(val) = val_opt {
+                        explicit_git_dirs.push(os_string_from_raw_bytes(val)?);
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git --git-dir flag requires path argument".to_string()
+                        })?;
+                        explicit_git_dirs.push((*next).to_os_string());
+                        i += 2;
+                    }
+                    continue;
+                }
+                if matches_long_opt_prefix(opt_name, b"work-tree", b"wo") {
+                    if let Some(val) = val_opt {
+                        explicit_work_trees.push(os_string_from_raw_bytes(val)?);
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git --work-tree flag requires path argument".to_string()
+                        })?;
+                        explicit_work_trees.push((*next).to_os_string());
+                        i += 2;
+                    }
+                    continue;
+                }
+                if matches_long_opt_prefix(opt_name, b"config-env", b"co") {
+                    if let Some(val) = val_opt {
+                        deferred_configs.push((os_string_from_raw_bytes(val)?, true));
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git --config-env flag requires name=var argument".to_string()
+                        })?;
+                        deferred_configs.push(((*next).to_os_string(), true));
+                        i += 2;
+                    }
+                    continue;
+                }
+                if matches_long_opt_prefix(opt_name, b"exec-path", b"ex") {
+                    if let Some(val) = val_opt.filter(|v| !v.is_empty()) {
+                        explicit_exec_paths.push(os_string_from_raw_bytes(val)?);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches_long_opt_prefix(opt_name, b"list-cmds", b"list") {
+                    i += 1;
+                    continue;
+                }
+                if val_opt.is_none()
+                    && (matches_long_opt_prefix(opt_name, b"namespace", b"na")
+                        || matches_long_opt_prefix(opt_name, b"super-prefix", b"su")
+                        || matches_long_opt_prefix(opt_name, b"attr-source", b"at"))
+                {
+                    i += if i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes.starts_with(b"-") {
+                i += 1;
+                continue;
+            }
+            subcommand = Some(bytes);
+            subcommand_args_start = i + 1;
+            break;
+        }
+
+        for gd in &explicit_git_dirs {
+            validate_flag_path_within_root(
+                canonical_root,
+                &effective_cwd,
+                gd.as_encoded_bytes(),
+                "--git-dir",
+                false,
+            )?;
+        }
+        for wt in &explicit_work_trees {
+            validate_flag_path_within_root(
+                canonical_root,
+                &effective_cwd,
+                wt.as_encoded_bytes(),
+                "--work-tree",
+                false,
+            )?;
+        }
+        for ep in &explicit_exec_paths {
+            validate_flag_path_within_root(
+                canonical_root,
+                &effective_cwd,
+                ep.as_encoded_bytes(),
+                "--exec-path",
+                false,
+            )?;
+        }
+        for (kv, is_env) in &deferred_configs {
+            validate_config_override(
+                canonical_root,
+                &effective_cwd,
+                kv.as_encoded_bytes(),
+                *is_env,
+            )?;
+        }
+
+        let (init_target_dir, init_separate_git_dir) = if let Some(subcmd) = subcommand {
+            validate_subcommand_args_within_root(
+                canonical_root,
+                &effective_cwd,
+                subcmd,
+                &args[subcommand_args_start..],
+            )?
+        } else {
+            (None, None)
+        };
+
+        Ok(ParsedGitInvocation {
+            effective_cwd,
+            explicit_git_dir: explicit_git_dirs.pop(),
+            explicit_work_tree: explicit_work_trees.pop(),
+            subcommand,
+            init_target_dir,
+            init_separate_git_dir,
+        })
+    }
+
+    fn validate_subcommand_args_within_root(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        subcommand: &[u8],
+        args: &[&OsStr],
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+        match subcommand {
+            b"init" => validate_init_args(canonical_root, effective_cwd, args),
+            b"config" => {
+                validate_config_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            b"clone" => {
+                validate_clone_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            b"worktree" => {
+                validate_worktree_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            b"archive" => {
+                validate_archive_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            b"bundle" => {
+                validate_bundle_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            b"format-patch" => {
+                validate_format_patch_args(canonical_root, effective_cwd, args)?;
+                Ok((None, None))
+            }
+            _ => Ok((None, None)),
+        }
+    }
+
+    fn validate_init_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+        let mut i = 0usize;
+        let mut init_target_dir: Option<PathBuf> = None;
+        let mut init_separate_git_dir: Option<PathBuf> = None;
+        let mut after_double_dash = false;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if !after_double_dash {
+                if bytes == b"--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                    if matches_long_opt_prefix(opt_name, b"template", b"t") {
+                        if let Some(val) = val_opt {
+                            if !val.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    val,
+                                    "init --template=",
+                                    false,
+                                )?;
+                            }
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git init --template requires a path argument".to_string()
+                            })?;
+                            let next_bytes = next.as_encoded_bytes();
+                            if !next_bytes.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next_bytes,
+                                    "init --template",
+                                    false,
+                                )?;
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"separate-git-dir", b"se") {
+                        if let Some(val) = val_opt {
+                            let resolved = validate_flag_path_within_root(
+                                canonical_root,
+                                effective_cwd,
+                                val,
+                                "init --separate-git-dir=",
+                                true,
+                            )?;
+                            init_separate_git_dir = Some(resolved);
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git init --separate-git-dir requires a path argument".to_string()
+                            })?;
+                            let resolved = validate_flag_path_within_root(
+                                canonical_root,
+                                effective_cwd,
+                                next.as_encoded_bytes(),
+                                "init --separate-git-dir",
+                                true,
+                            )?;
+                            init_separate_git_dir = Some(resolved);
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"initial-branch", b"in")
+                        || matches_long_opt_prefix(opt_name, b"ref-format", b"re")
+                        || matches_long_opt_prefix(opt_name, b"object-format", b"ob")
+                    {
+                        if val_opt.is_some() {
+                            i += 1;
+                        } else {
+                            if i + 1 >= args.len() {
+                                return Err(format!(
+                                    "git init option {} requires a value argument",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"shared", b"sh")
+                        || (val_opt.is_none()
+                            && (matches_long_opt_prefix(opt_name, b"bare", b"ba")
+                                || matches_long_opt_prefix(opt_name, b"quiet", b"qu")))
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported git init option {} is rejected in test repo",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                }
+                if bytes == b"-b" {
+                    if i + 1 >= args.len() {
+                        return Err("git init -b requires a branch name argument".to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes.strip_prefix(b"-b").is_some_and(|v| !v.is_empty()) || bytes == b"-q" {
+                    i += 1;
+                    continue;
+                }
+                if bytes.starts_with(b"-") {
+                    return Err(format!(
+                        "unsupported git init short option {} is rejected in test repo",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                }
+            }
+            if init_target_dir.is_none() {
+                let resolved = validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    bytes,
+                    "init [directory]",
+                    false,
+                )?;
+                init_target_dir = Some(resolved);
+            }
+            i += 1;
+        }
+        Ok((init_target_dir, init_separate_git_dir))
+    }
+
+    fn validate_config_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        const SAFE_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"local",
+            b"get",
+            b"get-all",
+            b"get-regexp",
+            b"list",
+            b"unset",
+            b"unset-all",
+            b"add",
+            b"replace-all",
+            b"rename-section",
+            b"remove-section",
+            b"bool",
+            b"int",
+            b"bool-or-int",
+            b"bool-or-str",
+            b"path",
+            b"expiry-date",
+            b"null",
+            b"show-origin",
+            b"show-scope",
+            b"name-only",
+            b"fixed-value",
+            b"all",
+            b"includes",
+            b"no-includes",
+        ];
+        const SAFE_VALUE_LONG_OPTS: &[&[u8]] = &[b"type", b"default", b"value"];
+
+        let mut i = 0usize;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                if matches_long_opt_prefix(opt_name, b"global", b"gl") {
+                    return Err("git config --global is forbidden in test repo".to_string());
+                }
+                if matches_long_opt_prefix(opt_name, b"system", b"sy") {
+                    return Err("git config --system is forbidden in test repo".to_string());
+                }
+                if matches_long_opt_prefix(opt_name, b"worktree", b"wo") {
+                    return Err("git config --worktree is forbidden in test repo".to_string());
+                }
+                if matches_long_opt_prefix(opt_name, b"blob", b"bl") {
+                    return Err("git config --blob is forbidden in test repo".to_string());
+                }
+                if matches_long_opt_prefix(opt_name, b"file", b"fi") {
+                    if let Some(val) = val_opt {
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            val,
+                            "config --file=",
+                            true,
+                        )?;
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git config -f/--file requires a path argument".to_string()
+                        })?;
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            next.as_encoded_bytes(),
+                            "config --file",
+                            true,
+                        )?;
+                        i += 2;
+                    }
+                    continue;
+                }
+                if val_opt.is_none() && SAFE_BOOL_LONG_OPTS.contains(&opt_name) {
+                    i += 1;
+                    continue;
+                }
+                if SAFE_VALUE_LONG_OPTS.contains(&opt_name) {
+                    if val_opt.is_some() {
+                        i += 1;
+                    } else {
+                        if i + 1 >= args.len() {
+                            return Err(format!(
+                                "git config option {} requires a value argument",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                        i += 2;
+                    }
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported or abbreviated git config option {} is rejected in test repo",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            if bytes == b"-f" {
+                let next = args
+                    .get(i + 1)
+                    .ok_or_else(|| "git config -f/--file requires a path argument".to_string())?;
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    next.as_encoded_bytes(),
+                    "config -f",
+                    true,
+                )?;
+                i += 2;
+                continue;
+            }
+            if let Some(val) = bytes.strip_prefix(b"-f").filter(|v| !v.is_empty()) {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    val,
+                    "config -f<file>",
+                    true,
+                )?;
+                i += 1;
+                continue;
+            }
+            if bytes == b"-t" {
+                if i + 1 >= args.len() {
+                    return Err("git config -t requires a type argument".to_string());
+                }
+                i += 2;
+                continue;
+            }
+            if bytes.strip_prefix(b"-t").is_some_and(|v| !v.is_empty())
+                || bytes == b"-z"
+                || bytes == b"-l"
+            {
+                i += 1;
+                continue;
+            }
+            if bytes
+                .strip_prefix(b"-")
+                .is_some_and(|rest| rest.first().is_some_and(|b| !b.is_ascii_digit()))
+            {
+                return Err(format!(
+                    "unsupported git config short option {} is rejected in test repo",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn is_remote_git_url_bytes(bytes: &[u8]) -> bool {
+        if bytes.windows(3).any(|w| w == b"://") {
+            return true;
+        }
+        if let Some(colon_pos) = bytes.iter().position(|&b| b == b':') {
+            let before_colon = &bytes[..colon_pos];
+            let has_sep = before_colon.iter().any(|&b| b == b'/' || b == b'\\');
+            let is_win_drive = before_colon.len() == 1 && before_colon[0].is_ascii_alphabetic();
+            if !has_sep && !is_win_drive && !before_colon.is_empty() {
+                return true;
+            }
         }
         false
+    }
+
+    fn derive_clone_target_dir_bytes(repo_spec: &[u8]) -> Option<Vec<u8>> {
+        let mut trimmed = repo_spec;
+        while let Some(&last) = trimmed.last() {
+            if last == b'/' || last == b'\\' {
+                trimmed = &trimmed[..trimmed.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if trimmed.is_empty() {
+            return None;
+        }
+        let last_sep = trimmed
+            .iter()
+            .rposition(|&b| b == b'/' || b == b'\\' || b == b':');
+        let base = match last_sep {
+            Some(pos) => &trimmed[pos + 1..],
+            None => trimmed,
+        };
+        let stripped = match base.strip_suffix(b".git") {
+            Some(prefix) if !prefix.is_empty() => prefix,
+            _ => base,
+        };
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_vec())
+        }
+    }
+
+    fn validate_clone_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        let mut i = 0usize;
+        let mut positionals: Vec<&[u8]> = Vec::new();
+        let mut after_double_dash = false;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if !after_double_dash {
+                if bytes == b"--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                    if matches_long_opt_prefix(opt_name, b"template", b"te") {
+                        if let Some(val) = val_opt {
+                            if !val.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    val,
+                                    "clone --template=",
+                                    false,
+                                )?;
+                            }
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git clone --template requires a path argument".to_string()
+                            })?;
+                            let next_bytes = next.as_encoded_bytes();
+                            if !next_bytes.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next_bytes,
+                                    "clone --template",
+                                    false,
+                                )?;
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"separate-git-dir", b"sep") {
+                        if let Some(val) = val_opt {
+                            validate_flag_path_within_root(
+                                canonical_root,
+                                effective_cwd,
+                                val,
+                                "clone --separate-git-dir=",
+                                true,
+                            )?;
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git clone --separate-git-dir requires a path argument".to_string()
+                            })?;
+                            validate_flag_path_within_root(
+                                canonical_root,
+                                effective_cwd,
+                                next.as_encoded_bytes(),
+                                "clone --separate-git-dir",
+                                true,
+                            )?;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"reference-if-able", b"ref") {
+                        if let Some(val) = val_opt {
+                            if !is_remote_git_url_bytes(val) {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    val,
+                                    "clone --reference=",
+                                    false,
+                                )?;
+                            }
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git clone --reference requires a path argument".to_string()
+                            })?;
+                            let next_bytes = next.as_encoded_bytes();
+                            if !is_remote_git_url_bytes(next_bytes) {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next_bytes,
+                                    "clone --reference",
+                                    false,
+                                )?;
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if matches_long_opt_prefix(opt_name, b"config", b"co") {
+                        if let Some(val) = val_opt {
+                            validate_config_override(canonical_root, effective_cwd, val, false)?;
+                            i += 1;
+                        } else {
+                            let next = args.get(i + 1).ok_or_else(|| {
+                                "git clone -c/--config requires key=value".to_string()
+                            })?;
+                            validate_config_override(
+                                canonical_root,
+                                effective_cwd,
+                                next.as_encoded_bytes(),
+                                false,
+                            )?;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if val_opt.is_none()
+                        && matches!(
+                            opt_name,
+                            b"branch"
+                                | b"origin"
+                                | b"depth"
+                                | b"shallow-since"
+                                | b"shallow-exclude"
+                                | b"filter"
+                                | b"jobs"
+                                | b"upload-pack"
+                                | b"server-option"
+                                | b"bundle-uri"
+                        )
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if bytes == b"-c" {
+                    let next = args
+                        .get(i + 1)
+                        .ok_or_else(|| "git clone -c/--config requires key=value".to_string())?;
+                    validate_config_override(
+                        canonical_root,
+                        effective_cwd,
+                        next.as_encoded_bytes(),
+                        false,
+                    )?;
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = bytes.strip_prefix(b"-c").filter(|v| !v.is_empty()) {
+                    validate_config_override(canonical_root, effective_cwd, val, false)?;
+                    i += 1;
+                    continue;
+                }
+                if matches!(bytes, b"-b" | b"-o" | b"-j" | b"-u") {
+                    i += 2;
+                    continue;
+                }
+                if bytes.starts_with(b"-") {
+                    i += 1;
+                    continue;
+                }
+            }
+            positionals.push(bytes);
+            i += 1;
+        }
+
+        if let Some(&target_dir) = positionals.get(1) {
+            validate_flag_path_within_root(
+                canonical_root,
+                effective_cwd,
+                target_dir,
+                "clone <directory>",
+                true,
+            )?;
+        } else if let Some(&repo_spec) = positionals.first() {
+            if let Some(default_dir) = derive_clone_target_dir_bytes(repo_spec) {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    &default_dir,
+                    "clone <derived-directory>",
+                    true,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_worktree_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        let mut i = 0usize;
+        let mut action: Option<&[u8]> = None;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if !bytes.starts_with(b"-") {
+                action = Some(bytes);
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        let Some(action) = action else {
+            return Ok(());
+        };
+        let rest = &args[i..];
+        if action == b"add" {
+            let mut j = 0usize;
+            let mut after_double_dash = false;
+            while j < rest.len() {
+                let bytes = rest[j].as_encoded_bytes();
+                if !after_double_dash {
+                    if bytes == b"--" {
+                        after_double_dash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(bytes, b"-b" | b"-B" | b"--reason") {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes.starts_with(b"-") {
+                        // `--orphan`、`--detach`、`-f`/`--force` 等为无值布尔标志，绝不可跳过后续 `<path>` 参数
+                        j += 1;
+                        continue;
+                    }
+                }
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    bytes,
+                    "worktree add <path>",
+                    true,
+                )?;
+                break;
+            }
+        } else if action == b"move" {
+            let mut j = 0usize;
+            let mut after_double_dash = false;
+            let mut positionals: Vec<&[u8]> = Vec::new();
+            while j < rest.len() {
+                let bytes = rest[j].as_encoded_bytes();
+                if !after_double_dash {
+                    if bytes == b"--" {
+                        after_double_dash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if bytes == b"--reason" {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes.starts_with(b"-") {
+                        j += 1;
+                        continue;
+                    }
+                }
+                positionals.push(bytes);
+                j += 1;
+            }
+            if let Some(&wt) = positionals.first() {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    wt,
+                    "worktree move <worktree>",
+                    false,
+                )?;
+            }
+            if let Some(&new_path) = positionals.get(1) {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    new_path,
+                    "worktree move <new-path>",
+                    true,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_archive_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        let mut i = 0usize;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                if matches_long_opt_prefix(opt_name, b"output", b"o") {
+                    if let Some(val) = val_opt {
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            val,
+                            "archive --output=",
+                            true,
+                        )?;
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git archive -o/--output requires a path argument".to_string()
+                        })?;
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            next.as_encoded_bytes(),
+                            "archive --output",
+                            true,
+                        )?;
+                        i += 2;
+                    }
+                    continue;
+                }
+                if val_opt.is_none()
+                    && (matches_long_opt_prefix(opt_name, b"format", b"fo")
+                        || matches_long_opt_prefix(opt_name, b"prefix", b"pr")
+                        || matches_long_opt_prefix(opt_name, b"remote", b"re")
+                        || matches_long_opt_prefix(opt_name, b"exec", b"ex")
+                        || matches_long_opt_prefix(opt_name, b"add-file", b"add-f")
+                        || matches_long_opt_prefix(opt_name, b"add-virtual-file", b"add-v")
+                        || matches_long_opt_prefix(opt_name, b"mtime", b"mt"))
+                {
+                    i += if i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes == b"-o" {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    "git archive -o/--output requires a path argument".to_string()
+                })?;
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    next.as_encoded_bytes(),
+                    "archive -o",
+                    true,
+                )?;
+                i += 2;
+                continue;
+            }
+            if let Some(val) = bytes.strip_prefix(b"-o").filter(|v| !v.is_empty()) {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    val,
+                    "archive -o<file>",
+                    true,
+                )?;
+                i += 1;
+                continue;
+            }
+            if let Some((pos, rest)) = bytes
+                .strip_prefix(b"-")
+                .filter(|r| !r.is_empty())
+                .and_then(|r| r.iter().position(|&b| b == b'o').map(|p| (p, r)))
+            {
+                let prefix_flags = &rest[..pos];
+                if prefix_flags
+                    .iter()
+                    .all(|&b| matches!(b, b'v' | b'l' | b'0'..=b'9'))
+                {
+                    if pos + 1 < rest.len() {
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            &rest[pos + 1..],
+                            "archive -o<file>",
+                            true,
+                        )?;
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git archive -o/--output requires a path argument".to_string()
+                        })?;
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            next.as_encoded_bytes(),
+                            "archive --output",
+                            true,
+                        )?;
+                        i += 2;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn validate_bundle_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        let mut i = 0usize;
+        let mut action: Option<&[u8]> = None;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if !bytes.starts_with(b"-") {
+                action = Some(bytes);
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        if action == Some(b"create") {
+            let mut j = i;
+            let mut after_double_dash = false;
+            while j < args.len() {
+                let bytes = args[j].as_encoded_bytes();
+                if !after_double_dash {
+                    if bytes == b"--" {
+                        after_double_dash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if bytes == b"--version" {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes.starts_with(b"-") {
+                        j += 1;
+                        continue;
+                    }
+                }
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    bytes,
+                    "bundle create <file>",
+                    true,
+                )?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_format_patch_args(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        args: &[&OsStr],
+    ) -> Result<(), String> {
+        let mut i = 0usize;
+        while i < args.len() {
+            let bytes = args[i].as_encoded_bytes();
+            if bytes == b"--" {
+                break;
+            }
+            if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                if matches_long_opt_prefix(opt_name, b"output-directory", b"o") {
+                    if let Some(val) = val_opt {
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            val,
+                            "format-patch --output-directory=",
+                            true,
+                        )?;
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git format-patch -o/--output-directory requires a path argument"
+                                .to_string()
+                        })?;
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            next.as_encoded_bytes(),
+                            "format-patch --output-directory",
+                            true,
+                        )?;
+                        i += 2;
+                    }
+                    continue;
+                }
+                if val_opt.is_none()
+                    && (matches_long_opt_prefix(opt_name, b"subject-prefix", b"subj")
+                        || opt_name == b"to"
+                        || opt_name == b"cc"
+                        || matches_long_opt_prefix(opt_name, b"in-reply-to", b"in-")
+                        || matches_long_opt_prefix(opt_name, b"base", b"ba")
+                        || matches_long_opt_prefix(opt_name, b"reroll-count", b"rer")
+                        || matches_long_opt_prefix(opt_name, b"signature-file", b"signature-")
+                        || matches_long_opt_prefix(opt_name, b"add-header", b"add")
+                        || matches_long_opt_prefix(opt_name, b"start-number", b"start")
+                        || matches_long_opt_prefix(opt_name, b"filename-max-length", b"filen"))
+                {
+                    i += if i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes == b"-o" {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    "git format-patch -o/--output-directory requires a path argument".to_string()
+                })?;
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    next.as_encoded_bytes(),
+                    "format-patch -o",
+                    true,
+                )?;
+                i += 2;
+                continue;
+            }
+            if let Some(val) = bytes.strip_prefix(b"-o").filter(|v| !v.is_empty()) {
+                validate_flag_path_within_root(
+                    canonical_root,
+                    effective_cwd,
+                    val,
+                    "format-patch -o<dir>",
+                    true,
+                )?;
+                i += 1;
+                continue;
+            }
+            if bytes == b"-v" {
+                i += if i + 1 < args.len() { 2 } else { 1 };
+                continue;
+            }
+            if let Some((pos, rest)) = bytes
+                .strip_prefix(b"-")
+                .filter(|r| !r.is_empty())
+                .and_then(|r| r.iter().position(|&b| b == b'o').map(|p| (p, r)))
+            {
+                let prefix_flags = &rest[..pos];
+                if prefix_flags.iter().all(|&b| {
+                    matches!(
+                        b,
+                        b'k' | b's' | b'q' | b'n' | b'N' | b'p' | b'u' | b'w' | b'b'
+                    )
+                }) {
+                    if pos + 1 < rest.len() {
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            &rest[pos + 1..],
+                            "format-patch -o<dir>",
+                            true,
+                        )?;
+                        i += 1;
+                    } else {
+                        let next = args.get(i + 1).ok_or_else(|| {
+                            "git format-patch -o/--output-directory requires a path argument"
+                                .to_string()
+                        })?;
+                        validate_flag_path_within_root(
+                            canonical_root,
+                            effective_cwd,
+                            next.as_encoded_bytes(),
+                            "format-patch --output-directory",
+                            true,
+                        )?;
+                        i += 2;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if let Some(unc_rest) = bytes.strip_prefix(b"\\\\?\\UNC\\") {
+            let mut restored = Vec::with_capacity(2 + unc_rest.len());
+            restored.extend_from_slice(b"\\\\");
+            restored.extend_from_slice(unc_rest);
+            if let Ok(p) = platform::path_buf_from_raw_bytes(&restored) {
+                return p;
+            }
+        } else if let Some(p) = bytes
+            .strip_prefix(b"\\\\?\\")
+            .and_then(|stripped| platform::path_buf_from_raw_bytes(stripped).ok())
+        {
+            return p;
+        }
+        path.to_path_buf()
+    }
+
+    fn build_ceiling_directories_env(base_dir: &Path, canonical_root: &Path) -> Option<OsString> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for parent in [base_dir.parent(), canonical_root.parent()]
+            .into_iter()
+            .flatten()
+        {
+            let normalized = strip_windows_verbatim_prefix(parent);
+            if !dirs.contains(&normalized) {
+                dirs.push(normalized);
+            }
+            if !dirs.iter().any(|d| d == parent) {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        if dirs.is_empty() {
+            return None;
+        }
+        std::env::join_paths(dirs).ok()
+    }
+
+    fn verify_rev_parse_path_within_root(
+        canonical_root: &Path,
+        effective_cwd: &Path,
+        label: &str,
+        raw_bytes: &[u8],
+    ) -> Result<(), String> {
+        let raw_path = platform::path_buf_from_raw_bytes(raw_bytes)
+            .map_err(|err| format!("decode raw path bytes from git rev-parse {label}: {err}"))?;
+        let resolved = if raw_path.is_relative() {
+            effective_cwd.join(&raw_path)
+        } else {
+            raw_path
+        };
+        let canonical = fs::canonicalize(&resolved).map_err(|err| {
+            format!(
+                "failed to canonicalize {label} {}: {err}",
+                resolved.display()
+            )
+        })?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(format!(
+                "{label} {} escaped test base_dir {}",
+                canonical.display(),
+                canonical_root.display()
+            ));
+        }
+        Ok(())
     }
 
     struct TestRepoDir {
@@ -1746,89 +3415,309 @@ mod tests {
             self.base_dir.path()
         }
 
-        fn assert_repo_boundary(&self) {
-            let canonical_base =
-                fs::canonicalize(self.base_dir()).expect("canonicalize test base_dir");
-            let canonical_cwd = fs::canonicalize(&self.path).expect("canonicalize test repo cwd");
-            assert!(
-                canonical_cwd.starts_with(&canonical_base),
-                "Test cwd {} escaped base_dir {}",
-                canonical_cwd.display(),
-                canonical_base.display()
-            );
+        fn verify_rev_parse_within_root(
+            &self,
+            canonical_root: &Path,
+            effective_cwd: &Path,
+            explicit_git_dir: Option<&OsStr>,
+            explicit_work_tree: Option<&OsStr>,
+        ) -> Result<(), String> {
+            self.verify_rev_parse_within_root_with_ceiling(
+                canonical_root,
+                effective_cwd,
+                explicit_git_dir,
+                explicit_work_tree,
+                None,
+            )
+        }
 
-            let out = run_test_git(
-                &self.path,
+        fn verify_rev_parse_within_root_with_ceiling(
+            &self,
+            canonical_root: &Path,
+            effective_cwd: &Path,
+            explicit_git_dir: Option<&OsStr>,
+            explicit_work_tree: Option<&OsStr>,
+            ceiling_dirs: Option<&OsStr>,
+        ) -> Result<(), String> {
+            let mut base_flags: Vec<OsString> = vec![OsString::from("--no-optional-locks")];
+            if let Some(gd) = explicit_git_dir {
+                let mut flag = OsString::from("--git-dir=");
+                flag.push(gd);
+                base_flags.push(flag);
+            }
+            if let Some(wt) = explicit_work_tree {
+                let mut flag = OsString::from("--work-tree=");
+                flag.push(wt);
+                base_flags.push(flag);
+            }
+
+            let mut query_args = base_flags.clone();
+            query_args.push(OsString::from("rev-parse"));
+            query_args.push(OsString::from("--git-dir"));
+            query_args.push(OsString::from("--git-common-dir"));
+            query_args.push(OsString::from("--is-inside-work-tree"));
+            query_args.push(OsString::from("--is-bare-repository"));
+            let query_refs: Vec<&OsStr> = query_args.iter().map(OsString::as_os_str).collect();
+
+            let out = try_run_test_git_with_ceiling(
+                effective_cwd,
                 &self.empty_gitconfig,
-                &[
-                    "--no-optional-locks",
-                    "rev-parse",
-                    "--git-dir",
-                    "--git-common-dir",
-                    "--show-toplevel",
-                ],
-            );
-            assert!(
-                out.status.success(),
-                "assert_repo_boundary rev-parse failed in {}: {}",
-                self.path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
+                &query_refs,
+                ceiling_dirs,
+            )?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git rev-parse failed in {}: {}",
+                    effective_cwd.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+
             let lines: Vec<&[u8]> = out
                 .stdout
                 .split(|&b| b == b'\n')
                 .map(|line| trim_ascii_bytes(line.strip_suffix(b"\r").unwrap_or(line)))
                 .filter(|line| !line.is_empty())
                 .collect();
-            assert_eq!(
-                lines.len(),
-                3,
-                "Expected 3 rev-parse paths in assert_repo_boundary, got {}",
-                lines.len()
-            );
-            for (label, raw_bytes) in [
-                ("git-dir", lines[0]),
-                ("git-common-dir", lines[1]),
-                ("show-toplevel", lines[2]),
-            ] {
-                let parsed_path = platform::path_buf_from_raw_bytes(raw_bytes)
-                    .expect("decode rev-parse path bytes");
-                let resolved_path = if parsed_path.is_absolute() {
-                    parsed_path
-                } else {
-                    self.path.join(parsed_path)
-                };
-                let canonical = fs::canonicalize(&resolved_path).unwrap_or_else(|err| {
-                    panic!(
-                        "canonicalize {label} ({}) failed: {err}",
-                        resolved_path.display()
+            if lines.len() != 4 {
+                return Err(format!(
+                    "unexpected rev-parse output line count {} in {}",
+                    lines.len(),
+                    effective_cwd.display()
+                ));
+            }
+
+            for (label, raw_bytes) in [("--git-dir", lines[0]), ("--git-common-dir", lines[1])] {
+                verify_rev_parse_path_within_root(canonical_root, effective_cwd, label, raw_bytes)?;
+            }
+
+            let inside_work_tree = match lines[2] {
+                b"true" => true,
+                b"false" => false,
+                other => {
+                    return Err(format!(
+                        "unexpected --is-inside-work-tree value '{}' in {}",
+                        String::from_utf8_lossy(other),
+                        effective_cwd.display()
+                    ));
+                }
+            };
+            let is_bare = match lines[3] {
+                b"true" => true,
+                b"false" => false,
+                other => {
+                    return Err(format!(
+                        "unexpected --is-bare-repository value '{}' in {}",
+                        String::from_utf8_lossy(other),
+                        effective_cwd.display()
+                    ));
+                }
+            };
+
+            if !inside_work_tree {
+                if !is_bare {
+                    return Err(format!(
+                        "non-bare repository command outside work tree in {} is rejected (--is-inside-work-tree=false, --is-bare-repository=false)",
+                        effective_cwd.display()
+                    ));
+                }
+                return Ok(());
+            }
+
+            let mut top_args = base_flags;
+            top_args.push(OsString::from("rev-parse"));
+            top_args.push(OsString::from("--show-toplevel"));
+            let top_refs: Vec<&OsStr> = top_args.iter().map(OsString::as_os_str).collect();
+            let top_out = try_run_test_git_with_ceiling(
+                effective_cwd,
+                &self.empty_gitconfig,
+                &top_refs,
+                ceiling_dirs,
+            )?;
+            if !top_out.status.success() {
+                return Err(format!(
+                    "git rev-parse --show-toplevel failed in {}: {}",
+                    effective_cwd.display(),
+                    String::from_utf8_lossy(&top_out.stderr).trim()
+                ));
+            }
+            let trimmed = trim_ascii_bytes(&top_out.stdout);
+            verify_rev_parse_path_within_root(
+                canonical_root,
+                effective_cwd,
+                "--show-toplevel",
+                trimmed,
+            )?;
+
+            Ok(())
+        }
+
+        /// 校验 `git init` 目标目录：若目标及其至夹具根方向已存在 `.git`、裸仓标记、显式 `--git-dir`
+        /// 或在夹具边界内 `rev-parse` 探测到已有仓库，强制核验三项仓界，阻止重新初始化外部仓库
+        fn verify_init_target_within_root(
+            &self,
+            canonical_root: &Path,
+            parsed: &ParsedGitInvocation<'_>,
+        ) -> Result<(), String> {
+            let target_dir = parsed
+                .init_target_dir
+                .as_deref()
+                .unwrap_or(&parsed.effective_cwd);
+            let mut must_verify_existing = false;
+
+            let mut walk = Some(target_dir);
+            while let Some(dir) = walk {
+                if !dir.starts_with(canonical_root) {
+                    break;
+                }
+                let dot_git = dir.join(".git");
+                if fs::symlink_metadata(&dot_git).is_ok() {
+                    resolve_and_verify_path_within_root(
+                        canonical_root,
+                        dir,
+                        Path::new(".git"),
+                        false,
                     )
-                });
-                assert!(
-                    canonical.starts_with(&canonical_base),
-                    "Test {label} {} escaped base_dir {}",
-                    canonical.display(),
-                    canonical_base.display()
+                    .map_err(|err| format!("existing .git under init target rejected: {err}"))?;
+                    must_verify_existing = true;
+                }
+                if dir == canonical_root {
+                    break;
+                }
+                walk = dir.parent();
+            }
+
+            if fs::symlink_metadata(target_dir.join("HEAD")).is_ok() {
+                must_verify_existing = true;
+            }
+
+            if let Some(ref gd) = parsed.explicit_git_dir {
+                let resolved_gd = resolve_and_verify_path_within_root(
+                    canonical_root,
+                    &parsed.effective_cwd,
+                    Path::new(gd),
+                    false,
+                )?;
+                if fs::symlink_metadata(&resolved_gd).is_ok_and(|meta| {
+                    !meta.is_dir() || fs::symlink_metadata(resolved_gd.join("HEAD")).is_ok()
+                }) {
+                    must_verify_existing = true;
+                }
+            }
+
+            let mut probe_cwd: &Path = &parsed.effective_cwd;
+            let mut cursor = Some(target_dir);
+            while let Some(dir) = cursor {
+                if !dir.starts_with(canonical_root) {
+                    break;
+                }
+                if dir.is_dir() {
+                    probe_cwd = dir;
+                    break;
+                }
+                if dir == canonical_root {
+                    break;
+                }
+                cursor = dir.parent();
+            }
+
+            let ceiling = build_ceiling_directories_env(self.base_dir(), canonical_root);
+
+            if let Some(sep_dir) = parsed.init_separate_git_dir.as_deref().filter(|sep_dir| {
+                fs::symlink_metadata(sep_dir).is_ok_and(|meta| {
+                    !meta.is_dir()
+                        || fs::symlink_metadata(sep_dir.join("HEAD")).is_ok()
+                        || fs::symlink_metadata(sep_dir.join("commondir")).is_ok()
+                })
+            }) {
+                let sep_clean = strip_windows_verbatim_prefix(sep_dir);
+                self.verify_rev_parse_within_root_with_ceiling(
+                    canonical_root,
+                    probe_cwd,
+                    Some(sep_clean.as_os_str()),
+                    parsed.explicit_work_tree.as_deref(),
+                    ceiling.as_deref(),
+                )?;
+            }
+
+            if must_verify_existing {
+                return self.verify_rev_parse_within_root_with_ceiling(
+                    canonical_root,
+                    probe_cwd,
+                    parsed.explicit_git_dir.as_deref(),
+                    parsed.explicit_work_tree.as_deref(),
+                    ceiling.as_deref(),
                 );
             }
+
+            let mut probe_args: Vec<OsString> = vec![OsString::from("--no-optional-locks")];
+            if let Some(ref gd) = parsed.explicit_git_dir {
+                let mut flag = OsString::from("--git-dir=");
+                flag.push(gd);
+                probe_args.push(flag);
+            }
+            if let Some(ref wt) = parsed.explicit_work_tree {
+                let mut flag = OsString::from("--work-tree=");
+                flag.push(wt);
+                probe_args.push(flag);
+            }
+            probe_args.push(OsString::from("rev-parse"));
+            probe_args.push(OsString::from("--git-dir"));
+            let probe_refs: Vec<&OsStr> = probe_args.iter().map(OsString::as_os_str).collect();
+            let probe_out = try_run_test_git_with_ceiling(
+                probe_cwd,
+                &self.empty_gitconfig,
+                &probe_refs,
+                ceiling.as_deref(),
+            )?;
+            if probe_out.status.success() {
+                self.verify_rev_parse_within_root_with_ceiling(
+                    canonical_root,
+                    probe_cwd,
+                    parsed.explicit_git_dir.as_deref(),
+                    parsed.explicit_work_tree.as_deref(),
+                    ceiling.as_deref(),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn try_git(&self, args: &[&str]) -> Result<std::process::Output, String> {
+            let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
+            let canonical_root = fs::canonicalize(self.base_dir()).map_err(|err| {
+                format!(
+                    "canonicalize test base_dir {}: {err}",
+                    self.base_dir().display()
+                )
+            })?;
+            let canonical_cwd = fs::canonicalize(&self.path).map_err(|err| {
+                format!("canonicalize test repo cwd {}: {err}", self.path.display())
+            })?;
+            if !canonical_cwd.starts_with(&canonical_root) {
+                return Err(format!(
+                    "Test cwd {} escaped base_dir {}",
+                    canonical_cwd.display(),
+                    canonical_root.display()
+                ));
+            }
+
+            let parsed = validate_git_args_within_root(&canonical_root, &canonical_cwd, &os_args)?;
+            if parsed.subcommand == Some(b"init") {
+                self.verify_init_target_within_root(&canonical_root, &parsed)?;
+            } else if parsed.subcommand != Some(b"clone") {
+                self.verify_rev_parse_within_root(
+                    &canonical_root,
+                    &parsed.effective_cwd,
+                    parsed.explicit_git_dir.as_deref(),
+                    parsed.explicit_work_tree.as_deref(),
+                )?;
+            }
+
+            try_run_test_git(&self.path, &self.empty_gitconfig, &os_args)
         }
 
         fn git(&self, args: &[&str]) -> std::process::Output {
-            if is_git_init_args(args) {
-                let canonical_base =
-                    fs::canonicalize(self.base_dir()).expect("canonicalize test base_dir");
-                let canonical_cwd =
-                    fs::canonicalize(&self.path).expect("canonicalize test repo cwd");
-                assert!(
-                    canonical_cwd.starts_with(&canonical_base),
-                    "Test init cwd {} escaped base_dir {}",
-                    canonical_cwd.display(),
-                    canonical_base.display()
-                );
-            } else {
-                self.assert_repo_boundary();
-            }
-            run_test_git(&self.path, &self.empty_gitconfig, args)
+            self.try_git(args).unwrap_or_else(|err| panic!("{err}"))
         }
 
         fn git_ok(&self, args: &[&str]) {
@@ -1842,41 +3731,148 @@ mod tests {
             );
         }
 
-        fn write_file(&self, rel: &str, content: &str) {
-            self.assert_repo_boundary();
-            let rel_path = Path::new(rel);
-            assert!(
-                !rel_path.is_absolute()
-                    && !rel_path
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir)),
-                "write_file path must stay relative inside repo: {rel}"
-            );
-            let target = self.path.join(rel_path);
-            let canonical_base =
-                fs::canonicalize(self.base_dir()).expect("canonicalize test base_dir");
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).expect("create parent dir");
-                let canonical_parent =
-                    fs::canonicalize(parent).expect("canonicalize test file parent");
-                assert!(
-                    canonical_parent.starts_with(&canonical_base),
-                    "write_file parent {} escaped base_dir {}",
-                    canonical_parent.display(),
-                    canonical_base.display()
-                );
+        fn try_write_file(&self, rel: &str, content: &str) -> Result<(), String> {
+            if rel.is_empty() {
+                return Err("write_file path cannot be empty".to_string());
             }
-            fs::write(&target, content).expect("write test file");
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute() {
+                return Err(format!("write_file requires relative path, got {rel}"));
+            }
+
+            let mut segments: Vec<&OsStr> = Vec::new();
+            for comp in rel_path.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => segments.push(seg),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(format!(
+                            "write_file refuses invalid path component in {rel}"
+                        ));
+                    }
+                }
+            }
+            if segments.is_empty() {
+                return Err(format!("write_file requires a file path, got {rel}"));
+            }
+
+            let canonical_base = fs::canonicalize(self.base_dir()).map_err(|err| {
+                format!(
+                    "canonicalize test base_dir {}: {err}",
+                    self.base_dir().display()
+                )
+            })?;
+            let canonical_repo = fs::canonicalize(&self.path)
+                .map_err(|err| format!("canonicalize test repo {}: {err}", self.path.display()))?;
+            if !canonical_repo.starts_with(&canonical_base) {
+                return Err(format!(
+                    "test repo {} escaped base_dir {}",
+                    canonical_repo.display(),
+                    canonical_base.display()
+                ));
+            }
+
+            let mut cur = canonical_repo.clone();
+            for &seg in &segments[..segments.len() - 1] {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "write_file refuses symlink directory {}",
+                                cur.display()
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "write_file expected directory at {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        fs::create_dir(&cur).map_err(|create_err| {
+                            format!("create directory {}: {create_err}", cur.display())
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(format!("inspect directory {}: {err}", cur.display()));
+                    }
+                }
+            }
+
+            let canonical_parent = fs::canonicalize(&cur)
+                .map_err(|err| format!("canonicalize test file parent {}: {err}", cur.display()))?;
+            if !canonical_parent.starts_with(&canonical_repo) {
+                return Err(format!(
+                    "write_file parent {} escaped repo {}",
+                    canonical_parent.display(),
+                    canonical_repo.display()
+                ));
+            }
+
+            let target = cur.join(segments[segments.len() - 1]);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "write_file refuses leaf symlink {}",
+                            target.display()
+                        ));
+                    }
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "write_file target {} is not a regular file",
+                            target.display()
+                        ));
+                    }
+                    let canonical_target = fs::canonicalize(&target).map_err(|err| {
+                        format!("canonicalize test target {}: {err}", target.display())
+                    })?;
+                    if !canonical_target.starts_with(&canonical_repo) {
+                        return Err(format!(
+                            "write_file target {} escaped repo {}",
+                            canonical_target.display(),
+                            canonical_repo.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("inspect target {}: {err}", target.display()));
+                }
+            }
+
+            fs::write(&target, content)
+                .map_err(|err| format!("write test file {}: {err}", target.display()))
+        }
+
+        fn write_file(&self, rel: &str, content: &str) {
+            self.try_write_file(rel, content)
+                .unwrap_or_else(|err| panic!("{err}"));
         }
     }
 
-    fn run_test_git(cwd: &Path, empty_gitconfig: &Path, args: &[&str]) -> std::process::Output {
+    fn try_run_test_git(
+        cwd: &Path,
+        empty_gitconfig: &Path,
+        args: &[&OsStr],
+    ) -> Result<std::process::Output, String> {
+        try_run_test_git_with_ceiling(cwd, empty_gitconfig, args, None)
+    }
+
+    fn try_run_test_git_with_ceiling(
+        cwd: &Path,
+        empty_gitconfig: &Path,
+        args: &[&OsStr],
+        ceiling_dirs: Option<&OsStr>,
+    ) -> Result<std::process::Output, String> {
         let env_state = EnvFixState::shared();
         let git_program = env_state.resolve_git_program_os(None);
         let policy_spec = platform::build_git_command_spec(
             platform::current_platform(),
             None,
-            args,
+            &[],
             None,
             AuthMode::BackgroundNonInteractive,
             PathResolutionMode::BuiltinFastPaths,
@@ -1887,6 +3883,9 @@ mod tests {
         platform::strip_inherited_git_env(&mut cmd);
         platform::apply_platform_process_flags(&mut cmd, &policy_spec.policy);
         cmd.env("PATH", env_state.merged_path_env());
+        if let Some(ceiling) = ceiling_dirs {
+            cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+        }
         cmd.env("GIT_DEFAULT_HASH", "sha1");
         cmd.env("GIT_CONFIG_GLOBAL", empty_gitconfig);
         cmd.env("GIT_CONFIG_SYSTEM", empty_gitconfig);
@@ -1898,7 +3897,8 @@ mod tests {
         cmd.env("GIT_COMMITTER_EMAIL", "turret@example.com");
         cmd.env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z");
         cmd.env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
-        cmd.output().expect("spawn test git command")
+        cmd.output()
+            .map_err(|err| format!("spawn test git command in {}: {err}", cwd.display()))
     }
 
     fn init_real_repo(prefix: &str) -> TestRepoDir {
@@ -2942,7 +4942,7 @@ mod tests {
         platform::prepare_process_group(&mut cmd);
 
         let started = Instant::now();
-        let err = run_std_command_with_timeout(&mut cmd, Duration::from_millis(60), "sleep test")
+        let err = run_std_command_with_timeout(cmd, Duration::from_millis(60), "sleep test")
             .expect_err("timeout should trigger");
         assert_eq!(err.code, AppErrorCode::GitCliFailed);
         assert!(err.message.contains("timed out"));
@@ -2974,9 +4974,9 @@ mod tests {
             }
         };
         child_cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         let mut child = child_cmd.spawn().expect("spawn fallback kill test child");
         let pid = child.id();
         let mut calls = Vec::new();
@@ -3149,7 +5149,7 @@ mod tests {
         let pid_file = tmp.path().join("holder.pid");
         let pid_file_str = pid_file.to_string_lossy().into_owned();
 
-        let mut cmd = match platform::current_platform() {
+        let cmd = match platform::current_platform() {
             platform::PlatformTarget::MacOs | platform::PlatformTarget::Linux => {
                 let mut c = std::process::Command::new("/bin/sh");
                 c.args([
@@ -3172,7 +5172,7 @@ mod tests {
 
         let started = Instant::now();
         let err = run_std_command_with_timeout(
-            &mut cmd,
+            cmd,
             Duration::from_millis(150),
             "early exit stdout holder test",
         )
@@ -3198,5 +5198,519 @@ mod tests {
                 "descendant pid {descendant_pid} holding stdout open must be killed on timeout"
             );
         }
+    }
+
+    fn create_test_symlink(target: &Path, link: &Path) -> bool {
+        match platform::current_platform() {
+            platform::PlatformTarget::MacOs | platform::PlatformTarget::Linux => {
+                let status = std::process::Command::new("ln")
+                    .arg("-s")
+                    .arg(target)
+                    .arg(link)
+                    .status()
+                    .expect("run ln -s for symlink test");
+                assert!(status.success(), "ln -s failed for {}", link.display());
+                true
+            }
+            platform::PlatformTarget::Windows => {
+                let Ok(out) = std::process::Command::new("cmd.exe")
+                    .arg("/C")
+                    .arg("mklink")
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                else {
+                    return false;
+                };
+                out.status.success()
+            }
+        }
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_dash_c_escaping_into_external_repo() {
+        let sentinel = init_real_repo("sentinel_dash_c");
+        sentinel.write_file("sentinel.txt", "sentinel\n");
+        sentinel.git_ok(&["add", "sentinel.txt"]);
+        sentinel.git_ok(&["commit", "-m", "sentinel commit"]);
+
+        let repo = init_real_repo("dash_c_victim");
+        let child_dir = repo.path.join("child");
+        fs::create_dir(&child_dir).expect("create child dir");
+        let sentinel_git_dir = sentinel.path.join(".git");
+        fs::write(
+            child_dir.join(".git"),
+            format!("gitdir: {}\n", sentinel_git_dir.display()),
+        )
+        .expect("write external gitdir pointer inside child");
+
+        let err = repo
+            .try_git(&["-C", "child", "config", "--local", "test.marker", "1"])
+            .expect_err("-C child pointing to external repo must be rejected");
+        assert!(err.contains("escaped"), "unexpected error message: {err}");
+
+        let compact_err = repo
+            .try_git(&["-Cchild", "config", "--local", "test.marker", "1"])
+            .expect_err("-Cchild pointing to external repo must be rejected");
+        assert!(
+            compact_err.contains("escaped"),
+            "unexpected compact error message: {compact_err}"
+        );
+
+        let sentinel_marker = sentinel.git(&["config", "--local", "--get", "test.marker"]);
+        assert!(
+            !sentinel_marker.status.success(),
+            "sentinel repo config must remain untouched"
+        );
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_subcommand_and_config_boundary_bypass() {
+        let repo = init_real_repo("subcmd_boundary");
+        repo.write_file("base.txt", "base\n");
+        repo.git_ok(&["add", "base.txt"]);
+        repo.git_ok(&["commit", "-m", "base"]);
+
+        let external = platform::ExclusiveTempDir::new_or_panic("turret_10a2_ext_subcmd");
+        let ext_template = external.path().join("ext_template");
+        let ext_config = external.path().join("ext_config");
+        fs::write(&ext_config, "original\n").expect("write sentinel ext_config");
+        let ext_hooks = external.path().join("ext_hooks");
+        let ext_archive = external.path().join("ext.tar");
+        let ext_bundle = external.path().join("ext.bundle");
+        let ext_patches = external.path().join("ext_patches");
+        let ext_clone = external.path().join("ext_clone");
+        let ext_wt = external.path().join("ext_wt");
+
+        let ext_template_str = ext_template.to_string_lossy().into_owned();
+        let ext_config_str = ext_config.to_string_lossy().into_owned();
+        let ext_hooks_str = ext_hooks.to_string_lossy().into_owned();
+        let ext_archive_str = ext_archive.to_string_lossy().into_owned();
+        let ext_bundle_str = ext_bundle.to_string_lossy().into_owned();
+        let ext_patches_str = ext_patches.to_string_lossy().into_owned();
+        let ext_clone_str = ext_clone.to_string_lossy().into_owned();
+        let ext_wt_str = ext_wt.to_string_lossy().into_owned();
+
+        let r1 = repo.try_git(&["init", "--template=", &ext_template_str]);
+        assert!(r1.is_err());
+        assert!(!ext_template.exists());
+
+        let r2 = repo.try_git(&["init", "--template", &ext_template_str]);
+        assert!(r2.is_err());
+        assert!(!ext_template.exists());
+
+        let r3 = repo.try_git(&["config", "--file", &ext_config_str, "test.k", "v"]);
+        assert!(r3.is_err());
+        assert_eq!(
+            fs::read_to_string(&ext_config).expect("read sentinel ext_config"),
+            "original\n"
+        );
+
+        let r4 = repo.try_git(&["config", "--global", "test.k", "v"]);
+        assert!(r4.is_err());
+
+        let hooks_kv = format!("core.hooksPath={ext_hooks_str}");
+        let r5 = repo.try_git(&["-c", &hooks_kv, "status"]);
+        assert!(r5.is_err());
+
+        let r6 = repo.try_git(&["archive", "-o", &ext_archive_str, "HEAD"]);
+        assert!(r6.is_err());
+        assert!(!ext_archive.exists());
+
+        let r7 = repo.try_git(&["bundle", "create", &ext_bundle_str, "HEAD"]);
+        assert!(r7.is_err());
+        assert!(!ext_bundle.exists());
+
+        let r8 = repo.try_git(&["format-patch", "-1", "-o", &ext_patches_str]);
+        assert!(r8.is_err());
+        assert!(!ext_patches.exists());
+
+        let r9 = repo.try_git(&["clone", ".", &ext_clone_str]);
+        assert!(r9.is_err());
+        assert!(!ext_clone.exists());
+
+        let r10 = repo.try_git(&[
+            "worktree",
+            "add",
+            "--orphan",
+            "-b",
+            "orphan-wt",
+            &ext_wt_str,
+        ]);
+        assert!(r10.is_err());
+        assert!(!ext_wt.exists());
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_leaf_and_parent_symlink_writes() {
+        let repo = init_real_repo("symlink_write");
+        let external = platform::ExclusiveTempDir::new_or_panic("turret_10a2_ext_sym");
+        let ext_sentinel = external.path().join("sentinel.txt");
+        fs::write(&ext_sentinel, "do-not-modify\n").expect("write external sentinel file");
+        let ext_dangling = external.path().join("dangling_target.txt");
+
+        let leaf_link = repo.path.join("leaf_link.txt");
+        if create_test_symlink(&ext_sentinel, &leaf_link) {
+            let err = repo
+                .try_write_file("leaf_link.txt", "overwrite\n")
+                .expect_err("writing through leaf symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert_eq!(
+                fs::read_to_string(&ext_sentinel).expect("read external sentinel"),
+                "do-not-modify\n"
+            );
+        }
+
+        let dangling_link = repo.path.join("dangling_link.txt");
+        if create_test_symlink(&ext_dangling, &dangling_link) {
+            let err = repo
+                .try_write_file("dangling_link.txt", "created-through-dangling\n")
+                .expect_err("writing through dangling leaf symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert!(!ext_dangling.exists());
+        }
+
+        let dir_link = repo.path.join("dir_link");
+        if create_test_symlink(external.path(), &dir_link) {
+            let err = repo
+                .try_write_file("dir_link/escaped.txt", "escaped\n")
+                .expect_err("writing through parent symlink dir must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert!(!external.path().join("escaped.txt").exists());
+        }
+
+        // 验证包含祖先符号链接（如 macOS /var -> /private/var）但最终落在 canonical_root 内的路径允许通过，
+        // 而停在 canonical_root 之上的祖先路径必须被顶层 enforce_final_root 拒绝
+        let canonical_root = fs::canonicalize(repo.base_dir()).expect("canonicalize base_dir");
+        let inside_via_raw_base = repo.base_dir().join("inside_via_base");
+        assert!(resolve_and_verify_path_within_root(
+            &canonical_root,
+            &canonical_root,
+            &inside_via_raw_base,
+            false,
+        )
+        .is_ok());
+        if let Some(above_root) = repo.base_dir().parent() {
+            assert!(resolve_and_verify_path_within_root(
+                &canonical_root,
+                &canonical_root,
+                above_root,
+                false,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_init_reinit_option_abbrevs_config_env_and_non_bare_outside_wt() {
+        let sentinel = init_real_repo("sentinel_p002");
+        sentinel.write_file("sentinel.txt", "sentinel\n");
+        sentinel.git_ok(&["add", "sentinel.txt"]);
+        sentinel.git_ok(&["commit", "-m", "sentinel commit"]);
+        let sentinel_config_path = sentinel.path.join(".git").join("config");
+        let sentinel_config_before =
+            fs::read(&sentinel_config_path).expect("read sentinel git config before");
+
+        let repo = init_real_repo("p002_hardening");
+        repo.write_file("base.txt", "base\n");
+        repo.git_ok(&["add", "base.txt"]);
+        repo.git_ok(&["commit", "-m", "base commit"]);
+
+        // 1. 阻断 A：child/.git 指向外部哨兵仓 S，`-C child init --template= --shared=group` 与 `init child ...` 均须被拦截且 S 未被修改
+        let child_dir = repo.path.join("child");
+        fs::create_dir(&child_dir).expect("create child dir");
+        fs::write(
+            child_dir.join(".git"),
+            format!("gitdir: {}\n", sentinel.path.join(".git").display()),
+        )
+        .expect("write external gitfile in child");
+
+        let init_dash_c_err = repo
+            .try_git(&["-C", "child", "init", "--template=", "--shared=group"])
+            .expect_err("-C child init targeting external gitfile must be rejected");
+        assert!(
+            init_dash_c_err.contains("escaped"),
+            "unexpected -C child init error: {init_dash_c_err}"
+        );
+
+        let init_pos_err = repo
+            .try_git(&["init", "--template=", "--shared=group", "child"])
+            .expect_err("init child targeting external gitfile must be rejected");
+        assert!(
+            init_pos_err.contains("escaped"),
+            "unexpected positional init error: {init_pos_err}"
+        );
+
+        assert_eq!(
+            fs::read(&sentinel_config_path).expect("read sentinel git config after"),
+            sentinel_config_before,
+            "sentinel repo config must remain untouched after blocked init"
+        );
+        let shared_cfg = sentinel.git(&["config", "--local", "--get", "core.sharedRepository"]);
+        assert!(
+            !shared_cfg.status.success(),
+            "sentinel core.sharedRepository must not be written"
+        );
+
+        // 合法空子目录在夹具内执行 `git init` 绝不能被误杀
+        let fresh_sub = repo.base_dir().join("fresh_sub");
+        fs::create_dir(&fresh_sub).expect("create fresh empty subdir");
+        let fresh_sub_str = fresh_sub.to_string_lossy().into_owned();
+        repo.git_ok(&["init", "--template=", &fresh_sub_str]);
+        assert!(fresh_sub.join(".git").is_dir());
+
+        // 2. 阻断 B：Git 长选项缩写（`config --fil=<ext>`、`--gl`、`--sy`、`--wo`、`init --sep=`/`--tem=`、`format-patch --out=`、`archive --out=`）
+        let external = platform::ExclusiveTempDir::new_or_panic("turret_10a2_p002_ext");
+        let ext_cfg = external.path().join("abbrev_cfg");
+        fs::write(&ext_cfg, "original\n").expect("write ext_cfg sentinel");
+        let ext_cfg_str = ext_cfg.to_string_lossy().into_owned();
+        let ext_patches = external.path().join("abbrev_patches");
+        let ext_patches_str = ext_patches.to_string_lossy().into_owned();
+        let ext_archive = external.path().join("abbrev.tar");
+        let ext_archive_str = ext_archive.to_string_lossy().into_owned();
+        let ext_sep_git = external.path().join("abbrev_sep.git");
+        let ext_sep_git_str = ext_sep_git.to_string_lossy().into_owned();
+        let ext_tpl = external.path().join("abbrev_tpl");
+        let ext_tpl_str = ext_tpl.to_string_lossy().into_owned();
+
+        let fil_flag = format!("--fil={ext_cfg_str}");
+        assert!(repo
+            .try_git(&["config", &fil_flag, "test.marker", "1"])
+            .is_err());
+        let fi_flag = format!("--fi={ext_cfg_str}");
+        assert!(repo
+            .try_git(&["config", &fi_flag, "test.marker", "1"])
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(&ext_cfg).expect("read ext_cfg after abbrev config"),
+            "original\n"
+        );
+        assert!(repo.try_git(&["config", "--gl", "test.k", "1"]).is_err());
+        assert!(repo.try_git(&["config", "--sy", "test.k", "1"]).is_err());
+        assert!(repo.try_git(&["config", "--wo", "test.k", "1"]).is_err());
+
+        let sep_flag = format!("--sep={ext_sep_git_str}");
+        assert!(repo.try_git(&["init", &sep_flag]).is_err());
+        assert!(!ext_sep_git.exists());
+        let tem_flag = format!("--tem={ext_tpl_str}");
+        assert!(repo.try_git(&["init", &tem_flag]).is_err());
+        assert!(!ext_tpl.exists());
+
+        let fp_out_flag = format!("--out={ext_patches_str}");
+        assert!(repo
+            .try_git(&["format-patch", "-1", &fp_out_flag, "HEAD"])
+            .is_err());
+        assert!(!ext_patches.exists());
+
+        let arch_out_flag = format!("--out={ext_archive_str}");
+        assert!(repo.try_git(&["archive", &arch_out_flag, "HEAD"]).is_err());
+        assert!(repo
+            .try_git(&["archive", "-vo", &ext_archive_str, "HEAD"])
+            .is_err());
+        let arch_compact_short = format!("-9o{ext_archive_str}");
+        assert!(repo
+            .try_git(&["archive", &arch_compact_short, "HEAD"])
+            .is_err());
+        assert!(!ext_archive.exists());
+
+        assert!(repo
+            .try_git(&["format-patch", "-qo", &ext_patches_str, "-1", "HEAD"])
+            .is_err());
+        let fp_compact_short = format!("-ko{ext_patches_str}");
+        assert!(repo
+            .try_git(&["format-patch", &fp_compact_short, "-1", "HEAD"])
+            .is_err());
+        assert!(!ext_patches.exists());
+
+        // 3. 阻断 C：`-c format.outputDirectory=<ext>`、`~user`/`%(...)` 插值、`--exec-path=<ext>` 与 `--config-env=format.outputDirectory=OUT` 均须拦截
+        let ext_fp_c = external.path().join("cfg_c_patches");
+        let ext_fp_c_str = ext_fp_c.to_string_lossy().into_owned();
+        let fp_kv = format!("format.outputDirectory={ext_fp_c_str}");
+        assert!(repo
+            .try_git(&["-c", &fp_kv, "format-patch", "-1", "HEAD"])
+            .is_err());
+        let fp_compact = format!("-cformat.outputDirectory={ext_fp_c_str}");
+        assert!(repo
+            .try_git(&[&fp_compact, "format-patch", "-1", "HEAD"])
+            .is_err());
+        assert!(repo
+            .try_git(&[
+                "-c",
+                "format.outputDirectory=~otheruser/ext_patches",
+                "format-patch",
+                "-1",
+                "HEAD",
+            ])
+            .is_err());
+        assert!(repo
+            .try_git(&["-c", "core.hooksPath=%(prefix)/ext_hooks", "status"])
+            .is_err());
+        let exec_path_flag = format!("--exec-path={ext_tpl_str}");
+        assert!(repo.try_git(&[&exec_path_flag, "status"]).is_err());
+        assert!(!ext_fp_c.exists());
+
+        // Windows verbatim UNC 前缀规范化不破坏 `\\server\share`
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\temp\repo")),
+            PathBuf::from(r"C:\temp\repo")
+        );
+
+        let cfg_env_err = repo
+            .try_git(&[
+                "--config-env=format.outputDirectory=OUT",
+                "format-patch",
+                "-1",
+                "HEAD",
+            ])
+            .expect_err("--config-env for format.outputDirectory must be rejected");
+        assert!(
+            cfg_env_err.contains("config-env"),
+            "unexpected --config-env error: {cfg_env_err}"
+        );
+        assert!(repo
+            .try_git(&[
+                "--config-e",
+                "format.outputDirectory=OUT",
+                "format-patch",
+                "-1",
+                "HEAD",
+            ])
+            .is_err());
+        assert!(repo
+            .try_git(&["-c", "core.fsmonitor=/bin/true", "status"])
+            .is_err());
+        assert!(repo
+            .try_git(&["-c", "core.sshCommand=ssh", "status"])
+            .is_err());
+        assert!(repo
+            .try_git(&["-c", "includeIf.gitdir:/tmp/.path=foo", "status"])
+            .is_err());
+
+        // 4. 三项 `rev-parse` 强校验：非裸仓但 `--is-inside-work-tree=false` 必须被拦截，合法裸仓放行
+        let outside_wt_err = repo
+            .try_git(&["-C", ".git", "config", "--local", "test.outside", "1"])
+            .expect_err("non-bare repo outside work tree must be rejected");
+        assert!(
+            outside_wt_err.contains("is-inside-work-tree=false"),
+            "unexpected non-bare outside worktree error: {outside_wt_err}"
+        );
+
+        let bare_sub = repo.base_dir().join("bare_sub");
+        fs::create_dir(&bare_sub).expect("create bare_sub dir");
+        let bare_sub_str = bare_sub.to_string_lossy().into_owned();
+        repo.git_ok(&["init", "--bare", "--template=", &bare_sub_str]);
+        repo.git_ok(&["-C", &bare_sub_str, "config", "--local", "test.bare", "1"]);
+    }
+
+    #[test]
+    fn spawn_pipe_reader_never_forges_eof_on_read_error_or_panic() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "injected read failure",
+                ))
+            }
+        }
+
+        struct PanickingReader;
+        impl Read for PanickingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("injected reader panic before EOF");
+            }
+        }
+
+        struct EofReader {
+            remaining: Option<Vec<u8>>,
+        }
+        impl Read for EofReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(data) = self.remaining.take() {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    return Ok(n);
+                }
+                Ok(0)
+            }
+        }
+
+        // 1. 非 Interrupted 读取错误必须仅标记失败，绝不置 EOF
+        let fail_monitor = PipeEofMonitor::new(true, false);
+        let fail_collector =
+            spawn_pipe_reader(FailingReader, fail_monitor.clone(), PipeStreamKind::Stdout);
+        let (done, _bytes, err) =
+            wait_stream_until_deadline(&fail_collector, Instant::now() + Duration::from_secs(2));
+        assert!(done);
+        assert!(err
+            .as_deref()
+            .is_some_and(|m| m.contains("injected read failure")));
+        assert!(!fail_monitor.is_stdout_eof());
+        assert!(fail_monitor.is_stdout_failed());
+        assert!(fail_monitor.has_read_failure());
+        assert!(!fail_monitor.all_pipes_eof());
+
+        // 2. 读流线程异常 panic 走 DoneGuard::drop 时必须仅标记失败，绝不置 EOF
+        let panic_monitor = PipeEofMonitor::new(false, true);
+        let panic_collector = spawn_pipe_reader(
+            PanickingReader,
+            panic_monitor.clone(),
+            PipeStreamKind::Stderr,
+        );
+        let (done, _bytes, err) =
+            wait_stream_until_deadline(&panic_collector, Instant::now() + Duration::from_secs(2));
+        assert!(done);
+        assert!(err
+            .as_deref()
+            .is_some_and(|m| m.contains("exited before observing EOF")));
+        assert!(!panic_monitor.is_stderr_eof());
+        assert!(panic_monitor.is_stderr_failed());
+        assert!(panic_monitor.has_read_failure());
+        assert!(!panic_monitor.all_pipes_eof());
+
+        // 3. 真实 Ok(0) 才置位 EOF
+        let ok_monitor = PipeEofMonitor::new(true, false);
+        let ok_collector = spawn_pipe_reader(
+            EofReader {
+                remaining: Some(b"ok-bytes".to_vec()),
+            },
+            ok_monitor.clone(),
+            PipeStreamKind::Stdout,
+        );
+        let (done, bytes, err) =
+            wait_stream_until_deadline(&ok_collector, Instant::now() + Duration::from_secs(2));
+        assert!(done);
+        assert_eq!(bytes, b"ok-bytes");
+        assert!(err.is_none());
+        assert!(ok_monitor.is_stdout_eof());
+        assert!(!ok_monitor.is_stdout_failed());
+        assert!(!ok_monitor.has_read_failure());
+        assert!(ok_monitor.all_pipes_eof());
+
+        // 4. ExitUnconfirmed 绝不被误归类为普通 Git 超时（GitCliFailed），必须返回 IoError
+        let unconfirmed_err = build_unified_timeout_error(
+            "pipe error classification test",
+            Duration::from_millis(100),
+            b"",
+            None,
+            platform::TerminationOutcome::ExitUnconfirmed(
+                "pipe read failure on stdout prevented verifying pipe EOF".to_string(),
+            ),
+        );
+        assert_eq!(unconfirmed_err.code, AppErrorCode::IoError);
+        assert!(unconfirmed_err.message.contains("pipe read failure"));
+
+        let confirmed_err = build_unified_timeout_error(
+            "confirmed timeout test",
+            Duration::from_millis(100),
+            b"",
+            None,
+            platform::TerminationOutcome::ConfirmedExited,
+        );
+        assert_eq!(confirmed_err.code, AppErrorCode::GitCliFailed);
     }
 }
