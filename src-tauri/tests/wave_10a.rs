@@ -18,7 +18,8 @@ use turret_lib::git::state::{
 use turret_lib::ipc::{AppErrorCode, HeadKind, RepoOperationKind};
 use turret_lib::platform::{
     build_git_command_spec, current_platform, is_process_alive, path_buf_from_raw_bytes,
-    set_executable_permissions, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget,
+    prepare_process_group, set_executable_permissions, AuthMode, ExclusiveTempDir,
+    PathResolutionMode, PlatformTarget,
 };
 
 fn has_env(envs: &[(String, String)], key: &str, value: &str) -> bool {
@@ -49,6 +50,19 @@ async fn wait_until_process_exits(pid: u32) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     !is_process_alive(pid)
+}
+
+async fn wait_until_process_exits_within(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[test]
@@ -463,6 +477,798 @@ fn wave_10a_detached_pgid_descendant_is_killed_on_cancel() {
         assert!(
             exited,
             "detached-PGID descendant pid {detached_pid} must be terminated after cancel"
+        );
+    });
+}
+
+#[test]
+fn wave_10a_posix_setsid_cleared_env_orphan_holding_pipe_is_not_confirmed_exited() {
+    if !matches!(
+        current_platform(),
+        PlatformTarget::MacOs | PlatformTarget::Linux
+    ) {
+        return;
+    }
+
+    let env_state = EnvFixState::new();
+    let runner = ProcessRunner::new(env_state);
+    let temp_dir = ExclusiveTempDir::new_or_panic("turret-10a-setsid-env-clear");
+    let helper_py = temp_dir.path().join("orphan_helper.py");
+    let root_pid_file = temp_dir.path().join("root.pid");
+    let orphan_pid_file = temp_dir.path().join("orphan.pid");
+    let setup_err_file = temp_dir.path().join("setup.err");
+
+    // 脱组孤儿脚本：校验自身为独立会话/进程组领导者且已清除 TURRET_* 环境变量，写 PID 后持管休眠
+    fs::write(
+        &helper_py,
+        concat!(
+            "import os, sys, time\n",
+            "pid_path = sys.argv[1]\n",
+            "err_path = sys.argv[2]\n",
+            "pid = os.getpid()\n",
+            "if os.getpgid(0) != pid or os.getsid(0) != pid:\n",
+            "    with open(err_path + '.tmp', 'w') as ef:\n",
+            "        ef.write(f'orphan not setsid leader: pid={pid} pgid={os.getpgid(0)} sid={os.getsid(0)}\\n')\n",
+            "    os.replace(err_path + '.tmp', err_path)\n",
+            "    sys.exit(2)\n",
+            "if any(k.startswith('TURRET_') for k in os.environ):\n",
+            "    with open(err_path + '.tmp', 'w') as ef:\n",
+            "        ef.write('orphan still inherited TURRET_* env vars\\n')\n",
+            "    os.replace(err_path + '.tmp', err_path)\n",
+            "    sys.exit(3)\n",
+            "with open(pid_path + '.tmp', 'w') as f:\n",
+            "    f.write(str(pid) + '\\n')\n",
+            "os.replace(pid_path + '.tmp', pid_path)\n",
+            "time.sleep(1.2)\n",
+        ),
+    )
+    .expect("write python orphan helper");
+
+    let helper_py_str = helper_py.to_string_lossy().into_owned();
+    let root_pid_str = root_pid_file.to_string_lossy().into_owned();
+    let orphan_pid_str = orphan_pid_file.to_string_lossy().into_owned();
+    let setup_err_str = setup_err_file.to_string_lossy().into_owned();
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        // 优先使用 python3 (os.setsid + env={}) 或 perl (POSIX::setsid + %ENV=()) 调用真实 setsid()，
+        // 绝不静默回退到不可靠的 set -m；缺失全部 setsid 工具时写入明确诊断并失败退出
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+             if command -v python3 >/dev/null 2>&1; then \
+               python3 -c 'import os, sys; os.setsid(); os.getsid(0) == os.getpid() or sys.exit(2); os.execve(sys.executable, [sys.executable, sys.argv[1], sys.argv[2], sys.argv[3]], {})' \"$2\" \"$3\" \"$4\" & \
+             elif command -v perl >/dev/null 2>&1; then \
+               perl -MPOSIX -e 'my $sid = POSIX::setsid(); die \"setsid failed: $!\" unless defined($sid) && $sid == $$; %ENV = (); exec $^X, \"-e\", q{use POSIX; my ($p, $e) = @ARGV; if (POSIX::getpgrp() != $$ || exists($ENV{TURRET_PROCESS_TREE_ID}) || exists($ENV{TURRET_PROCESS_TREE_NONCE})) { open my $ef, \">\", \"$e.tmp\"; print $ef \"perl orphan not detached or env not cleared\\n\"; close $ef; rename \"$e.tmp\", $e; exit 2; } open my $fh, \">\", \"$p.tmp\" or die $!; print $fh \"$$\\n\"; close $fh; rename \"$p.tmp\", $p or die $!; select(undef, undef, undef, 1.2)}, $ARGV[0], $ARGV[1] or die \"exec failed: $!\"' \"$3\" \"$4\" & \
+             elif command -v setsid >/dev/null 2>&1; then \
+               setsid env -i /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 2' _ \"$3\" & \
+             else \
+               printf 'POSIX setsid orphan test requires python3, perl, or setsid to create a detached session\\n' > \"$4.tmp\" && mv \"$4.tmp\" \"$4\"; \
+               exit 127; \
+             fi; \
+             exit 0",
+            "_",
+            &root_pid_str,
+            &helper_py_str,
+            &orphan_pid_str,
+            &setup_err_str,
+        ]);
+
+        let cancel = CancellationToken::new();
+        let runner_clone = runner.clone();
+        let cancel_clone = cancel.clone();
+        let task = tokio::spawn(async move {
+            runner_clone
+                .run_command_raw(cmd, Some(&cancel_clone), Some(Duration::from_secs(15)))
+                .await
+        });
+
+        let mut observed_root_pid: Option<u32> = None;
+        let mut observed_orphan_pid: Option<u32> = None;
+        for _ in 0..150 {
+            if let Ok(setup_err) = fs::read_to_string(&setup_err_file) {
+                let trimmed = setup_err.trim();
+                if !trimmed.is_empty() {
+                    panic!("setsid cleared-env orphan setup failed: {trimmed}");
+                }
+            }
+            if observed_root_pid.is_none() {
+                observed_root_pid = fs::read_to_string(&root_pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                    .filter(|&pid| pid > 0);
+            }
+            if observed_orphan_pid.is_none() {
+                observed_orphan_pid = fs::read_to_string(&orphan_pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                    .filter(|&pid| pid > 0 && is_process_alive(pid));
+            }
+            if observed_root_pid.is_some() && observed_orphan_pid.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let root_pid = observed_root_pid.expect("root shell PID must be observed");
+        let orphan_pid =
+            observed_orphan_pid.expect("setsid + cleared-env orphan PID must be observed alive");
+        assert_ne!(
+            orphan_pid, root_pid,
+            "detached orphan pid must differ from root shell pid"
+        );
+
+        // 轮询确认根进程已真实退出并被 run_command_raw 的 child.wait() 收割，绝不靠固定 sleep 猜测
+        let root_exited = wait_until_process_exits_within(root_pid, Duration::from_secs(2)).await;
+        assert!(
+            root_exited,
+            "root process pid {root_pid} must genuinely exit before triggering cancellation"
+        );
+        assert!(
+            is_process_alive(orphan_pid),
+            "setsid + cleared-env orphan pid {orphan_pid} must still be alive holding pipes before cancel"
+        );
+
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_command_raw cancellation must converge promptly")
+            .expect("join runner task")
+            .expect_err("untracked orphan holding pipe must not yield Ok");
+        assert_eq!(err.code, AppErrorCode::IoError);
+
+        // 精确校验 env_fix.rs 透传的 platform.rs ExitUnconfirmed 管道未 EOF 诊断，绝不做宽泛模糊匹配
+        let expected_prefix = format!(
+            "Failed to terminate process tree for '/bin/sh': POSIX process tree pid {root_pid} exit unconfirmed: all tracked processes exited, but stdout/stderr pipes did not reach EOF within "
+        );
+        assert!(
+            err.message.starts_with(&expected_prefix),
+            "expected precise ExitUnconfirmed pipe-EOF prefix '{expected_prefix}', got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains(
+                "(stdout_eof=false, stderr_eof=false, untracked descendants may still hold pipes)"
+            ),
+            "expected stdout_eof=false & stderr_eof=false diagnostic detail, got: {}",
+            err.message
+        );
+
+        let exited = wait_until_process_exits_within(orphan_pid, Duration::from_secs(3)).await;
+        assert!(
+            exited,
+            "short-lived orphan pid {orphan_pid} must exit within 3s"
+        );
+    });
+}
+
+#[test]
+fn wave_10a_fixture_repo_rejects_boundary_escapes_and_leaf_symlinks() {
+    // 反例 A：夹具仓内 child/.git 指向外部哨兵仓 S，-C child 写操作必须被拒绝且不污染 S
+    let sentinel = FixtureRepo::normal_repo(10_021);
+    let repo = FixtureRepo::normal_repo(10_022);
+
+    let child_dir = repo.path().join("child");
+    fs::create_dir_all(&child_dir).expect("create child dir inside fixture");
+    let sentinel_git = sentinel.path().join(".git");
+    fs::write(
+        child_dir.join(".git"),
+        format!("gitdir: {}\n", sentinel_git.display()),
+    )
+    .expect("write adversarial child/.git pointer");
+
+    let err_a = repo
+        .try_git_command(&["-C", "child", "config", "--local", "test.marker", "1"])
+        .expect_err("-C child pointing to external sentinel repo must be rejected");
+    assert!(!err_a.is_empty());
+
+    let err_a_attached = repo
+        .try_git_command(&["-Cchild", "config", "--local", "test.marker", "1"])
+        .expect_err("-Cchild pointing to external sentinel repo must be rejected");
+    assert!(!err_a_attached.is_empty());
+
+    let sentinel_marker = sentinel
+        .git_command(&["config", "--local", "--get", "test.marker"])
+        .output()
+        .expect("query sentinel test.marker");
+    assert!(
+        !sentinel_marker.status.success() && sentinel_marker.stdout.is_empty(),
+        "external sentinel repo config test.marker must remain unset"
+    );
+
+    // 反例 B：子命令路径与全局配置越界全部被拒绝，且外部目标未创建或未被修改
+    let ext_dir = ExclusiveTempDir::new_or_panic("turret-10a-p002-external");
+    let ext_template = ext_dir.path().join("ext_template");
+    let ext_file = ext_dir.path().join("ext.gitconfig");
+    let ext_file_bytes = b"[sentinel]\n\tuntouched = true\n";
+    fs::write(&ext_file, ext_file_bytes).expect("write external sentinel gitconfig");
+    let ext_hooks = ext_dir.path().join("ext_hooks");
+    let ext_archive = ext_dir.path().join("ext_archive.tar");
+    let ext_bundle = ext_dir.path().join("ext.bundle");
+    let ext_patch_dir = ext_dir.path().join("ext_patches");
+    let ext_clone_dir = ext_dir.path().join("ext_clone");
+    let ext_wt_dir = ext_dir.path().join("ext_worktree");
+
+    let ext_template_str = ext_template.to_string_lossy().into_owned();
+    let ext_file_str = ext_file.to_string_lossy().into_owned();
+    let ext_hooks_cfg = format!("core.hooksPath={}", ext_hooks.to_string_lossy());
+    let ext_archive_str = ext_archive.to_string_lossy().into_owned();
+    let ext_bundle_str = ext_bundle.to_string_lossy().into_owned();
+    let ext_patch_str = ext_patch_dir.to_string_lossy().into_owned();
+    let ext_clone_str = ext_clone_dir.to_string_lossy().into_owned();
+    let ext_wt_str = ext_wt_dir.to_string_lossy().into_owned();
+
+    let forbidden_cases: Vec<Vec<&str>> = vec![
+        vec!["init", "--template=", &ext_template_str],
+        vec!["init", "--template", &ext_template_str],
+        vec!["config", "--file", &ext_file_str, "test.k", "1"],
+        vec!["config", "--global", "test.k", "1"],
+        vec!["-c", &ext_hooks_cfg, "status"],
+        vec!["archive", "-o", &ext_archive_str, "HEAD"],
+        vec!["bundle", "create", &ext_bundle_str, "HEAD"],
+        vec!["format-patch", "-1", "-o", &ext_patch_str],
+        vec!["clone", ".", &ext_clone_str],
+        vec!["worktree", "add", "--orphan", &ext_wt_str],
+    ];
+    for args in &forbidden_cases {
+        assert!(
+            repo.try_git_command(args).is_err(),
+            "expected boundary rejection for git args: {:?}",
+            args
+        );
+    }
+
+    assert!(!ext_template.exists(), "ext_template must not be created");
+    assert_eq!(
+        fs::read(&ext_file).expect("read ext_file"),
+        ext_file_bytes,
+        "ext.gitconfig must remain unmodified"
+    );
+    assert!(!ext_hooks.exists(), "ext_hooks must not be created");
+    assert!(!ext_archive.exists(), "ext_archive must not be created");
+    assert!(!ext_bundle.exists(), "ext_bundle must not be created");
+    assert!(!ext_patch_dir.exists(), "ext_patch_dir must not be created");
+    assert!(!ext_clone_dir.exists(), "ext_clone_dir must not be created");
+    assert!(!ext_wt_dir.exists(), "ext_wt_dir must not be created");
+
+    // 末级符号链接写入拒绝（POSIX 通过 ln -s 构造，无 #[cfg] 与 std::os::unix::*）
+    if matches!(
+        current_platform(),
+        PlatformTarget::MacOs | PlatformTarget::Linux
+    ) {
+        let ext_leaf_sentinel = ext_dir.path().join("leaf_sentinel.txt");
+        let leaf_sentinel_bytes = b"external-leaf-sentinel-bytes\n";
+        fs::write(&ext_leaf_sentinel, leaf_sentinel_bytes).expect("write external leaf sentinel");
+        let ext_dangling_target = ext_dir.path().join("dangling_target.txt");
+
+        let link_inside = repo.path().join("escape_leaf.txt");
+        let dangling_inside = repo.path().join("dangling_leaf.txt");
+
+        let ln_real = std::process::Command::new("ln")
+            .arg("-s")
+            .arg(&ext_leaf_sentinel)
+            .arg(&link_inside)
+            .status()
+            .expect("invoke ln -s for leaf sentinel");
+        assert!(ln_real.success(), "ln -s leaf sentinel failed");
+
+        let ln_dangling = std::process::Command::new("ln")
+            .arg("-s")
+            .arg(&ext_dangling_target)
+            .arg(&dangling_inside)
+            .status()
+            .expect("invoke ln -s for dangling sentinel");
+        assert!(ln_dangling.success(), "ln -s dangling sentinel failed");
+
+        assert!(
+            repo.try_write_repo_file("escape_leaf.txt", b"poisoned\n")
+                .is_err(),
+            "try_write_repo_file must reject leaf symlink pointing outside repo"
+        );
+        assert!(
+            repo.try_write_repo_file("dangling_leaf.txt", b"poisoned\n")
+                .is_err(),
+            "try_write_repo_file must reject dangling leaf symlink pointing outside repo"
+        );
+        assert_eq!(
+            fs::read(&ext_leaf_sentinel).expect("read external leaf sentinel after write"),
+            leaf_sentinel_bytes
+        );
+        assert!(
+            !ext_dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+    }
+
+    // 祖先路径符号链接回归（如 macOS /var -> private/var）：夹具根内绝对路径必须放行且可执行，父级越界必须拒绝
+    let inside_via_root = repo.root_dir().join("inside_via_root.gitconfig");
+    let inside_via_root_str = inside_via_root.to_string_lossy().into_owned();
+    let mut inside_cmd = repo
+        .try_git_command(&["config", "--file", &inside_via_root_str, "test.inside", "1"])
+        .expect("path inside repo.root_dir() via ancestor symlink must be allowed");
+    let inside_out = inside_cmd
+        .output()
+        .expect("execute git config --file inside_via_root");
+    assert!(
+        inside_out.status.success(),
+        "git config --file inside_via_root failed: {}",
+        String::from_utf8_lossy(&inside_out.stderr)
+    );
+    assert!(inside_via_root.is_file());
+
+    let outside_via_parent = repo
+        .root_dir()
+        .parent()
+        .expect("fixture root_dir has parent")
+        .join("outside_via_parent.gitconfig");
+    let outside_via_parent_str = outside_via_parent.to_string_lossy().into_owned();
+    assert!(
+        repo.try_git_command(&[
+            "config",
+            "--file",
+            &outside_via_parent_str,
+            "test.outside",
+            "1",
+        ])
+        .is_err(),
+        "path under repo.root_dir().parent() must be rejected"
+    );
+    assert!(!outside_via_parent.exists());
+}
+
+fn snapshot_dir_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn collect(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).expect("read snapshot dir") {
+            let entry = entry.expect("read snapshot dir entry");
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .expect("strip snapshot base")
+                .to_path_buf();
+            let file_type = entry.file_type().expect("read snapshot entry file type");
+            if file_type.is_dir() {
+                out.insert(rel, None);
+                collect(base, &path, out);
+            } else if file_type.is_file() {
+                let bytes = fs::read(&path).expect("read snapshot file");
+                out.insert(rel, Some(bytes));
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    collect(root, root, &mut out);
+    out
+}
+
+#[test]
+fn wave_10a_fixture_repo_rejects_init_reinit_option_abbrevs_and_format_output_dir() {
+    let sentinel = FixtureRepo::normal_repo(10_031);
+    let repo = FixtureRepo::normal_repo(10_032);
+    let ext_dir = ExclusiveTempDir::new_or_panic("turret-10a-p002-r4-external");
+
+    // 1. -C child init --template= --shared=group（child/.git 指向外部哨兵仓 S）必须拦截且不修改 S
+    let child_dir = repo.path().join("child");
+    fs::create_dir_all(&child_dir).expect("create child dir inside fixture");
+    let sentinel_git = sentinel.path().join(".git");
+    fs::write(
+        child_dir.join(".git"),
+        format!("gitdir: {}\n", sentinel_git.display()),
+    )
+    .expect("write adversarial child/.git pointer for init reinit test");
+
+    let sentinel_config_path = sentinel_git.join("config");
+    let sentinel_config_before =
+        fs::read(&sentinel_config_path).expect("read sentinel .git/config before");
+    let sentinel_config_mtime_before = fs::metadata(&sentinel_config_path)
+        .and_then(|meta| meta.modified())
+        .expect("read sentinel .git/config mtime before");
+    let sentinel_git_tree_before = snapshot_dir_tree(&sentinel_git);
+    assert!(!sentinel_git_tree_before.is_empty());
+
+    let err_reinit = repo
+        .try_git_command(&["-C", "child", "init", "--template=", "--shared=group"])
+        .expect_err("-C child init pointing to external sentinel repo S must be rejected");
+    assert!(
+        err_reinit.contains("--git-dir") && err_reinit.contains("escaped fixture root"),
+        "expected external --git-dir boundary rejection for -C child init, got: {err_reinit}"
+    );
+
+    let sentinel_config_after =
+        fs::read(&sentinel_config_path).expect("read sentinel .git/config after");
+    let sentinel_config_mtime_after = fs::metadata(&sentinel_config_path)
+        .and_then(|meta| meta.modified())
+        .expect("read sentinel .git/config mtime after");
+    let sentinel_git_tree_after = snapshot_dir_tree(&sentinel_git);
+    assert_eq!(
+        sentinel_config_after, sentinel_config_before,
+        "external sentinel .git/config bytes must remain unchanged"
+    );
+    assert_eq!(
+        sentinel_config_mtime_after, sentinel_config_mtime_before,
+        "external sentinel .git/config mtime must remain unchanged"
+    );
+    assert_eq!(
+        sentinel_git_tree_after, sentinel_git_tree_before,
+        "external sentinel .git directory contents must remain completely unchanged"
+    );
+
+    let shared_repo_out = sentinel
+        .git_command(&["config", "--local", "--get", "core.sharedRepository"])
+        .output()
+        .expect("query sentinel core.sharedRepository");
+    assert!(
+        !shared_repo_out.status.success() && shared_repo_out.stdout.is_empty(),
+        "external sentinel core.sharedRepository must remain unset"
+    );
+
+    // 正向防误杀验证：夹具根内全新空子目录合法执行 git init --template= 必须继续放行
+    let fresh_repo_dir = repo.root_dir().join("fresh_subrepo");
+    fs::create_dir_all(&fresh_repo_dir).expect("create fresh empty dir inside fixture root");
+    let fresh_init_out = repo
+        .try_git_command_in(&fresh_repo_dir, &["init", "--template="])
+        .expect("legitimate git init inside fresh fixture root dir must succeed")
+        .output()
+        .expect("execute legitimate git init in fresh fixture dir");
+    assert!(
+        fresh_init_out.status.success(),
+        "legitimate git init failed: {}",
+        String::from_utf8_lossy(&fresh_init_out.stderr)
+    );
+    assert!(fresh_repo_dir.join(".git").exists());
+
+    // 2. config --fil=<外部配置文件>（Git 长选项前缀缩写）必须拦截且外部文件未被修改/创建
+    let ext_existing_cfg = ext_dir.path().join("ext_abbrev_existing.gitconfig");
+    let ext_existing_bytes = b"[sentinel]\n\tabbrev_untouched = true\n";
+    fs::write(&ext_existing_cfg, ext_existing_bytes)
+        .expect("write external existing gitconfig for abbreviation test");
+    let ext_new_cfg = ext_dir.path().join("ext_abbrev_new.gitconfig");
+    let ext_existing_arg = format!("--fil={}", ext_existing_cfg.to_string_lossy());
+    let ext_new_arg = format!("--fil={}", ext_new_cfg.to_string_lossy());
+    let ext_new_str = ext_new_cfg.to_string_lossy().into_owned();
+
+    let err_fil_existing = repo
+        .try_git_command(&["config", &ext_existing_arg, "test.marker", "1"])
+        .expect_err("config --fil=<existing external file> must be rejected");
+    assert!(
+        err_fil_existing.contains("config --file=") && err_fil_existing.contains("escaped root"),
+        "expected config --file= boundary rejection for --fil=, got: {err_fil_existing}"
+    );
+
+    let err_fil_new = repo
+        .try_git_command(&["config", &ext_new_arg, "test.marker", "1"])
+        .expect_err("config --fil=<new external file> must be rejected");
+    assert!(
+        err_fil_new.contains("config --file=") && err_fil_new.contains("escaped root"),
+        "expected config --file= boundary rejection for --fil= new file, got: {err_fil_new}"
+    );
+
+    let err_fil_split = repo
+        .try_git_command(&["config", "--fil", &ext_new_str, "test.marker", "1"])
+        .expect_err("config --fil <new external file> must be rejected");
+    assert!(
+        err_fil_split.contains("config --file") && err_fil_split.contains("escaped root"),
+        "expected config --file boundary rejection for --fil split arg, got: {err_fil_split}"
+    );
+
+    assert_eq!(
+        fs::read(&ext_existing_cfg).expect("read external existing gitconfig after"),
+        ext_existing_bytes,
+        "external gitconfig must remain unmodified after rejected --fil= write"
+    );
+    assert!(
+        !ext_new_cfg.exists(),
+        "external gitconfig must not be created after rejected --fil write"
+    );
+
+    // 3. -c format.outputDirectory=<外部目录> format-patch -1 HEAD 必须拦截且外部目录未被创建
+    let ext_c_dir = ext_dir.path().join("ext_format_patch_c");
+    let ext_c_kv = format!("format.outputDirectory={}", ext_c_dir.to_string_lossy());
+    let ext_c_attached = format!("-c{ext_c_kv}");
+
+    let err_c_patch = repo
+        .try_git_command(&["-c", &ext_c_kv, "format-patch", "-1", "HEAD"])
+        .expect_err("-c format.outputDirectory=<external> format-patch must be rejected");
+    assert!(
+        err_c_patch.contains("config format.outputdirectory")
+            && err_c_patch.contains("escaped root"),
+        "expected format.outputdirectory boundary rejection for -c, got: {err_c_patch}"
+    );
+
+    let err_c_attached = repo
+        .try_git_command(&[&ext_c_attached, "format-patch", "-1", "HEAD"])
+        .expect_err("-cformat.outputDirectory=<external> format-patch must be rejected");
+    assert!(
+        err_c_attached.contains("config format.outputdirectory")
+            && err_c_attached.contains("escaped root"),
+        "expected format.outputdirectory boundary rejection for attached -c, got: {err_c_attached}"
+    );
+    assert!(
+        !ext_c_dir.exists(),
+        "external format.outputDirectory must not be created via -c"
+    );
+
+    // 4. --config-env=format.outputDirectory=OUT format-patch -1 HEAD 必须直接拒绝受保护键且外部目录未被创建
+    let ext_patch_env_dir = ext_dir.path().join("ext_format_patch_env");
+    let expected_cfg_env_err =
+        "git --config-env is forbidden for protected config key 'format.outputdirectory'";
+
+    let err_cfg_env_eq = repo
+        .try_git_command(&[
+            "--config-env=format.outputDirectory=OUT",
+            "format-patch",
+            "-1",
+            "HEAD",
+        ])
+        .expect_err("--config-env=format.outputDirectory=OUT format-patch must be rejected");
+    assert_eq!(
+        err_cfg_env_eq, expected_cfg_env_err,
+        "expected direct protected-key rejection for --config-env="
+    );
+
+    let err_cfg_env_split = repo
+        .try_git_command(&[
+            "--config-env",
+            "format.outputDirectory=OUT",
+            "format-patch",
+            "-1",
+            "HEAD",
+        ])
+        .expect_err("--config-env format.outputDirectory=OUT format-patch must be rejected");
+    assert_eq!(
+        err_cfg_env_split, expected_cfg_env_err,
+        "expected direct protected-key rejection for split --config-env"
+    );
+
+    let err_cfg_env_abbrev = repo
+        .try_git_command(&[
+            "--config-e=format.outputDirectory=OUT",
+            "format-patch",
+            "-1",
+            "HEAD",
+        ])
+        .expect_err("abbreviated --config-e=format.outputDirectory=OUT must be rejected");
+    assert_eq!(
+        err_cfg_env_abbrev, expected_cfg_env_err,
+        "expected direct protected-key rejection for abbreviated --config-e="
+    );
+
+    // 若当前进程已存在常用目录环境变量，同步验证即使引用已定义变量也同样直接拒绝（不修改全局进程环境）
+    let candidate_env_vars = [
+        "CARGO_MANIFEST_DIR",
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TEMP",
+        "PATH",
+    ];
+    if let Some(existing_var) = candidate_env_vars
+        .into_iter()
+        .find(|var| std::env::var_os(var).is_some())
+    {
+        let cfg_env_defined = format!("--config-env=format.outputDirectory={existing_var}");
+        let err_cfg_env_defined = repo
+            .try_git_command(&[&cfg_env_defined, "format-patch", "-1", "HEAD"])
+            .expect_err("--config-env referencing an existing env var must still be rejected");
+        assert_eq!(
+            err_cfg_env_defined, expected_cfg_env_err,
+            "expected direct protected-key rejection even when env var {existing_var} is set"
+        );
+    }
+
+    assert!(
+        !ext_patch_env_dir.exists(),
+        "external format.outputDirectory must not be created via --config-env"
+    );
+}
+
+struct BystanderProcessGuard {
+    child: Option<std::process::Child>,
+    pid: u32,
+    cleaned: bool,
+}
+
+impl BystanderProcessGuard {
+    fn new(child: std::process::Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+            cleaned: false,
+        }
+    }
+
+    /// 轮询旁观子进程真实退出态（仅 `Ok(None)` 表明进程仍在运行且未进入僵尸态）
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Err(std::io::Error::other("bystander child already cleaned up")),
+        }
+    }
+
+    /// 严格一次性幂等清理：仅首次调用终止旁观进程组并回收子进程，随后清空 `pid` 与 `child`
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let pid = std::mem::take(&mut self.pid);
+        if pid > 1 {
+            let pgid_arg = format!("-{pid}");
+            let pid_arg = pid.to_string();
+            let _ = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "kill -KILL \"$1\" \"$2\" 2>/dev/null || true",
+                    "_",
+                    &pgid_arg,
+                    &pid_arg,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for BystanderProcessGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[test]
+fn wave_10a_posix_bystander_with_argv_decoy_survives_cancellation() {
+    if !matches!(
+        current_platform(),
+        PlatformTarget::MacOs | PlatformTarget::Linux
+    ) {
+        return;
+    }
+
+    let env_state = EnvFixState::new();
+    let runner = ProcessRunner::new(env_state);
+    let temp_dir = ExclusiveTempDir::new_or_panic("turret-10a-bystander-decoy");
+    let tree_tokens_file = temp_dir.path().join("supervised.tree_tokens");
+    let bystander_pid_file = temp_dir.path().join("bystander.pid");
+    let term_marker_file = temp_dir.path().join("bystander.term_marker");
+    let tree_tokens_file_str = tree_tokens_file.to_string_lossy().into_owned();
+    let bystander_pid_file_str = bystander_pid_file.to_string_lossy().into_owned();
+    let term_marker_file_str = term_marker_file.to_string_lossy().into_owned();
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let mut supervised_cmd = std::process::Command::new("/bin/sh");
+        supervised_cmd.args([
+            "-c",
+            "printf '%s\\n%s\\n' \"$TURRET_PROCESS_TREE_ID\" \"$TURRET_PROCESS_TREE_NONCE\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30",
+            "_",
+            &tree_tokens_file_str,
+        ]);
+
+        let cancel = CancellationToken::new();
+        let runner_clone = runner.clone();
+        let cancel_clone = cancel.clone();
+        let cmd_timeout = Duration::from_secs(15);
+        let task = tokio::spawn(async move {
+            runner_clone
+                .run_command_raw(supervised_cmd, Some(&cancel_clone), Some(cmd_timeout))
+                .await
+        });
+
+        let mut observed_tokens: Option<(String, String)> = None;
+        for _ in 0..150 {
+            if let Ok(raw) = fs::read_to_string(&tree_tokens_file) {
+                let mut lines = raw.lines().map(str::trim);
+                if let Some((id, nonce)) = lines
+                    .next()
+                    .zip(lines.next())
+                    .filter(|(id, nonce)| !id.is_empty() && !nonce.is_empty())
+                {
+                    observed_tokens = Some((id.to_string(), nonce.to_string()));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (tree_id, tree_nonce) = observed_tokens
+            .expect("supervised must write TURRET_PROCESS_TREE_ID and TURRET_PROCESS_TREE_NONCE");
+        let decoy_id_arg = format!("TURRET_PROCESS_TREE_ID={tree_id}");
+        let decoy_nonce_arg = format!("TURRET_PROCESS_TREE_NONCE={tree_nonce}");
+
+        // 旁观进程显式移除监管环境变量，仅在 argv 携带双令牌诱饵，并安装 SIGTERM trap 写标记文件以直接检测误发 TERM
+        let mut bystander_cmd = std::process::Command::new("/bin/sh");
+        prepare_process_group(&mut bystander_cmd);
+        bystander_cmd
+            .env_remove("TURRET_PROCESS_TREE_ID")
+            .env_remove("TURRET_PROCESS_TREE_NONCE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args([
+                "-c",
+                "term_marker=\"$2\"; \
+                 spid=\"\"; \
+                 trap 'printf \"TERM\\n\" > \"$term_marker\"; if [ -n \"$spid\" ]; then kill \"$spid\" 2>/dev/null || true; fi; exit 0' TERM; \
+                 sleep 30 & \
+                 spid=$!; \
+                 printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                 wait \"$spid\"",
+                "_",
+                &bystander_pid_file_str,
+                &term_marker_file_str,
+                &decoy_id_arg,
+                &decoy_nonce_arg,
+            ]);
+
+        let bystander_child = bystander_cmd.spawn().expect("spawn bystander process");
+        let bystander_pid = bystander_child.id();
+        let mut bystander_guard = BystanderProcessGuard::new(bystander_child);
+
+        let mut bystander_ready = false;
+        for _ in 0..150 {
+            let early_exit = bystander_guard
+                .try_wait()
+                .expect("poll bystander child before cancellation");
+            assert!(
+                early_exit.is_none(),
+                "bystander pid {bystander_pid} exited prematurely before cancellation: {early_exit:?}"
+            );
+            let observed_pid = fs::read_to_string(&bystander_pid_file)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u32>().ok());
+            if observed_pid == Some(bystander_pid) {
+                bystander_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            bystander_ready,
+            "bystander process pid {bystander_pid} must be ready before cancellation"
+        );
+
+        cancel.cancel();
+
+        let output = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("supervised cancellation must converge promptly")
+            .expect("join supervised runner task")
+            .expect("run_command_raw returns Ok on cancellation");
+        assert!(output.cancelled);
+        assert!(!output.success);
+
+        // 直接调用 Child::try_wait() 严格断言返回 Ok(None)，彻底杜绝 kill(pid, 0) 对僵尸进程的假阳性
+        let bystander_status = bystander_guard
+            .try_wait()
+            .expect("try_wait bystander child after cancellation");
+        assert!(
+            bystander_status.is_none(),
+            "unrelated bystander pid {bystander_pid} with argv decoy must survive cancellation (try_wait={bystander_status:?})"
+        );
+        assert!(
+            !term_marker_file.exists(),
+            "unrelated bystander pid {bystander_pid} must not receive SIGTERM (marker {} exists)",
+            term_marker_file.display()
+        );
+
+        bystander_guard.cleanup();
+        assert!(
+            bystander_guard.cleaned && bystander_guard.pid == 0 && bystander_guard.child.is_none(),
+            "bystander guard cleanup must mark cleaned=true and clear pid/child"
+        );
+        // 再次调用 cleanup 必须保持严格幂等空操作，Drop 时同样不再向已退出的旧 PID/PGID 发送强杀信号
+        bystander_guard.cleanup();
+        assert!(
+            wait_until_process_exits_within(bystander_pid, Duration::from_secs(2)).await,
+            "bystander pid {bystander_pid} must exit cleanly during teardown"
         );
     });
 }
