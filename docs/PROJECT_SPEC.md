@@ -30,6 +30,7 @@ Turret 完全沿用 Tower 经过长期验证的导航与视图联动模型，不
 - **多仓库组织（Bookmarks 启动台 + 单仓单窗口聚焦 + 快速切换）**
   - **Bookmarks（仓库书签管理器）**：支持按文件夹（Folders）分类组织本地仓库，直观展示每个仓库的当前分支、未提交变更标记与远程同步差值（`↑/↓` 及上次 Fetch 时间）；支持一键 Clone、添加本地仓库或初始化新仓库。
   - **切换与多窗口一致性**：支持同时在独立窗口打开不同仓库（macOS 天然兼容系统级合并窗口标签页）；若尝试打开一个**已处于打开状态的仓库**，默认直接激活并聚焦该已有窗口，从根源避免同工作区多窗口并发互搏。
+  - **工作台布局持久化与系统原生菜单**：自动持久化窗口尺寸、屏幕坐标及左/中/右三栏（含 `Working Copy` 内提交面板与变更列表上下分割线）拖拽后的宽度/高度比例，重开应用或切回仓库时原样恢复；完整绑定 macOS Menu Bar 与 Windows 原生系统菜单动作。
   - **双端快捷键对齐官方 Tower**：
     - 快速切仓库（Open Quickly）：macOS `Cmd + Shift + O` / Windows `Ctrl + O`
     - 全局快捷动作（Quick Actions）：macOS `Cmd + Shift + A` / Windows `Alt + Shift + A`
@@ -50,10 +51,11 @@ Turret 完全沿用 Tower 经过长期验证的导航与视图联动模型，不
 
 #### P0：日常主力闭环（能安全接管日常看码、AI 提交与同步）
 - **Bookmarks 书签与基础仓库状态机**
-  - 实现仓库书签列表、最近打开记忆、快速切换及单仓窗口聚焦管理。
+  - 实现仓库书签列表、最近打开记忆、快速切换及单仓窗口聚焦管理；`Clone` 仓库支持实时解析并展示远端传输阶段与百分比进度，支持中途取消并安全清理未完成的半成品目录。
   - **仓库状态机与逃生出口**：实时识别 `Normal`、`Unborn HEAD`（空仓库首次提交）、`Detached HEAD`（常驻提示并支持原地新建分支），以及 `Merging` / `Rebasing` / `Cherry-Picking` / `Reverting` 进行中状态。处于进行中/冲突态时，在 `Working Copy` 顶部明确展示当前流程进度、冲突文件列表，并提供 **`Continue` / `Skip` / `Abort`** 原生操作出口与外部编辑器快捷唤起。
 - **双基准 Diff 检视与细颗粒度暂存**
   - **Unified / Split 与双 Diff 模型**：右栏支持一键切换 **Unified（上下）** 与 **Split（左右对齐）** 视图。针对部分暂存（`-` 半选态）文件，明确支持切换查看 **`Unstaged`（`Index → Working Tree`，可执行 Stage / Discard）** 与 **`Staged`（`HEAD → Index`，可执行 Unstage）**，确保用户始终精准知晓即将提交的内容。支持 `Ignore Whitespace` 展示开关（开启期间禁用局部 Hunk/Line Patch 写入以防行偏移失败）。
+  - **图片与元数据可视化 Diff**：常见图片格式（PNG / JPG / SVG / WebP / GIF / ICO）变更时在右栏直观预览新旧图片对比（并排或切换检视）并展示尺寸与体积变化；纯文件权限变更（如 `100644 ↔ 100755`）或无内容修改的纯重命名清晰呈现元数据变更卡片，而非笼统降级为不可读二进制摘要。
   - **文件级与块级（Hunk）操作**：左侧复选框或 `Space` 键一键 Stage / Unstage 文件；右侧 Diff 每个 Hunk 头部提供 `Stage` / `Unstage` / `Discard` 按钮。
   - **文件右键菜单**：`Discard Local Changes`（附明确确认框，未追踪文件移入系统废纸篓）、**`Ignore`（一键追加至 `.gitignore`，支持精确路径、扩展名或目录，若文件已被追踪则提示需先移除追踪）**、复制相对/绝对路径、在 Finder / Explorer 中显示、用外部编辑器打开。
 - **Tower 式提交面板与 AI Commit Message 生成**
@@ -62,11 +64,13 @@ Turret 完全沿用 Tower 经过长期验证的导航与视图联动模型，不
     - 在提交面板提供「AI 生成」按钮与快捷键（`Cmd/Ctrl + Shift + G`），通过 **OpenAI 兼容 HTTP 接口** 流式填入 Subject 与 Body，支持随时中止、重新生成或手动编辑。
     - 设置页完全开放给用户自主配置：`Base URL`、`API Key`、`Model`、**自定义 System Prompt**、单次上下文字符预算上限，以及是否附带当前仓库近期 `git log` 标题作为风格参考的开关。
   - **Git Hooks 可视化反馈**：执行本地 Git Hooks 时显示运行状态；若钩子报错失败，**完整保留已填写的 Commit Message** 并重新刷新真实 Index 状态，弹出终端 `stderr` 错误日志面板（提供 `--no-verify` 跳过钩子勾选项并如实标注可跳过范围）。
-- **基础同步、安全强推、分支与 Stash 操作**
+- **基础同步、安全强推、分支、Remotes、Tags 与 Stash 操作**
   - 顶部工具栏提供 `Fetch`、`Pull`（可选 Merge 或 **`Pull --rebase`**）、`Push`（可选 **`Force Push with Lease`**，底层绑定用户确认时的远端预期 OID `--force-with-lease=<ref>:<expected_oid>`，防止被后台 Fetch 静默冲掉保护）、新建分支、快速 Stash 及活动状态指示器。
   - 支持分支 Checkout、新建、重命名、删除、无 Upstream 时引导 Publish、Merge、Rebase；支持 Stash 创建（可选 **`Include Untracked Files (-u)`**）、Diff 预览、Apply / Pop / Drop；支持历史提交右键 **Checkout、新建分支/Tag、Revert Commit、Reset HEAD（Soft / Mixed / Hard 附明确说明）、复制 SHA**。
-- **零侵入复用本地 Git 环境**
-  - 直接读取并遵循系统现有的 `.gitconfig`、SSH Agent 密钥、GPG/SSH Commit 签名、Git LFS 以及本地 Git Hooks；严禁在用户的代码仓库目录内生成任何客户端私有配置文件。
+  - **`REMOTES` 完整管理**：支持左栏右键或设置中添加远程仓库（Add Remote）、编辑 Fetch/Push URL、重命名（Rename）、删除（Delete）及一键清理失效远程追踪引用（`Prune`）。
+  - **`TAGS` 完整管理**：支持新建轻量标签与附注标签（Annotated Tag，兼容 GPG/SSH 签名）、检出标签、删除本地标签、删除远程标签及推送单个或全部标签（`Push Tags`）。
+- **零侵入复用本地 Git 环境与单仓库身份配置**
+  - 直接读取并遵循系统现有的 `.gitconfig`、SSH Agent 密钥、GPG/SSH Commit 签名、Git LFS 以及本地 Git Hooks；支持在仓库设置中查看并单独配置当前仓库级（`.git/config` 标准字段）的 `user.name`、`user.email` 与签名开关，便于区分工作仓与个人开源仓身份（通过 `git config --local` 读写标准 Git 配置，严禁在用户的代码仓库工作区目录内生成任何客户端私有配置文件）。
 
 #### P1：Tower 灵魂交互手感（肌肉记忆核心）
 - **行级精准暂存（Line-level Staging & Discarding）**
@@ -169,20 +173,23 @@ Turret 完全沿用 Tower 经过长期验证的导航与视图联动模型，不
 
 ```text
 turret/
-├── PROJECT_SPEC.md              # 项目需求与技术架构规范文档
+├── docs/
+│   ├── PROJECT_SPEC.md          # 项目需求与技术架构规范文档
+│   ├── IMPLEMENTATION_PLAN.md   # 多子代理分波次实施计划与硬性门禁规范
+│   └── PROGRESS.md              # 长任务运行期由主协调代理维护的磁盘进度账本
 ├── package.json                 # 前端依赖与构建脚本 (Svelte 5 + Vite + TypeScript)
 ├── src/                         # 前端界面层
 │   ├── components/
-│   │   ├── bookmarks/           # 仓库书签启动台、文件夹分组与 Open Quickly 切换框
+│   │   ├── bookmarks/           # 仓库书签启动台、文件夹分组、Clone 进度与 Open Quickly 切换框
 │   │   ├── toolbar/             # 顶部工具栏 (Fetch/Pull/Push/Branch/Stash/活动任务指示器)
-│   │   ├── sidebar/             # 左栏：WORKSPACE / BRANCHES / REMOTES / TAGS / SUBMODULES
+│   │   ├── sidebar/             # 左栏：WORKSPACE / BRANCHES / REMOTES(含管理弹窗) / TAGS(含管理弹窗) / SUBMODULES
 │   │   ├── working-copy/        # 中栏A：仓库异常状态横幅 + Commit 表单(含 Amend & AI) + 文件列表
-│   │   ├── commit-list/         # 中栏B：虚拟滚动历史列表 + 拓扑图 + 多维即时过滤栏
+│   │   ├── commit-list/         # 中栏B：虚拟滚动历史列表 + 拓扑图 + 过滤栏 + Blame/File History + 交互变基视图
 │   │   ├── stash-view/          # 中栏C & 右栏联动：Stash 列表与 Stash Diff 检视
-│   │   ├── diff-viewer/         # 右栏：Staged/Unstaged 双基准、Unified/Split 视图与块/行暂存
+│   │   ├── diff-viewer/         # 右栏：双基准 Unified/Split 文本 Diff、图片/元数据对比、块/行暂存与 Shiki Worker
 │   │   ├── conflict-wizard/     # M3 内置可视化冲突解决卡片与外部 Merge Tool 桥接
 │   │   ├── quick-actions/       # 全局指令面板与 Pointer Events 拖拽幽灵浮层
-│   │   └── settings/            # 偏好设置 (Git 路径、外部工具、AI 接口/Prompt/上下文预算开关)
+│   │   └── settings/            # 偏好设置 (全局与单仓库 Git 身份/路径、外部工具、AI 接口/Prompt/上下文预算开关)
 │   ├── stores/                  # 基于 Svelte 5 Runes (.svelte.ts) 的版本化仓库状态、焦点链与快捷键
 │   └── lib/ipc.ts               # 类型安全的 Tauri Commands & 流式请求(带 request_id)封装
 └── src-tauri/                   # Rust 核心引擎层
@@ -212,15 +219,15 @@ turret/
 
 ### Milestone 1：能安全接管日常开发的“Tower 核心闭环 + AI 提交器”
 - **`M1.0` 本地看码与 AI 提交最小闭环**
-  - [ ] 完成 Tauri v2 + Svelte 5 + TypeScript 工程初始化，打通 macOS 异步 `PATH` 提取、Windows 静默调用 `git` 与全局 `repo_manager` 串行写队列。
+  - [ ] 完成 Tauri v2 + Svelte 5 + TypeScript 工程初始化，打通 macOS 异步 `PATH` 提取、Windows 静默调用 `git`、全局 `repo_manager` 串行写队列，以及 **窗口尺寸/三栏分割线宽度持久化与双端原生系统菜单栏绑定**。
   - [ ] 打通本地仓库打开、精细化 `notify` 自动监听刷新与 **基础仓库状态机**（识别 `Unborn / Detached / Merge / Rebase` 等状态并在 Working Copy 顶部提供 `Continue / Skip / Abort` 出口）。
-  - [ ] 实现 Tower 经典三栏框架、`Working Copy` 文件级暂存、右侧 **Staged / Unstaged 双基准 Unified Diff**（Web Worker `Shiki` 高亮）、普通 Commit + Git Hooks 报错面板，以及完整的 **AI Commit Message 流式生成模块**（含设置页、Keychain 按需读取、竞态取消与 Fence 解析）。
+  - [ ] 实现 Tower 经典三栏框架、`Working Copy` 文件级暂存、右侧 **Staged / Unstaged 双基准 Unified Diff**（Web Worker `Shiki` 高亮，含 **常见图片新旧可视对比与文件 Mode/纯重命名元数据卡片**）、普通 Commit + Git Hooks 报错面板，以及完整的 **AI Commit Message 流式生成模块**（含设置页、Keychain 按需读取、竞态取消与 Fence 解析）。
 - **`M1.1` 多仓库管理与日常推拉同步**
-  - [ ] 实现 **Bookmarks 仓库书签页**、单仓窗口自动聚焦与 `Cmd+Shift+O` / `Ctrl+O` 快速切仓库。
+  - [ ] 实现 **Bookmarks 仓库书签页**、单仓窗口自动聚焦、`Cmd+Shift+O` / `Ctrl+O` 快速切仓库、**带实时传输进度与中途取消清理的 `Clone`**，以及 **单仓库级 `.git/config` 标准 `user.name` / `user.email` 与签名配置**。
   - [ ] 上线基础 Commit History 列表与右栏详情检视、`Amend` 修正上次提交、`Fetch / Pull (--rebase) / Push` 及分支基础操作（单击看历史、双击 Checkout、新建、重命名、删除、Publish）。
 - **`M1.2` 完整主力替代补齐**
   - [ ] 补齐 **Split 左右对齐虚拟滚动 Diff** 与 **Hunk 块级 Stage / Unstage / Discard**（含写前文件一致性校验）、右键写 `.gitignore` 与未追踪文件移入废纸篓。
-  - [ ] 完成 `Stashes` 列表存取与预览、历史右键 `Revert / Reset` 以及绑定预期 OID 的 `--force-with-lease=<ref>:<oid>` 强推保护。
+  - [ ] 完成 `Stashes` 列表存取与预览、**`REMOTES`（Add / Edit URL / Rename / Delete / Prune）与 `TAGS`（轻量/附注创建、本地/远端删除、Push Tags）完整管理闭环**、历史右键 `Revert / Reset` 以及绑定预期 OID 的 `--force-with-lease=<ref>:<oid>` 强推保护。
 
 ### Milestone 2：注入 Tower 灵魂肌肉记忆
 - [ ] 实现右侧 Diff **行级点选/拖选暂存与丢弃**（`patcher.rs` 行级 Patch 构造 + 半选态精准联动）。
