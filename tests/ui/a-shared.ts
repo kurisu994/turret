@@ -1,6 +1,8 @@
 // M1.0（a01–a16）UI 验收套件共用辅助模块（非 .test.ts 后缀，供 a.test.ts 与 a01–a16.test.ts 复用）
 
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
@@ -650,6 +652,28 @@ export function makeCorruptedBmpIco(width: number, height: number): Uint8Array {
   return new Uint8Array(out);
 }
 
+/** 32 字节截断有损 VP8 WebP 反例（仅含 RIFF/WEBP/VP8 关键帧头与 2 字节零分区，真实 dwebp 必报 BITSTREAM_ERROR 退出码 1） */
+export const TRUNCATED_VP8_WEBP_32_HEX =
+  '524946461800000057454250565038200c0000005000009d012a010001000000';
+
+/** 将偶数长度十六进制字符串转换为 Uint8Array 字节序列 */
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.replace(/\s+/g, '');
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error(`Invalid hex string: "${hex}"`);
+  }
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/** 构造 32 字节截断 VP8 WebP 反例（P0-13 必测反例，严禁返回 1x1 假绿） */
+export function makeTruncatedVp8Webp32(): Uint8Array {
+  return hexToBytes(TRUNCATED_VP8_WEBP_32_HEX);
+}
+
 function isValidPngBitDepth(colorType: number, bitDepth: number): boolean {
   switch (colorType) {
     case 0:
@@ -743,181 +767,640 @@ class LsbBitStreamReader {
     }
     return val >>> 0;
   }
-
-  remainingBits(): number {
-    return this.totalBits - this.bitPos;
-  }
 }
 
-function buildCanonicalVp8lTree(codeLengths: readonly number[]): (reader: LsbBitStreamReader) => number {
-  let maxLen = 0;
-  let nonZeroCount = 0;
-  let singleSym = -1;
-  for (let sym = 0; sym < codeLengths.length; sym += 1) {
-    const len = codeLengths[sym];
-    if (len > 0) {
-      nonZeroCount += 1;
-      singleSym = sym;
-      if (len > maxLen) {
-        maxLen = len;
-      }
-    }
-  }
-  if (nonZeroCount === 0 || maxLen > 15) {
-    throw new Error('Invalid WebP VP8L Huffman code lengths');
-  }
-  if (nonZeroCount === 1) {
-    return () => singleSym;
-  }
+const resolvedBinaryCache = new Map<string, string>();
 
-  const blCount = new Uint32Array(maxLen + 1);
-  for (const len of codeLengths) {
-    if (len > 0) {
-      blCount[len] += 1;
-    }
-  }
-  let kraft = 0;
-  for (let len = 1; len <= maxLen; len += 1) {
-    kraft = (kraft << 1) + blCount[len];
-  }
-  if (kraft !== 1 << maxLen) {
-    throw new Error('Invalid WebP VP8L Huffman Kraft sum');
-  }
+/** 测试宿主强制依赖的真实外部解码器与标准 XML 解析器名称 */
+export type RequiredImageDecoderBinary = 'dwebp' | 'ffmpeg' | 'xmllint';
 
-  const nextCode = new Uint32Array(maxLen + 1);
-  let code = 0;
-  for (let bits = 1; bits <= maxLen; bits += 1) {
-    code = (code + blCount[bits - 1]) << 1;
-    nextCode[bits] = code;
-  }
+/** 解码器定位可选覆盖项（用于跨平台路径与 Windows `.exe` 行为测试） */
+export interface ResolveDecoderBinaryOptions {
+  platform?: NodeJS.Platform;
+  pathExt?: string;
+}
 
-  const byLen = new Map<number, Map<number, number>>();
-  for (let sym = 0; sym < codeLengths.length; sym += 1) {
-    const len = codeLengths[sym];
-    if (len === 0) {
-      continue;
-    }
-    const canonicalCode = nextCode[len];
-    nextCode[len] += 1;
-    // VP8L 位流按 LSB-first 顺序写入反序码字
-    let rev = 0;
-    for (let i = 0; i < len; i += 1) {
-      rev = (rev << 1) | ((canonicalCode >>> i) & 1);
-    }
-    let map = byLen.get(len);
-    if (!map) {
-      map = new Map<number, number>();
-      byLen.set(len, map);
-    }
-    map.set(rev, sym);
+/** 根据目标平台构建候选可执行文件名列表（Windows 优先 `.exe`，POSIX 保持无后缀原名） */
+function getCandidateExecutableNames(
+  binaryName: string,
+  targetPlatform: NodeJS.Platform,
+  customPathExt?: string,
+): string[] {
+  if (targetPlatform !== 'win32') {
+    return [binaryName];
   }
-
-  return (reader: LsbBitStreamReader): number => {
-    let acc = 0;
-    for (let len = 1; len <= maxLen; len += 1) {
-      acc |= reader.readBits(1) << (len - 1);
-      const sym = byLen.get(len)?.get(acc);
-      if (sym !== undefined) {
-        return sym;
-      }
+  const hasExplicitExt = /\.[^./\\]+$/.test(binaryName);
+  if (hasExplicitExt) {
+    return [binaryName];
+  }
+  const rawPathExt = customPathExt ?? process.env.PATHEXT ?? '.EXE;.COM';
+  const allowedBinaryExts = new Set(['.exe', '.com']);
+  const exts: string[] = ['.exe'];
+  for (const token of rawPathExt.split(';')) {
+    const normalized = token.trim().toLowerCase();
+    if (
+      normalized.startsWith('.') &&
+      allowedBinaryExts.has(normalized) &&
+      !exts.includes(normalized)
+    ) {
+      exts.push(normalized);
     }
-    throw new Error('Invalid WebP VP8L Huffman symbol in bitstream');
+  }
+  const names = exts.map((ext) => `${binaryName}${ext}`);
+  names.push(binaryName);
+  return names;
+}
+
+/** 按目标平台收集默认可执行文件搜索目录（POSIX 检索 Homebrew/系统目录+PATH，Windows 检索 PATH+常见工具目录） */
+function getDefaultDecoderSearchDirs(targetPlatform: NodeJS.Platform): string[] {
+  const dirs: string[] = [];
+  const pushDir = (raw: string): void => {
+    const trimmed = raw.trim().replace(/^"(.*)"$/, '$1').trim();
+    if (trimmed.length > 0 && !dirs.includes(trimmed)) {
+      dirs.push(trimmed);
+    }
   };
+
+  if (targetPlatform === 'win32') {
+    const envPath = process.env.PATH ?? process.env.Path ?? '';
+    for (const dir of envPath.split(';')) {
+      pushDir(dir);
+    }
+    for (const fallbackDir of [
+      'C:\\ProgramData\\chocolatey\\bin',
+      'C:\\msys64\\ucrt64\\bin',
+      'C:\\msys64\\mingw64\\bin',
+      'C:\\msys64\\usr\\bin',
+    ]) {
+      pushDir(fallbackDir);
+    }
+    return dirs;
+  }
+
+  for (const dir of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']) {
+    pushDir(dir);
+  }
+  const envPath = process.env.PATH ?? '';
+  for (const dir of envPath.split(path.delimiter)) {
+    pushDir(dir);
+  }
+  return dirs;
 }
 
-function readVp8lPrefixCode(
-  reader: LsbBitStreamReader,
-  alphabetSize: number,
-): (r: LsbBitStreamReader) => number {
-  const isSimple = reader.readBits(1);
-  if (isSimple === 1) {
-    const numSymbols = reader.readBits(1) + 1;
-    const isFirst8Bits = reader.readBits(1);
-    const sym0 = reader.readBits(isFirst8Bits === 1 ? 8 : 1);
-    if (sym0 >= alphabetSize) {
-      throw new Error(`WebP VP8L simple prefix symbol ${sym0} out of range`);
-    }
-    if (numSymbols === 2) {
-      const sym1 = reader.readBits(8);
-      if (sym1 >= alphabetSize) {
-        throw new Error(`WebP VP8L simple prefix symbol ${sym1} out of range`);
-      }
-      return (r) => (r.readBits(1) === 0 ? sym0 : sym1);
-    }
-    return () => sym0;
-  }
-
-  const codeLenOrder = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-  const numCodeLenCodes = reader.readBits(4) + 4;
-  if (numCodeLenCodes > codeLenOrder.length) {
-    throw new Error('Invalid WebP VP8L code-length table count');
-  }
-  const clLens = new Array<number>(19).fill(0);
-  for (let i = 0; i < numCodeLenCodes; i += 1) {
-    clLens[codeLenOrder[i]] = reader.readBits(3);
-  }
-  const decodeCl = buildCanonicalVp8lTree(clLens);
-
-  let maxSymbol = alphabetSize;
-  if (reader.readBits(1) === 1) {
-    const lengthNBits = 2 + 2 * reader.readBits(3);
-    maxSymbol = 2 + reader.readBits(lengthNBits);
-    if (maxSymbol > alphabetSize) {
-      throw new Error('WebP VP8L maxSymbol exceeds alphabet size');
+/**
+ * 定位本机真实图像解码器或标准 XML 解析器可执行文件：
+ * - POSIX（macOS/Linux）：检索 /opt/homebrew/bin、/usr/local/bin、/usr/bin、/bin 与 PATH；
+ * - Windows：检索 PATH 与常见工具目录，兼容 `.exe` 可执行后缀（dwebp.exe / ffmpeg.exe / xmllint.exe）；
+ * - 若真实工具不可用则显式抛错失败，严禁静默降级为帧头或手写正则假绿。
+ */
+export function resolveRequiredImageDecoderBinary(
+  binaryName: RequiredImageDecoderBinary,
+  customSearchDirs?: readonly string[],
+  options?: ResolveDecoderBinaryOptions,
+): string {
+  const targetPlatform = options?.platform ?? process.platform;
+  const useDefaultCache = customSearchDirs === undefined && options === undefined;
+  if (useDefaultCache) {
+    const cached = resolvedBinaryCache.get(binaryName);
+    if (cached !== undefined && fs.existsSync(cached)) {
+      return cached;
     }
   }
 
-  const symLens = new Array<number>(alphabetSize).fill(0);
-  let prevNonZero = 8;
-  let sym = 0;
-  let symbolsLeft = maxSymbol;
-  while (sym < alphabetSize && symbolsLeft > 0) {
-    const code = decodeCl(reader);
-    if (code < 16) {
-      symLens[sym] = code;
-      sym += 1;
-      symbolsLeft -= 1;
-      if (code !== 0) {
-        prevNonZero = code;
+  const candidateDirs: string[] = [];
+  if (customSearchDirs !== undefined) {
+    for (const dir of customSearchDirs) {
+      const trimmed = dir.trim().replace(/^"(.*)"$/, '$1').trim();
+      if (trimmed.length > 0 && !candidateDirs.includes(trimmed)) {
+        candidateDirs.push(trimmed);
       }
-    } else if (code === 16) {
-      const repeat = 3 + reader.readBits(2);
-      if (sym + repeat > alphabetSize) {
-        throw new Error('WebP VP8L code-length repeat overflow');
+    }
+  } else {
+    candidateDirs.push(...getDefaultDecoderSearchDirs(targetPlatform));
+  }
+
+  const candidateNames = getCandidateExecutableNames(
+    binaryName,
+    targetPlatform,
+    options?.pathExt,
+  );
+  const accessMode = targetPlatform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK;
+
+  for (const dir of candidateDirs) {
+    for (const candidateName of candidateNames) {
+      const fullPath = path.join(dir, candidateName);
+      try {
+        fs.accessSync(fullPath, accessMode);
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile()) {
+          if (useDefaultCache) {
+            resolvedBinaryCache.set(binaryName, fullPath);
+          }
+          return fullPath;
+        }
+      } catch {
+        // 继续尝试下一个候选路径
       }
-      for (let k = 0; k < repeat; k += 1) {
-        symLens[sym + k] = prevNonZero;
-      }
-      sym += repeat;
-      symbolsLeft -= repeat;
-    } else if (code === 17) {
-      const repeat = 3 + reader.readBits(3);
-      if (sym + repeat > alphabetSize) {
-        throw new Error('WebP VP8L zero-length repeat overflow');
-      }
-      sym += repeat;
-      symbolsLeft -= repeat;
-    } else if (code === 18) {
-      const repeat = 11 + reader.readBits(7);
-      if (sym + repeat > alphabetSize) {
-        throw new Error('WebP VP8L long zero-length repeat overflow');
-      }
-      sym += repeat;
-      symbolsLeft -= repeat;
-    } else {
-      throw new Error(`Invalid WebP VP8L code-length symbol: ${code}`);
     }
   }
-  return buildCanonicalVp8lTree(symLens);
+
+  const roleHint =
+    binaryName === 'xmllint' ? 'real XML 1.0 parser' : 'real image decoder';
+  throw new Error(
+    `Required real image decoder "${binaryName}" is not available in search paths (${roleHint}); refusing to fall back to header-only or regex validation`,
+  );
 }
 
-function decodeVp8lPrefixValue(prefixCode: number, reader: LsbBitStreamReader): number {
-  if (prefixCode < 4) {
-    return prefixCode + 1;
+/** 在隔离临时目录中执行真实解码回调，并在 finally 中严格清理临时目录与文件 */
+function withTempDecodeDir<T>(fn: (tempDir: string) => T): T {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turret-a15-decode-'));
+  try {
+    return fn(tempDir);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
-  const extraBits = (prefixCode - 2) >>> 1;
-  const offset = (2 + (prefixCode & 1)) << extraBits;
-  return offset + reader.readBits(extraBits) + 1;
+}
+
+/** 提取 execFileSync 失败时的退出码、信号与 stderr 诊断详情 */
+function formatExecError(err: unknown): string {
+  if (typeof err !== 'object' || err === null) {
+    return String(err);
+  }
+  const parts: string[] = [];
+  const statusVal: unknown = Reflect.get(err, 'status');
+  if (typeof statusVal === 'number') {
+    parts.push(`exit=${statusVal}`);
+  }
+  const signalVal: unknown = Reflect.get(err, 'signal');
+  if (typeof signalVal === 'string' && signalVal.length > 0) {
+    parts.push(`signal=${signalVal}`);
+  }
+  const stderrVal: unknown = Reflect.get(err, 'stderr');
+  let stderrText = '';
+  if (typeof stderrVal === 'string') {
+    stderrText = stderrVal.trim();
+  } else if (stderrVal instanceof Uint8Array) {
+    stderrText = new TextDecoder('utf-8').decode(stderrVal).trim();
+  }
+  if (stderrText.length > 0) {
+    parts.push(stderrText);
+  } else {
+    const msgVal: unknown = Reflect.get(err, 'message');
+    if (typeof msgVal === 'string' && msgVal.trim().length > 0) {
+      parts.push(msgVal.trim());
+    }
+  }
+  return parts.join(' | ');
+}
+
+interface DecodedPpmFrame {
+  width: number;
+  height: number;
+  pixelByteLength: number;
+}
+
+/**
+ * 解析并严格校验一个或多个连续的二进制 PPM (P6) 像素帧：
+ * 核验 P6 魔数、正整数宽高、合法 maxval 与完整像素字节数（width * height * 3 * bytesPerChannel）。
+ */
+function parseAndValidatePpmFrames(
+  ppmBytes: Uint8Array,
+  sourceLabel: string,
+): DecodedPpmFrame[] {
+  if (ppmBytes.byteLength === 0) {
+    throw new Error(`${sourceLabel} produced empty PPM output`);
+  }
+
+  const isWhitespace = (b: number): boolean =>
+    b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+
+  const frames: DecodedPpmFrame[] = [];
+  let pos = 0;
+
+  while (pos < ppmBytes.byteLength) {
+    const readHeaderToken = (): string => {
+      while (pos < ppmBytes.byteLength) {
+        const ch = ppmBytes[pos];
+        if (isWhitespace(ch)) {
+          pos += 1;
+          continue;
+        }
+        if (ch === 0x23) {
+          // 跳过 '#' 至换行符的 PPM 注释行
+          while (pos < ppmBytes.byteLength && ppmBytes[pos] !== 0x0a) {
+            pos += 1;
+          }
+          continue;
+        }
+        break;
+      }
+      const start = pos;
+      while (
+        pos < ppmBytes.byteLength &&
+        !isWhitespace(ppmBytes[pos]) &&
+        ppmBytes[pos] !== 0x23
+      ) {
+        pos += 1;
+      }
+      if (pos === start) {
+        throw new Error(`${sourceLabel} produced truncated PPM header`);
+      }
+      return String.fromCharCode(...ppmBytes.subarray(start, pos));
+    };
+
+    const magic = readHeaderToken();
+    if (magic !== 'P6') {
+      throw new Error(`${sourceLabel} produced unexpected PPM magic "${magic}" (expected P6)`);
+    }
+    const widthToken = readHeaderToken();
+    const heightToken = readHeaderToken();
+    const maxvalToken = readHeaderToken();
+
+    if (
+      !/^\d+$/.test(widthToken) ||
+      !/^\d+$/.test(heightToken) ||
+      !/^\d+$/.test(maxvalToken)
+    ) {
+      throw new Error(
+        `${sourceLabel} produced invalid PPM header dimensions "${widthToken}x${heightToken}" (maxval=${maxvalToken})`,
+      );
+    }
+
+    const width = Number.parseInt(widthToken, 10);
+    const height = Number.parseInt(heightToken, 10);
+    const maxval = Number.parseInt(maxvalToken, 10);
+    if (width <= 0 || height <= 0 || maxval <= 0 || maxval > 65535) {
+      throw new Error(
+        `${sourceLabel} produced out-of-range PPM header (${width}x${height}, maxval=${maxval})`,
+      );
+    }
+
+    // P6 规范：maxval 后紧跟恰好 1 个空白字节，随后即为原始二进制 RGB 像素流
+    if (pos >= ppmBytes.byteLength || !isWhitespace(ppmBytes[pos])) {
+      throw new Error(
+        `${sourceLabel} PPM header missing single whitespace separator before pixel data`,
+      );
+    }
+    pos += 1;
+
+    const bytesPerChannel = maxval < 256 ? 1 : 2;
+    const expectedPixelBytes = width * height * 3 * bytesPerChannel;
+    if (pos + expectedPixelBytes > ppmBytes.byteLength) {
+      throw new Error(
+        `${sourceLabel} produced truncated PPM pixel buffer: expected ${expectedPixelBytes} bytes, remaining ${ppmBytes.byteLength - pos}`,
+      );
+    }
+    pos += expectedPixelBytes;
+    frames.push({ width, height, pixelByteLength: expectedPixelBytes });
+  }
+
+  if (frames.length === 0) {
+    throw new Error(`${sourceLabel} decoded zero PPM frames`);
+  }
+  return frames;
+}
+
+/** 调用本机真实 dwebp 将 WebP 完整解码为 PPM 并核验退出码 0、像素尺寸与像素字节数完整 */
+function decodeWebpWithRealDecoder(bytes: Uint8Array): { width: number; height: number } {
+  const dwebpPath = resolveRequiredImageDecoderBinary('dwebp');
+  return withTempDecodeDir((tempDir) => {
+    const inPath = path.join(tempDir, 'input.webp');
+    const outPath = path.join(tempDir, 'output.ppm');
+    fs.writeFileSync(inPath, bytes);
+    try {
+      execFileSync(dwebpPath, [inPath, '-ppm', '-o', outPath], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw new Error(`WebP real decoder (dwebp) failed: ${formatExecError(err)}`);
+    }
+    if (!fs.existsSync(outPath)) {
+      throw new Error('WebP real decoder (dwebp) exited 0 without producing PPM output');
+    }
+    const ppmBytes = fs.readFileSync(outPath);
+    const frames = parseAndValidatePpmFrames(ppmBytes, 'WebP real decoder (dwebp)');
+    if (frames.length !== 1) {
+      throw new Error(`WebP real decoder (dwebp) expected 1 frame, got ${frames.length}`);
+    }
+    return { width: frames[0].width, height: frames[0].height };
+  });
+}
+
+/** 核验 WebP RIFF 容器长度完整及可选 VP8X 画布尺寸与真实 dwebp 解码像素尺寸一致 */
+function validateWebpRiffAndCanvas(
+  bytes: Uint8Array,
+  decodedDims: { width: number; height: number },
+): void {
+  if (
+    bytes.byteLength < 20 ||
+    String.fromCharCode(...bytes.subarray(0, 4)) !== 'RIFF' ||
+    String.fromCharCode(...bytes.subarray(8, 12)) !== 'WEBP'
+  ) {
+    throw new Error('Invalid WebP RIFF header');
+  }
+  const riffSize = readU32LE(bytes, 4);
+  if (8 + riffSize > bytes.byteLength || riffSize < 12 || bytes.byteLength > 8 + riffSize + 1) {
+    throw new Error('Truncated WebP RIFF payload');
+  }
+  const riffEnd = 8 + riffSize;
+  let pos = 12;
+  while (pos + 8 <= riffEnd) {
+    const fourCc = String.fromCharCode(...bytes.subarray(pos, pos + 4));
+    const chunkSize = readU32LE(bytes, pos + 4);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > riffEnd) {
+      throw new Error(`Truncated WebP chunk "${fourCc}"`);
+    }
+    if (fourCc === 'VP8X') {
+      if (chunkSize !== 10) {
+        throw new Error('Truncated or invalid WebP VP8X chunk');
+      }
+      const canvasW =
+        1 + (bytes[dataStart + 4] | (bytes[dataStart + 5] << 8) | (bytes[dataStart + 6] << 16));
+      const canvasH =
+        1 + (bytes[dataStart + 7] | (bytes[dataStart + 8] << 8) | (bytes[dataStart + 9] << 16));
+      if (canvasW !== decodedDims.width || canvasH !== decodedDims.height) {
+        throw new Error(
+          `WebP VP8X canvas dimensions (${canvasW}x${canvasH}) do not match dwebp decoded dimensions (${decodedDims.width}x${decodedDims.height})`,
+        );
+      }
+    }
+    pos = dataEnd + (chunkSize % 2);
+  }
+}
+
+/** 调用本机真实 ffmpeg 完整像素级解码 PNG / JPG / GIF（含多帧校验）并核验 PPM 像素流完整 */
+function decodeRasterWithFfmpeg(
+  format: 'png' | 'jpg' | 'gif',
+  bytes: Uint8Array,
+): { width: number; height: number } {
+  const ffmpegPath = resolveRequiredImageDecoderBinary('ffmpeg');
+  const inputArgs =
+    format === 'png'
+      ? ['-f', 'image2', '-c:v', 'png']
+      : format === 'jpg'
+        ? ['-f', 'image2', '-c:v', 'mjpeg']
+        : ['-f', 'gif', '-c:v', 'gif'];
+
+  return withTempDecodeDir((tempDir) => {
+    const inPath = path.join(tempDir, `input.${format}`);
+    const outPath = path.join(tempDir, 'output.ppm');
+    fs.writeFileSync(inPath, bytes);
+    const args = [
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-v',
+      'error',
+      '-xerror',
+      '-err_detect',
+      '+crccheck+bitstream+buffer+explode',
+      ...inputArgs,
+      '-i',
+      inPath,
+      '-pix_fmt',
+      'rgb24',
+      '-f',
+      'image2pipe',
+      '-c:v',
+      'ppm',
+      outPath,
+    ];
+    try {
+      execFileSync(ffmpegPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw new Error(
+        `${format.toUpperCase()} real decoder (ffmpeg) failed: ${formatExecError(err)}`,
+      );
+    }
+    if (!fs.existsSync(outPath)) {
+      throw new Error(
+        `${format.toUpperCase()} real decoder (ffmpeg) exited 0 without producing PPM output`,
+      );
+    }
+    const ppmBytes = fs.readFileSync(outPath);
+    const frames = parseAndValidatePpmFrames(
+      ppmBytes,
+      `${format.toUpperCase()} real decoder (ffmpeg)`,
+    );
+    const first = frames[0];
+    for (let i = 1; i < frames.length; i += 1) {
+      if (frames[i].width !== first.width || frames[i].height !== first.height) {
+        throw new Error(
+          `${format.toUpperCase()} real decoder (ffmpeg) frame ${i} dimension mismatch`,
+        );
+      }
+    }
+    return { width: first.width, height: first.height };
+  });
+}
+
+/** 调用本机真实 ffmpeg 完整像素级解码 ICO 的全部条目流（兼容 PNG-in-ICO 与 BMP-in-ICO） */
+function decodeIcoWithFfmpeg(bytes: Uint8Array): { width: number; height: number } {
+  const ffmpegPath = resolveRequiredImageDecoderBinary('ffmpeg');
+  const hasValidDirHeader =
+    bytes.byteLength >= 22 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x01 &&
+    bytes[3] === 0x00;
+  const rawCount = hasValidDirHeader ? readU16LE(bytes, 4) : 0;
+  const dirEnd = 6 + rawCount * 16;
+  const streamCount =
+    hasValidDirHeader && rawCount > 0 && dirEnd <= bytes.byteLength ? rawCount : 1;
+
+  return withTempDecodeDir((tempDir) => {
+    const inPath = path.join(tempDir, 'input.ico');
+    fs.writeFileSync(inPath, bytes);
+    const args = [
+      '-hide_banner',
+      '-nostdin',
+      '-y',
+      '-v',
+      'error',
+      '-xerror',
+      '-err_detect',
+      '+crccheck+bitstream+buffer+explode',
+      '-f',
+      'ico',
+      '-i',
+      inPath,
+    ];
+    const outPaths: string[] = [];
+    for (let i = 0; i < streamCount; i += 1) {
+      const outPath = path.join(tempDir, `output_${i}.ppm`);
+      outPaths.push(outPath);
+      args.push(
+        '-map',
+        `0:v:${i}`,
+        '-frames:v',
+        '1',
+        '-pix_fmt',
+        'rgb24',
+        '-f',
+        'image2pipe',
+        '-c:v',
+        'ppm',
+        outPath,
+      );
+    }
+
+    try {
+      execFileSync(ffmpegPath, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw new Error(`ICO real decoder (ffmpeg) failed: ${formatExecError(err)}`);
+    }
+
+    let maxW = 0;
+    let maxH = 0;
+    for (let i = 0; i < outPaths.length; i += 1) {
+      const outPath = outPaths[i];
+      if (!fs.existsSync(outPath)) {
+        throw new Error(
+          `ICO real decoder (ffmpeg) exited 0 without producing PPM output for entry ${i}`,
+        );
+      }
+      const ppmBytes = fs.readFileSync(outPath);
+      const frames = parseAndValidatePpmFrames(ppmBytes, `ICO real decoder (ffmpeg entry ${i})`);
+      if (frames.length !== 1) {
+        throw new Error(
+          `ICO real decoder (ffmpeg entry ${i}) expected 1 frame, got ${frames.length}`,
+        );
+      }
+      const { width, height } = frames[0];
+      if (hasValidDirHeader && i < rawCount && dirEnd <= bytes.byteLength) {
+        const off = 6 + i * 16;
+        const expectedW = bytes[off] === 0 ? 256 : bytes[off];
+        const expectedH = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
+        if (width !== expectedW || height !== expectedH) {
+          throw new Error(
+            `ICO entry ${i} decoded dimension mismatch: header ${expectedW}x${expectedH}, decoded ${width}x${height}`,
+          );
+        }
+      }
+      if (width * height >= maxW * maxH) {
+        maxW = width;
+        maxH = height;
+      }
+    }
+    if (maxW <= 0 || maxH <= 0) {
+      throw new Error('ICO real decoder (ffmpeg) produced invalid dimensions');
+    }
+    return { width: maxW, height: maxH };
+  });
+}
+
+/** 由真实 XML 1.0 解析器（xmllint）解析得到的规范化 SVG 根 DOM 信息 */
+interface ParsedSvgRootDom {
+  name: string;
+  localName: string;
+  namespaceUri: string;
+  widthAttr: string;
+  heightAttr: string;
+  viewBoxAttr: string;
+}
+
+const XMLLINT_SVG_ROOT_XPATH =
+  "concat(name(/*),'|',local-name(/*),'|',namespace-uri(/*),'|',string(/*/@width),'|',string(/*/@height),'|',string(/*/@viewBox),'|',count(//processing-instruction()))";
+
+/**
+ * 调用系统真实 XML 1.0 标准解析器 `xmllint --nonet --xpath ...` 校验 SVG 良构性并读取根 DOM 属性：
+ * - 强制由真实 libxml2 解析器校验 XML 声明（拒绝 `<?xml bad?>`、非法属性、前置空白等）、标签闭合与配对、
+ *   属性引号与重复属性、合法实体（拒绝未定义或非法实体）、单根元素与非法字符；
+ * - 拒绝非零退出码、信号中断以及任何 stderr 诊断输出（含命名空间错误）；
+ * - 拒绝任意处理指令（PI），并要求规范化 DOM 根元素必须为 W3C SVG 命名空间的 `<svg>`；
+ * - 缺失 `xmllint` 直接抛错失败，严禁降级为手写解析或正则提取。
+ */
+function parseAndValidateSvgWithXmllint(utf8Bytes: Uint8Array): ParsedSvgRootDom {
+  const xmllintPath = resolveRequiredImageDecoderBinary('xmllint');
+  return withTempDecodeDir((tempDir) => {
+    const inPath = path.join(tempDir, 'input.svg');
+    fs.writeFileSync(inPath, utf8Bytes);
+    const result = spawnSync(
+      xmllintPath,
+      ['--nonet', '--xpath', XMLLINT_SVG_ROOT_XPATH, inPath],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15_000,
+        maxBuffer: 1024 * 1024,
+        encoding: 'utf8',
+      },
+    );
+    if (result.error !== undefined) {
+      throw new Error(
+        `Malformed SVG XML (xmllint): failed to execute xmllint: ${result.error.message}`,
+      );
+    }
+
+    const stderrText = typeof result.stderr === 'string' ? result.stderr.trim() : '';
+    if (result.status !== 0 || result.signal !== null || stderrText.length > 0) {
+      const diagParts: string[] = [];
+      if (result.status !== null) {
+        diagParts.push(`exit=${result.status}`);
+      }
+      if (result.signal !== null) {
+        diagParts.push(`signal=${result.signal}`);
+      }
+      if (stderrText.length > 0) {
+        diagParts.push(stderrText);
+      }
+      throw new Error(`Malformed SVG XML (xmllint): ${diagParts.join(' | ')}`);
+    }
+
+    const stdoutText = (typeof result.stdout === 'string' ? result.stdout : '').replace(
+      /\r?\n$/,
+      '',
+    );
+    const fields = stdoutText.split('|');
+    if (fields.length !== 7) {
+      throw new Error(
+        `Malformed SVG XML (xmllint): unexpected normalized DOM output "${stdoutText}"`,
+      );
+    }
+
+    const [name, localName, namespaceUri, widthAttr, heightAttr, viewBoxAttr, piCountRaw] = fields;
+    const piCount = Number.parseInt(piCountRaw, 10);
+    if (!Number.isFinite(piCount) || piCount < 0) {
+      throw new Error(
+        `Malformed SVG XML (xmllint): invalid processing instruction count "${piCountRaw}"`,
+      );
+    }
+    if (piCount > 0) {
+      throw new Error(
+        `Malformed SVG XML (xmllint): unexpected XML processing instruction (count=${piCount})`,
+      );
+    }
+    if (localName !== 'svg') {
+      throw new Error(
+        `Malformed SVG XML (xmllint): root element must be <svg>, got <${name || localName || 'unknown'}>`,
+      );
+    }
+    if (namespaceUri !== 'http://www.w3.org/2000/svg') {
+      throw new Error(
+        `Malformed SVG XML (xmllint): root <svg> must declare W3C SVG namespace, got "${namespaceUri}"`,
+      );
+    }
+
+    return {
+      name,
+      localName,
+      namespaceUri,
+      widthAttr,
+      heightAttr,
+      viewBoxAttr,
+    };
+  });
 }
 
 const auditSvgSecurityWithProduction = readModuleExport<
@@ -1014,30 +1497,17 @@ function pngChannelsForColorType(colorType: number): number {
   }
 }
 
-/**
- * 完整载荷/位流级图片二进制解码器（10F P0-10 & 10I R2 P0-13，绝非仅查头尾或魔数）：
- * - PNG：逐块校验 CRC32、强制 IHDR 首位 + 非空 IDAT + IEND 终结、完整 zlib inflate + scanline 逐行解滤（含 Adam7）与像素尺寸核验；
- * - JPEG：完整校验 DQT / SOF 组件表 / DHT 规范霍夫曼表 / SOS 头，并真实逐 MCU 解码霍夫曼熵编码位流与 EOI 终结；
- * - GIF：完整校验逻辑屏、色表、Image Descriptor 边界、LZW 最小码宽、子块完整性，并真实执行 LZW 位流解码核对总像素数与 0x3B Trailer；
- * - WebP：完整校验 RIFF 长度、VP8X、有损 VP8 关键帧头与分区长度、无损 VP8L 真实位流（前缀码 + 全量像素解码）；
- * - ICO：逐条边界校验并真实解码内嵌 PNG 或 BMP（BITMAPINFOHEADER + XOR/AND 像素载荷）；
- * - SVG：严格无 NUL UTF-8 解码、尺寸核验与完整安全策略审计（生产 sanitizeOrValidateSvgPayload + SMIL/DOCTYPE/feImage/xml:base/data URI 预算审计）。
- */
-export function decodeImageDimensionsFromBytes(
-  format: string,
-  bytes: Uint8Array,
-): { width: number; height: number } {
-  const norm = format.trim().toLowerCase() === 'jpeg' ? 'jpg' : format.trim().toLowerCase();
-  if (norm === 'png') {
-    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    if (bytes.length < 33 || pngSig.some((b, idx) => bytes[idx] !== b)) {
-      throw new Error('Invalid PNG signature or truncated header');
-    }
-    let pos = 8;
-    let width = 0;
-    let height = 0;
-    let bitDepth = 0;
-    let colorType = 0;
+/** 核验 PNG 容器逐块 CRC32、IHDR/IDAT/IEND 完整性及 zlib + 扫描线解滤尺寸 */
+function validatePngContainerAndScanlines(bytes: Uint8Array): { width: number; height: number } {
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 33 || pngSig.some((b, idx) => bytes[idx] !== b)) {
+    throw new Error('Invalid PNG signature or truncated header');
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
     let interlace = 0;
     let seenIhdr = false;
     let seenPlte = false;
@@ -1173,13 +1643,14 @@ export function decodeImageDimensionsFromBytes(
         throw new Error('PNG Adam7 decoded scanline or pixel count mismatch');
       }
     }
-    return { width, height };
-  }
+  return { width, height };
+}
 
-  if (norm === 'jpg') {
-    if (bytes.length < 20 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-      throw new Error('Invalid JPEG SOI');
-    }
+/** 核验 JPEG 段结构、DQT/SOF/DHT/SOS、基线霍夫曼熵编码位流与显式 EOI (FF D9) 终结 */
+function validateJpegContainerAndEntropy(bytes: Uint8Array): { width: number; height: number } {
+  if (bytes.length < 20 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    throw new Error('Invalid JPEG SOI');
+  }
     let pos = 2;
     let width = 0;
     let height = 0;
@@ -1490,223 +1961,103 @@ export function decodeImageDimensionsFromBytes(
         }
       }
     }
-    if (!seenSof || !seenSos || !seenEoi || pos !== bytes.length) {
-      throw new Error('Incomplete JPEG stream: missing SOF/SOS/EOI or trailing garbage');
+  if (!seenSof || !seenSos || !seenEoi || pos !== bytes.length) {
+    throw new Error('Incomplete JPEG stream: missing SOF/SOS/EOI or trailing garbage');
+  }
+  return { width, height };
+}
+
+/** 从 SVG 根元素属性提取正数长度（支持整数/小数及可选 px 单位） */
+function parsePositiveSvgLength(raw: string | undefined): number {
+  if (raw === undefined) {
+    return 0;
+  }
+  const match = /^\s*(\d+(?:\.\d+)?)(?:px)?\s*$/i.exec(raw);
+  if (!match) {
+    return 0;
+  }
+  const value = Number.parseFloat(match[1]);
+  return Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
+/** 校验 SVG 安全策略、真实 XML 1.0 解析器（xmllint）良构性，并严格从解析后的根 DOM 属性提取尺寸 */
+function validateAndDecodeSvgDimensions(bytes: Uint8Array): { width: number; height: number } {
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    if (bytes[i] === 0) {
+      throw new Error('Invalid SVG payload containing NUL byte');
     }
-    return { width, height };
+  }
+  const cleanBytes =
+    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes;
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(cleanBytes);
+
+  // 1. 完整 SVG 安全策略审计（复用生产 sanitizeOrValidateSvgPayload + 后端同源 SMIL/DOCTYPE/feImage/xml:base/data URI 拦截）
+  const prodAudit = auditSvgSecurityWithProduction(text);
+  if (!prodAudit.safe) {
+    throw new Error(`SVG security policy violation: ${prodAudit.violations.join(', ')}`);
+  }
+  const extraPolicyChecks: ReadonlyArray<readonly [RegExp, string]> = [
+    [/<!\s*doctype\b/i, 'forbidden_doctype'],
+    [/<\s*(?:animate|set|animatetransform|animatemotion)\b/i, 'forbidden_smil_animation'],
+    [/<\s*feimage\b/i, 'forbidden_fe_image'],
+    [/\bxml\s*:\s*base\s*=/i, 'forbidden_xml_base'],
+    [/(?:href|src)\s*=\s*["']?\s*data\s*:/i, 'forbidden_data_uri'],
+  ];
+  for (const [pattern, code] of extraPolicyChecks) {
+    if (pattern.test(text)) {
+      throw new Error(`SVG security policy violation: ${code}`);
+    }
   }
 
-  if (norm === 'svg') {
-    for (let i = 0; i < bytes.byteLength; i += 1) {
-      if (bytes[i] === 0) {
-        throw new Error('Invalid SVG payload containing NUL byte');
-      }
-    }
-    const cleanBytes =
-      bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
-        ? bytes.subarray(3)
-        : bytes;
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(cleanBytes);
-    if (!/<svg(?:[\s/>]|$)/i.test(text) || !/<\/svg\s*>/i.test(text)) {
-      throw new Error('Invalid or unclosed SVG');
-    }
+  // 2. 调用真实标准 XML 1.0 解析器（xmllint --nonet）严格校验良构性并读取规范化 DOM 根属性（严禁从未校验原始文本提取尺寸）
+  const rootDom = parseAndValidateSvgWithXmllint(cleanBytes);
 
-    // 完整 SVG 安全策略审计（复用生产 sanitizeOrValidateSvgPayload + 后端同源 SMIL/DOCTYPE/feImage/xml:base/data URI 拦截）
-    const prodAudit = auditSvgSecurityWithProduction(text);
-    if (!prodAudit.safe) {
-      throw new Error(`SVG security policy violation: ${prodAudit.violations.join(', ')}`);
-    }
-    const extraPolicyChecks: ReadonlyArray<readonly [RegExp, string]> = [
-      [/<!\s*doctype\b/i, 'forbidden_doctype'],
-      [/<\s*(?:animate|set|animatetransform|animatemotion)\b/i, 'forbidden_smil_animation'],
-      [/<\s*feimage\b/i, 'forbidden_fe_image'],
-      [/\bxml\s*:\s*base\s*=/i, 'forbidden_xml_base'],
-      [/(?:href|src)\s*=\s*["']?\s*data\s*:/i, 'forbidden_data_uri'],
-    ];
-    for (const [pattern, code] of extraPolicyChecks) {
-      if (pattern.test(text)) {
-        throw new Error(`SVG security policy violation: ${code}`);
-      }
-    }
-
-    const wMatch = /\bwidth="(\d+(?:\.\d+)?)(?:px)?"/i.exec(text);
-    const hMatch = /\bheight="(\d+(?:\.\d+)?)(?:px)?"/i.exec(text);
-    const vbMatch =
-      /\bviewBox="\s*[-+]?\d+(?:\.\d+)?[\s,]+[-+]?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*"/i.exec(
-        text,
-      );
-    let width = wMatch ? Math.round(Number.parseFloat(wMatch[1])) : 0;
-    let height = hMatch ? Math.round(Number.parseFloat(hMatch[1])) : 0;
-    if ((width <= 0 || height <= 0) && vbMatch) {
-      const vbW = Number.parseFloat(vbMatch[1]);
-      const vbH = Number.parseFloat(vbMatch[2]);
-      if (vbW > 0 && vbH > 0) {
-        if (width <= 0 && height <= 0) {
-          width = Math.round(vbW);
-          height = Math.round(vbH);
-        } else if (width > 0 && height <= 0) {
-          height = Math.max(1, Math.round((width * vbH) / vbW));
-        } else if (height > 0 && width <= 0) {
-          width = Math.max(1, Math.round((height * vbW) / vbH));
-        }
-      }
-    }
-    if (width <= 0 || height <= 0) {
-      throw new Error('Invalid SVG dimensions');
-    }
-    return { width, height };
+  // 3. 严格仅从通过 xmllint 校验的根 <svg> DOM 属性提取宽高或 viewBox
+  const rawWidth = rootDom.widthAttr.trim();
+  const rawHeight = rootDom.heightAttr.trim();
+  let width = rawWidth.length > 0 ? parsePositiveSvgLength(rawWidth) : 0;
+  let height = rawHeight.length > 0 ? parsePositiveSvgLength(rawHeight) : 0;
+  if (rawWidth.length > 0 && width <= 0) {
+    throw new Error(`Invalid SVG width attribute: "${rootDom.widthAttr}"`);
   }
-
-  if (norm === 'webp') {
-    if (
-      bytes.length < 20 ||
-      String.fromCharCode(...bytes.subarray(0, 4)) !== 'RIFF' ||
-      String.fromCharCode(...bytes.subarray(8, 12)) !== 'WEBP'
-    ) {
-      throw new Error('Invalid WebP RIFF header');
-    }
-    const riffSize = readU32LE(bytes, 4);
-    if (8 + riffSize > bytes.length || riffSize < 12 || bytes.length > 8 + riffSize + 1) {
-      throw new Error('Truncated WebP RIFF payload');
-    }
-    const riffEnd = 8 + riffSize;
-    let pos = 12;
-    let vp8xDims: { width: number; height: number } | null = null;
-    let payloadDims: { width: number; height: number } | null = null;
-
-    while (pos + 8 <= riffEnd) {
-      const fourCc = String.fromCharCode(...bytes.subarray(pos, pos + 4));
-      const chunkSize = readU32LE(bytes, pos + 4);
-      const dataStart = pos + 8;
-      const dataEnd = dataStart + chunkSize;
-      if (dataEnd > riffEnd) {
-        throw new Error(`Truncated WebP chunk "${fourCc}"`);
-      }
-      if (fourCc === 'VP8X') {
-        if (chunkSize !== 10) {
-          throw new Error('Truncated or invalid WebP VP8X chunk');
-        }
-        vp8xDims = {
-          width:
-            1 + (bytes[dataStart + 4] | (bytes[dataStart + 5] << 8) | (bytes[dataStart + 6] << 16)),
-          height:
-            1 + (bytes[dataStart + 7] | (bytes[dataStart + 8] << 8) | (bytes[dataStart + 9] << 16)),
-        };
-      } else if (fourCc === 'VP8L') {
-        if (chunkSize < 6 || bytes[dataStart] !== 0x2f) {
-          throw new Error('Invalid or truncated WebP VP8L bitstream');
-        }
-        const headerBits = readU32LE(bytes, dataStart + 1);
-        const version = (headerBits >>> 29) & 0x07;
-        if (version !== 0) {
-          throw new Error(`Unsupported WebP VP8L version: ${version}`);
-        }
-        const w = (headerBits & 0x3fff) + 1;
-        const h = ((headerBits >>> 14) & 0x3fff) + 1;
-
-        // 真实解码 VP8L 无损压缩位流（变换标记、颜色缓存、5 组前缀码与全量 w*h 像素流）
-        const reader = new LsbBitStreamReader(
-          bytes.subarray(dataStart + 5, dataEnd),
-          'WebP VP8L',
-        );
-        while (reader.readBits(1) === 1) {
-          const transformType = reader.readBits(2);
-          if (transformType === 2) {
-            continue; // SubtractGreen 无额外参数
-          }
-          throw new Error(`Unsupported or corrupted WebP VP8L transform ${transformType}`);
-        }
-        let colorCacheSize = 0;
-        if (reader.readBits(1) === 1) {
-          const colorCacheBits = reader.readBits(4);
-          if (colorCacheBits < 1 || colorCacheBits > 11) {
-            throw new Error(`Invalid WebP VP8L color cache bits: ${colorCacheBits}`);
-          }
-          colorCacheSize = 1 << colorCacheBits;
-        }
-        if (reader.readBits(1) === 1) {
-          throw new Error('Unsupported or corrupted WebP VP8L meta prefix header');
-        }
-
-        const greenAlphabet = 256 + 24 + colorCacheSize;
-        const decodeGreen = readVp8lPrefixCode(reader, greenAlphabet);
-        const decodeRed = readVp8lPrefixCode(reader, 256);
-        const decodeBlue = readVp8lPrefixCode(reader, 256);
-        const decodeAlpha = readVp8lPrefixCode(reader, 256);
-        const decodeDist = readVp8lPrefixCode(reader, 40);
-
-        let remainingPixels = w * h;
-        while (remainingPixels > 0) {
-          const greenSym = decodeGreen(reader);
-          if (greenSym < 256) {
-            decodeRed(reader);
-            decodeBlue(reader);
-            decodeAlpha(reader);
-            remainingPixels -= 1;
-          } else if (greenSym < 256 + 24) {
-            const copyLen = decodeVp8lPrefixValue(greenSym - 256, reader);
-            const distSym = decodeDist(reader);
-            decodeVp8lPrefixValue(distSym, reader);
-            if (copyLen <= 0 || copyLen > remainingPixels) {
-              throw new Error('Invalid WebP VP8L LZ77 copy length');
-            }
-            remainingPixels -= copyLen;
-          } else if (colorCacheSize > 0 && greenSym < greenAlphabet) {
-            remainingPixels -= 1;
-          } else {
-            throw new Error(`Invalid WebP VP8L pixel symbol: ${greenSym}`);
-          }
-        }
-        if (reader.remainingBits() >= 8) {
-          throw new Error('Unexpected trailing unconsumed bytes in WebP VP8L bitstream');
-        }
-        payloadDims = { width: w, height: h };
-      } else if (fourCc === 'VP8 ') {
-        if (chunkSize < 12) {
-          throw new Error('Truncated WebP VP8 frame payload');
-        }
-        const frameTag =
-          bytes[dataStart] | (bytes[dataStart + 1] << 8) | (bytes[dataStart + 2] << 16);
-        const isKeyframe = (frameTag & 1) === 0;
-        const version = (frameTag >>> 1) & 7;
-        const showFrame = (frameTag >>> 4) & 1;
-        const firstPartSize = frameTag >>> 5;
-        if (
-          !isKeyframe ||
-          version > 3 ||
-          showFrame !== 1 ||
-          firstPartSize < 2 ||
-          10 + firstPartSize > chunkSize ||
-          bytes[dataStart + 3] !== 0x9d ||
-          bytes[dataStart + 4] !== 0x01 ||
-          bytes[dataStart + 5] !== 0x2a
-        ) {
-          throw new Error('Invalid WebP VP8 keyframe header or partition length');
-        }
-        payloadDims = {
-          width: readU16LE(bytes, dataStart + 6) & 0x3fff,
-          height: readU16LE(bytes, dataStart + 8) & 0x3fff,
-        };
-      }
-      pos = dataEnd + (chunkSize % 2);
-    }
-    if (payloadDims === null || payloadDims.width <= 0 || payloadDims.height <= 0) {
-      throw new Error('Incomplete WebP stream: missing VP8L/VP8 image chunk');
-    }
-    if (
-      vp8xDims !== null &&
-      (vp8xDims.width !== payloadDims.width || vp8xDims.height !== payloadDims.height)
-    ) {
-      throw new Error('WebP VP8X canvas dimensions do not match bitstream dimensions');
-    }
-    return payloadDims;
+  if (rawHeight.length > 0 && height <= 0) {
+    throw new Error(`Invalid SVG height attribute: "${rootDom.heightAttr}"`);
   }
-
-  if (norm === 'gif') {
-    const header = bytes.length >= 6 ? String.fromCharCode(...bytes.subarray(0, 6)) : '';
-    if (bytes.length < 20 || (header !== 'GIF89a' && header !== 'GIF87a')) {
-      throw new Error('Invalid GIF header');
+  const rawViewBox = rootDom.viewBoxAttr.trim();
+  const vbMatch =
+    rawViewBox.length > 0
+      ? /^[-+]?\d+(?:\.\d+)?[\s,]+[-+]?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)$/.exec(
+          rawViewBox,
+        )
+      : null;
+  if ((width <= 0 || height <= 0) && vbMatch) {
+    const vbW = Number.parseFloat(vbMatch[1]);
+    const vbH = Number.parseFloat(vbMatch[2]);
+    if (vbW > 0 && vbH > 0) {
+      if (width <= 0 && height <= 0) {
+        width = Math.round(vbW);
+        height = Math.round(vbH);
+      } else if (width > 0 && height <= 0) {
+        height = Math.max(1, Math.round((width * vbH) / vbW));
+      } else if (height > 0 && width <= 0) {
+        width = Math.max(1, Math.round((height * vbW) / vbH));
+      }
     }
+  }
+  if (width <= 0 || height <= 0) {
+    throw new Error('Invalid SVG dimensions');
+  }
+  return { width, height };
+}
+
+/** 核验 GIF 逻辑屏、子块终结、LZW 全量像素计数与显式 0x3B Trailer 终结 */
+function validateGifContainerAndLzw(bytes: Uint8Array): { width: number; height: number } {
+  const header = bytes.length >= 6 ? String.fromCharCode(...bytes.subarray(0, 6)) : '';
+  if (bytes.length < 20 || (header !== 'GIF89a' && header !== 'GIF87a')) {
+    throw new Error('Invalid GIF header');
+  }
     const width = readU16LE(bytes, 6);
     const height = readU16LE(bytes, 8);
     if (width <= 0 || height <= 0) {
@@ -1871,56 +2222,125 @@ export function decodeImageDimensionsFromBytes(
       }
       throw new Error(`Unexpected GIF block introducer: 0x${introducer.toString(16)}`);
     }
-    if (!seenImage || !seenTrailer) {
-      throw new Error('Incomplete GIF stream: missing image frame or 0x3B trailer');
+  if (!seenImage || !seenTrailer) {
+    throw new Error('Incomplete GIF stream: missing image frame or 0x3B trailer');
+  }
+  return { width, height };
+}
+
+/** 核验 ICO 目录表边界及每条内嵌 PNG / BMP (BITMAPINFOHEADER + XOR/AND) 载荷完整性 */
+function validateIcoContainerAndEntries(bytes: Uint8Array): { width: number; height: number } {
+  if (
+    bytes.length < 22 ||
+    bytes[0] !== 0x00 ||
+    bytes[1] !== 0x00 ||
+    bytes[2] !== 0x01 ||
+    bytes[3] !== 0x00
+  ) {
+    throw new Error('Invalid ICO header');
+  }
+  const count = readU16LE(bytes, 4);
+  const dirEnd = 6 + count * 16;
+  if (count === 0 || dirEnd > bytes.length) {
+    throw new Error('Invalid ICO directory entry count');
+  }
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  let maxW = 0;
+  let maxH = 0;
+  for (let i = 0; i < count; i += 1) {
+    const off = 6 + i * 16;
+    const w = bytes[off] === 0 ? 256 : bytes[off];
+    const h = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
+    const payloadLen = readU32LE(bytes, off + 8);
+    const payloadOff = readU32LE(bytes, off + 12);
+    if (payloadLen === 0 || payloadOff < dirEnd || payloadOff + payloadLen > bytes.length) {
+      throw new Error('Truncated ICO entry payload');
     }
-    return { width, height };
+    const entryBytes = bytes.subarray(payloadOff, payloadOff + payloadLen);
+    const isEmbeddedPng =
+      entryBytes.byteLength >= 8 && pngSig.every((b, idx) => entryBytes[idx] === b);
+    if (isEmbeddedPng) {
+      const inner = validatePngContainerAndScanlines(entryBytes);
+      if (inner.width !== w || inner.height !== h) {
+        throw new Error('ICO entry PNG dimension mismatch');
+      }
+    } else {
+      decodeEmbeddedBmpIconEntry(entryBytes, w, h);
+    }
+    if (w * h >= maxW * maxH) {
+      maxW = w;
+      maxH = h;
+    }
+  }
+  return { width: maxW, height: maxH };
+}
+
+/**
+ * 真实外部解码器/解析器 + 容器完整性双层六格式图片校验与解码入口（P0-13，绝不降级为仅查帧头或手写正则）：
+ * - WebP：强制调用本机真实 `dwebp` 完整解码为 PPM 并核验退出码 0、真实宽高、像素字节数及 RIFF/VP8X 一致性（32 字节截断 VP8 必因 dwebp BITSTREAM_ERROR 失败）；
+ * - PNG / JPG / GIF：强制调用本机真实 `ffmpeg`（`-v error -xerror -err_detect +crccheck+bitstream+buffer+explode`）完整解码输出 PPM 并核验像素流与容器完整性（CRC32/EOI/LZW/Trailer）；
+ * - ICO：强制调用本机真实 `ffmpeg -f ico` 解码全部条目流为 PPM 并核验每条真实像素尺寸、ICONDIR 边界及内嵌 PNG/BMP(XOR+AND) 载荷完整性；
+ * - SVG：严格无 NUL UTF-8 解码 + 完整安全策略审计 + 系统真实标准 XML 1.0 解析器（`xmllint --nonet`）良构解析与规范化 DOM 根属性尺寸提取（Node 测试宿主不含 WebView 矢量光栅化引擎，真实 WebView 光栅化验收须在桌面端执行）；
+ * - 若本机真实解码器/解析器（`dwebp` / `ffmpeg` / `xmllint`）不可用则显式抛错失败，严禁静默降级。
+ */
+export function decodeImageDimensionsFromBytes(
+  format: string,
+  bytes: Uint8Array,
+): { width: number; height: number } {
+  const norm = format.trim().toLowerCase() === 'jpeg' ? 'jpg' : format.trim().toLowerCase();
+
+  if (norm === 'png') {
+    const realDims = decodeRasterWithFfmpeg('png', bytes);
+    const checkedDims = validatePngContainerAndScanlines(bytes);
+    if (realDims.width !== checkedDims.width || realDims.height !== checkedDims.height) {
+      throw new Error(
+        `PNG decoded dimension mismatch: ffmpeg=${realDims.width}x${realDims.height}, container=${checkedDims.width}x${checkedDims.height}`,
+      );
+    }
+    return realDims;
+  }
+
+  if (norm === 'jpg') {
+    const realDims = decodeRasterWithFfmpeg('jpg', bytes);
+    const checkedDims = validateJpegContainerAndEntropy(bytes);
+    if (realDims.width !== checkedDims.width || realDims.height !== checkedDims.height) {
+      throw new Error(
+        `JPEG decoded dimension mismatch: ffmpeg=${realDims.width}x${realDims.height}, container=${checkedDims.width}x${checkedDims.height}`,
+      );
+    }
+    return realDims;
+  }
+
+  if (norm === 'gif') {
+    const realDims = decodeRasterWithFfmpeg('gif', bytes);
+    const checkedDims = validateGifContainerAndLzw(bytes);
+    if (realDims.width !== checkedDims.width || realDims.height !== checkedDims.height) {
+      throw new Error(
+        `GIF decoded dimension mismatch: ffmpeg=${realDims.width}x${realDims.height}, container=${checkedDims.width}x${checkedDims.height}`,
+      );
+    }
+    return realDims;
+  }
+
+  if (norm === 'webp') {
+    const realDims = decodeWebpWithRealDecoder(bytes);
+    validateWebpRiffAndCanvas(bytes, realDims);
+    return realDims;
   }
 
   if (norm === 'ico') {
-    if (
-      bytes.length < 22 ||
-      bytes[0] !== 0x00 ||
-      bytes[1] !== 0x00 ||
-      bytes[2] !== 0x01 ||
-      bytes[3] !== 0x00
-    ) {
-      throw new Error('Invalid ICO header');
+    const realDims = decodeIcoWithFfmpeg(bytes);
+    const checkedDims = validateIcoContainerAndEntries(bytes);
+    if (realDims.width !== checkedDims.width || realDims.height !== checkedDims.height) {
+      throw new Error(
+        `ICO decoded dimension mismatch: ffmpeg=${realDims.width}x${realDims.height}, container=${checkedDims.width}x${checkedDims.height}`,
+      );
     }
-    const count = readU16LE(bytes, 4);
-    const dirEnd = 6 + count * 16;
-    if (count === 0 || dirEnd > bytes.length) {
-      throw new Error('Invalid ICO directory entry count');
-    }
-    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    let maxW = 0;
-    let maxH = 0;
-    for (let i = 0; i < count; i += 1) {
-      const off = 6 + i * 16;
-      const w = bytes[off] === 0 ? 256 : bytes[off];
-      const h = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
-      const payloadLen = readU32LE(bytes, off + 8);
-      const payloadOff = readU32LE(bytes, off + 12);
-      if (payloadLen === 0 || payloadOff < dirEnd || payloadOff + payloadLen > bytes.length) {
-        throw new Error('Truncated ICO entry payload');
-      }
-      const entryBytes = bytes.subarray(payloadOff, payloadOff + payloadLen);
-      const isEmbeddedPng =
-        entryBytes.byteLength >= 8 && pngSig.every((b, idx) => entryBytes[idx] === b);
-      if (isEmbeddedPng) {
-        const inner = decodeImageDimensionsFromBytes('png', entryBytes);
-        if (inner.width !== w || inner.height !== h) {
-          throw new Error('ICO entry PNG dimension mismatch');
-        }
-      } else {
-        decodeEmbeddedBmpIconEntry(entryBytes, w, h);
-      }
-      if (w * h >= maxW * maxH) {
-        maxW = w;
-        maxH = h;
-      }
-    }
-    return { width: maxW, height: maxH };
+    return realDims;
+  }
+
+  if (norm === 'svg') {
+    return validateAndDecodeSvgDimensions(bytes);
   }
 
   throw new Error(`Unsupported format: ${format}`);
@@ -2846,9 +3266,9 @@ export interface TestElementNode {
   clientWidth: number;
   offsetHeight: number;
   offsetWidth: number;
-  naturalWidth: number;
-  naturalHeight: number;
-  complete: boolean;
+  readonly naturalWidth: number;
+  readonly naturalHeight: number;
+  readonly complete: boolean;
   isContentEditable: boolean;
   style: Record<string, string>;
   readonly ownerDocument: unknown;
@@ -2938,13 +3358,67 @@ class MockHtmlElement extends MockDomElement {}
 class MockHtmlInputElement extends MockHtmlElement {}
 class MockHtmlTextAreaElement extends MockHtmlElement {}
 
-/** 创建支持 `<svelte:window>`、表单绑定与 `img.decode()` 的 Svelte 5 内存客户端宿主 */
+/** 创建支持 `<svelte:window>`、表单绑定与真实异步 `<img>` 加载/解码管线驱动的 Svelte 5 内存客户端宿主 */
 export function createInMemorySvelteRenderer(options?: {
   onImgDecode?: (el: TestElementNode) => Promise<{ width: number; height: number }>;
 }) {
   const windowListeners = new Map<string, Set<(...args: unknown[]) => unknown>>();
+  const pendingImageLoads = new Set<Promise<void>>();
+  const imgControllers = new WeakMap<
+    TestElementNode,
+    {
+      syncSrc(nextSrc: string | null): void;
+      markDetached(detached: boolean): void;
+    }
+  >();
   let activeElement: TestElementNode | null = null;
   let installedDocument: unknown = null;
+
+  interface ImgLoadState {
+    generation: number;
+    src: string;
+    detached: boolean;
+    status: 'idle' | 'loading' | 'loaded' | 'error';
+    width: number;
+    height: number;
+    error: unknown;
+    settled: Promise<void>;
+  }
+
+  /** 向元素已注册的 load / error 监听器派发真实图像加载结果事件并同步刷新 Svelte 视图 */
+  function emitElementImageEvent(el: TestElementNode, type: 'load' | 'error'): void {
+    const handlers = el.listeners.get(type);
+    if (!handlers || handlers.size === 0) {
+      return;
+    }
+    const eventObj = {
+      type,
+      target: el,
+      currentTarget: el,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    };
+    for (const handler of [...handlers]) {
+      handler(eventObj);
+    }
+    flushSync();
+  }
+
+  /** 在挂载/卸载节点子树时传播 detached 状态，防止已卸载的 `<img>` 触发迟到 load/error 回调 */
+  function setSubtreeDetached(node: TestNode, detached: boolean): void {
+    if (node.kind === 'element') {
+      imgControllers.get(node)?.markDetached(detached);
+      for (const child of node.children) {
+        setSubtreeDetached(child, detached);
+      }
+      return;
+    }
+    if (node.kind === 'fragment') {
+      for (const child of node.children) {
+        setSubtreeDetached(child, detached);
+      }
+    }
+  }
 
   function makeElement(name: string): TestElementNode {
     const lowerTag = name.toLowerCase();
@@ -2954,7 +3428,112 @@ export function createInMemorySvelteRenderer(options?: {
         : lowerTag === 'textarea'
           ? MockHtmlTextAreaElement.prototype
           : MockHtmlElement.prototype;
-    const el: TestElementNode = Object.assign(Object.create(proto) as TestElementNode, {
+
+    const imgLoadState: ImgLoadState = {
+      generation: 0,
+      src: '',
+      detached: false,
+      status: 'idle',
+      width: 0,
+      height: 0,
+      error: null,
+      settled: Promise.resolve(),
+    };
+
+    const el = Object.create(proto) as TestElementNode;
+
+    const syncImgSrc = (nextSrc: string | null): void => {
+      if (lowerTag !== 'img') {
+        return;
+      }
+      const normalized = nextSrc?.trim() ?? '';
+      if (normalized.length === 0) {
+        imgLoadState.generation += 1;
+        imgLoadState.src = '';
+        imgLoadState.status = 'idle';
+        imgLoadState.width = 0;
+        imgLoadState.height = 0;
+        imgLoadState.error = null;
+        imgLoadState.settled = Promise.resolve();
+        return;
+      }
+      if (normalized === imgLoadState.src && imgLoadState.status !== 'idle') {
+        return;
+      }
+
+      const gen = imgLoadState.generation + 1;
+      imgLoadState.generation = gen;
+      imgLoadState.src = normalized;
+      imgLoadState.status = 'loading';
+      imgLoadState.width = 0;
+      imgLoadState.height = 0;
+      imgLoadState.error = null;
+
+      let resolveSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+      });
+      imgLoadState.settled = settled;
+      pendingImageLoads.add(settled);
+
+      // 遵循 HTML 图像加载语义：src 写入后在微任务中启动真实解码，由解码结果驱动自然尺寸与 load/error 事件
+      queueMicrotask(() => {
+        void (async () => {
+          try {
+            if (imgLoadState.generation !== gen || imgLoadState.detached) {
+              return;
+            }
+            if (!options?.onImgDecode) {
+              throw new Error(
+                'No real image decoder pipeline configured on test renderer; refusing to fabricate natural dimensions',
+              );
+            }
+            const dims = await options.onImgDecode(el);
+            if (imgLoadState.generation !== gen || imgLoadState.detached) {
+              return;
+            }
+            if (
+              !Number.isFinite(dims.width) ||
+              !Number.isFinite(dims.height) ||
+              dims.width <= 0 ||
+              dims.height <= 0
+            ) {
+              throw new Error(
+                `Real image decoder returned non-positive dimensions: ${dims.width}x${dims.height}`,
+              );
+            }
+            imgLoadState.status = 'loaded';
+            imgLoadState.width = dims.width;
+            imgLoadState.height = dims.height;
+            imgLoadState.error = null;
+            emitElementImageEvent(el, 'load');
+          } catch (err) {
+            if (imgLoadState.generation !== gen || imgLoadState.detached) {
+              return;
+            }
+            imgLoadState.status = 'error';
+            imgLoadState.width = 0;
+            imgLoadState.height = 0;
+            imgLoadState.error = err;
+            emitElementImageEvent(el, 'error');
+          } finally {
+            pendingImageLoads.delete(settled);
+            resolveSettled();
+          }
+        })();
+      });
+    };
+
+    if (lowerTag === 'img') {
+      imgControllers.set(el, {
+        syncSrc: syncImgSrc,
+        markDetached(detached: boolean): void {
+          imgLoadState.detached = detached;
+        },
+      });
+    }
+
+    Object.assign(el, {
       kind: 'element' as const,
       nodeType: 1 as const,
       tag: name,
@@ -2977,22 +3556,22 @@ export function createInMemorySvelteRenderer(options?: {
       clientWidth: 1280,
       offsetHeight: 400,
       offsetWidth: 1280,
-      naturalWidth: 0,
-      naturalHeight: 0,
-      complete: false,
       isContentEditable: false,
       style: {} as Record<string, string>,
-      get ownerDocument(): unknown {
-        return installedDocument;
-      },
       getAttribute(attrName: string): string | null {
         return el.attributes.get(attrName) ?? null;
       },
       setAttribute(attrName: string, val: string): void {
         el.attributes.set(attrName, val);
+        if (lowerTag === 'img' && attrName === 'src') {
+          syncImgSrc(val);
+        }
       },
       removeAttribute(attrName: string): void {
         el.attributes.delete(attrName);
+        if (lowerTag === 'img' && attrName === 'src') {
+          syncImgSrc(null);
+        }
       },
       hasAttribute(attrName: string): boolean {
         return el.attributes.has(attrName);
@@ -3056,19 +3635,55 @@ export function createInMemorySvelteRenderer(options?: {
         }
       },
       async decode(): Promise<void> {
-        if (options?.onImgDecode) {
-          const dims = await options.onImgDecode(el);
-          el.naturalWidth = dims.width;
-          el.naturalHeight = dims.height;
-          el.complete = true;
+        if (lowerTag !== 'img') {
           return;
         }
-        if (el.naturalWidth <= 0 || el.naturalHeight <= 0) {
-          throw new Error('Image decode failed: zero natural dimensions');
+        await imgLoadState.settled;
+        if (imgLoadState.status === 'loaded' && imgLoadState.width > 0 && imgLoadState.height > 0) {
+          return;
         }
-        el.complete = true;
+        if (imgLoadState.error instanceof Error) {
+          throw imgLoadState.error;
+        }
+        if (imgLoadState.error !== null) {
+          throw new Error(String(imgLoadState.error));
+        }
+        throw new Error('Image decode failed: no decoded image data');
       },
     });
+
+    // 通过实时只读 getter 暴露自然尺寸与加载完成态，杜绝宿主或测试脱离真实解码管线硬填宽高
+    Object.defineProperties(el, {
+      ownerDocument: {
+        configurable: true,
+        enumerable: true,
+        get(): unknown {
+          return installedDocument;
+        },
+      },
+      naturalWidth: {
+        configurable: true,
+        enumerable: true,
+        get(): number {
+          return imgLoadState.status === 'loaded' ? imgLoadState.width : 0;
+        },
+      },
+      naturalHeight: {
+        configurable: true,
+        enumerable: true,
+        get(): number {
+          return imgLoadState.status === 'loaded' ? imgLoadState.height : 0;
+        },
+      },
+      complete: {
+        configurable: true,
+        enumerable: true,
+        get(): boolean {
+          return imgLoadState.status === 'loaded' || imgLoadState.status === 'error';
+        },
+      },
+    });
+
     return el;
   }
 
@@ -3120,12 +3735,22 @@ export function createInMemorySvelteRenderer(options?: {
           value === false)
       ) {
         element.attributes.delete(key);
+        if (key === 'src') {
+          imgControllers.get(element)?.syncSrc(null);
+        }
         return;
       }
-      element.attributes.set(key, String(value));
+      const strVal = String(value);
+      element.attributes.set(key, strVal);
+      if (key === 'src') {
+        imgControllers.get(element)?.syncSrc(strVal);
+      }
     },
     removeAttribute(element: TestElementNode, name: string): void {
       element.attributes.delete(name);
+      if (name === 'src') {
+        imgControllers.get(element)?.syncSrc(null);
+      }
     },
     hasAttribute(element: TestElementNode, name: string): boolean {
       return element.attributes.has(name);
@@ -3158,6 +3783,7 @@ export function createInMemorySvelteRenderer(options?: {
           }
         }
         item.parent = parent;
+        setSubtreeDetached(item, false);
       }
       if (anchor === null) {
         parent.children.push(...items);
@@ -3180,6 +3806,7 @@ export function createInMemorySvelteRenderer(options?: {
         parent.children.splice(idx, 1);
       }
       node.parent = null;
+      setSubtreeDetached(node, true);
     },
     getParent(node: TestChildNode): TestNode | null {
       return node.parent;
@@ -3396,6 +4023,20 @@ export function createInMemorySvelteRenderer(options?: {
     };
   }
 
+  /** 等待全部已排队的异步 `<img>` 真实解码、自动 load/error 事件回调与 Svelte 视图刷新收敛 */
+  async function waitForImageLoads(): Promise<void> {
+    for (let round = 0; round < 32; round += 1) {
+      flushSync();
+      await flushMicrotasks(4);
+      flushSync();
+      if (pendingImageLoads.size === 0) {
+        break;
+      }
+      await Promise.all([...pendingImageLoads]);
+    }
+    flushSync();
+  }
+
   return {
     renderer,
     createHostRoot: () => renderer.createElement('div'),
@@ -3406,6 +4047,7 @@ export function createInMemorySvelteRenderer(options?: {
     dispatchWindowEvent,
     setActiveElement,
     installDomGlobals,
+    waitForImageLoads,
   };
 }
 

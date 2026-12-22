@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_DIFF_THRESHOLDS,
   DEFAULT_MAIN_LAYOUT,
@@ -11,9 +11,22 @@ import {
   MIN_SIDEBAR_WIDTH,
   MIN_WINDOW_WIDTH,
   SPLITTER_TOTAL_WIDTH,
+  buildAiConfigClearActionId,
+  classifyAiEndpointBindingError,
+  extractActiveAiConfigVersion,
+  extractAiConfigConflictKind,
+  invokeAiSecretStatus,
+  invokeCommand,
   isCommandError,
+  parseAiConfigMutationResponse,
+  parseAiSecretStatusResponse,
   resolveLayoutColumnWidths,
+  setIpcTransportAdapter,
+  type ActionDispatchReturnValue,
   type AiCommitMode,
+  type AiConfigAuthorityState,
+  type AiGenerateCommitRequest,
+  type AiSecretStatusProbeResult,
   type AllowedActions,
   type AppBootstrapResponse,
   type CommandError,
@@ -32,7 +45,9 @@ import {
   type HeadKind,
   type ImageDiffMetadata,
   type ImageSideMetadata,
+  type IpcCommandResult,
   type IpcEventEnvelope,
+  type IpcJsonValue,
   type IpcStreamFrame,
   type LayoutSnapshot,
   type PingRequest,
@@ -1082,6 +1097,553 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     validateEventEnvelope(
       rawGolden.eventEnvelope,
       'ipc-golden.eventEnvelope',
+    );
+  });
+});
+
+describe('R2-NEW-P2-02 / P0-07 / P0-10 IPC Contract Extensions', () => {
+  afterEach(() => {
+    setIpcTransportAdapter(null);
+  });
+
+  it('aligns action_dispatch return type with backend Option<serde_json::Value> across null, object, array, and primitive payloads', async () => {
+    type ActionDispatchTypeParity =
+      IpcCommandResult['action_dispatch'] extends ActionDispatchReturnValue
+        ? ActionDispatchReturnValue extends IpcCommandResult['action_dispatch']
+          ? true
+          : never
+        : never;
+    const typeParity: ActionDispatchTypeParity = true;
+    expect(typeParity).toBe(true);
+
+    const cannedPayloads: readonly ActionDispatchReturnValue[] = [
+      null,
+      {
+        configured: true,
+        confirmedConfigVersion: 3,
+        boundEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+        hasBoundEndpoint: true,
+        details: {
+          account: 'default',
+          confirmedConfigVersion: 3,
+        },
+      },
+      ['ok', 1, false, null],
+      'acknowledged',
+    ];
+    let callIndex = 0;
+
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        expect(command).toBe(IPC_COMMANDS.ACTION_DISPATCH);
+        expect(typeof args?.actionId).toBe('string');
+        const response: unknown = cannedPayloads[callIndex] ?? null;
+        callIndex += 1;
+        return response as T;
+      },
+    });
+
+    for (const expectedPayload of cannedPayloads) {
+      const actual: ActionDispatchReturnValue = await invokeCommand(
+        IPC_COMMANDS.ACTION_DISPATCH,
+        {
+          actionId: 'contract.test.probe',
+          repoId: null,
+        },
+      );
+      const asJsonValue: IpcJsonValue = actual;
+      expect(asJsonValue).toEqual(expectedPayload);
+    }
+    expect(callIndex).toBe(cannedPayloads.length);
+  });
+
+  it('strictly validates ai.secret.status configured boolean and rejects malformed, missing, null, or non-boolean payloads', async () => {
+    // 1. 合法已配置（已绑定端点 / 未绑定端点）与合法未配置响应（与后端 R2-NEW-P0-01 / P0-07 非敏感元数据协议 100% 对齐）
+    const configuredPayload: IpcJsonValue = {
+      configured: true,
+      confirmedConfigVersion: 5,
+      activeConfigVersion: 5,
+      boundEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+      hasBoundEndpoint: true,
+      endpointBindingRequired: false,
+      details: {
+        account: 'default',
+        confirmedConfigVersion: 5,
+        activeConfigVersion: 5,
+        boundEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+        hasBoundEndpoint: true,
+        endpointBindingRequired: false,
+      },
+    };
+    const configuredParsed: AiSecretStatusProbeResult =
+      parseAiSecretStatusResponse(configuredPayload);
+    expect(configuredParsed).toEqual({
+      configured: true,
+      confirmedConfigVersion: 5,
+      activeConfigVersion: 5,
+      boundEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+      hasBoundEndpoint: true,
+      endpointBindingRequired: false,
+      error: null,
+    });
+
+    // R2-NEW-P0-01：已配置但未绑定端点旧凭据（显式字段与缺省字段推导均准确标记 endpointBindingRequired=true）
+    const unboundPayload: IpcJsonValue = {
+      configured: true,
+      confirmedConfigVersion: 6,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: true,
+      details: {
+        account: 'default',
+        confirmedConfigVersion: 6,
+        activeConfigVersion: null,
+        boundEndpointFingerprint: null,
+        hasBoundEndpoint: false,
+        endpointBindingRequired: true,
+      },
+    };
+    expect(parseAiSecretStatusResponse(unboundPayload)).toEqual({
+      configured: true,
+      confirmedConfigVersion: 6,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: true,
+      error: null,
+    });
+    expect(
+      parseAiSecretStatusResponse({
+        configured: true,
+        confirmedConfigVersion: 6,
+        boundEndpointFingerprint: null,
+        hasBoundEndpoint: false,
+      }),
+    ).toEqual({
+      configured: true,
+      confirmedConfigVersion: 6,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: true,
+      error: null,
+    });
+
+    const unconfiguredPayload: IpcJsonValue = {
+      configured: false,
+      confirmedConfigVersion: 5,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: false,
+      details: {
+        account: 'default',
+        confirmedConfigVersion: 5,
+        activeConfigVersion: null,
+        boundEndpointFingerprint: null,
+        hasBoundEndpoint: false,
+        endpointBindingRequired: false,
+      },
+    };
+    expect(parseAiSecretStatusResponse(unconfiguredPayload)).toEqual({
+      configured: false,
+      confirmedConfigVersion: 5,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: false,
+      error: null,
+    });
+
+    // 2. 经 invokeAiSecretStatus 端到端验证合法响应与旧桩 AuthFailed(keychain_missing) 兼容
+    let mockMode:
+      | 'configured'
+      | 'unbound'
+      | 'unconfigured'
+      | 'legacy_missing'
+      | 'malformed' = 'configured';
+    let malformedPayload: unknown = null;
+
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        expect(command).toBe(IPC_COMMANDS.ACTION_DISPATCH);
+        expect(args).toEqual({ actionId: 'ai.secret.status', repoId: null });
+        if (mockMode === 'configured') {
+          const raw: unknown = configuredPayload;
+          return raw as T;
+        }
+        if (mockMode === 'unbound') {
+          const raw: unknown = unboundPayload;
+          return raw as T;
+        }
+        if (mockMode === 'unconfigured') {
+          const raw: unknown = unconfiguredPayload;
+          return raw as T;
+        }
+        if (mockMode === 'legacy_missing') {
+          const err: CommandError = {
+            code: 'AuthFailed',
+            message: 'AI API key is not configured in system keychain',
+            retryable: false,
+            details: {
+              reason: 'keychain_missing',
+              category: 'NotFound',
+              confirmedConfigVersion: 7,
+            },
+          };
+          throw err;
+        }
+        return malformedPayload as T;
+      },
+    });
+
+    expect(await invokeAiSecretStatus()).toEqual(configuredParsed);
+
+    mockMode = 'unbound';
+    expect(await invokeAiSecretStatus()).toEqual({
+      configured: true,
+      confirmedConfigVersion: 6,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: true,
+      error: null,
+    });
+
+    mockMode = 'unconfigured';
+    expect(await invokeAiSecretStatus()).toEqual({
+      configured: false,
+      confirmedConfigVersion: 5,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: false,
+      error: null,
+    });
+
+    mockMode = 'legacy_missing';
+    expect(await invokeAiSecretStatus()).toEqual({
+      configured: false,
+      confirmedConfigVersion: 7,
+      activeConfigVersion: null,
+      boundEndpointFingerprint: null,
+      hasBoundEndpoint: false,
+      endpointBindingRequired: false,
+      error: null,
+    });
+
+    // 3. 畸形响应反例：绝不默认当成 configured=true，一律返回 configured=false + SerializationError
+    mockMode = 'malformed';
+    const malformedCases: ReadonlyArray<{
+      label: string;
+      payload: unknown;
+      expectedVersion: number | null;
+    }> = [
+      { label: 'null', payload: null, expectedVersion: null },
+      { label: 'undefined', payload: undefined, expectedVersion: null },
+      { label: 'boolean true', payload: true, expectedVersion: null },
+      { label: 'boolean false', payload: false, expectedVersion: null },
+      { label: 'number 1', payload: 1, expectedVersion: null },
+      { label: 'string "true"', payload: 'true', expectedVersion: null },
+      { label: 'empty array', payload: [], expectedVersion: null },
+      { label: 'empty object', payload: {}, expectedVersion: null },
+      {
+        label: 'missing configured with version',
+        payload: { confirmedConfigVersion: 9 },
+        expectedVersion: 9,
+      },
+      {
+        label: 'string configured',
+        payload: { configured: 'true', confirmedConfigVersion: 9 },
+        expectedVersion: 9,
+      },
+      { label: 'numeric configured', payload: { configured: 1 }, expectedVersion: null },
+      { label: 'null configured', payload: { configured: null }, expectedVersion: null },
+      {
+        label: 'undefined configured',
+        payload: { configured: undefined },
+        expectedVersion: null,
+      },
+      { label: 'object configured', payload: { configured: {} }, expectedVersion: null },
+      { label: 'array configured', payload: { configured: [true] }, expectedVersion: null },
+    ];
+
+    for (const testCase of malformedCases) {
+      const directResult = parseAiSecretStatusResponse(testCase.payload);
+      expect(
+        directResult.configured,
+        `parseAiSecretStatusResponse(${testCase.label}) must never default configured=true`,
+      ).toBe(false);
+      expect(
+        directResult.confirmedConfigVersion,
+        `parseAiSecretStatusResponse(${testCase.label}) confirmedConfigVersion`,
+      ).toBe(testCase.expectedVersion);
+      expect(isCommandError(directResult.error)).toBe(true);
+      expect(directResult.error?.code).toBe('SerializationError');
+      expect(directResult.error?.retryable).toBe(false);
+
+      malformedPayload = testCase.payload;
+      const ipcResult = await invokeAiSecretStatus();
+      expect(
+        ipcResult.configured,
+        `invokeAiSecretStatus(${testCase.label}) must never default configured=true`,
+      ).toBe(false);
+      expect(ipcResult.confirmedConfigVersion).toBe(testCase.expectedVersion);
+      expect(isCommandError(ipcResult.error)).toBe(true);
+      expect(ipcResult.error?.code).toBe('SerializationError');
+    }
+  });
+
+  it('validates P0-07 AiGenerateCommitRequest config binding fields and versioned ai.config.clear actionId contract', () => {
+    // 1. 不带可选字段时与黄金契约完全兼容
+    const minimalReq: AiGenerateCommitRequest = {
+      repoId: 'repo-p007',
+      requestId: 'ai-req-1',
+      operationId: 'op-ai-1',
+      indexVersion: 3,
+      commitMode: 'normal',
+      baseOid: null,
+      draftRevision: 1,
+    };
+    const minimalWire = expectRecord(
+      JSON.parse(JSON.stringify(minimalReq)),
+      'minimal AiGenerateCommitRequest',
+    );
+    expect('configVersion' in minimalWire).toBe(false);
+    expect('expectedBaseUrl' in minimalWire).toBe(false);
+    expect('expectedModel' in minimalWire).toBe(false);
+
+    // 2. 携带完整 P0-07 配置绑定字段时，camelCase 键名与 Rust serde 完全对齐
+    const boundReq: AiGenerateCommitRequest = {
+      ...minimalReq,
+      configVersion: 12,
+      expectedBaseUrl: 'https://api.openai.com/v1',
+      expectedModel: 'gpt-4o-mini',
+    };
+    const boundWire = expectRecord(
+      JSON.parse(JSON.stringify(boundReq)),
+      'bound AiGenerateCommitRequest',
+    );
+    expect(expectSafeInt(boundWire.configVersion, 'boundReq.configVersion', 1)).toBe(12);
+    expect(expectNonEmptyString(boundWire.expectedBaseUrl, 'boundReq.expectedBaseUrl')).toBe(
+      'https://api.openai.com/v1',
+    );
+    expect(expectNonEmptyString(boundWire.expectedModel, 'boundReq.expectedModel')).toBe(
+      'gpt-4o-mini',
+    );
+
+    // 3. ai.config.clear 版本化、CAS 基线与无版本动作标识契约（P0-07）
+    expect(buildAiConfigClearActionId()).toBe('ai.config.clear');
+    expect(buildAiConfigClearActionId(null)).toBe('ai.config.clear');
+    expect(buildAiConfigClearActionId(1)).toBe('ai.config.clear:{"configVersion":1}');
+    expect(buildAiConfigClearActionId(42)).toBe('ai.config.clear:{"configVersion":42}');
+    expect(buildAiConfigClearActionId(6, null)).toBe('ai.config.clear:{"configVersion":6}');
+    expect(buildAiConfigClearActionId(6, 5)).toBe(
+      'ai.config.clear:{"configVersion":6,"expectedBaseConfigVersion":5}',
+    );
+    expect(buildAiConfigClearActionId(1, 0)).toBe(
+      'ai.config.clear:{"configVersion":1,"expectedBaseConfigVersion":0}',
+    );
+
+    for (const badVersion of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      let caught: unknown = null;
+      try {
+        buildAiConfigClearActionId(badVersion);
+      } catch (err) {
+        caught = err;
+      }
+      expect(
+        isCommandError(caught),
+        `buildAiConfigClearActionId(${String(badVersion)}) must throw CommandError`,
+      ).toBe(true);
+      if (isCommandError(caught)) {
+        expect(caught.code).toBe('InvalidInput');
+      }
+    }
+
+    for (const badBase of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      let caught: unknown = null;
+      try {
+        buildAiConfigClearActionId(6, badBase);
+      } catch (err) {
+        caught = err;
+      }
+      expect(
+        isCommandError(caught),
+        `buildAiConfigClearActionId(6, ${String(badBase)}) must throw CommandError`,
+      ).toBe(true);
+      if (isCommandError(caught)) {
+        expect(caught.code).toBe('InvalidInput');
+        expect(caught.details).toMatchObject({
+          reason: 'invalid_expected_base_config_version',
+        });
+      }
+    }
+
+    let caughtBaseWithoutVer: unknown = null;
+    try {
+      buildAiConfigClearActionId(null, 5);
+    } catch (err) {
+      caughtBaseWithoutVer = err;
+    }
+    expect(isCommandError(caughtBaseWithoutVer)).toBe(true);
+    if (isCommandError(caughtBaseWithoutVer)) {
+      expect(caughtBaseWithoutVer.code).toBe('InvalidInput');
+      expect(caughtBaseWithoutVer.details).toMatchObject({
+        reason: 'invalid_config_version',
+      });
+    }
+
+    // 4. sync / clear 成功返回值与 StaleState 冲突 details 权威水位提取契约（P0-07）
+    const syncAuthority: AiConfigAuthorityState = parseAiConfigMutationResponse({
+      confirmedConfigVersion: 6,
+      activeConfigVersion: 6,
+    });
+    expect(syncAuthority).toEqual({
+      confirmedConfigVersion: 6,
+      activeConfigVersion: 6,
+      hasActiveConfigVersionField: true,
+    });
+
+    const clearAuthority: AiConfigAuthorityState = parseAiConfigMutationResponse({
+      confirmedConfigVersion: 7,
+      activeConfigVersion: null,
+    });
+    expect(clearAuthority).toEqual({
+      confirmedConfigVersion: 7,
+      activeConfigVersion: null,
+      hasActiveConfigVersionField: true,
+    });
+
+    expect(parseAiConfigMutationResponse(null)).toEqual({
+      confirmedConfigVersion: null,
+      activeConfigVersion: null,
+      hasActiveConfigVersionField: false,
+    });
+
+    const staleConflictErr: CommandError = {
+      code: 'StaleState',
+      message: 'stale config version',
+      retryable: false,
+      details: {
+        reason: 'stale_config_version',
+        conflictKind: 'base_version_mismatch',
+        latestConfigVersion: 6,
+        confirmedConfigVersion: 6,
+        activeConfigVersion: 6,
+        incomingConfigVersion: 7,
+        expectedBaseConfigVersion: 5,
+      },
+    };
+    expect(extractActiveAiConfigVersion(staleConflictErr)).toBe(6);
+    expect(extractAiConfigConflictKind(staleConflictErr)).toBe('base_version_mismatch');
+
+    const watermarkConflictErr: CommandError = {
+      code: 'StaleState',
+      message: 'same version clear rejected',
+      retryable: false,
+      details: {
+        reason: 'stale_config_version',
+        conflictKind: 'version_not_greater_than_watermark',
+        latestConfigVersion: 6,
+        confirmedConfigVersion: 6,
+        activeConfigVersion: 6,
+        incomingConfigVersion: 6,
+        expectedBaseConfigVersion: 5,
+      },
+    };
+    expect(extractAiConfigConflictKind(watermarkConflictErr)).toBe(
+      'version_not_greater_than_watermark',
+    );
+
+    // 5. R2-NEW-P0-01 后端拒绝未绑定端点与端点不一致错误分类契约
+    const missingBindingErr: CommandError = {
+      code: 'AuthFailed',
+      message: '已保存的 API 密钥尚未绑定 AI 端点，请前往设置页核对 Base URL 并重新保存 API Key 以建立端点绑定',
+      retryable: false,
+      details: {
+        reason: 'ai_endpoint_binding_missing',
+        account: 'default',
+        configured: true,
+        hasBoundEndpoint: false,
+        targetEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+        confirmedConfigVersion: 6,
+      },
+    };
+    expect(classifyAiEndpointBindingError(missingBindingErr)).toBe('missing');
+
+    const mismatchBindingErr: CommandError = {
+      code: 'AuthFailed',
+      message: '目标端点与保存密钥时绑定的端点不一致',
+      retryable: false,
+      details: {
+        reason: 'ai_endpoint_binding_mismatch',
+        account: 'default',
+        boundEndpointFingerprint: 'https://private.llm.internal/v1/chat/completions',
+        targetEndpointFingerprint: 'https://api.openai.com/v1/chat/completions',
+      },
+    };
+    expect(classifyAiEndpointBindingError(mismatchBindingErr)).toBe('mismatch');
+    expect(classifyAiEndpointBindingError(staleConflictErr)).toBeNull();
+  });
+
+  it('validates P0-10 LayoutSnapshot concurrency and expectedBase* CAS baseline fields while preserving DEFAULT_MAIN_LAYOUT', async () => {
+    // 默认布局快照绝不序列化任何可选并发或基线字段，保证与 ipc-golden.json 零 diff
+    const defaultWire = expectRecord(
+      JSON.parse(JSON.stringify(DEFAULT_MAIN_LAYOUT)),
+      'DEFAULT_MAIN_LAYOUT',
+    );
+    for (const optionalKey of [
+      'writerId',
+      'writeEpoch',
+      'writeSequence',
+      'expectedBaseWriterId',
+      'expectedBaseEpoch',
+      'expectedBaseSequence',
+    ]) {
+      expect(
+        optionalKey in defaultWire,
+        `DEFAULT_MAIN_LAYOUT must omit optional key ${optionalKey}`,
+      ).toBe(false);
+    }
+
+    // 含 P0-10 基线版本的 LayoutSnapshot camelCase 键名与后端 serde 100% 一致
+    const versionedLayout: LayoutSnapshot = {
+      ...DEFAULT_MAIN_LAYOUT,
+      repoId: 'repo-p010',
+      writerId: 'window-b',
+      writeEpoch: 2,
+      writeSequence: 3,
+      expectedBaseWriterId: 'window-a',
+      expectedBaseEpoch: 1,
+      expectedBaseSequence: 1,
+    };
+
+    let capturedLayout: unknown = null;
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        expect(command).toBe(IPC_COMMANDS.LAYOUT_SAVE);
+        capturedLayout = args?.layout ?? null;
+        const empty: unknown = undefined;
+        return empty as T;
+      },
+    });
+
+    await invokeCommand(IPC_COMMANDS.LAYOUT_SAVE, { layout: versionedLayout });
+    const wire = expectRecord(
+      JSON.parse(JSON.stringify(capturedLayout)),
+      'versioned LayoutSnapshot',
+    );
+    expect(expectNonEmptyString(wire.writerId, 'layout.writerId')).toBe('window-b');
+    expect(expectSafeInt(wire.writeEpoch, 'layout.writeEpoch', 1)).toBe(2);
+    expect(expectSafeInt(wire.writeSequence, 'layout.writeSequence', 1)).toBe(3);
+    expect(
+      expectNonEmptyString(wire.expectedBaseWriterId, 'layout.expectedBaseWriterId'),
+    ).toBe('window-a');
+    expect(expectSafeInt(wire.expectedBaseEpoch, 'layout.expectedBaseEpoch', 1)).toBe(1);
+    expect(expectSafeInt(wire.expectedBaseSequence, 'layout.expectedBaseSequence', 1)).toBe(
+      1,
     );
   });
 });
