@@ -1848,13 +1848,476 @@
     };
   }
 
+  /** 仓库当前分支上游跟踪明确三态（修复 R2-P1-01：严禁将未知态折叠为无上游） */
+  export type RepoUpstreamStatus = 'unknown' | 'configured' | 'none';
+
+  /** 同步业务终态分类（修复 R2-P1-03：先裁定业务终态，再叠加刷新失败告警） */
+  export type SyncBusinessOutcomeKind =
+    | 'rejected_non_fast_forward'
+    | 'conflict'
+    | 'success';
+
+  /** 同步终态裁决结果 */
+  export interface SyncOutcomeResolution {
+    businessOutcome: SyncBusinessOutcomeKind;
+    hasRefreshFailure: boolean;
+    shouldSwitchToWorkingCopy: boolean;
+    noticeText: string;
+    activityMessage: string;
+    markActivityAsFailed: boolean;
+  }
+
+  /** 判断同步阶段名是否表示前台认证等待（兼容 AuthWaiting / authWaiting / auth_waiting） */
+  export function isSyncAuthWaitingPhaseName(
+    phase: string | null | undefined,
+  ): boolean {
+    if (typeof phase !== 'string') {
+      return false;
+    }
+    const normalized = phase.trim().toLowerCase().replace(/[\s_-]+/g, '');
+    return normalized === 'authwaiting';
+  }
+
+  /** 判断快照是否处于进行中操作或冲突态（同时兼容标准 operationKind/conflictCount 与防御性 operationState） */
+  export function isSnapshotInConflictOrOperation(snapshot: RepoSnapshot): boolean {
+    if (
+      snapshot.operationKind !== 'None' ||
+      snapshot.conflictCount > 0 ||
+      snapshot.conflictedPaths.length > 0
+    ) {
+      return true;
+    }
+    const rawOpState: unknown = Reflect.get(snapshot, 'operationState');
+    return (
+      typeof rawOpState === 'string' &&
+      rawOpState.trim().length > 0 &&
+      rawOpState !== 'Normal' &&
+      rawOpState !== 'None'
+    );
+  }
+
+  /** 判断分支写操作错误是否表示冲突或脏工作区冲突（兼容后端标准 RepoConflict 与模拟 Conflict 码） */
+  export function isBranchConflictError(
+    rawError: unknown,
+    normalized: CommandError,
+  ): boolean {
+    if (normalized.code === 'RepoConflict') {
+      return true;
+    }
+    if (rawError !== null && typeof rawError === 'object') {
+      const rawCode: unknown = Reflect.get(rawError, 'code');
+      if (rawCode === 'RepoConflict' || rawCode === 'Conflict') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 判断冲突错误是否为「本地未提交改动将被覆盖」（原字节已保留，未进入 Merge/Rebase 冲突现场） */
+  export function isLocalChangesOverwrittenConflict(error: CommandError): boolean {
+    if (error.details === null || typeof error.details !== 'object') {
+      return false;
+    }
+    return Reflect.get(error.details, 'reason') === 'local_changes_would_be_overwritten';
+  }
+
+  let fallbackUniqueOperationSeq = 0;
+
   /**
-   * 从当前仓库快照与权威引用树真实推导 `hasUpstream`（R1-P1-03）：
-   * - 无仓、Unborn 或 Detached HEAD 一律返回 `false`；
-   * - 权威 `refs`（归属同仓）存在时，严格以当前 HEAD 本地分支的 `upstreamFullName` 为唯一真值；
-   * - 仅在 `refs` 尚未返回前安全回退参考匹配当前 repoId/headOid 的 `amendBaseline.upstreamRef`。
+   * 生成全局唯一操作 ID（C-R1-P1-08）：
+   * 优先使用 Web Crypto `crypto.randomUUID()`，杜绝多窗口同毫秒操作 ID 碰撞与跨窗提前取消误消费；
+   * 仅在无 `randomUUID` 环境下使用高熵随机串与单调序号兜底。
    */
-  export function deriveRepoHasUpstream(
+  export function generateUniqueOperationId(prefix: string): string {
+    const cleanPrefix = prefix.trim().replace(/[^A-Za-z0-9_-]+/g, '-') || 'op';
+    const uuid = globalThis.crypto?.randomUUID?.();
+    if (typeof uuid === 'string' && uuid.length > 0) {
+      return `op-${cleanPrefix}-${uuid}`;
+    }
+    fallbackUniqueOperationSeq += 1;
+    const randA = Math.random().toString(36).slice(2, 10);
+    const randB = Math.random().toString(36).slice(2, 10);
+    return `op-${cleanPrefix}-${Date.now().toString(36)}-${fallbackUniqueOperationSeq.toString(36)}-${randA}${randB}`;
+  }
+
+  /** 分支写操作部分成功语义解析结果（C-R1-P1-04） */
+  export interface BranchWritePartialOutcome {
+    writeSucceeded: boolean;
+    needsRecovery: boolean;
+    hookFailed: boolean;
+    hookName: string | null;
+    reason: string | null;
+  }
+
+  /** 解析后端分支写操作错误详情中的 `writeSucceeded` / `needsRecovery` / `hookFailed` / `hookName`（C-R1-P1-04） */
+  export function parseBranchWritePartialOutcome(
+    error: CommandError,
+  ): BranchWritePartialOutcome {
+    if (error.details === null || typeof error.details !== 'object') {
+      return {
+        writeSucceeded: false,
+        needsRecovery: false,
+        hookFailed: false,
+        hookName: null,
+        reason: null,
+      };
+    }
+    const writeSucceeded = Reflect.get(error.details, 'writeSucceeded') === true;
+    const needsRecovery = Reflect.get(error.details, 'needsRecovery') === true;
+    const hookFailed =
+      Reflect.get(error.details, 'hookFailed') === true ||
+      (writeSucceeded && error.code === 'HookFailed');
+    const rawHookName: unknown = Reflect.get(error.details, 'hookName');
+    const hookName =
+      typeof rawHookName === 'string' && rawHookName.trim().length > 0
+        ? rawHookName.trim()
+        : null;
+    const rawReason: unknown = Reflect.get(error.details, 'reason');
+    const reason =
+      typeof rawReason === 'string' && rawReason.trim().length > 0
+        ? rawReason.trim()
+        : null;
+    return {
+      writeSucceeded,
+      needsRecovery,
+      hookFailed,
+      hookName,
+      reason,
+    };
+  }
+
+  /** 判断 StaleState 错误是否属于删除目标 OID 变化且要求重新确认（C-R1-P0-02） */
+  export function isBranchTargetOidChangedError(error: CommandError): boolean {
+    if (error.code !== 'StaleState') {
+      return false;
+    }
+    if (error.details === null || typeof error.details !== 'object') {
+      return false;
+    }
+    return (
+      Reflect.get(error.details, 'reason') === 'branch_target_oid_changed' ||
+      Reflect.get(error.details, 'requiresReconfirmation') === true
+    );
+  }
+
+  /** 规范化可选提交 OID（仅合法 40/64 位十六进制返回小写串，否则返回 null） */
+  export function normalizeOptionalCommitOid(
+    rawOid: string | null | undefined,
+  ): string | null {
+    if (typeof rawOid !== 'string') {
+      return null;
+    }
+    const trimmed = rawOid.trim();
+    if (!/^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$/.test(trimmed)) {
+      return null;
+    }
+    return trimmed.toLowerCase();
+  }
+
+  /** 为引用条目解析完整 Git 引用名（refs/heads/...、refs/remotes/...、refs/tags/...），杜绝同名标签歧义（C-R1-P1-02） */
+  export function resolveFullRefNameForEntry(entry: {
+    fullName: string;
+    shortName: string;
+    kind: 'LocalBranch' | 'RemoteBranch' | 'Tag';
+  }): string {
+    const full = entry.fullName.trim();
+    if (full.startsWith('refs/')) {
+      return full;
+    }
+    const short = entry.shortName.trim();
+    if (short.startsWith('refs/')) {
+      return short;
+    }
+    if (entry.kind === 'RemoteBranch') {
+      return `refs/remotes/${short}`;
+    }
+    if (entry.kind === 'Tag') {
+      return `refs/tags/${short}`;
+    }
+    return `refs/heads/${short}`;
+  }
+
+  /**
+   * 判断引用树是否为写后刷新失败产生的占位/降级快照（修复 R2-P1-06 & C-R1-P1-14）：
+   * - 全部列表为空且 `headRef`/`headOid` 为空；
+   * - 或即使 `headRef`/`headOid` 非空且 `stateVersion` 相同，当 `snapshot.headKind === 'Normal'`（或 `refs.headRef` 指向本地分支且非 Unborn）
+   *   却出现 `refs.localBranches.length === 0` 时，必然为 Rust `build_fallback_ref_tree_for_snapshot` 生成的降级占位树。
+   */
+  export function isEmptyPlaceholderRefTree(
+    refs: RefTreeSnapshot,
+    snapshot?: RepoSnapshot | null,
+  ): boolean {
+    const allListsEmpty =
+      refs.localBranches.length === 0 &&
+      refs.remoteBranches.length === 0 &&
+      refs.tags.length === 0;
+    if (allListsEmpty && refs.headRef === null && refs.headOid === null) {
+      return true;
+    }
+    if (
+      snapshot !== undefined &&
+      snapshot !== null &&
+      snapshot.headKind === 'Normal' &&
+      refs.localBranches.length === 0
+    ) {
+      return true;
+    }
+    if (
+      (snapshot === undefined ||
+        snapshot === null ||
+        snapshot.headKind === 'Normal') &&
+      refs.headRef !== null &&
+      refs.headRef.trim().startsWith('refs/heads/') &&
+      refs.localBranches.length === 0
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 严格校验引用树快照与当前仓库快照的事务一致性（C-R1-P1-13 & C-R1-P1-14）：
+   * - `repoId` 与 `stateVersion` 必须完全一致；
+   * - `Normal` 分支下 `refs.headRef` 必须匹配 `refs/heads/<headBranch>` 且 `localBranches` 非空；
+   * - `Detached` 下 `refs.headRef` 不得指向本地分支；
+   * - 双方均携带非空 `headOid` 时必须严格相等。
+   */
+  export function isRefTreeConsistentWithSnapshot(
+    snapshot: RepoSnapshot,
+    refs: RefTreeSnapshot | null,
+  ): refs is RefTreeSnapshot {
+    if (refs === null) {
+      return false;
+    }
+    if (refs.repoId !== snapshot.repoId) {
+      return false;
+    }
+    if (refs.stateVersion !== snapshot.stateVersion) {
+      return false;
+    }
+    if (snapshot.headKind === 'Normal') {
+      const expectedBranch = snapshot.headBranch?.trim() ?? '';
+      if (expectedBranch.length === 0) {
+        return false;
+      }
+      const expectedFullRef = expectedBranch.startsWith('refs/heads/')
+        ? expectedBranch
+        : `refs/heads/${expectedBranch}`;
+      if (refs.headRef === null || refs.headRef.trim() !== expectedFullRef) {
+        return false;
+      }
+      if (refs.localBranches.length === 0) {
+        return false;
+      }
+    } else if (snapshot.headKind === 'Detached') {
+      if (refs.headRef !== null && refs.headRef.trim().length > 0) {
+        return false;
+      }
+    }
+    const snapOid = snapshot.headOid?.trim().toLowerCase() ?? '';
+    const refsOid = refs.headOid?.trim().toLowerCase() ?? '';
+    if (snapOid.length > 0 && refsOid.length > 0 && snapOid !== refsOid) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 同步/分支响应中 `snapshot` 与 `refs` 作为同一事务结果的接收判定（修复 R2-P1-06 & C-R1-P1-14）：
+   * - `repoStore.applySnapshot()` 拒绝旧版本快照时，同步拒绝其附带的 `refs`；
+   * - `refreshFailed === true` 直接拒绝覆盖有效 refs（绝不把降级占位树写入 `repoRefs` 或 `draftStore.syncRepoRefs()`）；
+   * - 识别 Rust 真实降级占位树（含 `headRef` 非空但 `Normal` 仓 `localBranches` 为空）并严格校验 `stateVersion` 与 HEAD 一致。
+   */
+  export function shouldAcceptTransactionalRefs(params: {
+    snapshotApplied: boolean;
+    expectedRepoId: string;
+    incomingSnapshot: RepoSnapshot;
+    incomingRefs: RefTreeSnapshot;
+    currentRefs: RefTreeSnapshot | null;
+    refreshFailed?: boolean;
+  }): boolean {
+    if (!params.snapshotApplied) {
+      return false;
+    }
+    if (
+      params.incomingSnapshot.repoId !== params.expectedRepoId ||
+      params.incomingRefs.repoId !== params.expectedRepoId
+    ) {
+      return false;
+    }
+    if (params.refreshFailed === true) {
+      return false;
+    }
+    if (isEmptyPlaceholderRefTree(params.incomingRefs, params.incomingSnapshot)) {
+      return false;
+    }
+    if (!isRefTreeConsistentWithSnapshot(params.incomingSnapshot, params.incomingRefs)) {
+      return false;
+    }
+    if (
+      params.currentRefs !== null &&
+      params.currentRefs.repoId === params.expectedRepoId &&
+      params.incomingRefs.stateVersion < params.currentRefs.stateVersion
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 同步响应业务终态裁决（修复 R2-P1-03 & C-R1-P1-15）：
+   * - 先判定 `rejectedNonFastForward` / 本次同步造成的冲突 / 成功三类业务终态，再叠加 `refreshFailed` 告警；
+   * - 严格区分「本次同步操作造成的冲突（`response.hasConflicts`）」与「仓库既有冲突态」：
+   *   Fetch / Push 成功遇到仓库既有 Merge/Rebase 冲突态绝不误报失败或强行接管视图。
+   */
+  export function classifySyncOperationOutcome(params: {
+    kind: SyncOperationKind;
+    title: string;
+    response: SyncOperationResponse;
+    safeRefreshError: string | null;
+  }): SyncOutcomeResolution {
+    const { kind, title, response, safeRefreshError } = params;
+    const hasRefreshFailure = response.refreshFailed === true;
+    const refreshSuffix = hasRefreshFailure
+      ? safeRefreshError !== null
+        ? `（同时写后状态刷新失败：${safeRefreshError}，正在尝试补偿刷新。）`
+        : '（同时写后状态刷新失败，正在尝试补偿刷新。）'
+      : '';
+
+    if (response.rejectedNonFastForward) {
+      const baseNotice =
+        '推送被远端拒绝（非快进，远端包含本地尚未同步的新提交）。已按安全策略中止且绝不自动强推，请先执行 Pull 整合后再推送。';
+      return {
+        businessOutcome: 'rejected_non_fast_forward',
+        hasRefreshFailure,
+        shouldSwitchToWorkingCopy: false,
+        noticeText: `${baseNotice}${refreshSuffix}`,
+        activityMessage: hasRefreshFailure
+          ? `${title} 被远端非快进拒绝（且写后状态刷新失败，已触发补偿刷新）`
+          : `${title} 被远端非快进拒绝`,
+        markActivityAsFailed: true,
+      };
+    }
+
+    // C-R1-P1-15：Fetch / Push 不会制造工作区冲突，绝不将仓库既有 Merging/Rebasing 状态混算为本次同步冲突；
+    // 仅以 response.hasConflicts（以及 Pull 写前已排除既有冲突态后的快照冲突兜底）判定本次同步冲突。
+    const causedConflict =
+      kind === 'pull'
+        ? response.hasConflicts === true ||
+          isSnapshotInConflictOrOperation(response.snapshot)
+        : response.hasConflicts === true;
+
+    if (causedConflict) {
+      const conflictCount = Math.max(
+        response.snapshot.conflictCount,
+        response.snapshot.conflictedPaths.length,
+      );
+      const baseNotice =
+        conflictCount > 0
+          ? `${title} 检测到 ${conflictCount} 处冲突，已切回 Working Copy 并交由状态横幅接管，请解决冲突后继续或中止操作。`
+          : `${title} 进入 ${response.snapshot.operationKind} 状态，已切回 Working Copy 并交由状态横幅接管。`;
+      return {
+        businessOutcome: 'conflict',
+        hasRefreshFailure,
+        shouldSwitchToWorkingCopy: true,
+        noticeText: `${baseNotice}${refreshSuffix}`,
+        activityMessage: hasRefreshFailure
+          ? `${title} 触发合并/变基冲突（且写后状态刷新失败，已触发补偿刷新）`
+          : `${title} 触发合并/变基冲突，已交由状态横幅接管`,
+        markActivityAsFailed: true,
+      };
+    }
+
+    if (hasRefreshFailure) {
+      const refreshNotice =
+        safeRefreshError !== null
+          ? `${title} 写入已成功，但状态刷新失败（${safeRefreshError}），正在尝试补偿刷新。`
+          : `${title} 写入已成功，但状态刷新失败，正在尝试补偿刷新。`;
+      return {
+        businessOutcome: 'success',
+        hasRefreshFailure: true,
+        shouldSwitchToWorkingCopy: false,
+        noticeText: refreshNotice,
+        activityMessage: `${title} 已写入成功（写后刷新失败，已触发补偿刷新）`,
+        markActivityAsFailed: false,
+      };
+    }
+
+    return {
+      businessOutcome: 'success',
+      hasRefreshFailure: false,
+      shouldSwitchToWorkingCopy: false,
+      noticeText: `${title} 完成 (state v${response.snapshot.stateVersion})。`,
+      activityMessage: `${title} 完成 (state v${response.snapshot.stateVersion})`,
+      markActivityAsFailed: false,
+    };
+  }
+
+  /** 客户端本地分支短名合法性校验（与 ipc_m11.rs / Branch.svelte 严格一致，供重命名对话框本地校验使用） */
+  export function validatePlainBranchNameInput(
+    rawName: string,
+    existingLocalBranches?: readonly string[],
+  ): { valid: boolean; error: string | null } {
+    if (rawName.length === 0 || rawName.trim().length === 0) {
+      return { valid: false, error: '分支名称不能为空。' };
+    }
+    for (let i = 0; i < rawName.length; i += 1) {
+      const code = rawName.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) {
+        return { valid: false, error: '分支名称不能包含换行或控制字符。' };
+      }
+    }
+    if (/\s/.test(rawName)) {
+      return { valid: false, error: '分支名称不能包含空格或空白字符。' };
+    }
+    if (rawName.startsWith('-')) {
+      return { valid: false, error: '分支名称不能以 "-" 开头（防止 Git 选项注入）。' };
+    }
+    if (rawName.includes(':')) {
+      return { valid: false, error: '分支名称不能包含 ":" 字符。' };
+    }
+    if (rawName.startsWith('refs/')) {
+      return { valid: false, error: '请输入分支短名，不能以 "refs/" 开头。' };
+    }
+    if (rawName === 'HEAD' || rawName === '@') {
+      return { valid: false, error: `分支名称不能使用 Git 保留名 "${rawName}"。` };
+    }
+    if (rawName.startsWith('/') || rawName.endsWith('/')) {
+      return { valid: false, error: '分支名称不能以 "/" 开头或结尾。' };
+    }
+    if (rawName.endsWith('.')) {
+      return { valid: false, error: '分支名称不能以 "." 结尾。' };
+    }
+    if (rawName.includes('..') || rawName.includes('//') || rawName.includes('@{')) {
+      return { valid: false, error: '分支名称包含非法的 Git 引用序列（.. / // / @{）。' };
+    }
+    if (/[~^?*[\\]/.test(rawName)) {
+      return { valid: false, error: '分支名称包含 Git 禁止字符（~ ^ ? * [ \\）。' };
+    }
+    for (const seg of rawName.split('/')) {
+      if (seg.length === 0 || seg === '.' || seg === '..' || seg.startsWith('.')) {
+        return { valid: false, error: `分支路径段 "${seg}" 非法：不能空段或以 "." 开头。` };
+      }
+      if (seg.endsWith('.lock')) {
+        return { valid: false, error: '分支名称或路径段不能以 ".lock" 结尾。' };
+      }
+    }
+    if (existingLocalBranches !== undefined && existingLocalBranches.includes(rawName)) {
+      return { valid: false, error: `本地已存在同名分支 "${rawName}"。` };
+    }
+    return { valid: true, error: null };
+  }
+
+  /**
+   * 严格按三态推导当前仓库上游跟踪状态（修复 R2-P1-01 & C-R1-P1-13）：
+   * - 无仓库：返回 `'unknown'`；
+   * - Unborn / Detached HEAD：返回 `'none'`；
+   * - Normal 分支：仅当 `refs` 与当前 `snapshot` 同 repoId、同 stateVersion、HEAD 分支名与 HEAD OID 均严格一致，
+   *   且精确命中当前 HEAD 本地分支条目（目标 OID 一致）时，才按 `upstreamFullName` 裁定 `'configured'` 或 `'none'`；
+   *   任一不一致时一律判定 `'unknown'`（或由同仓同 HEAD 的非空 `amendBaseline.upstreamRef` 补证 `'configured'`），
+   *   绝不让旧 refs 诱导错误 `publish: true`。
+   */
+  export function deriveRepoUpstreamStatus(
     snapshot: RepoSnapshot | null,
     refs: RefTreeSnapshot | null,
     amendBaseline?: {
@@ -1862,32 +2325,45 @@
       headOid: string;
       upstreamRef: string | null;
     } | null,
-  ): boolean {
-    if (
-      snapshot === null ||
-      snapshot.headKind === 'Detached' ||
-      snapshot.headKind === 'Unborn'
-    ) {
-      return false;
+  ): RepoUpstreamStatus {
+    if (snapshot === null) {
+      return 'unknown';
+    }
+    if (snapshot.headKind === 'Detached' || snapshot.headKind === 'Unborn') {
+      return 'none';
     }
 
-    if (refs !== null && refs.repoId === snapshot.repoId) {
-      let headBranchEntry = refs.localBranches.find((branch) => branch.isHead);
-      if (headBranchEntry === undefined && snapshot.headBranch !== null) {
-        const expectedShort = snapshot.headBranch.trim();
-        const expectedFull = expectedShort.startsWith('refs/heads/')
-          ? expectedShort
-          : `refs/heads/${expectedShort}`;
-        headBranchEntry = refs.localBranches.find(
-          (branch) =>
-            branch.shortName === expectedShort || branch.fullName === expectedFull,
-        );
-      }
-      return (
-        headBranchEntry !== undefined &&
-        headBranchEntry.upstreamFullName !== null &&
-        headBranchEntry.upstreamFullName.trim().length > 0
+    if (isRefTreeConsistentWithSnapshot(snapshot, refs)) {
+      const expectedShort = snapshot.headBranch?.trim() ?? '';
+      const expectedFull = expectedShort.startsWith('refs/heads/')
+        ? expectedShort
+        : `refs/heads/${expectedShort}`;
+      const snapOid = snapshot.headOid?.trim().toLowerCase() ?? '';
+
+      // 优先按当前快照 HEAD 分支名精确匹配，绝不盲信旧 refs 上另一分支的 isHead: true
+      let headBranchEntry = refs.localBranches.find(
+        (branch) =>
+          branch.shortName === expectedShort || branch.fullName === expectedFull,
       );
+      if (headBranchEntry === undefined) {
+        const flagged = refs.localBranches.find((branch) => branch.isHead);
+        if (
+          flagged !== undefined &&
+          (flagged.shortName === expectedShort || flagged.fullName === expectedFull)
+        ) {
+          headBranchEntry = flagged;
+        }
+      }
+      if (headBranchEntry !== undefined) {
+        const entryOid = headBranchEntry.targetOid.trim().toLowerCase();
+        if (snapOid.length > 0 && entryOid.length > 0 && entryOid !== snapOid) {
+          return 'unknown';
+        }
+        return headBranchEntry.upstreamFullName !== null &&
+          headBranchEntry.upstreamFullName.trim().length > 0
+          ? 'configured'
+          : 'none';
+      }
     }
 
     if (
@@ -1899,10 +2375,26 @@
       amendBaseline.upstreamRef !== null &&
       amendBaseline.upstreamRef.trim().length > 0
     ) {
-      return true;
+      return 'configured';
     }
 
-    return false;
+    return 'unknown';
+  }
+
+  /**
+   * 从当前仓库快照与权威引用树真实推导 `hasUpstream`（兼容既有布尔签名，底层严格复用三态推导）：
+   * 仅当上游状态明确为 `'configured'` 时返回 `true`。
+   */
+  export function deriveRepoHasUpstream(
+    snapshot: RepoSnapshot | null,
+    refs: RefTreeSnapshot | null,
+    amendBaseline?: {
+      repoId: string;
+      headOid: string;
+      upstreamRef: string | null;
+    } | null,
+  ): boolean {
+    return deriveRepoUpstreamStatus(snapshot, refs, amendBaseline) === 'configured';
   }
 
   /**
@@ -2136,10 +2628,17 @@
     invokeCommand,
     invokeRepoOperationExit,
     listenIpcEvent,
+    repoBranchCreate,
+    repoBranchDelete,
+    repoBranchRename,
+    repoCheckoutRef,
     repoFetch,
     repoListRefs,
+    repoMergeBranch,
     repoPull,
     repoPush,
+    repoRebaseBranch,
+    type BranchOperationResponse,
     type CommitRequest,
     type CommitSummaryEntry,
     type InitRepoResponse,
@@ -2147,6 +2646,7 @@
     type NativeMonitorInfo,
     type OperationIpcChannel,
     type PullStrategy,
+    type RefEntry,
     type RepoOperationExitActionKind,
     type SyncOperationResponse,
     type SyncStreamFrame,
@@ -2191,11 +2691,22 @@
   import CommitList from './components/commit-list/CommitList.svelte';
   import CommitDetails from './components/commit-list/CommitDetails.svelte';
   import Sidebar from './components/sidebar/Sidebar.svelte';
+  import type { BranchSelectionEvent } from './components/sidebar/Branches.svelte';
   import Toolbar, {
     invokeRefreshRepoSnapshot,
     sanitizeToolbarError,
     type ToolbarActivitySummary,
+    type ToolbarController,
   } from './components/toolbar/Toolbar.svelte';
+  import type {
+    BranchCheckoutTriggerPayload,
+    BranchCreateTriggerPayload,
+  } from './components/toolbar/Branch.svelte';
+  import type {
+    SyncFetchTriggerPayload,
+    SyncPullTriggerPayload,
+  } from './components/toolbar/Sync.svelte';
+  import type { PushTriggerPayload } from './components/toolbar/Push.svelte';
   import Activity, {
     createActivityController,
     invokeCancelBackendOperation,
@@ -2243,21 +2754,83 @@
     'SUBMODULES',
   ] as const;
 
-  /** 主应用壳当前已交付波次集合（在 10F 基线上启用 11B.1 书签/切仓、11B.2 历史与 11B.3 Amend） */
+  /** 主应用壳当前已交付波次集合（在 10F/11B 基线上开放 11C.1 分支写、11C.2 侧栏分支树与 11C.3 同步/分支/推送工具栏） */
   const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
     ...PRODUCTION_DELIVERED_WAVES,
     '11B.1',
     '11B.2',
     '11B.3',
+    '11C.1',
+    '11C.2',
+    '11C.3',
   ]);
 
-  /** 11B 主壳额外放行动作白名单（统一包含 view.history / window.bookmarks / repo.amend_toggle 与 remote.fetch/pull/push） */
-  const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> =
-    M11B_SHELL_DELIVERED_ACTION_IDS;
+  /** 11C 主壳额外放行动作白名单（统一包含 11B 动作与 11C branch.new / branch.checkout） */
+  const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
+    ...M11B_SHELL_DELIVERED_ACTION_IDS,
+    'branch.new',
+    'branch.checkout',
+  ]);
 
-  /** 原生菜单状态同步与唯一监听清单（与 Rust lib.rs 原生菜单白名单 100% 对齐） */
-  const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] =
-    M11B_NATIVE_MENU_ACTION_IDS;
+  /** 原生菜单状态同步与唯一监听清单（在 11B 清单基础上纳入 branch.new / branch.checkout，与工具栏能力判断完全一致） */
+  const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
+    ...M11B_NATIVE_MENU_ACTION_IDS,
+    'branch.new',
+    'branch.checkout',
+  ];
+
+  /** 分支右键菜单与 Checkout... 轻量操作对话框联合态（严格绑定 repoId + generation，切仓自动清空） */
+  type BranchOpDialogState =
+    | {
+        kind: 'rename';
+        repoId: string;
+        generation: number;
+        entry: RefEntry;
+        newName: string;
+        touched: boolean;
+        submitting: boolean;
+        error: CommandError | null;
+      }
+    | {
+        kind: 'delete';
+        repoId: string;
+        generation: number;
+        entry: RefEntry;
+        /** 打开对话框时冻结的完整本地引用名（refs/heads/...，C-R1-P0-02） */
+        fullRefName: string;
+        /** 打开对话框时冻结的目标提交 OID（C-R1-P0-02） */
+        expectedOid: string | null;
+        /** 目标分支在确认后发生变化，要求用户刷新并重新打开对话框确认 */
+        requiresReconfirmation: boolean;
+        force: boolean;
+        submitting: boolean;
+        error: CommandError | null;
+      }
+    | {
+        kind: 'merge';
+        repoId: string;
+        generation: number;
+        entry: RefEntry;
+        noFastForward: boolean;
+        submitting: boolean;
+        error: CommandError | null;
+      }
+    | {
+        kind: 'rebase';
+        repoId: string;
+        generation: number;
+        entry: RefEntry;
+        submitting: boolean;
+        error: CommandError | null;
+      }
+    | {
+        kind: 'checkout';
+        repoId: string;
+        generation: number;
+        targetRef: string;
+        submitting: boolean;
+        error: CommandError | null;
+      };
 
   /** 后端仓库快照版本广播事件名（与 Rust REPO_SNAPSHOT_UPDATED_EVENT 对齐） */
   const REPO_SNAPSHOT_UPDATED_EVENT = 'turret:repo-snapshot-updated';
@@ -2302,11 +2875,35 @@
     pathsByRepoId: {},
   });
   let pendingCloneRequest = $state<BookmarksCloneRequest | null>(null);
+  /** 按仓库、分支与 HEAD OID 绑定的非快进拒推状态（P2-03：Pull 成功、切分支或切仓时失效） */
+  interface RepoNonFastForwardNotice {
+    repoId: string;
+    branchName: string | null;
+    headOid: string | null;
+    rejected: boolean;
+    detail: string | null;
+  }
+
   let repoRefs = $state<RefTreeSnapshot | null>(null);
   let historyRefName = $state<string | null>(null);
   let selectedCommitOid = $state<string | null>(null);
   let historyRefreshSeq = $state<number>(0);
-  let syncActivity = $state<SyncActivityState>(createIdleSyncActivityState());
+  /** 按仓库隔离的同步活动状态（A 仓在途同步/错误/进度绝不串显或阻塞 B 仓，C-R1-P1-09） */
+  let syncActivityByRepo = $state<Record<string, SyncActivityState>>({});
+  /** 按仓库隔离的在途同步操作 ID 映射（C-R1-P1-09） */
+  let inFlightSyncOpByRepo = $state<Record<string, string>>({});
+  /** 按仓库隔离的在途分支写操作 ID 映射（C-R1-P1-09） */
+  let inFlightBranchOpByRepo = $state<Record<string, string>>({});
+  /** 按仓库隔离的在途常规写操作 ID 映射（Stage/Unstage/Commit/OperationExit，C-R1-P1-09） */
+  let inFlightWriteOpByRepo = $state<Record<string, string>>({});
+  /** 按仓库隔离的分支写后刷新失败恢复阻断表（恢复前阻止重复分支写入，C-R1-P1-04） */
+  let branchRecoveryRequiredByRepo = $state<Record<string, string>>({});
+  let pullStrategyByRepoId = $state<Record<string, PullStrategy>>({});
+  let nffNoticeByRepoId = $state<Record<string, RepoNonFastForwardNotice>>({});
+  let branchCreateDialogOpen = $state<boolean>(false);
+  let branchDefaultStartPoint = $state<string | null>(null);
+  let branchOpDialog = $state<BranchOpDialogState | null>(null);
+  let branchOpDialogInputEl = $state<HTMLInputElement | null>(null);
   let activityOpen = $state<boolean>(false);
   let settingsOpen = $state<boolean>(false);
   let settingsTab = $state<'ai' | 'general'>('ai');
@@ -2318,7 +2915,6 @@
   let activityStateTick = $state<number>(0);
   let workspaceColumnsEl = $state<HTMLDivElement | null>(null);
   let activeVerticalSplitter = $state<VerticalSplitterKind | null>(null);
-  let writeOperationSeq = 0;
   let refsFetchSeq = 0;
   let lastRepoRefsFingerprint: string | null = null;
   let lastAppliedRepoMeta: {
@@ -2328,8 +2924,15 @@
     headOid: string | null;
     stateVersion: number;
   } | null = null;
-  let activeSyncChannel: OperationIpcChannel<SyncStreamFrame> | null = null;
-  let activeSyncTaskId: string | null = null;
+  const activeSyncChannelByRepo = new Map<
+    string,
+    { operationId: string; channel: OperationIpcChannel<SyncStreamFrame> }
+  >();
+  const activeSyncTaskIdByRepo = new Map<
+    string,
+    { operationId: string; taskId: string }
+  >();
+  let activeToolbarController: ToolbarController | null = null;
 
   // 原生桌面窗口几何同步内部状态（非 Tauri 环境自动保持静默降级）
   let isShellMounted = false;
@@ -2495,9 +3098,211 @@
       : null,
   );
 
-  /** 从真实仓库引用树（及回退基准）动态推导当前 HEAD 是否配置上游跟踪分支（R1-P1-03） */
-  const hasUpstream = $derived<boolean>(
-    deriveRepoHasUpstream(repoStore.snapshot, activeRepoRefs, draftStore.amendBaseline),
+  /** 按明确三态（'unknown' | 'configured' | 'none'）推导当前分支上游状态（修复 R2-P1-01） */
+  const upstreamStatus = $derived<RepoUpstreamStatus>(
+    deriveRepoUpstreamStatus(
+      repoStore.snapshot,
+      activeRepoRefs,
+      draftStore.amendBaseline,
+    ),
+  );
+
+  /** 从三态上游派生布尔 hasUpstream，供动作上下文与菜单同步统一消费 */
+  const hasUpstream = $derived<boolean>(upstreamStatus === 'configured');
+
+  /** 按仓库隔离的在途忙碌态：仅当当前活跃仓自身有在途操作时才判定忙碌，切仓后绝不被旧仓阻塞（C-R1-P1-09） */
+  const activeRepoInFlightBusy = $derived<boolean>(
+    repoStore.activeRepoId !== null &&
+      (repoStore.activeRepoId in inFlightSyncOpByRepo ||
+        repoStore.activeRepoId in inFlightBranchOpByRepo ||
+        repoStore.activeRepoId in inFlightWriteOpByRepo),
+  );
+
+  /** 当前活跃仓是否存在写后状态刷新失败导致的分支恢复阻断（C-R1-P1-04） */
+  const activeRepoNeedsRecovery = $derived<boolean>(
+    repoStore.activeRepoId !== null &&
+      repoStore.activeRepoId in branchRecoveryRequiredByRepo,
+  );
+
+  const activeRepoRecoveryReason = $derived<string | null>(
+    repoStore.activeRepoId !== null
+      ? (branchRecoveryRequiredByRepo[repoStore.activeRepoId] ?? null)
+      : null,
+  );
+
+  /** 全局仓库写/同步忙碌态（按当前活跃仓严格隔离，供工具栏控件、分支右键菜单、快捷键与原生菜单共享） */
+  const isAnyOperationBusy = $derived<boolean>(
+    repoStore.activeRepoId !== null
+      ? activeRepoInFlightBusy || repoStore.isBusy
+      : repoStore.isBusy,
+  );
+
+  /** 按仓库隔离的 Pull 策略（缺省 'merge'） */
+  const activePullStrategy = $derived<PullStrategy>(
+    repoStore.activeRepoId !== null
+      ? (pullStrategyByRepoId[repoStore.activeRepoId] ?? 'merge')
+      : 'merge',
+  );
+
+  /** 按 (repoId, branchName, headOid) 绑定的非快进拒推状态（Pull 成功、切分支或切仓时自动失效，P2-03） */
+  const activePushNffEntry = $derived.by<RepoNonFastForwardNotice | null>(() => {
+    const snap = repoStore.snapshot;
+    if (snap === null) {
+      return null;
+    }
+    const entry = nffNoticeByRepoId[snap.repoId];
+    if (!entry || !entry.rejected) {
+      return null;
+    }
+    if (entry.branchName !== (snap.headBranch ?? null)) {
+      return null;
+    }
+    if (
+      entry.headOid !== null &&
+      snap.headOid !== null &&
+      entry.headOid !== snap.headOid
+    ) {
+      return null;
+    }
+    return entry;
+  });
+
+  const activePushRejectedNff = $derived<boolean>(activePushNffEntry !== null);
+
+  const activePushNffDetail = $derived<string | null>(
+    activePushNffEntry?.detail ?? null,
+  );
+
+  /** 按当前活动仓库隔离的同步活动状态（A 仓错误/进度绝不串显到 B 仓） */
+  const activeSyncActivityForCurrentRepo = $derived<SyncActivityState>(
+    repoStore.activeRepoId !== null
+      ? (syncActivityByRepo[repoStore.activeRepoId] ?? createIdleSyncActivityState())
+      : createIdleSyncActivityState(),
+  );
+
+  /** 工具栏、原生菜单与快捷键共享的统一能力判定 */
+  const canFetchNow = $derived<boolean>(
+    repoStore.snapshot !== null && !isAnyOperationBusy,
+  );
+
+  const canPullNow = $derived.by<boolean>(() => {
+    const snap = repoStore.snapshot;
+    return (
+      snap !== null &&
+      !isAnyOperationBusy &&
+      upstreamStatus === 'configured' &&
+      snap.operationKind === 'None' &&
+      snap.conflictCount === 0 &&
+      snap.headKind !== 'Detached'
+    );
+  });
+
+  const canPushNow = $derived.by<boolean>(() => {
+    const snap = repoStore.snapshot;
+    // P2-04：Detached HEAD 下普通 Push 必然被后端拒绝，提前在主壳与原生菜单同步禁用
+    return (
+      snap !== null &&
+      !isAnyOperationBusy &&
+      snap.headKind !== 'Unborn' &&
+      snap.headKind !== 'Detached' &&
+      snap.headOid !== null
+    );
+  });
+
+  const canNewBranchNow = $derived.by<boolean>(() => {
+    const snap = repoStore.snapshot;
+    if (snap === null || isAnyOperationBusy || activeRepoNeedsRecovery) {
+      return false;
+    }
+    return !(
+      snap.headKind === 'Unborn' && !snap.allowedActions.canCreateBranchAtHead
+    );
+  });
+
+  const canCheckoutBranchNow = $derived<boolean>(
+    repoStore.snapshot !== null && !isAnyOperationBusy && !activeRepoNeedsRecovery,
+  );
+
+  /** 当前仓库本地分支短名列表（用于重命名重名校验） */
+  const activeLocalBranchNames = $derived.by<readonly string[]>(() => {
+    if (activeRepoRefs !== null && activeRepoRefs.localBranches.length > 0) {
+      return activeRepoRefs.localBranches.map((entry) => entry.shortName);
+    }
+    const snap = repoStore.snapshot;
+    if (snap !== null && snap.headKind === 'Normal' && snap.headBranch !== null) {
+      return [snap.headBranch];
+    }
+    return [];
+  });
+
+  /** Checkout... 对话框可选引用列表（本地分支、远端分支与标签） */
+  const checkoutDialogOptions = $derived.by<
+    readonly { value: string; label: string; isHead: boolean; group: string }[]
+  >(() => {
+    const list: { value: string; label: string; isHead: boolean; group: string }[] = [];
+    if (activeRepoRefs !== null) {
+      for (const b of activeRepoRefs.localBranches) {
+        list.push({
+          value: b.fullName,
+          label: b.isHead ? `${b.shortName} (当前 HEAD)` : b.shortName,
+          isHead: b.isHead,
+          group: '本地分支',
+        });
+      }
+      for (const r of activeRepoRefs.remoteBranches) {
+        list.push({
+          value: r.fullName,
+          label: `${r.shortName} [远端]`,
+          isHead: false,
+          group: '远端分支',
+        });
+      }
+      for (const t of activeRepoRefs.tags) {
+        list.push({
+          value: t.fullName,
+          label: `${t.shortName} [标签]`,
+          isHead: false,
+          group: '标签',
+        });
+      }
+    }
+    return list;
+  });
+
+  /** 重命名对话框实时校验结论 */
+  const renameDialogValidation = $derived.by<{
+    valid: boolean;
+    error: string | null;
+  }>(() => {
+    if (branchOpDialog === null || branchOpDialog.kind !== 'rename') {
+      return { valid: true, error: null };
+    }
+    // 局部常量快照：闭包内不保留对 $state 的判别收窄
+    const dialog = branchOpDialog;
+    if (dialog.kind !== 'rename') {
+      return { valid: true, error: null };
+    }
+    if (dialog.newName === dialog.entry.shortName) {
+      return { valid: false, error: '新分支名称与当前名称相同，请输入不同名称。' };
+    }
+    const others = activeLocalBranchNames.filter(
+      (name) => name !== dialog.entry.shortName,
+    );
+    return validatePlainBranchNameInput(dialog.newName, others);
+  });
+
+  /** 侧边栏 Branches / RefTree 当前高亮的引用标识（仅在历史视图时同步高亮浏览目标） */
+  const sidebarSelectedRef = $derived<string | null>(
+    activeView === 'history' ? historyRefName : null,
+  );
+
+  /** 侧边栏 BRANCHES 区块工作区脏标记（合并权威 refTree.dirty 与当前快照未提交文件数） */
+  const sidebarBranchesDirty = $derived<boolean | undefined>(
+    activeRepoRefs !== null
+      ? activeRepoRefs.dirty || (repoStore.snapshot?.files.length ?? 0) > 0
+      : repoStore.snapshot !== null
+        ? repoStore.snapshot.files.length > 0
+        : undefined,
   );
 
   /** 计算 AI 生产配置就绪态：覆盖恢复阻断、未绑定凭据、端点绑定一致、钥匙串元数据与后端最新 configVersion 确认（R2-NEW-P0-01 / 10E P0-04 / P0-07） */
@@ -2680,8 +3485,161 @@
   });
 
   function nextOperationId(prefix: string): string {
-    writeOperationSeq += 1;
-    return `op-${prefix}-${Date.now()}-${writeOperationSeq}`;
+    return generateUniqueOperationId(prefix);
+  }
+
+  /** 在每一次异步 await 返回后重验组件挂载、活跃仓库与会话代次，彻底拦截切仓迟到结果（C-R1-P1-09） */
+  function isSameActiveRepoSession(
+    targetRepoId: string,
+    capturedGen: number,
+  ): boolean {
+    return (
+      isShellMounted &&
+      repoStore.activeRepoId === targetRepoId &&
+      repoStore.selectionGeneration === capturedGen
+    );
+  }
+
+  /** 判断指定仓库当前是否有任意在途写/同步操作（按仓隔离，绝不跨仓互斥） */
+  function isRepoBusyNow(repoId: string): boolean {
+    return (
+      repoId in inFlightSyncOpByRepo ||
+      repoId in inFlightBranchOpByRepo ||
+      repoId in inFlightWriteOpByRepo
+    );
+  }
+
+  /** 将当前活跃仓库的按仓忙碌状态同步到 repoStore.isBusy，切仓时立即释放旧仓阻塞 */
+  function syncRepoStoreBusyForActiveRepo(): void {
+    const activeId = repoStore.activeRepoId;
+    if (activeId === null) {
+      repoStore.setBusy(false);
+      return;
+    }
+    repoStore.setBusy(isRepoBusyNow(activeId));
+  }
+
+  function setInFlightSyncOp(repoId: string, operationId: string): void {
+    inFlightSyncOpByRepo = {
+      ...inFlightSyncOpByRepo,
+      [repoId]: operationId,
+    };
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  function clearInFlightSyncOp(repoId: string, operationId: string): void {
+    if (inFlightSyncOpByRepo[repoId] !== operationId) {
+      return;
+    }
+    const next = { ...inFlightSyncOpByRepo };
+    delete next[repoId];
+    inFlightSyncOpByRepo = next;
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  function setInFlightBranchOp(repoId: string, operationId: string): void {
+    inFlightBranchOpByRepo = {
+      ...inFlightBranchOpByRepo,
+      [repoId]: operationId,
+    };
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  function clearInFlightBranchOp(repoId: string, operationId: string): void {
+    if (inFlightBranchOpByRepo[repoId] !== operationId) {
+      return;
+    }
+    const next = { ...inFlightBranchOpByRepo };
+    delete next[repoId];
+    inFlightBranchOpByRepo = next;
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  function setInFlightWriteOp(repoId: string, operationId: string): void {
+    inFlightWriteOpByRepo = {
+      ...inFlightWriteOpByRepo,
+      [repoId]: operationId,
+    };
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  function clearInFlightWriteOp(repoId: string, operationId: string): void {
+    if (inFlightWriteOpByRepo[repoId] !== operationId) {
+      return;
+    }
+    const next = { ...inFlightWriteOpByRepo };
+    delete next[repoId];
+    inFlightWriteOpByRepo = next;
+    syncRepoStoreBusyForActiveRepo();
+  }
+
+  /** 按仓库原子更新同步活动状态，杜绝 A 仓帧或终态覆盖 B 仓进度与错误 */
+  function updateRepoSyncActivity(
+    repoId: string,
+    updater: (current: SyncActivityState) => SyncActivityState,
+  ): void {
+    const current = syncActivityByRepo[repoId] ?? createIdleSyncActivityState();
+    const updated = updater(current);
+    syncActivityByRepo = {
+      ...syncActivityByRepo,
+      [repoId]: updated,
+    };
+  }
+
+  /** 按仓库登记写后状态刷新失败的恢复阻断，恢复前阻止重复分支写入（C-R1-P1-04） */
+  function markRepoNeedsRecovery(repoId: string, reason: string): void {
+    branchRecoveryRequiredByRepo = {
+      ...branchRecoveryRequiredByRepo,
+      [repoId]: reason,
+    };
+  }
+
+  /** 清除指定仓库的分支恢复阻断标记 */
+  function clearRepoNeedsRecovery(repoId: string): void {
+    if (!(repoId in branchRecoveryRequiredByRepo)) {
+      return;
+    }
+    const next = { ...branchRecoveryRequiredByRepo };
+    delete next[repoId];
+    branchRecoveryRequiredByRepo = next;
+  }
+
+  /** 刷新并恢复指定仓库在写后刷新失败后的状态与引用树（C-R1-P1-04） */
+  async function recoverRepoAfterBranchRefreshFailure(
+    repoId: string,
+  ): Promise<boolean> {
+    const capturedGen = repoStore.selectionGeneration;
+    if (!isSameActiveRepoSession(repoId, capturedGen)) {
+      return false;
+    }
+    try {
+      const refreshedSnap = await rescanRepoSnapshot(repoId);
+      if (!isSameActiveRepoSession(repoId, capturedGen)) {
+        return false;
+      }
+      const freshRefs = await loadRefsForActiveRepo(repoId, capturedGen, {
+        invalidateHistoryOnRefChange: true,
+        snapshotOverride: refreshedSnap,
+      });
+      if (
+        freshRefs !== null &&
+        isSameActiveRepoSession(repoId, capturedGen) &&
+        isRefTreeConsistentWithSnapshot(refreshedSnap, freshRefs)
+      ) {
+        clearRepoNeedsRecovery(repoId);
+        repoStore.setError(null);
+        activeShellNotice = `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`;
+        return true;
+      }
+      return false;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (isSameActiveRepoSession(repoId, capturedGen)) {
+        repoStore.setError(normalized);
+        activeShellNotice = `刷新恢复失败 [${normalized.code}]：${normalized.message}`;
+      }
+      return false;
+    }
   }
 
   /** 解析当前生效的原生窗口桥接（非 Tauri 运行时返回 null 安全降级） */
@@ -3042,12 +4000,15 @@
       hasUnstagedChanges: snap !== null && snap.allowedActions.canStage,
       hasActiveOperation: repoStore.hasActiveOperation,
       hasUpstream,
-      isBusy: repoStore.isBusy,
+      isBusy: isAnyOperationBusy,
       allowMessageOnlyAmend: allowMessageOnlyAmendNow,
     };
   }
 
-  /** 处理 M1.1 壳级快捷键（Cmd/Ctrl+0 书签、Cmd/Ctrl+2 历史、Cmd/Ctrl+Shift+M Amend 切换、同步快捷键及仅改说明 Amend 下的提交/AI 生成） */
+  /**
+   * 处理 M1.1 壳级快捷键兜底（仅当 ToolbarController 尚未挂载时启用，防止与原生菜单重复执行）：
+   * 文本输入聚焦时，所有 `disabled_in_text_input` 动作（Fetch / Pull / Push / New Branch / Checkout / History）绝不误触。
+   */
   function handleM11ShellShortcutFallback(
     event: KeyboardEvent,
     scope: FocusScope,
@@ -3066,13 +4027,13 @@
 
     const lowerKey = event.key.toLowerCase();
 
-    // Cmd/Ctrl+Alt+F：执行远端 Fetch（disabled_in_text_input，需已打开仓库且空闲）
+    // Cmd/Ctrl+Alt+F：执行远端 Fetch（disabled_in_text_input，默认 prune: false）
     if (
       event.altKey &&
       !event.shiftKey &&
       (event.code === 'KeyF' || lowerKey === 'f')
     ) {
-      if (isTextInput || !repoStore.hasRepo || repoStore.isBusy || syncActivity.active) {
+      if (isTextInput || !canFetchNow) {
         return false;
       }
       event.preventDefault();
@@ -3105,25 +4066,39 @@
       return true;
     }
 
-    // Cmd/Ctrl+Shift+L：执行远端 Pull（disabled_in_text_input，需已打开仓库、已配置上游且空闲）
-    if (event.shiftKey && (lowerKey === 'l' || event.code === 'KeyL')) {
-      if (
-        isTextInput ||
-        !repoStore.hasRepo ||
-        !hasUpstream ||
-        repoStore.isBusy ||
-        syncActivity.active
-      ) {
+    // Cmd/Ctrl+B：打开新建分支对话框（disabled_in_text_input）
+    if (!event.shiftKey && (lowerKey === 'b' || event.code === 'KeyB')) {
+      if (isTextInput || !canNewBranchNow) {
         return false;
       }
       event.preventDefault();
-      void runSyncPull().catch(() => {});
+      openNewBranchDialog(null);
       return true;
     }
 
-    // Cmd/Ctrl+Shift+P：执行远端 Push（disabled_in_text_input，需已打开仓库且空闲）
+    // Cmd/Ctrl+Shift+B：打开检出引用对话框（disabled_in_text_input）
+    if (event.shiftKey && (lowerKey === 'b' || event.code === 'KeyB')) {
+      if (isTextInput || !canCheckoutBranchNow) {
+        return false;
+      }
+      event.preventDefault();
+      openCheckoutBranchDialog();
+      return true;
+    }
+
+    // Cmd/Ctrl+Shift+L：执行远端 Pull（disabled_in_text_input，遵循当前仓策略）
+    if (event.shiftKey && (lowerKey === 'l' || event.code === 'KeyL')) {
+      if (isTextInput || !canPullNow) {
+        return false;
+      }
+      event.preventDefault();
+      void runSyncPull({ strategy: activePullStrategy }).catch(() => {});
+      return true;
+    }
+
+    // Cmd/Ctrl+Shift+P：执行远端 Push（disabled_in_text_input，绝不自动升级为 Publish）
     if (event.shiftKey && (lowerKey === 'p' || event.code === 'KeyP')) {
-      if (isTextInput || !repoStore.hasRepo || repoStore.isBusy || syncActivity.active) {
+      if (isTextInput || !canPushNow) {
         return false;
       }
       event.preventDefault();
@@ -3137,7 +4112,7 @@
 
     // Cmd/Ctrl+Shift+M：切换 Amend Last Commit（working_copy / composer 作用域）
     if (event.shiftKey && (lowerKey === 'm' || event.code === 'KeyM')) {
-      if (!inCommitScope || !repoStore.hasRepo || repoStore.isBusy) {
+      if (!inCommitScope || !repoStore.hasRepo || isAnyOperationBusy) {
         return false;
       }
       event.preventDefault();
@@ -3153,7 +4128,7 @@
       allowMessageOnlyAmendNow;
 
     if (canMessageOnlyAmend && !event.shiftKey && event.key === 'Enter') {
-      if (repoStore.isBusy || draftStore.amendBaselineLoading || !canCommitNow) {
+      if (isAnyOperationBusy || draftStore.amendBaselineLoading || !canCommitNow) {
         return false;
       }
       event.preventDefault();
@@ -3181,15 +4156,26 @@
     if (event.defaultPrevented) {
       return;
     }
-    // OpenQuickly 模态面板打开期间由其内部接管上下导航、Enter 确认与 Escape 关闭恢复焦点
-    if (openQuicklyOpen) {
+    // 模态面板或分支操作对话框打开期间由其内部接管输入、Enter 确认与 Escape 关闭
+    if (openQuicklyOpen || branchCreateDialogOpen || branchOpDialog !== null) {
       return;
     }
     const { scope, isTextInput } = syncFocusFromDom();
-    void actionsStore.handleKeyDown(event, buildActionContext(scope, isTextInput));
-    if (!event.defaultPrevented) {
-      handleM11ShellShortcutFallback(event, scope, isTextInput);
+    const ctx = buildActionContext(scope, isTextInput);
+    void actionsStore.handleKeyDown(event, ctx);
+    if (event.defaultPrevented) {
+      return;
     }
+    // 统一经 ToolbarController 路由 11B/11C 快捷键（branch.new / branch.checkout / remote.fetch / remote.pull / remote.push 等），
+    // 与原生菜单和工具栏按钮共用同一防双触发窗口、in-flight 互斥锁与文本输入保护策略。
+    if (activeToolbarController !== null) {
+      void activeToolbarController.handleKeyDown(event, {
+        platform: keyboardPlatform,
+        contextOverride: ctx,
+      });
+      return;
+    }
+    handleM11ShellShortcutFallback(event, scope, isTextInput);
   }
 
   /** 打开 Open Quickly 快速切换仓库模态面板（递增会话代次以隔离旧关闭/打开回调，R1-P2-02） */
@@ -3210,19 +4196,18 @@
     openQuicklyOpen = false;
   }
 
-  /** 按需拉取当前活动仓库的引用树快照（带代数与请求序号防竞态，变更时定向失效历史并通知 DraftStore 重验已推送风险） */
+  /** 按需拉取当前活动仓库的引用树快照（带代数与请求序号防竞态、拒收降级占位树、并在恢复成功后解除分支恢复阻断） */
   async function loadRefsForActiveRepo(
     targetRepoId: string,
     expectedGen: number,
     options?: {
       invalidateHistoryOnRefChange?: boolean;
+      snapshotOverride?: RepoSnapshot;
     },
   ): Promise<RefTreeSnapshot | null> {
     if (
-      !isShellMounted ||
+      !isSameActiveRepoSession(targetRepoId, expectedGen) ||
       targetRepoId.trim().length === 0 ||
-      repoStore.activeRepoId !== targetRepoId ||
-      repoStore.selectionGeneration !== expectedGen ||
       (!isTauriRuntime() && getIpcTransportAdapter() === null)
     ) {
       return null;
@@ -3231,11 +4216,45 @@
     try {
       const freshRefs = await repoListRefs({ repoId: targetRepoId });
       if (
-        !isShellMounted ||
+        !isSameActiveRepoSession(targetRepoId, expectedGen) ||
         reqSeq !== refsFetchSeq ||
-        repoStore.activeRepoId !== targetRepoId ||
-        repoStore.selectionGeneration !== expectedGen ||
         freshRefs.repoId !== targetRepoId
+      ) {
+        return null;
+      }
+      const referenceSnap =
+        options?.snapshotOverride && options.snapshotOverride.repoId === targetRepoId
+          ? options.snapshotOverride
+          : repoStore.snapshot?.repoId === targetRepoId
+            ? repoStore.snapshot
+            : null;
+      const minExpectedVersion = Math.max(
+        repoStore.stateVersion,
+        referenceSnap?.stateVersion ?? 0,
+      );
+      // C-R1-P1-14：绝不允许降级占位树（含 Normal 仓零本地分支）覆盖已有有效引用树
+      if (isEmptyPlaceholderRefTree(freshRefs, referenceSnap)) {
+        return null;
+      }
+      // R2-P1-06 / C-R1-P1-13：拒绝迟到或落后于当前快照/已生效引用树版本的引用响应，绝不倒退 HEAD/上游状态
+      if (
+        minExpectedVersion > 0 &&
+        freshRefs.stateVersion > 0 &&
+        freshRefs.stateVersion < minExpectedVersion
+      ) {
+        return null;
+      }
+      if (
+        referenceSnap !== null &&
+        freshRefs.stateVersion === referenceSnap.stateVersion &&
+        !isRefTreeConsistentWithSnapshot(referenceSnap, freshRefs)
+      ) {
+        return null;
+      }
+      if (
+        repoRefs !== null &&
+        repoRefs.repoId === targetRepoId &&
+        freshRefs.stateVersion < repoRefs.stateVersion
       ) {
         return null;
       }
@@ -3246,6 +4265,15 @@
       lastRepoRefsFingerprint = nextFingerprint;
       repoRefs = freshRefs;
 
+      // C-R1-P1-04：若该仓库处于写后刷新失败恢复阻断态，取得与最新快照一致的权威引用树后解除阻断
+      if (
+        targetRepoId in branchRecoveryRequiredByRepo &&
+        (referenceSnap === null ||
+          isRefTreeConsistentWithSnapshot(referenceSnap, freshRefs))
+      ) {
+        clearRepoNeedsRecovery(targetRepoId);
+      }
+
       // R1-P2-05：同步远端引用与上游映射至 DraftStore，HEAD OID 不变时也能及时重验 Amend 已推送风险
       void draftStore.syncRepoRefs(freshRefs).catch(() => {});
 
@@ -3255,7 +4283,7 @@
       }
       return freshRefs;
     } catch {
-      // 引用树查询失败时保留既有 Head 分支降级展示，不阻断主工作区或历史列表渲染
+      // 引用树查询失败时保留既有有效引用或降级展示，不阻断主工作区或历史列表渲染
       return null;
     }
   }
@@ -3467,7 +4495,7 @@
   /** 通过快捷键或原生菜单切换 Amend Last Commit 模式 */
   async function handleToggleAmendAction(): Promise<void> {
     const snap = repoStore.snapshot;
-    if (!snap || repoStore.isBusy || draftStore.submitting) {
+    if (!snap || isAnyOperationBusy || draftStore.submitting) {
       return;
     }
     if (draftStore.repoId !== snap.repoId) {
@@ -3503,7 +4531,7 @@
     const snap = repoStore.snapshot;
     if (
       !snap ||
-      repoStore.isBusy ||
+      isAnyOperationBusy ||
       draftStore.submitting ||
       draftStore.amendBaselineLoading ||
       draftStore.repoId !== snap.repoId ||
@@ -3539,60 +4567,220 @@
   }
 
   /**
-   * 取消当前进行中的远端同步操作（R1-P1-03）：
-   * 经既有 `operation.cancel:<operationId>` 通知后端取消；绝不提前伪造已取消终态，等待后端返回终态与重扫后再收口。
+   * 壳级后端操作取消封装（P2-02）：
+   * 拒绝或异常时统一返回 `false`，成功发出取消请求返回 `true`，与 Sync.svelte / Push.svelte 取消失败回执严格对齐。
    */
-  async function cancelActiveSyncOperation(): Promise<boolean> {
-    if (!syncActivity.active || syncActivity.operationId === null || syncActivity.cancelling) {
+  async function requestCancelBackendOperation(
+    operationId: string,
+    repoId: string | null = null,
+  ): Promise<{ ok: boolean; error: CommandError | null }> {
+    try {
+      const result: unknown = await invokeCancelBackendOperation(operationId, repoId);
+      if (result === false) {
+        return { ok: false, error: null };
+      }
+      return { ok: true, error: null };
+    } catch (err) {
+      return {
+        ok: false,
+        error: sanitizeToolbarError(normalizeCommandError(err)),
+      };
+    }
+  }
+
+  /**
+   * 取消当前进行中的远端同步操作（R1-P1-03 / C-R1-P1-09 / P2-02）：
+   * 经既有 `operation.cancel:<operationId>` 通知后端取消；按仓库隔离定位目标操作，
+   * 绝不提前伪造已取消终态，拒绝或异常时复位 `cancelling` 并明确返回 `false`。
+   */
+  async function cancelActiveSyncOperation(
+    requestedOperationId?: string | null,
+    explicitRepoId?: string | null,
+  ): Promise<boolean> {
+    const targetRepoId = explicitRepoId ?? repoStore.activeRepoId;
+    if (targetRepoId === null) {
       return false;
     }
-    const targetOpId = syncActivity.operationId;
-    const targetRepoId = syncActivity.repoId;
-    const targetTaskId = activeSyncTaskId;
-    syncActivity = {
-      ...syncActivity,
-      cancelling: true,
-      phase: 'Cancelling',
-      message: '正在取消远端同步操作，等待底层退出与状态重扫...',
-    };
+    const currentSync = syncActivityByRepo[targetRepoId];
+    if (!currentSync || !currentSync.active || currentSync.operationId === null || currentSync.cancelling) {
+      return false;
+    }
+    const targetOpId = currentSync.operationId;
+    if (
+      typeof requestedOperationId === 'string' &&
+      requestedOperationId.trim().length > 0 &&
+      requestedOperationId.trim() !== targetOpId
+    ) {
+      return false;
+    }
+    const taskBinding = activeSyncTaskIdByRepo.get(targetRepoId);
+    const targetTaskId =
+      taskBinding !== undefined && taskBinding.operationId === targetOpId
+        ? taskBinding.taskId
+        : null;
+
+    updateRepoSyncActivity(targetRepoId, (prev) =>
+      prev.operationId === targetOpId
+        ? {
+            ...prev,
+            cancelling: true,
+            phase: 'Cancelling',
+            message: '正在取消远端同步操作，等待底层退出与状态重扫...',
+          }
+        : prev,
+    );
     if (targetTaskId !== null) {
       activityController.updateProgress(targetTaskId, {
         phase: 'cancelling',
         message: '正在请求取消远端同步操作...',
       });
     }
-    try {
-      await invokeCancelBackendOperation(targetOpId, targetRepoId);
+
+    const cancelResult = await requestCancelBackendOperation(targetOpId, targetRepoId);
+    if (cancelResult.ok) {
       return true;
-    } catch (err) {
-      const normalized = sanitizeToolbarError(normalizeCommandError(err));
-      if (syncActivity.operationId === targetOpId) {
-        syncActivity = {
-          ...syncActivity,
-          cancelling: false,
-          lastError: normalized,
-        };
-      }
-      if (targetTaskId !== null) {
-        activityController.appendOutput(targetTaskId, {
-          stream: 'stderr',
-          text: `取消同步请求失败 [${normalized.code}]：${normalized.message}`,
-        });
-      }
-      return false;
     }
+
+    const normalized = cancelResult.error ?? {
+      code: 'Internal',
+      message: '取消远端同步请求未能生效，请重试。',
+      retryable: true,
+      details: null,
+    };
+    updateRepoSyncActivity(targetRepoId, (prev) =>
+      prev.operationId === targetOpId
+        ? {
+            ...prev,
+            cancelling: false,
+            lastError: normalized,
+          }
+        : prev,
+    );
+    if (targetTaskId !== null) {
+      activityController.appendOutput(targetTaskId, {
+        stream: 'stderr',
+        text: `取消同步请求失败 [${normalized.code}]：${normalized.message}`,
+      });
+    }
+    return false;
   }
 
   /**
-   * 生产远程同步统一执行入口（R1-P1-03：接通 `repoFetch` / `repoPull` / `repoPush`）：
-   * - 维护同步活动态（进行中操作 ID、阶段、进度、前台认证等待提示）与真实取消入口；
-   * - 结果回写统一刷新快照、引用树（Sidebar/ahead-behind/hasUpstream）、历史列表与 DraftStore 已推送风险；
-   * - 区分写入成功但后续刷新失败（`refreshFailed`）、非快进拒推（绝不自动强推）与 Pull 冲突接管（切入 Working Copy 并交由 StatusBanner 接管）。
+   * 将同步或分支写操作返回的 `(snapshot, refs)` 作为同一事务结果消费（修复 R2-P1-06 & C-R1-P1-14）：
+   * 校验挂载态、仓库 ID、会话代次与单调状态版本；当 `repoStore.applySnapshot()` 拒绝旧快照、
+   * 响应标记 `refreshFailed === true` 或检测到降级占位树时，绝不覆盖已有有效 `repoRefs` 且绝不传空列表给 `draftStore.syncRepoRefs()`。
+   */
+  function applyTransactionalRepoAndRefs(params: {
+    targetRepoId: string;
+    capturedGen: number;
+    snapshot: RepoSnapshot;
+    refs: RefTreeSnapshot;
+    refreshFailed?: boolean;
+    invalidateHistory?: boolean;
+  }): { snapshotApplied: boolean; refsApplied: boolean } {
+    const { targetRepoId, capturedGen, snapshot, refs } = params;
+    const hasRefreshFailure = params.refreshFailed === true;
+    if (
+      !isSameActiveRepoSession(targetRepoId, capturedGen) ||
+      snapshot.repoId !== targetRepoId
+    ) {
+      return { snapshotApplied: false, refsApplied: false };
+    }
+
+    const reloadToken =
+      !hasRefreshFailure &&
+      snapshot.stateVersion === repoStore.stateVersion &&
+      snapshot.indexVersion === repoStore.indexVersion
+        ? repoStore.issueReloadToken(targetRepoId)
+        : undefined;
+
+    const snapshotApplied = repoStore.applySnapshot(snapshot, {
+      generation: capturedGen,
+      reloadToken,
+    });
+    if (!snapshotApplied) {
+      return { snapshotApplied: false, refsApplied: false };
+    }
+
+    const refsAcceptable = shouldAcceptTransactionalRefs({
+      snapshotApplied,
+      expectedRepoId: targetRepoId,
+      incomingSnapshot: snapshot,
+      incomingRefs: refs,
+      currentRefs: repoRefs,
+      refreshFailed: hasRefreshFailure,
+    });
+
+    // 若本次未接收降级占位 refs 且调用方已触发刷新失败补偿链路，则跳过重复并发重载
+    syncStoresAfterSnapshotApplied(snapshot, false, {
+      skipRefsReload: refsAcceptable || hasRefreshFailure,
+    });
+
+    if (refsAcceptable) {
+      lastRepoRefsFingerprint = computeRefsFingerprint(refs);
+      repoRefs = refs;
+      void draftStore.syncRepoRefs(refs).catch(() => {});
+      if (targetRepoId in branchRecoveryRequiredByRepo) {
+        clearRepoNeedsRecovery(targetRepoId);
+      }
+    }
+
+    if (params.invalidateHistory !== false) {
+      historyRefreshSeq += 1;
+    }
+
+    return { snapshotApplied: true, refsApplied: refsAcceptable };
+  }
+
+  /** 按 (repoId, branchName, headOid) 设置或清除非快进拒推状态（P2-03） */
+  function setRepoNonFastForwardState(
+    repoId: string,
+    rejected: boolean,
+    detail: string | null = null,
+    sourceContext?: { branchName?: string | null; headOid?: string | null },
+  ): void {
+    if (!rejected) {
+      if (!(repoId in nffNoticeByRepoId)) {
+        return;
+      }
+      const next = { ...nffNoticeByRepoId };
+      delete next[repoId];
+      nffNoticeByRepoId = next;
+      return;
+    }
+    const snap = repoStore.snapshot?.repoId === repoId ? repoStore.snapshot : null;
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: {
+        repoId,
+        branchName:
+          sourceContext?.branchName !== undefined
+            ? sourceContext.branchName
+            : (snap?.headBranch ?? null),
+        headOid:
+          sourceContext?.headOid !== undefined
+            ? sourceContext.headOid
+            : (snap?.headOid ?? null),
+        rejected: true,
+        detail,
+      },
+    };
+  }
+
+  /**
+   * 生产远程同步统一执行入口（11B/11C R2 收口：P0-03 / P1-01 / P1-08 / P1-09 / P1-13 / P1-14 / P1-15 / P2-02 / P2-03 / P2-04）：
+   * - 普通 Fetch 严格默认 `prune: false`（遵循用户 Git 配置）；
+   * - 普通 Pull 保留 `remoteName: null, branchName: null` 无参上游解析，完整尊重异名跟踪分支；
+   * - 普通 Push 未经用户明确选定远端时传 `remoteName: null`，与菜单 Push 完全一致；Detached HEAD 提前拦截并给出说明；
+   * - Push/Publish 写前再次核验当前快照与 refs 一致性，不一致时禁止推导 `publish: true`；
+   * - 忙碌状态按 `repoId` 隔离，每一次 `await` 恢复后重验仓库与代次，切仓迟到结果绝不污染新仓；
+   * - 冲突接管严格先 `switchToWorkingCopyView()` 再设置 `activeShellNotice`，避免清空通知。
    */
   async function executeSyncOperation(
     kind: SyncOperationKind,
     options?: {
       remoteName?: string | null;
+      explicitRemote?: boolean;
       branchName?: string | null;
       prune?: boolean;
       strategy?: PullStrategy;
@@ -3601,9 +4789,21 @@
     },
   ): Promise<SyncOperationResponse | null> {
     const snap = repoStore.snapshot;
-    if (!snap || repoStore.isBusy || syncActivity.active) {
+    if (!snap || isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
       return null;
     }
+
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const verifiedRefsConsistent = isRefTreeConsistentWithSnapshot(
+      snap,
+      activeRepoRefs,
+    );
+    const verifiedUpstreamStatus = deriveRepoUpstreamStatus(
+      snap,
+      activeRepoRefs,
+      draftStore.amendBaseline,
+    );
 
     if (kind === 'pull') {
       if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
@@ -3611,27 +4811,78 @@
         activeShellNotice = `当前仓库处于 ${snap.operationKind} 状态（${snap.conflictCount} 处冲突），请先通过状态横幅解决冲突或中止流程后再执行 Pull。`;
         return null;
       }
-      if (!hasUpstream && !options?.remoteName && !options?.branchName) {
-        activeShellNotice = '当前分支尚未配置上游远端跟踪分支，请先推送发布或指定远端分支后再 Pull。';
+      if (snap.headKind === 'Detached') {
+        activeShellNotice = '当前处于分离头（Detached HEAD）状态，无法直接执行 Pull。';
+        return null;
+      }
+      if (
+        verifiedUpstreamStatus !== 'configured' &&
+        !options?.remoteName &&
+        !options?.branchName
+      ) {
+        activeShellNotice =
+          verifiedUpstreamStatus === 'unknown'
+            ? '正在确认上游跟踪分支状态，暂不可执行 Pull。'
+            : '当前分支尚未配置上游远端跟踪分支，请先点击 Publish 发布或指定远端分支后再 Pull。';
         return null;
       }
     }
 
-    if (kind === 'push' && (snap.headKind === 'Unborn' || snap.headOid === null)) {
-      activeShellNotice = '当前仓库尚无提交（Unborn HEAD），无法执行 Push。';
-      return null;
+    if (kind === 'push') {
+      if (snap.headKind === 'Unborn' || snap.headOid === null) {
+        activeShellNotice = '当前仓库尚无提交（Unborn HEAD），无法执行 Push。';
+        return null;
+      }
+      // P2-04：Detached HEAD 下无显式源分支禁止普通 Push 并给出清晰中文说明
+      if (
+        snap.headKind === 'Detached' &&
+        (!options?.branchName || options.branchName.trim().length === 0)
+      ) {
+        activeShellNotice =
+          '当前处于分离头（Detached HEAD）状态，无法直接执行普通 Push，请先创建或切换到本地分支后再推送。';
+        return null;
+      }
+      // C-R1-P1-13：发起 Publish 写前再次核验当前快照与 refs 事务一致，禁止过期 refs 诱导错误 Publish
+      if (
+        options?.publish === true &&
+        (!verifiedRefsConsistent || verifiedUpstreamStatus !== 'none')
+      ) {
+        activeShellNotice =
+          '当前引用树尚未与仓库快照同步，已阻止自动 Publish，正在刷新引用状态，请稍候重试。';
+        void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+          invalidateHistoryOnRefChange: false,
+        });
+        return null;
+      }
     }
 
-    const targetRepoId = snap.repoId;
-    const capturedGen = repoStore.selectionGeneration;
     const operationId = nextOperationId(`sync-${kind}`);
+
+    // C-R1-P1-13 严格三态与一致性门控：仅当快照与 refs 一致、明确无上游 ('none')、正常分支且显式请求 publish 时才执行 Publish
+    const canExplicitPublish =
+      verifiedRefsConsistent &&
+      verifiedUpstreamStatus === 'none' &&
+      snap.headKind === 'Normal' &&
+      snap.headBranch !== null &&
+      snap.headBranch.trim().length > 0;
+    const shouldPublish =
+      kind === 'push' && options?.publish === true && canExplicitPublish;
+    const shouldSetUpstream =
+      kind === 'push'
+        ? options?.setUpstream !== undefined
+          ? options.setUpstream && (shouldPublish || canExplicitPublish)
+          : shouldPublish
+        : false;
+    const effectivePullStrategy: PullStrategy =
+      options?.strategy ?? activePullStrategy;
+
     const titleMap: Record<SyncOperationKind, string> = {
       fetch: 'Git Fetch',
-      pull: options?.strategy === 'rebase' ? 'Git Pull (Rebase)' : 'Git Pull (Merge)',
-      push:
-        (options?.publish ?? (!hasUpstream && snap.headKind === 'Normal'))
-          ? 'Git Push (Publish)'
-          : 'Git Push',
+      pull:
+        effectivePullStrategy === 'rebase'
+          ? 'Git Pull (Rebase)'
+          : 'Git Pull (Merge)',
+      push: shouldPublish ? 'Git Push (Publish)' : 'Git Push',
     };
     const initialPhaseMap: Record<SyncOperationKind, string> = {
       fetch: 'Fetching',
@@ -3648,16 +4899,28 @@
       backendCancellable: true,
       phase: initialPhaseMap[kind],
       onCancel: async () => {
-        const accepted = await cancelActiveSyncOperation();
-        if (!accepted && syncActivity.lastError !== null) {
-          throw syncActivity.lastError;
+        const accepted = await cancelActiveSyncOperation(operationId, targetRepoId);
+        if (!accepted) {
+          const latestErr = syncActivityByRepo[targetRepoId]?.lastError;
+          if (latestErr !== null && latestErr !== undefined) {
+            throw latestErr;
+          }
+          throw {
+            code: 'Internal',
+            message: '取消远端同步请求未能生效，请重试。',
+            retryable: true,
+            details: null,
+          } satisfies CommandError;
         }
       },
       select: true,
     });
 
-    activeSyncTaskId = task.taskId;
-    syncActivity = {
+    activeSyncTaskIdByRepo.set(targetRepoId, {
+      operationId,
+      taskId: task.taskId,
+    });
+    updateRepoSyncActivity(targetRepoId, () => ({
       active: true,
       operationId,
       repoId: targetRepoId,
@@ -3672,110 +4935,131 @@
       refreshError: null,
       lastError: null,
       lastNotice: null,
-    };
+    }));
 
-    const channel = await createOperationIpcChannel<SyncStreamFrame>(
-      operationId,
-      (frame) => {
-        if (frame.operationId !== operationId) {
-          return;
-        }
-        switch (frame.kind) {
-          case 'progress': {
-            const safeMsg =
-              frame.message !== null ? redactActivityText(frame.message) : null;
-            if (syncActivity.operationId === operationId) {
-              syncActivity = {
-                ...syncActivity,
+    if (kind === 'push' || kind === 'pull') {
+      setRepoNonFastForwardState(targetRepoId, false);
+    }
+
+    let channel: OperationIpcChannel<SyncStreamFrame> | null = null;
+    setInFlightSyncOp(targetRepoId, operationId);
+    try {
+      // R2-P2-01：将事件通道初始化与清理绑定纳入同一 try/catch/finally，避免通道初始化抛错残留永久忙碌态
+      channel = await createOperationIpcChannel<SyncStreamFrame>(
+        operationId,
+        (frame) => {
+          if (frame.operationId !== operationId) {
+            return;
+          }
+          switch (frame.kind) {
+            case 'progress': {
+              const waiting = isSyncAuthWaitingPhaseName(frame.phase);
+              const safeMsg =
+                frame.message !== null ? redactActivityText(frame.message) : null;
+              updateRepoSyncActivity(targetRepoId, (prev) =>
+                prev.operationId === operationId
+                  ? {
+                      ...prev,
+                      phase: frame.phase,
+                      percent: frame.percent,
+                      message: safeMsg,
+                      authWaiting: waiting,
+                      authPromptHint: waiting
+                        ? (safeMsg ?? '正在等待系统凭据助手或 SSH 交互认证完成...')
+                        : null,
+                    }
+                  : prev,
+              );
+              activityController.updateProgress(task.taskId, {
                 phase: frame.phase,
                 percent: frame.percent,
                 message: safeMsg,
-                authWaiting: false,
-                authPromptHint: null,
-              };
+                seq: frame.seq,
+              });
+              break;
             }
-            activityController.updateProgress(task.taskId, {
-              phase: frame.phase,
-              percent: frame.percent,
-              message: safeMsg,
-              seq: frame.seq,
-            });
-            break;
-          }
-          case 'authWaiting': {
-            const safeHint = redactActivityText(
-              frame.promptHint && frame.promptHint.trim().length > 0
-                ? frame.promptHint
-                : '正在等待系统凭据助手或 SSH 交互认证完成...',
-            );
-            if (syncActivity.operationId === operationId) {
-              syncActivity = {
-                ...syncActivity,
-                phase: 'authWaiting',
-                authWaiting: true,
-                authPromptHint: safeHint,
+            case 'authWaiting': {
+              const safeHint = redactActivityText(
+                frame.promptHint && frame.promptHint.trim().length > 0
+                  ? frame.promptHint
+                  : '正在等待系统凭据助手或 SSH 交互认证完成...',
+              );
+              updateRepoSyncActivity(targetRepoId, (prev) =>
+                prev.operationId === operationId
+                  ? {
+                      ...prev,
+                      phase: 'AuthWaiting',
+                      authWaiting: true,
+                      authPromptHint: safeHint,
+                      message: safeHint,
+                    }
+                  : prev,
+              );
+              activityController.updateProgress(task.taskId, {
+                phase: 'AuthWaiting',
                 message: safeHint,
-              };
+                seq: frame.seq,
+              });
+              break;
             }
-            activityController.updateProgress(task.taskId, {
-              phase: 'authWaiting',
-              message: safeHint,
-              seq: frame.seq,
-            });
-            break;
-          }
-          case 'completed': {
-            if (syncActivity.operationId === operationId) {
-              syncActivity = {
-                ...syncActivity,
-                phase: 'Completed',
-                percent: 100,
-                authWaiting: false,
-                authPromptHint: null,
-              };
+            case 'completed': {
+              updateRepoSyncActivity(targetRepoId, (prev) =>
+                prev.operationId === operationId
+                  ? {
+                      ...prev,
+                      phase: 'Completed',
+                      percent: 100,
+                      authWaiting: false,
+                      authPromptHint: null,
+                    }
+                  : prev,
+              );
+              break;
             }
-            break;
-          }
-          case 'failed': {
-            const safeErr = sanitizeToolbarError(frame.error);
-            if (syncActivity.operationId === operationId) {
-              syncActivity = {
-                ...syncActivity,
-                authWaiting: false,
-                authPromptHint: null,
-                lastError: safeErr,
-              };
+            case 'failed': {
+              const safeErr = sanitizeToolbarError(frame.error);
+              updateRepoSyncActivity(targetRepoId, (prev) =>
+                prev.operationId === operationId
+                  ? {
+                      ...prev,
+                      authWaiting: false,
+                      authPromptHint: null,
+                      lastError: safeErr,
+                    }
+                  : prev,
+              );
+              break;
             }
-            break;
-          }
-          case 'cancelled': {
-            if (syncActivity.operationId === operationId) {
-              syncActivity = {
-                ...syncActivity,
-                phase: 'Cancelled',
-                authWaiting: false,
-                authPromptHint: null,
-              };
+            case 'cancelled': {
+              updateRepoSyncActivity(targetRepoId, (prev) =>
+                prev.operationId === operationId
+                  ? {
+                      ...prev,
+                      phase: 'Cancelled',
+                      authWaiting: false,
+                      authPromptHint: null,
+                    }
+                  : prev,
+              );
+              break;
             }
-            break;
           }
-        }
-      },
-    );
-    activeSyncChannel = channel;
-    activityController.bindTaskCleanup(task.taskId, () => {
-      channel.close();
-    });
+        },
+      );
+      activeSyncChannelByRepo.set(targetRepoId, { operationId, channel });
+      const boundChannel = channel;
+      activityController.bindTaskCleanup(task.taskId, () => {
+        boundChannel.close();
+      });
 
-    repoStore.setBusy(true);
-    try {
       let response: SyncOperationResponse;
       if (kind === 'fetch') {
         response = await repoFetch(
           {
             repoId: targetRepoId,
             remoteName: options?.remoteName ?? null,
-            prune: options?.prune ?? true,
+            // R2-P0-01：普通 Fetch 严禁默认强制 prune: true，遵循用户 Git 配置
+            prune: options?.prune === true,
             authMode: 'foregroundInteractive',
             operationId,
             expectedStateVersion: snap.stateVersion,
@@ -3786,9 +5070,10 @@
         response = await repoPull(
           {
             repoId: targetRepoId,
+            // C-R1-P1-01：普通 Pull 保留无参上游解析，仅用户显式选定目标时才传远端与分支名
             remoteName: options?.remoteName ?? null,
             branchName: options?.branchName ?? null,
-            strategy: options?.strategy ?? 'merge',
+            strategy: effectivePullStrategy,
             authMode: 'foregroundInteractive',
             operationId,
             expectedStateVersion: snap.stateVersion,
@@ -3796,14 +5081,16 @@
           channel,
         );
       } else {
-        const shouldPublish =
-          options?.publish ?? (!hasUpstream && snap.headKind === 'Normal');
-        const shouldSetUpstream = options?.setUpstream ?? shouldPublish;
+        // C-R1-P0-03：普通 Push 未经用户显式选定远端时必须传 remoteName: null，交由后端按 pushRemote/pushDefault/remote 解析
+        const effectivePushRemote =
+          options?.explicitRemote === true ? (options.remoteName ?? null) : null;
         response = await repoPush(
           {
             repoId: targetRepoId,
-            remoteName: options?.remoteName ?? null,
-            branchName: options?.branchName ?? null,
+            remoteName: effectivePushRemote,
+            branchName: shouldPublish
+              ? (options?.branchName ?? snap.headBranch)
+              : (options?.branchName ?? null),
             setUpstream: shouldSetUpstream,
             publish: shouldPublish,
             authMode: 'foregroundInteractive',
@@ -3822,139 +5109,146 @@
         });
       }
 
-      const stillSameRepo =
-        isShellMounted &&
-        repoStore.activeRepoId === targetRepoId &&
-        repoStore.selectionGeneration === capturedGen;
-
       const hasRefreshFailure = response.refreshFailed === true;
       const safeRefreshError =
         typeof response.refreshError === 'string' && response.refreshError.trim().length > 0
           ? redactActivityText(response.refreshError.trim())
           : null;
 
-      if (stillSameRepo) {
-        // 统一回写快照（若写后版本与当前一致，经一次性 reloadToken 安全更新）
-        if (response.snapshot.repoId === targetRepoId) {
-          const reloadToken =
-            response.snapshot.stateVersion === repoStore.stateVersion &&
-            response.snapshot.indexVersion === repoStore.indexVersion
-              ? repoStore.issueReloadToken(targetRepoId)
-              : undefined;
-          if (
-            repoStore.applySnapshot(response.snapshot, {
-              generation: capturedGen,
-              reloadToken,
-            })
-          ) {
-            syncStoresAfterSnapshotApplied(response.snapshot, false, {
-              skipRefsReload: !hasRefreshFailure,
-            });
-          }
-        }
+      // R2-P1-03 & C-R1-P1-15：先裁定业务终态（非快进拒推 / 本次同步冲突 / 成功），再叠加刷新失败告警
+      const outcome = classifySyncOperationOutcome({
+        kind,
+        title: titleMap[kind],
+        response,
+        safeRefreshError,
+      });
 
-        // 回写权威引用树并驱动 Sidebar / ahead-behind / hasUpstream / DraftStore 已推送风险重验
-        if (response.refs.repoId === targetRepoId) {
-          lastRepoRefsFingerprint = computeRefsFingerprint(response.refs);
-          repoRefs = response.refs;
-          void draftStore.syncRepoRefs(response.refs).catch(() => {});
-        }
+      // P2-03：Pull 成功时立即清除该仓的非快进拒推标记
+      if (kind === 'pull' && outcome.businessOutcome === 'success') {
+        setRepoNonFastForwardState(targetRepoId, false);
+      }
 
-        // 定向刷新历史列表（保留有效提交选择）
-        historyRefreshSeq += 1;
+      // C-R1-P1-09：在 await 返回后实时重验当前活跃仓与代次，切仓后迟到结果绝不接管新仓视图或写通知
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        // R2-P1-06 & C-R1-P1-14：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用
+        applyTransactionalRepoAndRefs({
+          targetRepoId,
+          capturedGen,
+          snapshot: response.snapshot,
+          refs: response.refs,
+          refreshFailed: hasRefreshFailure,
+          invalidateHistory: true,
+        });
 
-        if (hasRefreshFailure) {
-          // 写入已成功但后续状态刷新失败：严禁伪装成写入失败，明确提示并异步补偿重扫
-          const refreshNotice =
-            safeRefreshError !== null
-              ? `${titleMap[kind]} 写入已成功，但状态刷新失败（${safeRefreshError}），正在尝试补偿刷新。`
-              : `${titleMap[kind]} 写入已成功，但状态刷新失败，正在尝试补偿刷新。`;
-          activeShellNotice = refreshNotice;
+        if (outcome.businessOutcome === 'rejected_non_fast_forward') {
+          setRepoNonFastForwardState(
+            targetRepoId,
+            true,
+            safeDiagnostic.length > 0 ? safeDiagnostic : null,
+            {
+              branchName: response.snapshot.headBranch,
+              headOid: response.snapshot.headOid,
+            },
+          );
+          activeShellNotice = outcome.noticeText;
           activityController.appendOutput(task.taskId, {
             stream: 'stderr',
-            text: refreshNotice,
+            text: outcome.noticeText,
+          });
+        } else if (outcome.shouldSwitchToWorkingCopy) {
+          // C-R1-P1-15：Pull 产生冲突时必须先切回 Working Copy，再设置 activeShellNotice，避免切视图清空冲突通知
+          switchToWorkingCopyView();
+          activeShellNotice = outcome.noticeText;
+          activityController.appendOutput(task.taskId, {
+            stream: 'stderr',
+            text: outcome.noticeText,
+          });
+        } else {
+          activeShellNotice = outcome.noticeText;
+        }
+
+        if (hasRefreshFailure) {
+          activityController.appendOutput(task.taskId, {
+            stream: 'stderr',
+            text:
+              safeRefreshError !== null
+                ? `写后状态刷新失败（${safeRefreshError}），正在尝试补偿刷新。`
+                : '写后状态刷新失败，正在尝试补偿刷新。',
           });
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {
             invalidateHistoryOnRefChange: true,
           });
-        } else if (response.rejectedNonFastForward) {
-          const nffNotice =
-            '推送被远端拒绝（非快进，远端包含本地尚未同步的新提交）。已按安全策略中止，请先执行 Pull / Fetch 整合后再推送。';
-          activeShellNotice = nffNotice;
-          activityController.appendOutput(task.taskId, {
-            stream: 'stderr',
-            text: nffNotice,
-          });
-        } else if (
-          response.hasConflicts ||
-          response.snapshot.conflictCount > 0 ||
-          response.snapshot.operationKind === 'Merging' ||
-          response.snapshot.operationKind === 'Rebasing'
-        ) {
-          // Pull 冲突接管：切至 Working Copy 视图由 StatusBanner 呈现冲突文件与 Continue/Skip/Abort 出口
-          switchToWorkingCopyView();
-          const conflictCount = Math.max(
-            response.snapshot.conflictCount,
-            response.snapshot.conflictedPaths.length,
-          );
-          activeShellNotice =
-            conflictCount > 0
-              ? `Pull 检测到 ${conflictCount} 处冲突，已交由状态横幅接管，请解决冲突后继续或中止操作。`
-              : `Pull 进入 ${response.snapshot.operationKind} 状态，已交由状态横幅接管。`;
-        } else {
-          activeShellNotice = `${titleMap[kind]} 完成 (state v${response.snapshot.stateVersion})。`;
         }
       }
 
-      const completionMessage = hasRefreshFailure
-        ? `${titleMap[kind]} 已写入成功（写后刷新失败，已触发补偿刷新）`
-        : response.rejectedNonFastForward
-          ? `${titleMap[kind]} 被远端非快进拒绝`
-          : response.hasConflicts
-            ? `${titleMap[kind]} 触发合并/变基冲突，已交由状态横幅接管`
-            : `${titleMap[kind]} 完成 (state v${response.snapshot.stateVersion})`;
+      if (outcome.markActivityAsFailed) {
+        const failErr: CommandError = {
+          code:
+            outcome.businessOutcome === 'conflict'
+              ? 'RepoConflict'
+              : 'GitCliFailed',
+          message: outcome.activityMessage,
+          retryable: false,
+          details: {
+            reason: outcome.businessOutcome,
+            refreshFailed: hasRefreshFailure,
+          },
+        };
+        activityController.failTask(task.taskId, failErr);
+      } else {
+        activityController.completeTask(task.taskId, {
+          message: outcome.activityMessage,
+        });
+      }
 
-      activityController.completeTask(task.taskId, {
-        message: completionMessage,
-      });
-
-      syncActivity = {
-        ...createIdleSyncActivityState(),
-        refreshFailed: hasRefreshFailure,
-        refreshError: safeRefreshError,
-        lastNotice: completionMessage,
-      };
+      updateRepoSyncActivity(targetRepoId, (prev) =>
+        prev.operationId === operationId || prev.operationId === null
+          ? {
+              ...createIdleSyncActivityState(),
+              repoId: targetRepoId,
+              kind,
+              refreshFailed: hasRefreshFailure,
+              refreshError: safeRefreshError,
+              lastNotice: outcome.activityMessage,
+            }
+          : prev,
+      );
       return response;
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
-      const stillSameRepo =
-        isShellMounted &&
-        repoStore.activeRepoId === targetRepoId &&
-        repoStore.selectionGeneration === capturedGen;
 
       if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
-        if (stillSameRepo) {
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
           try {
             const rescanned = await rescanRepoSnapshot(targetRepoId);
             rescannedVersion = rescanned.stateVersion;
           } catch {
             // 重扫失败不阻断已取消终态收口
           }
-          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
-            invalidateHistoryOnRefChange: true,
-          });
-          activeShellNotice = `${titleMap[kind]} 已取消。`;
+          // C-R1-P1-09：await rescanRepoSnapshot 恢复后再次校验仓库与代次，绝不向新仓写通知或触发加载
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+            activeShellNotice = `${titleMap[kind]} 已取消。`;
+          }
         }
         activityController.markCancelled(task.taskId, {
           message: `${titleMap[kind]} 已取消`,
           stateVersion: rescannedVersion,
         });
-        syncActivity = {
-          ...createIdleSyncActivityState(),
-          lastNotice: `${titleMap[kind]} 已取消`,
-        };
+        updateRepoSyncActivity(targetRepoId, (prev) =>
+          prev.operationId === operationId || prev.operationId === null
+            ? {
+                ...createIdleSyncActivityState(),
+                repoId: targetRepoId,
+                kind,
+                lastNotice: `${titleMap[kind]} 已取消`,
+              }
+            : prev,
+        );
         return null;
       }
 
@@ -3964,55 +5258,1290 @@
         typeof normalized.details === 'object' &&
         Reflect.get(normalized.details, 'reason') === 'process_exit_unconfirmed';
 
-      if (stillSameRepo) {
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(normalized);
         activeShellNotice = isExitUnconfirmed
           ? `${titleMap[kind]} 进程树退出尚未确认 [${normalized.code}]：${normalized.message}`
           : `${titleMap[kind]} 失败 [${normalized.code}]：${normalized.message}`;
       }
       activityController.failTask(task.taskId, normalized);
-      syncActivity = {
-        ...createIdleSyncActivityState(),
-        lastError: normalized,
-      };
+      updateRepoSyncActivity(targetRepoId, (prev) =>
+        prev.operationId === operationId || prev.operationId === null
+          ? {
+              ...createIdleSyncActivityState(),
+              repoId: targetRepoId,
+              kind,
+              lastError: normalized,
+            }
+          : prev,
+      );
       throw normalized;
     } finally {
-      channel.close();
-      if (activeSyncChannel === channel) {
-        activeSyncChannel = null;
+      channel?.close();
+      const recordedChannel = activeSyncChannelByRepo.get(targetRepoId);
+      if (recordedChannel !== undefined && recordedChannel.operationId === operationId) {
+        activeSyncChannelByRepo.delete(targetRepoId);
       }
-      if (activeSyncTaskId === task.taskId) {
-        activeSyncTaskId = null;
+      const recordedTask = activeSyncTaskIdByRepo.get(targetRepoId);
+      if (recordedTask !== undefined && recordedTask.operationId === operationId) {
+        activeSyncTaskIdByRepo.delete(targetRepoId);
       }
-      if (syncActivity.operationId === operationId) {
-        syncActivity = {
-          ...syncActivity,
-          active: false,
-          operationId: null,
-          cancelling: false,
-          authWaiting: false,
-          authPromptHint: null,
-        };
-      }
-      repoStore.setBusy(false);
+      updateRepoSyncActivity(targetRepoId, (prev) =>
+        prev.operationId === operationId
+          ? {
+              ...prev,
+              active: false,
+              operationId: null,
+              cancelling: false,
+              authWaiting: false,
+              authPromptHint: null,
+            }
+          : prev,
+      );
+      clearInFlightSyncOp(targetRepoId, operationId);
     }
   }
 
-  /** 执行远端 Fetch（供工具栏按钮、原生菜单与快捷键同源调用） */
-  async function runSyncFetch(): Promise<SyncOperationResponse | null> {
-    return await executeSyncOperation('fetch', { prune: true });
+  /** 执行远端 Fetch（供工具栏 Sync 控件、原生菜单与快捷键同源调用；默认 prune: false，修复 R2-P0-01） */
+  async function runSyncFetch(options?: {
+    remoteName?: string | null;
+    prune?: boolean;
+  }): Promise<SyncOperationResponse | null> {
+    return await executeSyncOperation('fetch', {
+      remoteName: options?.remoteName ?? null,
+      prune: options?.prune === true,
+    });
   }
 
-  /** 执行远端 Pull（供工具栏按钮、原生菜单与快捷键同源调用） */
-  async function runSyncPull(
-    strategy: PullStrategy = 'merge',
+  /** 执行远端 Pull（供工具栏 Sync 控件、原生菜单与快捷键同源调用，默认保留无参上游解析并沿用当前仓库所选策略） */
+  async function runSyncPull(options?: {
+    remoteName?: string | null;
+    branchName?: string | null;
+    strategy?: PullStrategy;
+  }): Promise<SyncOperationResponse | null> {
+    return await executeSyncOperation('pull', {
+      remoteName: options?.remoteName ?? null,
+      branchName: options?.branchName ?? null,
+      strategy: options?.strategy ?? activePullStrategy,
+    });
+  }
+
+  /** 执行远端 Push / 显式 Publish（普通调用传 remoteName: null 且绝不自动升级为 Publish，修复 C-R1-P0-03 & P1-13） */
+  async function runSyncPush(options?: {
+    remoteName?: string | null;
+    explicitRemote?: boolean;
+    branchName?: string | null;
+    setUpstream?: boolean;
+    publish?: boolean;
+  }): Promise<SyncOperationResponse | null> {
+    return await executeSyncOperation('push', {
+      remoteName: options?.explicitRemote === true ? (options.remoteName ?? null) : null,
+      explicitRemote: options?.explicitRemote === true,
+      branchName: options?.branchName ?? null,
+      setUpstream: options?.setUpstream,
+      publish: options?.publish === true,
+    });
+  }
+
+  /** 切换当前仓库的 Pull 整合策略（按 repoId 独立持久化在内存中，切仓互不干扰） */
+  function handlePullStrategyChange(strategy: PullStrategy): void {
+    const repoId = repoStore.activeRepoId;
+    if (repoId === null) {
+      return;
+    }
+    pullStrategyByRepoId = {
+      ...pullStrategyByRepoId,
+      [repoId]: strategy,
+    };
+  }
+
+  /** 关闭当前仓库的同步错误或非快进拒推横幅 */
+  function handleDismissSyncError(): void {
+    const repoId = repoStore.activeRepoId;
+    if (repoId !== null) {
+      setRepoNonFastForwardState(repoId, false);
+      updateRepoSyncActivity(repoId, (prev) => ({
+        ...prev,
+        lastError: null,
+      }));
+    }
+  }
+
+  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口 */
+  async function handleRequestPullAfterNff(): Promise<void> {
+    const repoId = repoStore.activeRepoId;
+    if (repoId !== null) {
+      setRepoNonFastForwardState(repoId, false);
+    }
+    await runSyncPull({ strategy: activePullStrategy }).catch(() => {});
+  }
+
+  /** Sync.svelte Fetch 按钮触发回调（严格透传 payload.prune === false） */
+  async function handleToolbarSyncFetch(
+    payload: SyncFetchTriggerPayload,
   ): Promise<SyncOperationResponse | null> {
-    return await executeSyncOperation('pull', { strategy });
+    return await runSyncFetch({
+      remoteName: payload.remoteName,
+      prune: payload.prune,
+    });
   }
 
-  /** 执行远端 Push / 无上游自动 Publish（供工具栏按钮、原生菜单与快捷键同源调用） */
-  async function runSyncPush(): Promise<SyncOperationResponse | null> {
-    return await executeSyncOperation('push');
+  /** Sync.svelte Pull 按钮触发回调（C-R1-P1-01：普通 Pull 保持 remoteName/branchName 为 null 尊重异名上游，仅显式选定时才传目标） */
+  async function handleToolbarSyncPull(
+    payload: SyncPullTriggerPayload,
+  ): Promise<SyncOperationResponse | null> {
+    handlePullStrategyChange(payload.strategy);
+    return await runSyncPull({
+      remoteName: payload.remoteName ?? null,
+      branchName: payload.branchName ?? null,
+      strategy: payload.strategy,
+    });
+  }
+
+  /** Push.svelte Push / 显式 Publish 按钮触发回调（C-R1-P0-03：普通 Push 恒传 remoteName: null，绝不从上游推导覆盖） */
+  async function handleToolbarSyncPush(
+    payload: PushTriggerPayload,
+  ): Promise<SyncOperationResponse | null> {
+    return await runSyncPush({
+      remoteName: null,
+      explicitRemote: false,
+      branchName: payload.publish ? (payload.branchName ?? null) : null,
+      setUpstream: payload.setUpstream,
+      publish: payload.publish,
+    });
+  }
+
+  // ==========================================================================
+  // 11C 分支写操作统一执行与对话框协同（Create / Rename / Delete / Checkout / Merge / Rebase）
+  // ==========================================================================
+
+  /**
+   * 统一处理分支写操作的「实际已写入成功但后续状态刷新/Hook 失败」语义（C-R1-P1-04）：
+   * - `writeSucceeded && needsRecovery`：按仓库登记恢复阻断（阻止重复分支写入直到手动/恢复刷新成功）、关闭弹窗并明确提示；
+   * - `writeSucceeded && hookFailed`（如 `post-checkout` 非零退出但 HEAD 已切换）：关闭弹窗、立即刷新快照与 refs 并明确提示实际已写入成功但 Hook 失败；
+   * 返回 `true` 表示已按部分成功收口，调用方不再伪装成普通未写入失败。
+   */
+  function handleBranchWritePartialOutcomeError(params: {
+    targetRepoId: string;
+    capturedGen: number;
+    taskId: string;
+    actionLabel: string;
+    error: CommandError;
+  }): boolean {
+    const partial = parseBranchWritePartialOutcome(params.error);
+    if (!partial.writeSucceeded) {
+      return false;
+    }
+
+    if (partial.needsRecovery) {
+      const recoveryNotice =
+        '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。';
+      markRepoNeedsRecovery(params.targetRepoId, recoveryNotice);
+      activityController.failTask(params.taskId, params.error);
+      if (isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
+        branchCreateDialogOpen = false;
+        branchDefaultStartPoint = null;
+        branchOpDialog = null;
+        repoStore.setError(params.error);
+        activeShellNotice = recoveryNotice;
+      }
+      return true;
+    }
+
+    if (partial.hookFailed) {
+      const hookLabel = partial.hookName ?? 'Git Hook';
+      const hookNotice = `${params.actionLabel}分支写入已成功，但 ${hookLabel} Hook 执行失败（${params.error.message}），已刷新最新仓库状态。`;
+      activityController.failTask(params.taskId, params.error);
+      if (isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
+        branchCreateDialogOpen = false;
+        branchDefaultStartPoint = null;
+        branchOpDialog = null;
+        void rescanRepoSnapshot(params.targetRepoId).catch(() => {});
+        void loadRefsForActiveRepo(params.targetRepoId, params.capturedGen, {
+          invalidateHistoryOnRefChange: true,
+        });
+        activeShellNotice = hookNotice;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  /** 若当前仓库因写后刷新失败处于恢复阻断态，拦截重复分支写操作并提示用户先刷新恢复（C-R1-P1-04） */
+  function guardBranchRecoveryBlocked(repoId: string): boolean {
+    const reason = branchRecoveryRequiredByRepo[repoId];
+    if (reason === undefined) {
+      return false;
+    }
+    if (repoStore.activeRepoId === repoId) {
+      activeShellNotice = reason;
+    }
+    return true;
+  }
+
+  /** 打开工具栏 Branch.svelte 新建分支对话框（可预填完整引用起点，如侧边栏右键 New Branch from…） */
+  function openNewBranchDialog(startPoint: string | null = null): void {
+    const snap = repoStore.snapshot;
+    if (snap !== null && guardBranchRecoveryBlocked(snap.repoId)) {
+      return;
+    }
+    if (!canNewBranchNow) {
+      if (snap !== null && snap.headKind === 'Unborn' && !snap.allowedActions.canCreateBranchAtHead) {
+        activeShellNotice = '空仓库尚无提交，无法基于当前 HEAD 创建新分支。';
+      }
+      return;
+    }
+    branchOpDialog = null;
+    branchDefaultStartPoint = startPoint;
+    branchCreateDialogOpen = true;
+  }
+
+  function handleBranchCreateDialogOpenChange(open: boolean): void {
+    branchCreateDialogOpen = open;
+    if (!open) {
+      branchDefaultStartPoint = null;
+    }
+  }
+
+  /** 打开轻量 Checkout... 对话框（供原生菜单 Branch -> Checkout... 与 Cmd/Ctrl+Shift+B 调用） */
+  function openCheckoutBranchDialog(): void {
+    const snap = repoStore.snapshot;
+    if (!snap || guardBranchRecoveryBlocked(snap.repoId) || !canCheckoutBranchNow) {
+      return;
+    }
+    branchCreateDialogOpen = false;
+    const firstNonHead = checkoutDialogOptions.find((opt) => !opt.isHead);
+    branchOpDialog = {
+      kind: 'checkout',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      targetRef: firstNonHead?.value ?? '',
+      submitting: false,
+      error: null,
+    };
+  }
+
+  function openRenameBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      guardBranchRecoveryBlocked(snap.repoId) ||
+      isAnyOperationBusy ||
+      entry.kind !== 'LocalBranch'
+    ) {
+      return;
+    }
+    branchCreateDialogOpen = false;
+    branchOpDialog = {
+      kind: 'rename',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      newName: entry.shortName,
+      touched: false,
+      submitting: false,
+      error: null,
+    };
+  }
+
+  function openDeleteBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      guardBranchRecoveryBlocked(snap.repoId) ||
+      isAnyOperationBusy ||
+      entry.kind !== 'LocalBranch'
+    ) {
+      return;
+    }
+    if (entry.isHead) {
+      activeShellNotice = '无法删除当前检出的分支（HEAD），请先切换到其他分支。';
+      return;
+    }
+    branchCreateDialogOpen = false;
+    // C-R1-P0-02：打开删除对话框时冻结完整本地引用名、目标提交 OID、仓库 ID 与会话代次
+    const frozenFullRefName = resolveFullRefNameForEntry(entry);
+    const frozenExpectedOid = normalizeOptionalCommitOid(entry.targetOid);
+    branchOpDialog = {
+      kind: 'delete',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      fullRefName: frozenFullRefName,
+      expectedOid: frozenExpectedOid,
+      requiresReconfirmation: false,
+      force: false,
+      submitting: false,
+      error: null,
+    };
+  }
+
+  function openMergeBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (!snap || guardBranchRecoveryBlocked(snap.repoId) || isAnyOperationBusy) {
+      return;
+    }
+    if (entry.isHead) {
+      activeShellNotice = '当前分支即合并目标，无法合并到自身。';
+      return;
+    }
+    if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
+      switchToWorkingCopyView();
+      activeShellNotice = `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行合并。`;
+      return;
+    }
+    branchCreateDialogOpen = false;
+    branchOpDialog = {
+      kind: 'merge',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      noFastForward: false,
+      submitting: false,
+      error: null,
+    };
+  }
+
+  function openRebaseBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (!snap || guardBranchRecoveryBlocked(snap.repoId) || isAnyOperationBusy) {
+      return;
+    }
+    if (entry.isHead) {
+      activeShellNotice = '当前分支即变基目标，无法变基到自身。';
+      return;
+    }
+    if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
+      switchToWorkingCopyView();
+      activeShellNotice = `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行变基。`;
+      return;
+    }
+    branchCreateDialogOpen = false;
+    branchOpDialog = {
+      kind: 'rebase',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      submitting: false,
+      error: null,
+    };
+  }
+
+  function closeBranchOpDialog(): void {
+    if (branchOpDialog?.submitting) {
+      return;
+    }
+    branchOpDialog = null;
+  }
+
+  /** 执行新建分支（接入 repoBranchCreate，事务回写快照与引用树，支持 P1-04 部分成功与 P1-09 按仓隔离） */
+  async function executeCreateBranch(
+    payload: BranchCreateTriggerPayload,
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    if (!snap || snap.repoId !== payload.repoId) {
+      return null;
+    }
+    if (guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          branchRecoveryRequiredByRepo[snap.repoId] ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-create');
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Create Branch ${payload.name}`,
+      operationType: 'branch_create',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoBranchCreate({
+        repoId: targetRepoId,
+        name: payload.name,
+        startPoint: payload.startPoint,
+        checkoutAfterCreate: payload.checkoutAfterCreate,
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (payload.checkoutAfterCreate) {
+          setRepoNonFastForwardState(targetRepoId, false);
+        }
+        activeShellNotice = payload.checkoutAfterCreate
+          ? `已创建并检出分支 ${payload.name} (state v${response.snapshot.stateVersion})。`
+          : `已创建分支 ${payload.name} (state v${response.snapshot.stateVersion})。`;
+      }
+      activityController.completeTask(task.taskId, {
+        message: `分支 ${payload.name} 创建完成 (state v${response.snapshot.stateVersion})`,
+      });
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        branchDefaultStartPoint = null;
+      }
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `创建分支 ${payload.name}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        if (normalized.code === 'StaleState') {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, normalized);
+      throw normalized;
+    } finally {
+      clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+  /** 执行显式检出引用（严格携带完整引用与 intent: 'Checkout'，绝不自动强制丢弃脏工作区改动） */
+  async function executeCheckoutRef(
+    targetRef: string,
+    options?: { rethrowError?: boolean },
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    const normalizedRef = targetRef.trim();
+    if (!snap || normalizedRef.length === 0) {
+      return null;
+    }
+    if (guardBranchRecoveryBlocked(snap.repoId)) {
+      if (options?.rethrowError === true) {
+        throw {
+          code: 'StaleState',
+          message:
+            branchRecoveryRequiredByRepo[snap.repoId] ??
+            '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+          retryable: true,
+          details: { needsRecovery: true },
+        } satisfies CommandError;
+      }
+      return null;
+    }
+    if (isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-checkout');
+    const displayRef = normalizedRef.startsWith('refs/heads/')
+      ? normalizedRef.slice('refs/heads/'.length)
+      : normalizedRef.startsWith('refs/remotes/')
+        ? normalizedRef.slice('refs/remotes/'.length)
+        : normalizedRef.startsWith('refs/tags/')
+          ? normalizedRef.slice('refs/tags/'.length)
+          : normalizedRef;
+
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Checkout ${displayRef}`,
+      operationType: 'branch_checkout',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoCheckoutRef({
+        repoId: targetRepoId,
+        targetRef: normalizedRef,
+        intent: 'Checkout',
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        setRepoNonFastForwardState(targetRepoId, false);
+        activeShellNotice = `已检出 ${displayRef} (state v${response.snapshot.stateVersion})。`;
+      }
+      activityController.completeTask(task.taskId, {
+        message: `检出 ${displayRef} 完成 (state v${response.snapshot.stateVersion})`,
+      });
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `检出 ${displayRef}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        activeShellNotice = isLocalChangesOverwrittenConflict(normalized)
+          ? `无法检出 ${displayRef}：工作区存在会被覆盖的未提交改动，已中止检出并完整保留原有改动。`
+          : `检出 ${displayRef} 失败 [${normalized.code}]：${normalized.message}`;
+        void rescanRepoSnapshot(targetRepoId).catch(() => {});
+        void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+          invalidateHistoryOnRefChange: false,
+        });
+      }
+      activityController.failTask(task.taskId, normalized);
+      if (options?.rethrowError === true) {
+        throw normalized;
+      }
+      return null;
+    } finally {
+      clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+  /** 执行重命名本地分支（接入 repoBranchRename） */
+  async function executeRenameBranch(
+    oldName: string,
+    newName: string,
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    if (!snap) {
+      return null;
+    }
+    if (guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          branchRecoveryRequiredByRepo[snap.repoId] ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-rename');
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Rename Branch ${oldName} -> ${newName}`,
+      operationType: 'branch_rename',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoBranchRename({
+        repoId: targetRepoId,
+        oldName,
+        newName,
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (historyRefName === `refs/heads/${oldName}`) {
+          historyRefName = `refs/heads/${newName}`;
+        }
+        activeShellNotice = `已将分支 ${oldName} 重命名为 ${newName} (state v${response.snapshot.stateVersion})。`;
+      }
+      activityController.completeTask(task.taskId, {
+        message: `分支重命名完成 (state v${response.snapshot.stateVersion})`,
+      });
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `重命名分支 ${oldName}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        if (normalized.code === 'StaleState') {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, normalized);
+      throw normalized;
+    } finally {
+      clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+  /**
+   * 执行删除本地分支（C-R1-P0-02 & C-R1-P1-02 & C-R1-P1-04）：
+   * - 传递冻结的完整本地引用名 `fullRefName`（`refs/heads/...`）与确认目标提交 `expectedOid`；
+   * - 若后端返回 `StaleState`（尤其是 `branch_target_oid_changed` / `requiresReconfirmation`），
+   *   触发刷新并要求用户重新确认，绝不自动重试。
+   */
+  async function executeDeleteBranch(params: {
+    fullRefName: string;
+    shortName: string;
+    expectedOid: string | null;
+    force: boolean;
+  }): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    if (!snap) {
+      return null;
+    }
+    if (guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          branchRecoveryRequiredByRepo[snap.repoId] ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
+      return null;
+    }
+    const { fullRefName, shortName, expectedOid, force } = params;
+    if (
+      snap.headKind === 'Normal' &&
+      snap.headBranch !== null &&
+      (snap.headBranch === shortName ||
+        `refs/heads/${snap.headBranch}` === fullRefName)
+    ) {
+      throw {
+        code: 'InvalidInput',
+        message: '无法删除当前检出的分支（HEAD），请先切换到其他分支。',
+        retryable: false,
+        details: { branch: fullRefName },
+      } satisfies CommandError;
+    }
+
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-delete');
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: force ? `Force Delete Branch ${shortName}` : `Delete Branch ${shortName}`,
+      operationType: 'branch_delete',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoBranchDelete({
+        repoId: targetRepoId,
+        name: fullRefName,
+        expectedOid: expectedOid || null,
+        force,
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (
+          historyRefName === fullRefName ||
+          historyRefName === `refs/heads/${shortName}`
+        ) {
+          historyRefName = null;
+          selectedCommitOid = null;
+        }
+        activeShellNotice = `已删除分支 ${shortName} (state v${response.snapshot.stateVersion})。`;
+      }
+      activityController.completeTask(task.taskId, {
+        message: `分支 ${shortName} 已删除 (state v${response.snapshot.stateVersion})`,
+      });
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `删除分支 ${shortName}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+      const oidChanged = isBranchTargetOidChangedError(normalized);
+      const surfacedError: CommandError = oidChanged
+        ? {
+            ...normalized,
+            message: `${normalized.message}（分支指向的提交已变化，已刷新仓库状态，请核对最新提交后重新确认删除，绝不自动重试。）`,
+          }
+        : normalized;
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(surfacedError);
+        if (normalized.code === 'StaleState') {
+          if (oidChanged) {
+            activeShellNotice = `分支 ${shortName} 目标提交已变化，已中止删除并刷新状态，请核对最新提交后重新确认。`;
+          }
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: true,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, surfacedError);
+      throw surfacedError;
+    } finally {
+      clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+  /**
+   * 统一处理 Merge / Rebase 冲突接管（C-R1-P1-02 / P1-04 / P1-09）：
+   * - 统一传递完整引用（`refs/heads/...`、`refs/remotes/...`、`refs/tags/...`）；
+   * - 在每一次 `await` 恢复后重验 `isSameActiveRepoSession(targetRepoId, capturedGen)`，切仓后迟到结果绝不切换新仓视图或写入通知；
+   * - 同时覆盖后端标准 `Err(AppErrorCode::RepoConflict)` 与防御性 `Ok(response)` 冲突快照。
+   */
+  async function executeMergeOrRebaseBranch(params: {
+    mode: 'merge' | 'rebase';
+    refArg: string;
+    displayRef: string;
+    noFastForward?: boolean;
+  }): Promise<{ ok: boolean; conflictTakeover: boolean; partialHandled?: boolean }> {
+    const snap = repoStore.snapshot;
+    if (!snap) {
+      return { ok: false, conflictTakeover: false };
+    }
+    if (guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          branchRecoveryRequiredByRepo[snap.repoId] ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (isRepoBusyNow(snap.repoId) || isAnyOperationBusy) {
+      return { ok: false, conflictTakeover: false };
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const isMerge = params.mode === 'merge';
+    const operationId = nextOperationId(isMerge ? 'branch-merge' : 'branch-rebase');
+    const actionLabel = isMerge
+      ? `合并分支 ${params.displayRef}`
+      : `将当前分支变基至 ${params.displayRef}`;
+
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: isMerge
+        ? `Merge ${params.displayRef}`
+        : `Rebase onto ${params.displayRef}`,
+      operationType: isMerge ? 'branch_merge' : 'branch_rebase',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: true,
+    });
+
+    setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = isMerge
+        ? await repoMergeBranch({
+            repoId: targetRepoId,
+            sourceRef: params.refArg,
+            noFastForward: params.noFastForward === true,
+            operationId,
+            expectedStateVersion: snap.stateVersion,
+          })
+        : await repoRebaseBranch({
+            repoId: targetRepoId,
+            ontoRef: params.refArg,
+            operationId,
+            expectedStateVersion: snap.stateVersion,
+          });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+
+      // 形态 A：响应返回 Ok(BranchOperationResponse) 但快照已处于冲突或 Merging/Rebasing 状态 -> 绝不报为成功
+      if (isSnapshotInConflictOrOperation(response.snapshot)) {
+        const conflictCount = Math.max(
+          response.snapshot.conflictCount,
+          response.snapshot.conflictedPaths.length,
+        );
+        const conflictNotice =
+          conflictCount > 0
+            ? `${actionLabel} 检测到 ${conflictCount} 处冲突，已切回 Working Copy 并交由状态横幅接管，请解决冲突后继续或中止。`
+            : `${actionLabel} 进入 ${response.snapshot.operationKind} 冲突/中断状态，已切回 Working Copy 并交由状态横幅接管。`;
+        if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          switchToWorkingCopyView();
+          activeShellNotice = conflictNotice;
+        }
+        activityController.failTask(task.taskId, {
+          code: 'RepoConflict',
+          message: conflictNotice,
+          retryable: false,
+          details: {
+            operationKind: response.snapshot.operationKind,
+            conflictCount,
+            conflictedPaths: response.snapshot.conflictedPaths,
+          },
+        });
+        return { ok: false, conflictTakeover: true };
+      }
+
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        setRepoNonFastForwardState(targetRepoId, false);
+        activeShellNotice = `${actionLabel} 完成 (state v${response.snapshot.stateVersion})。`;
+      }
+      activityController.completeTask(task.taskId, {
+        message: `${actionLabel} 完成 (state v${response.snapshot.stateVersion})`,
+      });
+      return { ok: true, conflictTakeover: false };
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `${actionLabel}：`,
+          error: normalized,
+        })
+      ) {
+        return { ok: false, conflictTakeover: false, partialHandled: true };
+      }
+
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          // C-R1-P1-09：await 恢复后再次校验仓库与代次
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+            activeShellNotice = `${actionLabel} 已取消。`;
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return { ok: false, conflictTakeover: false };
+      }
+
+      // 形态 B：后端返回 Err(AppError) 且 code === 'RepoConflict'（或兼容 'Conflict'）-> 绝不报为成功，刷新最新快照并按冲突态接管
+      if (isBranchConflictError(err, normalized)) {
+        const conflictErr: CommandError =
+          normalized.code === 'RepoConflict'
+            ? normalized
+            : {
+                ...normalized,
+                code: 'RepoConflict',
+              };
+        let rescannedSnap: RepoSnapshot | null = null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            rescannedSnap = await rescanRepoSnapshot(targetRepoId);
+          } catch {
+            // 重扫失败时仍继续呈现冲突提示
+          }
+          // C-R1-P1-09：await rescanRepoSnapshot 恢复后必须重新校验仓库与代次，切仓后迟到结果绝不切换新仓视图或写通知
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+
+        const enteredConflictState =
+          !isLocalChangesOverwrittenConflict(conflictErr) &&
+          (rescannedSnap === null ||
+            isSnapshotInConflictOrOperation(rescannedSnap));
+
+        activityController.failTask(task.taskId, conflictErr);
+
+        if (enteredConflictState) {
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            switchToWorkingCopyView();
+            const count = rescannedSnap
+              ? Math.max(
+                  rescannedSnap.conflictCount,
+                  rescannedSnap.conflictedPaths.length,
+                )
+              : 0;
+            activeShellNotice =
+              count > 0
+                ? `${actionLabel} 检测到 ${count} 处冲突，已切回 Working Copy 并交由状态横幅接管，请解决冲突后继续或中止。`
+                : `${actionLabel} 发生冲突，已切回 Working Copy 并交由状态横幅接管。`;
+          }
+          return { ok: false, conflictTakeover: true };
+        }
+
+        // 脏工作区会被覆盖：原字节已完整保留，未进入冲突态，留在本对话框与提示区反馈
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          repoStore.setError(conflictErr);
+          activeShellNotice = `无法${actionLabel}：工作区存在会被覆盖的未提交改动，已中止操作并完整保留原有改动。`;
+        }
+        throw conflictErr;
+      }
+
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        if (normalized.code === 'StaleState') {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, normalized);
+      throw normalized;
+    } finally {
+      clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+  /** 侧边栏分支/远端/标签单击（intent: 'BrowseHistory'）：仅切换历史浏览目标，绝不改 HEAD */
+  function handleSidebarBrowseRef(event: BranchSelectionEvent): void {
+    if (event.intent !== 'BrowseHistory') {
+      return;
+    }
+    switchToHistoryView(event.refName);
+  }
+
+  /** 侧边栏分支/远端/标签双击或右键「Checkout」（intent: 'Checkout'）：显式调用 repoCheckoutRef（传入完整引用） */
+  function handleSidebarCheckoutRef(event: BranchSelectionEvent): void {
+    if (event.intent !== 'Checkout') {
+      return;
+    }
+    const fullRef =
+      event.refName.trim().startsWith('refs/')
+        ? event.refName.trim()
+        : resolveFullRefNameForEntry(event.entry);
+    void executeCheckoutRef(fullRef, { rethrowError: false });
+  }
+
+  /** 工具栏 Branch.svelte 下拉切换本地分支回调 */
+  async function handleToolbarCheckoutBranch(
+    payload: BranchCheckoutTriggerPayload,
+  ): Promise<BranchOperationResponse | null> {
+    const targetRef =
+      payload.fullRefName.trim().length > 0
+        ? payload.fullRefName
+        : payload.targetRef;
+    return await executeCheckoutRef(targetRef, { rethrowError: true });
+  }
+
+  /** 提交轻量分支操作对话框（Rename / Delete / Merge / Rebase / Checkout，每次 await 恢复后重验仓库与代次） */
+  async function handleBranchOpDialogSubmit(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const dialog = branchOpDialog;
+    if (dialog === null || dialog.submitting) {
+      return;
+    }
+    if (!isSameActiveRepoSession(dialog.repoId, dialog.generation)) {
+      branchOpDialog = null;
+      return;
+    }
+
+    const isSameDialogSession = (): boolean =>
+      branchOpDialog !== null &&
+      branchOpDialog.kind === dialog.kind &&
+      branchOpDialog.repoId === dialog.repoId &&
+      branchOpDialog.generation === dialog.generation &&
+      isSameActiveRepoSession(dialog.repoId, dialog.generation);
+
+    if (dialog.kind === 'rename') {
+      branchOpDialog = { ...dialog, touched: true, error: null };
+      if (!renameDialogValidation.valid) {
+        return;
+      }
+      branchOpDialog = { ...dialog, touched: true, submitting: true, error: null };
+      try {
+        await executeRenameBranch(dialog.entry.shortName, dialog.newName);
+        if (isSameDialogSession()) {
+          branchOpDialog = null;
+        }
+      } catch (err) {
+        const normalized = sanitizeToolbarError(normalizeCommandError(err));
+        if (isSameDialogSession() && branchOpDialog?.kind === 'rename') {
+          branchOpDialog = { ...branchOpDialog, submitting: false, error: normalized };
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'delete') {
+      if (dialog.requiresReconfirmation) {
+        return;
+      }
+      branchOpDialog = { ...dialog, submitting: true, error: null };
+      try {
+        await executeDeleteBranch({
+          fullRefName: dialog.fullRefName,
+          shortName: dialog.entry.shortName,
+          expectedOid: dialog.expectedOid,
+          force: dialog.force,
+        });
+        if (isSameDialogSession()) {
+          branchOpDialog = null;
+        }
+      } catch (err) {
+        const normalized = sanitizeToolbarError(normalizeCommandError(err));
+        if (isSameDialogSession() && branchOpDialog?.kind === 'delete') {
+          const needsReconfirm = isBranchTargetOidChangedError(normalized);
+          branchOpDialog = {
+            ...branchOpDialog,
+            submitting: false,
+            requiresReconfirmation: needsReconfirm,
+            error: normalized,
+          };
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'merge') {
+      branchOpDialog = { ...dialog, submitting: true, error: null };
+      // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
+      const refArg = resolveFullRefNameForEntry(dialog.entry);
+      try {
+        const res = await executeMergeOrRebaseBranch({
+          mode: 'merge',
+          refArg,
+          displayRef: dialog.entry.shortName,
+          noFastForward: dialog.noFastForward,
+        });
+        if (
+          (res.ok || res.conflictTakeover || res.partialHandled) &&
+          isSameDialogSession()
+        ) {
+          branchOpDialog = null;
+        } else if (isSameDialogSession() && branchOpDialog?.kind === 'merge') {
+          branchOpDialog = { ...branchOpDialog, submitting: false };
+        }
+      } catch (err) {
+        const normalized = sanitizeToolbarError(normalizeCommandError(err));
+        if (isSameDialogSession() && branchOpDialog?.kind === 'merge') {
+          branchOpDialog = { ...branchOpDialog, submitting: false, error: normalized };
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'rebase') {
+      branchOpDialog = { ...dialog, submitting: true, error: null };
+      // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
+      const refArg = resolveFullRefNameForEntry(dialog.entry);
+      try {
+        const res = await executeMergeOrRebaseBranch({
+          mode: 'rebase',
+          refArg,
+          displayRef: dialog.entry.shortName,
+        });
+        if (
+          (res.ok || res.conflictTakeover || res.partialHandled) &&
+          isSameDialogSession()
+        ) {
+          branchOpDialog = null;
+        } else if (isSameDialogSession() && branchOpDialog?.kind === 'rebase') {
+          branchOpDialog = { ...branchOpDialog, submitting: false };
+        }
+      } catch (err) {
+        const normalized = sanitizeToolbarError(normalizeCommandError(err));
+        if (isSameDialogSession() && branchOpDialog?.kind === 'rebase') {
+          branchOpDialog = { ...branchOpDialog, submitting: false, error: normalized };
+        }
+      }
+      return;
+    }
+
+    // checkout
+    const target = dialog.targetRef.trim();
+    if (target.length === 0) {
+      branchOpDialog = {
+        ...dialog,
+        error: {
+          code: 'InvalidInput',
+          message: '请选择或输入要检出的目标分支、标签或提交。',
+          retryable: false,
+          details: null,
+        },
+      };
+      return;
+    }
+    branchOpDialog = { ...dialog, submitting: true, error: null };
+    try {
+      await executeCheckoutRef(target, { rethrowError: true });
+      if (isSameDialogSession()) {
+        branchOpDialog = null;
+      }
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (isSameDialogSession() && branchOpDialog?.kind === 'checkout') {
+        branchOpDialog = { ...branchOpDialog, submitting: false, error: normalized };
+      }
+    }
   }
 
   function setThemeMode(mode: ThemeMode): void {
@@ -4037,7 +6566,7 @@
   ): void {
     appFocusStore.syncFromRepoSnapshot(nextSnap, {
       hasUpstream,
-      isBusy: repoStore.isBusy,
+      isBusy: isAnyOperationBusy,
     });
 
     const syncedSelection = resolveFileAndDiffBasisAfterSnapshot({
@@ -4073,6 +6602,8 @@
 
     if (switchedRepo) {
       verticalDragController.cancel('repo_switch');
+      // C-R1-P1-09：切仓后按新活跃仓库同步忙碌态，旧仓在途同步/分支操作绝不阻塞新仓
+      syncRepoStoreBusyForActiveRepo();
       draftStore.resetForRepoSwitch(
         nextSnap.repoId,
         nextSnap.indexVersion,
@@ -4081,13 +6612,16 @@
       draftStore.syncRepoMetadata(nextSnap);
       actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
 
-      // 切换仓库时彻底清空旧仓历史列表、选中提交详情与引用缓存，并同步更新书签打开标记
+      // 切换仓库时彻底清空旧仓历史列表、选中提交详情、引用缓存与分支对话框瞬态，杜绝跨仓误操作
       refsFetchSeq += 1;
       lastRepoRefsFingerprint = null;
       repoRefs = null;
       historyRefName = null;
       selectedCommitOid = null;
       historyRefreshSeq += 1;
+      branchCreateDialogOpen = false;
+      branchDefaultStartPoint = null;
+      branchOpDialog = null;
       if (activeView !== 'bookmarks') {
         bookmarksSnapshot = null;
       }
@@ -4106,8 +6640,9 @@
       draftStore.syncRepoSnapshot(nextSnap);
       actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
 
-      // R1-P1-15：同仓外部 HEAD、分支或状态版本变化时定向失效历史与引用缓存，并保留仍有效的提交选择
+      // R1-P1-15 & P2-03：同仓外部 HEAD、分支或状态版本变化时定向失效历史与引用缓存，并清除失效的旧分支非快进提示
       if (headChanged) {
+        setRepoNonFastForwardState(nextSnap.repoId, false);
         historyRefreshSeq += 1;
         if (options?.skipRefsReload !== true) {
           void loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
@@ -4122,7 +6657,7 @@
     }
   }
 
-  /** 执行进行中仓库操作出口（Continue / Skip / Abort）：接入后端真实 execute_operation_exit 与 Activity 任务追踪（P1-05） */
+  /** 执行进行中仓库操作出口（Continue / Skip / Abort）：接入后端真实 execute_operation_exit 与按仓隔离忙碌态 */
   async function runRepoOperationExit(
     action: RepoOperationExitActionKind,
   ): Promise<void> {
@@ -4144,6 +6679,7 @@
     }
 
     const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
     const operationId = nextOperationId(`operation-${action}`);
     const labelMap: Record<RepoOperationExitActionKind, string> = {
       continue: 'Continue Operation',
@@ -4165,7 +6701,7 @@
       select: false,
     });
 
-    repoStore.setBusy(true);
+    setInFlightWriteOp(targetRepoId, operationId);
     try {
       await invokeRepoOperationExit({
         repoId: targetRepoId,
@@ -4182,22 +6718,26 @@
       const normalized = normalizeCommandError(err);
       if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
-        try {
-          const rescanned = await rescanRepoSnapshot(targetRepoId);
-          rescannedVersion = rescanned.stateVersion;
-        } catch {
-          // 重扫失败不阻断已取消终态收口
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 重扫失败不阻断已取消终态收口
+          }
         }
         activityController.markCancelled(task.taskId, {
           stateVersion: rescannedVersion,
         });
       } else {
-        repoStore.setError(normalized);
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          repoStore.setError(normalized);
+        }
         activityController.failTask(task.taskId, normalized);
       }
       throw normalized;
     } finally {
-      repoStore.setBusy(false);
+      clearInFlightWriteOp(targetRepoId, operationId);
     }
   }
 
@@ -4264,13 +6804,22 @@
       activityController.completeTask(task.taskId, {
         message: `刷新完成 (state v${refreshed.stateVersion})`,
       });
-      if (
-        repoStore.activeRepoId === repoId &&
-        repoStore.selectionGeneration === gen
-      ) {
+      if (isSameActiveRepoSession(repoId, gen)) {
         historyRefreshSeq += 1;
+        const wasRecovering = repoId in branchRecoveryRequiredByRepo;
         void loadRefsForActiveRepo(repoId, gen, {
           invalidateHistoryOnRefChange: false,
+          snapshotOverride: refreshed,
+        }).then((freshRefs) => {
+          if (
+            wasRecovering &&
+            freshRefs !== null &&
+            isSameActiveRepoSession(repoId, gen) &&
+            !(repoId in branchRecoveryRequiredByRepo)
+          ) {
+            repoStore.setError(null);
+            activeShellNotice = `仓库状态与引用树已刷新恢复 (state v${refreshed.stateVersion})，可继续执行分支操作。`;
+          }
         });
       }
       return refreshed;
@@ -4287,15 +6836,12 @@
     }
   }
 
-  /** 为 Composer 与取消后重扫提供带跨仓代数保护的最新快照拉取 */
+  /** 为 Composer 与取消后重扫提供带跨仓代数与挂载态保护的最新快照拉取 */
   async function rescanRepoSnapshot(repoId: string): Promise<RepoSnapshot> {
     const capturedGen = repoStore.selectionGeneration;
     const reloadToken = repoStore.issueReloadToken(repoId);
     const refreshed = await invokeRefreshRepoSnapshot(repoId);
-    if (
-      repoStore.activeRepoId === repoId &&
-      repoStore.selectionGeneration === capturedGen
-    ) {
+    if (isSameActiveRepoSession(repoId, capturedGen)) {
       if (
         repoStore.applySnapshot(refreshed, {
           generation: capturedGen,
@@ -4331,7 +6877,7 @@
       select: false,
     });
 
-    repoStore.setBusy(true);
+    setInFlightWriteOp(targetRepoId, operationId);
     try {
       const command =
         kind === 'stage'
@@ -4347,8 +6893,7 @@
         },
       });
       if (
-        repoStore.activeRepoId === targetRepoId &&
-        repoStore.selectionGeneration === capturedGen &&
+        isSameActiveRepoSession(targetRepoId, capturedGen) &&
         repoStore.applySnapshot(nextSnap, { generation: capturedGen })
       ) {
         syncStoresAfterSnapshotApplied(nextSnap, false);
@@ -4360,11 +6905,13 @@
       const normalized = normalizeCommandError(err);
       if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
-        try {
-          const rescanned = await rescanRepoSnapshot(targetRepoId);
-          rescannedVersion = rescanned.stateVersion;
-        } catch {
-          // 重扫失败不阻断已取消终态收口，保留后端回报版本号
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 重扫失败不阻断已取消终态收口，保留后端回报版本号
+          }
         }
         activityController.markCancelled(task.taskId, {
           stateVersion: rescannedVersion,
@@ -4374,12 +6921,13 @@
       }
       throw normalized;
     } finally {
-      repoStore.setBusy(false);
+      clearInFlightWriteOp(targetRepoId, operationId);
     }
   }
 
-  /** 执行生产提交流程：将 repo_commit 的 operationId 绑定至 Activity 真实取消路径，取消时待底层终态并完成重扫后再收口 */
+  /** 执行生产提交流程：将 repo_commit 的 operationId 绑定至 Activity 真实取消路径，按仓隔离忙碌态 */
   async function executeRepoCommit(request: CommitRequest): Promise<RepoSnapshot> {
+    const capturedGen = repoStore.selectionGeneration;
     const task = activityController.startTask({
       operationId: request.operationId,
       repoId: request.repoId,
@@ -4392,7 +6940,7 @@
       select: true,
     });
 
-    repoStore.setBusy(true);
+    setInFlightWriteOp(request.repoId, request.operationId);
     try {
       const committedSnap = await invokeCommand(IPC_COMMANDS.REPO_COMMIT, { request });
       activityController.completeTask(task.taskId, {
@@ -4403,11 +6951,13 @@
       const normalized = normalizeCommandError(err);
       if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
-        try {
-          const rescanned = await rescanRepoSnapshot(request.repoId);
-          rescannedVersion = rescanned.stateVersion;
-        } catch {
-          // 重扫异常时沿用后端回传的最新状态版本
+        if (isSameActiveRepoSession(request.repoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(request.repoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 重扫异常时沿用后端回传的最新状态版本
+          }
         }
         activityController.markCancelled(task.taskId, {
           stateVersion: rescannedVersion,
@@ -4417,7 +6967,7 @@
       }
       throw normalized;
     } finally {
-      repoStore.setBusy(false);
+      clearInFlightWriteOp(request.repoId, request.operationId);
     }
   }
 
@@ -4579,13 +7129,12 @@
     }
   });
 
-  // 将当前活动仓库、selectionEpoch、忙碌态、选中文件、allowedActions 与视图/Amend/同步/侧栏/忽略空白开关同步至后端原生菜单（10F P0-07 / 11B R1-P1-03 & R1-P1-04）
+  // 将当前活动仓库、selectionEpoch、忙碌态、选中文件、allowedActions 与视图/Amend/分支/同步/侧栏/忽略空白开关同步至后端原生菜单（10F/11B/11C 与工具栏完全同源）
   $effect(() => {
     const snap = repoStore.snapshot;
     const repoId = repoStore.activeRepoId;
     const selectionEpoch = repoStore.selectionGeneration;
-    const isBusyNow = repoStore.isBusy;
-    const syncRunning = syncActivity.active;
+    const isBusyNow = isAnyOperationBusy;
     const hasSel = selectedFileEntry !== null;
     const hasStaged = repoStore.hasStagedChanges;
     const hasUnstaged = snap !== null && snap.allowedActions.canStage;
@@ -4604,6 +7153,11 @@
     const allowMsgOnlyAmend = allowMessageOnlyAmendNow;
     const commitReadyNow = canCommitNow;
     const aiReadyNow = canAiGenerateNow;
+    const fetchEnabledNow = canFetchNow;
+    const pullEnabledNow = canPullNow;
+    const pushEnabledNow = canPushNow;
+    const newBranchEnabledNow = canNewBranchNow;
+    const checkoutBranchEnabledNow = canCheckoutBranchNow;
 
     const ctx = {
       focusScope: focusScopeNow,
@@ -4618,7 +7172,7 @@
       allowMessageOnlyAmend: allowMsgOnlyAmend,
     };
 
-    const items = buildNativeMenuSyncItems(ctx, {
+    const rawItems = buildNativeMenuSyncItems(ctx, {
       actionIds: APP_SHELL_NATIVE_MENU_ACTION_IDS,
       isChecked: (id) => {
         switch (id) {
@@ -4651,15 +7205,20 @@
       canAbortOperation: snap !== null && snap.allowedActions.canAbortOperation,
       canAiGenerate: aiReadyNow,
       canAmendToggle: snap !== null && !isBusyNow && (isAmend || canAmendNow),
-      canFetch: snap !== null && !isBusyNow && !syncRunning,
-      canPull:
-        snap !== null &&
-        !isBusyNow &&
-        !syncRunning &&
-        hasUpstreamNow &&
-        snap.operationKind === 'None' &&
-        snap.conflictCount === 0,
-      canPush: snap !== null && !isBusyNow && !syncRunning && snap.headKind !== 'Unborn',
+      canFetch: fetchEnabledNow,
+      canPull: pullEnabledNow,
+      canPush: pushEnabledNow,
+    });
+
+    // 与工具栏 Branch.svelte 完全对齐 branch.new / branch.checkout 启用态
+    const items = rawItems.map((item) => {
+      if (item.id === 'branch.new') {
+        return { ...item, enabled: item.enabled && newBranchEnabledNow };
+      }
+      if (item.id === 'branch.checkout') {
+        return { ...item, enabled: item.enabled && checkoutBranchEnabledNow };
+      }
+      return item;
     });
 
     const payload: NativeMenuSyncPayload = {
@@ -4691,13 +7250,55 @@
     });
   });
 
-  // 切仓或仓库选择代次变化时立即取消进行中的垂直分隔线拖动会话（P0-04）
+  // 切仓或仓库选择代次变化时同步按仓忙碌态、取消垂直分隔线拖动会话并关闭旧仓分支操作对话框（P0-04 / C-R1-P1-09）
+  let lastObservedBusyRepoId: string | null | undefined = undefined;
   $effect(() => {
-    void repoStore.activeRepoId;
-    void repoStore.selectionGeneration;
+    const activeId = repoStore.activeRepoId;
+    const activeGen = repoStore.selectionGeneration;
     untrack(() => {
+      if (lastObservedBusyRepoId !== undefined && activeId !== lastObservedBusyRepoId) {
+        syncRepoStoreBusyForActiveRepo();
+      }
+      lastObservedBusyRepoId = activeId;
       verticalDragController.cancel('repo_switch');
+      if (
+        branchOpDialog !== null &&
+        (branchOpDialog.repoId !== activeId || branchOpDialog.generation !== activeGen)
+      ) {
+        branchOpDialog = null;
+      }
+      if (activeId === null) {
+        branchCreateDialogOpen = false;
+        branchDefaultStartPoint = null;
+      }
     });
+  });
+
+  // 轻量分支操作对话框打开期间监听 Escape 关闭，重命名打开时自动聚焦输入框
+  $effect(() => {
+    const currentDialog = branchOpDialog;
+    if (currentDialog === null) {
+      return;
+    }
+    if (currentDialog.kind === 'rename' && branchOpDialogInputEl !== null) {
+      untrack(() => {
+        branchOpDialogInputEl?.focus();
+      });
+    }
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const handleDialogEsc = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeBranchOpDialog();
+      }
+    };
+    window.addEventListener('keydown', handleDialogEsc);
+    return () => {
+      window.removeEventListener('keydown', handleDialogEsc);
+    };
   });
 
   // 侧边栏折叠或切入 Bookmarks 视图时取消进行中的垂直分隔线拖动，避免隐藏分隔线仍持有监听
@@ -4715,9 +7316,11 @@
   onDestroy(() => {
     isShellMounted = false;
     clearNativeBoundsCommitTimer();
-    activeSyncChannel?.close();
-    activeSyncChannel = null;
-    activeSyncTaskId = null;
+    for (const entry of activeSyncChannelByRepo.values()) {
+      entry.channel.close();
+    }
+    activeSyncChannelByRepo.clear();
+    activeSyncTaskIdByRepo.clear();
     aiActivityCoordinator.dispose();
     verticalDragController.dispose();
     activityController.dispose();
@@ -4863,7 +7466,7 @@
         onToggleStageSelected: async () => {
           const snap = repoStore.snapshot;
           const entry = selectedFileEntry;
-          if (!snap || !entry || repoStore.isBusy) {
+          if (!snap || !entry || isAnyOperationBusy) {
             return;
           }
           const { intent, paths } = resolveSelectedFileTogglePaths(entry);
@@ -4905,7 +7508,7 @@
       },
     );
 
-    // 注册 M1.1 11B 视图切换、Amend 切换与生产同步动作处理器，供动作表与 Toolbar 唯一原生菜单管线同源分发（R1-P1-03 & R1-P1-04）
+    // 注册 M1.1 11B/11C 视图切换、Amend 切换、分支动作与生产同步动作处理器（若 ToolbarController 已注册带防重包装的同源处理器则不覆盖）
     const unregHistoryAction = actionsStore.registerHandler('view.history', () => {
       switchToHistoryView();
     });
@@ -4918,15 +7521,31 @@
         await handleToggleAmendAction();
       },
     );
-    const unregFetchAction = actionsStore.registerHandler('remote.fetch', async () => {
-      await runSyncFetch();
-    });
-    const unregPullAction = actionsStore.registerHandler('remote.pull', async () => {
-      await runSyncPull();
-    });
-    const unregPushAction = actionsStore.registerHandler('remote.push', async () => {
-      await runSyncPush();
-    });
+    const unregFetchAction = !actionsStore.hasHandler('remote.fetch')
+      ? actionsStore.registerHandler('remote.fetch', async () => {
+          await runSyncFetch();
+        })
+      : () => {};
+    const unregPullAction = !actionsStore.hasHandler('remote.pull')
+      ? actionsStore.registerHandler('remote.pull', async () => {
+          await runSyncPull({ strategy: activePullStrategy });
+        })
+      : () => {};
+    const unregPushAction = !actionsStore.hasHandler('remote.push')
+      ? actionsStore.registerHandler('remote.push', async () => {
+          await runSyncPush();
+        })
+      : () => {};
+    const unregBranchNewAction = !actionsStore.hasHandler('branch.new')
+      ? actionsStore.registerHandler('branch.new', () => {
+          openNewBranchDialog(null);
+        })
+      : () => {};
+    const unregBranchCheckoutAction = !actionsStore.hasHandler('branch.checkout')
+      ? actionsStore.registerHandler('branch.checkout', () => {
+          openCheckoutBranchDialog();
+        })
+      : () => {};
 
     let mounted = true;
     const nativeWindowUnlistens: UnlistenFn[] = [];
@@ -5202,6 +7821,8 @@
       unregFetchAction();
       unregPullAction();
       unregPushAction();
+      unregBranchNewAction();
+      unregBranchCheckoutAction();
       actionRegistration.dispose();
     };
   });
@@ -5243,7 +7864,7 @@
   data-ai-config-confirmed={aiConfigConfirmed ? 'true' : 'false'}
   data-ai-recovery-blocked={aiRecoveryBlocked ? 'true' : 'false'}
 >
-  <!-- 顶部工具栏：正式接入 Toolbar.svelte（窗口归属校验打开、手动刷新、生产同步调用链、同源菜单/快捷键防重与活动切换） -->
+  <!-- 顶部工具栏：正式接入 Toolbar.svelte（窗口归属校验打开、手动刷新、11C Branch/Sync/Push 组合控件、同源菜单/快捷键防重与活动切换） -->
   <div class="turret-toolbar-slot" data-testid="toolbar-slot">
     <Toolbar
       snapshot={repoStore.snapshot}
@@ -5256,11 +7877,25 @@
       hasSelection={selectedFileEntry !== null}
       {hasUpstream}
       allowMessageOnlyAmend={allowMessageOnlyAmendNow}
-      isBusy={repoStore.isBusy}
+      isBusy={isAnyOperationBusy}
       platform={keyboardPlatform}
       deliveredWaves={APP_SHELL_DELIVERED_WAVES}
       deliveredActionIds={APP_SHELL_DELIVERED_ACTION_IDS}
       {openWindowsByRepoId}
+      enableM11cControls={true}
+      refs={activeRepoRefs}
+      {upstreamStatus}
+      syncState={activeSyncActivityForCurrentRepo}
+      pullStrategy={activePullStrategy}
+      rejectedNonFastForward={activePushRejectedNff}
+      nonFastForwardDetail={activePushNffDetail}
+      {branchCreateDialogOpen}
+      {branchDefaultStartPoint}
+      canFetch={canFetchNow}
+      canPull={canPullNow}
+      canPush={canPushNow}
+      canNewBranch={canNewBranchNow}
+      canCheckoutBranch={canCheckoutBranchNow}
       {activityOpen}
       activitySummary={toolbarActivitySummary}
       nativeMenuActionIds={APP_SHELL_NATIVE_MENU_ACTION_IDS}
@@ -5270,10 +7905,27 @@
         await runSyncFetch();
       }}
       onPullRepo={async () => {
-        await runSyncPull();
+        await runSyncPull({ strategy: activePullStrategy });
       }}
       onPushRepo={async () => {
         await runSyncPush();
+      }}
+      onNewBranchAction={() => {
+        openNewBranchDialog(null);
+      }}
+      onCheckoutBranchAction={openCheckoutBranchDialog}
+      onSyncFetch={handleToolbarSyncFetch}
+      onSyncPull={handleToolbarSyncPull}
+      onPullStrategyChange={handlePullStrategyChange}
+      onSyncPush={handleToolbarSyncPush}
+      onCancelSync={(opId) => cancelActiveSyncOperation(opId)}
+      onDismissSyncError={handleDismissSyncError}
+      onRequestPullAfterNff={handleRequestPullAfterNff}
+      onCheckoutBranch={handleToolbarCheckoutBranch}
+      onCreateBranch={executeCreateBranch}
+      onBranchCreateDialogOpenChange={handleBranchCreateDialogOpenChange}
+      onControllerReady={(ctrl) => {
+        activeToolbarController = ctrl;
       }}
       onWindowFocusRepoResult={handleToolbarWindowFocusResult}
       onSnapshotUpdated={handleIncomingSnapshot}
@@ -5282,53 +7934,6 @@
       }}
     />
   </div>
-
-  {#if syncActivity.active}
-    <!-- 11B.4 非模态同步活动状态条（展示操作阶段、进度、前台认证等待提示与真实取消入口，不含 11C.3 完整同步工具栏） -->
-    <div
-      class={['sync-activity-bar', syncActivity.authWaiting && 'sync-activity-bar-auth']}
-      data-testid="sync-activity-bar"
-      data-sync-kind={syncActivity.kind ?? ''}
-      data-sync-operation-id={syncActivity.operationId ?? ''}
-      data-auth-waiting={syncActivity.authWaiting ? 'true' : 'false'}
-      role="status"
-      aria-live="polite"
-    >
-      <div class="sync-activity-info">
-        <strong class="sync-activity-label">
-          {syncActivity.kind === 'fetch'
-            ? 'Fetch'
-            : syncActivity.kind === 'pull'
-              ? 'Pull'
-              : 'Push'}
-        </strong>
-        {#if syncActivity.phase}
-          <span class="sync-activity-phase" data-testid="sync-activity-phase">
-            {syncActivity.phase}{syncActivity.percent !== null ? ` (${syncActivity.percent}%)` : ''}
-          </span>
-        {/if}
-        {#if syncActivity.authWaiting && syncActivity.authPromptHint}
-          <span class="sync-auth-hint" data-testid="sync-auth-waiting-hint">
-            {syncActivity.authPromptHint}
-          </span>
-        {:else if syncActivity.message}
-          <span class="sync-activity-message">{syncActivity.message}</span>
-        {/if}
-      </div>
-      <button
-        type="button"
-        class="notice-close-btn"
-        data-testid="sync-cancel-button"
-        disabled={syncActivity.cancelling}
-        aria-busy={syncActivity.cancelling ? 'true' : undefined}
-        onclick={() => {
-          void cancelActiveSyncOperation();
-        }}
-      >
-        {syncActivity.cancelling ? '取消中...' : '取消同步'}
-      </button>
-    </div>
-  {/if}
 
   <!-- 顶栏主视图切换条：支持 Working Copy / History / Bookmarks 快速切换（侧边栏折叠时仍可直接切换） -->
   <nav
@@ -5402,6 +8007,255 @@
     onOpenRepo={activeOpenQuicklyRepoHandler}
   />
 
+  <!-- 11C 轻量分支操作确认/输入对话框（Rename / Delete / Merge / Rebase / Checkout，按仓库与代次隔离） -->
+  {#if branchOpDialog !== null}
+    <div class="branch-op-dialog-layer" data-testid="branch-op-dialog-layer">
+      <button
+        type="button"
+        class="branch-op-dialog-backdrop"
+        tabindex={-1}
+        aria-label="关闭分支操作对话框"
+        data-testid="branch-op-dialog-backdrop"
+        onclick={closeBranchOpDialog}
+      ></button>
+
+      <div
+        class="branch-op-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="branch-op-dialog-title"
+        data-testid="branch-op-dialog"
+        data-op-kind={branchOpDialog.kind}
+        data-focus-scope="text_input"
+      >
+        <header class="branch-op-dialog-header">
+          <h2 id="branch-op-dialog-title" class="branch-op-dialog-title" data-testid="branch-op-dialog-title">
+            {#if branchOpDialog.kind === 'rename'}
+              重命名分支
+            {:else if branchOpDialog.kind === 'delete'}
+              删除分支
+            {:else if branchOpDialog.kind === 'merge'}
+              合并分支到当前分支
+            {:else if branchOpDialog.kind === 'rebase'}
+              变基当前分支
+            {:else}
+              检出分支或引用（Checkout）
+            {/if}
+          </h2>
+          <button
+            type="button"
+            class="notice-close-btn"
+            data-testid="branch-op-dialog-close-btn"
+            disabled={branchOpDialog.submitting}
+            onclick={closeBranchOpDialog}
+          >
+            Esc
+          </button>
+        </header>
+
+        <form
+          class="branch-op-dialog-form"
+          data-testid="branch-op-dialog-form"
+          onsubmit={handleBranchOpDialogSubmit}
+        >
+          {#if branchOpDialog.kind === 'rename'}
+            <p class="branch-op-desc">
+              将本地分支 <code class="branch-op-code">{branchOpDialog.entry.shortName}</code> 重命名为：
+            </p>
+            <div class="branch-op-field">
+              <label class="branch-op-label" for="branch-op-rename-input">新分支名称</label>
+              <input
+                id="branch-op-rename-input"
+                type="text"
+                class={[
+                  'branch-op-input',
+                  branchOpDialog.touched && !renameDialogValidation.valid && 'branch-op-input-invalid',
+                ]}
+                data-testid="branch-op-rename-input"
+                value={branchOpDialog.newName}
+                disabled={branchOpDialog.submitting}
+                {@attach (node) => {
+                  branchOpDialogInputEl = node;
+                  return () => {
+                    branchOpDialogInputEl = null;
+                  };
+                }}
+                oninput={(e) => {
+                  if (branchOpDialog?.kind === 'rename') {
+                    branchOpDialog = {
+                      ...branchOpDialog,
+                      newName: e.currentTarget.value,
+                      touched: true,
+                      error: null,
+                    };
+                  }
+                }}
+              />
+              {#if branchOpDialog.touched && !renameDialogValidation.valid && renameDialogValidation.error}
+                <p class="branch-op-field-error" role="alert" data-testid="branch-op-rename-error">
+                  {renameDialogValidation.error}
+                </p>
+              {/if}
+            </div>
+          {:else if branchOpDialog.kind === 'delete'}
+            <p class="branch-op-desc">
+              确定要删除本地分支 <code class="branch-op-code">{branchOpDialog.entry.shortName}</code>{#if branchOpDialog.expectedOid}（锁定提交 <code class="branch-op-code" data-testid="branch-op-delete-expected-oid">{branchOpDialog.expectedOid.slice(0, 7)}</code>）{/if} 吗？默认仅安全删除已合并分支（<code>-d</code>）。
+            </p>
+            <label class="branch-op-checkbox-row" for="branch-op-delete-force-checkbox">
+              <input
+                id="branch-op-delete-force-checkbox"
+                type="checkbox"
+                data-testid="branch-op-delete-force-checkbox"
+                checked={branchOpDialog.force}
+                disabled={branchOpDialog.submitting || branchOpDialog.requiresReconfirmation}
+                onchange={(e) => {
+                  if (branchOpDialog?.kind === 'delete') {
+                    branchOpDialog = {
+                      ...branchOpDialog,
+                      force: e.currentTarget.checked,
+                      error: null,
+                    };
+                  }
+                }}
+              />
+              <span>强制删除（<code>-D</code>，即使包含尚未合并的提交）</span>
+            </label>
+          {:else if branchOpDialog.kind === 'merge'}
+            <p class="branch-op-desc">
+              将 <code class="branch-op-code">{branchOpDialog.entry.shortName}</code> 合并到当前分支 <code class="branch-op-code">{repoStore.snapshot?.headBranch ?? 'HEAD'}</code>。如遇冲突将保留现场并交由 Working Copy 状态横幅处理。
+            </p>
+            <label class="branch-op-checkbox-row" for="branch-op-merge-noff-checkbox">
+              <input
+                id="branch-op-merge-noff-checkbox"
+                type="checkbox"
+                data-testid="branch-op-merge-noff-checkbox"
+                checked={branchOpDialog.noFastForward}
+                disabled={branchOpDialog.submitting}
+                onchange={(e) => {
+                  if (branchOpDialog?.kind === 'merge') {
+                    branchOpDialog = {
+                      ...branchOpDialog,
+                      noFastForward: e.currentTarget.checked,
+                      error: null,
+                    };
+                  }
+                }}
+              />
+              <span>强制创建合并提交（<code>--no-ff</code>；未勾选时遵循仓库 <code>merge.ff</code> 配置）</span>
+            </label>
+          {:else if branchOpDialog.kind === 'rebase'}
+            <p class="branch-op-desc">
+              将当前分支 <code class="branch-op-code">{repoStore.snapshot?.headBranch ?? 'HEAD'}</code> 的提交变基至 <code class="branch-op-code">{branchOpDialog.entry.shortName}</code> 之上。该操作会重写当前分支提交历史；如遇冲突将保留现场并交由 Working Copy 状态横幅接管。
+            </p>
+          {:else}
+            {@const currentTargetRef = branchOpDialog.targetRef}
+            <div class="branch-op-field">
+              <label class="branch-op-label" for="branch-op-checkout-select">选择分支或标签</label>
+              <select
+                id="branch-op-checkout-select"
+                class="branch-op-input"
+                data-testid="branch-op-checkout-select"
+                value={checkoutDialogOptions.some((o) => o.value === currentTargetRef)
+                  ? currentTargetRef
+                  : ''}
+                disabled={branchOpDialog.submitting}
+                onchange={(e) => {
+                  if (branchOpDialog?.kind === 'checkout' && e.currentTarget.value.length > 0) {
+                    branchOpDialog = {
+                      ...branchOpDialog,
+                      targetRef: e.currentTarget.value,
+                      error: null,
+                    };
+                  }
+                }}
+              >
+                <option value="">请选择目标引用或下方直接输入…</option>
+                {#each checkoutDialogOptions as opt (opt.value)}
+                  <option value={opt.value} disabled={opt.isHead}>
+                    {opt.label}
+                  </option>
+                {/each}
+              </select>
+            </div>
+            <div class="branch-op-field">
+              <label class="branch-op-label" for="branch-op-checkout-input">目标引用 / 提交 OID</label>
+              <input
+                id="branch-op-checkout-input"
+                type="text"
+                class="branch-op-input"
+                data-testid="branch-op-checkout-input"
+                placeholder="例如 refs/heads/main、v1.0.0 或提交 SHA"
+                value={branchOpDialog.targetRef}
+                disabled={branchOpDialog.submitting}
+                oninput={(e) => {
+                  if (branchOpDialog?.kind === 'checkout') {
+                    branchOpDialog = {
+                      ...branchOpDialog,
+                      targetRef: e.currentTarget.value,
+                      error: null,
+                    };
+                  }
+                }}
+              />
+            </div>
+          {/if}
+
+          {#if branchOpDialog.error !== null}
+            <div
+              class="error-banner"
+              role="alert"
+              data-testid="branch-op-dialog-error"
+              data-error-code={branchOpDialog.error.code}
+            >
+              [{branchOpDialog.error.code}] {branchOpDialog.error.message}
+            </div>
+          {/if}
+
+          <footer class="branch-op-dialog-footer">
+            <button
+              type="button"
+              class="branch-op-btn"
+              data-testid="branch-op-cancel-btn"
+              disabled={branchOpDialog.submitting}
+              onclick={closeBranchOpDialog}
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              class={[
+                'branch-op-btn',
+                branchOpDialog.kind === 'delete'
+                  ? 'branch-op-btn-danger'
+                  : 'branch-op-btn-primary',
+              ]}
+              data-testid="branch-op-confirm-btn"
+              disabled={branchOpDialog.submitting ||
+                (branchOpDialog.kind === 'rename' && !renameDialogValidation.valid) ||
+                (branchOpDialog.kind === 'delete' && branchOpDialog.requiresReconfirmation) ||
+                (branchOpDialog.kind === 'checkout' && branchOpDialog.targetRef.trim().length === 0)}
+              aria-busy={branchOpDialog.submitting ? 'true' : undefined}
+            >
+              {#if branchOpDialog.submitting}
+                执行中…
+              {:else if branchOpDialog.kind === 'rename'}
+                确认重命名
+              {:else if branchOpDialog.kind === 'delete'}
+                {branchOpDialog.force ? '强制删除分支' : '删除分支'}
+              {:else if branchOpDialog.kind === 'merge'}
+                开始合并
+              {:else if branchOpDialog.kind === 'rebase'}
+                开始变基
+              {:else}
+                检出
+              {/if}
+            </button>
+          </footer>
+        </form>
+      </div>
+    </div>
+  {/if}
+
   {#if pendingCloneRequest !== null}
     <div
       class="clone-slot-bar"
@@ -5425,6 +8279,31 @@
         }}
       >
         关闭提示
+      </button>
+    </div>
+  {/if}
+
+  {#if activeRepoNeedsRecovery && repoStore.activeRepoId !== null}
+    <div
+      class="clone-slot-bar"
+      role="alert"
+      data-testid="branch-recovery-banner"
+    >
+      <span>
+        {activeRepoRecoveryReason ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。'}
+      </span>
+      <button
+        type="button"
+        class="notice-close-btn"
+        data-testid="branch-recovery-refresh-btn"
+        onclick={() => {
+          if (repoStore.activeRepoId !== null) {
+            void recoverRepoAfterBranchRefreshFailure(repoStore.activeRepoId);
+          }
+        }}
+      >
+        刷新恢复
       </button>
     </div>
   {/if}
@@ -5557,6 +8436,11 @@
           branches={sidebarBranches}
           remotes={sidebarRemotes}
           tags={sidebarTags}
+          refTree={activeRepoRefs}
+          selectedRef={sidebarSelectedRef}
+          branchesDirty={sidebarBranchesDirty}
+          isBusy={isAnyOperationBusy}
+          branchesDisabled={activeRepoNeedsRecovery}
           selectedId={sidebarSelectedId}
           deliveredWaves={APP_SHELL_DELIVERED_WAVES}
           focus={appFocusStore}
@@ -5565,6 +8449,15 @@
           bookmarksSelected={activeView === 'bookmarks'}
           onSelect={handleSidebarSelect}
           onSelectBookmarks={switchToBookmarksView}
+          onBrowseRef={handleSidebarBrowseRef}
+          onCheckoutRef={handleSidebarCheckoutRef}
+          onNewBranchFrom={(entry) =>
+            openNewBranchDialog(resolveFullRefNameForEntry(entry))
+          }
+          onRenameBranch={openRenameBranchDialog}
+          onDeleteBranch={openDeleteBranchDialog}
+          onMergeIntoCurrent={openMergeBranchDialog}
+          onRebaseCurrentOnto={openRebaseBranchDialog}
         />
       </div>
 
@@ -5725,13 +8618,17 @@
                   <StatusBanner
                     snapshot={repoStore.snapshot}
                     lastError={repoStore.lastError}
-                    isBusy={repoStore.isBusy}
+                    isBusy={isAnyOperationBusy}
                     onContinueOperation={() => runRepoOperationExit('continue')}
                     onSkipOperation={() => runRepoOperationExit('skip')}
                     onAbortOperation={() => runRepoOperationExit('abort')}
                     onRetryError={async () => {
                       if (repoStore.activeRepoId !== null) {
-                        await rescanRepoSnapshot(repoStore.activeRepoId);
+                        if (activeRepoNeedsRecovery) {
+                          await recoverRepoAfterBranchRefreshFailure(repoStore.activeRepoId);
+                        } else {
+                          await rescanRepoSnapshot(repoStore.activeRepoId);
+                        }
                       }
                     }}
                     onDismissError={() => repoStore.setError(null)}
@@ -5758,7 +8655,7 @@
                   aiConfigured={aiReadiness.configured}
                   aiUnconfiguredReason={aiReadiness.reason ?? undefined}
                   allowAmendWithoutStaged={true}
-                  isBusy={repoStore.isBusy}
+                  isBusy={isAnyOperationBusy}
                   platform={keyboardPlatform}
                   listenGlobalShortcut={false}
                   disableLocalShortcutListener={true}
@@ -5772,7 +8669,7 @@
                   store={draftStore}
                   snapshot={repoStore.snapshot}
                   refs={activeRepoRefs}
-                  isBusy={repoStore.isBusy}
+                  isBusy={isAnyOperationBusy}
                   commitExecutor={executeRepoCommit}
                   refreshSnapshot={rescanRepoSnapshot}
                   onCommitSuccess={handleCommitSuccess}
@@ -5801,7 +8698,7 @@
                   repoId={repoStore.activeRepoId}
                   files={repoStore.snapshot?.files ?? []}
                   allowedActions={repoStore.snapshot?.allowedActions}
-                  isBusy={repoStore.isBusy}
+                  isBusy={isAnyOperationBusy}
                   selectedPath={selectedFilePath}
                   focus={appFocusStore}
                   onSelectFile={handleSelectFile}
@@ -5976,47 +8873,168 @@
     flex-shrink: 0;
   }
 
-  .sync-activity-bar {
+  .branch-op-dialog-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--space-3);
+  }
+
+  .branch-op-dialog-backdrop {
+    position: absolute;
+    inset: 0;
+    border: none;
+    background: rgba(0, 0, 0, 0.42);
+    cursor: default;
+  }
+
+  .branch-op-dialog {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 27.5rem;
+    border: var(--space-hairline) solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    box-shadow: 0 1rem 2.5rem rgba(0, 0, 0, 0.25);
+    overflow: hidden;
+  }
+
+  .branch-op-dialog-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
-    padding: var(--space-1) var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    background: var(--bg-toolbar);
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+  }
+
+  .branch-op-dialog-title {
+    margin: 0;
+    font-size: var(--font-size-md);
+    font-weight: 600;
+  }
+
+  .branch-op-dialog-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-3);
+  }
+
+  .branch-op-desc {
+    margin: 0;
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+    line-height: var(--line-height-base);
+  }
+
+  .branch-op-code {
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-primary);
-    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    font-family: var(--font-mono);
     font-size: var(--font-size-xs);
-    flex-shrink: 0;
   }
 
-  .sync-activity-bar-auth {
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
-  }
-
-  .sync-activity-info {
+  .branch-op-field {
     display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .branch-op-label {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .branch-op-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: var(--space-1) var(--space-2);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-sm);
+  }
+
+  .branch-op-input:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    box-shadow: var(--focus-ring);
+  }
+
+  .branch-op-input-invalid {
+    border-color: var(--status-error-text);
+  }
+
+  .branch-op-field-error {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    color: var(--status-error-text);
+  }
+
+  .branch-op-checkbox-row {
+    display: inline-flex;
     align-items: center;
     gap: var(--space-2);
-    min-width: 0;
-    flex: 1;
+    font-size: var(--font-size-sm);
+    color: var(--text-primary);
+    cursor: pointer;
   }
 
-  .sync-activity-label {
+  .branch-op-dialog-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-2);
+    padding-top: var(--space-1);
+    border-top: var(--space-hairline) solid var(--border-subtle);
+  }
+
+  .branch-op-btn {
+    padding: var(--space-1) var(--space-3);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .branch-op-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .branch-op-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .branch-op-btn-primary {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: var(--accent-contrast);
+  }
+
+  .branch-op-btn-danger {
+    background: var(--status-error-bg);
+    border-color: var(--status-error-text);
+    color: var(--status-error-text);
     font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .sync-activity-phase {
-    font-family: var(--font-mono);
-    white-space: nowrap;
-  }
-
-  .sync-auth-hint,
-  .sync-activity-message {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .shell-view-bar {

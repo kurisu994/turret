@@ -37,6 +37,7 @@
     flattenVisibleSidebarNodes,
     focusSidebarTreeNode,
     focusStore,
+    normalizeRemoteBranchRef,
     resolveEffectiveSelectedId,
     resolveSidebarKeyAction,
     toSidebarSelectionItem,
@@ -52,6 +53,12 @@
     type SidebarTagInput,
     type SidebarVisibleNode,
   } from '$stores/focus.svelte';
+  import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
+  import Branches from './Branches.svelte';
+  import type {
+    BranchContextActionEvent,
+    BranchSelectionEvent,
+  } from './Branches.svelte';
 
   interface SidebarProps {
     /** Working Copy 未提交变更数量，大于 0 时展示角标 */
@@ -64,6 +71,20 @@
     tags?: readonly SidebarTagInput[];
     /** 子模块列表（计划波次 30B.4，未交付前以明确禁用占位呈现） */
     submodules?: readonly SidebarSubmoduleInput[];
+    /** 完整仓库引用树快照（传入非 undefined 值时在 BRANCHES / REMOTES / TAGS 启用 Branches.svelte / RefTree.svelte，缺省兼容既有 10B.3 单测） */
+    refTree?: RefTreeSnapshot | null;
+    /** 受控引用树选中标识（支持 fullName 或 shortName，供 Branches / RefTree 高亮当前浏览引用） */
+    selectedRef?: string | null;
+    /** BRANCHES 区块工作区脏标记覆盖（省略时遵循 refTree.dirty） */
+    branchesDirty?: boolean;
+    /** BRANCHES 区块上次 Fetch 时间戳覆盖（省略时遵循 refTree.lastFetchTimestampMs） */
+    branchesLastFetchTimestampMs?: number | null;
+    /** 仓库当前是否忙碌（禁用分支右键写操作与双击 Checkout） */
+    isBusy?: boolean;
+    /** 统一禁用分支写操作开关 */
+    branchesDisabled?: boolean;
+    /** 是否在 BRANCHES 区块展示上次 Fetch 与工作区脏状态元信息（默认 true） */
+    showBranchesStatusMeta?: boolean;
     /** 受控选中节点 ID；传入非 undefined 值（含 null）时始终由外部同步，省略时进入非受控模式 */
     selectedId?: string | null;
     /** 非受控模式下的初始默认选中节点 ID（默认 workspace:working_copy） */
@@ -86,6 +107,22 @@
     onSelectBookmarks?: () => void;
     /** 折叠或展开分区/文件夹/远端回调 */
     onToggleCollapse?: (nodeId: string, collapsed: boolean) => void;
+    /** 单击/Enter 浏览引用历史回调（intent 恒为 BrowseHistory，绝不改 HEAD） */
+    onBrowseRef?: (event: BranchSelectionEvent) => void;
+    /** 双击或右键菜单「Checkout」检出引用回调（intent 恒为 Checkout） */
+    onCheckoutRef?: (event: BranchSelectionEvent) => void;
+    /** 分支右键菜单统一动作回调（全部 6 项均触发） */
+    onBranchContextAction?: (event: BranchContextActionEvent) => void;
+    /** 分支右键菜单：基于该分支新建分支（New Branch from…） */
+    onNewBranchFrom?: (entry: RefEntry) => void;
+    /** 分支右键菜单：重命名分支（Rename…） */
+    onRenameBranch?: (entry: RefEntry) => void;
+    /** 分支右键菜单：删除分支（Delete…） */
+    onDeleteBranch?: (entry: RefEntry) => void;
+    /** 分支右键菜单：合并到当前分支（Merge into current） */
+    onMergeIntoCurrent?: (entry: RefEntry) => void;
+    /** 分支右键菜单：将当前分支变基到该分支（Rebase current onto…） */
+    onRebaseCurrentOnto?: (entry: RefEntry) => void;
   }
 
   let {
@@ -94,6 +131,13 @@
     remotes = [],
     tags = [],
     submodules = [],
+    refTree = undefined,
+    selectedRef = undefined,
+    branchesDirty = undefined,
+    branchesLastFetchTimestampMs = undefined,
+    isBusy = false,
+    branchesDisabled = false,
+    showBranchesStatusMeta = true,
     selectedId = undefined,
     defaultSelectedId = 'workspace:working_copy',
     initialCollapsedIds = [],
@@ -105,6 +149,14 @@
     onSelect,
     onSelectBookmarks,
     onToggleCollapse,
+    onBrowseRef = undefined,
+    onCheckoutRef = undefined,
+    onBranchContextAction = undefined,
+    onNewBranchFrom = undefined,
+    onRenameBranch = undefined,
+    onDeleteBranch = undefined,
+    onMergeIntoCurrent = undefined,
+    onRebaseCurrentOnto = undefined,
   }: SidebarProps = $props();
 
   // 仅在非受控模式下保存用户本地点击选择，绝不覆盖外部受控 selectedId
@@ -167,8 +219,128 @@
     }),
   );
 
+  const useRefTreeView = $derived<boolean>(
+    refTree !== undefined ||
+      onBrowseRef !== undefined ||
+      onCheckoutRef !== undefined ||
+      onBranchContextAction !== undefined ||
+      onNewBranchFrom !== undefined ||
+      onRenameBranch !== undefined ||
+      onDeleteBranch !== undefined ||
+      onMergeIntoCurrent !== undefined ||
+      onRebaseCurrentOnto !== undefined,
+  );
+
+  // 当父级启用 11C 引用树视图但权威 refTree 尚未返回时，从轻量 branches/remotes/tags 构造降级 RefEntry 列表
+  const fallbackLocalBranchEntries = $derived.by<RefEntry[]>(() => {
+    if (refTree !== null && refTree !== undefined) {
+      return [];
+    }
+    const entries: RefEntry[] = [];
+    for (const branch of branches) {
+      const shortName = branch.name.trim().replace(/^\/+|\/+$/g, '');
+      if (shortName.length === 0) {
+        continue;
+      }
+      const ahead = typeof branch.ahead === 'number' ? Math.max(0, branch.ahead) : 0;
+      const behind = typeof branch.behind === 'number' ? Math.max(0, branch.behind) : 0;
+      entries.push({
+        fullName: `refs/heads/${shortName}`,
+        shortName,
+        kind: 'LocalBranch',
+        targetOid: '',
+        isHead: branch.isHead === true,
+        upstreamFullName: null,
+        aheadBehind:
+          branch.ahead !== undefined || branch.behind !== undefined
+            ? { ahead, behind, diverged: ahead > 0 && behind > 0 }
+            : null,
+        remoteName: null,
+      });
+    }
+    return entries;
+  });
+
+  const fallbackRemoteBranchEntries = $derived.by<RefEntry[]>(() => {
+    if (refTree !== null && refTree !== undefined) {
+      return [];
+    }
+    const seen = new Set<string>();
+    const entries: RefEntry[] = [];
+    for (const remote of remotes) {
+      const remoteName = remote.name.trim();
+      if (remoteName.length === 0) {
+        continue;
+      }
+      for (const rawBranch of remote.branches ?? []) {
+        const normalized = normalizeRemoteBranchRef(remoteName, rawBranch);
+        if (!normalized) {
+          continue;
+        }
+        const fullName = `refs/remotes/${normalized.fullRef}`;
+        if (seen.has(fullName)) {
+          continue;
+        }
+        seen.add(fullName);
+        entries.push({
+          fullName,
+          shortName: normalized.fullRef,
+          kind: 'RemoteBranch',
+          targetOid: '',
+          isHead: false,
+          upstreamFullName: null,
+          aheadBehind: null,
+          remoteName,
+        });
+      }
+    }
+    return entries;
+  });
+
+  const fallbackTagEntries = $derived.by<RefEntry[]>(() => {
+    if (refTree !== null && refTree !== undefined) {
+      return [];
+    }
+    const seen = new Set<string>();
+    const entries: RefEntry[] = [];
+    for (const tag of tags) {
+      const shortName = tag.name.trim();
+      if (shortName.length === 0) {
+        continue;
+      }
+      const fullName = `refs/tags/${shortName}`;
+      if (seen.has(fullName)) {
+        continue;
+      }
+      seen.add(fullName);
+      entries.push({
+        fullName,
+        shortName,
+        kind: 'Tag',
+        targetOid: tag.targetOid ?? '',
+        isHead: false,
+        upstreamFullName: null,
+        aheadBehind: null,
+        remoteName: null,
+      });
+    }
+    return entries;
+  });
+
+  const outerNavigableNodes = $derived<SidebarVisibleNode[]>(
+    useRefTreeView
+      ? visibleNodes.filter(
+          (node) =>
+            node.kind === 'section' ||
+            (node.section !== 'branches' &&
+              node.section !== 'remotes' &&
+              node.section !== 'tags'),
+        )
+      : visibleNodes,
+  );
+
   const focusableNodes = $derived<SidebarVisibleNode[]>(
-    visibleNodes.filter((node) => !node.disabled),
+    outerNavigableNodes.filter((node) => !node.disabled),
   );
 
   const effectiveFocusedId = $derived.by<string | null>(() => {
@@ -332,9 +504,26 @@
     }
   }
 
+  function handleEmbeddedBrowseRef(event: BranchSelectionEvent): void {
+    focus.setScope('sidebar', { isTextInputFocused: false });
+    onBrowseRef?.(event);
+  }
+
+  function handleEmbeddedCheckoutRef(event: BranchSelectionEvent): void {
+    focus.setScope('sidebar', { isTextInputFocused: false });
+    if (isBusy || branchesDisabled) {
+      return;
+    }
+    onCheckoutRef?.(event);
+  }
+
   function handleTreeKeyDown(event: KeyboardEvent): void {
+    // 嵌入的 Branches / RefTree 已处理的方向键与 Enter 事件不再重复冒泡至外层导航树
+    if (event.defaultPrevented) {
+      return;
+    }
     const keyAction = resolveSidebarKeyAction(
-      visibleNodes,
+      outerNavigableNodes,
       effectiveFocusedId,
       event,
       platform,
@@ -477,7 +666,93 @@
               aria-label={entry.title}
               data-testid={`sidebar-group-${entry.sectionId}`}
             >
-              {#if entry.items.length > 0}
+              {#if useRefTreeView && entry.sectionId === 'branches'}
+                <div class="sidebar-ref-tree-slot" data-testid="sidebar-branches-ref-tree">
+                  {#key refTree?.repoId ?? '__no_repo__'}
+                    <Branches
+                      snapshot={refTree ?? null}
+                      branches={refTree !== null && refTree !== undefined
+                        ? undefined
+                        : fallbackLocalBranchEntries}
+                      mode="local"
+                      dirty={branchesDirty}
+                      lastFetchTimestampMs={branchesLastFetchTimestampMs}
+                      {selectedRef}
+                      showSectionHeader={false}
+                      showStatusMeta={showBranchesStatusMeta}
+                      {isBusy}
+                      disabled={branchesDisabled}
+                      emptyText="No local branches"
+                      treeTestIdPrefix="branches-tree"
+                      {onToggleCollapse}
+                      onBrowseRef={handleEmbeddedBrowseRef}
+                      onCheckoutRef={handleEmbeddedCheckoutRef}
+                      onContextAction={onBranchContextAction}
+                      {onNewBranchFrom}
+                      {onRenameBranch}
+                      {onDeleteBranch}
+                      {onMergeIntoCurrent}
+                      {onRebaseCurrentOnto}
+                    />
+                  {/key}
+                </div>
+              {:else if useRefTreeView && entry.sectionId === 'remotes'}
+                <div class="sidebar-ref-tree-slot" data-testid="sidebar-remotes-ref-tree">
+                  {#key refTree?.repoId ?? '__no_repo__'}
+                    <Branches
+                      snapshot={refTree ?? null}
+                      branches={refTree !== null && refTree !== undefined
+                        ? undefined
+                        : fallbackRemoteBranchEntries}
+                      mode="remote"
+                      {selectedRef}
+                      showSectionHeader={false}
+                      showStatusMeta={false}
+                      {isBusy}
+                      disabled={branchesDisabled}
+                      emptyText="No remotes configured"
+                      treeTestIdPrefix="remotes-tree"
+                      {onToggleCollapse}
+                      onBrowseRef={handleEmbeddedBrowseRef}
+                      onCheckoutRef={handleEmbeddedCheckoutRef}
+                      onContextAction={onBranchContextAction}
+                      {onNewBranchFrom}
+                      {onRenameBranch}
+                      {onDeleteBranch}
+                      {onMergeIntoCurrent}
+                      {onRebaseCurrentOnto}
+                    />
+                  {/key}
+                </div>
+              {:else if useRefTreeView && entry.sectionId === 'tags'}
+                <div class="sidebar-ref-tree-slot" data-testid="sidebar-tags-ref-tree">
+                  {#key refTree?.repoId ?? '__no_repo__'}
+                    <Branches
+                      snapshot={refTree ?? null}
+                      branches={refTree !== null && refTree !== undefined
+                        ? undefined
+                        : fallbackTagEntries}
+                      mode="tags"
+                      {selectedRef}
+                      showSectionHeader={false}
+                      showStatusMeta={false}
+                      {isBusy}
+                      disabled={branchesDisabled}
+                      emptyText="No tags"
+                      treeTestIdPrefix="tags-tree"
+                      {onToggleCollapse}
+                      onBrowseRef={handleEmbeddedBrowseRef}
+                      onCheckoutRef={handleEmbeddedCheckoutRef}
+                      onContextAction={onBranchContextAction}
+                      {onNewBranchFrom}
+                      {onRenameBranch}
+                      {onDeleteBranch}
+                      {onMergeIntoCurrent}
+                      {onRebaseCurrentOnto}
+                    />
+                  {/key}
+                </div>
+              {:else if entry.items.length > 0}
                 {#each entry.items as node (node.id)}
                   <button
                     type="button"
@@ -987,6 +1262,10 @@
   .sync-ahead,
   .sync-behind {
     white-space: nowrap;
+  }
+
+  .sidebar-ref-tree-slot {
+    min-width: 0;
   }
 
   .sidebar-empty {

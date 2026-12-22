@@ -486,6 +486,8 @@ export interface BranchDeleteRequest {
   force: boolean;
   operationId: string;
   expectedStateVersion: number;
+  /** 可选的确认目标提交 OID（40/64 位十六进制）；提供时后端在写锁内以原子比较更新保护该引用 */
+  expectedOid?: string | null;
 }
 
 /** 检出引用请求 */
@@ -2128,6 +2130,14 @@ export function validateBranchDeleteRequest(
     'expectedStateVersion',
     errors,
   );
+  if (request.expectedOid !== undefined && request.expectedOid !== null) {
+    if (
+      typeof request.expectedOid !== 'string' ||
+      !/^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$/.test(request.expectedOid)
+    ) {
+      errors.push('expectedOid 必须为 40 位或 64 位十六进制完整提交 OID。');
+    }
+  }
 
   return { ok: errors.length === 0, errors };
 }

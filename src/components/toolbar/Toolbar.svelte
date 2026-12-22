@@ -55,6 +55,7 @@
     PULL: 'remote.pull',
     PUSH: 'remote.push',
     NEW_BRANCH: 'branch.new',
+    CHECKOUT_BRANCH: 'branch.checkout',
     STASH_SAVE: 'repo.stash_save',
   } as const;
 
@@ -74,6 +75,14 @@
     ...CURRENT_DELIVERED_WAVES,
     ...PRODUCTION_DELIVERED_WAVES,
     '10E.3',
+  ]);
+
+  /** 11C 组合控件模式默认开放波次集合（在 10E.3 基线上补齐 11C.1 / 11C.2 / 11C.3） */
+  export const TOOLBAR_M11C_DELIVERED_WAVES: ReadonlySet<string> = new Set<string>([
+    ...TOOLBAR_DELIVERED_WAVES,
+    '11C.1',
+    '11C.2',
+    '11C.3',
   ]);
 
   /** 同源跨入口默认防双触发时间窗口（毫秒），用于拦截菜单快捷键与 WebView keydown 同帧双发 */
@@ -107,6 +116,7 @@
     | 'window_mismatch'
     | 'repo_mismatch'
     | 'stale_generation'
+    | 'capability_disabled'
     | 'handler_error'
     | 'disposed';
 
@@ -251,6 +261,12 @@
     onPullRepo?: LocalActionHandler;
     /** 远端 Push 处理器（绑定至 remote.push，11B R1-P1-03） */
     onPushRepo?: LocalActionHandler;
+    /** 新建分支处理器（绑定至 branch.new，11C 统一动作管线） */
+    onNewBranch?: LocalActionHandler;
+    /** 检出分支处理器（绑定至 branch.checkout，11C 统一动作管线） */
+    onCheckoutBranch?: LocalActionHandler;
+    /** 可选宿主补充能力守卫（用于将 Pull 冲突/Detached、Push/NewBranch Unborn 等额外禁用态同步至菜单与快捷键） */
+    isActionAllowedByHost?: (actionId: string) => boolean;
   }
 
   /** 原生菜单事件处理附加校验选项 */
@@ -653,6 +669,8 @@
         return '目标仓库与当前活动仓库不一致，事件已丢弃';
       case 'stale_generation':
         return '仓库上下文已切换，过期事件已丢弃';
+      case 'capability_disabled':
+        return '当前仓库状态下不可执行此操作';
       case 'not_found':
         return '未注册的动作';
       case 'handler_error':
@@ -1062,9 +1080,36 @@
     if (options.onPushRepo) {
       registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, options.onPushRepo);
     }
+    if (options.onNewBranch) {
+      registerActionHandler(TOOLBAR_ACTION_IDS.NEW_BRANCH, options.onNewBranch);
+    }
+    if (options.onCheckoutBranch) {
+      registerActionHandler(
+        TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH,
+        options.onCheckoutBranch,
+      );
+    }
 
     function hasHandler(actionId: string): boolean {
       return coreHandlers.has(actionId) || linkedActions.hasHandler(actionId);
+    }
+
+    function applyHostCapabilityGuard(
+      actionId: string,
+      base: ToolbarActionEnablement,
+    ): ToolbarActionEnablement {
+      if (
+        base.enabled &&
+        options.isActionAllowedByHost !== undefined &&
+        !options.isActionAllowedByHost(actionId)
+      ) {
+        return {
+          enabled: false,
+          implemented: base.implemented,
+          reason: 'capability_disabled',
+        };
+      }
+      return base;
     }
 
     function evaluateAction(
@@ -1077,15 +1122,18 @@
       },
     ): ToolbarActionEnablement {
       const ctx = getContext(evalOpts?.contextOverride);
-      return evaluateToolbarActionEnablement(actionId, ctx, {
-        deliveredWaves: getEffectiveDeliveredWaves(),
-        deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(actionId),
-        enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
-        isShortcut: evalOpts?.isShortcut ?? false,
-        source: evalOpts?.source,
-      });
+      return applyHostCapabilityGuard(
+        actionId,
+        evaluateToolbarActionEnablement(actionId, ctx, {
+          deliveredWaves: getEffectiveDeliveredWaves(),
+          deliveredActionIds: getEffectiveDeliveredActionIds(),
+          inFlightActionIds: inFlightActions,
+          hasHandler: hasHandler(actionId),
+          enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
+          isShortcut: evalOpts?.isShortcut ?? false,
+          source: evalOpts?.source,
+        }),
+      );
     }
 
     function getButtonDescriptors(
@@ -1241,15 +1289,18 @@
         actionDef.enabledWhen.requiresNonEmptySelection !== true
           ? false
           : true;
-      const enablement = evaluateToolbarActionEnablement(actionId, ctx, {
-        deliveredWaves: getEffectiveDeliveredWaves(),
-        deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(actionId),
-        enforceFocusScope,
-        source,
-        isShortcut: source === 'keyboard',
-      });
+      const enablement = applyHostCapabilityGuard(
+        actionId,
+        evaluateToolbarActionEnablement(actionId, ctx, {
+          deliveredWaves: getEffectiveDeliveredWaves(),
+          deliveredActionIds: getEffectiveDeliveredActionIds(),
+          inFlightActionIds: inFlightActions,
+          hasHandler: hasHandler(actionId),
+          enforceFocusScope,
+          source,
+          isShortcut: source === 'keyboard',
+        }),
+      );
 
       if (!enablement.enabled) {
         const skippedOutcome: ToolbarDispatchOutcome = {
@@ -1447,14 +1498,17 @@
         return dedupOutcome;
       }
 
-      const enablement = evaluateToolbarActionEnablement(action.id, ctx, {
-        deliveredWaves: getEffectiveDeliveredWaves(),
-        deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(action.id),
-        enforceFocusScope: true,
-        isShortcut: true,
-      });
+      const enablement = applyHostCapabilityGuard(
+        action.id,
+        evaluateToolbarActionEnablement(action.id, ctx, {
+          deliveredWaves: getEffectiveDeliveredWaves(),
+          deliveredActionIds: getEffectiveDeliveredActionIds(),
+          inFlightActionIds: inFlightActions,
+          hasHandler: hasHandler(action.id),
+          enforceFocusScope: true,
+          isShortcut: true,
+        }),
+      );
 
       // 不可执行或无处理器时绝不拦截浏览器/系统默认行为
       if (!enablement.enabled) {
@@ -1803,9 +1857,32 @@
 </script>
 
 <script lang="ts">
-  // 顶部工具栏：本地打开仓库、手动刷新、与原生菜单/快捷键同源且防双触发的动作按钮、仓库分支摘要与活动面板开关徽章
+  // 顶部工具栏：本地打开仓库、手动刷新、11C 分支/同步/推送控件、与原生菜单/快捷键同源且防双触发的动作按钮、仓库分支摘要与活动面板开关徽章
   import { onDestroy, untrack } from 'svelte';
   import type { FocusScope } from '$lib/actions';
+  import type {
+    BranchOperationResponse,
+    PullStrategy,
+    RefTreeSnapshot,
+    SyncOperationResponse,
+  } from '$lib/ipc_m11';
+  import Sync from './Sync.svelte';
+  import type {
+    SyncFetchTriggerPayload,
+    SyncProgressState,
+    SyncPullTriggerPayload,
+    SyncUpstreamStatus,
+  } from './Sync.svelte';
+  import Branch from './Branch.svelte';
+  import type {
+    BranchCheckoutTriggerPayload,
+    BranchCreateTriggerPayload,
+  } from './Branch.svelte';
+  import Push from './Push.svelte';
+  import type {
+    PushTriggerPayload,
+    PushUpstreamStatus,
+  } from './Push.svelte';
 
   interface ToolbarProps {
     /** 可注入外部同源动作控制器实例；缺省时由工具栏内部自建并管理生命周期 */
@@ -1838,10 +1915,34 @@
     platform?: KeyboardPlatform;
     /** 可选交付波次覆盖（默认 PRODUCTION_DELIVERED_WAVES + 10E.3） */
     deliveredWaves?: DeliveredWavesOption;
-    /** 可选额外放行的单个动作 ID 白名单（如 11B 视图/Amend/同步动作） */
+    /** 可选额外放行的单个动作 ID 白名单（如 11B/11C 视图/Amend/分支/同步动作） */
     deliveredActionIds?: ReadonlySet<string> | readonly string[];
     /** 已知已打开仓库 ID 到窗口标签的映射（普通打开入口降级路径用于防跨窗错配） */
     openWindowsByRepoId?: Readonly<Record<string, string>>;
+    /** 是否在工具栏中启用 11C Sync / Branch / Push 组合控件（缺省 false 以 100% 兼容既有 10E.3 单测） */
+    enableM11cControls?: boolean;
+    /** 当前仓库引用树快照（透传给 Sync / Branch / Push） */
+    refs?: RefTreeSnapshot | null;
+    /** 当前分支上游跟踪明确三态（'unknown' | 'configured' | 'none'，修复 R2-P1-01） */
+    upstreamStatus?: SyncUpstreamStatus & PushUpstreamStatus;
+    /** 实时同步活动状态快照（透传给 Sync 与 Push） */
+    syncState?: SyncProgressState | null;
+    /** 当前受控 Pull 策略（'merge' | 'rebase'） */
+    pullStrategy?: PullStrategy;
+    /** 最近一次推送是否被远端非快进拒绝 */
+    rejectedNonFastForward?: boolean;
+    /** 非快进拒推补充诊断信息 */
+    nonFastForwardDetail?: string | null;
+    /** 受控新建分支对话框显隐（供 Cmd/Ctrl+B、原生菜单或侧边栏 New Branch from… 触发） */
+    branchCreateDialogOpen?: boolean;
+    /** 新建分支对话框预填起点 */
+    branchDefaultStartPoint?: string | null;
+    /** 外层附加同步与分支能力覆盖（确保与原生菜单启用态 100% 同源） */
+    canFetch?: boolean;
+    canPull?: boolean;
+    canPush?: boolean;
+    canNewBranch?: boolean;
+    canCheckoutBranch?: boolean;
     /** 活动输出面板当前展开状态 */
     activityOpen?: boolean;
     /** 活动输出面板 DOM ID（供 aria-controls 绑定） */
@@ -1860,12 +1961,48 @@
     onOpenRepo?: (path?: string) => void | RepoSnapshot | Promise<void | RepoSnapshot>;
     /** 自定义手动刷新处理器 */
     onRefreshRepo?: (repoId: string) => void | RepoSnapshot | Promise<void | RepoSnapshot>;
-    /** 自定义远端 Fetch 处理器（绑定至 remote.fetch，11B R1-P1-03） */
+    /** 自定义远端 Fetch 处理器（绑定至 remote.fetch，11B/11C 统一动作管线） */
     onFetchRepo?: () => void | Promise<void>;
-    /** 自定义远端 Pull 处理器（绑定至 remote.pull，11B R1-P1-03） */
+    /** 自定义远端 Pull 处理器（绑定至 remote.pull，11B/11C 统一动作管线） */
     onPullRepo?: () => void | Promise<void>;
-    /** 自定义远端 Push 处理器（绑定至 remote.push，11B R1-P1-03） */
+    /** 自定义远端 Push 处理器（绑定至 remote.push，11B/11C 统一动作管线） */
     onPushRepo?: () => void | Promise<void>;
+    /** 原生菜单/快捷键触发 branch.new 动作处理器 */
+    onNewBranchAction?: () => void | Promise<void>;
+    /** 原生菜单/快捷键触发 branch.checkout 动作处理器 */
+    onCheckoutBranchAction?: () => void | Promise<void>;
+    /** 11C Sync 控件 Fetch 回调（普通 Fetch 恒传 prune: false） */
+    onSyncFetch?: (
+      payload: SyncFetchTriggerPayload,
+    ) => void | SyncOperationResponse | null | Promise<void | SyncOperationResponse | null>;
+    /** 11C Sync 控件 Pull 回调（透传 PullStrategy） */
+    onSyncPull?: (
+      payload: SyncPullTriggerPayload,
+    ) => void | SyncOperationResponse | null | Promise<void | SyncOperationResponse | null>;
+    /** 11C Sync 控件 Pull 策略切换回调 */
+    onPullStrategyChange?: (strategy: PullStrategy) => void;
+    /** 11C Push 控件 Push / 显式 Publish 回调 */
+    onSyncPush?: (
+      payload: PushTriggerPayload,
+    ) => void | SyncOperationResponse | null | Promise<void | SyncOperationResponse | null>;
+    /** 11C 同步/推送取消回调 */
+    onCancelSync?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
+    /** 11C 同步/推送错误或非快进提示关闭回调 */
+    onDismissSyncError?: () => void;
+    /** 11C 非快进拒推提示内「先 Pull 整合」快捷回调 */
+    onRequestPullAfterNff?: () => void | Promise<void>;
+    /** 11C Branch 下拉 Checkout 回调 */
+    onCheckoutBranch?: (
+      payload: BranchCheckoutTriggerPayload,
+    ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
+    /** 11C Branch 新建分支对话框提交回调 */
+    onCreateBranch?: (
+      payload: BranchCreateTriggerPayload,
+    ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
+    /** 11C Branch 新建分支对话框开关同步回调 */
+    onBranchCreateDialogOpenChange?: (open: boolean) => void;
+    /** 暴露当前活动 ToolbarController 引用（供父壳快捷键与原生菜单共享同一防双触发管线） */
+    onControllerReady?: (controller: ToolbarController | null) => void;
     /** 通过默认 windowFocusOrOpenRepo 完成聚焦/开窗时的结构化回调 */
     onWindowFocusRepoResult?: (response: WindowFocusResponse) => void;
     /** 通过默认 IPC 打开或刷新成功后回传最新快照 */
@@ -1892,6 +2029,20 @@
     deliveredWaves = undefined,
     deliveredActionIds = undefined,
     openWindowsByRepoId = undefined,
+    enableM11cControls = false,
+    refs = undefined,
+    upstreamStatus = undefined,
+    syncState = undefined,
+    pullStrategy = undefined,
+    rejectedNonFastForward = false,
+    nonFastForwardDetail = null,
+    branchCreateDialogOpen = undefined,
+    branchDefaultStartPoint = null,
+    canFetch = undefined,
+    canPull = undefined,
+    canPush = undefined,
+    canNewBranch = undefined,
+    canCheckoutBranch = undefined,
     activityOpen = false,
     activityControlsId = 'turret-activity-panel',
     activitySummary = null,
@@ -1904,6 +2055,19 @@
     onFetchRepo,
     onPullRepo,
     onPushRepo,
+    onNewBranchAction,
+    onCheckoutBranchAction,
+    onSyncFetch,
+    onSyncPull,
+    onPullStrategyChange,
+    onSyncPush,
+    onCancelSync,
+    onDismissSyncError,
+    onRequestPullAfterNff,
+    onCheckoutBranch,
+    onCreateBranch,
+    onBranchCreateDialogOpenChange,
+    onControllerReady,
     onWindowFocusRepoResult,
     onSnapshotUpdated,
     onToggleActivity,
@@ -1967,6 +2131,93 @@
     isWindowActive !== undefined ? isWindowActive : windowFocused,
   );
 
+  const effectiveHasUpstream = $derived<boolean>(
+    upstreamStatus !== undefined ? upstreamStatus === 'configured' : hasUpstream,
+  );
+
+  const useM11cControls = $derived<boolean>(
+    enableM11cControls === true ||
+      refs !== undefined ||
+      upstreamStatus !== undefined ||
+      syncState !== undefined ||
+      onSyncFetch !== undefined ||
+      onSyncPull !== undefined ||
+      onSyncPush !== undefined ||
+      onCheckoutBranch !== undefined ||
+      onCreateBranch !== undefined,
+  );
+
+  const effectiveDeliveredWaves = $derived<DeliveredWavesOption | undefined>(
+    deliveredWaves !== undefined
+      ? deliveredWaves
+      : useM11cControls
+        ? TOOLBAR_M11C_DELIVERED_WAVES
+        : undefined,
+  );
+
+  // 一次性 payload 交接槽：让 Sync / Push 工具栏按钮同样经 ToolbarController.triggerFromButton 执行，
+  // 与原生菜单和快捷键共享 80ms 防双触发窗口与 in-flight 互斥锁
+  let pendingSyncFetchPayload: SyncFetchTriggerPayload | null = null;
+  let lastSyncFetchResult: SyncOperationResponse | null | void = undefined;
+  let pendingSyncPullPayload: SyncPullTriggerPayload | null = null;
+  let lastSyncPullResult: SyncOperationResponse | null | void = undefined;
+  let pendingSyncPushPayload: PushTriggerPayload | null = null;
+  let lastSyncPushResult: SyncOperationResponse | null | void = undefined;
+
+  function isActionAllowedByToolbarHost(actionId: string): boolean {
+    if (actionId === TOOLBAR_ACTION_IDS.FETCH) {
+      return canFetch !== false;
+    }
+    if (actionId === TOOLBAR_ACTION_IDS.PULL) {
+      if (canPull === false) {
+        return false;
+      }
+      if (
+        snapshot !== null &&
+        (snapshot.operationKind !== 'None' ||
+          snapshot.conflictCount > 0 ||
+          snapshot.headKind === 'Detached')
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (actionId === TOOLBAR_ACTION_IDS.PUSH) {
+      if (canPush === false) {
+        return false;
+      }
+      if (
+        snapshot !== null &&
+        (snapshot.headKind === 'Unborn' ||
+          snapshot.headKind === 'Detached' ||
+          snapshot.headOid === null)
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (actionId === TOOLBAR_ACTION_IDS.NEW_BRANCH) {
+      if (canNewBranch === false) {
+        return false;
+      }
+      if (
+        snapshot !== null &&
+        snapshot.headKind === 'Unborn' &&
+        !snapshot.allowedActions.canCreateBranchAtHead
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (actionId === TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH) {
+      if (canCheckoutBranch === false) {
+        return false;
+      }
+      return true;
+    }
+    return true;
+  }
+
   const runtimeContext = $derived.by<ActionRuntimeContext>(() => {
     const currentSnapshot = snapshot;
     const hasRepo = currentSnapshot !== null;
@@ -1981,7 +2232,7 @@
         currentSnapshot !== null && currentSnapshot.allowedActions.canStage,
       hasActiveOperation:
         currentSnapshot !== null && currentSnapshot.operationKind !== 'None',
-      hasUpstream,
+      hasUpstream: effectiveHasUpstream,
       isBusy,
       allowMessageOnlyAmend,
     };
@@ -2129,9 +2380,10 @@
     getActiveRepoId: () => snapshot?.repoId ?? null,
     getSelectionEpoch: () => effectiveRepoGeneration,
     getRepoGeneration: () => effectiveRepoGeneration,
-    getDeliveredWaves: () => deliveredWaves,
+    getDeliveredWaves: () => effectiveDeliveredWaves,
     getDeliveredActionIds: () => deliveredActionIds,
     isWindowActive: () => effectiveWindowActive,
+    isActionAllowedByHost: isActionAllowedByToolbarHost,
     bindStoreImmediately: false,
     onOpenRepo: executeOpenRepoAction,
     onRefreshRepo: executeRefreshRepoAction,
@@ -2139,7 +2391,7 @@
 
   const activeController = $derived<ToolbarController>(controller ?? fallbackController);
 
-  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly / 同步动作与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
+  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly / 分支 / 同步动作与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
   $effect(() => {
     const target = activeController;
     const targetActions = actions;
@@ -2149,6 +2401,12 @@
     const fetchHandler = onFetchRepo;
     const pullHandler = onPullRepo;
     const pushHandler = onPushRepo;
+    const syncFetchHandler = onSyncFetch;
+    const syncPullHandler = onSyncPull;
+    const syncPushHandler = onSyncPush;
+    const newBranchHandler = onNewBranchAction;
+    const checkoutBranchHandler = onCheckoutBranchAction;
+    const readyCallback = onControllerReady;
 
     const unsubscribe = target.subscribe(() => {
       untrack(() => {
@@ -2162,26 +2420,104 @@
           })
         : null;
     const unregFetch =
-      isOwnedFallback && fetchHandler !== undefined
+      isOwnedFallback && (fetchHandler !== undefined || syncFetchHandler !== undefined)
         ? target.registerActionHandler(TOOLBAR_ACTION_IDS.FETCH, async () => {
-            await fetchHandler();
+            const payload = pendingSyncFetchPayload;
+            pendingSyncFetchPayload = null;
+            if (payload !== null && syncFetchHandler !== undefined) {
+              lastSyncFetchResult = await syncFetchHandler(payload);
+              return;
+            }
+            if (fetchHandler !== undefined) {
+              await fetchHandler();
+              return;
+            }
+            if (syncFetchHandler !== undefined && snapshot !== null) {
+              lastSyncFetchResult = await syncFetchHandler({
+                repoId: snapshot.repoId,
+                remoteName: null,
+                prune: false,
+                authMode: 'foregroundInteractive',
+                expectedStateVersion: snapshot.stateVersion,
+              });
+            }
           })
         : null;
     const unregPull =
-      isOwnedFallback && pullHandler !== undefined
+      isOwnedFallback && (pullHandler !== undefined || syncPullHandler !== undefined)
         ? target.registerActionHandler(TOOLBAR_ACTION_IDS.PULL, async () => {
-            await pullHandler();
+            const payload = pendingSyncPullPayload;
+            pendingSyncPullPayload = null;
+            if (payload !== null && syncPullHandler !== undefined) {
+              lastSyncPullResult = await syncPullHandler(payload);
+              return;
+            }
+            if (pullHandler !== undefined) {
+              await pullHandler();
+              return;
+            }
+            if (syncPullHandler !== undefined && snapshot !== null) {
+              lastSyncPullResult = await syncPullHandler({
+                repoId: snapshot.repoId,
+                remoteName: null,
+                // C-R1-P1-01：普通 Pull 绝不把本地分支短名拼入 branchName，保留无参上游解析以尊重异名跟踪分支
+                branchName: null,
+                strategy: pullStrategy ?? 'merge',
+                authMode: 'foregroundInteractive',
+                expectedStateVersion: snapshot.stateVersion,
+              });
+            }
           })
         : null;
     const unregPush =
-      isOwnedFallback && pushHandler !== undefined
+      isOwnedFallback && (pushHandler !== undefined || syncPushHandler !== undefined)
         ? target.registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, async () => {
-            await pushHandler();
+            const payload = pendingSyncPushPayload;
+            pendingSyncPushPayload = null;
+            if (payload !== null && syncPushHandler !== undefined) {
+              // C-R1-P0-03：普通 Push 未经用户显式选定远端时必须传递 remoteName: null，统一交由后端解析 pushRemote/pushDefault/remote
+              lastSyncPushResult = await syncPushHandler({
+                ...payload,
+                remoteName: null,
+              });
+              return;
+            }
+            if (pushHandler !== undefined) {
+              await pushHandler();
+              return;
+            }
+            if (syncPushHandler !== undefined && snapshot !== null) {
+              lastSyncPushResult = await syncPushHandler({
+                repoId: snapshot.repoId,
+                remoteName: null,
+                branchName: null,
+                setUpstream: false,
+                publish: false,
+                authMode: 'foregroundInteractive',
+                expectedStateVersion: snapshot.stateVersion,
+              });
+            }
+          })
+        : null;
+    const unregNewBranch =
+      isOwnedFallback && newBranchHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.NEW_BRANCH, async () => {
+            await newBranchHandler();
+          })
+        : null;
+    const unregCheckoutBranch =
+      isOwnedFallback && checkoutBranchHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH, async () => {
+            await checkoutBranchHandler();
           })
         : null;
     const unbindStore = isOwnedFallback
       ? target.bindActionsStore(targetActions)
       : null;
+
+    untrack(() => {
+      readyCallback?.(target);
+    });
 
     let active = true;
     let unbindMenu: (() => void) | null = null;
@@ -2202,6 +2538,9 @@
 
     return () => {
       active = false;
+      untrack(() => {
+        readyCallback?.(null);
+      });
       unsubscribe();
       unbindMenu?.();
       unbindMenu = null;
@@ -2210,6 +2549,8 @@
       unregFetch?.();
       unregPull?.();
       unregPush?.();
+      unregNewBranch?.();
+      unregCheckoutBranch?.();
     };
   });
 
@@ -2227,7 +2568,7 @@
   const buttonDescriptors = $derived.by<ToolbarButtonDescriptor[]>(() => {
     void stateTick;
     return buildToolbarButtonDescriptors(runtimeContext, {
-      deliveredWaves,
+      deliveredWaves: effectiveDeliveredWaves,
       deliveredActionIds,
       inFlightActionIds: new Set(controllerState.inFlightActionIds),
       hasHandler: (actionId) => activeController.hasHandler(actionId),
@@ -2244,6 +2585,128 @@
       hasFailure: controllerState.lastError !== null,
     },
   );
+
+  const M11C_REPLACED_ACTION_IDS: ReadonlySet<string> = new Set([
+    TOOLBAR_ACTION_IDS.FETCH,
+    TOOLBAR_ACTION_IDS.PULL,
+    TOOLBAR_ACTION_IDS.PUSH,
+    TOOLBAR_ACTION_IDS.NEW_BRANCH,
+  ]);
+
+  const leadingButtonDescriptors = $derived<ToolbarButtonDescriptor[]>(
+    buttonDescriptors.filter(
+      (btn) =>
+        btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO ||
+        btn.actionId === TOOLBAR_ACTION_IDS.REFRESH,
+    ),
+  );
+
+  const trailingButtonDescriptors = $derived<ToolbarButtonDescriptor[]>(
+    buttonDescriptors.filter(
+      (btn) =>
+        btn.actionId !== TOOLBAR_ACTION_IDS.OPEN_REPO &&
+        btn.actionId !== TOOLBAR_ACTION_IDS.REFRESH &&
+        !M11C_REPLACED_ACTION_IDS.has(btn.actionId),
+    ),
+  );
+
+  async function handleM11cSyncFetch(
+    payload: SyncFetchTriggerPayload,
+  ): Promise<SyncOperationResponse | null | void> {
+    if (controller !== undefined && onSyncFetch !== undefined) {
+      return await onSyncFetch(payload);
+    }
+    pendingSyncFetchPayload = payload;
+    lastSyncFetchResult = undefined;
+    try {
+      const outcome = await activeController.triggerFromButton(
+        TOOLBAR_ACTION_IDS.FETCH,
+        {
+          contextOverride: runtimeContext,
+          platform,
+        },
+      );
+      if (!outcome.executed && outcome.error !== undefined) {
+        // 错误交由 Sync.svelte 专属脱敏横幅展示，避免工具栏底部重复渲染双条错误
+        activeController.clearError();
+        throw outcome.error;
+      }
+      return lastSyncFetchResult;
+    } finally {
+      pendingSyncFetchPayload = null;
+      lastSyncFetchResult = undefined;
+    }
+  }
+
+  async function handleM11cSyncPull(
+    payload: SyncPullTriggerPayload,
+  ): Promise<SyncOperationResponse | null | void> {
+    if (controller !== undefined && onSyncPull !== undefined) {
+      return await onSyncPull(payload);
+    }
+    pendingSyncPullPayload = payload;
+    lastSyncPullResult = undefined;
+    try {
+      const outcome = await activeController.triggerFromButton(
+        TOOLBAR_ACTION_IDS.PULL,
+        {
+          contextOverride: runtimeContext,
+          platform,
+        },
+      );
+      if (!outcome.executed && outcome.error !== undefined) {
+        activeController.clearError();
+        throw outcome.error;
+      }
+      return lastSyncPullResult;
+    } finally {
+      pendingSyncPullPayload = null;
+      lastSyncPullResult = undefined;
+    }
+  }
+
+  // Unborn / Detached HEAD 时交由 Push.svelte 自身输出明确原因文案，避免被笼统的 canPush=false 提前覆盖（P2-04）
+  const pushCanOverrideForChild = $derived<boolean | undefined>(
+    canPush === false &&
+      snapshot !== null &&
+      (snapshot.headKind === 'Unborn' ||
+        snapshot.headKind === 'Detached' ||
+        snapshot.headOid === null)
+      ? undefined
+      : canPush,
+  );
+
+  async function handleM11cSyncPush(
+    payload: PushTriggerPayload,
+  ): Promise<SyncOperationResponse | null | void> {
+    // C-R1-P0-03：工具栏普通 Push 未经用户明确选定远端时统一传递 remoteName: null，与菜单 Push 行为 100% 一致
+    const normalizedPayload: PushTriggerPayload = {
+      ...payload,
+      remoteName: null,
+    };
+    if (controller !== undefined && onSyncPush !== undefined) {
+      return await onSyncPush(normalizedPayload);
+    }
+    pendingSyncPushPayload = normalizedPayload;
+    lastSyncPushResult = undefined;
+    try {
+      const outcome = await activeController.triggerFromButton(
+        TOOLBAR_ACTION_IDS.PUSH,
+        {
+          contextOverride: runtimeContext,
+          platform,
+        },
+      );
+      if (!outcome.executed && outcome.error !== undefined) {
+        activeController.clearError();
+        throw outcome.error;
+      }
+      return lastSyncPushResult;
+    } finally {
+      pendingSyncPushPayload = null;
+      lastSyncPushResult = undefined;
+    }
+  }
 
   function handleButtonClick(actionId: string): void {
     void activeController.triggerFromButton(actionId, {
@@ -2311,30 +2774,139 @@
     {/if}
   </div>
 
-  <!-- 中间：同源动作工具栏按钮组 -->
+  <!-- 中间：同源动作工具栏按钮组（11C 模式下挂接 Branch / Sync / Push 组合控件，保持 10E.3 按钮兼容） -->
   <div class="toolbar-action-group" role="toolbar" aria-label="仓库操作工具栏">
-    {#each buttonDescriptors as btn (btn.actionId)}
-      <button
-        type="button"
-        class={[
-          'toolbar-btn',
-          btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO && 'toolbar-btn-primary',
-        ]}
-        data-testid={btn.testId}
-        data-action-id={btn.actionId}
-        data-disabled-reason={btn.disabledReason ?? ''}
-        disabled={!btn.enabled}
-        aria-disabled={!btn.enabled ? 'true' : undefined}
-        aria-busy={btn.inFlight ? 'true' : undefined}
-        title={btn.title}
-        onclick={() => handleButtonClick(btn.actionId)}
-      >
-        <span>{btn.label}</span>
-        {#if btn.inFlight}
-          <span class="btn-busy-dot" aria-hidden="true">…</span>
-        {/if}
-      </button>
-    {/each}
+    {#if useM11cControls}
+      {#each leadingButtonDescriptors as btn (btn.actionId)}
+        <button
+          type="button"
+          class={[
+            'toolbar-btn',
+            btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO && 'toolbar-btn-primary',
+          ]}
+          data-testid={btn.testId}
+          data-action-id={btn.actionId}
+          data-disabled-reason={btn.disabledReason ?? ''}
+          disabled={!btn.enabled}
+          aria-disabled={!btn.enabled ? 'true' : undefined}
+          aria-busy={btn.inFlight ? 'true' : undefined}
+          title={btn.title}
+          onclick={() => handleButtonClick(btn.actionId)}
+        >
+          <span>{btn.label}</span>
+          {#if btn.inFlight}
+            <span class="btn-busy-dot" aria-hidden="true">…</span>
+          {/if}
+        </button>
+      {/each}
+
+      {#key snapshot?.repoId ?? '__no_repo__'}
+        <div class="toolbar-m11c-controls" data-testid="toolbar-m11c-controls">
+          <Branch
+            {snapshot}
+            refs={refs ?? null}
+            {actions}
+            focusScope={runtimeContext.focusScope}
+            isTextInputFocused={runtimeContext.isTextInputFocused}
+            deliveredWaves={effectiveDeliveredWaves}
+            {deliveredActionIds}
+            {isBusy}
+            createDialogOpen={branchCreateDialogOpen}
+            defaultStartPoint={branchDefaultStartPoint}
+            {platform}
+            {onCheckoutBranch}
+            {onCreateBranch}
+            onCreateDialogOpenChange={onBranchCreateDialogOpenChange}
+          />
+
+          <Sync
+            {snapshot}
+            refs={refs ?? null}
+            {upstreamStatus}
+            syncState={syncState ?? null}
+            {pullStrategy}
+            {actions}
+            focusScope={runtimeContext.focusScope}
+            isTextInputFocused={runtimeContext.isTextInputFocused}
+            deliveredWaves={effectiveDeliveredWaves}
+            {deliveredActionIds}
+            {isBusy}
+            {canFetch}
+            {canPull}
+            {platform}
+            onFetch={handleM11cSyncFetch}
+            onPull={handleM11cSyncPull}
+            {onPullStrategyChange}
+            onCancel={onCancelSync}
+            onDismissError={onDismissSyncError}
+          />
+
+          <Push
+            {snapshot}
+            refs={refs ?? null}
+            {upstreamStatus}
+            pushState={syncState ?? null}
+            {rejectedNonFastForward}
+            {nonFastForwardDetail}
+            {actions}
+            focusScope={runtimeContext.focusScope}
+            isTextInputFocused={runtimeContext.isTextInputFocused}
+            deliveredWaves={effectiveDeliveredWaves}
+            {deliveredActionIds}
+            {isBusy}
+            canPush={pushCanOverrideForChild}
+            {platform}
+            onPush={handleM11cSyncPush}
+            onCancel={onCancelSync}
+            onRequestPull={onRequestPullAfterNff}
+            onDismissError={onDismissSyncError}
+          />
+        </div>
+      {/key}
+
+      {#each trailingButtonDescriptors as btn (btn.actionId)}
+        <button
+          type="button"
+          class="toolbar-btn"
+          data-testid={btn.testId}
+          data-action-id={btn.actionId}
+          data-disabled-reason={btn.disabledReason ?? ''}
+          disabled={!btn.enabled}
+          aria-disabled={!btn.enabled ? 'true' : undefined}
+          aria-busy={btn.inFlight ? 'true' : undefined}
+          title={btn.title}
+          onclick={() => handleButtonClick(btn.actionId)}
+        >
+          <span>{btn.label}</span>
+          {#if btn.inFlight}
+            <span class="btn-busy-dot" aria-hidden="true">…</span>
+          {/if}
+        </button>
+      {/each}
+    {:else}
+      {#each buttonDescriptors as btn (btn.actionId)}
+        <button
+          type="button"
+          class={[
+            'toolbar-btn',
+            btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO && 'toolbar-btn-primary',
+          ]}
+          data-testid={btn.testId}
+          data-action-id={btn.actionId}
+          data-disabled-reason={btn.disabledReason ?? ''}
+          disabled={!btn.enabled}
+          aria-disabled={!btn.enabled ? 'true' : undefined}
+          aria-busy={btn.inFlight ? 'true' : undefined}
+          title={btn.title}
+          onclick={() => handleButtonClick(btn.actionId)}
+        >
+          <span>{btn.label}</span>
+          {#if btn.inFlight}
+            <span class="btn-busy-dot" aria-hidden="true">…</span>
+          {/if}
+        </button>
+      {/each}
+    {/if}
   </div>
 
   <!-- 右侧：非阻塞活动输出面板开关与运行状态徽章 -->
@@ -2442,9 +3014,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: var(--space-3);
     min-height: var(--toolbar-height);
-    padding: 0 var(--space-3);
+    padding: var(--space-1) var(--space-3);
     background: var(--bg-toolbar);
     color: var(--text-primary);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
@@ -2509,8 +3082,17 @@
   .toolbar-action-group {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-1);
     flex-shrink: 0;
+  }
+
+  .toolbar-m11c-controls {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    min-width: 0;
   }
 
   .toolbar-btn {
