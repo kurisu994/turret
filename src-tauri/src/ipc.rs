@@ -954,6 +954,9 @@ pub struct LayoutSnapshot {
     pub middle_ratio: f64,
     pub right_ratio: f64,
     pub working_copy_composer_ratio: f64,
+    /// 可选单调写入序号（用于拦截乱序晚到的旧保存请求；None 表示兼容未启用序号的旧调用且不序列化）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_sequence: Option<u64>,
 }
 
 impl LayoutSnapshot {
@@ -974,6 +977,7 @@ impl LayoutSnapshot {
             middle_ratio: DEFAULT_MIDDLE_RATIO,
             right_ratio: DEFAULT_RIGHT_RATIO,
             working_copy_composer_ratio: DEFAULT_WORKING_COPY_COMPOSER_RATIO,
+            write_sequence: None,
         }
     }
 
@@ -1076,7 +1080,7 @@ pub enum DiffKind {
 }
 
 /// Diff 比较基准
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum DiffBasis {
     Unstaged,

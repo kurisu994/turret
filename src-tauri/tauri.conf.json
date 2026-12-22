@@ -10,6 +10,9 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: turret-preview: http://turret-preview.localhost; connect-src 'self' ipc: http://ipc.localhost turret-preview: http://turret-preview.localhost; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    },
     "windows": [
       {
         "label": "main",

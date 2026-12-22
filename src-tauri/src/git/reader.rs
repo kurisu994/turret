@@ -6185,21 +6185,46 @@ pub async fn read_file_diff_with_env(
         let mut unfiltered_content_changed_cache: Option<bool> = None;
 
         if let Some(raw_entry) = single_raw_entry {
+            let mode_changed = raw_entry.old_mode.is_some()
+                && raw_entry.new_mode.is_some()
+                && raw_entry.old_mode != raw_entry.new_mode;
+            let path_changed = raw_entry.status_code == b'R'
+                && raw_entry.old_path_bytes != raw_entry.new_path_bytes;
             let candidate_img_fmt = detect_image_format_by_extension_bytes(&validated.raw_bytes)
                 .or_else(|| detect_image_format_by_extension_bytes(&raw_entry.old_path_bytes));
-            if let Some(expected_fmt) = candidate_img_fmt {
+
+            // P1-07：对所有普通文件（文本/图片/二进制），只要发生改名、权限变更或命中候选图片格式，
+            // 均先基于未过滤原始 OID/字节核对内容是否真正变化：
+            // - 同 blob 纯改名或“同时改名 + chmod”复合纯元数据 -> RenameOnly（同时保留双侧路径与双侧 Mode，不误入空文本或二进制，不伪造文本 patch）；
+            // - 同 blob 仅改权限 -> ModeOnly；
+            // - 内容确实变化且为候选图片 -> 有界流式读取双侧并审计。
+            if mode_changed || path_changed || candidate_img_fmt.is_some() {
                 let content_changed =
                     check_raw_entry_content_changed_unfiltered(&fetch_ctx, raw_basis, raw_entry)
                         .await?;
                 unfiltered_content_changed_cache = Some(content_changed);
 
-                let mode_changed = raw_entry.old_mode.is_some()
-                    && raw_entry.new_mode.is_some()
-                    && raw_entry.old_mode != raw_entry.new_mode;
-                let path_changed = matches!(raw_entry.status_code, b'R' | b'C')
-                    && raw_entry.old_path_bytes != raw_entry.new_path_bytes;
-
-                if !content_changed && mode_changed && !path_changed {
+                if !content_changed && path_changed {
+                    let rename_or_compound = ParsedUnifiedDiff {
+                        kind: DiffKind::RenameOnly,
+                        old_mode: raw_entry.old_mode.clone(),
+                        new_mode: raw_entry.new_mode.clone(),
+                        old_path: Some(format_git_diff_path(&raw_entry.old_path_bytes)),
+                        new_path: Some(format_git_diff_path(&raw_entry.new_path_bytes)),
+                        hunks: Vec::new(),
+                        binary_notice: None,
+                    };
+                    pre_resolved_cached = Some(build_cached_from_parsed(
+                        &snapshot,
+                        &request,
+                        canonical_repo_path.clone(),
+                        display_path.clone(),
+                        before_anchor.clone(),
+                        rename_or_compound,
+                        None,
+                        DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
+                    ));
+                } else if !content_changed && mode_changed {
                     let meta_path = Some(format_git_diff_path(&raw_entry.new_path_bytes));
                     let mode_only = ParsedUnifiedDiff {
                         kind: DiffKind::ModeOnly,
@@ -6220,81 +6245,63 @@ pub async fn read_file_diff_with_env(
                         None,
                         DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
                     ));
-                } else if !content_changed && path_changed && !mode_changed {
-                    let rename_only = ParsedUnifiedDiff {
-                        kind: DiffKind::RenameOnly,
-                        old_mode: raw_entry.old_mode.clone(),
-                        new_mode: raw_entry.new_mode.clone(),
-                        old_path: Some(format_git_diff_path(&raw_entry.old_path_bytes)),
-                        new_path: Some(format_git_diff_path(&raw_entry.new_path_bytes)),
-                        hunks: Vec::new(),
-                        binary_notice: None,
-                    };
-                    pre_resolved_cached = Some(build_cached_from_parsed(
-                        &snapshot,
-                        &request,
-                        canonical_repo_path.clone(),
-                        display_path.clone(),
-                        before_anchor.clone(),
-                        rename_only,
-                        None,
-                        DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
-                    ));
                 } else if content_changed {
-                    // P1-06：确认存在内容变更的候选图片，直接在完整文本 diff 前按有界流式方式读取双侧并评估
-                    let image_ctx = TrackedImageReadCtx {
-                        runner: &runner,
-                        canonical_worktree_root: &before_anchor.canonical_worktree_root,
-                        snapshot: &snapshot,
-                        fixed: &fixed,
-                        validated: &validated,
-                        canonical_repo_path: &canonical_repo_path,
-                        snapshot_entry,
-                        raw_entry: Some(raw_entry),
-                        basis: raw_basis,
-                    };
-                    let (old_source, new_source) = read_tracked_image_sides(&image_ctx).await?;
-                    let old_path_meta = if raw_entry.status_code == b'A' {
-                        None
-                    } else {
-                        Some(format_git_diff_path(&raw_entry.old_path_bytes))
-                    };
-                    let new_path_meta = if raw_entry.status_code == b'D' {
-                        None
-                    } else {
-                        Some(format_git_diff_path(&raw_entry.new_path_bytes))
-                    };
+                    if let Some(expected_fmt) = candidate_img_fmt {
+                        // P1-06：确认存在内容变更的候选图片，直接在完整文本 diff 前按有界流式方式读取双侧并评估
+                        let image_ctx = TrackedImageReadCtx {
+                            runner: &runner,
+                            canonical_worktree_root: &before_anchor.canonical_worktree_root,
+                            snapshot: &snapshot,
+                            fixed: &fixed,
+                            validated: &validated,
+                            canonical_repo_path: &canonical_repo_path,
+                            snapshot_entry,
+                            raw_entry: Some(raw_entry),
+                            basis: raw_basis,
+                        };
+                        let (old_source, new_source) = read_tracked_image_sides(&image_ctx).await?;
+                        let old_path_meta = if raw_entry.status_code == b'A' {
+                            None
+                        } else {
+                            Some(format_git_diff_path(&raw_entry.old_path_bytes))
+                        };
+                        let new_path_meta = if raw_entry.status_code == b'D' {
+                            None
+                        } else {
+                            Some(format_git_diff_path(&raw_entry.new_path_bytes))
+                        };
 
-                    let snapshot_cloned = snapshot.clone();
-                    let request_cloned = request.clone();
-                    let canonical_repo_path_cloned = canonical_repo_path.clone();
-                    let display_path_cloned = display_path.clone();
-                    let anchor_cloned = before_anchor.clone();
-                    let old_mode_cloned = raw_entry.old_mode.clone();
-                    let new_mode_cloned = raw_entry.new_mode.clone();
+                        let snapshot_cloned = snapshot.clone();
+                        let request_cloned = request.clone();
+                        let canonical_repo_path_cloned = canonical_repo_path.clone();
+                        let display_path_cloned = display_path.clone();
+                        let anchor_cloned = before_anchor.clone();
+                        let old_mode_cloned = raw_entry.old_mode.clone();
+                        let new_mode_cloned = raw_entry.new_mode.clone();
 
-                    pre_resolved_cached = tokio::task::spawn_blocking(move || {
-                        try_build_cached_image_diff(ImageDiffBuildInput {
-                            snapshot: &snapshot_cloned,
-                            request: &request_cloned,
-                            canonical_repo_path: canonical_repo_path_cloned,
-                            display_path: display_path_cloned,
-                            source_anchor: anchor_cloned,
-                            expected_format: expected_fmt,
-                            old_source,
-                            new_source,
-                            old_mode: old_mode_cloned,
-                            new_mode: new_mode_cloned,
-                            old_path: old_path_meta,
-                            new_path: new_path_meta,
+                        pre_resolved_cached = tokio::task::spawn_blocking(move || {
+                            try_build_cached_image_diff(ImageDiffBuildInput {
+                                snapshot: &snapshot_cloned,
+                                request: &request_cloned,
+                                canonical_repo_path: canonical_repo_path_cloned,
+                                display_path: display_path_cloned,
+                                source_anchor: anchor_cloned,
+                                expected_format: expected_fmt,
+                                old_source,
+                                new_source,
+                                old_mode: old_mode_cloned,
+                                new_mode: new_mode_cloned,
+                                old_path: old_path_meta,
+                                new_path: new_path_meta,
+                            })
                         })
-                    })
-                    .await
-                    .map_err(|err| {
-                        AppError::internal_error(format!(
-                            "Failed joining tracked image audit task: {err}"
-                        ))
-                    })?;
+                        .await
+                        .map_err(|err| {
+                            AppError::internal_error(format!(
+                                "Failed joining tracked image audit task: {err}"
+                            ))
+                        })?;
+                    }
                 }
             }
         }
@@ -6359,24 +6366,6 @@ pub async fn read_file_diff_with_env(
                     parsed.old_mode = Some(mode_str.clone());
                     parsed.new_mode = Some(mode_str);
                 }
-            }
-
-            // 改名同时改模式但内容未变的二进制文件：嗅探 blob 确认是否为 Binary，避免误归为 Text
-            if parsed.kind == DiffKind::Text
-                && parsed.hunks.is_empty()
-                && parsed.old_path != parsed.new_path
-                && parsed.old_mode.is_some()
-                && parsed.new_mode.is_some()
-                && parsed.old_mode != parsed.new_mode
-                && is_index_entry_binary(
-                    &runner,
-                    &before_anchor.canonical_worktree_root,
-                    &fixed,
-                    &canonical_repo_path,
-                )
-                .await
-            {
-                parsed.kind = DiffKind::Binary;
             }
 
             let known_binary_bytes = if parsed.kind == DiffKind::Binary {
@@ -7939,9 +7928,10 @@ fn parse_single_file_unified_diff(
         DiffKind::Binary
     } else if !chosen.hunks.is_empty() || blob_oids_differ {
         DiffKind::Text
-    } else if path_changed && !mode_changed {
+    } else if path_changed {
+        // 同时覆盖纯重命名与“同 blob 同时改名 + chmod”的复合纯元数据（保留双侧路径与双侧 Mode，不伪造文本 patch）
         DiffKind::RenameOnly
-    } else if mode_changed && !path_changed {
+    } else if mode_changed {
         DiffKind::ModeOnly
     } else {
         DiffKind::Text
@@ -9288,6 +9278,7 @@ impl ImageFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImagePreviewBlob {
     repo_id: String,
+    basis: DiffBasis,
     state_version: u64,
     index_version: u64,
     fingerprint: String,
@@ -9334,6 +9325,7 @@ impl ImagePreviewPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ImagePreviewBlobKey {
     repo_id: String,
+    basis: DiffBasis,
     state_version: u64,
     index_version: u64,
     fingerprint: String,
@@ -9348,6 +9340,8 @@ struct ImagePreviewBlobSlot {
 struct ImagePreviewLease {
     blob_key: ImagePreviewBlobKey,
     repo_id: String,
+    basis: DiffBasis,
+    side: String,
     state_version: u64,
     index_version: u64,
     blob: Arc<ImagePreviewBlob>,
@@ -9487,6 +9481,7 @@ fn issue_image_preview_lease(
 
     let blob_key = ImagePreviewBlobKey {
         repo_id: blob.repo_id.clone(),
+        basis: blob.basis,
         state_version: blob.state_version,
         index_version: blob.index_version,
         fingerprint: blob.fingerprint.clone(),
@@ -9547,6 +9542,8 @@ fn issue_image_preview_lease(
         ImagePreviewLease {
             blob_key,
             repo_id: blob.repo_id.clone(),
+            basis: blob.basis,
+            side: side_label.to_string(),
             state_version: blob.state_version,
             index_version: blob.index_version,
             blob,
@@ -9715,6 +9712,195 @@ pub fn resolve_image_preview_handle(
             Some(authoritative_state),
             Some(authoritative_index),
         ));
+    }
+
+    let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(slot) = store.blobs.get_mut(&blob_key) {
+        slot.last_access_seq = access_seq;
+    }
+    let lease = store
+        .leases
+        .get_mut(preview_handle)
+        .expect("lease presence verified above");
+    lease.access_seq = access_seq;
+    Ok(ImagePreviewPayload::from_blob(&lease.blob))
+}
+
+/// 按仓库实时会话、当前版本、Diff 基准、侧别与指纹严格校验并解析已签发的 `preview_handle`（供 `turret-preview` 协议与验收测试共用）：
+/// - 畸形参数返回 `InvalidInput`（`details.reason = "invalid_preview_params"`）；
+/// - 句柄缺失、已释放、仓库已关闭或仓库已升版返回 `StaleState`（`details.reason = "preview_not_found_or_expired"`）；
+/// - 请求版本与句柄版本不匹配返回 `StaleState`（`details.reason = "preview_version_mismatch"`）；
+/// - 跨仓、跨基准、跨侧或指纹错配返回 `InvalidInput`（`details.reason = "preview_forbidden_mismatch"`）；
+/// - 单图字节超过上限返回 `InvalidInput`（`details.reason = "preview_size_exceeded"`）。
+pub fn resolve_image_preview_handle_strict(
+    preview_handle: &str,
+    expected_repo_id: &str,
+    expected_basis: DiffBasis,
+    expected_state_version: u64,
+    expected_index_version: u64,
+    expected_side: &str,
+    expected_fingerprint: &str,
+) -> Result<ImagePreviewPayload, AppError> {
+    if preview_handle.trim().is_empty()
+        || !preview_handle.starts_with("preview://")
+        || preview_handle.contains("..")
+        || preview_handle.contains('\0')
+    {
+        return Err(AppError::invalid_input("图片预览句柄格式非法或不受支持")
+            .with_sanitized_details(serde_json::json!({ "reason": "invalid_preview_params" })));
+    }
+    if expected_repo_id.trim().is_empty() {
+        return Err(
+            AppError::invalid_input("解析图片预览句柄时 repoId 不能为空")
+                .with_sanitized_details(serde_json::json!({ "reason": "invalid_preview_params" })),
+        );
+    }
+    if !matches!(expected_side, "old" | "new") {
+        return Err(AppError::invalid_input(format!(
+            "解析图片预览句柄时侧别非法（仅支持 old/new）: {expected_side}"
+        ))
+        .with_sanitized_details(serde_json::json!({ "reason": "invalid_preview_params" })));
+    }
+    if expected_fingerprint.trim().is_empty() {
+        return Err(
+            AppError::invalid_input("解析图片预览句柄时 fingerprint 不能为空")
+                .with_sanitized_details(serde_json::json!({ "reason": "invalid_preview_params" })),
+        );
+    }
+
+    let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
+        return Err(AppError::stale_state(
+            "图片预览句柄不存在或已过期",
+            None,
+            Some(expected_state_version),
+            Some(expected_index_version),
+        )
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_not_found_or_expired" })));
+    };
+
+    // 先以短锁查询句柄归属的 repo_id，随即释放锁并在锁外读取 RepoManager 权威版本，严防任何锁嵌套
+    let bound_repo_id_opt = {
+        let store = lock_std_mutex(store_lock);
+        store
+            .leases
+            .get(preview_handle)
+            .map(|lease| lease.repo_id.clone())
+    };
+    let shared_live_versions = bound_repo_id_opt.as_deref().and_then(|bound_id| {
+        crate::repo_manager::RepoManager::shared()
+            .get_handle(bound_id)
+            .ok()
+            .map(|h| h.current_versions())
+    });
+
+    let mut store = lock_std_mutex(store_lock);
+    let Some((
+        lease_repo_id,
+        lease_basis,
+        lease_side,
+        lease_fingerprint,
+        lease_state,
+        lease_index,
+        lease_byte_len,
+        blob_key,
+        live_state,
+        live_index,
+        session_alive,
+    )) = store.leases.get(preview_handle).map(|lease| {
+        let snap = lease.live_snapshot_rx.borrow();
+        let ls = snap.state_version;
+        let li = snap.index_version;
+        drop(snap);
+        let alive = lease.live_snapshot_rx.has_changed().is_ok();
+        (
+            lease.repo_id.clone(),
+            lease.basis,
+            lease.side.clone(),
+            lease.blob.fingerprint.clone(),
+            lease.state_version,
+            lease.index_version,
+            lease.blob.bytes.len(),
+            lease.blob_key.clone(),
+            ls,
+            li,
+            alive,
+        )
+    })
+    else {
+        return Err(AppError::stale_state(
+            "图片预览句柄已过期或已被释放",
+            None,
+            Some(expected_state_version),
+            Some(expected_index_version),
+        )
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_not_found_or_expired" })));
+    };
+
+    if !session_alive {
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |_| true);
+        return Err(AppError::stale_state(
+            format!("仓库会话 '{lease_repo_id}' 已关闭，图片预览句柄已吊销"),
+            None,
+            Some(live_state),
+            Some(live_index),
+        )
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_not_found_or_expired" })));
+    }
+
+    let (authoritative_state, authoritative_index) = match shared_live_versions {
+        Some((ss, si)) if bound_repo_id_opt.as_deref() == Some(lease_repo_id.as_str()) => {
+            (live_state.max(ss), live_index.max(si))
+        }
+        _ => (live_state, live_index),
+    };
+
+    if authoritative_state != lease_state || authoritative_index != lease_index {
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
+            l.state_version != authoritative_state || l.index_version != authoritative_index
+        });
+        return Err(AppError::stale_state(
+            format!(
+                "仓库版本已推进，图片预览句柄失效：句柄版本=({lease_state}, {lease_index})，当前权威版本=({authoritative_state}, {authoritative_index})"
+            ),
+            None,
+            Some(authoritative_state),
+            Some(authoritative_index),
+        )
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_not_found_or_expired" })));
+    }
+
+    if lease_repo_id != expected_repo_id
+        || lease_basis != expected_basis
+        || lease_side != expected_side
+        || lease_fingerprint != expected_fingerprint
+    {
+        return Err(AppError::invalid_input(
+            "图片预览句柄身份校验失败：请求与句柄绑定的仓库、基准、侧别或指纹不一致",
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "preview_forbidden_mismatch",
+            "expectedRepoId": expected_repo_id,
+            "expectedSide": expected_side,
+        })));
+    }
+
+    if lease_state != expected_state_version || lease_index != expected_index_version {
+        return Err(AppError::stale_state(
+            format!(
+                "图片预览句柄版本不匹配：请求版本=({expected_state_version}, {expected_index_version})，句柄版本=({lease_state}, {lease_index})"
+            ),
+            None,
+            Some(authoritative_state),
+            Some(authoritative_index),
+        )
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_version_mismatch" })));
+    }
+
+    if (lease_byte_len as u64) > MAX_IMAGE_PREVIEW_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "图片预览字节体积（{lease_byte_len}）超出安全上限（{MAX_IMAGE_PREVIEW_BYTES}）"
+        ))
+        .with_sanitized_details(serde_json::json!({ "reason": "preview_size_exceeded" })));
     }
 
     let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -9963,6 +10149,7 @@ fn try_build_cached_image_diff(input: ImageDiffBuildInput<'_>) -> Option<CachedF
                     *mem_acc = mem_acc.saturating_add(preview_bytes.len());
                     Some(Arc::new(ImagePreviewBlob {
                         repo_id: snapshot.repo_id.clone(),
+                        basis: request.basis,
                         state_version: snapshot.state_version,
                         index_version: snapshot.index_version,
                         fingerprint: fingerprint.clone(),
@@ -12727,38 +12914,6 @@ async fn read_tracked_image_sides(
 
             Ok((old_source, new_source))
         }
-    }
-}
-
-/// 嗅探当前 Index 中目标路径对应 blob 前 8000 字节是否含 NUL（用于改名同时改模式的混合二进制分类）
-async fn is_index_entry_binary(
-    runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
-    fixed: &FixedIndexSnapshot,
-    canonical_repo_path: &str,
-) -> bool {
-    let Some(entry) = fixed
-        .entries
-        .iter()
-        .find(|item| item.stage == 0 && item.repo_path == canonical_repo_path)
-    else {
-        return false;
-    };
-    if !matches!(entry.mode, 0o100644 | 0o100755) {
-        return false;
-    }
-    match read_git_blob_image_source_required(
-        runner,
-        canonical_worktree_root,
-        &entry.blob_oid,
-        "index",
-        None,
-    )
-    .await
-    {
-        Ok(RawImageSource::InMemory { bytes, .. }) => is_binary_buffer(&bytes),
-        Ok(RawImageSource::Oversized { prefix, .. }) => is_binary_buffer(&prefix),
-        Err(_) => false,
     }
 }
 
@@ -15694,5 +15849,259 @@ mod tests {
         let unknown_text = format_binary_summary_text("ghost.bin", None, None);
         assert!(unknown_text.contains("unknown size"));
         assert!(!unknown_text.contains("0 bytes"));
+    }
+
+    #[test]
+    fn file_diff_p1_07_compound_rename_and_chmod_same_blob_for_text_and_binary() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_fixture_repo("turret-reader-p107-compound-meta");
+        let root = repo.path();
+
+        // 1. 准备文本脚本、二进制文件、以及对照组文件
+        write_file_rel(root, "scripts/old_run.sh", b"#!/bin/sh\necho turret\n");
+        let bin_blob: &[u8] = &[0x00, 0x01, 0x02, 0xFE, 0xFF, 0x00, b'B', b'I', b'N'];
+        write_file_rel(root, "assets/old_data.bin", bin_blob);
+        write_file_rel(
+            root,
+            "scripts/ws_old.sh",
+            b"#!/bin/sh\nline1=alpha\nline2=beta\nline3=gamma\nline4=delta\necho hi\n",
+        );
+        assert_git_ok(
+            root,
+            &[
+                "add",
+                "scripts/old_run.sh",
+                "assets/old_data.bin",
+                "scripts/ws_old.sh",
+            ],
+        );
+        assert_git_ok(root, &["commit", "-m", "seed compound metadata fixtures"]);
+
+        // 2. 同 blob 同时改名 + chmod (100644 -> 100755)：文本脚本与二进制文件
+        assert_git_ok(root, &["mv", "scripts/old_run.sh", "scripts/new_run.sh"]);
+        assert_git_ok(root, &["update-index", "--chmod=+x", "scripts/new_run.sh"]);
+
+        assert_git_ok(root, &["mv", "assets/old_data.bin", "assets/new_data.bin"]);
+        assert_git_ok(root, &["update-index", "--chmod=+x", "assets/new_data.bin"]);
+
+        // 3. 对照组：改名 + chmod + 修改缩进空白（真实 blob 不同且保留高相似度触发 -M，即使 ignore_whitespace=true 也不应误判纯元数据）
+        assert_git_ok(root, &["mv", "scripts/ws_old.sh", "scripts/ws_new.sh"]);
+        write_file_rel(
+            root,
+            "scripts/ws_new.sh",
+            b"#!/bin/sh\nline1=alpha\nline2=beta\nline3=gamma\nline4=delta\n    echo hi\n",
+        );
+        assert_git_ok(root, &["add", "scripts/ws_new.sh"]);
+        assert_git_ok(root, &["update-index", "--chmod=+x", "scripts/ws_new.sh"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p107 compound meta repo");
+
+        // 校验文本脚本复合纯元数据：RenameOnly + 双侧路径 + 双侧 Mode + 零伪文本 patch
+        let text_meta = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "scripts/new_run.sh", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("compound text rename+chmod diff");
+        assert_eq!(text_meta.kind, DiffKind::RenameOnly);
+        assert_eq!(text_meta.old_path.as_deref(), Some("scripts/old_run.sh"));
+        assert_eq!(text_meta.new_path.as_deref(), Some("scripts/new_run.sh"));
+        assert_eq!(text_meta.old_mode.as_deref(), Some("100644"));
+        assert_eq!(text_meta.new_mode.as_deref(), Some("100755"));
+        assert!(text_meta.lines.is_empty());
+        assert_eq!(text_meta.hunk_count, 0);
+        assert!(text_meta.content_text.is_none());
+        assert!(text_meta.image_diff.is_none());
+
+        // 校验二进制文件复合纯元数据：同样是 RenameOnly，绝不误入 DiffKind::Binary
+        let bin_meta = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "assets/new_data.bin", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("compound binary rename+chmod diff");
+        assert_eq!(bin_meta.kind, DiffKind::RenameOnly);
+        assert_eq!(bin_meta.old_path.as_deref(), Some("assets/old_data.bin"));
+        assert_eq!(bin_meta.new_path.as_deref(), Some("assets/new_data.bin"));
+        assert_eq!(bin_meta.old_mode.as_deref(), Some("100644"));
+        assert_eq!(bin_meta.new_mode.as_deref(), Some("100755"));
+        assert!(bin_meta.lines.is_empty());
+        assert_eq!(bin_meta.hunk_count, 0);
+        assert!(bin_meta.content_text.is_none());
+        assert!(bin_meta.image_diff.is_none());
+
+        // 校验对照组：内容有空白差异 + 改名 + chmod，在 ignore_whitespace=true 下仍保持 DiffKind::Text
+        let ws_mixed = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "scripts/ws_new.sh", DiffBasis::Staged, true),
+            &env_state,
+        ))
+        .expect("mixed rename+chmod+whitespace diff");
+        assert_eq!(ws_mixed.kind, DiffKind::Text);
+        assert_eq!(ws_mixed.old_path.as_deref(), Some("scripts/ws_old.sh"));
+        assert_eq!(ws_mixed.new_path.as_deref(), Some("scripts/ws_new.sh"));
+        assert_eq!(ws_mixed.old_mode.as_deref(), Some("100644"));
+        assert_eq!(ws_mixed.new_mode.as_deref(), Some("100755"));
+
+        // 校验 unified diff 解析器直接解析含 old mode / new mode + rename from / rename to 的纯元数据补丁
+        let raw_compound_patch = concat!(
+            "diff --git a/a.sh b/b.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 100%\n",
+            "rename from a.sh\n",
+            "rename to b.sh\n",
+        );
+        let parsed = parse_single_file_unified_diff(raw_compound_patch.as_bytes(), "b.sh", false);
+        assert_eq!(parsed.kind, DiffKind::RenameOnly);
+        assert_eq!(parsed.old_path.as_deref(), Some("a.sh"));
+        assert_eq!(parsed.new_path.as_deref(), Some("b.sh"));
+        assert_eq!(parsed.old_mode.as_deref(), Some("100644"));
+        assert_eq!(parsed.new_mode.as_deref(), Some("100755"));
+        assert!(parsed.hunks.is_empty());
+    }
+
+    #[test]
+    fn resolve_image_preview_handle_strict_checks_basis_side_fingerprint_and_version() {
+        use crate::repo_manager::RepoManager;
+
+        const MINIMAL_1X1_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let repo = init_fixture_repo("turret-reader-strict-preview");
+        let root = repo.path();
+        write_file_rel(root, "img.png", MINIMAL_1X1_PNG);
+        assert_git_ok(root, &["add", "img.png"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open strict preview repo");
+
+        let diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "img.png", DiffBasis::Staged, false),
+            &env_state,
+        ))
+        .expect("staged image diff");
+        let new_side = diff
+            .image_diff
+            .as_ref()
+            .and_then(|m| m.new_side.as_ref())
+            .expect("new side");
+        let h_str = new_side.preview_handle.as_deref().expect("preview handle");
+
+        let payload = resolve_image_preview_handle_strict(
+            h_str,
+            &snap.repo_id,
+            DiffBasis::Staged,
+            snap.state_version,
+            snap.index_version,
+            "new",
+            &new_side.fingerprint,
+        )
+        .expect("strict resolve must succeed for matching tuple");
+        assert_eq!(payload.bytes, MINIMAL_1X1_PNG);
+        assert_eq!(payload.mime_type, "image/png");
+
+        let reason_of = |err: AppError| -> Option<String> {
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string)
+        };
+
+        assert_eq!(
+            reason_of(
+                resolve_image_preview_handle_strict(
+                    h_str,
+                    &snap.repo_id,
+                    DiffBasis::Unstaged,
+                    snap.state_version,
+                    snap.index_version,
+                    "new",
+                    &new_side.fingerprint,
+                )
+                .expect_err("wrong basis must fail")
+            )
+            .as_deref(),
+            Some("preview_forbidden_mismatch")
+        );
+        assert_eq!(
+            reason_of(
+                resolve_image_preview_handle_strict(
+                    h_str,
+                    &snap.repo_id,
+                    DiffBasis::Staged,
+                    snap.state_version,
+                    snap.index_version,
+                    "old",
+                    &new_side.fingerprint,
+                )
+                .expect_err("wrong side must fail")
+            )
+            .as_deref(),
+            Some("preview_forbidden_mismatch")
+        );
+        assert_eq!(
+            reason_of(
+                resolve_image_preview_handle_strict(
+                    h_str,
+                    &snap.repo_id,
+                    DiffBasis::Staged,
+                    snap.state_version,
+                    snap.index_version,
+                    "new",
+                    "sha256:bad",
+                )
+                .expect_err("wrong fingerprint must fail")
+            )
+            .as_deref(),
+            Some("preview_forbidden_mismatch")
+        );
+        assert_eq!(
+            reason_of(
+                resolve_image_preview_handle_strict(
+                    h_str,
+                    &snap.repo_id,
+                    DiffBasis::Staged,
+                    snap.state_version + 1,
+                    snap.index_version,
+                    "new",
+                    &new_side.fingerprint,
+                )
+                .expect_err("wrong state_version must fail")
+            )
+            .as_deref(),
+            Some("preview_version_mismatch")
+        );
+        assert_eq!(
+            reason_of(
+                resolve_image_preview_handle_strict(
+                    "invalid-handle",
+                    &snap.repo_id,
+                    DiffBasis::Staged,
+                    snap.state_version,
+                    snap.index_version,
+                    "new",
+                    &new_side.fingerprint,
+                )
+                .expect_err("malformed handle must fail")
+            )
+            .as_deref(),
+            Some("invalid_preview_params")
+        );
+
+        let _ = release_image_previews_for_repo(&snap.repo_id);
     }
 }

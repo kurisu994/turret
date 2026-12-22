@@ -1700,7 +1700,15 @@ pub mod os_adapter {
         ) -> WinHandle;
         #[allow(dead_code)]
         fn SetEvent(h_event: WinHandle) -> i32;
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
     }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     struct OwnedWinHandle(WinHandle);
 
@@ -3161,6 +3169,34 @@ pub mod os_adapter {
         let text = std::str::from_utf8(bytes)
             .map_err(|err| format!("Non-UTF-8 git path pointer on Windows: {err}"))?;
         Ok(std::path::PathBuf::from(text))
+    }
+
+    /// 通过 Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原地原子替换文件，绝不先删除旧目标文件
+    pub(crate) fn atomic_replace_file(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+    ) -> std::io::Result<()> {
+        if src.as_os_str().is_empty() || dst.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子替换的源路径与目标路径不能为空",
+            ));
+        }
+        let src_wide = os_str_to_wide_nul(src.as_os_str())?;
+        let dst_wide = os_str_to_wide_nul(dst.as_os_str())?;
+        // SAFETY: src_wide 与 dst_wide 均为不含嵌入 NUL 且以 NUL 结尾的有效 UTF-16 路径缓冲，仅在同步调用期间借用
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     #[allow(dead_code)]
@@ -4700,6 +4736,26 @@ pub mod os_adapter {
         Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
 
+    /// 通过 POSIX `rename(2)` 原地原子替换文件（绝不先删除旧目标文件），并尽力同步父目录元数据
+    pub(crate) fn atomic_replace_file(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+    ) -> std::io::Result<()> {
+        if src.as_os_str().is_empty() || dst.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子替换的源路径与目标路径不能为空",
+            ));
+        }
+        std::fs::rename(src, dst)?;
+        if let Some(parent) = dst.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     const ERR_SEC_SUCCESS: i32 = 0;
     #[allow(dead_code)]
@@ -6159,6 +6215,26 @@ pub mod os_adapter {
         Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
     }
 
+    /// 通过 POSIX `rename(2)` 原地原子替换文件（绝不先删除旧目标文件），并尽力同步父目录元数据
+    pub(crate) fn atomic_replace_file(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+    ) -> std::io::Result<()> {
+        if src.as_os_str().is_empty() || dst.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子替换的源路径与目标路径不能为空",
+            ));
+        }
+        std::fs::rename(src, dst)?;
+        if let Some(parent) = dst.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn keychain_set_secret(
         _service: &str,
@@ -6573,6 +6649,11 @@ pub fn is_executable_file(path: &std::path::Path) -> bool {
 /// 无损切分操作系统 `PATH` 原始字节序列（POSIX 按 `b':'` 保留非 UTF-8 路径，Windows 按 `split_paths`）
 pub fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
     os_adapter::split_os_path_bytes(bytes)
+}
+
+/// 通过平台原生语义将临时文件原子替换至目标路径（POSIX 使用 `rename(2)`，Windows 使用 `MoveFileExW`，绝不先删除旧目标文件）
+pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    os_adapter::atomic_replace_file(src, dst)
 }
 
 /// 操作系统原生进程内凭据 API 的受控错误分类与数字状态码（零系统诊断原文透传）

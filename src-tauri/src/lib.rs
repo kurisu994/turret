@@ -81,6 +81,536 @@ impl AppState {
     }
 }
 
+/// 布局持久化文件名称、结构版本与 Working Copy 上下分割比例安全范围（与前端共享契约一致）
+const LAYOUT_STORE_FILE_NAME: &str = "layout-store.json";
+const LAYOUT_STORE_SCHEMA_VERSION: u32 = 1;
+const MIN_WORKING_COPY_COMPOSER_RATIO: f64 = 0.15;
+const MAX_WORKING_COPY_COMPOSER_RATIO: f64 = 0.75;
+
+static NEXT_LAYOUT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_layout_store_schema_version() -> u32 {
+    LAYOUT_STORE_SCHEMA_VERSION
+}
+
+/// 布局持久化文件根结构（条目按 `serde_json::Value` 存储，单仓损坏绝不连带破坏其余合法仓）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LayoutStoreFile {
+    #[serde(default = "default_layout_store_schema_version")]
+    version: u32,
+    #[serde(default)]
+    entries: HashMap<String, serde_json::Value>,
+    /// 按存储键记录已落盘的最高单调写入序号（用于拦截乱序晚到的旧保存请求）
+    #[serde(default)]
+    write_sequences: HashMap<String, u64>,
+}
+
+fn shared_layout_store_lock() -> &'static StdMutex<()> {
+    static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+fn normalize_path_lexical_and_canonical(path: &std::path::Path) -> Result<PathBuf, ipc::AppError> {
+    if path.as_os_str().is_empty() {
+        return Err(ipc::AppError::invalid_input("应用数据目录路径不能为空"));
+    }
+    if !path.is_absolute() {
+        return Err(ipc::AppError::invalid_input(format!(
+            "应用数据目录必须为绝对路径: '{}'",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(ipc::AppError::invalid_input(format!(
+                "应用数据目录不允许包含上级目录穿越段 '..': '{}'",
+                path.display()
+            )));
+        }
+    }
+
+    // 沿最近已存在的祖先目录执行规范化并拼接未创建后缀，防止符号链接绕过 Git 仓库边界检查
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(ipc::AppError::io_error(format!(
+                "应用数据目录根路径不可访问: '{}'",
+                path.display()
+            )));
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(ipc::AppError::io_error(format!(
+                "应用数据目录缺少可规范化的祖先目录: '{}'",
+                path.display()
+            )));
+        };
+        existing = parent.to_path_buf();
+    }
+
+    let mut canonical = std::fs::canonicalize(&existing).map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "规范化应用数据目录 '{}' 失败: {err}",
+            existing.display()
+        ))
+    })?;
+    for part in suffix.into_iter().rev() {
+        canonical.push(part);
+    }
+    Ok(canonical)
+}
+
+fn is_bare_git_repo_dir(dir: &std::path::Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+fn path_is_within_or_equal(candidate: &std::path::Path, base: &std::path::Path) -> bool {
+    candidate == base || candidate.starts_with(base)
+}
+
+/// 校验并规范化布局持久化使用的应用数据目录：
+/// - 必须为不含 `..` 的绝对路径；
+/// - 绝不能位于任何磁盘 Git 仓库工作区、`.git` 管理目录或裸仓库内部；
+/// - 绝不能位于 `RepoManager` 中任何已知打开仓库的工作区、`git_dir` 或 `common_dir` 内。
+pub fn validate_layout_app_data_dir(
+    app_data_dir: &std::path::Path,
+) -> Result<PathBuf, ipc::AppError> {
+    let canonical = normalize_path_lexical_and_canonical(app_data_dir)?;
+
+    for comp in canonical.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "拒绝在 .git 管理目录内读写布局文件: '{}'",
+                    canonical.display()
+                )));
+            }
+        }
+    }
+
+    for ancestor in canonical.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() || is_bare_git_repo_dir(ancestor) {
+            return Err(ipc::AppError::invalid_input(format!(
+                "拒绝在 Git 仓库工作区或元数据目录内读写布局文件: '{}'",
+                canonical.display()
+            )));
+        }
+    }
+
+    let manager = crate::repo_manager::RepoManager::shared();
+    for open_id in manager.list_open_repo_ids() {
+        if let Ok(handle) = manager.get_handle(&open_id) {
+            if path_is_within_or_equal(&canonical, handle.worktree_root())
+                || path_is_within_or_equal(&canonical, handle.git_dir())
+                || path_is_within_or_equal(&canonical, handle.common_dir())
+            {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "拒绝在已打开 Git 仓库 '{}' 目录内读写布局文件: '{}'",
+                    open_id,
+                    canonical.display()
+                )));
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// 直接从可信 Tauri `AppHandle` 解析并校验应用数据目录（失败直接返回错误，绝不回退环境变量或临时目录）
+fn resolve_trusted_app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, ipc::AppError> {
+    let resolved = app.path().app_data_dir().map_err(|err| {
+        ipc::AppError::io_error(format!("无法从 Tauri 运行时解析可信应用数据目录: {err}"))
+    })?;
+    validate_layout_app_data_dir(&resolved)
+}
+
+fn normalize_layout_repo_id(repo_id: Option<&str>) -> Option<String> {
+    repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn layout_storage_key(window_kind: ipc::WindowKind, repo_id: Option<&str>) -> String {
+    let kind_prefix = match window_kind {
+        ipc::WindowKind::Main => "main",
+        ipc::WindowKind::Bookmarks => "bookmarks",
+    };
+    match normalize_layout_repo_id(repo_id) {
+        Some(id) => format!("{kind_prefix}::repo:{id}"),
+        None => format!("{kind_prefix}::__global__"),
+    }
+}
+
+fn default_layout_for(
+    repo_id: Option<String>,
+    window_kind: ipc::WindowKind,
+) -> ipc::LayoutSnapshot {
+    let mut fallback = ipc::LayoutSnapshot::default_main();
+    fallback.repo_id = normalize_layout_repo_id(repo_id.as_deref());
+    fallback.window_kind = window_kind;
+    fallback
+}
+
+/// 严格校验待落盘的布局快照，阻断非有限/越界/非法比例与非法写入序号写入磁盘
+pub fn validate_layout_snapshot_for_save(
+    layout: &ipc::LayoutSnapshot,
+) -> Result<(), ipc::AppError> {
+    if layout.version == 0 {
+        return Err(ipc::AppError::invalid_input(
+            "Layout snapshot version must be greater than 0",
+        ));
+    }
+    if layout.write_sequence == Some(0) {
+        return Err(ipc::AppError::invalid_input(
+            "Layout writeSequence must be greater than 0 when specified",
+        ));
+    }
+    if !layout.has_valid_column_ratios() {
+        return Err(ipc::AppError::invalid_input(
+            "Layout column ratios must be finite positive numbers summing to 1.0",
+        ));
+    }
+    if layout.width < ipc::MIN_WINDOW_WIDTH {
+        return Err(ipc::AppError::invalid_input(format!(
+            "Layout window width ({}) must be >= {}",
+            layout.width,
+            ipc::MIN_WINDOW_WIDTH
+        )));
+    }
+    if layout.height == 0 {
+        return Err(ipc::AppError::invalid_input(
+            "Layout window height must be greater than 0",
+        ));
+    }
+    if !layout.working_copy_composer_ratio.is_finite()
+        || layout.working_copy_composer_ratio < MIN_WORKING_COPY_COMPOSER_RATIO
+        || layout.working_copy_composer_ratio > MAX_WORKING_COPY_COMPOSER_RATIO
+    {
+        return Err(ipc::AppError::invalid_input(format!(
+            "Layout workingCopyComposerRatio ({}) must be finite and within [{MIN_WORKING_COPY_COMPOSER_RATIO}, {MAX_WORKING_COPY_COMPOSER_RATIO}]",
+            layout.working_copy_composer_ratio
+        )));
+    }
+    if layout.sidebar_width < ipc::MIN_SIDEBAR_WIDTH {
+        return Err(ipc::AppError::invalid_input(format!(
+            "Layout sidebarWidth ({}) must be >= {}",
+            layout.sidebar_width,
+            ipc::MIN_SIDEBAR_WIDTH
+        )));
+    }
+    if layout.right_panel_width < ipc::MIN_RIGHT_PANEL_WIDTH {
+        return Err(ipc::AppError::invalid_input(format!(
+            "Layout rightPanelWidth ({}) must be >= {}",
+            layout.right_panel_width,
+            ipc::MIN_RIGHT_PANEL_WIDTH
+        )));
+    }
+    Ok(())
+}
+
+/// 校验布局快照自带的归属字段（`repo_id` 与 `window_kind`）与目标存储键是否严格一致
+pub fn validate_layout_ownership(
+    layout: &ipc::LayoutSnapshot,
+    expected_repo_id: Option<&str>,
+    expected_window_kind: ipc::WindowKind,
+) -> Result<(), ipc::AppError> {
+    let expected_repo = normalize_layout_repo_id(expected_repo_id);
+    let actual_repo = normalize_layout_repo_id(layout.repo_id.as_deref());
+    if actual_repo != expected_repo || layout.window_kind != expected_window_kind {
+        return Err(ipc::AppError::invalid_input(format!(
+            "布局快照归属不匹配：期望 (repoId={expected_repo:?}, windowKind={expected_window_kind:?})，实际 (repoId={actual_repo:?}, windowKind={:?})",
+            layout.window_kind
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "layout_ownership_mismatch",
+            "expectedRepoId": expected_repo,
+            "actualRepoId": actual_repo,
+            "expectedWindowKind": expected_window_kind,
+            "actualWindowKind": layout.window_kind,
+        })));
+    }
+    Ok(())
+}
+
+/// 对读取出的布局快照执行归属校验与边界安全清洗：
+/// - 必须先验证快照内 `repo_id` 与 `window_kind` 与目标键一致，不匹配时直接拒绝采用并回退默认布局，绝不静默改写归属；
+/// - 发现越界或非有限值时仅回退当前条目为默认布局。
+pub fn sanitize_loaded_layout(
+    layout: ipc::LayoutSnapshot,
+    repo_id: Option<String>,
+    window_kind: ipc::WindowKind,
+) -> ipc::LayoutSnapshot {
+    let normalized_repo_id = normalize_layout_repo_id(repo_id.as_deref());
+    if validate_layout_ownership(&layout, normalized_repo_id.as_deref(), window_kind).is_err() {
+        return default_layout_for(normalized_repo_id, window_kind);
+    }
+    if validate_layout_snapshot_for_save(&layout).is_ok() {
+        let mut sanitized = layout;
+        sanitized.repo_id = normalized_repo_id;
+        sanitized.window_kind = window_kind;
+        sanitized
+    } else {
+        default_layout_for(normalized_repo_id, window_kind)
+    }
+}
+
+enum ReadLayoutStoreOutcome {
+    Loaded(LayoutStoreFile),
+    NotFound,
+    CorruptJson,
+}
+
+/// 读取布局存储文件：仅 `ErrorKind::NotFound` 视为空存储，其他 I/O 错误必须保留原文件并直接返回错误
+fn read_layout_store_file(
+    store_path: &std::path::Path,
+) -> Result<ReadLayoutStoreOutcome, ipc::AppError> {
+    let bytes = match std::fs::read(store_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadLayoutStoreOutcome::NotFound);
+        }
+        Err(err) => {
+            return Err(ipc::AppError::io_error(format!(
+                "读取布局存储文件 '{}' 失败（已保留原文件）: {err}",
+                store_path.display()
+            )));
+        }
+    };
+
+    match serde_json::from_slice::<LayoutStoreFile>(&bytes) {
+        Ok(store) => Ok(ReadLayoutStoreOutcome::Loaded(store)),
+        Err(_) => Ok(ReadLayoutStoreOutcome::CorruptJson),
+    }
+}
+
+/// 临时文件独占清理守卫：仅在本次调用成功 `create_new` 后才负责清理
+struct OwnedTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedTempFileGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn atomic_write_layout_store(
+    target_path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), ipc::AppError> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| ipc::AppError::io_error("布局存储路径缺少父目录"))?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "创建布局应用数据目录 '{}' 失败: {err}",
+            parent.display()
+        ))
+    })?;
+
+    let seq = NEXT_LAYOUT_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".layout-store.{pid}.{seq}.{nonce}.tmp"));
+
+    // create_new 失败时绝不删除同名目标路径，仅在创建成功后激活临时文件清理守卫
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            ipc::AppError::io_error(format!(
+                "创建布局临时文件 '{}' 失败: {err}",
+                tmp_path.display()
+            ))
+        })?;
+    let mut tmp_guard = OwnedTempFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    file.write_all(bytes).map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "写入布局临时文件 '{}' 失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.flush().map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "刷新布局临时文件 '{}' 失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "同步布局临时文件 '{}' 至磁盘失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(file);
+
+    // 严禁先删除旧目标文件；直接调用平台原生原子替换（POSIX rename / Windows MoveFileExW）
+    crate::platform::atomic_replace_file(&tmp_path, target_path).map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "原子替换布局存储文件 '{}' 失败（原文件已保留）: {err}",
+            target_path.display()
+        ))
+    })?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// 在指定应用数据目录内按 `(window_kind, repo_id)` 独立原子持久化布局快照（严禁写入任何 Git 仓库目录；校验单调写入序号防旧覆新）
+pub fn layout_save_in_dir(
+    app_data_dir: &std::path::Path,
+    mut layout: ipc::LayoutSnapshot,
+) -> Result<(), ipc::AppError> {
+    let validated_dir = validate_layout_app_data_dir(app_data_dir)?;
+    layout.repo_id = normalize_layout_repo_id(layout.repo_id.as_deref());
+    validate_layout_snapshot_for_save(&layout)?;
+
+    let storage_key = layout_storage_key(layout.window_kind, layout.repo_id.as_deref());
+    let layout_value = serde_json::to_value(&layout).map_err(|err| {
+        ipc::AppError::serialization_error(format!("Failed to serialize layout snapshot: {err}"))
+    })?;
+
+    let _guard = lock_mutex(shared_layout_store_lock());
+    let store_path = validated_dir.join(LAYOUT_STORE_FILE_NAME);
+    let mut store = match read_layout_store_file(&store_path)? {
+        ReadLayoutStoreOutcome::Loaded(existing) => existing,
+        ReadLayoutStoreOutcome::NotFound | ReadLayoutStoreOutcome::CorruptJson => LayoutStoreFile {
+            version: LAYOUT_STORE_SCHEMA_VERSION,
+            entries: HashMap::new(),
+            write_sequences: HashMap::new(),
+        },
+    };
+
+    // 单调写入序号校验：仅允许更新严格更大的序号或新条目，防止旧保存覆盖新保存
+    let embedded_seq = store
+        .entries
+        .get(&storage_key)
+        .and_then(|val| val.get("writeSequence"))
+        .and_then(serde_json::Value::as_u64);
+    let existing_seq = match (
+        store.write_sequences.get(&storage_key).copied(),
+        embedded_seq,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    match (existing_seq, layout.write_sequence) {
+        (Some(existing), Some(incoming)) if incoming <= existing => {
+            return Err(ipc::AppError::stale_state(
+                format!(
+                    "拒绝落盘过期布局快照：键 '{storage_key}' 当前持久化序号为 {existing}，收到序号 {incoming}"
+                ),
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "stale_write_sequence",
+                "storageKey": storage_key,
+                "existingWriteSequence": existing,
+                "incomingWriteSequence": incoming,
+            })));
+        }
+        (Some(existing), None) => {
+            return Err(ipc::AppError::stale_state(
+                format!(
+                    "拒绝无序号旧写入覆盖已启用写入序号的布局条目：键 '{storage_key}' 当前序号为 {existing}"
+                ),
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "stale_write_sequence",
+                "storageKey": storage_key,
+                "existingWriteSequence": existing,
+                "incomingWriteSequence": serde_json::Value::Null,
+            })));
+        }
+        (_, Some(incoming)) => {
+            store.write_sequences.insert(storage_key.clone(), incoming);
+        }
+        (None, None) => {}
+    }
+
+    store.version = LAYOUT_STORE_SCHEMA_VERSION;
+    store.entries.insert(storage_key, layout_value);
+
+    let serialized = serde_json::to_vec_pretty(&store).map_err(|err| {
+        ipc::AppError::serialization_error(format!("Failed to serialize layout store JSON: {err}"))
+    })?;
+    atomic_write_layout_store(&store_path, &serialized)
+}
+
+/// 从指定应用数据目录加载 `(window_kind, repo_id)` 对应的布局快照；
+/// 仅 `NotFound` 或损坏 JSON 时回退默认布局，其他 I/O 错误直接报错；
+/// 单个条目归属不匹配、格式损坏或数值越界时拒绝采用并仅回退当前条目，绝不静默改写归属。
+pub fn layout_load_in_dir(
+    app_data_dir: &std::path::Path,
+    repo_id: Option<String>,
+    window_kind: ipc::WindowKind,
+) -> Result<ipc::LayoutSnapshot, ipc::AppError> {
+    let validated_dir = validate_layout_app_data_dir(app_data_dir)?;
+    let normalized_repo_id = normalize_layout_repo_id(repo_id.as_deref());
+    let storage_key = layout_storage_key(window_kind, normalized_repo_id.as_deref());
+
+    let _guard = lock_mutex(shared_layout_store_lock());
+    let store_path = validated_dir.join(LAYOUT_STORE_FILE_NAME);
+    let store = match read_layout_store_file(&store_path)? {
+        ReadLayoutStoreOutcome::Loaded(existing) => existing,
+        ReadLayoutStoreOutcome::NotFound | ReadLayoutStoreOutcome::CorruptJson => {
+            return Ok(default_layout_for(normalized_repo_id, window_kind));
+        }
+    };
+
+    let Some(raw_entry) = store.entries.get(&storage_key) else {
+        return Ok(default_layout_for(normalized_repo_id, window_kind));
+    };
+
+    match serde_json::from_value::<ipc::LayoutSnapshot>(raw_entry.clone()) {
+        Ok(mut parsed) => {
+            if validate_layout_ownership(&parsed, normalized_repo_id.as_deref(), window_kind)
+                .is_err()
+            {
+                return Ok(default_layout_for(normalized_repo_id, window_kind));
+            }
+            if parsed.write_sequence.is_none() {
+                if let Some(seq) = store.write_sequences.get(&storage_key).copied() {
+                    if seq > 0 {
+                        parsed.write_sequence = Some(seq);
+                    }
+                }
+            }
+            Ok(sanitize_loaded_layout(
+                parsed,
+                normalized_repo_id,
+                window_kind,
+            ))
+        }
+        Err(_) => Ok(default_layout_for(normalized_repo_id, window_kind)),
+    }
+}
+
 /// 提前取消与已结束请求 ID 有界记忆表容量上限（FIFO 淘汰，严防长时间运行内存泄漏）
 const MAX_BOUNDED_CANCEL_RECORD_IDS: usize = 512;
 
@@ -1235,25 +1765,26 @@ pub mod commands {
         crate::cancel_ai_generation_with_status(&request_id).map(|_| ())
     }
 
-    /// 持久化窗口及分栏布局快照（10P 占位桩）
+    /// 持久化窗口及分栏布局快照到可信应用数据目录（直接由 `AppHandle` 解析，失败直接返回错误）
     #[tauri::command]
-    pub fn layout_save(layout: LayoutSnapshot) -> Result<(), AppError> {
-        let _ = layout;
-        Err(AppError::not_implemented("layout_save", "10F.1"))
+    pub fn layout_save(app: tauri::AppHandle, layout: LayoutSnapshot) -> Result<(), AppError> {
+        let app_data_dir = crate::resolve_trusted_app_data_dir(&app)?;
+        crate::layout_save_in_dir(&app_data_dir, layout)
     }
 
-    /// 读取窗口或仓库级持久化布局快照（10P 占位桩）
+    /// 从可信应用数据目录读取窗口或仓库级持久化布局快照（目录解析或 I/O 失败直接报错；条目缺失、损坏、归属错配或越界时回退默认布局）
     #[tauri::command]
     pub fn layout_load(
+        app: tauri::AppHandle,
         repo_id: Option<String>,
         window_kind: WindowKind,
     ) -> Result<LayoutSnapshot, AppError> {
-        let _ = (repo_id, window_kind);
-        Err(AppError::not_implemented("layout_load", "10F.1"))
+        let app_data_dir = crate::resolve_trusted_app_data_dir(&app)?;
+        crate::layout_load_in_dir(&app_data_dir, repo_id, window_kind)
     }
 
-    /// 分发系统菜单、全局快捷键与 10E 生产动作指令（P0-03 / P0-04 / P0-06）：
-    /// - 真实路由 10E 已交付动作、`operation.cancel:<operationId>`、`ai.config.sync:<json>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
+    /// 分发系统菜单、全局快捷键与 10E/10F 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05）：
+    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.config.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
     /// - 未交付波次动作（如 `view.history` / `remote.fetch` / `branch.new`）与未知动作继续返回 `NotImplemented`。
     #[tauri::command]
     pub async fn action_dispatch(
@@ -1282,7 +1813,74 @@ pub mod commands {
             return Ok(());
         }
 
-        // 2. AI 运行时配置同步路径：`ai.config.sync:<json>`（绝不允许静默回退默认第三方端点）
+        // 1.5 仓库进行中状态机退出路径：`operation.exit:<continue|skip|abort>:<operationId>[:<expectedStateVersion>:<expectedIndexVersion>]`
+        if let Some(raw_exit_spec) = trimmed.strip_prefix("operation.exit:") {
+            let parts: Vec<&str> = raw_exit_spec.split(':').collect();
+            if parts.len() != 2 && parts.len() != 4 {
+                return Err(AppError::invalid_input(
+                    "operation.exit 格式非法，应为 operation.exit:<continue|skip|abort>:<operationId>[:<expectedStateVersion>:<expectedIndexVersion>]",
+                ));
+            }
+            let exit_action = match parts[0].trim() {
+                "continue" => git::state::OperationExitAction::Continue,
+                "skip" => git::state::OperationExitAction::Skip,
+                "abort" => git::state::OperationExitAction::Abort,
+                other => {
+                    return Err(AppError::invalid_input(format!(
+                        "不支持的 operation.exit 动作类型: '{other}'"
+                    )));
+                }
+            };
+            let op_id = parts[1].trim();
+            if op_id.is_empty() {
+                return Err(AppError::invalid_input(
+                    "operation.exit 需要非空的 operationId",
+                ));
+            }
+            let (expected_state, expected_index) = if parts.len() == 4 {
+                let sv = parts[2].trim().parse::<u64>().map_err(|_| {
+                    AppError::invalid_input(
+                        "operation.exit 的 expectedStateVersion 必须为无符号整数",
+                    )
+                })?;
+                let iv = parts[3].trim().parse::<u64>().map_err(|_| {
+                    AppError::invalid_input(
+                        "operation.exit 的 expectedIndexVersion 必须为无符号整数",
+                    )
+                })?;
+                (Some(sv), Some(iv))
+            } else {
+                (None, None)
+            };
+            let target_repo = normalized_repo_id
+                .ok_or_else(|| AppError::invalid_input("operation.exit 需要非空的活跃 repoId"))?;
+            let handle = crate::repo_manager::RepoManager::shared().get_handle(&target_repo)?;
+            let (cancel_token, registered) =
+                crate::register_active_operation_token(op_id, &target_repo)?;
+            let _op_guard = ActiveOperationGuard {
+                operation_id: op_id.to_string(),
+                registered,
+            };
+            let exit_req = git::cli_writer::OperationExitRequest::new(exit_action, op_id)
+                .with_expected_versions(expected_state, expected_index);
+            let _ = git::cli_writer::execute_operation_exit(&handle, exit_req, Some(&cancel_token))
+                .await?;
+            return Ok(());
+        }
+
+        // 2. 图片预览句柄显式释放路径：`media.release:<previewHandle>`
+        if let Some(raw_handle) = trimmed.strip_prefix("media.release:") {
+            let preview_handle = raw_handle.trim();
+            if preview_handle.is_empty() {
+                return Err(AppError::invalid_input(
+                    "media.release requires a non-empty previewHandle suffix",
+                ));
+            }
+            let _ = crate::git::reader::release_image_preview_handle(preview_handle);
+            return Ok(());
+        }
+
+        // 3. AI 运行时配置同步路径：`ai.config.sync:<json>`（绝不允许静默回退默认第三方端点）
         if let Some(raw_json) = trimmed.strip_prefix("ai.config.sync:") {
             let payload_str = raw_json.trim();
             if payload_str.is_empty() {
@@ -1376,12 +1974,16 @@ pub mod commands {
                         .open_repo(std::path::Path::new(&repo_path))
                         .await?;
                 } else {
-                    crate::emit_action_dispatch_event("file.open_repo", None);
+                    crate::emit_action_dispatch_event("file.open_repo", None)?;
                 }
                 Ok(())
             }
-            "view.working_copy" | "app.about" | "app.settings" | "help.documentation" => {
-                crate::emit_action_dispatch_event(trimmed, normalized_repo_id);
+            "view.working_copy"
+            | "view.toggle_sidebar"
+            | "app.about"
+            | "app.settings"
+            | "help.documentation" => {
+                crate::emit_action_dispatch_event(trimmed, normalized_repo_id)?;
                 Ok(())
             }
             "view.diff_unified"
@@ -1400,7 +2002,7 @@ pub mod commands {
                     ))
                 })?;
                 let _ = crate::repo_manager::RepoManager::shared().get_handle(&target_repo)?;
-                crate::emit_action_dispatch_event(trimmed, Some(target_repo));
+                crate::emit_action_dispatch_event(trimmed, Some(target_repo))?;
                 Ok(())
             }
             other => Err(AppError::not_implemented(other, "unscheduled")),
@@ -1455,8 +2057,995 @@ pub use commands::{
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 pub use watcher::RepoWatcherRegistry;
 
-/// Tauri 动作路由事件名（后端通过 `action_dispatch` 通知前端窗口执行已交付动作，不含 `.`）
+/// 受限二进制图片预览协议名称（不新增 IPC 命令）
+pub const TURRET_PREVIEW_SCHEME: &str = "turret-preview";
+
+/// `turret-preview` 受限预览协议解析响应结构（供 Tauri 协议处理器与非 GUI 集成测试共用）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewProtocolResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+fn is_trusted_preview_origin(origin: &str) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    matches!(
+        trimmed,
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "http://localhost:1420"
+            | "http://127.0.0.1:1420"
+    )
+}
+
+fn decode_hex_nibble_byte(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_strict(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("查询参数包含截断的百分号编码".to_string());
+            }
+            let hi = decode_hex_nibble_byte(bytes[i + 1])
+                .ok_or_else(|| "查询参数百分号编码包含非法十六进制字符".to_string())?;
+            let lo = decode_hex_nibble_byte(bytes[i + 2])
+                .ok_or_else(|| "查询参数百分号编码包含非法十六进制字符".to_string())?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err("查询参数不允许包含 NUL 字节".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("查询参数不允许包含 NUL 字节".to_string());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "查询参数解码后不是有效 UTF-8 文本".to_string())
+}
+
+fn extract_preview_query(uri: &str) -> Result<&str, String> {
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let (before_query, query) = without_fragment
+        .split_once('?')
+        .ok_or_else(|| "预览请求缺少必填查询参数".to_string())?;
+
+    let path = if let Some((scheme, rest)) = before_query.split_once("://") {
+        let (authority, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if scheme.eq_ignore_ascii_case(TURRET_PREVIEW_SCHEME) {
+            if !authority.is_empty()
+                && !authority.eq_ignore_ascii_case("localhost")
+                && !authority.eq_ignore_ascii_case("turret-preview.localhost")
+            {
+                return Err(format!("不支持的预览协议主机: '{authority}'"));
+            }
+        } else if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && authority.eq_ignore_ascii_case("turret-preview.localhost")
+        {
+            // Windows WebView2 映射的本地自定义协议主机
+        } else {
+            return Err(format!(
+                "不支持的预览请求协议或来源: '{scheme}://{authority}'"
+            ));
+        }
+        path_part
+    } else if before_query.starts_with('/') {
+        before_query
+    } else {
+        return Err("非法预览请求 URI 格式".to_string());
+    };
+
+    if path != "/image" {
+        return Err(format!("不支持的预览路径（仅允许 /image）: '{path}'"));
+    }
+    Ok(query)
+}
+
+fn parse_preview_diff_basis(raw: &str) -> Result<ipc::DiffBasis, String> {
+    match raw {
+        "Unstaged" => Ok(ipc::DiffBasis::Unstaged),
+        "Staged" => Ok(ipc::DiffBasis::Staged),
+        "Commit" => Ok(ipc::DiffBasis::Commit),
+        other => Err(format!("非法的 diff basis 参数: '{other}'")),
+    }
+}
+
+fn build_preview_error_response(
+    status: u16,
+    message: &str,
+    trusted_origin: Option<&str>,
+) -> PreviewProtocolResponse {
+    let mut headers = vec![
+        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+        ("Cache-Control".to_string(), "no-store".to_string()),
+        (
+            "Content-Security-Policy".to_string(),
+            "default-src 'none'; sandbox".to_string(),
+        ),
+    ];
+    if let Some(origin) = trusted_origin {
+        headers.push((
+            "Access-Control-Allow-Origin".to_string(),
+            origin.to_string(),
+        ));
+        headers.push(("Vary".to_string(), "Origin".to_string()));
+    }
+    PreviewProtocolResponse {
+        status,
+        content_type: "text/plain; charset=utf-8".to_string(),
+        headers,
+        body: ipc::sanitize_diagnostic(message).into_bytes(),
+    }
+}
+
+/// 解析并响应 `turret-preview` 受限二进制预览协议请求（校验 Origin、方法、路径、查询参数、repoId、basis、版本、侧别、指纹与句柄身份）
+pub fn resolve_turret_preview_uri(
+    method: &str,
+    uri: &str,
+    origin: Option<&str>,
+) -> PreviewProtocolResponse {
+    let trusted_origin = match origin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_origin) => {
+            if is_trusted_preview_origin(raw_origin) {
+                Some(raw_origin)
+            } else {
+                return build_preview_error_response(403, "拒绝来自不受信任源的图片预览访问", None);
+            }
+        }
+        None => None,
+    };
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let Some(origin_val) = trusted_origin else {
+            return build_preview_error_response(403, "预检请求缺少受信任 Origin 头", None);
+        };
+        return PreviewProtocolResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            headers: vec![
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                (
+                    "Access-Control-Allow-Origin".to_string(),
+                    origin_val.to_string(),
+                ),
+                (
+                    "Access-Control-Allow-Methods".to_string(),
+                    "GET, OPTIONS".to_string(),
+                ),
+                ("Vary".to_string(), "Origin".to_string()),
+            ],
+            body: Vec::new(),
+        };
+    }
+
+    if !method.eq_ignore_ascii_case("GET") {
+        return build_preview_error_response(
+            400,
+            "turret-preview 协议仅允许 GET 请求",
+            trusted_origin,
+        );
+    }
+
+    let query = match extract_preview_query(uri) {
+        Ok(parsed) => parsed,
+        Err(err) => return build_preview_error_response(400, &err, trusted_origin),
+    };
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            return build_preview_error_response(
+                400,
+                "查询参数格式非法（缺少 '=' 分隔符）",
+                trusted_origin,
+            );
+        };
+        let key = match percent_decode_strict(raw_k) {
+            Ok(k) if !k.is_empty() => k,
+            Ok(_) => {
+                return build_preview_error_response(400, "查询参数键名不能为空", trusted_origin)
+            }
+            Err(err) => return build_preview_error_response(400, &err, trusted_origin),
+        };
+        let value = match percent_decode_strict(raw_v) {
+            Ok(v) => v,
+            Err(err) => return build_preview_error_response(400, &err, trusted_origin),
+        };
+        if params.insert(key, value).is_some() {
+            return build_preview_error_response(
+                400,
+                "查询参数包含重复键名，已拒绝",
+                trusted_origin,
+            );
+        }
+    }
+
+    let require_param = |name: &str| -> Result<String, PreviewProtocolResponse> {
+        params
+            .get(name)
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                build_preview_error_response(
+                    400,
+                    &format!("预览请求缺少必填查询参数 '{name}'"),
+                    trusted_origin,
+                )
+            })
+    };
+
+    let handle = match require_param("handle") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let repo_id = match require_param("repoId") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let basis_raw = match require_param("basis") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let basis = match parse_preview_diff_basis(&basis_raw) {
+        Ok(v) => v,
+        Err(err) => return build_preview_error_response(400, &err, trusted_origin),
+    };
+    let state_version_raw = match require_param("stateVersion") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let state_version = match state_version_raw.parse::<u64>() {
+        Ok(v) if v > 0 => v,
+        _ => {
+            return build_preview_error_response(
+                400,
+                "查询参数 stateVersion 必须为正整数",
+                trusted_origin,
+            )
+        }
+    };
+    let index_version_raw = match require_param("indexVersion") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let index_version = match index_version_raw.parse::<u64>() {
+        Ok(v) if v > 0 => v,
+        _ => {
+            return build_preview_error_response(
+                400,
+                "查询参数 indexVersion 必须为正整数",
+                trusted_origin,
+            )
+        }
+    };
+    let side = match require_param("side") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let fingerprint = match require_param("fingerprint") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match crate::git::reader::resolve_image_preview_handle_strict(
+        &handle,
+        &repo_id,
+        basis,
+        state_version,
+        index_version,
+        &side,
+        &fingerprint,
+    ) {
+        Ok(payload) => {
+            let mut headers = vec![
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                (
+                    "Content-Security-Policy".to_string(),
+                    "default-src 'none'; sandbox".to_string(),
+                ),
+            ];
+            if let Some(origin_val) = trusted_origin {
+                headers.push((
+                    "Access-Control-Allow-Origin".to_string(),
+                    origin_val.to_string(),
+                ));
+                headers.push(("Vary".to_string(), "Origin".to_string()));
+            }
+            PreviewProtocolResponse {
+                status: 200,
+                content_type: payload.mime_type,
+                headers,
+                body: payload.bytes,
+            }
+        }
+        Err(err) => {
+            let reason = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str);
+            let status = match reason {
+                Some("invalid_preview_params") => 400,
+                Some("preview_forbidden_mismatch") | Some("preview_size_exceeded") => 403,
+                Some("preview_not_found_or_expired") | Some("preview_version_mismatch") => 404,
+                _ => match err.code {
+                    ipc::AppErrorCode::InvalidInput => 400,
+                    ipc::AppErrorCode::StaleState => 404,
+                    _ => 403,
+                },
+            };
+            build_preview_error_response(status, &err.message, trusted_origin)
+        }
+    }
+}
+
+fn handle_turret_preview_protocol_request(
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let method = request.method().as_str();
+    let uri = request.uri().to_string();
+    let origin = request
+        .headers()
+        .get(tauri::http::header::ORIGIN)
+        .and_then(|val| val.to_str().ok());
+    let resolved = resolve_turret_preview_uri(method, &uri, origin);
+
+    let mut builder = tauri::http::Response::builder()
+        .status(resolved.status)
+        .header(
+            tauri::http::header::CONTENT_TYPE,
+            resolved.content_type.as_str(),
+        );
+    for (name, value) in &resolved.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder.body(resolved.body).unwrap_or_else(|_| {
+        let mut fallback = tauri::http::Response::new(Vec::new());
+        *fallback.status_mut() = tauri::http::StatusCode::INTERNAL_SERVER_ERROR;
+        fallback
+    })
+}
+
+/// 原生菜单条目类型（严格区分系统原生编辑/窗口预设项、自定义动作项、可勾选动作项、分隔线与嵌套子菜单）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeMenuEntryKind {
+    Action,
+    CheckableAction { default_checked: bool },
+    PredefinedUndo,
+    PredefinedRedo,
+    PredefinedCut,
+    PredefinedCopy,
+    PredefinedPaste,
+    PredefinedSelectAll,
+    PredefinedMinimize,
+    PredefinedCloseWindow,
+    PredefinedQuit,
+    Separator,
+    Submenu(NativeMenuGroup),
+}
+
+/// 原生菜单单项定义（与 `tests/fixtures/contracts/actions-expected.json` 43 项动作目录同源）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuEntry {
+    pub id: Option<String>,
+    pub title: String,
+    pub enabled: bool,
+    pub accelerator: Option<String>,
+    pub kind: NativeMenuEntryKind,
+}
+
+/// 原生子菜单分组定义
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuGroup {
+    pub title: String,
+    pub entries: Vec<NativeMenuEntry>,
+}
+
+/// 跨平台原生菜单完整规范（按运行时 `PlatformTarget` 区分 macOS / Windows 菜单树，零平台 `#[cfg]` 分支）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuSpec {
+    pub target: crate::platform::PlatformTarget,
+    pub groups: Vec<NativeMenuGroup>,
+}
+
+impl NativeMenuSpec {
+    /// 递归收集菜单规范中的全部动作 ID（保持顺序，供双端菜单契约测试校验）
+    pub fn collect_action_ids(&self) -> Vec<String> {
+        fn collect_group(group: &NativeMenuGroup, out: &mut Vec<String>) {
+            for entry in &group.entries {
+                if let Some(ref id) = entry.id {
+                    out.push(id.clone());
+                }
+                if let NativeMenuEntryKind::Submenu(ref sub) = entry.kind {
+                    collect_group(sub, out);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for group in &self.groups {
+            collect_group(group, &mut ids);
+        }
+        ids
+    }
+}
+
+fn menu_action_item(
+    id: &str,
+    title: &str,
+    enabled: bool,
+    accelerator: Option<&str>,
+) -> NativeMenuEntry {
+    NativeMenuEntry {
+        id: Some(id.to_string()),
+        title: title.to_string(),
+        enabled,
+        accelerator: accelerator.map(ToString::to_string),
+        kind: NativeMenuEntryKind::Action,
+    }
+}
+
+fn menu_check_item(
+    id: &str,
+    title: &str,
+    enabled: bool,
+    default_checked: bool,
+    accelerator: Option<&str>,
+) -> NativeMenuEntry {
+    NativeMenuEntry {
+        id: Some(id.to_string()),
+        title: title.to_string(),
+        enabled,
+        accelerator: accelerator.map(ToString::to_string),
+        kind: NativeMenuEntryKind::CheckableAction { default_checked },
+    }
+}
+
+fn menu_predefined_item(
+    id: &str,
+    title: &str,
+    accelerator: Option<&str>,
+    kind: NativeMenuEntryKind,
+) -> NativeMenuEntry {
+    NativeMenuEntry {
+        id: Some(id.to_string()),
+        title: title.to_string(),
+        enabled: true,
+        accelerator: accelerator.map(ToString::to_string),
+        kind,
+    }
+}
+
+fn menu_separator() -> NativeMenuEntry {
+    NativeMenuEntry {
+        id: None,
+        title: String::new(),
+        enabled: true,
+        accelerator: None,
+        kind: NativeMenuEntryKind::Separator,
+    }
+}
+
+/// 按目标桌面平台构建完整原生菜单树（严格覆盖 `actions-expected.json` 全部 43 项动作；未交付波次项置灰禁用）
+pub fn build_native_menu_spec(target: crate::platform::PlatformTarget) -> NativeMenuSpec {
+    let is_mac = matches!(target, crate::platform::PlatformTarget::MacOs);
+    let mut groups = Vec::with_capacity(9);
+
+    if is_mac {
+        groups.push(NativeMenuGroup {
+            title: "Turret".to_string(),
+            entries: vec![
+                menu_action_item("app.about", "About Turret", true, None),
+                menu_separator(),
+                menu_action_item("app.settings", "Settings...", true, Some("Cmd+Comma")),
+                menu_separator(),
+                menu_predefined_item(
+                    "app.quit",
+                    "Quit Turret",
+                    Some("Cmd+Q"),
+                    NativeMenuEntryKind::PredefinedQuit,
+                ),
+            ],
+        });
+    }
+
+    let mut file_entries = vec![
+        menu_action_item(
+            "repo.open_quickly",
+            "Open Quickly...",
+            false,
+            Some(if is_mac { "Cmd+Shift+O" } else { "Ctrl+O" }),
+        ),
+        menu_action_item(
+            "file.open_repo",
+            "Open Repository...",
+            true,
+            Some(if is_mac { "Cmd+O" } else { "Ctrl+Shift+O" }),
+        ),
+        menu_action_item(
+            "file.clone_repo",
+            "Clone Repository...",
+            false,
+            Some(if is_mac {
+                "Cmd+Shift+N"
+            } else {
+                "Ctrl+Shift+N"
+            }),
+        ),
+        menu_action_item(
+            "file.init_repo",
+            "New Local Repository...",
+            false,
+            Some(if is_mac { "Cmd+Alt+N" } else { "Ctrl+Alt+N" }),
+        ),
+    ];
+    if !is_mac {
+        file_entries.push(menu_separator());
+        file_entries.push(menu_action_item(
+            "app.settings",
+            "Settings...",
+            true,
+            Some("Ctrl+Comma"),
+        ));
+    }
+    file_entries.push(menu_separator());
+    file_entries.push(menu_predefined_item(
+        "file.close_window",
+        "Close Window",
+        Some(if is_mac { "Cmd+W" } else { "Ctrl+W" }),
+        NativeMenuEntryKind::PredefinedCloseWindow,
+    ));
+    if !is_mac {
+        file_entries.push(menu_predefined_item(
+            "app.quit",
+            "Exit",
+            Some("Alt+F4"),
+            NativeMenuEntryKind::PredefinedQuit,
+        ));
+    }
+    groups.push(NativeMenuGroup {
+        title: "File".to_string(),
+        entries: file_entries,
+    });
+
+    groups.push(NativeMenuGroup {
+        title: "Edit".to_string(),
+        entries: vec![
+            menu_predefined_item(
+                "edit.undo",
+                "Undo",
+                Some(if is_mac { "Cmd+Z" } else { "Ctrl+Z" }),
+                NativeMenuEntryKind::PredefinedUndo,
+            ),
+            menu_predefined_item(
+                "edit.redo",
+                "Redo",
+                Some(if is_mac { "Cmd+Shift+Z" } else { "Ctrl+Y" }),
+                NativeMenuEntryKind::PredefinedRedo,
+            ),
+            menu_separator(),
+            menu_predefined_item(
+                "edit.cut",
+                "Cut",
+                Some(if is_mac { "Cmd+X" } else { "Ctrl+X" }),
+                NativeMenuEntryKind::PredefinedCut,
+            ),
+            menu_predefined_item(
+                "edit.copy",
+                "Copy",
+                Some(if is_mac { "Cmd+C" } else { "Ctrl+C" }),
+                NativeMenuEntryKind::PredefinedCopy,
+            ),
+            menu_predefined_item(
+                "edit.paste",
+                "Paste",
+                Some(if is_mac { "Cmd+V" } else { "Ctrl+V" }),
+                NativeMenuEntryKind::PredefinedPaste,
+            ),
+            menu_predefined_item(
+                "edit.select_all",
+                "Select All",
+                Some(if is_mac { "Cmd+A" } else { "Ctrl+A" }),
+                NativeMenuEntryKind::PredefinedSelectAll,
+            ),
+        ],
+    });
+
+    let diff_submenu = NativeMenuGroup {
+        title: "Diff".to_string(),
+        entries: vec![
+            menu_check_item(
+                "view.diff_unified",
+                "Unified",
+                true,
+                true,
+                Some(if is_mac { "Cmd+Alt+1" } else { "Ctrl+Alt+1" }),
+            ),
+            menu_check_item(
+                "view.diff_split",
+                "Split",
+                false,
+                false,
+                Some(if is_mac { "Cmd+Alt+2" } else { "Ctrl+Alt+2" }),
+            ),
+            menu_separator(),
+            menu_check_item(
+                "view.ignore_whitespace",
+                "Ignore Whitespace",
+                true,
+                false,
+                Some(if is_mac { "Cmd+Alt+W" } else { "Ctrl+Alt+W" }),
+            ),
+        ],
+    };
+
+    groups.push(NativeMenuGroup {
+        title: "View".to_string(),
+        entries: vec![
+            menu_check_item(
+                "view.working_copy",
+                "Working Copy",
+                true,
+                true,
+                Some(if is_mac { "Cmd+1" } else { "Ctrl+1" }),
+            ),
+            menu_check_item(
+                "view.history",
+                "History",
+                false,
+                false,
+                Some(if is_mac { "Cmd+2" } else { "Ctrl+2" }),
+            ),
+            menu_check_item(
+                "view.stashes",
+                "Stashes",
+                false,
+                false,
+                Some(if is_mac { "Cmd+3" } else { "Ctrl+3" }),
+            ),
+            menu_separator(),
+            NativeMenuEntry {
+                id: None,
+                title: "Diff".to_string(),
+                enabled: true,
+                accelerator: None,
+                kind: NativeMenuEntryKind::Submenu(diff_submenu),
+            },
+            menu_separator(),
+            menu_check_item(
+                "view.toggle_sidebar",
+                "Toggle Sidebar",
+                true,
+                true,
+                Some(if is_mac { "Cmd+Alt+S" } else { "Ctrl+Alt+S" }),
+            ),
+            menu_action_item(
+                "app.quick_actions",
+                "Quick Actions...",
+                false,
+                Some(if is_mac { "Cmd+Shift+A" } else { "Alt+Shift+A" }),
+            ),
+        ],
+    });
+
+    groups.push(NativeMenuGroup {
+        title: "Repository".to_string(),
+        entries: vec![
+            menu_action_item(
+                "working_copy.stage_all",
+                "Stage All",
+                true,
+                Some(if is_mac {
+                    "Cmd+Shift+E"
+                } else {
+                    "Ctrl+Shift+A"
+                }),
+            ),
+            menu_action_item(
+                "working_copy.unstage_all",
+                "Unstage All",
+                true,
+                Some(if is_mac {
+                    "Cmd+Shift+U"
+                } else {
+                    "Ctrl+Shift+U"
+                }),
+            ),
+            // Space 仅在文件列表焦点生效，绝不注册全局菜单加速器以免抢占文本输入空格键
+            menu_action_item(
+                "working_copy.toggle_stage_selected",
+                "Stage / Unstage Selected",
+                true,
+                None,
+            ),
+            menu_separator(),
+            menu_action_item(
+                "repo.refresh",
+                "Refresh",
+                true,
+                Some(if is_mac { "Cmd+R" } else { "F5" }),
+            ),
+            menu_action_item(
+                "repo.commit",
+                "Commit",
+                true,
+                Some(if is_mac { "Cmd+Enter" } else { "Ctrl+Enter" }),
+            ),
+            menu_action_item(
+                "composer.ai_generate",
+                "Generate Commit Message with AI",
+                true,
+                Some(if is_mac {
+                    "Cmd+Shift+G"
+                } else {
+                    "Ctrl+Shift+G"
+                }),
+            ),
+            menu_check_item(
+                "repo.amend_toggle",
+                "Amend Last Commit",
+                false,
+                false,
+                Some(if is_mac {
+                    "Cmd+Shift+M"
+                } else {
+                    "Ctrl+Shift+M"
+                }),
+            ),
+            menu_action_item(
+                "repo.stash_save",
+                "Save Stash...",
+                false,
+                Some(if is_mac {
+                    "Cmd+Shift+S"
+                } else {
+                    "Ctrl+Shift+S"
+                }),
+            ),
+            menu_separator(),
+            menu_action_item("repo.operation_continue", "Continue Operation", true, None),
+            menu_action_item("repo.operation_skip", "Skip Current Step", true, None),
+            menu_action_item("repo.operation_abort", "Abort Operation", true, None),
+        ],
+    });
+
+    groups.push(NativeMenuGroup {
+        title: "Branch".to_string(),
+        entries: vec![
+            menu_action_item(
+                "branch.new",
+                "New Branch...",
+                false,
+                Some(if is_mac { "Cmd+B" } else { "Ctrl+B" }),
+            ),
+            menu_action_item(
+                "branch.checkout",
+                "Checkout...",
+                false,
+                Some(if is_mac {
+                    "Cmd+Shift+B"
+                } else {
+                    "Ctrl+Shift+B"
+                }),
+            ),
+            menu_separator(),
+            menu_action_item(
+                "tag.new",
+                "New Tag...",
+                false,
+                Some(if is_mac { "Cmd+T" } else { "Ctrl+T" }),
+            ),
+        ],
+    });
+
+    groups.push(NativeMenuGroup {
+        title: "Remote".to_string(),
+        entries: vec![
+            menu_action_item(
+                "remote.fetch",
+                "Fetch",
+                false,
+                Some(if is_mac { "Cmd+Alt+F" } else { "Ctrl+Alt+F" }),
+            ),
+            menu_action_item(
+                "remote.pull",
+                "Pull...",
+                false,
+                Some(if is_mac {
+                    "Cmd+Shift+L"
+                } else {
+                    "Ctrl+Shift+L"
+                }),
+            ),
+            menu_action_item(
+                "remote.push",
+                "Push...",
+                false,
+                Some(if is_mac {
+                    "Cmd+Shift+P"
+                } else {
+                    "Ctrl+Shift+P"
+                }),
+            ),
+            menu_separator(),
+            menu_action_item("remote.manage", "Manage Remotes...", false, None),
+        ],
+    });
+
+    groups.push(NativeMenuGroup {
+        title: "Window".to_string(),
+        entries: vec![
+            menu_predefined_item(
+                "window.minimize",
+                "Minimize",
+                if is_mac { Some("Cmd+M") } else { None },
+                NativeMenuEntryKind::PredefinedMinimize,
+            ),
+            menu_action_item(
+                "window.bookmarks",
+                "Bookmarks",
+                false,
+                Some(if is_mac { "Cmd+0" } else { "Ctrl+0" }),
+            ),
+        ],
+    });
+
+    let mut help_entries = vec![menu_action_item(
+        "help.documentation",
+        "Turret Documentation",
+        true,
+        None,
+    )];
+    if !is_mac {
+        help_entries.push(menu_separator());
+        help_entries.push(menu_action_item("app.about", "About Turret", true, None));
+    }
+    groups.push(NativeMenuGroup {
+        title: "Help".to_string(),
+        entries: help_entries,
+    });
+
+    NativeMenuSpec { target, groups }
+}
+
+fn build_tauri_submenu(
+    app: &tauri::AppHandle,
+    group: &NativeMenuGroup,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+    use tauri::menu::{CheckMenuItem, MenuItem, PredefinedMenuItem, SubmenuBuilder};
+
+    let mut builder = SubmenuBuilder::new(app, group.title.as_str());
+    for entry in &group.entries {
+        let title = entry.title.as_str();
+        match &entry.kind {
+            NativeMenuEntryKind::Separator => {
+                builder = builder.separator();
+            }
+            NativeMenuEntryKind::Submenu(child_group) => {
+                let child = build_tauri_submenu(app, child_group)?;
+                builder = builder.item(&child);
+            }
+            NativeMenuEntryKind::Action => {
+                let id = entry.id.as_deref().unwrap_or(title);
+                let item = match MenuItem::with_id(
+                    app,
+                    id,
+                    title,
+                    entry.enabled,
+                    entry.accelerator.as_deref(),
+                ) {
+                    Ok(item) => item,
+                    Err(_) => MenuItem::with_id(app, id, title, entry.enabled, None::<&str>)?,
+                };
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::CheckableAction { default_checked } => {
+                let id = entry.id.as_deref().unwrap_or(title);
+                let item = match CheckMenuItem::with_id(
+                    app,
+                    id,
+                    title,
+                    entry.enabled,
+                    *default_checked,
+                    entry.accelerator.as_deref(),
+                ) {
+                    Ok(item) => item,
+                    Err(_) => CheckMenuItem::with_id(
+                        app,
+                        id,
+                        title,
+                        entry.enabled,
+                        *default_checked,
+                        None::<&str>,
+                    )?,
+                };
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedUndo => {
+                let item = PredefinedMenuItem::undo(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedRedo => {
+                let item = PredefinedMenuItem::redo(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedCut => {
+                let item = PredefinedMenuItem::cut(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedCopy => {
+                let item = PredefinedMenuItem::copy(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedPaste => {
+                let item = PredefinedMenuItem::paste(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedSelectAll => {
+                let item = PredefinedMenuItem::select_all(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedMinimize => {
+                let item = PredefinedMenuItem::minimize(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedCloseWindow => {
+                let item = PredefinedMenuItem::close_window(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+            NativeMenuEntryKind::PredefinedQuit => {
+                let item = PredefinedMenuItem::quit(app, Some(title))?;
+                builder = builder.item(&item);
+            }
+        }
+    }
+    builder.build()
+}
+
+/// 基于当前运行平台构建真实 Tauri v2 原生应用菜单栏
+pub fn build_native_app_menu(
+    app: &tauri::AppHandle,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let spec = build_native_menu_spec(crate::platform::current_platform());
+    let mut menu_builder = tauri::menu::MenuBuilder::new(app);
+    for group in &spec.groups {
+        let submenu = build_tauri_submenu(app, group)?;
+        menu_builder = menu_builder.item(&submenu);
+    }
+    menu_builder.build()
+}
+
+/// Tauri 动作路由事件名（后端通过 `action_dispatch` 或原生菜单通知前端活动窗口执行已交付动作，不含 `.`）
 pub const ACTION_DISPATCH_EVENT: &str = "turret:action";
+
+static NEXT_ACTION_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 后端发往前端窗口的 `turret:action` 事件载荷（含唯一 `invocationId` 供前端防双触发去重）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1467,16 +3056,272 @@ pub struct ActionDispatchEventPayload {
     pub invocation_id: String,
 }
 
-fn emit_action_dispatch_event(action_id: &str, repo_id: Option<String>) {
+/// 窗口目标聚焦态快照（用于决定定向投递至活动窗口或回退投递）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionTargetWindow {
+    pub label: String,
+    pub focused: bool,
+}
+
+/// 动作事件投递结果摘要（用于验证定向活动窗口、回退与完整信封契约）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionDispatchDelivery {
+    pub target_window_label: Option<String>,
+    pub delivered_labels: Vec<String>,
+    pub used_broadcast_fallback: bool,
+    pub envelope: ipc::IpcEventEnvelope<ActionDispatchEventPayload>,
+}
+
+type ActionDispatchListenerCallback = Arc<
+    dyn Fn(&ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String> + Send + Sync,
+>;
+
+struct RegisteredActionDispatchListener {
+    id: u64,
+    callback: ActionDispatchListenerCallback,
+}
+
+#[derive(Default)]
+struct ActionDispatchListenerHub {
+    next_id: AtomicU64,
+    listeners: StdMutex<Vec<RegisteredActionDispatchListener>>,
+}
+
+impl ActionDispatchListenerHub {
+    fn shared() -> &'static Self {
+        static HUB: OnceLock<ActionDispatchListenerHub> = OnceLock::new();
+        HUB.get_or_init(ActionDispatchListenerHub::default)
+    }
+
+    fn register<F>(&self, listener: F) -> u64
+    where
+        F: Fn(&ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let id = self
+            .next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let mut guard = lock_mutex(&self.listeners);
+        guard.push(RegisteredActionDispatchListener {
+            id,
+            callback: Arc::new(listener),
+        });
+        id
+    }
+
+    fn unregister(&self, listener_id: u64) -> bool {
+        let mut guard = lock_mutex(&self.listeners);
+        let before = guard.len();
+        guard.retain(|item| item.id != listener_id);
+        guard.len() < before
+    }
+
+    fn notify(
+        &self,
+        envelope: &ipc::IpcEventEnvelope<ActionDispatchEventPayload>,
+    ) -> Result<usize, ipc::AppError> {
+        let callbacks: Vec<ActionDispatchListenerCallback> = {
+            let guard = lock_mutex(&self.listeners);
+            guard
+                .iter()
+                .map(|item| Arc::clone(&item.callback))
+                .collect()
+        };
+        let count = callbacks.len();
+        for callback in callbacks {
+            callback(envelope).map_err(|err| {
+                ipc::AppError::internal_error(format!(
+                    "菜单动作事件 '{}' 下游分发失败: {err}",
+                    envelope.payload.action_id
+                ))
+            })?;
+        }
+        Ok(count)
+    }
+}
+
+/// 注册进程级菜单动作事件监听器（供集成测试捕获并校验完整 `IpcEventEnvelope` 与错误传播）
+pub fn register_action_dispatch_listener<F>(listener: F) -> u64
+where
+    F: Fn(&ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+{
+    ActionDispatchListenerHub::shared().register(listener)
+}
+
+/// 注销指定 ID 的菜单动作事件监听器
+pub fn unregister_action_dispatch_listener(listener_id: u64) -> bool {
+    ActionDispatchListenerHub::shared().unregister(listener_id)
+}
+
+/// 构造与前端 `src/lib/ipc.ts` 与 `Toolbar.svelte` 严格一致的 `IpcEventEnvelope` 完整菜单动作信封
+pub fn build_action_dispatch_envelope(
+    action_id: &str,
+    repo_id: Option<String>,
+) -> ipc::IpcEventEnvelope<ActionDispatchEventPayload> {
+    let seq = NEXT_ACTION_EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
+    let normalized_repo = normalize_layout_repo_id(repo_id.as_deref());
+    let state_version = normalized_repo
+        .as_deref()
+        .and_then(|id| {
+            crate::repo_manager::RepoManager::shared()
+                .get_handle(id)
+                .ok()
+        })
+        .map(|h| h.current_versions().0);
+    ipc::IpcEventEnvelope {
+        event_name: ACTION_DISPATCH_EVENT.to_string(),
+        repo_id: normalized_repo.clone(),
+        state_version,
+        seq,
+        payload: ActionDispatchEventPayload {
+            action_id: action_id.to_string(),
+            repo_id: normalized_repo,
+            invocation_id: format!("act-{}", uuid::Uuid::new_v4()),
+        },
+    }
+}
+
+/// 将完整菜单动作信封优先定向投递到活动聚焦窗口（次优回退 `main`，最后回退全窗口广播），无目标窗口或 emit 失败一律传播错误
+pub fn dispatch_action_envelope_to_targets<F>(
+    action_id: &str,
+    repo_id: Option<String>,
+    windows: &[ActionTargetWindow],
+    mut emit_to_window: F,
+) -> Result<ActionDispatchDelivery, ipc::AppError>
+where
+    F: FnMut(&str, &ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String>,
+{
+    let trimmed = action_id.trim();
+    if trimmed.is_empty() {
+        return Err(ipc::AppError::invalid_input("action_id 不能为空"));
+    }
+    if windows.is_empty() {
+        return Err(ipc::AppError::internal_error(format!(
+            "无法投递菜单动作 '{trimmed}'：当前不存在任何活动窗口"
+        )));
+    }
+
+    let envelope = build_action_dispatch_envelope(trimmed, repo_id);
+
+    if let Some(focused) = windows.iter().find(|w| w.focused) {
+        emit_to_window(&focused.label, &envelope).map_err(|err| {
+            ipc::AppError::internal_error(format!(
+                "向活动窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
+                focused.label, trimmed
+            ))
+        })?;
+        return Ok(ActionDispatchDelivery {
+            target_window_label: Some(focused.label.clone()),
+            delivered_labels: vec![focused.label.clone()],
+            used_broadcast_fallback: false,
+            envelope,
+        });
+    }
+
+    if let Some(main_win) = windows.iter().find(|w| w.label == "main") {
+        emit_to_window(&main_win.label, &envelope).map_err(|err| {
+            ipc::AppError::internal_error(format!(
+                "向主窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
+                main_win.label, trimmed
+            ))
+        })?;
+        return Ok(ActionDispatchDelivery {
+            target_window_label: Some(main_win.label.clone()),
+            delivered_labels: vec![main_win.label.clone()],
+            used_broadcast_fallback: false,
+            envelope,
+        });
+    }
+
+    let mut delivered = Vec::with_capacity(windows.len());
+    for win in windows {
+        emit_to_window(&win.label, &envelope).map_err(|err| {
+            ipc::AppError::internal_error(format!(
+                "向窗口 '{}' 广播菜单动作 '{}' 失败: {err}",
+                win.label, trimmed
+            ))
+        })?;
+        delivered.push(win.label.clone());
+    }
+    Ok(ActionDispatchDelivery {
+        target_window_label: None,
+        delivered_labels: delivered,
+        used_broadcast_fallback: true,
+        envelope,
+    })
+}
+
+fn emit_action_dispatch_event_with_app(
+    app: &tauri::AppHandle,
+    action_id: &str,
+    repo_id: Option<String>,
+) -> Result<ActionDispatchDelivery, ipc::AppError> {
+    let windows_map = app.webview_windows();
+    let mut targets: Vec<ActionTargetWindow> = windows_map
+        .iter()
+        .map(|(label, win)| ActionTargetWindow {
+            label: label.clone(),
+            focused: win.is_focused().unwrap_or(false),
+        })
+        .collect();
+    targets.sort_by(|a, b| a.label.cmp(&b.label));
+
+    let delivery =
+        dispatch_action_envelope_to_targets(action_id, repo_id, &targets, |label, envelope| {
+            let Some(win) = windows_map.get(label) else {
+                return Err(format!("目标窗口 '{label}' 已不存在"));
+            };
+            win.emit(ACTION_DISPATCH_EVENT, envelope)
+                .map_err(|err| err.to_string())
+        })?;
+
+    let _ = ActionDispatchListenerHub::shared().notify(&delivery.envelope)?;
+    Ok(delivery)
+}
+
+fn emit_action_dispatch_event(
+    action_id: &str,
+    repo_id: Option<String>,
+) -> Result<(), ipc::AppError> {
     let app_opt = lock_mutex(shared_tauri_app_handle_lock()).clone();
     if let Some(app) = app_opt {
-        let payload = ActionDispatchEventPayload {
-            action_id: action_id.to_string(),
-            repo_id,
-            invocation_id: format!("act-{}", uuid::Uuid::new_v4()),
-        };
-        let _ = app.emit(ACTION_DISPATCH_EVENT, payload);
+        emit_action_dispatch_event_with_app(&app, action_id, repo_id)?;
+        return Ok(());
     }
+
+    // 非 GUI 进程内测试场景：若存在已注册监听器则投递完整信封并传播错误
+    let envelope = build_action_dispatch_envelope(action_id, repo_id);
+    let _ = ActionDispatchListenerHub::shared().notify(&envelope)?;
+    Ok(())
+}
+
+fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "app.about"
+            | "app.settings"
+            | "file.open_repo"
+            | "view.working_copy"
+            | "view.diff_unified"
+            | "view.ignore_whitespace"
+            | "view.toggle_sidebar"
+            | "working_copy.stage_all"
+            | "working_copy.unstage_all"
+            | "working_copy.toggle_stage_selected"
+            | "repo.refresh"
+            | "repo.commit"
+            | "composer.ai_generate"
+            | "repo.operation_continue"
+            | "repo.operation_skip"
+            | "repo.operation_abort"
+            | "help.documentation"
+    )
 }
 
 /// Tauri 提交 Hook 实时脱敏输出事件名（严格符合 Tauri v2 事件命名规范，不含 `.`）
@@ -1656,7 +3501,15 @@ pub fn attach_repo_version_bridge(
     Ok(handle)
 }
 
-/// 构造挂载完整 IPC 命令路由器、应用状态（含 `RepoWatcherRegistry`）与仓库版本广播桥接的 Tauri Builder
+fn setup_tauri_app_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let menu = build_native_app_menu(app.handle())?;
+    app.set_menu(menu)?;
+    install_repo_version_bridge(app.handle().clone());
+    install_commit_hook_bridge(app.handle().clone());
+    Ok(())
+}
+
+/// 构造挂载完整 IPC 命令路由器、受限图片预览协议、原生菜单栏、应用状态与版本广播桥接的 Tauri Builder
 pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
     let app_state = AppState::shared();
     tauri::Builder::default()
@@ -1664,6 +3517,21 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
         .manage(Arc::clone(&app_state.repo_manager))
         .manage(Arc::clone(&app_state.watcher_registry))
         .manage(app_state)
+        .register_uri_scheme_protocol(TURRET_PREVIEW_SCHEME, |_ctx, request| {
+            handle_turret_preview_protocol_request(&request)
+        })
+        .on_menu_event(|app, event| {
+            let action_id: &str = event.id().as_ref();
+            if !is_dispatchable_native_menu_action(action_id) {
+                return;
+            }
+            if let Err(err) = emit_action_dispatch_event_with_app(app, action_id, None) {
+                eprintln!(
+                    "[turret:menu] 原生菜单动作 '{}' 投递失败: {}",
+                    action_id, err.message
+                );
+            }
+        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Focused(true) => {
                 tauri::async_runtime::spawn(async {
@@ -1677,11 +3545,7 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
             }
             _ => {}
         })
-        .setup(|app| {
-            install_repo_version_bridge(app.handle().clone());
-            install_commit_hook_bridge(app.handle().clone());
-            Ok(())
-        })
+        .setup(|app| setup_tauri_app_core(app))
         .invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
 }
 
@@ -1793,7 +3657,8 @@ pub async fn dispatch_ipc_smoke(
             let dir_result = app_data_dir.ok_or_else(|| {
                 "Application data directory is unavailable in smoke context".to_string()
             });
-            to_json(app_bootstrap_with_data_dir(dir_result).await?)
+            let response = app_bootstrap_with_data_dir(dir_result).await?;
+            to_json(response)
         }
         "repo_open" => {
             let args: RepoOpenArgs = parse_args(payload)?;
@@ -1832,12 +3697,19 @@ pub async fn dispatch_ipc_smoke(
         }
         "layout_save" => {
             let args: LayoutSaveArgs = parse_args(payload)?;
-            commands::layout_save(args.layout)?;
+            let dir = app_data_dir.ok_or_else(|| {
+                AppError::io_error("Application data directory is unavailable in smoke context")
+            })?;
+            layout_save_in_dir(&dir, args.layout)?;
             Ok(serde_json::Value::Null)
         }
         "layout_load" => {
             let args: LayoutLoadArgs = parse_args(payload)?;
-            to_json(commands::layout_load(args.repo_id, args.window_kind)?)
+            let dir = app_data_dir.ok_or_else(|| {
+                AppError::io_error("Application data directory is unavailable in smoke context")
+            })?;
+            let loaded = layout_load_in_dir(&dir, args.repo_id, args.window_kind)?;
+            to_json(loaded)
         }
         "action_dispatch" => {
             let args: ActionDispatchArgs = parse_args(payload)?;
@@ -2072,8 +3944,7 @@ pub fn run() {
     if smoke_enabled {
         let triggered = Arc::new(AtomicBool::new(false));
         let builder = create_tauri_builder().setup(|app| {
-            install_repo_version_bridge(app.handle().clone());
-            install_commit_hook_bridge(app.handle().clone());
+            setup_tauri_app_core(app)?;
             crate::env_fix::EnvFixState::shared()
                 .ensure_background_refresh(std::time::Duration::from_secs(5));
             if app.get_webview_window("main").is_none() {
@@ -2105,8 +3976,7 @@ pub fn run() {
     } else {
         let app = create_tauri_builder()
             .setup(|app| {
-                install_repo_version_bridge(app.handle().clone());
-                install_commit_hook_bridge(app.handle().clone());
+                setup_tauri_app_core(app)?;
                 crate::env_fix::EnvFixState::shared()
                     .ensure_background_refresh(std::time::Duration::from_secs(5));
                 Ok(())
@@ -2535,6 +4405,852 @@ mod tests {
                 .await
                 .expect("commands::repo_close should succeed");
             assert!(closed);
+        });
+    }
+
+    #[test]
+    fn layout_save_and_load_in_dir_roundtrip_isolation_and_corruption_fallback() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-layout-store")
+            .expect("create temp dir");
+        let app_data_dir = tmp.path().join("app-data");
+        let repo_dir = tmp.path().join("repo-untouched");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        // 1. 首次读取（文件尚不存在）应安全回退默认布局，并保留请求的 repo_id 与 window_kind
+        let initial_repo_a = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-a".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("missing store must fallback safely");
+        assert_eq!(initial_repo_a.repo_id.as_deref(), Some("repo-a"));
+        assert_eq!(initial_repo_a.window_kind, ipc::WindowKind::Main);
+        assert_eq!(initial_repo_a.sidebar_ratio, ipc::DEFAULT_SIDEBAR_RATIO);
+        assert_eq!(
+            initial_repo_a.working_copy_composer_ratio,
+            ipc::DEFAULT_WORKING_COPY_COMPOSER_RATIO
+        );
+
+        let initial_bookmarks = layout_load_in_dir(&app_data_dir, None, ipc::WindowKind::Bookmarks)
+            .expect("missing bookmarks layout must fallback safely");
+        assert_eq!(initial_bookmarks.repo_id, None);
+        assert_eq!(initial_bookmarks.window_kind, ipc::WindowKind::Bookmarks);
+
+        // 2. 分别保存 Repo A、Repo B、全局主窗口与 Bookmarks 窗口布局，验证严格往返与分键隔离
+        let mut layout_a = ipc::LayoutSnapshot::default_main();
+        layout_a.repo_id = Some("repo-a".to_string());
+        layout_a.display_id = Some("display-1".to_string());
+        layout_a.x = 120;
+        layout_a.y = 80;
+        layout_a.width = 1440;
+        layout_a.height = 900;
+        layout_a.sidebar_width = 230;
+        layout_a.right_panel_width = 500;
+        layout_a.sidebar_ratio = 0.20;
+        layout_a.middle_ratio = 0.45;
+        layout_a.right_ratio = 0.35;
+        layout_a.working_copy_composer_ratio = 0.34;
+
+        let mut layout_b = ipc::LayoutSnapshot::default_main();
+        layout_b.repo_id = Some("repo-b".to_string());
+        layout_b.display_id = Some("display-2".to_string());
+        layout_b.x = -1280;
+        layout_b.y = 40;
+        layout_b.width = 1280;
+        layout_b.height = 820;
+        layout_b.sidebar_width = 280;
+        layout_b.right_panel_width = 460;
+        layout_b.sidebar_ratio = 0.25;
+        layout_b.middle_ratio = 0.39;
+        layout_b.right_ratio = 0.36;
+        layout_b.working_copy_composer_ratio = 0.52;
+
+        let mut layout_bookmarks = ipc::LayoutSnapshot::default_main();
+        layout_bookmarks.repo_id = None;
+        layout_bookmarks.window_kind = ipc::WindowKind::Bookmarks;
+        layout_bookmarks.width = 960;
+        layout_bookmarks.height = 640;
+        layout_bookmarks.working_copy_composer_ratio = 0.22;
+
+        layout_save_in_dir(&app_data_dir, layout_a.clone()).expect("save layout_a");
+        layout_save_in_dir(&app_data_dir, layout_b.clone()).expect("save layout_b");
+        layout_save_in_dir(&app_data_dir, layout_bookmarks.clone()).expect("save bookmarks layout");
+
+        let loaded_a = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-a".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load layout_a");
+        let loaded_b = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-b".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load layout_b");
+        let loaded_bookmarks = layout_load_in_dir(&app_data_dir, None, ipc::WindowKind::Bookmarks)
+            .expect("load bookmarks layout");
+        let loaded_global_main = layout_load_in_dir(&app_data_dir, None, ipc::WindowKind::Main)
+            .expect("load unset global main layout");
+
+        assert_eq!(loaded_a, layout_a);
+        assert_eq!(loaded_b, layout_b);
+        assert_eq!(loaded_bookmarks, layout_bookmarks);
+        assert_eq!(loaded_global_main, ipc::LayoutSnapshot::default_main());
+
+        // 确认仅写入应用数据目录且不留临时文件，Git 仓库目录零污染
+        assert!(app_data_dir.join(LAYOUT_STORE_FILE_NAME).is_file());
+        let leftover_tmps = fs::read_dir(&app_data_dir)
+            .expect("read app_data_dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+        assert_eq!(fs::read_dir(&repo_dir).expect("read repo_dir").count(), 0);
+
+        // 3. 保存严格校验：非法比例、窗口过窄、高度为 0、上下比例越界、栏宽过窄均返回 InvalidInput
+        let mut bad_ratios = layout_a.clone();
+        bad_ratios.sidebar_ratio = 0.5;
+        bad_ratios.middle_ratio = 0.5;
+        bad_ratios.right_ratio = 0.5;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_ratios)
+                .expect_err("sum != 1.0 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_nan = layout_a.clone();
+        bad_nan.sidebar_ratio = f64::NAN;
+        assert_eq!(
+            validate_layout_snapshot_for_save(&bad_nan)
+                .expect_err("NaN ratio must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_width = layout_a.clone();
+        bad_width.width = ipc::MIN_WINDOW_WIDTH - 1;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_width)
+                .expect_err("width < MIN_WINDOW_WIDTH must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_height = layout_a.clone();
+        bad_height.height = 0;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_height)
+                .expect_err("height == 0 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_composer_low = layout_a.clone();
+        bad_composer_low.working_copy_composer_ratio = 0.14;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_composer_low)
+                .expect_err("composer ratio < 0.15 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_composer_high = layout_a.clone();
+        bad_composer_high.working_copy_composer_ratio = 0.76;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_composer_high)
+                .expect_err("composer ratio > 0.75 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_sidebar = layout_a.clone();
+        bad_sidebar.sidebar_width = ipc::MIN_SIDEBAR_WIDTH - 1;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_sidebar)
+                .expect_err("sidebar_width < MIN_SIDEBAR_WIDTH must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut bad_right = layout_a.clone();
+        bad_right.right_panel_width = ipc::MIN_RIGHT_PANEL_WIDTH - 1;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, bad_right)
+                .expect_err("right_panel_width < MIN_RIGHT_PANEL_WIDTH must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        // 4. sanitize_loaded_layout 对非法值安全回退并保留请求的 repo_id / window_kind
+        let mut corrupt_loaded = layout_a.clone();
+        corrupt_loaded.working_copy_composer_ratio = f64::INFINITY;
+        let sanitized = sanitize_loaded_layout(
+            corrupt_loaded,
+            Some("repo-fallback".to_string()),
+            ipc::WindowKind::Bookmarks,
+        );
+        assert_eq!(sanitized.repo_id.as_deref(), Some("repo-fallback"));
+        assert_eq!(sanitized.window_kind, ipc::WindowKind::Bookmarks);
+        assert_eq!(
+            sanitized.working_copy_composer_ratio,
+            ipc::DEFAULT_WORKING_COPY_COMPOSER_RATIO
+        );
+
+        // 5. 坏 JSON 文件安全回退默认布局，且后续重新保存可自愈恢复
+        fs::write(
+            app_data_dir.join(LAYOUT_STORE_FILE_NAME),
+            "{ corrupted json payload",
+        )
+        .expect("write corrupt layout json");
+        let after_corrupt = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-a".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("corrupt json must fallback safely");
+        assert_eq!(after_corrupt.repo_id.as_deref(), Some("repo-a"));
+        assert_eq!(after_corrupt.window_kind, ipc::WindowKind::Main);
+        assert_eq!(after_corrupt.sidebar_ratio, ipc::DEFAULT_SIDEBAR_RATIO);
+
+        layout_save_in_dir(&app_data_dir, layout_a.clone()).expect("self-heal save after corrupt");
+        let after_heal = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-a".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load after self-heal");
+        assert_eq!(after_heal, layout_a);
+    }
+
+    #[test]
+    fn action_dispatch_media_release_validates_and_releases_handle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let empty_err = commands::action_dispatch("media.release:".to_string(), None)
+                .await
+                .expect_err("empty media.release handle must return InvalidInput");
+            assert_eq!(empty_err.code, ipc::AppErrorCode::InvalidInput);
+
+            let blank_err = commands::action_dispatch("media.release:   ".to_string(), None)
+                .await
+                .expect_err("blank media.release handle must return InvalidInput");
+            assert_eq!(blank_err.code, ipc::AppErrorCode::InvalidInput);
+
+            commands::action_dispatch(
+                "media.release:preview://repo-media/v1-1/new/42".to_string(),
+                Some("repo-media".to_string()),
+            )
+            .await
+            .expect("non-empty media.release handle must succeed idempotently");
+        });
+    }
+
+    fn percent_encode_test_query_value(raw: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(raw.len());
+        for &b in raw.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_preview_uri(
+        base: &str,
+        handle: &str,
+        repo_id: &str,
+        basis: &str,
+        state_version: u64,
+        index_version: u64,
+        side: &str,
+        fingerprint: &str,
+    ) -> String {
+        format!(
+            "{base}?handle={}&repoId={}&basis={}&stateVersion={state_version}&indexVersion={index_version}&side={}&fingerprint={}",
+            percent_encode_test_query_value(handle),
+            percent_encode_test_query_value(repo_id),
+            percent_encode_test_query_value(basis),
+            percent_encode_test_query_value(side),
+            percent_encode_test_query_value(fingerprint),
+        )
+    }
+
+    fn response_header<'a>(resp: &'a PreviewProtocolResponse, name: &str) -> Option<&'a str> {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn turret_preview_protocol_validates_origin_params_identity_headers_and_lifecycle() {
+        const MINIMAL_1X1_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-preview-protocol")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(&repo_dir, &["config", "user.name", "Turret Test"]);
+        run_test_git(&repo_dir, &["config", "user.email", "test@turret.local"]);
+        fs::write(repo_dir.join("README.md"), "init\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+        fs::write(repo_dir.join("dot.png"), MINIMAL_1X1_PNG).expect("write dot.png");
+        run_test_git(&repo_dir, &["add", "dot.png"]);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            let snap = commands::repo_open(repo_dir.to_string_lossy().into_owned())
+                .await
+                .expect("open repo for preview protocol test");
+            let diff = commands::repo_get_diff(ipc::DiffRequest {
+                repo_id: snap.repo_id.clone(),
+                repo_path: "dot.png".to_string(),
+                basis: ipc::DiffBasis::Staged,
+                ignore_whitespace: false,
+                state_version: snap.state_version,
+                index_version: snap.index_version,
+                request_id: Some("req-preview-proto".to_string()),
+                hunk_index: None,
+                chunk_index: None,
+            })
+            .await
+            .expect("staged image diff must succeed");
+            assert_eq!(diff.kind, ipc::DiffKind::Image);
+            let new_side = diff
+                .image_diff
+                .as_ref()
+                .and_then(|m| m.new_side.as_ref())
+                .expect("new_side metadata");
+            let handle = new_side
+                .preview_handle
+                .as_deref()
+                .expect("preview handle must be issued");
+
+            // 1. macOS 协议 URL + 受信任 Origin -> 200 与完整安全响应头
+            let mac_uri = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                &snap.repo_id,
+                "Staged",
+                snap.state_version,
+                snap.index_version,
+                "new",
+                &new_side.fingerprint,
+            );
+            let ok_resp = resolve_turret_preview_uri("GET", &mac_uri, Some("tauri://localhost"));
+            assert_eq!(ok_resp.status, 200);
+            assert_eq!(ok_resp.content_type, "image/png");
+            assert_eq!(ok_resp.body, MINIMAL_1X1_PNG);
+            assert_eq!(
+                response_header(&ok_resp, "X-Content-Type-Options"),
+                Some("nosniff")
+            );
+            assert_eq!(response_header(&ok_resp, "Cache-Control"), Some("no-store"));
+            assert_eq!(
+                response_header(&ok_resp, "Content-Security-Policy"),
+                Some("default-src 'none'; sandbox")
+            );
+            assert_eq!(
+                response_header(&ok_resp, "Access-Control-Allow-Origin"),
+                Some("tauri://localhost")
+            );
+
+            // 2. Windows WebView2 映射 URL + 受信任 Origin -> 200
+            let win_uri = build_test_preview_uri(
+                "http://turret-preview.localhost/image",
+                handle,
+                &snap.repo_id,
+                "Staged",
+                snap.state_version,
+                snap.index_version,
+                "new",
+                &new_side.fingerprint,
+            );
+            let win_resp =
+                resolve_turret_preview_uri("GET", &win_uri, Some("http://tauri.localhost"));
+            assert_eq!(win_resp.status, 200);
+            assert_eq!(win_resp.body, MINIMAL_1X1_PNG);
+
+            // 3. 非受信任 Origin -> 403
+            let evil_origin =
+                resolve_turret_preview_uri("GET", &mac_uri, Some("https://evil.example"));
+            assert_eq!(evil_origin.status, 403);
+            assert!(response_header(&evil_origin, "Access-Control-Allow-Origin").is_none());
+
+            // 4. 非法方法/路径/缺失参数 -> 400
+            assert_eq!(
+                resolve_turret_preview_uri("POST", &mac_uri, Some("tauri://localhost")).status,
+                400
+            );
+            assert_eq!(
+                resolve_turret_preview_uri(
+                    "GET",
+                    "turret-preview://localhost/secret?handle=preview://a",
+                    None,
+                )
+                .status,
+                400
+            );
+            assert_eq!(
+                resolve_turret_preview_uri(
+                    "GET",
+                    "turret-preview://localhost/image?handle=preview://a",
+                    None,
+                )
+                .status,
+                400
+            );
+
+            // 5. 跨仓 / 跨基准 / 跨侧 / 指纹错配 -> 403
+            let wrong_repo = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                "other-repo-id",
+                "Staged",
+                snap.state_version,
+                snap.index_version,
+                "new",
+                &new_side.fingerprint,
+            );
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &wrong_repo, None).status,
+                403
+            );
+
+            let wrong_basis = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                &snap.repo_id,
+                "Unstaged",
+                snap.state_version,
+                snap.index_version,
+                "new",
+                &new_side.fingerprint,
+            );
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &wrong_basis, None).status,
+                403
+            );
+
+            let wrong_side = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                &snap.repo_id,
+                "Staged",
+                snap.state_version,
+                snap.index_version,
+                "old",
+                &new_side.fingerprint,
+            );
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &wrong_side, None).status,
+                403
+            );
+
+            let wrong_fp = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                &snap.repo_id,
+                "Staged",
+                snap.state_version,
+                snap.index_version,
+                "new",
+                "sha256:tampered-fingerprint",
+            );
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &wrong_fp, None).status,
+                403
+            );
+
+            // 6. 版本错配与显式释放后均返回 404
+            let wrong_ver = build_test_preview_uri(
+                "turret-preview://localhost/image",
+                handle,
+                &snap.repo_id,
+                "Staged",
+                snap.state_version + 1,
+                snap.index_version,
+                "new",
+                &new_side.fingerprint,
+            );
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &wrong_ver, None).status,
+                404
+            );
+
+            commands::action_dispatch(
+                format!("media.release:{handle}"),
+                Some(snap.repo_id.clone()),
+            )
+            .await
+            .expect("release preview handle");
+            assert_eq!(
+                resolve_turret_preview_uri("GET", &mac_uri, None).status,
+                404
+            );
+
+            assert!(commands::repo_close(snap.repo_id)
+                .await
+                .expect("close repo after preview protocol test"));
+        });
+    }
+
+    #[test]
+    fn layout_write_sequence_prevents_stale_overwrite_and_rejects_git_repo_paths() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-layout-seq-boundary")
+            .expect("create temp dir");
+        let app_data_dir = tmp.path().join("app-data");
+        let repo_dir = tmp.path().join("git-repo");
+        fs::create_dir_all(&repo_dir).expect("create git repo dir");
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+
+        // 1. 单调写入序号防乱序旧覆盖新
+        let mut seq1 = ipc::LayoutSnapshot::default_main();
+        seq1.repo_id = Some("repo-seq".to_string());
+        seq1.width = 1200;
+        seq1.write_sequence = Some(1);
+        layout_save_in_dir(&app_data_dir, seq1).expect("write seq=1 must succeed");
+
+        let mut seq2 = ipc::LayoutSnapshot::default_main();
+        seq2.repo_id = Some("repo-seq".to_string());
+        seq2.width = 1440;
+        seq2.write_sequence = Some(2);
+        layout_save_in_dir(&app_data_dir, seq2).expect("write seq=2 must succeed");
+
+        // 落后序号、重复序号、无序号旧调用一律返回 StaleState
+        let mut stale_seq1 = ipc::LayoutSnapshot::default_main();
+        stale_seq1.repo_id = Some("repo-seq".to_string());
+        stale_seq1.width = 1000;
+        stale_seq1.write_sequence = Some(1);
+        let err_stale = layout_save_in_dir(&app_data_dir, stale_seq1)
+            .expect_err("stale seq=1 must be rejected");
+        assert_eq!(err_stale.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            err_stale
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("stale_write_sequence")
+        );
+
+        let mut dup_seq2 = ipc::LayoutSnapshot::default_main();
+        dup_seq2.repo_id = Some("repo-seq".to_string());
+        dup_seq2.width = 1100;
+        dup_seq2.write_sequence = Some(2);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, dup_seq2)
+                .expect_err("duplicate seq=2 must be rejected")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        let mut unsequenced = ipc::LayoutSnapshot::default_main();
+        unsequenced.repo_id = Some("repo-seq".to_string());
+        unsequenced.width = 980;
+        unsequenced.write_sequence = None;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, unsequenced)
+                .expect_err("unsequenced save must not overwrite sequenced entry")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        let mut zero_seq = ipc::LayoutSnapshot::default_main();
+        zero_seq.repo_id = Some("repo-seq".to_string());
+        zero_seq.write_sequence = Some(0);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, zero_seq)
+                .expect_err("writeSequence == 0 must be rejected as InvalidInput")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let loaded = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-seq".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load latest layout");
+        assert_eq!(loaded.width, 1440);
+        assert_eq!(loaded.write_sequence, Some(2));
+
+        // 2. 应用数据目录安全边界：拒绝 Git 仓库工作区、子目录、.git 目录、相对路径与 .. 穿越
+        assert_eq!(
+            validate_layout_app_data_dir(&repo_dir)
+                .expect_err("git worktree root must be rejected")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_layout_app_data_dir(&repo_dir.join("nested").join("subdir"))
+                .expect_err("subdir inside git worktree must be rejected")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_layout_app_data_dir(&repo_dir.join(".git"))
+                .expect_err(".git dir must be rejected")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_layout_app_data_dir(Path::new("relative/app-data"))
+                .expect_err("relative app_data_dir must be rejected")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_layout_app_data_dir(&app_data_dir.join("..").join("escape"))
+                .expect_err("parent traversal '..' must be rejected")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn layout_load_rejects_ownership_mismatch_and_preserves_file_on_io_error() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-layout-ownership-io")
+            .expect("create temp dir");
+        let app_data_dir = tmp.path().join("app-data");
+
+        let mut layout_a = ipc::LayoutSnapshot::default_main();
+        layout_a.repo_id = Some("repo-a".to_string());
+        layout_a.width = 1360;
+        let mut layout_b = ipc::LayoutSnapshot::default_main();
+        layout_b.repo_id = Some("repo-b".to_string());
+        layout_b.width = 1520;
+        layout_save_in_dir(&app_data_dir, layout_a.clone()).expect("save repo-a");
+        layout_save_in_dir(&app_data_dir, layout_b).expect("save repo-b");
+
+        // 篡改 main::repo:repo-b 条目内嵌 repoId 为 repo-a（验证 P1-02 归属校验拒绝静默改写）
+        let store_path = app_data_dir.join(LAYOUT_STORE_FILE_NAME);
+        let mut raw_store: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store_path).expect("read layout store"))
+                .expect("parse store json");
+        raw_store["entries"]["main::repo:repo-b"]["repoId"] = serde_json::json!("repo-a");
+        fs::write(
+            &store_path,
+            serde_json::to_vec_pretty(&raw_store).expect("encode tampered store"),
+        )
+        .expect("write tampered store");
+
+        let loaded_b = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-b".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("mismatched ownership must fallback safely for current entry only");
+        assert_eq!(loaded_b.repo_id.as_deref(), Some("repo-b"));
+        assert_eq!(loaded_b.width, ipc::DEFAULT_LAYOUT_WIDTH);
+
+        let loaded_a = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-a".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("healthy sibling repo-a must stay intact");
+        assert_eq!(loaded_a, layout_a);
+
+        // 构造非 NotFound I/O 错误（将 layout-store.json 建为目录），验证读写均报错且不删除原路径
+        let io_err_dir = tmp.path().join("app-data-io-err");
+        let blocking_dir = io_err_dir.join(LAYOUT_STORE_FILE_NAME);
+        fs::create_dir_all(&blocking_dir).expect("create blocking directory at layout-store.json");
+
+        let load_io_err = layout_load_in_dir(&io_err_dir, None, ipc::WindowKind::Main)
+            .expect_err("non-NotFound read error must fail with IoError");
+        assert_eq!(load_io_err.code, ipc::AppErrorCode::IoError);
+        assert!(blocking_dir.is_dir(), "original path must be preserved");
+
+        let save_io_err = layout_save_in_dir(&io_err_dir, ipc::LayoutSnapshot::default_main())
+            .expect_err("non-NotFound read error before save must fail with IoError");
+        assert_eq!(save_io_err.code, ipc::AppErrorCode::IoError);
+        assert!(blocking_dir.is_dir(), "original path must be preserved");
+    }
+
+    #[test]
+    fn native_menu_spec_covers_all_43_actions_and_action_envelope_targets_focused_window() {
+        for target in [
+            crate::platform::PlatformTarget::MacOs,
+            crate::platform::PlatformTarget::Windows,
+        ] {
+            let spec = build_native_menu_spec(target);
+            let ids = spec.collect_action_ids();
+            let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            assert_eq!(
+                ids.len(),
+                43,
+                "native menu for {target:?} must contain 43 action entries"
+            );
+            assert_eq!(
+                unique.len(),
+                43,
+                "native menu for {target:?} must not duplicate action IDs"
+            );
+            assert!(unique.contains("view.toggle_sidebar"));
+            assert!(unique.contains("repo.operation_continue"));
+
+            // 确认 Space 未绑定到全局原生菜单加速器以免劫持文本输入空格键
+            let repo_group = spec
+                .groups
+                .iter()
+                .find(|g| g.title == "Repository")
+                .expect("Repository menu group");
+            let toggle_stage = repo_group
+                .entries
+                .iter()
+                .find(|e| e.id.as_deref() == Some("working_copy.toggle_stage_selected"))
+                .expect("toggle_stage_selected entry");
+            assert_eq!(toggle_stage.accelerator, None);
+        }
+
+        // 定向投递到聚焦窗口
+        let windows = [
+            ActionTargetWindow {
+                label: "main".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "repo-2".to_string(),
+                focused: true,
+            },
+        ];
+        let mut received: Vec<(String, ipc::IpcEventEnvelope<ActionDispatchEventPayload>)> =
+            Vec::new();
+        let delivery = dispatch_action_envelope_to_targets(
+            "view.toggle_sidebar",
+            None,
+            &windows,
+            |label, env| {
+                received.push((label.to_string(), env.clone()));
+                Ok(())
+            },
+        )
+        .expect("focused window delivery must succeed");
+        assert_eq!(delivery.target_window_label.as_deref(), Some("repo-2"));
+        assert_eq!(delivery.delivered_labels, vec!["repo-2".to_string()]);
+        assert!(!delivery.used_broadcast_fallback);
+        assert_eq!(delivery.envelope.event_name, ACTION_DISPATCH_EVENT);
+        assert!(delivery.envelope.seq > 0);
+        assert_eq!(delivery.envelope.payload.action_id, "view.toggle_sidebar");
+        assert!(!delivery.envelope.payload.invocation_id.is_empty());
+        assert_eq!(received.len(), 1);
+
+        // 无聚焦窗口时优先回退 main；无 main 时回退广播；无任何窗口或 emit 报错一律传播错误
+        let unfocused_with_main = [
+            ActionTargetWindow {
+                label: "aux".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "main".to_string(),
+                focused: false,
+            },
+        ];
+        let main_fallback = dispatch_action_envelope_to_targets(
+            "app.settings",
+            None,
+            &unfocused_with_main,
+            |_label, _env| Ok(()),
+        )
+        .expect("main fallback must succeed");
+        assert_eq!(main_fallback.target_window_label.as_deref(), Some("main"));
+        assert!(!main_fallback.used_broadcast_fallback);
+
+        let unfocused_no_main = [
+            ActionTargetWindow {
+                label: "win-1".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "win-2".to_string(),
+                focused: false,
+            },
+        ];
+        let broadcast = dispatch_action_envelope_to_targets(
+            "app.about",
+            None,
+            &unfocused_no_main,
+            |_label, _env| Ok(()),
+        )
+        .expect("broadcast fallback must succeed");
+        assert!(broadcast.used_broadcast_fallback);
+        assert_eq!(
+            broadcast.delivered_labels,
+            vec!["win-1".to_string(), "win-2".to_string()]
+        );
+
+        let no_win_err = dispatch_action_envelope_to_targets("app.about", None, &[], |_, _| Ok(()))
+            .expect_err("zero target windows must return error");
+        assert_eq!(no_win_err.code, ipc::AppErrorCode::Internal);
+
+        let emit_err = dispatch_action_envelope_to_targets("app.about", None, &windows, |_, _| {
+            Err("mock webview emit failure".to_string())
+        })
+        .expect_err("emit failure must propagate error");
+        assert_eq!(emit_err.code, ipc::AppErrorCode::Internal);
+        assert!(emit_err.message.contains("mock webview emit failure"));
+
+        // 通过进程内监听器验证 action_dispatch("view.toggle_sidebar") 与错误传播
+        struct ActionListenerGuard(u64);
+        impl Drop for ActionListenerGuard {
+            fn drop(&mut self) {
+                let _ = unregister_action_dispatch_listener(self.0);
+            }
+        }
+        let captured = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_ref = Arc::clone(&captured);
+        let _guard = ActionListenerGuard(register_action_dispatch_listener(move |env| {
+            if env.payload.action_id == "view.toggle_sidebar" {
+                lock_mutex(&captured_ref).push(env.payload.action_id.clone());
+            }
+            Ok(())
+        }));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            commands::action_dispatch("view.toggle_sidebar".to_string(), None)
+                .await
+                .expect("view.toggle_sidebar must dispatch");
+            assert!(lock_mutex(&captured)
+                .iter()
+                .any(|id| id == "view.toggle_sidebar"));
+
+            let bad_exit_err = commands::action_dispatch(
+                "operation.exit:unknown:op-bad".to_string(),
+                Some("repo-1".to_string()),
+            )
+            .await
+            .expect_err("unknown operation.exit verb must return InvalidInput");
+            assert_eq!(bad_exit_err.code, ipc::AppErrorCode::InvalidInput);
         });
     }
 }
