@@ -1,0 +1,2211 @@
+//! 波次 11P 端到端集成测试：
+//! 1. `m11-golden.json` 38 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`）往返校验与辅助函数验证；
+//! 2. `ipc-commands.json`（35 命令）与 `REGISTERED_IPC_COMMANDS` 严格双向空差集校验；
+//! 3. 21 个 M1.1 桩命令 `NotImplemented` 行为、`repo_close` 与全部 R2 P1/P2 契约加固回归测试；
+//! 4. 5 类 M1.1 测试夹具（多仓窗口桩、裸远端、双克隆、真实慢速限速整树取消与目录保护、隔离 Git 配置与宿主审计）端到端真跑与干净回收。
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use support::m11_fixtures::{
+    audit_gitconfig_file_readonly, audit_host_gitconfig_readonly,
+    validate_single_normal_target_name, BareRemoteFixture, CloneSide, DualCloneFixture,
+    IsolatedGitConfigFixture, MultiRepoWindowStub, RealGitCloneProbeOptions, SlowTransportFixture,
+};
+use turret_lib::ipc::{
+    self, is_allowed_repo_identity_git_key, parse_git_clone_progress_chunk,
+    validate_checkout_ref_request, validate_clone_request, validate_clone_stream_frame,
+    validate_commit_diff_request, validate_fetch_request, validate_history_request,
+    validate_pull_request, validate_push_request, validate_repo_identity_update_request,
+    validate_sync_request, validate_sync_stream_frame, AmendBaselineRequest, AmendBaselineResponse,
+    AppError, AppErrorCode, BookmarkMutationRequest, BookmarkStoreSnapshot, BranchCreateRequest,
+    BranchDeleteRequest, BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest,
+    CloneCancelRequest, CloneCancelResponse, CloneCleanupStatus, ClonePhase,
+    CloneProgressStreamAccumulator, CloneRepoRequest, CloneRepoResponse, CloneStreamFrame,
+    CloneTerminalKind, CommitDetailRequest, CommitDetailResponse, CommitHistoryCursor,
+    CommitHistoryPage, CommitHistoryRequest, DiffBasis, DiffLineKind, DiffRequest, DiffResponse,
+    FetchRequest, GpgSignFieldPatch, GpgSignSetting, InitRepoRequest, InitRepoResponse,
+    ListRefsRequest, MergeBranchRequest, PullRequest, PullStrategy, PushRequest,
+    RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoIdentityField,
+    RepoIdentityFieldWriteResult, RepoIdentityGitConfigKey, RepoIdentityPatchOp,
+    RepoIdentityRequest, RepoIdentitySnapshot, RepoIdentityUpdateRequest,
+    RepoIdentityUpdateResponse, StringFieldPatch, SyncAuthMode, SyncOperationResponse,
+    SyncStreamFrame, WindowFocusOutcome, WindowFocusRequest, WindowFocusResponse,
+    ALLOWED_REPO_IDENTITY_GIT_KEYS, MAX_COMMIT_HISTORY_LIMIT, MAX_HISTORY_PAGE_LIMIT,
+    MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION,
+};
+use turret_lib::platform::ExclusiveTempDir;
+use turret_lib::{commands, dispatch_ipc_smoke, REGISTERED_IPC_COMMANDS};
+
+/// 构造单线程 Tokio 运行时（项目 Cargo.toml 未启用 tokio `macros` feature）
+fn build_current_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread tokio runtime")
+}
+
+/// 计算共享契约夹具 JSON 文件的绝对路径
+fn contracts_fixture_path(file_name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("contracts")
+        .join(file_name)
+}
+
+/// 检查 `std::process::Command` 显式设置的环境变量值是否精确匹配预期路径
+fn assert_cmd_env_path(cmd: &std::process::Command, key: &str, expected: &Path) {
+    let found = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new(key))
+        .and_then(|(_, v)| v);
+    assert_eq!(
+        found,
+        Some(expected.as_os_str()),
+        "command env {key} must point to isolated fixture path {}",
+        expected.display()
+    );
+}
+
+/// 对应 `tests/fixtures/contracts/m11-golden.json` 全部 38 个顶层契约字段
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct M11GoldenFixture {
+    version: String,
+    bookmark_store: BookmarkStoreSnapshot,
+    bookmark_mutations: Vec<BookmarkMutationRequest>,
+    window_focus_request: WindowFocusRequest,
+    window_focus_responses: Vec<WindowFocusResponse>,
+    init_repo_request: InitRepoRequest,
+    init_repo_response: InitRepoResponse,
+    clone_request: CloneRepoRequest,
+    clone_frames: Vec<CloneStreamFrame>,
+    clone_response: CloneRepoResponse,
+    clone_cancel_request: CloneCancelRequest,
+    clone_cancel_response: CloneCancelResponse,
+    repo_identity_request: RepoIdentityRequest,
+    repo_identity_snapshot: RepoIdentitySnapshot,
+    repo_identity_update_request: RepoIdentityUpdateRequest,
+    repo_identity_update_response: RepoIdentityUpdateResponse,
+    list_refs_request: ListRefsRequest,
+    ref_tree_snapshot: RefTreeSnapshot,
+    branch_create_request: BranchCreateRequest,
+    branch_rename_request: BranchRenameRequest,
+    branch_delete_request: BranchDeleteRequest,
+    checkout_ref_request: CheckoutRefRequest,
+    merge_branch_request: MergeBranchRequest,
+    rebase_branch_request: RebaseBranchRequest,
+    branch_operation_response: BranchOperationResponse,
+    commit_history_request: CommitHistoryRequest,
+    commit_history_page: CommitHistoryPage,
+    commit_detail_request: CommitDetailRequest,
+    commit_detail_response: CommitDetailResponse,
+    amend_baseline_request: AmendBaselineRequest,
+    amend_baseline_response: AmendBaselineResponse,
+    fetch_request: FetchRequest,
+    pull_request: PullRequest,
+    push_request: PushRequest,
+    sync_frames: Vec<SyncStreamFrame>,
+    sync_operation_response: SyncOperationResponse,
+    commit_diff_requests: Vec<DiffRequest>,
+    commit_diff_responses: Vec<DiffResponse>,
+}
+
+/// 对应 `tests/fixtures/contracts/ipc-commands.json` 单条命令清单项
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IpcCommandManifestEntry {
+    name: String,
+    implemented_in_wave: String,
+    arg_keys: Vec<String>,
+}
+
+/// 对应 `tests/fixtures/contracts/ipc-commands.json` 根结构
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IpcCommandManifest {
+    version: String,
+    commands: Vec<IpcCommandManifestEntry>,
+}
+
+#[test]
+fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
+    let golden_path = contracts_fixture_path("m11-golden.json");
+    let raw_text = fs::read_to_string(&golden_path)
+        .unwrap_or_else(|err| panic!("failed reading {}: {err}", golden_path.display()));
+    let raw_value: Value =
+        serde_json::from_str(&raw_text).expect("m11-golden.json must be valid JSON");
+
+    let top_obj = raw_value
+        .as_object()
+        .expect("m11-golden.json root must be a JSON object");
+    assert_eq!(
+        top_obj.len(),
+        38,
+        "m11-golden.json must contain strictly 38 top-level keys"
+    );
+
+    // 1. 反序列化为 Rust 强类型 DTO，前 36 键做原始 Value 无损往返，commitDiffRequests/Responses 做强类型往返
+    let parsed: M11GoldenFixture =
+        serde_json::from_value(raw_value.clone()).expect("deserialize M11GoldenFixture");
+    assert_eq!(parsed.version, "v11P-1");
+
+    let roundtrip_value =
+        serde_json::to_value(&parsed).expect("re-serialize M11GoldenFixture to JSON");
+    let roundtrip_obj = roundtrip_value
+        .as_object()
+        .expect("re-serialized M11GoldenFixture must be an object");
+    assert_eq!(roundtrip_obj.len(), 38);
+    for (key, orig_val) in top_obj {
+        if key == "commitDiffRequests" || key == "commitDiffResponses" {
+            continue;
+        }
+        assert_eq!(
+            roundtrip_obj.get(key),
+            Some(orig_val),
+            "M11GoldenFixture key '{key}' serde roundtrip must be lossless"
+        );
+    }
+
+    let reparsed_commit_diff_reqs: Vec<DiffRequest> = serde_json::from_value(
+        serde_json::to_value(&parsed.commit_diff_requests)
+            .expect("re-serialize commitDiffRequests"),
+    )
+    .expect("re-deserialize commitDiffRequests");
+    assert_eq!(reparsed_commit_diff_reqs, parsed.commit_diff_requests);
+
+    let reparsed_commit_diff_resps: Vec<DiffResponse> = serde_json::from_value(
+        serde_json::to_value(&parsed.commit_diff_responses)
+            .expect("re-serialize commitDiffResponses"),
+    )
+    .expect("re-deserialize commitDiffResponses");
+    assert_eq!(reparsed_commit_diff_resps, parsed.commit_diff_responses);
+
+    // 验证 `turret_lib::ipc::*` 重导出与 `turret_lib::ipc_m11::*` 为同一类型
+    let _reexport_bookmark_store: &ipc::BookmarkStoreSnapshot = &parsed.bookmark_store;
+    let _reexport_sync_resp: &ipc::SyncOperationResponse = &parsed.sync_operation_response;
+
+    // 核对关键金样覆盖面（含 Parent 1 / Parent 2 / 根提交空树语义与白名单强枚举）
+    assert_eq!(parsed.bookmark_mutations.len(), 7);
+    assert_eq!(parsed.window_focus_responses.len(), 3);
+    assert!(parsed
+        .window_focus_responses
+        .iter()
+        .any(|r| r.outcome == WindowFocusOutcome::OpenedNew));
+    assert!(parsed
+        .window_focus_responses
+        .iter()
+        .any(|r| r.outcome == WindowFocusOutcome::FocusedExisting));
+    assert!(parsed
+        .window_focus_responses
+        .iter()
+        .any(|r| r.outcome == WindowFocusOutcome::ReservedConcurrent));
+    assert!(parsed
+        .commit_history_page
+        .entries
+        .iter()
+        .any(|entry| entry.is_merge && entry.parent_oids.len() >= 2));
+    assert!(parsed
+        .commit_history_page
+        .entries
+        .iter()
+        .any(|entry| entry.is_root && entry.parent_oids.is_empty()));
+    assert!(!parsed.repo_identity_update_response.all_succeeded);
+    assert_eq!(parsed.repo_identity_update_response.results.len(), 3);
+    assert_eq!(
+        parsed.repo_identity_update_response.results[0].git_config_key,
+        RepoIdentityGitConfigKey::UserName
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[0].requested_op,
+        RepoIdentityPatchOp::Set
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[1].git_config_key,
+        RepoIdentityGitConfigKey::UserEmail
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[1].requested_op,
+        RepoIdentityPatchOp::Keep
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[2].git_config_key,
+        RepoIdentityGitConfigKey::CommitGpgSign
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[2].requested_op,
+        RepoIdentityPatchOp::Clear
+    );
+
+    assert_eq!(parsed.commit_diff_requests.len(), 3);
+    assert_eq!(parsed.commit_diff_responses.len(), 3);
+    assert_eq!(
+        parsed.commit_diff_requests[0].commit_oid.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[0].parent_oid.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[1].parent_oid.as_deref(),
+        Some("dddddddddddddddddddddddddddddddddddddddd")
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[2].commit_oid.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(parsed.commit_diff_requests[2].parent_oid, None);
+    assert_eq!(parsed.commit_diff_responses[2].parent_oid, None);
+    assert!(parsed.commit_diff_responses[2]
+        .lines
+        .iter()
+        .all(|line| line.kind == DiffLineKind::Addition));
+
+    for req in &parsed.commit_diff_requests {
+        validate_commit_diff_request(req).expect("golden commitDiffRequest must validate");
+    }
+
+    // 2. 校验白名单单仓身份配置键、枚举映射与整数边界常量
+    assert_eq!(MAX_JS_SAFE_INT, 9_007_199_254_740_991);
+    assert_eq!(MAX_HISTORY_PAGE_LIMIT, 1_000);
+    assert_eq!(MAX_COMMIT_HISTORY_LIMIT, MAX_HISTORY_PAGE_LIMIT);
+    assert_eq!(MIN_EXPECTED_STATE_VERSION, 1);
+
+    assert_eq!(
+        ALLOWED_REPO_IDENTITY_GIT_KEYS,
+        ["user.name", "user.email", "commit.gpgSign"]
+    );
+    assert_eq!(RepoIdentityField::UserName.git_config_key(), "user.name");
+    assert_eq!(RepoIdentityField::UserEmail.git_config_key(), "user.email");
+    assert_eq!(
+        RepoIdentityField::GpgSign.git_config_key(),
+        "commit.gpgSign"
+    );
+    for allowed in ALLOWED_REPO_IDENTITY_GIT_KEYS {
+        assert!(
+            is_allowed_repo_identity_git_key(allowed),
+            "allowlisted identity key '{allowed}' must pass"
+        );
+    }
+    for forbidden in [
+        "",
+        "core.hooksPath",
+        "credential.helper",
+        "core.sshCommand",
+        "user.signingkey",
+        "user.signingKey",
+        "gpg.program",
+    ] {
+        assert!(
+            !is_allowed_repo_identity_git_key(forbidden),
+            "non-allowlisted key '{forbidden}' must be rejected"
+        );
+    }
+
+    // 3. 校验 `validate_repo_identity_update_request`
+    validate_repo_identity_update_request(&parsed.repo_identity_update_request)
+        .expect("golden repoIdentityUpdateRequest must validate");
+
+    let invalid_identity_cases = [
+        RepoIdentityUpdateRequest {
+            repo_id: "   ".to_string(),
+            operation_id: "op-id-1".to_string(),
+            expected_config_version: "cfg-v1".to_string(),
+            expected_common_git_dir_path: "/repo/.git".to_string(),
+            user_name: StringFieldPatch::Keep,
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Keep,
+        },
+        RepoIdentityUpdateRequest {
+            repo_id: "repo-1".to_string(),
+            operation_id: String::new(),
+            expected_config_version: "cfg-v1".to_string(),
+            expected_common_git_dir_path: "/repo/.git".to_string(),
+            user_name: StringFieldPatch::Keep,
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Keep,
+        },
+        RepoIdentityUpdateRequest {
+            repo_id: "repo-1".to_string(),
+            operation_id: "op-id-2".to_string(),
+            expected_config_version: String::new(),
+            expected_common_git_dir_path: "/repo/.git".to_string(),
+            user_name: StringFieldPatch::Keep,
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Keep,
+        },
+        RepoIdentityUpdateRequest {
+            repo_id: "repo-1".to_string(),
+            operation_id: "op-id-3".to_string(),
+            expected_config_version: "cfg-v1".to_string(),
+            expected_common_git_dir_path: "  ".to_string(),
+            user_name: StringFieldPatch::Keep,
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Keep,
+        },
+        RepoIdentityUpdateRequest {
+            repo_id: "repo-1".to_string(),
+            operation_id: "op-id-4".to_string(),
+            expected_config_version: "cfg-v1".to_string(),
+            expected_common_git_dir_path: "/repo/.git".to_string(),
+            user_name: StringFieldPatch::Set {
+                value: "Bad\nInjected".to_string(),
+            },
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Set {
+                value: GpgSignSetting::Disabled,
+            },
+        },
+    ];
+    for bad_req in &invalid_identity_cases {
+        let err = validate_repo_identity_update_request(bad_req)
+            .expect_err("invalid identity update request must fail");
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+    }
+
+    // 4. 校验 `validate_clone_request`
+    validate_clone_request(&parsed.clone_request).expect("golden cloneRequest must validate");
+    let bad_clone = CloneRepoRequest {
+        remote_url: "   ".to_string(),
+        target_path: "/tmp/target".to_string(),
+        branch: None,
+        auth_mode: SyncAuthMode::ForegroundInteractive,
+        operation_id: "op-clone-bad".to_string(),
+    };
+    assert_eq!(
+        validate_clone_request(&bad_clone)
+            .expect_err("blank remoteUrl must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+    let bad_clone_target = CloneRepoRequest {
+        remote_url: "https://example.com/org/repo.git".to_string(),
+        target_path: String::new(),
+        branch: None,
+        auth_mode: SyncAuthMode::NonInteractive,
+        operation_id: "op-clone-bad-target".to_string(),
+    };
+    assert_eq!(
+        validate_clone_request(&bad_clone_target)
+            .expect_err("empty targetPath must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    // 5. 校验 `validate_history_request` 与 `validate_checkout_ref_request`
+    validate_history_request(&parsed.commit_history_request)
+        .expect("golden commitHistoryRequest must validate");
+    validate_checkout_ref_request(&parsed.checkout_ref_request)
+        .expect("golden checkoutRefRequest must validate");
+
+    // 6. 校验 `validate_fetch_request` / `validate_pull_request` / `validate_push_request` / `validate_sync_request` 与流式帧校验
+    validate_fetch_request(&parsed.fetch_request).expect("golden fetchRequest must validate");
+    validate_pull_request(&parsed.pull_request).expect("golden pullRequest must validate");
+    validate_push_request(&parsed.push_request).expect("golden pushRequest must validate");
+    validate_sync_request("repo-1", "op-sync-ok", Some("origin"), Some("main"))
+        .expect("valid sync args must pass");
+    for frame in &parsed.clone_frames {
+        validate_clone_stream_frame(frame).expect("golden clone frame must validate");
+    }
+    for frame in &parsed.sync_frames {
+        validate_sync_stream_frame(frame).expect("golden sync frame must validate");
+    }
+
+    assert_eq!(
+        validate_sync_request("", "op-sync-1", Some("origin"), None)
+            .expect_err("empty repo_id must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+    assert_eq!(
+        validate_sync_request("repo-1", "   ", Some("origin"), None)
+            .expect_err("blank operation_id must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+    assert_eq!(
+        validate_sync_request("repo-1", "op-sync-2", Some("   "), None)
+            .expect_err("blank remote_name must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+    assert_eq!(
+        validate_sync_request("repo-1", "op-sync-3", Some("origin"), Some("  "))
+            .expect_err("blank branch_name must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    // 7. 校验生产 `parse_git_clone_progress_chunk`（多阶段解析、`\r` 覆盖与无百分比不伪造）
+    let sample_chunk = concat!(
+        "remote: Enumerating objects: 42, done.\n",
+        "remote: Counting objects:  50% (21/42)\rremote: Counting objects: 100% (42/42), done.\n",
+        "remote: Compressing objects:  75% (15/20)\r",
+        "Receiving objects:  64% (64/100), 1.25 MiB | 512.00 KiB/s\r",
+        "Resolving deltas:  80% (8/10)\r",
+        "Checking out files:  90% (9/10)\r",
+        "Updating files: 100% (10/10), done.\n"
+    );
+    let parsed_progress = parse_git_clone_progress_chunk(sample_chunk);
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::Enumerating && p.percent.is_none()),
+        "Enumerating without percent must keep percent=None: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::Counting && p.percent == Some(50)),
+        "Counting 50% must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::Counting && p.percent == Some(100)),
+        "Counting 100% after CR overwrite must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::Compressing && p.percent == Some(75)),
+        "Compressing 75% must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress.iter().any(|p| {
+            p.phase == ClonePhase::Receiving
+                && p.percent == Some(64)
+                && p.received == Some(64)
+                && p.total == Some(100)
+        }),
+        "Receiving 64% (64/100) must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::Resolving && p.percent == Some(80)),
+        "Resolving 80% must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::CheckingOut && p.percent == Some(90)),
+        "Checking out 90% must be parsed: {parsed_progress:?}"
+    );
+    assert!(
+        parsed_progress
+            .iter()
+            .any(|p| p.phase == ClonePhase::CheckingOut && p.percent == Some(100)),
+        "Updating files 100% must map to CheckingOut: {parsed_progress:?}"
+    );
+}
+
+#[test]
+fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
+    let manifest_path = contracts_fixture_path("ipc-commands.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|err| panic!("failed reading {}: {err}", manifest_path.display()));
+    let manifest: IpcCommandManifest =
+        serde_json::from_str(&raw).expect("ipc-commands.json must deserialize");
+
+    assert_eq!(manifest.version, "v11P-1");
+    assert_eq!(
+        manifest.commands.len(),
+        35,
+        "ipc-commands.json must declare strictly 35 commands"
+    );
+    assert_eq!(
+        REGISTERED_IPC_COMMANDS.len(),
+        35,
+        "REGISTERED_IPC_COMMANDS must register strictly 35 commands"
+    );
+
+    let mut manifest_set = BTreeSet::new();
+    for entry in &manifest.commands {
+        assert!(
+            !entry.implemented_in_wave.trim().is_empty(),
+            "implementedInWave must be non-empty for {}",
+            entry.name
+        );
+        assert!(
+            manifest_set.insert(entry.name.as_str()),
+            "duplicate command '{}' in ipc-commands.json",
+            entry.name
+        );
+    }
+
+    let mut rust_set = BTreeSet::new();
+    for &cmd in REGISTERED_IPC_COMMANDS {
+        assert!(
+            rust_set.insert(cmd),
+            "duplicate command '{cmd}' in REGISTERED_IPC_COMMANDS"
+        );
+    }
+
+    let only_in_manifest: Vec<&str> = manifest_set.difference(&rust_set).copied().collect();
+    let only_in_rust: Vec<&str> = rust_set.difference(&manifest_set).copied().collect();
+    assert!(
+        only_in_manifest.is_empty(),
+        "commands in ipc-commands.json missing from Rust registry: {only_in_manifest:?}"
+    );
+    assert!(
+        only_in_rust.is_empty(),
+        "commands in Rust registry missing from ipc-commands.json: {only_in_rust:?}"
+    );
+
+    let find_args = |name: &str| -> &[String] {
+        manifest
+            .commands
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing command '{name}' in ipc-commands.json"))
+            .arg_keys
+            .as_slice()
+    };
+    assert_eq!(find_args("repo_close"), &["repoId"]);
+    assert!(find_args("bookmarks_list").is_empty());
+    for stream_cmd in ["repo_clone", "repo_fetch", "repo_pull", "repo_push"] {
+        assert_eq!(
+            find_args(stream_cmd),
+            &["request", "onEvent"],
+            "streaming command '{stream_cmd}' must use [request, onEvent]"
+        );
+    }
+}
+
+#[test]
+fn wave_11p_stub_commands_and_repo_close_contract() {
+    let rt = build_current_thread_rt();
+    rt.block_on(async {
+        // 1. `repo_close`：空 ID 返回 InvalidInput，未打开仓库 ID 幂等返回 Ok(false)
+        let empty_err = commands::repo_close(String::new())
+            .await
+            .expect_err("empty repoId must fail with InvalidInput");
+        assert_eq!(empty_err.code, AppErrorCode::InvalidInput);
+
+        let blank_err = commands::repo_close("   ".to_string())
+            .await
+            .expect_err("blank repoId must fail with InvalidInput");
+        assert_eq!(blank_err.code, AppErrorCode::InvalidInput);
+
+        let closed_missing = commands::repo_close("wave-11p-nonexistent-repo-id".to_string())
+            .await
+            .expect("closing an unopened repoId must succeed with false");
+        assert!(!closed_missing);
+
+        // 2. 其余 21 个 M1.1 桩命令在合法参数下全部返回 `AppErrorCode::NotImplemented`
+        let err_bookmarks_list = commands::bookmarks_list()
+            .await
+            .expect_err("bookmarks_list stub must return NotImplemented");
+        assert_eq!(err_bookmarks_list.code, AppErrorCode::NotImplemented);
+
+        let err_bookmarks_mutate =
+            commands::bookmarks_mutate(BookmarkMutationRequest::RemoveBookmark {
+                bookmark_id: "bm-1".to_string(),
+            })
+            .await
+            .expect_err("bookmarks_mutate stub must return NotImplemented");
+        assert_eq!(err_bookmarks_mutate.code, AppErrorCode::NotImplemented);
+
+        let err_window_focus = commands::window_focus_or_open_repo(WindowFocusRequest {
+            path: "/tmp/wave-11p-repo".to_string(),
+            preferred_window_label: None,
+            request_id: "req-focus-11p".to_string(),
+        })
+        .await
+        .expect_err("window_focus_or_open_repo stub must return NotImplemented");
+        assert_eq!(err_window_focus.code, AppErrorCode::NotImplemented);
+
+        let err_list_refs = commands::repo_list_refs(ListRefsRequest {
+            repo_id: "repo-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_list_refs stub must return NotImplemented");
+        assert_eq!(err_list_refs.code, AppErrorCode::NotImplemented);
+
+        let err_list_history = commands::repo_list_history(CommitHistoryRequest {
+            repo_id: "repo-11p".to_string(),
+            ref_name: Some("refs/heads/main".to_string()),
+            cursor: None,
+            limit: 50,
+            request_id: "req-history-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_list_history stub must return NotImplemented");
+        assert_eq!(err_list_history.code, AppErrorCode::NotImplemented);
+
+        let err_commit_detail = commands::repo_get_commit_detail(CommitDetailRequest {
+            repo_id: "repo-11p".to_string(),
+            commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            parent_oid: None,
+            request_id: "req-detail-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_get_commit_detail stub must return NotImplemented");
+        assert_eq!(err_commit_detail.code, AppErrorCode::NotImplemented);
+
+        let err_amend_baseline = commands::repo_get_amend_baseline(AmendBaselineRequest {
+            repo_id: "repo-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_get_amend_baseline stub must return NotImplemented");
+        assert_eq!(err_amend_baseline.code, AppErrorCode::NotImplemented);
+
+        let err_repo_init = commands::repo_init(InitRepoRequest {
+            target_path: "/tmp/wave-11p-init".to_string(),
+            default_branch: Some("main".to_string()),
+            operation_id: "op-init-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_init stub must return NotImplemented");
+        assert_eq!(err_repo_init.code, AppErrorCode::NotImplemented);
+
+        let err_repo_clone = commands::repo_clone(
+            CloneRepoRequest {
+                remote_url: "https://example.com/turret/demo.git".to_string(),
+                target_path: "/tmp/wave-11p-clone".to_string(),
+                branch: Some("main".to_string()),
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-clone-11p".to_string(),
+            },
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .expect_err("repo_clone stub must return NotImplemented");
+        assert_eq!(err_repo_clone.code, AppErrorCode::NotImplemented);
+
+        let err_repo_clone_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: "op-clone-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_clone_cancel stub must return NotImplemented");
+        assert_eq!(err_repo_clone_cancel.code, AppErrorCode::NotImplemented);
+
+        let err_repo_fetch = commands::repo_fetch(
+            FetchRequest {
+                repo_id: "repo-11p".to_string(),
+                remote_name: Some("origin".to_string()),
+                prune: true,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-fetch-11p".to_string(),
+                expected_state_version: 1,
+            },
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .expect_err("repo_fetch stub must return NotImplemented");
+        assert_eq!(err_repo_fetch.code, AppErrorCode::NotImplemented);
+
+        let err_repo_pull = commands::repo_pull(
+            PullRequest {
+                repo_id: "repo-11p".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                strategy: PullStrategy::Rebase,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-pull-11p".to_string(),
+                expected_state_version: 1,
+            },
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .expect_err("repo_pull stub must return NotImplemented");
+        assert_eq!(err_repo_pull.code, AppErrorCode::NotImplemented);
+
+        let err_repo_push = commands::repo_push(
+            PushRequest {
+                repo_id: "repo-11p".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                set_upstream: false,
+                publish: false,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-push-11p".to_string(),
+                expected_state_version: 1,
+            },
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .expect_err("repo_push stub must return NotImplemented");
+        assert_eq!(err_repo_push.code, AppErrorCode::NotImplemented);
+
+        let err_branch_create = commands::repo_branch_create(BranchCreateRequest {
+            repo_id: "repo-11p".to_string(),
+            name: "feat/11p".to_string(),
+            start_point: None,
+            checkout_after_create: true,
+            operation_id: "op-br-create-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_branch_create stub must return NotImplemented");
+        assert_eq!(err_branch_create.code, AppErrorCode::NotImplemented);
+
+        let err_branch_rename = commands::repo_branch_rename(BranchRenameRequest {
+            repo_id: "repo-11p".to_string(),
+            old_name: "feat/11p".to_string(),
+            new_name: "feat/11p-v2".to_string(),
+            operation_id: "op-br-rename-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_branch_rename stub must return NotImplemented");
+        assert_eq!(err_branch_rename.code, AppErrorCode::NotImplemented);
+
+        let err_branch_delete = commands::repo_branch_delete(BranchDeleteRequest {
+            repo_id: "repo-11p".to_string(),
+            name: "feat/11p-v2".to_string(),
+            force: false,
+            operation_id: "op-br-delete-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_branch_delete stub must return NotImplemented");
+        assert_eq!(err_branch_delete.code, AppErrorCode::NotImplemented);
+
+        let err_checkout_ref = commands::repo_checkout_ref(CheckoutRefRequest {
+            repo_id: "repo-11p".to_string(),
+            target_ref: "refs/heads/main".to_string(),
+            intent: RefSelectionIntent::Checkout,
+            operation_id: "op-checkout-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_checkout_ref stub must return NotImplemented");
+        assert_eq!(err_checkout_ref.code, AppErrorCode::NotImplemented);
+
+        let err_merge_branch = commands::repo_merge_branch(MergeBranchRequest {
+            repo_id: "repo-11p".to_string(),
+            source_ref: "refs/heads/feat/11p".to_string(),
+            no_fast_forward: true,
+            operation_id: "op-merge-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_merge_branch stub must return NotImplemented");
+        assert_eq!(err_merge_branch.code, AppErrorCode::NotImplemented);
+
+        let err_rebase_branch = commands::repo_rebase_branch(RebaseBranchRequest {
+            repo_id: "repo-11p".to_string(),
+            onto_ref: "refs/remotes/origin/main".to_string(),
+            operation_id: "op-rebase-11p".to_string(),
+            expected_state_version: 1,
+        })
+        .await
+        .expect_err("repo_rebase_branch stub must return NotImplemented");
+        assert_eq!(err_rebase_branch.code, AppErrorCode::NotImplemented);
+
+        let err_get_identity = commands::repo_get_identity(RepoIdentityRequest {
+            repo_id: "repo-11p".to_string(),
+        })
+        .await
+        .expect_err("repo_get_identity stub must return NotImplemented");
+        assert_eq!(err_get_identity.code, AppErrorCode::NotImplemented);
+
+        let err_set_identity = commands::repo_set_identity(RepoIdentityUpdateRequest {
+            repo_id: "repo-11p".to_string(),
+            operation_id: "op-set-id-11p".to_string(),
+            expected_config_version: "cfg-v1".to_string(),
+            expected_common_git_dir_path: "/tmp/repo/.git".to_string(),
+            user_name: StringFieldPatch::Keep,
+            user_email: StringFieldPatch::Keep,
+            gpg_sign: GpgSignFieldPatch::Keep,
+        })
+        .await
+        .expect_err("repo_set_identity stub must return NotImplemented");
+        assert_eq!(err_set_identity.code, AppErrorCode::NotImplemented);
+    });
+}
+
+#[test]
+fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
+    let golden_raw = fs::read_to_string(contracts_fixture_path("m11-golden.json"))
+        .expect("read m11-golden.json");
+    let golden: Value = serde_json::from_str(&golden_raw).expect("parse m11-golden.json");
+
+    // 1. P1-05：RepoIdentityUpdateRequest 及补丁严格拒收未知字段（含 userSigningKey）与非法枚举值
+    let mut bad_identity_req = golden["repoIdentityUpdateRequest"].clone();
+    bad_identity_req["userSigningKey"] = json!("KEYID-0xDEADBEEF");
+    assert!(
+        serde_json::from_value::<RepoIdentityUpdateRequest>(bad_identity_req.clone()).is_err(),
+        "RepoIdentityUpdateRequest must reject unknown field userSigningKey"
+    );
+    assert!(
+        serde_json::from_value::<StringFieldPatch>(json!({ "op": "keep", "value": "leak" }))
+            .is_err(),
+        "StringFieldPatch::Keep must reject extra value field"
+    );
+    assert!(
+        serde_json::from_value::<StringFieldPatch>(json!({ "op": "clear", "extra": 1 })).is_err(),
+        "StringFieldPatch::Clear must reject extra unknown field"
+    );
+    assert!(
+        serde_json::from_value::<GpgSignFieldPatch>(
+            json!({ "op": "set", "value": "Enabled", "userSigningKey": "ABC" })
+        )
+        .is_err(),
+        "GpgSignFieldPatch::Set must reject extra unknown field"
+    );
+    assert!(
+        serde_json::from_value::<RepoIdentityFieldWriteResult>(json!({
+            "field": "gpgSign",
+            "gitConfigKey": "user.signingKey",
+            "requestedOp": "set",
+            "succeeded": true,
+            "error": null
+        }))
+        .is_err(),
+        "RepoIdentityFieldWriteResult must reject non-allowlisted gitConfigKey"
+    );
+    assert!(
+        serde_json::from_value::<RepoIdentityFieldWriteResult>(json!({
+            "field": "userName",
+            "gitConfigKey": "user.name",
+            "requestedOp": "unset",
+            "succeeded": true,
+            "error": null
+        }))
+        .is_err(),
+        "RepoIdentityFieldWriteResult must reject non-allowlisted requestedOp"
+    );
+
+    // 2. P1-06：DiffRequest / DiffResponse Parent 1/Parent 2 切换、根提交空树与 validate_commit_diff_request
+    let commit_diff_p1 = DiffRequest {
+        repo_id: "repo-1".to_string(),
+        repo_path: "src/lib/ipc.ts".to_string(),
+        basis: DiffBasis::Commit,
+        ignore_whitespace: false,
+        state_version: 11,
+        index_version: 4,
+        request_id: Some("req-diff-p1".to_string()),
+        hunk_index: Some(0),
+        chunk_index: Some(0),
+        commit_oid: Some("cccccccccccccccccccccccccccccccccccccccc".to_string()),
+        parent_oid: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+    };
+    validate_commit_diff_request(&commit_diff_p1).expect("Commit diff vs Parent 1 must validate");
+
+    let mut commit_diff_p2 = commit_diff_p1.clone();
+    commit_diff_p2.request_id = Some("req-diff-p2".to_string());
+    commit_diff_p2.parent_oid = Some("dddddddddddddddddddddddddddddddddddddddd".to_string());
+    validate_commit_diff_request(&commit_diff_p2).expect("Commit diff vs Parent 2 must validate");
+
+    let mut commit_diff_root = commit_diff_p1.clone();
+    commit_diff_root.request_id = Some("req-diff-root".to_string());
+    commit_diff_root.commit_oid = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+    commit_diff_root.parent_oid = None;
+    validate_commit_diff_request(&commit_diff_root)
+        .expect("Root commit diff with parent_oid=None (empty tree) must validate");
+
+    let invalid_commit_diffs = [
+        {
+            let mut r = commit_diff_p1.clone();
+            r.commit_oid = None;
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.commit_oid = Some("   ".to_string());
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.commit_oid = Some("--upload-pack".to_string());
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.parent_oid = Some("   ".to_string());
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.parent_oid = Some("-p".to_string());
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.state_version = MAX_JS_SAFE_INT + 1;
+            r
+        },
+        {
+            let mut r = commit_diff_p1.clone();
+            r.index_version = MAX_JS_SAFE_INT + 1;
+            r
+        },
+    ];
+    for bad_diff in &invalid_commit_diffs {
+        assert_eq!(
+            validate_commit_diff_request(bad_diff)
+                .expect_err("invalid commit DiffRequest must fail")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+    }
+
+    // 3. P1-09：整数边界负例（MAX_JS_SAFE_INT + 1、limit = 0 / 1001、expected_state_version = 0、percent = 101、total = 0、received > total）
+    for bad_limit in [0_u32, MAX_HISTORY_PAGE_LIMIT + 1] {
+        let req = CommitHistoryRequest {
+            repo_id: "repo-1".to_string(),
+            ref_name: Some("refs/heads/main".to_string()),
+            cursor: None,
+            limit: bad_limit,
+            request_id: "hist-limit-boundary".to_string(),
+        };
+        assert_eq!(
+            validate_history_request(&req)
+                .expect_err("out-of-range history limit must fail")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+    }
+    let bad_cursor_offset = CommitHistoryRequest {
+        repo_id: "repo-1".to_string(),
+        ref_name: Some("refs/heads/main".to_string()),
+        cursor: Some(CommitHistoryCursor {
+            last_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            last_committer_timestamp_sec: 1_730_000_100,
+            offset: MAX_JS_SAFE_INT + 1,
+        }),
+        limit: 10,
+        request_id: "hist-offset-overflow".to_string(),
+    };
+    assert_eq!(
+        validate_history_request(&bad_cursor_offset)
+            .expect_err("cursor.offset > MAX_JS_SAFE_INT must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    for bad_version in [0_u64, MAX_JS_SAFE_INT + 1] {
+        assert_eq!(
+            validate_fetch_request(&FetchRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                prune: true,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-fetch-bad-ver".to_string(),
+                expected_state_version: bad_version,
+            })
+            .expect_err("invalid fetch expected_state_version must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_pull_request(&PullRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                strategy: PullStrategy::Merge,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-pull-bad-ver".to_string(),
+                expected_state_version: bad_version,
+            })
+            .expect_err("invalid pull expected_state_version must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_push_request(&PushRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                set_upstream: false,
+                publish: false,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-push-bad-ver".to_string(),
+                expected_state_version: bad_version,
+            })
+            .expect_err("invalid push expected_state_version must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            validate_checkout_ref_request(&CheckoutRefRequest {
+                repo_id: "repo-1".to_string(),
+                target_ref: "refs/heads/main".to_string(),
+                intent: RefSelectionIntent::Checkout,
+                operation_id: "op-co-bad-ver".to_string(),
+                expected_state_version: bad_version,
+            })
+            .expect_err("invalid checkout expected_state_version must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+    }
+
+    let invalid_clone_frames = [
+        // percent = 101
+        CloneStreamFrame::Progress {
+            operation_id: "op-c1".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: Some(101),
+            received: Some(50),
+            total: Some(100),
+            message: None,
+        },
+        // total = 0 且 percent = 100
+        CloneStreamFrame::Progress {
+            operation_id: "op-c2".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: Some(100),
+            received: Some(0),
+            total: Some(0),
+            message: None,
+        },
+        // total = 0 且 percent = None
+        CloneStreamFrame::Progress {
+            operation_id: "op-c3".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: None,
+            received: Some(0),
+            total: Some(0),
+            message: None,
+        },
+        // received > total
+        CloneStreamFrame::Progress {
+            operation_id: "op-c4".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: Some(100),
+            received: Some(101),
+            total: Some(100),
+            message: None,
+        },
+        // total = None 但伪造 percent
+        CloneStreamFrame::Progress {
+            operation_id: "op-c5".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: Some(42),
+            received: Some(42),
+            total: None,
+            message: None,
+        },
+        // seq = MAX_JS_SAFE_INT + 1
+        CloneStreamFrame::Cancelled {
+            operation_id: "op-c6".to_string(),
+            seq: MAX_JS_SAFE_INT + 1,
+            cleanup_status: CloneCleanupStatus::Cleaned,
+            retained_temp_path: None,
+        },
+        // state_version = MAX_JS_SAFE_INT + 1
+        CloneStreamFrame::Completed {
+            operation_id: "op-c7".to_string(),
+            seq: 2,
+            repo_id: "repo-1".to_string(),
+            worktree_path: "/tmp/repo".to_string(),
+            canonical_git_dir_path: "/tmp/repo/.git".to_string(),
+            state_version: MAX_JS_SAFE_INT + 1,
+        },
+    ];
+    for frame in &invalid_clone_frames {
+        assert_eq!(
+            validate_clone_stream_frame(frame)
+                .expect_err("invalid CloneStreamFrame must be rejected")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+    }
+
+    let invalid_sync_frames = [
+        SyncStreamFrame::Progress {
+            operation_id: "op-s1".to_string(),
+            seq: 1,
+            phase: "Fetching".to_string(),
+            percent: Some(101),
+            message: None,
+        },
+        SyncStreamFrame::Completed {
+            operation_id: "op-s2".to_string(),
+            seq: MAX_JS_SAFE_INT + 1,
+            state_version: 1,
+        },
+        SyncStreamFrame::Completed {
+            operation_id: "op-s3".to_string(),
+            seq: 1,
+            state_version: 0,
+        },
+        SyncStreamFrame::Failed {
+            operation_id: "op-s4".to_string(),
+            seq: 0,
+            error: AppError::auth_failed("auth failed", None),
+        },
+    ];
+    for frame in &invalid_sync_frames {
+        assert_eq!(
+            validate_sync_stream_frame(frame)
+                .expect_err("invalid SyncStreamFrame must be rejected")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+    }
+
+    // 4. P1-08（publish: true + NonInteractive 被拒）与 P2-10（BrowseHistory 拒入 checkout）
+    let bad_publish_push = PushRequest {
+        repo_id: "repo-1".to_string(),
+        remote_name: Some("origin".to_string()),
+        branch_name: Some("feat/m11".to_string()),
+        set_upstream: true,
+        publish: true,
+        auth_mode: SyncAuthMode::NonInteractive,
+        operation_id: "op-publish-noninteractive".to_string(),
+        expected_state_version: 1,
+    };
+    assert_eq!(
+        validate_push_request(&bad_publish_push)
+            .expect_err("publish=true + NonInteractive must fail")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    let bad_browse_checkout = CheckoutRefRequest {
+        repo_id: "repo-1".to_string(),
+        target_ref: "refs/heads/feat/m11".to_string(),
+        intent: RefSelectionIntent::BrowseHistory,
+        operation_id: "op-browse-checkout".to_string(),
+        expected_state_version: 1,
+    };
+    assert_eq!(
+        validate_checkout_ref_request(&bad_browse_checkout)
+            .expect_err("BrowseHistory must be rejected by validate_checkout_ref_request")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    // 5. 异步命令与 `dispatch_ipc_smoke` 端到端校验回归
+    let rt = build_current_thread_rt();
+    rt.block_on(async {
+        // 5a. `commands::repo_checkout_ref` 与 `dispatch_ipc_smoke("repo_checkout_ref")` 拒收 BrowseHistory
+        assert_eq!(
+            commands::repo_checkout_ref(bad_browse_checkout.clone())
+                .await
+                .expect_err("repo_checkout_ref must reject BrowseHistory")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_checkout_ref",
+                json!({ "request": bad_browse_checkout }),
+                None,
+            )
+            .await
+            .expect_err("dispatch_ipc_smoke repo_checkout_ref must reject BrowseHistory")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // 5b. `commands::repo_push` 与 `dispatch_ipc_smoke("repo_push")` 拒收 publish: true + NonInteractive
+        assert_eq!(
+            commands::repo_push(
+                bad_publish_push.clone(),
+                tauri::ipc::Channel::new(|_| Ok(()))
+            )
+            .await
+            .expect_err("repo_push must reject publish=true + NonInteractive")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_push",
+                json!({ "request": bad_publish_push, "onEvent": "ch-valid-1" }),
+                None,
+            )
+            .await
+            .expect_err("dispatch_ipc_smoke repo_push must reject publish=true + NonInteractive")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // 5c. P1-02：`dispatch_ipc_smoke` 对 repo_clone / repo_fetch / repo_pull / repo_push 拒收缺失/null/空/空白/{}/非法 onEvent
+        let stream_cases = [
+            ("repo_clone", golden["cloneRequest"].clone()),
+            ("repo_fetch", golden["fetchRequest"].clone()),
+            ("repo_pull", golden["pullRequest"].clone()),
+            ("repo_push", golden["pushRequest"].clone()),
+        ];
+        let bad_on_events = [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("   ")),
+            Some(json!({})),
+            Some(json!(123)),
+            Some(json!([])),
+            Some(json!({ "id": null })),
+            Some(json!({ "channelId": "   " })),
+        ];
+        for (cmd_name, req_val) in &stream_cases {
+            for bad_ev in &bad_on_events {
+                let payload = match bad_ev {
+                    None => json!({ "request": req_val }),
+                    Some(val) => json!({ "request": req_val, "onEvent": val }),
+                };
+                let err = dispatch_ipc_smoke(cmd_name, payload, None)
+                    .await
+                    .expect_err("invalid onEvent must fail");
+                assert_eq!(
+                    err.code,
+                    AppErrorCode::InvalidInput,
+                    "{cmd_name} with invalid onEvent={bad_ev:?} must return InvalidInput"
+                );
+            }
+
+            // 携带有效字符串或非空对象通道标识时通过 onEvent 校验并落入 NotImplemented 桩
+            let ok_str_err = dispatch_ipc_smoke(
+                cmd_name,
+                json!({ "request": req_val, "onEvent": "ch-smoke-valid" }),
+                None,
+            )
+            .await
+            .expect_err("valid onEvent string should reach stub NotImplemented");
+            assert_eq!(ok_str_err.code, AppErrorCode::NotImplemented);
+
+            let ok_obj_err = dispatch_ipc_smoke(
+                cmd_name,
+                json!({ "request": req_val, "onEvent": { "channelId": "ch-smoke-obj" } }),
+                None,
+            )
+            .await
+            .expect_err("valid onEvent object should reach stub NotImplemented");
+            assert_eq!(ok_obj_err.code, AppErrorCode::NotImplemented);
+        }
+
+        // 5d. `dispatch_ipc_smoke("repo_get_diff")` 拒收缺失 commitOid 的 Commit 基准 Diff 请求
+        let mut missing_commit_diff = golden["commitDiffRequests"][0].clone();
+        missing_commit_diff
+            .as_object_mut()
+            .expect("commitDiffRequests[0] object")
+            .remove("commitOid");
+        let diff_err = dispatch_ipc_smoke(
+            "repo_get_diff",
+            json!({ "request": missing_commit_diff }),
+            None,
+        )
+        .await
+        .expect_err("repo_get_diff with Commit basis and missing commitOid must fail");
+        assert_eq!(diff_err.code, AppErrorCode::InvalidInput);
+
+        // 5e. `dispatch_ipc_smoke("repo_set_identity")` 拒收携带 userSigningKey 的越权字段负载
+        let id_err = dispatch_ipc_smoke(
+            "repo_set_identity",
+            json!({ "request": bad_identity_req }),
+            None,
+        )
+        .await
+        .expect_err("repo_set_identity with userSigningKey must fail deserialization");
+        assert_eq!(id_err.code, AppErrorCode::SerializationError);
+    });
+}
+
+#[test]
+fn wave_11p_multi_repo_window_stub_dedup_concurrency_and_cleanup() {
+    let dual = DualCloneFixture::new("window-stub");
+    let stub = MultiRepoWindowStub::new();
+
+    // 1. P2-06：先用 preferred_window_label 占用默认序列标签 repo-window-1 / repo-window-2，
+    // 验证自动分配窗口标签时循环查重跳过已占用标签，绝不碰撞覆盖
+    let pre_occupied_1 = stub
+        .focus_or_open(&WindowFocusRequest {
+            path: "/virtual/turret-pre-1".to_string(),
+            preferred_window_label: Some("repo-window-1".to_string()),
+            request_id: "req-pre-1".to_string(),
+        })
+        .expect("open pre-occupied repo-window-1");
+    assert_eq!(pre_occupied_1.window_label, "repo-window-1");
+
+    let pre_occupied_2 = stub
+        .focus_or_open(&WindowFocusRequest {
+            path: "/virtual/turret-pre-2".to_string(),
+            preferred_window_label: Some("repo-window-2".to_string()),
+            request_id: "req-pre-2".to_string(),
+        })
+        .expect("open pre-occupied repo-window-2");
+    assert_eq!(pre_occupied_2.window_label, "repo-window-2");
+
+    let auto_allocated = stub
+        .focus_or_open(&WindowFocusRequest {
+            path: "/virtual/turret-auto-3".to_string(),
+            preferred_window_label: None,
+            request_id: "req-auto-3".to_string(),
+        })
+        .expect("auto-allocated window label must skip occupied labels");
+    assert_eq!(auto_allocated.outcome, WindowFocusOutcome::OpenedNew);
+    assert_ne!(auto_allocated.window_label, "repo-window-1");
+    assert_ne!(auto_allocated.window_label, "repo-window-2");
+    assert_eq!(auto_allocated.window_label, "repo-window-3");
+    assert_eq!(
+        stub.window_label_for_repo(&pre_occupied_1.repo_id)
+            .as_deref(),
+        Some("repo-window-1")
+    );
+    assert_eq!(
+        stub.window_label_for_repo(&pre_occupied_2.repo_id)
+            .as_deref(),
+        Some("repo-window-2")
+    );
+    assert!(stub.close_window(&pre_occupied_1.window_label));
+    assert!(stub.close_window(&pre_occupied_2.window_label));
+    assert!(stub.close_window(&auto_allocated.window_label));
+    assert_eq!(stub.active_window_count(), 0);
+    assert_eq!(stub.active_subscription_count(), 0);
+
+    // 2. 新仓开窗分配独立 window_label 与 repo_id
+    let open_a = stub
+        .focus_or_open(&WindowFocusRequest {
+            path: dual.clone_a_path().to_string_lossy().into_owned(),
+            preferred_window_label: Some("win-alpha".to_string()),
+            request_id: "req-a-1".to_string(),
+        })
+        .expect("open clone-a");
+    assert_eq!(open_a.outcome, WindowFocusOutcome::OpenedNew);
+    assert_eq!(open_a.window_label, "win-alpha");
+    assert_eq!(stub.active_window_count(), 1);
+    assert_eq!(stub.active_subscription_count(), 1);
+
+    // 3. 同仓路径别名（子文件、`.git` 目录、`.git/refs`、`..` 别名）全部归并并聚焦已有窗口
+    let aliases = [
+        dual.clone_a_path().join("README.md"),
+        dual.clone_a_path().join(".git"),
+        dual.clone_a_path().join(".git").join("refs"),
+        dual.clone_a_path().join(".git").join(".."),
+    ];
+    for (idx, alias) in aliases.iter().enumerate() {
+        let focused = stub
+            .focus_or_open(&WindowFocusRequest {
+                path: alias.to_string_lossy().into_owned(),
+                preferred_window_label: Some(format!("ignored-win-{idx}")),
+                request_id: format!("req-a-alias-{idx}"),
+            })
+            .expect("alias focus must succeed");
+        assert_eq!(focused.outcome, WindowFocusOutcome::FocusedExisting);
+        assert_eq!(focused.window_label, open_a.window_label);
+        assert_eq!(focused.repo_id, open_a.repo_id);
+        assert_eq!(
+            focused.canonical_git_dir_path,
+            open_a.canonical_git_dir_path
+        );
+    }
+    assert_eq!(stub.active_window_count(), 1);
+    assert_eq!(
+        stub.focus_count_for_window(&open_a.window_label),
+        1 + aliases.len() as u64
+    );
+
+    // 4. P2-06：并发打开占位与 `complete_open` / `abort_open` 严格 `request_id` 归属校验
+    let reserve_b1 = stub
+        .reserve_opening(&WindowFocusRequest {
+            path: dual.clone_b_path().to_string_lossy().into_owned(),
+            preferred_window_label: Some("win-beta".to_string()),
+            request_id: "req-b-1".to_string(),
+        })
+        .expect("first reserve_opening on clone-b wins opening right");
+    assert_eq!(reserve_b1.outcome, WindowFocusOutcome::OpenedNew);
+    assert_eq!(reserve_b1.window_label, "win-beta");
+    assert_ne!(reserve_b1.repo_id, open_a.repo_id);
+    assert_eq!(stub.opening_reservation_count(), 1);
+    assert_eq!(stub.active_window_count(), 1);
+
+    let concurrent_b2 = stub
+        .focus_or_open(&WindowFocusRequest {
+            path: dual
+                .clone_b_path()
+                .join(".git")
+                .to_string_lossy()
+                .into_owned(),
+            preferred_window_label: None,
+            request_id: "req-b-2".to_string(),
+        })
+        .expect("concurrent request during opening returns ReservedConcurrent");
+    assert_eq!(
+        concurrent_b2.outcome,
+        WindowFocusOutcome::ReservedConcurrent
+    );
+    assert_eq!(concurrent_b2.window_label, reserve_b1.window_label);
+    assert_eq!(concurrent_b2.repo_id, reserve_b1.repo_id);
+
+    // 错配 request_id 调用 complete_open / abort_open 均必须拒绝，且占位保持原样
+    assert!(
+        stub.complete_open(&reserve_b1.repo_id, "req-b-wrong", None)
+            .is_err(),
+        "complete_open with mismatched request_id must be rejected"
+    );
+    assert!(
+        stub.abort_open(&dual.clone_b_path().to_string_lossy(), "req-b-wrong")
+            .is_err(),
+        "abort_open with mismatched request_id must be rejected"
+    );
+    assert_eq!(stub.opening_reservation_count(), 1);
+    assert_eq!(stub.active_window_count(), 1);
+
+    // 使用正确归属 request_id 回收占位
+    let aborted = stub
+        .abort_open(&dual.clone_b_path().to_string_lossy(), "req-b-1")
+        .expect("abort_open with matching request_id must release reservation");
+    assert!(aborted);
+    assert_eq!(stub.opening_reservation_count(), 0);
+    assert!(stub.window_label_for_repo(&reserve_b1.repo_id).is_none());
+
+    // 回收后旧 request_id 再次调用 abort_open / complete_open 必须拒绝
+    assert!(
+        stub.abort_open(&dual.clone_b_path().to_string_lossy(), "req-b-1")
+            .is_err(),
+        "stale request_id repeating abort_open must be rejected"
+    );
+    assert!(
+        stub.complete_open(&dual.clone_b_path().to_string_lossy(), "req-b-1", None)
+            .is_err(),
+        "stale request_id calling complete_open must be rejected"
+    );
+
+    // 重新占位后，旧请求 req-b-1 绝不能误撤或误提交新请求 req-b-retry 的槽位
+    let retry_b = stub
+        .reserve_opening(&WindowFocusRequest {
+            path: dual.clone_b_path().to_string_lossy().into_owned(),
+            preferred_window_label: Some("win-beta-retry".to_string()),
+            request_id: "req-b-retry".to_string(),
+        })
+        .expect("retry reserve_opening after failure must succeed");
+    assert_eq!(retry_b.outcome, WindowFocusOutcome::OpenedNew);
+    assert_eq!(retry_b.window_label, "win-beta-retry");
+
+    assert!(
+        stub.abort_open(&retry_b.repo_id, "req-b-1").is_err(),
+        "stale req-b-1 must not abort newer req-b-retry reservation"
+    );
+    assert!(
+        stub.complete_open(&retry_b.repo_id, "req-b-1", None)
+            .is_err(),
+        "stale req-b-1 must not complete newer req-b-retry reservation"
+    );
+
+    let completed_b = stub
+        .complete_open(&retry_b.repo_id, "req-b-retry", None)
+        .expect("complete_open with matching request_id promotes reservation to Open");
+    assert_eq!(completed_b.outcome, WindowFocusOutcome::OpenedNew);
+    assert_eq!(stub.opening_reservation_count(), 0);
+    assert_eq!(stub.active_window_count(), 2);
+    assert_eq!(stub.active_subscription_count(), 2);
+
+    // 5. `close_window` 与 `close_repo` 彻底释放槽位与订阅句柄
+    assert!(stub.close_window(&open_a.window_label));
+    assert!(!stub.close_window(&open_a.window_label));
+    assert_eq!(stub.active_window_count(), 1);
+    assert_eq!(stub.active_subscription_count(), 1);
+
+    assert!(stub.close_repo(&retry_b.repo_id));
+    assert!(!stub.close_repo(&retry_b.repo_id));
+    assert_eq!(stub.active_window_count(), 0);
+    assert_eq!(stub.active_subscription_count(), 0);
+}
+
+#[test]
+fn wave_11p_bare_remote_and_dual_clone_fixtures_end_to_end() {
+    // 1. 验证 BareRemoteFixture 真实创建、HOME/XDG_CONFIG_HOME 隔离与 Drop 干净回收
+    let bare_root_path = {
+        let bare = BareRemoteFixture::new("standalone");
+        assert!(bare.path().join("HEAD").is_file());
+        assert!(bare.path().join("objects").is_dir());
+        assert!(bare.path().join("refs").is_dir());
+        assert!(bare.file_url().starts_with("file://"));
+        assert_eq!(bare.default_branch(), "main");
+        assert!(bare.isolated_home_dir().starts_with(bare.root_dir()));
+        assert!(bare.isolated_xdg_config_home().starts_with(bare.root_dir()));
+        let bare_cmd = bare.git_command(&["status"]);
+        assert_cmd_env_path(&bare_cmd, "HOME", bare.isolated_home_dir());
+        assert_cmd_env_path(
+            &bare_cmd,
+            "XDG_CONFIG_HOME",
+            bare.isolated_xdg_config_home(),
+        );
+        bare.root_dir().to_path_buf()
+    };
+    assert!(
+        !bare_root_path.exists(),
+        "BareRemoteFixture temp root must be cleaned on Drop: {}",
+        bare_root_path.display()
+    );
+
+    // 2. 验证 DualCloneFixture 全部场景、环境隔离、P2-08 `--porcelain` 非快进拒推与 Drop 回收
+    let (remote_root, work_root) = {
+        let dual = DualCloneFixture::new("e2e");
+        assert!(dual.isolated_home_dir().starts_with(dual.work_root()));
+        assert!(dual
+            .isolated_xdg_config_home()
+            .starts_with(dual.work_root()));
+        let dual_cmd = dual.git_command(CloneSide::CloneA, &["status"]);
+        assert_cmd_env_path(&dual_cmd, "HOME", dual.isolated_home_dir());
+        assert_cmd_env_path(
+            &dual_cmd,
+            "XDG_CONFIG_HOME",
+            dual.isolated_xdg_config_home(),
+        );
+
+        let initial_a = dual.head_oid(CloneSide::CloneA);
+        let initial_b = dual.head_oid(CloneSide::CloneB);
+        assert_eq!(initial_a, initial_b);
+        assert_eq!(
+            dual.remote().ref_oid("refs/heads/main").as_deref(),
+            Some(initial_a.as_str())
+        );
+
+        // 同时间戳提交（校验同秒时间戳精确落盘且顺序稳定）
+        let same_ts = 1_725_000_000_i64;
+        let ts_c1 = dual.commit_with_timestamp(
+            CloneSide::CloneA,
+            "same_ts_1.txt",
+            b"first same-ts commit\n",
+            "chore: same timestamp #1",
+            same_ts,
+        );
+        let ts_c2 = dual.commit_with_timestamp(
+            CloneSide::CloneA,
+            "same_ts_2.txt",
+            b"second same-ts commit\n",
+            "chore: same timestamp #2",
+            same_ts,
+        );
+        assert_ne!(ts_c1, ts_c2);
+        let log_out = dual
+            .git_command(CloneSide::CloneA, &["log", "-n", "2", "--format=%H:%ct"])
+            .output()
+            .expect("git log same timestamp commits");
+        assert!(log_out.status.success());
+        let log_lines: Vec<String> = String::from_utf8_lossy(&log_out.stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            log_lines,
+            vec![format!("{ts_c2}:{same_ts}"), format!("{ts_c1}:{same_ts}")]
+        );
+
+        // 双 parent 合并提交
+        let (merge_oid, parents) = dual.create_merge_commit_in_a(
+            "feat/m11-merge",
+            "merge_branch_file.txt",
+            b"from feature branch\n",
+            "merge_main_file.txt",
+            b"from main branch\n",
+            "merge: integrate feat/m11-merge",
+        );
+        assert_eq!(merge_oid, dual.head_oid(CloneSide::CloneA));
+        assert_eq!(parents.len(), 2);
+
+        // 同步到远端与 clone_b，建立洁净基线后再测 ahead/behind
+        dual.push_a().expect("push merge history to bare remote");
+        dual.fetch_b();
+        let reset_b = dual
+            .git_command(CloneSide::CloneB, &["reset", "--hard", "origin/main"])
+            .output()
+            .expect("reset clone-b to origin/main");
+        assert!(reset_b.status.success());
+
+        let ab = dual.setup_ahead_behind(2, 1);
+        assert_eq!(ab.a_commits.len(), 2);
+        assert_eq!(ab.b_commits.len(), 1);
+        assert_eq!(ab.ahead, 2);
+        assert_eq!(ab.behind, 1);
+        assert_eq!(
+            dual.rev_list_ahead_behind(CloneSide::CloneA, "HEAD", "origin/main"),
+            (2, 1)
+        );
+
+        // P2-08：独立夹具验证双端分叉，`git push --porcelain` 明确包含 rejected / non-fast-forward 且远端 OID 未变
+        let conflict_dual = DualCloneFixture::new("conflict");
+        let conflict_setup = conflict_dual.setup_diverged_conflict("conflict_target.txt");
+        assert_ne!(conflict_setup.local_a_oid, conflict_setup.remote_b_oid);
+        assert_ne!(conflict_setup.local_a_oid, conflict_setup.base_oid);
+        assert_eq!(
+            conflict_dual.rev_list_ahead_behind(CloneSide::CloneA, "HEAD", "origin/main"),
+            (1, 1)
+        );
+
+        let remote_main_before = conflict_dual
+            .remote()
+            .ref_oid("refs/heads/main")
+            .expect("remote refs/heads/main must exist before push");
+        assert_eq!(remote_main_before, conflict_setup.remote_b_oid);
+
+        let push_rejected = conflict_dual.push_a_porcelain().expect_err(
+            "non-fast-forward git push --porcelain must be rejected on diverged branch",
+        );
+        assert!(!push_rejected.status.success());
+        let push_stdout = String::from_utf8_lossy(&push_rejected.stdout);
+        let push_stderr = String::from_utf8_lossy(&push_rejected.stderr);
+        let push_combined = format!("{push_stdout}\n{push_stderr}");
+        assert!(
+            push_stdout.contains("rejected") && push_combined.contains("non-fast-forward"),
+            "git push --porcelain rejection must report rejected & non-fast-forward:\nstdout: {push_stdout}\nstderr: {push_stderr}"
+        );
+        assert_eq!(
+            conflict_dual.remote().ref_oid("refs/heads/main").as_deref(),
+            Some(remote_main_before.as_str()),
+            "remote refs/heads/main OID must remain unchanged after rejected non-fast-forward push"
+        );
+
+        let pull_conflict = conflict_dual
+            .pull_a_merge()
+            .expect_err("pull_a_merge on conflicting same-line edits must fail with conflict");
+        assert!(!pull_conflict.status.success());
+        let conflict_text =
+            fs::read_to_string(conflict_dual.clone_a_path().join(&conflict_setup.file_path))
+                .expect("read conflicted file");
+        assert!(
+            conflict_text.contains("<<<<<<<") && conflict_text.contains(">>>>>>>"),
+            "conflicted file must contain standard Git conflict markers"
+        );
+
+        (
+            dual.remote().root_dir().to_path_buf(),
+            dual.work_root().to_path_buf(),
+        )
+    };
+
+    assert!(
+        !remote_root.exists(),
+        "DualCloneFixture remote root must be cleaned on Drop"
+    );
+    assert!(
+        !work_root.exists(),
+        "DualCloneFixture work root must be cleaned on Drop"
+    );
+}
+
+#[test]
+fn wave_11p_slow_transport_progress_replay_cancel_and_cleanup() {
+    // 1. P2-01 & P2-02：直接测试生产 `turret_lib::ipc::CloneProgressStreamAccumulator`（new / push_chunk / push_bytes / finish）
+    let mut chunk_acc = CloneProgressStreamAccumulator::new();
+    let mut all_frames = Vec::new();
+    for chunk in SlowTransportFixture::progress_replay_chunks_with_cr_and_splits() {
+        all_frames.extend(chunk_acc.push_chunk(chunk));
+    }
+    all_frames.extend(chunk_acc.finish());
+    assert!(chunk_acc.finish().is_empty());
+
+    for expected_phase in [
+        ClonePhase::Enumerating,
+        ClonePhase::Counting,
+        ClonePhase::Compressing,
+        ClonePhase::Receiving,
+        ClonePhase::Resolving,
+        ClonePhase::CheckingOut,
+    ] {
+        assert!(
+            all_frames.iter().any(|item| item.phase == expected_phase),
+            "replayed progress frames missing phase {expected_phase:?}: {all_frames:?}"
+        );
+    }
+    assert!(
+        all_frames
+            .iter()
+            .any(|item| item.phase == ClonePhase::Receiving && item.percent == Some(42)),
+        "split chunk 'Receiving objects:  4' + '2%' must reassemble cleanly: {all_frames:?}"
+    );
+
+    // 生产 `push_bytes` 跨任意 UTF-8 多字节字符边界分片重组验证
+    let utf8_stream = concat!(
+        "Cloning into '/tmp/测试仓库-流式分片'...\n",
+        "remote: Counting objects:  50% (10/20)\r",
+        "Receiving objects:  75% (75/100)\r",
+        "Updating files: 100% (10/10), done."
+    );
+    let mut byte_acc = CloneProgressStreamAccumulator::new();
+    let mut byte_frames = Vec::new();
+    for slice in utf8_stream.as_bytes().chunks(2) {
+        byte_frames.extend(byte_acc.push_bytes(slice));
+    }
+    byte_frames.extend(byte_acc.finish());
+    assert_eq!(byte_frames.len(), 4);
+    assert_eq!(byte_frames[0].phase, ClonePhase::Preparing);
+    assert!(byte_frames[0]
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("测试仓库-流式分片"));
+    assert_eq!(byte_frames[1].phase, ClonePhase::Counting);
+    assert_eq!(byte_frames[1].percent, Some(50));
+    assert_eq!(byte_frames[2].phase, ClonePhase::Receiving);
+    assert_eq!(byte_frames[2].percent, Some(75));
+    assert_eq!(byte_frames[3].phase, ClonePhase::CheckingOut);
+    assert_eq!(byte_frames[3].percent, Some(100));
+
+    // P2-02：生产 `parse_git_clone_progress_chunk` 畸形负例（-1% (1/100)、100% (0/0)、received > total、越界整数）严格拒绝
+    for malformed in [
+        "Receiving objects: -1% (1/100)",
+        "Receiving objects: 100% (0/0)",
+        "Receiving objects: 0% (0/0)",
+        "Receiving objects: 50% (101/100)",
+        "Receiving objects: 101% (100/100)",
+        "Receiving objects: +20% (20/100)",
+        "Receiving objects: abc50% (50/100)",
+        "Receiving objects: 50%",
+        "Receiving objects: 50% (9007199254740992/9007199254740992)",
+    ] {
+        assert!(
+            parse_git_clone_progress_chunk(malformed).is_empty(),
+            "malformed clone progress chunk must be rejected: {malformed:?}"
+        );
+    }
+
+    // 无百分比未知总量样本绝不伪造百分比
+    for sample in SlowTransportFixture::unknown_total_progress_samples() {
+        let frames = parse_git_clone_progress_chunk(sample);
+        assert!(
+            !frames.is_empty(),
+            "unknown-total sample '{sample}' should produce a parsed phase"
+        );
+        for frame in &frames {
+            assert_eq!(
+                frame.percent, None,
+                "unknown-total sample '{sample}' must never fabricate percent: {frame:?}"
+            );
+        }
+    }
+
+    // 2. P1-03 & P1-04：目录保护、归属校验、外来文件保留为 RetainedUncertain 与真实慢 Clone 整树取消
+    let rt = build_current_thread_rt();
+    let (slow_remote_root, slow_work_root) = {
+        let slow = SlowTransportFixture::new("probe");
+
+        // 2a. P1-03：拒绝非法 target_name（`..`、`/`、`\`、绝对路径、多段路径、空串等）
+        for bad_name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "sub/dir",
+            r"sub\dir",
+            "/abs/target",
+            r"C:\abs\target",
+            "C:drive",
+            "bad\nname",
+        ] {
+            assert!(
+                validate_single_normal_target_name(bad_name).is_err(),
+                "invalid target_name '{bad_name}' must be rejected"
+            );
+            assert!(
+                slow.allocate_owned_staging_dir(bad_name, "op-bad-name")
+                    .is_err(),
+                "allocate_owned_staging_dir must reject '{bad_name}'"
+            );
+        }
+
+        // 2b. P1-03：已有目标目录哨兵保护（直接拒绝失败，绝不 remove_dir_all(&target_dir)）
+        let sentinel_dir = slow.work_root().join("existing-sentinel-target");
+        let sentinel_file = sentinel_dir.join("sentinel.txt");
+        let sentinel_bytes = b"DO NOT DELETE EXISTING TARGET SENTINEL\n";
+        fs::create_dir_all(&sentinel_dir).expect("create existing sentinel target dir");
+        fs::write(&sentinel_file, sentinel_bytes).expect("write sentinel file");
+
+        let existing_err = rt.block_on(slow.run_real_git_clone_probe(RealGitCloneProbeOptions {
+            target_name: "existing-sentinel-target".to_string(),
+            operation_id: "op-existing-target".to_string(),
+            chunk_size: 4096,
+            delay_per_chunk: Duration::from_millis(5),
+            cancel_after_progress_observed: false,
+            timeout: Duration::from_secs(10),
+        }));
+        assert!(
+            existing_err.is_err(),
+            "clone into already existing target_dir must fail"
+        );
+        assert!(
+            sentinel_dir.is_dir(),
+            "existing target_dir must remain intact"
+        );
+        assert_eq!(
+            fs::read(&sentinel_file).expect("read sentinel file after rejected clone"),
+            sentinel_bytes,
+            "existing target_dir sentinel file must remain byte-for-byte untouched"
+        );
+
+        // 2c. P1-03：交付阶段目标目录并发出现时拒绝覆盖并保留哨兵
+        let deliver_sentinel_bytes = b"CONCURRENTLY CREATED TARGET SENTINEL\n";
+        let deliver_err = rt.block_on(slow.run_real_git_clone_probe_with_hooks(
+            RealGitCloneProbeOptions {
+                target_name: "concurrent-deliver-target".to_string(),
+                operation_id: "op-concurrent-deliver".to_string(),
+                chunk_size: 32 * 1024,
+                delay_per_chunk: Duration::from_millis(1),
+                cancel_after_progress_observed: false,
+                timeout: Duration::from_secs(15),
+            },
+            Some(|target_dir: &Path| {
+                fs::create_dir_all(target_dir).expect("simulate concurrent target creation");
+                fs::write(target_dir.join("concurrent.txt"), deliver_sentinel_bytes)
+                    .expect("write concurrent sentinel");
+            }),
+            None::<fn(&Path)>,
+        ));
+        assert!(
+            deliver_err.is_err(),
+            "delivery must refuse overwriting target directory created concurrently"
+        );
+        assert_eq!(
+            fs::read(
+                slow.work_root()
+                    .join("concurrent-deliver-target")
+                    .join("concurrent.txt")
+            )
+            .expect("read concurrent sentinel"),
+            deliver_sentinel_bytes
+        );
+
+        // 2d. P1-03：归属错配与越界目录均拒绝清理并返回 RetainedUncertain
+        let (_t_dir, owned_staging) = slow
+            .allocate_owned_staging_dir("owner-check-target", "op-owner-valid")
+            .expect("allocate owned staging dir");
+        let (wrong_op_status, wrong_op_retained) =
+            slow.cleanup_owned_staging_dir(&owned_staging, "op-owner-wrong");
+        assert_eq!(wrong_op_status, CloneCleanupStatus::RetainedUncertain);
+        assert!(wrong_op_retained.is_some());
+        assert!(
+            owned_staging.is_dir(),
+            "staging dir with mismatched operation_id must be retained"
+        );
+        let (ok_clean_status, ok_clean_retained) =
+            slow.cleanup_owned_staging_dir(&owned_staging, "op-owner-valid");
+        assert_eq!(ok_clean_status, CloneCleanupStatus::Cleaned);
+        assert!(ok_clean_retained.is_none());
+        assert!(!owned_staging.exists());
+
+        let outside_dir = ExclusiveTempDir::new_or_panic("turret-m11-outside-boundary");
+        let outside_marker = outside_dir.path().join("keep-me.txt");
+        fs::write(&outside_marker, b"outside").expect("write outside boundary sentinel");
+        let (outside_status, outside_retained) =
+            slow.cleanup_owned_staging_dir(outside_dir.path(), "op-any");
+        assert_eq!(outside_status, CloneCleanupStatus::RetainedUncertain);
+        assert!(outside_retained.is_some());
+        assert!(
+            outside_marker.is_file(),
+            "directory outside work_root boundary must never be removed"
+        );
+
+        // 2e. P1-04：真实 `git clone --progress --no-local --upload-pack "python3 slow_upload_pack.py"` 正常完成
+        let ok_res = rt
+            .block_on(slow.run_real_git_clone_probe(RealGitCloneProbeOptions {
+                target_name: "real-complete-target".to_string(),
+                operation_id: "op-real-complete".to_string(),
+                chunk_size: 32 * 1024,
+                delay_per_chunk: Duration::from_millis(2),
+                cancel_after_progress_observed: false,
+                timeout: Duration::from_secs(20),
+            }))
+            .expect("real slow git clone complete probe must succeed");
+        assert_eq!(ok_res.terminal_kinds, vec![CloneTerminalKind::Completed]);
+        assert_eq!(ok_res.terminal_kind, CloneTerminalKind::Completed);
+        assert_eq!(ok_res.cleanup_status, CloneCleanupStatus::NotNeeded);
+        assert!(ok_res.retained_temp_path.is_none());
+        assert!(
+            ok_res.started_marker_observed,
+            "slow_upload_pack.py must write started.marker during real git clone"
+        );
+        assert!(!ok_res.any_process_still_alive);
+        assert!(
+            !ok_res.parsed_progress_frames.is_empty(),
+            "real git clone --progress must emit parseable stderr progress: {}",
+            ok_res.git_stderr
+        );
+        assert!(ok_res.target_dir.join(".git").is_dir());
+        assert!(!ok_res.staging_dir.exists());
+        assert_eq!(
+            slow.read_target_head_oid(&ok_res.target_dir),
+            slow.remote_head_oid()
+        );
+
+        // 2f. P1-04：真实慢速 Git Clone 观测到 started.marker 与真实 stderr 进度后经 ProcessRunner + CancellationToken 整树取消
+        let cancel_res = rt
+            .block_on(slow.run_real_git_clone_probe(RealGitCloneProbeOptions {
+                target_name: "real-cancelled-target".to_string(),
+                operation_id: "op-real-cancelled".to_string(),
+                chunk_size: 1024,
+                delay_per_chunk: Duration::from_millis(35),
+                cancel_after_progress_observed: true,
+                timeout: Duration::from_secs(20),
+            }))
+            .expect("real slow git clone cancel probe must execute cleanly");
+        assert!(
+            cancel_res.started_marker_observed,
+            "cancel probe must observe slow_upload_pack.py started.marker before cancellation"
+        );
+        assert!(
+            cancel_res.progress_observed_before_cancel,
+            "cancel probe must observe real git clone --progress stderr output before cancellation:\n{}",
+            cancel_res.git_stderr
+        );
+        assert!(cancel_res.wrapper_pid.is_some());
+        assert!(cancel_res.upload_pack_pid.is_some());
+        assert!(cancel_res.git_clone_pid.is_some());
+        assert!(
+            !cancel_res.any_process_still_alive,
+            "all processes in cancelled git clone tree must exit with zero survivors"
+        );
+        assert_eq!(
+            cancel_res.terminal_kinds,
+            vec![CloneTerminalKind::Cancelled],
+            "cancelled clone must produce a single unique terminal state"
+        );
+        assert_eq!(cancel_res.terminal_kind, CloneTerminalKind::Cancelled);
+        assert_eq!(cancel_res.cleanup_status, CloneCleanupStatus::Cleaned);
+        assert!(cancel_res.retained_temp_path.is_none());
+        assert!(!cancel_res.staging_dir.exists());
+        assert!(!cancel_res.target_dir.exists());
+        assert!(
+            !cancel_res.parsed_progress_frames.is_empty(),
+            "cancelled real git clone must retain observed progress frames"
+        );
+        assert!(
+            cancel_res.elapsed < Duration::from_secs(8),
+            "process-tree cancellation must complete promptly, elapsed={:?}",
+            cancel_res.elapsed
+        );
+
+        // 2g. P1-03：取消清理前检测到外来变动文件 -> 保留暂存目录并返回 RetainedUncertain 与 retained_temp_path
+        let foreign_bytes = b"FOREIGN USER FILE WRITTEN INTO STAGING DIR\n";
+        let uncertain_res = rt
+            .block_on(slow.run_real_git_clone_probe_with_hooks(
+                RealGitCloneProbeOptions {
+                    target_name: "real-uncertain-target".to_string(),
+                    operation_id: "op-real-uncertain".to_string(),
+                    chunk_size: 1024,
+                    delay_per_chunk: Duration::from_millis(35),
+                    cancel_after_progress_observed: true,
+                    timeout: Duration::from_secs(20),
+                },
+                None::<fn(&Path)>,
+                Some(|staging_dir: &Path| {
+                    fs::write(staging_dir.join("foreign_user_note.txt"), foreign_bytes)
+                        .expect("inject foreign file into staging dir");
+                }),
+            ))
+            .expect("real slow git clone uncertain-cleanup probe must execute cleanly");
+        assert!(!uncertain_res.any_process_still_alive);
+        assert_eq!(
+            uncertain_res.terminal_kinds,
+            vec![CloneTerminalKind::Cancelled]
+        );
+        assert_eq!(
+            uncertain_res.cleanup_status,
+            CloneCleanupStatus::RetainedUncertain
+        );
+        assert!(
+            uncertain_res.retained_temp_path.is_some(),
+            "RetainedUncertain cleanup must report retained_temp_path"
+        );
+        assert!(
+            uncertain_res.staging_dir.is_dir(),
+            "staging dir containing foreign file must be retained on cancellation"
+        );
+        assert_eq!(
+            fs::read(uncertain_res.staging_dir.join("foreign_user_note.txt"))
+                .expect("read retained foreign file"),
+            foreign_bytes
+        );
+        assert!(!uncertain_res.target_dir.exists());
+
+        (
+            slow.remote().root_dir().to_path_buf(),
+            slow.work_root().to_path_buf(),
+        )
+    };
+
+    assert!(
+        !slow_remote_root.exists(),
+        "SlowTransportFixture remote root must be cleaned on Drop"
+    );
+    assert!(
+        !slow_work_root.exists(),
+        "SlowTransportFixture work root must be cleaned on Drop"
+    );
+}
+
+#[test]
+fn wave_11p_isolated_git_config_local_only_and_zero_global_mutation() {
+    // P2-07：以存在性、大小、修改时间与 SHA-256 哈希审计宿主 ~/.gitconfig（显式 Result，绝不打印原文）
+    let host_before =
+        audit_host_gitconfig_readonly().expect("host ~/.gitconfig audit before test must succeed");
+
+    // 校验审计辅助函数：不存在文件 -> Ok(exists=false)、存在文件 -> 哈希审计且 Debug 不泄露敏感原文、读异常 -> Err
+    let audit_tmp = ExclusiveTempDir::new_or_panic("turret-m11-audit-check");
+    let missing_file = audit_tmp.path().join("missing.gitconfig");
+    let missing_snap =
+        audit_gitconfig_file_readonly(&missing_file).expect("missing file audit must succeed");
+    assert!(!missing_snap.exists);
+    assert!(missing_snap.sha256_hex.is_none());
+
+    let secret_marker = "TOP_SECRET_HOST_GITCONFIG_VALUE_987654";
+    let sample_file = audit_tmp.path().join("sample.gitconfig");
+    fs::write(&sample_file, format!("[user]\n\tname = {secret_marker}\n"))
+        .expect("write sample gitconfig");
+    let sample_snap =
+        audit_gitconfig_file_readonly(&sample_file).expect("sample file audit must succeed");
+    assert!(sample_snap.exists);
+    assert!(sample_snap.byte_len.is_some_and(|len| len > 0));
+    assert!(sample_snap
+        .sha256_hex
+        .as_deref()
+        .is_some_and(|hex| hex.len() == 64));
+    assert!(
+        !format!("{sample_snap:?}").contains(secret_marker),
+        "HostGitConfigAuditSnapshot Debug output must never leak gitconfig content bytes"
+    );
+
+    let dir_as_file = audit_tmp.path().join("dir-not-file");
+    fs::create_dir_all(&dir_as_file).expect("create dir for audit read-error check");
+    assert!(
+        audit_gitconfig_file_readonly(&dir_as_file).is_err(),
+        "unreadable/non-file gitconfig audit must return Err instead of silent None"
+    );
+
+    let isolated_root = {
+        let cfg = IsolatedGitConfigFixture::new("identity");
+
+        // 校验 HOME 与 XDG_CONFIG_HOME 均隔离到夹具临时子目录
+        assert!(cfg.isolated_home_dir().starts_with(cfg.root_dir()));
+        assert!(cfg.isolated_xdg_config_home().starts_with(cfg.root_dir()));
+        let probe_cmd = cfg.git_command(&["config", "--list"]);
+        assert_cmd_env_path(&probe_cmd, "HOME", cfg.isolated_home_dir());
+        assert_cmd_env_path(
+            &probe_cmd,
+            "XDG_CONFIG_HOME",
+            cfg.isolated_xdg_config_home(),
+        );
+
+        let global_bytes_before = cfg.global_config_bytes();
+        let global_text_before = cfg.global_config_text();
+        assert!(global_text_before.contains("Global Turret User"));
+        assert!(global_text_before.contains("global@turret.example"));
+
+        // 1. 初始状态：单仓 `--local` 未设置，生效值继承自隔离全局配置
+        assert_eq!(cfg.read_local_key("user.name"), None);
+        assert_eq!(cfg.read_local_key("user.email"), None);
+        assert_eq!(cfg.read_local_key("commit.gpgSign"), None);
+        assert_eq!(
+            cfg.read_global_key("user.name").as_deref(),
+            Some("Global Turret User")
+        );
+        assert_eq!(
+            cfg.read_effective_key("user.name").as_deref(),
+            Some("Global Turret User")
+        );
+        assert_eq!(
+            cfg.read_effective_key("user.email").as_deref(),
+            Some("global@turret.example")
+        );
+        assert_eq!(
+            cfg.read_effective_key("commit.gpgSign").as_deref(),
+            Some("true")
+        );
+
+        // 2. 非白名单键严格拒绝写入或删除
+        for forbidden in [
+            "core.hooksPath",
+            "credential.helper",
+            "core.sshCommand",
+            "user.signingKey",
+        ] {
+            assert!(
+                cfg.write_local_identity_key(forbidden, "evil").is_err(),
+                "must refuse writing non-allowlisted key '{forbidden}'"
+            );
+            assert!(
+                cfg.unset_local_identity_key(forbidden).is_err(),
+                "must refuse unsetting non-allowlisted key '{forbidden}'"
+            );
+        }
+
+        // 3. 仅写单仓 `--local` 身份三键：生效值覆盖，隔离全局文件字节级零变动
+        cfg.write_local_identity_key("user.name", "Local Repo Author")
+            .expect("write local user.name");
+        cfg.write_local_identity_key("user.email", "local@repo.turret")
+            .expect("write local user.email");
+        cfg.write_local_identity_key("commit.gpgSign", "false")
+            .expect("write local commit.gpgSign");
+
+        assert_eq!(
+            cfg.read_local_key("user.name").as_deref(),
+            Some("Local Repo Author")
+        );
+        assert_eq!(
+            cfg.read_local_key("user.email").as_deref(),
+            Some("local@repo.turret")
+        );
+        assert_eq!(
+            cfg.read_local_key("commit.gpgSign").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            cfg.read_effective_key("user.name").as_deref(),
+            Some("Local Repo Author")
+        );
+        assert_eq!(
+            cfg.read_effective_key("commit.gpgSign").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            cfg.read_global_key("user.name").as_deref(),
+            Some("Global Turret User")
+        );
+        assert_eq!(
+            cfg.global_config_bytes(),
+            global_bytes_before,
+            "writing local repo identity must leave isolated global.gitconfig byte-identical"
+        );
+
+        // 4. 清除单仓覆盖项恢复继承，隔离全局文件依旧字节级零变动
+        cfg.unset_local_identity_key("commit.gpgSign")
+            .expect("unset local commit.gpgSign");
+        cfg.unset_local_identity_key("user.name")
+            .expect("unset local user.name");
+        cfg.unset_local_identity_key("user.name")
+            .expect("idempotent unset of absent local key must succeed");
+
+        assert_eq!(cfg.read_local_key("commit.gpgSign"), None);
+        assert_eq!(cfg.read_local_key("user.name"), None);
+        assert_eq!(
+            cfg.read_effective_key("commit.gpgSign").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            cfg.read_effective_key("user.name").as_deref(),
+            Some("Global Turret User")
+        );
+        assert_eq!(
+            cfg.global_config_bytes(),
+            global_bytes_before,
+            "unsetting local repo identity must leave isolated global.gitconfig byte-identical"
+        );
+
+        cfg.root_dir().to_path_buf()
+    };
+
+    assert!(
+        !isolated_root.exists(),
+        "IsolatedGitConfigFixture temp root must be cleaned on Drop"
+    );
+
+    let host_after =
+        audit_host_gitconfig_readonly().expect("host ~/.gitconfig audit after test must succeed");
+    assert_eq!(
+        host_after, host_before,
+        "host ~/.gitconfig metadata and SHA-256 digest must remain unchanged"
+    );
+}

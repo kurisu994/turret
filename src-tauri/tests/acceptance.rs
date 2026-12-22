@@ -32,6 +32,7 @@ use turret_lib::{dispatch_ipc_smoke, execute_ipc_smoke_report, REGISTERED_IPC_CO
 
 const IPC_COMMANDS_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/ipc-commands.json");
 const IPC_GOLDEN_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/ipc-golden.json");
+const M11_GOLDEN_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/m11-golden.json");
 const THRESHOLDS_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/thresholds.json");
 const ACTIONS_EXPECTED_FIXTURE: &str =
     include_str!("../../tests/fixtures/contracts/actions-expected.json");
@@ -408,7 +409,7 @@ fn contract_ipc_command_registry_and_action_events_match_shared_fixtures() {
         .map(|s| (*s).to_string())
         .collect();
 
-    assert_eq!(fixture_names.len(), 13);
+    assert_eq!(fixture_names.len(), 35);
     assert_eq!(
         rust_names, fixture_names,
         "Rust REGISTERED_IPC_COMMANDS and shared fixture ipc-commands.json must have empty bidirectional diff"
@@ -591,6 +592,319 @@ fn contract_ipc_shared_golden_json_roundtrips() {
     let env: IpcEventEnvelope =
         serde_json::from_value(golden["eventEnvelope"].clone()).expect("eventEnvelope");
     assert_eq!(serde_json::to_value(&env).unwrap(), golden["eventEnvelope"]);
+}
+
+#[test]
+fn contract_m11_golden_and_commands_match_shared_fixtures() {
+    use serde::{Deserialize, Serialize};
+    use turret_lib::ipc::{
+        validate_checkout_ref_request, validate_clone_request, validate_clone_stream_frame,
+        validate_commit_diff_request, validate_fetch_request, validate_history_request,
+        validate_pull_request, validate_push_request, validate_repo_identity_update_request,
+        validate_sync_stream_frame, AmendBaselineRequest, AmendBaselineResponse,
+        BookmarkMutationRequest, BookmarkStoreSnapshot, BranchCreateRequest, BranchDeleteRequest,
+        BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest, CloneCancelRequest,
+        CloneCancelResponse, CloneCleanupStatus, CloneRepoRequest, CloneRepoResponse,
+        CloneStreamFrame, CommitDetailRequest, CommitDetailResponse, CommitHistoryPage,
+        CommitHistoryRequest, DiffBasis, DiffLineKind, FetchRequest, InitRepoRequest,
+        InitRepoResponse, ListRefsRequest, MergeBranchRequest, PullRequest, PushRequest,
+        RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoIdentityField,
+        RepoIdentityGitConfigKey, RepoIdentityPatchOp, RepoIdentityRequest, RepoIdentitySnapshot,
+        RepoIdentityUpdateRequest, RepoIdentityUpdateResponse, SyncAuthMode, SyncOperationResponse,
+        SyncStreamFrame, WindowFocusRequest, WindowFocusResponse,
+    };
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct M11GoldenContractFixture {
+        version: String,
+        bookmark_store: BookmarkStoreSnapshot,
+        bookmark_mutations: Vec<BookmarkMutationRequest>,
+        window_focus_request: WindowFocusRequest,
+        window_focus_responses: Vec<WindowFocusResponse>,
+        init_repo_request: InitRepoRequest,
+        init_repo_response: InitRepoResponse,
+        clone_request: CloneRepoRequest,
+        clone_frames: Vec<CloneStreamFrame>,
+        clone_response: CloneRepoResponse,
+        clone_cancel_request: CloneCancelRequest,
+        clone_cancel_response: CloneCancelResponse,
+        repo_identity_request: RepoIdentityRequest,
+        repo_identity_snapshot: RepoIdentitySnapshot,
+        repo_identity_update_request: RepoIdentityUpdateRequest,
+        repo_identity_update_response: RepoIdentityUpdateResponse,
+        list_refs_request: ListRefsRequest,
+        ref_tree_snapshot: RefTreeSnapshot,
+        branch_create_request: BranchCreateRequest,
+        branch_rename_request: BranchRenameRequest,
+        branch_delete_request: BranchDeleteRequest,
+        checkout_ref_request: CheckoutRefRequest,
+        merge_branch_request: MergeBranchRequest,
+        rebase_branch_request: RebaseBranchRequest,
+        branch_operation_response: BranchOperationResponse,
+        commit_history_request: CommitHistoryRequest,
+        commit_history_page: CommitHistoryPage,
+        commit_detail_request: CommitDetailRequest,
+        commit_detail_response: CommitDetailResponse,
+        amend_baseline_request: AmendBaselineRequest,
+        amend_baseline_response: AmendBaselineResponse,
+        fetch_request: FetchRequest,
+        pull_request: PullRequest,
+        push_request: PushRequest,
+        sync_frames: Vec<SyncStreamFrame>,
+        sync_operation_response: SyncOperationResponse,
+        commit_diff_requests: Vec<DiffRequest>,
+        commit_diff_responses: Vec<DiffResponse>,
+    }
+
+    // 1. 校验 m11-golden.json 全量 38 个顶层键反序列化（含 commitDiffRequests 与 commitDiffResponses）
+    let raw_value = load_fixture(M11_GOLDEN_FIXTURE);
+    let raw_obj = raw_value
+        .as_object()
+        .expect("m11-golden.json root must be a JSON object");
+    assert_eq!(
+        raw_obj.len(),
+        38,
+        "m11-golden.json must contain strictly 38 top-level keys"
+    );
+
+    let parsed: M11GoldenContractFixture =
+        serde_json::from_value(raw_value.clone()).expect("deserialize full m11-golden.json");
+    assert_eq!(parsed.version, "v11P-1");
+
+    // 2. 除 commitDiffRequests / commitDiffResponses 外，其余 36 个顶层键执行原始 JSON Value 无损往返校验
+    let reserialized_value =
+        serde_json::to_value(&parsed).expect("re-serialize M11GoldenContractFixture");
+    let reserialized_obj = reserialized_value
+        .as_object()
+        .expect("re-serialized M11GoldenContractFixture must be a JSON object");
+    assert_eq!(reserialized_obj.len(), 38);
+    for (key, orig_val) in raw_obj {
+        if key == "commitDiffRequests" || key == "commitDiffResponses" {
+            continue;
+        }
+        assert_eq!(
+            reserialized_obj.get(key),
+            Some(orig_val),
+            "M1.1 golden key '{key}' must roundtrip losslessly"
+        );
+    }
+
+    // 3. 对 commitDiffRequests 与 commitDiffResponses 执行强类型往返校验与显式 commit_oid / parent_oid 断言
+    // （parent_oid 携带 skip_serializing_if = "Option::is_none"，"parentOid": null 反序列化为 None 且重序列化时省略该键）
+    assert_eq!(parsed.commit_diff_requests.len(), 3);
+    assert_eq!(parsed.commit_diff_responses.len(), 3);
+
+    let commit_diff_reqs_value =
+        serde_json::to_value(&parsed.commit_diff_requests).expect("serialize commitDiffRequests");
+    let reparsed_reqs: Vec<DiffRequest> = serde_json::from_value(commit_diff_reqs_value.clone())
+        .expect("re-deserialize commitDiffRequests");
+    assert_eq!(reparsed_reqs, parsed.commit_diff_requests);
+
+    let commit_diff_resps_value =
+        serde_json::to_value(&parsed.commit_diff_responses).expect("serialize commitDiffResponses");
+    let reparsed_resps: Vec<DiffResponse> = serde_json::from_value(commit_diff_resps_value.clone())
+        .expect("re-deserialize commitDiffResponses");
+    assert_eq!(reparsed_resps, parsed.commit_diff_responses);
+
+    // 显式核对 Parent 1、Parent 2 切换与根提交 parent_oid == None 空树语义
+    assert_eq!(parsed.commit_diff_requests[0].basis, DiffBasis::Commit);
+    assert_eq!(
+        parsed.commit_diff_requests[0].commit_oid.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[0].parent_oid.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[1].commit_oid,
+        parsed.commit_diff_requests[0].commit_oid
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[1].repo_path,
+        parsed.commit_diff_requests[0].repo_path
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[1].parent_oid.as_deref(),
+        Some("dddddddddddddddddddddddddddddddddddddddd")
+    );
+    assert_ne!(
+        parsed.commit_diff_requests[0].parent_oid,
+        parsed.commit_diff_requests[1].parent_oid
+    );
+    assert_eq!(
+        parsed.commit_diff_requests[2].commit_oid.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(parsed.commit_diff_requests[2].parent_oid, None);
+    assert!(
+        commit_diff_reqs_value[2]
+            .as_object()
+            .and_then(|obj| obj.get("parentOid"))
+            .is_none(),
+        "root commit DiffRequest with parent_oid=None must omit parentOid on re-serialization"
+    );
+
+    assert_eq!(
+        parsed.commit_diff_responses[0].commit_oid.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert_eq!(
+        parsed.commit_diff_responses[0].parent_oid.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        parsed.commit_diff_responses[1].commit_oid.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert_eq!(
+        parsed.commit_diff_responses[1].parent_oid.as_deref(),
+        Some("dddddddddddddddddddddddddddddddddddddddd")
+    );
+    assert_ne!(
+        parsed.commit_diff_responses[0].source_fingerprint,
+        parsed.commit_diff_responses[1].source_fingerprint
+    );
+    assert_eq!(
+        parsed.commit_diff_responses[2].commit_oid.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(parsed.commit_diff_responses[2].parent_oid, None);
+    assert_eq!(parsed.commit_diff_responses[2].old_mode, None);
+    assert!(parsed.commit_diff_responses[2]
+        .lines
+        .iter()
+        .all(|line| line.kind == DiffLineKind::Addition));
+    assert!(
+        commit_diff_resps_value[2]
+            .as_object()
+            .and_then(|obj| obj.get("parentOid"))
+            .is_none(),
+        "root commit DiffResponse with parent_oid=None must omit parentOid on re-serialization"
+    );
+
+    for req in &parsed.commit_diff_requests {
+        validate_commit_diff_request(req)
+            .expect("all golden commitDiffRequests must pass validate_commit_diff_request");
+    }
+
+    // 4. 校验关键 M1.1 跨消息不变量、严格白名单与生产校验器全通过
+    validate_repo_identity_update_request(&parsed.repo_identity_update_request)
+        .expect("golden repoIdentityUpdateRequest must validate");
+    validate_clone_request(&parsed.clone_request).expect("golden cloneRequest must validate");
+    validate_history_request(&parsed.commit_history_request)
+        .expect("golden commitHistoryRequest must validate");
+    validate_fetch_request(&parsed.fetch_request).expect("golden fetchRequest must validate");
+    validate_pull_request(&parsed.pull_request).expect("golden pullRequest must validate");
+    validate_push_request(&parsed.push_request).expect("golden pushRequest must validate");
+    validate_checkout_ref_request(&parsed.checkout_ref_request)
+        .expect("golden checkoutRefRequest must validate");
+
+    for frame in &parsed.clone_frames {
+        validate_clone_stream_frame(frame).expect("golden clone frame must validate");
+    }
+    for frame in &parsed.sync_frames {
+        validate_sync_stream_frame(frame).expect("golden sync frame must validate");
+    }
+
+    assert_eq!(
+        parsed.checkout_ref_request.intent,
+        RefSelectionIntent::Checkout
+    );
+    assert!(parsed.push_request.publish);
+    assert_eq!(
+        parsed.push_request.auth_mode,
+        SyncAuthMode::ForegroundInteractive
+    );
+
+    // 核对 Clone 取消终帧与 cloneCancelResponse 跨消息一致
+    let cancelled_frame = parsed
+        .clone_frames
+        .iter()
+        .find_map(|frame| match frame {
+            CloneStreamFrame::Cancelled {
+                operation_id,
+                cleanup_status,
+                retained_temp_path,
+                ..
+            } if operation_id == &parsed.clone_cancel_response.operation_id => {
+                Some((*cleanup_status, retained_temp_path.as_deref()))
+            }
+            _ => None,
+        })
+        .expect("golden cloneFrames must include matching Cancelled terminal frame");
+    assert_eq!(cancelled_frame.0, CloneCleanupStatus::RetainedUncertain);
+    assert_eq!(
+        cancelled_frame.0,
+        parsed.clone_cancel_response.cleanup_status
+    );
+    assert_eq!(
+        cancelled_frame.1,
+        parsed.clone_cancel_response.retained_temp_path.as_deref()
+    );
+    assert_eq!(
+        parsed.clone_cancel_response.retained_temp_path.as_deref(),
+        Some("/tmp/turret-clone-uncertain")
+    );
+
+    // 核对 RepoIdentityFieldWriteResult 严格枚举白名单
+    assert_eq!(parsed.repo_identity_update_response.results.len(), 3);
+    assert_eq!(
+        parsed.repo_identity_update_response.results[0].field,
+        RepoIdentityField::UserName
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[0].git_config_key,
+        RepoIdentityGitConfigKey::UserName
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[0].requested_op,
+        RepoIdentityPatchOp::Set
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[1].git_config_key,
+        RepoIdentityGitConfigKey::UserEmail
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[1].requested_op,
+        RepoIdentityPatchOp::Keep
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[2].git_config_key,
+        RepoIdentityGitConfigKey::CommitGpgSign
+    );
+    assert_eq!(
+        parsed.repo_identity_update_response.results[2].requested_op,
+        RepoIdentityPatchOp::Clear
+    );
+
+    // 5. 校验共享 ipc-commands.json（35 命令，含全部 M1.1 命令参数键）与 REGISTERED_IPC_COMMANDS 严格一致
+    let commands_doc = load_fixture(IPC_COMMANDS_FIXTURE);
+    let commands_arr = commands_doc["commands"]
+        .as_array()
+        .expect("ipc-commands.json commands array");
+    assert_eq!(commands_arr.len(), 35);
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 35);
+
+    let fixture_names: BTreeSet<&str> = commands_arr
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("command name string"))
+        .collect();
+    let rust_names: BTreeSet<&str> = REGISTERED_IPC_COMMANDS.iter().copied().collect();
+    assert_eq!(fixture_names, rust_names);
+
+    for stream_cmd in ["repo_clone", "repo_fetch", "repo_pull", "repo_push"] {
+        let entry = commands_arr
+            .iter()
+            .find(|item| item["name"].as_str() == Some(stream_cmd))
+            .unwrap_or_else(|| panic!("missing M1.1 streaming command '{stream_cmd}'"));
+        assert_eq!(
+            entry["argKeys"],
+            json!(["request", "onEvent"]),
+            "M1.1 streaming command '{stream_cmd}' must require [request, onEvent]"
+        );
+    }
 }
 
 #[test]
@@ -1144,7 +1458,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         .await
         .expect("execute_ipc_smoke_report must succeed");
         assert!(report.passed);
-        assert_eq!(report.registered_command_count, 13);
+        assert_eq!(report.registered_command_count, 35);
         assert_eq!(report.main_window_label.as_deref(), Some("main"));
         assert_eq!(report.ping.pong, "pong");
         assert_eq!(report.bootstrap.app_name, "Turret");

@@ -499,6 +499,8 @@ async fn fetch_and_splice_all_chunks(
                 )),
                 hunk_index: Some(slice.hunk_index),
                 chunk_index: Some(slice.chunk_index),
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -645,6 +647,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-staged".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -690,6 +694,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-unstaged".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
             &env_state,
         )
@@ -746,6 +752,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-ws-off".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -769,6 +777,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-ws-on".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -797,6 +807,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-binary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -839,6 +851,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-stale-state".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -865,6 +879,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-stale-index".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -892,6 +908,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: None,
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -943,6 +961,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-post-commit-staged".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -962,6 +982,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
                 request_id: Some("req-10d1-post-commit-unstaged".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -1050,6 +1072,8 @@ fn wave_10d1_a08_diff_three_thresholds_and_chunk_splicing_integrity() {
                 request_id: Some("req-10d1-over-lines-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -1098,6 +1122,8 @@ fn wave_10d1_a08_diff_three_thresholds_and_chunk_splicing_integrity() {
                 request_id: Some("req-10d1-oob-hunk".to_string()),
                 hunk_index: Some(lines_summary.hunk_count + 5),
                 chunk_index: Some(0),
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -1116,6 +1142,8 @@ fn wave_10d1_a08_diff_three_thresholds_and_chunk_splicing_integrity() {
                 request_id: Some("req-10d1-oob-chunk".to_string()),
                 hunk_index: Some(0),
                 chunk_index: Some(lines_summary.total_chunks + 5),
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -1135,6 +1163,8 @@ fn wave_10d1_a08_diff_three_thresholds_and_chunk_splicing_integrity() {
                 request_id: Some("req-10d1-over-bytes-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -1186,6 +1216,8 @@ fn wave_10d1_a08_diff_three_thresholds_and_chunk_splicing_integrity() {
                 request_id: Some("req-10d1-over-chars-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2244,6 +2276,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                         request_id: Some(format!("req-p104-{disallowed}")),
                         hunk_index: None,
                         chunk_index: None,
+                        commit_oid: None,
+                        parent_oid: None,
                     },
                     &env_state,
                 )
@@ -2269,6 +2303,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p104-tracked-ignored".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2295,6 +2331,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p106-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2331,6 +2369,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p106-h1-c0".to_string()),
                 hunk_index: Some(1),
                 chunk_index: Some(0),
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2369,6 +2409,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p107-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2395,6 +2437,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                     request_id: Some(format!("req-p107-c{}", slice.chunk_index)),
                     hunk_index: Some(slice.hunk_index),
                     chunk_index: Some(slice.chunk_index),
+                    commit_oid: None,
+                    parent_oid: None,
                 },
             )
             .await
@@ -2436,6 +2480,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p201-bin-delete".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2465,6 +2511,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p105-summary".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2491,6 +2539,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p105-wt-chunk".to_string()),
                 hunk_index: Some(0),
                 chunk_index: Some(0),
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2520,6 +2570,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p105-idx-drift".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await
@@ -2589,6 +2641,8 @@ fn wave_10d1_diff_hardening_scope_live_stale_multihunk_utf8_cap_binary_delete_an
                 request_id: Some("req-p202-lfs-filter".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             },
         )
         .await

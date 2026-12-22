@@ -335,6 +335,8 @@ fn build_diff_req(
         request_id: Some(request_id.to_string()),
         hunk_index: None,
         chunk_index: None,
+        commit_oid: None,
+        parent_oid: None,
     }
 }
 
@@ -3461,6 +3463,8 @@ fn wave_10e_r1_p1_09_ignore_whitespace_preserves_text_for_mixed_mode_and_rename(
             request_id: Some(req_id.to_string()),
             hunk_index: None,
             chunk_index: None,
+            commit_oid: None,
+            parent_oid: None,
         };
 
         let mixed_mode = read_file_diff(
