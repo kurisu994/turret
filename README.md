@@ -91,3 +91,7 @@ cargo test --locked
 - [产品与架构规格](docs/PROJECT_SPEC.md) 描述目标体验和里程碑范围。
 - [实施计划](docs/IMPLEMENTATION_PLAN.md) 定义波次、契约和晋级门禁。[进度账本](docs/PROGRESS.md) 记录实际结果与豁免。
 - [Agent 协作规则](AGENTS.md) 和 [记忆银行索引](memory-bank/README.md) 提供修改边界、路径规范与分支交接入口。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）发布。除协议第 2 节定义的受限方（Anthropic, PBC 及其关联方、受托人员与相关爬虫、训练及评测管线）外，其余个人与组织均享有标准 MIT 式的宽松使用、修改、分发与商用授权。

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Turret - Cross-platform Git client"
 edition = "2021"
 rust-version = "1.92"
+license-file = "../LICENSE"
 
 [lib]
 name = "turret_lib"
