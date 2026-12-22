@@ -106,6 +106,7 @@ const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
 ];
 const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
 
+// 全量 35 个冻结 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 22 个）
 const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   ping: ['request'],
   app_bootstrap: [],
@@ -120,6 +121,67 @@ const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   layout_save: ['layout'],
   layout_load: ['repoId', 'windowKind'],
   action_dispatch: ['actionId', 'repoId'],
+  repo_close: ['repoId'],
+  bookmarks_list: [],
+  bookmarks_mutate: ['request'],
+  window_focus_or_open_repo: ['request'],
+  repo_list_refs: ['request'],
+  repo_list_history: ['request'],
+  repo_get_commit_detail: ['request'],
+  repo_get_amend_baseline: ['request'],
+  repo_init: ['request'],
+  repo_clone: ['request', 'onEvent'],
+  repo_clone_cancel: ['request'],
+  repo_fetch: ['request', 'onEvent'],
+  repo_pull: ['request', 'onEvent'],
+  repo_push: ['request', 'onEvent'],
+  repo_branch_create: ['request'],
+  repo_branch_rename: ['request'],
+  repo_branch_delete: ['request'],
+  repo_checkout_ref: ['request'],
+  repo_merge_branch: ['request'],
+  repo_rebase_branch: ['request'],
+  repo_get_identity: ['request'],
+  repo_set_identity: ['request'],
+};
+
+// 全量 35 个冻结 IPC 命令的计划实现波次映射
+const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
+  ping: '10P',
+  app_bootstrap: '10P',
+  repo_open: '10B.1',
+  repo_get_snapshot: '10B.1',
+  repo_stage_paths: '10C.1',
+  repo_unstage_paths: '10C.1',
+  repo_commit: '10D.2',
+  repo_get_diff: '10E.1',
+  ai_generate_commit_message: '10E.2',
+  ai_cancel_generation: '10E.2',
+  layout_save: '10F.1',
+  layout_load: '10F.1',
+  action_dispatch: '10F.1',
+  repo_close: '11A.1',
+  bookmarks_list: '11A.1',
+  bookmarks_mutate: '11A.1',
+  window_focus_or_open_repo: '11A.1',
+  repo_list_refs: '11A.2',
+  repo_list_history: '11A.2',
+  repo_get_commit_detail: '11A.2',
+  repo_get_amend_baseline: '11A.2',
+  repo_init: '11A.3',
+  repo_clone: '11A.3',
+  repo_clone_cancel: '11A.3',
+  repo_fetch: '11B.4',
+  repo_pull: '11B.4',
+  repo_push: '11B.4',
+  repo_branch_create: '11C.1',
+  repo_branch_rename: '11C.1',
+  repo_branch_delete: '11C.1',
+  repo_checkout_ref: '11C.1',
+  repo_merge_branch: '11C.1',
+  repo_rebase_branch: '11C.1',
+  repo_get_identity: '11D.3',
+  repo_set_identity: '11D.3',
 };
 
 function loadJsonUnknown(fileName: string): unknown {
@@ -746,17 +808,19 @@ function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
 }
 
 describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('matches ipc-commands.json with zero bidirectional diff and exact argKeys for all 13 commands', () => {
+  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 35 commands', () => {
     const rawFixture = expectRecord(
       loadJsonUnknown('ipc-commands.json'),
       'ipc-commands.json',
     );
-    expectNonEmptyString(rawFixture.version, 'ipc-commands.version');
+    expect(expectNonEmptyString(rawFixture.version, 'ipc-commands.version')).toBe(
+      'v11P-1',
+    );
     const commandsRaw = expectArray(
       rawFixture.commands,
       'ipc-commands.commands',
     );
-    expect(commandsRaw).toHaveLength(13);
+    expect(commandsRaw).toHaveLength(35);
 
     const parsedCommands = commandsRaw.map((entry, idx) => {
       const obj = expectRecord(entry, `commands[${idx}]`);
@@ -774,6 +838,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
     const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
 
+    expect(fixtureNames.size).toBe(35);
     expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
     expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
     expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
@@ -785,12 +850,35 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       expect(cmd.argKeys, `argKeys mismatch for ${cmd.name}`).toEqual([
         ...expectedKeys,
       ]);
+
+      const expectedWave = EXPECTED_COMMAND_WAVES[cmd.name];
+      expect(
+        expectedWave,
+        `missing expected implementedInWave for ${cmd.name}`,
+      ).toBeDefined();
+      expect(
+        cmd.implementedInWave,
+        `implementedInWave mismatch for ${cmd.name}`,
+      ).toBe(expectedWave);
     }
 
     const aiCmd = parsedCommands.find(
       (cmd) => cmd.name === IPC_COMMANDS.AI_GENERATE_COMMIT_MESSAGE,
     );
     expect(aiCmd?.argKeys).toEqual(['request', 'onEvent']);
+
+    for (const streamCommandName of [
+      IPC_COMMANDS.REPO_CLONE,
+      IPC_COMMANDS.REPO_FETCH,
+      IPC_COMMANDS.REPO_PULL,
+      IPC_COMMANDS.REPO_PUSH,
+    ]) {
+      const streamCmd = parsedCommands.find((cmd) => cmd.name === streamCommandName);
+      expect(streamCmd?.argKeys, `${streamCommandName} must carry request+onEvent`).toEqual([
+        'request',
+        'onEvent',
+      ]);
+    }
   });
 
   it('matches thresholds.json constants, Unicode scalar semantics, and all boundary samples', () => {
