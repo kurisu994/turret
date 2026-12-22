@@ -914,7 +914,7 @@
     </div>
   {:else}
     <div
-      bind:this={scrollContainerEl}
+      {@attach (node) => { scrollContainerEl = node; return () => { scrollContainerEl = null; }; }}
       class="diff-viewport"
       data-testid="unified-diff-viewport"
       data-total-rows={allRows.length}

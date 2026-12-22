@@ -1014,6 +1014,183 @@ export const PRODUCTION_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   ...WINDOW_LIFECYCLE_ACTION_IDS,
 ] as const;
 
+/** 动作触发入口来源（用于统一 keyboard 与 native_menu 焦点保护规则） */
+export type ActionTriggerSource =
+  | 'keyboard'
+  | 'native_menu'
+  | 'toolbar_button'
+  | 'programmatic';
+
+/** 文本输入焦点保护裁决结果 */
+export type TextInputFocusGuardDecision =
+  | 'allow'
+  | 'yielded_to_text_input'
+  | 'disabled_in_text_input';
+
+/** 同步至后端原生菜单的单项状态描述 */
+export interface NativeMenuSyncItem {
+  id: string;
+  enabled: boolean;
+  checked?: boolean;
+}
+
+/** 同步至后端原生菜单的完整窗口上下文与菜单项状态载荷 */
+export interface NativeMenuSyncPayload {
+  windowLabel: string;
+  repoId: string | null;
+  selectionEpoch: number;
+  items: NativeMenuSyncItem[];
+}
+
+/** 构建原生菜单同步项列表时的能力补充上下文 */
+export interface BuildNativeMenuSyncItemsOptions {
+  actionIds?: readonly string[];
+  isChecked?: (actionId: string) => boolean;
+  canCommit?: boolean;
+  canStage?: boolean;
+  canUnstage?: boolean;
+  canContinueOperation?: boolean;
+  canSkipOperation?: boolean;
+  canAbortOperation?: boolean;
+  canAiGenerate?: boolean;
+}
+
+/**
+ * 统一裁决 keyboard 与 native_menu 在文本输入聚焦期间的焦点保护策略：
+ * - 非文本输入焦点直接放行；
+ * - `keyboard` 路径严格遵循 `action.textInputPriority`（`native_first` 让渡系统编辑栈、`disabled_in_text_input` 禁用）；
+ * - `native_menu` 路径对 `working_copy.*` 等列表/仓库写操作与其他非视图的 `disabled_in_text_input` 动作
+ *   执行与键盘路径一致的焦点保护，同时保留 `app.settings`（`app_handles`）与 `view.*` 等非破坏性视图切换动作。
+ */
+export function evaluateTextInputFocusGuard(
+  action: ActionDefinition,
+  isTextInputFocused: boolean,
+  source: ActionTriggerSource,
+): TextInputFocusGuardDecision {
+  if (!isTextInputFocused) {
+    return 'allow';
+  }
+  if (source === 'keyboard') {
+    if (action.textInputPriority === 'native_first') {
+      return 'yielded_to_text_input';
+    }
+    if (action.textInputPriority === 'disabled_in_text_input') {
+      return 'disabled_in_text_input';
+    }
+    return 'allow';
+  }
+  if (source === 'native_menu') {
+    if (action.textInputPriority === 'native_first') {
+      return 'yielded_to_text_input';
+    }
+    if (action.textInputPriority === 'disabled_in_text_input') {
+      if (action.category === 'view') {
+        return 'allow';
+      }
+      return 'disabled_in_text_input';
+    }
+    return 'allow';
+  }
+  return 'allow';
+}
+
+/** 依据统一焦点保护规则与当前仓库能力构建原生菜单同步项列表 */
+export function buildNativeMenuSyncItems(
+  ctx: ActionRuntimeContext,
+  options?: BuildNativeMenuSyncItemsOptions,
+): NativeMenuSyncItem[] {
+  const actionIds = options?.actionIds ?? PRODUCTION_NATIVE_MENU_ACTION_IDS;
+  const items: NativeMenuSyncItem[] = [];
+
+  for (const actionId of actionIds) {
+    const action = getActionById(actionId);
+    if (!action) {
+      continue;
+    }
+
+    let enabled =
+      evaluateTextInputFocusGuard(action, ctx.isTextInputFocused, 'native_menu') ===
+      'allow';
+
+    if (enabled) {
+      const rule = action.enabledWhen;
+      if (rule.disabledDuringBusy && ctx.isBusy) {
+        enabled = false;
+      } else if (rule.requiresRepo && !ctx.hasRepo) {
+        enabled = false;
+      } else if (rule.requiresNonEmptySelection && !ctx.hasSelection) {
+        enabled = false;
+      } else if (rule.requiresStagedChanges && !ctx.hasStagedChanges) {
+        enabled = false;
+      } else if (rule.requiresUnstagedChanges && !ctx.hasUnstagedChanges) {
+        enabled = false;
+      } else if (rule.requiresActiveOperation && !ctx.hasActiveOperation) {
+        enabled = false;
+      } else if (rule.requiresUpstream && !ctx.hasUpstream) {
+        enabled = false;
+      }
+    }
+
+    if (enabled && options !== undefined) {
+      switch (action.id) {
+        case 'repo.commit':
+          if (options.canCommit === false) {
+            enabled = false;
+          }
+          break;
+        case 'working_copy.stage_all':
+          if (options.canStage === false) {
+            enabled = false;
+          }
+          break;
+        case 'working_copy.unstage_all':
+          if (options.canUnstage === false) {
+            enabled = false;
+          }
+          break;
+        case 'working_copy.toggle_stage_selected':
+          if (options.canStage === false && options.canUnstage === false) {
+            enabled = false;
+          }
+          break;
+        case 'repo.operation_continue':
+          if (options.canContinueOperation === false) {
+            enabled = false;
+          }
+          break;
+        case 'repo.operation_skip':
+          if (options.canSkipOperation === false) {
+            enabled = false;
+          }
+          break;
+        case 'repo.operation_abort':
+          if (options.canAbortOperation === false) {
+            enabled = false;
+          }
+          break;
+        case 'composer.ai_generate':
+          if (options.canAiGenerate === false) {
+            enabled = false;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    const item: NativeMenuSyncItem = {
+      id: action.id,
+      enabled,
+    };
+    if (action.checkable) {
+      item.checked = options?.isChecked?.(action.id) ?? false;
+    }
+    items.push(item);
+  }
+
+  return items;
+}
+
 /** 返回指定已交付波次集合对应的全部冻结动作定义 */
 export function getDeliveredActionsForWaves(
   deliveredWaves: ReadonlySet<string>,

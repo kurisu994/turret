@@ -1,7 +1,12 @@
 // 基于 Svelte 5 Runes 的 General 与 AI 设置状态库：安全持久化、严格校验与零明文密钥回显（a10 / Q10）
 
 import {
+  IPC_COMMANDS,
+  extractConfirmedAiConfigVersion,
+  invokeAiSecretStatus,
+  invokeCommand,
   isCommandError,
+  normalizeCommandError,
   type CommandError,
   type CommandErrorCode,
 } from '$lib/ipc';
@@ -89,6 +94,8 @@ export interface SecretAdapter {
   setApiKey(account: string, apiKey: string): Promise<void> | void;
   clearApiKey(account: string): Promise<void> | void;
   hasApiKey(account: string): Promise<boolean> | boolean;
+  /** 可选读取最近一次 `ai.secret.status` 探测回报的后端 `details.confirmedConfigVersion` 水位（10I P0-07） */
+  getLastConfirmedConfigVersion?(): number | null;
 }
 
 /** 常规设置字段联合类型 */
@@ -332,10 +339,128 @@ export function isLoopbackHostname(
   return false;
 }
 
+/** Base URL 百分号编码有限最大解码轮次（10I P0-04，与后端 client.rs 严格对齐） */
+export const MAX_BASE_URL_PERCENT_DECODE_PASSES = 4;
+
+const ENCODED_QUERY_RE = /%3f/i;
+const ENCODED_FRAGMENT_RE = /%23/i;
+const ENCODED_AT_RE = /%40/i;
+const ENCODED_SEMICOLON_RE = /%3b/i;
+const ENCODED_EQUALS_RE = /%3d/i;
+const RESIDUAL_SENSITIVE_PERCENT_RE = /%(?:3b|3d|3f|23|40|25)/i;
+const MATRIX_CREDENTIAL_KEY_RE =
+  /(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|key|authorization|auth|credential)/i;
+const PATH_CREDENTIAL_ASSIGNMENT_RE =
+  /(?:^|[\/;&,%])(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|key|authorization|auth|credential)\s*=/i;
+
 /**
- * 校验 AI Base URL（与后端 client.rs 规则严格对齐）：
+ * 仅对单字节 ASCII 百分号转义（%00–%7F）执行单轮安全解码，避免畸形序列抛错或破坏多字节 UTF-8。
+ */
+function decodeAsciiPercentOnce(input: string): string {
+  return input.replace(/%([0-9a-fA-F]{2})/g, (match, hex: string) => {
+    const code = Number.parseInt(hex, 16);
+    return code >= 0x00 && code <= 0x7f ? String.fromCharCode(code) : match;
+  });
+}
+
+/** 校验单层（原始或任一解码轮次）Base URL 是否包含敏感分隔符或路径参数凭据注入结构 */
+function checkBaseUrlLayerInjection(
+  wholeLayer: string,
+  pathLayer: string,
+): string | null {
+  if (ENCODED_QUERY_RE.test(wholeLayer)) {
+    return 'Base URL 不允许包含百分号编码的查询分隔符 (%3F)，请勿在 URL 中携带查询参数或凭据';
+  }
+  if (ENCODED_FRAGMENT_RE.test(wholeLayer)) {
+    return 'Base URL 不允许包含百分号编码的片段标识符 (%23)';
+  }
+  if (ENCODED_AT_RE.test(wholeLayer)) {
+    return 'Base URL 不允许包含百分号编码的凭据分隔符 (%40)，请通过下方 API Key 区域配置凭据';
+  }
+  if (hasControlCharacters(wholeLayer)) {
+    return 'Base URL 不允许包含百分号编码的控制字符';
+  }
+  if (wholeLayer.includes('?')) {
+    return 'Base URL 不允许包含编码后的查询参数 (?)，请勿在 URL 中携带 API Key 或查询参数';
+  }
+  if (wholeLayer.includes('#')) {
+    return 'Base URL 不允许包含编码后的片段标识符 (#)';
+  }
+  if (wholeLayer.includes('@')) {
+    return 'Base URL 不允许内嵌或编码用户名/凭据 (@)，请通过下方 API Key 区域配置凭据';
+  }
+
+  // 检查路径参数（;param=value、;api_key=...、;token=...、;key=... 等，大小写不敏感）及 %3B / %3D 编码结构
+  if (pathLayer.includes(';') || ENCODED_SEMICOLON_RE.test(pathLayer)) {
+    if (
+      /;[^/]*=/.test(pathLayer) ||
+      (ENCODED_SEMICOLON_RE.test(pathLayer) && ENCODED_EQUALS_RE.test(pathLayer)) ||
+      MATRIX_CREDENTIAL_KEY_RE.test(pathLayer)
+    ) {
+      return 'Base URL 路径不允许包含路径参数或凭据赋值结构 (; / %3B)，请通过下方 API Key 区域配置凭据';
+    }
+  }
+
+  if (PATH_CREDENTIAL_ASSIGNMENT_RE.test(pathLayer)) {
+    return 'Base URL 路径不允许包含凭据键值对赋值（含 %3D 编码赋值），请通过下方 API Key 区域配置凭据';
+  }
+
+  return null;
+}
+
+/**
+ * 检测 Base URL 中的路径参数凭据赋值与多层百分号编码敏感分隔/凭据结构（10D P0-01 / 10I P0-04）：
+ * - 执行最多 4 轮有限 ASCII 百分号解码，第 0 轮、每轮中间态与最终态均拦截路径参数凭据与敏感分隔符；
+ * - 达到 4 轮上限后若仍残余 %3B/%3D/%3F/%23/%40/%25（大小写不敏感）敏感编码结构直接拒绝。
+ */
+function detectBaseUrlCredentialInjection(
+  trimmed: string,
+  rawPath: string,
+): string | null {
+  let currentWhole = trimmed;
+  let currentPath = rawPath;
+
+  const initialError = checkBaseUrlLayerInjection(currentWhole, currentPath);
+  if (initialError !== null) {
+    return initialError;
+  }
+
+  let reachedDecodeLimit = false;
+  for (let pass = 0; pass < MAX_BASE_URL_PERCENT_DECODE_PASSES; pass += 1) {
+    const nextWhole = decodeAsciiPercentOnce(currentWhole);
+    const nextPath = decodeAsciiPercentOnce(currentPath);
+    if (nextWhole === currentWhole && nextPath === currentPath) {
+      break;
+    }
+    currentWhole = nextWhole;
+    currentPath = nextPath;
+
+    const layerError = checkBaseUrlLayerInjection(currentWhole, currentPath);
+    if (layerError !== null) {
+      return layerError;
+    }
+
+    if (pass === MAX_BASE_URL_PERCENT_DECODE_PASSES - 1) {
+      reachedDecodeLimit = true;
+    }
+  }
+
+  if (
+    reachedDecodeLimit &&
+    (RESIDUAL_SENSITIVE_PERCENT_RE.test(currentWhole) ||
+      RESIDUAL_SENSITIVE_PERCENT_RE.test(currentPath))
+  ) {
+    return 'Base URL 包含超出解码上限的多层百分号敏感编码结构 (%3B/%3D/%3F/%23/%40/%25)，已拒绝以防凭据注入绕过';
+  }
+
+  return null;
+}
+
+/**
+ * 校验 AI Base URL（与后端 client.rs 规则严格对齐，含 10D P0-01 凭据注入加固）：
  * - 拒绝空值、控制字符与内部空白；
  * - 拒绝任何 query (?)、fragment (#)、userinfo (@)、花括号 ({})、反斜杠 (\)、非 IPv6 方括号 ([]) 与端口 0；
+ * - 拒绝路径参数凭据赋值（如 `;api_key=...`、`;token=...` 等）及百分号编码敏感分隔与凭据结构（`%3F` / `%23` / `%40` / `%3B` / `%3D`）；
  * - 仅允许 https:// 与 http://，且默认拒绝非回环主机（localhost / 127.0.0.0/8 / [::1]）的 http:// 地址。
  */
 export function validateBaseUrl(
@@ -361,6 +486,9 @@ export function validateBaseUrl(
   if (trimmed.includes('#')) {
     return 'Base URL 不允许包含片段标识符 (#)';
   }
+  if (trimmed.includes('@')) {
+    return 'Base URL 不允许内嵌用户名、密码或凭据 (@)，请通过下方 API Key 区域配置凭据';
+  }
   if (trimmed.includes('{') || trimmed.includes('}')) {
     return 'Base URL 不允许包含花括号 ({})';
   }
@@ -381,6 +509,11 @@ export function validateBaseUrl(
   const slashIdx = rest.indexOf('/');
   const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
   const rawPath = slashIdx === -1 ? '' : rest.slice(slashIdx);
+
+  const injectionError = detectBaseUrlCredentialInjection(trimmed, rawPath);
+  if (injectionError !== null) {
+    return injectionError;
+  }
 
   if (authority.length === 0) {
     return 'Base URL 必须包含有效主机名 (host)';
@@ -589,6 +722,23 @@ export function validateAiSettings(
   return {
     valid: Object.keys(errors).length === 0,
     errors,
+  };
+}
+
+/** 对完整持久化配置（general 与 ai 全部字段）执行统一重验（10D P0-01） */
+export function validatePersistedSettingsPayload(
+  payload: PersistedSettingsPayload,
+): {
+  valid: boolean;
+  generalErrors: GeneralValidationErrors;
+  aiErrors: AiValidationErrors;
+} {
+  const generalValidation = validateGeneralSettings(payload.general);
+  const aiValidation = validateAiSettings(payload.ai);
+  return {
+    valid: generalValidation.valid && aiValidation.valid,
+    generalErrors: generalValidation.errors,
+    aiErrors: aiValidation.errors,
   };
 }
 
@@ -1170,7 +1320,96 @@ export function createDefaultStorageAdapter(): StorageAdapter {
 }
 
 /**
- * 创建不可用系统凭据适配器（真实系统凭据 IPC 尚未接入前的生产默认实现）：
+ * 创建正式生产系统凭据 IPC 适配器（10E P0-04 / 10I P0-07）：
+ * - 经冻结 IPC_COMMANDS.ACTION_DISPATCH 路由对接后端钥匙串命令（ai.secret.set / ai.secret.clear / ai.secret.status）；
+ * - 仅返回布尔配置状态并同步记录 `ai.secret.status` 响应 `details.confirmedConfigVersion`，绝不提供读取明文密钥的接口，全部异常归一化为脱敏 SecretAdapterError。
+ */
+export function createIpcSecretAdapter(): SecretAdapter {
+  let lastConfirmedConfigVersion: number | null = null;
+
+  return {
+    async setApiKey(account: string, apiKey: string): Promise<void> {
+      const normalizedAccount = normalizeKeychainAccount(account);
+      const validationErr = validateApiKeyInput(apiKey);
+      if (validationErr !== null) {
+        throw new SecretAdapterError('InvalidInput', validationErr, {
+          retryable: false,
+          details: {
+            action: 'setApiKey',
+            service: KEYCHAIN_SERVICE_ID,
+            account: normalizedAccount,
+          },
+        });
+      }
+      try {
+        await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+          actionId: `ai.secret.set:${JSON.stringify({ apiKey: apiKey.trim() })}`,
+          repoId: null,
+        });
+      } catch (err) {
+        const normalized = normalizeCommandError(err);
+        const classified = classifySecretAdapterError(normalized, 'save');
+        throw new SecretAdapterError(classified.code, classified.message, {
+          retryable: normalized.retryable,
+          details: {
+            action: 'setApiKey',
+            service: KEYCHAIN_SERVICE_ID,
+            account: normalizedAccount,
+          },
+        });
+      }
+    },
+
+    async clearApiKey(account: string): Promise<void> {
+      const normalizedAccount = normalizeKeychainAccount(account);
+      try {
+        await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+          actionId: 'ai.secret.clear',
+          repoId: null,
+        });
+      } catch (err) {
+        const normalized = normalizeCommandError(err);
+        const classified = classifySecretAdapterError(normalized, 'clear');
+        throw new SecretAdapterError(classified.code, classified.message, {
+          retryable: normalized.retryable,
+          details: {
+            action: 'clearApiKey',
+            service: KEYCHAIN_SERVICE_ID,
+            account: normalizedAccount,
+          },
+        });
+      }
+    },
+
+    async hasApiKey(account: string): Promise<boolean> {
+      const normalizedAccount = normalizeKeychainAccount(account);
+      const probe = await invokeAiSecretStatus();
+      lastConfirmedConfigVersion = probe.confirmedConfigVersion;
+      if (probe.error === null) {
+        return probe.configured;
+      }
+      const classified = classifySecretAdapterError(probe.error, 'check');
+      throw new SecretAdapterError(classified.code, classified.message, {
+        retryable: probe.error.retryable,
+        details: {
+          action: 'hasApiKey',
+          service: KEYCHAIN_SERVICE_ID,
+          account: normalizedAccount,
+          ...(probe.confirmedConfigVersion !== null
+            ? { confirmedConfigVersion: probe.confirmedConfigVersion }
+            : {}),
+        },
+      });
+    },
+
+    getLastConfirmedConfigVersion(): number | null {
+      return lastConfirmedConfigVersion;
+    },
+  };
+}
+
+/**
+ * 创建不可用系统凭据适配器（保留导出兼容既有测试）：
  * 对 setApiKey / clearApiKey / hasApiKey 一律显式抛出 NotImplemented 错误，
  * 严禁在未落盘至系统钥匙串时伪造保存成功或返回 configured=true。
  */
@@ -1221,8 +1460,8 @@ export function createUnavailableSecretAdapter(): SecretAdapter {
   };
 }
 
-/** 生产默认系统凭据适配器（真实系统凭据 IPC 接入前显式返回不可用错误，绝不伪造成功） */
-export const defaultSecretAdapter: SecretAdapter = createUnavailableSecretAdapter();
+/** 生产默认系统凭据适配器（经 IPC_COMMANDS.ACTION_DISPATCH 对接系统钥匙串，非 Tauri 预览自动显式报告 NotImplemented） */
+export const defaultSecretAdapter: SecretAdapter = createIpcSecretAdapter();
 
 /** 创建基于 Svelte 5 Runes 的 General 与 AI 设置 Store 实例 */
 export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
@@ -1246,22 +1485,90 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   let inFlightKeyOps = $state<number>(0);
   let lastSavedSection = $state<SettingsSavedSection | null>(null);
   let lastSavedAt = $state<number | null>(null);
+  let confirmedConfigVersion = $state<number>(0);
+  let hasConfirmedConfigVersionProbe = $state<boolean>(false);
 
   // 凭据变更序号与共享单调代际计数器：保存/清除在启动与完成时均递增代际，彻底阻断正向与反向竞态
   let secretMutationSeq = 0;
   let secretGeneration = 0;
   let refreshStatusSeq = 0;
 
+  const generalView = $derived<Readonly<GeneralSettingsState>>(
+    Object.freeze({
+      gitPath: general.gitPath,
+      externalEditor: general.externalEditor,
+      externalDiffTool: general.externalDiffTool,
+    }),
+  );
+  const aiView = $derived<Readonly<AiSettingsState>>(
+    Object.freeze({
+      baseUrl: ai.baseUrl,
+      model: ai.model,
+      systemPrompt: ai.systemPrompt,
+      charBudget: ai.charBudget,
+      includeRecentTitles: ai.includeRecentTitles,
+      recentTitleLimit: ai.recentTitleLimit,
+      apiKeyConfigured: ai.apiKeyConfigured,
+    }),
+  );
+  const generalErrorsView = $derived<Readonly<GeneralValidationErrors>>(
+    Object.freeze({ ...generalErrors }),
+  );
+  const aiErrorsView = $derived<Readonly<AiValidationErrors>>(
+    Object.freeze({ ...aiErrors }),
+  );
+
   const isKeyOperationPending = $derived<boolean>(inFlightKeyOps > 0);
   const apiKeyUnavailable = $derived<boolean>(apiKeyErrorCode === 'NotImplemented');
   const hasGeneralErrors = $derived<boolean>(Object.keys(generalErrors).length > 0);
   const hasAiErrors = $derived<boolean>(Object.keys(aiErrors).length > 0);
 
+  /**
+   * 统一安全落盘入口（10D P0-01）：
+   * 写盘前对完整配置（general 与 ai 全部字段，含输入原文与投影归一化结果）执行重验，
+   * 任一字段不合法立即拦截落盘并返回明确校验错误。
+   */
   function persistSafePayload(
     nextGeneral: GeneralSettingsState,
     nextAi: PersistedAiSettings,
-  ): { ok: true; payload: PersistedSettingsPayload } | { ok: false; error: string } {
+  ):
+    | { ok: true; payload: PersistedSettingsPayload }
+    | {
+        ok: false;
+        error: string;
+        generalErrors?: GeneralValidationErrors;
+        aiErrors?: AiValidationErrors;
+      } {
+    const rawGeneralValidation = validateGeneralSettings(nextGeneral);
+    const rawAiValidation = validateAiSettings(nextAi);
+    if (!rawGeneralValidation.valid || !rawAiValidation.valid) {
+      const firstError =
+        Object.values(rawGeneralValidation.errors)[0] ??
+        Object.values(rawAiValidation.errors)[0] ??
+        '配置存在未通过安全校验的字段，已阻止持久化写入';
+      return {
+        ok: false,
+        error: firstError,
+        generalErrors: rawGeneralValidation.errors,
+        aiErrors: rawAiValidation.errors,
+      };
+    }
+
     const payload = toPersistedSettingsPayload(nextGeneral, nextAi);
+    const fullValidation = validatePersistedSettingsPayload(payload);
+    if (!fullValidation.valid) {
+      const firstError =
+        Object.values(fullValidation.generalErrors)[0] ??
+        Object.values(fullValidation.aiErrors)[0] ??
+        '规范化后的配置存在非法字段，已阻止持久化写入';
+      return {
+        ok: false,
+        error: firstError,
+        generalErrors: fullValidation.generalErrors,
+        aiErrors: fullValidation.aiErrors,
+      };
+    }
+
     try {
       storage.setItem(storageKey, serializePersistedSettings(payload));
       storageError = null;
@@ -1273,12 +1580,23 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     }
   }
 
-  /** 仅查询系统凭据库是否存在当前账号的 API Key（绝不读取明文密钥，受单调代际防护） */
+  /** 仅查询系统凭据库是否存在当前账号的 API Key（绝不读取明文密钥，受单调代际防护，并同步记录后端 confirmedConfigVersion） */
   async function refreshApiKeyStatus(): Promise<boolean> {
     const observedGeneration = secretGeneration;
     const currentRefreshSeq = ++refreshStatusSeq;
+    const supportsVersionProbe =
+      typeof secrets.getLastConfirmedConfigVersion === 'function';
     try {
       const configured = Boolean(await secrets.hasApiKey(keychainAccount));
+      const observedVersion = supportsVersionProbe
+        ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
+        : null;
+      if (supportsVersionProbe) {
+        hasConfirmedConfigVersionProbe = true;
+        if (observedVersion !== null && observedVersion > confirmedConfigVersion) {
+          confirmedConfigVersion = observedVersion;
+        }
+      }
       if (
         observedGeneration === secretGeneration &&
         currentRefreshSeq === refreshStatusSeq &&
@@ -1293,6 +1611,16 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       }
       return ai.apiKeyConfigured;
     } catch (err) {
+      const observedVersion =
+        (supportsVersionProbe
+          ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
+          : null) ?? extractConfirmedAiConfigVersion(err);
+      if (supportsVersionProbe) {
+        hasConfirmedConfigVersionProbe = true;
+      }
+      if (observedVersion !== null && observedVersion > confirmedConfigVersion) {
+        confirmedConfigVersion = observedVersion;
+      }
       if (
         observedGeneration === secretGeneration &&
         currentRefreshSeq === refreshStatusSeq &&
@@ -1326,8 +1654,13 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
         storageError = loadError;
       }
 
-      const { payload: restored, sanitized } = parsePersistedSettingsWithAudit(raw);
-      if (sanitized && loadError === null) {
+      const { payload: parsedRestored, sanitized } = parsePersistedSettingsWithAudit(raw);
+      const restoredValidation = validatePersistedSettingsPayload(parsedRestored);
+      const restored = restoredValidation.valid
+        ? parsedRestored
+        : toPersistedSettingsPayload(DEFAULT_GENERAL_SETTINGS, DEFAULT_AI_SETTINGS);
+      const shouldWriteBack = sanitized || !restoredValidation.valid;
+      if (shouldWriteBack && loadError === null) {
         try {
           storage.setItem(storageKey, serializePersistedSettings(restored));
         } catch {
@@ -1369,9 +1702,15 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
 
     const persisted = persistSafePayload(next, ai);
     if (!persisted.ok) {
+      if (persisted.generalErrors && Object.keys(persisted.generalErrors).length > 0) {
+        generalErrors = { ...persisted.generalErrors };
+      }
+      if (persisted.aiErrors && Object.keys(persisted.aiErrors).length > 0) {
+        aiErrors = { ...persisted.aiErrors };
+      }
       return {
         ok: false,
-        errors: {},
+        errors: persisted.generalErrors ? { ...persisted.generalErrors } : {},
         storageError: persisted.error,
       };
     }
@@ -1403,9 +1742,15 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
 
     const persisted = persistSafePayload(general, next);
     if (!persisted.ok) {
+      if (persisted.aiErrors && Object.keys(persisted.aiErrors).length > 0) {
+        aiErrors = { ...persisted.aiErrors };
+      }
+      if (persisted.generalErrors && Object.keys(persisted.generalErrors).length > 0) {
+        generalErrors = { ...persisted.generalErrors };
+      }
       return {
         ok: false,
-        errors: {},
+        errors: persisted.aiErrors ? { ...persisted.aiErrors } : {},
         storageError: persisted.error,
       };
     }
@@ -1547,9 +1892,19 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
 
     const persisted = persistSafePayload(nextGeneral, nextAiPersisted);
     if (!persisted.ok) {
+      const combinedErrors: Partial<Record<GeneralSettingsField | AiSettingsField, string>> = {
+        ...(persisted.generalErrors ?? {}),
+        ...(persisted.aiErrors ?? {}),
+      };
+      if (persisted.generalErrors && Object.keys(persisted.generalErrors).length > 0) {
+        generalErrors = { ...persisted.generalErrors };
+      }
+      if (persisted.aiErrors && Object.keys(persisted.aiErrors).length > 0) {
+        aiErrors = { ...persisted.aiErrors };
+      }
       return {
         ok: false,
-        errors: {},
+        errors: combinedErrors,
         storageError: persisted.error,
       };
     }
@@ -1598,17 +1953,17 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   }
 
   return {
-    get general() {
-      return general;
+    get general(): Readonly<GeneralSettingsState> {
+      return generalView;
     },
-    get ai() {
-      return ai;
+    get ai(): Readonly<AiSettingsState> {
+      return aiView;
     },
-    get generalErrors() {
-      return generalErrors;
+    get generalErrors(): Readonly<GeneralValidationErrors> {
+      return generalErrorsView;
     },
-    get aiErrors() {
-      return aiErrors;
+    get aiErrors(): Readonly<AiValidationErrors> {
+      return aiErrorsView;
     },
     get apiKeyError() {
       return apiKeyError;
@@ -1642,6 +1997,12 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     },
     get lastSavedAt() {
       return lastSavedAt;
+    },
+    get confirmedConfigVersion() {
+      return confirmedConfigVersion;
+    },
+    get hasConfirmedConfigVersionProbe() {
+      return hasConfirmedConfigVersionProbe;
     },
     get keychainAccount() {
       return keychainAccount;

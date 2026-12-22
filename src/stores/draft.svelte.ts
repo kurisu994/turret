@@ -201,6 +201,50 @@ export interface AiStreamTerminalRecord {
 /** 底层取消命令调用状态 */
 export type AiCancelAttemptStatus = 'in_flight' | 'succeeded' | 'failed';
 
+/** 单个 AI 生成请求的底层传输派发阶段（10I P0-09：严格区分未发出 invoke、在途与终态） */
+export type AiRequestDispatchState = 'uninvoked' | 'in_flight' | 'terminal';
+
+/** 单个 AI 请求的底层取消确认生命周期状态（清晰分离本地废弃、取消请求中、底层确认已取消与取消失败，10E P0-06） */
+export type AiCancelLifecyclePhase =
+  | 'none'
+  | 'local_discarded'
+  | 'cancelling'
+  | 'cancelled'
+  | 'cancel_failed';
+
+/** 绑定 (requestId, operationId) 的 AI 取消生命周期记录 */
+export interface AiCancelLifecycleEvent {
+  requestId: string;
+  operationId: string | null;
+  repoId: string | null;
+  windowId: string;
+  phase: AiCancelLifecyclePhase;
+  reason: AiStreamCancelReason | null;
+  localDiscarded: boolean;
+  backendConfirmed: boolean;
+  /** 是否在尚未发出底层 invoke（uninvoked）前即已本地收口取消（10I P0-09） */
+  cancelledBeforeInvoke?: boolean;
+  /** 记录该事件时刻请求的底层派发阶段（10I P0-09） */
+  dispatchState?: AiRequestDispatchState;
+  attempts: number;
+  error: AppError | null;
+}
+
+/** 停止 AI 生成返回的结构化取消结果（10E P0-05 / P0-06 / 10I P0-09） */
+export interface AiStopGenerationResult {
+  ok: boolean;
+  requestId: string | null;
+  operationId: string | null;
+  status: AiCancelAttemptStatus | 'idle' | 'not_found';
+  attempts: number;
+  error: AppError | null;
+  phase: AiCancelLifecyclePhase;
+  localDiscarded: boolean;
+  backendConfirmed: boolean;
+  cancelledBeforeInvoke?: boolean;
+  dispatchState?: AiRequestDispatchState;
+}
+
 /** 单个 requestId 的取消状态追踪记录（可观测且支持失败后重试） */
 export interface AiCancelStatusRecord {
   requestId: string;
@@ -216,9 +260,13 @@ export interface AiCancelStatusRecord {
 export interface AiCancelRetryResult {
   ok: boolean;
   requestId: string | null;
+  operationId?: string | null;
   status: AiCancelAttemptStatus | 'not_found';
   attempts: number;
   error: AppError | null;
+  phase?: AiCancelLifecyclePhase;
+  backendConfirmed?: boolean;
+  dispatchState?: AiRequestDispatchState;
 }
 
 /** 取消失败可观测回调上下文 */
@@ -801,27 +849,81 @@ export function invokeCancelOperation(
   });
 }
 
-/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（P0-04） */
+/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（10E P0-04：携带单调 configVersion，严禁传伪造密钥/不安全标志） */
 export interface AiRuntimeConfigSyncPayload {
+  configVersion?: number;
   baseUrl: string;
   model: string;
   systemPrompt?: string;
-  connectTimeoutMs?: number;
-  idleTimeoutMs?: number;
-  keychainAccount?: string;
-  allowInsecureRemoteHttp?: boolean;
   charBudget?: number;
   includeRecentTitles?: boolean;
   recentTitleLimit?: number;
-  apiKeyConfigured?: boolean;
 }
 
-/** 通过冻结 `action_dispatch` 将已校验的 AI 配置同步到后端运行时（P0-04） */
+let lastDispatchedAiConfigVersion = 0;
+
+/** 按后端已确认水位抬高前端默认 AI 配置同步版本号下限，防止重载或多窗口从 0 撞墙（10I P0-07） */
+export function syncDispatchedAiConfigVersionFloor(confirmedVersion: number): number {
+  if (
+    typeof confirmedVersion === 'number' &&
+    Number.isSafeInteger(confirmedVersion) &&
+    confirmedVersion > lastDispatchedAiConfigVersion
+  ) {
+    lastDispatchedAiConfigVersion = confirmedVersion;
+  }
+  return lastDispatchedAiConfigVersion;
+}
+
+/** 分配或推进单调递增的 AI 配置同步版本号 */
+function resolveNextAiConfigVersion(requestedVersion?: number): number {
+  if (
+    typeof requestedVersion === 'number' &&
+    Number.isSafeInteger(requestedVersion) &&
+    requestedVersion >= 1
+  ) {
+    lastDispatchedAiConfigVersion = Math.max(
+      lastDispatchedAiConfigVersion,
+      requestedVersion,
+    );
+    return requestedVersion;
+  }
+  lastDispatchedAiConfigVersion += 1;
+  return lastDispatchedAiConfigVersion;
+}
+
+/** 通过冻结 `action_dispatch` 将已校验的 AI 非敏感配置按白名单与单调版本同步到后端运行时（10E P0-04） */
 export function invokeSyncAiRuntimeConfig(
   payload: AiRuntimeConfigSyncPayload,
 ): Promise<void> {
+  const configVersion = resolveNextAiConfigVersion(payload.configVersion);
+  const sanitizedPayload: {
+    configVersion: number;
+    baseUrl: string;
+    model: string;
+    systemPrompt?: string;
+    charBudget?: number;
+    includeRecentTitles?: boolean;
+    recentTitleLimit?: number;
+  } = {
+    configVersion,
+    baseUrl: payload.baseUrl,
+    model: payload.model,
+  };
+  if (payload.systemPrompt !== undefined) {
+    sanitizedPayload.systemPrompt = payload.systemPrompt;
+  }
+  if (payload.charBudget !== undefined) {
+    sanitizedPayload.charBudget = payload.charBudget;
+  }
+  if (payload.includeRecentTitles !== undefined) {
+    sanitizedPayload.includeRecentTitles = payload.includeRecentTitles;
+  }
+  if (payload.recentTitleLimit !== undefined) {
+    sanitizedPayload.recentTitleLimit = payload.recentTitleLimit;
+  }
+
   return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId: `ai.config.sync:${JSON.stringify(payload)}`,
+    actionId: `ai.config.sync:${JSON.stringify(sanitizedPayload)}`,
     repoId: null,
   });
 }
@@ -1803,11 +1905,32 @@ export function createDraftStore(
   });
   let lastTerminalRecord = $state<AiStreamTerminalRecord | null>(null);
   let lastCancelError = $state<AppError | null>(null);
-  let lastCancelErrorRequestId: string | null = null;
+  let lastCancelErrorRequestId = $state<string | null>(null);
   let lastCancelRecord = $state<AiCancelStatusRecord | null>(null);
+  let lastCancelLifecycle = $state<AiCancelLifecycleEvent | null>(null);
+  let cancelLifecycleVersion = $state<number>(0);
   let streamSessionGeneration = $state<number>(0);
+  let discardPreview = $state<boolean>(false);
+  let activeDispatchState = $state<AiRequestDispatchState | null>(null);
 
-  // 内部代际、已消费请求集合、有界终态记录与可重试取消状态（隔离跨仓在途提交、旧快照刷新与旧 AI 会话帧）
+  interface TrackedAiRequestSession {
+    readonly identity: AiStreamIdentity;
+    readonly windowId: string;
+    readonly transport: AiGenerationTransport;
+    readonly onCancelError: AiCancelErrorCallback | null;
+    dispatchState: AiRequestDispatchState;
+    discardPreview: boolean;
+    cancelReason: AiStreamCancelReason | null;
+    channel: IpcChannelLike<IpcStreamFrame> | null;
+    lastSeq: number;
+    finalizeDone: (
+      terminal: AiStreamTerminalKind,
+      reason: AiStreamCancelReason | null,
+      error: AppError | null,
+    ) => void;
+  }
+
+  // 内部代际、已消费请求集合、有界终态记录、按请求隔离的在途会话与可重试取消状态（10I P0-09）
   let knownIndexVersion = $state<number | null>(initialIndexVersion);
   let knownHeadOid = $state<string | null>(initialHeadOid);
   let hasKnownHeadOid = $state<boolean>(hasInitialHeadOid);
@@ -1819,6 +1942,7 @@ export function createDraftStore(
   let activeTransport: AiGenerationTransport | null = null;
   let activeTransportRequestId: string | null = null;
   let activeTransportInFlight = false;
+  let activeSession: TrackedAiRequestSession | null = null;
   let disposed = false;
   let activeFinalizeCallback:
     | ((
@@ -1832,9 +1956,13 @@ export function createDraftStore(
   let lastHookEventSeq = 0;
   const seenRequestIds = new Set<string>();
   const requestTerminals = new Map<string, AiStreamTerminalRecord>();
+  const requestDispatchStates = new Map<string, AiRequestDispatchState>();
+  const trackedSessions = new Map<string, TrackedAiRequestSession>();
+  const aiLifecycleListeners = new Set<() => void>();
   const inFlightBackendCancelPromises = new Map<string, Promise<AiCancelRetryResult>>();
   const succeededCancelRequestIds = new Set<string>();
   const cancelStatuses = new Map<string, AiCancelStatusRecord>();
+  const cancelLifecycles = new Map<string, AiCancelLifecycleEvent>();
   const failedCancelTransports = new Map<string, AiGenerationTransport>();
 
   if (initialRepoId !== null) {
@@ -2015,12 +2143,53 @@ export function createDraftStore(
     };
   }
 
+  /** 通知全部 AI 终态与取消生命周期监听方（驱动生产 Activity 协调器即时收口，10I P0-09） */
+  function notifyAiLifecycleListeners(): void {
+    if (aiLifecycleListeners.size === 0) {
+      return;
+    }
+    for (const listener of [...aiLifecycleListeners]) {
+      try {
+        listener();
+      } catch {
+        // 隔离外部观测回调异常，避免破坏流式与取消状态机
+      }
+    }
+  }
+
+  /** 订阅 AI 生成终态与取消生命周期变更事件（返回幂等退订函数） */
+  function subscribeAiLifecycle(listener: () => void): () => void {
+    aiLifecycleListeners.add(listener);
+    return () => {
+      aiLifecycleListeners.delete(listener);
+    };
+  }
+
+  /** 写入有界请求派发状态（uninvoked / in_flight / terminal） */
+  function setRequestDispatchState(
+    requestId: string,
+    state: AiRequestDispatchState,
+  ): void {
+    setBoundedMapEntry(
+      requestDispatchStates,
+      requestId,
+      state,
+      maxRequestHistory,
+      activeStream?.requestId ?? null,
+    );
+    if (activeStream?.requestId === requestId) {
+      activeDispatchState = state;
+    }
+  }
+
   /** 为单个 requestId 写入有界唯一终态记录（FIFO 淘汰）；已存在终态时直接忽略以杜绝二次终态跳变 */
   function recordRequestTerminal(
     identity: AiStreamIdentity,
     terminal: AiStreamTerminalKind,
     reason: AiStreamCancelReason | null,
     error: AppError | null,
+    seqOverride?: number,
+    silent = false,
   ): boolean {
     if (requestTerminals.has(identity.requestId)) {
       return false;
@@ -2041,7 +2210,7 @@ export function createDraftStore(
       terminal,
       reason,
       error: sanitizedError,
-      lastSeq,
+      lastSeq: seqOverride ?? lastSeq,
       terminalTransitionCount: 1,
     };
     setBoundedMapEntry(
@@ -2052,14 +2221,258 @@ export function createDraftStore(
       activeStream?.requestId ?? null,
     );
     lastTerminalRecord = record;
+    if (!silent) {
+      notifyAiLifecycleListeners();
+    }
     return true;
   }
 
+  /** 推进单个 requestId 的取消生命周期并保持底层已确认终态单调不可逆（10E P0-06 / 10I P0-09） */
+  function updateCancelLifecycle(
+    event: AiCancelLifecycleEvent,
+    silent = false,
+  ): void {
+    const existing = cancelLifecycles.get(event.requestId);
+    if (
+      existing !== undefined &&
+      existing.phase === 'cancelled' &&
+      (existing.backendConfirmed || existing.cancelledBeforeInvoke === true)
+    ) {
+      return;
+    }
+    const merged: AiCancelLifecycleEvent = {
+      ...event,
+      operationId: event.operationId ?? existing?.operationId ?? null,
+      repoId: event.repoId ?? existing?.repoId ?? null,
+      reason: event.reason ?? existing?.reason ?? null,
+      localDiscarded: event.localDiscarded || (existing?.localDiscarded ?? false),
+      backendConfirmed: event.backendConfirmed || (existing?.backendConfirmed ?? false),
+      cancelledBeforeInvoke:
+        event.cancelledBeforeInvoke ?? existing?.cancelledBeforeInvoke ?? false,
+      dispatchState:
+        event.dispatchState ??
+        existing?.dispatchState ??
+        requestDispatchStates.get(event.requestId),
+    };
+    setBoundedMapEntry(
+      cancelLifecycles,
+      merged.requestId,
+      merged,
+      maxRequestHistory,
+      activeStream?.requestId ?? null,
+    );
+    lastCancelLifecycle = merged;
+    cancelLifecycleVersion += 1;
+    if (!silent) {
+      notifyAiLifecycleListeners();
+    }
+  }
+
+  /** 当某个失败取消请求最终解决或后端已到达真实终态后，清理该请求的陈旧取消失败态 */
+  function refreshRemainingCancelError(resolvedRequestId: string): void {
+    if (lastCancelErrorRequestId !== resolvedRequestId) {
+      return;
+    }
+    let nextFailed: AiCancelStatusRecord | null = null;
+    for (const record of cancelStatuses.values()) {
+      if (record.status === 'failed' && record.error !== null) {
+        nextFailed = record;
+      }
+    }
+    if (nextFailed !== null) {
+      lastCancelError = nextFailed.error;
+      lastCancelErrorRequestId = nextFailed.requestId;
+    } else {
+      lastCancelError = null;
+      lastCancelErrorRequestId = null;
+    }
+  }
+
+  /** 释放并从活跃映射摘除已进入终态的传输会话（确保 Channel 零泄漏） */
+  function releaseTrackedSession(
+    requestId: string,
+    disposeChannel = true,
+  ): TrackedAiRequestSession | null {
+    const session = trackedSessions.get(requestId) ?? null;
+    if (session === null) {
+      setRequestDispatchState(requestId, 'terminal');
+      return null;
+    }
+    session.dispatchState = 'terminal';
+    setRequestDispatchState(requestId, 'terminal');
+    trackedSessions.delete(requestId);
+    if (activeSession === session) {
+      activeSession = null;
+    }
+    const ch = session.channel;
+    session.channel = null;
+    if (activeChannel === ch) {
+      activeChannel = null;
+    }
+    if (disposeChannel && ch !== null && !ch.isDisposed) {
+      ch.dispose();
+    }
+    return session;
+  }
+
   /**
-   * 按 requestId 调用底层 aiCancelGeneration（P0-05 + P2-05）：
-   * - 同 requestId 并发在途去重，已成功取消则幂等返回；
-   * - 已 settle 的在途 Promise 在 finally 立即清理，绝不永久累积；
-   * - 取消失败不可静默吞错：写入脱敏 lastCancelError/cancelStatuses 并触发 onCancelError 回调，且保留重试能力。
+   * 收口处于 `in_flight` 且已开启 `discardPreview` 的取消竞态请求（10I P0-09）：
+   * - 绝不覆盖用户草稿或新会话预览；
+   * - 释放持续监听终态帧的 Channel、清理陈旧取消失败态、写入唯一真实终态并通知生产 Activity 协调器收口。
+   */
+  function settleDiscardedInFlightSession(
+    session: TrackedAiRequestSession,
+    terminal: AiStreamTerminalKind,
+    reason: AiStreamCancelReason | null,
+    error: AppError | null,
+  ): void {
+    const reqId = session.identity.requestId;
+    if (session.dispatchState === 'terminal' || requestTerminals.has(reqId)) {
+      return;
+    }
+
+    releaseTrackedSession(reqId, true);
+
+    if (activeTransportRequestId === reqId) {
+      activeTransportInFlight = false;
+      activeTransport = null;
+      activeTransportRequestId = null;
+    }
+
+    failedCancelTransports.delete(reqId);
+    const prevCancelStatus = cancelStatuses.get(reqId);
+    if (prevCancelStatus !== undefined && prevCancelStatus.status === 'failed') {
+      const resolvedRecord: AiCancelStatusRecord = {
+        ...prevCancelStatus,
+        status: 'succeeded',
+        error: null,
+      };
+      setBoundedMapEntry(
+        cancelStatuses,
+        reqId,
+        resolvedRecord,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      if (lastCancelRecord?.requestId === reqId) {
+        lastCancelRecord = resolvedRecord;
+      }
+    }
+    refreshRemainingCancelError(reqId);
+
+    // 先写入唯一终态记录，再更新取消生命周期，最后统一通知监听方，确保回调读取到完整一致的终态
+    recordRequestTerminal(session.identity, terminal, reason, error, session.lastSeq, true);
+
+    if (terminal === 'cancelled') {
+      addBoundedSetEntry(
+        succeededCancelRequestIds,
+        reqId,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      updateCancelLifecycle(
+        {
+          requestId: reqId,
+          operationId: session.identity.operationId,
+          repoId: session.identity.repoId,
+          windowId: session.windowId,
+          phase: 'cancelled',
+          reason: reason ?? session.cancelReason ?? 'user_cancel',
+          localDiscarded: true,
+          backendConfirmed: true,
+          cancelledBeforeInvoke: false,
+          dispatchState: 'terminal',
+          attempts: cancelStatuses.get(reqId)?.attempts ?? 0,
+          error: null,
+        },
+        true,
+      );
+    } else {
+      updateCancelLifecycle(
+        {
+          requestId: reqId,
+          operationId: session.identity.operationId,
+          repoId: session.identity.repoId,
+          windowId: session.windowId,
+          phase: 'local_discarded',
+          reason: session.cancelReason ?? 'user_cancel',
+          localDiscarded: true,
+          backendConfirmed: false,
+          cancelledBeforeInvoke: false,
+          dispatchState: 'terminal',
+          attempts: cancelStatuses.get(reqId)?.attempts ?? 0,
+          error: null,
+        },
+        true,
+      );
+    }
+
+    notifyAiLifecycleListeners();
+    session.finalizeDone(terminal, reason, error);
+  }
+
+  /** 处理 `in_flight` 取消后在开放 Channel 上继续接收的帧：丢弃预览增量，仅收口真实终态帧（10I P0-09） */
+  function handleDiscardedInFlightFrame(
+    session: TrackedAiRequestSession,
+    frame: IpcStreamFrame,
+  ): boolean {
+    if (
+      session.dispatchState !== 'in_flight' ||
+      requestTerminals.has(session.identity.requestId)
+    ) {
+      return false;
+    }
+    if (!isIpcStreamFrame(frame)) {
+      return false;
+    }
+    const frameRequestId =
+      frame.kind === 'progress' ? (frame.requestId ?? null) : frame.requestId;
+    if (
+      frameRequestId !== session.identity.requestId ||
+      frame.operationId !== session.identity.operationId
+    ) {
+      return false;
+    }
+    if (frame.seq <= session.lastSeq) {
+      return false;
+    }
+    session.lastSeq = frame.seq;
+
+    // 已开启 discardPreview：严禁再更新草稿或流式预览文本
+    if (frame.kind === 'progress' || frame.kind === 'delta') {
+      return false;
+    }
+
+    if (frame.kind === 'completed') {
+      settleDiscardedInFlightSession(session, 'completed', null, null);
+      return true;
+    }
+    if (frame.kind === 'failed') {
+      settleDiscardedInFlightSession(
+        session,
+        'failed',
+        null,
+        normalizeAndSanitizeError(frame.error),
+      );
+      return true;
+    }
+    if (frame.kind === 'cancelled') {
+      settleDiscardedInFlightSession(
+        session,
+        'cancelled',
+        session.cancelReason ?? 'user_cancel',
+        null,
+      );
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 按 requestId 调用底层 aiCancelGeneration（10E P0-05 / P0-06 / P2-05 / 10I P0-09）：
+   * - 清晰推进 cancelling -> cancelled（底层确认）或 cancel_failed（保留失败 requestId 与重试能力）；
+   * - 仅对 `in_flight` 请求调用底层取消；取消成功或后端已先到达终态时安全释放开放 Channel 并通知生产回调收口；
+   * - 同 requestId 并发在途去重，已成功取消则幂等返回；取消失败绝不静默吞错或伪造已取消。
    */
   function requestBackendCancel(
     targetRequestId: string,
@@ -2068,6 +2481,7 @@ export function createDraftStore(
       operationId?: string | null;
       repoId?: string | null;
       windowId?: string;
+      reason?: AiStreamCancelReason | null;
       onCancelError?: AiCancelErrorCallback | null;
     },
   ): Promise<AiCancelRetryResult> {
@@ -2076,20 +2490,47 @@ export function createDraftStore(
       return Promise.resolve({
         ok: false,
         requestId: trimmedId.length > 0 ? trimmedId : null,
+        operationId: meta?.operationId ?? null,
         status: 'not_found',
         attempts: 0,
         error: null,
+        phase: trimmedId.length > 0 ? 'local_discarded' : 'none',
+        backendConfirmed: false,
       });
     }
 
     if (succeededCancelRequestIds.has(trimmedId)) {
       const existing = cancelStatuses.get(trimmedId);
+      const boundOp = meta?.operationId ?? existing?.operationId ?? null;
       return Promise.resolve({
         ok: true,
         requestId: trimmedId,
+        operationId: boundOp,
         status: 'succeeded',
         attempts: existing?.attempts ?? 1,
         error: null,
+        phase: 'cancelled',
+        backendConfirmed: true,
+        dispatchState: 'terminal',
+      });
+    }
+
+    const alreadyTerminal = requestTerminals.get(trimmedId);
+    if (alreadyTerminal !== undefined) {
+      const existing = cancelStatuses.get(trimmedId);
+      const boundOp =
+        meta?.operationId ?? existing?.operationId ?? alreadyTerminal.operationId;
+      const isCancelledTerminal = alreadyTerminal.terminal === 'cancelled';
+      return Promise.resolve({
+        ok: true,
+        requestId: trimmedId,
+        operationId: boundOp,
+        status: 'succeeded',
+        attempts: existing?.attempts ?? 0,
+        error: null,
+        phase: isCancelledTerminal ? 'cancelled' : 'local_discarded',
+        backendConfirmed: isCancelledTerminal,
+        dispatchState: 'terminal',
       });
     }
 
@@ -2099,10 +2540,15 @@ export function createDraftStore(
     }
 
     const prevStatus = cancelStatuses.get(trimmedId);
+    const prevLifecycle = cancelLifecycles.get(trimmedId);
     const nextAttempts = (prevStatus?.attempts ?? 0) + 1;
-    const boundOperationId = meta?.operationId ?? prevStatus?.operationId ?? null;
-    const boundRepoId = meta?.repoId ?? prevStatus?.repoId ?? repoId;
-    const boundWindowId = meta?.windowId ?? prevStatus?.windowId ?? windowId;
+    const boundOperationId =
+      meta?.operationId ?? prevStatus?.operationId ?? prevLifecycle?.operationId ?? null;
+    const boundRepoId =
+      meta?.repoId ?? prevStatus?.repoId ?? prevLifecycle?.repoId ?? repoId;
+    const boundWindowId =
+      meta?.windowId ?? prevStatus?.windowId ?? prevLifecycle?.windowId ?? windowId;
+    const boundReason = meta?.reason ?? prevLifecycle?.reason ?? 'user_cancel';
     const errorCallback = meta?.onCancelError ?? onCancelErrorStream ?? defaultOnCancelError;
 
     const inFlightRecord: AiCancelStatusRecord = {
@@ -2122,8 +2568,47 @@ export function createDraftStore(
       activeStream?.requestId ?? null,
     );
     lastCancelRecord = inFlightRecord;
+    updateCancelLifecycle({
+      requestId: trimmedId,
+      operationId: boundOperationId,
+      repoId: boundRepoId,
+      windowId: boundWindowId,
+      phase: 'cancelling',
+      reason: boundReason,
+      localDiscarded: true,
+      backendConfirmed: false,
+      cancelledBeforeInvoke: false,
+      dispatchState: requestDispatchStates.get(trimmedId) ?? 'in_flight',
+      attempts: nextAttempts,
+      error: null,
+    });
 
     const handleCancelSucceeded = (): AiCancelRetryResult => {
+      const existingTerminal = requestTerminals.get(trimmedId);
+      if (existingTerminal !== undefined && existingTerminal.terminal !== 'cancelled') {
+        releaseTrackedSession(trimmedId, true);
+        failedCancelTransports.delete(trimmedId);
+        refreshRemainingCancelError(trimmedId);
+        return {
+          ok: true,
+          requestId: trimmedId,
+          operationId: boundOperationId ?? existingTerminal.operationId,
+          status: 'succeeded',
+          attempts: nextAttempts,
+          error: null,
+          phase: 'local_discarded',
+          backendConfirmed: false,
+          dispatchState: 'terminal',
+        };
+      }
+
+      const settledSession = releaseTrackedSession(trimmedId, true);
+      if (activeTransportRequestId === trimmedId) {
+        activeTransportInFlight = false;
+        activeTransport = null;
+        activeTransportRequestId = null;
+      }
+
       addBoundedSetEntry(
         succeededCancelRequestIds,
         trimmedId,
@@ -2148,20 +2633,88 @@ export function createDraftStore(
         activeStream?.requestId ?? null,
       );
       lastCancelRecord = okRecord;
-      if (lastCancelErrorRequestId === trimmedId) {
-        lastCancelError = null;
-        lastCancelErrorRequestId = null;
+      if (settledSession !== null) {
+        recordRequestTerminal(
+          settledSession.identity,
+          'cancelled',
+          boundReason,
+          null,
+          settledSession.lastSeq,
+          true,
+        );
       }
+      updateCancelLifecycle(
+        {
+          requestId: trimmedId,
+          operationId: boundOperationId,
+          repoId: boundRepoId,
+          windowId: boundWindowId,
+          phase: 'cancelled',
+          reason: boundReason,
+          localDiscarded: true,
+          backendConfirmed: true,
+          cancelledBeforeInvoke: false,
+          dispatchState: 'terminal',
+          attempts: nextAttempts,
+          error: null,
+        },
+        true,
+      );
+      refreshRemainingCancelError(trimmedId);
+      notifyAiLifecycleListeners();
+      settledSession?.finalizeDone('cancelled', boundReason, null);
       return {
         ok: true,
         requestId: trimmedId,
+        operationId: boundOperationId,
         status: 'succeeded',
         attempts: nextAttempts,
         error: null,
+        phase: 'cancelled',
+        backendConfirmed: true,
+        dispatchState: 'terminal',
       };
     };
 
     const handleCancelFailed = (err: unknown): AiCancelRetryResult => {
+      // 10I P0-09 竞态闭环：若取消 IPC 返回失败前，开放 Channel 已收到后端真实终态（Completed/Failed/Cancelled），
+      // 则该请求已经按真实终态收口，严禁覆盖为 cancel_failed 导致陈旧重试错误滞留。
+      const existingTerminal = requestTerminals.get(trimmedId);
+      if (existingTerminal !== undefined) {
+        releaseTrackedSession(trimmedId, true);
+        failedCancelTransports.delete(trimmedId);
+        const resolvedRecord: AiCancelStatusRecord = {
+          requestId: trimmedId,
+          operationId: boundOperationId ?? existingTerminal.operationId,
+          repoId: boundRepoId,
+          windowId: boundWindowId,
+          status: 'succeeded',
+          attempts: nextAttempts,
+          error: null,
+        };
+        setBoundedMapEntry(
+          cancelStatuses,
+          trimmedId,
+          resolvedRecord,
+          maxRequestHistory,
+          activeStream?.requestId ?? null,
+        );
+        lastCancelRecord = resolvedRecord;
+        refreshRemainingCancelError(trimmedId);
+        const isCancelledTerminal = existingTerminal.terminal === 'cancelled';
+        return {
+          ok: true,
+          requestId: trimmedId,
+          operationId: boundOperationId ?? existingTerminal.operationId,
+          status: 'succeeded',
+          attempts: nextAttempts,
+          error: null,
+          phase: isCancelledTerminal ? 'cancelled' : 'local_discarded',
+          backendConfirmed: isCancelledTerminal,
+          dispatchState: 'terminal',
+        };
+      }
+
       const sanitizedErr = normalizeAndSanitizeError(err);
       setBoundedMapEntry(
         failedCancelTransports,
@@ -2189,6 +2742,20 @@ export function createDraftStore(
       lastCancelRecord = failRecord;
       lastCancelError = sanitizedErr;
       lastCancelErrorRequestId = trimmedId;
+      updateCancelLifecycle({
+        requestId: trimmedId,
+        operationId: boundOperationId,
+        repoId: boundRepoId,
+        windowId: boundWindowId,
+        phase: 'cancel_failed',
+        reason: boundReason,
+        localDiscarded: true,
+        backendConfirmed: false,
+        cancelledBeforeInvoke: false,
+        dispatchState: requestDispatchStates.get(trimmedId) ?? 'in_flight',
+        attempts: nextAttempts,
+        error: sanitizedErr,
+      });
       try {
         errorCallback?.(
           {
@@ -2205,9 +2772,13 @@ export function createDraftStore(
       return {
         ok: false,
         requestId: trimmedId,
+        operationId: boundOperationId,
         status: 'failed',
         attempts: nextAttempts,
         error: sanitizedErr,
+        phase: 'cancel_failed',
+        backendConfirmed: false,
+        dispatchState: requestDispatchStates.get(trimmedId) ?? 'in_flight',
       };
     };
 
@@ -2266,7 +2837,27 @@ export function createDraftStore(
     }
   }
 
-  /** 立即中止当前进行中的 AI 流、释放 Channel、触发底层取消并锁定唯一终态 */
+  /**
+   * 判定指定请求是否已进入取消失败/取消在途/取消已确认或已终态，从而禁止非显式重试路径静默重发底层取消：
+   * 显式重试仅经 `retryCancelAiGeneration` 或 `stopAiGeneration(reason, { retryFailed: true })` 触发。
+   */
+  function shouldSkipImplicitBackendCancel(targetRequestId: string): boolean {
+    if (
+      succeededCancelRequestIds.has(targetRequestId) ||
+      inFlightBackendCancelPromises.has(targetRequestId) ||
+      requestTerminals.has(targetRequestId)
+    ) {
+      return true;
+    }
+    return cancelStatuses.has(targetRequestId);
+  }
+
+  /**
+   * 中止当前进行中的 AI 流（10I P0-09 取消竞态闭环）：
+   * - `uninvoked`（尚未发出底层 invoke）：直接本地收口为已取消终态、释放 Channel 且绝不无谓调用后端取消，立即通知 Activity 收口；
+   * - `in_flight`（已发出底层 invoke）：仅置 `discardPreview = true` 停止更新草稿与预览，保持 Channel 开放直至收到真实终态帧或后端 `ai_cancel_generation` 确认取消；
+   * - 无传输层的纯本地流会话：本地废弃并保留原草稿。
+   */
   function terminateActiveStream(reason: AiStreamCancelReason): void {
     const prevIdentity = activeStream;
     const cancelCb = onCancelStream;
@@ -2276,20 +2867,17 @@ export function createDraftStore(
     const transportForCancel = activeTransport;
     const prevWindowId = activeStreamWindowId;
     const wasStreaming = streamPhase === 'streaming' && !terminalSeen;
-    const wasTransportInFlight = activeTransportInFlight;
+    const trackedSession =
+      prevIdentity !== null ? (trackedSessions.get(prevIdentity.requestId) ?? null) : null;
+    const wasTransportInFlight =
+      trackedSession !== null
+        ? trackedSession.dispatchState === 'in_flight'
+        : activeTransportInFlight;
 
     onCancelStream = null;
     onCancelErrorStream = null;
     activeFinalizeCallback = null;
-    activeChannel = null;
-    activeTransport = null;
-    activeTransportRequestId = null;
-    activeTransportInFlight = false;
     activeStreamSessionGen = 0;
-
-    if (channelToCancel !== null && !channelToCancel.isCancelled) {
-      channelToCancel.cancel();
-    }
 
     if (wasStreaming) {
       if (reason === 'manual_edit') {
@@ -2304,6 +2892,7 @@ export function createDraftStore(
 
       streamPhase = 'cancelled';
       terminalSeen = true;
+      discardPreview = true;
       previewInvalidated = true;
       previewInvalidReason = reason;
       streamProgressMessage = null;
@@ -2311,14 +2900,130 @@ export function createDraftStore(
         cancelledByManualEdit = true;
       }
 
-      if (prevIdentity !== null) {
-        recordRequestTerminal(prevIdentity, 'cancelled', reason, null);
-        void requestBackendCancel(prevIdentity.requestId, transportForCancel, {
-          operationId: prevIdentity.operationId,
-          repoId: prevIdentity.repoId,
+      // 分支 A：已由 startAiGeneration 创建但尚未发出底层 invoke（uninvoked）-> 直接本地收口，不发后端取消
+      if (trackedSession !== null && trackedSession.dispatchState === 'uninvoked') {
+        trackedSession.discardPreview = true;
+        trackedSession.cancelReason = reason;
+        trackedSession.dispatchState = 'terminal';
+        setRequestDispatchState(trackedSession.identity.requestId, 'terminal');
+        trackedSessions.delete(trackedSession.identity.requestId);
+        if (activeSession === trackedSession) {
+          activeSession = null;
+        }
+        const uninvokedCh = trackedSession.channel ?? channelToCancel;
+        trackedSession.channel = null;
+        activeChannel = null;
+        activeTransport = null;
+        activeTransportRequestId = null;
+        activeTransportInFlight = false;
+        if (uninvokedCh !== null && !uninvokedCh.isCancelled) {
+          uninvokedCh.cancel();
+        }
+
+        recordRequestTerminal(
+          trackedSession.identity,
+          'cancelled',
+          reason,
+          null,
+          trackedSession.lastSeq,
+          true,
+        );
+        updateCancelLifecycle(
+          {
+            requestId: trackedSession.identity.requestId,
+            operationId: trackedSession.identity.operationId,
+            repoId: trackedSession.identity.repoId,
+            windowId: prevWindowId,
+            phase: 'cancelled',
+            reason,
+            localDiscarded: true,
+            backendConfirmed: false,
+            cancelledBeforeInvoke: true,
+            dispatchState: 'uninvoked',
+            attempts: 0,
+            error: null,
+          },
+          true,
+        );
+        notifyAiLifecycleListeners();
+        trackedSession.finalizeDone('cancelled', reason, null);
+        if (cancelCb !== null) {
+          void cancelCb(trackedSession.identity, reason);
+        }
+        return;
+      }
+
+      // 分支 B：底层 invoke 已发出（in_flight）-> 仅停止更新草稿/预览，保持 Channel 开放等待后端真实终态或取消确认
+      if (trackedSession !== null && trackedSession.dispatchState === 'in_flight') {
+        trackedSession.discardPreview = true;
+        trackedSession.cancelReason = reason;
+        activeChannel = null;
+        activeSession = null;
+
+        updateCancelLifecycle({
+          requestId: trackedSession.identity.requestId,
+          operationId: trackedSession.identity.operationId,
+          repoId: trackedSession.identity.repoId,
           windowId: prevWindowId,
-          onCancelError: cancelErrCb,
+          phase: 'local_discarded',
+          reason,
+          localDiscarded: true,
+          backendConfirmed: false,
+          cancelledBeforeInvoke: false,
+          dispatchState: 'in_flight',
+          attempts: 0,
+          error: null,
         });
+
+        void requestBackendCancel(
+          trackedSession.identity.requestId,
+          trackedSession.transport,
+          {
+            operationId: trackedSession.identity.operationId,
+            repoId: trackedSession.identity.repoId,
+            windowId: prevWindowId,
+            reason,
+            onCancelError: cancelErrCb ?? trackedSession.onCancelError,
+          },
+        );
+
+        if (cancelCb !== null) {
+          void cancelCb(trackedSession.identity, reason);
+        }
+        return;
+      }
+
+      // 分支 C：无底层传输层的纯本地流会话（beginAiStream）-> 取消通道并本地废弃
+      activeChannel = null;
+      activeTransport = null;
+      activeTransportRequestId = null;
+      activeTransportInFlight = false;
+      activeSession = null;
+      if (channelToCancel !== null && !channelToCancel.isCancelled) {
+        channelToCancel.cancel();
+      }
+
+      if (prevIdentity !== null) {
+        setRequestDispatchState(prevIdentity.requestId, 'terminal');
+        recordRequestTerminal(prevIdentity, 'cancelled', reason, null, lastSeq, true);
+        updateCancelLifecycle(
+          {
+            requestId: prevIdentity.requestId,
+            operationId: prevIdentity.operationId,
+            repoId: prevIdentity.repoId,
+            windowId: prevWindowId,
+            phase: 'local_discarded',
+            reason,
+            localDiscarded: true,
+            backendConfirmed: false,
+            cancelledBeforeInvoke: true,
+            dispatchState: 'uninvoked',
+            attempts: 0,
+            error: null,
+          },
+          true,
+        );
+        notifyAiLifecycleListeners();
       }
 
       finalizeCb?.('cancelled', reason, null);
@@ -2327,13 +3032,34 @@ export function createDraftStore(
         void cancelCb(prevIdentity, reason);
       }
     } else if (wasTransportInFlight && prevIdentity !== null) {
-      // 末帧竞争保护：若终态帧先到但底层 invoke 尚未落定，仍通知底层取消清理，同时严禁改变已锁定的唯一终态
-      void requestBackendCancel(prevIdentity.requestId, transportForCancel, {
-        operationId: prevIdentity.operationId,
-        repoId: prevIdentity.repoId,
-        windowId: prevWindowId,
-        onCancelError: cancelErrCb,
-      });
+      // 末帧竞争保护：若本地已标终态但底层仍在途且此前未发起过底层取消，则发起一次清理；
+      // 若此前取消已失败/在途/确认，严禁隐式自动重发，仅允许显式 retryFailed / retryCancelAiGeneration 重试。
+      if (trackedSession !== null) {
+        trackedSession.discardPreview = true;
+        trackedSession.cancelReason = reason;
+      }
+      if (!shouldSkipImplicitBackendCancel(prevIdentity.requestId)) {
+        void requestBackendCancel(
+          prevIdentity.requestId,
+          trackedSession?.transport ?? transportForCancel,
+          {
+            operationId: prevIdentity.operationId,
+            repoId: prevIdentity.repoId,
+            windowId: prevWindowId,
+            reason,
+            onCancelError: cancelErrCb ?? trackedSession?.onCancelError,
+          },
+        );
+      }
+    } else {
+      activeChannel = null;
+      activeTransport = null;
+      activeTransportRequestId = null;
+      activeTransportInFlight = false;
+      activeSession = null;
+      if (channelToCancel !== null && !channelToCancel.isCancelled) {
+        channelToCancel.cancel();
+      }
     }
   }
 
@@ -2344,19 +3070,42 @@ export function createDraftStore(
       return;
     }
     if (activeStream !== null || streamPhase !== 'idle' || streamBuffer.length > 0) {
-      if (activeTransportInFlight && activeStream !== null) {
-        void requestBackendCancel(activeStream.requestId, activeTransport, {
-          operationId: activeStream.operationId,
-          repoId: activeStream.repoId,
-          windowId: activeStreamWindowId,
-          onCancelError: onCancelErrorStream,
-        });
+      const tracked =
+        activeStream !== null ? (trackedSessions.get(activeStream.requestId) ?? null) : null;
+      if (tracked !== null && tracked.dispatchState === 'in_flight') {
+        tracked.discardPreview = true;
+        tracked.cancelReason = reason;
+        if (!shouldSkipImplicitBackendCancel(activeStream!.requestId)) {
+          void requestBackendCancel(activeStream!.requestId, tracked.transport, {
+            operationId: activeStream!.operationId,
+            repoId: activeStream!.repoId,
+            windowId: activeStreamWindowId,
+            reason,
+            onCancelError: onCancelErrorStream ?? tracked.onCancelError,
+          });
+        }
+      } else if (activeTransportInFlight && activeStream !== null) {
+        if (!shouldSkipImplicitBackendCancel(activeStream.requestId)) {
+          void requestBackendCancel(activeStream.requestId, activeTransport, {
+            operationId: activeStream.operationId,
+            repoId: activeStream.repoId,
+            windowId: activeStreamWindowId,
+            reason,
+            onCancelError: onCancelErrorStream,
+          });
+        }
         activeTransportInFlight = false;
         activeTransport = null;
         activeTransportRequestId = null;
       }
       if (activeChannel !== null && !activeChannel.isDisposed) {
-        activeChannel.dispose();
+        const keepOpenForTracked =
+          tracked !== null &&
+          tracked.dispatchState === 'in_flight' &&
+          tracked.channel === activeChannel;
+        if (!keepOpenForTracked) {
+          activeChannel.dispose();
+        }
         activeChannel = null;
       }
       terminalSeen = true;
@@ -2370,10 +3119,16 @@ export function createDraftStore(
     }
   }
 
-  /** 清空全部 AI 流式预览状态（不触碰用户草稿） */
+  /** 清空全部 AI 流式预览状态（不触碰用户草稿；不提前关闭仍在等待后端真实终态帧的 in_flight 取消 Channel） */
   function clearPreviewState(): void {
     if (activeChannel !== null && !activeChannel.isDisposed) {
-      activeChannel.dispose();
+      const keepOpenForTracked =
+        activeStream !== null &&
+        trackedSessions.get(activeStream.requestId)?.dispatchState === 'in_flight' &&
+        trackedSessions.get(activeStream.requestId)?.channel === activeChannel;
+      if (!keepOpenForTracked) {
+        activeChannel.dispose();
+      }
     }
     streamPhase = 'idle';
     activeStream = null;
@@ -2383,6 +3138,8 @@ export function createDraftStore(
     previewBody = '';
     lastSeq = 0;
     terminalSeen = false;
+    discardPreview = false;
+    activeDispatchState = null;
     streamError = null;
     streamProgressMessage = null;
     cancelledByManualEdit = false;
@@ -2401,6 +3158,7 @@ export function createDraftStore(
     activeTransport = null;
     activeTransportRequestId = null;
     activeTransportInFlight = false;
+    activeSession = null;
     activeFinalizeCallback = null;
     activeStreamSessionGen = 0;
     onCancelStream = null;
@@ -2619,6 +3377,9 @@ export function createDraftStore(
     previewBody = '';
     lastSeq = 0;
     terminalSeen = false;
+    discardPreview = false;
+    activeSession = null;
+    setRequestDispatchState(identity.requestId, 'uninvoked');
     streamError = null;
     streamProgressMessage = null;
     cancelledByManualEdit = false;
@@ -2651,6 +3412,22 @@ export function createDraftStore(
     frame: IpcStreamFrame,
     context?: AiStreamFrameContext,
   ): boolean {
+    // 10I P0-09：若该帧归属处于 in_flight 且已开启 discardPreview 的取消竞态请求，丢弃增量并仅收口真实终态帧
+    if (isIpcStreamFrame(frame)) {
+      const candidateReqId =
+        frame.kind === 'progress' ? (frame.requestId ?? null) : frame.requestId;
+      if (candidateReqId !== null) {
+        const discardedSession = trackedSessions.get(candidateReqId);
+        if (
+          discardedSession !== undefined &&
+          discardedSession.discardPreview &&
+          discardedSession.dispatchState === 'in_flight'
+        ) {
+          return handleDiscardedInFlightFrame(discardedSession, frame);
+        }
+      }
+    }
+
     if (
       activeStream === null ||
       streamPhase !== 'streaming' ||
@@ -2748,6 +3525,9 @@ export function createDraftStore(
     }
 
     lastSeq = frame.seq;
+    if (activeSession !== null && activeSession.identity.requestId === activeStream.requestId) {
+      activeSession.lastSeq = frame.seq;
+    }
 
     switch (frame.kind) {
       case 'progress':
@@ -2799,11 +3579,15 @@ export function createDraftStore(
         onCancelErrorStream = null;
         activeFinalizeCallback = null;
         activeChannel = null;
+        activeTransport = null;
+        activeTransportRequestId = null;
+        activeTransportInFlight = false;
         preGenerationDraft = null;
         directAppliedFields = { subject: false, body: false };
         if (activeApplyMode === 'direct') {
           persistCurrentSlot();
         }
+        releaseTrackedSession(finalizedIdentity.requestId, true);
         if (channelToDispose !== null && !channelToDispose.isDisposed) {
           channelToDispose.dispose();
         }
@@ -2832,6 +3616,7 @@ export function createDraftStore(
         activeTransport = null;
         activeTransportRequestId = null;
         activeTransportInFlight = false;
+        releaseTrackedSession(finalizedIdentity.requestId, true);
         if (channelToDispose !== null && !channelToDispose.isDisposed) {
           channelToDispose.dispose();
         }
@@ -2844,6 +3629,7 @@ export function createDraftStore(
         const finalizedIdentity = activeStream;
         const finalizeCb = activeFinalizeCallback;
         const channelToDispose = activeChannel;
+        const finalizedWindowId = activeStreamWindowId;
         restorePreGenerationDraftFields();
         terminalSeen = true;
         streamPhase = 'cancelled';
@@ -2858,10 +3644,37 @@ export function createDraftStore(
         activeTransport = null;
         activeTransportRequestId = null;
         activeTransportInFlight = false;
+        releaseTrackedSession(finalizedIdentity.requestId, true);
         if (channelToDispose !== null && !channelToDispose.isDisposed) {
           channelToDispose.dispose();
         }
-        recordRequestTerminal(finalizedIdentity, 'cancelled', 'user_cancel', null);
+        addBoundedSetEntry(
+          succeededCancelRequestIds,
+          finalizedIdentity.requestId,
+          maxRequestHistory,
+          null,
+        );
+        failedCancelTransports.delete(finalizedIdentity.requestId);
+        recordRequestTerminal(finalizedIdentity, 'cancelled', 'user_cancel', null, lastSeq, true);
+        updateCancelLifecycle(
+          {
+            requestId: finalizedIdentity.requestId,
+            operationId: finalizedIdentity.operationId,
+            repoId: finalizedIdentity.repoId,
+            windowId: finalizedWindowId,
+            phase: 'cancelled',
+            reason: 'user_cancel',
+            localDiscarded: true,
+            backendConfirmed: true,
+            cancelledBeforeInvoke: false,
+            dispatchState: 'terminal',
+            attempts: cancelStatuses.get(finalizedIdentity.requestId)?.attempts ?? 0,
+            error: null,
+          },
+          true,
+        );
+        refreshRemainingCancelError(finalizedIdentity.requestId);
+        notifyAiLifecycleListeners();
         finalizeCb?.('cancelled', 'user_cancel', null);
         return true;
       }
@@ -2874,6 +3687,27 @@ export function createDraftStore(
     expectedIdentity: AiStreamIdentity,
     err: unknown,
   ): void {
+    const tracked = trackedSessions.get(expectedIdentity.requestId) ?? null;
+    if (
+      tracked !== null &&
+      tracked.discardPreview &&
+      tracked.dispatchState === 'in_flight' &&
+      !requestTerminals.has(expectedIdentity.requestId)
+    ) {
+      const normalizedErr = normalizeAndSanitizeError(err);
+      if (normalizedErr.code === 'Cancelled') {
+        settleDiscardedInFlightSession(
+          tracked,
+          'cancelled',
+          tracked.cancelReason ?? 'user_cancel',
+          null,
+        );
+      } else {
+        settleDiscardedInFlightSession(tracked, 'failed', null, normalizedErr);
+      }
+      return;
+    }
+
     if (
       activeStreamSessionGen !== boundGeneration ||
       activeStream === null ||
@@ -2901,6 +3735,7 @@ export function createDraftStore(
     activeTransport = null;
     activeTransportRequestId = null;
     activeTransportInFlight = false;
+    releaseTrackedSession(expectedIdentity.requestId, true);
 
     if (channelToDispose !== null && !channelToDispose.isDisposed) {
       channelToDispose.dispose();
@@ -2909,7 +3744,33 @@ export function createDraftStore(
     if (normalizedErr.code === 'Cancelled') {
       streamPhase = 'cancelled';
       previewInvalidReason = 'user_cancel';
-      recordRequestTerminal(expectedIdentity, 'cancelled', 'user_cancel', null);
+      addBoundedSetEntry(
+        succeededCancelRequestIds,
+        expectedIdentity.requestId,
+        maxRequestHistory,
+        null,
+      );
+      failedCancelTransports.delete(expectedIdentity.requestId);
+      recordRequestTerminal(expectedIdentity, 'cancelled', 'user_cancel', null, lastSeq, true);
+      updateCancelLifecycle(
+        {
+          requestId: expectedIdentity.requestId,
+          operationId: expectedIdentity.operationId,
+          repoId: expectedIdentity.repoId,
+          windowId: expectedIdentity.windowId ?? activeStreamWindowId,
+          phase: 'cancelled',
+          reason: 'user_cancel',
+          localDiscarded: true,
+          backendConfirmed: true,
+          cancelledBeforeInvoke: false,
+          dispatchState: 'terminal',
+          attempts: cancelStatuses.get(expectedIdentity.requestId)?.attempts ?? 0,
+          error: null,
+        },
+        true,
+      );
+      refreshRemainingCancelError(expectedIdentity.requestId);
+      notifyAiLifecycleListeners();
       finalizeCb?.('cancelled', 'user_cancel', null);
     } else {
       streamPhase = 'failed';
@@ -2925,6 +3786,40 @@ export function createDraftStore(
     boundGeneration: number,
     expectedIdentity: AiStreamIdentity,
   ): void {
+    const missingTerminalErr: AppError = {
+      code: 'Internal',
+      message: 'AI 生成流已结束但未收到终态事件，已自动中止并保留原提交草稿。',
+      retryable: true,
+      details: {
+        reason: 'missing_terminal_frame',
+        requestId: expectedIdentity.requestId,
+        operationId: expectedIdentity.operationId,
+      },
+    };
+
+    const tracked = trackedSessions.get(expectedIdentity.requestId) ?? null;
+    if (
+      tracked !== null &&
+      tracked.discardPreview &&
+      tracked.dispatchState === 'in_flight' &&
+      !requestTerminals.has(expectedIdentity.requestId)
+    ) {
+      const pendingCancel = inFlightBackendCancelPromises.get(expectedIdentity.requestId);
+      if (pendingCancel !== undefined) {
+        void pendingCancel.finally(() => {
+          if (
+            tracked.dispatchState === 'in_flight' &&
+            !requestTerminals.has(expectedIdentity.requestId)
+          ) {
+            settleDiscardedInFlightSession(tracked, 'failed', null, missingTerminalErr);
+          }
+        });
+        return;
+      }
+      settleDiscardedInFlightSession(tracked, 'failed', null, missingTerminalErr);
+      return;
+    }
+
     if (
       activeStreamSessionGen !== boundGeneration ||
       activeStream === null ||
@@ -2936,16 +3831,6 @@ export function createDraftStore(
       return;
     }
 
-    const missingTerminalErr: AppError = {
-      code: 'Internal',
-      message: 'AI 生成流已结束但未收到终态事件，已自动中止并保留原提交草稿。',
-      retryable: true,
-      details: {
-        reason: 'missing_terminal_frame',
-        requestId: expectedIdentity.requestId,
-        operationId: expectedIdentity.operationId,
-      },
-    };
     const finalizeCb = activeFinalizeCallback;
     const channelToDispose = activeChannel;
 
@@ -2964,6 +3849,7 @@ export function createDraftStore(
     activeTransport = null;
     activeTransportRequestId = null;
     activeTransportInFlight = false;
+    releaseTrackedSession(expectedIdentity.requestId, true);
 
     if (channelToDispose !== null && !channelToDispose.isDisposed) {
       channelToDispose.dispose();
@@ -3143,6 +4029,23 @@ export function createDraftStore(
 
     activeFinalizeCallback = finalizeSession;
 
+    // 10I P0-09：创建独立按请求追踪的传输会话，初始状态严格为 uninvoked
+    const session: TrackedAiRequestSession = {
+      identity,
+      windowId: targetWindowId,
+      transport: effectiveTransport,
+      onCancelError: onCancelErrorStream,
+      dispatchState: 'uninvoked',
+      discardPreview: false,
+      cancelReason: null,
+      channel: null,
+      lastSeq: 0,
+      finalizeDone: finalizeSession,
+    };
+    trackedSessions.set(identity.requestId, session);
+    activeSession = session;
+    setRequestDispatchState(identity.requestId, 'uninvoked');
+
     const createChannelFn =
       effectiveTransport.createChannel ??
       ((onMsg, binding) => createIpcChannel<IpcStreamFrame>(onMsg, binding));
@@ -3151,6 +4054,8 @@ export function createDraftStore(
       if (
         disposed ||
         sessionFinalized ||
+        session.dispatchState !== 'uninvoked' ||
+        session.discardPreview ||
         activeStreamSessionGen !== boundGeneration ||
         activeStream === null ||
         activeStream.requestId !== identity.requestId ||
@@ -3183,14 +4088,14 @@ export function createDraftStore(
         return;
       }
 
+      session.channel = channel;
       activeChannel = channel;
-      activeTransportInFlight = true;
 
       let dispatchedToBackend = false;
 
       void Promise.resolve()
         .then(() => {
-          // P0-05：实际 invoke 前再次校验会话、代数、仓库/窗口归属、HEAD/Index 与终态，彻底杜绝 cancel -> generate 乱序
+          // P0-05 / P0-09：实际 invoke 前再次校验会话、uninvoked 态、代数、仓库/窗口归属、HEAD/Index 与终态，彻底杜绝 cancel -> generate 乱序
           if (!canDispatchToTransport(channel)) {
             if (!channel.isCancelled) {
               channel.cancel();
@@ -3198,17 +4103,18 @@ export function createDraftStore(
             return;
           }
           dispatchedToBackend = true;
+          session.dispatchState = 'in_flight';
+          setRequestDispatchState(identity.requestId, 'in_flight');
+          if (activeSession === session) {
+            activeTransportInFlight = true;
+          }
           return effectiveTransport.generateCommitMessage(request, channel);
         })
         .then(() => {
-          // P1-15：底层 invoke 已 resolve，先让一轮微任务排空同轮已排队末帧，若仍无终态则明确收口
+          // P1-15 / P0-09：底层 invoke 已 resolve，先让一轮微任务排空同轮已排队末帧，若仍无终态则明确收口（含 discardPreview 态）
           if (
             !dispatchedToBackend ||
-            sessionFinalized ||
-            terminalSeen ||
-            activeStreamSessionGen !== boundGeneration ||
-            activeStream === null ||
-            activeStream.requestId !== identity.requestId ||
+            session.dispatchState === 'terminal' ||
             requestTerminals.has(identity.requestId)
           ) {
             return;
@@ -3223,7 +4129,7 @@ export function createDraftStore(
         .finally(() => {
           if (activeTransportRequestId === request.requestId) {
             activeTransportInFlight = false;
-            if (terminalSeen || sessionFinalized) {
+            if (session.dispatchState === 'terminal' || sessionFinalized) {
               activeTransport = null;
               activeTransportRequestId = null;
             }
@@ -3234,6 +4140,13 @@ export function createDraftStore(
     try {
       const maybeChannel = createChannelFn(
         (frame) => {
+          if (session.dispatchState === 'terminal') {
+            return;
+          }
+          if (session.discardPreview) {
+            handleDiscardedInFlightFrame(session, frame);
+            return;
+          }
           sessionFrameHandler(frame);
         },
         {
@@ -3281,7 +4194,7 @@ export function createDraftStore(
     terminateActiveStream(reason);
   }
 
-  /** 重试先前失败的底层取消请求（不永久缓存失败 Promise，允许失败后显式重试，P0-05） */
+  /** 重试先前失败的底层取消请求：无参时优先精准绑定 lastCancelErrorRequestId（10E P0-05） */
   function retryCancelAiGeneration(
     requestId?: string,
     transportOverride?: AiGenerationTransport,
@@ -3289,24 +4202,55 @@ export function createDraftStore(
     const targetId =
       requestId && requestId.trim().length > 0
         ? requestId.trim()
-        : (lastCancelRecord?.requestId ?? activeStream?.requestId ?? '');
+        : (lastCancelErrorRequestId ??
+            lastCancelRecord?.requestId ??
+            activeStream?.requestId ??
+            '');
     if (targetId.length === 0) {
       return Promise.resolve({
         ok: false,
         requestId: null,
+        operationId: null,
         status: 'not_found',
         attempts: 0,
         error: null,
+        phase: 'none',
+        backendConfirmed: false,
       });
     }
+    const prevRecord = cancelStatuses.get(targetId);
+    const prevLifecycle = cancelLifecycles.get(targetId);
+    const boundOperationId =
+      prevRecord?.operationId ??
+      prevLifecycle?.operationId ??
+      (activeStream?.requestId === targetId ? activeStream.operationId : null);
+
     if (succeededCancelRequestIds.has(targetId)) {
-      const existing = cancelStatuses.get(targetId);
       return Promise.resolve({
         ok: true,
         requestId: targetId,
+        operationId: boundOperationId,
         status: 'succeeded',
-        attempts: existing?.attempts ?? 1,
+        attempts: prevRecord?.attempts ?? 1,
         error: null,
+        phase: 'cancelled',
+        backendConfirmed: true,
+        dispatchState: 'terminal',
+      });
+    }
+    const existingTerminal = requestTerminals.get(targetId);
+    if (existingTerminal !== undefined) {
+      const isCancelledTerminal = existingTerminal.terminal === 'cancelled';
+      return Promise.resolve({
+        ok: true,
+        requestId: targetId,
+        operationId: boundOperationId ?? existingTerminal.operationId,
+        status: 'succeeded',
+        attempts: prevRecord?.attempts ?? 0,
+        error: null,
+        phase: isCancelledTerminal ? 'cancelled' : 'local_discarded',
+        backendConfirmed: isCancelledTerminal,
+        dispatchState: 'terminal',
       });
     }
     const existingInFlight = inFlightBackendCancelPromises.get(targetId);
@@ -3316,36 +4260,212 @@ export function createDraftStore(
     const transport =
       transportOverride ??
       failedCancelTransports.get(targetId) ??
+      trackedSessions.get(targetId)?.transport ??
       (activeTransportRequestId === targetId ? activeTransport : null) ??
       defaultAiTransport;
-    const prevRecord = cancelStatuses.get(targetId);
     return requestBackendCancel(targetId, transport, {
-      operationId: prevRecord?.operationId ?? null,
-      repoId: prevRecord?.repoId ?? repoId,
-      windowId: prevRecord?.windowId ?? windowId,
+      operationId: boundOperationId,
+      repoId: prevRecord?.repoId ?? prevLifecycle?.repoId ?? repoId,
+      windowId: prevRecord?.windowId ?? prevLifecycle?.windowId ?? windowId,
+      reason: prevLifecycle?.reason ?? 'user_cancel',
     });
   }
 
-  /** 停止当前进行中的 AI 生成并等待底层取消命令落定；传 `{ retryFailed: true }` 时支持对失败的取消重试 */
-  function stopAiGeneration(
+  /** 将 AiCancelRetryResult 转为停止操作对外暴露的统一结构化取消结果 */
+  function toStopGenerationResult(
+    retryRes: AiCancelRetryResult,
+    fallbackRequestId: string | null,
+    fallbackOperationId: string | null,
+    localDiscarded: boolean,
+  ): AiStopGenerationResult {
+    const backendConfirmed =
+      retryRes.backendConfirmed ?? (retryRes.ok && retryRes.status === 'succeeded');
+    const resolvedPhase: AiCancelLifecyclePhase =
+      retryRes.phase ??
+      (backendConfirmed
+        ? 'cancelled'
+        : retryRes.status === 'failed'
+          ? 'cancel_failed'
+          : retryRes.status === 'in_flight'
+            ? 'cancelling'
+            : localDiscarded
+              ? 'local_discarded'
+              : 'none');
+    return {
+      ok: retryRes.ok,
+      requestId: retryRes.requestId ?? fallbackRequestId,
+      operationId: retryRes.operationId ?? fallbackOperationId,
+      status: retryRes.status,
+      attempts: retryRes.attempts,
+      error: retryRes.error,
+      phase: resolvedPhase,
+      localDiscarded,
+      backendConfirmed,
+      cancelledBeforeInvoke: false,
+      dispatchState:
+        retryRes.dispatchState ??
+        (fallbackRequestId !== null
+          ? requestDispatchStates.get(fallbackRequestId)
+          : undefined),
+    };
+  }
+
+  /** 停止当前进行中的 AI 生成并返回结构化取消结果（调用方据此更新 UI 与 Activity 真实状态，10E P0-05 / P0-06 / 10I P0-09） */
+  async function stopAiGeneration(
     reason: AiStreamCancelReason = 'user_cancel',
     options?: StopAiGenerationOptions,
-  ): Promise<void> {
+  ): Promise<AiStopGenerationResult> {
     const prevRequestId = activeStream?.requestId ?? null;
+    const prevOperationId = activeStream?.operationId ?? null;
+    const wasStreaming = streamPhase === 'streaming' && !terminalSeen;
+    const prevTrackedSession =
+      prevRequestId !== null ? (trackedSessions.get(prevRequestId) ?? null) : null;
+    const dispatchStateBeforeCancel =
+      prevTrackedSession?.dispatchState ??
+      (prevRequestId !== null ? (requestDispatchStates.get(prevRequestId) ?? null) : null);
+    const hadBoundTransport =
+      prevTrackedSession !== null ||
+      (activeTransport !== null &&
+        (activeTransportRequestId === prevRequestId || activeTransportInFlight));
+
     terminateActiveStream(reason);
-    if (prevRequestId !== null) {
-      const inFlight = inFlightBackendCancelPromises.get(prevRequestId);
-      if (inFlight !== undefined) {
-        return inFlight.then(() => undefined);
-      }
-      if (
-        options?.retryFailed === true &&
-        cancelStatuses.get(prevRequestId)?.status === 'failed'
-      ) {
-        return retryCancelAiGeneration(prevRequestId).then(() => undefined);
-      }
+
+    if (prevRequestId === null) {
+      return {
+        ok: true,
+        requestId: null,
+        operationId: null,
+        status: 'idle',
+        attempts: 0,
+        error: null,
+        phase: 'none',
+        localDiscarded: false,
+        backendConfirmed: false,
+        cancelledBeforeInvoke: false,
+      };
     }
-    return Promise.resolve();
+
+    // 10I P0-09：uninvoked 取消直接本地收口，绝不伪造后端确认也不产生无谓取消失败
+    if (
+      wasStreaming &&
+      prevTrackedSession !== null &&
+      dispatchStateBeforeCancel === 'uninvoked'
+    ) {
+      return {
+        ok: true,
+        requestId: prevRequestId,
+        operationId: prevOperationId,
+        status: 'succeeded',
+        attempts: 0,
+        error: null,
+        phase: 'cancelled',
+        localDiscarded: true,
+        backendConfirmed: false,
+        cancelledBeforeInvoke: true,
+        dispatchState: 'uninvoked',
+      };
+    }
+
+    const inFlight = inFlightBackendCancelPromises.get(prevRequestId);
+    if (inFlight !== undefined) {
+      const settled = await inFlight;
+      return toStopGenerationResult(settled, prevRequestId, prevOperationId, true);
+    }
+
+    if (succeededCancelRequestIds.has(prevRequestId)) {
+      const existing = cancelStatuses.get(prevRequestId);
+      return {
+        ok: true,
+        requestId: prevRequestId,
+        operationId: existing?.operationId ?? prevOperationId,
+        status: 'succeeded',
+        attempts: existing?.attempts ?? 1,
+        error: null,
+        phase: 'cancelled',
+        localDiscarded: true,
+        backendConfirmed: true,
+        cancelledBeforeInvoke: false,
+        dispatchState: 'terminal',
+      };
+    }
+
+    const prevStatus = cancelStatuses.get(prevRequestId);
+    if (prevStatus?.status === 'failed') {
+      if (options?.retryFailed === true) {
+        const retried = await retryCancelAiGeneration(prevRequestId);
+        return toStopGenerationResult(retried, prevRequestId, prevOperationId, true);
+      }
+      return {
+        ok: false,
+        requestId: prevRequestId,
+        operationId: prevStatus.operationId ?? prevOperationId,
+        status: 'failed',
+        attempts: prevStatus.attempts,
+        error: prevStatus.error,
+        phase: 'cancel_failed',
+        localDiscarded: true,
+        backendConfirmed: false,
+        cancelledBeforeInvoke: false,
+        dispatchState: requestDispatchStates.get(prevRequestId) ?? 'in_flight',
+      };
+    }
+
+    // 无底层传输层的纯本地流会话：完成本地废弃，但不伪造 backendConfirmed
+    if (wasStreaming && !hadBoundTransport) {
+      return {
+        ok: true,
+        requestId: prevRequestId,
+        operationId: prevOperationId,
+        status: 'succeeded',
+        attempts: 0,
+        error: null,
+        phase: 'local_discarded',
+        localDiscarded: true,
+        backendConfirmed: false,
+        cancelledBeforeInvoke: true,
+        dispatchState: 'uninvoked',
+      };
+    }
+
+    const lifecycle = cancelLifecycles.get(prevRequestId);
+    return {
+      ok: lifecycle?.phase !== 'cancel_failed',
+      requestId: prevRequestId,
+      operationId: lifecycle?.operationId ?? prevOperationId,
+      status:
+        lifecycle?.backendConfirmed || lifecycle?.cancelledBeforeInvoke
+          ? 'succeeded'
+          : 'idle',
+      attempts: lifecycle?.attempts ?? 0,
+      error: lifecycle?.error ?? null,
+      phase: lifecycle?.phase ?? 'local_discarded',
+      localDiscarded: lifecycle?.localDiscarded ?? wasStreaming,
+      backendConfirmed: lifecycle?.backendConfirmed ?? false,
+      cancelledBeforeInvoke: lifecycle?.cancelledBeforeInvoke ?? false,
+      dispatchState:
+        lifecycle?.dispatchState ?? requestDispatchStates.get(prevRequestId),
+    };
+  }
+
+  /** 查询指定 requestId 的底层派发阶段（uninvoked / in_flight / terminal，10I P0-09） */
+  function getRequestDispatchState(requestId: string): AiRequestDispatchState | null {
+    return (
+      trackedSessions.get(requestId)?.dispatchState ??
+      requestDispatchStates.get(requestId) ??
+      null
+    );
+  }
+
+  /** 查询指定或当前请求是否已开启 discardPreview（10I P0-09） */
+  function isPreviewDiscarded(requestId?: string): boolean {
+    if (requestId !== undefined) {
+      const tracked = trackedSessions.get(requestId);
+      if (tracked !== undefined) {
+        return tracked.discardPreview;
+      }
+      return cancelLifecycles.get(requestId)?.localDiscarded ?? false;
+    }
+    return discardPreview;
   }
 
   /** 查询指定 requestId 的唯一终态记录（未终结、不存在或已超出有界保留上限返回 null） */
@@ -3356,6 +4476,11 @@ export function createDraftStore(
   /** 查询指定 requestId 的底层取消调用状态与失败详情（可观测，P0-05） */
   function getCancelStatus(requestId: string): AiCancelStatusRecord | null {
     return cancelStatuses.get(requestId) ?? null;
+  }
+
+  /** 查询指定 requestId 的取消确认生命周期状态（区分本地废弃 / 取消请求中 / 底层已确认 / 取消失败，10E P0-06） */
+  function getCancelLifecycle(requestId: string): AiCancelLifecycleEvent | null {
+    return cancelLifecycles.get(requestId) ?? null;
   }
 
   /** 显式将有效 AI 预览内容采纳回用户草稿，递增 draftRevision 并清理预览区；已失效/取消/失败预览一律拒绝 */
@@ -4234,7 +5359,7 @@ export function createDraftStore(
     }
   }
 
-  /** 组件销毁或 Store 退场清理：主动取消并释放所有在途 AI 请求与 Channel（P1-16） */
+  /** 组件销毁或 Store 退场清理：主动取消并释放所有在途 AI 请求与 Channel（P1-16 / 10I P0-09） */
   async function dispose(): Promise<void> {
     if (disposed) {
       return;
@@ -4253,6 +5378,10 @@ export function createDraftStore(
         await inFlight;
       }
     }
+    for (const [reqId] of [...trackedSessions.entries()]) {
+      releaseTrackedSession(reqId, true);
+    }
+    trackedSessions.clear();
   }
 
   /** 完整重置全部仓库草稿槽、请求历史与流式预览状态 */
@@ -4263,18 +5392,28 @@ export function createDraftStore(
     if (streamPhase === 'streaming') {
       terminateActiveStream('reset');
     }
+    for (const [reqId] of [...trackedSessions.entries()]) {
+      releaseTrackedSession(reqId, true);
+    }
+    trackedSessions.clear();
     clearPreviewState();
     repoSlots.clear();
     seenRequestIds.clear();
     requestTerminals.clear();
+    requestDispatchStates.clear();
     inFlightBackendCancelPromises.clear();
     succeededCancelRequestIds.clear();
     cancelStatuses.clear();
+    cancelLifecycles.clear();
     failedCancelTransports.clear();
     lastTerminalRecord = null;
     lastCancelError = null;
     lastCancelErrorRequestId = null;
     lastCancelRecord = null;
+    lastCancelLifecycle = null;
+    cancelLifecycleVersion = 0;
+    discardPreview = false;
+    activeDispatchState = null;
     repoId = null;
     submitting = false;
     refreshInFlight = false;
@@ -4425,8 +5564,23 @@ export function createDraftStore(
     get lastCancelError() {
       return lastCancelError;
     },
+    get lastCancelErrorRequestId() {
+      return lastCancelErrorRequestId;
+    },
     get lastCancelRecord() {
       return lastCancelRecord;
+    },
+    get lastCancelLifecycle() {
+      return lastCancelLifecycle;
+    },
+    get cancelLifecycleVersion() {
+      return cancelLifecycleVersion;
+    },
+    get discardPreview() {
+      return discardPreview;
+    },
+    get activeDispatchState() {
+      return activeDispatchState;
     },
     get requestTerminalHistorySize() {
       return requestTerminals.size;
@@ -4465,7 +5619,11 @@ export function createDraftStore(
     stopAiGeneration,
     retryCancelAiGeneration,
     getRequestTerminal,
+    getRequestDispatchState,
+    isPreviewDiscarded,
     getCancelStatus,
+    getCancelLifecycle,
+    subscribeAiLifecycle,
     adoptAiPreview,
     acceptPreview: adoptAiPreview,
     dismissAiPreview,
@@ -4709,7 +5867,7 @@ export function createAiControlsController(source: AiControlsControllerSource) {
       return Promise.resolve();
     }
     if (targetStore.isGenerating) {
-      return targetStore.stopAiGeneration(reason);
+      return targetStore.stopAiGeneration(reason).then(() => undefined);
     }
     return Promise.resolve();
   }
@@ -4823,12 +5981,22 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     return invokeGeneration(true);
   }
 
-  /** 停止当前进行中的 AI 生成并触发底层取消 */
+  /** 停止当前进行中的 AI 生成并返回结构化取消结果（10E P0-05 / P0-06） */
   function stop(
     reason: AiStreamCancelReason = 'user_cancel',
     options?: StopAiGenerationOptions,
-  ): Promise<void> {
+  ): Promise<AiStopGenerationResult> {
     return resolveStore().stopAiGeneration(reason, options);
+  }
+
+  /** 显式重试指定或最近失败的底层取消请求（10E P0-05） */
+  function retryCancel(requestId?: string): Promise<AiCancelRetryResult> {
+    const store = resolveStore();
+    const explicitId =
+      requestId && requestId.trim().length > 0
+        ? requestId.trim()
+        : (store.lastCancelErrorRequestId ?? undefined);
+    return store.retryCancelAiGeneration(explicitId);
   }
 
   /** 在 actionsStore 注册 `composer.ai_generate` 统一动作处理器，返回清理函数 */
@@ -5019,8 +6187,18 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     get lastCancelError(): AppError | null {
       return sanitizeAiError(resolveStore().lastCancelError);
     },
+    get lastCancelErrorRequestId(): string | null {
+      return resolveStore().lastCancelErrorRequestId;
+    },
+    get activeCancelLifecycle(): AiCancelLifecycleEvent | null {
+      const store = resolveStore();
+      void store.cancelLifecycleVersion;
+      const reqId = store.activeStream?.requestId ?? null;
+      return reqId !== null ? store.getCancelLifecycle(reqId) : store.lastCancelLifecycle;
+    },
     get statusText(): string {
       const store = resolveStore();
+      void store.cancelLifecycleVersion;
       switch (store.aiUiState) {
         case 'generating':
           return store.streamProgressMessage
@@ -5030,10 +6208,20 @@ export function createAiControlsController(source: AiControlsControllerSource) {
           return store.previewInvalidated
             ? 'AI 预览已失效（请重新生成）'
             : 'AI 提交信息已生成';
-        case 'cancelled':
+        case 'cancelled': {
+          const reqId = store.activeStream?.requestId ?? null;
+          const lifecycle =
+            reqId !== null ? store.getCancelLifecycle(reqId) : null;
+          if (lifecycle?.phase === 'cancelling') {
+            return '正在请求底层取消（已丢弃本地旧帧并保留原稿）...';
+          }
+          if (lifecycle?.phase === 'cancel_failed') {
+            return '底层取消失败，请点击重试取消（本地已停止接收旧帧）';
+          }
           return store.cancelledByManualEdit
             ? '已因手动编辑中止（保留当前手改内容）'
             : '已停止生成（已保留原提交草稿）';
+        }
         case 'error':
           return 'AI 生成失败（已保留原提交草稿）';
         case 'idle':
@@ -5047,6 +6235,7 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     startGenerate,
     regenerate,
     stop,
+    retryCancel,
     mountActionHandler,
     triggerGenerate,
     handleKeyDown,

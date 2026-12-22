@@ -8,11 +8,18 @@
     type NativeWindowBridge,
     type PlatformTarget,
   } from '$lib/ipc';
+  import type { DraftStore } from '$stores/draft.svelte';
   import type { VerticalSplitterKind } from '$stores/layout.svelte';
   import {
     isStagedStatus,
     isUnstagedStatus,
+    resolveSpaceToggleAction,
+    resolveToggleTargetPaths,
   } from './components/working-copy/FileList.svelte';
+  import type {
+    ActivityController,
+    ActivityTaskRecord,
+  } from './components/toolbar/Activity.svelte';
   import type {
     ImagePreviewReleaser,
     ImagePreviewRequestContext,
@@ -25,6 +32,278 @@
     resolvePreview?: ImagePreviewResolver;
     releasePreview?: ImagePreviewReleaser;
     windowBridge?: NativeWindowBridge | null;
+    /** 当前窗口标签（默认探测 Tauri 当前窗口标签或回退为 'main'） */
+    windowLabel?: string;
+  }
+
+  /**
+   * 探测当前桌面窗口标签（零越层导入 Tauri 原生 API，缺省安全回退 'main'，10F P0-07）。
+   */
+  export function resolveCurrentWindowLabel(override?: string): string {
+    if (typeof override === 'string' && override.trim().length > 0) {
+      return override.trim();
+    }
+    if (typeof window !== 'undefined') {
+      const internals: unknown = Reflect.get(window, '__TAURI_INTERNALS__');
+      if (internals !== null && typeof internals === 'object') {
+        const metadata: unknown = Reflect.get(internals, 'metadata');
+        if (metadata !== null && typeof metadata === 'object') {
+          const currentWindow: unknown = Reflect.get(metadata, 'currentWindow');
+          if (currentWindow !== null && typeof currentWindow === 'object') {
+            const label: unknown = Reflect.get(currentWindow, 'label');
+            if (typeof label === 'string' && label.trim().length > 0) {
+              return label.trim();
+            }
+          }
+        }
+      }
+    }
+    return 'main';
+  }
+
+  /**
+   * 根据 `ai.secret.status` 或后端 `StaleState` 响应中的 `details.confirmedConfigVersion`
+   * 单调抬高本地 AI 配置同步版本计数器，避免重载或多窗口从 0 撞墙（10I P0-07）。
+   */
+  export function syncLocalAiConfigVersionFloor(
+    currentLatestVersion: number,
+    remoteConfirmedVersion: number | null | undefined,
+  ): number {
+    if (
+      typeof remoteConfirmedVersion === 'number' &&
+      Number.isSafeInteger(remoteConfirmedVersion) &&
+      remoteConfirmedVersion > currentLatestVersion
+    ) {
+      return remoteConfirmedVersion;
+    }
+    return currentLatestVersion;
+  }
+
+  /** AI 生成与 Activity 面板任务协同器入参（10E P0-06 / 10I P0-09，供 App.svelte 与测试共用真实生产回调） */
+  export interface AiActivityCoordinatorOptions {
+    draft: DraftStore;
+    activity: ActivityController;
+  }
+
+  /** AI 生成与 Activity 面板任务协同器接口 */
+  export interface AiActivityCoordinator {
+    trackGeneration(request: {
+      repoId: string;
+      requestId: string;
+      operationId: string;
+    }): ActivityTaskRecord;
+    reconcile(): void;
+    getTrackedCount(): number;
+    dispose(): void;
+  }
+
+  /**
+   * 创建 AI 流式生成与 Activity 任务的生产级协同器（10E P0-06 / 10I P0-09）：
+   * - 订阅 draftStore 终态与取消生命周期事件，通过真实生产回调收口 Activity；
+   * - `uninvoked` 取消在本地直接收口为 `cancelled`；
+   * - `in_flight` 取消保持 Channel 接收真实终态，直至收到后端 `completed` / `failed` / `cancelled` 帧
+   *   或后端 `ai_cancel_generation` 确认取消，彻底杜绝 Activity 永久停留在 `running`；
+   * - 底层取消短暂失败（且后端尚未交付终态）时保持任务可重试，绝不虚假标为已取消。
+   */
+  export function createAiActivityCoordinator(
+    options: AiActivityCoordinatorOptions,
+  ): AiActivityCoordinator {
+    const { draft, activity } = options;
+
+    interface TrackedAiActivityTask {
+      taskId: string;
+      requestId: string;
+      operationId: string;
+      repoId: string;
+      lastLoggedPhase: string | null;
+      lastLoggedAttempts: number;
+    }
+
+    const trackedTasks = new Map<string, TrackedAiActivityTask>();
+    let disposed = false;
+
+    const makeTupleKey = (requestId: string, operationId: string): string =>
+      `${requestId}::${operationId}`;
+
+    function reconcile(): void {
+      if (disposed || trackedTasks.size === 0) {
+        return;
+      }
+
+      for (const [tupleKey, tracked] of Array.from(trackedTasks.entries())) {
+        const task = activity.getTask(tracked.taskId);
+        if (
+          task === null ||
+          task.requestId !== tracked.requestId ||
+          task.operationId !== tracked.operationId ||
+          task.status !== 'running'
+        ) {
+          trackedTasks.delete(tupleKey);
+          continue;
+        }
+
+        const terminal = draft.getRequestTerminal(tracked.requestId);
+        if (terminal !== null && terminal.operationId === tracked.operationId) {
+          if (terminal.terminal === 'completed') {
+            activity.completeTask(tracked.taskId, {
+              message: 'AI 提交信息生成完成',
+            });
+            trackedTasks.delete(tupleKey);
+            continue;
+          }
+          if (terminal.terminal === 'failed') {
+            activity.failTask(
+              tracked.taskId,
+              terminal.error ?? 'AI 提交信息生成失败',
+            );
+            trackedTasks.delete(tupleKey);
+            continue;
+          }
+        }
+
+        const lifecycle = draft.getCancelLifecycle(tracked.requestId);
+        if (
+          lifecycle !== null &&
+          (lifecycle.operationId === null || lifecycle.operationId === tracked.operationId)
+        ) {
+          if (
+            lifecycle.phase === 'cancelled' &&
+            (lifecycle.backendConfirmed || lifecycle.cancelledBeforeInvoke === true)
+          ) {
+            activity.markCancelled(tracked.taskId, {
+              message:
+                lifecycle.cancelledBeforeInvoke === true
+                  ? 'AI 提交信息生成在派发前已取消'
+                  : 'AI 提交信息生成已取消',
+            });
+            trackedTasks.delete(tupleKey);
+            continue;
+          }
+
+          if (
+            lifecycle.phase === 'cancelling' &&
+            (tracked.lastLoggedPhase !== 'cancelling' ||
+              tracked.lastLoggedAttempts !== lifecycle.attempts)
+          ) {
+            tracked.lastLoggedPhase = 'cancelling';
+            tracked.lastLoggedAttempts = lifecycle.attempts;
+            activity.updateProgress(tracked.taskId, {
+              phase: 'cancelling',
+              message: '已停止更新草稿预览，正在等待底层终态或确认取消 AI 生成...',
+            });
+            continue;
+          }
+
+          if (
+            lifecycle.phase === 'cancel_failed' &&
+            (tracked.lastLoggedPhase !== 'cancel_failed' ||
+              tracked.lastLoggedAttempts !== lifecycle.attempts)
+          ) {
+            tracked.lastLoggedPhase = 'cancel_failed';
+            tracked.lastLoggedAttempts = lifecycle.attempts;
+            const errDetail = lifecycle.error
+              ? `[${lifecycle.error.code}] ${lifecycle.error.message}`
+              : '未知底层取消错误';
+            activity.updateProgress(tracked.taskId, {
+              phase: 'cancel_failed',
+            });
+            activity.appendOutput(tracked.taskId, {
+              stream: 'stderr',
+              text: `底层取消 AI 生成失败（可重试取消）：${errDetail}`,
+            });
+          }
+        }
+      }
+    }
+
+    const unsubscribeDraft = draft.subscribeAiLifecycle(() => {
+      reconcile();
+    });
+
+    function trackGeneration(request: {
+      repoId: string;
+      requestId: string;
+      operationId: string;
+    }): ActivityTaskRecord {
+      const task = activity.startTask({
+        operationId: request.operationId,
+        requestId: request.requestId,
+        repoId: request.repoId,
+        title: 'AI Commit Message Generation',
+        operationType: 'ai_generate',
+        cancellable: true,
+        phase: 'streaming',
+        onCancel: async (taskRecord) => {
+          const targetReqId = taskRecord.requestId;
+          if (targetReqId === null || targetReqId.trim().length === 0) {
+            return;
+          }
+          const cancelResult =
+            draft.activeStream?.requestId === targetReqId && draft.isGenerating
+              ? await draft.stopAiGeneration('user_cancel')
+              : await draft.retryCancelAiGeneration(targetReqId);
+          reconcile();
+          if (!cancelResult.ok) {
+            // 抛出底层失败错误，令 Activity 还原 cancelling=false 并保持该任务可重试，绝不虚假标为已取消
+            throw (
+              cancelResult.error ?? {
+                code: 'Internal',
+                message: '底层取消 AI 生成请求失败，请稍后重试取消。',
+                retryable: true,
+                details: {
+                  requestId: targetReqId,
+                  operationId: taskRecord.operationId,
+                },
+              }
+            );
+          }
+        },
+        select: false,
+      });
+      const tupleKey = makeTupleKey(request.requestId, request.operationId);
+      trackedTasks.set(tupleKey, {
+        taskId: task.taskId,
+        requestId: request.requestId,
+        operationId: request.operationId,
+        repoId: request.repoId,
+        lastLoggedPhase: 'streaming',
+        lastLoggedAttempts: 0,
+      });
+      reconcile();
+      return task;
+    }
+
+    function dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      unsubscribeDraft();
+      trackedTasks.clear();
+    }
+
+    return {
+      trackGeneration,
+      reconcile,
+      getTrackedCount(): number {
+        return trackedTasks.size;
+      },
+      dispose,
+    };
+  }
+
+  /**
+   * 解析选中文件执行 Stage / Unstage 切换时的意图与目标路径列表（10F P0-N01 / 10I P0-12）：
+   * - 严格复用 FileList.svelte 的 resolveSpaceToggleAction / resolveToggleTargetPaths 语义；
+   * - 执行 Stage（含已暂存重命名且新路径有工作区未暂存改动的半选状态）时仅传 [entry.repoPath]，绝不传 [oldPath, newPath]；
+   * - 仅在执行 Unstage 且条目为已暂存重命名（indexStatus === 'Renamed' 且存在非空且不同的 oldPath）时才传 [oldPath, entry.repoPath]。
+   */
+  export function resolveSelectedFileTogglePaths(
+    entry: FileStatusEntry,
+  ): { intent: 'stage' | 'unstage'; paths: string[] } {
+    const intent = resolveSpaceToggleAction(entry);
+    const paths = resolveToggleTargetPaths(entry, intent);
+    return { intent, paths };
   }
 
   /** 垂直分隔线拖动会话作用域（绑定仓库与选择代次，防跨仓污染） */
@@ -420,15 +699,21 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import {
     PRODUCTION_NATIVE_MENU_ACTION_IDS,
+    buildNativeMenuSyncItems,
     type FocusScope,
+    type NativeMenuSyncPayload,
   } from '$lib/actions';
   import {
     IPC_COMMANDS,
+    extractConfirmedAiConfigVersion,
+    getIpcTransportAdapter,
     getNativeWindowBridge,
+    invokeAiSecretStatus,
     invokeCommand,
     invokeRepoOperationExit,
     listenIpcEvent,
     normalizeCommandError,
+    type CommandError,
     type CommitRequest,
     type LayoutSnapshot,
     type NativeMonitorInfo,
@@ -448,6 +733,8 @@
     invokeClearAiRuntimeConfig,
     invokeSyncAiRuntimeConfig,
     resolveDomFocusContext,
+    sanitizeAiError,
+    syncDispatchedAiConfigVersionFloor,
   } from '$stores/draft.svelte';
   import {
     createFocusStore,
@@ -457,7 +744,6 @@
     type SidebarSelectionItem,
   } from '$stores/focus.svelte';
   import {
-    clampWindowToVisibleDisplays,
     computeVerticalSplitterAriaBounds,
     layoutStore,
     type VerticalSplitterAriaBounds,
@@ -504,6 +790,7 @@
     resolvePreview,
     releasePreview,
     windowBridge,
+    windowLabel,
   }: AppProps = $props();
 
   type ThemeMode = 'auto' | 'light' | 'dark';
@@ -563,10 +850,20 @@
 
   // 原生桌面窗口几何同步内部状态（非 Tauri 环境自动保持静默降级）
   let isShellMounted = false;
-  let currentWindowScaleFactor = 1;
   let isApplyingRestoredBounds = false;
   let isClosingNativeWindow = false;
   let nativeBoundsCommitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // AI 后端配置同步单调确认版本号与错误态（10E P0-04 / 10I P0-07：先对齐后端 confirmedConfigVersion 水位，绝不从 0 撞墙）
+  let latestAiConfigVersion = $state<number>(0);
+  let confirmedAiConfigVersion = $state<number>(0);
+  let aiStatusBootstrapped = $state<boolean>(false);
+  let aiConfigSyncInFlight = $state<boolean>(false);
+  let aiConfigSyncError = $state<CommandError | null>(null);
+  let lastSyncedAiFingerprint: string | null = null;
+
+  // 原生菜单状态同步去重缓存（10F P0-07）
+  let lastMenuSyncSerialized: string | null = null;
 
   // 记录经 Toolbar 手动刷新签发的一次性 reloadToken，用于同版本刷新安全落库
   let pendingManualRefresh: {
@@ -575,9 +872,20 @@
     reloadToken: string;
   } | null = null;
 
-  // 追踪当前活跃 AI 生成对应的 Activity 任务 ID，用于按真实终态收口
-  let activeAiActivityTaskId: string | null = null;
-  let activeAiRequestId: string | null = null;
+  // 10E P0-06 / 10I P0-09：由导出生产协同器统一管理活跃 AI Activity 任务与真实回调收口
+  const aiActivityCoordinator = createAiActivityCoordinator({
+    draft: draftStore,
+    activity: activityController,
+  });
+
+  const currentWindowLabel = $derived<string>(resolveCurrentWindowLabel(windowLabel));
+
+  const aiConfigConfirmed = $derived<boolean>(
+    latestAiConfigVersion > 0 &&
+      confirmedAiConfigVersion === latestAiConfigVersion &&
+      aiConfigSyncError === null &&
+      !aiConfigSyncInFlight,
+  );
 
   const keyboardPlatform = $derived<KeyboardPlatform>(detectKeyboardPlatform());
 
@@ -664,13 +972,35 @@
     };
   });
 
-  /** 计算 AI 生产配置就绪态：复用 draft.svelte.ts 权威判定，未配置或凭据未就绪时严格禁用生成 */
-  const aiReadiness = $derived(
-    evaluateAiConfigurationReadiness(settingsStore.ai, {
+  /** 计算 AI 生产配置就绪态：除本地设置与钥匙串外，还必须满足最新 configVersion 已获后端确认（10E P0-04） */
+  const aiReadiness = $derived.by(() => {
+    const base = evaluateAiConfigurationReadiness(settingsStore.ai, {
       apiKeyUnavailable: settingsStore.apiKeyUnavailable,
       apiKeyError: settingsStore.apiKeyError,
-    }),
-  );
+    });
+    if (!base.configured) {
+      return base;
+    }
+    if (aiConfigSyncInFlight) {
+      return {
+        configured: false,
+        reason: '正在向后端同步最新 AI 配置，待确认完成后即可生成',
+      };
+    }
+    if (aiConfigSyncError !== null) {
+      return {
+        configured: false,
+        reason: `AI 配置同步到后端失败（[${aiConfigSyncError.code}] ${aiConfigSyncError.message}），已阻止使用旧配置生成`,
+      };
+    }
+    if (!aiConfigConfirmed) {
+      return {
+        configured: false,
+        reason: '最新 AI 配置尚未获得后端确认，已阻止生成，请保存设置后重试',
+      };
+    }
+    return base;
+  });
 
   const bootstrapHealthText = $derived.by(() => {
     if (repoStore.lastError) {
@@ -702,66 +1032,169 @@
     }
   }
 
+  /** 同时校验 repoStore 与 layoutStore 是否处于同一目标 (repoId, selectionEpoch) 作用域（10F P0-04） */
+  function isCurrentRepoAndLayoutScope(
+    expectedRepoId: string | null,
+    expectedEpoch: number,
+  ): boolean {
+    return (
+      isShellMounted &&
+      repoStore.activeRepoId === expectedRepoId &&
+      repoStore.selectionGeneration === expectedEpoch &&
+      layoutStore.matchesScope(expectedRepoId, expectedEpoch)
+    );
+  }
+
   function scheduleNativeBoundsCommit(): void {
     clearNativeBoundsCommitTimer();
     const expectedRepoId = repoStore.activeRepoId;
+    const expectedEpoch = repoStore.selectionGeneration;
     nativeBoundsCommitTimer = setTimeout(() => {
       nativeBoundsCommitTimer = null;
-      if (!isShellMounted || isApplyingRestoredBounds) {
+      if (
+        isApplyingRestoredBounds ||
+        !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch)
+      ) {
         return;
       }
-      void layoutStore.commitLayout({ expectedRepoId });
+      void layoutStore.commitLayout({
+        expectedRepoId,
+        expectedSelectionEpoch: expectedEpoch,
+      });
     }, NATIVE_WINDOW_BOUNDS_DEBOUNCE_MS);
   }
 
-  /** 将已恢复并按可见显示器钳位的窗口几何同步至原生 Tauri 窗口（非 Tauri 环境自动跳过） */
+  /**
+   * 将已完成唯一一次 DPI 缩放与钳位的窗口几何同步至原生 Tauri 窗口（10F P0-02 / P0-04）：
+   * - 严禁在此处再次调用 clampWindowToVisibleDisplays 造成不同 DPI 下重复缩放；
+   * - applyGeometry 完成后先读取实际窗口/容器视口尺寸，再按实际视口恢复三栏比例与 Working Copy 上下分栏比例。
+   */
   async function applyRestoredBoundsToNativeWindow(
     bridge: NativeWindowBridge,
-    snapshot: LayoutSnapshot,
-    monitors: readonly NativeMonitorInfo[],
+    restoredSnapshot: LayoutSnapshot,
+    targetRepoId: string | null,
+    targetSelectionEpoch: number,
   ): Promise<void> {
-    const clamped =
-      monitors.length > 0
-        ? clampWindowToVisibleDisplays(snapshot, monitors, {
-            sourceScaleFactor: currentWindowScaleFactor,
-          })
-        : snapshot;
+    if (!isCurrentRepoAndLayoutScope(targetRepoId, targetSelectionEpoch)) {
+      return;
+    }
+
+    const restoredRatios = {
+      sidebarRatio: restoredSnapshot.sidebarRatio,
+      middleRatio: restoredSnapshot.middleRatio,
+      rightRatio: restoredSnapshot.rightRatio,
+      workingCopyComposerRatio: restoredSnapshot.workingCopyComposerRatio,
+    };
+
     isApplyingRestoredBounds = true;
     try {
       await bridge.applyGeometry({
-        x: clamped.x,
-        y: clamped.y,
-        width: clamped.width,
-        height: clamped.height,
+        x: restoredSnapshot.x,
+        y: restoredSnapshot.y,
+        width: restoredSnapshot.width,
+        height: restoredSnapshot.height,
       });
     } catch {
       // 平台窗口系统拒绝移动/调整尺寸时安全降级，不阻断布局恢复
     } finally {
       isApplyingRestoredBounds = false;
-      layoutStore.setViewportWidth(resolveWorkspaceViewportWidth());
     }
+
+    if (!isCurrentRepoAndLayoutScope(targetRepoId, targetSelectionEpoch)) {
+      return;
+    }
+
+    const actualGeom = await bridge.readGeometry().catch(() => null);
+    if (!isCurrentRepoAndLayoutScope(targetRepoId, targetSelectionEpoch)) {
+      return;
+    }
+
+    const containerWidth = workspaceColumnsEl?.clientWidth ?? 0;
+    const actualViewportWidth =
+      Number.isFinite(containerWidth) && containerWidth > 0
+        ? containerWidth
+        : actualGeom !== null &&
+            Number.isFinite(actualGeom.width) &&
+            actualGeom.width > 0
+          ? actualGeom.width
+          : resolveWorkspaceViewportWidth();
+
+    layoutStore.reconcileRestoredViewport(actualViewportWidth, restoredRatios, {
+      expectedRepoId: targetRepoId,
+      expectedSelectionEpoch: targetSelectionEpoch,
+    });
   }
 
-  /** 加载指定仓库布局，并在原生桌面运行时按显示器集合钳位后恢复窗口位置与尺寸（P0-02） */
-  async function loadAndRestoreRepoLayout(repoId: string | null): Promise<void> {
+  /**
+   * 加载指定仓库布局并恢复原生窗口几何与分栏比例（10F P0-02 / P0-04）：
+   * - 在第一次 await windowBridge.listMonitors() 之前立即同步切换并冻结 layoutStore 作用域；
+   * - 每次异步回调均双重校验 repoStore 与 layoutStore 的 (repoId, selectionEpoch)；
+   * - DPI 缩放与可见屏钳位仅由 layoutStore.loadForRepo 执行唯一一次。
+   */
+  async function loadAndRestoreRepoLayout(
+    repoId: string | null,
+    targetSelectionEpoch: number = repoStore.selectionGeneration,
+  ): Promise<void> {
+    if (
+      !isShellMounted ||
+      repoStore.activeRepoId !== repoId ||
+      repoStore.selectionGeneration !== targetSelectionEpoch
+    ) {
+      return;
+    }
+
+    // 在任何 await 之前同步取消拖动、清理旧防抖定时器并冻结目标布局作用域
+    clearNativeBoundsCommitTimer();
+    verticalDragController.cancel('repo_switch');
+    const boundEpoch = layoutStore.bindRepoScope(repoId, {
+      selectionEpoch: targetSelectionEpoch,
+    });
+
     const bridge = resolveActiveWindowBridge();
     if (bridge === null) {
-      await layoutStore.loadForRepo(repoId);
-      if (isShellMounted && repoStore.activeRepoId === repoId) {
-        layoutStore.setViewportWidth(resolveWorkspaceViewportWidth());
+      const loaded = await layoutStore.loadForRepo(repoId, {
+        selectionEpoch: boundEpoch,
+      });
+      if (
+        !isCurrentRepoAndLayoutScope(repoId, boundEpoch) ||
+        layoutStore.isWritePaused
+      ) {
+        return;
       }
+      layoutStore.reconcileRestoredViewport(
+        resolveWorkspaceViewportWidth(),
+        {
+          sidebarRatio: loaded.sidebarRatio,
+          middleRatio: loaded.middleRatio,
+          rightRatio: loaded.rightRatio,
+          workingCopyComposerRatio: loaded.workingCopyComposerRatio,
+        },
+        {
+          expectedRepoId: repoId,
+          expectedSelectionEpoch: boundEpoch,
+        },
+      );
       return;
     }
 
     const monitors = await bridge.listMonitors().catch(() => [] as NativeMonitorInfo[]);
-    const loaded = await layoutStore.loadForRepo(repoId, {
-      displays: monitors.length > 0 ? monitors : undefined,
-      sourceScaleFactor: currentWindowScaleFactor,
-    });
-    if (!isShellMounted || repoStore.activeRepoId !== repoId) {
+    if (!isCurrentRepoAndLayoutScope(repoId, boundEpoch)) {
       return;
     }
-    await applyRestoredBoundsToNativeWindow(bridge, loaded, monitors);
+
+    // 10I P1-08：快照未记录来源 DPI 时，不再将当前窗口 DPI 冒充为快照源 DPI 做缩放，保持逻辑尺寸不变
+    const loaded = await layoutStore.loadForRepo(repoId, {
+      displays: monitors.length > 0 ? monitors : undefined,
+      selectionEpoch: boundEpoch,
+    });
+    if (
+      !isCurrentRepoAndLayoutScope(repoId, boundEpoch) ||
+      layoutStore.isWritePaused
+    ) {
+      return;
+    }
+
+    await applyRestoredBoundsToNativeWindow(bridge, loaded, repoId, boundEpoch);
   }
 
   /** 解析当前三栏工作区可用视口宽度（优先容器实测宽度，回退窗口宽度与 layoutStore） */
@@ -790,22 +1223,19 @@
       activeVerticalSplitter = splitter;
     },
     onDragDelta: (splitter, deltaX, viewportWidth, session) => {
-      if (
-        session.repoId !== repoStore.activeRepoId ||
-        session.selectionGeneration !== repoStore.selectionGeneration
-      ) {
+      if (!isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration)) {
         return;
       }
       layoutStore.dragVerticalSplitter(splitter, deltaX, viewportWidth);
     },
     onCommit: (session) => {
-      if (
-        session.repoId !== repoStore.activeRepoId ||
-        session.selectionGeneration !== repoStore.selectionGeneration
-      ) {
+      if (!isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration)) {
         return;
       }
-      void layoutStore.commitLayout({ expectedRepoId: session.repoId });
+      void layoutStore.commitLayout({
+        expectedRepoId: session.repoId,
+        expectedSelectionEpoch: session.selectionGeneration,
+      });
     },
   });
 
@@ -825,56 +1255,61 @@
     const viewport = resolveWorkspaceViewportWidth();
     const stepPx = event.shiftKey ? 40 : 16;
     const expectedRepoId = repoStore.activeRepoId;
+    const expectedSelectionEpoch = repoStore.selectionGeneration;
+    if (!isCurrentRepoAndLayoutScope(expectedRepoId, expectedSelectionEpoch)) {
+      return;
+    }
     if (event.key === 'ArrowLeft') {
       event.preventDefault();
       layoutStore.dragVerticalSplitter(splitter, -stepPx, viewport);
-      void layoutStore.commitLayout({ expectedRepoId });
+      void layoutStore.commitLayout({ expectedRepoId, expectedSelectionEpoch });
     } else if (event.key === 'ArrowRight') {
       event.preventDefault();
       layoutStore.dragVerticalSplitter(splitter, stepPx, viewport);
-      void layoutStore.commitLayout({ expectedRepoId });
+      void layoutStore.commitLayout({ expectedRepoId, expectedSelectionEpoch });
     } else if (event.key === 'Home') {
       event.preventDefault();
       const minDelta = splitter === 'left-center' ? -viewport : viewport;
       layoutStore.dragVerticalSplitter(splitter, minDelta, viewport);
-      void layoutStore.commitLayout({ expectedRepoId });
+      void layoutStore.commitLayout({ expectedRepoId, expectedSelectionEpoch });
     } else if (event.key === 'End') {
       event.preventDefault();
       const maxDelta = splitter === 'left-center' ? viewport : -viewport;
       layoutStore.dragVerticalSplitter(splitter, maxDelta, viewport);
-      void layoutStore.commitLayout({ expectedRepoId });
+      void layoutStore.commitLayout({ expectedRepoId, expectedSelectionEpoch });
     }
   }
 
   /** 双击垂直分隔条重置三栏比例为默认比例并持久化 */
   function handleVerticalSplitterDoubleClick(): void {
+    if (!isCurrentRepoAndLayoutScope(repoStore.activeRepoId, repoStore.selectionGeneration)) {
+      return;
+    }
     void layoutStore.resetColumnRatios({ commit: true });
   }
 
-  /** Working Copy 上下分隔条拖动更新回调（校验会话作用域与当前活动仓库匹配） */
+  /** Working Copy 上下分隔条拖动更新回调（双重校验 repoStore 与 layoutStore 作用域匹配） */
   function handleWorkingCopyRatioChange(
     nextRatio: number,
     session?: WorkingCopyDragSessionMeta,
   ): void {
     if (
       session !== undefined &&
-      (session.repoId !== repoStore.activeRepoId ||
-        session.selectionGeneration !== repoStore.selectionGeneration)
+      !isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration)
     ) {
       return;
     }
     layoutStore.setWorkingCopyComposerRatio(nextRatio, { commit: false });
   }
 
-  /** Working Copy 上下分隔条提交落盘回调（提交前二次校验作用域匹配，防跨仓写入） */
+  /** Working Copy 上下分隔条提交落盘回调（提交前双重校验 repoStore 与 layoutStore 作用域匹配，防跨仓写入） */
   function handleWorkingCopyCommitRatio(
     finalRatio: number,
     session?: WorkingCopyDragSessionMeta,
   ): void {
     if (
       session !== undefined &&
-      (session.repoId !== repoStore.activeRepoId ||
-        session.selectionGeneration !== repoStore.selectionGeneration)
+      !isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration)
     ) {
       return;
     }
@@ -891,8 +1326,7 @@
       (reason === 'blur' || reason === 'pointercancel') &&
       startRatio !== undefined &&
       session !== undefined &&
-      session.repoId === repoStore.activeRepoId &&
-      session.selectionGeneration === repoStore.selectionGeneration &&
+      isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration) &&
       Math.abs(layoutStore.layout.workingCopyComposerRatio - startRatio) > 1e-6
     ) {
       layoutStore.setWorkingCopyComposerRatio(startRatio, { commit: false });
@@ -984,7 +1418,7 @@
     if (switchedRepo) {
       verticalDragController.cancel('repo_switch');
       draftStore.resetForRepoSwitch(nextSnap.repoId, nextSnap.indexVersion);
-      void loadAndRestoreRepoLayout(nextSnap.repoId);
+      void loadAndRestoreRepoLayout(nextSnap.repoId, repoStore.selectionGeneration);
     }
   }
 
@@ -1263,29 +1697,94 @@
     }
   }
 
-  /** 将已校验的 AI 非敏感设置经 action_dispatch 同步到 Rust 运行时配置（P0-04） */
-  async function syncAiRuntimeConfigToBackend(aiState: AiSettingsState): Promise<void> {
+  /** 计算 AI 非敏感配置指纹，用于自动检测配置变化并触发单调版本同步 */
+  function computeAiSyncFingerprint(aiState: AiSettingsState): string {
+    return JSON.stringify({
+      baseUrl: aiState.baseUrl,
+      model: aiState.model,
+      systemPrompt: aiState.systemPrompt,
+      charBudget: aiState.charBudget,
+      includeRecentTitles: aiState.includeRecentTitles,
+      recentTitleLimit: aiState.recentTitleLimit,
+    });
+  }
+
+  /** 按后端回报的 confirmedConfigVersion 单调抬高本地 AI 配置版本计数器（10I P0-07） */
+  function raiseLocalAiConfigVersionFloor(
+    remoteConfirmedVersion: number | null | undefined,
+  ): void {
+    const raised = syncLocalAiConfigVersionFloor(
+      latestAiConfigVersion,
+      remoteConfirmedVersion,
+    );
+    if (raised > latestAiConfigVersion) {
+      latestAiConfigVersion = raised;
+      syncDispatchedAiConfigVersionFloor(raised);
+    }
+  }
+
+  /**
+   * 将已校验的 AI 非敏感设置携带单调递增 configVersion 同步到 Rust 运行时配置（10E P0-04 / 10I P0-07）：
+   * - 发起前立即递增 latestAiConfigVersion 使确认态失效并阻断并发生成；
+   * - 严禁静默吞掉同步失败错误，失败时保留未确认态并向 UI 呈现脱敏错误，同时按返回水位抬高下限防重复撞墙。
+   */
+  async function syncAiRuntimeConfigToBackend(aiState: AiSettingsState): Promise<boolean> {
+    const fingerprint = computeAiSyncFingerprint(aiState);
+    lastSyncedAiFingerprint = fingerprint;
+
+    latestAiConfigVersion += 1;
+    const targetVersion = latestAiConfigVersion;
+    aiConfigSyncInFlight = true;
+    aiConfigSyncError = null;
+
     const validation = validateAiSettings(aiState);
     if (!validation.valid) {
       try {
         await invokeClearAiRuntimeConfig();
-      } catch {
-        // 非 Tauri 预览环境忽略清理异常
+        if (targetVersion === latestAiConfigVersion) {
+          aiConfigSyncInFlight = false;
+          aiConfigSyncError = null;
+        }
+      } catch (err) {
+        const normalized =
+          sanitizeAiError(normalizeCommandError(err)) ?? normalizeCommandError(err);
+        if (targetVersion === latestAiConfigVersion) {
+          aiConfigSyncInFlight = false;
+          aiConfigSyncError = normalized;
+        }
       }
-      return;
+      return false;
     }
+
     try {
       await invokeSyncAiRuntimeConfig({
+        configVersion: targetVersion,
         baseUrl: aiState.baseUrl,
         model: aiState.model,
         systemPrompt: aiState.systemPrompt,
         charBudget: aiState.charBudget,
         includeRecentTitles: aiState.includeRecentTitles,
         recentTitleLimit: aiState.recentTitleLimit,
-        apiKeyConfigured: aiState.apiKeyConfigured,
       });
-    } catch {
-      // 非 Tauri 预览环境或后端拒绝时保持前端安全未配置门控，不阻塞界面渲染
+      if (targetVersion === latestAiConfigVersion) {
+        confirmedAiConfigVersion = targetVersion;
+        aiConfigSyncError = null;
+        aiConfigSyncInFlight = false;
+      }
+      return true;
+    } catch (err) {
+      const normalized =
+        sanitizeAiError(normalizeCommandError(err)) ?? normalizeCommandError(err);
+      const isLatestBeforeRaise = targetVersion === latestAiConfigVersion;
+      const observedBackendVersion = extractConfirmedAiConfigVersion(normalized);
+      if (observedBackendVersion !== null) {
+        raiseLocalAiConfigVersionFloor(observedBackendVersion);
+      }
+      if (isLatestBeforeRaise) {
+        aiConfigSyncError = normalized;
+        aiConfigSyncInFlight = false;
+      }
+      return false;
     }
   }
 
@@ -1315,31 +1814,7 @@
     requestId: string;
     operationId: string;
   }): void {
-    const task = activityController.startTask({
-      operationId: request.operationId,
-      requestId: request.requestId,
-      repoId: request.repoId,
-      title: 'AI Commit Message Generation',
-      operationType: 'ai_generate',
-      cancellable: true,
-      phase: 'streaming',
-      onCancel: async () => {
-        await draftStore.stopAiGeneration('user_cancel');
-      },
-      select: false,
-    });
-    activeAiActivityTaskId = task.taskId;
-    activeAiRequestId = request.requestId;
-  }
-
-  function handleAiGenerateCancel(): void {
-    if (activeAiActivityTaskId !== null) {
-      activityController.markCancelled(activeAiActivityTaskId, {
-        message: 'AI 提交信息生成已取消',
-      });
-      activeAiActivityTaskId = null;
-      activeAiRequestId = null;
-    }
+    aiActivityCoordinator.trackGeneration(request);
   }
 
   /** 解析后端仓库快照广播事件载荷（同时兼容直接推送与 IpcEventEnvelope 封装） */
@@ -1381,41 +1856,125 @@
     };
   });
 
-  // 同步 AI 生成终态到对应 Activity 任务，确保终态自动解绑监听
+  // 同步 AI 生成真实终态与底层取消确认状态到对应 Activity 任务（按三元组严格匹配，10E P0-06 / 10I P0-09）
   $effect(() => {
-    const phase = draftStore.streamPhase;
-    const streamError = draftStore.streamError;
-    const currentTaskId = activeAiActivityTaskId;
-    const currentReqId = activeAiRequestId;
-    if (currentTaskId === null || currentReqId === null) {
+    void draftStore.streamPhase;
+    void draftStore.lastTerminalRecord;
+    void draftStore.cancelLifecycleVersion;
+    void draftStore.lastCancelRecord;
+    if (aiActivityCoordinator.getTrackedCount() === 0) {
       return;
     }
-    if (phase === 'completed') {
+    untrack(() => {
+      aiActivityCoordinator.reconcile();
+    });
+  });
+
+  // 监测 AI 非敏感配置经任意入口变更：须在初始化水位对齐后再自动发起单调 configVersion 后端同步（10E P0-04 / 10I P0-07）
+  $effect(() => {
+    if (!settingsStore.isLoaded || !aiStatusBootstrapped) {
+      return;
+    }
+    const aiSnapshot = settingsStore.ai;
+    const fingerprint = computeAiSyncFingerprint(aiSnapshot);
+    if (fingerprint !== lastSyncedAiFingerprint) {
       untrack(() => {
-        activityController.completeTask(currentTaskId, {
-          message: 'AI 提交信息生成完成',
-        });
-        activeAiActivityTaskId = null;
-        activeAiRequestId = null;
-      });
-    } else if (phase === 'failed') {
-      untrack(() => {
-        activityController.failTask(
-          currentTaskId,
-          streamError ?? 'AI 提交信息生成失败',
-        );
-        activeAiActivityTaskId = null;
-        activeAiRequestId = null;
-      });
-    } else if (phase === 'cancelled') {
-      untrack(() => {
-        activityController.markCancelled(currentTaskId, {
-          message: 'AI 提交信息生成已取消',
-        });
-        activeAiActivityTaskId = null;
-        activeAiRequestId = null;
+        void syncAiRuntimeConfigToBackend(aiSnapshot);
       });
     }
+  });
+
+  // 将当前活动仓库、selectionEpoch、忙碌态、选中文件、allowedActions 与视图/侧栏/忽略空白开关同步至后端原生菜单（10F P0-07）
+  $effect(() => {
+    const snap = repoStore.snapshot;
+    const repoId = repoStore.activeRepoId;
+    const selectionEpoch = repoStore.selectionGeneration;
+    const isBusyNow = repoStore.isBusy;
+    const hasSel = selectedFileEntry !== null;
+    const hasStaged = repoStore.hasStagedChanges;
+    const hasUnstaged = snap !== null && snap.allowedActions.canStage;
+    const hasActiveOp = repoStore.hasActiveOperation;
+    const isTextInput = actionsStore.isTextInputFocused;
+    const focusScopeNow = actionsStore.activeFocusScope;
+    const winLabel = currentWindowLabel;
+    const currentView = activeView;
+    const currentDiffMode = diffViewMode;
+    const currentIgnoreWs = ignoreWhitespace;
+    const currentSidebarVisible = sidebarVisible;
+    const isAmend = draftStore.amend;
+    const canAiNow = aiReadiness.configured;
+
+    const ctx = {
+      focusScope: focusScopeNow,
+      isTextInputFocused: isTextInput,
+      hasRepo: snap !== null,
+      hasSelection: hasSel,
+      hasStagedChanges: hasStaged,
+      hasUnstagedChanges: hasUnstaged,
+      hasActiveOperation: hasActiveOp,
+      hasUpstream: false,
+      isBusy: isBusyNow,
+    };
+
+    const items = buildNativeMenuSyncItems(ctx, {
+      actionIds: PRODUCTION_NATIVE_MENU_ACTION_IDS,
+      isChecked: (id) => {
+        switch (id) {
+          case 'view.working_copy':
+            return currentView === 'working_copy';
+          case 'view.diff_unified':
+            return currentDiffMode === 'unified';
+          case 'view.diff_split':
+            return currentDiffMode === 'split';
+          case 'view.ignore_whitespace':
+            return currentIgnoreWs;
+          case 'view.toggle_sidebar':
+            return currentSidebarVisible;
+          default:
+            return actionsStore.isChecked(id);
+        }
+      },
+      canCommit:
+        snap !== null &&
+        (snap.allowedActions.canCommit || (isAmend && snap.headKind !== 'Unborn')),
+      canStage: snap !== null && snap.allowedActions.canStage,
+      canUnstage: snap !== null && snap.allowedActions.canUnstage,
+      canContinueOperation: snap !== null && snap.allowedActions.canContinueOperation,
+      canSkipOperation:
+        snap !== null &&
+        snap.operationKind !== 'Merging' &&
+        snap.allowedActions.canSkipOperation,
+      canAbortOperation: snap !== null && snap.allowedActions.canAbortOperation,
+      canAiGenerate: canAiNow,
+    });
+
+    const payload: NativeMenuSyncPayload = {
+      windowLabel: winLabel,
+      repoId,
+      selectionEpoch,
+      items,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastMenuSyncSerialized) {
+      return;
+    }
+    lastMenuSyncSerialized = serialized;
+
+    if (!isTauriRuntime() && getIpcTransportAdapter() === null) {
+      return;
+    }
+
+    untrack(() => {
+      void invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+        actionId: `menu.sync:${serialized}`,
+        repoId,
+      }).catch(() => {
+        // 原生菜单同步失败不阻断前端交互；清空去重指纹允许下次状态变化重试
+        if (lastMenuSyncSerialized === serialized) {
+          lastMenuSyncSerialized = null;
+        }
+      });
+    });
   });
 
   // 切仓或仓库选择代次变化时立即取消进行中的垂直分隔线拖动会话（P0-04）
@@ -1438,12 +1997,17 @@
   onDestroy(() => {
     isShellMounted = false;
     clearNativeBoundsCommitTimer();
+    aiActivityCoordinator.dispose();
     verticalDragController.dispose();
     activityController.dispose();
   });
 
   onMount(() => {
     isShellMounted = true;
+    // 挂载伊始同步对齐 layoutStore 与 repoStore 的初始作用域与 selectionEpoch，避免冷启动瞬间失配
+    layoutStore.bindRepoScope(repoStore.activeRepoId, {
+      selectionEpoch: repoStore.selectionGeneration,
+    });
     syncFocusFromDom();
 
     const handleWindowResize = (): void => {
@@ -1539,17 +2103,22 @@
           }
         },
         onToggleStageSelected: async () => {
+          const snap = repoStore.snapshot;
           const entry = selectedFileEntry;
-          if (!entry) {
+          if (!snap || !entry || repoStore.isBusy) {
             return;
           }
-          const hasStaged = isStagedStatus(entry.indexStatus);
-          const hasUnstaged = isUnstagedStatus(entry.worktreeStatus);
-          if (hasStaged && !hasUnstaged) {
-            await runStageOrUnstagePaths('unstage', [entry.repoPath]);
-          } else {
-            await runStageOrUnstagePaths('stage', [entry.repoPath]);
+          const { intent, paths } = resolveSelectedFileTogglePaths(entry);
+          if (paths.length === 0) {
+            return;
           }
+          if (intent === 'stage' && !snap.allowedActions.canStage) {
+            return;
+          }
+          if (intent === 'unstage' && !snap.allowedActions.canUnstage) {
+            return;
+          }
+          await runStageOrUnstagePaths(intent, paths);
         },
         onCommit: async () => {
           const snap = repoStore.snapshot;
@@ -1619,7 +2188,7 @@
       nativeWindowUnlistens.push(unlisten);
     };
 
-    // P0-02：在 Tauri 原生桌面运行时接入窗口几何读取、resize/move/scale 监听与关闭前 flush 冲刷
+    // P0-02 / P1-08：在 Tauri 原生桌面运行时接入窗口几何读取、resize/move/scale 监听与关闭前 flush 冲刷
     const activeBridge = resolveActiveWindowBridge();
     if (activeBridge !== null) {
       void activeBridge
@@ -1628,7 +2197,6 @@
           if (!mounted || geom === null) {
             return;
           }
-          currentWindowScaleFactor = geom.scaleFactor;
           layoutStore.setViewportWidth(resolveWorkspaceViewportWidth());
         })
         .catch(() => {
@@ -1636,13 +2204,15 @@
         });
 
       void activeBridge
-        .onResized(({ width, height, scaleFactor }) => {
+        .onResized(({ width, height }) => {
           if (!mounted) {
             return;
           }
-          currentWindowScaleFactor = scaleFactor;
           layoutStore.setViewportWidth(resolveWorkspaceViewportWidth());
-          if (isApplyingRestoredBounds) {
+          if (
+            isApplyingRestoredBounds ||
+            !isCurrentRepoAndLayoutScope(repoStore.activeRepoId, repoStore.selectionGeneration)
+          ) {
             return;
           }
           layoutStore.setWindowBounds({ width, height }, { commit: false });
@@ -1652,11 +2222,16 @@
         .catch(() => {});
 
       void activeBridge
-        .onMoved(({ x, y, scaleFactor }) => {
-          if (!mounted || isApplyingRestoredBounds) {
+        .onMoved(({ x, y }) => {
+          const expectedRepoId = repoStore.activeRepoId;
+          const expectedEpoch = repoStore.selectionGeneration;
+          if (
+            !mounted ||
+            isApplyingRestoredBounds ||
+            !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch)
+          ) {
             return;
           }
-          currentWindowScaleFactor = scaleFactor;
           layoutStore.setWindowBounds({ x, y }, { commit: false });
           void activeBridge
             .readGeometry()
@@ -1664,6 +2239,7 @@
               if (
                 !mounted ||
                 isApplyingRestoredBounds ||
+                !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch) ||
                 geom === null ||
                 geom.displayId === layoutStore.layout.displayId
               ) {
@@ -1678,32 +2254,33 @@
         .catch(() => {});
 
       void activeBridge
-        .onScaleChanged(({ scaleFactor, width, height }) => {
+        .onScaleChanged(({ width, height }) => {
           if (!mounted) {
             return;
           }
-          const prevScale = currentWindowScaleFactor;
-          currentWindowScaleFactor = scaleFactor;
-          if (isApplyingRestoredBounds) {
+          const expectedRepoId = repoStore.activeRepoId;
+          const expectedEpoch = repoStore.selectionGeneration;
+          if (
+            isApplyingRestoredBounds ||
+            !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch)
+          ) {
             return;
           }
           void activeBridge
             .listMonitors()
             .then((monitors) => {
-              if (!mounted || isApplyingRestoredBounds) {
+              if (
+                !mounted ||
+                isApplyingRestoredBounds ||
+                !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch)
+              ) {
                 return;
               }
-              if (monitors.length > 0) {
-                layoutStore.applyDisplays(monitors, {
-                  sourceScaleFactor: prevScale,
-                  commit: false,
-                });
-              }
+              // onScaleChanged 收到的 width/height 已由底层按新 DPI 换算为逻辑尺寸，仅做一次可见屏边界钳位，绝不重复缩放
               layoutStore.setWindowBounds(
                 { width, height },
                 {
                   displays: monitors.length > 0 ? monitors : undefined,
-                  sourceScaleFactor: scaleFactor,
                   commit: false,
                 },
               );
@@ -1711,7 +2288,11 @@
               scheduleNativeBoundsCommit();
             })
             .catch(() => {
-              if (!mounted || isApplyingRestoredBounds) {
+              if (
+                !mounted ||
+                isApplyingRestoredBounds ||
+                !isCurrentRepoAndLayoutScope(expectedRepoId, expectedEpoch)
+              ) {
                 return;
               }
               layoutStore.setWindowBounds({ width, height }, { commit: false });
@@ -1746,7 +2327,6 @@
                 },
                 {
                   displays: monitors.length > 0 ? monitors : undefined,
-                  sourceScaleFactor: liveGeom.scaleFactor,
                   commit: false,
                 },
               );
@@ -1796,14 +2376,37 @@
 
     void repoStore.bootstrapApp().finally(() => {
       if (mounted && repoStore.activeRepoId === null) {
-        void loadAndRestoreRepoLayout(null);
+        void loadAndRestoreRepoLayout(null, repoStore.selectionGeneration);
       }
     });
-    void settingsStore.load().then(() => {
-      if (mounted) {
-        void syncAiRuntimeConfigToBackend(settingsStore.ai);
+    void (async () => {
+      await settingsStore.load();
+      if (!mounted) {
+        return;
       }
-    });
+      // 10I P0-07：初始化先按 ai.secret.status 回报的 details.confirmedConfigVersion 抬高本地版本计数器，
+      // 确保重载或多窗口首次同步不会从 0 撞墙
+      raiseLocalAiConfigVersionFloor(settingsStore.confirmedConfigVersion);
+      if (
+        !settingsStore.hasConfirmedConfigVersionProbe &&
+        (isTauriRuntime() || getIpcTransportAdapter() !== null)
+      ) {
+        const probe = await invokeAiSecretStatus();
+        if (!mounted) {
+          return;
+        }
+        raiseLocalAiConfigVersionFloor(probe.confirmedConfigVersion);
+      }
+      aiStatusBootstrapped = true;
+      const currentFingerprint = computeAiSyncFingerprint(settingsStore.ai);
+      if (
+        lastSyncedAiFingerprint !== currentFingerprint ||
+        confirmedAiConfigVersion < latestAiConfigVersion ||
+        latestAiConfigVersion === 0
+      ) {
+        await syncAiRuntimeConfigToBackend(settingsStore.ai);
+      }
+    })();
 
     return () => {
       mounted = false;
@@ -1828,24 +2431,47 @@
       actionRegistration.dispose();
     };
   });
+
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      void handleGlobalKeyDown(event);
+    };
+    const onFocusChange = () => {
+      syncFocusFromDom();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('focusin', onFocusChange);
+    window.addEventListener('focusout', onFocusChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('focusin', onFocusChange);
+      window.removeEventListener('focusout', onFocusChange);
+    };
+  });
 </script>
 
-<svelte:window
-  onkeydown={handleGlobalKeyDown}
-  onfocusin={syncFocusFromDom}
-  onfocusout={syncFocusFromDom}
-/>
+
 
 <div
   class="turret-shell"
   style={shellLayoutStyle}
   data-diff-view-mode={diffViewMode}
   data-sidebar-visible={sidebarVisible ? 'true' : 'false'}
+  data-window-label={currentWindowLabel}
+  data-layout-stale-conflict={layoutStore.isWritePaused ? 'true' : 'false'}
+  data-ai-config-latest-version={latestAiConfigVersion}
+  data-ai-config-confirmed-version={confirmedAiConfigVersion}
+  data-ai-config-confirmed={aiConfigConfirmed ? 'true' : 'false'}
 >
   <!-- 顶部工具栏：正式接入 Toolbar.svelte（本地打开仓库、手动刷新、同源菜单/快捷键防重与活动切换） -->
   <div class="turret-toolbar-slot" data-testid="toolbar-slot">
     <Toolbar
       snapshot={repoStore.snapshot}
+      windowLabel={currentWindowLabel}
+      selectionEpoch={repoStore.selectionGeneration}
       repoGeneration={repoStore.selectionGeneration}
       actions={actionsStore}
       focusScope={actionsStore.activeFocusScope}
@@ -1951,7 +2577,7 @@
     class="workspace-columns"
     data-testid="workspace-columns"
     data-sidebar-visible={sidebarVisible ? 'true' : 'false'}
-    bind:this={workspaceColumnsEl}
+    {@attach (node) => { workspaceColumnsEl = node; return () => { workspaceColumnsEl = null; }; }}
   >
     {#if sidebarVisible}
       <!-- 左栏：严格按 Tower 五分区顺序组织（WORKSPACE / BRANCHES / REMOTES / TAGS / SUBMODULES） -->
@@ -2054,7 +2680,6 @@
                 listenGlobalShortcut={false}
                 disableLocalShortcutListener={true}
                 onGenerateStart={handleAiGenerateStart}
-                onGenerateCancel={handleAiGenerateCancel}
                 onOpenAiSettings={() => {
                   settingsTab = 'ai';
                   settingsOpen = true;

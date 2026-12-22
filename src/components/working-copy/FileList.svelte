@@ -2219,7 +2219,7 @@
   </div>
 
   <div
-    bind:this={listElement}
+    {@attach (node) => { listElement = node; return () => { listElement = null; }; }}
     class="file-rows-viewport"
     role="tree"
     tabindex={-1}

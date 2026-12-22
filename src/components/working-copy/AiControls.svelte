@@ -22,6 +22,8 @@
     sanitizeAiErrorMessage,
     type AiCancelErrorCallback,
     type AiCancelErrorContext,
+    type AiCancelLifecycleEvent,
+    type AiCancelLifecyclePhase,
     type AiCancelRetryResult,
     type AiCancelStatusRecord,
     type AiConfigurationReadiness,
@@ -38,6 +40,7 @@
     type AiManuallyEditedFields,
     type AiRuntimeConfigSyncPayload,
     type AiShortcutPlatform,
+    type AiStopGenerationResult,
     type AiStreamApplyMode,
     type AiStreamTerminalKind,
     type AiStreamTerminalRecord,
@@ -233,12 +236,22 @@
   const sanitizedCancelError = $derived<AppError | null>(
     sanitizeAiError(activeStore.lastCancelError),
   );
+  const failedCancelRequestId = $derived<string | null>(
+    activeStore.lastCancelErrorRequestId,
+  );
+  const activeCancelLifecycle = $derived(controller.activeCancelLifecycle);
   const statusText = $derived<string>(controller.statusText);
   const isRepoMismatch = $derived<boolean>(controller.isRepoBindingMismatch);
 
   const cancelledNote = $derived.by<string | null>(() => {
     if (isRepoMismatch || uiState !== 'cancelled') {
       return null;
+    }
+    if (activeCancelLifecycle?.phase === 'cancelling') {
+      return '本地已丢弃旧流帧并保留原提交草稿，正在等待底层确认取消请求...';
+    }
+    if (activeCancelLifecycle?.phase === 'cancel_failed') {
+      return '本地已停止接收旧流帧并保留原提交草稿，但底层取消命令失败且尚未确认已取消，请点击下方「重试取消」。';
     }
     if (activeStore.cancelledByManualEdit) {
       return '检测到手动编辑，已立即取消 AI 生成并保留您的最新手改内容。';
@@ -299,13 +312,17 @@
     void controller.stop('user_cancel');
   }
 
-  function handleRetryCancelClick(): void {
+  function handleRetryCancelClick(targetRequestId: string | null): void {
+    if (targetRequestId !== null && targetRequestId.trim().length > 0) {
+      void activeStore.retryCancelAiGeneration(targetRequestId.trim());
+      return;
+    }
     void activeStore.retryCancelAiGeneration();
   }
 </script>
 
 <section
-  bind:this={controlsRootEl}
+  {@attach (node) => { controlsRootEl = node; return () => { controlsRootEl = null; }; }}
   class="ai-controls"
   data-focus-scope="composer"
   data-testid="ai-controls-root"
@@ -313,6 +330,7 @@
   data-generating={isGenerating ? 'true' : 'false'}
   data-ai-configured={aiConfigured ? 'true' : 'false'}
   data-commit-mode={activeStore.commitMode}
+  data-cancel-phase={activeCancelLifecycle?.phase ?? 'none'}
   aria-label="AI 提交信息生成控制条"
 >
   <div class="ai-controls-bar">
@@ -450,18 +468,20 @@
   {/if}
 
   {#if !isRepoMismatch && sanitizedCancelError !== null}
+    {@const retryRequestId = failedCancelRequestId}
     <div
       class="ai-hint-row ai-hint-warning"
       role="status"
       data-testid="ai-controls-cancel-error"
       data-error-code={sanitizedCancelError.code}
+      data-cancel-request-id={retryRequestId ?? ''}
     >
       <span>底层取消失败（[{sanitizedCancelError.code}] {sanitizedCancelError.message}）</span>
       <button
         type="button"
         class="ai-btn ai-btn-compact"
         data-testid="ai-controls-retry-cancel-button"
-        onclick={handleRetryCancelClick}
+        onclick={() => handleRetryCancelClick(retryRequestId)}
       >
         重试取消
       </button>

@@ -54,15 +54,39 @@ export interface DisplayRect {
   isPrimary?: boolean;
 }
 
+/** 带多窗口并发归属元数据（writerId / writeEpoch）与可选快照来源 DPI 的布局快照扩展类型（与只读 LayoutSnapshot 双向兼容） */
+export interface VersionedLayoutSnapshot extends LayoutSnapshot {
+  /** 写入方窗口或 Store 实例唯一标识 */
+  writerId?: string;
+  /** 写入方代际号（同 writer 沿用当前 epoch，新 writer 接管时自已加载代际递增） */
+  writeEpoch?: number;
+  /** 可选记录保存该快照时的来源显示器缩放因子（缺省表示未记录来源 DPI，恢复时保持逻辑尺寸不变，10I P1-08） */
+  sourceScaleFactor?: number;
+}
+
+/** 布局持久化过期写入冲突详情（发生 StaleState 时立即暂停该作用域写入，禁止自动重编号覆盖） */
+export interface LayoutStaleConflictInfo {
+  scopeKey: string;
+  repoId: string | null;
+  windowKind: WindowKind;
+  localWriterId: string;
+  localWriteEpoch: number;
+  localWriteSequence: number;
+  existingWriterId: string | null;
+  existingWriteEpoch: number | null;
+  existingWriteSequence: number | null;
+  error: CommandError;
+}
+
 /** 布局快照持久化适配器（默认走 Tauri IPC，非 Tauri 预览降级内存存储） */
 export interface LayoutPersistenceAdapter {
-  load(repoId: string | null, windowKind: WindowKind): Promise<LayoutSnapshot>;
-  save(layout: LayoutSnapshot): Promise<void>;
+  load(repoId: string | null, windowKind: WindowKind): Promise<VersionedLayoutSnapshot>;
+  save(layout: VersionedLayoutSnapshot): Promise<void>;
 }
 
 /** 布局快照校验与净化结果 */
 export interface SanitizeLayoutResult {
-  snapshot: LayoutSnapshot;
+  snapshot: VersionedLayoutSnapshot;
   hadInvalidValues: boolean;
   reasons: string[];
 }
@@ -97,6 +121,8 @@ export interface LayoutStoreOptions {
   windowKind?: WindowKind;
   initialViewportWidth?: number;
   debounceMs?: number;
+  /** 可选显式指定多窗口并发写入方唯一标识（缺省自动生成全局唯一 writerId） */
+  writerId?: string;
 }
 
 /** 三栏垂直分隔线标识 */
@@ -126,9 +152,28 @@ function isPositiveSafeInteger(value: unknown): value is number {
   );
 }
 
-/** 克隆布局快照，防止外部意外就地修改内部缓存 */
-function cloneLayout(layout: LayoutSnapshot): LayoutSnapshot {
-  const copy: LayoutSnapshot = {
+/** 判定值是否为非空字符串（用于校验 writerId） */
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+let globalLayoutWriterCounter = 0;
+
+/** 生成全局唯一的布局写入方实例标识 */
+function generateLayoutWriterId(): string {
+  globalLayoutWriterCounter += 1;
+  const entropy =
+    typeof globalThis !== 'undefined' &&
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 10)
+      : `${Date.now().toString(36)}-${Math.floor(Math.random() * 0xfffff).toString(36)}`;
+  return `layout-writer-${globalLayoutWriterCounter}-${entropy}`;
+}
+
+/** 克隆布局快照（保留可选并发元数据），防止外部意外就地修改内部缓存 */
+function cloneLayout(layout: VersionedLayoutSnapshot): VersionedLayoutSnapshot {
+  const copy: VersionedLayoutSnapshot = {
     version: layout.version,
     repoId: layout.repoId,
     windowKind: layout.windowKind,
@@ -146,6 +191,15 @@ function cloneLayout(layout: LayoutSnapshot): LayoutSnapshot {
   };
   if (isPositiveSafeInteger(layout.writeSequence)) {
     copy.writeSequence = layout.writeSequence;
+  }
+  if (isNonEmptyString(layout.writerId)) {
+    copy.writerId = layout.writerId.trim();
+  }
+  if (isPositiveSafeInteger(layout.writeEpoch)) {
+    copy.writeEpoch = layout.writeEpoch;
+  }
+  if (isPositiveFiniteNumber(layout.sourceScaleFactor)) {
+    copy.sourceScaleFactor = layout.sourceScaleFactor;
   }
   return copy;
 }
@@ -323,8 +377,8 @@ function clampColumnWidthsForAvailable(
 
 /** 从可选 fallback 构建绝对干净的基线布局快照（绝不传播 fallback 中的坏值） */
 function buildCleanFallbackBase(
-  fallback?: Partial<LayoutSnapshot>,
-): LayoutSnapshot {
+  fallback?: Partial<VersionedLayoutSnapshot>,
+): VersionedLayoutSnapshot {
   const base = cloneLayout(DEFAULT_MAIN_LAYOUT);
   if (!fallback || typeof fallback !== 'object') {
     return base;
@@ -415,8 +469,8 @@ function buildCleanFallbackBase(
  * - 同步更新 sidebarWidth / rightPanelWidth 并确保三栏比例之和严格为 1.0。
  */
 export function sanitizeLayoutSnapshot(
-  input: Partial<LayoutSnapshot> | null | undefined,
-  fallback?: Partial<LayoutSnapshot>,
+  input: Partial<VersionedLayoutSnapshot> | null | undefined,
+  fallback?: Partial<VersionedLayoutSnapshot>,
   options?: SanitizeLayoutOptions,
 ): SanitizeLayoutResult {
   const safeBase = buildCleanFallbackBase(fallback);
@@ -719,7 +773,7 @@ export function sanitizeLayoutSnapshot(
     rightRatio = exactRatios.rightRatio;
   }
 
-  // 9. 可选单调写入序号校验（保持缺省时不写入字段以兼容黄金契约）
+  // 9. 可选多窗口并发元数据校验（保持缺省时不写入字段以兼容黄金契约）
   let writeSequence: number | undefined = undefined;
   if (input.writeSequence !== undefined) {
     if (isPositiveSafeInteger(input.writeSequence)) {
@@ -733,7 +787,42 @@ export function sanitizeLayoutSnapshot(
     writeSequence = safeBase.writeSequence;
   }
 
-  const finalSnapshot: LayoutSnapshot = {
+  let writerId: string | undefined = undefined;
+  if (input.writerId !== undefined) {
+    if (isNonEmptyString(input.writerId)) {
+      writerId = input.writerId.trim();
+    } else {
+      reasons.push(`写入方标识 writerId 非法 (${String(input.writerId)})，已忽略`);
+    }
+  } else if (isNonEmptyString(safeBase.writerId)) {
+    writerId = safeBase.writerId.trim();
+  }
+
+  let writeEpoch: number | undefined = undefined;
+  if (input.writeEpoch !== undefined) {
+    if (isPositiveSafeInteger(input.writeEpoch)) {
+      writeEpoch = input.writeEpoch;
+    } else {
+      reasons.push(`写入代际 writeEpoch 非法 (${String(input.writeEpoch)})，已忽略`);
+    }
+  } else if (isPositiveSafeInteger(safeBase.writeEpoch)) {
+    writeEpoch = safeBase.writeEpoch;
+  }
+
+  let sourceScaleFactor: number | undefined = undefined;
+  if (input.sourceScaleFactor !== undefined) {
+    if (isPositiveFiniteNumber(input.sourceScaleFactor)) {
+      sourceScaleFactor = input.sourceScaleFactor;
+    } else {
+      reasons.push(
+        `快照来源缩放因子 sourceScaleFactor 非法 (${String(input.sourceScaleFactor)})，已忽略`,
+      );
+    }
+  } else if (isPositiveFiniteNumber(safeBase.sourceScaleFactor)) {
+    sourceScaleFactor = safeBase.sourceScaleFactor;
+  }
+
+  const finalSnapshot: VersionedLayoutSnapshot = {
     version,
     repoId,
     windowKind,
@@ -751,6 +840,15 @@ export function sanitizeLayoutSnapshot(
   };
   if (writeSequence !== undefined) {
     finalSnapshot.writeSequence = writeSequence;
+  }
+  if (writerId !== undefined) {
+    finalSnapshot.writerId = writerId;
+  }
+  if (writeEpoch !== undefined) {
+    finalSnapshot.writeEpoch = writeEpoch;
+  }
+  if (sourceScaleFactor !== undefined) {
+    finalSnapshot.sourceScaleFactor = sourceScaleFactor;
   }
 
   return {
@@ -843,10 +941,10 @@ function computeRectOverlapArea(
  * - 空 displays 列表时安全降级不崩溃。
  */
 export function clampWindowToVisibleDisplays(
-  snapshot: LayoutSnapshot,
+  snapshot: VersionedLayoutSnapshot,
   displays: readonly DisplayRect[],
   options?: ClampWindowOptions,
-): LayoutSnapshot {
+): VersionedLayoutSnapshot {
   const sanitized = sanitizeLayoutSnapshot(snapshot).snapshot;
   const validDisplays = normalizeValidDisplays(displays);
   if (validDisplays.length === 0) {
@@ -902,8 +1000,13 @@ export function clampWindowToVisibleDisplays(
     }
   }
 
-  // 计算跨 DPI 缩放换算因子（同缩放或未提供 sourceScaleFactor 时保持 1.0，误差 <= 1px）
-  const rawSourceScale = options?.sourceScaleFactor;
+  // 计算跨 DPI 缩放换算因子（10I P1-08：仅当快照显式记录来源 DPI 或调用方提供快照源 DPI 时才换算，
+  // 未记录来源 DPI 时恒保持 1.0 逻辑尺寸不变，绝不以当前窗口 DPI 冒充快照源 DPI）
+  const rawSourceScale = isPositiveFiniteNumber(options?.sourceScaleFactor)
+    ? options.sourceScaleFactor
+    : isPositiveFiniteNumber(sanitized.sourceScaleFactor)
+      ? sanitized.sourceScaleFactor
+      : undefined;
   const targetScale = targetDisplay.scaleFactor;
   const hasScaleChange =
     isPositiveFiniteNumber(rawSourceScale) &&
@@ -1000,7 +1103,7 @@ export function clampWindowToVisibleDisplays(
   }
 
   // 同步更新列宽与最终宽度的自洽关系（在极端窄屏 < 900px 情况下仍保持有效比例）
-  const nextSnapshot: LayoutSnapshot = {
+  const nextSnapshot: VersionedLayoutSnapshot = {
     ...sanitized,
     displayId: targetDisplay.displayId,
     x: roundLogicalPx(finalX),
@@ -1136,12 +1239,12 @@ export function computeVerticalSplitterAriaBounds(
  * - 在非 Tauri 浏览器预览模式下安全降级为内存存储并校验单调 writeSequence，不抛未捕获错误。
  */
 export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapter {
-  const memoryStore = new Map<string, LayoutSnapshot>();
+  const memoryStore = new Map<string, VersionedLayoutSnapshot>();
 
   function createFallbackSnapshot(
     repoId: string | null,
     windowKind: WindowKind,
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     return sanitizeLayoutSnapshot(
       {
         ...DEFAULT_MAIN_LAYOUT,
@@ -1152,30 +1255,96 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
     ).snapshot;
   }
 
-  function saveToMemoryWithSeqCheck(key: string, clean: LayoutSnapshot): void {
+  function saveToMemoryWithSeqCheck(key: string, clean: VersionedLayoutSnapshot): void {
     const existing = memoryStore.get(key);
-    const existingSeq = existing?.writeSequence;
-    if (isPositiveSafeInteger(existingSeq)) {
-      const incomingSeq = clean.writeSequence;
-      if (!isPositiveSafeInteger(incomingSeq) || incomingSeq <= existingSeq) {
-        const err: CommandError = {
-          code: 'StaleState',
-          message: `Stale layout writeSequence (${String(incomingSeq ?? null)} <= ${existingSeq})`,
-          retryable: false,
-          details: {
-            reason: 'stale_write_sequence',
-            existingWriteSequence: existingSeq,
-            incomingWriteSequence: incomingSeq ?? null,
-          },
-        };
-        throw err;
+    if (existing !== undefined) {
+      const existingEpoch = isPositiveSafeInteger(existing.writeEpoch)
+        ? existing.writeEpoch
+        : null;
+      const existingWriter = isNonEmptyString(existing.writerId)
+        ? existing.writerId.trim()
+        : null;
+      const existingSeq = isPositiveSafeInteger(existing.writeSequence)
+        ? existing.writeSequence
+        : null;
+
+      const incomingEpoch = isPositiveSafeInteger(clean.writeEpoch)
+        ? clean.writeEpoch
+        : null;
+      const incomingWriter = isNonEmptyString(clean.writerId)
+        ? clean.writerId.trim()
+        : null;
+      const incomingSeq = isPositiveSafeInteger(clean.writeSequence)
+        ? clean.writeSequence
+        : null;
+
+      const buildStaleError = (reason: string, message: string): CommandError => ({
+        code: 'StaleState',
+        message,
+        retryable: false,
+        details: {
+          reason,
+          existingWriterId: existingWriter,
+          existingWriteEpoch: existingEpoch,
+          existingWriteSequence: existingSeq,
+          incomingWriterId: incomingWriter,
+          incomingWriteEpoch: incomingEpoch,
+          incomingWriteSequence: incomingSeq,
+        },
+      });
+
+      const storedEpochVal = existingEpoch ?? 0;
+      const storedSeqVal = existingSeq ?? 0;
+
+      // P1-07：与 Rust lib.rs layout_save_in_dir 保持严格同构：
+      // 已有受追踪写入方或代次水位时，严禁缺少 writerId 或 writeEpoch 的不完整写入绕过归属/代次校验
+      const missingRequiredWriter = existingWriter !== null && incomingWriter === null;
+      const missingRequiredEpoch = storedEpochVal > 0 && incomingEpoch === null;
+      if (missingRequiredWriter || missingRequiredEpoch) {
+        throw buildStaleError(
+          'stale_layout_writer',
+          `Stale incomplete layout write (${String(incomingWriter)}, epoch=${String(incomingEpoch)}, seq=${String(incomingSeq)}) against (${String(existingWriter)}, epoch=${storedEpochVal}, seq=${storedSeqVal})`,
+        );
+      }
+
+      if (existingWriter === incomingWriter) {
+        // 同一写入方（或均未携带 writerId 保持向后兼容）：要求代次不回退且序号严格递增
+        if (storedEpochVal > 0 && (incomingEpoch === null || incomingEpoch < storedEpochVal)) {
+          throw buildStaleError(
+            'stale_layout_writer',
+            `Stale layout writeEpoch (${String(incomingEpoch)} < ${storedEpochVal})`,
+          );
+        }
+        if (storedSeqVal > 0 && (incomingSeq === null || incomingSeq <= storedSeqVal)) {
+          throw buildStaleError(
+            'stale_write_sequence',
+            `Stale layout writeSequence (${String(incomingSeq)} <= ${storedSeqVal})`,
+          );
+        }
+      } else {
+        // 跨窗口写入方接管：必须携带有效 writerId，且同时满足 writeEpoch 与 writeSequence 严格递增
+        const canTakeover =
+          incomingWriter !== null &&
+          incomingEpoch !== null &&
+          incomingEpoch > storedEpochVal &&
+          incomingSeq !== null &&
+          incomingSeq > storedSeqVal;
+        if (!canTakeover) {
+          throw buildStaleError(
+            'stale_layout_writer',
+            `Stale layout writer takeover (${String(incomingWriter)}, epoch=${String(incomingEpoch)}, seq=${String(incomingSeq)}) against (${String(existingWriter)}, epoch=${storedEpochVal}, seq=${storedSeqVal})`,
+          );
+        }
       }
     }
     memoryStore.set(key, cloneLayout(clean));
   }
 
   return {
-    async load(repoId: string | null, windowKind: WindowKind): Promise<LayoutSnapshot> {
+    async load(
+      repoId: string | null,
+      windowKind: WindowKind,
+    ): Promise<VersionedLayoutSnapshot> {
       const normalizedRepo = normalizeRepoId(repoId);
       const key = makeLayoutScopeKey(normalizedRepo, windowKind);
 
@@ -1192,10 +1361,13 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
       }
 
       try {
-        const loaded = await invokeCommand(IPC_COMMANDS.LAYOUT_LOAD, {
-          repoId: normalizedRepo,
-          windowKind,
-        });
+        const loaded: VersionedLayoutSnapshot = await invokeCommand(
+          IPC_COMMANDS.LAYOUT_LOAD,
+          {
+            repoId: normalizedRepo,
+            windowKind,
+          },
+        );
         // P1-02：加载快照前严格验证归属字段，不匹配时拒绝采用并回退默认布局，绝不静默改写归属
         const ownership = validateLayoutOwnership(loaded, normalizedRepo, windowKind);
         if (!ownership.valid) {
@@ -1219,7 +1391,7 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
       }
     },
 
-    async save(layout: LayoutSnapshot): Promise<void> {
+    async save(layout: VersionedLayoutSnapshot): Promise<void> {
       const clean = sanitizeLayoutSnapshot(layout, DEFAULT_MAIN_LAYOUT).snapshot;
       const key = makeLayoutScopeKey(clean.repoId, clean.windowKind);
 
@@ -1247,6 +1419,9 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
 export function createLayoutStore(options?: LayoutStoreOptions) {
   const adapter: LayoutPersistenceAdapter =
     options?.adapter ?? createDefaultLayoutPersistenceAdapter();
+  const writerId: string = isNonEmptyString(options?.writerId)
+    ? options.writerId.trim()
+    : generateLayoutWriterId();
   const initialWindowKind: WindowKind = isValidWindowKind(options?.windowKind)
     ? options.windowKind
     : 'main';
@@ -1264,7 +1439,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   function createScopedDefault(
     repoId: string | null,
     kind: WindowKind,
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     return sanitizeLayoutSnapshot(
       {
         ...DEFAULT_MAIN_LAYOUT,
@@ -1277,30 +1452,41 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
 
   let activeRepoId = $state<string | null>(null);
   let windowKind = $state<WindowKind>(initialWindowKind);
+  let selectionEpoch = $state<number>(0);
   let viewportWidth = $state<number>(initialViewportWidth);
   let hasExplicitViewportWidth = hasInitialViewportOverride;
-  let layout = $state<LayoutSnapshot>(createScopedDefault(null, initialWindowKind));
+  let layout = $state<VersionedLayoutSnapshot>(
+    createScopedDefault(null, initialWindowKind),
+  );
   let loadGeneration = $state<number>(0);
   let saveSequence = $state<number>(0);
   let isLoading = $state<boolean>(false);
   let isSaving = $state<boolean>(false);
   let isDirty = $state<boolean>(false);
   let lastError = $state<CommandError | null>(null);
+  let staleConflict = $state<LayoutStaleConflictInfo | null>(null);
 
-  // 按 (windowKind, repoId) 严格隔离的缓存、本地修订、已确认修订、脏集合、单调写入序号与单飞合并队列（P0-03 / P1-01）
-  const layoutCache = new Map<string, LayoutSnapshot>();
+  // 按 (windowKind, repoId) 严格隔离的缓存、本地修订、已确认修订、脏集合、多窗口写入代际与单飞合并队列（P0-03 / P0-04 / P1-01 / 10I P0-10）
+  const layoutCache = new Map<string, VersionedLayoutSnapshot>();
   const localRevisionByKey = new Map<string, number>();
   const committedRevisionByKey = new Map<string, number>();
   const dirtyKeys = new Set<string>();
   const writeSequenceByKey = new Map<string, number>();
+  const loadedWriteEpochByKey = new Map<string, number>();
+  const loadedWriterIdByKey = new Map<string, string | null>();
+  const confirmedWriteEpochByKey = new Map<string, number>();
+  const confirmedWriteSequenceByKey = new Map<string, number>();
+  const confirmedWriterIdByKey = new Map<string, string | null>();
+  const activeWriteEpochByKey = new Map<string, number>();
+  const staleConflictByKey = new Map<string, LayoutStaleConflictInfo>();
   const pendingTimersByKey = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingPayloadByKey = new Map<
     string,
-    { layout: LayoutSnapshot; revision: number }
+    { layout: VersionedLayoutSnapshot; revision: number; selectionEpoch: number }
   >();
   const queuedSaveByKey = new Map<
     string,
-    { layout: LayoutSnapshot; revision: number }
+    { layout: VersionedLayoutSnapshot; revision: number }
   >();
   const inFlightPromiseByKey = new Map<string, Promise<void>>();
   const inFlightRevisionByKey = new Map<string, number>();
@@ -1312,6 +1498,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   const columnWidths = $derived<LayoutColumnWidths>(
     resolveLayoutColumnWidths(layout, viewportWidth),
   );
+  const isWritePaused = $derived<boolean>(staleConflict !== null);
 
   function getActiveKey(): string {
     return makeLayoutScopeKey(activeRepoId, windowKind);
@@ -1338,19 +1525,68 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     );
   }
 
-  function extractExistingWriteSequenceFromError(err: CommandError): number | null {
-    if (err.code !== 'StaleState' || err.details === null || typeof err.details !== 'object') {
-      return null;
+  /** 解析当前实例在指定作用域下应使用的 writeEpoch（同 writer 沿用当前 epoch，新 writer 接管则递增 loadedWriteEpoch + 1） */
+  function resolveWriteEpochForKey(key: string): number {
+    const existingActive = activeWriteEpochByKey.get(key);
+    if (existingActive !== undefined && isPositiveSafeInteger(existingActive)) {
+      return existingActive;
     }
-    const raw: unknown = Reflect.get(err.details, 'existingWriteSequence');
-    return isPositiveSafeInteger(raw) ? raw : null;
+    const loadedEpoch = loadedWriteEpochByKey.get(key) ?? 0;
+    const loadedWriter = loadedWriterIdByKey.get(key) ?? null;
+    const nextEpoch =
+      loadedWriter === writerId && isPositiveSafeInteger(loadedEpoch)
+        ? loadedEpoch
+        : loadedEpoch + 1;
+    activeWriteEpochByKey.set(key, nextEpoch);
+    return nextEpoch;
+  }
+
+  /** 从后端 StaleState 错误详情提取只读冲突元信息（仅用于冲突观测报告，严禁用于自动重编号覆盖） */
+  function buildStaleConflictInfo(
+    key: string,
+    snapshot: VersionedLayoutSnapshot,
+    localWriteEpoch: number,
+    localWriteSequence: number,
+    err: CommandError,
+  ): LayoutStaleConflictInfo {
+    let existingWriterId: string | null = null;
+    let existingWriteEpoch: number | null = null;
+    let existingWriteSequence: number | null = null;
+
+    if (err.details !== null && typeof err.details === 'object') {
+      const rawWriter: unknown = Reflect.get(err.details, 'existingWriterId');
+      if (isNonEmptyString(rawWriter)) {
+        existingWriterId = rawWriter.trim();
+      }
+      const rawEpoch: unknown = Reflect.get(err.details, 'existingWriteEpoch');
+      if (isPositiveSafeInteger(rawEpoch)) {
+        existingWriteEpoch = rawEpoch;
+      }
+      const rawSeq: unknown = Reflect.get(err.details, 'existingWriteSequence');
+      if (isPositiveSafeInteger(rawSeq)) {
+        existingWriteSequence = rawSeq;
+      }
+    }
+
+    return {
+      scopeKey: key,
+      repoId: snapshot.repoId,
+      windowKind: snapshot.windowKind,
+      localWriterId: writerId,
+      localWriteEpoch,
+      localWriteSequence,
+      existingWriterId,
+      existingWriteEpoch,
+      existingWriteSequence,
+      error: err,
+    };
   }
 
   /** 按当前作用域实际参考宽度净化快照，避免旧快照 width 压缩当前宽屏比例（P0-02） */
   function sanitizeSnapshotForKey(
     key: string,
-    snapshotToSave: LayoutSnapshot,
-  ): LayoutSnapshot {
+    snapshotToSave: VersionedLayoutSnapshot,
+  ): VersionedLayoutSnapshot {
     const useLiveViewport =
       key === getActiveKey() &&
       hasExplicitViewportWidth &&
@@ -1359,7 +1595,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     const effectiveWidth = useLiveViewport
       ? roundLogicalPx(viewportWidth)
       : Math.max(MIN_WINDOW_WIDTH, roundLogicalPx(snapshotToSave.width));
-    const prepared: LayoutSnapshot = {
+    const prepared: VersionedLayoutSnapshot = {
       ...snapshotToSave,
       width: effectiveWidth,
     };
@@ -1368,18 +1604,51 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     }).snapshot;
   }
 
+  /** 若离开的旧作用域存在未落盘脏编辑且未进入过期暂停态，立即触发旧作用域单飞落盘 */
+  function flushLeavingScopeIfNeeded(prevKey: string): void {
+    if (staleConflictByKey.has(prevKey)) {
+      clearPendingTimer(prevKey);
+      queuedSaveByKey.delete(prevKey);
+      return;
+    }
+    const prevPending = pendingPayloadByKey.get(prevKey);
+    if (prevPending !== undefined) {
+      void dispatchSaveForKey(prevKey, prevPending.layout, prevPending.revision);
+    } else if (dirtyKeys.has(prevKey)) {
+      const prevCached = layoutCache.get(prevKey) ?? cloneLayout(layout);
+      const prevRev = localRevisionByKey.get(prevKey) ?? 0;
+      const prevCommitted = committedRevisionByKey.get(prevKey) ?? 0;
+      const prevQueuedRev = queuedSaveByKey.get(prevKey)?.revision ?? -1;
+      const prevInFlightRev = inFlightRevisionByKey.get(prevKey) ?? -1;
+      const latestScheduledRev = Math.max(prevQueuedRev, prevInFlightRev);
+      if (prevRev > prevCommitted && prevRev > latestScheduledRev) {
+        void dispatchSaveForKey(prevKey, prevCached, prevRev);
+      }
+    }
+  }
+
   /**
-   * 单飞串行队列核心（P0-03）：
-   * - 同一作用域 key 任意时刻至多存在一个在途 adapter.save()；
-   * - 在途期间新到达的提交自动合并到 queuedSaveByKey，待前一次完成后立刻按更新的递增 writeSequence 落盘；
-   * - 彻底杜绝同仓两次保存逆序完成导致旧值覆写新值。
+   * 单飞串行队列核心（10F P0-03）：
+   * - 同一作用域 key 任意时刻至多存在一个在途 adapter.save()，每次写入附带 writerId / writeEpoch / writeSequence；
+   * - 一旦收到 StaleState 冲突：立即暂停并清空该作用域全部待写与防抖队列、标记 staleConflict，
+   *   绝不提取服务端新序号自动重编号重试覆盖新窗口布局！
    */
   function dispatchSaveForKey(
     key: string,
-    snapshotToSave: LayoutSnapshot,
+    snapshotToSave: VersionedLayoutSnapshot,
     snapshotRevision: number,
   ): Promise<void> {
     clearPendingTimer(key);
+
+    // 过期冲突暂停态：彻底阻断后续任何自动或手动落盘，防止旧窗口覆盖新窗口
+    if (staleConflictByKey.has(key)) {
+      queuedSaveByKey.delete(key);
+      if (key === getActiveKey()) {
+        isSaving = false;
+        staleConflict = staleConflictByKey.get(key) ?? null;
+      }
+      return Promise.resolve();
+    }
 
     const cleanSnapshot = sanitizeSnapshotForKey(key, snapshotToSave);
     saveSequence += 1;
@@ -1415,19 +1684,40 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
           if (capturedEpoch !== storeEpoch) {
             return;
           }
+          if (staleConflictByKey.has(key)) {
+            clearPendingTimer(key);
+            queuedSaveByKey.delete(key);
+            if (key === getActiveKey()) {
+              isSaving = false;
+              staleConflict = staleConflictByKey.get(key) ?? null;
+            }
+            return;
+          }
 
+          const scopeWriteEpoch = resolveWriteEpochForKey(key);
           const nextScopeSeq = (writeSequenceByKey.get(key) ?? 0) + 1;
           writeSequenceByKey.set(key, nextScopeSeq);
-          const payloadWithSeq: LayoutSnapshot = {
+          const payloadWithMeta: VersionedLayoutSnapshot = {
             ...cloneLayout(currentLayoutToSave),
+            writerId,
+            writeEpoch: scopeWriteEpoch,
             writeSequence: nextScopeSeq,
           };
           inFlightRevisionByKey.set(key, currentRevisionToSave);
 
           try {
-            await adapter.save(payloadWithSeq);
+            await adapter.save(payloadWithMeta);
 
             if (capturedEpoch !== storeEpoch) {
+              return;
+            }
+            if (staleConflictByKey.has(key)) {
+              clearPendingTimer(key);
+              queuedSaveByKey.delete(key);
+              if (key === getActiveKey()) {
+                isSaving = false;
+                staleConflict = staleConflictByKey.get(key) ?? null;
+              }
               return;
             }
 
@@ -1435,17 +1725,32 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
             if (currentRevisionToSave > prevCommitted) {
               committedRevisionByKey.set(key, currentRevisionToSave);
             }
+            loadedWriterIdByKey.set(key, writerId);
+            loadedWriteEpochByKey.set(key, scopeWriteEpoch);
+            confirmedWriterIdByKey.set(key, writerId);
+            confirmedWriteEpochByKey.set(key, scopeWriteEpoch);
+            confirmedWriteSequenceByKey.set(key, nextScopeSeq);
 
-            // 同步更新缓存中已确认的 writeSequence，但不覆写更新的本地编辑
+            // 同步更新缓存中已确认的并发元数据，但不覆写更新的本地编辑
             const cached = layoutCache.get(key);
-            if (cached !== undefined && (localRevisionByKey.get(key) ?? 0) <= currentRevisionToSave) {
+            if (
+              cached !== undefined &&
+              (localRevisionByKey.get(key) ?? 0) <= currentRevisionToSave
+            ) {
+              cached.writerId = writerId;
+              cached.writeEpoch = scopeWriteEpoch;
               cached.writeSequence = nextScopeSeq;
             }
             if (
               key === getActiveKey() &&
               (localRevisionByKey.get(key) ?? 0) <= currentRevisionToSave
             ) {
-              layout = { ...layout, writeSequence: nextScopeSeq };
+              layout = {
+                ...layout,
+                writerId,
+                writeEpoch: scopeWriteEpoch,
+                writeSequence: nextScopeSeq,
+              };
             }
 
             // 若在途期间合并了更新的快照，继续串行落盘最新值
@@ -1475,15 +1780,31 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
             }
 
             const normalizedErr = normalizeCommandError(err);
-            const serverSeq = extractExistingWriteSequenceFromError(normalizedErr);
-            if (serverSeq !== null) {
-              writeSequenceByKey.set(
+
+            // 10F P0-03：遇到 StaleState 时立即暂停并清空该过期作用域全部待写与防抖队列，
+            // 严禁读取服务端新序号自动重编号重试覆盖新窗口布局！
+            if (normalizedErr.code === 'StaleState') {
+              clearPendingTimer(key);
+              queuedSaveByKey.delete(key);
+              const conflict = buildStaleConflictInfo(
                 key,
-                Math.max(writeSequenceByKey.get(key) ?? 0, serverSeq),
+                payloadWithMeta,
+                scopeWriteEpoch,
+                nextScopeSeq,
+                normalizedErr,
               );
+              staleConflictByKey.set(key, conflict);
+              dirtyKeys.add(key);
+              if (key === getActiveKey()) {
+                staleConflict = conflict;
+                isSaving = false;
+                isDirty = true;
+                lastError = normalizedErr;
+              }
+              return;
             }
 
-            // 若在旧保存失败前已有更新的待写快照入队，直接推进执行最新快照而不让旧错误污染状态
+            // 非 StaleState 的瞬态保存失败：若已有更新的待写快照入队，则继续推进最新快照
             const queued = queuedSaveByKey.get(key);
             if (queued !== undefined) {
               queuedSaveByKey.delete(key);
@@ -1516,21 +1837,36 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     return runnerPromise;
   }
 
-  /** 调度防抖保存（仅当配置了 debounceMs > 0 时启用） */
+  /** 调度防抖保存（仅当配置了 debounceMs > 0 且作用域未因过期冲突暂停时启用） */
   function scheduleDebouncedSave(
     key: string,
-    snapshotToSave: LayoutSnapshot,
+    snapshotToSave: VersionedLayoutSnapshot,
     revision: number,
   ): void {
     clearPendingTimer(key);
+    if (staleConflictByKey.has(key)) {
+      return;
+    }
     const snapshotCopy = cloneLayout(snapshotToSave);
-    pendingPayloadByKey.set(key, { layout: snapshotCopy, revision });
-    const capturedEpoch = storeEpoch;
+    const capturedStoreEpoch = storeEpoch;
+    const capturedSelectionEpoch = selectionEpoch;
+    pendingPayloadByKey.set(key, {
+      layout: snapshotCopy,
+      revision,
+      selectionEpoch: capturedSelectionEpoch,
+    });
     const timer = setTimeout(() => {
       pendingTimersByKey.delete(key);
       const pending = pendingPayloadByKey.get(key);
       pendingPayloadByKey.delete(key);
-      if (capturedEpoch !== storeEpoch || pending === undefined) {
+      if (
+        capturedStoreEpoch !== storeEpoch ||
+        pending === undefined ||
+        staleConflictByKey.has(key)
+      ) {
+        return;
+      }
+      if (key === getActiveKey() && selectionEpoch !== pending.selectionEpoch) {
         return;
       }
       void dispatchSaveForKey(key, pending.layout, pending.revision);
@@ -1538,13 +1874,13 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     pendingTimersByKey.set(key, timer);
   }
 
-  /** 应用一次本地布局变更：递增本地修订号、写入隔离缓存并按需落盘 */
+  /** 应用一次本地布局变更：递增本地修订号、写入隔离缓存并按需落盘（过期暂停作用域绝不自动写盘） */
   function applyLocalMutation(
-    nextSnapshot: LayoutSnapshot,
+    nextSnapshot: VersionedLayoutSnapshot,
     commit: boolean,
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const key = getActiveKey();
-    const enforced: LayoutSnapshot = {
+    const enforced: VersionedLayoutSnapshot = {
       ...nextSnapshot,
       repoId: activeRepoId,
       windowKind,
@@ -1556,6 +1892,12 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     layout = enforced;
     layoutCache.set(key, cloneLayout(enforced));
     isDirty = true;
+
+    if (staleConflictByKey.has(key)) {
+      clearPendingTimer(key);
+      queuedSaveByKey.delete(key);
+      return cloneLayout(enforced);
+    }
 
     if (commit) {
       void dispatchSaveForKey(key, enforced, nextRevision);
@@ -1575,6 +1917,217 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     hasExplicitViewportWidth = true;
   }
 
+  /**
+   * 校验当前 Store 是否精确处于指定的 (repoId, selectionEpoch) 作用域（10F P0-04）：
+   * 供异步显示器查询、布局恢复与拖动提交双重校对，杜绝切仓竞态串写旧仓。
+   */
+  function matchesScope(
+    expectedRepoId: string | null,
+    expectedSelectionEpoch?: number,
+  ): boolean {
+    if (activeRepoId !== normalizeRepoId(expectedRepoId)) {
+      return false;
+    }
+    if (
+      expectedSelectionEpoch !== undefined &&
+      selectionEpoch !== expectedSelectionEpoch
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 切仓前同步切换并冻结目标布局作用域（10F P0-04）：
+   * - 在任何异步显示器查询（listMonitors）或磁盘加载之前同步绑定目标 repoId 与递增 selectionEpoch；
+   * - 立即冲刷旧仓未落盘脏编辑（非暂停态）、作废旧仓在途 load 回调并隔离当前内存视图。
+   */
+  function bindRepoScope(
+    repoId: string | null,
+    scopeOptions?: {
+      windowKind?: WindowKind;
+      selectionEpoch?: number;
+    },
+  ): number {
+    const targetRepoId = normalizeRepoId(repoId);
+    const targetWindowKind: WindowKind = isValidWindowKind(scopeOptions?.windowKind)
+      ? scopeOptions.windowKind
+      : windowKind;
+
+    const requestedEpoch = scopeOptions?.selectionEpoch;
+    if (
+      requestedEpoch !== undefined &&
+      isPositiveSafeInteger(requestedEpoch) &&
+      requestedEpoch < selectionEpoch
+    ) {
+      return selectionEpoch;
+    }
+
+    const prevKey = getActiveKey();
+    const nextKey = makeLayoutScopeKey(targetRepoId, targetWindowKind);
+    const nextEpoch =
+      requestedEpoch !== undefined && isPositiveSafeInteger(requestedEpoch)
+        ? requestedEpoch
+        : prevKey !== nextKey || selectionEpoch === 0
+          ? selectionEpoch + 1
+          : selectionEpoch;
+
+    const scopeChanged = prevKey !== nextKey || nextEpoch !== selectionEpoch;
+    if (!scopeChanged) {
+      return selectionEpoch;
+    }
+
+    if (prevKey !== nextKey) {
+      flushLeavingScopeIfNeeded(prevKey);
+    }
+
+    loadGeneration += 1;
+    activeRepoId = targetRepoId;
+    windowKind = targetWindowKind;
+    selectionEpoch = nextEpoch;
+    lastError = null;
+    isLoading = false;
+    isSaving = inFlightPromiseByKey.has(nextKey);
+    staleConflict = staleConflictByKey.get(nextKey) ?? null;
+
+    if (prevKey !== nextKey) {
+      const cached = layoutCache.get(nextKey);
+      layout = cached
+        ? cloneLayout(cached)
+        : createScopedDefault(targetRepoId, targetWindowKind);
+      isDirty = dirtyKeys.has(nextKey);
+    }
+
+    return selectionEpoch;
+  }
+
+  /**
+   * 在原生窗口 applyGeometry 完成后，依据实测视口宽度对账三栏比例与 Working Copy 上下分栏比例（10F P0-02）：
+   * - 仅更新视口宽与像素列宽投影，不标脏、不触发额外落盘；
+   * - 若作用域已切换或当前作用域已存在新的用户手拖编辑，绝不覆盖用户操作。
+   */
+  function reconcileRestoredViewport(
+    actualViewportWidth: number,
+    restoredRatios?: {
+      sidebarRatio?: number;
+      middleRatio?: number;
+      rightRatio?: number;
+      workingCopyComposerRatio?: number;
+    },
+    scopeCheck?: {
+      expectedRepoId?: string | null;
+      expectedSelectionEpoch?: number;
+    },
+  ): VersionedLayoutSnapshot {
+    if (
+      scopeCheck?.expectedRepoId !== undefined &&
+      normalizeRepoId(scopeCheck.expectedRepoId) !== activeRepoId
+    ) {
+      return cloneLayout(layout);
+    }
+    if (
+      scopeCheck?.expectedSelectionEpoch !== undefined &&
+      selectionEpoch !== scopeCheck.expectedSelectionEpoch
+    ) {
+      return cloneLayout(layout);
+    }
+
+    if (isPositiveFiniteNumber(actualViewportWidth)) {
+      viewportWidth = roundLogicalPx(actualViewportWidth);
+      hasExplicitViewportWidth = true;
+    }
+
+    const activeKey = getActiveKey();
+    if (hasUnconfirmedScopeState(activeKey)) {
+      return cloneLayout(layout);
+    }
+
+    const effectiveWidth = isPositiveFiniteNumber(actualViewportWidth)
+      ? Math.max(MIN_WINDOW_WIDTH, roundLogicalPx(actualViewportWidth))
+      : Math.max(MIN_WINDOW_WIDTH, viewportWidth);
+
+    const candidate: VersionedLayoutSnapshot = {
+      ...layout,
+      width: effectiveWidth,
+      sidebarRatio: restoredRatios?.sidebarRatio ?? layout.sidebarRatio,
+      middleRatio: restoredRatios?.middleRatio ?? layout.middleRatio,
+      rightRatio: restoredRatios?.rightRatio ?? layout.rightRatio,
+      workingCopyComposerRatio:
+        restoredRatios?.workingCopyComposerRatio ?? layout.workingCopyComposerRatio,
+    };
+
+    const reconciled = sanitizeLayoutSnapshot(candidate, layout, {
+      referenceViewportWidth: effectiveWidth,
+    }).snapshot;
+
+    layout = reconciled;
+    layoutCache.set(activeKey, cloneLayout(reconciled));
+    return cloneLayout(reconciled);
+  }
+
+  /** 判断远端加载快照的版本三元组是否严格新于（或冲突于）当前作用域已确认基线（10I P0-10） */
+  function isRemoteVersionNewerThanBaseline(
+    remoteWriter: string | null,
+    remoteEpoch: number,
+    remoteSeq: number,
+    baseWriter: string | null,
+    baseEpoch: number,
+    baseSeq: number,
+  ): boolean {
+    if (remoteEpoch === 0 && remoteSeq === 0 && remoteWriter === null) {
+      return false;
+    }
+    if (remoteEpoch > baseEpoch) {
+      return true;
+    }
+    if (remoteSeq > baseSeq) {
+      return true;
+    }
+    if (
+      remoteEpoch === baseEpoch &&
+      remoteEpoch > 0 &&
+      remoteWriter !== null &&
+      remoteWriter !== baseWriter
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 将远端已采纳的布局内容与其并发版本三元组原子绑定写入本地元数据（10I P0-10） */
+  function adoptRemoteVersionMetadata(
+    key: string,
+    remoteWriter: string | null,
+    remoteEpoch: number,
+    remoteSeq: number,
+  ): void {
+    loadedWriteEpochByKey.set(key, remoteEpoch);
+    loadedWriterIdByKey.set(key, remoteWriter);
+    confirmedWriteEpochByKey.set(key, remoteEpoch);
+    confirmedWriteSequenceByKey.set(key, remoteSeq);
+    confirmedWriterIdByKey.set(key, remoteWriter);
+
+    // 若为同 writer 沿用其 epoch，新 writer 接管则自加载代际递增 +1
+    if (remoteWriter === writerId && isPositiveSafeInteger(remoteEpoch)) {
+      activeWriteEpochByKey.set(
+        key,
+        Math.max(activeWriteEpochByKey.get(key) ?? 0, remoteEpoch),
+      );
+    } else {
+      activeWriteEpochByKey.set(
+        key,
+        Math.max(activeWriteEpochByKey.get(key) ?? 0, remoteEpoch + 1),
+      );
+    }
+
+    if (isPositiveSafeInteger(remoteSeq)) {
+      writeSequenceByKey.set(
+        key,
+        Math.max(writeSequenceByKey.get(key) ?? 0, remoteSeq),
+      );
+    }
+  }
+
   /** 切换到目标仓库（或 null 全局）与窗口类型并异步加载持久化布局 */
   async function loadForRepo(
     repoId: string | null,
@@ -1582,35 +2135,46 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
       windowKind?: WindowKind;
       displays?: readonly DisplayRect[];
       sourceScaleFactor?: number;
+      selectionEpoch?: number;
+      /** 显式强制重载远端快照并丢弃本地未确认脏改动（用于解决 staleConflict 冲突恢复，10I P0-10） */
+      forceReload?: boolean;
     },
-  ): Promise<LayoutSnapshot> {
+  ): Promise<VersionedLayoutSnapshot> {
     const targetRepoId = normalizeRepoId(repoId);
     const targetWindowKind: WindowKind = isValidWindowKind(loadOptions?.windowKind)
       ? loadOptions.windowKind
       : windowKind;
 
+    // 拦截过期的 selectionEpoch 加载调用，杜绝切仓竞态回写旧仓
+    if (
+      loadOptions?.selectionEpoch !== undefined &&
+      isPositiveSafeInteger(loadOptions.selectionEpoch) &&
+      loadOptions.selectionEpoch < selectionEpoch
+    ) {
+      return cloneLayout(layout);
+    }
+
     const prevKey = getActiveKey();
     const nextKey = makeLayoutScopeKey(targetRepoId, targetWindowKind);
 
-    // 切仓离开旧仓前，若旧仓存在未落盘的本地编辑或防抖保存，立刻触发旧仓单飞落盘防止丢失
-    if (prevKey !== nextKey) {
-      const prevPending = pendingPayloadByKey.get(prevKey);
-      if (prevPending !== undefined) {
-        void dispatchSaveForKey(prevKey, prevPending.layout, prevPending.revision);
-      } else if (dirtyKeys.has(prevKey)) {
-        const prevCached = layoutCache.get(prevKey) ?? cloneLayout(layout);
-        const prevRev = localRevisionByKey.get(prevKey) ?? 0;
-        const prevCommitted = committedRevisionByKey.get(prevKey) ?? 0;
-        const prevQueuedRev = queuedSaveByKey.get(prevKey)?.revision ?? -1;
-        const prevInFlightRev = inFlightRevisionByKey.get(prevKey) ?? -1;
-        const latestScheduledRev = Math.max(prevQueuedRev, prevInFlightRev);
-        if (prevRev > prevCommitted && prevRev > latestScheduledRev) {
-          void dispatchSaveForKey(prevKey, prevCached, prevRev);
-        }
-      }
+    const generationBeforeBind = loadGeneration;
+    if (
+      prevKey !== nextKey ||
+      (loadOptions?.selectionEpoch !== undefined &&
+        isPositiveSafeInteger(loadOptions.selectionEpoch) &&
+        loadOptions.selectionEpoch !== selectionEpoch)
+    ) {
+      bindRepoScope(targetRepoId, {
+        windowKind: targetWindowKind,
+        selectionEpoch: loadOptions?.selectionEpoch,
+      });
     }
 
-    loadGeneration += 1;
+    const boundSelectionEpoch = selectionEpoch;
+
+    if (loadGeneration === generationBeforeBind) {
+      loadGeneration += 1;
+    }
     const capturedGen = loadGeneration;
     const capturedEpoch = storeEpoch;
 
@@ -1619,61 +2183,133 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     lastError = null;
     isLoading = true;
     isSaving = inFlightPromiseByKey.has(nextKey);
+    staleConflict = staleConflictByKey.get(nextKey) ?? null;
 
     // 切仓立即隔离内存视图：命中本仓缓存则直接呈现（含未确认脏编辑），否则呈现干净默认基线，杜绝跨仓串值
-    if (prevKey !== nextKey) {
-      const cached = layoutCache.get(nextKey);
-      const immediateBase = cached
-        ? cloneLayout(cached)
-        : createScopedDefault(targetRepoId, targetWindowKind);
-      const immediateClamped =
-        loadOptions?.displays && loadOptions.displays.length > 0
-          ? clampWindowToVisibleDisplays(immediateBase, loadOptions.displays, {
-              sourceScaleFactor: loadOptions.sourceScaleFactor,
-            })
-          : immediateBase;
+    let didImmediateClamp = false;
+    if (prevKey !== nextKey && loadOptions?.displays && loadOptions.displays.length > 0) {
+      const immediateClamped = clampWindowToVisibleDisplays(
+        layout,
+        loadOptions.displays,
+        {
+          sourceScaleFactor: loadOptions.sourceScaleFactor,
+        },
+      );
       layout = immediateClamped;
-      isDirty = dirtyKeys.has(nextKey);
+      didImmediateClamp = true;
     }
 
     const capturedRevision = localRevisionByKey.get(nextKey) ?? 0;
-    const hadUnconfirmedBeforeLoad = hasUnconfirmedScopeState(nextKey);
+    const wasStalePaused = staleConflictByKey.has(nextKey);
+    const explicitReload = wasStalePaused || loadOptions?.forceReload === true;
+    if (explicitReload) {
+      clearPendingTimer(nextKey);
+      queuedSaveByKey.delete(nextKey);
+    }
+    const hadUnconfirmedBeforeLoad = !explicitReload && hasUnconfirmedScopeState(nextKey);
 
     try {
       const loaded = await adapter.load(targetRepoId, targetWindowKind);
 
-      // 严格过期回调拦截：reset、切仓或更新的 loadGeneration 均拦截
+      // 严格过期回调拦截：reset、切仓、selectionEpoch 变更或更新的 loadGeneration 均拦截
       if (
         capturedEpoch !== storeEpoch ||
         capturedGen !== loadGeneration ||
-        getActiveKey() !== nextKey
+        getActiveKey() !== nextKey ||
+        selectionEpoch !== boundSelectionEpoch
       ) {
         return cloneLayout(layout);
       }
 
       // P1-02：校验加载快照归属字段与请求键严格一致，不匹配时绝不采用并拒绝静默改写归属
       const ownership = validateLayoutOwnership(loaded, targetRepoId, targetWindowKind);
-      if (ownership.valid && isPositiveSafeInteger(loaded.writeSequence)) {
-        writeSequenceByKey.set(
-          nextKey,
-          Math.max(writeSequenceByKey.get(nextKey) ?? 0, loaded.writeSequence),
-        );
-      }
+      const remoteEpoch =
+        ownership.valid && isPositiveSafeInteger(loaded.writeEpoch)
+          ? loaded.writeEpoch
+          : 0;
+      const remoteWriter =
+        ownership.valid && isNonEmptyString(loaded.writerId)
+          ? loaded.writerId.trim()
+          : null;
+      const remoteSeq =
+        ownership.valid && isPositiveSafeInteger(loaded.writeSequence)
+          ? loaded.writeSequence
+          : 0;
 
-      // P1-01：若本仓在加载前或加载期间存在尚未确认落盘的脏修订/在途保存，旧磁盘值绝不得覆盖本地缓存或清除 dirty
+      // 10I P0-10：版本元数据与布局内容必须原子绑定！
+      // 在尚未决定采用远端内容前，严禁提前吸收远端 (writerId, writeEpoch, writeSequence)。
+      const editedDuringLoad = (localRevisionByKey.get(nextKey) ?? 0) !== capturedRevision;
       const hasUnconfirmedNow =
-        hasUnconfirmedScopeState(nextKey) ||
-        (localRevisionByKey.get(nextKey) ?? 0) !== capturedRevision;
-      const hasExplicitOlderWriteSeq =
-        ownership.valid &&
-        isPositiveSafeInteger(loaded.writeSequence) &&
-        loaded.writeSequence < (writeSequenceByKey.get(nextKey) ?? 0);
+        (!explicitReload && hasUnconfirmedScopeState(nextKey)) || editedDuringLoad;
+      const hasUnconfirmedLocal = hadUnconfirmedBeforeLoad || hasUnconfirmedNow;
 
-      if (hadUnconfirmedBeforeLoad || hasUnconfirmedNow || hasExplicitOlderWriteSeq) {
+      if (hasUnconfirmedLocal) {
+        const baseWriter = confirmedWriterIdByKey.get(nextKey) ?? null;
+        const baseEpoch = confirmedWriteEpochByKey.get(nextKey) ?? 0;
+        const baseSeq = confirmedWriteSequenceByKey.get(nextKey) ?? 0;
+        const remoteIsNewer =
+          ownership.valid &&
+          isRemoteVersionNewerThanBaseline(
+            remoteWriter,
+            remoteEpoch,
+            remoteSeq,
+            baseWriter,
+            baseEpoch,
+            baseSeq,
+          );
+
+        if (remoteIsNewer) {
+          // 10I P0-10：本地存在未确认脏修订且远端版本更新 -> 严禁吸收远端版本再写回旧内容，
+          // 立即进入 staleConflict 暂停态并清空待写队列，由显式 reload/解决冲突恢复！
+          clearPendingTimer(nextKey);
+          queuedSaveByKey.delete(nextKey);
+          const localEpoch =
+            activeWriteEpochByKey.get(nextKey) ??
+            confirmedWriteEpochByKey.get(nextKey) ??
+            0;
+          const localSeq = writeSequenceByKey.get(nextKey) ?? 0;
+          const conflictErr: CommandError = {
+            code: 'StaleState',
+            message:
+              '检测到远端存在更新的布局版本且本地存在未确认修改，已暂停写盘并清空待写队列，请显式重新加载以解决冲突',
+            retryable: false,
+            details: {
+              reason: 'stale_remote_layout_on_load',
+              existingWriterId: remoteWriter,
+              existingWriteEpoch: remoteEpoch > 0 ? remoteEpoch : null,
+              existingWriteSequence: remoteSeq > 0 ? remoteSeq : null,
+              localWriterId: writerId,
+              localWriteEpoch: localEpoch,
+              localWriteSequence: localSeq,
+            },
+          };
+          const conflict: LayoutStaleConflictInfo = {
+            scopeKey: nextKey,
+            repoId: targetRepoId,
+            windowKind: targetWindowKind,
+            localWriterId: writerId,
+            localWriteEpoch: localEpoch,
+            localWriteSequence: localSeq,
+            existingWriterId: remoteWriter,
+            existingWriteEpoch: remoteEpoch > 0 ? remoteEpoch : null,
+            existingWriteSequence: remoteSeq > 0 ? remoteSeq : null,
+            error: conflictErr,
+          };
+          staleConflictByKey.set(nextKey, conflict);
+          dirtyKeys.add(nextKey);
+          staleConflict = conflict;
+          lastError = conflictErr;
+          isDirty = true;
+          isLoading = false;
+          isSaving = inFlightPromiseByKey.has(nextKey);
+          return cloneLayout(layout);
+        }
+
+        // 远端版本并未更新（如本地未落盘脏改动遇到旧盘/默认快照）：继续保留本地脏内容且不篡改版本元数据
         isLoading = false;
         isDirty = dirtyKeys.has(nextKey);
         isSaving = inFlightPromiseByKey.has(nextKey);
-        if (loadOptions?.displays && loadOptions.displays.length > 0) {
+        if (!didImmediateClamp && loadOptions?.displays && loadOptions.displays.length > 0) {
           const clampedKeep = clampWindowToVisibleDisplays(layout, loadOptions.displays, {
             sourceScaleFactor: loadOptions.sourceScaleFactor,
           });
@@ -1683,6 +2319,31 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
         return cloneLayout(layout);
       }
 
+      const hasExplicitOlderWriteSeq =
+        !explicitReload &&
+        ownership.valid &&
+        isPositiveSafeInteger(loaded.writeSequence) &&
+        loaded.writeSequence < (writeSequenceByKey.get(nextKey) ?? 0);
+
+      if (hasExplicitOlderWriteSeq) {
+        isLoading = false;
+        isDirty = dirtyKeys.has(nextKey);
+        isSaving = inFlightPromiseByKey.has(nextKey);
+        if (!didImmediateClamp && loadOptions?.displays && loadOptions.displays.length > 0) {
+          const clampedKeep = clampWindowToVisibleDisplays(layout, loadOptions.displays, {
+            sourceScaleFactor: loadOptions.sourceScaleFactor,
+          });
+          layout = clampedKeep;
+          layoutCache.set(nextKey, cloneLayout(clampedKeep));
+        }
+        return cloneLayout(layout);
+      }
+
+      // 仅在此处确认采用远端快照内容时，才原子绑定远端版本三元组 (writerId, writeEpoch, writeSequence)
+      if (ownership.valid) {
+        adoptRemoteVersionMetadata(nextKey, remoteWriter, remoteEpoch, remoteSeq);
+      }
+
       const fallback = createScopedDefault(targetRepoId, targetWindowKind);
       const sanitized = ownership.valid
         ? sanitizeLayoutSnapshot(loaded, fallback, {
@@ -1690,6 +2351,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
           }).snapshot
         : fallback;
 
+      // 10F P0-02 / 10I P1-08：窗口恢复链路唯一一次可见屏钳位；快照未记录来源 DPI 时不缩放逻辑尺寸
       const finalSnapshot =
         loadOptions?.displays && loadOptions.displays.length > 0
           ? clampWindowToVisibleDisplays(sanitized, loadOptions.displays, {
@@ -1702,7 +2364,10 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
         viewportWidth = finalSnapshot.width;
       }
       layoutCache.set(nextKey, cloneLayout(finalSnapshot));
+      staleConflictByKey.delete(nextKey);
+      staleConflict = null;
       dirtyKeys.delete(nextKey);
+      committedRevisionByKey.set(nextKey, localRevisionByKey.get(nextKey) ?? 0);
       isDirty = false;
       isLoading = false;
       isSaving = inFlightPromiseByKey.has(nextKey);
@@ -1712,7 +2377,8 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
       if (
         capturedEpoch !== storeEpoch ||
         capturedGen !== loadGeneration ||
-        getActiveKey() !== nextKey
+        getActiveKey() !== nextKey ||
+        selectionEpoch !== boundSelectionEpoch
       ) {
         return cloneLayout(layout);
       }
@@ -1739,7 +2405,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     middleRatio: number,
     rightRatio: number,
     commitOptions?: { commit?: boolean },
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const effectiveWidth =
       hasExplicitViewportWidth && viewportWidth >= MIN_WINDOW_WIDTH
         ? viewportWidth
@@ -1763,7 +2429,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     splitter: VerticalSplitterKind,
     deltaPx: number,
     viewportWidthOverride?: number,
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const effectiveWidth = isPositiveFiniteNumber(viewportWidthOverride)
       ? roundLogicalPx(viewportWidthOverride)
       : viewportWidth;
@@ -1777,7 +2443,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
       deltaPx,
       effectiveWidth,
     );
-    const nextLayout: LayoutSnapshot = {
+    const nextLayout: VersionedLayoutSnapshot = {
       ...layout,
       width: Math.max(MIN_WINDOW_WIDTH, effectiveWidth),
       sidebarRatio: dragged.sidebarRatio,
@@ -1790,7 +2456,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   }
 
   /** 重置三栏比例至默认冻结值 */
-  function resetColumnRatios(commitOptions?: { commit?: boolean }): LayoutSnapshot {
+  function resetColumnRatios(commitOptions?: { commit?: boolean }): VersionedLayoutSnapshot {
     return setColumnRatios(
       DEFAULT_MAIN_LAYOUT.sidebarRatio,
       DEFAULT_MAIN_LAYOUT.middleRatio,
@@ -1803,7 +2469,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   function setWorkingCopyComposerRatio(
     ratio: number,
     commitOptions?: { commit?: boolean },
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const effectiveWidth =
       hasExplicitViewportWidth && viewportWidth >= MIN_WINDOW_WIDTH
         ? viewportWidth
@@ -1822,7 +2488,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   /** 重置 Working Copy 提交面板高度占比至默认 0.28 */
   function resetWorkingCopyComposerRatio(
     commitOptions?: { commit?: boolean },
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     return setWorkingCopyComposerRatio(
       DEFAULT_WORKING_COPY_COMPOSER_RATIO,
       commitOptions,
@@ -1837,7 +2503,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
       sourceScaleFactor?: number;
       commit?: boolean;
     },
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const nextWidthCandidate = isPositiveFiniteNumber(bounds.width)
       ? Math.max(MIN_WINDOW_WIDTH, roundLogicalPx(bounds.width))
       : layout.width;
@@ -1865,7 +2531,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
   function applyDisplays(
     displays: readonly DisplayRect[],
     displayOptions?: ClampWindowOptions & { commit?: boolean },
-  ): LayoutSnapshot {
+  ): VersionedLayoutSnapshot {
     const clamped = clampWindowToVisibleDisplays(layout, displays, {
       sourceScaleFactor: displayOptions?.sourceScaleFactor,
     });
@@ -1886,10 +2552,11 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     return applyLocalMutation(clamped, displayOptions?.commit === true);
   }
 
-  /** 立即提交并落盘当前活跃仓库的布局快照（可选校验预期作用域防止跨仓误提交） */
+  /** 立即提交并落盘当前活跃仓库的布局快照（校验预期 repoId / windowKind / selectionEpoch，过期暂停态直接跳过） */
   async function commitLayout(commitOptions?: {
     expectedRepoId?: string | null;
     expectedWindowKind?: WindowKind;
+    expectedSelectionEpoch?: number;
   }): Promise<void> {
     if (
       commitOptions?.expectedRepoId !== undefined &&
@@ -1903,8 +2570,20 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     ) {
       return;
     }
+    if (
+      commitOptions?.expectedSelectionEpoch !== undefined &&
+      commitOptions.expectedSelectionEpoch !== selectionEpoch
+    ) {
+      return;
+    }
 
     const key = getActiveKey();
+    if (staleConflictByKey.has(key)) {
+      clearPendingTimer(key);
+      queuedSaveByKey.delete(key);
+      return;
+    }
+
     const currentRev = localRevisionByKey.get(key) ?? 0;
     const snapshotToSave = sanitizeSnapshotForKey(key, {
       ...layout,
@@ -1916,16 +2595,25 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     await dispatchSaveForKey(key, snapshotToSave, currentRev);
   }
 
-  /** 立即冲刷全部作用域的待防抖与脏布局落盘，并等待所有在途及排队保存结束（P1-01） */
+  /** 立即冲刷全部未暂停作用域的待防抖与脏布局落盘，并等待所有在途及排队保存结束（P0-03 / P1-01） */
   async function flush(): Promise<void> {
     const pendingEntries = Array.from(pendingPayloadByKey.entries());
     for (const [key, entry] of pendingEntries) {
+      if (staleConflictByKey.has(key)) {
+        clearPendingTimer(key);
+        continue;
+      }
       void dispatchSaveForKey(key, entry.layout, entry.revision);
     }
 
     const activeKey = getActiveKey();
     const allDirtyScopes = Array.from(dirtyKeys);
     for (const scopeKey of allDirtyScopes) {
+      if (staleConflictByKey.has(scopeKey)) {
+        clearPendingTimer(scopeKey);
+        queuedSaveByKey.delete(scopeKey);
+        continue;
+      }
       const localRev = localRevisionByKey.get(scopeKey) ?? 0;
       const committedRev = committedRevisionByKey.get(scopeKey) ?? 0;
       const queuedRev = queuedSaveByKey.get(scopeKey)?.revision ?? -1;
@@ -1968,6 +2656,62 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     return dirtyKeys.has(makeLayoutScopeKey(targetRepo, targetKind));
   }
 
+  /** 查询指定作用域是否存在过期写入冲突详情（不存在返回 null） */
+  function getStaleConflict(
+    repoId: string | null = activeRepoId,
+    windowKindOverride?: WindowKind,
+  ): LayoutStaleConflictInfo | null {
+    const targetRepo = normalizeRepoId(repoId);
+    const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
+      ? windowKindOverride
+      : windowKind;
+    const conflict = staleConflictByKey.get(makeLayoutScopeKey(targetRepo, targetKind));
+    return conflict ? { ...conflict } : null;
+  }
+
+  /** 查询指定作用域是否因过期写入冲突处于暂停写盘态 */
+  function isScopeWritePaused(
+    repoId: string | null = activeRepoId,
+    windowKindOverride?: WindowKind,
+  ): boolean {
+    const targetRepo = normalizeRepoId(repoId);
+    const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
+      ? windowKindOverride
+      : windowKind;
+    return staleConflictByKey.has(makeLayoutScopeKey(targetRepo, targetKind));
+  }
+
+  /** 显式从远端重载并解决当前作用域的过期写入冲突（原子采纳远端内容与版本并解除写盘暂停，10I P0-10） */
+  function resolveStaleConflictByReload(
+    repoId: string | null = activeRepoId,
+    reloadOptions?: {
+      windowKind?: WindowKind;
+      displays?: readonly DisplayRect[];
+      sourceScaleFactor?: number;
+    },
+  ): Promise<VersionedLayoutSnapshot> {
+    return loadForRepo(repoId, {
+      ...reloadOptions,
+      forceReload: true,
+    });
+  }
+
+  /** 显式清除指定作用域的过期写入冲突暂停状态（通常在重新拉取最新快照后由调用方触发） */
+  function clearStaleConflict(
+    repoId: string | null = activeRepoId,
+    windowKindOverride?: WindowKind,
+  ): void {
+    const targetRepo = normalizeRepoId(repoId);
+    const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
+      ? windowKindOverride
+      : windowKind;
+    const key = makeLayoutScopeKey(targetRepo, targetKind);
+    staleConflictByKey.delete(key);
+    if (key === getActiveKey()) {
+      staleConflict = null;
+    }
+  }
+
   /** 读取指定作用域当前已分配的最高 writeSequence */
   function getWriteSequence(
     repoId: string | null = activeRepoId,
@@ -1980,11 +2724,24 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     return writeSequenceByKey.get(makeLayoutScopeKey(targetRepo, targetKind)) ?? 0;
   }
 
+  /** 读取指定作用域当前生效的 writeEpoch */
+  function getWriteEpoch(
+    repoId: string | null = activeRepoId,
+    windowKindOverride?: WindowKind,
+  ): number {
+    const targetRepo = normalizeRepoId(repoId);
+    const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
+      ? windowKindOverride
+      : windowKind;
+    const key = makeLayoutScopeKey(targetRepo, targetKind);
+    return activeWriteEpochByKey.get(key) ?? loadedWriteEpochByKey.get(key) ?? 0;
+  }
+
   /** 读取指定仓库与窗口类型已缓存的布局快照（不存在返回 null） */
   function getCachedLayout(
     repoId: string | null,
     windowKindOverride?: WindowKind,
-  ): LayoutSnapshot | null {
+  ): VersionedLayoutSnapshot | null {
     const targetRepo = normalizeRepoId(repoId);
     const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
       ? windowKindOverride
@@ -2012,9 +2769,17 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     committedRevisionByKey.clear();
     dirtyKeys.clear();
     writeSequenceByKey.clear();
+    loadedWriteEpochByKey.clear();
+    loadedWriterIdByKey.clear();
+    confirmedWriteEpochByKey.clear();
+    confirmedWriteSequenceByKey.clear();
+    confirmedWriterIdByKey.clear();
+    activeWriteEpochByKey.clear();
+    staleConflictByKey.clear();
 
     activeRepoId = null;
     windowKind = initialWindowKind;
+    selectionEpoch = 0;
     viewportWidth = initialViewportWidth;
     hasExplicitViewportWidth = hasInitialViewportOverride;
     layout = createScopedDefault(null, initialWindowKind);
@@ -2022,9 +2787,13 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     isSaving = false;
     isDirty = false;
     lastError = null;
+    staleConflict = null;
   }
 
   return {
+    get writerId() {
+      return writerId;
+    },
     get layout() {
       return layout;
     },
@@ -2033,6 +2802,9 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     },
     get windowKind() {
       return windowKind;
+    },
+    get selectionEpoch() {
+      return selectionEpoch;
     },
     get viewportWidth() {
       return viewportWidth;
@@ -2058,7 +2830,16 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     get lastError() {
       return lastError;
     },
+    get staleConflict() {
+      return staleConflict;
+    },
+    get isWritePaused() {
+      return isWritePaused;
+    },
     setViewportWidth,
+    matchesScope,
+    bindRepoScope,
+    reconcileRestoredViewport,
     loadForRepo,
     setColumnRatios,
     dragVerticalSplitter,
@@ -2070,7 +2851,12 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     commitLayout,
     flush,
     isScopeDirty,
+    getStaleConflict,
+    isScopeWritePaused,
+    resolveStaleConflictByReload,
+    clearStaleConflict,
     getWriteSequence,
+    getWriteEpoch,
     getCachedLayout,
     reset,
   };

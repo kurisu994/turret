@@ -369,7 +369,7 @@
   onfocusin={handleSidebarFocusIn}
 >
   <div
-    bind:this={treeElement}
+    {@attach (node) => { treeElement = node; return () => { treeElement = null; }; }}
     class="sidebar-tree"
     role="tree"
     tabindex={-1}

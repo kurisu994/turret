@@ -3,6 +3,7 @@
   import {
     ACTION_CATALOG,
     TAURI_ACTION_EVENT_NAME,
+    evaluateTextInputFocusGuard,
     getActionById,
     normalizeShortcut,
     type ActionDefinition,
@@ -11,7 +12,7 @@
   import {
     IPC_COMMANDS,
     invokeCommand,
-    listenIpcEvent,
+    listenCurrentWindowIpcEvent,
     normalizeCommandError,
     type CommandError,
     type HeadKind,
@@ -97,18 +98,21 @@
     | 'yielded_to_text_input'
     | 'deduplicated'
     | 'inactive_window'
+    | 'window_mismatch'
     | 'repo_mismatch'
     | 'stale_generation'
     | 'handler_error'
     | 'disposed';
 
-  /** 原生菜单 IPC 事件可能携带的载荷形态 */
+  /** 原生菜单 IPC 事件可能携带的载荷形态（与后端 turret:action 信封契约 100% 对齐） */
   export type ToolbarNativeMenuPayload =
     | string
     | {
         actionId: string;
         repoId?: string | null;
         invocationId?: string | null;
+        windowLabel?: string | null;
+        selectionEpoch?: number | null;
         repoGeneration?: number | null;
         generation?: number | null;
       };
@@ -165,7 +169,10 @@
   export interface ToolbarDispatchMeta {
     invocationId?: string | null;
     eventKey?: string | null;
+    targetWindowLabel?: string | null;
+    currentWindowLabel?: string | null;
     targetRepoId?: string | null;
+    expectedSelectionEpoch?: number | null;
     expectedGeneration?: number | null;
     isWindowActive?: boolean;
     contextOverride?: Partial<ActionRuntimeContext>;
@@ -200,12 +207,16 @@
     getContext?: () => ActionRuntimeContext;
     /** 获取当前窗口活动仓库 ID（配置后原生菜单事件在分发前严格校验目标 repoId 防止跨仓串单） */
     getActiveRepoId?: () => string | null;
+    /** 获取当前窗口标签（配置后原生菜单事件在分发前严格校验目标 windowLabel 防止跨窗误触发） */
+    getWindowLabel?: () => string | null;
+    /** 获取当前选择代次 selectionEpoch（与仓库切换代数等价，用于丢弃过期原生菜单事件） */
+    getSelectionEpoch?: () => number;
     /** 获取当前仓库切换代数（跨仓或关仓递增，用于丢弃过期原生菜单事件） */
     getRepoGeneration?: () => number;
     /** 判断当前窗口是否为活动窗口（非活动窗口收到原生菜单事件直接丢弃） */
     isWindowActive?: () => boolean;
-    /** 可注入事件订阅器（缺省使用 ipc.ts 的 listenIpcEvent，便于单测验证监听注册失败回滚） */
-    subscribeEvent?: typeof listenIpcEvent;
+    /** 可注入事件订阅器（缺省使用 ipc.ts 的 listenCurrentWindowIpcEvent，在 Tauri 运行时优先走当前窗口限定监听，10I P0-11） */
+    subscribeEvent?: typeof listenCurrentWindowIpcEvent;
     /** 允许执行的交付波次集合（默认包含 PRODUCTION_DELIVERED_WAVES 与 10E.3） */
     deliveredWaves?: DeliveredWavesOption;
     /** 同源防双触发时间窗（毫秒，默认 80ms；传入 0 仅保留 in-flight 与 invocationId 幂等） */
@@ -225,7 +236,9 @@
   /** 原生菜单事件处理附加校验选项 */
   export interface ToolbarNativeMenuEventOptions {
     contextOverride?: Partial<ActionRuntimeContext>;
+    currentWindowLabel?: string | null;
     activeRepoId?: string | null;
+    expectedSelectionEpoch?: number | null;
     expectedGeneration?: number | null;
     isWindowActive?: boolean;
   }
@@ -246,6 +259,7 @@
         contextOverride?: Partial<ActionRuntimeContext>;
         enforceFocusScope?: boolean;
         isShortcut?: boolean;
+        source?: ToolbarActionSource;
       },
     ): ToolbarActionEnablement;
     getButtonDescriptors(
@@ -471,7 +485,8 @@
 
   /**
    * 评估指定动作在当前焦点、仓库状态、忙碌状态与交付波次下的启用/禁用结论：
-   * 严格复用 ACTION_CATALOG 的 enabledWhen / focusScopes / textInputPriority 规则。
+   * 严格复用 ACTION_CATALOG 的 enabledWhen / focusScopes / textInputPriority，
+   * 并经 evaluateTextInputFocusGuard 统一 keyboard 与 native_menu 文本输入焦点保护规则（10F P0-07）。
    */
   export function evaluateToolbarActionEnablement(
     actionId: string,
@@ -482,6 +497,7 @@
       hasHandler?: boolean;
       enforceFocusScope?: boolean;
       isShortcut?: boolean;
+      source?: ToolbarActionSource;
     },
   ): ToolbarActionEnablement {
     const action = getActionById(actionId);
@@ -493,13 +509,15 @@
     const implemented =
       allowedWaves === null || allowedWaves.has(action.implementedInWave);
 
-    if (options?.isShortcut && ctx.isTextInputFocused) {
-      if (action.textInputPriority === 'native_first') {
-        return { enabled: false, implemented, reason: 'yielded_to_text_input' };
-      }
-      if (action.textInputPriority === 'disabled_in_text_input') {
-        return { enabled: false, implemented, reason: 'disabled_in_text_input' };
-      }
+    const effectiveSource: ToolbarActionSource =
+      options?.source ?? (options?.isShortcut ? 'keyboard' : 'toolbar_button');
+    const focusGuard = evaluateTextInputFocusGuard(
+      action,
+      ctx.isTextInputFocused,
+      effectiveSource,
+    );
+    if (focusGuard !== 'allow') {
+      return { enabled: false, implemented, reason: focusGuard };
     }
 
     if (
@@ -584,6 +602,8 @@
         return '重复触发已忽略';
       case 'inactive_window':
         return '当前窗口非活动状态，菜单事件已忽略';
+      case 'window_mismatch':
+        return '目标窗口与当前窗口不匹配，菜单事件已丢弃';
       case 'repo_mismatch':
         return '目标仓库与当前活动仓库不一致，事件已丢弃';
       case 'stale_generation':
@@ -650,16 +670,25 @@
   }
 
   /**
-   * 从 Tauri 原生菜单事件信封中解析标准 actionId、repoId 与去重 invocationId：
-   * 同时支持全局 `turret:action`（载荷为 `{ actionId }` 或纯字符串）与动作专属 `action.eventId`。
+   * 从 Tauri 原生菜单事件信封中解析标准 actionId、repoId、invocationId、windowLabel 与 selectionEpoch：
+   * 同时支持全局 `turret:action`（载荷为 `{ actionId, repoId, invocationId, windowLabel?, selectionEpoch? }` 或纯字符串）
+   * 与动作专属 `action.eventId`。
    */
   export function parseNativeMenuActionPayload(
     eventName: string,
     payload: unknown,
-  ): { actionId: string; repoId: string | null; invocationId: string | null } | null {
+  ): {
+    actionId: string;
+    repoId: string | null;
+    invocationId: string | null;
+    windowLabel: string | null;
+    selectionEpoch: number | null;
+  } | null {
     let actionId: string | null = null;
     let repoId: string | null = null;
     let invocationId: string | null = null;
+    let windowLabel: string | null = null;
+    let selectionEpoch: number | null = null;
 
     if (typeof payload === 'string' && payload.trim().length > 0) {
       actionId = payload.trim();
@@ -675,6 +704,14 @@
       const rawInvocationId = Reflect.get(payload, 'invocationId');
       if (typeof rawInvocationId === 'string' && rawInvocationId.trim().length > 0) {
         invocationId = rawInvocationId.trim();
+      }
+      const rawWindowLabel = Reflect.get(payload, 'windowLabel');
+      if (typeof rawWindowLabel === 'string' && rawWindowLabel.trim().length > 0) {
+        windowLabel = rawWindowLabel.trim();
+      }
+      const rawSelectionEpoch = Reflect.get(payload, 'selectionEpoch');
+      if (typeof rawSelectionEpoch === 'number' && Number.isSafeInteger(rawSelectionEpoch)) {
+        selectionEpoch = rawSelectionEpoch;
       }
     }
 
@@ -693,12 +730,18 @@
       actionId,
       repoId,
       invocationId,
+      windowLabel,
+      selectionEpoch,
     };
   }
 
   function extractPayloadRepoGeneration(payload: unknown): number | null {
     if (payload === null || typeof payload !== 'object') {
       return null;
+    }
+    const rawSelectionEpoch = Reflect.get(payload, 'selectionEpoch');
+    if (typeof rawSelectionEpoch === 'number' && Number.isSafeInteger(rawSelectionEpoch)) {
+      return rawSelectionEpoch;
     }
     const rawRepoGen = Reflect.get(payload, 'repoGeneration');
     if (typeof rawRepoGen === 'number' && Number.isSafeInteger(rawRepoGen)) {
@@ -725,7 +768,7 @@
     const dedupWindowMs = Math.max(0, options.dedupWindowMs ?? DEFAULT_DEDUP_WINDOW_MS);
     const now = options.now ?? (() => Date.now());
     const defaultPlatform = options.platform;
-    const subscribeEventFn = options.subscribeEvent ?? listenIpcEvent;
+    const subscribeEventFn = options.subscribeEvent ?? listenCurrentWindowIpcEvent;
     let storeBindingActive = options.bindStoreImmediately ?? true;
 
     const coreHandlers = new Map<string, LocalActionHandler>();
@@ -963,6 +1006,7 @@
         contextOverride?: Partial<ActionRuntimeContext>;
         enforceFocusScope?: boolean;
         isShortcut?: boolean;
+        source?: ToolbarActionSource;
       },
     ): ToolbarActionEnablement {
       const ctx = getContext(evalOpts?.contextOverride);
@@ -972,6 +1016,7 @@
         hasHandler: hasHandler(actionId),
         enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
         isShortcut: evalOpts?.isShortcut ?? false,
+        source: evalOpts?.source,
       });
     }
 
@@ -1013,8 +1058,38 @@
             ? `evt:${actionId}:${meta.eventKey.trim()}`
             : null;
 
-      // 原生菜单跨仓、活动窗口与仓库切换代数前置守卫
+      // 原生菜单定向窗口标签、活动窗口、跨仓与选择代次前置守卫（10F P0-07）
       if (source === 'native_menu') {
+        const targetWindowLabel =
+          typeof meta?.targetWindowLabel === 'string' &&
+          meta.targetWindowLabel.trim().length > 0
+            ? meta.targetWindowLabel.trim()
+            : null;
+        if (targetWindowLabel !== null) {
+          const currentWindowLabel =
+            meta?.currentWindowLabel !== undefined
+              ? meta.currentWindowLabel
+              : options.getWindowLabel
+                ? options.getWindowLabel()
+                : null;
+          if (
+            typeof currentWindowLabel === 'string' &&
+            currentWindowLabel.trim().length > 0 &&
+            currentWindowLabel.trim() !== targetWindowLabel
+          ) {
+            const windowMismatchOutcome: ToolbarDispatchOutcome = {
+              actionId,
+              source,
+              executed: false,
+              deduplicated: false,
+              reason: 'window_mismatch',
+            };
+            lastDispatch = windowMismatchOutcome;
+            notify();
+            return windowMismatchOutcome;
+          }
+        }
+
         const windowActive =
           meta?.isWindowActive ?? (options.isWindowActive ? options.isWindowActive() : true);
         if (!windowActive) {
@@ -1048,13 +1123,13 @@
             return mismatchOutcome;
           }
         }
-        if (
-          options.getRepoGeneration &&
-          meta?.expectedGeneration !== undefined &&
-          meta.expectedGeneration !== null
-        ) {
-          const currentGen = options.getRepoGeneration();
-          if (currentGen !== meta.expectedGeneration) {
+        const expectedEpoch =
+          meta?.expectedSelectionEpoch ?? meta?.expectedGeneration ?? null;
+        const currentEpochGetter =
+          options.getSelectionEpoch ?? options.getRepoGeneration;
+        if (currentEpochGetter !== undefined && expectedEpoch !== null) {
+          const currentGen = currentEpochGetter();
+          if (currentGen !== expectedEpoch) {
             const staleOutcome: ToolbarDispatchOutcome = {
               actionId,
               source,
@@ -1094,6 +1169,7 @@
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(actionId),
         enforceFocusScope: true,
+        source,
         isShortcut: source === 'keyboard',
       });
 
@@ -1316,7 +1392,32 @@
         return null;
       }
 
-      // 1. 活动窗口校验：非活动窗口收到原生菜单事件直接丢弃不串窗
+      // 1. 窗口标签定向校验：若载荷携带 windowLabel 且与当前窗口标签不符则直接丢弃（10F P0-07）
+      const currentWindowLabel =
+        menuOpts?.currentWindowLabel !== undefined
+          ? menuOpts.currentWindowLabel
+          : options.getWindowLabel
+            ? options.getWindowLabel()
+            : null;
+      if (
+        parsed.windowLabel !== null &&
+        typeof currentWindowLabel === 'string' &&
+        currentWindowLabel.trim().length > 0 &&
+        parsed.windowLabel !== currentWindowLabel.trim()
+      ) {
+        const windowMismatchOutcome: ToolbarDispatchOutcome = {
+          actionId: parsed.actionId,
+          source: 'native_menu',
+          executed: false,
+          deduplicated: false,
+          reason: 'window_mismatch',
+        };
+        lastDispatch = windowMismatchOutcome;
+        notify();
+        return windowMismatchOutcome;
+      }
+
+      // 2. 活动窗口校验：非活动窗口收到原生菜单事件直接丢弃不串窗
       const windowActive =
         menuOpts?.isWindowActive ??
         (options.isWindowActive ? options.isWindowActive() : true);
@@ -1333,7 +1434,7 @@
         return inactiveOutcome;
       }
 
-      // 2. 目标 repoId 校验：优先采用载荷 repoId，其次信封 repoId；不匹配当前活动仓库直接丢弃不串仓
+      // 3. 目标 repoId 校验：优先采用载荷 repoId，其次信封 repoId；不匹配当前活动仓库直接丢弃不串仓
       const targetRepoId =
         parsed.repoId ??
         (typeof envelope.repoId === 'string' && envelope.repoId.trim().length > 0
@@ -1362,14 +1463,18 @@
         }
       }
 
-      // 3. 仓库切换代数校验：事件携带代数与当前切换代数不符时直接丢弃
-      const payloadGeneration =
+      // 4. 选择代次 selectionEpoch / repoGeneration 校验：事件携带代次与当前代次不符时直接丢弃
+      const payloadEpoch =
+        parsed.selectionEpoch ??
         extractPayloadRepoGeneration(envelope.payload) ??
+        menuOpts?.expectedSelectionEpoch ??
         menuOpts?.expectedGeneration ??
         null;
-      if (payloadGeneration !== null && options.getRepoGeneration !== undefined) {
-        const currentGeneration = options.getRepoGeneration();
-        if (currentGeneration !== payloadGeneration) {
+      const currentEpochGetter =
+        options.getSelectionEpoch ?? options.getRepoGeneration;
+      if (payloadEpoch !== null && currentEpochGetter !== undefined) {
+        const currentGeneration = currentEpochGetter();
+        if (currentGeneration !== payloadEpoch) {
           const staleOutcome: ToolbarDispatchOutcome = {
             actionId: parsed.actionId,
             source: 'native_menu',
@@ -1391,8 +1496,11 @@
       return await dispatch(parsed.actionId, 'native_menu', {
         invocationId: parsed.invocationId,
         eventKey,
+        targetWindowLabel: parsed.windowLabel,
+        currentWindowLabel,
         targetRepoId,
-        expectedGeneration: payloadGeneration,
+        expectedSelectionEpoch: payloadEpoch,
+        expectedGeneration: payloadEpoch,
         isWindowActive: windowActive,
         contextOverride: menuOpts?.contextOverride,
       });
@@ -1568,6 +1676,10 @@
     controller?: ToolbarController;
     /** 当前活跃仓库快照，用于驱动仓库/分支摘要与 hasRepo / hasStagedChanges 等上下文 */
     snapshot?: RepoSnapshot | null;
+    /** 当前窗口标签（用于原生菜单信封 windowLabel 定向校验，默认 main） */
+    windowLabel?: string | null;
+    /** 外部选择代次 selectionEpoch（与 repoGeneration 对齐，用于丢弃过期原生菜单事件） */
+    selectionEpoch?: number;
     /** 外部仓库切换代数（可选；缺省由工具栏依据 snapshot.repoId 切换自动递增维护） */
     repoGeneration?: number;
     /** 当前窗口是否为活动窗口（可选；缺省自动追踪浏览器窗口 focus/blur，非活动时忽略原生菜单事件） */
@@ -1613,6 +1725,8 @@
   let {
     controller,
     snapshot = null,
+    windowLabel = 'main',
+    selectionEpoch = undefined,
     repoGeneration = undefined,
     isWindowActive = undefined,
     actions = actionsStore,
@@ -1682,7 +1796,11 @@
   });
 
   const effectiveRepoGeneration = $derived<number>(
-    repoGeneration !== undefined ? repoGeneration : internalRepoGeneration,
+    selectionEpoch !== undefined
+      ? selectionEpoch
+      : repoGeneration !== undefined
+        ? repoGeneration
+        : internalRepoGeneration,
   );
 
   const effectiveWindowActive = $derived<boolean>(
@@ -1780,7 +1898,9 @@
   // 自建默认控制器（仅在未外部传入 controller 时消费；延迟至客户端挂载 $effect 再绑定 actionsStore 以确保 SSR 零全局副作用）
   const fallbackController = createToolbarController({
     getContext: () => runtimeContext,
+    getWindowLabel: () => windowLabel ?? null,
     getActiveRepoId: () => snapshot?.repoId ?? null,
+    getSelectionEpoch: () => effectiveRepoGeneration,
     getRepoGeneration: () => effectiveRepoGeneration,
     isWindowActive: () => effectiveWindowActive,
     bindStoreImmediately: false,
@@ -2012,7 +2132,8 @@
       data-testid="toolbar-open-repo-input"
       aria-label="本地仓库目录路径"
       placeholder="输入本地 Git 仓库路径，例如 /path/to/repo"
-      bind:value={repoPathDraft}
+      value={repoPathDraft}
+      oninput={(e) => { repoPathDraft = e.currentTarget.value; }}
     />
     <button
       type="submit"

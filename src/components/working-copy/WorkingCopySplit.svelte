@@ -931,7 +931,7 @@
     data-testid="working-copy-split-body"
     data-scrollable-fallback={isScrollableFallback ? 'true' : 'false'}
     style={splitBodyStyle}
-    bind:this={splitBodyEl}
+    {@attach (node) => { splitBodyEl = node; return () => { splitBodyEl = null; }; }}
   >
     <section
       class="working-copy-composer-slot"
@@ -943,7 +943,7 @@
     </section>
 
     <div
-      bind:this={splitterEl}
+      {@attach (node) => { splitterEl = node; return () => { splitterEl = null; }; }}
       class={['working-copy-splitter', isDragging && 'is-dragging']}
       role="separator"
       aria-orientation="horizontal"

@@ -679,16 +679,14 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-/** 执行类型安全的 Tauri IPC 命令调用 */
-export async function invokeCommand<K extends IpcCommandName>(
-  command: K,
-  ...rest: IpcCommandArgs[K] extends undefined ? [args?: undefined] : [args: IpcCommandArgs[K]]
-): Promise<IpcCommandResult[K]> {
-  const args = rest[0] as Record<string, unknown> | undefined;
-
+/** 内部底层 IPC 调用入口：共享传输适配与错误归一化，供强类型命令与带返回载荷的受控 action_dispatch 复用 */
+async function invokeRawCommand<T>(
+  command: IpcCommandName,
+  args?: Record<string, unknown>,
+): Promise<T> {
   if (customTransportAdapter !== null) {
     try {
-      return await customTransportAdapter.invoke<IpcCommandResult[K]>(command, args);
+      return await customTransportAdapter.invoke<T>(command, args);
     } catch (err) {
       throw normalizeCommandError(err);
     }
@@ -697,7 +695,7 @@ export async function invokeCommand<K extends IpcCommandName>(
   if (isTauriRuntime()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      return await invoke<IpcCommandResult[K]>(command, args);
+      return await invoke<T>(command, args);
     } catch (err) {
       throw normalizeCommandError(err);
     }
@@ -710,6 +708,112 @@ export async function invokeCommand<K extends IpcCommandName>(
     details: { command, runtime: 'non-tauri' },
   };
   throw fallbackError;
+}
+
+/** 执行类型安全的 Tauri IPC 命令调用 */
+export async function invokeCommand<K extends IpcCommandName>(
+  command: K,
+  ...rest: IpcCommandArgs[K] extends undefined ? [args?: undefined] : [args: IpcCommandArgs[K]]
+): Promise<IpcCommandResult[K]> {
+  const args = rest[0] as Record<string, unknown> | undefined;
+  return await invokeRawCommand<IpcCommandResult[K]>(command, args);
+}
+
+/** `ai.secret.status` 探测结果（含钥匙串配置态与后端已确认的 AI 配置水位版本号，10I P0-07） */
+export interface AiSecretStatusProbeResult {
+  configured: boolean;
+  confirmedConfigVersion: number | null;
+  error: CommandError | null;
+}
+
+function readNonNegativeSafeIntegerField(
+  record: object,
+  key: string,
+): number | null {
+  const raw: unknown = Reflect.get(record, key);
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  return null;
+}
+
+/**
+ * 从 `ai.secret.status` 正常响应对象或 `CommandError`（含 `ai.config.sync` 的 `StaleState`）中
+ * 安全提取 `details.confirmedConfigVersion` 水位版本号（10I P0-07）。
+ */
+export function extractConfirmedAiConfigVersion(source: unknown): number | null {
+  if (source === null || typeof source !== 'object') {
+    return null;
+  }
+  const rawDetails: unknown = Reflect.get(source, 'details');
+  if (rawDetails !== null && typeof rawDetails === 'object') {
+    const fromDetails = readNonNegativeSafeIntegerField(
+      rawDetails,
+      'confirmedConfigVersion',
+    );
+    if (fromDetails !== null) {
+      return fromDetails;
+    }
+  }
+  const fromTopLevel = readNonNegativeSafeIntegerField(
+    source,
+    'confirmedConfigVersion',
+  );
+  if (fromTopLevel !== null) {
+    return fromTopLevel;
+  }
+  if (rawDetails !== null && typeof rawDetails === 'object') {
+    const fromLatest = readNonNegativeSafeIntegerField(
+      rawDetails,
+      'latestConfigVersion',
+    );
+    if (fromLatest !== null) {
+      return fromLatest;
+    }
+  }
+  return null;
+}
+
+/**
+ * 通过冻结 `action_dispatch("ai.secret.status", null)` 查询系统钥匙串配置态与后端 `details.confirmedConfigVersion`（10I P0-07）：
+ * - 已配置（`Ok`）：返回 `configured: true` 及 `details.confirmedConfigVersion`；
+ * - 未配置（`Err(AuthFailed)` 且 `keychain_missing`/`NotFound`）：返回 `configured: false`、`error: null` 及 `details.confirmedConfigVersion`；
+ * - 其他异常：原样保留 `error` 并同步提取 `details.confirmedConfigVersion`，绝不丢失版本水位。
+ */
+export async function invokeAiSecretStatus(): Promise<AiSecretStatusProbeResult> {
+  try {
+    const raw = await invokeRawCommand<unknown>(IPC_COMMANDS.ACTION_DISPATCH, {
+      actionId: 'ai.secret.status',
+      repoId: null,
+    });
+    const confirmedConfigVersion = extractConfirmedAiConfigVersion(raw);
+    let configured = true;
+    if (raw !== null && typeof raw === 'object') {
+      const rawConfigured: unknown = Reflect.get(raw, 'configured');
+      if (typeof rawConfigured === 'boolean') {
+        configured = rawConfigured;
+      }
+    }
+    return {
+      configured,
+      confirmedConfigVersion,
+      error: null,
+    };
+  } catch (err) {
+    const normalized = normalizeCommandError(err);
+    const confirmedConfigVersion = extractConfirmedAiConfigVersion(normalized);
+    const isMissing =
+      normalized.code === 'AuthFailed' &&
+      normalized.details !== null &&
+      typeof normalized.details === 'object' &&
+      (Reflect.get(normalized.details, 'reason') === 'keychain_missing' ||
+        Reflect.get(normalized.details, 'category') === 'NotFound');
+    return {
+      configured: false,
+      confirmedConfigVersion,
+      error: isMissing ? null : normalized,
+    };
+  }
 }
 
 export type UnlistenFn = () => void;
@@ -758,6 +862,37 @@ export async function listenIpcEvent<T = unknown>(
       localEventListeners.delete(eventName);
     }
   };
+}
+
+/**
+ * 订阅当前 WebView 窗口限定范围的 Tauri 事件（10I P0-11）：
+ * - 在 Tauri 运行时优先使用 `getCurrentWebviewWindow().listen` 仅监听定向发往当前窗口的原生菜单事件；
+ * - 若当前窗口句柄不可用则安全回退至全局 `listen`（消费端继续严格校验 `windowLabel`/`repoId`/`selectionEpoch`）；
+ * - 在 Node/Vitest 或浏览器预览环境下安全降级为内存事件总线。
+ */
+export async function listenCurrentWindowIpcEvent<T = unknown>(
+  eventName: string,
+  handler: IpcEventHandler<T>,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const currentWebview = getCurrentWebviewWindow();
+      if (typeof currentWebview?.listen === 'function') {
+        return await currentWebview.listen<IpcEventEnvelope<T>>(eventName, (event) => {
+          handler(event.payload);
+        });
+      }
+    } catch {
+      // 当前窗口句柄不可用时安全回退至全局监听
+    }
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<IpcEventEnvelope<T>>(eventName, (event) => {
+      handler(event.payload);
+    });
+  }
+
+  return await listenIpcEvent<T>(eventName, handler);
 }
 
 /** 类型安全的跨环境流式 Channel 封装（支持幂等 dispose/cancel、乱序与重复终态过滤） */
