@@ -1,5 +1,5 @@
 {
-  "version": "v10P-2",
+  "version": "v11P-1",
   "commands": [
     {
       "name": "ping",
@@ -65,6 +65,116 @@
       "name": "action_dispatch",
       "implementedInWave": "10F.1",
       "argKeys": ["actionId", "repoId"]
+    },
+    {
+      "name": "repo_close",
+      "implementedInWave": "11A.1",
+      "argKeys": ["repoId"]
+    },
+    {
+      "name": "bookmarks_list",
+      "implementedInWave": "11A.1",
+      "argKeys": []
+    },
+    {
+      "name": "bookmarks_mutate",
+      "implementedInWave": "11A.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "window_focus_or_open_repo",
+      "implementedInWave": "11A.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_list_refs",
+      "implementedInWave": "11A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_list_history",
+      "implementedInWave": "11A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_get_commit_detail",
+      "implementedInWave": "11A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_get_amend_baseline",
+      "implementedInWave": "11A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_init",
+      "implementedInWave": "11A.3",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_clone",
+      "implementedInWave": "11A.3",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_clone_cancel",
+      "implementedInWave": "11A.3",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_fetch",
+      "implementedInWave": "11B.4",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_pull",
+      "implementedInWave": "11B.4",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_push",
+      "implementedInWave": "11B.4",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_branch_create",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_branch_rename",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_branch_delete",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_checkout_ref",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_merge_branch",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_rebase_branch",
+      "implementedInWave": "11C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_get_identity",
+      "implementedInWave": "11D.3",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_set_identity",
+      "implementedInWave": "11D.3",
+      "argKeys": ["request"]
     }
   ]
 }

@@ -1,5 +1,41 @@
 // 跨边界 IPC 类型契约、命令注册表、安全 Channel 封装与双环境适配器
 
+import type {
+  AmendBaselineRequest,
+  AmendBaselineResponse,
+  BookmarkMutationRequest,
+  BookmarkStoreSnapshot,
+  BranchCreateRequest,
+  BranchDeleteRequest,
+  BranchOperationResponse,
+  BranchRenameRequest,
+  CheckoutRefRequest,
+  CloneCancelRequest,
+  CloneCancelResponse,
+  CloneRepoRequest,
+  CloneRepoResponse,
+  CommitDetailRequest,
+  CommitDetailResponse,
+  CommitHistoryPage,
+  CommitHistoryRequest,
+  FetchRequest,
+  InitRepoRequest,
+  InitRepoResponse,
+  ListRefsRequest,
+  MergeBranchRequest,
+  PullRequest,
+  PushRequest,
+  RebaseBranchRequest,
+  RefTreeSnapshot,
+  RepoIdentityRequest,
+  RepoIdentitySnapshot,
+  RepoIdentityUpdateRequest,
+  RepoIdentityUpdateResponse,
+  SyncOperationResponse,
+  WindowFocusRequest,
+  WindowFocusResponse,
+} from './ipc_m11';
+
 /** 目标操作系统标识 */
 export type PlatformTarget = 'windows' | 'macos' | 'linux';
 
@@ -462,6 +498,10 @@ export interface DiffRequest {
   requestId?: string | null;
   hunkIndex?: number | null;
   chunkIndex?: number | null;
+  /** `basis === 'Commit'` 时必传的目标提交 OID（M1.1 P1-06） */
+  commitOid?: string | null;
+  /** `basis === 'Commit'` 时的对比父提交 OID；`null`/`undefined` 表示根提交相对空树语义（M1.1 P1-06） */
+  parentOid?: string | null;
 }
 
 /** 单个路径 Diff 的响应 DTO */
@@ -494,6 +534,10 @@ export interface DiffResponse {
   chunks: DiffChunkSlice[];
   contentText: string | null;
   imageDiff: ImageDiffMetadata | null;
+  /** `basis === 'Commit'` 时回显的目标提交 OID（M1.1 P1-06） */
+  commitOid?: string | null;
+  /** `basis === 'Commit'` 时回显的对比父提交 OID；根提交相对空树语义为 `null`（M1.1 P1-06） */
+  parentOid?: string | null;
 }
 
 /** 暂存路径请求 DTO */
@@ -635,6 +679,29 @@ export const IPC_COMMANDS = {
   LAYOUT_SAVE: 'layout_save',
   LAYOUT_LOAD: 'layout_load',
   ACTION_DISPATCH: 'action_dispatch',
+  // M1.1 冻结命令（22 个）
+  REPO_CLOSE: 'repo_close',
+  BOOKMARKS_LIST: 'bookmarks_list',
+  BOOKMARKS_MUTATE: 'bookmarks_mutate',
+  WINDOW_FOCUS_OR_OPEN_REPO: 'window_focus_or_open_repo',
+  REPO_LIST_REFS: 'repo_list_refs',
+  REPO_LIST_HISTORY: 'repo_list_history',
+  REPO_GET_COMMIT_DETAIL: 'repo_get_commit_detail',
+  REPO_GET_AMEND_BASELINE: 'repo_get_amend_baseline',
+  REPO_INIT: 'repo_init',
+  REPO_CLONE: 'repo_clone',
+  REPO_CLONE_CANCEL: 'repo_clone_cancel',
+  REPO_FETCH: 'repo_fetch',
+  REPO_PULL: 'repo_pull',
+  REPO_PUSH: 'repo_push',
+  REPO_BRANCH_CREATE: 'repo_branch_create',
+  REPO_BRANCH_RENAME: 'repo_branch_rename',
+  REPO_BRANCH_DELETE: 'repo_branch_delete',
+  REPO_CHECKOUT_REF: 'repo_checkout_ref',
+  REPO_MERGE_BRANCH: 'repo_merge_branch',
+  REPO_REBASE_BRANCH: 'repo_rebase_branch',
+  REPO_GET_IDENTITY: 'repo_get_identity',
+  REPO_SET_IDENTITY: 'repo_set_identity',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -654,6 +721,29 @@ export interface IpcCommandArgs {
   layout_save: { layout: LayoutSnapshot };
   layout_load: { repoId: string | null; windowKind: WindowKind };
   action_dispatch: { actionId: string; repoId: string | null };
+  // M1.1 冻结命令参数（22 个）
+  repo_close: { repoId: string };
+  bookmarks_list: undefined;
+  bookmarks_mutate: { request: BookmarkMutationRequest };
+  window_focus_or_open_repo: { request: WindowFocusRequest };
+  repo_list_refs: { request: ListRefsRequest };
+  repo_list_history: { request: CommitHistoryRequest };
+  repo_get_commit_detail: { request: CommitDetailRequest };
+  repo_get_amend_baseline: { request: AmendBaselineRequest };
+  repo_init: { request: InitRepoRequest };
+  repo_clone: { request: CloneRepoRequest; onEvent: unknown };
+  repo_clone_cancel: { request: CloneCancelRequest };
+  repo_fetch: { request: FetchRequest; onEvent: unknown };
+  repo_pull: { request: PullRequest; onEvent: unknown };
+  repo_push: { request: PushRequest; onEvent: unknown };
+  repo_branch_create: { request: BranchCreateRequest };
+  repo_branch_rename: { request: BranchRenameRequest };
+  repo_branch_delete: { request: BranchDeleteRequest };
+  repo_checkout_ref: { request: CheckoutRefRequest };
+  repo_merge_branch: { request: MergeBranchRequest };
+  repo_rebase_branch: { request: RebaseBranchRequest };
+  repo_get_identity: { request: RepoIdentityRequest };
+  repo_set_identity: { request: RepoIdentityUpdateRequest };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -683,6 +773,29 @@ export interface IpcCommandResult {
   layout_save: void;
   layout_load: LayoutSnapshot;
   action_dispatch: ActionDispatchReturnValue;
+  // M1.1 冻结命令返回值（22 个）
+  repo_close: boolean;
+  bookmarks_list: BookmarkStoreSnapshot;
+  bookmarks_mutate: BookmarkStoreSnapshot;
+  window_focus_or_open_repo: WindowFocusResponse;
+  repo_list_refs: RefTreeSnapshot;
+  repo_list_history: CommitHistoryPage;
+  repo_get_commit_detail: CommitDetailResponse;
+  repo_get_amend_baseline: AmendBaselineResponse;
+  repo_init: InitRepoResponse;
+  repo_clone: CloneRepoResponse;
+  repo_clone_cancel: CloneCancelResponse;
+  repo_fetch: SyncOperationResponse;
+  repo_pull: SyncOperationResponse;
+  repo_push: SyncOperationResponse;
+  repo_branch_create: BranchOperationResponse;
+  repo_branch_rename: BranchOperationResponse;
+  repo_branch_delete: BranchOperationResponse;
+  repo_checkout_ref: BranchOperationResponse;
+  repo_merge_branch: BranchOperationResponse;
+  repo_rebase_branch: BranchOperationResponse;
+  repo_get_identity: RepoIdentitySnapshot;
+  repo_set_identity: RepoIdentityUpdateResponse;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */
@@ -1464,6 +1577,222 @@ export async function createIpcChannel<T = IpcStreamFrame>(
   };
 }
 
+/** 检查单操作通道标识是否包含 ASCII 控制字符（0x00..=0x1F 与 0x7F） */
+function hasOperationIdControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 单操作流式通道帧最小结构约束（绑定 operationId 与严格递增正安全整数 seq） */
+export interface OperationIpcFrameLike {
+  operationId: string;
+  seq: number;
+  kind?: string;
+}
+
+/** 单操作流式 Channel 安全包装器（与 IpcChannelLike 兼容，提供幂等 close() 与终态/绑定查询） */
+export interface OperationIpcChannel<
+  TFrame extends { operationId: string; seq: number },
+> extends IpcChannelLike<TFrame> {
+  readonly boundOperationId: string;
+  readonly isClosed: boolean;
+  readonly isTerminal: boolean;
+  readonly onmessage: (frame: TFrame) => void;
+  close(): void;
+  emitLocal(frame: TFrame): void;
+}
+
+/**
+ * 创建仅绑定单个 `operationId` 的 M1.1 流式通道安全包装器（P1-01）：
+ * - 构造强制校验 `boundOperationId` 为非空且无控制字符的字符串、`onFrame` 为函数；
+ * - 严格按 `frame.operationId === boundOperationId` 过滤，忽略异 ID 帧；
+ * - 严格校验 `frame.seq` 为 `>= 1` 的安全整数且严格递增（`frame.seq > lastSeq`），丢弃乱序/重复/非法 `seq`；
+ * - 收到终态帧（`completed` / `failed` / `cancelled`）交付一次 `onFrame` 后立即锁定终止态，拒绝后续任何重复终态或迟到进度帧；
+ * - 沿用 `activeIpcChannelTokens` 活跃通道计数，支持幂等 `close()`（与 `dispose()` / `cancel()` 等价释放计数并解绑底层回调）。
+ */
+export async function createOperationIpcChannel<
+  TFrame extends { operationId: string; seq: number },
+>(
+  boundOperationId: string,
+  onFrame: (frame: TFrame) => void,
+): Promise<OperationIpcChannel<TFrame>> {
+  if (
+    typeof boundOperationId !== 'string' ||
+    boundOperationId.trim().length === 0 ||
+    hasOperationIdControlChar(boundOperationId)
+  ) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: 'createOperationIpcChannel 要求非空且不含控制字符的 boundOperationId。',
+      retryable: false,
+      details: {
+        reason: 'invalid_bound_operation_id',
+        hasOperationId:
+          typeof boundOperationId === 'string' && boundOperationId.trim().length > 0,
+      },
+    };
+    throw err;
+  }
+
+  if (typeof onFrame !== 'function') {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: 'createOperationIpcChannel 要求提供有效的 onFrame 回调函数。',
+      retryable: false,
+      details: {
+        reason: 'invalid_on_frame_callback',
+        onFrameType: typeof onFrame,
+      },
+    };
+    throw err;
+  }
+
+  const channelToken = Symbol('operation-ipc-channel');
+
+  let closed = false;
+  let cancelled = false;
+  let terminalSeen = false;
+  let lastSeq = 0;
+  let detachRawHandler: (() => void) | null = null;
+
+  const deliver = (frame: TFrame): void => {
+    if (closed || cancelled || terminalSeen) {
+      return;
+    }
+
+    if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) {
+      return;
+    }
+
+    const frameOperationId: unknown = Reflect.get(frame, 'operationId');
+    if (typeof frameOperationId !== 'string' || frameOperationId !== boundOperationId) {
+      return;
+    }
+
+    const frameSeq: unknown = Reflect.get(frame, 'seq');
+    if (
+      typeof frameSeq !== 'number' ||
+      !Number.isSafeInteger(frameSeq) ||
+      frameSeq < 1 ||
+      frameSeq <= lastSeq
+    ) {
+      return;
+    }
+
+    lastSeq = frameSeq;
+
+    const frameKind: unknown = Reflect.get(frame, 'kind');
+    if (
+      frameKind === 'completed' ||
+      frameKind === 'failed' ||
+      frameKind === 'cancelled'
+    ) {
+      terminalSeen = true;
+    }
+
+    onFrame(frame);
+  };
+
+  const close = (): void => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    activeIpcChannelTokens.delete(channelToken);
+    detachRawHandler?.();
+    detachRawHandler = null;
+  };
+
+  const cancel = (): void => {
+    if (cancelled) {
+      return;
+    }
+    cancelled = true;
+    close();
+  };
+
+  if (isTauriRuntime()) {
+    const { Channel } = await import('@tauri-apps/api/core');
+    const channel = new Channel<TFrame>(deliver);
+    activeIpcChannelTokens.add(channelToken);
+    detachRawHandler = () => {
+      channel.onmessage = NOOP_CHANNEL_HANDLER;
+      if (typeof channel.id === 'number') {
+        getTauriCallbackRegistry()?.unregisterCallback?.(channel.id);
+      }
+    };
+
+    return {
+      boundOperationId,
+      get isClosed() {
+        return closed;
+      },
+      get isDisposed() {
+        return closed;
+      },
+      get isCancelled() {
+        return cancelled;
+      },
+      get isTerminal() {
+        return terminalSeen;
+      },
+      rawChannel: channel,
+      get onmessage() {
+        return closed ? NOOP_CHANNEL_HANDLER : deliver;
+      },
+      close,
+      dispose: close,
+      cancel,
+      emitLocal(frame: TFrame) {
+        deliver(frame);
+      },
+    };
+  }
+
+  const localRawChannel: {
+    readonly operationId: string;
+    onmessage: (frame: TFrame) => void;
+  } = {
+    operationId: boundOperationId,
+    onmessage: deliver,
+  };
+  activeIpcChannelTokens.add(channelToken);
+  detachRawHandler = () => {
+    localRawChannel.onmessage = NOOP_CHANNEL_HANDLER;
+  };
+
+  return {
+    boundOperationId,
+    get isClosed() {
+      return closed;
+    },
+    get isDisposed() {
+      return closed;
+    },
+    get isCancelled() {
+      return cancelled;
+    },
+    get isTerminal() {
+      return terminalSeen;
+    },
+    rawChannel: localRawChannel,
+    get onmessage() {
+      return closed ? NOOP_CHANNEL_HANDLER : deliver;
+    },
+    close,
+    dispose: close,
+    cancel,
+    emitLocal(frame: TFrame) {
+      deliver(frame);
+    },
+  };
+}
+
 /** 高层封装：调用 ping 探测双向 IPC 连通性 */
 export function ping(request: PingRequest): Promise<PingResponse> {
   return invokeCommand(IPC_COMMANDS.PING, { request });
@@ -1937,3 +2266,6 @@ function createTauriNativeWindowBridge(): NativeWindowBridge {
     },
   };
 }
+
+// 统一重导出 M1.1 冻结契约、常量、运行时守卫与调用辅助
+export * from './ipc_m11';
