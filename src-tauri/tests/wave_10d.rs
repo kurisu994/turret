@@ -895,7 +895,7 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
             Some(latest_snap.index_version)
         );
 
-        // 7. Commit 基准在 10D 仍按规划返回 NotImplemented
+        // 7. 11A.2 接入 Commit 基准后，缺少 commit_oid 的请求按契约返回 InvalidInput
         let commit_basis_err = read_file_diff(
             &handle,
             DiffRequest {
@@ -913,8 +913,8 @@ fn wave_10d1_a07_a08_diff_three_versions_whitespace_binary_and_stale_state() {
             },
         )
         .await
-        .expect_err("DiffBasis::Commit must return NotImplemented in 10D");
-        assert_eq!(commit_basis_err.code, AppErrorCode::NotImplemented);
+        .expect_err("DiffBasis::Commit without commit_oid must return InvalidInput after 11A.2");
+        assert_eq!(commit_basis_err.code, AppErrorCode::InvalidInput);
 
         // 8. P2-02（a07 真实提交树真值验证）：提交当前已暂存的 Index=B，核验提交后 HEAD == B、Working Tree == C
         let commit_outcome = git_commit(

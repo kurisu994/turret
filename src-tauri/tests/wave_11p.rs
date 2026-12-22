@@ -1,7 +1,7 @@
 //! 波次 11P 端到端集成测试：
 //! 1. `m11-golden.json` 38 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`）往返校验与辅助函数验证；
 //! 2. `ipc-commands.json`（35 命令）与 `REGISTERED_IPC_COMMANDS` 严格双向空差集校验；
-//! 3. 21 个 M1.1 桩命令 `NotImplemented` 行为、`repo_close` 与全部 R2 P1/P2 契约加固回归测试；
+//! 3. 10 个已接入 11A 命令的真实行为/合法性验证、其余 11 个 11B.4/11C.1/11D.3 桩命令 `NotImplemented` 行为、`repo_close` 与全部 R2 P1/P2 契约加固回归测试；
 //! 4. 5 类 M1.1 测试夹具（多仓窗口桩、裸远端、双克隆、真实慢速限速整树取消与目录保护、隔离 Git 配置与宿主审计）端到端真跑与干净回收。
 
 mod support;
@@ -41,8 +41,84 @@ use turret_lib::ipc::{
     ALLOWED_REPO_IDENTITY_GIT_KEYS, MAX_COMMIT_HISTORY_LIMIT, MAX_HISTORY_PAGE_LIMIT,
     MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION,
 };
-use turret_lib::platform::ExclusiveTempDir;
-use turret_lib::{commands, dispatch_ipc_smoke, REGISTERED_IPC_COMMANDS};
+use turret_lib::platform::{current_platform, ExclusiveTempDir, PlatformTarget};
+use turret_lib::{commands, dispatch_ipc_smoke, AppState, REGISTERED_IPC_COMMANDS};
+
+/// 解析宿主真实应用数据目录中的 `bookmarks.json` 路径（纯运行时 `current_platform()` 解析，零平台 `#[cfg]`）
+fn resolve_host_real_bookmarks_path() -> PathBuf {
+    const APP_ID: &str = "dev.turret.app";
+    let opt = match current_platform() {
+        PlatformTarget::MacOs => std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(APP_ID)
+                .join("bookmarks.json")
+        }),
+        PlatformTarget::Windows => std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+            })
+            .map(|base| base.join(APP_ID).join("bookmarks.json")),
+        PlatformTarget::Linux => std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .map(|base| base.join(APP_ID).join("bookmarks.json")),
+    };
+    opt.expect("must resolve host application data directory path for bookmarks.json sentinel")
+}
+
+fn read_bookmarks_sentinel_state(path: &Path) -> (bool, Option<Vec<u8>>) {
+    match fs::read(path) {
+        Ok(bytes) => (true, Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Err(err) => panic!(
+            "failed reading host real bookmarks.json sentinel at '{}': {err}",
+            path.display()
+        ),
+    }
+}
+
+/// P0-06 宿主真实 `bookmarks.json` 存在性与字节内容哨兵（测试前后精确比对，杜绝污染用户目录）
+struct HostBookmarksSentinel {
+    path: PathBuf,
+    existed_before: bool,
+    bytes_before: Option<Vec<u8>>,
+}
+
+impl HostBookmarksSentinel {
+    fn capture() -> Self {
+        let path = resolve_host_real_bookmarks_path();
+        let (existed_before, bytes_before) = read_bookmarks_sentinel_state(&path);
+        Self {
+            path,
+            existed_before,
+            bytes_before,
+        }
+    }
+
+    fn assert_unchanged(&self) {
+        let (existed_after, bytes_after) = read_bookmarks_sentinel_state(&self.path);
+        assert_eq!(
+            existed_after,
+            self.existed_before,
+            "P0-06 violation: host real bookmarks.json existence changed at '{}'",
+            self.path.display()
+        );
+        assert_eq!(
+            bytes_after,
+            self.bytes_before,
+            "P0-06 violation: host real bookmarks.json byte contents changed at '{}'",
+            self.path.display()
+        );
+    }
+}
 
 /// 构造单线程 Tokio 运行时（项目 Cargo.toml 未启用 tokio `macros` feature）
 fn build_current_thread_rt() -> tokio::runtime::Runtime {
@@ -585,111 +661,330 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
 
 #[test]
 fn wave_11p_stub_commands_and_repo_close_contract() {
+    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11p-stub-appdata");
+    let isolated_data_dir = app_data_guard.path().join("app-data");
+
     let rt = build_current_thread_rt();
     rt.block_on(async {
+        let state = AppState::with_data_dir(&isolated_data_dir);
+
         // 1. `repo_close`：空 ID 返回 InvalidInput，未打开仓库 ID 幂等返回 Ok(false)
-        let empty_err = commands::repo_close(String::new())
+        let empty_err = commands::repo_close_in_state(&state, String::new())
             .await
             .expect_err("empty repoId must fail with InvalidInput");
         assert_eq!(empty_err.code, AppErrorCode::InvalidInput);
 
-        let blank_err = commands::repo_close("   ".to_string())
+        let blank_err = commands::repo_close_in_state(&state, "   ".to_string())
             .await
             .expect_err("blank repoId must fail with InvalidInput");
         assert_eq!(blank_err.code, AppErrorCode::InvalidInput);
 
-        let closed_missing = commands::repo_close("wave-11p-nonexistent-repo-id".to_string())
-            .await
-            .expect("closing an unopened repoId must succeed with false");
+        let closed_missing =
+            commands::repo_close_in_state(&state, "wave-11p-nonexistent-repo-id".to_string())
+                .await
+                .expect("closing an unopened repoId must succeed with false");
         assert!(!closed_missing);
 
-        // 2. 其余 21 个 M1.1 桩命令在合法参数下全部返回 `AppErrorCode::NotImplemented`
-        let err_bookmarks_list = commands::bookmarks_list()
+        // 2. 已接入波次 11A 的 10 个命令：全部在隔离 AppState 上校验真实行为、必填成功字段与精确错误类别（P0-06 / P2-03 / P2-07）
+        let bookmarks_snapshot = commands::bookmarks_list_in_state(&state)
             .await
-            .expect_err("bookmarks_list stub must return NotImplemented");
-        assert_eq!(err_bookmarks_list.code, AppErrorCode::NotImplemented);
+            .expect("11A bookmarks_list_in_state must succeed");
+        assert!(bookmarks_snapshot.schema_version >= 1);
 
-        let err_bookmarks_mutate =
-            commands::bookmarks_mutate(BookmarkMutationRequest::RemoveBookmark {
-                bookmark_id: "bm-1".to_string(),
-            })
-            .await
-            .expect_err("bookmarks_mutate stub must return NotImplemented");
-        assert_eq!(err_bookmarks_mutate.code, AppErrorCode::NotImplemented);
-
-        let err_window_focus = commands::window_focus_or_open_repo(WindowFocusRequest {
-            path: "/tmp/wave-11p-repo".to_string(),
-            preferred_window_label: None,
-            request_id: "req-focus-11p".to_string(),
-        })
+        let folder_name = format!("wave-11p-folder-{}", std::process::id());
+        let after_create_folder = commands::bookmarks_mutate_in_state(
+            &state,
+            BookmarkMutationRequest::CreateFolder {
+                name: folder_name.clone(),
+                parent_id: None,
+            },
+        )
         .await
-        .expect_err("window_focus_or_open_repo stub must return NotImplemented");
-        assert_eq!(err_window_focus.code, AppErrorCode::NotImplemented);
-
-        let err_list_refs = commands::repo_list_refs(ListRefsRequest {
-            repo_id: "repo-11p".to_string(),
-        })
+        .expect("11A bookmarks_mutate_in_state CreateFolder must succeed");
+        let created_folder_id = after_create_folder
+            .folders
+            .iter()
+            .find(|folder| folder.name == folder_name)
+            .map(|folder| folder.id.clone())
+            .expect("created folder must exist in bookmark snapshot");
+        let after_remove_folder = commands::bookmarks_mutate_in_state(
+            &state,
+            BookmarkMutationRequest::RemoveFolder {
+                folder_id: created_folder_id.clone(),
+            },
+        )
         .await
-        .expect_err("repo_list_refs stub must return NotImplemented");
-        assert_eq!(err_list_refs.code, AppErrorCode::NotImplemented);
+        .expect("11A bookmarks_mutate_in_state RemoveFolder must succeed");
+        assert!(!after_remove_folder
+            .folders
+            .iter()
+            .any(|folder| folder.id == created_folder_id));
 
-        let err_list_history = commands::repo_list_history(CommitHistoryRequest {
-            repo_id: "repo-11p".to_string(),
-            ref_name: Some("refs/heads/main".to_string()),
-            cursor: None,
-            limit: 50,
-            request_id: "req-history-11p".to_string(),
-        })
+        let err_bad_bookmark = commands::bookmarks_mutate_in_state(
+            &state,
+            BookmarkMutationRequest::AddBookmark {
+                name: "   ".to_string(),
+                worktree_path: "   ".to_string(),
+                folder_id: None,
+            },
+        )
         .await
-        .expect_err("repo_list_history stub must return NotImplemented");
-        assert_eq!(err_list_history.code, AppErrorCode::NotImplemented);
+        .expect_err("blank AddBookmark must fail with InvalidInput");
+        assert_eq!(err_bad_bookmark.code, AppErrorCode::InvalidInput);
 
-        let err_commit_detail = commands::repo_get_commit_detail(CommitDetailRequest {
-            repo_id: "repo-11p".to_string(),
-            commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-            parent_oid: None,
-            request_id: "req-detail-11p".to_string(),
-        })
+        let focus_fixture = DualCloneFixture::new("11p-focus-cmd");
+        let missing_focus_err = commands::window_focus_or_open_repo_in_state(
+            &state,
+            WindowFocusRequest {
+                path: focus_fixture
+                    .work_root()
+                    .join("definitely-missing-repo-11p")
+                    .to_string_lossy()
+                    .into_owned(),
+                preferred_window_label: None,
+                request_id: "req-focus-missing-11p".to_string(),
+            },
+            None,
+        )
         .await
-        .expect_err("repo_get_commit_detail stub must return NotImplemented");
-        assert_eq!(err_commit_detail.code, AppErrorCode::NotImplemented);
+        .expect_err("nonexistent repo path must fail with InvalidInput");
+        assert_eq!(missing_focus_err.code, AppErrorCode::InvalidInput);
 
-        let err_amend_baseline = commands::repo_get_amend_baseline(AmendBaselineRequest {
-            repo_id: "repo-11p".to_string(),
-        })
+        let opened_focus = commands::window_focus_or_open_repo_in_state(
+            &state,
+            WindowFocusRequest {
+                path: focus_fixture.clone_a_path().to_string_lossy().into_owned(),
+                preferred_window_label: Some("win-11p-focus".to_string()),
+                request_id: "req-focus-open-11p".to_string(),
+            },
+            None,
+        )
         .await
-        .expect_err("repo_get_amend_baseline stub must return NotImplemented");
-        assert_eq!(err_amend_baseline.code, AppErrorCode::NotImplemented);
+        .expect("11A window_focus_or_open_repo_in_state on valid repo must succeed");
+        assert_eq!(opened_focus.outcome, WindowFocusOutcome::OpenedNew);
+        assert_eq!(opened_focus.window_label, "win-11p-focus");
+        assert!(opened_focus.snapshot.is_some());
 
-        let err_repo_init = commands::repo_init(InitRepoRequest {
-            target_path: "/tmp/wave-11p-init".to_string(),
-            default_branch: Some("main".to_string()),
-            operation_id: "op-init-11p".to_string(),
-        })
+        let refocused = commands::window_focus_or_open_repo_in_state(
+            &state,
+            WindowFocusRequest {
+                path: focus_fixture
+                    .clone_a_path()
+                    .join(".git")
+                    .to_string_lossy()
+                    .into_owned(),
+                preferred_window_label: None,
+                request_id: "req-focus-again-11p".to_string(),
+            },
+            None,
+        )
         .await
-        .expect_err("repo_init stub must return NotImplemented");
-        assert_eq!(err_repo_init.code, AppErrorCode::NotImplemented);
+        .expect("11A window_focus_or_open_repo_in_state alias must focus existing");
+        assert_eq!(refocused.outcome, WindowFocusOutcome::FocusedExisting);
+        assert_eq!(refocused.window_label, opened_focus.window_label);
+        assert_eq!(refocused.repo_id, opened_focus.repo_id);
 
-        let err_repo_clone = commands::repo_clone(
+        // 11A.2 四个读命令：在已打开仓返回真实结果，在未注册仓返回 InvalidInput（非 NotImplemented）
+        let refs_snap = commands::repo_list_refs_in_state(
+            &state,
+            ListRefsRequest {
+                repo_id: opened_focus.repo_id.clone(),
+            },
+        )
+        .await
+        .expect("11A repo_list_refs_in_state on open repo must succeed");
+        assert_eq!(refs_snap.repo_id, opened_focus.repo_id);
+        assert!(!refs_snap.local_branches.is_empty());
+
+        let err_list_refs = commands::repo_list_refs_in_state(
+            &state,
+            ListRefsRequest {
+                repo_id: "repo-11p-unregistered".to_string(),
+            },
+        )
+        .await
+        .expect_err("repo_list_refs_in_state on unregistered repo must fail with InvalidInput");
+        assert_eq!(err_list_refs.code, AppErrorCode::InvalidInput);
+
+        let history_page = commands::repo_list_history_in_state(
+            &state,
+            CommitHistoryRequest {
+                repo_id: opened_focus.repo_id.clone(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: None,
+                limit: 10,
+                request_id: "req-history-open-11p".to_string(),
+            },
+        )
+        .await
+        .expect("11A repo_list_history_in_state on open repo must succeed");
+        assert!(!history_page.entries.is_empty());
+        let head_oid = history_page.entries[0].oid.clone();
+
+        let err_list_history = commands::repo_list_history_in_state(
+            &state,
+            CommitHistoryRequest {
+                repo_id: "repo-11p-unregistered".to_string(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: None,
+                limit: 50,
+                request_id: "req-history-11p".to_string(),
+            },
+        )
+        .await
+        .expect_err("repo_list_history_in_state on unregistered repo must fail with InvalidInput");
+        assert_eq!(err_list_history.code, AppErrorCode::InvalidInput);
+
+        let detail = commands::repo_get_commit_detail_in_state(
+            &state,
+            CommitDetailRequest {
+                repo_id: opened_focus.repo_id.clone(),
+                commit_oid: head_oid.clone(),
+                parent_oid: None,
+                request_id: "req-detail-open-11p".to_string(),
+            },
+        )
+        .await
+        .expect("11A repo_get_commit_detail_in_state on open repo must succeed");
+        assert_eq!(detail.commit_oid, head_oid);
+        assert!(!detail.files.is_empty());
+
+        let err_commit_detail = commands::repo_get_commit_detail_in_state(
+            &state,
+            CommitDetailRequest {
+                repo_id: "repo-11p-unregistered".to_string(),
+                commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                parent_oid: None,
+                request_id: "req-detail-11p".to_string(),
+            },
+        )
+        .await
+        .expect_err(
+            "repo_get_commit_detail_in_state on unregistered repo must fail with InvalidInput",
+        );
+        assert_eq!(err_commit_detail.code, AppErrorCode::InvalidInput);
+
+        let amend_base = commands::repo_get_amend_baseline_in_state(
+            &state,
+            AmendBaselineRequest {
+                repo_id: opened_focus.repo_id.clone(),
+            },
+        )
+        .await
+        .expect("11A repo_get_amend_baseline_in_state on open repo must succeed");
+        assert_eq!(amend_base.head_oid, head_oid);
+
+        let err_amend_baseline = commands::repo_get_amend_baseline_in_state(
+            &state,
+            AmendBaselineRequest {
+                repo_id: "repo-11p-unregistered".to_string(),
+            },
+        )
+        .await
+        .expect_err(
+            "repo_get_amend_baseline_in_state on unregistered repo must fail with InvalidInput",
+        );
+        assert_eq!(err_amend_baseline.code, AppErrorCode::InvalidInput);
+
+        assert!(
+            commands::repo_close_in_state(&state, opened_focus.repo_id.clone())
+                .await
+                .expect("close opened focus fixture repo")
+        );
+        assert!(state
+            .repo_manager
+            .get_handle(&opened_focus.repo_id)
+            .is_err());
+
+        // 11A.3 三个命令：repo_init / repo_clone / repo_clone_cancel 真实执行、必填成功字段与严格清理校验
+        let init_tmp = ExclusiveTempDir::new_or_panic("turret-11p-init-clone");
+        let init_target = init_tmp.path().join("init-repo");
+        let init_res = commands::repo_init_in_state(
+            &state,
+            InitRepoRequest {
+                target_path: init_target.to_string_lossy().into_owned(),
+                default_branch: Some("main".to_string()),
+                operation_id: "op-init-11p".to_string(),
+            },
+        )
+        .await
+        .expect("11A repo_init_in_state must succeed");
+        assert_eq!(init_res.default_branch, "main");
+        assert!(init_target.join(".git").exists());
+        assert!(state.repo_manager.get_handle(&init_res.repo_id).is_ok());
+        assert!(
+            commands::repo_close_in_state(&state, init_res.repo_id.clone())
+                .await
+                .expect("close initialized repo")
+        );
+        assert!(state.repo_manager.get_handle(&init_res.repo_id).is_err());
+
+        let err_init_blank = commands::repo_init_in_state(
+            &state,
+            InitRepoRequest {
+                target_path: "   ".to_string(),
+                default_branch: None,
+                operation_id: "op-init-blank-11p".to_string(),
+            },
+        )
+        .await
+        .expect_err("blank repo_init target_path must fail with InvalidInput");
+        assert_eq!(err_init_blank.code, AppErrorCode::InvalidInput);
+
+        let clone_target = init_tmp.path().join("cloned-repo");
+        let clone_res = commands::repo_clone_in_state(
+            &state,
             CloneRepoRequest {
-                remote_url: "https://example.com/turret/demo.git".to_string(),
-                target_path: "/tmp/wave-11p-clone".to_string(),
+                remote_url: focus_fixture.remote().file_url(),
+                target_path: clone_target.to_string_lossy().into_owned(),
                 branch: Some("main".to_string()),
-                auth_mode: SyncAuthMode::ForegroundInteractive,
+                auth_mode: SyncAuthMode::NonInteractive,
                 operation_id: "op-clone-11p".to_string(),
             },
             tauri::ipc::Channel::new(|_| Ok(())),
         )
         .await
-        .expect_err("repo_clone stub must return NotImplemented");
-        assert_eq!(err_repo_clone.code, AppErrorCode::NotImplemented);
+        .expect("11A repo_clone_in_state from local bare remote must succeed");
+        assert_eq!(clone_res.operation_id, "op-clone-11p");
+        assert_eq!(clone_res.terminal_kind, CloneTerminalKind::Completed);
+        assert_eq!(clone_res.cleanup_status, CloneCleanupStatus::NotNeeded);
+        assert!(clone_res.retained_temp_path.is_none());
+        let cloned_repo_id = clone_res
+            .repo_id
+            .clone()
+            .expect("completed repo_clone must return non-empty repo_id");
+        assert!(clone_res.worktree_path.is_some());
+        assert!(clone_target.join(".git").is_dir());
+        assert!(state.repo_manager.get_handle(&cloned_repo_id).is_ok());
+        assert!(
+            commands::repo_close_in_state(&state, cloned_repo_id.clone())
+                .await
+                .expect("close cloned repo")
+        );
+        assert!(state.repo_manager.get_handle(&cloned_repo_id).is_err());
 
-        let err_repo_clone_cancel = commands::repo_clone_cancel(CloneCancelRequest {
-            operation_id: "op-clone-11p".to_string(),
+        let err_cancel_blank = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: "   ".to_string(),
         })
         .await
-        .expect_err("repo_clone_cancel stub must return NotImplemented");
-        assert_eq!(err_repo_clone_cancel.code, AppErrorCode::NotImplemented);
+        .expect_err("blank repo_clone_cancel operation_id must fail with InvalidInput");
+        assert_eq!(err_cancel_blank.code, AppErrorCode::InvalidInput);
+
+        let unknown_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: "op-clone-11p-unknown".to_string(),
+        })
+        .await
+        .expect(
+            "unknown operation_id repo_clone_cancel must return structured idempotent response",
+        );
+        assert_eq!(unknown_cancel.operation_id, "op-clone-11p-unknown");
+        assert!(!unknown_cancel.accepted);
+        assert!(unknown_cancel.already_terminal);
+        assert_eq!(unknown_cancel.cleanup_status, CloneCleanupStatus::NotNeeded);
+        assert!(unknown_cancel.retained_temp_path.is_none());
+
+        // 3. 其余 11 个 11B.4 / 11C.1 / 11D.3 桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
 
         let err_repo_fetch = commands::repo_fetch(
             FetchRequest {
@@ -825,10 +1120,13 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
         .expect_err("repo_set_identity stub must return NotImplemented");
         assert_eq!(err_set_identity.code, AppErrorCode::NotImplemented);
     });
+
+    host_sentinel.assert_unchanged();
 }
 
 #[test]
 fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
+    let host_sentinel = HostBookmarksSentinel::capture();
     let golden_raw = fs::read_to_string(contracts_fixture_path("m11-golden.json"))
         .expect("read m11-golden.json");
     let golden: Value = serde_json::from_str(&golden_raw).expect("parse m11-golden.json");
@@ -1266,24 +1564,89 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
                 );
             }
 
-            // 携带有效字符串或非空对象通道标识时通过 onEvent 校验并落入 NotImplemented 桩
-            let ok_str_err = dispatch_ipc_smoke(
-                cmd_name,
-                json!({ "request": req_val, "onEvent": "ch-smoke-valid" }),
-                None,
-            )
-            .await
-            .expect_err("valid onEvent string should reach stub NotImplemented");
-            assert_eq!(ok_str_err.code, AppErrorCode::NotImplemented);
+            // 仍为 11B.4 桩的 sync 命令携带有效字符串或非空对象通道标识时通过 onEvent 校验并落入 NotImplemented 桩
+            if *cmd_name != "repo_clone" {
+                let ok_str_err = dispatch_ipc_smoke(
+                    cmd_name,
+                    json!({ "request": req_val, "onEvent": "ch-smoke-valid" }),
+                    None,
+                )
+                .await
+                .expect_err("valid onEvent string should reach stub NotImplemented");
+                assert_eq!(ok_str_err.code, AppErrorCode::NotImplemented);
 
-            let ok_obj_err = dispatch_ipc_smoke(
-                cmd_name,
-                json!({ "request": req_val, "onEvent": { "channelId": "ch-smoke-obj" } }),
-                None,
+                let ok_obj_err = dispatch_ipc_smoke(
+                    cmd_name,
+                    json!({ "request": req_val, "onEvent": { "channelId": "ch-smoke-obj" } }),
+                    None,
+                )
+                .await
+                .expect_err("valid onEvent object should reach stub NotImplemented");
+                assert_eq!(ok_obj_err.code, AppErrorCode::NotImplemented);
+            }
+        }
+
+        // 5c-2. 已实现 11A.3 的 repo_clone 在合法字符串/对象 onEvent 与本地裸远端下经隔离 dispatch_ipc_smoke 成功交付并严格验证必填字段与关仓回收
+        let smoke_clone_dual = DualCloneFixture::new("11p-smoke-clone");
+        let smoke_clone_tmp = ExclusiveTempDir::new_or_panic("turret-11p-smoke-clone-out");
+        let smoke_data_dir = smoke_clone_tmp.path().join("smoke-app-data");
+        for (idx, ok_on_event) in [
+            json!("ch-smoke-valid"),
+            json!({ "channelId": "ch-smoke-obj" }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dest_dir = smoke_clone_tmp.path().join(format!("dest-{idx}"));
+            let ok_clone_val = dispatch_ipc_smoke(
+                "repo_clone",
+                json!({
+                    "request": {
+                        "remoteUrl": smoke_clone_dual.remote().file_url(),
+                        "targetPath": dest_dir.to_string_lossy(),
+                        "branch": "main",
+                        "authMode": "nonInteractive",
+                        "operationId": format!("op-11p-smoke-clone-{idx}")
+                    },
+                    "onEvent": ok_on_event
+                }),
+                Some(smoke_data_dir.clone()),
             )
             .await
-            .expect_err("valid onEvent object should reach stub NotImplemented");
-            assert_eq!(ok_obj_err.code, AppErrorCode::NotImplemented);
+            .expect("valid onEvent repo_clone via isolated dispatch_ipc_smoke must succeed");
+            assert_eq!(ok_clone_val["terminalKind"], json!("completed"));
+            assert_eq!(ok_clone_val["cleanupStatus"], json!("NotNeeded"));
+            assert!(ok_clone_val["retainedTempPath"].is_null());
+            let cloned_repo_id = ok_clone_val["repoId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .expect("completed smoke repo_clone must return non-empty repoId")
+                .to_string();
+            assert!(
+                ok_clone_val["worktreePath"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "completed smoke repo_clone must return worktreePath"
+            );
+            assert!(dest_dir.join(".git").is_dir());
+
+            let closed = dispatch_ipc_smoke(
+                "repo_close",
+                json!({ "repoId": cloned_repo_id }),
+                Some(smoke_data_dir.clone()),
+            )
+            .await
+            .expect("close cloned repo in same isolated smoke AppState");
+            assert_eq!(closed, json!(true));
+
+            let closed_again = dispatch_ipc_smoke(
+                "repo_close",
+                json!({ "repoId": cloned_repo_id }),
+                Some(smoke_data_dir.clone()),
+            )
+            .await
+            .expect("idempotent second repo_close in isolated smoke AppState");
+            assert_eq!(closed_again, json!(false));
         }
 
         // 5d. `dispatch_ipc_smoke("repo_get_diff")` 拒收缺失 commitOid 的 Commit 基准 Diff 请求
@@ -1295,7 +1658,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         let diff_err = dispatch_ipc_smoke(
             "repo_get_diff",
             json!({ "request": missing_commit_diff }),
-            None,
+            Some(smoke_data_dir.clone()),
         )
         .await
         .expect_err("repo_get_diff with Commit basis and missing commitOid must fail");
@@ -1305,12 +1668,325 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         let id_err = dispatch_ipc_smoke(
             "repo_set_identity",
             json!({ "request": bad_identity_req }),
-            None,
+            Some(smoke_data_dir.clone()),
         )
         .await
         .expect_err("repo_set_identity with userSigningKey must fail deserialization");
         assert_eq!(id_err.code, AppErrorCode::SerializationError);
+
+        // 5f. P0-06 + P2-03：同一隔离 app_data_dir 复用的 10 个 11A 命令全量正反向 smoke 校验
+        let smoke_11a_dir = smoke_clone_tmp.path().join("smoke-11a-all-10");
+
+        // (1) bookmarks_list + (2) bookmarks_mutate 正反向
+        let bm_init = dispatch_ipc_smoke("bookmarks_list", json!({}), Some(smoke_11a_dir.clone()))
+            .await
+            .expect("smoke bookmarks_list initial");
+        assert!(bm_init["schemaVersion"].as_u64().is_some_and(|v| v >= 1));
+
+        let bm_bad = dispatch_ipc_smoke(
+            "bookmarks_mutate",
+            json!({
+                "request": {
+                    "kind": "addBookmark",
+                    "name": "   ",
+                    "worktreePath": "   ",
+                    "folderId": null
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect_err("smoke bookmarks_mutate blank addBookmark must fail");
+        assert_eq!(bm_bad.code, AppErrorCode::InvalidInput);
+
+        let bm_created = dispatch_ipc_smoke(
+            "bookmarks_mutate",
+            json!({
+                "request": {
+                    "kind": "createFolder",
+                    "name": "Smoke Folder",
+                    "parentId": null
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke bookmarks_mutate createFolder");
+        let smoke_folder_id = bm_created["folders"][0]["id"]
+            .as_str()
+            .expect("created smoke folder id")
+            .to_string();
+        let bm_removed = dispatch_ipc_smoke(
+            "bookmarks_mutate",
+            json!({
+                "request": {
+                    "kind": "removeFolder",
+                    "folderId": smoke_folder_id
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke bookmarks_mutate removeFolder");
+        assert_eq!(bm_removed["folders"], json!([]));
+
+        // (3) window_focus_or_open_repo 正反向 + 同一隔离 AppState 下 bookmarks_list 可见最近记录
+        let focus_bad = dispatch_ipc_smoke(
+            "window_focus_or_open_repo",
+            json!({
+                "request": {
+                    "path": smoke_clone_tmp.path().join("no-such-repo").to_string_lossy(),
+                    "preferredWindowLabel": null,
+                    "requestId": "req-smoke-focus-bad"
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect_err("smoke window_focus_or_open_repo missing path must fail");
+        assert_eq!(focus_bad.code, AppErrorCode::InvalidInput);
+
+        let focus_ok = dispatch_ipc_smoke(
+            "window_focus_or_open_repo",
+            json!({
+                "request": {
+                    "path": smoke_clone_dual.clone_a_path().to_string_lossy(),
+                    "preferredWindowLabel": "win-smoke-11a",
+                    "requestId": "req-smoke-focus-ok"
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke window_focus_or_open_repo open valid repo");
+        assert_eq!(focus_ok["outcome"], json!("OpenedNew"));
+        assert_eq!(focus_ok["windowLabel"], json!("win-smoke-11a"));
+        assert!(focus_ok["snapshot"].is_object());
+        let smoke_repo_id = focus_ok["repoId"]
+            .as_str()
+            .expect("smoke focus repoId")
+            .to_string();
+
+        let bm_after_open =
+            dispatch_ipc_smoke("bookmarks_list", json!({}), Some(smoke_11a_dir.clone()))
+                .await
+                .expect("smoke bookmarks_list sees recents from same isolated AppState");
+        assert!(
+            bm_after_open["recents"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "same isolated smoke AppState must reflect recent repo written by window_focus_or_open_repo"
+        );
+
+        // (4) repo_list_refs 正反向
+        let refs_ok = dispatch_ipc_smoke(
+            "repo_list_refs",
+            json!({ "request": { "repoId": smoke_repo_id } }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_list_refs positive");
+        assert_eq!(refs_ok["repoId"], json!(smoke_repo_id));
+        assert!(refs_ok["localBranches"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()));
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_list_refs",
+                json!({ "request": { "repoId": "smoke-unregistered" } }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_list_refs unregistered must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // (5) repo_list_history 正反向
+        let history_ok = dispatch_ipc_smoke(
+            "repo_list_history",
+            json!({
+                "request": {
+                    "repoId": smoke_repo_id,
+                    "refName": "refs/heads/main",
+                    "cursor": null,
+                    "limit": 5,
+                    "requestId": "req-smoke-hist-ok"
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_list_history positive");
+        let smoke_head_oid = history_ok["entries"][0]["oid"]
+            .as_str()
+            .expect("smoke history head oid")
+            .to_string();
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_list_history",
+                json!({
+                    "request": {
+                        "repoId": smoke_repo_id,
+                        "refName": null,
+                        "cursor": null,
+                        "limit": 0,
+                        "requestId": "req-smoke-hist-bad"
+                    }
+                }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_list_history limit=0 must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // (6) repo_get_commit_detail 正反向
+        let detail_ok = dispatch_ipc_smoke(
+            "repo_get_commit_detail",
+            json!({
+                "request": {
+                    "repoId": smoke_repo_id,
+                    "commitOid": smoke_head_oid,
+                    "parentOid": null,
+                    "requestId": "req-smoke-detail-ok"
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_get_commit_detail positive");
+        assert_eq!(detail_ok["commitOid"], json!(smoke_head_oid));
+        assert!(detail_ok["files"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()));
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_get_commit_detail",
+                json!({
+                    "request": {
+                        "repoId": "smoke-unregistered",
+                        "commitOid": smoke_head_oid,
+                        "parentOid": null,
+                        "requestId": "req-smoke-detail-bad"
+                    }
+                }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_get_commit_detail unregistered must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // (7) repo_get_amend_baseline 正反向
+        let amend_ok = dispatch_ipc_smoke(
+            "repo_get_amend_baseline",
+            json!({ "request": { "repoId": smoke_repo_id } }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_get_amend_baseline positive");
+        assert_eq!(amend_ok["headOid"], json!(smoke_head_oid));
+        assert_eq!(amend_ok["isPushedToUpstream"], json!(true));
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_get_amend_baseline",
+                json!({ "request": { "repoId": "smoke-unregistered" } }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_get_amend_baseline unregistered must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // (8) repo_init 正反向
+        let smoke_init_dir = smoke_clone_tmp.path().join("smoke-init-repo");
+        let init_ok = dispatch_ipc_smoke(
+            "repo_init",
+            json!({
+                "request": {
+                    "targetPath": smoke_init_dir.to_string_lossy(),
+                    "defaultBranch": "main",
+                    "operationId": "op-smoke-init-ok"
+                }
+            }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_init positive");
+        assert_eq!(init_ok["defaultBranch"], json!("main"));
+        let smoke_init_repo_id = init_ok["repoId"]
+            .as_str()
+            .expect("smoke init repoId")
+            .to_string();
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_close",
+                json!({ "repoId": smoke_init_repo_id }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect("close smoke init repo"),
+            json!(true)
+        );
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_init",
+                json!({
+                    "request": {
+                        "targetPath": "   ",
+                        "defaultBranch": null,
+                        "operationId": "op-smoke-init-bad"
+                    }
+                }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_init blank path must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // (9) repo_clone_cancel 正反向（repo_clone 正反向已在 5c / 5c-2 完整覆盖）
+        let cancel_ok = dispatch_ipc_smoke(
+            "repo_clone_cancel",
+            json!({ "request": { "operationId": "op-smoke-cancel-unknown" } }),
+            Some(smoke_11a_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_clone_cancel idempotent unknown");
+        assert_eq!(cancel_ok["accepted"], json!(false));
+        assert_eq!(cancel_ok["alreadyTerminal"], json!(true));
+        assert_eq!(cancel_ok["cleanupStatus"], json!("NotNeeded"));
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_clone_cancel",
+                json!({ "request": { "operationId": "   " } }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect_err("smoke repo_clone_cancel blank operationId must fail")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // 关闭在 smoke_11a_dir 中打开的仓库
+        assert_eq!(
+            dispatch_ipc_smoke(
+                "repo_close",
+                json!({ "repoId": smoke_repo_id }),
+                Some(smoke_11a_dir.clone()),
+            )
+            .await
+            .expect("close smoke_11a_dir repo"),
+            json!(true)
+        );
     });
+
+    host_sentinel.assert_unchanged();
 }
 
 #[test]
