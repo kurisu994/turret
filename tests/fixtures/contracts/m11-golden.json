@@ -1,0 +1,1107 @@
+{
+  "version": "v11P-1",
+  "bookmarkStore": {
+    "schemaVersion": 1,
+    "folders": [
+      {
+        "id": "folder-work",
+        "name": "Work",
+        "parentId": null,
+        "sortOrder": 0
+      },
+      {
+        "id": "folder-oss",
+        "name": "Open Source",
+        "parentId": "folder-work",
+        "sortOrder": 1
+      }
+    ],
+    "bookmarks": [
+      {
+        "id": "bm-1",
+        "name": "Turret",
+        "worktreePath": "/Users/dev/turret",
+        "canonicalGitDirPath": "/Users/dev/turret/.git",
+        "folderId": "folder-work",
+        "sortOrder": 0,
+        "addedAtMs": 1730000000000,
+        "summary": {
+          "repoId": "repo-1",
+          "headRef": "refs/heads/main",
+          "ahead": 2,
+          "behind": 1,
+          "diverged": true,
+          "dirty": false,
+          "lastFetchTimestampMs": 1730000100000
+        }
+      },
+      {
+        "id": "bm-2",
+        "name": "Sandbox",
+        "worktreePath": "/Users/dev/sandbox",
+        "canonicalGitDirPath": "/Users/dev/sandbox/.git",
+        "folderId": null,
+        "sortOrder": 1,
+        "addedAtMs": 1730000050000,
+        "summary": null
+      }
+    ],
+    "recents": [
+      {
+        "worktreePath": "/Users/dev/turret",
+        "canonicalGitDirPath": "/Users/dev/turret/.git",
+        "displayName": "turret",
+        "lastOpenedAtMs": 1730000200000
+      }
+    ]
+  },
+  "bookmarkMutations": [
+    {
+      "kind": "addBookmark",
+      "name": "Turret",
+      "worktreePath": "/Users/dev/turret",
+      "folderId": "folder-work"
+    },
+    {
+      "kind": "updateBookmark",
+      "bookmarkId": "bm-1",
+      "name": "Turret Main",
+      "folderId": null
+    },
+    {
+      "kind": "removeBookmark",
+      "bookmarkId": "bm-2"
+    },
+    {
+      "kind": "createFolder",
+      "name": "Open Source",
+      "parentId": "folder-work"
+    },
+    {
+      "kind": "renameFolder",
+      "folderId": "folder-work",
+      "name": "Work Repos"
+    },
+    {
+      "kind": "removeFolder",
+      "folderId": "folder-oss"
+    },
+    {
+      "kind": "reorder",
+      "folderIds": ["folder-work", "folder-oss"],
+      "bookmarkIds": ["bm-1", "bm-2"]
+    }
+  ],
+  "windowFocusRequest": {
+    "path": "/Users/dev/turret",
+    "preferredWindowLabel": "repo-window-1",
+    "requestId": "focus-req-1"
+  },
+  "windowFocusResponses": [
+    {
+      "outcome": "OpenedNew",
+      "windowLabel": "repo-window-1",
+      "repoId": "repo-1",
+      "canonicalWorktreePath": "/Users/dev/turret",
+      "canonicalGitDirPath": "/Users/dev/turret/.git",
+      "snapshot": {
+        "repoId": "repo-1",
+        "worktreePath": "/Users/dev/turret",
+        "gitDirPath": "/Users/dev/turret/.git",
+        "stateVersion": 7,
+        "indexVersion": 3,
+        "headKind": "Normal",
+        "headBranch": "main",
+        "headOid": "0123456789abcdef0123456789abcdef01234567",
+        "operationKind": "None",
+        "operationStep": null,
+        "operationTotal": null,
+        "conflictCount": 0,
+        "conflictedPaths": [],
+        "files": [
+          {
+            "repoPath": "README.md",
+            "displayPath": "README.md",
+            "indexStatus": "Modified",
+            "worktreeStatus": "Unmodified",
+            "oldPath": null,
+            "isConflicted": false
+          }
+        ],
+        "allowedActions": {
+          "hasStagedChanges": true,
+          "canCommit": true,
+          "canStage": true,
+          "canUnstage": true,
+          "canContinueOperation": false,
+          "canSkipOperation": false,
+          "canAbortOperation": false,
+          "canCreateBranchAtHead": true
+        }
+      }
+    },
+    {
+      "outcome": "FocusedExisting",
+      "windowLabel": "repo-window-1",
+      "repoId": "repo-1",
+      "canonicalWorktreePath": "/Users/dev/turret",
+      "canonicalGitDirPath": "/Users/dev/turret/.git",
+      "snapshot": {
+        "repoId": "repo-1",
+        "worktreePath": "/Users/dev/turret",
+        "gitDirPath": "/Users/dev/turret/.git",
+        "stateVersion": 7,
+        "indexVersion": 3,
+        "headKind": "Normal",
+        "headBranch": "main",
+        "headOid": "0123456789abcdef0123456789abcdef01234567",
+        "operationKind": "None",
+        "operationStep": null,
+        "operationTotal": null,
+        "conflictCount": 0,
+        "conflictedPaths": [],
+        "files": [],
+        "allowedActions": {
+          "hasStagedChanges": false,
+          "canCommit": false,
+          "canStage": false,
+          "canUnstage": false,
+          "canContinueOperation": false,
+          "canSkipOperation": false,
+          "canAbortOperation": false,
+          "canCreateBranchAtHead": true
+        }
+      }
+    },
+    {
+      "outcome": "ReservedConcurrent",
+      "windowLabel": "repo-window-1",
+      "repoId": "repo-1",
+      "canonicalWorktreePath": "/Users/dev/turret",
+      "canonicalGitDirPath": "/Users/dev/turret/.git",
+      "snapshot": null
+    }
+  ],
+  "initRepoRequest": {
+    "targetPath": "/Users/dev/new-project",
+    "defaultBranch": "main",
+    "operationId": "op-init-1"
+  },
+  "initRepoResponse": {
+    "repoId": "repo-new-1",
+    "worktreePath": "/Users/dev/new-project",
+    "gitDirPath": "/Users/dev/new-project/.git",
+    "defaultBranch": "main",
+    "snapshot": {
+      "repoId": "repo-new-1",
+      "worktreePath": "/Users/dev/new-project",
+      "gitDirPath": "/Users/dev/new-project/.git",
+      "stateVersion": 1,
+      "indexVersion": 0,
+      "headKind": "Unborn",
+      "headBranch": "main",
+      "headOid": null,
+      "operationKind": "None",
+      "operationStep": null,
+      "operationTotal": null,
+      "conflictCount": 0,
+      "conflictedPaths": [],
+      "files": [],
+      "allowedActions": {
+        "hasStagedChanges": false,
+        "canCommit": false,
+        "canStage": false,
+        "canUnstage": false,
+        "canContinueOperation": false,
+        "canSkipOperation": false,
+        "canAbortOperation": false,
+        "canCreateBranchAtHead": false
+      }
+    }
+  },
+  "cloneRequest": {
+    "remoteUrl": "https://github.com/turret-dev/turret.git",
+    "targetPath": "/Users/dev/clones/turret",
+    "branch": "main",
+    "authMode": "foregroundInteractive",
+    "operationId": "op-clone-completed"
+  },
+  "cloneFrames": [
+    {
+      "kind": "progress",
+      "operationId": "op-clone-completed",
+      "seq": 1,
+      "phase": "Preparing",
+      "percent": null,
+      "received": null,
+      "total": null,
+      "message": "Preparing clone workspace"
+    },
+    {
+      "kind": "progress",
+      "operationId": "op-clone-completed",
+      "seq": 2,
+      "phase": "Receiving",
+      "percent": 64,
+      "received": 64,
+      "total": 100,
+      "message": "Receiving objects: 64% (64/100)"
+    },
+    {
+      "kind": "completed",
+      "operationId": "op-clone-completed",
+      "seq": 3,
+      "repoId": "repo-cloned-1",
+      "worktreePath": "/Users/dev/clones/turret",
+      "canonicalGitDirPath": "/Users/dev/clones/turret/.git",
+      "stateVersion": 1
+    },
+    {
+      "kind": "progress",
+      "operationId": "op-clone-failed",
+      "seq": 1,
+      "phase": "Receiving",
+      "percent": null,
+      "received": 12,
+      "total": null,
+      "message": "Receiving objects: 12"
+    },
+    {
+      "kind": "failed",
+      "operationId": "op-clone-failed",
+      "seq": 2,
+      "error": {
+        "code": "AuthFailed",
+        "message": "Remote authentication failed during clone",
+        "retryable": true,
+        "details": { "remote": "origin" }
+      },
+      "cleanupStatus": "Cleaned",
+      "retainedTempPath": null
+    },
+    {
+      "kind": "progress",
+      "operationId": "op-clone-cancelled",
+      "seq": 1,
+      "phase": "CheckingOut",
+      "percent": 20,
+      "received": 20,
+      "total": 100,
+      "message": "Updating files: 20% (20/100)"
+    },
+    {
+      "kind": "cancelled",
+      "operationId": "op-clone-cancelled",
+      "seq": 2,
+      "cleanupStatus": "RetainedUncertain",
+      "retainedTempPath": "/tmp/turret-clone-uncertain"
+    }
+  ],
+  "cloneResponse": {
+    "operationId": "op-clone-completed",
+    "terminalKind": "completed",
+    "repoId": "repo-cloned-1",
+    "worktreePath": "/Users/dev/clones/turret",
+    "cleanupStatus": "NotNeeded",
+    "retainedTempPath": null
+  },
+  "cloneCancelRequest": {
+    "operationId": "op-clone-cancelled"
+  },
+  "cloneCancelResponse": {
+    "operationId": "op-clone-cancelled",
+    "accepted": true,
+    "alreadyTerminal": false,
+    "cleanupStatus": "RetainedUncertain",
+    "retainedTempPath": "/tmp/turret-clone-uncertain"
+  },
+  "repoIdentityRequest": {
+    "repoId": "repo-1"
+  },
+  "repoIdentitySnapshot": {
+    "repoId": "repo-1",
+    "gitDirPath": "/Users/dev/turret/.git",
+    "commonGitDirPath": "/Users/dev/turret/.git",
+    "sharesGitDir": false,
+    "configVersion": "cfg-v1-sha256:abc123",
+    "userName": {
+      "localValue": "Alice Dev",
+      "effectiveValue": "Alice Dev",
+      "origin": "Local"
+    },
+    "userEmail": {
+      "localValue": null,
+      "effectiveValue": "alice@example.com",
+      "origin": "Global"
+    },
+    "gpgSign": {
+      "localSetting": "Inherit",
+      "effectiveEnabled": true,
+      "origin": "Global"
+    }
+  },
+  "repoIdentityUpdateRequest": {
+    "repoId": "repo-1",
+    "operationId": "op-identity-1",
+    "expectedConfigVersion": "cfg-v1-sha256:abc123",
+    "expectedCommonGitDirPath": "/Users/dev/turret/.git",
+    "userName": {
+      "op": "set",
+      "value": "Alice Repo"
+    },
+    "userEmail": {
+      "op": "keep"
+    },
+    "gpgSign": {
+      "op": "clear"
+    }
+  },
+  "repoIdentityUpdateResponse": {
+    "repoId": "repo-1",
+    "operationId": "op-identity-1",
+    "allSucceeded": false,
+    "results": [
+      {
+        "field": "userName",
+        "gitConfigKey": "user.name",
+        "requestedOp": "set",
+        "succeeded": true,
+        "error": null
+      },
+      {
+        "field": "userEmail",
+        "gitConfigKey": "user.email",
+        "requestedOp": "keep",
+        "succeeded": true,
+        "error": null
+      },
+      {
+        "field": "gpgSign",
+        "gitConfigKey": "commit.gpgSign",
+        "requestedOp": "clear",
+        "succeeded": false,
+        "error": {
+          "code": "ExternalLock",
+          "message": "Unable to acquire .git/config.lock while updating commit.gpgSign",
+          "retryable": true,
+          "details": { "lockPath": "/Users/dev/turret/.git/config.lock" }
+        }
+      }
+    ],
+    "snapshot": {
+      "repoId": "repo-1",
+      "gitDirPath": "/Users/dev/turret/.git",
+      "commonGitDirPath": "/Users/dev/turret/.git",
+      "sharesGitDir": false,
+      "configVersion": "cfg-v2-sha256:def456",
+      "userName": {
+        "localValue": "Alice Repo",
+        "effectiveValue": "Alice Repo",
+        "origin": "Local"
+      },
+      "userEmail": {
+        "localValue": null,
+        "effectiveValue": "alice@example.com",
+        "origin": "Global"
+      },
+      "gpgSign": {
+        "localSetting": "Inherit",
+        "effectiveEnabled": true,
+        "origin": "Global"
+      }
+    }
+  },
+  "listRefsRequest": {
+    "repoId": "repo-1"
+  },
+  "refTreeSnapshot": {
+    "repoId": "repo-1",
+    "stateVersion": 11,
+    "headRef": "refs/heads/main",
+    "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+    "dirty": false,
+    "lastFetchTimestampMs": 1730000100000,
+    "localBranches": [
+      {
+        "fullName": "refs/heads/main",
+        "shortName": "main",
+        "kind": "LocalBranch",
+        "targetOid": "cccccccccccccccccccccccccccccccccccccccc",
+        "isHead": true,
+        "upstreamFullName": "refs/remotes/origin/main",
+        "aheadBehind": {
+          "ahead": 1,
+          "behind": 0,
+          "diverged": false
+        },
+        "remoteName": null
+      },
+      {
+        "fullName": "refs/heads/feat/m11",
+        "shortName": "feat/m11",
+        "kind": "LocalBranch",
+        "targetOid": "dddddddddddddddddddddddddddddddddddddddd",
+        "isHead": false,
+        "upstreamFullName": null,
+        "aheadBehind": null,
+        "remoteName": null
+      },
+      {
+        "fullName": "refs/heads/feature/diverged",
+        "shortName": "feature/diverged",
+        "kind": "LocalBranch",
+        "targetOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "isHead": false,
+        "upstreamFullName": "refs/remotes/origin/feature/diverged",
+        "aheadBehind": {
+          "ahead": 2,
+          "behind": 1,
+          "diverged": true
+        },
+        "remoteName": null
+      }
+    ],
+    "remoteBranches": [
+      {
+        "fullName": "refs/remotes/origin/main",
+        "shortName": "origin/main",
+        "kind": "RemoteBranch",
+        "targetOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "isHead": false,
+        "upstreamFullName": null,
+        "aheadBehind": null,
+        "remoteName": "origin"
+      },
+      {
+        "fullName": "refs/remotes/origin/feature/diverged",
+        "shortName": "origin/feature/diverged",
+        "kind": "RemoteBranch",
+        "targetOid": "ffffffffffffffffffffffffffffffffffffffff",
+        "isHead": false,
+        "upstreamFullName": null,
+        "aheadBehind": null,
+        "remoteName": "origin"
+      }
+    ],
+    "tags": [
+      {
+        "fullName": "refs/tags/v1.0.0",
+        "shortName": "v1.0.0",
+        "kind": "Tag",
+        "targetOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "isHead": false,
+        "upstreamFullName": null,
+        "aheadBehind": null,
+        "remoteName": null
+      }
+    ]
+  },
+  "branchCreateRequest": {
+    "repoId": "repo-1",
+    "name": "feat/bookmarks",
+    "startPoint": "refs/heads/main",
+    "checkoutAfterCreate": true,
+    "operationId": "op-branch-create-1",
+    "expectedStateVersion": 7
+  },
+  "branchRenameRequest": {
+    "repoId": "repo-1",
+    "oldName": "feat/bookmarks",
+    "newName": "feat/bookmarks-v2",
+    "operationId": "op-branch-rename-1",
+    "expectedStateVersion": 8
+  },
+  "branchDeleteRequest": {
+    "repoId": "repo-1",
+    "name": "feat/old-branch",
+    "force": false,
+    "operationId": "op-branch-delete-1",
+    "expectedStateVersion": 9
+  },
+  "checkoutRefRequest": {
+    "repoId": "repo-1",
+    "targetRef": "refs/heads/feat/m11",
+    "intent": "Checkout",
+    "operationId": "op-checkout-1",
+    "expectedStateVersion": 9
+  },
+  "mergeBranchRequest": {
+    "repoId": "repo-1",
+    "sourceRef": "refs/heads/feat/m11",
+    "noFastForward": true,
+    "operationId": "op-merge-1",
+    "expectedStateVersion": 10
+  },
+  "rebaseBranchRequest": {
+    "repoId": "repo-1",
+    "ontoRef": "refs/remotes/origin/main",
+    "operationId": "op-rebase-1",
+    "expectedStateVersion": 11
+  },
+  "branchOperationResponse": {
+    "operationId": "op-branch-create-1",
+    "snapshot": {
+      "repoId": "repo-1",
+      "worktreePath": "/Users/dev/turret",
+      "gitDirPath": "/Users/dev/turret/.git",
+      "stateVersion": 12,
+      "indexVersion": 4,
+      "headKind": "Normal",
+      "headBranch": "feat/bookmarks",
+      "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "operationKind": "None",
+      "operationStep": null,
+      "operationTotal": null,
+      "conflictCount": 0,
+      "conflictedPaths": [],
+      "files": [],
+      "allowedActions": {
+        "hasStagedChanges": false,
+        "canCommit": false,
+        "canStage": false,
+        "canUnstage": false,
+        "canContinueOperation": false,
+        "canSkipOperation": false,
+        "canAbortOperation": false,
+        "canCreateBranchAtHead": true
+      }
+    },
+    "refs": {
+      "repoId": "repo-1",
+      "stateVersion": 12,
+      "headRef": "refs/heads/feat/bookmarks",
+      "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "dirty": false,
+      "lastFetchTimestampMs": 1730000100000,
+      "localBranches": [
+        {
+          "fullName": "refs/heads/feat/bookmarks",
+          "shortName": "feat/bookmarks",
+          "kind": "LocalBranch",
+          "targetOid": "cccccccccccccccccccccccccccccccccccccccc",
+          "isHead": true,
+          "upstreamFullName": null,
+          "aheadBehind": null,
+          "remoteName": null
+        }
+      ],
+      "remoteBranches": [
+        {
+          "fullName": "refs/remotes/origin/main",
+          "shortName": "origin/main",
+          "kind": "RemoteBranch",
+          "targetOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "isHead": false,
+          "upstreamFullName": null,
+          "aheadBehind": null,
+          "remoteName": "origin"
+        }
+      ],
+      "tags": [
+        {
+          "fullName": "refs/tags/v1.0.0",
+          "shortName": "v1.0.0",
+          "kind": "Tag",
+          "targetOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "isHead": false,
+          "upstreamFullName": null,
+          "aheadBehind": null,
+          "remoteName": null
+        }
+      ]
+    }
+  },
+  "commitHistoryRequest": {
+    "repoId": "repo-1",
+    "refName": "refs/heads/main",
+    "cursor": null,
+    "limit": 3,
+    "requestId": "hist-req-1"
+  },
+  "commitHistoryPage": {
+    "repoId": "repo-1",
+    "refName": "refs/heads/main",
+    "requestId": "hist-req-1",
+    "stateVersion": 11,
+    "entries": [
+      {
+        "oid": "cccccccccccccccccccccccccccccccccccccccc",
+        "shortOid": "ccccccc",
+        "subject": "Merge branch 'feat/m11' into main",
+        "authorName": "Alice Dev",
+        "authorEmail": "alice@example.com",
+        "authorTimestampSec": 1730000300,
+        "committerTimestampSec": 1730000300,
+        "parentOids": [
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "dddddddddddddddddddddddddddddddddddddddd"
+        ],
+        "refBadges": ["HEAD -> main"],
+        "isHead": true,
+        "isMerge": true,
+        "isRoot": false
+      },
+      {
+        "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "shortOid": "bbbbbbb",
+        "subject": "feat: add refs tree and history contract",
+        "authorName": "Alice Dev",
+        "authorEmail": "alice@example.com",
+        "authorTimestampSec": 1730000200,
+        "committerTimestampSec": 1730000200,
+        "parentOids": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        "refBadges": ["origin/main"],
+        "isHead": false,
+        "isMerge": false,
+        "isRoot": false
+      },
+      {
+        "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "shortOid": "aaaaaaa",
+        "subject": "chore: initial repository commit",
+        "authorName": "Alice Dev",
+        "authorEmail": "alice@example.com",
+        "authorTimestampSec": 1730000100,
+        "committerTimestampSec": 1730000100,
+        "parentOids": [],
+        "refBadges": ["tag: v1.0.0"],
+        "isHead": false,
+        "isMerge": false,
+        "isRoot": true
+      }
+    ],
+    "nextCursor": {
+      "lastOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "lastCommitterTimestampSec": 1730000100,
+      "offset": 3
+    },
+    "hasMore": true
+  },
+  "commitDetailRequest": {
+    "repoId": "repo-1",
+    "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+    "parentOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "requestId": "detail-req-1"
+  },
+  "commitDetailResponse": {
+    "repoId": "repo-1",
+    "requestId": "detail-req-1",
+    "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+    "selectedParentOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "parentOids": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dddddddddddddddddddddddddddddddddddddddd"
+    ],
+    "parents": [
+      {
+        "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "shortOid": "bbbbbbb",
+        "subject": "feat: add refs tree and history contract"
+      },
+      {
+        "oid": "dddddddddddddddddddddddddddddddddddddddd",
+        "shortOid": "ddddddd",
+        "subject": "feat: implement m11 bookmarks store"
+      }
+    ],
+    "subject": "Merge branch 'feat/m11' into main",
+    "body": "Integrate M1.1 IPC contracts.",
+    "authorName": "Alice Dev",
+    "authorEmail": "alice@example.com",
+    "authorTimestampSec": 1730000300,
+    "committerName": "Alice Dev",
+    "committerEmail": "alice@example.com",
+    "committerTimestampSec": 1730000300,
+    "refBadges": ["HEAD -> main"],
+    "files": [
+      {
+        "repoPath": "src/lib/ipc.ts",
+        "displayPath": "src/lib/ipc.ts",
+        "oldPath": null,
+        "status": "Modified",
+        "additions": 42,
+        "deletions": 6
+      },
+      {
+        "repoPath": "src/lib/ipc_m11.ts",
+        "displayPath": "src/lib/ipc_m11.ts",
+        "oldPath": null,
+        "status": "Added",
+        "additions": 380,
+        "deletions": 0
+      },
+      {
+        "repoPath": "docs/m11/contracts.md",
+        "displayPath": "docs/m11/contracts.md",
+        "oldPath": "docs/contracts.md",
+        "status": "Renamed",
+        "additions": null,
+        "deletions": null
+      }
+    ]
+  },
+  "amendBaselineRequest": {
+    "repoId": "repo-1"
+  },
+  "amendBaselineResponse": {
+    "repoId": "repo-1",
+    "stateVersion": 11,
+    "indexVersion": 4,
+    "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+    "parentOids": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dddddddddddddddddddddddddddddddddddddddd"
+    ],
+    "subject": "Merge branch 'feat/m11' into main",
+    "body": "Integrate M1.1 IPC contracts.",
+    "isRootCommit": false,
+    "isMergeCommit": true,
+    "isPushedToUpstream": false,
+    "upstreamRef": "refs/remotes/origin/main",
+    "canAmendMessageOnly": true
+  },
+  "fetchRequest": {
+    "repoId": "repo-1",
+    "remoteName": "origin",
+    "prune": true,
+    "authMode": "foregroundInteractive",
+    "operationId": "op-fetch-1",
+    "expectedStateVersion": 11
+  },
+  "pullRequest": {
+    "repoId": "repo-1",
+    "remoteName": "origin",
+    "branchName": "main",
+    "strategy": "rebase",
+    "authMode": "foregroundInteractive",
+    "operationId": "op-pull-1",
+    "expectedStateVersion": 11
+  },
+  "pushRequest": {
+    "repoId": "repo-1",
+    "remoteName": "origin",
+    "branchName": "feat/m11",
+    "setUpstream": true,
+    "publish": true,
+    "authMode": "foregroundInteractive",
+    "operationId": "op-push-1",
+    "expectedStateVersion": 11
+  },
+  "syncFrames": [
+    {
+      "kind": "authWaiting",
+      "operationId": "op-sync-completed",
+      "seq": 1,
+      "promptHint": "Waiting for OS credential manager or SSH passphrase"
+    },
+    {
+      "kind": "progress",
+      "operationId": "op-sync-completed",
+      "seq": 2,
+      "phase": "Fetching",
+      "percent": 55,
+      "message": "Receiving objects: 55%"
+    },
+    {
+      "kind": "completed",
+      "operationId": "op-sync-completed",
+      "seq": 3,
+      "stateVersion": 12
+    },
+    {
+      "kind": "progress",
+      "operationId": "op-sync-failed",
+      "seq": 1,
+      "phase": "Pushing",
+      "percent": null,
+      "message": "Negotiating remote refs"
+    },
+    {
+      "kind": "failed",
+      "operationId": "op-sync-failed",
+      "seq": 2,
+      "error": {
+        "code": "AuthFailed",
+        "message": "Remote rejected credentials",
+        "retryable": true,
+        "details": { "remote": "origin" }
+      }
+    },
+    {
+      "kind": "cancelled",
+      "operationId": "op-sync-cancelled",
+      "seq": 1
+    }
+  ],
+  "syncOperationResponse": {
+    "operationId": "op-sync-completed",
+    "snapshot": {
+      "repoId": "repo-1",
+      "worktreePath": "/Users/dev/turret",
+      "gitDirPath": "/Users/dev/turret/.git",
+      "stateVersion": 12,
+      "indexVersion": 4,
+      "headKind": "Normal",
+      "headBranch": "main",
+      "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "operationKind": "None",
+      "operationStep": null,
+      "operationTotal": null,
+      "conflictCount": 0,
+      "conflictedPaths": [],
+      "files": [],
+      "allowedActions": {
+        "hasStagedChanges": false,
+        "canCommit": false,
+        "canStage": false,
+        "canUnstage": false,
+        "canContinueOperation": false,
+        "canSkipOperation": false,
+        "canAbortOperation": false,
+        "canCreateBranchAtHead": true
+      }
+    },
+    "refs": {
+      "repoId": "repo-1",
+      "stateVersion": 12,
+      "headRef": "refs/heads/main",
+      "headOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "dirty": false,
+      "lastFetchTimestampMs": 1730000400000,
+      "localBranches": [
+        {
+          "fullName": "refs/heads/main",
+          "shortName": "main",
+          "kind": "LocalBranch",
+          "targetOid": "cccccccccccccccccccccccccccccccccccccccc",
+          "isHead": true,
+          "upstreamFullName": "refs/remotes/origin/main",
+          "aheadBehind": {
+            "ahead": 0,
+            "behind": 0,
+            "diverged": false
+          },
+          "remoteName": null
+        }
+      ],
+      "remoteBranches": [
+        {
+          "fullName": "refs/remotes/origin/main",
+          "shortName": "origin/main",
+          "kind": "RemoteBranch",
+          "targetOid": "cccccccccccccccccccccccccccccccccccccccc",
+          "isHead": false,
+          "upstreamFullName": null,
+          "aheadBehind": null,
+          "remoteName": "origin"
+        }
+      ],
+      "tags": [
+        {
+          "fullName": "refs/tags/v1.0.0",
+          "shortName": "v1.0.0",
+          "kind": "Tag",
+          "targetOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "isHead": false,
+          "upstreamFullName": null,
+          "aheadBehind": null,
+          "remoteName": null
+        }
+      ]
+    },
+    "rejectedNonFastForward": false,
+    "hasConflicts": false,
+    "diagnosticOutput": "From https://github.com/turret-dev/turret.git\n * branch main -> FETCH_HEAD"
+  },
+  "commitDiffRequests": [
+    {
+      "repoId": "repo-1",
+      "repoPath": "src/lib/ipc.ts",
+      "basis": "Commit",
+      "ignoreWhitespace": false,
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-p1",
+      "hunkIndex": 0,
+      "chunkIndex": 0,
+      "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "parentOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "repoId": "repo-1",
+      "repoPath": "src/lib/ipc.ts",
+      "basis": "Commit",
+      "ignoreWhitespace": false,
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-p2",
+      "hunkIndex": 0,
+      "chunkIndex": 0,
+      "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "parentOid": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "repoId": "repo-1",
+      "repoPath": "README.md",
+      "basis": "Commit",
+      "ignoreWhitespace": false,
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-root",
+      "hunkIndex": 0,
+      "chunkIndex": 0,
+      "commitOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parentOid": null
+    }
+  ],
+  "commitDiffResponses": [
+    {
+      "repoId": "repo-1",
+      "repoPath": "src/lib/ipc.ts",
+      "displayPath": "src/lib/ipc.ts",
+      "basis": "Commit",
+      "kind": "Text",
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-p1",
+      "ignoreWhitespace": false,
+      "sourceFingerprint": "sha256:commit-c-vs-p1-b-ipc",
+      "totalLines": 2,
+      "totalBytes": 53,
+      "maxLineChars": 27,
+      "summaryOnly": false,
+      "truncatedReasons": [],
+      "oldMode": "100644",
+      "newMode": "100644",
+      "oldPath": null,
+      "newPath": null,
+      "hunkCount": 1,
+      "chunkIndex": 0,
+      "totalChunks": 1,
+      "offsetLines": 0,
+      "offsetBytes": 0,
+      "lines": [
+        {
+          "kind": "Context",
+          "hunkId": "hunk-p1-0",
+          "oldLineNumber": 42,
+          "newLineNumber": 42,
+          "content": "export * from './ipc_core';"
+        },
+        {
+          "kind": "Addition",
+          "hunkId": "hunk-p1-0",
+          "oldLineNumber": null,
+          "newLineNumber": 43,
+          "content": "export * from './ipc_m11';"
+        }
+      ],
+      "chunks": [],
+      "contentText": null,
+      "imageDiff": null,
+      "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "parentOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "repoId": "repo-1",
+      "repoPath": "src/lib/ipc.ts",
+      "displayPath": "src/lib/ipc.ts",
+      "basis": "Commit",
+      "kind": "Text",
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-p2",
+      "ignoreWhitespace": false,
+      "sourceFingerprint": "sha256:commit-c-vs-p2-d-ipc",
+      "totalLines": 3,
+      "totalBytes": 122,
+      "maxLineChars": 58,
+      "summaryOnly": false,
+      "truncatedReasons": [],
+      "oldMode": "100644",
+      "newMode": "100644",
+      "oldPath": null,
+      "newPath": null,
+      "hunkCount": 1,
+      "chunkIndex": 0,
+      "totalChunks": 1,
+      "offsetLines": 0,
+      "offsetBytes": 0,
+      "lines": [
+        {
+          "kind": "Deletion",
+          "hunkId": "hunk-p2-0",
+          "oldLineNumber": 12,
+          "newLineNumber": null,
+          "content": "export const IPC_SCHEMA = 'm10';"
+        },
+        {
+          "kind": "Addition",
+          "hunkId": "hunk-p2-0",
+          "oldLineNumber": null,
+          "newLineNumber": 12,
+          "content": "export const IPC_SCHEMA = 'm11';"
+        },
+        {
+          "kind": "Addition",
+          "hunkId": "hunk-p2-0",
+          "oldLineNumber": null,
+          "newLineNumber": 13,
+          "content": "export { createOperationIpcChannel } from './ipc_channel';"
+        }
+      ],
+      "chunks": [],
+      "contentText": null,
+      "imageDiff": null,
+      "commitOid": "cccccccccccccccccccccccccccccccccccccccc",
+      "parentOid": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "repoId": "repo-1",
+      "repoPath": "README.md",
+      "displayPath": "README.md",
+      "basis": "Commit",
+      "kind": "Text",
+      "stateVersion": 11,
+      "indexVersion": 4,
+      "requestId": "commit-diff-req-root",
+      "ignoreWhitespace": false,
+      "sourceFingerprint": "sha256:commit-a-vs-empty-tree-readme",
+      "totalLines": 2,
+      "totalBytes": 34,
+      "maxLineChars": 26,
+      "summaryOnly": false,
+      "truncatedReasons": [],
+      "oldMode": null,
+      "newMode": "100644",
+      "oldPath": null,
+      "newPath": null,
+      "hunkCount": 1,
+      "chunkIndex": 0,
+      "totalChunks": 1,
+      "offsetLines": 0,
+      "offsetBytes": 0,
+      "lines": [
+        {
+          "kind": "Addition",
+          "hunkId": "hunk-root-0",
+          "oldLineNumber": null,
+          "newLineNumber": 1,
+          "content": "# Turret"
+        },
+        {
+          "kind": "Addition",
+          "hunkId": "hunk-root-0",
+          "oldLineNumber": null,
+          "newLineNumber": 2,
+          "content": "Native Git desktop client."
+        }
+      ],
+      "chunks": [],
+      "contentText": null,
+      "imageDiff": null,
+      "commitOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parentOid": null
+    }
+  ]
+}
