@@ -422,10 +422,7 @@ where
         let head_res = probe_head_state_with_env(&paths, env_state);
         let op_res = probe_operation_state(&paths.git_dir);
         let status_res = match (&head_res, &op_res) {
-            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(
-                &paths.worktree_root,
-                env_state,
-            )),
+            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(&paths, env_state)),
             _ => None,
         };
 
@@ -640,27 +637,33 @@ fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
-/// 按原始字节解析 `.git` 指针文件中的 `gitdir: <path>` 目标路径（前缀大小写不敏感，支持 UTF-8 BOM）
+/// 仅剥离末尾的 `\r` 与 `\n`（绝不剥离目录名中合法的尾随空格或制表符，严格对齐 Git `setup.c`）
+fn strip_trailing_crlf(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// 按原始字节解析 `.git` 指针文件中的 `gitdir: <path>` 目标路径：
+/// 严格对齐 Git `setup.c` 语义，仅剥离首行末尾的 `\r`/`\n`，绝不剥离目录名中合法的尾随空格，
+/// 完整保留 `gitdir: ` 之后的真实路径字节（支持可选 UTF-8 BOM 与大小写不敏感前缀）。
 fn parse_gitdir_pointer_bytes(raw_content: &[u8]) -> Option<&[u8]> {
     let stripped_bom = strip_utf8_bom(raw_content);
-    for raw_line in stripped_bom.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let trimmed = trim_ascii_bytes(line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let prefix_is_gitdir = trimmed
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gitdir:"));
-        if prefix_is_gitdir {
-            let target = trim_ascii_bytes(&trimmed[7..]);
-            if !target.is_empty() {
-                return Some(target);
-            }
-        }
+    let line = strip_trailing_crlf(stripped_bom);
+    let prefix = line.get(..8)?;
+    if !prefix.eq_ignore_ascii_case(b"gitdir: ") {
         return None;
     }
-    None
+    let target = &line[8..];
+    if target.is_empty() || target.contains(&0) {
+        return None;
+    }
+    Some(target)
 }
 
 /// 读取可选的 `git_dir/commondir` 文件（按原始字节）并解析为公共目录，缺失或为空时回退至 `git_dir`
@@ -676,31 +679,48 @@ fn resolve_optional_commondir(git_dir: &Path) -> Result<PathBuf, AppError> {
             commondir_file.display()
         ))
     })?;
-    let trimmed = trim_ascii_bytes(strip_utf8_bom(&raw));
-    if trimmed.is_empty() {
+    let without_bom = strip_utf8_bom(&raw);
+    let crlf_trimmed = strip_trailing_crlf(without_bom);
+    if crlf_trimmed.is_empty() {
         return Ok(git_dir.to_path_buf());
     }
 
-    let raw_path = platform::path_buf_from_raw_bytes(trimmed).map_err(|err| {
-        AppError::invalid_input(format!(
-            "Invalid commondir path in {}: {err}",
-            commondir_file.display()
-        ))
-    })?;
-    let resolved = if raw_path.is_absolute() {
-        clean_lexical_path(&raw_path)
-    } else {
-        clean_lexical_path(&git_dir.join(&raw_path))
+    let resolve_candidate = |raw_bytes: &[u8]| -> Result<PathBuf, AppError> {
+        let raw_path = platform::path_buf_from_raw_bytes(raw_bytes).map_err(|err| {
+            AppError::invalid_input(format!(
+                "Invalid commondir path in {}: {err}",
+                commondir_file.display()
+            ))
+        })?;
+        Ok(if raw_path.is_absolute() {
+            clean_lexical_path(&raw_path)
+        } else {
+            clean_lexical_path(&git_dir.join(&raw_path))
+        })
     };
 
-    if !resolved.is_dir() {
-        return Err(AppError::invalid_input(format!(
-            "Resolved commondir is not a directory: {}",
-            resolved.display()
-        )));
+    // 优先按仅剥离 `\r`/`\n` 的原始字节解析，完整保留目录名中的尾随空格；
+    // 若该精确目录不存在且首尾含兼容空白，再回退修剪首尾 ASCII 空白。
+    let exact_resolved = resolve_candidate(crlf_trimmed)?;
+    if exact_resolved.is_dir() {
+        return Ok(exact_resolved);
     }
 
-    Ok(resolved)
+    let ascii_trimmed = trim_ascii_bytes(crlf_trimmed);
+    if ascii_trimmed.is_empty() {
+        return Ok(git_dir.to_path_buf());
+    }
+    if ascii_trimmed != crlf_trimmed {
+        let fallback_resolved = resolve_candidate(ascii_trimmed)?;
+        if fallback_resolved.is_dir() {
+            return Ok(fallback_resolved);
+        }
+    }
+
+    Err(AppError::invalid_input(format!(
+        "Resolved commondir is not a directory: {}",
+        exact_resolved.display()
+    )))
 }
 
 /// 仅修剪首尾 ASCII 空白字节，绝不误伤分支名中的 Unicode 空白（如全角空格 `U+3000`）
@@ -818,7 +838,7 @@ fn probe_head_state_with_env(
     env_state: &EnvFixState,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     if has_non_files_ref_backend(paths) {
-        return probe_head_via_git_cli(&paths.worktree_root, env_state, false);
+        return probe_head_via_git_cli(paths, env_state, false);
     }
 
     let head_path = paths.git_dir.join("HEAD");
@@ -838,11 +858,11 @@ fn probe_head_state_with_env(
 
     if let Some(target_bytes) = parse_symbolic_ref_target_bytes(trimmed_head) {
         if is_invalid_ref_placeholder(target_bytes) {
-            return probe_head_via_git_cli(&paths.worktree_root, env_state, true);
+            return probe_head_via_git_cli(paths, env_state, true);
         }
         let target = match std::str::from_utf8(target_bytes) {
             Ok(s) => s,
-            Err(_) => return probe_head_via_git_cli(&paths.worktree_root, env_state, false),
+            Err(_) => return probe_head_via_git_cli(paths, env_state, false),
         };
         let head_branch = target
             .strip_prefix("refs/heads/")
@@ -872,12 +892,13 @@ fn probe_head_state_with_env(
 
 /// 当引用存储为 `reftable`、`refs/heads/.invalid` 或非 files 后端时，使用带隔离与超时的只读 Git CLI 解析 HEAD
 fn probe_head_via_git_cli(
-    worktree_root: &Path,
+    paths: &RepoGitPaths,
     env_state: &EnvFixState,
     invalid_placeholder_without_backend: bool,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
+    let worktree_root = &paths.worktree_root;
     let sym_cmd = build_isolated_readonly_git_command(
-        worktree_root,
+        paths,
         env_state,
         &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"],
     );
@@ -921,7 +942,7 @@ fn probe_head_via_git_cli(
     };
 
     let rev_cmd = build_isolated_readonly_git_command(
-        worktree_root,
+        paths,
         env_state,
         &["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"],
     );
@@ -1186,8 +1207,26 @@ fn probe_sequencer_todo_operation(git_dir: &Path) -> Option<RepoOperationKind> {
     None
 }
 
+/// 为 Git CLI 环境变量准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
+fn path_for_git_env(path: &Path) -> std::ffi::OsString {
+    if platform::current_platform() == platform::PlatformTarget::Windows {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return std::ffi::OsString::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return std::ffi::OsString::from(rest);
+                }
+            }
+        }
+    }
+    path.as_os_str().to_os_string()
+}
+
 fn build_isolated_readonly_git_command(
-    worktree_root: &Path,
+    paths: &RepoGitPaths,
     env_state: &EnvFixState,
     args: &[&str],
 ) -> std::process::Command {
@@ -1202,11 +1241,16 @@ fn build_isolated_readonly_git_command(
     let git_program = env_state.resolve_git_program_os(None);
     let mut cmd = std::process::Command::new(&git_program);
     cmd.args(args);
-    cmd.current_dir(worktree_root);
+    cmd.current_dir(&paths.worktree_root);
     platform::strip_inherited_git_env(&mut cmd);
     platform::apply_platform_process_flags(&mut cmd, &policy_spec.policy);
     platform::prepare_process_group(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_DIR", path_for_git_env(&paths.git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(&paths.worktree_root));
+    if paths.common_dir != paths.git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(&paths.common_dir));
+    }
     cmd.env("PATH", env_state.merged_path_env());
     cmd
 }
@@ -1767,11 +1811,12 @@ fn run_std_command_with_timeout(
 
 /// 执行无锁只读 `git status --porcelain=v1 -z -uall` 获取工作区与暂存区摘要
 fn run_readonly_porcelain_status(
-    worktree_root: &Path,
+    paths: &RepoGitPaths,
     env_state: &EnvFixState,
 ) -> Result<PorcelainStatusSummary, AppError> {
+    let worktree_root = &paths.worktree_root;
     let cmd = build_isolated_readonly_git_command(
-        worktree_root,
+        paths,
         env_state,
         &[
             "--no-optional-locks",
@@ -2180,6 +2225,26 @@ mod tests {
         dir: &Path,
         args: &[&'a OsStr],
     ) -> Result<ParsedGitInvocation<'a>, String> {
+        // 顶层无值布尔长选项白名单（仅允许无 `=` 值形式）
+        const TOP_LEVEL_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"bare",
+            b"paginate",
+            b"no-pager",
+            b"no-replace-objects",
+            b"no-lazy-fetch",
+            b"no-optional-locks",
+            b"no-advice",
+            b"literal-pathspecs",
+            b"glob-pathspecs",
+            b"noglob-pathspecs",
+            b"icase-pathspecs",
+            b"version",
+            b"help",
+            b"html-path",
+            b"man-path",
+            b"info-path",
+        ];
+
         let mut effective_cwd = dir.to_path_buf();
         let mut explicit_git_dirs: Vec<OsString> = Vec::new();
         let mut explicit_work_trees: Vec<OsString> = Vec::new();
@@ -2193,44 +2258,6 @@ mod tests {
             let bytes = args[i].as_encoded_bytes();
             if bytes == b"--" {
                 break;
-            }
-            if bytes == b"-C" {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "git -C flag requires path argument".to_string())?;
-                effective_cwd = validate_flag_path_within_root(
-                    canonical_root,
-                    &effective_cwd,
-                    next.as_encoded_bytes(),
-                    "-C",
-                    false,
-                )?;
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-C").filter(|v| !v.is_empty()) {
-                effective_cwd = validate_flag_path_within_root(
-                    canonical_root,
-                    &effective_cwd,
-                    val,
-                    "-C<dir>",
-                    false,
-                )?;
-                i += 1;
-                continue;
-            }
-            if bytes == b"-c" {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "git -c flag requires key=value argument".to_string())?;
-                deferred_configs.push(((*next).to_os_string(), false));
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-c").filter(|v| !v.is_empty()) {
-                deferred_configs.push((os_string_from_raw_bytes(val)?, false));
-                i += 1;
-                continue;
             }
             if let Some((opt_name, val_opt)) = split_long_option(bytes) {
                 if matches_long_opt_prefix(opt_name, b"git-dir", b"gi") {
@@ -2280,22 +2307,106 @@ mod tests {
                     continue;
                 }
                 if matches_long_opt_prefix(opt_name, b"list-cmds", b"list") {
+                    if val_opt.is_none() {
+                        return Err(format!(
+                            "top-level git option {} requires '=' value",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
                     i += 1;
                     continue;
                 }
-                if val_opt.is_none()
-                    && (matches_long_opt_prefix(opt_name, b"namespace", b"na")
-                        || matches_long_opt_prefix(opt_name, b"super-prefix", b"su")
-                        || matches_long_opt_prefix(opt_name, b"attr-source", b"at"))
+                if matches_long_opt_prefix(opt_name, b"namespace", b"na")
+                    || matches_long_opt_prefix(opt_name, b"super-prefix", b"su")
+                    || matches_long_opt_prefix(opt_name, b"attr-source", b"at")
                 {
-                    i += if i + 1 < args.len() { 2 } else { 1 };
+                    if val_opt.is_some() {
+                        i += 1;
+                    } else {
+                        if i + 1 >= args.len() {
+                            return Err(format!(
+                                "top-level git option {} requires a value argument",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                        i += 2;
+                    }
                     continue;
                 }
-                i += 1;
-                continue;
+                if TOP_LEVEL_BOOL_LONG_OPTS.contains(&opt_name) {
+                    if val_opt.is_some() {
+                        return Err(format!(
+                            "top-level git flag {} does not accept a value",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                // 严格拒绝任何未识别顶层长选项（如 `--shallow-file`、`--unknown-flag`），绝不静默跳过
+                return Err(format!(
+                    "unsupported top-level git option {} is rejected in test repo",
+                    String::from_utf8_lossy(bytes)
+                ));
             }
-            if bytes.starts_with(b"-") {
-                i += 1;
+            if let Some(cluster) = bytes.strip_prefix(b"-") {
+                if cluster.is_empty() {
+                    return Err(
+                        "unsupported top-level git short option - is rejected in test repo"
+                            .to_string(),
+                    );
+                }
+                let mut consumed = 1usize;
+                for (pos, &ch) in cluster.iter().enumerate() {
+                    match ch {
+                        b'p' | b'P' | b'v' | b'h' => {}
+                        b'C' => {
+                            let attached = &cluster[pos + 1..];
+                            if !attached.is_empty() {
+                                effective_cwd = validate_flag_path_within_root(
+                                    canonical_root,
+                                    &effective_cwd,
+                                    attached,
+                                    "-C<dir>",
+                                    false,
+                                )?;
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git -C flag requires path argument".to_string()
+                                })?;
+                                effective_cwd = validate_flag_path_within_root(
+                                    canonical_root,
+                                    &effective_cwd,
+                                    next.as_encoded_bytes(),
+                                    "-C",
+                                    false,
+                                )?;
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        b'c' => {
+                            let attached = &cluster[pos + 1..];
+                            if !attached.is_empty() {
+                                deferred_configs.push((os_string_from_raw_bytes(attached)?, false));
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git -c flag requires key=value argument".to_string()
+                                })?;
+                                deferred_configs.push(((*next).to_os_string(), false));
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported top-level git short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                    }
+                }
+                i += consumed;
                 continue;
             }
             subcommand = Some(bytes);
@@ -2367,7 +2478,8 @@ mod tests {
         args: &[&OsStr],
     ) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
         match subcommand {
-            b"init" => validate_init_args(canonical_root, effective_cwd, args),
+            // `init-db` 是 Git 历史兼容别名，必须与 `init` 执行完全等价的仓界与参数校验
+            b"init" | b"init-db" => validate_init_args(canonical_root, effective_cwd, args),
             b"config" => {
                 validate_config_args(canonical_root, effective_cwd, args)?;
                 Ok((None, None))
@@ -2501,32 +2613,48 @@ mod tests {
                         String::from_utf8_lossy(bytes)
                     ));
                 }
-                if bytes == b"-b" {
-                    if i + 1 >= args.len() {
-                        return Err("git init -b requires a branch name argument".to_string());
+                if let Some(cluster) = bytes.strip_prefix(b"-") {
+                    if cluster.is_empty() {
+                        return Err(
+                            "unsupported git init short option - is rejected in test repo"
+                                .to_string(),
+                        );
                     }
-                    i += 2;
+                    let mut consumed = 1usize;
+                    for (pos, &ch) in cluster.iter().enumerate() {
+                        match ch {
+                            b'q' => {}
+                            b'b' => {
+                                let attached = &cluster[pos + 1..];
+                                if attached.is_empty() {
+                                    if i + 1 >= args.len() {
+                                        return Err("git init -b requires a branch name argument"
+                                            .to_string());
+                                    }
+                                    consumed = 2;
+                                }
+                                break;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "unsupported git init short option {} is rejected in test repo",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                        }
+                    }
+                    i += consumed;
                     continue;
-                }
-                if bytes.strip_prefix(b"-b").is_some_and(|v| !v.is_empty()) || bytes == b"-q" {
-                    i += 1;
-                    continue;
-                }
-                if bytes.starts_with(b"-") {
-                    return Err(format!(
-                        "unsupported git init short option {} is rejected in test repo",
-                        String::from_utf8_lossy(bytes)
-                    ));
                 }
             }
+            let resolved = validate_flag_path_within_root(
+                canonical_root,
+                effective_cwd,
+                bytes,
+                "init [directory]",
+                false,
+            )?;
             if init_target_dir.is_none() {
-                let resolved = validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    bytes,
-                    "init [directory]",
-                    false,
-                )?;
                 init_target_dir = Some(resolved);
             }
             i += 1;
@@ -2635,53 +2763,61 @@ mod tests {
                     String::from_utf8_lossy(bytes)
                 ));
             }
-            if bytes == b"-f" {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "git config -f/--file requires a path argument".to_string())?;
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    next.as_encoded_bytes(),
-                    "config -f",
-                    true,
-                )?;
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-f").filter(|v| !v.is_empty()) {
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    val,
-                    "config -f<file>",
-                    true,
-                )?;
-                i += 1;
-                continue;
-            }
-            if bytes == b"-t" {
-                if i + 1 >= args.len() {
-                    return Err("git config -t requires a type argument".to_string());
-                }
-                i += 2;
-                continue;
-            }
-            if bytes.strip_prefix(b"-t").is_some_and(|v| !v.is_empty())
-                || bytes == b"-z"
-                || bytes == b"-l"
-            {
-                i += 1;
-                continue;
-            }
-            if bytes
+            if let Some(cluster) = bytes
                 .strip_prefix(b"-")
-                .is_some_and(|rest| rest.first().is_some_and(|b| !b.is_ascii_digit()))
+                .filter(|rest| rest.first().is_some_and(|b| !b.is_ascii_digit()))
             {
-                return Err(format!(
-                    "unsupported git config short option {} is rejected in test repo",
-                    String::from_utf8_lossy(bytes)
-                ));
+                let mut consumed = 1usize;
+                for (pos, &ch) in cluster.iter().enumerate() {
+                    match ch {
+                        b'z' | b'l' => {}
+                        b'f' => {
+                            let attached = &cluster[pos + 1..];
+                            if !attached.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    attached,
+                                    "config -f<file>",
+                                    true,
+                                )?;
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git config -f/--file requires a path argument".to_string()
+                                })?;
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next.as_encoded_bytes(),
+                                    "config -f",
+                                    true,
+                                )?;
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        b't' => {
+                            let attached = &cluster[pos + 1..];
+                            if attached.is_empty() {
+                                if i + 1 >= args.len() {
+                                    return Err(
+                                        "git config -t requires a type argument".to_string()
+                                    );
+                                }
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported git config short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                    }
+                }
+                i += consumed;
+                continue;
             }
             i += 1;
         }
@@ -2738,6 +2874,48 @@ mod tests {
         effective_cwd: &Path,
         args: &[&OsStr],
     ) -> Result<(), String> {
+        const CLONE_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"local",
+            b"no-local",
+            b"no-hardlinks",
+            b"shared",
+            b"quiet",
+            b"verbose",
+            b"progress",
+            b"no-checkout",
+            b"bare",
+            b"mirror",
+            b"single-branch",
+            b"no-single-branch",
+            b"no-tags",
+            b"dissociate",
+            b"sparse",
+            b"reject-shallow",
+            b"no-reject-shallow",
+            b"remote-submodules",
+            b"no-remote-submodules",
+            b"shallow-submodules",
+            b"no-shallow-submodules",
+            b"also-filter-submodules",
+            b"ipv4",
+            b"ipv6",
+        ];
+        const CLONE_VALUE_LONG_OPTS: &[&[u8]] = &[
+            b"branch",
+            b"origin",
+            b"depth",
+            b"shallow-since",
+            b"shallow-exclude",
+            b"filter",
+            b"jobs",
+            b"upload-pack",
+            b"server-option",
+            b"bundle-uri",
+            b"ref-format",
+            b"object-format",
+            b"revision",
+        ];
+
         let mut i = 0usize;
         let mut positionals: Vec<&[u8]> = Vec::new();
         let mut after_double_dash = false;
@@ -2853,51 +3031,95 @@ mod tests {
                         }
                         continue;
                     }
-                    if val_opt.is_none()
-                        && matches!(
-                            opt_name,
-                            b"branch"
-                                | b"origin"
-                                | b"depth"
-                                | b"shallow-since"
-                                | b"shallow-exclude"
-                                | b"filter"
-                                | b"jobs"
-                                | b"upload-pack"
-                                | b"server-option"
-                                | b"bundle-uri"
-                        )
-                    {
-                        i += 2;
+                    if opt_name == b"recurse-submodules" {
+                        i += 1;
                         continue;
                     }
-                    i += 1;
-                    continue;
+                    if CLONE_VALUE_LONG_OPTS.contains(&opt_name) {
+                        if val_opt.is_some() {
+                            i += 1;
+                        } else {
+                            if i + 1 >= args.len() {
+                                return Err(format!(
+                                    "git clone option {} requires a value argument",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    if CLONE_BOOL_LONG_OPTS.contains(&opt_name) {
+                        if val_opt.is_some() {
+                            return Err(format!(
+                                "git clone flag {} does not accept a value",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported git clone option {} is rejected in test repo",
+                        String::from_utf8_lossy(bytes)
+                    ));
                 }
-                if bytes == b"-c" {
-                    let next = args
-                        .get(i + 1)
-                        .ok_or_else(|| "git clone -c/--config requires key=value".to_string())?;
-                    validate_config_override(
-                        canonical_root,
-                        effective_cwd,
-                        next.as_encoded_bytes(),
-                        false,
-                    )?;
-                    i += 2;
-                    continue;
-                }
-                if let Some(val) = bytes.strip_prefix(b"-c").filter(|v| !v.is_empty()) {
-                    validate_config_override(canonical_root, effective_cwd, val, false)?;
-                    i += 1;
-                    continue;
-                }
-                if matches!(bytes, b"-b" | b"-o" | b"-j" | b"-u") {
-                    i += 2;
-                    continue;
-                }
-                if bytes.starts_with(b"-") {
-                    i += 1;
+                if let Some(cluster) = bytes.strip_prefix(b"-") {
+                    if cluster.is_empty() {
+                        return Err(
+                            "unsupported git clone short option - is rejected in test repo"
+                                .to_string(),
+                        );
+                    }
+                    let mut consumed = 1usize;
+                    for (pos, &ch) in cluster.iter().enumerate() {
+                        match ch {
+                            b'l' | b's' | b'q' | b'v' | b'n' | b'4' | b'6' => {}
+                            b'c' => {
+                                let attached = &cluster[pos + 1..];
+                                if !attached.is_empty() {
+                                    validate_config_override(
+                                        canonical_root,
+                                        effective_cwd,
+                                        attached,
+                                        false,
+                                    )?;
+                                } else {
+                                    let next = args.get(i + 1).ok_or_else(|| {
+                                        "git clone -c/--config requires key=value".to_string()
+                                    })?;
+                                    validate_config_override(
+                                        canonical_root,
+                                        effective_cwd,
+                                        next.as_encoded_bytes(),
+                                        false,
+                                    )?;
+                                    consumed = 2;
+                                }
+                                break;
+                            }
+                            b'b' | b'o' | b'j' | b'u' => {
+                                let attached = &cluster[pos + 1..];
+                                if attached.is_empty() {
+                                    if i + 1 >= args.len() {
+                                        return Err(format!(
+                                            "git clone option -{} requires a value argument",
+                                            ch as char
+                                        ));
+                                    }
+                                    consumed = 2;
+                                }
+                                break;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "unsupported git clone short option {} is rejected in test repo",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                        }
+                    }
+                    i += consumed;
                     continue;
                 }
             }
@@ -2932,19 +3154,36 @@ mod tests {
         effective_cwd: &Path,
         args: &[&OsStr],
     ) -> Result<(), String> {
+        const WORKTREE_ADD_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"force",
+            b"detach",
+            b"checkout",
+            b"no-checkout",
+            b"guess-remote",
+            b"no-guess-remote",
+            b"track",
+            b"no-track",
+            b"lock",
+            b"quiet",
+            b"orphan",
+            b"relative-paths",
+            b"no-relative-paths",
+        ];
+
         let mut i = 0usize;
         let mut action: Option<&[u8]> = None;
-        while i < args.len() {
+        if i < args.len() {
             let bytes = args[i].as_encoded_bytes();
-            if bytes == b"--" {
-                break;
-            }
-            if !bytes.starts_with(b"-") {
+            if bytes != b"--" {
+                if bytes.starts_with(b"-") {
+                    return Err(format!(
+                        "unsupported git worktree option {} before subcommand is rejected in test repo",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                }
                 action = Some(bytes);
                 i += 1;
-                break;
             }
-            i += 1;
         }
         let Some(action) = action else {
             return Ok(());
@@ -2961,13 +3200,71 @@ mod tests {
                         j += 1;
                         continue;
                     }
-                    if matches!(bytes, b"-b" | b"-B" | b"--reason") {
-                        j += 2;
-                        continue;
+                    if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                        if opt_name == b"reason" {
+                            if val_opt.is_some() {
+                                j += 1;
+                            } else {
+                                if j + 1 >= rest.len() {
+                                    return Err(
+                                        "git worktree add --reason requires a value argument"
+                                            .to_string(),
+                                    );
+                                }
+                                j += 2;
+                            }
+                            continue;
+                        }
+                        if WORKTREE_ADD_BOOL_LONG_OPTS.contains(&opt_name) {
+                            if val_opt.is_some() {
+                                return Err(format!(
+                                    "git worktree add flag {} does not accept a value",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        return Err(format!(
+                            "unsupported git worktree add option {} is rejected in test repo",
+                            String::from_utf8_lossy(bytes)
+                        ));
                     }
-                    if bytes.starts_with(b"-") {
-                        // `--orphan`、`--detach`、`-f`/`--force` 等为无值布尔标志，绝不可跳过后续 `<path>` 参数
-                        j += 1;
+                    if let Some(cluster) = bytes.strip_prefix(b"-") {
+                        if cluster.is_empty() {
+                            return Err(
+                                "unsupported git worktree add short option - is rejected in test repo"
+                                    .to_string(),
+                            );
+                        }
+                        let mut consumed = 1usize;
+                        for (pos, &ch) in cluster.iter().enumerate() {
+                            match ch {
+                                // `-f`/`-d`/`-q` 为无值开关，不可跳过后续 `<path>` 参数
+                                b'f' | b'd' | b'q' => {}
+                                // `-b`/`-B` 必带分支名参数（支持粘连 `-bname` 或组合 `-fb name` 消费下一参数）
+                                b'b' | b'B' => {
+                                    let attached = &cluster[pos + 1..];
+                                    if attached.is_empty() {
+                                        if j + 1 >= rest.len() {
+                                            return Err(format!(
+                                                "git worktree add -{} requires a branch name argument",
+                                                ch as char
+                                            ));
+                                        }
+                                        consumed = 2;
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "unsupported git worktree add short option {} is rejected in test repo",
+                                        String::from_utf8_lossy(bytes)
+                                    ));
+                                }
+                            }
+                        }
+                        j += consumed;
                         continue;
                     }
                 }
@@ -2992,11 +3289,42 @@ mod tests {
                         j += 1;
                         continue;
                     }
-                    if bytes == b"--reason" {
-                        j += 2;
-                        continue;
+                    if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                        if opt_name == b"reason" {
+                            if val_opt.is_some() {
+                                j += 1;
+                            } else {
+                                if j + 1 >= rest.len() {
+                                    return Err(
+                                        "git worktree move --reason requires a value argument"
+                                            .to_string(),
+                                    );
+                                }
+                                j += 2;
+                            }
+                            continue;
+                        }
+                        if opt_name == b"force" {
+                            if val_opt.is_some() {
+                                return Err(
+                                    "git worktree move --force does not accept a value".to_string()
+                                );
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        return Err(format!(
+                            "unsupported git worktree move option {} is rejected in test repo",
+                            String::from_utf8_lossy(bytes)
+                        ));
                     }
-                    if bytes.starts_with(b"-") {
+                    if let Some(cluster) = bytes.strip_prefix(b"-") {
+                        if cluster.is_empty() || !cluster.iter().all(|&b| b == b'f') {
+                            return Err(format!(
+                                "unsupported git worktree move short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
                         j += 1;
                         continue;
                     }
@@ -3031,6 +3359,8 @@ mod tests {
         effective_cwd: &Path,
         args: &[&OsStr],
     ) -> Result<(), String> {
+        const ARCHIVE_BOOL_LONG_OPTS: &[&[u8]] = &[b"list", b"verbose", b"worktree-attributes"];
+
         let mut i = 0usize;
         while i < args.len() {
             let bytes = args[i].as_encoded_bytes();
@@ -3063,80 +3393,88 @@ mod tests {
                     }
                     continue;
                 }
-                if val_opt.is_none()
-                    && (matches_long_opt_prefix(opt_name, b"format", b"fo")
-                        || matches_long_opt_prefix(opt_name, b"prefix", b"pr")
-                        || matches_long_opt_prefix(opt_name, b"remote", b"re")
-                        || matches_long_opt_prefix(opt_name, b"exec", b"ex")
-                        || matches_long_opt_prefix(opt_name, b"add-file", b"add-f")
-                        || matches_long_opt_prefix(opt_name, b"add-virtual-file", b"add-v")
-                        || matches_long_opt_prefix(opt_name, b"mtime", b"mt"))
+                if matches_long_opt_prefix(opt_name, b"format", b"fo")
+                    || matches_long_opt_prefix(opt_name, b"prefix", b"pr")
+                    || matches_long_opt_prefix(opt_name, b"remote", b"re")
+                    || matches_long_opt_prefix(opt_name, b"exec", b"ex")
+                    || matches_long_opt_prefix(opt_name, b"add-file", b"add-f")
+                    || matches_long_opt_prefix(opt_name, b"add-virtual-file", b"add-v")
+                    || matches_long_opt_prefix(opt_name, b"mtime", b"mt")
                 {
-                    i += if i + 1 < args.len() { 2 } else { 1 };
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes == b"-o" {
-                let next = args.get(i + 1).ok_or_else(|| {
-                    "git archive -o/--output requires a path argument".to_string()
-                })?;
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    next.as_encoded_bytes(),
-                    "archive -o",
-                    true,
-                )?;
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-o").filter(|v| !v.is_empty()) {
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    val,
-                    "archive -o<file>",
-                    true,
-                )?;
-                i += 1;
-                continue;
-            }
-            if let Some((pos, rest)) = bytes
-                .strip_prefix(b"-")
-                .filter(|r| !r.is_empty())
-                .and_then(|r| r.iter().position(|&b| b == b'o').map(|p| (p, r)))
-            {
-                let prefix_flags = &rest[..pos];
-                if prefix_flags
-                    .iter()
-                    .all(|&b| matches!(b, b'v' | b'l' | b'0'..=b'9'))
-                {
-                    if pos + 1 < rest.len() {
-                        validate_flag_path_within_root(
-                            canonical_root,
-                            effective_cwd,
-                            &rest[pos + 1..],
-                            "archive -o<file>",
-                            true,
-                        )?;
+                    if val_opt.is_some() {
                         i += 1;
                     } else {
-                        let next = args.get(i + 1).ok_or_else(|| {
-                            "git archive -o/--output requires a path argument".to_string()
-                        })?;
-                        validate_flag_path_within_root(
-                            canonical_root,
-                            effective_cwd,
-                            next.as_encoded_bytes(),
-                            "archive --output",
-                            true,
-                        )?;
+                        if i + 1 >= args.len() {
+                            return Err(format!(
+                                "git archive option {} requires a value argument",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
                         i += 2;
                     }
                     continue;
                 }
+                if ARCHIVE_BOOL_LONG_OPTS.contains(&opt_name) {
+                    if val_opt.is_some() {
+                        return Err(format!(
+                            "git archive flag {} does not accept a value",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported git archive option {} is rejected in test repo",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            if let Some(cluster) = bytes.strip_prefix(b"-") {
+                if cluster.is_empty() {
+                    return Err(
+                        "unsupported git archive short option - is rejected in test repo"
+                            .to_string(),
+                    );
+                }
+                let mut consumed = 1usize;
+                for (pos, &ch) in cluster.iter().enumerate() {
+                    match ch {
+                        b'v' | b'l' | b'0'..=b'9' => {}
+                        b'o' => {
+                            let attached = &cluster[pos + 1..];
+                            if !attached.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    attached,
+                                    "archive -o<file>",
+                                    true,
+                                )?;
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git archive -o/--output requires a path argument".to_string()
+                                })?;
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next.as_encoded_bytes(),
+                                    "archive -o",
+                                    true,
+                                )?;
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported git archive short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                    }
+                }
+                i += consumed;
+                continue;
             }
             i += 1;
         }
@@ -3148,19 +3486,28 @@ mod tests {
         effective_cwd: &Path,
         args: &[&OsStr],
     ) -> Result<(), String> {
+        const BUNDLE_CREATE_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"progress",
+            b"no-progress",
+            b"all-progress",
+            b"all-progress-implied",
+            b"quiet",
+        ];
+
         let mut i = 0usize;
         let mut action: Option<&[u8]> = None;
-        while i < args.len() {
+        if i < args.len() {
             let bytes = args[i].as_encoded_bytes();
-            if bytes == b"--" {
-                break;
-            }
-            if !bytes.starts_with(b"-") {
+            if bytes != b"--" {
+                if bytes.starts_with(b"-") {
+                    return Err(format!(
+                        "unsupported git bundle option {} before subcommand is rejected in test repo",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                }
                 action = Some(bytes);
                 i += 1;
-                break;
             }
-            i += 1;
         }
         if action == Some(b"create") {
             let mut j = i;
@@ -3173,11 +3520,43 @@ mod tests {
                         j += 1;
                         continue;
                     }
-                    if bytes == b"--version" {
-                        j += 2;
-                        continue;
+                    if let Some((opt_name, val_opt)) = split_long_option(bytes) {
+                        if opt_name == b"version" {
+                            if val_opt.is_some() {
+                                j += 1;
+                            } else {
+                                if j + 1 >= args.len() {
+                                    return Err(
+                                        "git bundle create --version requires a value argument"
+                                            .to_string(),
+                                    );
+                                }
+                                j += 2;
+                            }
+                            continue;
+                        }
+                        if BUNDLE_CREATE_BOOL_LONG_OPTS.contains(&opt_name) {
+                            if val_opt.is_some() {
+                                return Err(format!(
+                                    "git bundle create flag {} does not accept a value",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        return Err(format!(
+                            "unsupported git bundle create option {} is rejected in test repo",
+                            String::from_utf8_lossy(bytes)
+                        ));
                     }
-                    if bytes.starts_with(b"-") {
+                    if let Some(cluster) = bytes.strip_prefix(b"-") {
+                        if cluster.is_empty() || !cluster.iter().all(|&b| b == b'q') {
+                            return Err(format!(
+                                "unsupported git bundle create short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
                         j += 1;
                         continue;
                     }
@@ -3200,6 +3579,51 @@ mod tests {
         effective_cwd: &Path,
         args: &[&OsStr],
     ) -> Result<(), String> {
+        const FORMAT_PATCH_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"stdout",
+            b"numbered",
+            b"no-numbered",
+            b"keep-subject",
+            b"signoff",
+            b"no-signoff",
+            b"quiet",
+            b"no-stat",
+            b"stat",
+            b"cover-letter",
+            b"no-cover-letter",
+            b"numbered-files",
+            b"inline",
+            b"attach",
+            b"thread",
+            b"no-thread",
+            b"zero-commit",
+            b"no-binary",
+            b"binary",
+            b"full-index",
+            b"no-renames",
+            b"renames",
+            b"ignore-if-in-upstream",
+            b"rfc",
+            b"no-base",
+            b"no-signature",
+            b"progress",
+            b"no-progress",
+        ];
+        const FORMAT_PATCH_EXACT_VALUE_LONG_OPTS: &[&[u8]] = &[
+            b"to",
+            b"cc",
+            b"signature",
+            b"suffix",
+            b"from",
+            b"interdiff",
+            b"range-diff",
+            b"creation-factor",
+            b"notes",
+            b"output-indicator-new",
+            b"output-indicator-old",
+            b"output-indicator-context",
+        ];
+
         let mut i = 0usize;
         while i < args.len() {
             let bytes = args[i].as_encoded_bytes();
@@ -3233,90 +3657,110 @@ mod tests {
                     }
                     continue;
                 }
-                if val_opt.is_none()
-                    && (matches_long_opt_prefix(opt_name, b"subject-prefix", b"subj")
-                        || opt_name == b"to"
-                        || opt_name == b"cc"
-                        || matches_long_opt_prefix(opt_name, b"in-reply-to", b"in-")
-                        || matches_long_opt_prefix(opt_name, b"base", b"ba")
-                        || matches_long_opt_prefix(opt_name, b"reroll-count", b"rer")
-                        || matches_long_opt_prefix(opt_name, b"signature-file", b"signature-")
-                        || matches_long_opt_prefix(opt_name, b"add-header", b"add")
-                        || matches_long_opt_prefix(opt_name, b"start-number", b"start")
-                        || matches_long_opt_prefix(opt_name, b"filename-max-length", b"filen"))
+                if FORMAT_PATCH_EXACT_VALUE_LONG_OPTS.contains(&opt_name)
+                    || matches_long_opt_prefix(opt_name, b"subject-prefix", b"subj")
+                    || matches_long_opt_prefix(opt_name, b"in-reply-to", b"in-")
+                    || matches_long_opt_prefix(opt_name, b"base", b"ba")
+                    || matches_long_opt_prefix(opt_name, b"reroll-count", b"rer")
+                    || matches_long_opt_prefix(opt_name, b"signature-file", b"signature-")
+                    || matches_long_opt_prefix(opt_name, b"add-header", b"add")
+                    || matches_long_opt_prefix(opt_name, b"start-number", b"start")
+                    || matches_long_opt_prefix(opt_name, b"filename-max-length", b"filen")
                 {
-                    i += if i + 1 < args.len() { 2 } else { 1 };
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes == b"-o" {
-                let next = args.get(i + 1).ok_or_else(|| {
-                    "git format-patch -o/--output-directory requires a path argument".to_string()
-                })?;
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    next.as_encoded_bytes(),
-                    "format-patch -o",
-                    true,
-                )?;
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-o").filter(|v| !v.is_empty()) {
-                validate_flag_path_within_root(
-                    canonical_root,
-                    effective_cwd,
-                    val,
-                    "format-patch -o<dir>",
-                    true,
-                )?;
-                i += 1;
-                continue;
-            }
-            if bytes == b"-v" {
-                i += if i + 1 < args.len() { 2 } else { 1 };
-                continue;
-            }
-            if let Some((pos, rest)) = bytes
-                .strip_prefix(b"-")
-                .filter(|r| !r.is_empty())
-                .and_then(|r| r.iter().position(|&b| b == b'o').map(|p| (p, r)))
-            {
-                let prefix_flags = &rest[..pos];
-                if prefix_flags.iter().all(|&b| {
-                    matches!(
-                        b,
-                        b'k' | b's' | b'q' | b'n' | b'N' | b'p' | b'u' | b'w' | b'b'
-                    )
-                }) {
-                    if pos + 1 < rest.len() {
-                        validate_flag_path_within_root(
-                            canonical_root,
-                            effective_cwd,
-                            &rest[pos + 1..],
-                            "format-patch -o<dir>",
-                            true,
-                        )?;
+                    if val_opt.is_some() {
                         i += 1;
                     } else {
-                        let next = args.get(i + 1).ok_or_else(|| {
-                            "git format-patch -o/--output-directory requires a path argument"
-                                .to_string()
-                        })?;
-                        validate_flag_path_within_root(
-                            canonical_root,
-                            effective_cwd,
-                            next.as_encoded_bytes(),
-                            "format-patch --output-directory",
-                            true,
-                        )?;
+                        if i + 1 >= args.len() {
+                            return Err(format!(
+                                "git format-patch option {} requires a value argument",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
                         i += 2;
                     }
                     continue;
                 }
+                if FORMAT_PATCH_BOOL_LONG_OPTS.contains(&opt_name) {
+                    if val_opt.is_some() {
+                        return Err(format!(
+                            "git format-patch flag {} does not accept a value",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported git format-patch option {} is rejected in test repo",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            if let Some(cluster) = bytes.strip_prefix(b"-") {
+                if cluster.is_empty() {
+                    return Err(
+                        "unsupported git format-patch short option - is rejected in test repo"
+                            .to_string(),
+                    );
+                }
+                // 允许 `-1` / `-10` 等提交数量简写
+                if cluster.iter().all(u8::is_ascii_digit) {
+                    i += 1;
+                    continue;
+                }
+                let mut consumed = 1usize;
+                for (pos, &ch) in cluster.iter().enumerate() {
+                    match ch {
+                        b'k' | b's' | b'q' | b'n' | b'N' | b'p' | b'u' | b'w' | b'b' | b'M'
+                        | b'C' | b'B' | b'D' | b'R' => {}
+                        b'o' => {
+                            let attached = &cluster[pos + 1..];
+                            if !attached.is_empty() {
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    attached,
+                                    "format-patch -o<dir>",
+                                    true,
+                                )?;
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git format-patch -o/--output-directory requires a path argument"
+                                        .to_string()
+                                })?;
+                                validate_flag_path_within_root(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next.as_encoded_bytes(),
+                                    "format-patch -o",
+                                    true,
+                                )?;
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        b'v' => {
+                            let attached = &cluster[pos + 1..];
+                            if attached.is_empty() {
+                                if i + 1 >= args.len() {
+                                    return Err(
+                                        "git format-patch -v requires a reroll count argument"
+                                            .to_string(),
+                                    );
+                                }
+                                consumed = 2;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported git format-patch short option {} is rejected in test repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                    }
+                }
+                i += consumed;
+                continue;
             }
             i += 1;
         }
@@ -3702,7 +4146,7 @@ mod tests {
             }
 
             let parsed = validate_git_args_within_root(&canonical_root, &canonical_cwd, &os_args)?;
-            if parsed.subcommand == Some(b"init") {
+            if matches!(parsed.subcommand, Some(b"init" | b"init-db")) {
                 self.verify_init_target_within_root(&canonical_root, &parsed)?;
             } else if parsed.subcommand != Some(b"clone") {
                 self.verify_rev_parse_within_root(
@@ -5712,5 +6156,274 @@ mod tests {
             platform::TerminationOutcome::ConfirmedExited,
         );
         assert_eq!(confirmed_err.code, AppErrorCode::GitCliFailed);
+    }
+
+    #[test]
+    fn resolve_git_paths_preserves_trailing_spaces_in_gitdir_pointer() {
+        // 1. 纯字节解析校验（全平台适用）：仅剥离末尾 `\r`/`\n`，完整保留尾随空格与前导空格
+        assert_eq!(
+            parse_gitdir_pointer_bytes(b"gitdir: /tmp/repo/dir with trailing space \n"),
+            Some(&b"/tmp/repo/dir with trailing space "[..])
+        );
+        assert_eq!(
+            parse_gitdir_pointer_bytes(b"gitdir: ../dir_two_spaces  \r\n"),
+            Some(&b"../dir_two_spaces  "[..])
+        );
+        assert_eq!(
+            parse_gitdir_pointer_bytes(b"\xEF\xBB\xBFGitDir:  leading_and_trailing \r\n\n"),
+            Some(&b" leading_and_trailing "[..])
+        );
+        assert_eq!(parse_gitdir_pointer_bytes(b"gitdir: \n"), None);
+        assert_eq!(parse_gitdir_pointer_bytes(b"gitdir:/no-space\n"), None);
+
+        // 2. 非 Windows 真实文件系统端到端验证：带尾随空格的 gitdir 目录名完整解析不剥离
+        if platform::current_platform() != platform::PlatformTarget::Windows {
+            let dir = TestRepoDir::new("trailing_space_gitdir");
+            let gitdir_with_space = dir.base_dir().join("sep-gitdir ");
+            fs::create_dir(&gitdir_with_space).expect("create gitdir with trailing space");
+
+            let wt_dir = dir.base_dir().join("wt_trailing_space");
+            fs::create_dir(&wt_dir).expect("create worktree root");
+            fs::write(
+                wt_dir.join(".git"),
+                format!("gitdir: {}\r\n", gitdir_with_space.display()),
+            )
+            .expect("write .git pointer with trailing space");
+
+            let resolved = resolve_git_paths(&wt_dir)
+                .expect("resolve_git_paths must preserve trailing spaces in gitdir");
+            assert_eq!(resolved.git_dir, clean_lexical_path(&gitdir_with_space));
+            assert_eq!(resolved.common_dir, clean_lexical_path(&gitdir_with_space));
+            assert!(!resolved.is_linked_worktree);
+        }
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_unknown_top_level_options_and_parses_combined_short_flags() {
+        let repo = init_real_repo("p002_top_and_short");
+        repo.write_file("base.txt", "base\n");
+        repo.git_ok(&["add", "base.txt"]);
+        repo.git_ok(&["commit", "-m", "base commit"]);
+
+        let external = platform::ExclusiveTempDir::new_or_panic("turret_10a2_ext_top_short");
+        let ext_shallow = external.path().join("shallow.file");
+        let ext_wt = external.path().join("ext_worktree");
+        let ext_clone = external.path().join("ext_clone");
+        let ext_init = external.path().join("ext_init");
+        let ext_hooks = external.path().join("ext_hooks");
+        let ext_shallow_str = ext_shallow.to_string_lossy().into_owned();
+        let ext_wt_str = ext_wt.to_string_lossy().into_owned();
+        let ext_clone_str = ext_clone.to_string_lossy().into_owned();
+        let ext_init_str = ext_init.to_string_lossy().into_owned();
+        let ext_hooks_str = ext_hooks.to_string_lossy().into_owned();
+
+        // 1. 顶层未识别长选项（含 --shallow-file / --unknown-flag）必须显式拒绝，绝不静默跳过
+        let shallow_err = repo
+            .try_git(&["--shallow-file", &ext_shallow_str, "status"])
+            .expect_err("unrecognized top-level --shallow-file must be rejected");
+        assert!(
+            shallow_err.contains("unsupported top-level git option"),
+            "unexpected error: {shallow_err}"
+        );
+        let shallow_eq_flag = format!("--shallow-file={ext_shallow_str}");
+        assert!(repo.try_git(&[&shallow_eq_flag, "status"]).is_err());
+        let unknown_err = repo
+            .try_git(&["--unknown-flag", "arg", "status"])
+            .expect_err("unrecognized top-level --unknown-flag must be rejected");
+        assert!(
+            unknown_err.contains("unsupported top-level git option"),
+            "unexpected error: {unknown_err}"
+        );
+        // 顶层无值布尔开关带 `=`、必带值缺参、未知短选项均须拒绝
+        assert!(repo.try_git(&["--no-optional-locks=1", "status"]).is_err());
+        assert!(repo.try_git(&["--bare=true", "status"]).is_err());
+        assert!(repo.try_git(&["--namespace"]).is_err());
+        assert!(repo.try_git(&["--super-prefix"]).is_err());
+        assert!(repo.try_git(&["--attr-source"]).is_err());
+        assert!(repo.try_git(&["-X", "status"]).is_err());
+        // 合法顶层白名单选项正常放行
+        repo.git_ok(&["--no-optional-locks", "--no-pager", "status"]);
+        repo.git_ok(&["-P", "status"]);
+
+        // 2. 子命令未识别长选项均须显式拒绝
+        assert!(repo
+            .try_git(&["worktree", "add", "--unknown-flag", "x", &ext_wt_str])
+            .is_err());
+        assert!(repo
+            .try_git(&[
+                "clone",
+                "--shallow-file",
+                &ext_shallow_str,
+                ".",
+                &ext_clone_str
+            ])
+            .is_err());
+        assert!(repo
+            .try_git(&["clone", "--unknown-flag", "x", ".", &ext_clone_str])
+            .is_err());
+        assert!(repo
+            .try_git(&["archive", "--unknown-flag", "x", "HEAD"])
+            .is_err());
+        assert!(repo
+            .try_git(&["format-patch", "--unknown-flag", "x", "-1", "HEAD"])
+            .is_err());
+        assert!(!ext_wt.exists());
+        assert!(!ext_clone.exists());
+
+        // 3. 组合短选项正确消费参数并拦阻仓外路径
+        let wt_fb_err = repo
+            .try_git(&["worktree", "add", "-fb", "review", &ext_wt_str, "HEAD"])
+            .expect_err("worktree add -fb review <ext> HEAD must validate <ext>");
+        assert!(
+            wt_fb_err.contains("escaped"),
+            "unexpected worktree -fb error: {wt_fb_err}"
+        );
+        assert!(repo
+            .try_git(&["worktree", "add", "-fB", "review", &ext_wt_str, "HEAD"])
+            .is_err());
+        assert!(repo
+            .try_git(&["worktree", "add", "-fbreview", &ext_wt_str, "HEAD"])
+            .is_err());
+        assert!(!ext_wt.exists());
+
+        let clone_qb_err = repo
+            .try_git(&["clone", "-qb", "main", ".", &ext_clone_str])
+            .expect_err("clone -qb main . <ext> must validate <ext>");
+        assert!(
+            clone_qb_err.contains("escaped"),
+            "unexpected clone -qb error: {clone_qb_err}"
+        );
+        assert!(repo
+            .try_git(&["clone", "-qbmain", ".", &ext_clone_str])
+            .is_err());
+        let hooks_kv = format!("core.hooksPath={ext_hooks_str}");
+        let in_root_clone = repo.base_dir().join("in_root_clone_bad_cfg");
+        let in_root_clone_str = in_root_clone.to_string_lossy().into_owned();
+        assert!(repo
+            .try_git(&["clone", "-qc", &hooks_kv, ".", &in_root_clone_str])
+            .is_err());
+        assert!(repo
+            .try_git(&["init", "-qb", "main", &ext_init_str])
+            .is_err());
+        assert!(!ext_clone.exists());
+        assert!(!ext_init.exists());
+
+        // 4. 合法仓内组合短选项应被正确放行
+        let valid_wt = repo.base_dir().join("in_root_wt_fb");
+        let valid_wt_str = valid_wt.to_string_lossy().into_owned();
+        repo.git_ok(&["worktree", "add", "-fb", "review-ok", &valid_wt_str, "HEAD"]);
+        assert!(valid_wt.join(".git").is_file());
+
+        let valid_clone = repo.base_dir().join("in_root_clone_qb");
+        let valid_clone_str = valid_clone.to_string_lossy().into_owned();
+        repo.git_ok(&["clone", "-qb", "main", ".", &valid_clone_str]);
+        assert!(valid_clone.join(".git").is_dir());
+    }
+
+    #[test]
+    fn test_repo_dir_rejects_init_db_alias_boundary_bypass_and_reinit() {
+        let repo = init_real_repo("p003_init_db_alias");
+        let external = platform::ExclusiveTempDir::new_or_panic("turret_10i_ext_init_db");
+
+        let ext_target = external.path().join("escaped_init_db");
+        let ext_target_str = ext_target.to_string_lossy().into_owned();
+        let ext_tpl = external.path().join("ext_template");
+        fs::create_dir_all(&ext_tpl).expect("create external template dir");
+        let ext_tpl_str = ext_tpl.to_string_lossy().into_owned();
+        let ext_sep_git = external.path().join("escaped_sep_git");
+        let ext_sep_git_str = ext_sep_git.to_string_lossy().into_owned();
+
+        // 1. `init-db` 位置参数、双横线后路径、模板参数、分离 gitdir 与组合短选项均必须与 `init` 等价拦阻仓外路径
+        let direct_err = repo
+            .try_git(&["init-db", &ext_target_str])
+            .expect_err("init-db <ext> must be rejected");
+        assert!(
+            direct_err.contains("escaped"),
+            "unexpected init-db <ext> error: {direct_err}"
+        );
+        assert!(repo.try_git(&["init-db", "--", &ext_target_str]).is_err());
+        assert!(repo
+            .try_git(&["init-db", "-qb", "main", &ext_target_str])
+            .is_err());
+        assert!(repo
+            .try_git(&["init-db", "--unknown-flag", "x", &ext_target_str])
+            .is_err());
+
+        let tpl_eq = format!("--template={ext_tpl_str}");
+        let tpl_abbr = format!("--tem={ext_tpl_str}");
+        let in_root_probe = repo.base_dir().join("init_db_probe_should_not_create");
+        let in_root_probe_str = in_root_probe.to_string_lossy().into_owned();
+        assert!(repo
+            .try_git(&["init-db", &tpl_eq, &in_root_probe_str])
+            .is_err());
+        assert!(repo
+            .try_git(&["init-db", "--template", &ext_tpl_str, &in_root_probe_str])
+            .is_err());
+        assert!(repo
+            .try_git(&["init-db", &tpl_abbr, &in_root_probe_str])
+            .is_err());
+
+        let sep_eq = format!("--separate-git-dir={ext_sep_git_str}");
+        let sep_abbr = format!("--sep={ext_sep_git_str}");
+        assert!(repo
+            .try_git(&["init-db", &sep_eq, &in_root_probe_str])
+            .is_err());
+        assert!(repo
+            .try_git(&[
+                "init-db",
+                "--separate-git-dir",
+                &ext_sep_git_str,
+                &in_root_probe_str
+            ])
+            .is_err());
+        assert!(repo
+            .try_git(&["init-db", &sep_abbr, &in_root_probe_str])
+            .is_err());
+
+        assert!(!ext_target.exists());
+        assert!(!ext_sep_git.exists());
+        assert!(!in_root_probe.exists());
+
+        // 2. 仓内子目录通过 `.git` 指针指向仓外哨兵仓库时，`init-db` 重初始化必须走 verify_init_target_within_root 拦阻
+        let sentinel_git = external.path().join("sentinel.git");
+        fs::create_dir_all(sentinel_git.join("objects")).expect("create sentinel objects");
+        fs::create_dir_all(sentinel_git.join("refs")).expect("create sentinel refs");
+        fs::write(sentinel_git.join("HEAD"), b"ref: refs/heads/main\n")
+            .expect("write sentinel HEAD");
+        let sentinel_cfg_before = b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n";
+        fs::write(sentinel_git.join("config"), sentinel_cfg_before).expect("write sentinel config");
+
+        let poisoned_child = repo.path.join("poisoned_child");
+        fs::create_dir_all(&poisoned_child).expect("create poisoned child dir");
+        fs::write(
+            poisoned_child.join(".git"),
+            format!("gitdir: {}\n", sentinel_git.display()),
+        )
+        .expect("write poisoned child .git pointer");
+
+        let reinit_c_err = repo
+            .try_git(&["-C", "poisoned_child", "init-db"])
+            .expect_err("-C poisoned_child init-db must reject external sentinel .git");
+        assert!(
+            reinit_c_err.contains("escaped") || reinit_c_err.contains("rejected"),
+            "unexpected -C init-db reinit error: {reinit_c_err}"
+        );
+        let reinit_arg_err = repo
+            .try_git(&["init-db", "--template=", "--shared=group", "poisoned_child"])
+            .expect_err("init-db poisoned_child must reject external sentinel .git");
+        assert!(
+            reinit_arg_err.contains("escaped") || reinit_arg_err.contains("rejected"),
+            "unexpected init-db reinit error: {reinit_arg_err}"
+        );
+        assert_eq!(
+            fs::read(sentinel_git.join("config")).expect("read sentinel config after"),
+            sentinel_cfg_before
+        );
+
+        // 3. 合法仓内新目录执行 `git init-db` 应正常放行
+        let valid_init_db = repo.base_dir().join("in_root_init_db_ok");
+        let valid_init_db_str = valid_init_db.to_string_lossy().into_owned();
+        repo.git_ok(&["init-db", "--template=", &valid_init_db_str]);
+        assert!(valid_init_db.join(".git").is_dir());
     }
 }

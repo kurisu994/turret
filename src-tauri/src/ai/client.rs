@@ -1,7 +1,6 @@
 //! OpenAI 兼容 SSE 流式 Commit Message 客户端（纯标准库 HTTP + 零落盘加固 curl HTTPS，零 reqwest / 零平台条件分支）
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -297,6 +296,14 @@ impl AiStreamSessionRegistry {
 
     /// 取消指定 `request_id` 对应的活动会话（幂等，未找到返回 `false`）
     pub fn cancel(&self, request_id: &str) -> bool {
+        self.try_cancel(request_id).is_some()
+    }
+
+    /// 尝试原子取消指定 `request_id` 对应的活动会话：
+    /// - `None` 表示未在注册表中找到该会话；
+    /// - `Some(true)` 表示取消已赢得终态裁决；
+    /// - `Some(false)` 表示该会话已被完成/失败终态抢先占有。
+    pub fn try_cancel(&self, request_id: &str) -> Option<bool> {
         let handle = {
             let guard = self
                 .sessions
@@ -304,12 +311,7 @@ impl AiStreamSessionRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.get(request_id).cloned()
         };
-        if let Some(cancel_handle) = handle {
-            cancel_handle.cancel();
-            true
-        } else {
-            false
-        }
+        handle.map(|cancel_handle| cancel_handle.try_cancel())
     }
 
     /// 注销并返回指定 `request_id` 的取消句柄
@@ -515,6 +517,213 @@ fn parse_valid_port(port_str: &str) -> Result<u16, AppError> {
     Ok(port)
 }
 
+/// Base URL 有限百分号解码最大轮次（与前端 `settings.svelte.ts` 对齐，阻断深层编码绕过）
+const MAX_BASE_URL_PERCENT_DECODE_ROUNDS: usize = 4;
+
+/// 路径参数与凭据赋值拦截敏感键集合（大小写不敏感，与前端 `settings.svelte.ts` 对齐）
+const BASE_URL_CREDENTIAL_KEYS: &[&str] = &[
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_token",
+    "access-token",
+    "accesstoken",
+    "refresh_token",
+    "refresh-token",
+    "refreshtoken",
+    "auth_token",
+    "auth-token",
+    "authtoken",
+    "client_secret",
+    "client-secret",
+    "clientsecret",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+    "authorization",
+    "auth",
+    "credential",
+    "credentials",
+];
+
+fn decode_url_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 执行单轮安全 ASCII 百分号解码（仅解码 `%00`–`%7F`，完整保留多字节 UTF-8 与非 ASCII 转义）
+fn decode_ascii_percent_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                decode_url_hex_nibble(bytes[i + 1]),
+                decode_url_hex_nibble(bytes[i + 2]),
+            ) {
+                let code = (hi << 4) | lo;
+                if code <= 0x7F {
+                    out.push(code);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII percent decode preserves UTF-8")
+}
+
+/// 检查字符串是否仍残余敏感百分号编码（`%3B`/`%3D`/`%3F`/`%23`/`%40`/`%25`，大小写不敏感）
+fn contains_residual_sensitive_percent_encoding(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = [
+                bytes[i + 1].to_ascii_uppercase(),
+                bytes[i + 2].to_ascii_uppercase(),
+            ];
+            if matches!(&pair, b"3B" | b"3D" | b"3F" | b"23" | b"40" | b"25") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检查路径段中是否存在 `;...=` 形式的矩阵参数赋值
+fn path_has_matrix_assignment(path: &str) -> bool {
+    let mut rest = path;
+    while let Some(semi_idx) = rest.find(';') {
+        let after_semi = &rest[semi_idx + 1..];
+        let seg_end = after_semi.find('/').unwrap_or(after_semi.len());
+        if after_semi[..seg_end].contains('=') {
+            return true;
+        }
+        rest = after_semi;
+    }
+    false
+}
+
+fn path_contains_credential_keyword_ci(path: &str) -> bool {
+    let lowered = path.to_ascii_lowercase();
+    BASE_URL_CREDENTIAL_KEYS
+        .iter()
+        .any(|key| lowered.contains(key))
+}
+
+/// 检查路径中是否存在 `(/|;|&|,|%|^)<凭据键>=` 赋值结构（大小写不敏感）
+fn path_has_credential_assignment(path: &str) -> bool {
+    let lowered = path.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    for idx in 0..bytes.len() {
+        let valid_prefix = idx == 0 || matches!(bytes[idx - 1], b'/' | b';' | b'&' | b',' | b'%');
+        if !valid_prefix {
+            continue;
+        }
+        let tail = &lowered[idx..];
+        for &key in BASE_URL_CREDENTIAL_KEYS {
+            if let Some(after_key) = tail.strip_prefix(key) {
+                let after_ws = after_key.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if after_ws.starts_with('=') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 校验单轮解码后的 Base URL 与路径是否含注入分隔符、控制字符或路径参数凭据结构
+fn check_decoded_base_url_layer(whole: &str, path: &str) -> Result<(), AppError> {
+    if whole.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(
+            "AI Base URL 不能包含百分号编码的控制字符或换行符",
+        ));
+    }
+    if whole.contains('?') {
+        return Err(AppError::invalid_input(
+            "AI Base URL 不能包含查询参数或编码后的查询分隔符 (? / %3F)，请勿在地址中携带凭据或参数",
+        ));
+    }
+    if whole.contains('#') {
+        return Err(AppError::invalid_input(
+            "AI Base URL 不能包含片段标识符或编码后的片段分隔符 (# / %23)",
+        ));
+    }
+    if whole.contains('@') {
+        return Err(AppError::invalid_input(
+            "AI Base URL 不能内嵌或编码认证凭据 (@ / %40)，请通过系统钥匙串配置 API Key",
+        ));
+    }
+    if whole.contains('{') || whole.contains('}') {
+        return Err(AppError::invalid_input(
+            "AI Base URL 不能包含花括号 ({ / }) 表达式",
+        ));
+    }
+    if whole.contains('\\') {
+        return Err(AppError::invalid_input("AI Base URL 不能包含反斜杠 (\\)"));
+    }
+    if path.contains('[') || path.contains(']') {
+        return Err(AppError::invalid_input(
+            "AI Base URL 路径不能包含方括号 ([ / ])",
+        ));
+    }
+    if path.contains(';')
+        && (path_has_matrix_assignment(path) || path_contains_credential_keyword_ci(path))
+    {
+        return Err(AppError::invalid_input(
+            "AI Base URL 路径不能包含路径参数或凭据赋值结构 (; / %3B)，请通过系统钥匙串配置 API Key",
+        ));
+    }
+    if path_has_credential_assignment(path) {
+        return Err(AppError::invalid_input(
+            "AI Base URL 路径不能包含凭据键值对赋值（含 %3D 编码赋值），请通过系统钥匙串配置 API Key",
+        ));
+    }
+    Ok(())
+}
+
+/// 执行有限多层（最多 4 轮）百分号解码，逐层拦截路径参数凭据注入，并拒绝超深编码残余敏感编码结构
+fn detect_base_url_credential_injection(trimmed: &str, raw_path: &str) -> Result<(), AppError> {
+    check_decoded_base_url_layer(trimmed, raw_path)?;
+
+    let mut current_whole = trimmed.to_string();
+    let mut current_path = raw_path.to_string();
+    for _ in 0..MAX_BASE_URL_PERCENT_DECODE_ROUNDS {
+        let next_whole = decode_ascii_percent_once(&current_whole);
+        let next_path = decode_ascii_percent_once(&current_path);
+        if next_whole == current_whole && next_path == current_path {
+            break;
+        }
+        current_whole = next_whole;
+        current_path = next_path;
+        check_decoded_base_url_layer(&current_whole, &current_path)?;
+    }
+
+    // 达到最大解码轮次后若仍残余 %3B/%3D/%3F/%23/%40/%25（大小写不敏感）敏感编码结构，直接拒绝
+    if contains_residual_sensitive_percent_encoding(&current_whole)
+        || contains_residual_sensitive_percent_encoding(&current_path)
+    {
+        return Err(AppError::invalid_input(
+            "AI Base URL 达到最大百分号解码轮次后仍残余敏感编码结构 (%3B/%3D/%3F/%23/%40/%25)，已拒绝",
+        ));
+    }
+
+    Ok(())
+}
+
 /// 解析并归一化 OpenAI Chat Completions 端点结构（与前端 URL 安全策略严格对齐）
 fn parse_and_normalize_endpoint(
     base_url: &str,
@@ -576,6 +785,8 @@ fn parse_and_normalize_endpoint(
     let auth_end = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let raw_path = &rest[auth_end..];
+
+    detect_base_url_credential_injection(trimmed, raw_path)?;
 
     if raw_path.contains('[') || raw_path.contains(']') {
         return Err(AppError::invalid_input(
@@ -2597,31 +2808,24 @@ fn format_curl_connect_timeout(timeout: Duration) -> String {
     format!("{secs}.{rem_ms:03}")
 }
 
-fn safe_curl_path_env() -> Option<OsString> {
-    if let Some(path) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
-        return Some(path);
-    }
-    match crate::platform::current_platform() {
-        crate::platform::PlatformTarget::Windows => None,
-        crate::platform::PlatformTarget::MacOs | crate::platform::PlatformTarget::Linux => {
-            Some(OsString::from("/usr/bin:/bin:/usr/local/bin"))
-        }
-    }
-}
-
 /// 构造加固的 HTTPS `curl` 命令：
+/// - 通过 `crate::platform::resolve_trusted_curl_binary()` 定位受信任系统绝对路径可执行文件，绝不盲信完整宿主 `PATH`；
 /// - 首位固定 `-q`（禁用 `~/.curlrc`）并加 `-g`（禁用 `{}` / `[]` URL glob 展开）与 `--proto =https`；
-/// - `env_clear()` 清除全部继承环境变量，仅保留安全 `PATH`；
+/// - `env_clear()` 清除全部继承环境变量，仅注入 `crate::platform::trusted_curl_path_env()` 提供的受信任最小 `PATH`；
 /// - 零磁盘临时文件，URL / 鉴权头 / JSON 请求体全部通过 stdin `-K -` 内存直传。
-fn build_https_curl_command(connect_timeout: Duration) -> Command {
+fn build_https_curl_command(connect_timeout: Duration) -> Result<Command, AppError> {
+    let curl_binary = crate::platform::resolve_trusted_curl_binary().map_err(|err| {
+        AppError::io_error(format!("无法定位受信任的系统 curl 可执行文件: {err}"))
+    })?;
+    let trusted_path = crate::platform::trusted_curl_path_env();
     let connect_timeout_arg = format_curl_connect_timeout(connect_timeout);
     let user_agent_header = format!("User-Agent: Turret/{}", env!("CARGO_PKG_VERSION"));
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = Command::new(&curl_binary);
     cmd.set_windows_creation_flags(CREATE_NO_WINDOW);
     cmd.env_clear();
-    if let Some(path) = safe_curl_path_env() {
-        cmd.env("PATH", path);
+    if !trusted_path.is_empty() {
+        cmd.env("PATH", trusted_path);
     }
     cmd.args([
         "-q",
@@ -2649,7 +2853,7 @@ fn build_https_curl_command(connect_timeout: Duration) -> Command {
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    cmd
+    Ok(cmd)
 }
 
 /// 构造通过 `curl -K -` stdin 传入的纯内存配置（含 URL、`Authorization: Bearer` 与 `data-raw` JSON 载荷，零磁盘落盘）
@@ -2698,7 +2902,13 @@ fn run_https_curl_transport(params: &TransportParams, tx: &mpsc::SyncSender<Tran
         }
     };
 
-    let mut cmd = build_https_curl_command(params.connect_timeout);
+    let mut cmd = match build_https_curl_command(params.connect_timeout) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let _ = send_transport_event(tx, params, TransportEvent::Failed(Box::new(err)));
+            return;
+        }
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -3832,6 +4042,70 @@ mod tests {
     }
 
     #[test]
+    fn normalize_chat_completions_url_rejects_multilayer_encoded_and_matrix_credentials() {
+        // 覆盖原始路径参数、1/2/3/4 层百分号编码与超深 5+/6+ 层残余敏感编码结构
+        let malicious_urls = [
+            "https://example.test/v1;api_key=demo",
+            "https://example.test/v1;API_KEY=demo",
+            "https://example.test/v1;token=demo",
+            "https://example.test/v1;Token=demo",
+            "https://example.test/v1;key=demo",
+            "https://example.test/v1;secret=demo",
+            "https://example.test/v1/api_key=demo",
+            "https://example.test/v1%3Bapi_key%3Ddemo",
+            "https://example.test/v1%3bapi_key%3ddemo",
+            "https://example.test/v1%253Bapi_key%253Ddemo",
+            "https://example.test/v1%25253Bapi_key%25253Ddemo",
+            "https://example.test/v1%25253bTOKEN%25253ddemo",
+            "https://example.test/v1%2525253Bkey%2525253Ddemo",
+            // 5 层编码：4 轮解码后残余 %3B / %3D / %3F / %23 / %40，必须直接拒绝
+            "https://example.test/v1%252525253Bapi_key%252525253Ddemo",
+            "https://example.test/v1%252525253fapi_key=demo",
+            "https://example.test/v1%2525252523frag",
+            "https://user%2525252540example.test/v1",
+            // 6 层编码：4 轮解码后仍残余 %25，必须直接拒绝
+            "https://example.test/v1%25252525253Bapi_key%25252525253Ddemo",
+            "https://example.test/v1%252525252525",
+            // 多层编码控制字符与单层 %3F / %23 / %40
+            "https://example.test/v1%3Fapi_key%3Ddemo",
+            "https://example.test/v1%23frag",
+            "https://user%40example.test/v1",
+            "https://example.test/v1%25250Ainjected",
+        ];
+
+        for bad in malicious_urls {
+            let err = normalize_chat_completions_url(bad).expect_err(&format!(
+                "multilayer/matrix credential URL must fail: {bad}"
+            ));
+            assert_eq!(err.code, AppErrorCode::InvalidInput, "input: {bad}");
+
+            let cfg = AiClientConfig {
+                base_url: bad.to_string(),
+                ..AiClientConfig::default()
+            };
+            assert_eq!(
+                cfg.validate()
+                    .expect_err(&format!("AiClientConfig::validate must reject {bad}"))
+                    .code,
+                AppErrorCode::InvalidInput,
+                "config input: {bad}"
+            );
+        }
+
+        // 合法含非 ASCII UTF-8 百分号编码路径与普通路径正常放行
+        assert_eq!(
+            normalize_chat_completions_url("https://example.test/proxy/%E4%B8%AD%E6%96%87/v1")
+                .expect("UTF-8 percent-encoded path must be permitted"),
+            "https://example.test/proxy/%E4%B8%AD%E6%96%87/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url("https://example.test/tokens/v1")
+                .expect("plain path segment containing 'tokens' without assignment must pass"),
+            "https://example.test/tokens/v1/chat/completions"
+        );
+    }
+
+    #[test]
     fn config_default_and_validation_enforces_required_constraints() {
         let cfg = AiClientConfig::default();
         assert!(!cfg.allow_insecure_remote_http);
@@ -4110,7 +4384,16 @@ mod tests {
 
     #[test]
     fn https_curl_command_and_stdin_config_hardening_has_zero_disk_payload() {
-        let cmd = build_https_curl_command(Duration::from_millis(2_500));
+        let cmd = build_https_curl_command(Duration::from_millis(2_500))
+            .expect("trusted system curl binary must resolve on host");
+        let program_path = std::path::Path::new(cmd.get_program());
+        assert!(
+            program_path.is_absolute(),
+            "curl binary must be resolved to a trusted absolute path, got: {}",
+            program_path.display()
+        );
+        assert_ne!(cmd.get_program(), std::ffi::OsStr::new("curl"));
+
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -4124,10 +4407,18 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--data")));
         assert!(!args.iter().any(|a| a.starts_with('@')));
 
-        // 验证 env_clear() 生效：仅允许存在安全 PATH，不继承任何敏感或代理环境变量
-        for (key, _) in cmd.get_envs() {
+        // 验证 env_clear() 生效：仅允许存在受信任最小 PATH，不继承任何敏感、代理或宿主自定义 PATH
+        let expected_path = crate::platform::trusted_curl_path_env();
+        let mut saw_path = false;
+        for (key, val) in cmd.get_envs() {
             assert_eq!(key.to_string_lossy(), "PATH");
+            assert_eq!(
+                val.map(|v| v.to_string_lossy().into_owned()).as_deref(),
+                Some(expected_path.as_str())
+            );
+            saw_path = true;
         }
+        assert_eq!(saw_path, !expected_path.is_empty());
 
         // 验证 stdin -K - 内存配置转义与无损往返（含反斜杠、双引号、\n/\r/\t、中文与 @ 前缀防文件读取）
         let url = "https://api.openai.com/v1/chat/completions";

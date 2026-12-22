@@ -653,6 +653,99 @@ impl PipeEofMonitor {
     }
 }
 
+/// 构造曾观测到未知持管者时的未确认退出诊断文案
+#[allow(dead_code)]
+pub(crate) fn unknown_pipe_holder_diagnostic(platform_label: &str, pid: u32) -> String {
+    format!(
+        "{platform_label} process tree pid {pid} exit unconfirmed: stdout/stderr pipes remained open while tracked process set was empty, indicating an untracked pipe holder may still be running even after pipes later reached EOF"
+    )
+}
+
+/// POSIX 整树终止管道确认跟踪器：
+/// 一旦观测到「追踪集合为空但 stdout/stderr 管道尚未全部 EOF（存在未知持管者/脱组孤儿）」，
+/// 立即单调锁定 `unknown_holder_observed = true`；后续即便双管道到达 EOF，也严禁自动升级为 `ConfirmedExited`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+struct PosixPipeConfirmationTracker {
+    unknown_holder_observed: bool,
+}
+
+#[allow(dead_code)]
+impl PosixPipeConfirmationTracker {
+    /// 在确认根进程组与全部受追踪进程均已退出/清空后评估管道终态：
+    /// - 存在管道读取失败 -> `Some(ExitUnconfirmed)`；
+    /// - 全部管道已达真实 EOF：若此前曾观测到未知持管者则返回 `Some(ExitUnconfirmed)`，否则返回 `Some(ConfirmedExited)`；
+    /// - 管道尚未全部 EOF：置位 `unknown_holder_observed = true` 并返回 `None`。
+    fn evaluate_when_tracked_empty(
+        &mut self,
+        platform_label: &str,
+        pid: u32,
+        pipe_monitor: &PipeEofMonitor,
+    ) -> Option<TerminationOutcome> {
+        if pipe_monitor.has_read_failure() {
+            return Some(TerminationOutcome::ExitUnconfirmed(
+                pipe_monitor.read_failure_diagnostic(platform_label, pid),
+            ));
+        }
+        if pipe_monitor.all_pipes_eof() {
+            if self.unknown_holder_observed {
+                return Some(TerminationOutcome::ExitUnconfirmed(
+                    unknown_pipe_holder_diagnostic(platform_label, pid),
+                ));
+            }
+            return Some(TerminationOutcome::ConfirmedExited);
+        }
+        self.unknown_holder_observed = true;
+        None
+    }
+
+    /// 返回是否曾观测到未知持管者状态
+    fn unknown_holder_observed(&self) -> bool {
+        self.unknown_holder_observed
+    }
+}
+
+/// 异步读取任务中止守卫：通过消费自身的 `mark_completed(mut self)` 确保整个守卫被 `move` 进异步任务，
+/// 避免 Rust Edition 2021 精确字段捕获导致外层函数返回前提前析构并误置读取失败标志。
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+struct TaskAbortGuard {
+    eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+impl TaskAbortGuard {
+    /// 构造未完成状态的异步读取任务中止守卫
+    fn new(
+        eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            eof_flag,
+            failed_flag,
+            completed: false,
+        }
+    }
+
+    /// 标记异步读取任务正常收敛并消费守卫，解除 Drop 阶段的失败置位保护
+    fn mark_completed(mut self) {
+        self.completed = true;
+    }
+}
+
+#[cfg(not(platform_branch_harness))]
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        if !self.completed && !self.eof_flag.load(std::sync::atomic::Ordering::Acquire) {
+            self.failed_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// 结合输出管道观测状态收敛最终整树终止结果（凡管道失败或未达真实 EOF 一律降级为 `ExitUnconfirmed`）
 #[allow(dead_code)]
 fn finalize_termination_with_pipes(
@@ -1061,39 +1154,115 @@ impl ProcessStartTime {
             _ => false,
         }
     }
+
+    /// 严格校验候选进程启动时间是否落在 `[root_start, root_reap_wall_bound]` 闭区间内
+    #[allow(dead_code)]
+    fn is_within_root_lifetime_bounds(self, root_start: Self, root_reap_wall_bound: Self) -> bool {
+        match (self, root_start, root_reap_wall_bound) {
+            (
+                Self::MacOs {
+                    sec: cand_sec,
+                    usec: cand_usec,
+                },
+                Self::MacOs {
+                    sec: root_sec,
+                    usec: root_usec,
+                },
+                Self::MacOs {
+                    sec: bound_sec,
+                    usec: bound_usec,
+                },
+            ) => {
+                let cand = (cand_sec, cand_usec);
+                let lower = (root_sec, root_usec);
+                let upper = (bound_sec, bound_usec);
+                lower <= upper && cand >= lower && cand <= upper
+            }
+            (Self::LinuxJiffies(cand), Self::LinuxJiffies(root), Self::LinuxJiffies(bound)) => {
+                root <= bound && cand >= root && cand <= bound
+            }
+            _ => false,
+        }
+    }
 }
 
-/// 校验待发信号目标 PID 的当前启动时间是否与追踪记录完全一致（不一致或读取失败一律拒绝发信号）
+/// POSIX 进程身份核验四态结果（严格区分身份匹配、PID 复用变更、确认已退出与无法核验）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-fn verify_process_identity_before_signal(
-    recorded_start: ProcessStartTime,
+enum ProcessIdentityState {
+    /// 目标进程存活且当前启动时间与记录值严格一致
+    Matched,
+    /// 目标数字 PID 当前已指向启动时间不同的进程（发生 PID 复用）
+    Changed,
+    /// 内核明确返回 `ESRCH`（不存在该进程），确认原进程已退出
+    DefinitelyExited,
+    /// 进程存活或探活结果不明，但无法读取或比对启动时间（严禁折叠为已退出或放行信号）
+    Unverifiable,
+}
+
+/// 结合内核存活探测结果与启动时间比对结果，严格推导进程身份四态
+#[allow(dead_code)]
+fn classify_process_identity_state(
+    probe_alive: Result<bool, ()>,
+    recorded_start: Option<ProcessStartTime>,
     current_start: Option<ProcessStartTime>,
-) -> bool {
-    current_start == Some(recorded_start)
+) -> ProcessIdentityState {
+    match probe_alive {
+        Ok(false) => ProcessIdentityState::DefinitelyExited,
+        Err(()) => ProcessIdentityState::Unverifiable,
+        Ok(true) => match (recorded_start, current_start) {
+            (Some(expected), Some(actual)) if expected == actual => ProcessIdentityState::Matched,
+            (Some(_), Some(_)) => ProcessIdentityState::Changed,
+            _ => ProcessIdentityState::Unverifiable,
+        },
+    }
+}
+
+/// 已追踪后代目标在四态身份核验下的处置决策
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum TrackedTargetDecision {
+    /// 身份严格匹配：允许发送信号并继续追踪
+    SignalAndKeep,
+    /// 确认已退出或 PID 已被无关进程复用：拒绝发信号并移出追踪
+    RemoveWithoutSignal,
+    /// 身份无法核验：拒绝发送未验证信号并保留追踪，阻止误判 `ConfirmedExited`
+    KeepWithoutSignalUnverifiable,
+}
+
+/// 根据四态进程身份判定追踪目标是否允许发信号及是否移出追踪集合
+#[allow(dead_code)]
+fn decide_tracked_target_action(state: ProcessIdentityState) -> TrackedTargetDecision {
+    match state {
+        ProcessIdentityState::Matched => TrackedTargetDecision::SignalAndKeep,
+        ProcessIdentityState::DefinitelyExited | ProcessIdentityState::Changed => {
+            TrackedTargetDecision::RemoveWithoutSignal
+        }
+        ProcessIdentityState::Unverifiable => TrackedTargetDecision::KeepWithoutSignalUnverifiable,
+    }
+}
+
+/// 根据四态进程身份核验结果判断是否允许向目标发送信号（仅 `Matched` 放行，其余三态一律拒绝）
+#[allow(dead_code)]
+fn verify_process_identity_before_signal(state: ProcessIdentityState) -> bool {
+    state == ProcessIdentityState::Matched
 }
 
 /// 判断是否允许向指定 PGID 发送进程组信号：
-/// 仅允许对原始根进程组 `root_pid` 发送（且根 PID 未被复用、非自身/当前进程组）；
-/// 任何脱组后代（`pgid != root_pid`）严禁发送进程组信号。
+/// 仅允许对原始根进程组 `root_pid`（非自身/当前进程组且 `> 1`）且根进程身份严格为 `Matched` 时放行；
+/// 若根进程已退出（`DefinitelyExited`）、已复用（`Changed`）或无法核验（`Unverifiable`），一律拒绝向数字 PGID 发信号。
 #[allow(dead_code)]
 fn should_signal_root_pgid(
     pgid: u32,
     root_pid: u32,
     self_pid: u32,
     own_pgid: Option<u32>,
-    root_start_time: Option<ProcessStartTime>,
-    current_root_start_time: Option<ProcessStartTime>,
+    root_identity: ProcessIdentityState,
 ) -> bool {
     if pgid <= 1 || pgid != root_pid || pgid == self_pid || own_pgid == Some(pgid) {
         return false;
     }
-    match (root_start_time, current_root_start_time) {
-        // 根进程已退出但同组子进程仍在占位原 PGID 时内核不会复用该 PID
-        (_, None) => true,
-        // 根 PID 仍存在时必须与记录启动时间完全一致（否则说明 PID 已被无关进程复用）
-        (Some(expected), Some(actual)) => expected == actual,
-        (None, Some(_)) => false,
-    }
+    root_identity == ProcessIdentityState::Matched
 }
 
 /// 解析 Linux `/proc/<pid>/stat` 第 22 字段 `starttime`（跳过含空格或嵌套括号的 `comm` 后取 0-based 第 19 项）
@@ -1102,6 +1271,201 @@ fn parse_linux_proc_stat_starttime(raw: &str) -> Option<u64> {
     let close_paren = raw.rfind(')')?;
     let after_comm = raw.get(close_paren + 1..)?;
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// 解析 Linux `/proc/uptime` 首列开机秒数并按 `clk_tck` 换算为 jiffies 上界（向上取整并补齐截断步长，避免低估同 tick 进程启动时刻）
+#[allow(dead_code)]
+fn parse_linux_uptime_to_jiffies(raw: &str, clk_tck: u64) -> Option<u64> {
+    if clk_tck == 0 {
+        return None;
+    }
+    let first = raw.split_whitespace().next()?;
+    let (secs_str, frac_str) = match first.split_once('.') {
+        Some((s, f)) => (s, Some(f)),
+        None => (first, None),
+    };
+    if secs_str.is_empty() || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = secs_str.parse::<u64>().ok()?;
+    let whole_jiffies = secs.checked_mul(clk_tck)?;
+    let frac_jiffies = match frac_str {
+        Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut nanos: u64 = 0;
+            let mut digits = 0usize;
+            let mut has_extra_nonzero = false;
+            for b in frac.bytes() {
+                if digits < 9 {
+                    nanos = nanos * 10 + u64::from(b - b'0');
+                    digits += 1;
+                } else if b != b'0' {
+                    has_extra_nonzero = true;
+                }
+            }
+            while digits < 9 {
+                nanos *= 10;
+                digits += 1;
+            }
+            if has_extra_nonzero {
+                nanos = nanos.saturating_add(1);
+            }
+            let scaled = u128::from(nanos) * u128::from(clk_tck);
+            let ceil_ticks = scaled.div_ceil(1_000_000_000);
+            u64::try_from(ceil_ticks).ok()?
+        }
+        None => 0,
+    };
+    let truncation_slack = clk_tck.div_ceil(100);
+    Some(
+        whole_jiffies
+            .saturating_add(frac_jiffies)
+            .saturating_add(truncation_slack),
+    )
+}
+
+/// 候选后代进程身份过滤决策（严格保留首次发现时的 `cand_start`，禁止重读覆盖身份基线）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum CandidateIdentityCheck {
+    /// 身份与首次基线一致（或经家族树首次确立且不早于根），允许纳入追踪
+    Keep(ProcessStartTime),
+    /// 候选已退出、发生 PID 复用漂移或早于根进程，安全忽略
+    Skip,
+    /// 候选仍存活但无法核验身份，必须报错阻断误判 `ConfirmedExited`
+    Unverifiable,
+}
+
+/// 核验候选后代进程身份：
+/// - 若 `discovered_start` 为 `Some(baseline)`，必须验证当前存活态与 `current_start` 严格等于 `baseline`，
+///   禁止丢弃 `baseline` 并重新读取新值作为身份基线；
+/// - 若 `discovered_start` 为 `None`（由 `ppid`/`pgid` 首次展开），仅在读到合法 `current_start` 且不早于根时保留。
+#[allow(dead_code)]
+fn verify_candidate_descendant_identity(
+    discovered_start: Option<ProcessStartTime>,
+    probe_alive: Result<bool, ()>,
+    current_start: Option<ProcessStartTime>,
+    root_start: ProcessStartTime,
+) -> CandidateIdentityCheck {
+    if let Some(baseline) = discovered_start {
+        return match classify_process_identity_state(probe_alive, Some(baseline), current_start) {
+            ProcessIdentityState::Matched => {
+                if baseline.is_not_older_than_root(root_start) {
+                    CandidateIdentityCheck::Keep(baseline)
+                } else {
+                    CandidateIdentityCheck::Skip
+                }
+            }
+            ProcessIdentityState::DefinitelyExited | ProcessIdentityState::Changed => {
+                CandidateIdentityCheck::Skip
+            }
+            ProcessIdentityState::Unverifiable => CandidateIdentityCheck::Unverifiable,
+        };
+    }
+
+    match (probe_alive, current_start) {
+        (Ok(false), _) => CandidateIdentityCheck::Skip,
+        (Ok(true), Some(ts)) => {
+            if ts.is_not_older_than_root(root_start) {
+                CandidateIdentityCheck::Keep(ts)
+            } else {
+                CandidateIdentityCheck::Skip
+            }
+        }
+        (Ok(true), None) | (Err(()), _) => CandidateIdentityCheck::Unverifiable,
+    }
+}
+
+/// 判定 macOS SIP 剥离 `envp` 兜底候选是否满足全部严格准入条件：
+/// 仅在 `root_identity == DefinitelyExited && row.pgid == root_pid && row.pid != root_pid && env_stripped`
+/// 且候选与当前进程同 UID、且首次发现时的 `cand_start` 严格满足 `root_start <= cand_start <= root_reap_wall_bound` 时放行。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn can_admit_macos_sip_stripped_candidate(
+    root_identity: ProcessIdentityState,
+    row: PsTreeRow,
+    root_pid: u32,
+    env_stripped: bool,
+    cand_uid: Option<u32>,
+    self_uid: u32,
+    cand_start: ProcessStartTime,
+    root_start: Option<ProcessStartTime>,
+    root_reap_wall_bound: Option<ProcessStartTime>,
+) -> bool {
+    if root_identity != ProcessIdentityState::DefinitelyExited {
+        return false;
+    }
+    if row.pid <= 1 || row.pid == root_pid || row.pgid != root_pid {
+        return false;
+    }
+    if !env_stripped {
+        return false;
+    }
+    if cand_uid != Some(self_uid) {
+        return false;
+    }
+    let (Some(lower), Some(upper)) = (root_start, root_reap_wall_bound) else {
+        return false;
+    };
+    cand_start.is_within_root_lifetime_bounds(lower, upper)
+}
+
+/// POSIX 根进程组退出确认结果（供 `check_all_targets_exited` 与跨平台单测共用）
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+enum RootPgidExitCheck {
+    /// 根进程组已确认无存活成员（或因安全边界不探测自身进程组）
+    Exited,
+    /// 根身份已匹配且进程组仍有活跃成员，属已知待终止成员
+    StillAliveOwned,
+    /// 无法确认根进程组已清空（根已退出/复用但 PGID 仍存活、根身份无法核验、或探活失败），严禁放行 `ConfirmedExited`
+    Unconfirmed(String),
+}
+
+/// 结合根进程四态身份与 `probe_pgid_alive(root_pid)` 评估根进程组退出状态：
+/// - 绝不在根已退出（`DefinitelyExited`）或 PID 复用（`Changed`）时直接跳过 PGID 探活当 `false` 放行；
+/// - 凡无法证明归属但 `probe_pgid_alive(root_pid) == Ok(true)` 的场景严禁发信号，必须返回 `Unconfirmed` 阻断 `ConfirmedExited`。
+#[allow(dead_code)]
+fn evaluate_root_pgid_exit_state(
+    root_pid: u32,
+    self_pid: u32,
+    own_pgid: Option<u32>,
+    root_identity: ProcessIdentityState,
+    probe_pgid: impl FnOnce() -> Result<bool, String>,
+) -> RootPgidExitCheck {
+    if root_pid <= 1 || root_pid == self_pid || own_pgid == Some(root_pid) {
+        return RootPgidExitCheck::Exited;
+    }
+    match root_identity {
+        ProcessIdentityState::Matched => match probe_pgid() {
+            Ok(false) => RootPgidExitCheck::Exited,
+            Ok(true) => RootPgidExitCheck::StillAliveOwned,
+            Err(err) => RootPgidExitCheck::Unconfirmed(err),
+        },
+        ProcessIdentityState::DefinitelyExited => match probe_pgid() {
+            Ok(false) => RootPgidExitCheck::Exited,
+            Ok(true) => RootPgidExitCheck::Unconfirmed(format!(
+                "root process pid {root_pid} exited, but process group {root_pid} still has live member(s) whose ownership cannot be proven"
+            )),
+            Err(err) => RootPgidExitCheck::Unconfirmed(format!(
+                "root process pid {root_pid} exited, and probing process group {root_pid} failed: {err}"
+            )),
+        },
+        ProcessIdentityState::Changed => match probe_pgid() {
+            Ok(false) => RootPgidExitCheck::Exited,
+            Ok(true) => RootPgidExitCheck::Unconfirmed(format!(
+                "root process pid {root_pid} was reused, while process group {root_pid} still has live member(s); refusing to signal or confirm exit"
+            )),
+            Err(err) => RootPgidExitCheck::Unconfirmed(format!(
+                "root process pid {root_pid} was reused, and probing process group {root_pid} failed: {err}"
+            )),
+        },
+        ProcessIdentityState::Unverifiable => RootPgidExitCheck::Unconfirmed(format!(
+            "unable to verify root process pid {root_pid} identity"
+        )),
+    }
 }
 
 /// 校验单个 envp 条目是否为合法 `KEY=VALUE`（键非空、不以 `-` 开头且不含空白或控制字符）
@@ -1178,6 +1542,36 @@ fn parse_macos_procargs2_has_tree_tokens(buf: &[u8], tree_id: &str, nonce: &str)
         idx += rel_nul + 1;
     }
     false
+}
+
+/// 检查 macOS `KERN_PROCARGS2` 缓冲中是否完全缺失环境变量段（SIP 签名系统二进制如 `/bin/sleep` 会被内核剥离全部 envp）。
+#[allow(dead_code)]
+fn parse_macos_procargs2_env_stripped(buf: &[u8]) -> bool {
+    if buf.len() < 4 {
+        return false;
+    }
+    let argc = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return false;
+    }
+    let mut idx = 4usize;
+    let Some(exec_nul) = buf[idx..].iter().position(|&b| b == 0) else {
+        return false;
+    };
+    idx += exec_nul + 1;
+    while idx < buf.len() && buf[idx] == 0 {
+        idx += 1;
+    }
+    for _ in 0..argc {
+        let Some(arg_nul) = buf[idx..].iter().position(|&b| b == 0) else {
+            return false;
+        };
+        idx += arg_nul + 1;
+    }
+    while idx < buf.len() && buf[idx] == 0 {
+        idx += 1;
+    }
+    idx >= buf.len()
 }
 
 /// 严格解析 Linux `/proc/<pid>/environ`：匹配完成前所有条目必须均为合法 `KEY=VALUE`，
@@ -1288,11 +1682,15 @@ fn read_tokio_stream_into<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// 展开受监管 POSIX 后代 PID 集合：
+/// 仅当 `root_identity == ProcessIdentityState::Matched` 时才允许以数字 `root_pid` 或 `pgid == root_pid` 展开；
+/// 若根已退出、已被 PID 复用或无法核验，禁止以该数字 PID/PGID 展开，仅以经双因子高熵令牌验证的 `env_matched_pids` 展开。
 #[allow(dead_code)]
 fn compute_posix_descendants(
     rows: &[PsTreeRow],
     env_matched_pids: &[u32],
     root_pid: u32,
+    root_identity: ProcessIdentityState,
     self_pid: u32,
     own_pgid: Option<u32>,
 ) -> Vec<u32> {
@@ -1307,23 +1705,25 @@ fn compute_posix_descendants(
     let mut matched = std::collections::BTreeSet::new();
     let mut queue = std::collections::VecDeque::new();
 
-    if root_pid > 1 && root_pid != self_pid && own_pgid != Some(root_pid) {
-        queue.push_back(root_pid);
-    }
+    if root_identity == ProcessIdentityState::Matched {
+        if root_pid > 1 && root_pid != self_pid && own_pgid != Some(root_pid) {
+            queue.push_back(root_pid);
+        }
 
-    for &row in rows {
-        if row.pid > 1
-            && row.pid != self_pid
-            && own_pgid != Some(row.pgid)
-            && row.pgid == root_pid
-            && matched.insert(row.pid)
-        {
-            queue.push_back(row.pid);
+        for &row in rows {
+            if row.pid > 1
+                && row.pid != self_pid
+                && own_pgid != Some(row.pgid)
+                && row.pgid == root_pid
+                && matched.insert(row.pid)
+            {
+                queue.push_back(row.pid);
+            }
         }
     }
 
     for &pid in env_matched_pids {
-        if pid <= 1 || pid == self_pid {
+        if pid <= 1 || pid == self_pid || pid == root_pid {
             continue;
         }
         if let Some(row) = by_pid.get(&pid) {
@@ -1339,7 +1739,7 @@ fn compute_posix_descendants(
     while let Some(parent_pid) = queue.pop_front() {
         if let Some(children) = children_by_ppid.get(&parent_pid) {
             for &child_pid in children {
-                if child_pid <= 1 || child_pid == self_pid {
+                if child_pid <= 1 || child_pid == self_pid || child_pid == root_pid {
                     continue;
                 }
                 if let Some(row) = by_pid.get(&child_pid) {
@@ -1356,6 +1756,161 @@ fn compute_posix_descendants(
 
     matched.remove(&root_pid);
     matched.into_iter().collect()
+}
+
+/// 判断 POSIX 文件/目录权限位是否具备 world-writable 标志（`mode & 0o002 != 0`）
+#[allow(dead_code)]
+fn is_unix_mode_world_writable(mode: u32) -> bool {
+    (mode & 0o002) != 0
+}
+
+/// 校验并规范化 Windows `SystemRoot` 环境变量：
+/// 缺失或为空时缺省 `C:\Windows`；显式指定时必须是本地 ASCII 盘符绝对路径且禁止包含控制字符、UNC 前缀或 `..` 目录穿越段。
+#[allow(dead_code)]
+fn parse_windows_system_root(raw: Option<&str>) -> Result<String, String> {
+    const DEFAULT_SYSTEM_ROOT: &str = r"C:\Windows";
+    let Some(value) = raw else {
+        return Ok(DEFAULT_SYSTEM_ROOT.to_string());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SYSTEM_ROOT.to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("SystemRoot 环境变量包含非法控制字符".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive_prefix {
+        return Err(format!(
+            "SystemRoot 环境变量不是受信任的本地驱动器绝对路径: '{trimmed}'"
+        ));
+    }
+    if trimmed.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(format!(
+            "SystemRoot 环境变量不允许包含上级目录穿越段 '..': '{trimmed}'"
+        ));
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let without_trailing = normalized.trim_end_matches('\\');
+    if without_trailing.len() == 2 && without_trailing.as_bytes()[1] == b':' {
+        Ok(format!("{without_trailing}\\"))
+    } else {
+        Ok(without_trailing.to_string())
+    }
+}
+
+/// 基于 `SystemRoot` 环境变量值构造严格校验后的 Windows `System32` 目录路径字符串
+#[allow(dead_code)]
+fn build_windows_system32_path_checked(raw: Option<&str>) -> Result<String, String> {
+    let root = parse_windows_system_root(raw)?;
+    if root.ends_with('\\') {
+        Ok(format!("{root}System32"))
+    } else {
+        Ok(format!("{root}\\System32"))
+    }
+}
+
+/// 基于 `SystemRoot` 环境变量值构造受信任 Windows `System32` 目录（非法值安全回退至 `C:\Windows\System32`）
+#[allow(dead_code)]
+fn build_windows_system32_path_fallback(raw: Option<&str>) -> String {
+    build_windows_system32_path_checked(raw).unwrap_or_else(|_| r"C:\Windows\System32".to_string())
+}
+
+/// Win32 `GetSystemDirectoryW` 宽字符缓冲区安全上限（匹配 Win32 扩展路径上限 32767 + NUL）
+#[allow(dead_code)]
+const MAX_WINDOWS_SYSTEM_DIR_WIDE_LEN: usize = 32_768;
+
+/// 通过可注入的 Win32 宽字符目录查询回调执行动态扩容、截断校验与错误返回
+#[allow(dead_code)]
+fn query_windows_system_directory_wide_with(
+    initial_cap: usize,
+    mut query_fn: impl FnMut(&mut [u16]) -> Result<u32, String>,
+) -> Result<Vec<u16>, String> {
+    let mut cap = initial_cap.clamp(1, MAX_WINDOWS_SYSTEM_DIR_WIDE_LEN);
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let written = query_fn(&mut buf)?;
+        if written == 0 {
+            return Err("Win32 GetSystemDirectoryW 返回空长度".to_string());
+        }
+        let written_usize = written as usize;
+        if written_usize < buf.len() {
+            if buf[written_usize] != 0 {
+                return Err(
+                    "Win32 GetSystemDirectoryW 输出缺少 NUL 终止符，疑似发生截断".to_string(),
+                );
+            }
+            let slice = &buf[..written_usize];
+            if slice.is_empty() || slice.contains(&0) {
+                return Err("Win32 GetSystemDirectoryW 返回包含嵌入 NUL 的非法系统目录".to_string());
+            }
+            return Ok(slice.to_vec());
+        }
+        // written >= buf.len() 表示缓冲区不足或可能截断；按所需长度 + 1 动态扩容重试
+        let next_cap = written_usize.saturating_add(1);
+        if next_cap > MAX_WINDOWS_SYSTEM_DIR_WIDE_LEN {
+            return Err(format!(
+                "Win32 GetSystemDirectoryW 所需缓冲区长度 {next_cap} 超过安全上限 {MAX_WINDOWS_SYSTEM_DIR_WIDE_LEN}"
+            ));
+        }
+        cap = next_cap;
+    }
+    Err("Win32 GetSystemDirectoryW 在多次动态扩容后仍发生缓冲区不足或截断".to_string())
+}
+
+/// 校验并规范化 Win32 `GetSystemDirectoryW` 返回的 UTF-16 系统目录，返回 `(system32_dir, windows_root_dir)`
+#[allow(dead_code)]
+fn parse_windows_system_directory(raw_wide: &[u16]) -> Result<(String, Option<String>), String> {
+    if raw_wide.is_empty() {
+        return Err("Win32 GetSystemDirectoryW 返回空系统目录路径".to_string());
+    }
+    if raw_wide.contains(&0) {
+        return Err("Win32 GetSystemDirectoryW 系统目录路径包含嵌入 NUL".to_string());
+    }
+    let decoded = String::from_utf16(raw_wide)
+        .map_err(|_| "Win32 GetSystemDirectoryW 返回非法 UTF-16 系统目录路径".to_string())?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return Err("Win32 GetSystemDirectoryW 返回纯空白系统目录路径".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Win32 GetSystemDirectoryW 返回包含控制字符的非法路径".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive_prefix {
+        return Err(format!(
+            "Win32 GetSystemDirectoryW 返回非本地驱动器绝对路径: '{trimmed}'"
+        ));
+    }
+    if trimmed.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(format!(
+            "Win32 GetSystemDirectoryW 返回路径不允许包含 '..': '{trimmed}'"
+        ));
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let without_trailing = normalized.trim_end_matches('\\');
+    let system_dir = if without_trailing.len() == 2 && without_trailing.as_bytes()[1] == b':' {
+        format!("{without_trailing}\\")
+    } else {
+        without_trailing.to_string()
+    };
+
+    let windows_root = system_dir.rfind('\\').and_then(|idx| {
+        if idx <= 2 {
+            None
+        } else {
+            Some(system_dir[..idx].to_string())
+        }
+    });
+    Ok((system_dir, windows_root))
 }
 
 #[allow(dead_code)]
@@ -1705,6 +2260,7 @@ pub mod os_adapter {
             lp_new_file_name: *const u16,
             dw_flags: u32,
         ) -> i32;
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -1995,10 +2551,8 @@ pub mod os_adapter {
             .flatten()
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
-        if let Some(sys_root) = std::env::var_os("SystemRoot") {
-            if !sys_root.is_empty() {
-                search_dirs.push(std::path::PathBuf::from(sys_root).join("System32"));
-            }
+        if let Ok((system32_dir, _)) = query_windows_system_directory() {
+            search_dirs.push(system32_dir);
         }
         for dir in search_dirs {
             let direct = dir.join(program);
@@ -2429,28 +2983,8 @@ pub mod os_adapter {
 
         match spawn_res {
             Ok(_join_handle) => {
-                struct TaskAbortGuard {
-                    eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-                    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-                    completed: bool,
-                }
-
-                impl Drop for TaskAbortGuard {
-                    fn drop(&mut self) {
-                        if !self.completed
-                            && !self.eof_flag.load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            self.failed_flag
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
-                    }
-                }
-
-                let mut abort_guard = TaskAbortGuard {
-                    eof_flag,
-                    failed_flag: std::sync::Arc::clone(&failed_flag),
-                    completed: false,
-                };
+                let abort_guard =
+                    super::TaskAbortGuard::new(eof_flag, std::sync::Arc::clone(&failed_flag));
                 tokio::spawn(async move {
                     let result = match rx.await {
                         Ok(res) => res,
@@ -2461,7 +2995,7 @@ pub mod os_adapter {
                             ))
                         }
                     };
-                    abort_guard.completed = true;
+                    abort_guard.mark_completed();
                     result
                 })
             }
@@ -2530,6 +3064,11 @@ pub mod os_adapter {
                 abort_event: std::sync::Arc<OwnedWinHandle>,
                 completed: bool,
             }
+            impl WaitAbortGuard {
+                fn mark_completed(mut self) {
+                    self.completed = true;
+                }
+            }
             impl Drop for WaitAbortGuard {
                 fn drop(&mut self) {
                     if !self.completed {
@@ -2540,7 +3079,7 @@ pub mod os_adapter {
                 }
             }
 
-            let mut drop_guard = WaitAbortGuard {
+            let drop_guard = WaitAbortGuard {
                 abort_event: std::sync::Arc::clone(&abort_event),
                 completed: false,
             };
@@ -2580,7 +3119,7 @@ pub mod os_adapter {
                 std::io::Error::other("Windows process wait thread exited without result")
             })?;
 
-            drop_guard.completed = true;
+            drop_guard.mark_completed();
             let code = wait_res?;
             let status = std::process::ExitStatus::from_raw(code);
             self.exit_status = Some(status);
@@ -3199,6 +3738,211 @@ pub mod os_adapter {
         }
     }
 
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    fn windows_path_starts_with_ci(candidate: &std::path::Path, base: &std::path::Path) -> bool {
+        let cand_lower = candidate.to_string_lossy().to_ascii_lowercase();
+        let base_lower = base.to_string_lossy().to_ascii_lowercase();
+        let cand_norm = cand_lower.trim_end_matches('\\');
+        let base_norm = base_lower.trim_end_matches('\\');
+        if cand_norm == base_norm {
+            return true;
+        }
+        cand_norm
+            .strip_prefix(base_norm)
+            .is_some_and(|rest| rest.starts_with('\\'))
+    }
+
+    /// 校验单个 Windows 候选 `curl.exe` 路径：必须存在、为常规文件、非目录、非符号链接且拒绝不可信重解析
+    #[allow(dead_code)]
+    pub(crate) fn validate_trusted_curl_candidate(
+        candidate: &std::path::Path,
+        trusted_dirs: &[&std::path::Path],
+    ) -> Result<std::path::PathBuf, String> {
+        use std::os::windows::fs::MetadataExt;
+
+        if !candidate.is_absolute() {
+            return Err(format!(
+                "拒绝非绝对路径 Windows curl 候选: '{}'",
+                candidate.display()
+            ));
+        }
+
+        let symlink_meta = std::fs::symlink_metadata(candidate).map_err(|err| {
+            format!(
+                "受信任 Windows curl 路径 '{}' 不存在或不可访问: {err}",
+                candidate.display()
+            )
+        })?;
+        if symlink_meta.file_type().is_dir() {
+            return Err(format!(
+                "拒绝目录路径作为 Windows curl 可执行文件: '{}'",
+                candidate.display()
+            ));
+        }
+        if symlink_meta.file_type().is_symlink() {
+            return Err(format!(
+                "拒绝符号链接作为受信任 Windows curl 可执行文件: '{}'",
+                candidate.display()
+            ));
+        }
+
+        let is_reparse = (symlink_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let canonical = std::fs::canonicalize(candidate).map_err(|err| {
+            format!(
+                "规范化 Windows curl 路径 '{}' 失败: {err}",
+                candidate.display()
+            )
+        })?;
+
+        let mut canonical_trusted_dirs = Vec::with_capacity(trusted_dirs.len());
+        for &dir in trusted_dirs {
+            if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                canonical_trusted_dirs.push(canon_dir);
+            }
+        }
+        if canonical_trusted_dirs.is_empty() {
+            return Err(format!(
+                "无法解析受信任 Windows 系统目录，拒绝使用 '{}'",
+                candidate.display()
+            ));
+        }
+
+        let in_trusted_dir = canonical_trusted_dirs
+            .iter()
+            .any(|dir| windows_path_starts_with_ci(&canonical, dir));
+        if !in_trusted_dir {
+            return Err(format!(
+                "拒绝重解析或重定向到受信任目录之外的 Windows curl 路径: '{}' (规范路径 '{}')",
+                candidate.display(),
+                canonical.display()
+            ));
+        }
+
+        if is_reparse {
+            let parent_canon = candidate
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "无法核验重解析 Windows curl 父目录: '{}'",
+                        candidate.display()
+                    )
+                })?;
+            if !windows_path_starts_with_ci(&canonical, &parent_canon) {
+                return Err(format!(
+                    "拒绝不可信重解析点 Windows curl 路径: '{}' -> '{}'",
+                    candidate.display(),
+                    canonical.display()
+                ));
+            }
+        }
+
+        let target_meta = std::fs::metadata(&canonical).map_err(|err| {
+            format!(
+                "无法读取规范 Windows curl 路径 '{}' 元数据: {err}",
+                canonical.display()
+            )
+        })?;
+        if !target_meta.is_file() {
+            return Err(format!(
+                "拒绝非常规文件 Windows curl 路径: '{}'",
+                canonical.display()
+            ));
+        }
+
+        Ok(candidate.to_path_buf())
+    }
+
+    /// 通过 `kernel32.dll` 的 Win32 FFI `GetSystemDirectoryW` 获取操作系统真实系统目录
+    /// （支持动态缓冲区扩容与截断校验，绝不信任可被劫持的继承环境变量 `SystemRoot`）
+    fn query_windows_system_directory(
+    ) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+        let wide = super::query_windows_system_directory_wide_with(260, |buf| {
+            let cap = u32::try_from(buf.len())
+                .map_err(|_| "Win32 GetSystemDirectoryW 缓冲区长度超出 u32 范围".to_string())?;
+            // SAFETY: buf.as_mut_ptr() 指向长度为 cap 的有效可写 UTF-16 缓冲区，仅在同步调用期间借用
+            let rc = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), cap) };
+            if rc == 0 {
+                return Err(format!(
+                    "调用 Win32 GetSystemDirectoryW 获取系统目录失败: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(rc)
+        })?;
+        let (system32_str, windows_root_opt) = super::parse_windows_system_directory(&wide)?;
+        Ok((
+            std::path::PathBuf::from(system32_str),
+            windows_root_opt.map(std::path::PathBuf::from),
+        ))
+    }
+
+    /// 仅通过 Win32 `GetSystemDirectoryW` 获取操作系统真实系统目录并校验 `<System32>\curl.exe`
+    /// （绝不信任可被劫持的继承环境变量 `SystemRoot`）
+    pub(crate) fn resolve_trusted_curl_binary() -> Result<std::path::PathBuf, String> {
+        use std::os::windows::fs::MetadataExt;
+
+        let (system32_dir, windows_root_opt) = query_windows_system_directory()?;
+        let candidate = system32_dir.join("curl.exe");
+
+        if let Some(ref system_root_dir) = windows_root_opt {
+            let root_meta = std::fs::symlink_metadata(system_root_dir).map_err(|err| {
+                format!(
+                    "Windows 系统根目录 '{}' 不存在或不可访问: {err}",
+                    system_root_dir.display()
+                )
+            })?;
+            if !root_meta.is_dir()
+                || root_meta.file_type().is_symlink()
+                || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(format!(
+                    "拒绝无效或重解析点形式的 Windows 系统根目录: '{}'",
+                    system_root_dir.display()
+                ));
+            }
+        }
+
+        let sys32_meta = std::fs::symlink_metadata(&system32_dir).map_err(|err| {
+            format!(
+                "Windows System32 目录 '{}' 不存在或不可访问: {err}",
+                system32_dir.display()
+            )
+        })?;
+        if !sys32_meta.is_dir()
+            || sys32_meta.file_type().is_symlink()
+            || (sys32_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(format!(
+                "拒绝无效或重解析点形式的 System32 目录: '{}'",
+                system32_dir.display()
+            ));
+        }
+
+        let winsxs_dir = windows_root_opt.map(|root| root.join("WinSxS"));
+        let mut trusted_dirs: Vec<&std::path::Path> = vec![system32_dir.as_path()];
+        if let Some(ref winsxs) = winsxs_dir {
+            trusted_dirs.push(winsxs.as_path());
+        }
+        validate_trusted_curl_candidate(&candidate, &trusted_dirs)
+    }
+
+    /// 返回通过 Win32 `GetSystemDirectoryW` 获取的 Windows 最小受信任系统目录（绝不信任环境变量 `SystemRoot`）
+    pub(crate) fn trusted_curl_path_env() -> String {
+        query_windows_system_directory()
+            .map(|(system32_dir, _)| system32_dir.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| r"C:\Windows\System32".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_file_symlink_for_test(
+        target: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
     #[allow(dead_code)]
     const CRED_TYPE_GENERIC: u32 = 1;
     #[allow(dead_code)]
@@ -3509,7 +4253,7 @@ pub mod os_adapter {
         ) -> std::ffi::c_int;
     }
 
-    fn read_process_start_time(pid: u32) -> Option<super::ProcessStartTime> {
+    fn read_proc_bsd_info(pid: u32) -> Option<ProcBsdInfo> {
         let raw_pid = std::ffi::c_int::try_from(pid).ok()?;
         if raw_pid <= 0 {
             return None;
@@ -3532,6 +4276,11 @@ pub mod os_adapter {
         if info.pbi_pid != pid {
             return None;
         }
+        Some(info)
+    }
+
+    fn read_process_start_time(pid: u32) -> Option<super::ProcessStartTime> {
+        let info = read_proc_bsd_info(pid)?;
         Some(super::ProcessStartTime::MacOs {
             sec: info.pbi_start_tvsec,
             usec: info.pbi_start_tvusec,
@@ -3539,11 +4288,13 @@ pub mod os_adapter {
     }
 
     fn current_wall_start_time() -> Option<super::ProcessStartTime> {
-        let sec = std::time::SystemTime::now()
+        let dur = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        Some(super::ProcessStartTime::MacOs { sec, usec: 0 })
+            .ok()?;
+        Some(super::ProcessStartTime::MacOs {
+            sec: dur.as_secs(),
+            usec: u64::from(dur.subsec_micros()),
+        })
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -3646,25 +4397,25 @@ pub mod os_adapter {
         probe_raw(raw)
     }
 
-    fn probe_pid_alive_with_identity(
+    fn query_process_identity_state(
         pid: u32,
-        recorded_start: super::ProcessStartTime,
-    ) -> std::io::Result<bool> {
-        let alive = probe_pid_alive(pid)?;
-        if !alive {
-            return Ok(false);
+        recorded_start: Option<super::ProcessStartTime>,
+    ) -> super::ProcessIdentityState {
+        let initial_alive = probe_pid_alive(pid).map_err(|_| ());
+        if initial_alive != Ok(true) {
+            return super::classify_process_identity_state(initial_alive, recorded_start, None);
         }
-        match read_process_start_time(pid) {
-            Some(current_start) => Ok(super::verify_process_identity_before_signal(
+        if let Some(current_start) = read_process_start_time(pid) {
+            return super::classify_process_identity_state(
+                Ok(true),
                 recorded_start,
                 Some(current_start),
-            )),
-            None => {
-                // 再次探活确保无非预期系统调用错误；若仍无法验证启动时间（刚退出或跨用户 PID 复用），按原进程已退出处理且绝不再发信号
-                let _ = probe_pid_alive(pid)?;
-                Ok(false)
-            }
+            );
         }
+        // 读取启动时间失败后复查内核存活态：仅当内核明确返回 ESRCH（Ok(false)）才判定 DefinitelyExited；
+        // 进程仍存活或探活出错一律保留为 Unverifiable，严禁折叠为已退出。
+        let recheck_alive = probe_pid_alive(pid).map_err(|_| ());
+        super::classify_process_identity_state(recheck_alive, recorded_start, None)
     }
 
     fn macos_pid_has_tree_tokens(pid: u32, token: &super::ProcessTreeToken) -> bool {
@@ -3745,9 +4496,62 @@ pub mod os_adapter {
         Ok(super::parse_ps_tree_output(&tree_out.stdout))
     }
 
+    fn macos_pid_env_stripped(pid: u32) -> bool {
+        let Ok(raw_pid) = std::ffi::c_int::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 1 {
+            return false;
+        }
+        let mut mib = [CTL_KERN, KERN_PROCARGS2, raw_pid];
+        let mut size: usize = 0;
+        let rc = unsafe {
+            sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return false;
+        }
+        let mut buf_size = size;
+        for attempt in 0..2 {
+            let mut buf = vec![0u8; buf_size];
+            let mut actual_size = buf.len();
+            let rc2 = unsafe {
+                sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    &mut actual_size,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc2 == 0 {
+                let used = actual_size.min(buf.len());
+                return super::parse_macos_procargs2_env_stripped(&buf[..used]);
+            }
+            let err = std::io::Error::last_os_error();
+            if attempt == 0 && err.raw_os_error() == Some(ENOMEM) {
+                buf_size = buf_size.saturating_mul(2).max(4096);
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
     fn snapshot_descendants_with_identity(
         root_pid: u32,
+        root_identity: super::ProcessIdentityState,
         root_start_bound: Option<super::ProcessStartTime>,
+        root_exact_start: Option<super::ProcessStartTime>,
+        root_reap_wall_bound: Option<super::ProcessStartTime>,
         token: &super::ProcessTreeToken,
         timeout: std::time::Duration,
     ) -> std::io::Result<Vec<(u32, super::ProcessStartTime)>> {
@@ -3757,26 +4561,68 @@ pub mod os_adapter {
         let rows = snapshot_ps_tree_rows(timeout)?;
         let self_pid = std::process::id();
         let own_pgid = current_pgrp();
+        let self_euid = unsafe { geteuid() };
+        let has_token = !token.tree_id.is_empty() && !token.nonce.is_empty();
         let mut env_pids = Vec::new();
-        if !token.tree_id.is_empty() && !token.nonce.is_empty() {
-            for &row in &rows {
-                if row.pid <= 1 || row.pid == self_pid || own_pgid == Some(row.pgid) {
-                    continue;
-                }
-                let Some(cand_start) = read_process_start_time(row.pid) else {
-                    continue;
-                };
-                if !cand_start.is_not_older_than_root(root_start) {
-                    continue;
-                }
-                if macos_pid_has_tree_tokens(row.pid, token) {
-                    env_pids.push(row.pid);
-                }
+        let mut discovered_starts = std::collections::HashMap::new();
+
+        for &row in &rows {
+            if row.pid <= 1 || row.pid == self_pid || own_pgid == Some(row.pgid) {
+                continue;
+            }
+            let Some(bsd_info) = read_proc_bsd_info(row.pid) else {
+                continue;
+            };
+            let cand_start = super::ProcessStartTime::MacOs {
+                sec: bsd_info.pbi_start_tvsec,
+                usec: bsd_info.pbi_start_tvusec,
+            };
+            if !cand_start.is_not_older_than_root(root_start) {
+                continue;
+            }
+            // 冻结首次发现候选时读取的 cand_start，严禁在后续过滤阶段丢弃并重读覆盖基线
+            discovered_starts.insert(row.pid, cand_start);
+
+            let token_matched = has_token && macos_pid_has_tree_tokens(row.pid, token);
+            let sip_eligible_prefilter = !token_matched
+                && root_identity == super::ProcessIdentityState::DefinitelyExited
+                && row.pgid == root_pid
+                && row.pid != root_pid
+                && bsd_info.pbi_pgid == root_pid
+                && bsd_info.pbi_uid == self_euid
+                && matches!(
+                    (root_exact_start, root_reap_wall_bound),
+                    (Some(lower), Some(upper))
+                        if cand_start.is_within_root_lifetime_bounds(lower, upper)
+                );
+            let sip_matched = sip_eligible_prefilter
+                && super::can_admit_macos_sip_stripped_candidate(
+                    root_identity,
+                    row,
+                    root_pid,
+                    macos_pid_env_stripped(row.pid),
+                    Some(bsd_info.pbi_uid),
+                    self_euid,
+                    cand_start,
+                    root_exact_start,
+                    root_reap_wall_bound,
+                );
+
+            if (token_matched || sip_matched)
+                && read_process_start_time(row.pid) == Some(cand_start)
+            {
+                env_pids.push(row.pid);
             }
         }
 
-        let candidates =
-            super::compute_posix_descendants(&rows, &env_pids, root_pid, self_pid, own_pgid);
+        let candidates = super::compute_posix_descendants(
+            &rows,
+            &env_pids,
+            root_pid,
+            root_identity,
+            self_pid,
+            own_pgid,
+        );
         let mut filtered = Vec::with_capacity(candidates.len());
         for pid in candidates {
             if pid <= 1 || pid == self_pid {
@@ -3788,13 +4634,31 @@ pub mod os_adapter {
             if own_pgid == Some(pg) {
                 continue;
             }
-            let Some(start_time) = read_process_start_time(pid) else {
-                continue;
+            let first_start = discovered_starts.get(&pid).copied();
+            let (probe_alive, current_start) = match read_process_start_time(pid) {
+                Some(ts) => (Ok(true), Some(ts)),
+                None => match probe_pid_alive(pid) {
+                    Ok(false) => (Ok(false), None),
+                    Ok(true) => (Ok(true), None),
+                    Err(err) => return Err(err),
+                },
             };
-            if !start_time.is_not_older_than_root(root_start) {
-                continue;
+            match super::verify_candidate_descendant_identity(
+                first_start,
+                probe_alive,
+                current_start,
+                root_start,
+            ) {
+                super::CandidateIdentityCheck::Keep(baseline_start) => {
+                    filtered.push((pid, baseline_start));
+                }
+                super::CandidateIdentityCheck::Skip => continue,
+                super::CandidateIdentityCheck::Unverifiable => {
+                    return Err(std::io::Error::other(format!(
+                        "unable to verify candidate descendant process pid {pid} identity"
+                    )));
+                }
             }
-            filtered.push((pid, start_time));
         }
         Ok(filtered)
     }
@@ -3936,6 +4800,7 @@ pub mod os_adapter {
         root_pid: Option<u32>,
         root_start_time: Option<super::ProcessStartTime>,
         fallback_root_start_time: Option<super::ProcessStartTime>,
+        root_reap_wall_bound: Option<super::ProcessStartTime>,
         token: super::ProcessTreeToken,
         tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
@@ -3946,6 +4811,7 @@ pub mod os_adapter {
                 root_pid: None,
                 root_start_time: None,
                 fallback_root_start_time: current_wall_start_time(),
+                root_reap_wall_bound: None,
                 token,
                 tracked_pids: std::collections::BTreeMap::new(),
             }
@@ -3958,45 +4824,70 @@ pub mod os_adapter {
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
             self.root_start_time = read_process_start_time(pid);
+            self.root_reap_wall_bound = None;
         }
 
         fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
             self.root_start_time.or(self.fallback_root_start_time)
         }
 
+        /// 查询根进程四态身份并在首次确认根退出/复用前单调锁定 `root_reap_wall_bound` 时钟上界
+        fn query_root_identity_and_record_reap_bound(
+            &mut self,
+            root_pid: u32,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
+        ) -> super::ProcessIdentityState {
+            let state = query_process_identity_state(root_pid, self.root_start_time);
+            if self.root_reap_wall_bound.is_none()
+                && matches!(
+                    state,
+                    super::ProcessIdentityState::DefinitelyExited
+                        | super::ProcessIdentityState::Changed
+                )
+            {
+                self.root_reap_wall_bound = reap_wall_candidate.or_else(current_wall_start_time);
+            }
+            state
+        }
+
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return Ok(Vec::new());
             };
+            let root_identity = query_process_identity_state(pid, self.root_start_time);
             snapshot_descendants_with_identity(
                 pid,
+                root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 std::time::Duration::from_millis(200),
             )
             .map(|items| items.into_iter().map(|(desc, _)| desc).collect())
         }
 
-        fn signal_tree(&mut self, root_pid: u32, sig: std::ffi::c_int) -> std::io::Result<()> {
+        fn signal_tree(
+            &mut self,
+            root_pid: u32,
+            sig: std::ffi::c_int,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
+        ) -> std::io::Result<()> {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            let current_root_start = read_process_start_time(root_pid);
-            if super::should_signal_root_pgid(
-                root_pid,
-                root_pid,
-                self_pid,
-                own_pgid,
-                self.root_start_time,
-                current_root_start,
-            ) {
+            let root_identity =
+                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            if super::should_signal_root_pgid(root_pid, root_pid, self_pid, own_pgid, root_identity)
+            {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
                     first_err = Some(err);
                 }
             }
 
-            // 脱组后代严禁发送进程组信号；仅对经 (pid, start_time) 严格复核的单个 PID 发信号
+            // 脱组后代严禁发送进程组信号；发送信号前必须二次核验 `(pid, cand_start)` 未漂移；
+            // `Unverifiable` 严禁发信号且保留追踪以阻止后续误报 ConfirmedExited。
             let targets: Vec<(u32, super::ProcessStartTime)> =
                 self.tracked_pids.iter().map(|(&p, &s)| (p, s)).collect();
             let mut stale_pids = Vec::new();
@@ -4005,23 +4896,36 @@ pub mod os_adapter {
                     stale_pids.push(desc);
                     continue;
                 }
-                let Some(pgid) = getpgid_checked(desc) else {
-                    stale_pids.push(desc);
-                    continue;
-                };
-                if own_pgid == Some(pgid) {
-                    stale_pids.push(desc);
-                    continue;
-                }
-                let current_start = read_process_start_time(desc);
-                if !super::verify_process_identity_before_signal(recorded_start, current_start) {
-                    stale_pids.push(desc);
-                    continue;
-                }
-                if let Err(err) = send_signal_pid(desc, sig) {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                let identity = query_process_identity_state(desc, Some(recorded_start));
+                match super::decide_tracked_target_action(identity) {
+                    super::TrackedTargetDecision::SignalAndKeep => {
+                        let Some(pgid) = getpgid_checked(desc) else {
+                            continue;
+                        };
+                        if own_pgid == Some(pgid) {
+                            stale_pids.push(desc);
+                            continue;
+                        }
+                        let recheck_identity =
+                            query_process_identity_state(desc, Some(recorded_start));
+                        match super::decide_tracked_target_action(recheck_identity) {
+                            super::TrackedTargetDecision::SignalAndKeep => {
+                                if let Err(err) = send_signal_pid(desc, sig) {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                            super::TrackedTargetDecision::RemoveWithoutSignal => {
+                                stale_pids.push(desc);
+                            }
+                            super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {}
+                        }
                     }
+                    super::TrackedTargetDecision::RemoveWithoutSignal => {
+                        stale_pids.push(desc);
+                    }
+                    super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {}
                 }
             }
             for stale in stale_pids {
@@ -4037,36 +4941,39 @@ pub mod os_adapter {
         fn check_all_targets_exited(
             &mut self,
             root_pid: u32,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
             last_probe_err: &mut Option<String>,
         ) -> bool {
-            let current_root_start = read_process_start_time(root_pid);
-            let pgid_alive = if !super::should_signal_root_pgid(
+            let self_pid = std::process::id();
+            let own_pgid = current_pgrp();
+            let root_identity =
+                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let pgid_alive = match super::evaluate_root_pgid_exit_state(
                 root_pid,
-                root_pid,
-                std::process::id(),
-                current_pgrp(),
-                self.root_start_time,
-                current_root_start,
+                self_pid,
+                own_pgid,
+                root_identity,
+                || probe_pgid_alive(root_pid).map_err(|err| err.to_string()),
             ) {
-                false
-            } else {
-                match probe_pgid_alive(root_pid) {
-                    Ok(alive) => alive,
-                    Err(err) => {
-                        *last_probe_err = Some(err.to_string());
-                        true
-                    }
+                super::RootPgidExitCheck::Exited => false,
+                super::RootPgidExitCheck::StillAliveOwned => true,
+                super::RootPgidExitCheck::Unconfirmed(detail) => {
+                    *last_probe_err = Some(detail);
+                    true
                 }
             };
             let mut still_alive = std::collections::BTreeMap::new();
             for (&desc, &recorded_start) in &self.tracked_pids {
-                match probe_pid_alive_with_identity(desc, recorded_start) {
-                    Ok(true) => {
+                let identity = query_process_identity_state(desc, Some(recorded_start));
+                match super::decide_tracked_target_action(identity) {
+                    super::TrackedTargetDecision::SignalAndKeep => {
                         still_alive.insert(desc, recorded_start);
                     }
-                    Ok(false) => {}
-                    Err(err) => {
-                        *last_probe_err = Some(err.to_string());
+                    super::TrackedTargetDecision::RemoveWithoutSignal => {}
+                    super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {
+                        *last_probe_err = Some(format!(
+                            "unable to verify descendant process pid {desc} identity"
+                        ));
                         still_alive.insert(desc, recorded_start);
                     }
                 }
@@ -4083,6 +4990,7 @@ pub mod os_adapter {
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
+            let mut last_before_reap_wall = current_wall_start_time();
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return super::finalize_termination_with_pipes(
@@ -4096,16 +5004,22 @@ pub mod os_adapter {
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
 
+            let initial_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                initial_root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(descendants) => {
                     for (d, ts) in descendants {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -4114,25 +5028,23 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            let initial_exited =
+                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
 
             if initial_exited && scan_err.is_none() {
-                if pipe_monitor.has_read_failure() {
+                if let Some(outcome) =
+                    pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                {
                     try_reap();
-                    return super::TerminationOutcome::ExitUnconfirmed(
-                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                    );
-                }
-                if pipe_monitor.all_pipes_eof() {
-                    try_reap();
-                    return super::TerminationOutcome::ConfirmedExited;
+                    return outcome;
                 }
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = std::time::Instant::now();
                 loop {
+                    last_before_reap_wall = current_wall_start_time();
                     try_reap();
                     if pipe_monitor.has_read_failure() {
                         try_reap();
@@ -4140,24 +5052,31 @@ pub mod os_adapter {
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             let mut fast_probe_err = None;
-                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
-                                if pipe_monitor.has_read_failure() {
+                            if self.check_all_targets_exited(
+                                pid,
+                                last_before_reap_wall,
+                                &mut fast_probe_err,
+                            ) {
+                                if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
+                                    "POSIX",
+                                    pid,
+                                    pipe_monitor,
+                                ) {
                                     try_reap();
-                                    return super::TerminationOutcome::ExitUnconfirmed(
-                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                    );
-                                }
-                                if pipe_monitor.all_pipes_eof() {
-                                    try_reap();
-                                    return super::TerminationOutcome::ConfirmedExited;
+                                    return outcome;
                                 }
                             } else {
                                 scan_err = fast_probe_err;
@@ -4166,7 +5085,7 @@ pub mod os_adapter {
                         }
                         Ok(more) => {
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                             break;
                         }
@@ -4178,48 +5097,57 @@ pub mod os_adapter {
                     let elapsed = pipe_start.elapsed();
                     if elapsed >= pipe_deadline {
                         try_reap();
-                        return super::TerminationOutcome::ExitUnconfirmed(
+                        let detail = if pipe_monitor.has_read_failure() {
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid)
+                        } else if pipe_monitor.all_pipes_eof()
+                            && pipe_tracker.unknown_holder_observed()
+                        {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        } else {
                             pipe_monitor.eof_timeout_diagnostic(
                                 "POSIX",
                                 pid,
                                 pipe_deadline.as_millis(),
-                            ),
-                        );
+                            )
+                        };
+                        return super::TerminationOutcome::ExitUnconfirmed(detail);
                     }
                     std::thread::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)));
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM).err();
+            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
 
             let grace_start = std::time::Instant::now();
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, &mut loop_err) {
+                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             scan_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
-                            }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
+                                return outcome;
                             }
                         }
                         Ok(more) => {
                             scan_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                         }
                         Err(err) => {
@@ -4236,15 +5164,20 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
+            let pre_kill_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                pre_kill_root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(more) => {
                     for (d, ts) in more {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -4252,7 +5185,7 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -4266,35 +5199,40 @@ pub mod os_adapter {
             let confirm_start = std::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut iter_probe_err = None;
-                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                let targets_exited =
+                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
                 if targets_exited {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             last_probe_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
-                            }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
+                                return outcome;
                             }
                         }
                         Ok(more) => {
                             last_probe_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+                            if let Err(kill_err) =
+                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
+                            {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -4325,6 +5263,11 @@ pub mod os_adapter {
                                     pid,
                                     confirm_timeout.as_millis(),
                                 ),
+                            );
+                        }
+                        if pipe_tracker.unknown_holder_observed() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                super::unknown_pipe_holder_diagnostic("POSIX", pid),
                             );
                         }
                     }
@@ -4355,6 +5298,7 @@ pub mod os_adapter {
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
+            let mut last_before_reap_wall = current_wall_start_time();
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return super::finalize_termination_with_pipes(
@@ -4368,16 +5312,22 @@ pub mod os_adapter {
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
 
+            let initial_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                initial_root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(descendants) => {
                     for (d, ts) in descendants {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -4386,25 +5336,25 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            let initial_exited =
+                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
 
             if initial_exited && scan_err.is_none() {
-                if pipe_monitor.has_read_failure() {
+                // 必须在任何 yield_now().await 之前同步锁定 unknown_holder_observed，防止未知持管者在 yield 期间关管被误判 ConfirmedExited
+                if let Some(outcome) =
+                    pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                {
                     try_reap();
-                    return super::TerminationOutcome::ExitUnconfirmed(
-                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                    );
+                    return outcome;
                 }
-                if pipe_monitor.all_pipes_eof() {
-                    try_reap();
-                    return super::TerminationOutcome::ConfirmedExited;
-                }
+                tokio::task::yield_now().await;
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = tokio::time::Instant::now();
                 loop {
+                    last_before_reap_wall = current_wall_start_time();
                     try_reap();
                     if pipe_monitor.has_read_failure() {
                         try_reap();
@@ -4412,24 +5362,31 @@ pub mod os_adapter {
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             let mut fast_probe_err = None;
-                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
-                                if pipe_monitor.has_read_failure() {
+                            if self.check_all_targets_exited(
+                                pid,
+                                last_before_reap_wall,
+                                &mut fast_probe_err,
+                            ) {
+                                if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
+                                    "POSIX",
+                                    pid,
+                                    pipe_monitor,
+                                ) {
                                     try_reap();
-                                    return super::TerminationOutcome::ExitUnconfirmed(
-                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                    );
-                                }
-                                if pipe_monitor.all_pipes_eof() {
-                                    try_reap();
-                                    return super::TerminationOutcome::ConfirmedExited;
+                                    return outcome;
                                 }
                             } else {
                                 scan_err = fast_probe_err;
@@ -4438,7 +5395,7 @@ pub mod os_adapter {
                         }
                         Ok(more) => {
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                             break;
                         }
@@ -4450,49 +5407,60 @@ pub mod os_adapter {
                     let elapsed = pipe_start.elapsed();
                     if elapsed >= pipe_deadline {
                         try_reap();
-                        return super::TerminationOutcome::ExitUnconfirmed(
+                        let detail = if pipe_monitor.has_read_failure() {
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid)
+                        } else if pipe_monitor.all_pipes_eof()
+                            && pipe_tracker.unknown_holder_observed()
+                        {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        } else {
                             pipe_monitor.eof_timeout_diagnostic(
                                 "POSIX",
                                 pid,
                                 pipe_deadline.as_millis(),
-                            ),
-                        );
+                            )
+                        };
+                        return super::TerminationOutcome::ExitUnconfirmed(detail);
                     }
                     tokio::time::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)))
                         .await;
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM).err();
+            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
 
             let grace_start = tokio::time::Instant::now();
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, &mut loop_err) {
+                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             scan_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            // 先同步判定并锁定 unknown_holder_observed，严禁先 yield 再判定
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
+                                return outcome;
                             }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
-                            }
+                            tokio::task::yield_now().await;
                         }
                         Ok(more) => {
                             scan_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                         }
                         Err(err) => {
@@ -4509,15 +5477,20 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
+            let pre_kill_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                pre_kill_root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(more) => {
                     for (d, ts) in more {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -4525,7 +5498,7 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -4539,35 +5512,42 @@ pub mod os_adapter {
             let confirm_start = tokio::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut iter_probe_err = None;
-                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                let targets_exited =
+                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
                 if targets_exited {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
+                        self.root_start_time,
+                        self.root_reap_wall_bound,
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             last_probe_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            // 先同步判定并锁定 unknown_holder_observed，严禁先 yield 再判定
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
+                                return outcome;
                             }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
-                            }
+                            tokio::task::yield_now().await;
                         }
                         Ok(more) => {
                             last_probe_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+                            if let Err(kill_err) =
+                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
+                            {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -4600,6 +5580,11 @@ pub mod os_adapter {
                                 ),
                             );
                         }
+                        if pipe_tracker.unknown_holder_observed() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                super::unknown_pipe_holder_diagnostic("POSIX", pid),
+                            );
+                        }
                     }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
@@ -4626,29 +5611,26 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let current_root_start = read_process_start_time(pid);
-            if super::should_signal_root_pgid(
-                pid,
-                pid,
-                self_pid,
-                own_pgid,
-                self.root_start_time,
-                current_root_start,
-            ) {
+            let before_wall = current_wall_start_time();
+            let root_identity = self.query_root_identity_and_record_reap_bound(pid, before_wall);
+            if super::should_signal_root_pgid(pid, pid, self_pid, own_pgid, root_identity) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
             let scan_timeout = std::time::Duration::from_millis(120);
             if let Ok(more) = snapshot_descendants_with_identity(
                 pid,
+                root_identity,
                 self.effective_root_start_bound(),
+                self.root_start_time,
+                self.root_reap_wall_bound,
                 &self.token,
                 scan_timeout,
             ) {
                 for (d, ts) in more {
-                    self.tracked_pids.insert(d, ts);
+                    self.tracked_pids.entry(d).or_insert(ts);
                 }
             }
-            let _ = self.signal_tree(pid, SIGKILL);
+            let _ = self.signal_tree(pid, SIGKILL, before_wall);
         }
     }
 
@@ -4754,6 +5736,166 @@ pub mod os_adapter {
             }
         }
         Ok(())
+    }
+
+    const MACOS_TRUSTED_CURL_CANDIDATES: &[&str] = &[
+        "/usr/bin/curl",
+        "/opt/homebrew/bin/curl",
+        "/usr/local/bin/curl",
+    ];
+    const MACOS_TRUSTED_CURL_DIRS: &[&str] = &["/usr/bin", "/bin", "/opt/homebrew", "/usr/local"];
+
+    /// 校验单个 macOS 候选 `curl` 路径：
+    /// 必须存在、父目录非 world-writable、规范路径仍位于受信任系统目录、为常规文件、具真实可执行权限且自身与所在目录均非 world-writable。
+    #[allow(dead_code)]
+    pub(crate) fn validate_trusted_curl_candidate(
+        candidate: &std::path::Path,
+        trusted_dirs: &[&std::path::Path],
+    ) -> Result<std::path::PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !candidate.is_absolute() {
+            return Err(format!(
+                "拒绝非绝对路径 curl 候选: '{}'",
+                candidate.display()
+            ));
+        }
+        let _symlink_meta = std::fs::symlink_metadata(candidate).map_err(|err| {
+            format!(
+                "候选 curl 路径 '{}' 不存在或不可访问: {err}",
+                candidate.display()
+            )
+        })?;
+        let candidate_parent = candidate
+            .parent()
+            .ok_or_else(|| format!("候选 curl 路径 '{}' 缺少父目录", candidate.display()))?;
+        let candidate_parent_meta = std::fs::metadata(candidate_parent).map_err(|err| {
+            format!(
+                "无法读取候选 curl 父目录 '{}' 元数据: {err}",
+                candidate_parent.display()
+            )
+        })?;
+        if !candidate_parent_meta.is_dir() {
+            return Err(format!(
+                "候选 curl 父路径 '{}' 不是目录",
+                candidate_parent.display()
+            ));
+        }
+        if super::is_unix_mode_world_writable(candidate_parent_meta.permissions().mode()) {
+            return Err(format!(
+                "拒绝位于 world-writable 目录 '{}' 下的 curl 候选 '{}'",
+                candidate_parent.display(),
+                candidate.display()
+            ));
+        }
+
+        let canonical = std::fs::canonicalize(candidate)
+            .map_err(|err| format!("规范化候选 curl 路径 '{}' 失败: {err}", candidate.display()))?;
+
+        let mut canonical_trusted_dirs = Vec::with_capacity(trusted_dirs.len());
+        for &dir in trusted_dirs {
+            if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                canonical_trusted_dirs.push(canon_dir);
+            } else if dir.is_absolute() {
+                canonical_trusted_dirs.push(dir.to_path_buf());
+            }
+        }
+
+        let matched_trusted_root = canonical_trusted_dirs
+            .iter()
+            .filter(|dir| canonical.starts_with(dir))
+            .max_by_key(|dir| dir.components().count())
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "拒绝指向受信任系统目录之外的 curl 规范路径: '{}' (来源 '{}')",
+                    canonical.display(),
+                    candidate.display()
+                )
+            })?;
+
+        let target_meta = std::fs::metadata(&canonical).map_err(|err| {
+            format!(
+                "无法读取规范 curl 路径 '{}' 元数据: {err}",
+                canonical.display()
+            )
+        })?;
+        if !target_meta.is_file() {
+            return Err(format!(
+                "拒绝非常规文件 curl 路径: '{}'",
+                canonical.display()
+            ));
+        }
+        if super::is_unix_mode_world_writable(target_meta.permissions().mode()) {
+            return Err(format!(
+                "拒绝 world-writable 的 curl 可执行文件: '{}'",
+                canonical.display()
+            ));
+        }
+        if !is_executable_file(&canonical) {
+            return Err(format!(
+                "候选 curl 文件 '{}' 不具备可执行权限",
+                canonical.display()
+            ));
+        }
+
+        let mut cursor = canonical.parent();
+        while let Some(dir) = cursor {
+            let dir_meta = std::fs::metadata(dir).map_err(|err| {
+                format!(
+                    "无法读取规范 curl 祖先目录 '{}' 元数据: {err}",
+                    dir.display()
+                )
+            })?;
+            if !dir_meta.is_dir() {
+                return Err(format!("规范 curl 祖先路径 '{}' 不是目录", dir.display()));
+            }
+            if super::is_unix_mode_world_writable(dir_meta.permissions().mode()) {
+                return Err(format!(
+                    "拒绝位于 world-writable 规范目录 '{}' 内的 curl: '{}'",
+                    dir.display(),
+                    canonical.display()
+                ));
+            }
+            if dir == matched_trusted_root.as_path() {
+                break;
+            }
+            cursor = dir.parent();
+        }
+
+        Ok(canonical)
+    }
+
+    /// 仅从 macOS 受信任系统绝对路径列表解析并校验 `curl` 可执行文件
+    pub(crate) fn resolve_trusted_curl_binary() -> Result<std::path::PathBuf, String> {
+        let trusted_dirs: Vec<&std::path::Path> = MACOS_TRUSTED_CURL_DIRS
+            .iter()
+            .map(std::path::Path::new)
+            .collect();
+        let mut errors = Vec::new();
+        for &candidate in MACOS_TRUSTED_CURL_CANDIDATES {
+            match validate_trusted_curl_candidate(std::path::Path::new(candidate), &trusted_dirs) {
+                Ok(path) => return Ok(path),
+                Err(err) => errors.push(err),
+            }
+        }
+        Err(format!(
+            "未在 macOS 受信任系统路径中找到可用的 curl 可执行文件: {}",
+            errors.join("; ")
+        ))
+    }
+
+    /// 返回 macOS 最小受信任固定系统 PATH（不包含任意宿主可写目录）
+    pub(crate) fn trusted_curl_path_env() -> String {
+        "/usr/bin:/bin".to_string()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_file_symlink_for_test(
+        target: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
     }
 
     #[allow(dead_code)]
@@ -5050,6 +6192,7 @@ pub mod os_adapter {
     const X_OK: std::ffi::c_int = 1;
     const ESRCH: i32 = 3;
     const EPERM: i32 = 1;
+    const SC_CLK_TCK: std::ffi::c_int = 2;
 
     extern "C" {
         fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
@@ -5057,6 +6200,7 @@ pub mod os_adapter {
         fn getpgrp() -> std::ffi::c_int;
         fn getpgid(pid: std::ffi::c_int) -> std::ffi::c_int;
         fn geteuid() -> u32;
+        fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -5168,25 +6312,36 @@ pub mod os_adapter {
         Some(super::ProcessStartTime::LinuxJiffies(starttime))
     }
 
-    fn probe_pid_alive_with_identity(
-        pid: u32,
-        recorded_start: super::ProcessStartTime,
-    ) -> std::io::Result<bool> {
-        let alive = probe_pid_alive(pid)?;
-        if !alive {
-            return Ok(false);
+    fn current_wall_start_time() -> Option<super::ProcessStartTime> {
+        let ticks_per_sec = unsafe { sysconf(SC_CLK_TCK) };
+        let clk_tck = u64::try_from(ticks_per_sec).ok()?;
+        if clk_tck == 0 {
+            return None;
         }
-        match read_process_start_time(pid) {
-            Some(current_start) => Ok(super::verify_process_identity_before_signal(
+        let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+        let jiffies = super::parse_linux_uptime_to_jiffies(&uptime, clk_tck)?;
+        Some(super::ProcessStartTime::LinuxJiffies(jiffies))
+    }
+
+    fn query_process_identity_state(
+        pid: u32,
+        recorded_start: Option<super::ProcessStartTime>,
+    ) -> super::ProcessIdentityState {
+        let initial_alive = probe_pid_alive(pid).map_err(|_| ());
+        if initial_alive != Ok(true) {
+            return super::classify_process_identity_state(initial_alive, recorded_start, None);
+        }
+        if let Some(current_start) = read_process_start_time(pid) {
+            return super::classify_process_identity_state(
+                Ok(true),
                 recorded_start,
                 Some(current_start),
-            )),
-            None => {
-                // 再次探活确保无非预期系统调用错误；若仍无法验证启动时间（刚退出或跨用户 PID 复用），按原进程已退出处理且绝不再发信号
-                let _ = probe_pid_alive(pid)?;
-                Ok(false)
-            }
+            );
         }
+        // 读取启动时间失败后复查内核存活态：仅当内核明确返回 ESRCH（Ok(false)）才判定 DefinitelyExited；
+        // 进程仍存活或探活出错一律保留为 Unverifiable，严禁折叠为已退出。
+        let recheck_alive = probe_pid_alive(pid).map_err(|_| ());
+        super::classify_process_identity_state(recheck_alive, recorded_start, None)
     }
 
     fn scan_proc_environ_pids(
@@ -5195,11 +6350,13 @@ pub mod os_adapter {
         token: &super::ProcessTreeToken,
         self_pid: u32,
         own_pgid: Option<u32>,
-    ) -> Vec<u32> {
-        if token.tree_id.is_empty() || token.nonce.is_empty() {
-            return Vec::new();
-        }
+    ) -> (
+        Vec<u32>,
+        std::collections::HashMap<u32, super::ProcessStartTime>,
+    ) {
+        let has_token = !token.tree_id.is_empty() && !token.nonce.is_empty();
         let mut matched = Vec::new();
+        let mut discovered_starts = std::collections::HashMap::new();
         for &row in rows {
             if row.pid <= 1 || row.pid == self_pid || own_pgid == Some(row.pgid) {
                 continue;
@@ -5210,14 +6367,21 @@ pub mod os_adapter {
             if !cand_start.is_not_older_than_root(root_start) {
                 continue;
             }
+            // 冻结首次发现候选时读取的 cand_start，禁止在后续过滤阶段丢弃并重读覆盖身份基线
+            discovered_starts.insert(row.pid, cand_start);
+            if !has_token {
+                continue;
+            }
             let Ok(env_bytes) = std::fs::read(format!("/proc/{}/environ", row.pid)) else {
                 continue;
             };
-            if super::parse_proc_environ_has_tree_tokens(&env_bytes, &token.tree_id, &token.nonce) {
+            if super::parse_proc_environ_has_tree_tokens(&env_bytes, &token.tree_id, &token.nonce)
+                && read_process_start_time(row.pid) == Some(cand_start)
+            {
                 matched.push(row.pid);
             }
         }
-        matched
+        (matched, discovered_starts)
     }
 
     fn snapshot_ps_tree_rows(
@@ -5242,6 +6406,7 @@ pub mod os_adapter {
 
     fn snapshot_descendants_with_identity(
         root_pid: u32,
+        root_identity: super::ProcessIdentityState,
         root_start_bound: Option<super::ProcessStartTime>,
         token: &super::ProcessTreeToken,
         timeout: std::time::Duration,
@@ -5252,10 +6417,17 @@ pub mod os_adapter {
         let rows = snapshot_ps_tree_rows(timeout)?;
         let self_pid = std::process::id();
         let own_pgid = current_pgrp();
-        let env_pids = scan_proc_environ_pids(&rows, root_start, token, self_pid, own_pgid);
+        let (env_pids, discovered_starts) =
+            scan_proc_environ_pids(&rows, root_start, token, self_pid, own_pgid);
 
-        let candidates =
-            super::compute_posix_descendants(&rows, &env_pids, root_pid, self_pid, own_pgid);
+        let candidates = super::compute_posix_descendants(
+            &rows,
+            &env_pids,
+            root_pid,
+            root_identity,
+            self_pid,
+            own_pgid,
+        );
         let mut filtered = Vec::with_capacity(candidates.len());
         for pid in candidates {
             if pid <= 1 || pid == self_pid {
@@ -5267,13 +6439,31 @@ pub mod os_adapter {
             if own_pgid == Some(pg) {
                 continue;
             }
-            let Some(start_time) = read_process_start_time(pid) else {
-                continue;
+            let first_start = discovered_starts.get(&pid).copied();
+            let (probe_alive, current_start) = match read_process_start_time(pid) {
+                Some(ts) => (Ok(true), Some(ts)),
+                None => match probe_pid_alive(pid) {
+                    Ok(false) => (Ok(false), None),
+                    Ok(true) => (Ok(true), None),
+                    Err(err) => return Err(err),
+                },
             };
-            if !start_time.is_not_older_than_root(root_start) {
-                continue;
+            match super::verify_candidate_descendant_identity(
+                first_start,
+                probe_alive,
+                current_start,
+                root_start,
+            ) {
+                super::CandidateIdentityCheck::Keep(baseline_start) => {
+                    filtered.push((pid, baseline_start));
+                }
+                super::CandidateIdentityCheck::Skip => continue,
+                super::CandidateIdentityCheck::Unverifiable => {
+                    return Err(std::io::Error::other(format!(
+                        "unable to verify candidate descendant process pid {pid} identity"
+                    )));
+                }
             }
-            filtered.push((pid, start_time));
         }
         Ok(filtered)
     }
@@ -5415,6 +6605,7 @@ pub mod os_adapter {
         root_pid: Option<u32>,
         root_start_time: Option<super::ProcessStartTime>,
         fallback_root_start_time: Option<super::ProcessStartTime>,
+        root_reap_wall_bound: Option<super::ProcessStartTime>,
         token: super::ProcessTreeToken,
         tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
@@ -5425,6 +6616,7 @@ pub mod os_adapter {
                 root_pid: None,
                 root_start_time: None,
                 fallback_root_start_time: read_process_start_time(std::process::id()),
+                root_reap_wall_bound: None,
                 token,
                 tracked_pids: std::collections::BTreeMap::new(),
             }
@@ -5437,18 +6629,40 @@ pub mod os_adapter {
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
             self.root_start_time = read_process_start_time(pid);
+            self.root_reap_wall_bound = None;
         }
 
         fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
             self.root_start_time.or(self.fallback_root_start_time)
         }
 
+        /// 查询根进程四态身份并在首次确认根退出/复用前单调锁定 `root_reap_wall_bound` 时钟上界
+        fn query_root_identity_and_record_reap_bound(
+            &mut self,
+            root_pid: u32,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
+        ) -> super::ProcessIdentityState {
+            let state = query_process_identity_state(root_pid, self.root_start_time);
+            if self.root_reap_wall_bound.is_none()
+                && matches!(
+                    state,
+                    super::ProcessIdentityState::DefinitelyExited
+                        | super::ProcessIdentityState::Changed
+                )
+            {
+                self.root_reap_wall_bound = reap_wall_candidate.or_else(current_wall_start_time);
+            }
+            state
+        }
+
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return Ok(Vec::new());
             };
+            let root_identity = query_process_identity_state(pid, self.root_start_time);
             snapshot_descendants_with_identity(
                 pid,
+                root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 std::time::Duration::from_millis(200),
@@ -5456,26 +6670,27 @@ pub mod os_adapter {
             .map(|items| items.into_iter().map(|(desc, _)| desc).collect())
         }
 
-        fn signal_tree(&mut self, root_pid: u32, sig: std::ffi::c_int) -> std::io::Result<()> {
+        fn signal_tree(
+            &mut self,
+            root_pid: u32,
+            sig: std::ffi::c_int,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
+        ) -> std::io::Result<()> {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            let current_root_start = read_process_start_time(root_pid);
-            if super::should_signal_root_pgid(
-                root_pid,
-                root_pid,
-                self_pid,
-                own_pgid,
-                self.root_start_time,
-                current_root_start,
-            ) {
+            let root_identity =
+                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            if super::should_signal_root_pgid(root_pid, root_pid, self_pid, own_pgid, root_identity)
+            {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
                     first_err = Some(err);
                 }
             }
 
-            // 脱组后代严禁发送进程组信号；仅对经 (pid, start_time) 严格复核的单个 PID 发信号
+            // 脱组后代严禁发送进程组信号；发送信号前必须二次核验 `(pid, cand_start)` 未漂移；
+            // `Unverifiable` 严禁发信号且保留追踪以阻止后续误报 ConfirmedExited。
             let targets: Vec<(u32, super::ProcessStartTime)> =
                 self.tracked_pids.iter().map(|(&p, &s)| (p, s)).collect();
             let mut stale_pids = Vec::new();
@@ -5484,23 +6699,36 @@ pub mod os_adapter {
                     stale_pids.push(desc);
                     continue;
                 }
-                let Some(pgid) = getpgid_checked(desc) else {
-                    stale_pids.push(desc);
-                    continue;
-                };
-                if own_pgid == Some(pgid) {
-                    stale_pids.push(desc);
-                    continue;
-                }
-                let current_start = read_process_start_time(desc);
-                if !super::verify_process_identity_before_signal(recorded_start, current_start) {
-                    stale_pids.push(desc);
-                    continue;
-                }
-                if let Err(err) = send_signal_pid(desc, sig) {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                let identity = query_process_identity_state(desc, Some(recorded_start));
+                match super::decide_tracked_target_action(identity) {
+                    super::TrackedTargetDecision::SignalAndKeep => {
+                        let Some(pgid) = getpgid_checked(desc) else {
+                            continue;
+                        };
+                        if own_pgid == Some(pgid) {
+                            stale_pids.push(desc);
+                            continue;
+                        }
+                        let recheck_identity =
+                            query_process_identity_state(desc, Some(recorded_start));
+                        match super::decide_tracked_target_action(recheck_identity) {
+                            super::TrackedTargetDecision::SignalAndKeep => {
+                                if let Err(err) = send_signal_pid(desc, sig) {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                            super::TrackedTargetDecision::RemoveWithoutSignal => {
+                                stale_pids.push(desc);
+                            }
+                            super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {}
+                        }
                     }
+                    super::TrackedTargetDecision::RemoveWithoutSignal => {
+                        stale_pids.push(desc);
+                    }
+                    super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {}
                 }
             }
             for stale in stale_pids {
@@ -5516,36 +6744,39 @@ pub mod os_adapter {
         fn check_all_targets_exited(
             &mut self,
             root_pid: u32,
+            reap_wall_candidate: Option<super::ProcessStartTime>,
             last_probe_err: &mut Option<String>,
         ) -> bool {
-            let current_root_start = read_process_start_time(root_pid);
-            let pgid_alive = if !super::should_signal_root_pgid(
+            let self_pid = std::process::id();
+            let own_pgid = current_pgrp();
+            let root_identity =
+                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let pgid_alive = match super::evaluate_root_pgid_exit_state(
                 root_pid,
-                root_pid,
-                std::process::id(),
-                current_pgrp(),
-                self.root_start_time,
-                current_root_start,
+                self_pid,
+                own_pgid,
+                root_identity,
+                || probe_pgid_alive(root_pid).map_err(|err| err.to_string()),
             ) {
-                false
-            } else {
-                match probe_pgid_alive(root_pid) {
-                    Ok(alive) => alive,
-                    Err(err) => {
-                        *last_probe_err = Some(err.to_string());
-                        true
-                    }
+                super::RootPgidExitCheck::Exited => false,
+                super::RootPgidExitCheck::StillAliveOwned => true,
+                super::RootPgidExitCheck::Unconfirmed(detail) => {
+                    *last_probe_err = Some(detail);
+                    true
                 }
             };
             let mut still_alive = std::collections::BTreeMap::new();
             for (&desc, &recorded_start) in &self.tracked_pids {
-                match probe_pid_alive_with_identity(desc, recorded_start) {
-                    Ok(true) => {
+                let identity = query_process_identity_state(desc, Some(recorded_start));
+                match super::decide_tracked_target_action(identity) {
+                    super::TrackedTargetDecision::SignalAndKeep => {
                         still_alive.insert(desc, recorded_start);
                     }
-                    Ok(false) => {}
-                    Err(err) => {
-                        *last_probe_err = Some(err.to_string());
+                    super::TrackedTargetDecision::RemoveWithoutSignal => {}
+                    super::TrackedTargetDecision::KeepWithoutSignalUnverifiable => {
+                        *last_probe_err = Some(format!(
+                            "unable to verify descendant process pid {desc} identity"
+                        ));
                         still_alive.insert(desc, recorded_start);
                     }
                 }
@@ -5562,6 +6793,7 @@ pub mod os_adapter {
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
+            let mut last_before_reap_wall = current_wall_start_time();
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return super::finalize_termination_with_pipes(
@@ -5575,16 +6807,20 @@ pub mod os_adapter {
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
 
+            let initial_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                initial_root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(descendants) => {
                     for (d, ts) in descendants {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -5593,25 +6829,23 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            let initial_exited =
+                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
 
             if initial_exited && scan_err.is_none() {
-                if pipe_monitor.has_read_failure() {
+                if let Some(outcome) =
+                    pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                {
                     try_reap();
-                    return super::TerminationOutcome::ExitUnconfirmed(
-                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                    );
-                }
-                if pipe_monitor.all_pipes_eof() {
-                    try_reap();
-                    return super::TerminationOutcome::ConfirmedExited;
+                    return outcome;
                 }
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = std::time::Instant::now();
                 loop {
+                    last_before_reap_wall = current_wall_start_time();
                     try_reap();
                     if pipe_monitor.has_read_failure() {
                         try_reap();
@@ -5619,24 +6853,29 @@ pub mod os_adapter {
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             let mut fast_probe_err = None;
-                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
-                                if pipe_monitor.has_read_failure() {
+                            if self.check_all_targets_exited(
+                                pid,
+                                last_before_reap_wall,
+                                &mut fast_probe_err,
+                            ) {
+                                if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
+                                    "POSIX",
+                                    pid,
+                                    pipe_monitor,
+                                ) {
                                     try_reap();
-                                    return super::TerminationOutcome::ExitUnconfirmed(
-                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                    );
-                                }
-                                if pipe_monitor.all_pipes_eof() {
-                                    try_reap();
-                                    return super::TerminationOutcome::ConfirmedExited;
+                                    return outcome;
                                 }
                             } else {
                                 scan_err = fast_probe_err;
@@ -5645,7 +6884,7 @@ pub mod os_adapter {
                         }
                         Ok(more) => {
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                             break;
                         }
@@ -5657,48 +6896,55 @@ pub mod os_adapter {
                     let elapsed = pipe_start.elapsed();
                     if elapsed >= pipe_deadline {
                         try_reap();
-                        return super::TerminationOutcome::ExitUnconfirmed(
+                        let detail = if pipe_monitor.has_read_failure() {
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid)
+                        } else if pipe_monitor.all_pipes_eof()
+                            && pipe_tracker.unknown_holder_observed()
+                        {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        } else {
                             pipe_monitor.eof_timeout_diagnostic(
                                 "POSIX",
                                 pid,
                                 pipe_deadline.as_millis(),
-                            ),
-                        );
+                            )
+                        };
+                        return super::TerminationOutcome::ExitUnconfirmed(detail);
                     }
                     std::thread::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)));
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM).err();
+            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
 
             let grace_start = std::time::Instant::now();
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, &mut loop_err) {
+                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             scan_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
-                            }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
+                                return outcome;
                             }
                         }
                         Ok(more) => {
                             scan_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                         }
                         Err(err) => {
@@ -5715,15 +6961,18 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
+            let pre_kill_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                pre_kill_root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(more) => {
                     for (d, ts) in more {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -5731,7 +6980,7 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -5745,35 +6994,38 @@ pub mod os_adapter {
             let confirm_start = std::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut iter_probe_err = None;
-                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                let targets_exited =
+                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
                 if targets_exited {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             last_probe_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
-                            }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
+                                return outcome;
                             }
                         }
                         Ok(more) => {
                             last_probe_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+                            if let Err(kill_err) =
+                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
+                            {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -5804,6 +7056,11 @@ pub mod os_adapter {
                                     pid,
                                     confirm_timeout.as_millis(),
                                 ),
+                            );
+                        }
+                        if pipe_tracker.unknown_holder_observed() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                super::unknown_pipe_holder_diagnostic("POSIX", pid),
                             );
                         }
                     }
@@ -5834,6 +7091,7 @@ pub mod os_adapter {
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
+            let mut last_before_reap_wall = current_wall_start_time();
             try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
                 return super::finalize_termination_with_pipes(
@@ -5847,16 +7105,20 @@ pub mod os_adapter {
             let scan_timeout = std::time::Duration::from_millis(200);
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
 
+            let initial_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                initial_root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(descendants) => {
                     for (d, ts) in descendants {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -5865,25 +7127,25 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited = self.check_all_targets_exited(pid, &mut probe_err);
+            let initial_exited =
+                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
 
             if initial_exited && scan_err.is_none() {
-                if pipe_monitor.has_read_failure() {
+                // 必须在任何 yield_now().await 之前同步锁定 unknown_holder_observed，防止未知持管者在 yield 期间关管被误判 ConfirmedExited
+                if let Some(outcome) =
+                    pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                {
                     try_reap();
-                    return super::TerminationOutcome::ExitUnconfirmed(
-                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                    );
+                    return outcome;
                 }
-                if pipe_monitor.all_pipes_eof() {
-                    try_reap();
-                    return super::TerminationOutcome::ConfirmedExited;
-                }
+                tokio::task::yield_now().await;
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = tokio::time::Instant::now();
                 loop {
+                    last_before_reap_wall = current_wall_start_time();
                     try_reap();
                     if pipe_monitor.has_read_failure() {
                         try_reap();
@@ -5891,24 +7153,29 @@ pub mod os_adapter {
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             let mut fast_probe_err = None;
-                            if self.check_all_targets_exited(pid, &mut fast_probe_err) {
-                                if pipe_monitor.has_read_failure() {
+                            if self.check_all_targets_exited(
+                                pid,
+                                last_before_reap_wall,
+                                &mut fast_probe_err,
+                            ) {
+                                if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
+                                    "POSIX",
+                                    pid,
+                                    pipe_monitor,
+                                ) {
                                     try_reap();
-                                    return super::TerminationOutcome::ExitUnconfirmed(
-                                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                    );
-                                }
-                                if pipe_monitor.all_pipes_eof() {
-                                    try_reap();
-                                    return super::TerminationOutcome::ConfirmedExited;
+                                    return outcome;
                                 }
                             } else {
                                 scan_err = fast_probe_err;
@@ -5917,7 +7184,7 @@ pub mod os_adapter {
                         }
                         Ok(more) => {
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                             break;
                         }
@@ -5929,49 +7196,58 @@ pub mod os_adapter {
                     let elapsed = pipe_start.elapsed();
                     if elapsed >= pipe_deadline {
                         try_reap();
-                        return super::TerminationOutcome::ExitUnconfirmed(
+                        let detail = if pipe_monitor.has_read_failure() {
+                            pipe_monitor.read_failure_diagnostic("POSIX", pid)
+                        } else if pipe_monitor.all_pipes_eof()
+                            && pipe_tracker.unknown_holder_observed()
+                        {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        } else {
                             pipe_monitor.eof_timeout_diagnostic(
                                 "POSIX",
                                 pid,
                                 pipe_deadline.as_millis(),
-                            ),
-                        );
+                            )
+                        };
+                        return super::TerminationOutcome::ExitUnconfirmed(detail);
                     }
                     tokio::time::sleep(poll_interval.min(pipe_deadline.saturating_sub(elapsed)))
                         .await;
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM).err();
+            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
 
             let grace_start = tokio::time::Instant::now();
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, &mut loop_err) {
+                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             scan_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            // 先同步判定并锁定 unknown_holder_observed，严禁先 yield 再判定
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
+                                return outcome;
                             }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
-                            }
+                            tokio::task::yield_now().await;
                         }
                         Ok(more) => {
                             scan_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
                         }
                         Err(err) => {
@@ -5988,15 +7264,18 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
+            let pre_kill_root_identity =
+                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
             match snapshot_descendants_with_identity(
                 pid,
+                pre_kill_root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 scan_timeout,
             ) {
                 Ok(more) => {
                     for (d, ts) in more {
-                        self.tracked_pids.insert(d, ts);
+                        self.tracked_pids.entry(d).or_insert(ts);
                     }
                 }
                 Err(err) => {
@@ -6004,7 +7283,7 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -6018,35 +7297,40 @@ pub mod os_adapter {
             let confirm_start = tokio::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
+                last_before_reap_wall = current_wall_start_time();
                 try_reap();
                 let mut iter_probe_err = None;
-                let targets_exited = self.check_all_targets_exited(pid, &mut iter_probe_err);
+                let targets_exited =
+                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
                 if targets_exited {
+                    let root_identity =
+                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
+                        root_identity,
                         self.effective_root_start_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
                         Ok(more) if more.is_empty() => {
                             last_probe_err = None;
-                            if pipe_monitor.has_read_failure() {
+                            // 先同步判定并锁定 unknown_holder_observed，严禁先 yield 再判定
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
                                 try_reap();
-                                return super::TerminationOutcome::ExitUnconfirmed(
-                                    pipe_monitor.read_failure_diagnostic("POSIX", pid),
-                                );
+                                return outcome;
                             }
-                            if pipe_monitor.all_pipes_eof() {
-                                try_reap();
-                                return super::TerminationOutcome::ConfirmedExited;
-                            }
+                            tokio::task::yield_now().await;
                         }
                         Ok(more) => {
                             last_probe_err = None;
                             for (d, ts) in more {
-                                self.tracked_pids.insert(d, ts);
+                                self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) = self.signal_tree(pid, SIGKILL) {
+                            if let Err(kill_err) =
+                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
+                            {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -6079,6 +7363,11 @@ pub mod os_adapter {
                                 ),
                             );
                         }
+                        if pipe_tracker.unknown_holder_observed() {
+                            return super::TerminationOutcome::ExitUnconfirmed(
+                                super::unknown_pipe_holder_diagnostic("POSIX", pid),
+                            );
+                        }
                     }
                     return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
                         Some(detail) => format!(
@@ -6105,29 +7394,24 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let current_root_start = read_process_start_time(pid);
-            if super::should_signal_root_pgid(
-                pid,
-                pid,
-                self_pid,
-                own_pgid,
-                self.root_start_time,
-                current_root_start,
-            ) {
+            let before_wall = current_wall_start_time();
+            let root_identity = self.query_root_identity_and_record_reap_bound(pid, before_wall);
+            if super::should_signal_root_pgid(pid, pid, self_pid, own_pgid, root_identity) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
             let scan_timeout = std::time::Duration::from_millis(120);
             if let Ok(more) = snapshot_descendants_with_identity(
                 pid,
+                root_identity,
                 self.effective_root_start_bound(),
                 &self.token,
                 scan_timeout,
             ) {
                 for (d, ts) in more {
-                    self.tracked_pids.insert(d, ts);
+                    self.tracked_pids.entry(d).or_insert(ts);
                 }
             }
-            let _ = self.signal_tree(pid, SIGKILL);
+            let _ = self.signal_tree(pid, SIGKILL, before_wall);
         }
     }
 
@@ -6233,6 +7517,163 @@ pub mod os_adapter {
             }
         }
         Ok(())
+    }
+
+    const LINUX_TRUSTED_CURL_CANDIDATES: &[&str] =
+        &["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"];
+    const LINUX_TRUSTED_CURL_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local"];
+
+    /// 校验单个 Linux 候选 `curl` 路径：
+    /// 必须存在、父目录非 world-writable、规范路径仍位于受信任系统目录、为常规文件、具真实可执行权限且自身与所在目录均非 world-writable。
+    #[allow(dead_code)]
+    pub(crate) fn validate_trusted_curl_candidate(
+        candidate: &std::path::Path,
+        trusted_dirs: &[&std::path::Path],
+    ) -> Result<std::path::PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !candidate.is_absolute() {
+            return Err(format!(
+                "拒绝非绝对路径 curl 候选: '{}'",
+                candidate.display()
+            ));
+        }
+        let _symlink_meta = std::fs::symlink_metadata(candidate).map_err(|err| {
+            format!(
+                "候选 curl 路径 '{}' 不存在或不可访问: {err}",
+                candidate.display()
+            )
+        })?;
+        let candidate_parent = candidate
+            .parent()
+            .ok_or_else(|| format!("候选 curl 路径 '{}' 缺少父目录", candidate.display()))?;
+        let candidate_parent_meta = std::fs::metadata(candidate_parent).map_err(|err| {
+            format!(
+                "无法读取候选 curl 父目录 '{}' 元数据: {err}",
+                candidate_parent.display()
+            )
+        })?;
+        if !candidate_parent_meta.is_dir() {
+            return Err(format!(
+                "候选 curl 父路径 '{}' 不是目录",
+                candidate_parent.display()
+            ));
+        }
+        if super::is_unix_mode_world_writable(candidate_parent_meta.permissions().mode()) {
+            return Err(format!(
+                "拒绝位于 world-writable 目录 '{}' 下的 curl 候选 '{}'",
+                candidate_parent.display(),
+                candidate.display()
+            ));
+        }
+
+        let canonical = std::fs::canonicalize(candidate)
+            .map_err(|err| format!("规范化候选 curl 路径 '{}' 失败: {err}", candidate.display()))?;
+
+        let mut canonical_trusted_dirs = Vec::with_capacity(trusted_dirs.len());
+        for &dir in trusted_dirs {
+            if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                canonical_trusted_dirs.push(canon_dir);
+            } else if dir.is_absolute() {
+                canonical_trusted_dirs.push(dir.to_path_buf());
+            }
+        }
+
+        let matched_trusted_root = canonical_trusted_dirs
+            .iter()
+            .filter(|dir| canonical.starts_with(dir))
+            .max_by_key(|dir| dir.components().count())
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "拒绝指向受信任系统目录之外的 curl 规范路径: '{}' (来源 '{}')",
+                    canonical.display(),
+                    candidate.display()
+                )
+            })?;
+
+        let target_meta = std::fs::metadata(&canonical).map_err(|err| {
+            format!(
+                "无法读取规范 curl 路径 '{}' 元数据: {err}",
+                canonical.display()
+            )
+        })?;
+        if !target_meta.is_file() {
+            return Err(format!(
+                "拒绝非常规文件 curl 路径: '{}'",
+                canonical.display()
+            ));
+        }
+        if super::is_unix_mode_world_writable(target_meta.permissions().mode()) {
+            return Err(format!(
+                "拒绝 world-writable 的 curl 可执行文件: '{}'",
+                canonical.display()
+            ));
+        }
+        if !is_executable_file(&canonical) {
+            return Err(format!(
+                "候选 curl 文件 '{}' 不具备可执行权限",
+                canonical.display()
+            ));
+        }
+
+        let mut cursor = canonical.parent();
+        while let Some(dir) = cursor {
+            let dir_meta = std::fs::metadata(dir).map_err(|err| {
+                format!(
+                    "无法读取规范 curl 祖先目录 '{}' 元数据: {err}",
+                    dir.display()
+                )
+            })?;
+            if !dir_meta.is_dir() {
+                return Err(format!("规范 curl 祖先路径 '{}' 不是目录", dir.display()));
+            }
+            if super::is_unix_mode_world_writable(dir_meta.permissions().mode()) {
+                return Err(format!(
+                    "拒绝位于 world-writable 规范目录 '{}' 内的 curl: '{}'",
+                    dir.display(),
+                    canonical.display()
+                ));
+            }
+            if dir == matched_trusted_root.as_path() {
+                break;
+            }
+            cursor = dir.parent();
+        }
+
+        Ok(canonical)
+    }
+
+    /// 仅从 Linux 受信任系统绝对路径列表解析并校验 `curl` 可执行文件
+    pub(crate) fn resolve_trusted_curl_binary() -> Result<std::path::PathBuf, String> {
+        let trusted_dirs: Vec<&std::path::Path> = LINUX_TRUSTED_CURL_DIRS
+            .iter()
+            .map(std::path::Path::new)
+            .collect();
+        let mut errors = Vec::new();
+        for &candidate in LINUX_TRUSTED_CURL_CANDIDATES {
+            match validate_trusted_curl_candidate(std::path::Path::new(candidate), &trusted_dirs) {
+                Ok(path) => return Ok(path),
+                Err(err) => errors.push(err),
+            }
+        }
+        Err(format!(
+            "未在 Linux 受信任系统路径中找到可用的 curl 可执行文件: {}",
+            errors.join("; ")
+        ))
+    }
+
+    /// 返回 Linux 最小受信任固定系统 PATH（不包含任意宿主可写目录）
+    pub(crate) fn trusted_curl_path_env() -> String {
+        "/usr/bin:/bin".to_string()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_file_symlink_for_test(
+        target: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
     }
 
     #[allow(dead_code)]
@@ -6654,6 +8095,16 @@ pub fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
 /// 通过平台原生语义将临时文件原子替换至目标路径（POSIX 使用 `rename(2)`，Windows 使用 `MoveFileExW`，绝不先删除旧目标文件）
 pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     os_adapter::atomic_replace_file(src, dst)
+}
+
+/// 解析平台受信任系统绝对路径下的 `curl` 可执行文件（校验存在、规范路径、常规文件与权限安全性，绝不盲信完整宿主 `PATH`）
+pub fn resolve_trusted_curl_binary() -> Result<std::path::PathBuf, String> {
+    os_adapter::resolve_trusted_curl_binary()
+}
+
+/// 返回供受信任 `curl` 子进程使用的最小受信任系统 `PATH` 环境变量值（不包含任意宿主可写目录）
+pub fn trusted_curl_path_env() -> String {
+    os_adapter::trusted_curl_path_env()
 }
 
 /// 操作系统原生进程内凭据 API 的受控错误分类与数字状态码（零系统诊断原文透传）
@@ -7745,7 +9196,14 @@ mod platform_args {
         assert_eq!(rows.len(), 5);
 
         let env_pids = vec![200];
-        let descendants = compute_posix_descendants(&rows, &env_pids, 100, 99, Some(500));
+        let descendants = compute_posix_descendants(
+            &rows,
+            &env_pids,
+            100,
+            ProcessIdentityState::Matched,
+            99,
+            Some(500),
+        );
         // 200 与 300 应被纳入，而 400（pgid == own_pgid 500）、1（pid<=1）、99（self_pid）被严格排除
         assert_eq!(descendants, vec![200, 300]);
 
@@ -8016,29 +9474,89 @@ mod platform_args {
             usec: 999_999,
         };
 
-        // 1. PID 复用或读取失败一律拒绝发信号
-        assert!(verify_process_identity_before_signal(
-            mac_root,
-            Some(mac_same)
-        ));
-        assert!(!verify_process_identity_before_signal(
-            mac_root,
-            Some(mac_reused)
-        ));
-        assert!(!verify_process_identity_before_signal(mac_root, None));
+        // 1. 四态身份分类：严格区分 Matched / Changed / DefinitelyExited / Unverifiable，严禁将读取启动时间失败折叠为已退出
+        assert_eq!(
+            classify_process_identity_state(Ok(true), Some(mac_root), Some(mac_same)),
+            ProcessIdentityState::Matched
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(true), Some(mac_root), Some(mac_reused)),
+            ProcessIdentityState::Changed
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(false), Some(mac_root), None),
+            ProcessIdentityState::DefinitelyExited
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(false), None, None),
+            ProcessIdentityState::DefinitelyExited
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(true), Some(mac_root), None),
+            ProcessIdentityState::Unverifiable
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(true), None, Some(mac_same)),
+            ProcessIdentityState::Unverifiable
+        );
+        assert_eq!(
+            classify_process_identity_state(Err(()), Some(mac_root), None),
+            ProcessIdentityState::Unverifiable
+        );
 
         let linux_root = ProcessStartTime::LinuxJiffies(50_000);
+        assert_eq!(
+            classify_process_identity_state(
+                Ok(true),
+                Some(linux_root),
+                Some(ProcessStartTime::LinuxJiffies(50_000))
+            ),
+            ProcessIdentityState::Matched
+        );
+        assert_eq!(
+            classify_process_identity_state(
+                Ok(true),
+                Some(linux_root),
+                Some(ProcessStartTime::LinuxJiffies(50_001))
+            ),
+            ProcessIdentityState::Changed
+        );
+        assert_eq!(
+            classify_process_identity_state(Ok(true), Some(linux_root), None),
+            ProcessIdentityState::Unverifiable
+        );
+
+        // 2. 仅 Matched 允许发信号；Unverifiable 拒绝发信号且必须保留追踪
         assert!(verify_process_identity_before_signal(
-            linux_root,
-            Some(ProcessStartTime::LinuxJiffies(50_000))
+            ProcessIdentityState::Matched
         ));
         assert!(!verify_process_identity_before_signal(
-            linux_root,
-            Some(ProcessStartTime::LinuxJiffies(50_001))
+            ProcessIdentityState::Changed
         ));
-        assert!(!verify_process_identity_before_signal(linux_root, None));
+        assert!(!verify_process_identity_before_signal(
+            ProcessIdentityState::DefinitelyExited
+        ));
+        assert!(!verify_process_identity_before_signal(
+            ProcessIdentityState::Unverifiable
+        ));
+        assert_eq!(
+            decide_tracked_target_action(ProcessIdentityState::Matched),
+            TrackedTargetDecision::SignalAndKeep
+        );
+        assert_eq!(
+            decide_tracked_target_action(ProcessIdentityState::DefinitelyExited),
+            TrackedTargetDecision::RemoveWithoutSignal
+        );
+        assert_eq!(
+            decide_tracked_target_action(ProcessIdentityState::Changed),
+            TrackedTargetDecision::RemoveWithoutSignal
+        );
+        assert_eq!(
+            decide_tracked_target_action(ProcessIdentityState::Unverifiable),
+            TrackedTargetDecision::KeepWithoutSignalUnverifiable
+        );
 
-        // 2. 启动时间不早于根进程过滤（macOS 允许 1 秒抖动，Linux 严格 >=）
+        // 3. 启动时间不早于根进程过滤（macOS 允许 1 秒抖动，Linux 严格 >=）
         assert!(mac_same.is_not_older_than_root(mac_root));
         assert!(mac_jitter_ok.is_not_older_than_root(mac_root));
         assert!(!mac_too_old.is_not_older_than_root(mac_root));
@@ -8046,56 +9564,425 @@ mod platform_args {
         assert!(ProcessStartTime::LinuxJiffies(50_001).is_not_older_than_root(linux_root));
         assert!(!ProcessStartTime::LinuxJiffies(49_999).is_not_older_than_root(linux_root));
 
-        // 3. 脱组后代（pgid != root_pid）严禁发送进程组信号；仅允许未复用的原始 root_pgid
+        // 4. 脱组后代（pgid != root_pid）与根非 Matched（已退出 / PID 复用 / 无法核验）一律禁止发送 PGID 信号
         assert!(!should_signal_root_pgid(
             200,
             100,
             99,
             Some(99),
-            Some(mac_root),
-            Some(mac_root)
+            ProcessIdentityState::Matched
         ));
         assert!(!should_signal_root_pgid(
             100,
             100,
             99,
             Some(99),
-            Some(mac_root),
-            Some(mac_reused)
+            ProcessIdentityState::Changed
+        ));
+        assert!(!should_signal_root_pgid(
+            100,
+            100,
+            99,
+            Some(99),
+            ProcessIdentityState::DefinitelyExited
+        ));
+        assert!(!should_signal_root_pgid(
+            100,
+            100,
+            99,
+            Some(99),
+            ProcessIdentityState::Unverifiable
         ));
         assert!(!should_signal_root_pgid(
             99,
             99,
             99,
             Some(99),
-            Some(mac_root),
-            Some(mac_root)
+            ProcessIdentityState::Matched
         ));
         assert!(!should_signal_root_pgid(
             1,
             1,
             99,
             Some(99),
-            Some(mac_root),
-            Some(mac_root)
+            ProcessIdentityState::Matched
         ));
         assert!(should_signal_root_pgid(
             100,
             100,
             99,
             Some(99),
-            Some(mac_root),
-            Some(mac_same)
+            ProcessIdentityState::Matched
         ));
-        // 根进程已退出但同组子进程仍在占位 PGID 时允许向原 root_pgid 发信号
-        assert!(should_signal_root_pgid(
+
+        // 5. 根非 Matched 时，compute_posix_descendants 严禁以数字 root_pid 或 pgid == root_pid 展开无关进程，
+        // 但仍精确保留经高熵双因子令牌验证的 env_matched_pids 及其合法子孙
+        let ps_rows = vec![
+            PsTreeRow {
+                pid: 100,
+                ppid: 1,
+                pgid: 100,
+            },
+            PsTreeRow {
+                pid: 101,
+                ppid: 100,
+                pgid: 100,
+            },
+            PsTreeRow {
+                pid: 102,
+                ppid: 1,
+                pgid: 100,
+            },
+            PsTreeRow {
+                pid: 200,
+                ppid: 1,
+                pgid: 200,
+            },
+            PsTreeRow {
+                pid: 201,
+                ppid: 200,
+                pgid: 200,
+            },
+        ];
+        for non_matched in [
+            ProcessIdentityState::Changed,
+            ProcessIdentityState::DefinitelyExited,
+            ProcessIdentityState::Unverifiable,
+        ] {
+            let no_env = compute_posix_descendants(&ps_rows, &[], 100, non_matched, 99, Some(99));
+            assert!(
+                no_env.is_empty(),
+                "non-matched root ({non_matched:?}) must not expand by numeric root_pid or pgid, got {no_env:?}"
+            );
+
+            let with_env =
+                compute_posix_descendants(&ps_rows, &[200], 100, non_matched, 99, Some(99));
+            assert_eq!(
+                with_env,
+                vec![200, 201],
+                "env-token verified descendants should still be tracked when root is {non_matched:?}"
+            );
+        }
+
+        let matched_expanded = compute_posix_descendants(
+            &ps_rows,
+            &[200],
             100,
-            100,
+            ProcessIdentityState::Matched,
             99,
             Some(99),
-            Some(mac_root),
+        );
+        assert_eq!(matched_expanded, vec![101, 102, 200, 201]);
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[test]
+    fn task_abort_guard_moves_into_async_task_and_never_drops_early() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // 1. 外层构造守卫并移入 tokio::spawn，外层返回后任务未完成前绝不提前析构误置失败；正常完成后 mark_completed 保持未失败
+            let eof_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx_ok, rx_ok) = tokio::sync::oneshot::channel::<()>();
+
+            let spawn_wrapped =
+                |eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                 failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                 rx: tokio::sync::oneshot::Receiver<()>| {
+                    let abort_guard = TaskAbortGuard::new(eof, failed);
+                    tokio::spawn(async move {
+                        let _ = rx.await;
+                        abort_guard.mark_completed();
+                    })
+                };
+
+            let handle_ok = spawn_wrapped(
+                std::sync::Arc::clone(&eof_ok),
+                std::sync::Arc::clone(&failed_ok),
+                rx_ok,
+            );
+            // 外层闭包已返回，守卫必须仍在异步任务内存活，未置位 failed_ok
+            tokio::task::yield_now().await;
+            assert!(
+                !failed_ok.load(std::sync::atomic::Ordering::Acquire),
+                "TaskAbortGuard must not drop before async task finishes"
+            );
+            eof_ok.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tx_ok.send(());
+            handle_ok.await.expect("task ok joined");
+            assert!(!failed_ok.load(std::sync::atomic::Ordering::Acquire));
+
+            // 2. 任务在未达 EOF 前被 abort 时，守卫必须可靠置位 failed_flag
+            let eof_abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed_abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (_tx_abort, rx_abort) = tokio::sync::oneshot::channel::<()>();
+            let handle_abort = spawn_wrapped(
+                std::sync::Arc::clone(&eof_abort),
+                std::sync::Arc::clone(&failed_abort),
+                rx_abort,
+            );
+            assert!(!failed_abort.load(std::sync::atomic::Ordering::Acquire));
+            handle_abort.abort();
+            let _ = handle_abort.await;
+            assert!(
+                failed_abort.load(std::sync::atomic::Ordering::Acquire),
+                "aborting task before EOF must mark failed_flag"
+            );
+
+            // 3. 若已观测到真实 EOF，即便任务提前结束也不误置 failed_flag
+            let eof_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let failed_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (_tx_seen, rx_seen) = tokio::sync::oneshot::channel::<()>();
+            let handle_seen = spawn_wrapped(
+                std::sync::Arc::clone(&eof_seen),
+                std::sync::Arc::clone(&failed_seen),
+                rx_seen,
+            );
+            handle_seen.abort();
+            let _ = handle_seen.await;
+            assert!(!failed_seen.load(std::sync::atomic::Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn posix_pipe_confirmation_tracker_latches_unknown_holder_and_blocks_confirmed_exited() {
+        // 1. 追踪集合为空时双管道已达真实 EOF -> 允许 ConfirmedExited
+        let clean_monitor = PipeEofMonitor::new(true, true);
+        clean_monitor.mark_stdout_eof();
+        clean_monitor.mark_stderr_eof();
+        let mut clean_tracker = PosixPipeConfirmationTracker::default();
+        assert_eq!(
+            clean_tracker.evaluate_when_tracked_empty("POSIX", 1234, &clean_monitor),
+            Some(TerminationOutcome::ConfirmedExited)
+        );
+        assert!(!clean_tracker.unknown_holder_observed());
+
+        // 2. 一旦在追踪集合为空时观测到管道未全 EOF -> 锁定 unknown_holder_observed = true；
+        //    后续即便双管道到达 EOF，严禁升格为 ConfirmedExited，必须返回 ExitUnconfirmed
+        let holder_monitor = PipeEofMonitor::new(true, true);
+        holder_monitor.mark_stderr_eof();
+        let mut holder_tracker = PosixPipeConfirmationTracker::default();
+        assert_eq!(
+            holder_tracker.evaluate_when_tracked_empty("POSIX", 1234, &holder_monitor),
             None
-        ));
+        );
+        assert!(holder_tracker.unknown_holder_observed());
+
+        holder_monitor.mark_stdout_eof();
+        assert!(holder_monitor.all_pipes_eof());
+        match holder_tracker.evaluate_when_tracked_empty("POSIX", 1234, &holder_monitor) {
+            Some(TerminationOutcome::ExitUnconfirmed(detail)) => {
+                assert!(detail.contains("untracked pipe holder"), "got: {detail}");
+            }
+            other => {
+                panic!("expected ExitUnconfirmed after unknown_holder_observed, got {other:?}")
+            }
+        }
+
+        // 3. 真实 POSIX 同步终止循环：根进程退出、无受追踪后代但管道初始未 EOF，随后延迟到达 EOF 仍必须返回 ExitUnconfirmed
+        if matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"]);
+            let mut tree = ProcessTreeHandle::prepare(&mut cmd);
+            let mut child = cmd
+                .spawn()
+                .expect("spawn short sh for unknown holder check");
+            tree.attach_pid(child.id());
+
+            let delayed_monitor = PipeEofMonitor::new(true, true);
+            tree.set_pipe_eof_monitor(delayed_monitor.clone());
+
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                delayed_monitor.mark_stdout_eof();
+                delayed_monitor.mark_stderr_eof();
+            });
+
+            let outcome = tree.terminate_tree_sync(
+                true,
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(300),
+                || {
+                    let _ = child.try_wait();
+                },
+            );
+            closer.join().expect("delayed eof closer joined");
+            match outcome {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(
+                        detail.contains("exit unconfirmed"),
+                        "unexpected detail: {detail}"
+                    );
+                }
+                other => panic!(
+                    "expected ExitUnconfirmed when pipes reached EOF only after unknown holder was observed, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_curl_resolution_enforces_system_paths_and_rejects_untrusted_targets() {
+        // 1. Windows SystemRoot 路径校验与缺省回退规则
+        assert_eq!(
+            build_windows_system32_path_checked(None).expect("default SystemRoot"),
+            r"C:\Windows\System32"
+        );
+        assert_eq!(
+            build_windows_system32_path_checked(Some("")).expect("empty SystemRoot"),
+            r"C:\Windows\System32"
+        );
+        assert_eq!(
+            build_windows_system32_path_checked(Some(r"D:\Windows\")).expect("custom SystemRoot"),
+            r"D:\Windows\System32"
+        );
+        assert!(parse_windows_system_root(Some(r"\\attacker\share")).is_err());
+        assert!(parse_windows_system_root(Some(r"C:\Windows\..\Temp")).is_err());
+        assert!(parse_windows_system_root(Some(r"relative\Windows")).is_err());
+        assert!(parse_windows_system_root(Some("C:\\Win\0dows")).is_err());
+        assert_eq!(
+            build_windows_system32_path_fallback(Some(r"\\attacker\share")),
+            r"C:\Windows\System32"
+        );
+
+        // 2. Unix world-writable 位判定
+        assert!(!is_unix_mode_world_writable(0o755));
+        assert!(!is_unix_mode_world_writable(0o775));
+        assert!(is_unix_mode_world_writable(0o757));
+        assert!(is_unix_mode_world_writable(0o777));
+        assert!(is_unix_mode_world_writable(0o1777));
+
+        // 3. 受信任最小 PATH 检查
+        let min_path = trusted_curl_path_env();
+        assert!(!min_path.is_empty());
+        match current_platform() {
+            PlatformTarget::MacOs | PlatformTarget::Linux => {
+                assert_eq!(min_path, "/usr/bin:/bin");
+            }
+            PlatformTarget::Windows => {
+                assert!(
+                    min_path.to_ascii_lowercase().ends_with(r"\system32"),
+                    "unexpected Windows trusted PATH: {min_path}"
+                );
+            }
+        }
+
+        // 4. POSIX 本地文件系统安全校验矩阵（绝对路径、常规文件、可执行权限、world-writable 与符号链接逃逸）
+        if matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            let tmp_root = ExclusiveTempDir::new_or_panic("turret-trusted-curl");
+            let trusted_dir = tmp_root.path().join("trusted_sys");
+            let trusted_sub = trusted_dir.join("cellar").join("bin");
+            let outside_dir = tmp_root.path().join("outside_tmp");
+            std::fs::create_dir_all(&trusted_sub).expect("create trusted_sub");
+            std::fs::create_dir_all(&outside_dir).expect("create outside_dir");
+            os_adapter::set_file_mode(&trusted_dir, 0o755).expect("chmod trusted_dir");
+            os_adapter::set_file_mode(&trusted_dir.join("cellar"), 0o755).expect("chmod cellar");
+            os_adapter::set_file_mode(&trusted_sub, 0o755).expect("chmod trusted_sub");
+            os_adapter::set_file_mode(&outside_dir, 0o755).expect("chmod outside_dir");
+
+            let trusted_dirs = [trusted_dir.as_path()];
+
+            // 4a. 合法常规可执行文件
+            let good_curl = trusted_dir.join("curl");
+            std::fs::write(&good_curl, "#!/bin/sh\necho ok\n").expect("write good_curl");
+            os_adapter::set_file_mode(&good_curl, 0o755).expect("chmod good_curl");
+            let resolved_good =
+                os_adapter::validate_trusted_curl_candidate(&good_curl, &trusted_dirs)
+                    .expect("valid trusted curl must succeed");
+            assert_eq!(
+                resolved_good,
+                std::fs::canonicalize(&good_curl).expect("canonical good_curl")
+            );
+
+            // 4b. 拒绝相对路径、不存在路径与目录
+            assert!(os_adapter::validate_trusted_curl_candidate(
+                std::path::Path::new("curl"),
+                &trusted_dirs
+            )
+            .is_err());
+            assert!(os_adapter::validate_trusted_curl_candidate(
+                &trusted_dir.join("missing"),
+                &trusted_dirs
+            )
+            .is_err());
+            assert!(
+                os_adapter::validate_trusted_curl_candidate(&trusted_sub, &trusted_dirs).is_err()
+            );
+
+            // 4c. 拒绝不可执行文件（0o644）与 world-writable 文件（0o777）
+            let non_exec = trusted_dir.join("curl_non_exec");
+            std::fs::write(&non_exec, "#!/bin/sh\n").expect("write non_exec");
+            os_adapter::set_file_mode(&non_exec, 0o644).expect("chmod 0644");
+            if os_adapter::is_non_root_user() {
+                assert!(
+                    os_adapter::validate_trusted_curl_candidate(&non_exec, &trusted_dirs).is_err()
+                );
+            }
+
+            let writable_bin = trusted_dir.join("curl_world_writable");
+            std::fs::write(&writable_bin, "#!/bin/sh\n").expect("write writable_bin");
+            os_adapter::set_file_mode(&writable_bin, 0o777).expect("chmod 0777");
+            assert!(
+                os_adapter::validate_trusted_curl_candidate(&writable_bin, &trusted_dirs).is_err()
+            );
+
+            // 4d. 接受指向受信任目录内部的符号链接，拒绝逃逸到外部目录的符号链接
+            let internal_real = trusted_sub.join("curl_real");
+            std::fs::write(&internal_real, "#!/bin/sh\n").expect("write internal_real");
+            os_adapter::set_file_mode(&internal_real, 0o755).expect("chmod internal_real");
+            let internal_link = trusted_dir.join("curl_link_ok");
+            os_adapter::create_file_symlink_for_test(&internal_real, &internal_link)
+                .expect("create internal symlink");
+            assert!(
+                os_adapter::validate_trusted_curl_candidate(&internal_link, &trusted_dirs).is_ok()
+            );
+
+            let evil_target = outside_dir.join("evil_curl");
+            std::fs::write(&evil_target, "#!/bin/sh\n").expect("write evil_target");
+            os_adapter::set_file_mode(&evil_target, 0o755).expect("chmod evil_target");
+            let escape_link = trusted_dir.join("curl_link_escape");
+            os_adapter::create_file_symlink_for_test(&evil_target, &escape_link)
+                .expect("create escape symlink");
+            assert!(
+                os_adapter::validate_trusted_curl_candidate(&escape_link, &trusted_dirs).is_err()
+            );
+
+            // 4e. 拒绝位于 world-writable 规范子目录与 world-writable 候选父目录内的可执行文件
+            let writable_sub = trusted_dir.join("writable_sub");
+            std::fs::create_dir_all(&writable_sub).expect("create writable_sub");
+            let sub_bin = writable_sub.join("curl_in_writable");
+            std::fs::write(&sub_bin, "#!/bin/sh\n").expect("write sub_bin");
+            os_adapter::set_file_mode(&sub_bin, 0o755).expect("chmod sub_bin");
+            os_adapter::set_file_mode(&writable_sub, 0o777).expect("chmod writable_sub 0777");
+            let link_to_writable_sub = trusted_dir.join("curl_link_writable_dir");
+            os_adapter::create_file_symlink_for_test(&sub_bin, &link_to_writable_sub)
+                .expect("create writable_sub symlink");
+            assert!(os_adapter::validate_trusted_curl_candidate(
+                &link_to_writable_sub,
+                &trusted_dirs
+            )
+            .is_err());
+            assert!(os_adapter::validate_trusted_curl_candidate(
+                &sub_bin,
+                &[writable_sub.as_path()]
+            )
+            .is_err());
+            // 恢复目录权限确保 ExclusiveTempDir 清理无阻
+            os_adapter::set_file_mode(&writable_sub, 0o755).expect("restore writable_sub mode");
+        }
+
+        // 5. 若当前宿主已安装系统 curl，resolve_trusted_curl_binary 必须返回绝对路径且真实可执行
+        if let Ok(resolved) = resolve_trusted_curl_binary() {
+            assert!(resolved.is_absolute());
+            assert!(is_executable_file(&resolved));
+        }
     }
 
     #[test]
@@ -8208,5 +10095,851 @@ mod platform_args {
             inherit_path.map(|w| String::from_utf16_lossy(&w)),
             Some("C:\\Windows\\System32".to_string())
         );
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[test]
+    fn posix_async_terminate_locks_unknown_holder_before_yield_now() {
+        if !matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        // 使用单线程 Tokio 运行时确保已排队的关管任务仅在首次 yield_now().await 时执行，精确复现 P0-01 竞态窗口
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("single-thread tokio runtime");
+
+        rt.block_on(async {
+            // 1. initial_exited 路径：根已退出且追踪集合为空，管道初始未 EOF；
+            //    同运行时排队的孤儿关管任务会在首次 yield_now().await 时立即置双管道 EOF。
+            //    必须在 yield_now().await 之前同步锁定 unknown_holder_observed，严禁误判 ConfirmedExited。
+            let mut cmd_initial = std::process::Command::new("/bin/sh");
+            cmd_initial
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut tree_initial = ProcessTreeHandle::prepare(&mut cmd_initial);
+            let mut child_initial = cmd_initial.spawn().expect("spawn short sh");
+            tree_initial.attach_pid(child_initial.id());
+            let _ = child_initial.wait().expect("wait short sh");
+
+            let race_monitor = PipeEofMonitor::new(true, true);
+            tree_initial.set_pipe_eof_monitor(race_monitor.clone());
+            let closer_monitor = race_monitor.clone();
+            let closer_task = tokio::spawn(async move {
+                closer_monitor.mark_stdout_eof();
+                closer_monitor.mark_stderr_eof();
+            });
+
+            let outcome_initial = tree_initial
+                .terminate_tree_async(
+                    true,
+                    std::time::Duration::from_millis(80),
+                    std::time::Duration::from_millis(200),
+                    || {
+                        let _ = child_initial.try_wait();
+                    },
+                )
+                .await;
+            closer_task.await.expect("initial closer task joined");
+            match outcome_initial {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(
+                        detail.contains("untracked pipe holder"),
+                        "expected unknown pipe holder diagnostic on initial_exited yield race, got: {detail}"
+                    );
+                }
+                other => panic!(
+                    "expected ExitUnconfirmed when pipes close during yield_now().await on initial_exited path, got {other:?}"
+                ),
+            }
+
+            // 2. grace 路径：唯一进程在 SIGTERM 后被 try_reap 回收的同时排队关管任务；
+            //    grace 循环检测到追踪集合为空时必须在 yield_now().await 之前锁定 unknown_holder_observed。
+            let mut cmd_grace = std::process::Command::new("/bin/sh");
+            cmd_grace
+                .args(["-c", "exec sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut tree_grace = ProcessTreeHandle::prepare(&mut cmd_grace);
+            let mut child_grace = cmd_grace.spawn().expect("spawn single exec sleep");
+            tree_grace.attach_pid(child_grace.id());
+
+            let grace_monitor = PipeEofMonitor::new(true, true);
+            tree_grace.set_pipe_eof_monitor(grace_monitor.clone());
+            let closer_scheduled =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closer_flag = std::sync::Arc::clone(&closer_scheduled);
+            let grace_monitor_for_reap = grace_monitor.clone();
+            let mut reaped_once = false;
+
+            let outcome_grace = tree_grace
+                .terminate_tree_async(
+                    false,
+                    std::time::Duration::from_millis(250),
+                    std::time::Duration::from_millis(300),
+                    || {
+                        if !reaped_once && matches!(child_grace.try_wait(), Ok(Some(_))) {
+                            reaped_once = true;
+                            if !closer_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                let mon = grace_monitor_for_reap.clone();
+                                tokio::spawn(async move {
+                                    mon.mark_stdout_eof();
+                                    mon.mark_stderr_eof();
+                                });
+                            }
+                        }
+                    },
+                )
+                .await;
+            assert!(reaped_once, "grace single child should be reaped");
+            assert!(
+                closer_scheduled.load(std::sync::atomic::Ordering::SeqCst),
+                "closer task should be scheduled right when child is reaped"
+            );
+            match outcome_grace {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(
+                        detail.contains("untracked pipe holder"),
+                        "expected unknown pipe holder diagnostic on grace yield race, got: {detail}"
+                    );
+                }
+                other => panic!(
+                    "expected ExitUnconfirmed when pipes close during yield_now().await on grace path, got {other:?}"
+                ),
+            }
+
+            // 3. confirm 路径：唯一进程忽略 SIGTERM（SIG_IGN 在 exec 后保持）直至 SIGKILL 才退出；
+            //    confirm 循环检测到追踪集合为空时必须在 yield_now().await 之前锁定 unknown_holder_observed。
+            let confirm_tmp = ExclusiveTempDir::new_or_panic("turret-p001-confirm-yield");
+            let ready_file = confirm_tmp.path().join("ready");
+            let ready_str = ready_file.to_string_lossy().into_owned();
+            let mut cmd_confirm = std::process::Command::new("/bin/sh");
+            cmd_confirm
+                .args([
+                    "-c",
+                    "trap '' TERM; printf 'ok\\n' > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 30",
+                    "_",
+                    &ready_str,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut tree_confirm = ProcessTreeHandle::prepare(&mut cmd_confirm);
+            let mut child_confirm = cmd_confirm.spawn().expect("spawn trap-term exec sleep");
+            tree_confirm.attach_pid(child_confirm.id());
+
+            for _ in 0..100 {
+                if ready_file.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ready_file.exists(), "trap-term child should become ready");
+
+            let confirm_monitor = PipeEofMonitor::new(true, true);
+            tree_confirm.set_pipe_eof_monitor(confirm_monitor.clone());
+            let confirm_closer_scheduled =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let confirm_closer_flag = std::sync::Arc::clone(&confirm_closer_scheduled);
+            let confirm_monitor_for_reap = confirm_monitor.clone();
+            let mut confirm_reaped_once = false;
+
+            let outcome_confirm = tree_confirm
+                .terminate_tree_async(
+                    false,
+                    std::time::Duration::from_millis(30),
+                    std::time::Duration::from_millis(300),
+                    || {
+                        if !confirm_reaped_once && matches!(child_confirm.try_wait(), Ok(Some(_))) {
+                            confirm_reaped_once = true;
+                            if !confirm_closer_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                let mon = confirm_monitor_for_reap.clone();
+                                tokio::spawn(async move {
+                                    mon.mark_stdout_eof();
+                                    mon.mark_stderr_eof();
+                                });
+                            }
+                        }
+                    },
+                )
+                .await;
+            assert!(confirm_reaped_once, "confirm single child should be reaped");
+            assert!(
+                confirm_closer_scheduled.load(std::sync::atomic::Ordering::SeqCst),
+                "confirm closer task should be scheduled right when child is reaped"
+            );
+            match outcome_confirm {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(
+                        detail.contains("untracked pipe holder"),
+                        "expected unknown pipe holder diagnostic on confirm yield race, got: {detail}"
+                    );
+                }
+                other => panic!(
+                    "expected ExitUnconfirmed when pipes close during yield_now().await on confirm path, got {other:?}"
+                ),
+            }
+        });
+    }
+
+    #[test]
+    fn posix_orphan_pgid_identity_bounds_and_sip_admission_matrix() {
+        let mac_root = ProcessStartTime::MacOs {
+            sec: 1_700_000_100,
+            usec: 500_000,
+        };
+        let mac_reap_bound = ProcessStartTime::MacOs {
+            sec: 1_700_000_102,
+            usec: 250_000,
+        };
+
+        // 1. 严格生命周期闭区间 [root_start, root_reap_wall_bound] 校验
+        assert!(mac_root.is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+        assert!(mac_reap_bound.is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+        assert!(ProcessStartTime::MacOs {
+            sec: 1_700_000_101,
+            usec: 0,
+        }
+        .is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+        assert!(!ProcessStartTime::MacOs {
+            sec: 1_700_000_100,
+            usec: 499_999,
+        }
+        .is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+        assert!(!ProcessStartTime::MacOs {
+            sec: 1_700_000_102,
+            usec: 250_001,
+        }
+        .is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+        assert!(!mac_root.is_within_root_lifetime_bounds(mac_reap_bound, mac_root));
+
+        let linux_root = ProcessStartTime::LinuxJiffies(10_000);
+        let linux_bound = ProcessStartTime::LinuxJiffies(10_050);
+        assert!(linux_root.is_within_root_lifetime_bounds(linux_root, linux_bound));
+        assert!(linux_bound.is_within_root_lifetime_bounds(linux_root, linux_bound));
+        assert!(ProcessStartTime::LinuxJiffies(10_025)
+            .is_within_root_lifetime_bounds(linux_root, linux_bound));
+        assert!(!ProcessStartTime::LinuxJiffies(9_999)
+            .is_within_root_lifetime_bounds(linux_root, linux_bound));
+        assert!(!ProcessStartTime::LinuxJiffies(10_051)
+            .is_within_root_lifetime_bounds(linux_root, linux_bound));
+        assert!(!ProcessStartTime::LinuxJiffies(10_010)
+            .is_within_root_lifetime_bounds(mac_root, mac_reap_bound));
+
+        // 2. Linux /proc/uptime -> jiffies 上界换算校验
+        assert_eq!(
+            parse_linux_uptime_to_jiffies("123.45 200.00\n", 100),
+            Some(12_346)
+        );
+        assert_eq!(parse_linux_uptime_to_jiffies("0.00 0.00", 100), Some(1));
+        assert_eq!(parse_linux_uptime_to_jiffies("42 10", 100), Some(4_201));
+        assert_eq!(
+            parse_linux_uptime_to_jiffies("100.001 50.0", 1000),
+            Some(100_011)
+        );
+        assert_eq!(parse_linux_uptime_to_jiffies("123.45 200.00", 0), None);
+        assert_eq!(parse_linux_uptime_to_jiffies("", 100), None);
+        assert_eq!(parse_linux_uptime_to_jiffies("abc 1.0", 100), None);
+        assert_eq!(parse_linux_uptime_to_jiffies("12. 1.0", 100), None);
+        assert_eq!(parse_linux_uptime_to_jiffies("12.3x 1.0", 100), None);
+
+        // 3. 候选身份过滤：必须保留首次发现时的 cand_start，严禁漂移后采用重读值作为新基线
+        let cand_initial = ProcessStartTime::MacOs {
+            sec: 1_700_000_101,
+            usec: 100_000,
+        };
+        let cand_reused = ProcessStartTime::MacOs {
+            sec: 1_700_000_105,
+            usec: 900_000,
+        };
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                Some(cand_initial),
+                Ok(true),
+                Some(cand_initial),
+                mac_root
+            ),
+            CandidateIdentityCheck::Keep(cand_initial)
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                Some(cand_initial),
+                Ok(true),
+                Some(cand_reused),
+                mac_root
+            ),
+            CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(Some(cand_initial), Ok(false), None, mac_root),
+            CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(Some(cand_initial), Ok(true), None, mac_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(Some(cand_initial), Err(()), None, mac_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(true), Some(cand_initial), mac_root),
+            CandidateIdentityCheck::Keep(cand_initial)
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                None,
+                Ok(true),
+                Some(ProcessStartTime::MacOs {
+                    sec: 1_700_000_090,
+                    usec: 0,
+                }),
+                mac_root
+            ),
+            CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(false), None, mac_root),
+            CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(true), None, mac_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+
+        // 4. macOS SIP 剥离 envp 兜底准入全条件矩阵
+        let orphan_row = PsTreeRow {
+            pid: 5002,
+            ppid: 1,
+            pgid: 5000,
+        };
+        assert!(can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            mac_root,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            mac_reap_bound,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+
+        // 任一安全前置不满足一律拒绝纳入追踪
+        for bad_state in [
+            ProcessIdentityState::Matched,
+            ProcessIdentityState::Changed,
+            ProcessIdentityState::Unverifiable,
+        ] {
+            assert!(!can_admit_macos_sip_stripped_candidate(
+                bad_state,
+                orphan_row,
+                5000,
+                true,
+                Some(501),
+                501,
+                cand_initial,
+                Some(mac_root),
+                Some(mac_reap_bound),
+            ));
+        }
+        // 非同 PGID、等于 root_pid、未剥离 envp、不同 UID、缺 UID、缺时间边界、超出时间边界均拒绝
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            PsTreeRow {
+                pid: 5002,
+                ppid: 1,
+                pgid: 6000,
+            },
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            PsTreeRow {
+                pid: 5000,
+                ppid: 1,
+                pgid: 5000,
+            },
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            false,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(502),
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            None,
+            501,
+            cand_initial,
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            None,
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            None,
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            ProcessStartTime::MacOs {
+                sec: 1_700_000_100,
+                usec: 499_999,
+            },
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            ProcessStartTime::MacOs {
+                sec: 1_700_000_102,
+                usec: 250_001,
+            },
+            Some(mac_root),
+            Some(mac_reap_bound),
+        ));
+
+        // 5. 根退出/复用时进程组探活绝不可直接当 false 放行，probe_pgid == Ok(true) 必须返回 Unconfirmed
+        assert!(matches!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::DefinitelyExited,
+                || Ok(true),
+            ),
+            RootPgidExitCheck::Unconfirmed(_)
+        ));
+        assert_eq!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::DefinitelyExited,
+                || Ok(false),
+            ),
+            RootPgidExitCheck::Exited
+        );
+        assert!(matches!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::DefinitelyExited,
+                || Err("probe io error".to_string()),
+            ),
+            RootPgidExitCheck::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::Changed,
+                || Ok(true),
+            ),
+            RootPgidExitCheck::Unconfirmed(_)
+        ));
+        assert_eq!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::Changed,
+                || Ok(false),
+            ),
+            RootPgidExitCheck::Exited
+        );
+        assert_eq!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::Matched,
+                || Ok(true),
+            ),
+            RootPgidExitCheck::StillAliveOwned
+        );
+        assert_eq!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::Matched,
+                || Ok(false),
+            ),
+            RootPgidExitCheck::Exited
+        );
+        let mut probed_unverifiable = false;
+        assert!(matches!(
+            evaluate_root_pgid_exit_state(
+                5000,
+                99,
+                Some(99),
+                ProcessIdentityState::Unverifiable,
+                || {
+                    probed_unverifiable = true;
+                    Ok(false)
+                },
+            ),
+            RootPgidExitCheck::Unconfirmed(_)
+        ));
+        assert!(!probed_unverifiable);
+
+        let mut probed_own = false;
+        assert_eq!(
+            evaluate_root_pgid_exit_state(
+                99,
+                99,
+                Some(99),
+                ProcessIdentityState::DefinitelyExited,
+                || {
+                    probed_own = true;
+                    Ok(true)
+                },
+            ),
+            RootPgidExitCheck::Exited
+        );
+        assert!(!probed_own);
+    }
+
+    #[test]
+    fn posix_orphan_pgid_runtime_unproven_returns_exit_unconfirmed_without_signaling() {
+        if !matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        let tmp_dir = ExclusiveTempDir::new_or_panic("turret-orphan-pgid-p002");
+
+        // 1. 反例：根进程已退出且无精确 root_start_time、同 PGID 孤儿清除了双因子令牌 -> 无法证明归属
+        //    必须严禁发送任何信号，且因 probe_pgid_alive(root_pid) == Ok(true) 返回 ExitUnconfirmed（防误杀 + 防漏放行）
+        let unproven_pid_file = tmp_dir.path().join("unproven_orphan.pid");
+        let unproven_pid_str = unproven_pid_file.to_string_lossy().into_owned();
+        let mut cmd_unproven = std::process::Command::new("/bin/sh");
+        cmd_unproven
+            .args([
+                "-c",
+                "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                 sleep 15 >/dev/null 2>&1 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exit 0",
+                "_",
+                &unproven_pid_str,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut tree_unproven = ProcessTreeHandle::prepare(&mut cmd_unproven);
+        let mut child_unproven = cmd_unproven.spawn().expect("spawn unproven root");
+        let unproven_root_pid = child_unproven.id();
+
+        let mut unproven_orphan_pid: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&unproven_pid_file) {
+                if let Ok(parsed) = text.trim().parse::<u32>() {
+                    if parsed > 1 {
+                        unproven_orphan_pid = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let unproven_orphan_pid = unproven_orphan_pid.expect("unproven orphan pid written");
+        let _ = child_unproven.wait().expect("reap unproven root");
+        // 在根进程已被回收后再 attach_pid，使 root_start_time 为 None，模拟无法证明归属的孤儿进程组
+        tree_unproven.attach_pid(unproven_root_pid);
+
+        let unproven_outcome = tree_unproven.terminate_tree_sync(
+            true,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(90),
+            || {},
+        );
+        let still_alive_after_unproven = is_process_alive(unproven_orphan_pid);
+        // 测试结束前主动清理该孤儿，避免遗留后台进程
+        let _ = terminate_process_tree_step(unproven_root_pid, true);
+        for _ in 0..40 {
+            if !is_process_alive(unproven_orphan_pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            still_alive_after_unproven,
+            "unproven orphan pid {unproven_orphan_pid} must NOT be signaled when ownership cannot be proven"
+        );
+        match unproven_outcome {
+            TerminationOutcome::ExitUnconfirmed(detail) => {
+                assert!(
+                    detail.contains("process group"),
+                    "expected process group liveness diagnostic, got: {detail}"
+                );
+            }
+            other => panic!(
+                "expected ExitUnconfirmed when root exited but unproven pgid member remained alive, got {other:?}"
+            ),
+        }
+
+        // 2. 正例：正常 attach_pid 记录精确 root_start_time 后，根进程派生同组 sleep 并提前退出
+        //    （macOS SIP 剥离 envp 兜底或 Linux 双因子令牌均应合法纳入追踪、安全清理并返回 ConfirmedExited）
+        let owned_pid_file = tmp_dir.path().join("owned_orphan.pid");
+        let owned_pid_str = owned_pid_file.to_string_lossy().into_owned();
+        let mut cmd_owned = std::process::Command::new("/bin/sh");
+        cmd_owned
+            .args([
+                "-c",
+                "sleep 15 >/dev/null 2>&1 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exit 0",
+                "_",
+                &owned_pid_str,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut tree_owned = ProcessTreeHandle::prepare(&mut cmd_owned);
+        let mut child_owned = cmd_owned.spawn().expect("spawn owned root");
+        tree_owned.attach_pid(child_owned.id());
+
+        let mut owned_orphan_pid: Option<u32> = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&owned_pid_file) {
+                if let Ok(parsed) = text.trim().parse::<u32>() {
+                    if parsed > 1 {
+                        owned_orphan_pid = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let owned_orphan_pid = owned_orphan_pid.expect("owned orphan pid written");
+        let _ = child_owned.wait().expect("reap owned root");
+        assert!(is_process_alive(owned_orphan_pid));
+
+        let owned_outcome = tree_owned.terminate_tree_sync(
+            true,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(400),
+            || {},
+        );
+        assert_eq!(owned_outcome, TerminationOutcome::ConfirmedExited);
+        assert!(
+            !is_process_alive(owned_orphan_pid),
+            "owned orphan pid {owned_orphan_pid} must be terminated"
+        );
+    }
+
+    #[test]
+    fn windows_system_directory_ffi_buffer_expansion_truncation_and_validation() {
+        let target_wide: Vec<u16> = r"D:\WinOS\System32".encode_utf16().collect();
+
+        // 1. 一次命中（written < cap 且存在 NUL 终止符）
+        let direct = query_windows_system_directory_wide_with(64, |buf| {
+            buf[..target_wide.len()].copy_from_slice(&target_wide);
+            buf[target_wide.len()] = 0;
+            Ok(target_wide.len() as u32)
+        })
+        .expect("direct buffer hit");
+        assert_eq!(direct, target_wide);
+
+        // 2. 动态扩容（初始缓冲区过小，第 1 次返回所需含 NUL 长度，第 2 次自动扩容后成功）
+        let mut resize_calls = 0usize;
+        let resized = query_windows_system_directory_wide_with(4, |buf| {
+            resize_calls += 1;
+            if buf.len() <= target_wide.len() {
+                return Ok((target_wide.len() + 1) as u32);
+            }
+            buf[..target_wide.len()].copy_from_slice(&target_wide);
+            buf[target_wide.len()] = 0;
+            Ok(target_wide.len() as u32)
+        })
+        .expect("dynamic resize should succeed");
+        assert_eq!(resize_calls, 2);
+        assert_eq!(resized, target_wide);
+
+        // 3. 临界截断保护（written == cap 必须视为缓冲不足并触发扩容重试，绝不误收截断路径）
+        let mut exact_calls = 0usize;
+        let exact_fit_retry = query_windows_system_directory_wide_with(target_wide.len(), |buf| {
+            exact_calls += 1;
+            if buf.len() == target_wide.len() {
+                return Ok(target_wide.len() as u32);
+            }
+            buf[..target_wide.len()].copy_from_slice(&target_wide);
+            buf[target_wide.len()] = 0;
+            Ok(target_wide.len() as u32)
+        })
+        .expect("written == cap must retry with larger buffer");
+        assert_eq!(exact_calls, 2);
+        assert_eq!(exact_fit_retry, target_wide);
+
+        // 4. 缺少 NUL 终止符、嵌入 NUL、返回 0、底层失败、超安全上限、持续扩容耗尽均必须报错
+        assert!(query_windows_system_directory_wide_with(32, |buf| {
+            buf[..target_wide.len()].copy_from_slice(&target_wide);
+            buf[target_wide.len()] = u16::from(b'X');
+            Ok(target_wide.len() as u32)
+        })
+        .is_err());
+
+        assert!(query_windows_system_directory_wide_with(32, |buf| {
+            let embedded: Vec<u16> = "C:\\Win\0\\System32".encode_utf16().collect();
+            buf[..embedded.len()].copy_from_slice(&embedded);
+            buf[embedded.len()] = 0;
+            Ok(embedded.len() as u32)
+        })
+        .is_err());
+
+        assert!(query_windows_system_directory_wide_with(32, |_| Ok(0)).is_err());
+        assert!(
+            query_windows_system_directory_wide_with(32, |_| Err("os error 5".to_string()))
+                .is_err()
+        );
+        assert!(query_windows_system_directory_wide_with(32, |_| {
+            Ok((MAX_WINDOWS_SYSTEM_DIR_WIDE_LEN + 10) as u32)
+        })
+        .is_err());
+        assert!(
+            query_windows_system_directory_wide_with(4, |buf| { Ok((buf.len() + 8) as u32) })
+                .is_err()
+        );
+
+        // 5. UTF-16 系统目录解析与 Windows 根目录推导（用于 System32 与 WinSxS 白名单）
+        let (sys32_win, root_win) = parse_windows_system_directory(
+            &r"C:\Windows\System32".encode_utf16().collect::<Vec<_>>(),
+        )
+        .expect("standard System32");
+        assert_eq!(sys32_win, r"C:\Windows\System32");
+        assert_eq!(root_win.as_deref(), Some(r"C:\Windows"));
+
+        let (sys32_slash, root_slash) = parse_windows_system_directory(
+            &"D:/WinNT/System32/".encode_utf16().collect::<Vec<_>>(),
+        )
+        .expect("slash normalized System32");
+        assert_eq!(sys32_slash, r"D:\WinNT\System32");
+        assert_eq!(root_slash.as_deref(), Some(r"D:\WinNT"));
+
+        let (sys32_root_parent, root_none) =
+            parse_windows_system_directory(&r"C:\System32".encode_utf16().collect::<Vec<_>>())
+                .expect("drive-root parent System32");
+        assert_eq!(sys32_root_parent, r"C:\System32");
+        assert_eq!(root_none, None);
+
+        // 拒绝非法路径：空、嵌入 NUL、非法 UTF-16 代理、控制字符、UNC、相对路径、上级穿越
+        assert!(parse_windows_system_directory(&[]).is_err());
+        assert!(parse_windows_system_directory(&[0xD800]).is_err());
+        assert!(parse_windows_system_directory(
+            &"C:\\Windows\0\\System32".encode_utf16().collect::<Vec<_>>()
+        )
+        .is_err());
+        assert!(parse_windows_system_directory(
+            &"C:\\Windows\n\\System32".encode_utf16().collect::<Vec<_>>()
+        )
+        .is_err());
+        assert!(parse_windows_system_directory(
+            &r"\\attacker\share\System32"
+                .encode_utf16()
+                .collect::<Vec<_>>()
+        )
+        .is_err());
+        assert!(parse_windows_system_directory(
+            &r"Windows\System32".encode_utf16().collect::<Vec<_>>()
+        )
+        .is_err());
+        assert!(parse_windows_system_directory(
+            &r"C:\Windows\..\Temp".encode_utf16().collect::<Vec<_>>()
+        )
+        .is_err());
     }
 }

@@ -206,6 +206,7 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
         "credentials",
         "cookie",
         "set-cookie",
+        "set_cookie",
         "x-api-key",
         "x_api_key",
         "x-auth-token",
@@ -283,6 +284,81 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
             }
         }
     }
+
+    // 独立分隔片段匹配：全面覆盖环境变量风格键名（如 OPENAI_API_KEY_PROD、MY_SECRET_V2、DB_PASSWD_1）
+    // 与连字符自定义认证头（如 X-Api-Key-Staging、X-Custom-Secret-Header），避免误伤 tokenize / keyboard 等普通词
+    if !lowered.contains('_') && !lowered.contains('-') {
+        return false;
+    }
+
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "apikey",
+        "apisecret",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "secretkey",
+        "privatekey",
+        "accesskey",
+        "authkey",
+        "authorization",
+    ];
+    const SENSITIVE_ADJACENT_PAIRS: &[(&str, &str)] = &[
+        ("api", "key"),
+        ("api", "secret"),
+        ("auth", "token"),
+        ("auth", "key"),
+        ("access", "token"),
+        ("access", "key"),
+        ("refresh", "token"),
+        ("secret", "key"),
+        ("private", "key"),
+        ("client", "secret"),
+        ("session", "token"),
+        ("bearer", "token"),
+    ];
+    const NON_SECRET_TOKEN_METRIC_SUFFIXES: &[&str] = &[
+        "count", "len", "length", "size", "limit", "max", "min", "budget", "index", "offset",
+        "ttl", "timeout", "type", "kind",
+    ];
+
+    let segments: Vec<&str> = lowered
+        .split(['_', '-'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+
+    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
+        return true;
+    }
+
+    if segments
+        .windows(2)
+        .any(|pair| SENSITIVE_ADJACENT_PAIRS.contains(&(pair[0], pair[1])))
+    {
+        return true;
+    }
+
+    if segments
+        .iter()
+        .any(|&seg| seg == "token" || seg == "tokens")
+    {
+        let last_is_metric = segments
+            .last()
+            .is_some_and(|last| NON_SECRET_TOKEN_METRIC_SUFFIXES.contains(last));
+        if !last_is_metric {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -298,6 +374,80 @@ fn is_authorization_header_key(raw_key: &[u8]) -> bool {
         .map(|&b| (b as char).to_ascii_lowercase())
         .collect();
     lowered.ends_with("-authorization") || lowered.ends_with("_authorization")
+}
+
+/// 判定是否为 HTTP 整行整值脱敏敏感头（`Authorization:`、`Proxy-Authorization:`、`Cookie:`、`Set-Cookie:` 等）
+fn is_full_line_sensitive_header_key(raw_key: &[u8]) -> bool {
+    is_authorization_header_key(raw_key)
+        || raw_key.eq_ignore_ascii_case(b"cookie")
+        || raw_key.eq_ignore_ascii_case(b"set-cookie")
+        || raw_key.eq_ignore_ascii_case(b"set_cookie")
+}
+
+/// 判定是否为敏感 HTTP 请求/响应头（覆盖 `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`/`X-*` 及连字符敏感头）
+fn is_sensitive_http_header_key(raw_key: &[u8]) -> bool {
+    if is_full_line_sensitive_header_key(raw_key) {
+        return true;
+    }
+    let starts_with_x_header = raw_key.len() > 2
+        && raw_key[0].eq_ignore_ascii_case(&b'x')
+        && matches!(raw_key[1], b'-' | b'_');
+    starts_with_x_header || raw_key.contains(&b'-')
+}
+
+/// 识别起始位置处的完整脱敏占位符，保证重复调用 `sanitize_diagnostic` 严格幂等且绝不残留多余 `]`
+fn match_redacted_placeholder(bytes: &[u8], start: usize) -> Option<usize> {
+    const PLACEHOLDERS: &[&[u8]] = &[b"[REDACTED_TOKEN]", b"[REDACTED_KEY]", b"[REDACTED]"];
+    for &placeholder in PLACEHOLDERS {
+        if bytes[start..].starts_with(placeholder) {
+            return Some(placeholder.len());
+        }
+    }
+    None
+}
+
+/// 判定认证方案是否为多参数形式（如 `Digest` / `AWS4-HMAC-SHA256` / `OAuth` / `Hawk` 等），需整值脱敏至行尾
+fn is_multi_param_auth_scheme(tok: &[u8]) -> bool {
+    tok.eq_ignore_ascii_case(b"digest")
+        || tok.eq_ignore_ascii_case(b"aws4-hmac-sha256")
+        || tok.eq_ignore_ascii_case(b"oauth")
+        || tok.eq_ignore_ascii_case(b"signature")
+        || tok.eq_ignore_ascii_case(b"hoba")
+        || tok.eq_ignore_ascii_case(b"mutual")
+        || tok.eq_ignore_ascii_case(b"negotiate")
+        || tok.eq_ignore_ascii_case(b"ntlm")
+        || tok.eq_ignore_ascii_case(b"scram-sha-1")
+        || tok.eq_ignore_ascii_case(b"scram-sha-256")
+        || tok.eq_ignore_ascii_case(b"vapid")
+        || tok.eq_ignore_ascii_case(b"hawk")
+}
+
+/// 判定认证头首词是否为常见方案前缀（支持后续 Base64 末尾 `=`/`==` 填充凭据）
+fn is_auth_scheme_prefix(tok: &[u8]) -> bool {
+    tok.eq_ignore_ascii_case(b"token")
+        || tok.eq_ignore_ascii_case(b"apikey")
+        || tok.eq_ignore_ascii_case(b"api-key")
+        || tok.eq_ignore_ascii_case(b"key")
+        || tok.eq_ignore_ascii_case(b"bearer")
+        || tok.eq_ignore_ascii_case(b"basic")
+        || tok.eq_ignore_ascii_case(b"ssws")
+        || tok.eq_ignore_ascii_case(b"bot")
+        || tok.eq_ignore_ascii_case(b"mac")
+        || tok.eq_ignore_ascii_case(b"dpop")
+        || tok.eq_ignore_ascii_case(b"hmac")
+        || tok.eq_ignore_ascii_case(b"sharedkey")
+        || tok.eq_ignore_ascii_case(b"sharedkeylite")
+        || tok.eq_ignore_ascii_case(b"session")
+        || tok.eq_ignore_ascii_case(b"pat")
+}
+
+/// 判断无引号词元是否形如独立的 `key=value` 赋值（允许 Base64 末尾 `=` / `==` 填充不被误判为赋值）
+fn is_kv_assignment_token(tok: &[u8]) -> bool {
+    let Some(eq_pos) = tok.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    let after_eq = &tok[eq_pos + 1..];
+    !after_eq.is_empty() && !after_eq.iter().all(|&b| b == b'=')
 }
 
 fn redact_auth_schemes(input: &str) -> String {
@@ -325,10 +475,21 @@ fn redact_auth_schemes(input: &str) -> String {
             while val_start < bytes.len() && bytes[val_start] == b' ' {
                 val_start += 1;
             }
+            if val_start < bytes.len() {
+                if let Some(ph_len) = match_redacted_placeholder(bytes, val_start) {
+                    out.push_str(scheme_label);
+                    out.push_str(" [REDACTED]");
+                    idx = val_start + ph_len;
+                    continue;
+                }
+            }
             let mut val_end = val_start;
             while val_end < bytes.len()
                 && !bytes[val_end].is_ascii_whitespace()
-                && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';')
+                && !matches!(
+                    bytes[val_end],
+                    b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
             {
                 val_end += 1;
             }
@@ -348,7 +509,7 @@ fn redact_auth_schemes(input: &str) -> String {
     out
 }
 
-fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize)> {
+fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize, bool)> {
     // 1. 匹配转义引号键（如日志或嵌套 JSON 中的 \"token\" / \"OPENAI_API_KEY\"）
     if bytes[idx..].starts_with(b"\\\"") {
         let key_start = idx + 2;
@@ -360,7 +521,7 @@ fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize)> {
             && bytes[key_end..].starts_with(b"\\\"")
             && is_sensitive_key_name(&bytes[key_start..key_end])
         {
-            return Some((&bytes[key_start..key_end], key_end + 2));
+            return Some((&bytes[key_start..key_end], key_end + 2, true));
         }
         return None;
     }
@@ -378,7 +539,7 @@ fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize)> {
             && bytes[key_end] == quote
             && is_sensitive_key_name(&bytes[key_start..key_end])
         {
-            return Some((&bytes[key_start..key_end], key_end + 1));
+            return Some((&bytes[key_start..key_end], key_end + 1, true));
         }
         return None;
     }
@@ -391,7 +552,7 @@ fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize)> {
         }
         let key_slice = &bytes[idx..key_end];
         if is_sensitive_key_name(key_slice) {
-            return Some((key_slice, key_end));
+            return Some((key_slice, key_end, false));
         }
     }
 
@@ -410,7 +571,7 @@ fn redact_kv_secrets(input: &str) -> String {
 
     while idx < bytes.len() {
         if bytes[idx] < 0x80 {
-            if let Some((key, after_key)) = match_secret_key(bytes, idx) {
+            if let Some((key, after_key, was_quoted)) = match_secret_key(bytes, idx) {
                 let mut sep_idx = after_key;
                 while sep_idx < bytes.len() && matches!(bytes[sep_idx], b' ' | b'\t') {
                     sep_idx += 1;
@@ -422,7 +583,24 @@ fn redact_kv_secrets(input: &str) -> String {
                         val_start += 1;
                     }
 
-                    if val_start < bytes.len() {
+                    if val_start < bytes.len() && !matches!(bytes[val_start], b'\r' | b'\n') {
+                        let is_header_colon = !was_quoted && bytes[sep_idx] == b':';
+
+                        // 情况 0：整行整值脱敏的敏感 HTTP 头（Authorization / Proxy-Authorization / Cookie / Set-Cookie）
+                        if is_header_colon && is_full_line_sensitive_header_key(key) {
+                            let mut val_end = val_start;
+                            while val_end < bytes.len() && !matches!(bytes[val_end], b'\r' | b'\n')
+                            {
+                                val_end += 1;
+                            }
+                            if val_end > val_start {
+                                out.push_str(&input[idx..val_start]);
+                                out.push_str("[REDACTED]");
+                                idx = val_end;
+                                continue;
+                            }
+                        }
+
                         // 情况 A：转义双引号包裹的值 \"...\"
                         if bytes[val_start..].starts_with(b"\\\"") {
                             let mut scan = val_start + 2;
@@ -480,40 +658,116 @@ fn redact_kv_secrets(input: &str) -> String {
                             continue;
                         }
 
-                        // 情况 C：无引号值（支持 Authorization / Proxy-Authorization 的 Scheme Credential 双词及多参数形式）
+                        // 情况 B2：识别已有完整脱敏占位符（[REDACTED] / [REDACTED_TOKEN] / [REDACTED_KEY]），确保重复脱敏严格幂等
+                        if let Some(ph_len) = match_redacted_placeholder(bytes, val_start) {
+                            out.push_str(&input[idx..val_start + ph_len]);
+                            idx = val_start + ph_len;
+                            continue;
+                        }
+
+                        // 情况 C：无引号值（支持敏感 HTTP 头的 Scheme Base64(=/==) 凭据与多参数整值脱敏）
                         let mut val_end = val_start;
                         while val_end < bytes.len() && !is_unquoted_value_delimiter(bytes[val_end])
                         {
                             val_end += 1;
                         }
-                        if is_authorization_header_key(key) && val_end > val_start {
+                        if val_end > val_start {
                             let first_tok = &bytes[val_start..val_end];
-                            let is_multi_param = first_tok.eq_ignore_ascii_case(b"digest")
-                                || first_tok.eq_ignore_ascii_case(b"aws4-hmac-sha256");
-                            if is_multi_param {
-                                // 多参数认证头（如 Digest / AWS4-HMAC-SHA256）脱敏至行尾
+                            let is_auth_key = is_authorization_header_key(key);
+                            let is_http_hdr = is_header_colon && is_sensitive_http_header_key(key);
+                            let is_multi_param = is_multi_param_auth_scheme(first_tok);
+                            let is_scheme_prefix = is_auth_scheme_prefix(first_tok);
+
+                            if (is_auth_key || is_http_hdr) && is_multi_param {
+                                // 多参数认证头（如 Digest / AWS4-HMAC-SHA256 / OAuth / Hawk）整值脱敏至行尾
                                 while val_end < bytes.len()
                                     && !matches!(bytes[val_end], b'\r' | b'\n')
                                 {
                                     val_end += 1;
                                 }
-                            } else {
+                            } else if is_auth_key || is_http_hdr {
                                 let mut next = val_end;
                                 while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
                                     next += 1;
                                 }
-                                if next > val_end && next < bytes.len() {
-                                    let mut second_end = next;
-                                    while second_end < bytes.len()
-                                        && !is_unquoted_value_delimiter(bytes[second_end])
+                                if next > val_end
+                                    && next < bytes.len()
+                                    && !matches!(bytes[next], b'\r' | b'\n')
+                                {
+                                    let candidate = if let Some(ph_len) =
+                                        match_redacted_placeholder(bytes, next)
                                     {
-                                        second_end += 1;
+                                        Some(next + ph_len)
+                                    } else if matches!(bytes[next], b'"' | b'\'') {
+                                        let quote = bytes[next];
+                                        let mut scan = next + 1;
+                                        while scan < bytes.len()
+                                            && !matches!(bytes[scan], b'\r' | b'\n')
+                                        {
+                                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                                scan += 2;
+                                            } else if bytes[scan] == quote {
+                                                scan += 1;
+                                                break;
+                                            } else {
+                                                scan += 1;
+                                            }
+                                        }
+                                        Some(scan)
+                                    } else {
+                                        let mut second_end = next;
+                                        while second_end < bytes.len()
+                                            && !is_unquoted_value_delimiter(bytes[second_end])
+                                        {
+                                            second_end += 1;
+                                        }
+                                        let second_tok = &bytes[next..second_end];
+                                        if second_end > next
+                                            && !is_kv_assignment_token(second_tok)
+                                            && !second_tok.contains(&b':')
+                                        {
+                                            Some(second_end)
+                                        } else {
+                                            None
+                                        }
+                                    };
+
+                                    if let Some(cand_end) = candidate {
+                                        if is_auth_key || is_scheme_prefix {
+                                            val_end = cand_end;
+                                        } else if is_http_hdr {
+                                            // 自定义 HTTP 头的未知方案 + 凭据：仅当后接行尾或 `,`/`;` 头参数分隔符时消费，避免误吞同行普通文本
+                                            let mut after_cand = cand_end;
+                                            while after_cand < bytes.len()
+                                                && matches!(bytes[after_cand], b' ' | b'\t')
+                                            {
+                                                after_cand += 1;
+                                            }
+                                            if after_cand == bytes.len()
+                                                || matches!(
+                                                    bytes[after_cand],
+                                                    b'\r' | b'\n' | b',' | b';'
+                                                )
+                                            {
+                                                val_end = cand_end;
+                                            }
+                                        }
                                     }
-                                    if second_end > next
-                                        && !bytes[next..second_end].contains(&b'=')
-                                        && !bytes[next..second_end].contains(&b':')
+                                }
+
+                                // 敏感 HTTP 头若后接 `,` 或 `;` 参数续段（如 `X-Api-Key: k1=v1; k2=v2` 或 `X-Auth-Token: Token YWJjZA==, scope=admin`），整值脱敏至行尾
+                                if is_http_hdr {
+                                    let mut peek = val_end;
+                                    while peek < bytes.len() && matches!(bytes[peek], b' ' | b'\t')
                                     {
-                                        val_end = second_end;
+                                        peek += 1;
+                                    }
+                                    if peek < bytes.len() && matches!(bytes[peek], b',' | b';') {
+                                        while val_end < bytes.len()
+                                            && !matches!(bytes[val_end], b'\r' | b'\n')
+                                        {
+                                            val_end += 1;
+                                        }
                                     }
                                 }
                             }
@@ -957,6 +1211,12 @@ pub struct LayoutSnapshot {
     /// 可选单调写入序号（用于拦截乱序晚到的旧保存请求；None 表示兼容未启用序号的旧调用且不序列化）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_sequence: Option<u64>,
+    /// 可选写入方实例标识（用于多窗口乐观并发控制；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
+    /// 可选单调写入代次（跨窗口接管时必须严格递增；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_epoch: Option<u64>,
 }
 
 impl LayoutSnapshot {
@@ -978,6 +1238,8 @@ impl LayoutSnapshot {
             right_ratio: DEFAULT_RIGHT_RATIO,
             working_copy_composer_ratio: DEFAULT_WORKING_COPY_COMPOSER_RATIO,
             write_sequence: None,
+            writer_id: None,
+            write_epoch: None,
         }
     }
 
@@ -1710,5 +1972,184 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == std::ffi::OsStr::new("GIT_DIR") && v.is_none()));
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_env_style_variants_and_hyphen_headers_without_false_positives() {
+        let raw = concat!(
+            "OPENAI_API_KEY=env_val_01 ",
+            "OPENAI_API_KEY_PROD=env_val_02 ",
+            "MY_SECRET_V2=env_val_03 ",
+            "GITHUB_TOKEN_BACKUP=env_val_04 ",
+            "DB_PASSWORD_PRIMARY=env_val_05 ",
+            "SVC_PASSWD_2=env_val_06 ",
+            "CLOUD_CREDENTIAL_STAGING=env_val_07 ",
+            "X-Api-Key: hdr_val_08 ",
+            "X-Auth-Token: hdr_val_09 ",
+            "X-Custom-Secret-Header: hdr_val_10 ",
+            "X-Api-Key-Prod: hdr_val_11 ",
+            "X-Auth-Token: Token hdr_scheme_val_12 ",
+            "tokenize=safe_tokenize_val ",
+            "keyboard=us_qwerty ",
+            "keyboard_layout=colemak ",
+            "token_count=42 ",
+            "MAX_TOKEN_LIMIT=8192"
+        );
+        let cleaned = sanitize_diagnostic(raw);
+
+        for secret in [
+            "env_val_01",
+            "env_val_02",
+            "env_val_03",
+            "env_val_04",
+            "env_val_05",
+            "env_val_06",
+            "env_val_07",
+            "hdr_val_08",
+            "hdr_val_09",
+            "hdr_val_10",
+            "hdr_val_11",
+            "hdr_scheme_val_12",
+        ] {
+            assert!(
+                !cleaned.contains(secret),
+                "Secret '{secret}' leaked in sanitized diagnostic: {cleaned}"
+            );
+        }
+
+        for safe in [
+            "tokenize=safe_tokenize_val",
+            "keyboard=us_qwerty",
+            "keyboard_layout=colemak",
+            "token_count=42",
+            "MAX_TOKEN_LIMIT=8192",
+        ] {
+            assert!(
+                cleaned.contains(safe),
+                "Safe text '{safe}' was falsely redacted in: {cleaned}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_snapshot_optional_writer_fields_preserve_default_golden_json() {
+        let default_json =
+            serde_json::to_value(LayoutSnapshot::default_main()).expect("serialize default layout");
+        let obj = default_json.as_object().expect("layout JSON object");
+        assert!(!obj.contains_key("writeSequence"));
+        assert!(!obj.contains_key("writerId"));
+        assert!(!obj.contains_key("writeEpoch"));
+
+        let mut versioned = LayoutSnapshot::default_main();
+        versioned.write_sequence = Some(3);
+        versioned.writer_id = Some("win-main-1".to_string());
+        versioned.write_epoch = Some(2);
+        let encoded = serde_json::to_value(&versioned).expect("serialize versioned layout");
+        assert_eq!(encoded["writeSequence"], serde_json::json!(3));
+        assert_eq!(encoded["writerId"], serde_json::json!("win-main-1"));
+        assert_eq!(encoded["writeEpoch"], serde_json::json!(2));
+
+        let decoded: LayoutSnapshot =
+            serde_json::from_value(encoded).expect("deserialize versioned layout");
+        assert_eq!(decoded, versioned);
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_http_headers_base64_padding_multiparam_and_is_strictly_idempotent(
+    ) {
+        let samples = [
+            "X-Auth-Token: Token YWJjZA==",
+            "x-auth-token: token YWJjZA==",
+            "X-Api-Key: Token YWJjZA==",
+            "X-Api-Key: ApiKey c2VjcmV0PQ==",
+            "X-Api-Key: CustomScheme YWJjZA==",
+            "X-Api-Key: part1_secret; extra=part2_secret",
+            "Authorization: Token YWJjZA==",
+            "authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig==",
+            "Authorization: Digest username=\"alice\", realm=\"api\", nonce=\"abc123\", response=\"deadbeef\"",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=cafebabe",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz==",
+            "Cookie: session=YWJjZA==; csrftoken=csrf_secret_99",
+            "Set-Cookie: sid=YWJjZA==; Path=/; HttpOnly; Secure",
+            "X-Auth-Token: Token YWJjZA==\nX-Api-Key: raw_key_val\nCookie: a=1; b=2\nX-Safe-Header: visible_ok",
+            "token=tok_val_1 api_key=key_val_2 [token=bracketed_3] (Bearer bearer_4)",
+            "https://alice:p@ss==@example.com/v1 Basic dXNlcjpwYXNz== sk-proj-1234567890abcdef",
+        ];
+
+        let forbidden_secrets = [
+            "YWJjZA==",
+            "c2VjcmV0PQ==",
+            "part1_secret",
+            "part2_secret",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig==",
+            "deadbeef",
+            "AKIA1234",
+            "cafebabe",
+            "dXNlcjpwYXNz==",
+            "csrf_secret_99",
+            "raw_key_val",
+            "tok_val_1",
+            "key_val_2",
+            "bracketed_3",
+            "bearer_4",
+            "p@ss==",
+            "sk-proj-1234567890abcdef",
+        ];
+
+        for raw in samples {
+            let once = sanitize_diagnostic(raw);
+            let twice = sanitize_diagnostic(&once);
+            let thrice = sanitize_diagnostic(&twice);
+
+            assert_eq!(
+                twice, once,
+                "sanitize_diagnostic must be strictly idempotent for {raw:?}: once={once:?}, twice={twice:?}"
+            );
+            assert_eq!(thrice, once, "third pass must remain identical for {raw:?}");
+            assert!(
+                !once.contains("[REDACTED]]")
+                    || raw.contains('[') && once.contains("[[REDACTED]]")
+                    || raw.contains("[token=") && once.contains("[token=[REDACTED]]"),
+                "unexpected trailing bracket artifact in {once:?} from {raw:?}"
+            );
+
+            for secret in forbidden_secrets {
+                assert!(
+                    !once.contains(secret),
+                    "secret {secret:?} leaked in {once:?} from {raw:?}"
+                );
+            }
+        }
+
+        // 显式核对关键整值脱敏与多行隔离
+        assert_eq!(
+            sanitize_diagnostic("X-Auth-Token: Token YWJjZA=="),
+            "X-Auth-Token: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_diagnostic("Authorization: Token YWJjZA=="),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_diagnostic("Cookie: session=YWJjZA==; csrftoken=xyz"),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_diagnostic("Set-Cookie: sid=YWJjZA==; Path=/; HttpOnly"),
+            "Set-Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_diagnostic("X-Auth-Token: Token YWJjZA==\nX-Safe: ok"),
+            "X-Auth-Token: [REDACTED]\nX-Safe: ok"
+        );
+        assert_eq!(sanitize_diagnostic("token=[REDACTED]"), "token=[REDACTED]");
+        assert_eq!(
+            sanitize_diagnostic("[token=secret123]"),
+            "[token=[REDACTED]]"
+        );
+        assert_eq!(
+            sanitize_diagnostic(&sanitize_diagnostic("[token=secret123]")),
+            "[token=[REDACTED]]"
+        );
     }
 }

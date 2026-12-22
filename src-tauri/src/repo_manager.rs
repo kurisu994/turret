@@ -13,7 +13,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
 
 use crate::env_fix::{CancellationToken, EnvFixState};
 use crate::git::reader::{
-    compute_index_fingerprint, FixedIndexSnapshot, IndexFingerprint, RepoScanResult,
+    compute_index_fingerprint, scan_repo_snapshot_with_expected_identity, FixedIndexSnapshot,
+    FrozenRepoIdentity, IndexFingerprint, RepoScanResult,
 };
 use crate::git::state::resolve_git_paths;
 use crate::ipc::{sanitize_diagnostic, AppError, AppErrorCode, HeadKind, RepoSnapshot};
@@ -44,6 +45,20 @@ pub struct CanonicalRepoPaths {
     /// 当前仓库实例是否为 linked worktree
     pub is_linked_worktree: bool,
 }
+
+impl CanonicalRepoPaths {
+    fn to_frozen_identity(&self) -> FrozenRepoIdentity {
+        FrozenRepoIdentity {
+            worktree_root: self.worktree_root.clone(),
+            git_dir: self.git_dir.clone(),
+            common_dir: self.common_dir.clone(),
+            is_linked_worktree: self.is_linked_worktree,
+        }
+    }
+}
+
+/// 测试钩子类型：允许在只读扫描完成与发布前实时身份复核之间注入确定性仓库漂移
+type PostScanHook = Box<dyn FnOnce() + Send + 'static>;
 
 /// 单次仓库写操作请求参数（携带操作追踪 ID 与乐观并发版本预期）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,6 +654,15 @@ impl RepoHandle {
         }
     }
 
+    fn frozen_identity(&self) -> FrozenRepoIdentity {
+        FrozenRepoIdentity {
+            worktree_root: self.canonical_worktree_root.clone(),
+            git_dir: self.canonical_git_dir.clone(),
+            common_dir: self.canonical_common_dir.clone(),
+            is_linked_worktree: self.is_linked_worktree,
+        }
+    }
+
     fn is_write_active(&self) -> bool {
         let guard = lock_mutex(&self.state);
         guard.active_write_epoch.is_some()
@@ -701,10 +725,16 @@ impl RepoHandle {
         operation_id: Option<String>,
     ) -> Result<(), AppError> {
         let actual_repo_id = derive_repo_id(&scan.canonical_git_dir);
+        let (fixed_wt, fixed_git, fixed_common, fixed_linked) =
+            scan.fixed_index_snapshot.frozen_canonical_identity();
         let matches = scan.canonical_worktree_root == self.canonical_worktree_root
             && scan.canonical_git_dir == self.canonical_git_dir
             && scan.canonical_common_dir == self.canonical_common_dir
             && scan.is_linked_worktree == self.is_linked_worktree
+            && fixed_wt == self.canonical_worktree_root.as_path()
+            && fixed_git == self.canonical_git_dir.as_path()
+            && fixed_common == self.canonical_common_dir.as_path()
+            && fixed_linked == self.is_linked_worktree
             && actual_repo_id == self.repo_id
             && scan.snapshot.repo_id == self.repo_id
             && scan.fixed_index_snapshot.repo_id == self.repo_id;
@@ -733,18 +763,13 @@ impl RepoHandle {
         &self,
         operation_id: Option<String>,
     ) -> Result<(), AppError> {
-        let expected = self.canonical_paths();
-        let expected_id = self.repo_id.clone();
-        let versions = self.current_versions();
-        tokio::task::spawn_blocking(move || {
-            verify_live_worktree_identity_sync(&expected, &expected_id, operation_id, versions)
-        })
+        verify_live_canonical_identity_async(
+            self.canonical_paths(),
+            self.repo_id.clone(),
+            operation_id,
+            Some(self.current_versions()),
+        )
         .await
-        .map_err(|err| {
-            AppError::internal_error(format!(
-                "Failed joining live repository identity verification task: {err}"
-            ))
-        })?
     }
 
     /// 释放 `state` 锁之后按单调版本号有序广播新快照并通知全局监听器（杜绝锁反转与旧广播覆盖新广播）
@@ -796,6 +821,13 @@ impl RepoHandle {
         mut scan: RepoScanResult,
     ) -> Result<ReadCommitOutcome, AppError> {
         self.verify_scan_identity(&scan, None)?;
+        // P1-02：发布只读快照前同步复核工作区实时规范身份，阻断直接调用 try_commit_read_scan 时的漂移提交
+        verify_live_worktree_identity_sync(
+            &self.canonical_paths(),
+            &self.repo_id,
+            None,
+            Some(self.current_versions()),
+        )?;
 
         let commit_plan = {
             let mut guard = lock_mutex(&self.state);
@@ -892,15 +924,18 @@ impl RepoHandle {
 
         self.verify_live_worktree_identity_async(None).await?;
         let ticket = self.begin_read_ticket();
-        let scan = crate::git::reader::scan_repo_snapshot(
+        let expected_identity = self.frozen_identity();
+        let scan = scan_repo_snapshot_with_expected_identity(
             &self.repo_id,
             &self.canonical_worktree_root,
+            Some(&expected_identity),
             ticket.captured_state_version,
             ticket.captured_index_version,
             &self.env_state,
             cancel,
         )
         .await?;
+        self.verify_live_worktree_identity_async(None).await?;
         let outcome = self.try_commit_read_scan(ticket, scan)?;
         Ok(outcome.snapshot)
     }
@@ -922,15 +957,18 @@ impl RepoHandle {
 
         self.verify_live_worktree_identity_async(None).await?;
         let ticket = self.begin_read_ticket();
-        let scan = crate::git::reader::scan_repo_snapshot(
+        let expected_identity = self.frozen_identity();
+        let scan = scan_repo_snapshot_with_expected_identity(
             &self.repo_id,
             &self.canonical_worktree_root,
+            Some(&expected_identity),
             ticket.captured_state_version,
             ticket.captured_index_version,
             &self.env_state,
             cancel,
         )
         .await?;
+        self.verify_live_worktree_identity_async(None).await?;
         let _outcome = self.try_commit_read_scan(ticket, scan)?;
         Ok(self.latest_fixed_index_snapshot())
     }
@@ -1032,6 +1070,15 @@ impl RepoHandle {
         &self,
         cancel: Option<&CancellationToken>,
     ) -> Result<RepoSnapshot, AppError> {
+        self.recover_snapshot_locked_with_post_scan_hook(cancel, None)
+            .await
+    }
+
+    async fn recover_snapshot_locked_with_post_scan_hook(
+        &self,
+        cancel: Option<&CancellationToken>,
+        post_scan_hook: Option<PostScanHook>,
+    ) -> Result<RepoSnapshot, AppError> {
         if let Err(err) = self.verify_live_worktree_identity_async(None).await {
             let mut guard = lock_mutex(&self.state);
             if guard.recovery.needs_recovery {
@@ -1042,10 +1089,12 @@ impl RepoHandle {
 
         let mut simple_guard = SimpleEpochGuard::enter(&self.state, &self.coordinator);
         let (cur_state, cur_index) = self.current_versions();
+        let expected_identity = self.frozen_identity();
 
-        let scan = match crate::git::reader::scan_repo_snapshot(
+        let scan = match scan_repo_snapshot_with_expected_identity(
             &self.repo_id,
             &self.canonical_worktree_root,
+            Some(&expected_identity),
             cur_state.saturating_add(1),
             cur_index,
             &self.env_state,
@@ -1074,6 +1123,23 @@ impl RepoHandle {
             return Err(err);
         }
 
+        if let Some(hook) = post_scan_hook {
+            tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining recovery post-scan test hook: {err}"
+                ))
+            })?;
+        }
+
+        // P1-02：恢复扫描发布快照前必须执行实时规范身份复核，杜绝扫描后漂移快照被发布
+        if let Err(err) = self.verify_live_worktree_identity_async(None).await {
+            let mut guard = lock_mutex(&self.state);
+            if guard.recovery.needs_recovery {
+                guard.recovery.rescan_error = Some(err.message.clone());
+            }
+            return Err(err);
+        }
+
         let snapshot = self.publish_forced_rescan_inner(scan, Some(&mut simple_guard), None);
         Ok(snapshot)
     }
@@ -1082,13 +1148,16 @@ impl RepoHandle {
         &self,
         operation_id: &str,
         cancel: Option<&CancellationToken>,
+        post_scan_hook: Option<PostScanHook>,
     ) -> Result<(), AppError> {
         let mut simple_guard = SimpleEpochGuard::enter(&self.state, &self.coordinator);
         let (cur_state, cur_index) = self.current_versions();
+        let expected_identity = self.frozen_identity();
 
-        let mut scan = crate::git::reader::scan_repo_snapshot(
+        let mut scan = scan_repo_snapshot_with_expected_identity(
             &self.repo_id,
             &self.canonical_worktree_root,
+            Some(&expected_identity),
             cur_state.saturating_add(1),
             cur_index,
             &self.env_state,
@@ -1097,6 +1166,18 @@ impl RepoHandle {
         .await?;
 
         self.verify_scan_identity(&scan, Some(operation_id.to_string()))?;
+
+        if let Some(hook) = post_scan_hook {
+            tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining pre-write sync post-scan test hook: {err}"
+                ))
+            })?;
+        }
+
+        // P1-02：写前盘面同步发布快照前必须执行实时规范身份复核
+        self.verify_live_worktree_identity_async(Some(operation_id.to_string()))
+            .await?;
 
         let publish_plan = {
             let mut guard = lock_mutex(&self.state);
@@ -1178,6 +1259,22 @@ impl RepoHandle {
         F: FnOnce(WriteContext) -> Fut,
         Fut: Future<Output = Result<T, AppError>>,
     {
+        self.execute_write_internal(request, cancel, write_op, None, None)
+            .await
+    }
+
+    async fn execute_write_internal<T, F, Fut>(
+        &self,
+        request: WriteOpRequest,
+        cancel: Option<&CancellationToken>,
+        write_op: F,
+        post_sync_scan_hook: Option<PostScanHook>,
+        post_rescan_hook: Option<PostScanHook>,
+    ) -> Result<WriteOpOutcome<T>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+    {
         if request.operation_id.trim().is_empty() {
             return Err(AppError::invalid_input(
                 "Write operation_id must not be empty",
@@ -1225,7 +1322,7 @@ impl RepoHandle {
                 &expected_canonical,
                 &expected_repo_id,
                 Some(op_id_for_check),
-                (cached_state, cached_index),
+                Some((cached_state, cached_index)),
             )?;
             let disk_index_fp = compute_index_fingerprint(&expected_canonical.git_dir)?;
             let disk_head =
@@ -1248,7 +1345,7 @@ impl RepoHandle {
         };
 
         if external_index_changed || external_head_changed {
-            self.sync_disk_state_before_write(&request.operation_id, cancel)
+            self.sync_disk_state_before_write(&request.operation_id, cancel, post_sync_scan_hook)
                 .await?;
         }
 
@@ -1352,15 +1449,18 @@ impl RepoHandle {
             };
 
         // 6. 三种终态（成功 / 失败 / 取消）一律在释放写锁前校验身份并强制重读真实 HEAD / Index
-        //    注意：终态重读不透传 cancel，确保即使写操作被取消也必定完成权威重扫与版本推进
+        //    注意：终态重读不透传 cancel，确保即使写操作被取消也必定完成权威重扫与版本推进；
+        //    P1-02：重扫完成后、发布快照前再次执行实时规范身份复核，严禁将漂移快照写入缓存并广播。
         let rescan_result = match self
             .verify_live_worktree_identity_async(Some(request.operation_id.clone()))
             .await
         {
             Ok(()) => {
-                match crate::git::reader::scan_repo_snapshot(
+                let expected_identity = self.frozen_identity();
+                match scan_repo_snapshot_with_expected_identity(
                     &self.repo_id,
                     &self.canonical_worktree_root,
+                    Some(&expected_identity),
                     base_state.saturating_add(1),
                     base_index,
                     &self.env_state,
@@ -1368,9 +1468,31 @@ impl RepoHandle {
                 )
                 .await
                 {
-                    Ok(scan) => self
-                        .verify_scan_identity(&scan, Some(request.operation_id.clone()))
-                        .map(|()| scan),
+                    Ok(scan) => {
+                        match self.verify_scan_identity(&scan, Some(request.operation_id.clone())) {
+                            Ok(()) => {
+                                let hook_res = if let Some(hook) = post_rescan_hook {
+                                    tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                                        AppError::internal_error(format!(
+                                            "Failed joining post-write rescan test hook: {err}"
+                                        ))
+                                    })
+                                } else {
+                                    Ok(())
+                                };
+                                match hook_res {
+                                    Ok(()) => self
+                                        .verify_live_worktree_identity_async(Some(
+                                            request.operation_id.clone(),
+                                        ))
+                                        .await
+                                        .map(|()| scan),
+                                    Err(hook_err) => Err(hook_err),
+                                }
+                            }
+                            Err(identity_err) => Err(identity_err),
+                        }
+                    }
                     Err(scan_err) => Err(scan_err),
                 }
             }
@@ -1597,6 +1719,15 @@ impl RepoManager {
         path: &Path,
         cancel: Option<&CancellationToken>,
     ) -> Result<(Arc<RepoHandle>, RepoSnapshot), AppError> {
+        self.open_repo_handle_internal(path, cancel, None).await
+    }
+
+    async fn open_repo_handle_internal(
+        &self,
+        path: &Path,
+        cancel: Option<&CancellationToken>,
+        post_scan_hook: Option<PostScanHook>,
+    ) -> Result<(Arc<RepoHandle>, RepoSnapshot), AppError> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(AppError::cancelled(
                 None,
@@ -1632,6 +1763,7 @@ impl RepoManager {
             let handle = Arc::clone(existing);
             handle.verify_matches_canonical(&canonical, None)?;
             let snapshot = if handle.is_write_active() {
+                handle.verify_live_worktree_identity_async(None).await?;
                 handle.latest_snapshot()
             } else {
                 handle.refresh_snapshot(cancel).await?
@@ -1657,9 +1789,11 @@ impl RepoManager {
                 }
 
                 let (hint_state, hint_index) = init_coordinator.next_open_version_hints();
-                let scan = crate::git::reader::scan_repo_snapshot(
+                let expected_identity = init_canonical.to_frozen_identity();
+                let scan = scan_repo_snapshot_with_expected_identity(
                     &init_repo_id,
                     &init_canonical.worktree_root,
+                    Some(&expected_identity),
                     hint_state,
                     hint_index,
                     &env_state,
@@ -1667,6 +1801,23 @@ impl RepoManager {
                 )
                 .await?;
                 verify_initial_scan_identity(&init_canonical, &init_repo_id, &scan)?;
+
+                if let Some(hook) = post_scan_hook {
+                    tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                        AppError::internal_error(format!(
+                            "Failed joining initial open post-scan test hook: {err}"
+                        ))
+                    })?;
+                }
+
+                // P1-02：首次打开在发布句柄与初始快照前必须执行实时规范身份复核，杜绝打开期漂移建句柄
+                verify_live_canonical_identity_async(
+                    init_canonical.clone(),
+                    init_repo_id.clone(),
+                    None,
+                    None,
+                )
+                .await?;
 
                 let (handle, reused) = RepoHandle::create_or_reuse_with_coordinator(
                     init_canonical,
@@ -1688,6 +1839,7 @@ impl RepoManager {
                 handle.verify_matches_canonical(&canonical, None)?;
                 let snapshot = if reused_live.load(Ordering::SeqCst) {
                     if handle.is_write_active() {
+                        handle.verify_live_worktree_identity_async(None).await?;
                         handle.latest_snapshot()
                     } else {
                         handle.refresh_snapshot(cancel).await?
@@ -1929,10 +2081,16 @@ fn verify_initial_scan_identity(
     scan: &RepoScanResult,
 ) -> Result<(), AppError> {
     let actual_repo_id = derive_repo_id(&scan.canonical_git_dir);
+    let (fixed_wt, fixed_git, fixed_common, fixed_linked) =
+        scan.fixed_index_snapshot.frozen_canonical_identity();
     let matches = scan.canonical_worktree_root == expected.worktree_root
         && scan.canonical_git_dir == expected.git_dir
         && scan.canonical_common_dir == expected.common_dir
         && scan.is_linked_worktree == expected.is_linked_worktree
+        && fixed_wt == expected.worktree_root.as_path()
+        && fixed_git == expected.git_dir.as_path()
+        && fixed_common == expected.common_dir.as_path()
+        && fixed_linked == expected.is_linked_worktree
         && actual_repo_id == expected_repo_id
         && scan.snapshot.repo_id == expected_repo_id
         && scan.fixed_index_snapshot.repo_id == expected_repo_id;
@@ -1954,12 +2112,31 @@ fn verify_initial_scan_identity(
     ))
 }
 
+async fn verify_live_canonical_identity_async(
+    expected: CanonicalRepoPaths,
+    expected_repo_id: String,
+    operation_id: Option<String>,
+    versions: Option<(u64, u64)>,
+) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        verify_live_worktree_identity_sync(&expected, &expected_repo_id, operation_id, versions)
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining live repository identity verification task: {err}"
+        ))
+    })?
+}
+
 fn verify_live_worktree_identity_sync(
     expected: &CanonicalRepoPaths,
     expected_repo_id: &str,
     operation_id: Option<String>,
-    versions: (u64, u64),
+    versions: Option<(u64, u64)>,
 ) -> Result<(), AppError> {
+    let latest_state = versions.map(|v| v.0);
+    let latest_index = versions.map(|v| v.1);
     let actual = resolve_canonical_repo_paths(&expected.worktree_root).map_err(|err| {
         AppError::stale_state(
             format!(
@@ -1968,8 +2145,8 @@ fn verify_live_worktree_identity_sync(
                 err.message
             ),
             operation_id.clone(),
-            Some(versions.0),
-            Some(versions.1),
+            latest_state,
+            latest_index,
         )
     })?;
 
@@ -1984,14 +2161,20 @@ fn verify_live_worktree_identity_sync(
 
     Err(AppError::stale_state(
         format!(
-            "Repository identity drifted for '{}': expected git_dir='{}', actual git_dir='{}'",
+            "Repository identity drifted for '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
             expected_repo_id,
+            expected.worktree_root.display(),
             expected.git_dir.display(),
+            expected.common_dir.display(),
+            expected.is_linked_worktree,
+            actual.worktree_root.display(),
             actual.git_dir.display(),
+            actual.common_dir.display(),
+            actual.is_linked_worktree,
         ),
         operation_id,
-        Some(versions.0),
-        Some(versions.1),
+        latest_state,
+        latest_index,
     ))
 }
 
@@ -4220,6 +4403,244 @@ mod tests {
                 .expect("steady snapshot");
             assert_eq!(snap_steady.state_version, 3);
             assert_eq!(snap_steady.index_version, 1);
+        });
+    }
+
+    /// 10B P0-02：`.git` 指针文件指向含尾随空格的真实 `gitdir` 目录名时，规范身份解析与打开仓库必须完整保留尾随空格
+    #[test]
+    fn resolve_canonical_repo_paths_preserves_trailing_space_gitdir_pointer() {
+        if std::env::consts::OS == "windows" {
+            return;
+        }
+        let rt = build_current_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p0-02-trailing-space-gitdir");
+            let worktree = tmp.path().join("repo-wt");
+            let separate_git_dir = tmp.path().join("sep-gitdir ");
+            init_separate_git_dir_repo(&worktree, &separate_git_dir);
+
+            let dot_git_raw = fs::read(worktree.join(".git")).expect("read .git pointer file");
+            assert!(
+                dot_git_raw
+                    .windows(b"sep-gitdir ".len())
+                    .any(|w| w == b"sep-gitdir "),
+                ".git pointer should retain trailing space in gitdir path"
+            );
+
+            let canonical = resolve_canonical_repo_paths(&worktree)
+                .expect("resolve_canonical_repo_paths must preserve trailing spaces in gitdir");
+            let expected_git =
+                fs::canonicalize(&separate_git_dir).expect("canonicalize trailing-space gitdir");
+            assert_eq!(canonical.git_dir, expected_git);
+            assert_eq!(canonical.common_dir, expected_git);
+
+            let manager = RepoManager::new_shared(EnvFixState::new());
+            let (handle, snap) = manager
+                .open_repo_handle(&worktree, None)
+                .await
+                .expect("open repo with trailing-space gitdir must succeed");
+            assert_eq!(handle.git_dir(), expected_git.as_path());
+            assert_eq!(snap.head_kind, HeadKind::Normal);
+            assert!(snap.head_oid.is_some());
+        });
+    }
+
+    /// P1-02：所有扫描与发布入口（首次打开、try_commit_read_scan、写前盘面同步、写后重扫与恢复扫描）
+    /// 在发布快照前均必须执行实时规范身份复核，杜绝扫描后 `.git` 漂移的快照被发布或广播
+    #[test]
+    fn all_publish_entries_reject_post_scan_identity_drift_before_publishing() {
+        let rt = build_current_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-02-all-publish-entries-drift");
+            let repo_a = tmp.path().join("repo-a-wt");
+            let gitdir_a = tmp.path().join("repo-a-gitdir");
+            let repo_b = tmp.path().join("repo-b");
+            init_separate_git_dir_repo(&repo_a, &gitdir_a);
+            init_test_repo(&repo_b);
+
+            let pointer_a = format!(
+                "gitdir: {}\n",
+                fs::canonicalize(&gitdir_a)
+                    .expect("canonical gitdir A")
+                    .display()
+            );
+            let pointer_b = format!(
+                "gitdir: {}\n",
+                fs::canonicalize(repo_b.join(".git"))
+                    .expect("canonical gitdir B")
+                    .display()
+            );
+
+            let env_state = EnvFixState::new();
+            let manager = RepoManager::new_shared(env_state.clone());
+
+            // 1. 首次打开：扫描完成后、发布句柄前 `.git` 漂移到仓 B -> 返回 StaleState 且注册表不残留句柄
+            let dot_git_open = repo_a.join(".git");
+            let ptr_b_open = pointer_b.clone();
+            let open_err = manager
+                .open_repo_handle_internal(
+                    &repo_a,
+                    None,
+                    Some(Box::new(move || {
+                        fs::write(&dot_git_open, &ptr_b_open)
+                            .expect("drift .git pointer during initial open");
+                    })),
+                )
+                .await
+                .expect_err("initial open must reject post-scan identity drift before publish");
+            assert_eq!(open_err.code, AppErrorCode::StaleState);
+            assert!(
+                manager.list_open_repo_ids().is_empty(),
+                "drifted initial open must not register a RepoHandle"
+            );
+
+            // 恢复仓 A `.git` 指针后正常打开句柄
+            fs::write(repo_a.join(".git"), &pointer_a).expect("restore repo A pointer");
+            let (handle, snap_v1) = manager
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open repo A cleanly");
+            assert_eq!(snap_v1.state_version, 1);
+
+            // 2. 直接调用 `try_commit_read_scan`：扫描期间正常，提交前 `.git` 漂移 -> 返回 StaleState 且不升版
+            fs::write(repo_a.join("direct_commit.txt"), "changed\n")
+                .expect("write direct_commit.txt");
+            let ticket = handle.begin_read_ticket();
+            let valid_scan = crate::git::reader::scan_repo_snapshot(
+                handle.repo_id(),
+                handle.worktree_root(),
+                ticket.captured_state_version,
+                ticket.captured_index_version,
+                &env_state,
+                None,
+            )
+            .await
+            .expect("scan repo A before drift");
+            fs::write(repo_a.join(".git"), &pointer_b).expect("drift before try_commit_read_scan");
+            let commit_err = handle
+                .try_commit_read_scan(ticket, valid_scan)
+                .expect_err("try_commit_read_scan must reject drifted live worktree identity");
+            assert_eq!(commit_err.code, AppErrorCode::StaleState);
+            assert_eq!(handle.current_versions(), (1, 1));
+            assert!(!has_file_path(
+                &handle.latest_snapshot(),
+                "direct_commit.txt"
+            ));
+
+            // 3. 写前盘面同步（`sync_disk_state_before_write`）：外部先 `git add` 触发同步扫描，
+            //    扫描完成后、发布前 `.git` 漂移 -> 返回 StaleState，写闭包绝不执行，版本不推进
+            fs::write(repo_a.join(".git"), &pointer_a).expect("restore repo A pointer");
+            run_git(&repo_a, &["add", "direct_commit.txt"]);
+            let dot_git_sync = repo_a.join(".git");
+            let ptr_b_sync = pointer_b.clone();
+            let sync_closure_ran = Arc::new(AtomicBool::new(false));
+            let sync_closure_flag = Arc::clone(&sync_closure_ran);
+            let sync_err = handle
+                .execute_write_internal(
+                    WriteOpRequest::new("op-p1-02-sync-drift"),
+                    None,
+                    move |_ctx| async move {
+                        sync_closure_flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    Some(Box::new(move || {
+                        fs::write(&dot_git_sync, &ptr_b_sync)
+                            .expect("drift .git pointer after pre-write sync scan");
+                    })),
+                    None,
+                )
+                .await
+                .expect_err("pre-write sync must reject post-scan identity drift before publish");
+            assert_eq!(sync_err.code, AppErrorCode::StaleState);
+            assert_eq!(
+                sync_err.operation_id.as_deref(),
+                Some("op-p1-02-sync-drift")
+            );
+            assert!(
+                !sync_closure_ran.load(Ordering::SeqCst),
+                "write closure must not execute when pre-write sync detects drift"
+            );
+            assert_eq!(handle.current_versions(), (1, 1));
+
+            // 4. 写后重扫（`execute_write`）：写入完成后重扫完毕、发布前 `.git` 漂移 -> 返回 StaleState，
+            //    标记 `needs_recovery = true`，绝不发布漂移快照
+            fs::write(repo_a.join(".git"), &pointer_a).expect("restore repo A pointer");
+            let synced_snap = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("sync repo A snapshot before post-write test");
+            let versions_before_write = handle.current_versions();
+            let dot_git_rescan = repo_a.join(".git");
+            let ptr_b_rescan = pointer_b.clone();
+            let rescan_err = handle
+                .execute_write_internal(
+                    WriteOpRequest::new("op-p1-02-rescan-drift").with_expected_versions(
+                        Some(synced_snap.state_version),
+                        Some(synced_snap.index_version),
+                    ),
+                    None,
+                    |ctx| async move {
+                        fs::write(ctx.worktree_root.join("post_write.txt"), "written\n")
+                            .map_err(|e| AppError::io_error(e.to_string()))?;
+                        Ok(())
+                    },
+                    None,
+                    Some(Box::new(move || {
+                        fs::write(&dot_git_rescan, &ptr_b_rescan)
+                            .expect("drift .git pointer after post-write rescan");
+                    })),
+                )
+                .await
+                .expect_err(
+                    "post-write rescan must reject post-scan identity drift before publish",
+                );
+            assert_eq!(rescan_err.code, AppErrorCode::StaleState);
+            assert!(
+                handle.needs_recovery(),
+                "post-write rescan identity drift must mark needs_recovery"
+            );
+            assert_eq!(handle.current_versions(), versions_before_write);
+            assert!(!has_file_path(&handle.latest_snapshot(), "post_write.txt"));
+
+            // 5. 恢复扫描（`recover_snapshot_locked`）：恢复扫描完成后、发布前 `.git` 漂移 -> 返回 StaleState，
+            //    保持 `needs_recovery = true` 且记录 `rescan_error`，绝不清除恢复标记或发布漂移快照
+            fs::write(repo_a.join(".git"), &pointer_a)
+                .expect("restore repo A pointer for recovery");
+            let dot_git_recover = repo_a.join(".git");
+            let ptr_b_recover = pointer_b.clone();
+            let recover_err = {
+                let _write_guard = handle.coordinator.write_mutex.lock().await;
+                handle
+                    .recover_snapshot_locked_with_post_scan_hook(
+                        None,
+                        Some(Box::new(move || {
+                            fs::write(&dot_git_recover, &ptr_b_recover)
+                                .expect("drift .git pointer after recovery scan");
+                        })),
+                    )
+                    .await
+                    .expect_err("recovery scan must reject post-scan identity drift before publish")
+            };
+            assert_eq!(recover_err.code, AppErrorCode::StaleState);
+            assert!(
+                handle.needs_recovery(),
+                "drifted recovery scan must keep needs_recovery = true"
+            );
+            assert!(
+                handle.recovery_state().rescan_error.is_some(),
+                "drifted recovery scan must record rescan_error"
+            );
+            assert_eq!(handle.current_versions(), versions_before_write);
+
+            // 最终恢复真实 `.git` 指针后正常恢复扫描必须成功收口
+            fs::write(repo_a.join(".git"), &pointer_a).expect("restore repo A pointer cleanly");
+            let recovered = handle
+                .recover_snapshot(None)
+                .await
+                .expect("clean recovery scan must succeed");
+            assert!(!handle.needs_recovery());
+            assert!(recovered.state_version > versions_before_write.0);
+            assert!(has_file_path(&recovered, "post_write.txt"));
         });
     }
 }

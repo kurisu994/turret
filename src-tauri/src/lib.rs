@@ -104,6 +104,12 @@ struct LayoutStoreFile {
     /// 按存储键记录已落盘的最高单调写入序号（用于拦截乱序晚到的旧保存请求）
     #[serde(default)]
     write_sequences: HashMap<String, u64>,
+    /// 按存储键记录已落盘的最高单调写入代次（用于跨窗口乐观并发接管）
+    #[serde(default)]
+    write_epochs: HashMap<String, u64>,
+    /// 按存储键记录当前持有落盘权的窗口写入方标识
+    #[serde(default)]
+    writer_ids: HashMap<String, String>,
 }
 
 fn shared_layout_store_lock() -> &'static StdMutex<()> {
@@ -268,6 +274,18 @@ pub fn validate_layout_snapshot_for_save(
         return Err(ipc::AppError::invalid_input(
             "Layout writeSequence must be greater than 0 when specified",
         ));
+    }
+    if layout.write_epoch == Some(0) {
+        return Err(ipc::AppError::invalid_input(
+            "Layout writeEpoch must be greater than 0 when specified",
+        ));
+    }
+    if let Some(ref writer_id) = layout.writer_id {
+        if writer_id.trim().is_empty() || writer_id.chars().any(char::is_control) {
+            return Err(ipc::AppError::invalid_input(
+                "Layout writerId must be non-empty and contain no control characters when specified",
+            ));
+        }
     }
     if !layout.has_valid_column_ratios() {
         return Err(ipc::AppError::invalid_input(
@@ -473,7 +491,7 @@ fn atomic_write_layout_store(
     Ok(())
 }
 
-/// 在指定应用数据目录内按 `(window_kind, repo_id)` 独立原子持久化布局快照（严禁写入任何 Git 仓库目录；校验单调写入序号防旧覆新）
+/// 在指定应用数据目录内按 `(window_kind, repo_id)` 独立原子持久化布局快照（严禁写入任何 Git 仓库目录；校验窗口写入方、代次与单调写入序号防旧覆新）
 pub fn layout_save_in_dir(
     app_data_dir: &std::path::Path,
     mut layout: ipc::LayoutSnapshot,
@@ -481,6 +499,7 @@ pub fn layout_save_in_dir(
     let validated_dir = validate_layout_app_data_dir(app_data_dir)?;
     layout.repo_id = normalize_layout_repo_id(layout.repo_id.as_deref());
     validate_layout_snapshot_for_save(&layout)?;
+    layout.writer_id = layout.writer_id.map(|writer| writer.trim().to_string());
 
     let storage_key = layout_storage_key(layout.window_kind, layout.repo_id.as_deref());
     let layout_value = serde_json::to_value(&layout).map_err(|err| {
@@ -495,17 +514,24 @@ pub fn layout_save_in_dir(
             version: LAYOUT_STORE_SCHEMA_VERSION,
             entries: HashMap::new(),
             write_sequences: HashMap::new(),
+            write_epochs: HashMap::new(),
+            writer_ids: HashMap::new(),
         },
     };
 
-    // 单调写入序号校验：仅允许更新严格更大的序号或新条目，防止旧保存覆盖新保存
+    // 提取已落盘的 (writer_id, write_epoch, write_sequence) 乐观并发水位
     let embedded_seq = store
         .entries
         .get(&storage_key)
         .and_then(|val| val.get("writeSequence"))
-        .and_then(serde_json::Value::as_u64);
-    let existing_seq = match (
-        store.write_sequences.get(&storage_key).copied(),
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&seq| seq > 0);
+    let stored_seq = match (
+        store
+            .write_sequences
+            .get(&storage_key)
+            .copied()
+            .filter(|&seq| seq > 0),
         embedded_seq,
     ) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -514,43 +540,140 @@ pub fn layout_save_in_dir(
         (None, None) => None,
     };
 
-    match (existing_seq, layout.write_sequence) {
-        (Some(existing), Some(incoming)) if incoming <= existing => {
+    let embedded_epoch = store
+        .entries
+        .get(&storage_key)
+        .and_then(|val| val.get("writeEpoch"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&ep| ep > 0);
+    let stored_epoch = match (
+        store
+            .write_epochs
+            .get(&storage_key)
+            .copied()
+            .filter(|&ep| ep > 0),
+        embedded_epoch,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let embedded_writer = store
+        .entries
+        .get(&storage_key)
+        .and_then(|val| val.get("writerId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let stored_writer = store
+        .writer_ids
+        .get(&storage_key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(embedded_writer);
+
+    let has_stored_record = store.entries.contains_key(&storage_key)
+        || stored_seq.is_some()
+        || stored_epoch.is_some()
+        || stored_writer.is_some();
+
+    if has_stored_record {
+        let stored_seq_val = stored_seq.unwrap_or(0);
+        let stored_epoch_val = stored_epoch.unwrap_or(0);
+        let incoming_writer = layout.writer_id.as_deref();
+        let incoming_epoch = layout.write_epoch;
+        let incoming_seq = layout.write_sequence;
+
+        let make_stale_details = |reason: &str| {
+            serde_json::json!({
+                "reason": reason,
+                "storageKey": storage_key,
+                "existingWriteSequence": stored_seq,
+                "incomingWriteSequence": incoming_seq,
+                "existingWriterId": stored_writer,
+                "incomingWriterId": incoming_writer,
+                "existingWriteEpoch": stored_epoch,
+                "incomingWriteEpoch": incoming_epoch,
+            })
+        };
+
+        // P1-07：已有受追踪写入方或代次水位（含完整 `(writerId, writeEpoch, writeSequence)` 记录）时，
+        // 严禁缺少 `writerId` 或 `writeEpoch` 的不完整写入绕过归属/代次校验
+        let missing_required_writer = stored_writer.is_some() && incoming_writer.is_none();
+        let missing_required_epoch = stored_epoch_val > 0 && incoming_epoch.is_none();
+        if missing_required_writer || missing_required_epoch {
             return Err(ipc::AppError::stale_state(
                 format!(
-                    "拒绝落盘过期布局快照：键 '{storage_key}' 当前持久化序号为 {existing}，收到序号 {incoming}"
+                    "拒绝不完整布局写入覆盖已受控记录：键 '{storage_key}' 当前归属 ({stored_writer:?}, epoch={stored_epoch_val}, seq={stored_seq_val})，收到 ({incoming_writer:?}, epoch={incoming_epoch:?}, seq={incoming_seq:?})"
                 ),
                 None,
                 None,
                 None,
             )
-            .with_sanitized_details(serde_json::json!({
-                "reason": "stale_write_sequence",
-                "storageKey": storage_key,
-                "existingWriteSequence": existing,
-                "incomingWriteSequence": incoming,
-            })));
+            .with_sanitized_details(make_stale_details("stale_layout_writer")));
         }
-        (Some(existing), None) => {
-            return Err(ipc::AppError::stale_state(
-                format!(
-                    "拒绝无序号旧写入覆盖已启用写入序号的布局条目：键 '{storage_key}' 当前序号为 {existing}"
-                ),
-                None,
-                None,
-                None,
-            )
-            .with_sanitized_details(serde_json::json!({
-                "reason": "stale_write_sequence",
-                "storageKey": storage_key,
-                "existingWriteSequence": existing,
-                "incomingWriteSequence": serde_json::Value::Null,
-            })));
+
+        if stored_writer.as_deref() == incoming_writer {
+            // 同一写入方（或均未携带 writerId 保持向后兼容）：要求代次不回退且序号严格递增
+            if stored_epoch_val > 0 && !incoming_epoch.is_some_and(|ep| ep >= stored_epoch_val) {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝落盘过期代次布局快照：键 '{storage_key}' 当前代次为 {stored_epoch_val}，收到代次 {incoming_epoch:?}"
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(make_stale_details("stale_layout_writer")));
+            }
+            if stored_seq_val > 0 && !incoming_seq.is_some_and(|seq| seq > stored_seq_val) {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝落盘过期布局快照：键 '{storage_key}' 当前持久化序号为 {stored_seq_val}，收到序号 {incoming_seq:?}"
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(make_stale_details("stale_write_sequence")));
+            }
+        } else {
+            // 跨窗口写入方接管：必须携带有效 writerId，且同时满足 writeEpoch 与 writeSequence 严格递增
+            let can_takeover = incoming_writer.is_some()
+                && incoming_epoch.is_some_and(|ep| ep > stored_epoch_val)
+                && incoming_seq.is_some_and(|seq| seq > stored_seq_val);
+            if !can_takeover {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝过期窗口写入方覆盖布局快照：键 '{storage_key}' 当前归属 ({stored_writer:?}, epoch={stored_epoch_val}, seq={stored_seq_val})，收到 ({incoming_writer:?}, epoch={incoming_epoch:?}, seq={incoming_seq:?})"
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(make_stale_details("stale_layout_writer")));
+            }
         }
-        (_, Some(incoming)) => {
-            store.write_sequences.insert(storage_key.clone(), incoming);
-        }
-        (None, None) => {}
+    }
+
+    if let Some(incoming_seq) = layout.write_sequence {
+        store
+            .write_sequences
+            .insert(storage_key.clone(), incoming_seq);
+    }
+    if let Some(incoming_epoch) = layout.write_epoch {
+        store
+            .write_epochs
+            .insert(storage_key.clone(), incoming_epoch);
+    }
+    if let Some(ref writer_id) = layout.writer_id {
+        store
+            .writer_ids
+            .insert(storage_key.clone(), writer_id.clone());
     }
 
     store.version = LAYOUT_STORE_SCHEMA_VERSION;
@@ -594,12 +717,29 @@ pub fn layout_load_in_dir(
             {
                 return Ok(default_layout_for(normalized_repo_id, window_kind));
             }
-            if parsed.write_sequence.is_none() {
-                if let Some(seq) = store.write_sequences.get(&storage_key).copied() {
-                    if seq > 0 {
-                        parsed.write_sequence = Some(seq);
-                    }
-                }
+            if let Some(seq) = store
+                .write_sequences
+                .get(&storage_key)
+                .copied()
+                .filter(|&seq| seq > 0 && parsed.write_sequence.is_none_or(|cur| seq > cur))
+            {
+                parsed.write_sequence = Some(seq);
+            }
+            if let Some(epoch) = store
+                .write_epochs
+                .get(&storage_key)
+                .copied()
+                .filter(|&epoch| epoch > 0 && parsed.write_epoch.is_none_or(|cur| epoch > cur))
+            {
+                parsed.write_epoch = Some(epoch);
+            }
+            if parsed.writer_id.is_none() {
+                parsed.writer_id = store
+                    .writer_ids
+                    .get(&storage_key)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
             }
             Ok(sanitize_loaded_layout(
                 parsed,
@@ -650,11 +790,42 @@ impl Default for AiRuntimeConfig {
     }
 }
 
-/// 已显式配置的 AI 运行时配置记录（与默认占位值严格隔离，确保生产绝不静默发往默认第三方端点）
-#[derive(Debug, Clone)]
-struct ConfiguredAiRuntime {
-    config: AiRuntimeConfig,
-    api_key_configured: Option<bool>,
+/// 生产路径固定使用的系统钥匙串账户名（严禁调用方传入自定义账户覆盖）
+const FIXED_AI_KEYCHAIN_ACCOUNT: &str = "default";
+
+/// 进程级 AI 运行时配置状态（维护单调确认版本号，新版本同步失败时立即失效旧配置）
+#[derive(Debug, Clone, Default)]
+struct AiRuntimeConfigState {
+    active: Option<AiRuntimeConfig>,
+    confirmed_config_version: u64,
+}
+
+/// 前端通过 `action_dispatch("ai.config.sync:<json>", null)` 同步 AI 运行时配置的受控载荷
+/// （后端强制固定 `keychain_account = "default"` 与 `allow_insecure_remote_http = false`，忽略任意绕过字段）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiConfigSyncPayload {
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    idle_timeout_ms: Option<u64>,
+    #[serde(default)]
+    char_budget: Option<usize>,
+    #[serde(default)]
+    include_recent_titles: Option<bool>,
+    #[serde(default)]
+    recent_title_limit: Option<usize>,
+}
+
+/// 前端通过 `action_dispatch("ai.secret.set:<json>", null)` 写入系统凭据的受控载荷（不实现 `Debug` 防明文日志泄露）
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSecretSetPayload {
+    api_key: String,
 }
 
 /// AI 生成取消结果分类（准确区分活跃取消、提前取消登记与已结束幂等）
@@ -727,9 +898,9 @@ fn shared_active_operation_registry() -> &'static StdMutex<ActiveOperationRegist
     OPS.get_or_init(|| StdMutex::new(ActiveOperationRegistryState::default()))
 }
 
-fn shared_ai_runtime_config_lock() -> &'static StdMutex<Option<ConfiguredAiRuntime>> {
-    static CONFIG: OnceLock<StdMutex<Option<ConfiguredAiRuntime>>> = OnceLock::new();
-    CONFIG.get_or_init(|| StdMutex::new(None))
+fn shared_ai_runtime_config_lock() -> &'static StdMutex<AiRuntimeConfigState> {
+    static CONFIG: OnceLock<StdMutex<AiRuntimeConfigState>> = OnceLock::new();
+    CONFIG.get_or_init(|| StdMutex::new(AiRuntimeConfigState::default()))
 }
 
 fn shared_tauri_app_handle_lock() -> &'static StdMutex<Option<tauri::AppHandle>> {
@@ -745,33 +916,30 @@ fn register_shared_tauri_app_handle(app: tauri::AppHandle) {
 /// 读取当前进程级 AI 运行时配置快照（兼容只读视图；未显式配置时返回默认值，生产生成严禁使用此回退）
 pub fn get_ai_runtime_config() -> AiRuntimeConfig {
     lock_mutex(shared_ai_runtime_config_lock())
-        .as_ref()
-        .map(|entry| entry.config.clone())
+        .active
+        .clone()
         .unwrap_or_default()
 }
 
 /// 读取当前已显式配置的生产 AI 运行时配置（未配置时明确返回 `None`）
 pub fn get_configured_ai_runtime_config() -> Option<AiRuntimeConfig> {
-    lock_mutex(shared_ai_runtime_config_lock())
-        .as_ref()
-        .map(|entry| entry.config.clone())
+    lock_mutex(shared_ai_runtime_config_lock()).active.clone()
+}
+
+/// 读取当前已确认的单调 AI 配置同步版本号
+pub fn get_confirmed_ai_config_version() -> u64 {
+    lock_mutex(shared_ai_runtime_config_lock()).confirmed_config_version
 }
 
 /// 查询当前进程是否已显式配置有效 AI 运行时设置
 pub fn is_ai_runtime_configured() -> bool {
-    lock_mutex(shared_ai_runtime_config_lock()).is_some()
+    lock_mutex(shared_ai_runtime_config_lock()).active.is_some()
 }
 
-/// 更新进程级 AI 运行时配置（写入前严格校验端点、模型名、超时与字符预算）
-pub fn set_ai_runtime_config(config: AiRuntimeConfig) -> Result<(), ipc::AppError> {
-    set_ai_runtime_config_with_credential_state(config, None)
-}
-
-/// 更新进程级 AI 运行时配置并同步记录凭据就绪标记（P0-04：供 `ai.config.sync:<json>` 生产路径调用）
-pub fn set_ai_runtime_config_with_credential_state(
-    config: AiRuntimeConfig,
-    api_key_configured: Option<bool>,
-) -> Result<(), ipc::AppError> {
+/// 更新进程级 AI 运行时配置（写入前严格校验端点、模型名、超时与字符预算，强制固定安全策略）
+pub fn set_ai_runtime_config(mut config: AiRuntimeConfig) -> Result<(), ipc::AppError> {
+    config.client_config.keychain_account = FIXED_AI_KEYCHAIN_ACCOUNT.to_string();
+    config.client_config.allow_insecure_remote_http = false;
     config.client_config.validate()?;
     if config.char_budget == 0 {
         return Err(ipc::AppError::invalid_input(
@@ -779,26 +947,281 @@ pub fn set_ai_runtime_config_with_credential_state(
         ));
     }
     let mut guard = lock_mutex(shared_ai_runtime_config_lock());
-    *guard = Some(ConfiguredAiRuntime {
-        config,
-        api_key_configured,
-    });
+    guard.active = Some(config);
     Ok(())
 }
 
-/// 清除当前进程级 AI 运行时配置，恢复到严格的未配置状态
-pub fn clear_ai_runtime_config() {
-    let mut guard = lock_mutex(shared_ai_runtime_config_lock());
-    *guard = None;
+/// 兼容旧签名的运行时配置更新入口（10E P0-04：绝不信任调用方声明的 `api_key_configured` 标志）
+pub fn set_ai_runtime_config_with_credential_state(
+    config: AiRuntimeConfig,
+    _api_key_configured: Option<bool>,
+) -> Result<(), ipc::AppError> {
+    set_ai_runtime_config(config)
 }
 
-/// 严格解析并校验生产 AI 运行时配置与凭据就绪状态（P0-04：绝不回退默认第三方端点）
+/// 清除当前进程级 AI 运行时配置，恢复到严格的未配置状态；
+/// P0-07：保留 `confirmed_config_version` 单调水位（绝不重置为 0），防止清除后旧版本配置复活。
+pub fn clear_ai_runtime_config() {
+    let mut guard = lock_mutex(shared_ai_runtime_config_lock());
+    guard.active = None;
+}
+
+/// 将当前单调 `confirmedConfigVersion` 合并写入错误 `details`，供前端重载/多窗口同步起始版本号
+fn attach_confirmed_config_version_to_error(
+    mut err: ipc::AppError,
+    confirmed_version: u64,
+) -> ipc::AppError {
+    match err.details.as_mut() {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert(
+                "confirmedConfigVersion".to_string(),
+                serde_json::json!(confirmed_version),
+            );
+        }
+        Some(other) => {
+            let previous = other.clone();
+            err.details = Some(serde_json::json!({
+                "detail": previous,
+                "confirmedConfigVersion": confirmed_version,
+            }));
+        }
+        None => {
+            err.details = Some(serde_json::json!({
+                "confirmedConfigVersion": confirmed_version,
+            }));
+        }
+    }
+    err
+}
+
+/// 通过指定 `KeychainManager` 执行 `ai.secret.set:<json>` 写入系统凭据（固定 `KEYCHAIN_SERVICE` 与 `"default"` 账户，错误零明文）
+pub fn handle_ai_secret_set_with_keychain(
+    raw_json: &str,
+    keychain: &crate::ai::keychain::KeychainManager,
+) -> Result<(), ipc::AppError> {
+    let payload_str = raw_json.trim();
+    if payload_str.is_empty() {
+        return Err(ipc::AppError::invalid_input(
+            "ai.secret.set requires a non-empty JSON payload",
+        ));
+    }
+    let parsed: AiSecretSetPayload = serde_json::from_str(payload_str).map_err(|_| {
+        // 严禁把原始 JSON 解析错误或输入片段暴露在诊断消息中，防止泄露明文密钥
+        ipc::AppError::invalid_input(
+            "Invalid ai.secret.set JSON payload: expected {\"apiKey\":\"...\"}",
+        )
+    })?;
+    let secret = crate::ai::keychain::SecretString::new(parsed.api_key);
+    keychain.set_api_key(FIXED_AI_KEYCHAIN_ACCOUNT, secret)
+}
+
+/// 通过指定 `KeychainManager` 执行 `ai.secret.clear` 清除固定 `"default"` 账户凭据并令缓存失效（幂等）
+pub fn handle_ai_secret_clear_with_keychain(
+    keychain: &crate::ai::keychain::KeychainManager,
+) -> Result<(), ipc::AppError> {
+    keychain.clear_api_key(FIXED_AI_KEYCHAIN_ACCOUNT)?;
+    keychain.invalidate_cache(Some(FIXED_AI_KEYCHAIN_ACCOUNT));
+    Ok(())
+}
+
+/// 通过指定 `KeychainManager` 执行 `ai.secret.status` 查询固定 `"default"` 账户是否已配置（P0-07 / P0-08）：
+/// - 未命中内存缓存时探测底层系统钥匙串，确保跨实例/应用重启后已保存凭据立即可用；
+/// - 在成功响应与错误 `details` 中均附带当前单调水位 `"confirmedConfigVersion"`，供前端重载/多窗口同步起始版本号。
+pub fn handle_ai_secret_status_with_keychain(
+    keychain: &crate::ai::keychain::KeychainManager,
+) -> Result<serde_json::Value, ipc::AppError> {
+    let confirmed_version = get_confirmed_ai_config_version();
+    match keychain.is_configured(FIXED_AI_KEYCHAIN_ACCOUNT) {
+        Ok(true) => Ok(serde_json::json!({
+            "configured": true,
+            "confirmedConfigVersion": confirmed_version,
+            "details": {
+                "account": FIXED_AI_KEYCHAIN_ACCOUNT,
+                "confirmedConfigVersion": confirmed_version,
+            },
+        })),
+        Ok(false) => Err(ipc::AppError::auth_failed(
+            "AI API key is not configured in system keychain",
+            Some("category=NotFound".to_string()),
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "keychain_missing",
+            "category": "NotFound",
+            "account": FIXED_AI_KEYCHAIN_ACCOUNT,
+            "confirmedConfigVersion": confirmed_version,
+        }))),
+        Err(err) => Err(attach_confirmed_config_version_to_error(
+            err,
+            confirmed_version,
+        )),
+    }
+}
+
+/// 按单调 `configVersion` 同步生产 AI 运行时配置（10E P0-04 / 10I P0-07）：
+/// - 强制固定 `keychain_account = "default"`、`allow_insecure_remote_http = false`，忽略调用方绕过字段；
+/// - 一旦进程存在已确认版本（`confirmed_config_version > 0`），缺省、`null` 或 `<= confirmed_config_version` 一律返回 `StaleState` 且不覆盖较新配置；
+/// - 较新版本解析/校验失败时立即清除当前活跃配置并推进单调水位，绝不保留旧配置继续生成。
+pub fn sync_ai_runtime_config_json(raw_json: &str) -> Result<(), ipc::AppError> {
+    let payload_str = raw_json.trim();
+    let mut state = lock_mutex(shared_ai_runtime_config_lock());
+
+    if payload_str.is_empty() {
+        state.active = None;
+        return Err(ipc::AppError::invalid_input(
+            "ai.config.sync requires a non-empty JSON configuration payload",
+        ));
+    }
+
+    let raw_value: serde_json::Value = match serde_json::from_str(payload_str) {
+        Ok(val) => val,
+        Err(err) => {
+            state.active = None;
+            return Err(ipc::AppError::invalid_input(format!(
+                "Invalid ai.config.sync JSON payload: {}",
+                ipc::sanitize_diagnostic(&err.to_string())
+            )));
+        }
+    };
+
+    let Some(obj) = raw_value.as_object() else {
+        state.active = None;
+        return Err(ipc::AppError::invalid_input(
+            "Invalid ai.config.sync JSON payload: expected JSON object",
+        ));
+    };
+
+    let incoming_version = match obj.get("configVersion") {
+        None | Some(serde_json::Value::Null) => {
+            if state.confirmed_config_version > 0 {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝缺少有效 configVersion 的 AI 配置同步：当前已确认版本为 {}",
+                        state.confirmed_config_version
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "stale_config_version",
+                    "latestConfigVersion": state.confirmed_config_version,
+                    "confirmedConfigVersion": state.confirmed_config_version,
+                    "incomingConfigVersion": serde_json::Value::Null,
+                })));
+            }
+            None
+        }
+        Some(ver_val) => {
+            let Some(ver) = ver_val.as_u64() else {
+                state.active = None;
+                return Err(ipc::AppError::invalid_input(
+                    "ai.config.sync configVersion must be a positive integer",
+                ));
+            };
+            if state.confirmed_config_version > 0 && ver <= state.confirmed_config_version {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝过期 AI 配置同步：收到 configVersion={ver}，当前已确认版本为 {}",
+                        state.confirmed_config_version
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "stale_config_version",
+                    "latestConfigVersion": state.confirmed_config_version,
+                    "confirmedConfigVersion": state.confirmed_config_version,
+                    "incomingConfigVersion": ver,
+                })));
+            }
+            if ver == 0 {
+                state.active = None;
+                return Err(ipc::AppError::invalid_input(
+                    "ai.config.sync configVersion must be a positive integer",
+                ));
+            }
+            Some(ver)
+        }
+    };
+
+    let validate_payload = || -> Result<AiRuntimeConfig, ipc::AppError> {
+        let parsed: AiConfigSyncPayload = serde_json::from_value(raw_value).map_err(|err| {
+            ipc::AppError::invalid_input(format!(
+                "Invalid ai.config.sync JSON payload: {}",
+                ipc::sanitize_diagnostic(&err.to_string())
+            ))
+        })?;
+        if parsed.base_url.trim().is_empty() {
+            return Err(ipc::AppError::invalid_input(
+                "ai.config.sync requires a non-empty baseUrl",
+            ));
+        }
+        if parsed.model.trim().is_empty() {
+            return Err(ipc::AppError::invalid_input(
+                "ai.config.sync requires a non-empty model",
+            ));
+        }
+        let defaults = AiRuntimeConfig::default();
+        let runtime_cfg = AiRuntimeConfig {
+            client_config: crate::ai::client::AiClientConfig {
+                base_url: parsed.base_url.trim().to_string(),
+                model: parsed.model.trim().to_string(),
+                system_prompt: parsed
+                    .system_prompt
+                    .unwrap_or(defaults.client_config.system_prompt),
+                connect_timeout_ms: parsed
+                    .connect_timeout_ms
+                    .unwrap_or(defaults.client_config.connect_timeout_ms),
+                idle_timeout_ms: parsed
+                    .idle_timeout_ms
+                    .unwrap_or(defaults.client_config.idle_timeout_ms),
+                keychain_account: FIXED_AI_KEYCHAIN_ACCOUNT.to_string(),
+                allow_insecure_remote_http: false,
+            },
+            char_budget: parsed.char_budget.unwrap_or(defaults.char_budget),
+            include_recent_titles: parsed
+                .include_recent_titles
+                .unwrap_or(defaults.include_recent_titles),
+            recent_title_limit: parsed
+                .recent_title_limit
+                .unwrap_or(defaults.recent_title_limit),
+        };
+        runtime_cfg.client_config.validate()?;
+        if runtime_cfg.char_budget == 0 {
+            return Err(ipc::AppError::invalid_input(
+                "AI context char_budget must be greater than 0",
+            ));
+        }
+        Ok(runtime_cfg)
+    };
+
+    match validate_payload() {
+        Ok(runtime_cfg) => {
+            state.active = Some(runtime_cfg);
+            if let Some(ver) = incoming_version {
+                state.confirmed_config_version = ver;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            // 新版本校验/解析失败立即使活跃配置失效，并推进水位阻止旧版本回滚复活
+            state.active = None;
+            if let Some(ver) = incoming_version {
+                state.confirmed_config_version = ver;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// 严格解析并校验生产 AI 运行时配置与真实系统凭据状态（10E P0-04：绝不回退默认第三方端点，绝不相信调用方伪造标记）
 fn resolve_production_ai_runtime_config(
     keychain: &crate::ai::keychain::KeychainManager,
     operation_id: Option<&str>,
 ) -> Result<AiRuntimeConfig, ipc::AppError> {
-    let configured_opt = lock_mutex(shared_ai_runtime_config_lock()).clone();
-    let Some(configured) = configured_opt else {
+    let configured_opt = lock_mutex(shared_ai_runtime_config_lock()).active.clone();
+    let Some(mut config) = configured_opt else {
         let mut err = ipc::AppError::invalid_input(
             "AI commit message generation is not configured; configure provider baseUrl, model, and API key in Settings before generating",
         )
@@ -809,19 +1232,16 @@ fn resolve_production_ai_runtime_config(
         return Err(err);
     };
 
-    configured.config.client_config.validate()?;
-    if configured.config.char_budget == 0 {
+    config.client_config.keychain_account = FIXED_AI_KEYCHAIN_ACCOUNT.to_string();
+    config.client_config.allow_insecure_remote_http = false;
+    config.client_config.validate()?;
+    if config.char_budget == 0 {
         let mut err = ipc::AppError::invalid_input("AI context char_budget must be greater than 0");
         err.operation_id = operation_id.map(ToString::to_string);
         return Err(err);
     }
 
-    let account = configured.config.client_config.keychain_account.as_str();
-    let credentials_ready = match configured.api_key_configured {
-        Some(false) => false,
-        Some(true) => true,
-        None => keychain.is_configured(account)?,
-    };
+    let credentials_ready = keychain.is_configured(FIXED_AI_KEYCHAIN_ACCOUNT)?;
     if !credentials_ready {
         let mut err = ipc::AppError::auth_failed(
             "AI API credentials are not configured; save a valid API key in Settings before generating",
@@ -829,13 +1249,14 @@ fn resolve_production_ai_runtime_config(
         )
         .with_sanitized_details(serde_json::json!({
             "reason": "ai_credentials_not_configured",
-            "account": account,
+            "category": "NotFound",
+            "account": FIXED_AI_KEYCHAIN_ACCOUNT,
         }));
         err.operation_id = operation_id.map(ToString::to_string);
         return Err(err);
     }
 
-    Ok(configured.config)
+    Ok(config)
 }
 
 /// 原子注册 AI 生成会话或消费已先到达的提前取消标记（P0-05 & P1-16）
@@ -948,6 +1369,87 @@ pub fn cancel_ai_generation_with_status(request_id: &str) -> Result<AiCancelStat
         return Ok(AiCancelStatus::CancelledActive);
     }
     Ok(AiCancelStatus::AlreadyFinished)
+}
+
+/// 向底层确认取消活跃中的 AI 生成请求（10E P0-06）：
+/// - 目标请求不存在（既不在活跃会话表也不在流式注册表）时返回 `StaleState` + `details.reason = "ai_request_not_found"`；
+/// - 底层状态机已被完成/失败终态抢先占有时返回 `StaleState` + `details.reason = "ai_request_already_terminal"`；
+/// - 仅在底层确已成功触发取消时返回 `Ok(())`。
+pub fn cancel_active_ai_generation_confirmed(request_id: &str) -> Result<(), ipc::AppError> {
+    let key = request_id.trim();
+    if key.is_empty() {
+        return Err(ipc::AppError::invalid_input(
+            "AI cancellation requires a non-empty request_id",
+        ));
+    }
+
+    let active_handles = {
+        let guard = lock_mutex(shared_ai_session_coordinator());
+        guard.active.get(key).map(|session| {
+            (
+                session.cancel_handle.clone(),
+                session.context_cancel.clone(),
+            )
+        })
+    };
+
+    if let Some((cancel_handle, context_cancel)) = active_handles {
+        context_cancel.cancel();
+        let cancel_won = cancel_handle.try_cancel();
+        let _ = shared_ai_session_registry().cancel(key);
+        if cancel_won {
+            return Ok(());
+        }
+        return Err(ipc::AppError::stale_state(
+            format!(
+                "AI generation request '{key}' already reached terminal state and could not be cancelled"
+            ),
+            None,
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "ai_request_already_terminal",
+            "requestId": key,
+        })));
+    }
+
+    let registry_outcome = shared_ai_session_registry().try_cancel(key).or_else(|| {
+        if key != request_id {
+            shared_ai_session_registry().try_cancel(request_id)
+        } else {
+            None
+        }
+    });
+    match registry_outcome {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            return Err(ipc::AppError::stale_state(
+                format!(
+                    "AI generation request '{key}' already reached terminal state and could not be cancelled"
+                ),
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "ai_request_already_terminal",
+                "requestId": key,
+            })));
+        }
+        None => {}
+    }
+
+    Err(ipc::AppError::stale_state(
+        format!("AI generation request '{key}' is not active or was not found"),
+        None,
+        None,
+        None,
+    )
+    .with_sanitized_details(serde_json::json!({
+        "reason": "ai_request_not_found",
+        "requestId": key,
+    })))
 }
 
 /// 取消并清理指定仓库下所有在途 AI 生成请求（P1-16：关仓与跨仓切换防泄露）
@@ -1172,8 +1674,6 @@ pub mod commands {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
-    use serde::Deserialize;
-
     use crate::ai;
     use crate::git;
     use crate::ipc::{
@@ -1205,32 +1705,6 @@ pub mod commands {
                 crate::finish_active_operation(&self.operation_id);
             }
         }
-    }
-
-    /// 前端通过 `action_dispatch("ai.config.sync:<json>", null)` 同步 AI 运行时配置的载荷契约
-    #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct AiConfigSyncPayload {
-        base_url: String,
-        model: String,
-        #[serde(default)]
-        system_prompt: Option<String>,
-        #[serde(default)]
-        connect_timeout_ms: Option<u64>,
-        #[serde(default)]
-        idle_timeout_ms: Option<u64>,
-        #[serde(default)]
-        keychain_account: Option<String>,
-        #[serde(default)]
-        allow_insecure_remote_http: Option<bool>,
-        #[serde(default)]
-        char_budget: Option<usize>,
-        #[serde(default)]
-        include_recent_titles: Option<bool>,
-        #[serde(default)]
-        recent_title_limit: Option<usize>,
-        #[serde(default)]
-        api_key_configured: Option<bool>,
     }
 
     /// 校验 AI Commit Message 生成请求基础参数
@@ -1608,6 +2082,19 @@ pub mod commands {
         )
         .await
         {
+            if cancel_handle.is_cancelled() || context_cancel.is_cancelled() {
+                let _ = on_frame(IpcStreamFrame::Cancelled {
+                    request_id: request.request_id,
+                    operation_id: request.operation_id.clone(),
+                    seq: 1,
+                });
+                return Err(AppError::cancelled(
+                    Some(request.operation_id),
+                    "AI commit message generation cancelled",
+                    Some(snapshot.state_version),
+                    Some(snapshot.index_version),
+                ));
+            }
             let _ = on_frame(IpcStreamFrame::Failed {
                 request_id: request.request_id,
                 operation_id: request.operation_id,
@@ -1700,10 +2187,11 @@ pub mod commands {
         .await
     }
 
-    /// 生产 AI 生成入口核心（P0-04：强制校验显式配置与凭据就绪，绝不静默回退默认第三方端点；支持测试注入 `KeychainManager`）
-    pub async fn ai_generate_commit_message_production_with_keychain<F>(
+    /// 生产 AI 生成入口核心（P0-04 / P1-06：强制校验显式配置与凭据就绪，绑定来源窗口标签支持关窗自动回收）
+    pub async fn ai_generate_commit_message_production_with_keychain_and_window<F>(
         request: AiGenerateCommitRequest,
         keychain: &ai::keychain::KeychainManager,
+        window_label: Option<String>,
         on_frame: F,
     ) -> Result<ai::client::AiGenerationResult, AppError>
     where
@@ -1720,13 +2208,33 @@ pub mod commands {
             include_recent_titles: runtime_cfg.include_recent_titles,
             recent_title_limit: runtime_cfg.recent_title_limit,
         };
+        let normalized_window_label = window_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(ToString::to_string);
         ai_generate_commit_message_with_fallible_sink(
             request,
             &runtime_cfg.client_config,
             context_options,
             keychain,
-            None,
+            normalized_window_label,
             on_frame,
+        )
+        .await
+    }
+
+    /// 生产 AI 生成入口核心（P0-04：强制校验显式配置与凭据就绪，绝不静默回退默认第三方端点；保留三参数签名供集成测试复用）
+    pub async fn ai_generate_commit_message_production_with_keychain<F>(
+        request: AiGenerateCommitRequest,
+        keychain: &ai::keychain::KeychainManager,
+        on_frame: F,
+    ) -> Result<ai::client::AiGenerationResult, AppError>
+    where
+        F: FnMut(IpcStreamFrame) -> Result<(), String> + Send,
+    {
+        ai_generate_commit_message_production_with_keychain_and_window(
+            request, keychain, None, on_frame,
         )
         .await
     }
@@ -1744,25 +2252,29 @@ pub mod commands {
         .map(|_| ())
     }
 
-    /// 发起 AI 流式生成 Commit Message 请求（实时通过 Tauri Channel `onEvent` 推送有序 `IpcStreamFrame`，断连立即中止底层流）
+    /// 发起 AI 流式生成 Commit Message 请求（实时通过 Tauri Channel `onEvent` 推送有序 `IpcStreamFrame`，P1-06 注入真实 `WebviewWindow` 标签支持关窗取消，断连立即中止底层流）
     #[tauri::command]
     pub async fn ai_generate_commit_message(
+        window: tauri::WebviewWindow,
         request: AiGenerateCommitRequest,
         on_event: tauri::ipc::Channel<IpcStreamFrame>,
     ) -> Result<(), AppError> {
-        ai_generate_commit_message_production_with_keychain(
+        let label = window.label().trim();
+        let window_label = (!label.is_empty()).then(|| label.to_string());
+        ai_generate_commit_message_production_with_keychain_and_window(
             request,
             ai::keychain::KeychainManager::shared(),
+            window_label,
             move |frame| on_event.send(frame).map_err(|err| err.to_string()),
         )
         .await
         .map(|_| ())
     }
 
-    /// 取消进行中或尚未到达首帧的 AI Commit Message 生成请求（P0-05：原子命中活跃请求或登记有界提前取消表）
+    /// 取消进行中的 AI Commit Message 生成请求（10E P0-06：未命中活跃会话/注册表或底层取消失败时返回明确错误，绝不静默成功）
     #[tauri::command]
     pub fn ai_cancel_generation(request_id: String) -> Result<(), AppError> {
-        crate::cancel_ai_generation_with_status(&request_id).map(|_| ())
+        crate::cancel_active_ai_generation_confirmed(&request_id)
     }
 
     /// 持久化窗口及分栏布局快照到可信应用数据目录（直接由 `AppHandle` 解析，失败直接返回错误）
@@ -1783,14 +2295,15 @@ pub mod commands {
         crate::layout_load_in_dir(&app_data_dir, repo_id, window_kind)
     }
 
-    /// 分发系统菜单、全局快捷键与 10E/10F 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05）：
-    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.config.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
+    /// 分发系统菜单、全局快捷键与 10E/10F/10I 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05）：
+    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.secret.set:<json>`、`ai.secret.clear`、`ai.secret.status`、`ai.config.sync:<json>`、`menu.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
+    /// - `ai.secret.status` 已配置时返回 `Ok(Some({ configured, confirmedConfigVersion, details: { account, confirmedConfigVersion } }))`，其余动作保持 `Ok(None)`（线格式 `null`）；
     /// - 未交付波次动作（如 `view.history` / `remote.fetch` / `branch.new`）与未知动作继续返回 `NotImplemented`。
     #[tauri::command]
     pub async fn action_dispatch(
         action_id: String,
         repo_id: Option<String>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<serde_json::Value>, AppError> {
         let trimmed = action_id.trim();
         if trimmed.is_empty() {
             return Err(AppError::invalid_input("action_id must not be empty"));
@@ -1810,7 +2323,7 @@ pub mod commands {
                 ));
             }
             crate::cancel_repo_operation(op_id, normalized_repo_id.as_deref())?;
-            return Ok(());
+            return Ok(None);
         }
 
         // 1.5 仓库进行中状态机退出路径：`operation.exit:<continue|skip|abort>:<operationId>[:<expectedStateVersion>:<expectedIndexVersion>]`
@@ -1865,7 +2378,7 @@ pub mod commands {
                 .with_expected_versions(expected_state, expected_index);
             let _ = git::cli_writer::execute_operation_exit(&handle, exit_req, Some(&cancel_token))
                 .await?;
-            return Ok(());
+            return Ok(None);
         }
 
         // 2. 图片预览句柄显式释放路径：`media.release:<previewHandle>`
@@ -1877,87 +2390,64 @@ pub mod commands {
                 ));
             }
             let _ = crate::git::reader::release_image_preview_handle(preview_handle);
-            return Ok(());
+            return Ok(None);
         }
 
-        // 3. AI 运行时配置同步路径：`ai.config.sync:<json>`（绝不允许静默回退默认第三方端点）
-        if let Some(raw_json) = trimmed.strip_prefix("ai.config.sync:") {
-            let payload_str = raw_json.trim();
-            if payload_str.is_empty() {
-                return Err(AppError::invalid_input(
-                    "ai.config.sync requires a non-empty JSON configuration payload",
-                ));
-            }
-            let parsed: AiConfigSyncPayload = serde_json::from_str(payload_str).map_err(|err| {
-                AppError::invalid_input(format!(
-                    "Invalid ai.config.sync JSON payload: {}",
-                    crate::ipc::sanitize_diagnostic(&err.to_string())
-                ))
-            })?;
-            if parsed.base_url.trim().is_empty() {
-                return Err(AppError::invalid_input(
-                    "ai.config.sync requires a non-empty baseUrl",
-                ));
-            }
-            if parsed.model.trim().is_empty() {
-                return Err(AppError::invalid_input(
-                    "ai.config.sync requires a non-empty model",
-                ));
-            }
-            let defaults = crate::AiRuntimeConfig::default();
-            let runtime_cfg = crate::AiRuntimeConfig {
-                client_config: ai::client::AiClientConfig {
-                    base_url: parsed.base_url.trim().to_string(),
-                    model: parsed.model.trim().to_string(),
-                    system_prompt: parsed
-                        .system_prompt
-                        .unwrap_or(defaults.client_config.system_prompt),
-                    connect_timeout_ms: parsed
-                        .connect_timeout_ms
-                        .unwrap_or(defaults.client_config.connect_timeout_ms),
-                    idle_timeout_ms: parsed
-                        .idle_timeout_ms
-                        .unwrap_or(defaults.client_config.idle_timeout_ms),
-                    keychain_account: parsed
-                        .keychain_account
-                        .unwrap_or(defaults.client_config.keychain_account),
-                    allow_insecure_remote_http: parsed
-                        .allow_insecure_remote_http
-                        .unwrap_or(defaults.client_config.allow_insecure_remote_http),
-                },
-                char_budget: parsed.char_budget.unwrap_or(defaults.char_budget),
-                include_recent_titles: parsed
-                    .include_recent_titles
-                    .unwrap_or(defaults.include_recent_titles),
-                recent_title_limit: parsed
-                    .recent_title_limit
-                    .unwrap_or(defaults.recent_title_limit),
-            };
-            crate::set_ai_runtime_config_with_credential_state(
-                runtime_cfg,
-                parsed.api_key_configured,
+        // 3. 系统凭据管理路径：`ai.secret.set:<json>`（固定 KEYCHAIN_SERVICE 与 "default" 账户，错误与日志零明文）
+        if let Some(raw_json) = trimmed.strip_prefix("ai.secret.set:") {
+            crate::handle_ai_secret_set_with_keychain(
+                raw_json,
+                ai::keychain::KeychainManager::shared(),
             )?;
-            return Ok(());
+            return Ok(None);
+        }
+
+        // 4. AI 运行时配置同步路径：`ai.config.sync:<json>`（单调 configVersion + 强制固定安全策略 + 绝不回退默认端点）
+        if let Some(raw_json) = trimmed.strip_prefix("ai.config.sync:") {
+            crate::sync_ai_runtime_config_json(raw_json)?;
+            return Ok(None);
+        }
+
+        // 5. 原生菜单状态与窗口上下文同步路径：`menu.sync:<json>`
+        if let Some(raw_json) = trimmed.strip_prefix("menu.sync:") {
+            let (window_label, ctx) =
+                crate::sync_window_menu_context_json(raw_json, normalized_repo_id.as_deref())?;
+            if let Some(app) = crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone() {
+                crate::apply_window_menu_state_to_app(&app, &window_label, &ctx);
+            }
+            return Ok(None);
         }
 
         match trimmed {
+            "ai.secret.clear" => {
+                crate::handle_ai_secret_clear_with_keychain(
+                    ai::keychain::KeychainManager::shared(),
+                )?;
+                Ok(None)
+            }
+            "ai.secret.status" => {
+                let status = crate::handle_ai_secret_status_with_keychain(
+                    ai::keychain::KeychainManager::shared(),
+                )?;
+                Ok(Some(status))
+            }
             "ai.config.clear" => {
                 crate::clear_ai_runtime_config();
-                Ok(())
+                Ok(None)
             }
             "ai.cancel_repo" => {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
                     AppError::invalid_input("ai.cancel_repo requires a non-empty repoId")
                 })?;
                 let _ = crate::cancel_ai_generations_for_repo(&target_repo);
-                Ok(())
+                Ok(None)
             }
             "repo.close" => {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
                     AppError::invalid_input("repo.close requires a non-empty repoId")
                 })?;
                 let _ = crate::AppState::shared().close_repo(&target_repo).await?;
-                Ok(())
+                Ok(None)
             }
             "repo.refresh" => {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
@@ -1966,7 +2456,7 @@ pub mod commands {
                 let _ = crate::repo_manager::RepoManager::shared()
                     .get_snapshot(&target_repo, None)
                     .await?;
-                Ok(())
+                Ok(None)
             }
             "file.open_repo" => {
                 if let Some(repo_path) = normalized_repo_id {
@@ -1976,7 +2466,7 @@ pub mod commands {
                 } else {
                     crate::emit_action_dispatch_event("file.open_repo", None)?;
                 }
-                Ok(())
+                Ok(None)
             }
             "view.working_copy"
             | "view.toggle_sidebar"
@@ -1984,7 +2474,7 @@ pub mod commands {
             | "app.settings"
             | "help.documentation" => {
                 crate::emit_action_dispatch_event(trimmed, normalized_repo_id)?;
-                Ok(())
+                Ok(None)
             }
             "view.diff_unified"
             | "view.ignore_whitespace"
@@ -2003,7 +2493,7 @@ pub mod commands {
                 })?;
                 let _ = crate::repo_manager::RepoManager::shared().get_handle(&target_repo)?;
                 crate::emit_action_dispatch_event(trimmed, Some(target_repo))?;
-                Ok(())
+                Ok(None)
             }
             other => Err(AppError::not_implemented(other, "unscheduled")),
         }
@@ -2050,6 +2540,7 @@ with_ipc_commands!(define_registered_ipc_commands);
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message,
     ai_generate_commit_message_production_with_keychain,
+    ai_generate_commit_message_production_with_keychain_and_window,
     ai_generate_commit_message_with_fallible_sink, ai_generate_commit_message_with_sink,
     layout_load, layout_save, repo_close, repo_commit, repo_commit_with_hook_sink, repo_get_diff,
     repo_get_snapshot, repo_open, repo_stage_paths, repo_unstage_paths,
@@ -3042,18 +3533,305 @@ pub fn build_native_app_menu(
     menu_builder.build()
 }
 
+/// 默认主窗口标签
+const DEFAULT_MAIN_WINDOW_LABEL: &str = "main";
+
+/// 单个原生菜单项的同步启用与勾选状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuItemSyncState {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+}
+
+/// 按窗口维护的原生菜单上下文缓存（记录活跃仓库、选择代次及菜单项启用/勾选态）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowMenuContext {
+    pub repo_id: Option<String>,
+    pub selection_epoch: Option<u64>,
+    #[serde(default)]
+    pub items: HashMap<String, MenuItemSyncState>,
+}
+
+impl WindowMenuContext {
+    /// 查询目标动作在当前窗口菜单缓存中是否被明确标记为禁用
+    pub fn is_action_explicitly_disabled(&self, action_id: &str) -> bool {
+        self.items
+            .get(action_id)
+            .is_some_and(|state| !state.enabled)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MenuSyncItemPayload {
+    id: String,
+    enabled: bool,
+    #[serde(default)]
+    checked: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MenuSyncPayload {
+    #[serde(default)]
+    window_label: Option<String>,
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
+    selection_epoch: Option<u64>,
+    #[serde(default)]
+    items: Vec<MenuSyncItemPayload>,
+}
+
+fn shared_window_menu_contexts() -> &'static StdMutex<HashMap<String, WindowMenuContext>> {
+    static CONTEXTS: OnceLock<StdMutex<HashMap<String, WindowMenuContext>>> = OnceLock::new();
+    CONTEXTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 读取指定窗口标签缓存的 `WindowMenuContext` 快照
+pub fn get_window_menu_context(window_label: &str) -> Option<WindowMenuContext> {
+    let label = window_label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    lock_mutex(shared_window_menu_contexts())
+        .get(label)
+        .cloned()
+}
+
+/// 清理指定窗口或全部窗口的 `WindowMenuContext` 缓存
+pub fn clear_window_menu_context(window_label: Option<&str>) {
+    let mut guard = lock_mutex(shared_window_menu_contexts());
+    match window_label {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                guard.remove(trimmed);
+            }
+        }
+        None => {
+            guard.clear();
+        }
+    }
+}
+
+/// 解析 `menu.sync:<json>` 载荷并实时更新对应窗口的 `WindowMenuContext` 缓存
+pub fn sync_window_menu_context_json(
+    raw_json: &str,
+    outer_repo_id: Option<&str>,
+) -> Result<(String, WindowMenuContext), ipc::AppError> {
+    let payload_str = raw_json.trim();
+    if payload_str.is_empty() {
+        return Err(ipc::AppError::invalid_input(
+            "menu.sync requires a non-empty JSON payload",
+        ));
+    }
+
+    let raw_value: serde_json::Value = serde_json::from_str(payload_str).map_err(|err| {
+        ipc::AppError::invalid_input(format!(
+            "Invalid menu.sync JSON payload: {}",
+            ipc::sanitize_diagnostic(&err.to_string())
+        ))
+    })?;
+    let has_repo_id_key = raw_value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("repoId"));
+
+    let parsed: MenuSyncPayload = serde_json::from_value(raw_value).map_err(|err| {
+        ipc::AppError::invalid_input(format!(
+            "Invalid menu.sync JSON payload: {}",
+            ipc::sanitize_diagnostic(&err.to_string())
+        ))
+    })?;
+
+    let window_label = match parsed.window_label {
+        None => DEFAULT_MAIN_WINDOW_LABEL.to_string(),
+        Some(raw_label) => {
+            let trimmed = raw_label.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(ipc::AppError::invalid_input(
+                    "menu.sync windowLabel must be non-empty and contain no control characters",
+                ));
+            }
+            trimmed.to_string()
+        }
+    };
+
+    let mut validated_items = Vec::with_capacity(parsed.items.len());
+    for item in parsed.items {
+        let id = item.id.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err(ipc::AppError::invalid_input(
+                "menu.sync item id must be non-empty and contain no control characters",
+            ));
+        }
+        validated_items.push((
+            id.to_string(),
+            MenuItemSyncState {
+                enabled: item.enabled,
+                checked: item.checked,
+            },
+        ));
+    }
+
+    let next_repo_id = if has_repo_id_key {
+        normalize_layout_repo_id(parsed.repo_id.as_deref())
+    } else {
+        normalize_layout_repo_id(outer_repo_id)
+    };
+
+    let mut guard = lock_mutex(shared_window_menu_contexts());
+    let entry = guard.entry(window_label.clone()).or_default();
+
+    // P1-10：拒绝 selectionEpoch 回退（或在已建立非零代次后省略 selectionEpoch）的过期同步，绝不污染当前缓存
+    if let Some(current_epoch) = entry.selection_epoch {
+        match parsed.selection_epoch {
+            Some(incoming_epoch) if incoming_epoch < current_epoch => {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝过期 menu.sync 同步：窗口 '{window_label}' 当前 selectionEpoch={current_epoch}，收到回退代次 {incoming_epoch}"
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "stale_selection_epoch",
+                    "windowLabel": window_label,
+                    "latestSelectionEpoch": current_epoch,
+                    "incomingSelectionEpoch": incoming_epoch,
+                })));
+            }
+            None if current_epoch > 0 => {
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "拒绝缺少 selectionEpoch 的 menu.sync 同步：窗口 '{window_label}' 当前 selectionEpoch={current_epoch}"
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "stale_selection_epoch",
+                    "windowLabel": window_label,
+                    "latestSelectionEpoch": current_epoch,
+                    "incomingSelectionEpoch": serde_json::Value::Null,
+                })));
+            }
+            _ => {}
+        }
+    }
+
+    if entry.repo_id != next_repo_id {
+        entry.items.clear();
+    }
+    entry.repo_id = next_repo_id;
+    if let Some(epoch) = parsed.selection_epoch {
+        entry.selection_epoch = Some(epoch);
+    }
+    for (id, state) in validated_items {
+        entry.items.insert(id, state);
+    }
+    Ok((window_label, entry.clone()))
+}
+
+fn sync_tauri_menu_items_recursive(
+    items: &[tauri::menu::MenuItemKind<tauri::Wry>],
+    updates: &HashMap<String, MenuItemSyncState>,
+) {
+    for kind in items {
+        match kind {
+            tauri::menu::MenuItemKind::Submenu(submenu) => {
+                if let Ok(children) = submenu.items() {
+                    sync_tauri_menu_items_recursive(&children, updates);
+                }
+            }
+            tauri::menu::MenuItemKind::MenuItem(item) => {
+                let id: &str = item.id().as_ref();
+                if let Some(state) = updates.get(id) {
+                    let _ = item.set_enabled(state.enabled);
+                }
+            }
+            tauri::menu::MenuItemKind::Check(item) => {
+                let id: &str = item.id().as_ref();
+                if let Some(state) = updates.get(id) {
+                    let _ = item.set_enabled(state.enabled);
+                    if let Some(checked) = state.checked {
+                        let _ = item.set_checked(checked);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 当目标窗口处于聚焦态（或当前无其他聚焦窗口）时，递归更新 `app.menu()` 下各原生菜单项的启用与勾选状态
+fn apply_window_menu_state_to_app(
+    app: &tauri::AppHandle,
+    window_label: &str,
+    ctx: &WindowMenuContext,
+) {
+    let windows_map = app.webview_windows();
+    let any_focused = windows_map
+        .values()
+        .any(|win| win.is_focused().unwrap_or(false));
+    let target_focused = windows_map
+        .get(window_label)
+        .is_some_and(|win| win.is_focused().unwrap_or(false));
+    if any_focused && !target_focused && windows_map.len() > 1 {
+        return;
+    }
+
+    if let Some(root_items) = app.menu().and_then(|menu| menu.items().ok()) {
+        sync_tauri_menu_items_recursive(&root_items, &ctx.items);
+    }
+}
+
+/// 查找当前绑定到指定 `repo_id` 的窗口标签（多窗口同仓时优先 `"main"` 并按字典序稳定兜底）
+fn resolve_window_label_for_repo(repo_id: &str) -> Option<String> {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let guard = lock_mutex(shared_window_menu_contexts());
+    let mut matches: Vec<&String> = guard
+        .iter()
+        .filter(|(_, ctx)| ctx.repo_id.as_deref() == Some(trimmed))
+        .map(|(label, _)| label)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if matches
+        .iter()
+        .any(|label| label.as_str() == DEFAULT_MAIN_WINDOW_LABEL)
+    {
+        return Some(DEFAULT_MAIN_WINDOW_LABEL.to_string());
+    }
+    matches.sort();
+    matches.first().map(|label| (*label).clone())
+}
+
 /// Tauri 动作路由事件名（后端通过 `action_dispatch` 或原生菜单通知前端活动窗口执行已交付动作，不含 `.`）
 pub const ACTION_DISPATCH_EVENT: &str = "turret:action";
 
 static NEXT_ACTION_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 后端发往前端窗口的 `turret:action` 事件载荷（含唯一 `invocationId` 供前端防双触发去重）
+/// 后端发往前端窗口的 `turret:action` 事件载荷（含唯一 `invocationId`、可选目标窗口标签与选择代次）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionDispatchEventPayload {
     pub action_id: String,
     pub repo_id: Option<String>,
     pub invocation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_epoch: Option<u64>,
 }
 
 /// 窗口目标聚焦态快照（用于决定定向投递至活动窗口或回退投递）
@@ -3164,6 +3942,15 @@ pub fn build_action_dispatch_envelope(
     action_id: &str,
     repo_id: Option<String>,
 ) -> ipc::IpcEventEnvelope<ActionDispatchEventPayload> {
+    build_action_dispatch_envelope_with_context(action_id, repo_id, None, None)
+}
+
+fn build_action_dispatch_envelope_with_context(
+    action_id: &str,
+    repo_id: Option<String>,
+    window_label: Option<String>,
+    selection_epoch: Option<u64>,
+) -> ipc::IpcEventEnvelope<ActionDispatchEventPayload> {
     let seq = NEXT_ACTION_EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
     let normalized_repo = normalize_layout_repo_id(repo_id.as_deref());
     let state_version = normalized_repo
@@ -3183,11 +3970,34 @@ pub fn build_action_dispatch_envelope(
             action_id: action_id.to_string(),
             repo_id: normalized_repo,
             invocation_id: format!("act-{}", uuid::Uuid::new_v4()),
+            window_label,
+            selection_epoch,
         },
     }
 }
 
-/// 将完整菜单动作信封优先定向投递到活动聚焦窗口（次优回退 `main`，最后回退全窗口广播），无目标窗口或 emit 失败一律传播错误
+fn build_envelope_for_window(
+    action_id: &str,
+    explicit_repo_id: Option<&str>,
+    window_label: &str,
+) -> (
+    ipc::IpcEventEnvelope<ActionDispatchEventPayload>,
+    Option<WindowMenuContext>,
+) {
+    let ctx = get_window_menu_context(window_label);
+    let effective_repo = normalize_layout_repo_id(explicit_repo_id)
+        .or_else(|| ctx.as_ref().and_then(|c| c.repo_id.clone()));
+    let selection_epoch = ctx.as_ref().and_then(|c| c.selection_epoch);
+    let envelope = build_action_dispatch_envelope_with_context(
+        action_id,
+        effective_repo,
+        Some(window_label.to_string()),
+        selection_epoch,
+    );
+    (envelope, ctx)
+}
+
+/// 将完整菜单动作信封优先定向投递到活动聚焦窗口（次优回退 `main`，最后回退全窗口广播），自动附带窗口缓存的 `windowLabel` / `repoId` / `selectionEpoch`
 pub fn dispatch_action_envelope_to_targets<F>(
     action_id: &str,
     repo_id: Option<String>,
@@ -3207,9 +4017,11 @@ where
         )));
     }
 
-    let envelope = build_action_dispatch_envelope(trimmed, repo_id);
+    let explicit_repo = normalize_layout_repo_id(repo_id.as_deref());
 
     if let Some(focused) = windows.iter().find(|w| w.focused) {
+        let (envelope, _) =
+            build_envelope_for_window(trimmed, explicit_repo.as_deref(), &focused.label);
         emit_to_window(&focused.label, &envelope).map_err(|err| {
             ipc::AppError::internal_error(format!(
                 "向活动窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
@@ -3224,7 +4036,12 @@ where
         });
     }
 
-    if let Some(main_win) = windows.iter().find(|w| w.label == "main") {
+    if let Some(main_win) = windows
+        .iter()
+        .find(|w| w.label == DEFAULT_MAIN_WINDOW_LABEL)
+    {
+        let (envelope, _) =
+            build_envelope_for_window(trimmed, explicit_repo.as_deref(), &main_win.label);
         emit_to_window(&main_win.label, &envelope).map_err(|err| {
             ipc::AppError::internal_error(format!(
                 "向主窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
@@ -3240,7 +4057,10 @@ where
     }
 
     let mut delivered = Vec::with_capacity(windows.len());
+    let mut last_envelope: Option<ipc::IpcEventEnvelope<ActionDispatchEventPayload>> = None;
     for win in windows {
+        let (envelope, _) =
+            build_envelope_for_window(trimmed, explicit_repo.as_deref(), &win.label);
         emit_to_window(&win.label, &envelope).map_err(|err| {
             ipc::AppError::internal_error(format!(
                 "向窗口 '{}' 广播菜单动作 '{}' 失败: {err}",
@@ -3248,20 +4068,94 @@ where
             ))
         })?;
         delivered.push(win.label.clone());
+        last_envelope = Some(envelope);
     }
     Ok(ActionDispatchDelivery {
         target_window_label: None,
         delivered_labels: delivered,
         used_broadcast_fallback: true,
-        envelope,
+        envelope: last_envelope
+            .unwrap_or_else(|| build_action_dispatch_envelope(trimmed, explicit_repo)),
     })
 }
 
-fn emit_action_dispatch_event_with_app(
-    app: &tauri::AppHandle,
+/// 原生菜单事件定向投递入口：校验目标窗口的 `WindowMenuContext`，若该动作明确为 `enabled == false` 则直接忽略不派发；
+/// P0-11：仅允许投递至当前聚焦窗口或主窗口 `main`，当既无焦点窗口也无 `main` 窗口时跳过派发返回 `Ok(None)`（零广播）。
+pub fn dispatch_native_menu_action_to_targets<F>(
     action_id: &str,
     repo_id: Option<String>,
-) -> Result<ActionDispatchDelivery, ipc::AppError> {
+    windows: &[ActionTargetWindow],
+    mut emit_to_window: F,
+) -> Result<Option<ActionDispatchDelivery>, ipc::AppError>
+where
+    F: FnMut(&str, &ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String>,
+{
+    let trimmed = action_id.trim();
+    if trimmed.is_empty() {
+        return Err(ipc::AppError::invalid_input("action_id 不能为空"));
+    }
+    if windows.is_empty() {
+        return Err(ipc::AppError::internal_error(format!(
+            "无法投递菜单动作 '{trimmed}'：当前不存在任何活动窗口"
+        )));
+    }
+
+    let explicit_repo = normalize_layout_repo_id(repo_id.as_deref());
+
+    if let Some(focused) = windows.iter().find(|w| w.focused) {
+        let (envelope, ctx) =
+            build_envelope_for_window(trimmed, explicit_repo.as_deref(), &focused.label);
+        if ctx
+            .as_ref()
+            .is_some_and(|c| c.is_action_explicitly_disabled(trimmed))
+        {
+            return Ok(None);
+        }
+        emit_to_window(&focused.label, &envelope).map_err(|err| {
+            ipc::AppError::internal_error(format!(
+                "向活动窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
+                focused.label, trimmed
+            ))
+        })?;
+        return Ok(Some(ActionDispatchDelivery {
+            target_window_label: Some(focused.label.clone()),
+            delivered_labels: vec![focused.label.clone()],
+            used_broadcast_fallback: false,
+            envelope,
+        }));
+    }
+
+    if let Some(main_win) = windows
+        .iter()
+        .find(|w| w.label == DEFAULT_MAIN_WINDOW_LABEL)
+    {
+        let (envelope, ctx) =
+            build_envelope_for_window(trimmed, explicit_repo.as_deref(), &main_win.label);
+        if ctx
+            .as_ref()
+            .is_some_and(|c| c.is_action_explicitly_disabled(trimmed))
+        {
+            return Ok(None);
+        }
+        emit_to_window(&main_win.label, &envelope).map_err(|err| {
+            ipc::AppError::internal_error(format!(
+                "向主窗口 '{}' 投递菜单动作 '{}' 失败: {err}",
+                main_win.label, trimmed
+            ))
+        })?;
+        return Ok(Some(ActionDispatchDelivery {
+            target_window_label: Some(main_win.label.clone()),
+            delivered_labels: vec![main_win.label.clone()],
+            used_broadcast_fallback: false,
+            envelope,
+        }));
+    }
+
+    // P0-11：既无焦点窗口也无 `main` 窗口时跳过原生菜单派发（严禁遍历全部窗口广播兜底）
+    Ok(None)
+}
+
+fn collect_sorted_action_targets(app: &tauri::AppHandle) -> Vec<ActionTargetWindow> {
     let windows_map = app.webview_windows();
     let mut targets: Vec<ActionTargetWindow> = windows_map
         .iter()
@@ -3271,18 +4165,43 @@ fn emit_action_dispatch_event_with_app(
         })
         .collect();
     targets.sort_by(|a, b| a.label.cmp(&b.label));
+    targets
+}
 
+fn emit_action_dispatch_event_with_app(
+    app: &tauri::AppHandle,
+    action_id: &str,
+    repo_id: Option<String>,
+) -> Result<ActionDispatchDelivery, ipc::AppError> {
+    let targets = collect_sorted_action_targets(app);
+
+    // 严格使用 app.emit_to 单窗口定向投递，严禁广播式 win.emit(...)
     let delivery =
         dispatch_action_envelope_to_targets(action_id, repo_id, &targets, |label, envelope| {
-            let Some(win) = windows_map.get(label) else {
-                return Err(format!("目标窗口 '{label}' 已不存在"));
-            };
-            win.emit(ACTION_DISPATCH_EVENT, envelope)
+            app.emit_to(label, ACTION_DISPATCH_EVENT, envelope.clone())
                 .map_err(|err| err.to_string())
         })?;
 
     let _ = ActionDispatchListenerHub::shared().notify(&delivery.envelope)?;
     Ok(delivery)
+}
+
+fn dispatch_native_menu_action_with_app(
+    app: &tauri::AppHandle,
+    action_id: &str,
+) -> Result<Option<ActionDispatchDelivery>, ipc::AppError> {
+    let targets = collect_sorted_action_targets(app);
+
+    let maybe_delivery =
+        dispatch_native_menu_action_to_targets(action_id, None, &targets, |label, envelope| {
+            app.emit_to(label, ACTION_DISPATCH_EVENT, envelope.clone())
+                .map_err(|err| err.to_string())
+        })?;
+
+    if let Some(ref delivery) = maybe_delivery {
+        let _ = ActionDispatchListenerHub::shared().notify(&delivery.envelope)?;
+    }
+    Ok(maybe_delivery)
 }
 
 fn emit_action_dispatch_event(
@@ -3295,8 +4214,22 @@ fn emit_action_dispatch_event(
         return Ok(());
     }
 
-    // 非 GUI 进程内测试场景：若存在已注册监听器则投递完整信封并传播错误
-    let envelope = build_action_dispatch_envelope(action_id, repo_id);
+    // 非 GUI 进程内测试场景：若已同步目标窗口上下文则补齐 windowLabel 与 selectionEpoch
+    let normalized_repo = normalize_layout_repo_id(repo_id.as_deref());
+    let matched_label = normalized_repo
+        .as_deref()
+        .and_then(resolve_window_label_for_repo)
+        .or_else(|| {
+            get_window_menu_context(DEFAULT_MAIN_WINDOW_LABEL)
+                .map(|_| DEFAULT_MAIN_WINDOW_LABEL.to_string())
+        });
+    let envelope = match matched_label {
+        Some(ref label) => {
+            let (env, _) = build_envelope_for_window(action_id, normalized_repo.as_deref(), label);
+            env
+        }
+        None => build_action_dispatch_envelope(action_id, normalized_repo),
+    };
     let _ = ActionDispatchListenerHub::shared().notify(&envelope)?;
     Ok(())
 }
@@ -3327,7 +4260,7 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
 /// Tauri 提交 Hook 实时脱敏输出事件名（严格符合 Tauri v2 事件命名规范，不含 `.`）
 pub const REPO_COMMIT_HOOK_OUTPUT_EVENT: &str = "turret:repo-commit-hook-output";
 
-/// `repo_commit` 实时转发的脱敏 Hook 输出事件载荷（按仓库、操作身份、单调序号与可选显式流类型封装）
+/// `repo_commit` 实时转发的脱敏 Hook 输出事件载荷（按仓库、操作身份、单调序号、可选流类型与目标窗口标签封装）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitHookOutputEvent {
@@ -3337,6 +4270,8 @@ pub struct CommitHookOutputEvent {
     pub line: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
 }
 
 fn lock_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -3416,12 +4351,45 @@ pub fn unregister_commit_hook_listener(listener_id: u64) -> bool {
     CommitHookListenerHub::shared().unregister(listener_id)
 }
 
+/// 按目标窗口标签解析提交 Hook 输出事件的优先投递目标（显式标签 > 仓库关联窗口 > 聚焦窗口 > `main`）
+pub fn resolve_commit_hook_target_window(
+    event_window_label: Option<&str>,
+    repo_id: &str,
+    windows: &[ActionTargetWindow],
+) -> Option<String> {
+    if windows.is_empty() {
+        return None;
+    }
+    if let Some(label) = event_window_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && windows.iter().any(|w| w.label == *s))
+    {
+        return Some(label.to_string());
+    }
+    if let Some(repo_label) =
+        resolve_window_label_for_repo(repo_id).filter(|lbl| windows.iter().any(|w| w.label == *lbl))
+    {
+        return Some(repo_label);
+    }
+    if let Some(focused) = windows.iter().find(|w| w.focused) {
+        return Some(focused.label.clone());
+    }
+    if let Some(main_win) = windows
+        .iter()
+        .find(|w| w.label == DEFAULT_MAIN_WINDOW_LABEL)
+    {
+        return Some(main_win.label.clone());
+    }
+    None
+}
+
 /// 为单次提交请求构造真实 `HookOutputSink`，逐行脱敏并通过共享集线器与可选局部 sink 实时转发
 fn build_commit_hook_sink(
     repo_id: String,
     operation_id: String,
     extra_sink: Option<git::cli_writer::HookOutputSink>,
 ) -> git::cli_writer::HookOutputSink {
+    let target_window = resolve_window_label_for_repo(&repo_id);
     let seq = Arc::new(AtomicU64::new(0));
     Arc::new(move |raw_line: &str| {
         let sanitized = ipc::sanitize_diagnostic(raw_line);
@@ -3432,6 +4400,7 @@ fn build_commit_hook_sink(
             seq: next_seq,
             line: sanitized.clone(),
             stream: None,
+            window_label: target_window.clone(),
         };
         CommitHookListenerHub::shared().notify(event);
         if let Some(sink) = extra_sink.as_ref() {
@@ -3462,9 +4431,15 @@ pub fn install_repo_version_bridge(app: tauri::AppHandle) -> u64 {
     new_id
 }
 
-/// 将共享提交 Hook 实时脱敏输出流挂载到 Tauri `AppHandle`（幂等替换旧监听，避免重复发射）
+/// 将共享提交 Hook 实时脱敏输出流挂载到 Tauri `AppHandle`（幂等替换旧监听，优先通过 `app.emit_to` 按目标窗口定向投递）
 pub fn install_commit_hook_bridge(app: tauri::AppHandle) -> u64 {
     let new_id = register_commit_hook_listener(move |event| {
+        let targets = collect_sorted_action_targets(&app);
+        let target_label = resolve_commit_hook_target_window(
+            event.window_label.as_deref(),
+            &event.repo_id,
+            &targets,
+        );
         let envelope = ipc::IpcEventEnvelope {
             event_name: REPO_COMMIT_HOOK_OUTPUT_EVENT.to_string(),
             repo_id: Some(event.repo_id.clone()),
@@ -3472,6 +4447,12 @@ pub fn install_commit_hook_bridge(app: tauri::AppHandle) -> u64 {
             seq: event.seq,
             payload: event,
         };
+        if target_label.as_deref().is_some_and(|label| {
+            app.emit_to(label, REPO_COMMIT_HOOK_OUTPUT_EVENT, envelope.clone())
+                .is_ok()
+        }) {
+            return;
+        }
         let _ = app.emit(REPO_COMMIT_HOOK_OUTPUT_EVENT, envelope);
     });
     let prev_id = TAURI_COMMIT_HOOK_BRIDGE_LISTENER_ID.swap(new_id, Ordering::SeqCst);
@@ -3525,7 +4506,7 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
             if !is_dispatchable_native_menu_action(action_id) {
                 return;
             }
-            if let Err(err) = emit_action_dispatch_event_with_app(app, action_id, None) {
+            if let Err(err) = dispatch_native_menu_action_with_app(app, action_id) {
                 eprintln!(
                     "[turret:menu] 原生菜单动作 '{}' 投递失败: {}",
                     action_id, err.message
@@ -3534,14 +4515,21 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Focused(true) => {
+                if let Some(ctx) = get_window_menu_context(window.label()) {
+                    apply_window_menu_state_to_app(window.app_handle(), window.label(), &ctx);
+                }
                 tauri::async_runtime::spawn(async {
                     let _ = crate::watcher::RepoWatcherRegistry::shared()
                         .on_window_focus_all()
                         .await;
                 });
             }
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+            tauri::WindowEvent::CloseRequested { .. } => {
                 let _ = cancel_ai_generations_for_window(window.label());
+            }
+            tauri::WindowEvent::Destroyed => {
+                let _ = cancel_ai_generations_for_window(window.label());
+                clear_window_menu_context(Some(window.label()));
             }
             _ => {}
         })
@@ -3713,8 +4701,8 @@ pub async fn dispatch_ipc_smoke(
         }
         "action_dispatch" => {
             let args: ActionDispatchArgs = parse_args(payload)?;
-            commands::action_dispatch(args.action_id, args.repo_id).await?;
-            Ok(serde_json::Value::Null)
+            let result = commands::action_dispatch(args.action_id, args.repo_id).await?;
+            Ok(result.unwrap_or(serde_json::Value::Null))
         }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
@@ -5252,5 +6240,1217 @@ mod tests {
             .expect_err("unknown operation.exit verb must return InvalidInput");
             assert_eq!(bad_exit_err.code, ipc::AppErrorCode::InvalidInput);
         });
+    }
+
+    fn shared_ai_config_unit_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[test]
+    fn ai_secret_routes_and_config_version_sync_enforce_security_and_monotonicity() {
+        use crate::ai::keychain::{
+            KeychainBackend, KeychainBackendError, KeychainManager, SecretString,
+            DEFAULT_SECRET_CACHE_TTL, KEYCHAIN_SERVICE,
+        };
+
+        struct MockSecretBackend {
+            entries: StdMutex<HashMap<(String, String), SecretString>>,
+            get_calls: AtomicU64,
+        }
+
+        impl MockSecretBackend {
+            fn new() -> Self {
+                Self {
+                    entries: StdMutex::new(HashMap::new()),
+                    get_calls: AtomicU64::new(0),
+                }
+            }
+        }
+
+        impl KeychainBackend for MockSecretBackend {
+            fn set_secret(
+                &self,
+                service: &str,
+                account: &str,
+                secret: &SecretString,
+            ) -> Result<(), KeychainBackendError> {
+                lock_mutex(&self.entries)
+                    .insert((service.to_string(), account.to_string()), secret.clone());
+                Ok(())
+            }
+
+            fn get_secret(
+                &self,
+                service: &str,
+                account: &str,
+            ) -> Result<SecretString, KeychainBackendError> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                lock_mutex(&self.entries)
+                    .get(&(service.to_string(), account.to_string()))
+                    .cloned()
+                    .ok_or(KeychainBackendError::NotFound)
+            }
+
+            fn delete_secret(
+                &self,
+                service: &str,
+                account: &str,
+            ) -> Result<(), KeychainBackendError> {
+                lock_mutex(&self.entries)
+                    .remove(&(service.to_string(), account.to_string()))
+                    .map(|_| ())
+                    .ok_or(KeychainBackendError::NotFound)
+            }
+        }
+
+        struct AiConfigCleanupGuard;
+        impl Drop for AiConfigCleanupGuard {
+            fn drop(&mut self) {
+                clear_ai_runtime_config();
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let _cfg_lock = shared_ai_config_unit_test_lock().lock().await;
+            clear_ai_runtime_config();
+            let _cleanup = AiConfigCleanupGuard;
+
+            let base_ver = get_confirmed_ai_config_version();
+            let v1 = base_ver + 1;
+            let v2 = base_ver + 2;
+            let v3 = base_ver + 3;
+            let v4 = base_ver + 4;
+            let v5 = base_ver + 5;
+
+            let backend = Arc::new(MockSecretBackend::new());
+            let keychain = KeychainManager::with_backend(
+                Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+                DEFAULT_SECRET_CACHE_TTL,
+            );
+            assert_eq!(
+                backend.get_calls.load(Ordering::SeqCst),
+                0,
+                "constructing KeychainManager must remain zero-read"
+            );
+
+            // 1. P0-07 / P0-08：ai.secret.status 未命中内存缓存时探测底层，未配置返回 AuthFailed + reason=keychain_missing + confirmedConfigVersion
+            let missing_err = handle_ai_secret_status_with_keychain(&keychain)
+                .expect_err("unconfigured keychain must return AuthFailed");
+            assert_eq!(missing_err.code, ipc::AppErrorCode::AuthFailed);
+            assert_eq!(
+                missing_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("keychain_missing")
+            );
+            assert_eq!(
+                missing_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("category"))
+                    .and_then(serde_json::Value::as_str),
+                Some("NotFound")
+            );
+            assert_eq!(
+                missing_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("confirmedConfigVersion"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(base_ver)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
+
+            // 2. ai.secret.set 拒绝空密钥、控制字符与坏 JSON，且错误消息零明文泄露
+            assert_eq!(
+                handle_ai_secret_set_with_keychain(r#"{"apiKey":"   "}"#, &keychain)
+                    .expect_err("blank key must fail")
+                    .code,
+                ipc::AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                handle_ai_secret_set_with_keychain("{\"apiKey\":\"sk-bad\\nctrl\"}", &keychain)
+                    .expect_err("control char key must fail")
+                    .code,
+                ipc::AppErrorCode::InvalidInput
+            );
+            let leaked_probe = "sk-never-echo-malformed-998877";
+            let malformed_err = handle_ai_secret_set_with_keychain(
+                &format!("{{\"apiKey\": {leaked_probe}}}"),
+                &keychain,
+            )
+            .expect_err("malformed json must fail");
+            assert_eq!(malformed_err.code, ipc::AppErrorCode::InvalidInput);
+            assert!(!malformed_err.message.contains(leaked_probe));
+
+            // 3. ai.secret.set 忽略调用方传入的自定义 account/service，强制写入固定 KEYCHAIN_SERVICE + "default"
+            handle_ai_secret_set_with_keychain(
+                r#"{"apiKey":"sk-valid-secret-123456","account":"attacker","service":"evil.svc"}"#,
+                &keychain,
+            )
+            .expect("valid ai.secret.set must succeed");
+            {
+                let entries = lock_mutex(&backend.entries);
+                assert!(
+                    entries.contains_key(&(KEYCHAIN_SERVICE.to_string(), "default".to_string()))
+                );
+                assert!(
+                    !entries.contains_key(&(KEYCHAIN_SERVICE.to_string(), "attacker".to_string()))
+                );
+                assert!(!entries.contains_key(&("evil.svc".to_string(), "attacker".to_string())));
+            }
+            let status_ok = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("configured keychain must return Ok");
+            assert_eq!(status_ok["configured"], serde_json::json!(true));
+            assert_eq!(
+                status_ok["confirmedConfigVersion"],
+                serde_json::json!(base_ver)
+            );
+            assert_eq!(
+                status_ok["details"]["confirmedConfigVersion"],
+                serde_json::json!(base_ver)
+            );
+            assert_eq!(
+                backend.get_calls.load(Ordering::SeqCst),
+                1,
+                "cached configured check must not re-read backend"
+            );
+
+            // P0-08：模拟应用重启新建 KeychainManager，首次 status 探测底层恢复凭据并回填缓存，后续查询零额外读取
+            let restarted_keychain = KeychainManager::with_backend(
+                Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+                DEFAULT_SECRET_CACHE_TTL,
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
+            let restarted_status = handle_ai_secret_status_with_keychain(&restarted_keychain)
+                .expect("restarted instance must recover persisted credentials");
+            assert_eq!(restarted_status["configured"], serde_json::json!(true));
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 2);
+            let _ = handle_ai_secret_status_with_keychain(&restarted_keychain)
+                .expect("second check on restarted instance hits cache");
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 2);
+
+            // 4. ai.secret.clear 幂等清除凭据
+            handle_ai_secret_clear_with_keychain(&keychain).expect("first clear must succeed");
+            handle_ai_secret_clear_with_keychain(&keychain)
+                .expect("second clear must be idempotent");
+            assert_eq!(
+                handle_ai_secret_status_with_keychain(&keychain)
+                    .expect_err("status after clear must fail")
+                    .code,
+                ipc::AppErrorCode::AuthFailed
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 3);
+
+            // 5. ai.config.sync 强制固定安全策略、忽略 apiKeyConfigured 伪造并校验单调 configVersion
+            let sync_v2 = serde_json::json!({
+                "configVersion": v2,
+                "baseUrl": "https://api.example.com/v1",
+                "model": "gpt-4o-mini",
+                "keychainAccount": "bypass-acct",
+                "allowInsecureRemoteHttp": true,
+                "apiKeyConfigured": true,
+                "charBudget": 8000,
+                "includeRecentTitles": true,
+                "recentTitleLimit": 5
+            });
+            commands::action_dispatch(format!("ai.config.sync:{sync_v2}"), None)
+                .await
+                .expect("ai.config.sync v2 must succeed");
+            assert_eq!(get_confirmed_ai_config_version(), v2);
+
+            let stored_cfg =
+                get_configured_ai_runtime_config().expect("active runtime config must exist");
+            assert_eq!(stored_cfg.client_config.keychain_account, "default");
+            assert!(!stored_cfg.client_config.allow_insecure_remote_http);
+
+            // 未配置密钥时 ai.secret.status 的错误 details 亦携带最新 confirmedConfigVersion == v2
+            let status_missing_v2 = handle_ai_secret_status_with_keychain(&keychain)
+                .expect_err("still missing key at v2");
+            assert_eq!(
+                status_missing_v2
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("confirmedConfigVersion"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(v2)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 4);
+
+            // 即使前端伪造 apiKeyConfigured=true，缺少真实钥匙串凭据仍必拒绝生成
+            let cred_err = resolve_production_ai_runtime_config(&keychain, Some("op-cfg-1"))
+                .expect_err("must check real keychain state rather than apiKeyConfigured");
+            assert_eq!(cred_err.code, ipc::AppErrorCode::AuthFailed);
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
+
+            // 写入真实钥匙串凭据后解析成功，且 ai.secret.status 成功载荷携带 confirmedConfigVersion == v2
+            handle_ai_secret_set_with_keychain(r#"{"apiKey":"sk-real-key-99999"}"#, &keychain)
+                .expect("set real key");
+            let resolved = resolve_production_ai_runtime_config(&keychain, Some("op-cfg-2"))
+                .expect("resolve with configured keychain must succeed");
+            assert_eq!(resolved.client_config.model, "gpt-4o-mini");
+            assert_eq!(resolved.client_config.keychain_account, "default");
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
+            let status_ok_v2 = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("status ok with confirmedConfigVersion");
+            assert_eq!(
+                status_ok_v2["details"]["confirmedConfigVersion"],
+                serde_json::json!(v2)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
+
+            // P0-07：一旦确认版本 > 0，缺少 configVersion、null、0 与 <= v2 一律返回 StaleState 且不覆盖当前配置
+            let missing_ver_payload = serde_json::json!({
+                "baseUrl": "https://missing.example.com/v1",
+                "model": "missing-ver-model"
+            });
+            let missing_ver_err =
+                commands::action_dispatch(format!("ai.config.sync:{missing_ver_payload}"), None)
+                    .await
+                    .expect_err(
+                        "omitted configVersion after confirmed version must return StaleState",
+                    );
+            assert_eq!(missing_ver_err.code, ipc::AppErrorCode::StaleState);
+            assert_eq!(
+                missing_ver_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("confirmedConfigVersion"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(v2)
+            );
+
+            let null_ver_payload = serde_json::json!({
+                "configVersion": serde_json::Value::Null,
+                "baseUrl": "https://null.example.com/v1",
+                "model": "null-ver-model"
+            });
+            let null_ver_err =
+                commands::action_dispatch(format!("ai.config.sync:{null_ver_payload}"), None)
+                    .await
+                    .expect_err(
+                        "null configVersion after confirmed version must return StaleState",
+                    );
+            assert_eq!(null_ver_err.code, ipc::AppErrorCode::StaleState);
+
+            for stale_ver in [0_u64, v1, v2] {
+                let stale_payload = serde_json::json!({
+                    "configVersion": stale_ver,
+                    "baseUrl": "https://old.example.com/v1",
+                    "model": "old-model"
+                });
+                let stale_err =
+                    commands::action_dispatch(format!("ai.config.sync:{stale_payload}"), None)
+                        .await
+                        .expect_err("stale configVersion must return StaleState");
+                assert_eq!(stale_err.code, ipc::AppErrorCode::StaleState);
+                assert_eq!(
+                    stale_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("stale_config_version")
+                );
+                assert_eq!(
+                    stale_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("latestConfigVersion"))
+                        .and_then(serde_json::Value::as_u64),
+                    Some(v2)
+                );
+                assert_eq!(
+                    stale_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("confirmedConfigVersion"))
+                        .and_then(serde_json::Value::as_u64),
+                    Some(v2)
+                );
+            }
+            assert_eq!(
+                get_configured_ai_runtime_config()
+                    .expect("v2 must remain active")
+                    .client_config
+                    .model,
+                "gpt-4o-mini"
+            );
+
+            // 较新 configVersion=v3 校验失败（远程明文 HTTP 即使带 allowInsecureRemoteHttp:true 也必拒），立即失效旧配置！
+            let invalid_v3 = serde_json::json!({
+                "configVersion": v3,
+                "baseUrl": "http://remote.insecure.example/v1",
+                "model": "gpt-4o-mini",
+                "allowInsecureRemoteHttp": true
+            });
+            let v3_err = commands::action_dispatch(format!("ai.config.sync:{invalid_v3}"), None)
+                .await
+                .expect_err("insecure remote HTTP must fail validation");
+            assert_eq!(v3_err.code, ipc::AppErrorCode::InvalidInput);
+            assert!(!is_ai_runtime_configured());
+            assert_eq!(get_confirmed_ai_config_version(), v3);
+            assert_eq!(
+                resolve_production_ai_runtime_config(&keychain, Some("op-cfg-3"))
+                    .expect_err("invalidated config must block generation")
+                    .code,
+                ipc::AppErrorCode::InvalidInput
+            );
+
+            // 晚到的 v2 不能复活已失效配置
+            let late_v2_err = commands::action_dispatch(format!("ai.config.sync:{sync_v2}"), None)
+                .await
+                .expect_err("late v2 after failed v3 must return StaleState");
+            assert_eq!(late_v2_err.code, ipc::AppErrorCode::StaleState);
+            assert!(!is_ai_runtime_configured());
+
+            // 新版本 v4 恢复有效配置
+            let valid_v4 = serde_json::json!({
+                "configVersion": v4,
+                "baseUrl": "https://api.example.com/v1",
+                "model": "gpt-4.1-mini"
+            });
+            commands::action_dispatch(format!("ai.config.sync:{valid_v4}"), None)
+                .await
+                .expect("valid v4 must restore config");
+            assert_eq!(get_confirmed_ai_config_version(), v4);
+            assert_eq!(
+                get_configured_ai_runtime_config()
+                    .expect("v4 active")
+                    .client_config
+                    .model,
+                "gpt-4.1-mini"
+            );
+
+            // P0-07：ai.config.clear 清除配置但必须保留单调水位 v4，阻止旧版本与缺省版本复活
+            commands::action_dispatch("ai.config.clear".to_string(), None)
+                .await
+                .expect("ai.config.clear must succeed");
+            assert!(!is_ai_runtime_configured());
+            assert_eq!(get_confirmed_ai_config_version(), v4);
+            let status_after_clear = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("status after config clear still returns watermark");
+            assert_eq!(
+                status_after_clear["details"]["confirmedConfigVersion"],
+                serde_json::json!(v4)
+            );
+            for blocked in [&sync_v2, &valid_v4, &missing_ver_payload, &null_ver_payload] {
+                let err = commands::action_dispatch(format!("ai.config.sync:{blocked}"), None)
+                    .await
+                    .expect_err("old/unversioned sync must not resurrect config after clear");
+                assert_eq!(err.code, ipc::AppErrorCode::StaleState);
+                assert!(!is_ai_runtime_configured());
+            }
+
+            // 仅严格递增版本 v5 才允许重新生效
+            let valid_v5 = serde_json::json!({
+                "configVersion": v5,
+                "baseUrl": "https://api.example.com/v1",
+                "model": "gpt-4.1"
+            });
+            commands::action_dispatch(format!("ai.config.sync:{valid_v5}"), None)
+                .await
+                .expect("strictly newer v5 after clear must succeed");
+            assert_eq!(get_confirmed_ai_config_version(), v5);
+            assert_eq!(
+                get_configured_ai_runtime_config()
+                    .expect("v5 active")
+                    .client_config
+                    .model,
+                "gpt-4.1"
+            );
+        });
+    }
+
+    #[test]
+    fn ai_production_entry_binds_window_label_for_scoped_window_cancellation() {
+        use crate::ai::keychain::{
+            KeychainBackend, KeychainBackendError, KeychainManager, SecretString,
+            DEFAULT_SECRET_CACHE_TTL,
+        };
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct LocalMemBackend {
+            entries: StdMutex<HashMap<(String, String), SecretString>>,
+        }
+        impl KeychainBackend for LocalMemBackend {
+            fn set_secret(
+                &self,
+                service: &str,
+                account: &str,
+                secret: &SecretString,
+            ) -> Result<(), KeychainBackendError> {
+                lock_mutex(&self.entries)
+                    .insert((service.to_string(), account.to_string()), secret.clone());
+                Ok(())
+            }
+            fn get_secret(
+                &self,
+                service: &str,
+                account: &str,
+            ) -> Result<SecretString, KeychainBackendError> {
+                lock_mutex(&self.entries)
+                    .get(&(service.to_string(), account.to_string()))
+                    .cloned()
+                    .ok_or(KeychainBackendError::NotFound)
+            }
+            fn delete_secret(
+                &self,
+                service: &str,
+                account: &str,
+            ) -> Result<(), KeychainBackendError> {
+                lock_mutex(&self.entries)
+                    .remove(&(service.to_string(), account.to_string()))
+                    .map(|_| ())
+                    .ok_or(KeychainBackendError::NotFound)
+            }
+        }
+
+        struct AiConfigCleanupGuard;
+        impl Drop for AiConfigCleanupGuard {
+            fn drop(&mut self) {
+                clear_ai_runtime_config();
+            }
+        }
+
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-p1-06-window-label")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(&repo_dir, &["config", "user.name", "Turret Test"]);
+        run_test_git(&repo_dir, &["config", "user.email", "test@turret.local"]);
+        fs::write(repo_dir.join("README.md"), "init\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+        fs::write(repo_dir.join("feature.rs"), "pub fn p1_06() {}\n").expect("write feature.rs");
+        run_test_git(&repo_dir, &["add", "feature.rs"]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local mock SSE listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                let chunk = serde_json::json!({
+                    "id": "chatcmpl-p1-06",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "feat(window): scoped cancel " },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {chunk}\n\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime");
+
+        rt.block_on(async {
+            let _cfg_lock = shared_ai_config_unit_test_lock().lock().await;
+            clear_ai_runtime_config();
+            let _cleanup = AiConfigCleanupGuard;
+
+            let snap = commands::repo_open(repo_dir.to_string_lossy().into_owned())
+                .await
+                .expect("open repo for P1-06");
+
+            let next_ver = get_confirmed_ai_config_version() + 1;
+            let sync_payload = serde_json::json!({
+                "configVersion": next_ver,
+                "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+                "model": "local-window-model"
+            });
+            commands::action_dispatch(format!("ai.config.sync:{sync_payload}"), None)
+                .await
+                .expect("sync local AI runtime config");
+
+            let backend = Arc::new(LocalMemBackend {
+                entries: StdMutex::new(HashMap::new()),
+            });
+            let keychain = KeychainManager::with_backend(
+                backend as Arc<dyn KeychainBackend>,
+                DEFAULT_SECRET_CACHE_TTL,
+            );
+            keychain
+                .set_api_key("default", SecretString::new("sk-p1-06-window-key"))
+                .expect("seed local keychain");
+
+            let saw_delta = Arc::new(AtomicBool::new(false));
+            let saw_delta_cb = Arc::clone(&saw_delta);
+            let req = ipc::AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "req-p1-06-win-scoped".to_string(),
+                operation_id: "op-p1-06-win-scoped".to_string(),
+                index_version: snap.index_version,
+                commit_mode: ipc::AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+            };
+
+            let gen_task = tokio::spawn(async move {
+                commands::ai_generate_commit_message_production_with_keychain_and_window(
+                    req,
+                    &keychain,
+                    Some("  win-ai-p1-06  ".to_string()),
+                    move |frame| {
+                        if matches!(frame, ipc::IpcStreamFrame::Delta { .. }) {
+                            saw_delta_cb.store(true, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !saw_delta.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for AI Delta in P1-06 window-label test"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // 取消无关窗口绝不误杀 win-ai-p1-06 的在途请求
+            assert_eq!(cancel_ai_generations_for_window("unrelated-window"), 0);
+            // 取消绑定的来源窗口标签立即精准中止该窗口的在途 AI 请求
+            assert_eq!(cancel_ai_generations_for_window("win-ai-p1-06"), 1);
+
+            let err = gen_task
+                .await
+                .expect("join P1-06 generation task")
+                .expect_err("window-scoped cancellation must cancel in-flight AI request");
+            assert_eq!(err.code, ipc::AppErrorCode::Cancelled);
+
+            assert!(commands::repo_close(snap.repo_id)
+                .await
+                .expect("close repo after P1-06"));
+        });
+
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn ai_cancel_generation_requires_active_session_and_confirms_underlying_cancel() {
+        let empty_err = commands::ai_cancel_generation("   ".to_string())
+            .expect_err("blank request_id must fail");
+        assert_eq!(empty_err.code, ipc::AppErrorCode::InvalidInput);
+
+        // 不存在的 request_id 必须明确返回 StaleState + ai_request_not_found，绝不静默 Ok(())
+        let missing_id = "req-10e-p0-06-missing-99";
+        let missing_err = commands::ai_cancel_generation(missing_id.to_string())
+            .expect_err("missing request_id must not silently succeed");
+        assert_eq!(missing_err.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_request_not_found")
+        );
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("requestId"))
+                .and_then(serde_json::Value::as_str),
+            Some(missing_id)
+        );
+
+        // 活跃会话命中后确认取消底层句柄与上下文令牌
+        let active_id = "req-10e-p0-06-active-01";
+        let (cancel_handle, context_cancel) =
+            register_ai_session_or_consume_pre_cancel(active_id, "repo-cancel-test", None)
+                .expect("register active session")
+                .expect("session must be active");
+        commands::ai_cancel_generation(active_id.to_string())
+            .expect("cancelling active session must succeed");
+        assert!(cancel_handle.is_cancelled());
+        assert!(context_cancel.is_cancelled());
+
+        // 结束会话后再次调用 ai_cancel_generation 必须返回 ai_request_not_found
+        finish_ai_session(active_id);
+        let finished_err = commands::ai_cancel_generation(active_id.to_string())
+            .expect_err("cancelling already-finished session must fail explicitly");
+        assert_eq!(finished_err.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            finished_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_request_not_found")
+        );
+    }
+
+    #[test]
+    fn layout_optimistic_concurrency_enforces_writer_id_epoch_and_sequence() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-layout-writer-epoch")
+            .expect("create temp dir");
+        let app_data_dir = tmp.path().join("app-data");
+
+        // 1. 非法 writerId / writeEpoch == 0 必须拒绝 InvalidInput
+        let mut blank_writer = ipc::LayoutSnapshot::default_main();
+        blank_writer.repo_id = Some("repo-conc".to_string());
+        blank_writer.writer_id = Some("   ".to_string());
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, blank_writer)
+                .expect_err("blank writerId must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut zero_epoch = ipc::LayoutSnapshot::default_main();
+        zero_epoch.repo_id = Some("repo-conc".to_string());
+        zero_epoch.writer_id = Some("win-a".to_string());
+        zero_epoch.write_epoch = Some(0);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, zero_epoch)
+                .expect_err("writeEpoch == 0 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        // 2. 窗口 A 连续写入 (epoch=1, seq=1 -> seq=2) 并验证加载回填
+        let mut win_a_1 = ipc::LayoutSnapshot::default_main();
+        win_a_1.repo_id = Some("repo-conc".to_string());
+        win_a_1.width = 1280;
+        win_a_1.writer_id = Some("win-a".to_string());
+        win_a_1.write_epoch = Some(1);
+        win_a_1.write_sequence = Some(1);
+        layout_save_in_dir(&app_data_dir, win_a_1).expect("win-a seq=1 must succeed");
+
+        let mut win_a_2 = ipc::LayoutSnapshot::default_main();
+        win_a_2.repo_id = Some("repo-conc".to_string());
+        win_a_2.width = 1360;
+        win_a_2.writer_id = Some("win-a".to_string());
+        win_a_2.write_epoch = Some(1);
+        win_a_2.write_sequence = Some(2);
+        layout_save_in_dir(&app_data_dir, win_a_2).expect("win-a seq=2 must succeed");
+
+        let loaded_a = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-conc".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load win-a layout");
+        assert_eq!(loaded_a.width, 1360);
+        assert_eq!(loaded_a.writer_id.as_deref(), Some("win-a"));
+        assert_eq!(loaded_a.write_epoch, Some(1));
+        assert_eq!(loaded_a.write_sequence, Some(2));
+
+        // 3. 窗口 B 尝试同代次覆盖（epoch=1, seq=3）或更高代次旧序号（epoch=2, seq=2）或无 writerId 覆盖，一律返回 stale_layout_writer
+        let mut win_b_same_epoch = ipc::LayoutSnapshot::default_main();
+        win_b_same_epoch.repo_id = Some("repo-conc".to_string());
+        win_b_same_epoch.width = 1500;
+        win_b_same_epoch.writer_id = Some("win-b".to_string());
+        win_b_same_epoch.write_epoch = Some(1);
+        win_b_same_epoch.write_sequence = Some(3);
+        let err_same_ep = layout_save_in_dir(&app_data_dir, win_b_same_epoch)
+            .expect_err("different writer with same epoch must be rejected");
+        assert_eq!(err_same_ep.code, ipc::AppErrorCode::StaleState);
+        let d = err_same_ep.details.as_ref().expect("stale details");
+        assert_eq!(d["reason"], serde_json::json!("stale_layout_writer"));
+        assert_eq!(d["existingWriterId"], serde_json::json!("win-a"));
+        assert_eq!(d["incomingWriterId"], serde_json::json!("win-b"));
+        assert_eq!(d["existingWriteEpoch"], serde_json::json!(1));
+        assert_eq!(d["incomingWriteEpoch"], serde_json::json!(1));
+        assert_eq!(d["existingWriteSequence"], serde_json::json!(2));
+        assert_eq!(d["incomingWriteSequence"], serde_json::json!(3));
+
+        let mut win_b_low_seq = ipc::LayoutSnapshot::default_main();
+        win_b_low_seq.repo_id = Some("repo-conc".to_string());
+        win_b_low_seq.writer_id = Some("win-b".to_string());
+        win_b_low_seq.write_epoch = Some(2);
+        win_b_low_seq.write_sequence = Some(2);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, win_b_low_seq)
+                .expect_err("different writer with stale sequence must fail")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        let mut no_writer = ipc::LayoutSnapshot::default_main();
+        no_writer.repo_id = Some("repo-conc".to_string());
+        no_writer.write_sequence = Some(9);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, no_writer)
+                .expect_err("unidentified writer must not overwrite tracked writer")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        // P1-07：在已有完整 (writerId, writeEpoch, writeSequence) 记录时，缺少 writerId 或 writeEpoch 的不完整写入（即使序号/代次更高）必须返回 StaleState
+        let mut no_writer_high_epoch = ipc::LayoutSnapshot::default_main();
+        no_writer_high_epoch.repo_id = Some("repo-conc".to_string());
+        no_writer_high_epoch.width = 1700;
+        no_writer_high_epoch.writer_id = None;
+        no_writer_high_epoch.write_epoch = Some(2);
+        no_writer_high_epoch.write_sequence = Some(3);
+        let err_no_writer_high = layout_save_in_dir(&app_data_dir, no_writer_high_epoch)
+            .expect_err("missing writerId with higher epoch/seq must return StaleState");
+        assert_eq!(err_no_writer_high.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            err_no_writer_high
+                .details
+                .as_ref()
+                .and_then(|val| val.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("stale_layout_writer")
+        );
+
+        let mut same_writer_no_epoch = ipc::LayoutSnapshot::default_main();
+        same_writer_no_epoch.repo_id = Some("repo-conc".to_string());
+        same_writer_no_epoch.width = 1710;
+        same_writer_no_epoch.writer_id = Some("win-a".to_string());
+        same_writer_no_epoch.write_epoch = None;
+        same_writer_no_epoch.write_sequence = Some(3);
+        let err_same_no_epoch = layout_save_in_dir(&app_data_dir, same_writer_no_epoch)
+            .expect_err("same writer missing writeEpoch must return StaleState");
+        assert_eq!(err_same_no_epoch.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            err_same_no_epoch
+                .details
+                .as_ref()
+                .and_then(|val| val.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("stale_layout_writer")
+        );
+
+        let mut other_writer_no_epoch = ipc::LayoutSnapshot::default_main();
+        other_writer_no_epoch.repo_id = Some("repo-conc".to_string());
+        other_writer_no_epoch.width = 1720;
+        other_writer_no_epoch.writer_id = Some("win-b".to_string());
+        other_writer_no_epoch.write_epoch = None;
+        other_writer_no_epoch.write_sequence = Some(3);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, other_writer_no_epoch)
+                .expect_err("other writer missing writeEpoch must return StaleState")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        let mut same_writer_no_seq = ipc::LayoutSnapshot::default_main();
+        same_writer_no_seq.repo_id = Some("repo-conc".to_string());
+        same_writer_no_seq.width = 1730;
+        same_writer_no_seq.writer_id = Some("win-a".to_string());
+        same_writer_no_seq.write_epoch = Some(1);
+        same_writer_no_seq.write_sequence = None;
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, same_writer_no_seq)
+                .expect_err("same writer missing writeSequence must return StaleState")
+                .code,
+            ipc::AppErrorCode::StaleState
+        );
+
+        let untouched_a = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-conc".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("incomplete writes must leave existing record untouched");
+        assert_eq!(untouched_a.width, 1360);
+        assert_eq!(untouched_a.writer_id.as_deref(), Some("win-a"));
+        assert_eq!(untouched_a.write_epoch, Some(1));
+        assert_eq!(untouched_a.write_sequence, Some(2));
+
+        // 4. 窗口 B 同时递增代次与序号 (epoch=2, seq=3) 成功接管；随后旧窗口 A 延迟写入被拒绝
+        let mut win_b_takeover = ipc::LayoutSnapshot::default_main();
+        win_b_takeover.repo_id = Some("repo-conc".to_string());
+        win_b_takeover.width = 1600;
+        win_b_takeover.writer_id = Some("win-b".to_string());
+        win_b_takeover.write_epoch = Some(2);
+        win_b_takeover.write_sequence = Some(3);
+        layout_save_in_dir(&app_data_dir, win_b_takeover)
+            .expect("win-b takeover with higher epoch & seq must succeed");
+
+        let mut stale_win_a = ipc::LayoutSnapshot::default_main();
+        stale_win_a.repo_id = Some("repo-conc".to_string());
+        stale_win_a.width = 1111;
+        stale_win_a.writer_id = Some("win-a".to_string());
+        stale_win_a.write_epoch = Some(1);
+        stale_win_a.write_sequence = Some(4);
+        let err_old_a = layout_save_in_dir(&app_data_dir, stale_win_a)
+            .expect_err("old window A must be rejected after B takeover");
+        assert_eq!(err_old_a.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            err_old_a
+                .details
+                .as_ref()
+                .and_then(|val| val.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("stale_layout_writer")
+        );
+
+        let loaded_b = layout_load_in_dir(
+            &app_data_dir,
+            Some("repo-conc".to_string()),
+            ipc::WindowKind::Main,
+        )
+        .expect("load taken-over layout");
+        assert_eq!(loaded_b.width, 1600);
+        assert_eq!(loaded_b.writer_id.as_deref(), Some("win-b"));
+        assert_eq!(loaded_b.write_epoch, Some(2));
+        assert_eq!(loaded_b.write_sequence, Some(3));
+    }
+
+    #[test]
+    fn menu_sync_updates_window_context_enriches_envelope_blocks_disabled_and_targets_hook_window()
+    {
+        struct MenuContextCleanupGuard(&'static [&'static str]);
+        impl Drop for MenuContextCleanupGuard {
+            fn drop(&mut self) {
+                for label in self.0 {
+                    clear_window_menu_context(Some(label));
+                }
+            }
+        }
+        let _cleanup = MenuContextCleanupGuard(&["menu-sync-win-a", "menu-sync-win-b"]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let sync_a = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-menu-alpha",
+                "selectionEpoch": 7,
+                "items": [
+                    { "id": "working_copy.stage_all", "enabled": true },
+                    { "id": "working_copy.unstage_all", "enabled": false },
+                    { "id": "view.ignore_whitespace", "enabled": true, "checked": true }
+                ]
+            });
+            commands::action_dispatch(
+                format!("menu.sync:{sync_a}"),
+                Some("repo-menu-alpha".to_string()),
+            )
+            .await
+            .expect("menu.sync for win-a must succeed");
+
+            let sync_b = serde_json::json!({
+                "windowLabel": "menu-sync-win-b",
+                "repoId": "repo-menu-beta",
+                "selectionEpoch": 3,
+                "items": [
+                    { "id": "working_copy.stage_all", "enabled": false }
+                ]
+            });
+            commands::action_dispatch(
+                format!("menu.sync:{sync_b}"),
+                Some("repo-menu-beta".to_string()),
+            )
+            .await
+            .expect("menu.sync for win-b must succeed");
+        });
+
+        let ctx_a = get_window_menu_context("menu-sync-win-a").expect("ctx_a cached");
+        assert_eq!(ctx_a.repo_id.as_deref(), Some("repo-menu-alpha"));
+        assert_eq!(ctx_a.selection_epoch, Some(7));
+        assert_eq!(
+            ctx_a.items.get("view.ignore_whitespace"),
+            Some(&MenuItemSyncState {
+                enabled: true,
+                checked: Some(true),
+            })
+        );
+
+        let windows = [
+            ActionTargetWindow {
+                label: "menu-sync-win-a".to_string(),
+                focused: true,
+            },
+            ActionTargetWindow {
+                label: "menu-sync-win-b".to_string(),
+                focused: false,
+            },
+        ];
+
+        // 1. 启用的原生菜单项定向投递至聚焦窗口并自动附带 windowLabel / repoId / selectionEpoch
+        let mut emitted = Vec::new();
+        let delivery = dispatch_native_menu_action_to_targets(
+            "working_copy.stage_all",
+            None,
+            &windows,
+            |label, env| {
+                emitted.push((label.to_string(), env.clone()));
+                Ok(())
+            },
+        )
+        .expect("enabled menu action dispatch must succeed")
+        .expect("enabled menu action must produce delivery");
+        assert_eq!(
+            delivery.target_window_label.as_deref(),
+            Some("menu-sync-win-a")
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0, "menu-sync-win-a");
+        assert_eq!(
+            delivery.envelope.payload.window_label.as_deref(),
+            Some("menu-sync-win-a")
+        );
+        assert_eq!(
+            delivery.envelope.payload.repo_id.as_deref(),
+            Some("repo-menu-alpha")
+        );
+        assert_eq!(delivery.envelope.payload.selection_epoch, Some(7));
+
+        // 2. 在目标窗口缓存中明确 enabled == false 的动作必须直接忽略不派发
+        let mut disabled_emitted = Vec::new();
+        let suppressed = dispatch_native_menu_action_to_targets(
+            "working_copy.unstage_all",
+            None,
+            &windows,
+            |label, env| {
+                disabled_emitted.push((label.to_string(), env.clone()));
+                Ok(())
+            },
+        )
+        .expect("disabled menu action must not error");
+        assert!(suppressed.is_none());
+        assert!(disabled_emitted.is_empty());
+
+        // 2.5 P0-11：双无焦点非主窗口时原生菜单必须跳过派发（零广播），绝不向多窗口兜底广播
+        let unfocused_non_main = [
+            ActionTargetWindow {
+                label: "menu-sync-win-a".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "menu-sync-win-b".to_string(),
+                focused: false,
+            },
+        ];
+        let mut broadcast_emitted = Vec::new();
+        for action_id in ["working_copy.stage_all", "app.about"] {
+            let skipped = dispatch_native_menu_action_to_targets(
+                action_id,
+                None,
+                &unfocused_non_main,
+                |label, env| {
+                    broadcast_emitted.push((label.to_string(), env.clone()));
+                    Ok(())
+                },
+            )
+            .expect("unfocused non-main native menu dispatch must cleanly skip");
+            assert!(
+                skipped.is_none(),
+                "native menu action '{action_id}' must skip instead of broadcasting"
+            );
+        }
+        assert!(
+            broadcast_emitted.is_empty(),
+            "native menu dispatch must emit zero events when neither focused nor main exists"
+        );
+
+        // 无焦点但存在 main 窗口时仅定向投递至 main（非广播）
+        let unfocused_with_main_for_menu = [
+            ActionTargetWindow {
+                label: "menu-sync-win-a".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "main".to_string(),
+                focused: false,
+            },
+        ];
+        let mut main_emitted = Vec::new();
+        let main_delivery = dispatch_native_menu_action_to_targets(
+            "app.about",
+            None,
+            &unfocused_with_main_for_menu,
+            |label, env| {
+                main_emitted.push((label.to_string(), env.clone()));
+                Ok(())
+            },
+        )
+        .expect("fallback to main must succeed")
+        .expect("main window must receive delivery");
+        assert_eq!(main_delivery.target_window_label.as_deref(), Some("main"));
+        assert!(!main_delivery.used_broadcast_fallback);
+        assert_eq!(main_emitted.len(), 1);
+        assert_eq!(main_emitted[0].0, "main");
+
+        // 2.8 P1-10：menu.sync 允许同代次刷新与代次前进，严格拒绝 selectionEpoch 回退与非零代次后缺省，且不污染现有缓存
+        rt.block_on(async {
+            // 同代次刷新放行
+            let same_epoch = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-menu-alpha",
+                "selectionEpoch": 7,
+                "items": [
+                    { "id": "working_copy.stage_all", "enabled": true },
+                    { "id": "working_copy.unstage_all", "enabled": true }
+                ]
+            });
+            commands::action_dispatch(
+                format!("menu.sync:{same_epoch}"),
+                Some("repo-menu-alpha".to_string()),
+            )
+            .await
+            .expect("same selectionEpoch refresh must succeed");
+
+            // selectionEpoch 回退（6 < 7）返回 StaleState 且不覆盖 repoId / items
+            let rollback_6 = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-stale-old",
+                "selectionEpoch": 6,
+                "items": [
+                    { "id": "working_copy.stage_all", "enabled": false }
+                ]
+            });
+            let err_rollback = commands::action_dispatch(
+                format!("menu.sync:{rollback_6}"),
+                Some("repo-stale-old".to_string()),
+            )
+            .await
+            .expect_err("selectionEpoch rollback must return StaleState");
+            assert_eq!(err_rollback.code, ipc::AppErrorCode::StaleState);
+            let details = err_rollback.details.as_ref().expect("stale menu details");
+            assert_eq!(
+                details["reason"],
+                serde_json::json!("stale_selection_epoch")
+            );
+            assert_eq!(details["windowLabel"], serde_json::json!("menu-sync-win-a"));
+            assert_eq!(details["latestSelectionEpoch"], serde_json::json!(7));
+            assert_eq!(details["incomingSelectionEpoch"], serde_json::json!(6));
+
+            // selectionEpoch 回退到 0 或省略同样被拒
+            let rollback_0 = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-stale-zero",
+                "selectionEpoch": 0,
+                "items": []
+            });
+            assert_eq!(
+                commands::action_dispatch(format!("menu.sync:{rollback_0}"), None)
+                    .await
+                    .expect_err("selectionEpoch rollback to 0 must fail")
+                    .code,
+                ipc::AppErrorCode::StaleState
+            );
+
+            let omitted_epoch = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-stale-omitted",
+                "items": []
+            });
+            assert_eq!(
+                commands::action_dispatch(format!("menu.sync:{omitted_epoch}"), None)
+                    .await
+                    .expect_err("omitted selectionEpoch after non-zero epoch must fail")
+                    .code,
+                ipc::AppErrorCode::StaleState
+            );
+
+            let preserved = get_window_menu_context("menu-sync-win-a").expect("preserved ctx");
+            assert_eq!(preserved.repo_id.as_deref(), Some("repo-menu-alpha"));
+            assert_eq!(preserved.selection_epoch, Some(7));
+            assert_eq!(
+                preserved.items.get("working_copy.stage_all"),
+                Some(&MenuItemSyncState {
+                    enabled: true,
+                    checked: None,
+                })
+            );
+
+            // 代次前进（8 > 7）切仓成功并清空旧仓菜单缓存
+            let advance_8 = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-menu-gamma",
+                "selectionEpoch": 8,
+                "items": [
+                    { "id": "repo.refresh", "enabled": true }
+                ]
+            });
+            commands::action_dispatch(
+                format!("menu.sync:{advance_8}"),
+                Some("repo-menu-gamma".to_string()),
+            )
+            .await
+            .expect("advancing selectionEpoch must succeed");
+            let advanced = get_window_menu_context("menu-sync-win-a").expect("advanced ctx");
+            assert_eq!(advanced.repo_id.as_deref(), Some("repo-menu-gamma"));
+            assert_eq!(advanced.selection_epoch, Some(8));
+            assert!(!advanced.items.contains_key("working_copy.stage_all"));
+            assert!(advanced.items.contains_key("repo.refresh"));
+
+            // 恢复 win-a 指向 repo-menu-alpha 以兼容后续 Hook 路由断言
+            let restore_9 = serde_json::json!({
+                "windowLabel": "menu-sync-win-a",
+                "repoId": "repo-menu-alpha",
+                "selectionEpoch": 9,
+                "items": [
+                    { "id": "working_copy.stage_all", "enabled": true }
+                ]
+            });
+            commands::action_dispatch(
+                format!("menu.sync:{restore_9}"),
+                Some("repo-menu-alpha".to_string()),
+            )
+            .await
+            .expect("restore win-a repo mapping");
+        });
+
+        // 3. Commit Hook 输出事件优先按显式 windowLabel -> 仓库关联窗口 -> 聚焦窗口 -> main 路由
+        assert_eq!(
+            resolve_commit_hook_target_window(
+                Some("menu-sync-win-b"),
+                "repo-menu-alpha",
+                &windows,
+            )
+            .as_deref(),
+            Some("menu-sync-win-b")
+        );
+        assert_eq!(
+            resolve_commit_hook_target_window(None, "repo-menu-beta", &windows).as_deref(),
+            Some("menu-sync-win-b")
+        );
+        assert_eq!(
+            resolve_commit_hook_target_window(Some("missing-win"), "unknown-repo", &windows)
+                .as_deref(),
+            Some("menu-sync-win-a")
+        );
+        let unfocused_with_main = [
+            ActionTargetWindow {
+                label: "aux".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: "main".to_string(),
+                focused: false,
+            },
+        ];
+        assert_eq!(
+            resolve_commit_hook_target_window(None, "unknown-repo", &unfocused_with_main)
+                .as_deref(),
+            Some("main")
+        );
     }
 }

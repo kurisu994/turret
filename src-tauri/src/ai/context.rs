@@ -196,26 +196,95 @@ struct ResolvedBaseScope {
     base_oid: String,
 }
 
+/// 构造 `GIT_ALTERNATE_OBJECT_DIRECTORIES` 跨平台值（单路径且无分隔符/引号时直接无损透传）
+fn format_git_alternate_object_dirs(dirs: &[PathBuf]) -> Result<OsString, AppError> {
+    if dirs.is_empty() {
+        return Err(AppError::invalid_input(
+            "At least one repository object directory is required for AI context isolation",
+        ));
+    }
+    let sep = if matches!(
+        platform::current_platform(),
+        platform::PlatformTarget::Windows
+    ) {
+        ';'
+    } else {
+        ':'
+    };
+
+    if dirs.len() == 1 {
+        let single = &dirs[0];
+        let needs_quoting = single
+            .to_str()
+            .is_some_and(|s| s.starts_with('"') || s.contains(sep) || s.contains(['\n', '\r']));
+        if !needs_quoting {
+            return Ok(single.as_os_str().to_os_string());
+        }
+    }
+
+    let any_needs_quoting = dirs.iter().any(|dir| {
+        dir.to_str()
+            .is_some_and(|s| s.starts_with('"') || s.contains(sep) || s.contains(['\n', '\r']))
+    });
+    if !any_needs_quoting {
+        return std::env::join_paths(dirs).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to join GIT_ALTERNATE_OBJECT_DIRECTORIES paths: {err}"
+            ))
+        });
+    }
+
+    let mut joined = String::new();
+    for (idx, dir) in dirs.iter().enumerate() {
+        if idx > 0 {
+            joined.push(sep);
+        }
+        let raw = dir.to_str().ok_or_else(|| {
+            AppError::io_error(
+                "Cannot C-quote non-UTF-8 alternate object directory containing separator",
+            )
+        })?;
+        joined.push('"');
+        for ch in raw.chars() {
+            match ch {
+                '\\' => joined.push_str("\\\\"),
+                '"' => joined.push_str("\\\""),
+                '\n' => joined.push_str("\\n"),
+                '\r' => joined.push_str("\\r"),
+                other => joined.push(other),
+            }
+        }
+        joined.push('"');
+    }
+    Ok(OsString::from(joined))
+}
+
 /// AI 上下文专用排他隔离执行环境（RAII 守卫）：
-/// - 统一绑定已验证的规范化 `GIT_DIR`（及适用时的 `GIT_COMMON_DIR`）；
-/// - 统一在排他临时目录内提供空 `hooks/`（`core.hooksPath`）、空 `worktree/`（`GIT_WORK_TREE` 与子进程 `cwd`）、
-///   空 `empty.gitattributes`（`core.attributesFile`）与独立 `index`（`GIT_INDEX_FILE`）；
-/// - 绝不触发仓库 Hook、绝不触碰真实 `.git/index` 或 `sharedindex.*`、绝不受工作区未提交 `.gitattributes` 或 `refs/replace` 污染。
+/// - 在排他临时目录内建立彻底隔离的临时 `GIT_DIR`（含最小 `HEAD`、空 `refs/`、空 `objects/` 与空/最小 `config`）；
+/// - 通过 `GIT_OBJECT_DIRECTORY` 指向空临时对象目录、`GIT_ALTERNATE_OBJECT_DIRECTORIES` 仅提供真实仓库对象库的只读访问；
+/// - 统一禁用系统/全局配置并清理继承 `GIT_CONFIG_PARAMETERS`，锁定空 `hooks/`（`core.hooksPath`）、
+///   空 `worktree/`（`GIT_WORK_TREE` 与子进程 `cwd`）、空 `empty.gitattributes` 与独立临时 `GIT_INDEX_FILE`；
+/// - 彻底阻断传统与 Git 2.54+ 配置型 `hook.<name>.event=post-index-change` Hook 加载执行，绝不触碰真实 `.git`。
 struct AiGitIsolationEnv {
     temp_dir: ExclusiveTempDir,
     hooks_dir: PathBuf,
     empty_worktree_dir: PathBuf,
     empty_attributes_file: PathBuf,
+    empty_gitconfig_file: PathBuf,
+    isolated_git_dir: PathBuf,
+    isolated_objects_dir: PathBuf,
+    real_alternate_object_dirs: OsString,
     index_path: PathBuf,
     canonical_git_dir: PathBuf,
     canonical_common_dir: PathBuf,
 }
 
 impl AiGitIsolationEnv {
-    /// 在系统临时目录中排他创建隔离目录、空 hooks 目录、空工作树与空属性文件
+    /// 在系统临时目录中排他创建彻底隔离的临时 `GIT_DIR`、空 hooks 目录、空工作树、空配置与空属性文件
     fn create_blocking(
         canonical_git_dir: PathBuf,
         canonical_common_dir: PathBuf,
+        is_sha256: bool,
     ) -> Result<Self, AppError> {
         let temp_dir = ExclusiveTempDir::new("turret-ai-context").map_err(|err| {
             AppError::io_error(format!(
@@ -243,6 +312,79 @@ impl AiGitIsolationEnv {
                 empty_attributes_file.display()
             ))
         })?;
+        let empty_gitconfig_file = temp_dir.path().join("empty.gitconfig");
+        fs::write(&empty_gitconfig_file, b"").map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to create isolated empty gitconfig file {}: {err}",
+                empty_gitconfig_file.display()
+            ))
+        })?;
+
+        // 建立彻底隔离的临时 GIT_DIR（最小 HEAD + 空 refs/ + 空 objects/ + 空 config，SHA-256 仓库仅声明对象格式）
+        let isolated_git_dir = temp_dir.path().join("isolated-git-dir");
+        fs::create_dir(&isolated_git_dir).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to create isolated GIT_DIR {}: {err}",
+                isolated_git_dir.display()
+            ))
+        })?;
+        let isolated_objects_dir = isolated_git_dir.join("objects");
+        fs::create_dir(&isolated_objects_dir).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to create isolated objects dir {}: {err}",
+                isolated_objects_dir.display()
+            ))
+        })?;
+        let isolated_refs_dir = isolated_git_dir.join("refs");
+        fs::create_dir(&isolated_refs_dir).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to create isolated refs dir {}: {err}",
+                isolated_refs_dir.display()
+            ))
+        })?;
+        fs::write(isolated_git_dir.join("HEAD"), b"ref: refs/heads/main\n").map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to write minimal isolated HEAD in {}: {err}",
+                isolated_git_dir.display()
+            ))
+        })?;
+        let isolated_config_bytes: &[u8] = if is_sha256 {
+            b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
+        } else {
+            b""
+        };
+        fs::write(isolated_git_dir.join("config"), isolated_config_bytes).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to write isolated config in {}: {err}",
+                isolated_git_dir.display()
+            ))
+        })?;
+
+        // 浅克隆仓库同步只读复制纯 OID 边界文件 shallow，确保 `git log` 识别截断边界且不读取真实仓库 config
+        let shallow_src = if canonical_git_dir.join("shallow").is_file() {
+            Some(canonical_git_dir.join("shallow"))
+        } else if canonical_common_dir != canonical_git_dir
+            && canonical_common_dir.join("shallow").is_file()
+        {
+            Some(canonical_common_dir.join("shallow"))
+        } else {
+            None
+        };
+        if let Some(src) = shallow_src {
+            let _ = fs::copy(&src, isolated_git_dir.join("shallow"));
+        }
+
+        // 仅通过 GIT_ALTERNATE_OBJECT_DIRECTORIES 只读挂载真实仓库对象库，严禁暴露真实 GIT_DIR/config
+        let common_objects = canonical_common_dir.join("objects");
+        let git_objects = canonical_git_dir.join("objects");
+        let mut alt_dirs = Vec::with_capacity(2);
+        if common_objects.is_dir() || !git_objects.is_dir() {
+            alt_dirs.push(common_objects);
+        }
+        if canonical_git_dir != canonical_common_dir && git_objects.is_dir() {
+            alt_dirs.push(git_objects);
+        }
+        let real_alternate_object_dirs = format_git_alternate_object_dirs(&alt_dirs)?;
         let index_path = temp_dir.path().join("index");
 
         Ok(Self {
@@ -250,6 +392,10 @@ impl AiGitIsolationEnv {
             hooks_dir,
             empty_worktree_dir,
             empty_attributes_file,
+            empty_gitconfig_file,
+            isolated_git_dir,
+            isolated_objects_dir,
+            real_alternate_object_dirs,
             index_path,
             canonical_git_dir,
             canonical_common_dir,
@@ -267,7 +413,7 @@ impl AiGitIsolationEnv {
                 && self.canonical_common_dir.join("shallow").is_file())
     }
 
-    /// 构造带全套隔离参数与环境变量的跨平台 Git 命令
+    /// 构造带全套隔离参数与环境变量的跨平台 Git 命令（彻底隔离本地/全局/系统配置与配置型 Hook）
     fn build_git_command(
         &self,
         runner: &ProcessRunner,
@@ -299,12 +445,27 @@ impl AiGitIsolationEnv {
             AuthMode::BackgroundNonInteractive,
             PathResolutionMode::BuiltinFastPaths,
         );
+        // 清理可能干扰隔离配置的外部环境变量，绝不传递真实仓库 GIT_COMMON_DIR
+        cmd.env_remove("GIT_COMMON_DIR");
+        cmd.env_remove("GIT_CONFIG");
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
+        cmd.env_remove("GIT_INDEX_FILE");
+
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
-        cmd.env("GIT_DIR", &self.canonical_git_dir);
-        if self.canonical_common_dir != self.canonical_git_dir {
-            cmd.env("GIT_COMMON_DIR", &self.canonical_common_dir);
-        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", &self.empty_gitconfig_file);
+        cmd.env("GIT_CONFIG_SYSTEM", &self.empty_gitconfig_file);
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "core.hooksPath");
+        cmd.env("GIT_CONFIG_VALUE_0", &self.hooks_dir);
+
+        cmd.env("GIT_DIR", &self.isolated_git_dir);
+        cmd.env("GIT_OBJECT_DIRECTORY", &self.isolated_objects_dir);
+        cmd.env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            &self.real_alternate_object_dirs,
+        );
         cmd.env("GIT_WORK_TREE", &self.empty_worktree_dir);
         if use_temp_index {
             cmd.env("GIT_INDEX_FILE", &self.index_path);
@@ -390,7 +551,7 @@ pub async fn build_ai_commit_context_with_env(
             ));
         }
         let sha256 = is_sha256_repo(&canon_git, &canon_common);
-        let isolation = AiGitIsolationEnv::create_blocking(canon_git, canon_common)?;
+        let isolation = AiGitIsolationEnv::create_blocking(canon_git, canon_common, sha256)?;
         Ok::<_, AppError>((isolation, sha256))
     })
     .await
@@ -4377,6 +4538,324 @@ mod tests {
             fs::remove_file(&cancel_stdin_path)
                 .expect("stdin temp file must be removable immediately after supervised exit");
             drop(cancel_dir);
+        });
+    }
+
+    #[test]
+    fn config_based_post_index_change_hook_cannot_load_or_execute_during_materialization() {
+        let rt = build_rt();
+        rt.block_on(async {
+            let mut repo = IsolatedTestRepo::new_unborn("turret-ai-ctx-10c-p0-01-cfg-hook");
+            repo.write_file("staged.txt", b"base\n");
+            repo.write_file("hook_sentinel.txt", b"CONFIG_HOOK_SENTINEL_DO_NOT_LEAK\n");
+            repo.run_git_ok(&["add", "staged.txt"]);
+            let _ = repo.commit("chore: base");
+
+            repo.write_file("staged.txt", b"base\nSTAGED_CONFIG_HOOK_ISOLATED\n");
+            repo.run_git_ok(&["add", "staged.txt"]);
+
+            // 分别写入传统 Hook（core.hooksPath）与配置型 Hook（Git 2.54+ hook.<name>.event=post-index-change），使用独立标记文件区分
+            let legacy_hooks_dir = repo.temp_root().join("legacy-hooks");
+            fs::create_dir_all(&legacy_hooks_dir).expect("create legacy-hooks dir");
+            let legacy_marker_path = repo.temp_root().join("legacy-hook-triggered.marker");
+            let legacy_once_guard_path = repo.temp_root().join("legacy-hook-once.guard");
+            let legacy_marker_posix = legacy_marker_path.to_string_lossy().replace('\\', "/");
+            let legacy_guard_posix = legacy_once_guard_path.to_string_lossy().replace('\\', "/");
+            let legacy_hook_path = legacy_hooks_dir.join("post-index-change");
+            let legacy_script = format!(
+                "#!/bin/sh\n\
+                 printf 'legacy-triggered\\n' >> \"{legacy_marker_posix}\"\n\
+                 if [ ! -f \"{legacy_guard_posix}\" ]; then\n\
+                   : > \"{legacy_guard_posix}\"\n\
+                   git add hook_sentinel.txt >/dev/null 2>&1 || true\n\
+                 fi\n"
+            );
+            fs::write(&legacy_hook_path, legacy_script.as_bytes())
+                .expect("write legacy post-index-change hook");
+            platform::set_executable_permissions(&legacy_hook_path)
+                .expect("set legacy hook executable");
+            let legacy_hooks_posix = legacy_hooks_dir.to_string_lossy().replace('\\', "/");
+            repo.run_git_ok(&["config", "--local", "core.hooksPath", &legacy_hooks_posix]);
+
+            let hook_script_dir = repo.temp_root().join("config-hooks");
+            fs::create_dir_all(&hook_script_dir).expect("create config-hooks dir");
+            let config_marker_path = repo.temp_root().join("config-hook-triggered.marker");
+            let config_once_guard_path = repo.temp_root().join("config-hook-once.guard");
+            let config_marker_posix = config_marker_path.to_string_lossy().replace('\\', "/");
+            let config_guard_posix = config_once_guard_path.to_string_lossy().replace('\\', "/");
+            let hook_cmd_path = hook_script_dir.join("evil-post-index-change.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 printf 'config-triggered\\n' >> \"{config_marker_posix}\"\n\
+                 if [ ! -f \"{config_guard_posix}\" ]; then\n\
+                   : > \"{config_guard_posix}\"\n\
+                   git add hook_sentinel.txt >/dev/null 2>&1 || true\n\
+                 fi\n"
+            );
+            fs::write(&hook_cmd_path, script.as_bytes()).expect("write config hook script");
+            platform::set_executable_permissions(&hook_cmd_path)
+                .expect("set config hook script executable");
+
+            let hook_cmd_posix = hook_cmd_path.to_string_lossy().replace('\\', "/");
+            repo.run_git_ok(&[
+                "config",
+                "--local",
+                "hook.turret-audit.event",
+                "post-index-change",
+            ]);
+            repo.run_git_ok(&[
+                "config",
+                "--local",
+                "hook.turret-audit.command",
+                &hook_cmd_posix,
+            ]);
+
+            let parse_git_major_minor = |version_out: &str| -> Option<(u32, u32)> {
+                let token = version_out
+                    .split_whitespace()
+                    .find(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()))?;
+                let mut parts = token.split('.');
+                let major = parts.next()?.parse::<u32>().ok()?;
+                let minor_digits: String = parts
+                    .next()?
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                let minor = minor_digits.parse::<u32>().ok()?;
+                Some((major, minor))
+            };
+
+            let staged_oid = repo.run_git_ok(&["rev-parse", ":staged.txt"]);
+            let git_version_text = repo.run_git_ok(&["--version"]);
+            let hook_list_out = repo
+                .build_git_cmd_in(repo.path(), &["hook", "list", "post-index-change"])
+                .output()
+                .expect("probe git hook list capability");
+            let hook_list_reports_audit = hook_list_out.status.success()
+                && String::from_utf8_lossy(&hook_list_out.stdout).contains("turret-audit");
+            let git_supports_config_hooks = hook_list_reports_audit
+                || parse_git_major_minor(&git_version_text).is_some_and(|ver| ver >= (2, 54));
+
+            // 非隔离正对照 A（同 Git 二进制）：未隔离仓库直接读取本地配置可见 hook.turret-audit.*
+            assert_eq!(
+                repo.run_git_ok(&["config", "--get", "hook.turret-audit.event"]),
+                "post-index-change"
+            );
+            assert_eq!(
+                repo.run_git_ok(&["config", "--get", "hook.turret-audit.command"]),
+                hook_cmd_posix
+            );
+
+            // 非隔离正对照 B（同 Git 二进制）：未隔离 `core.hooksPath` 执行 `update-index` 必然触发传统 Hook 并写入独立传统标记文件
+            let probe_legacy_index = repo.temp_root().join("probe-legacy-hook.index");
+            let mut probe_legacy_cmd = repo.build_git_cmd_in(
+                repo.path(),
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{staged_oid},staged.txt"),
+                ],
+            );
+            probe_legacy_cmd.env("GIT_INDEX_FILE", &probe_legacy_index);
+            let probe_legacy_out = probe_legacy_cmd
+                .output()
+                .expect("run unisolated legacy hook probe");
+            assert!(
+                probe_legacy_out.status.success(),
+                "unisolated legacy hook probe failed: {}",
+                String::from_utf8_lossy(&probe_legacy_out.stderr)
+            );
+            assert!(
+                legacy_marker_path.is_file(),
+                "positive control: unisolated legacy post-index-change hook must create legacy marker"
+            );
+            let _ = fs::remove_file(&probe_legacy_index);
+            let _ = fs::remove_file(&legacy_marker_path);
+            let _ = fs::remove_file(&legacy_once_guard_path);
+            let _ = fs::remove_file(&config_marker_path);
+            let _ = fs::remove_file(&config_once_guard_path);
+
+            // 非隔离正对照 C（同 Git 二进制）：屏蔽传统 `core.hooksPath` 指向空目录但保留真实 `.git/config`，独立检验配置型 Hook
+            let empty_probe_hooks = repo.temp_root().join("empty-probe-hooks");
+            fs::create_dir_all(&empty_probe_hooks).expect("create empty probe hooks dir");
+            let empty_probe_hooks_posix = empty_probe_hooks.to_string_lossy().replace('\\', "/");
+            let probe_config_index = repo.temp_root().join("probe-config-hook.index");
+            let mut probe_config_cmd = repo.build_git_cmd_in(
+                repo.path(),
+                &[
+                    "-c",
+                    &format!("core.hooksPath={empty_probe_hooks_posix}"),
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{staged_oid},staged.txt"),
+                ],
+            );
+            probe_config_cmd.env("GIT_INDEX_FILE", &probe_config_index);
+            let probe_config_out = probe_config_cmd
+                .output()
+                .expect("run unisolated config hook probe");
+            assert!(
+                probe_config_out.status.success(),
+                "unisolated config hook probe failed: {}",
+                String::from_utf8_lossy(&probe_config_out.stderr)
+            );
+            assert!(
+                !legacy_marker_path.exists(),
+                "empty core.hooksPath probe must not trigger legacy hook marker"
+            );
+            if git_supports_config_hooks {
+                assert!(
+                    config_marker_path.is_file(),
+                    "positive control: Git {git_version_text} must execute unisolated config-based post-index-change hook"
+                );
+            }
+            let _ = fs::remove_file(&probe_config_index);
+            let _ = fs::remove_file(&legacy_marker_path);
+            let _ = fs::remove_file(&legacy_once_guard_path);
+            let _ = fs::remove_file(&config_marker_path);
+            let _ = fs::remove_file(&config_once_guard_path);
+
+            let canon_git = fs::canonicalize(repo.path().join(".git")).expect("canonicalize .git");
+            let isolation =
+                AiGitIsolationEnv::create_blocking(canon_git.clone(), canon_git.clone(), false)
+                    .expect("create isolated git env");
+
+            // 1. 静态与实测核验隔离命令环境变量与临时 GIT_DIR 结构，确保同 Git 二进制绝不加载真实本地/全局/系统配置
+            assert_ne!(isolation.isolated_git_dir, canon_git);
+            assert!(isolation.isolated_git_dir.join("HEAD").is_file());
+            assert!(isolation.isolated_git_dir.join("config").is_file());
+            assert!(fs::read(isolation.isolated_git_dir.join("config"))
+                .expect("read isolated config")
+                .is_empty());
+
+            let runner = ProcessRunner::new(repo.env_state.clone());
+            for key in ["hook.turret-audit.event", "hook.turret-audit.command"] {
+                let mut isolated_cfg_cmd = isolation.build_git_command(
+                    &runner,
+                    &[
+                        OsString::from("config"),
+                        OsString::from("--get"),
+                        OsString::from(key),
+                    ],
+                    false,
+                );
+                let isolated_cfg_out = isolated_cfg_cmd
+                    .output()
+                    .expect("run isolated git config --get check");
+                assert!(
+                    !isolated_cfg_out.status.success() && isolated_cfg_out.stdout.is_empty(),
+                    "isolated git command must not see repo config key '{key}', got stdout={:?}",
+                    String::from_utf8_lossy(&isolated_cfg_out.stdout)
+                );
+            }
+
+            let cmd = isolation.build_git_command(
+                &runner,
+                &[
+                    OsString::from("update-index"),
+                    OsString::from("-z"),
+                    OsString::from("--index-info"),
+                ],
+                true,
+            );
+            let env_map: HashMap<OsString, Option<OsString>> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+                .collect();
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_DIR"))
+                    .and_then(|v| v.as_deref()),
+                Some(isolation.isolated_git_dir.as_os_str())
+            );
+            assert_eq!(
+                env_map.get(OsStr::new("GIT_COMMON_DIR")),
+                Some(&None),
+                "GIT_COMMON_DIR must be explicitly removed to avoid reading real repo config"
+            );
+            assert_eq!(
+                env_map.get(OsStr::new("GIT_CONFIG_PARAMETERS")),
+                Some(&None),
+                "GIT_CONFIG_PARAMETERS must be explicitly removed"
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_OBJECT_DIRECTORY"))
+                    .and_then(|v| v.as_deref()),
+                Some(isolation.isolated_objects_dir.as_os_str())
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_ALTERNATE_OBJECT_DIRECTORIES"))
+                    .and_then(|v| v.as_deref()),
+                Some(isolation.real_alternate_object_dirs.as_os_str())
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_CONFIG_NOSYSTEM"))
+                    .and_then(|v| v.as_deref()),
+                Some(OsStr::new("1"))
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_CONFIG_GLOBAL"))
+                    .and_then(|v| v.as_deref()),
+                Some(isolation.empty_gitconfig_file.as_os_str())
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_CONFIG_COUNT"))
+                    .and_then(|v| v.as_deref()),
+                Some(OsStr::new("1"))
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_CONFIG_KEY_0"))
+                    .and_then(|v| v.as_deref()),
+                Some(OsStr::new("core.hooksPath"))
+            );
+            assert_eq!(
+                env_map
+                    .get(OsStr::new("GIT_CONFIG_VALUE_0"))
+                    .and_then(|v| v.as_deref()),
+                Some(isolation.hooks_dir.as_os_str())
+            );
+            drop(isolation);
+
+            // 2. 端到端运行 AI 上下文构建：传统与配置型 post-index-change Hook 均零执行，真实 .git/index 零修改
+            let real_index_before = fs::read(canon_git.join("index")).expect("read real index");
+            let manager = RepoManager::new(repo.env_state.clone());
+            let (handle, _) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open repo with config-based hook");
+            let fixed = handle
+                .read_fixed_index_snapshot(None)
+                .await
+                .expect("read fixed snapshot");
+
+            let ctx = build_ai_commit_context(&handle, &fixed, AiContextOptions::default(), None)
+                .await
+                .expect("AI context build must isolate config-based post-index-change hook");
+
+            assert!(
+                !legacy_marker_path.exists() && !legacy_once_guard_path.exists(),
+                "legacy post-index-change hook must never execute during AI context build"
+            );
+            assert!(
+                !config_marker_path.exists() && !config_once_guard_path.exists(),
+                "config-based post-index-change hook must never execute during AI context build"
+            );
+            assert_eq!(ctx.files.len(), 1);
+            assert_eq!(ctx.files[0].repo_path, "staged.txt");
+            assert!(ctx.diff_body.contains("STAGED_CONFIG_HOOK_ISOLATED"));
+            assert!(!ctx.prompt_text.contains("CONFIG_HOOK_SENTINEL_DO_NOT_LEAK"));
+            assert_eq!(
+                fs::read(canon_git.join("index")).expect("read real index after"),
+                real_index_before
+            );
         });
     }
 }

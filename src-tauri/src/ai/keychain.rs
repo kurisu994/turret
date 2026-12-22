@@ -987,12 +987,81 @@ impl KeychainManager {
         }
     }
 
-    /// 查询指定账号是否已配置密钥（仅检查本地非敏感元数据，绝不调用系统钥匙串读取）
+    /// 查询指定账号是否已配置密钥：
+    /// - 优先命中本地内存缓存（`configured_accounts` 或未过期 `cache`），避免重复读取系统钥匙串；
+    /// - 未命中内存缓存时探测底层 `KeychainBackend`（支持应用重启/跨 `KeychainManager` 实例恢复凭据状态）：
+    ///   - 命中时写入内存缓存并返回 `Ok(true)`（绝不返回明文）；
+    ///   - 底层返回 `NotFound` 时返回 `Ok(false)`；
+    ///   - 底层返回 `AccessDenied` / `Unavailable` / `Io` 时返回对应受控错误。
     pub fn is_configured(&self, account: &str) -> Result<bool, AppError> {
+        self.is_configured_at(account, Instant::now())
+    }
+
+    fn is_configured_at(&self, account: &str, now: Instant) -> Result<bool, AppError> {
         let normalized = normalize_account_name(account)?;
-        let mut guard = self.lock_state();
-        Self::purge_expired_locked(&mut guard, Instant::now());
-        Ok(guard.configured_accounts.contains(&normalized))
+
+        for attempt in 0..=MAX_READ_EPOCH_RETRIES {
+            let observed_gen = {
+                let mut guard = self.lock_state();
+                Self::purge_expired_locked(&mut guard, now);
+                if guard.configured_accounts.contains(&normalized) {
+                    return Ok(true);
+                }
+                if guard.cache.contains_key(&normalized) {
+                    guard.configured_accounts.insert(normalized.clone());
+                    return Ok(true);
+                }
+                guard.account_generation(&normalized)
+            };
+
+            let backend_res = self.backend.get_secret(&self.service, &normalized);
+
+            let mut guard = self.lock_state();
+            Self::purge_expired_locked(&mut guard, now);
+            let current_gen = guard.account_generation(&normalized);
+            if current_gen != observed_gen {
+                let cleared = guard.was_cleared_after(&normalized, observed_gen.1);
+                let now_configured = guard.configured_accounts.contains(&normalized)
+                    || guard.cache.contains_key(&normalized);
+                drop(guard);
+                drop(backend_res);
+                if cleared {
+                    return Ok(false);
+                }
+                if now_configured {
+                    return Ok(true);
+                }
+                if attempt < MAX_READ_EPOCH_RETRIES {
+                    continue;
+                }
+                return Err(stale_concurrent_read_error());
+            }
+
+            match backend_res {
+                Ok(secret) => {
+                    guard.configured_accounts.insert(normalized.clone());
+                    guard.cleared_at_epoch.remove(&normalized);
+                    if let Some(expires_at) = compute_cache_expiry(now, self.cache_ttl) {
+                        guard
+                            .cache
+                            .insert(normalized.clone(), CachedSecret { secret, expires_at });
+                    }
+                    return Ok(true);
+                }
+                Err(KeychainBackendError::NotFound) => {
+                    guard.configured_accounts.remove(&normalized);
+                    guard.cache.remove(&normalized);
+                    return Ok(false);
+                }
+                Err(err) => {
+                    drop(guard);
+                    let controlled = redact_backend_error_to_controlled(err);
+                    return Err(map_keychain_error(controlled, "查询 API 密钥状态失败"));
+                }
+            }
+        }
+
+        Err(stale_concurrent_read_error())
     }
 
     /// 按账号串行写入或更新 API 密钥，标记已配置并立即使该账号短期缓存与在途旧读失效
@@ -1609,9 +1678,13 @@ mod tests {
         assert!(manager.is_configured("openai").unwrap());
         assert!(manager.is_configured("  OPENAI ").unwrap());
         assert!(manager.is_configured("anthropic").unwrap());
-        assert!(!manager.is_configured("gemini").unwrap());
-
         assert_eq!(backend.get_calls(), 0);
+        assert_eq!(backend.set_calls(), 0);
+        assert_eq!(backend.delete_calls(), 0);
+
+        // 未命中本地已配置缓存的账号按需探测底层后端：NotFound 返回 Ok(false)
+        assert!(!manager.is_configured("gemini").unwrap());
+        assert_eq!(backend.get_calls(), 1);
         assert_eq!(backend.set_calls(), 0);
         assert_eq!(backend.delete_calls(), 0);
     }
@@ -2115,5 +2188,83 @@ mod tests {
         assert_eq!(backend.delete_calls(), 1);
         assert!(!backend.has_entry(KEYCHAIN_SERVICE, "openai"));
         assert!(!manager.is_configured("openai").unwrap());
+    }
+
+    #[test]
+    fn cross_instance_restart_recovers_persisted_credentials_and_propagates_backend_errors() {
+        let backend = Arc::new(MockKeychainBackend::new());
+
+        // 1. 首个 KeychainManager 实例写入密钥后销毁（模拟进程重启）
+        {
+            let first_instance = KeychainManager::with_backend(
+                Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+                DEFAULT_SECRET_CACHE_TTL,
+            );
+            first_instance
+                .set_api_key(
+                    "default",
+                    SecretString::new("sk-persisted-across-restart-99"),
+                )
+                .expect("first instance must save secret");
+            assert!(first_instance.is_configured("default").unwrap());
+            assert_eq!(backend.get_calls(), 0);
+        }
+
+        // 2. 重启后的全新 KeychainManager 实例（空内存集合）：构造期零后端读取，is_configured 自动探测底层并回填缓存
+        let restarted = KeychainManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+        );
+        assert_eq!(backend.get_calls(), 0);
+        assert!(restarted.is_configured("default").unwrap());
+        assert_eq!(backend.get_calls(), 1);
+        assert_eq!(restarted.cached_account_count(), 1);
+
+        // 命中缓存后的二次状态检查与实际读取不再额外访问后端
+        assert!(restarted.is_configured("DEFAULT").unwrap());
+        let recovered = restarted
+            .read_api_key_for_generation("default")
+            .expect("recovered secret must be readable from cache");
+        assert_eq!(recovered.expose_secret(), "sk-persisted-across-restart-99");
+        assert_eq!(backend.get_calls(), 1);
+
+        // 3. 缺失账号探测返回 Ok(false)
+        assert!(!restarted.is_configured("missing-acct").unwrap());
+        assert_eq!(backend.get_calls(), 2);
+
+        // 4. AccessDenied 与 Unavailable 必须映射为对应结构化错误，绝不伪造 Ok(false)
+        let denied_mgr = KeychainManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+        );
+        backend.set_forced_get_error(Some(KeychainBackendError::AccessDenied(
+            "os_status=-25308".to_string(),
+        )));
+        let denied_err = denied_mgr
+            .is_configured("default")
+            .expect_err("AccessDenied must propagate as AuthFailed");
+        assert_eq!(denied_err.code, AppErrorCode::AuthFailed);
+        assert!(serde_json::to_string(&denied_err)
+            .unwrap()
+            .contains("category=AccessDenied"));
+
+        backend.set_forced_get_error(Some(KeychainBackendError::Unavailable(
+            "os_status=-25291".to_string(),
+        )));
+        let unavail_err = denied_mgr
+            .is_configured("default")
+            .expect_err("Unavailable must propagate as IoError");
+        assert_eq!(unavail_err.code, AppErrorCode::IoError);
+        assert!(unavail_err.message.contains("category=Unavailable"));
+
+        backend.set_forced_get_error(None);
+
+        // 5. 清除密钥后新重启实例探测返回 Ok(false)
+        restarted.clear_api_key("default").unwrap();
+        let after_clear = KeychainManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+        );
+        assert!(!after_clear.is_configured("default").unwrap());
     }
 }

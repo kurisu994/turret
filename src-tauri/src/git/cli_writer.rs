@@ -19,8 +19,8 @@ use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunne
 use crate::git::reader::{self, IndexFingerprint};
 use crate::git::state::{self, OperationExitAction, RepoStateProbe, StateAction};
 use crate::ipc::{
-    sanitize_diagnostic, AppError, CommitRequest, HeadKind, RepoOperationKind, RepoSnapshot,
-    StagePathsRequest, UnstagePathsRequest,
+    sanitize_diagnostic, AppError, CommitRequest, FileChangeStatus, HeadKind, RepoOperationKind,
+    RepoSnapshot, StagePathsRequest, UnstagePathsRequest,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget};
 use crate::repo_manager::{
@@ -169,12 +169,30 @@ pub async fn stage_paths(
             state::validate_state_action(&probe, StateAction::Stage)?;
 
             let runner = ProcessRunner::new(ctx.env_state.clone());
-            // 在写队列内按当前权威 Index 与工作区状态复核每个请求路径：
-            // - 拒绝普通目录与文件/目录歧义路径，杜绝 `git add` 递归暂存未选文件；
+            let is_unborn = probe.head_kind == HeadKind::Unborn || probe.head_oid.is_none();
+            // 在写队列内按当前权威 Index、HEAD 树与工作区状态复核每个请求路径：
+            // - 拒绝普通目录与未选中的双向文件-目录祖先冲突，杜绝 `git add` 递归暂存或隐式删掉未选暂存项；
             // - 已追踪删除文件（含被同名目录取代的场景）改走精确 `update-index --force-remove -z --stdin`
             let index_state = read_authoritative_index_state(&runner, &ctx).await?;
-            let plan = classify_stage_paths_async(&ctx.worktree_root, validated_paths, index_state)
-                .await?;
+            let head_state = match probe.head_oid.as_deref() {
+                Some(head_oid) if !is_unborn => {
+                    Some(read_authoritative_head_tree_state(&runner, &ctx, head_oid).await?)
+                }
+                _ => None,
+            };
+            let conflict_ctx = StageConflictContext {
+                operation_id: ctx.operation_id.clone(),
+                base_state_version: ctx.base_state_version,
+                base_index_version: ctx.base_index_version,
+            };
+            let plan = classify_stage_paths_async(
+                &ctx.worktree_root,
+                validated_paths,
+                index_state,
+                head_state,
+                conflict_ctx,
+            )
+            .await?;
 
             if !plan.force_remove_paths.is_empty() {
                 check_cancelled(ctx.cancel.as_ref(), &ctx.operation_id, "git add cancelled")?;
@@ -256,6 +274,16 @@ pub async fn unstage_paths(
     let validated_paths =
         validate_write_repo_paths_async(handle.worktree_root(), &request.paths).await?;
 
+    // 提前采集当前快照中已识别的重命名对（`index_status == Renamed` 且携带 `old_path`），
+    // 与写队列内权威 Index/HEAD 探测结果合并校验，对单路径重命名撤销做后端成对兜底
+    let snapshot_rename_hints: Vec<(String, String)> = handle
+        .latest_snapshot()
+        .files
+        .into_iter()
+        .filter(|entry| entry.index_status == FileChangeStatus::Renamed)
+        .filter_map(|entry| entry.old_path.map(|old_path| (old_path, entry.repo_path)))
+        .collect();
+
     let write_req = WriteOpRequest::new(request.operation_id).with_expected_versions(
         Some(request.expected_state_version),
         Some(request.expected_index_version),
@@ -286,6 +314,22 @@ pub async fn unstage_paths(
                 }
                 _ => None,
             };
+            // 识别当前仍在 Index 中保持配对删除/新增状态的已暂存重命名对，单侧传入时自动补全 `[old_path, new_path]`
+            let verified_rename_pairs = if let (Some(head_oid), Some(head_ref)) = (
+                probe.head_oid.as_deref().filter(|_| !is_unborn),
+                head_state.as_ref(),
+            ) {
+                let live_rename_pairs =
+                    read_authoritative_staged_rename_pairs(&runner, &ctx, head_oid).await?;
+                collect_verified_staged_rename_pairs(
+                    live_rename_pairs,
+                    &snapshot_rename_hints,
+                    &index_state,
+                    head_ref,
+                )
+            } else {
+                Vec::new()
+            };
             let raw_paths = validate_unstage_paths_async(
                 &ctx.worktree_root,
                 validated_paths,
@@ -293,6 +337,8 @@ pub async fn unstage_paths(
                 head_state,
             )
             .await?;
+            let raw_paths =
+                expand_unstage_paths_with_rename_pairs(raw_paths, &verified_rename_pairs);
 
             if is_unborn {
                 // 空仓无 HEAD 时使用 `git update-index --force-remove -z --stdin`：
@@ -620,18 +666,21 @@ async fn commit_internal(
             )
             .await?;
 
-            let mut hook_stderr = sanitize_diagnostic(&raw_stderr);
+            let mut hook_stderr = sanitize_hook_diagnostic(&raw_stderr);
             if let Some(note) = stream_incomplete_note {
+                let clean_note = sanitize_hook_diagnostic(&note);
                 if !hook_stderr.is_empty() && !hook_stderr.ends_with('\n') {
                     hook_stderr.push('\n');
                 }
-                hook_stderr.push_str(&note);
+                hook_stderr.push_str(&clean_note);
             }
+            let hook_stderr = sanitize_hook_diagnostic(&hook_stderr);
+            let hook_stdout = sanitize_hook_diagnostic(&raw_stdout);
 
             Ok(CommitExecOutput {
                 verified_created_oid,
                 fallback_head_oid,
-                hook_stdout: sanitize_diagnostic(&raw_stdout),
+                hook_stdout,
                 hook_stderr,
             })
         })
@@ -974,7 +1023,7 @@ fn check_cancelled(
 fn ensure_no_external_index_lock(git_dir: &Path, operation_id: &str) -> Result<(), AppError> {
     let lock_path = git_dir.join("index.lock");
     if fs::symlink_metadata(&lock_path).is_ok() {
-        let lock_str = lock_path.to_string_lossy().into_owned();
+        let lock_str = sanitize_hook_diagnostic(&lock_path.to_string_lossy());
         let mut err = AppError::external_lock(
             format!("External Git index lock at '{lock_str}'; refusing to write or remove it"),
             Some(lock_str),
@@ -1031,8 +1080,21 @@ struct ValidatedWritePath {
 struct AuthoritativeIndexState {
     /// 精确 Index 路径 -> 是否存在非 gitlink（mode != 0o160000）的常规文件或符号链接条目
     exact_entries: HashMap<Vec<u8>, bool>,
-    /// Index 中全部已追踪路径的祖先目录前缀（不含尾部 `/`）
-    dir_prefixes: HashSet<Vec<u8>>,
+    /// Index 中全部祖先目录前缀（不含尾部 `/`） -> 该前缀下所有唯一已追踪子项的原始字节路径
+    dir_prefix_descendants: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+impl AuthoritativeIndexState {
+    fn has_dir_prefix(&self, path: &[u8]) -> bool {
+        self.dir_prefix_descendants.contains_key(path)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StageConflictContext {
+    operation_id: String,
+    base_state_version: u64,
+    base_index_version: u64,
 }
 
 #[derive(Debug, Default)]
@@ -1062,6 +1124,20 @@ fn insert_parent_dir_prefixes(raw_path: &[u8], prefixes: &mut HashSet<Vec<u8>>) 
     for (idx, &b) in raw_path.iter().enumerate() {
         if b == b'/' && idx > 0 {
             prefixes.insert(raw_path[..idx].to_vec());
+        }
+    }
+}
+
+fn insert_parent_dir_descendants(
+    raw_path: &[u8],
+    descendants: &mut HashMap<Vec<u8>, Vec<Vec<u8>>>,
+) {
+    for (idx, &b) in raw_path.iter().enumerate() {
+        if b == b'/' && idx > 0 {
+            descendants
+                .entry(raw_path[..idx].to_vec())
+                .or_default()
+                .push(raw_path.to_vec());
         }
     }
 }
@@ -1109,7 +1185,10 @@ fn parse_ls_files_stage_z(stdout: &[u8]) -> Result<AuthoritativeIndexState, AppE
             )
         })?;
         let is_non_gitlink = mode != 0o160000;
-        insert_parent_dir_prefixes(raw_path, &mut state.dir_prefixes);
+        let is_first_seen = !state.exact_entries.contains_key(raw_path);
+        if is_first_seen {
+            insert_parent_dir_descendants(raw_path, &mut state.dir_prefix_descendants);
+        }
         state
             .exact_entries
             .entry(raw_path.to_vec())
@@ -1204,44 +1283,243 @@ async fn read_authoritative_head_tree_state(
     Ok(state)
 }
 
+/// 解析 `git diff --cached --name-status -M --diff-filter=R -z` 输出为 `(old_path, new_path)` 原始字节对
+fn parse_staged_rename_pairs_z(stdout: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let parts: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut pairs = Vec::new();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let status = parts[idx];
+        idx += 1;
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with(b"R") {
+            if idx + 1 >= parts.len() {
+                break;
+            }
+            let old_path = parts[idx];
+            let new_path = parts[idx + 1];
+            idx += 2;
+            if !old_path.is_empty() && !new_path.is_empty() && old_path != new_path {
+                pairs.push((old_path.to_vec(), new_path.to_vec()));
+            }
+        } else if status.starts_with(b"C") {
+            if idx + 1 >= parts.len() {
+                break;
+            }
+            idx += 2;
+        } else {
+            if idx >= parts.len() {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    pairs
+}
+
+/// 纯只读探测当前权威 Index 相对 HEAD 已暂存的重命名路径对 `(old_path, new_path)`
+async fn read_authoritative_staged_rename_pairs(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    head_oid: &str,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("--literal-pathspecs"),
+        OsString::from("-c"),
+        OsString::from("color.ui=false"),
+        OsString::from("-c"),
+        OsString::from("core.quotePath=false"),
+        OsString::from("-c"),
+        OsString::from("diff.renames=true"),
+        OsString::from("diff"),
+        OsString::from("--cached"),
+        OsString::from("--name-status"),
+        OsString::from("-M"),
+        OsString::from("--diff-filter=R"),
+        OsString::from("-z"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from("--no-color"),
+        OsString::from(head_oid),
+    ];
+    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git diff --cached rename detection cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git diff --cached --name-status",
+        ));
+    }
+    Ok(parse_staged_rename_pairs_z(&output.stdout))
+}
+
+fn is_safe_rename_pair_path(raw_bytes: &[u8]) -> bool {
+    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+        return false;
+    }
+    if raw_bytes[0] == b'/' || raw_bytes[0] == b'\\' {
+        return false;
+    }
+    if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+        return false;
+    }
+    for seg in raw_bytes.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
+            return false;
+        }
+    }
+    for seg in raw_bytes.split(|&b| b == b'/' || b == b'\\') {
+        if seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
+            return false;
+        }
+    }
+    true
+}
+
+/// 合并实时权威 `git diff --cached` 与快照中的重命名对，仅保留配对删除/新增仍在 Index 中生效且路径安全的重命名对
+fn collect_verified_staged_rename_pairs(
+    live_pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    snapshot_hints: &[(String, String)],
+    index_state: &AuthoritativeIndexState,
+    head_state: &AuthoritativeHeadTreeState,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
+    let mut verified: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    let mut try_add = |old_path: Vec<u8>, new_path: Vec<u8>| {
+        if old_path == new_path
+            || !is_safe_rename_pair_path(&old_path)
+            || !is_safe_rename_pair_path(&new_path)
+        {
+            return;
+        }
+        if index_state.has_dir_prefix(&old_path)
+            || index_state.has_dir_prefix(&new_path)
+            || head_state.dir_prefixes.contains(&old_path)
+            || head_state.dir_prefixes.contains(&new_path)
+        {
+            return;
+        }
+        // 配对删除仍在 Index 中（old 存在于 HEAD 但不存在于 Index）且配对新增仍在 Index 中（new 存在于 Index）
+        let old_deleted_in_index = !index_state.exact_entries.contains_key(&old_path)
+            && head_state.exact_entries.contains(&old_path);
+        let new_present_in_index = index_state.exact_entries.contains_key(&new_path);
+        if old_deleted_in_index
+            && new_present_in_index
+            && seen.insert((old_path.clone(), new_path.clone()))
+        {
+            verified.push((old_path, new_path));
+        }
+    };
+
+    for (old_path, new_path) in live_pairs {
+        try_add(old_path, new_path);
+    }
+    for (old_encoded, new_encoded) in snapshot_hints {
+        if let (Ok(old_bytes), Ok(new_bytes)) = (
+            reader::decode_repo_path_bytes(old_encoded),
+            reader::decode_repo_path_bytes(new_encoded),
+        ) {
+            try_add(old_bytes, new_bytes);
+        }
+    }
+
+    verified
+}
+
+/// 当调用方仅传入重命名新路径（或旧路径）时自动补全成对 `[old_path, new_path]` 并去重保序，杜绝遗留孤立删除或新增
+fn expand_unstage_paths_with_rename_pairs(
+    raw_paths: Vec<Vec<u8>>,
+    verified_pairs: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<Vec<u8>> {
+    if verified_pairs.is_empty() {
+        return raw_paths;
+    }
+
+    let cap = raw_paths.len().saturating_mul(2);
+    let mut expanded = Vec::with_capacity(cap);
+    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(cap);
+
+    for path in raw_paths {
+        let mut matched_any = false;
+        for (old_path, new_path) in verified_pairs {
+            if path == *new_path || path == *old_path {
+                matched_any = true;
+                if seen.insert(old_path.clone()) {
+                    expanded.push(old_path.clone());
+                }
+                if seen.insert(new_path.clone()) {
+                    expanded.push(new_path.clone());
+                }
+            }
+        }
+        if !matched_any && seen.insert(path.clone()) {
+            expanded.push(path);
+        }
+    }
+
+    expanded
+}
+
 async fn classify_stage_paths_async(
     worktree_root: &Path,
     paths: Vec<ValidatedWritePath>,
     index_state: AuthoritativeIndexState,
+    head_state: Option<AuthoritativeHeadTreeState>,
+    conflict_ctx: StageConflictContext,
 ) -> Result<StagePathPlan, AppError> {
     let wt = worktree_root.to_path_buf();
-    tokio::task::spawn_blocking(move || classify_stage_paths_sync(&wt, paths, &index_state))
-        .await
-        .map_err(|err| {
-            AppError::internal_error(format!(
-                "Failed joining authoritative stage path verification: {err}"
-            ))
-        })?
+    tokio::task::spawn_blocking(move || {
+        classify_stage_paths_sync(&wt, paths, &index_state, head_state.as_ref(), &conflict_ctx)
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining authoritative stage path verification: {err}"
+        ))
+    })?
 }
 
 fn classify_stage_paths_sync(
     worktree_root: &Path,
     paths: Vec<ValidatedWritePath>,
     index_state: &AuthoritativeIndexState,
+    head_state: Option<&AuthoritativeHeadTreeState>,
+    conflict_ctx: &StageConflictContext,
 ) -> Result<StagePathPlan, AppError> {
     let mut plan = StagePathPlan::default();
 
+    // 第一阶段：按工作区真实文件类型与 Index 精确条目完成路径分流（禁止递归暂存目录）
     for path in paths {
         let display = String::from_utf8_lossy(&path.raw_bytes);
-
-        // 若该路径在 Index 中是已追踪文件的祖先目录前缀，则拒绝文件级暂存（防目录递归与 D/F 歧义）
-        if index_state.dir_prefixes.contains(&path.raw_bytes) {
-            return Err(AppError::invalid_input(format!(
-                "Repository path '{display}' is a directory in the index; file-level staging does not allow recursive directory paths"
-            )));
-        }
-
         let full_path = worktree_root.join(&path.rel_path);
+
         match fs::symlink_metadata(&full_path) {
             Ok(meta) if meta.is_dir() => {
                 // 工作区是真实目录（非符号链接）：
-                // 仅当它是 Index 中已追踪的常规/符号链接文件（即已追踪文件被删除且被同名目录取代）时，
+                // 若它同时是 Index 中已追踪子项的祖先目录，则直接拒绝目录递归；
+                // 仅当它是 Index 中精确存在的常规/符号链接文件（已追踪文件被删除且被同名目录取代）时，
                 // 走精确索引移除，绝不走会递归扫描目录的 `git add`
+                if index_state.has_dir_prefix(&path.raw_bytes) {
+                    return Err(AppError::invalid_input(format!(
+                        "Repository path '{display}' is a directory in the index; file-level staging does not allow recursive directory paths"
+                    )));
+                }
                 if index_state
                     .exact_entries
                     .get(&path.raw_bytes)
@@ -1256,12 +1534,18 @@ fn classify_stage_paths_sync(
                 }
             }
             Ok(_) => {
-                // 工作区为普通文件或符号链接（符号链接本身按单文件暂存，不跟随目标目录）
+                // 工作区为普通文件或符号链接（符号链接本身按单文件暂存，不跟随目标目录）；
+                // 即使该路径在 Index 中是目录前缀，也交由第二阶段核查是否已显式选中全部子项
                 plan.add_paths.push(path.raw_bytes);
             }
             Err(err)
                 if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
             {
+                if index_state.has_dir_prefix(&path.raw_bytes) {
+                    return Err(AppError::invalid_input(format!(
+                        "Repository path '{display}' is a directory in the index; file-level staging does not allow recursive directory paths"
+                    )));
+                }
                 // 工作区不存在（或祖先目录已被同名文件替换）：仅允许对 Index 中精确存在的已追踪删除项走精确移除
                 if index_state.exact_entries.contains_key(&path.raw_bytes) {
                     plan.force_remove_paths.push(path.raw_bytes);
@@ -1275,6 +1559,102 @@ fn classify_stage_paths_sync(
                 return Err(AppError::io_error(format!(
                     "Failed inspecting worktree path '{display}': {err}"
                 )));
+            }
+        }
+    }
+
+    // 第二阶段：双向文件-目录祖先冲突校验，阻止 `git add` 隐式连带删除未选中的 Index 条目
+    let force_remove_set: HashSet<&[u8]> =
+        plan.force_remove_paths.iter().map(Vec::as_slice).collect();
+
+    for add_path in &plan.add_paths {
+        let requested_display = String::from_utf8_lossy(add_path);
+        let requested_encoded = reader::encode_repo_path_bytes(add_path);
+
+        // 方向 A（祖先文件冲突）：请求暂存 `d/private.txt`，但祖先 `d` 仍是 Index 中的文件且未被本次请求显式移除
+        for (idx, &b) in add_path.iter().enumerate() {
+            if b != b'/' || idx == 0 {
+                continue;
+            }
+            let ancestor = &add_path[..idx];
+            if index_state.exact_entries.contains_key(ancestor)
+                && !force_remove_set.contains(ancestor)
+            {
+                let anc_display = String::from_utf8_lossy(ancestor);
+                let anc_encoded = reader::encode_repo_path_bytes(ancestor);
+                let in_head = head_state.is_some_and(|h| h.exact_entries.contains(ancestor));
+                let head_suffix = if in_head {
+                    " (also tracked in HEAD)"
+                } else {
+                    ""
+                };
+                return Err(AppError::repo_conflict(
+                    format!(
+                        "Cannot stage '{requested_display}': ancestor path '{anc_display}' is a tracked file in the index{head_suffix} and was not selected; staging would implicitly remove '{anc_display}'"
+                    ),
+                    Some(conflict_ctx.operation_id.clone()),
+                    Some(conflict_ctx.base_state_version),
+                    Some(conflict_ctx.base_index_version),
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "file_directory_ancestor_conflict",
+                    "direction": "ancestor_file_in_index",
+                    "requestedPath": requested_encoded,
+                    "conflictingPaths": [anc_encoded],
+                    "totalConflictingCount": 1,
+                    "inHead": in_head,
+                })));
+            }
+        }
+
+        // 方向 B（后代文件冲突）：请求暂存普通文件/符号链接 `d`，但 Index 中仍存在未选中的子项（如 `d/file.txt`）
+        if let Some(descendants) = index_state.dir_prefix_descendants.get(add_path.as_slice()) {
+            let mut unselected: Vec<&[u8]> = descendants
+                .iter()
+                .map(Vec::as_slice)
+                .filter(|desc| !force_remove_set.contains(*desc))
+                .collect();
+            if !unselected.is_empty() {
+                unselected.sort_unstable();
+                let total_count = unselected.len();
+                let any_in_head = head_state
+                    .is_some_and(|h| unselected.iter().any(|d| h.exact_entries.contains(*d)));
+                let preview_names: Vec<String> = unselected
+                    .iter()
+                    .take(5)
+                    .map(|d| format!("'{}'", String::from_utf8_lossy(d)))
+                    .collect();
+                let preview_str = if total_count > 5 {
+                    format!(
+                        "{}, ... (+{} more)",
+                        preview_names.join(", "),
+                        total_count - 5
+                    )
+                } else {
+                    preview_names.join(", ")
+                };
+                let encoded_conflicts: Vec<String> = unselected
+                    .iter()
+                    .copied()
+                    .take(32)
+                    .map(reader::encode_repo_path_bytes)
+                    .collect();
+                return Err(AppError::repo_conflict(
+                    format!(
+                        "Cannot stage file '{requested_display}': index contains unselected descendant file(s) {preview_str}; staging would implicitly remove them"
+                    ),
+                    Some(conflict_ctx.operation_id.clone()),
+                    Some(conflict_ctx.base_state_version),
+                    Some(conflict_ctx.base_index_version),
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "file_directory_ancestor_conflict",
+                    "direction": "descendant_files_in_index",
+                    "requestedPath": requested_encoded,
+                    "conflictingPaths": encoded_conflicts,
+                    "totalConflictingCount": total_count,
+                    "inHead": any_in_head,
+                })));
             }
         }
     }
@@ -1311,7 +1691,7 @@ fn validate_unstage_paths_sync(
     for path in paths {
         let display = String::from_utf8_lossy(&path.raw_bytes);
 
-        if index_state.dir_prefixes.contains(&path.raw_bytes) {
+        if index_state.has_dir_prefix(&path.raw_bytes) {
             return Err(AppError::invalid_input(format!(
                 "Repository path '{display}' is a directory in the index; file-level unstaging does not allow recursive directory paths"
             )));
@@ -2088,8 +2468,28 @@ fn format_hook_stream_incomplete_note(
     }
 }
 
+/// 统一对提交 Hook 实时输出与成功/失败诊断文本执行凭据脱敏（复用 `crate::ipc::sanitize_diagnostic`）
+fn sanitize_hook_diagnostic(raw: &str) -> String {
+    sanitize_diagnostic(raw)
+}
+
+/// 统一组装并脱敏提交 Hook / 冲突诊断文本（优先 stderr，stderr 为空时回退 stdout，绝不绕过脱敏）
+fn assemble_sanitized_hook_failure_detail(raw_stderr: &str, raw_stdout: &str) -> Option<String> {
+    let clean_stderr = sanitize_hook_diagnostic(raw_stderr);
+    let trimmed_stderr = clean_stderr.trim();
+    if !trimmed_stderr.is_empty() {
+        return Some(trimmed_stderr.to_string());
+    }
+    let clean_stdout = sanitize_hook_diagnostic(raw_stdout);
+    let trimmed_stdout = clean_stdout.trim();
+    if !trimmed_stdout.is_empty() {
+        return Some(trimmed_stdout.to_string());
+    }
+    None
+}
+
 fn append_stream_incomplete_note_to_error(err: &mut AppError, note: &str) {
-    let clean_note = sanitize_diagnostic(note);
+    let clean_note = sanitize_hook_diagnostic(note);
     match &mut err.details {
         Some(serde_json::Value::Object(map)) => {
             map.insert(
@@ -2130,9 +2530,9 @@ fn detect_external_lock_from_stderr(stderr: &str, git_dir: &Path) -> Option<Opti
         return Some(Some(quoted_lock));
     }
     if lower.contains("index.lock") {
-        return Some(Some(
-            git_dir.join("index.lock").to_string_lossy().into_owned(),
-        ));
+        return Some(Some(sanitize_hook_diagnostic(
+            &git_dir.join("index.lock").to_string_lossy(),
+        )));
     }
     Some(None)
 }
@@ -2147,7 +2547,7 @@ fn extract_quoted_lock_path(stderr: &str) -> Option<String> {
             };
             let candidate = &after_start[..end];
             if candidate.to_ascii_lowercase().ends_with(".lock") {
-                return Some(sanitize_diagnostic(candidate));
+                return Some(sanitize_hook_diagnostic(candidate));
             }
             rest = &after_start[end + 1..];
         }
@@ -2224,7 +2624,7 @@ fn classify_git_write_error(
     if !output.timed_out {
         let raw_stderr = output.stderr_lossy();
         if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
-            let detail = sanitize_diagnostic(raw_stderr.trim());
+            let detail = sanitize_hook_diagnostic(raw_stderr.trim());
             let msg = if detail.is_empty() {
                 format!("{context}: blocked by external Git lock")
             } else {
@@ -2260,7 +2660,7 @@ fn classify_commit_error(
     let raw_stdout = output.stdout_lossy();
 
     if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
-        let detail = sanitize_diagnostic(raw_stderr.trim());
+        let detail = sanitize_hook_diagnostic(raw_stderr.trim());
         let msg = if detail.is_empty() {
             "External Git lock prevented commit".to_string()
         } else {
@@ -2275,11 +2675,9 @@ fn classify_commit_error(
     let lower_stdout = raw_stdout.to_ascii_lowercase();
 
     if is_conflict_diagnostic(&lower_stderr) || is_conflict_diagnostic(&lower_stdout) {
-        let detail = sanitize_diagnostic(raw_stderr.trim());
-        let msg = if detail.is_empty() {
-            "Cannot commit while unresolved conflicts exist".to_string()
-        } else {
-            format!("Cannot commit due to unresolved conflicts: {detail}")
+        let msg = match assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout) {
+            Some(detail) => format!("Cannot commit due to unresolved conflicts: {detail}"),
+            None => "Cannot commit while unresolved conflicts exist".to_string(),
         };
         return AppError::repo_conflict(msg, Some(operation_id.to_string()), None, None);
     }
@@ -2289,19 +2687,13 @@ fn classify_commit_error(
             hook_name,
             exit_code,
         } => {
-            let sanitized_stderr = output.sanitized_stderr();
-            let sanitized_stdout = sanitize_diagnostic(&raw_stdout);
-            let detail_text = if !sanitized_stderr.trim().is_empty() {
-                Some(sanitized_stderr.trim().to_string())
-            } else if !sanitized_stdout.trim().is_empty() {
-                Some(sanitized_stdout.trim().to_string())
-            } else {
-                None
-            };
+            let detail_text = assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout);
             let hook_label = hook_name.as_deref().unwrap_or("commit");
             let effective_code = (*exit_code).or(output.status_code);
             let message = match &detail_text {
-                Some(detail) => format!("Git {hook_label} hook failed: {detail}"),
+                Some(detail) => {
+                    sanitize_hook_diagnostic(&format!("Git {hook_label} hook failed: {detail}"))
+                }
                 None => format!("Git {hook_label} hook failed with exit code {effective_code:?}"),
             };
             return AppError::hook_failed(
@@ -2331,17 +2723,9 @@ fn classify_commit_error(
         || lower_stderr.contains("hook failed");
 
     if explicit_hook_evidence {
-        let sanitized_stderr = output.sanitized_stderr();
-        let sanitized_stdout = sanitize_diagnostic(&raw_stdout);
-        let detail_text = if !sanitized_stderr.trim().is_empty() {
-            Some(sanitized_stderr.trim().to_string())
-        } else if !sanitized_stdout.trim().is_empty() {
-            Some(sanitized_stdout.trim().to_string())
-        } else {
-            None
-        };
+        let detail_text = assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout);
         let message = match &detail_text {
-            Some(detail) => format!("Git commit hook failed: {detail}"),
+            Some(detail) => sanitize_hook_diagnostic(&format!("Git commit hook failed: {detail}")),
             None => format!(
                 "Git commit hook failed with exit code {:?}",
                 output.status_code
@@ -2385,7 +2769,7 @@ fn classify_operation_exit_error(
     let raw_stdout = output.stdout_lossy();
 
     if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
-        let detail = sanitize_diagnostic(raw_stderr.trim());
+        let detail = sanitize_hook_diagnostic(raw_stderr.trim());
         let msg = if detail.is_empty() {
             format!("{context}: blocked by external Git lock")
         } else {
@@ -2402,15 +2786,9 @@ fn classify_operation_exit_error(
         || is_conflict_diagnostic(&lower_stderr)
         || is_conflict_diagnostic(&lower_stdout)
     {
-        let detail = if !raw_stderr.trim().is_empty() {
-            sanitize_diagnostic(raw_stderr.trim())
-        } else {
-            sanitize_diagnostic(raw_stdout.trim())
-        };
-        let msg = if detail.is_empty() {
-            format!("{context}: unresolved conflicts remain")
-        } else {
-            format!("{context}: {detail}")
+        let msg = match assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout) {
+            Some(detail) => format!("{context}: {detail}"),
+            None => format!("{context}: unresolved conflicts remain"),
         };
         return AppError::repo_conflict(msg, Some(operation_id.to_string()), None, None);
     }
@@ -2559,7 +2937,9 @@ fn enqueue_complete_lines_from_sink(
         while let Some(rel_nl) = available[offset..].iter().position(|&b| b == b'\n') {
             let line_slice = &available[offset..offset + rel_nl];
             let trimmed_cr = line_slice.strip_suffix(b"\r").unwrap_or(line_slice);
-            extracted.push(sanitize_diagnostic(&String::from_utf8_lossy(trimmed_cr)));
+            extracted.push(sanitize_hook_diagnostic(&String::from_utf8_lossy(
+                trimmed_cr,
+            )));
             offset += rel_nl + 1;
         }
         *cursor += offset;
@@ -2593,7 +2973,9 @@ fn enqueue_trailing_partial_line_from_sink(
             let available = &guard[*cursor..];
             let trimmed_cr = available.strip_suffix(b"\r").unwrap_or(available);
             *cursor = guard.len();
-            Some(sanitize_diagnostic(&String::from_utf8_lossy(trimmed_cr)))
+            Some(sanitize_hook_diagnostic(&String::from_utf8_lossy(
+                trimmed_cr,
+            )))
         }
     };
     if let Some(line) = trailing {
@@ -3073,7 +3455,9 @@ async fn run_command_with_line_sink_with_drain_timeout(
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-                hook_sink(&line);
+                // 纵深防御：转发至外部 Hook 回调前统一二次经过凭据脱敏边界，杜绝原始行泄漏
+                let clean_line = sanitize_hook_diagnostic(&line);
+                hook_sink(&clean_line);
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
@@ -3400,7 +3784,7 @@ async fn run_command_with_line_sink_with_drain_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{AppErrorCode, FileChangeStatus};
+    use crate::ipc::AppErrorCode;
     use crate::repo_manager::RepoManager;
 
     fn build_test_rt() -> tokio::runtime::Runtime {
@@ -5143,6 +5527,414 @@ mod tests {
             assert!(count_at_return < 27);
             assert_eq!(count_after_wait, count_at_return);
             assert_eq!(late_callbacks.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn stage_paths_rejects_bidirectional_file_directory_ancestor_conflicts_without_mutating_index()
+    {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-writer-10c-p101-df-conflict", true);
+            repo.write_file("d", b"tracked file d\n");
+            repo.write_file("dir_item/file.txt", b"tracked child 1\n");
+            repo.write_file("dir_item/sub/other.txt", b"tracked child 2\n");
+            repo.git_ok(&["add", "d", "dir_item/file.txt", "dir_item/sub/other.txt"]);
+            repo.git_ok(&["commit", "-m", "chore: seed bidirectional d/f fixtures"]);
+
+            // 方向 A：Index/HEAD 中已有文件 `d`，工作区替换为目录 `d/private.txt`
+            fs::remove_file(repo.path().join("d")).expect("remove file d");
+            repo.write_file("d/private.txt", b"new child under dir d\n");
+
+            // 方向 B：Index/HEAD 中已有目录内文件 `dir_item/*`，工作区替换为普通文件 `dir_item`
+            fs::remove_dir_all(repo.path().join("dir_item")).expect("remove dir_item");
+            repo.write_file("dir_item", b"replacement regular file\n");
+
+            let manager = RepoManager::new(repo.env_state.clone());
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open bidirectional df conflict repo");
+
+            // 1. 仅请求暂存 `d/private.txt`（未选中祖先文件 `d`）必须被拒且绝不改写 Index
+            let err_a = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["d/private.txt".to_string()],
+                    operation_id: "op-df-dir-a-reject".to_string(),
+                    expected_state_version: snap0.state_version,
+                    expected_index_version: snap0.index_version,
+                },
+                None,
+            )
+            .await
+            .expect_err(
+                "staging child under tracked index file without selecting parent must fail",
+            );
+            assert_eq!(err_a.code, AppErrorCode::RepoConflict);
+            let details_a = err_a.details.as_ref().expect("dir-a conflict details");
+            assert_eq!(
+                details_a.get("reason").and_then(serde_json::Value::as_str),
+                Some("file_directory_ancestor_conflict")
+            );
+            assert_eq!(
+                details_a
+                    .get("direction")
+                    .and_then(serde_json::Value::as_str),
+                Some("ancestor_file_in_index")
+            );
+            assert_eq!(
+                details_a.get("inHead").and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert!(repo
+                .git_stdout(&["ls-files", "--", "d"])
+                .lines()
+                .any(|l| l == "d"));
+            assert!(repo
+                .git_stdout(&["ls-files", "--", "d/private.txt"])
+                .trim()
+                .is_empty());
+
+            // 2. 仅请求暂存普通文件 `dir_item`（未选中 Index 子项 `dir_item/*`）必须被拒且绝不改写 Index
+            let snap_cur = handle.latest_snapshot();
+            let err_b = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["dir_item".to_string()],
+                    operation_id: "op-df-dir-b-reject".to_string(),
+                    expected_state_version: snap_cur.state_version,
+                    expected_index_version: snap_cur.index_version,
+                },
+                None,
+            )
+            .await
+            .expect_err(
+                "staging file replacing tracked directory without selecting children must fail",
+            );
+            assert_eq!(err_b.code, AppErrorCode::RepoConflict);
+            let details_b = err_b.details.as_ref().expect("dir-b conflict details");
+            assert_eq!(
+                details_b.get("reason").and_then(serde_json::Value::as_str),
+                Some("file_directory_ancestor_conflict")
+            );
+            assert_eq!(
+                details_b
+                    .get("direction")
+                    .and_then(serde_json::Value::as_str),
+                Some("descendant_files_in_index")
+            );
+            assert_eq!(
+                details_b
+                    .get("totalConflictingCount")
+                    .and_then(serde_json::Value::as_u64),
+                Some(2)
+            );
+            assert!(repo
+                .git_stdout(&["ls-files", "--", "dir_item/file.txt"])
+                .lines()
+                .any(|l| l == "dir_item/file.txt"));
+
+            // 3. 显式同时选中冲突双方（`["d", "d/private.txt"]` 与 `["dir_item", "dir_item/file.txt", "dir_item/sub/other.txt"]`）允许正常暂存
+            let snap_cur2 = handle.latest_snapshot();
+            let snap_after_a = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["d".to_string(), "d/private.txt".to_string()],
+                    operation_id: "op-df-dir-a-joint".to_string(),
+                    expected_state_version: snap_cur2.state_version,
+                    expected_index_version: snap_cur2.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("explicit joint staging of parent delete and child add must succeed");
+            assert!(repo
+                .git_stdout(&["ls-files", "--", "d/private.txt"])
+                .lines()
+                .any(|l| l == "d/private.txt"));
+
+            let _snap_after_b = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec![
+                        "dir_item".to_string(),
+                        "dir_item/file.txt".to_string(),
+                        "dir_item/sub/other.txt".to_string(),
+                    ],
+                    operation_id: "op-df-dir-b-joint".to_string(),
+                    expected_state_version: snap_after_a.state_version,
+                    expected_index_version: snap_after_a.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("explicit joint staging of file add and all child deletes must succeed");
+            let index_dir_item = repo.git_stdout(&["ls-files", "--", "dir_item"]);
+            assert_eq!(index_dir_item.trim(), "dir_item");
+        });
+    }
+
+    #[test]
+    fn unstage_paths_auto_pairs_renamed_entry_when_only_new_or_old_path_is_provided() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-writer-10f-p0n01-rename-pair", true);
+            repo.write_file(
+                "src/old_name.rs",
+                b"pub fn greet() -> &'static str {\n    \"turret rename pair test\"\n}\n",
+            );
+            repo.git_ok(&["add", "src/old_name.rs"]);
+            repo.git_ok(&["commit", "-m", "chore: add src/old_name.rs"]);
+
+            // 暂存重命名 `src/old_name.rs` -> `src/new_name.rs`
+            repo.git_ok(&["mv", "src/old_name.rs", "src/new_name.rs"]);
+
+            let manager = RepoManager::new(repo.env_state.clone());
+            let (handle, snap1) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open rename pair repo");
+            let renamed_entry = snap1
+                .files
+                .iter()
+                .find(|f| f.repo_path == "src/new_name.rs")
+                .expect("renamed entry must appear in snapshot");
+            assert_eq!(renamed_entry.index_status, FileChangeStatus::Renamed);
+            assert_eq!(renamed_entry.old_path.as_deref(), Some("src/old_name.rs"));
+
+            // 1. 仅传入新路径：后端自动补全 `[old_path, new_path]` 撤销，绝不遗留孤立已暂存删除
+            let snap_after_new_only = unstage_paths(
+                &handle,
+                UnstagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["src/new_name.rs".to_string()],
+                    operation_id: "op-unstage-rename-new-only".to_string(),
+                    expected_state_version: snap1.state_version,
+                    expected_index_version: snap1.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("unstaging rename by new path only must auto-pair old path");
+            assert!(!snap_after_new_only.allowed_actions.has_staged_changes);
+            assert!(repo
+                .git_stdout(&["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty());
+            assert!(repo.path().join("src/new_name.rs").is_file());
+
+            // 2. 重新暂存重命名后仅传入旧路径：后端自动补全 `[old_path, new_path]` 撤销，绝不遗留孤立已暂存新增
+            repo.git_ok(&["rm", "--cached", "src/old_name.rs"]);
+            repo.git_ok(&["add", "src/new_name.rs"]);
+            let snap2 = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh re-staged rename");
+            let snap_after_old_only = unstage_paths(
+                &handle,
+                UnstagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["src/old_name.rs".to_string()],
+                    operation_id: "op-unstage-rename-old-only".to_string(),
+                    expected_state_version: snap2.state_version,
+                    expected_index_version: snap2.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("unstaging rename by old path only must auto-pair new path");
+            assert!(!snap_after_old_only.allowed_actions.has_staged_changes);
+            assert!(repo
+                .git_stdout(&["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty());
+
+            // 3. 校验去重保序辅助函数
+            let pairs = vec![(b"a/old.rs".to_vec(), b"b/new.rs".to_vec())];
+            let expanded = expand_unstage_paths_with_rename_pairs(
+                vec![
+                    b"keep.txt".to_vec(),
+                    b"b/new.rs".to_vec(),
+                    b"a/old.rs".to_vec(),
+                    b"tail.txt".to_vec(),
+                ],
+                &pairs,
+            );
+            assert_eq!(
+                expanded,
+                vec![
+                    b"keep.txt".to_vec(),
+                    b"a/old.rs".to_vec(),
+                    b"b/new.rs".to_vec(),
+                    b"tail.txt".to_vec(),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn commit_hook_output_sink_and_diagnostics_sanitize_env_and_header_secrets_on_success_and_failure(
+    ) {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-writer-10d-hook-sanitize", true);
+            let manager = RepoManager::new(repo.env_state.clone());
+            let (handle, _) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open hook sanitize repo");
+
+            let pre_hook = handle.common_dir().join("hooks").join("pre-commit");
+            fs::create_dir_all(pre_hook.parent().expect("hooks dir")).expect("create hooks dir");
+
+            // 1. 成功路径：Hook 向 stdout 与 stderr 输出环境变量与连字符头凭据，全部路径均必须脱敏
+            fs::write(
+                &pre_hook,
+                "#!/bin/sh\necho \"OPENAI_API_KEY=sk-live-secret-11111\"\necho \"X-Api-Key: hdr-secret-22222\" >&2\nexit 0\n",
+            )
+            .expect("write succeeding secret-emitting pre-commit");
+            platform::set_executable_permissions(&pre_hook).expect("chmod pre-commit");
+
+            repo.write_file("hook_ok.txt", b"ok\n");
+            let s0 = handle.refresh_snapshot(None).await.expect("refresh");
+            let s1 = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["hook_ok.txt".to_string()],
+                    operation_id: "op-hook-san-stage-1".to_string(),
+                    expected_state_version: s0.state_version,
+                    expected_index_version: s0.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("stage hook_ok.txt");
+
+            let ok_sink_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let ok_sink_cb = Arc::clone(&ok_sink_lines);
+            let sink1: HookOutputSink = Arc::new(move |line: &str| {
+                ok_sink_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.to_string());
+            });
+            let ok_out = commit(
+                &handle,
+                CommitRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    subject:
+                        "chore: verify hook stdout sanitization OPENAI_API_KEY=sk-subj-secret-99999"
+                            .to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-hook-san-commit-1".to_string(),
+                    expected_state_version: s1.state_version,
+                    expected_index_version: s1.index_version,
+                },
+                Some(sink1),
+                None,
+            )
+            .await
+            .expect("commit with succeeding hook should succeed");
+
+            let ok_joined_sink = ok_sink_lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join("\n");
+            for text in [&ok_joined_sink, &ok_out.hook_stdout, &ok_out.hook_stderr] {
+                assert!(!text.contains("sk-live-secret-11111"));
+                assert!(!text.contains("hdr-secret-22222"));
+                assert!(!text.contains("sk-subj-secret-99999"));
+            }
+            assert!(ok_out.hook_stdout.contains("[REDACTED]"));
+            assert!(ok_out.hook_stderr.contains("[REDACTED]"));
+            assert!(ok_joined_sink.contains("[REDACTED]"));
+
+            // 直接校验仅 stdout 输出凭据时的失败诊断组装同样经过统一脱敏
+            let stdout_only_detail = assemble_sanitized_hook_failure_detail(
+                "",
+                "OPENAI_API_KEY=sk-stdout-only-55555\nX-Api-Key: hdr-stdout-only-66666\n",
+            )
+            .expect("stdout-only hook diagnostic must be preserved after sanitization");
+            assert!(!stdout_only_detail.contains("sk-stdout-only-55555"));
+            assert!(!stdout_only_detail.contains("hdr-stdout-only-66666"));
+            assert!(stdout_only_detail.contains("[REDACTED]"));
+
+            // 2. 失败路径：Hook 输出敏感环境变量与连字符认证头后非零退出，实时回调与 AppError 均必须脱敏
+            fs::write(
+                &pre_hook,
+                "#!/bin/sh\necho \"OPENAI_API_KEY_PROD=sk-fail-secret-33333\" >&2\necho \"X-Api-Key: hdr-fail-secret-44444\" >&2\nexit 1\n",
+            )
+            .expect("write failing secret-emitting pre-commit");
+            platform::set_executable_permissions(&pre_hook).expect("chmod failing pre-commit");
+
+            repo.write_file("hook_fail.txt", b"fail\n");
+            let s2 = handle.refresh_snapshot(None).await.expect("refresh 2");
+            let s3 = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["hook_fail.txt".to_string()],
+                    operation_id: "op-hook-san-stage-2".to_string(),
+                    expected_state_version: s2.state_version,
+                    expected_index_version: s2.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("stage hook_fail.txt");
+
+            let fail_sink_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let fail_sink_cb = Arc::clone(&fail_sink_lines);
+            let sink2: HookOutputSink = Arc::new(move |line: &str| {
+                fail_sink_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.to_string());
+            });
+            let fail_err = commit(
+                &handle,
+                CommitRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    subject: "chore: verify hook output sanitization on failure".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-hook-san-commit-2".to_string(),
+                    expected_state_version: s3.state_version,
+                    expected_index_version: s3.index_version,
+                },
+                Some(sink2),
+                None,
+            )
+            .await
+            .expect_err("commit with failing hook must return HookFailed");
+
+            assert_eq!(fail_err.code, AppErrorCode::HookFailed);
+            let fail_joined_sink = fail_sink_lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join("\n");
+            let err_stderr = fail_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("stderr"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            for text in [&fail_joined_sink, fail_err.message.as_str(), err_stderr] {
+                assert!(!text.contains("sk-fail-secret-33333"));
+                assert!(!text.contains("hdr-fail-secret-44444"));
+            }
+            assert!(fail_err.message.contains("[REDACTED]"));
+            assert!(err_stderr.contains("[REDACTED]"));
+            assert!(fail_joined_sink.contains("[REDACTED]"));
         });
     }
 }

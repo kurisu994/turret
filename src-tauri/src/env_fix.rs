@@ -452,6 +452,17 @@ struct DrainOutcome {
     timed_out: bool,
 }
 
+struct SupervisedRunParts {
+    program_label: String,
+    child: platform::SupervisedAsyncChild,
+    tree: platform::ProcessTreeHandle,
+    stdout_sink: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_sink: Arc<std::sync::Mutex<Vec<u8>>>,
+    pipe_monitor: platform::PipeEofMonitor,
+    stdout_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    stderr_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
 fn take_sink_bytes(sink: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
     let mut guard = sink
         .lock()
@@ -538,24 +549,22 @@ async fn drain_streams_bounded(
     abort_on_timeout: bool,
 ) -> Result<DrainOutcome, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let res_out = poll_stream_task(
+    let out_timed_out = poll_stream_task(
         stdout_task,
         deadline,
         abort_on_timeout,
         || pipe_monitor.is_stdout_eof(),
         || pipe_monitor.mark_stdout_failed(),
     )
-    .await;
-    let res_err = poll_stream_task(
+    .await?;
+    let err_timed_out = poll_stream_task(
         stderr_task,
         deadline,
         abort_on_timeout,
         || pipe_monitor.is_stderr_eof(),
         || pipe_monitor.mark_stderr_failed(),
     )
-    .await;
-    let out_timed_out = res_out?;
-    let err_timed_out = res_err?;
+    .await?;
     Ok(DrainOutcome {
         timed_out: out_timed_out || err_timed_out,
     })
@@ -689,17 +698,48 @@ impl ProcessRunner {
         let stderr_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipe_monitor = platform::PipeEofMonitor::new(true, true);
 
-        let mut stdout_task =
-            child.spawn_stdout_reader(Arc::clone(&stdout_sink), pipe_monitor.clone());
+        let stdout_task = child.spawn_stdout_reader(Arc::clone(&stdout_sink), pipe_monitor.clone());
         if stdout_task.is_none() {
             pipe_monitor.mark_stdout_eof();
         }
-        let mut stderr_task =
-            child.spawn_stderr_reader(Arc::clone(&stderr_sink), pipe_monitor.clone());
+        let stderr_task = child.spawn_stderr_reader(Arc::clone(&stderr_sink), pipe_monitor.clone());
         if stderr_task.is_none() {
             pipe_monitor.mark_stderr_eof();
         }
         tree.set_pipe_eof_monitor(pipe_monitor.clone());
+
+        Self::drive_supervised_command(
+            SupervisedRunParts {
+                program_label,
+                child,
+                tree,
+                stdout_sink,
+                stderr_sink,
+                pipe_monitor,
+                stdout_task,
+                stderr_task,
+            },
+            cancel,
+            timeout,
+        )
+        .await
+    }
+
+    async fn drive_supervised_command(
+        parts: SupervisedRunParts,
+        cancel: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+    ) -> Result<CommandOutput, AppError> {
+        let SupervisedRunParts {
+            program_label,
+            mut child,
+            tree,
+            stdout_sink,
+            stderr_sink,
+            pipe_monitor,
+            mut stdout_task,
+            mut stderr_task,
+        } = parts;
 
         let mut guard = ProcessTreeGuard {
             tree: Some(tree),
@@ -717,6 +757,7 @@ impl ProcessRunner {
         let mut timed_out = false;
         let mut stream_drain_timed_out = false;
         let mut status_opt: Option<std::process::ExitStatus> = None;
+        let mut pending_err: Option<AppError> = None;
 
         let wait_outcome = {
             let mut cancel_fut = std::pin::pin!(async {
@@ -751,55 +792,75 @@ impl ProcessRunner {
         };
 
         if let Some(res) = wait_outcome {
-            let status = res.map_err(|err| {
-                AppError::io_error(format!(
-                    "Failed waiting for process '{program_label}': {err}"
-                ))
-            })?;
-            status_opt = Some(status);
+            match res {
+                Ok(status) => {
+                    status_opt = Some(status);
 
-            let drain_res = {
-                let mut cancel_fut = std::pin::pin!(async {
-                    match cancel {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                });
-                let mut timeout_fut = std::pin::pin!(async {
-                    match deadline {
-                        Some(dl) => tokio::time::sleep_until(dl).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                });
-                let mut drain_fut = std::pin::pin!(drain_streams_bounded(
-                    &mut stdout_task,
-                    &mut stderr_task,
-                    &pipe_monitor,
-                    PIPE_DRAIN_TIMEOUT,
-                    false,
-                ));
+                    let drain_res = {
+                        let mut cancel_fut = std::pin::pin!(async {
+                            match cancel {
+                                Some(token) => token.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        });
+                        let mut timeout_fut = std::pin::pin!(async {
+                            match deadline {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        });
+                        let mut drain_fut = std::pin::pin!(drain_streams_bounded(
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            &pipe_monitor,
+                            PIPE_DRAIN_TIMEOUT,
+                            false,
+                        ));
 
-                std::future::poll_fn(|cx| {
-                    if cancel_fut.as_mut().poll(cx).is_ready() {
-                        cancelled = true;
-                        return std::task::Poll::Ready(Ok(DrainOutcome { timed_out: false }));
+                        std::future::poll_fn(|cx| {
+                            if cancel_fut.as_mut().poll(cx).is_ready() {
+                                cancelled = true;
+                                return std::task::Poll::Ready(Ok(DrainOutcome {
+                                    timed_out: false,
+                                }));
+                            }
+                            if timeout_fut.as_mut().poll(cx).is_ready() {
+                                timed_out = true;
+                                return std::task::Poll::Ready(Ok(DrainOutcome {
+                                    timed_out: false,
+                                }));
+                            }
+                            drain_fut.as_mut().poll(cx)
+                        })
+                        .await
+                    };
+                    // 排流失败严禁直接 `?` 跳过整树清理，必须记录错误并进入下方显式整树终止确认流程
+                    match drain_res {
+                        Ok(drain_outcome) => {
+                            if drain_outcome.timed_out {
+                                stream_drain_timed_out = true;
+                                timed_out = true;
+                            }
+                        }
+                        Err(err) => {
+                            pending_err = Some(err);
+                        }
                     }
-                    if timeout_fut.as_mut().poll(cx).is_ready() {
-                        timed_out = true;
-                        return std::task::Poll::Ready(Ok(DrainOutcome { timed_out: false }));
-                    }
-                    drain_fut.as_mut().poll(cx)
-                })
-                .await
-            };
-            let drain_outcome = drain_res?;
-            if drain_outcome.timed_out {
-                stream_drain_timed_out = true;
-                timed_out = true;
+                }
+                Err(err) => {
+                    pending_err = Some(AppError::io_error(format!(
+                        "Failed waiting for process '{program_label}': {err}"
+                    )));
+                }
             }
         }
 
-        if cancelled || timed_out || stream_drain_timed_out {
+        if cancelled
+            || timed_out
+            || stream_drain_timed_out
+            || pending_err.is_some()
+            || pipe_monitor.has_read_failure()
+        {
             if status_opt.is_none() {
                 if let Ok(Some(exit_status)) = child.try_wait() {
                     status_opt = Some(exit_status);
@@ -846,9 +907,18 @@ impl ProcessRunner {
                         }
                     }
                     guard.completed_cleanly = true;
-                    return Err(AppError::io_error(format!(
-                        "Failed to terminate process tree for '{program_label}': {detail}"
-                    )));
+                    let err_message = match pending_err {
+                        Some(err) => format!(
+                            "{} (process tree termination for '{program_label}': {detail})",
+                            err.message
+                        ),
+                        None => {
+                            format!(
+                                "Failed to terminate process tree for '{program_label}': {detail}"
+                            )
+                        }
+                    };
+                    return Err(AppError::io_error(err_message));
                 }
             }
 
@@ -859,17 +929,37 @@ impl ProcessRunner {
                     status_opt = Some(status);
                 }
             }
-            let post_drain = drain_streams_bounded(
+            match drain_streams_bounded(
                 &mut stdout_task,
                 &mut stderr_task,
                 &pipe_monitor,
                 PIPE_DRAIN_TIMEOUT,
                 true,
             )
-            .await?;
-            if post_drain.timed_out {
-                stream_drain_timed_out = true;
-                timed_out = true;
+            .await
+            {
+                Ok(post_drain) => {
+                    if post_drain.timed_out {
+                        stream_drain_timed_out = true;
+                        timed_out = true;
+                    }
+                }
+                Err(err) => {
+                    if pending_err.is_none() {
+                        pending_err = Some(err);
+                    }
+                }
+            }
+
+            if let Some(err) = pending_err {
+                if let Some(handle) = stdout_task.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = stderr_task.take() {
+                    handle.abort();
+                }
+                guard.completed_cleanly = true;
+                return Err(err);
             }
         }
 
@@ -2355,6 +2445,112 @@ mod tests {
             assert!(ok_monitor.is_stdout_eof());
             assert!(!ok_monitor.is_stdout_failed());
             assert!(ok_monitor.all_pipes_eof());
+        });
+    }
+
+    #[test]
+    fn drain_failure_after_normal_exit_triggers_explicit_tree_termination_and_propagates_error() {
+        if !matches!(
+            platform::current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let dir_guard = ExclusiveTempDir::new_or_panic("turret-drain-fail-cleanup");
+            let pid_file = dir_guard.path().join("desc.pid");
+            let pid_file_str = pid_file.to_string_lossy().into_owned();
+
+            // 根进程派生长期存活的孙进程后原子落盘 PID 并立刻正常 exit 0
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exit 0",
+                "_",
+                &pid_file_str,
+            ]);
+            let (mut child, mut tree) =
+                platform::spawn_supervised_async(cmd).expect("spawn supervised child");
+
+            let mut desc_pid: Option<u32> = None;
+            for _ in 0..150 {
+                if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(parsed) = content.trim().parse::<u32>() {
+                        if parsed > 0 {
+                            desc_pid = Some(parsed);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let desc_pid = desc_pid.expect("descendant pid should be recorded");
+            assert!(
+                platform::is_process_alive(desc_pid),
+                "descendant {desc_pid} should be alive before drain failure"
+            );
+
+            let stdout_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stderr_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let pipe_monitor = platform::PipeEofMonitor::new(true, true);
+
+            // 剥离真实 stdout 读取句柄交由隔离哑监控器持有，用故障任务注入排流读取错误
+            let dummy_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dummy_monitor = platform::PipeEofMonitor::new(true, false);
+            let dummy_stdout_task = child.spawn_stdout_reader(dummy_sink, dummy_monitor);
+
+            let failing_stdout_task = Some(tokio::spawn(async {
+                Err::<(), std::io::Error>(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected drain read failure",
+                ))
+            }));
+            let stderr_task =
+                child.spawn_stderr_reader(Arc::clone(&stderr_sink), pipe_monitor.clone());
+            if stderr_task.is_none() {
+                pipe_monitor.mark_stderr_eof();
+            }
+            tree.set_pipe_eof_monitor(pipe_monitor.clone());
+
+            let err = ProcessRunner::drive_supervised_command(
+                SupervisedRunParts {
+                    program_label: "/bin/sh".to_string(),
+                    child,
+                    tree,
+                    stdout_sink,
+                    stderr_sink,
+                    pipe_monitor,
+                    stdout_task: failing_stdout_task,
+                    stderr_task,
+                },
+                None,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("drain failure must propagate IoError after explicit tree termination");
+
+            if let Some(handle) = dummy_stdout_task {
+                handle.abort();
+                let _ = handle.await;
+            }
+
+            assert_eq!(err.code, AppErrorCode::IoError);
+            assert!(
+                err.message.contains("injected drain read failure"),
+                "expected original drain error to be propagated, got: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("process tree termination"),
+                "expected explicit process tree termination diagnostic, got: {}",
+                err.message
+            );
+            assert!(
+                !platform::is_process_alive(desc_pid),
+                "descendant {desc_pid} must be killed by explicit tree termination after drain failure"
+            );
         });
     }
 }

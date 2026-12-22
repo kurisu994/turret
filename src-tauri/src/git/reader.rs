@@ -173,6 +173,8 @@ pub struct FixedIndexSnapshot {
     pub repo_id: String,
     pub worktree_path: String,
     pub git_dir_path: String,
+    pub common_dir_path: String,
+    pub is_linked_worktree: bool,
     pub index_version: u64,
     pub head_kind: HeadKind,
     pub head_oid: Option<String>,
@@ -180,6 +182,61 @@ pub struct FixedIndexSnapshot {
     pub files: Vec<FileStatusEntry>,
     pub entries: Vec<FixedIndexEntry>,
     pub snapshot_id: String,
+    canonical_worktree_root: PathBuf,
+    canonical_git_dir: PathBuf,
+    canonical_common_dir: PathBuf,
+}
+
+impl FixedIndexSnapshot {
+    /// 返回快照捕获时冻结的规范仓库身份绑定（复核期绝不再对预期路径调用 `canonicalize`，杜绝双漂移）
+    fn frozen_repo_binding(&self) -> GitRepoBinding {
+        let worktree_root = if !self.canonical_worktree_root.as_os_str().is_empty()
+            && self.canonical_worktree_root.to_string_lossy() == self.worktree_path
+        {
+            self.canonical_worktree_root.clone()
+        } else {
+            PathBuf::from(&self.worktree_path)
+        };
+        let git_dir = if !self.canonical_git_dir.as_os_str().is_empty()
+            && self.canonical_git_dir.to_string_lossy() == self.git_dir_path
+        {
+            self.canonical_git_dir.clone()
+        } else {
+            PathBuf::from(&self.git_dir_path)
+        };
+        let common_dir = if !self.canonical_common_dir.as_os_str().is_empty()
+            && self.canonical_common_dir.to_string_lossy() == self.common_dir_path
+        {
+            self.canonical_common_dir.clone()
+        } else {
+            PathBuf::from(&self.common_dir_path)
+        };
+        GitRepoBinding {
+            worktree_root,
+            git_dir,
+            common_dir,
+            is_linked_worktree: self.is_linked_worktree,
+        }
+    }
+
+    /// 返回快照捕获时冻结的规范 `(worktree_root, git_dir, common_dir, is_linked_worktree)` 身份元组
+    pub fn frozen_canonical_identity(&self) -> (&Path, &Path, &Path, bool) {
+        (
+            &self.canonical_worktree_root,
+            &self.canonical_git_dir,
+            &self.canonical_common_dir,
+            self.is_linked_worktree,
+        )
+    }
+}
+
+/// 由 `RepoHandle` 或首次打开阶段冻结的预期规范仓库身份（跨 `repo_manager` 与 `reader` 共享，绝不重解析预期值）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FrozenRepoIdentity {
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub is_linked_worktree: bool,
 }
 
 /// 单次完整只读扫描产物
@@ -379,7 +436,40 @@ pub async fn scan_repo_snapshot(
     env_state: &EnvFixState,
     cancel: Option<&CancellationToken>,
 ) -> Result<RepoScanResult, AppError> {
+    scan_repo_snapshot_with_expected_identity(
+        repo_id,
+        worktree_path,
+        None,
+        state_version,
+        index_version,
+        env_state,
+        cancel,
+    )
+    .await
+}
+
+/// 绑定已冻结预期规范身份执行纯只读仓库扫描：扫描前后均比对冻结身份，且在最后一次异步读取完成后复核实时身份
+pub(crate) async fn scan_repo_snapshot_with_expected_identity(
+    repo_id: &str,
+    worktree_path: &Path,
+    expected_identity: Option<&FrozenRepoIdentity>,
+    state_version: u64,
+    index_version: u64,
+    env_state: &EnvFixState,
+    cancel: Option<&CancellationToken>,
+) -> Result<RepoScanResult, AppError> {
     check_cancelled(cancel, "Repository scan cancelled")?;
+
+    let expected_binding_opt = expected_identity.map(GitRepoBinding::from_frozen);
+    if let Some(expected_binding) = expected_binding_opt.as_ref() {
+        verify_live_binding_matches_async(
+            worktree_path,
+            expected_binding,
+            Some(repo_id),
+            Some(index_version),
+        )
+        .await?;
+    }
 
     let runner = ProcessRunner::new(env_state.clone());
 
@@ -390,6 +480,30 @@ pub async fn scan_repo_snapshot(
         // 1. 扫描前边界：采集规范仓库身份、HEAD、流程状态与 Index 指纹
         let (before_paths, before_anchor) =
             probe_consistency_anchor(&runner, worktree_path, cancel).await?;
+        let before_binding = GitRepoBinding::from_anchor(&before_anchor);
+        if let Some(expected_binding) = expected_binding_opt.as_ref() {
+            if &before_binding != expected_binding {
+                let (latest_state, latest_index) =
+                    resolve_stale_versions_for_repo_hint(Some(repo_id), Some(index_version));
+                return Err(AppError::stale_state(
+                    format!(
+                        "Repository identity drifted before scan at '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+                        worktree_path.display(),
+                        expected_binding.worktree_root.display(),
+                        expected_binding.git_dir.display(),
+                        expected_binding.common_dir.display(),
+                        expected_binding.is_linked_worktree,
+                        before_binding.worktree_root.display(),
+                        before_binding.git_dir.display(),
+                        before_binding.common_dir.display(),
+                        before_binding.is_linked_worktree,
+                    ),
+                    None,
+                    latest_state,
+                    latest_index,
+                ));
+            }
+        }
 
         check_cancelled(cancel, "Repository scan cancelled")?;
 
@@ -403,7 +517,7 @@ pub async fn scan_repo_snapshot(
         let status_recovered = run_readonly_git_with_filter_recovery(
             &runner,
             &before_paths,
-            &before_anchor.canonical_worktree_root,
+            &before_binding,
             &status_args,
             &[],
             None,
@@ -426,7 +540,7 @@ pub async fn scan_repo_snapshot(
         ];
         let ls_output = run_readonly_git(
             &runner,
-            &before_anchor.canonical_worktree_root,
+            &before_binding,
             &[],
             &ls_files_args,
             cancel,
@@ -478,6 +592,30 @@ pub async fn scan_repo_snapshot(
         // 5. 扫描后边界：完整复核仓库规范身份、HEAD、流程状态与 Index 指纹，严禁拼装跨状态快照
         let (_after_paths, after_anchor) =
             probe_consistency_anchor(&runner, worktree_path, cancel).await?;
+        if let Some(expected_binding) = expected_binding_opt.as_ref() {
+            let after_binding = GitRepoBinding::from_anchor(&after_anchor);
+            if &after_binding != expected_binding {
+                let (latest_state, latest_index) =
+                    resolve_stale_versions_for_repo_hint(Some(repo_id), Some(index_version));
+                return Err(AppError::stale_state(
+                    format!(
+                        "Repository identity drifted during scan at '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+                        worktree_path.display(),
+                        expected_binding.worktree_root.display(),
+                        expected_binding.git_dir.display(),
+                        expected_binding.common_dir.display(),
+                        expected_binding.is_linked_worktree,
+                        after_binding.worktree_root.display(),
+                        after_binding.git_dir.display(),
+                        after_binding.common_dir.display(),
+                        after_binding.is_linked_worktree,
+                    ),
+                    None,
+                    latest_state,
+                    latest_index,
+                ));
+            }
+        }
 
         if after_anchor != before_anchor {
             if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
@@ -495,6 +633,16 @@ pub async fn scan_repo_snapshot(
             ));
         }
 
+        // 6. 在最后一次异步读取（含 probe_head_state_readonly）全部完成后再次复核实时规范身份
+        let final_expected_binding = expected_binding_opt.as_ref().unwrap_or(&before_binding);
+        verify_live_binding_matches_async(
+            worktree_path,
+            final_expected_binding,
+            Some(repo_id),
+            Some(index_version),
+        )
+        .await?;
+
         let conflict_count = u32::try_from(parsed.conflicted_paths.len()).unwrap_or(u32::MAX);
         let allowed_actions = state::compute_allowed_actions(
             after_anchor.head_oid.as_deref(),
@@ -510,6 +658,10 @@ pub async fn scan_repo_snapshot(
             .into_owned();
         let git_dir_str = after_anchor
             .canonical_git_dir
+            .to_string_lossy()
+            .into_owned();
+        let common_dir_str = after_anchor
+            .canonical_common_dir
             .to_string_lossy()
             .into_owned();
 
@@ -556,6 +708,8 @@ pub async fn scan_repo_snapshot(
             repo_id: repo_id.to_string(),
             worktree_path: worktree_str,
             git_dir_path: git_dir_str,
+            common_dir_path: common_dir_str,
+            is_linked_worktree: after_anchor.is_linked_worktree,
             index_version,
             head_kind: after_anchor.head_kind,
             head_oid: after_anchor.head_oid,
@@ -563,6 +717,9 @@ pub async fn scan_repo_snapshot(
             files: parsed.files,
             entries: fixed_entries,
             snapshot_id,
+            canonical_worktree_root: after_anchor.canonical_worktree_root.clone(),
+            canonical_git_dir: after_anchor.canonical_git_dir.clone(),
+            canonical_common_dir: after_anchor.canonical_common_dir.clone(),
         };
 
         return Ok(RepoScanResult {
@@ -602,10 +759,18 @@ pub async fn read_raw_diff(
     check_cancelled(cancel, "Raw diff read cancelled")?;
 
     let wt_owned = worktree_path.to_path_buf();
-    let (paths, canonical_worktree_root) = tokio::task::spawn_blocking(move || {
+    let (paths, binding) = tokio::task::spawn_blocking(move || {
         let paths = state::resolve_git_paths(&wt_owned)?;
         let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root")?;
-        Ok::<_, AppError>((paths, canon_wt))
+        let canon_git = canonicalize_path(&paths.git_dir, "git_dir")?;
+        let canon_common = canonicalize_path(&paths.common_dir, "common_dir")?;
+        let binding = GitRepoBinding {
+            worktree_root: canon_wt,
+            git_dir: canon_git,
+            common_dir: canon_common,
+            is_linked_worktree: paths.is_linked_worktree,
+        };
+        Ok::<_, AppError>((paths, binding))
     })
     .await
     .map_err(|err| {
@@ -614,7 +779,7 @@ pub async fn read_raw_diff(
 
     let validated = match repo_path {
         Some(path_str) => Some(validate_and_resolve_repo_path(
-            &canonical_worktree_root,
+            &binding.worktree_root,
             path_str,
         )?),
         None => None,
@@ -622,20 +787,25 @@ pub async fn read_raw_diff(
 
     let runner = ProcessRunner::new(env_state.clone());
 
-    read_raw_diff_resolved(
+    let output = read_raw_diff_resolved(
         &runner,
         &paths,
-        &canonical_worktree_root,
+        &binding,
         basis,
         repo_path,
         validated.as_ref(),
         head_kind,
         cancel,
     )
-    .await
+    .await?;
+
+    // 读取完成后复核工作区 `.git` 解析出的规范仓库身份未发生漂移
+    verify_live_binding_matches_async(worktree_path, &binding, None, None).await?;
+
+    Ok(output)
 }
 
-/// 基于不可变 `FixedIndexSnapshot` 读取精确原快照原始差异（外部改写 Index 时重构原对象差异或明确返回 `StaleState`）
+/// 基于不可变 `FixedIndexSnapshot` 读取精确原快照原始差异（使用冻结的规范 `(worktree_root, git_dir, common_dir)` 身份，外部改写 Index 时重构原对象差异，仓库身份漂移时明确返回 `StaleState`）
 pub async fn read_raw_diff_for_fixed_snapshot(
     fixed: &FixedIndexSnapshot,
     basis: RawDiffBasis,
@@ -643,44 +813,139 @@ pub async fn read_raw_diff_for_fixed_snapshot(
     env_state: &EnvFixState,
     cancel: Option<&CancellationToken>,
 ) -> Result<RawDiffOutput, AppError> {
+    read_raw_diff_for_fixed_snapshot_internal(
+        fixed, basis, repo_path, env_state, cancel, None, None,
+    )
+    .await
+}
+
+/// 绑定 `RepoHandle` 打开时冻结的规范 `(worktree_root, git_dir, common_dir)` 身份读取固定快照原始差异
+pub async fn read_raw_diff_for_handle_fixed_snapshot(
+    handle: &RepoHandle,
+    fixed: &FixedIndexSnapshot,
+    basis: RawDiffBasis,
+    repo_path: Option<&str>,
+    env_state: &EnvFixState,
+    cancel: Option<&CancellationToken>,
+) -> Result<RawDiffOutput, AppError> {
+    if fixed.repo_id != handle.repo_id() {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "FixedIndexSnapshot repo_id '{}' does not match RepoHandle '{}'",
+                fixed.repo_id,
+                handle.repo_id()
+            ),
+        ));
+    }
+    let handle_binding = GitRepoBinding::from_handle(handle);
+    let fixed_binding = fixed.frozen_repo_binding();
+    if fixed_binding != handle_binding {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "FixedIndexSnapshot '{}' canonical identity does not match RepoHandle '{}'",
+                fixed.snapshot_id,
+                handle.repo_id()
+            ),
+        ));
+    }
+    read_raw_diff_for_fixed_snapshot_internal(
+        fixed,
+        basis,
+        repo_path,
+        env_state,
+        cancel,
+        Some(handle_binding),
+        None,
+    )
+    .await
+}
+
+/// 测试钩子类型：允许在最后一次异步读取完成与最终身份复核之间注入确定性并发变更
+type PostReadHook = Box<dyn FnOnce() + Send>;
+
+async fn read_raw_diff_for_fixed_snapshot_internal(
+    fixed: &FixedIndexSnapshot,
+    basis: RawDiffBasis,
+    repo_path: Option<&str>,
+    env_state: &EnvFixState,
+    cancel: Option<&CancellationToken>,
+    expected_override: Option<GitRepoBinding>,
+    mut after_read_hook: Option<PostReadHook>,
+) -> Result<RawDiffOutput, AppError> {
     check_cancelled(cancel, "Fixed snapshot raw diff cancelled")?;
 
-    let worktree_path = PathBuf::from(&fixed.worktree_path);
-    let expected_git_dir = PathBuf::from(&fixed.git_dir_path);
+    // P1-01：始终以打开/捕获快照时冻结的规范 `(worktree_root, git_dir, common_dir, is_linked_worktree)` 为预期值，
+    // 绝不再次对预期路径执行 `fs::canonicalize` 以防目录/符号链接整体切换造成双漂移漏检。
+    let expected_binding = expected_override.unwrap_or_else(|| fixed.frozen_repo_binding());
+    let worktree_path = expected_binding.worktree_root.clone();
 
     let wt_owned = worktree_path.clone();
-    let expected_git_owned = expected_git_dir.clone();
     let snapshot_id_owned = fixed.snapshot_id.clone();
-    let (paths, canonical_worktree_root, canonical_git_dir, current_index_fp) =
-        tokio::task::spawn_blocking(move || {
-            let paths = state::resolve_git_paths(&wt_owned)?;
-            let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root")?;
-            let canon_git = canonicalize_path(&paths.git_dir, "git_dir")?;
-            let expected_canon_git = canonicalize_path(&expected_git_owned, "fixed git_dir")
-                .unwrap_or(expected_git_owned);
-            if canon_git != expected_canon_git {
-                return Err(AppError::stale_state(
-                    format!(
-                        "Repository identity drifted from fixed snapshot '{snapshot_id_owned}'"
-                    ),
-                    None,
-                    None,
-                    None,
-                ));
-            }
-            let current_fp = compute_index_fingerprint(&canon_git)?;
-            Ok::<_, AppError>((paths, canon_wt, canon_git, current_fp))
-        })
-        .await
-        .map_err(|err| {
-            AppError::internal_error(format!(
-                "Failed joining fixed snapshot repository check: {err}"
+    let repo_id_for_check = fixed.repo_id.clone();
+    let fixed_index_version = fixed.index_version;
+    let (paths, binding, current_index_fp) = tokio::task::spawn_blocking(move || {
+        let (latest_state, latest_index) = resolve_stale_versions_for_repo_hint(
+            Some(&repo_id_for_check),
+            Some(fixed_index_version),
+        );
+        let make_drift =
+            |detail: String| AppError::stale_state(detail, None, latest_state, latest_index);
+        let paths = state::resolve_git_paths(&wt_owned).map_err(|err| {
+            make_drift(format!(
+                "Repository identity drifted or became unavailable for fixed snapshot '{snapshot_id_owned}': {}",
+                err.message
             ))
-        })??;
+        })?;
+        let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root").map_err(|err| {
+            make_drift(format!(
+                "Worktree root identity drifted for fixed snapshot '{snapshot_id_owned}': {}",
+                err.message
+            ))
+        })?;
+        let canon_git = canonicalize_path(&paths.git_dir, "git_dir").map_err(|err| {
+            make_drift(format!(
+                "Git dir identity drifted for fixed snapshot '{snapshot_id_owned}': {}",
+                err.message
+            ))
+        })?;
+        let canon_common = canonicalize_path(&paths.common_dir, "common_dir").map_err(|err| {
+            make_drift(format!(
+                "Git common_dir identity drifted for fixed snapshot '{snapshot_id_owned}': {}",
+                err.message
+            ))
+        })?;
+        if canon_wt != expected_binding.worktree_root
+            || canon_git != expected_binding.git_dir
+            || canon_common != expected_binding.common_dir
+            || paths.is_linked_worktree != expected_binding.is_linked_worktree
+        {
+            return Err(make_drift(format!(
+                "Repository identity drifted from fixed snapshot '{snapshot_id_owned}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+                expected_binding.worktree_root.display(),
+                expected_binding.git_dir.display(),
+                expected_binding.common_dir.display(),
+                expected_binding.is_linked_worktree,
+                canon_wt.display(),
+                canon_git.display(),
+                canon_common.display(),
+                paths.is_linked_worktree,
+            )));
+        }
+        let current_fp = compute_index_fingerprint(&expected_binding.git_dir)?;
+        Ok::<_, AppError>((paths, expected_binding, current_fp))
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining fixed snapshot repository check: {err}"
+        ))
+    })??;
 
     let validated = match repo_path {
         Some(path_str) => Some(validate_and_resolve_repo_path(
-            &canonical_worktree_root,
+            &binding.worktree_root,
             path_str,
         )?),
         None => None,
@@ -692,105 +957,284 @@ pub async fn read_raw_diff_for_fixed_snapshot(
     match basis {
         RawDiffBasis::Staged => {
             let (cur_head_kind, _cur_branch, cur_head_oid) =
-                probe_head_state_readonly(&runner, &paths, cancel).await?;
+                match probe_head_state_readonly(&runner, &paths, &binding, cancel).await {
+                    Ok(head) => head,
+                    Err(err) => {
+                        verify_live_binding_matches_async(
+                            &worktree_path,
+                            &binding,
+                            Some(&fixed.repo_id),
+                            Some(fixed.index_version),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                };
             let head_unchanged = cur_head_kind == fixed.head_kind && cur_head_oid == fixed.head_oid;
 
             if index_unchanged && head_unchanged {
-                let output = read_raw_diff_resolved(
+                let output = match read_raw_diff_resolved(
                     &runner,
                     &paths,
-                    &canonical_worktree_root,
+                    &binding,
                     RawDiffBasis::Staged,
                     repo_path,
                     validated.as_ref(),
                     fixed.head_kind,
                     cancel,
                 )
-                .await?;
+                .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        verify_live_binding_matches_async(
+                            &worktree_path,
+                            &binding,
+                            Some(&fixed.repo_id),
+                            Some(fixed.index_version),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                };
 
-                // 读取完成后二次复核 Index 与 HEAD，若期间被并发改写则改由固定不可变对象重构
-                let git_dir_after = canonical_git_dir.clone();
-                let after_fp =
-                    tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_after))
-                        .await
-                        .map_err(|err| {
-                            AppError::internal_error(format!(
-                                "Failed joining post-diff index fingerprint: {err}"
-                            ))
-                        })??;
+                // 先完成全部后置异步一致性读取（Index 指纹与 HEAD 探针），若期间被改写则转入固定不可变对象重构
+                let git_dir_after = binding.git_dir.clone();
+                let after_fp = match tokio::task::spawn_blocking(move || {
+                    compute_index_fingerprint(&git_dir_after)
+                })
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining post-diff index fingerprint: {err}"
+                    ))
+                })? {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        verify_live_binding_matches_async(
+                            &worktree_path,
+                            &binding,
+                            Some(&fixed.repo_id),
+                            Some(fixed.index_version),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                };
                 let (after_head_kind, _after_branch, after_head_oid) =
-                    probe_head_state_readonly(&runner, &paths, cancel).await?;
+                    match probe_head_state_readonly(&runner, &paths, &binding, cancel).await {
+                        Ok(head) => head,
+                        Err(err) => {
+                            verify_live_binding_matches_async(
+                                &worktree_path,
+                                &binding,
+                                Some(&fixed.repo_id),
+                                Some(fixed.index_version),
+                            )
+                            .await?;
+                            return Err(err);
+                        }
+                    };
 
                 if after_fp.content_equals(&fixed.index_fingerprint)
                     && after_head_kind == fixed.head_kind
                     && after_head_oid == fixed.head_oid
                 {
+                    if let Some(hook) = after_read_hook.take() {
+                        tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                            AppError::internal_error(format!(
+                                "Failed joining fixed snapshot post-read test hook: {err}"
+                            ))
+                        })?;
+                    }
+
+                    // P1-01：在最后一次异步读取（含 Index 指纹与 HEAD 复核）全部完成后执行实时规范身份复核
+                    verify_live_binding_matches_async(
+                        &worktree_path,
+                        &binding,
+                        Some(&fixed.repo_id),
+                        Some(fixed.index_version),
+                    )
+                    .await?;
+
                     return Ok(output);
                 }
             }
 
             // Index 或 HEAD 已被外部改写：严格基于不可变 `fixed.head_oid` 与 `fixed.entries` 重构原快照 Staged Diff
-            reconstruct_fixed_staged_diff(
+            let output = match reconstruct_fixed_staged_diff(
                 &runner,
-                &paths,
+                &binding,
                 fixed,
                 repo_path,
                 validated.as_ref(),
                 cancel,
             )
             .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    verify_live_binding_matches_async(
+                        &worktree_path,
+                        &binding,
+                        Some(&fixed.repo_id),
+                        Some(fixed.index_version),
+                    )
+                    .await?;
+                    return Err(err);
+                }
+            };
+
+            if let Some(hook) = after_read_hook.take() {
+                tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining fixed snapshot post-read test hook: {err}"
+                    ))
+                })?;
+            }
+
+            // P1-01：固定快照重构及全部异步读取完成后执行最终实时规范身份复核
+            verify_live_binding_matches_async(
+                &worktree_path,
+                &binding,
+                Some(&fixed.repo_id),
+                Some(fixed.index_version),
+            )
+            .await?;
+
+            Ok(output)
         }
         RawDiffBasis::Unstaged => {
             if index_unchanged {
-                let output = read_raw_diff_resolved(
+                let output = match read_raw_diff_resolved(
                     &runner,
                     &paths,
-                    &canonical_worktree_root,
+                    &binding,
                     RawDiffBasis::Unstaged,
                     repo_path,
                     validated.as_ref(),
                     fixed.head_kind,
                     cancel,
                 )
-                .await?;
+                .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        verify_live_binding_matches_async(
+                            &worktree_path,
+                            &binding,
+                            Some(&fixed.repo_id),
+                            Some(fixed.index_version),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                };
 
-                let git_dir_after = canonical_git_dir.clone();
-                let after_fp =
-                    tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_after))
-                        .await
-                        .map_err(|err| {
-                            AppError::internal_error(format!(
-                                "Failed joining post-diff index fingerprint: {err}"
-                            ))
-                        })??;
+                // 先完成最后一次异步读取（Index 指纹复核），确认未变更后再执行最终实时规范身份复核
+                let git_dir_after = binding.git_dir.clone();
+                let after_fp = match tokio::task::spawn_blocking(move || {
+                    compute_index_fingerprint(&git_dir_after)
+                })
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining post-diff index fingerprint: {err}"
+                    ))
+                })? {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        verify_live_binding_matches_async(
+                            &worktree_path,
+                            &binding,
+                            Some(&fixed.repo_id),
+                            Some(fixed.index_version),
+                        )
+                        .await?;
+                        return Err(err);
+                    }
+                };
                 if after_fp.content_equals(&fixed.index_fingerprint) {
+                    if let Some(hook) = after_read_hook.take() {
+                        tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                            AppError::internal_error(format!(
+                                "Failed joining fixed snapshot post-read test hook: {err}"
+                            ))
+                        })?;
+                    }
+
+                    // P1-01：在最后一次异步读取全部完成后执行实时规范身份复核
+                    verify_live_binding_matches_async(
+                        &worktree_path,
+                        &binding,
+                        Some(&fixed.repo_id),
+                        Some(fixed.index_version),
+                    )
+                    .await?;
+
                     return Ok(output);
                 }
             }
 
             // 外部已改写 Index：全仓无法保证一致性返回 StaleState；单路径基于固定 blob_oid 与工作区只读对比
             let Some(valid_target) = validated.as_ref() else {
+                let (latest_state, latest_index) = resolve_stale_versions_for_repo_hint(
+                    Some(&fixed.repo_id),
+                    Some(fixed.index_version),
+                );
                 return Err(AppError::stale_state(
                     format!(
                         "Git index changed after fixed snapshot '{}' was captured; whole-repo unstaged diff cannot be served consistently",
                         fixed.snapshot_id
                     ),
                     None,
-                    None,
-                    None,
+                    latest_state,
+                    latest_index,
                 ));
             };
 
-            reconstruct_fixed_single_unstaged_diff(
+            let output = match reconstruct_fixed_single_unstaged_diff(
                 &runner,
                 &paths,
-                &canonical_worktree_root,
+                &binding,
                 fixed,
                 repo_path.expect("validated implies repo_path is Some"),
                 valid_target,
                 cancel,
             )
             .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    verify_live_binding_matches_async(
+                        &worktree_path,
+                        &binding,
+                        Some(&fixed.repo_id),
+                        Some(fixed.index_version),
+                    )
+                    .await?;
+                    return Err(err);
+                }
+            };
+
+            if let Some(hook) = after_read_hook.take() {
+                tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining fixed snapshot post-read test hook: {err}"
+                    ))
+                })?;
+            }
+
+            // P1-01：固定快照单路径读取及全部异步读取完成后执行最终实时规范身份复核
+            verify_live_binding_matches_async(
+                &worktree_path,
+                &binding,
+                Some(&fixed.repo_id),
+                Some(fixed.index_version),
+            )
+            .await?;
+
+            Ok(output)
         }
     }
 }
@@ -799,7 +1243,7 @@ pub async fn read_raw_diff_for_fixed_snapshot(
 async fn read_raw_diff_resolved(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     basis: RawDiffBasis,
     repo_path: Option<&str>,
     validated: Option<&ValidatedRepoPath>,
@@ -811,18 +1255,14 @@ async fn read_raw_diff_resolved(
     // 未跟踪单文件 Unstaged Diff：走安全只读的空侧 `/dev/null` 到工作区文件统一差异路径
     if basis == RawDiffBasis::Unstaged {
         if let Some(valid_target) = validated {
-            let is_tracked = is_path_tracked_in_index(
-                runner,
-                canonical_worktree_root,
-                &valid_target.os_path_spec,
-                cancel,
-            )
-            .await?;
+            let is_tracked =
+                is_path_tracked_in_index(runner, binding, &valid_target.os_path_spec, cancel)
+                    .await?;
             if !is_tracked {
                 return read_untracked_file_raw_diff(
                     runner,
                     paths,
-                    canonical_worktree_root,
+                    binding,
                     repo_path.expect("validated implies repo_path is Some"),
                     valid_target,
                     cancel,
@@ -833,15 +1273,8 @@ async fn read_raw_diff_resolved(
     }
 
     // 先按 Staged/Unstaged 分离语义发现属性过滤驱动（绝不修改工作区或 Index）
-    let mut detected_filters = discover_attributes_filters(
-        runner,
-        paths,
-        canonical_worktree_root,
-        basis,
-        path_spec_os,
-        cancel,
-    )
-    .await?;
+    let mut detected_filters =
+        discover_attributes_filters(runner, paths, binding, basis, path_spec_os, cancel).await?;
 
     let empty_tree_oid = select_empty_tree_oid(&paths.git_dir, &paths.common_dir);
     let diff_args = build_raw_diff_args(basis, head_kind, empty_tree_oid, path_spec_os);
@@ -849,7 +1282,7 @@ async fn read_raw_diff_resolved(
     let recovered = run_readonly_git_with_filter_recovery(
         runner,
         paths,
-        canonical_worktree_root,
+        binding,
         &diff_args,
         &detected_filters,
         path_spec_os,
@@ -866,7 +1299,7 @@ async fn read_raw_diff_resolved(
 
     let detected_lfs_pointer = detect_lfs_pointer_for_basis(
         runner,
-        canonical_worktree_root,
+        binding,
         basis,
         &recovered.output.stdout,
         validated,
@@ -890,15 +1323,13 @@ async fn read_raw_diff_resolved(
 /// 基于固定快照的不可变 `head_oid` 树对象与 `fixed.entries` 重构 Staged Diff（绝不读取已变动的新 Index）
 async fn reconstruct_fixed_staged_diff(
     runner: &ProcessRunner,
-    paths: &state::RepoGitPaths,
+    binding: &GitRepoBinding,
     fixed: &FixedIndexSnapshot,
     repo_path: Option<&str>,
     validated: Option<&ValidatedRepoPath>,
     cancel: Option<&CancellationToken>,
 ) -> Result<RawDiffOutput, AppError> {
     check_cancelled(cancel, "Fixed snapshot staged diff cancelled")?;
-
-    let canonical_wt = canonicalize_path(&paths.worktree_root, "worktree root")?;
 
     // 按 stage 收集固定 Index 条目映射
     let mut fixed_stage0: BTreeMap<String, &FixedIndexEntry> = BTreeMap::new();
@@ -932,7 +1363,7 @@ async fn reconstruct_fixed_staged_diff(
             Some(head_oid) => {
                 let tree_map = read_head_tree_entries(
                     runner,
-                    &canonical_wt,
+                    binding,
                     head_oid,
                     Some(valid_target.os_path_spec.as_os_str()),
                     cancel,
@@ -950,7 +1381,7 @@ async fn reconstruct_fixed_staged_diff(
         if head_entry != index_entry {
             let (chunk, is_lfs) = build_fixed_pair_diff(
                 runner,
-                &canonical_wt,
+                binding,
                 &valid_target.raw_bytes,
                 head_entry.as_ref(),
                 index_entry.as_ref(),
@@ -962,8 +1393,7 @@ async fn reconstruct_fixed_staged_diff(
         } else if let Some(idx_blob) = index_entry.as_ref() {
             if idx_blob.mode != 0o160000 {
                 if let Some(head_peek) =
-                    read_git_blob_prefix_if_small(runner, &canonical_wt, &idx_blob.oid, cancel)
-                        .await?
+                    read_git_blob_prefix_if_small(runner, binding, &idx_blob.oid, cancel).await?
                 {
                     detected_lfs_pointer |=
                         contains_subslice(&head_peek, LFS_POINTER_VERSION_PREFIX);
@@ -973,7 +1403,7 @@ async fn reconstruct_fixed_staged_diff(
     } else {
         let head_tree = match fixed.head_oid.as_deref() {
             Some(head_oid) => {
-                read_head_tree_entries(runner, &canonical_wt, head_oid, None, cancel).await?
+                read_head_tree_entries(runner, binding, head_oid, None, cancel).await?
             }
             None => BTreeMap::new(),
         };
@@ -1000,7 +1430,7 @@ async fn reconstruct_fixed_staged_diff(
             let raw_path_bytes = decode_repo_path_bytes(&path_key)?;
             let (chunk, is_lfs) = build_fixed_pair_diff(
                 runner,
-                &canonical_wt,
+                binding,
                 &raw_path_bytes,
                 head_entry,
                 index_entry.as_ref(),
@@ -1033,7 +1463,7 @@ async fn reconstruct_fixed_staged_diff(
 async fn reconstruct_fixed_single_unstaged_diff(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     fixed: &FixedIndexSnapshot,
     repo_path: &str,
     valid_target: &ValidatedRepoPath,
@@ -1068,7 +1498,7 @@ async fn reconstruct_fixed_single_unstaged_diff(
         return read_untracked_file_raw_diff(
             runner,
             paths,
-            canonical_worktree_root,
+            binding,
             repo_path,
             valid_target,
             cancel,
@@ -1088,15 +1518,10 @@ async fn reconstruct_fixed_single_unstaged_diff(
         ));
     }
 
-    let left_bytes = read_git_blob_by_oid_for_fixed_snapshot(
-        runner,
-        canonical_worktree_root,
-        &entry.blob_oid,
-        cancel,
-    )
-    .await?;
+    let left_bytes =
+        read_git_blob_by_oid_for_fixed_snapshot(runner, binding, &entry.blob_oid, cancel).await?;
 
-    let wt_root_owned = canonical_worktree_root.to_path_buf();
+    let wt_root_owned = binding.worktree_root.clone();
     let rel_owned = valid_target.rel_path.clone();
     let wt_state = tokio::task::spawn_blocking(move || {
         read_worktree_file_for_diff(&wt_root_owned, &rel_owned)
@@ -1195,8 +1620,15 @@ async fn probe_consistency_anchor(
             AppError::internal_error(format!("Failed joining repository anchor probe: {err}"))
         })??;
 
+    let binding = GitRepoBinding {
+        worktree_root: canon_wt.clone(),
+        git_dir: canon_git.clone(),
+        common_dir: canon_common.clone(),
+        is_linked_worktree: paths.is_linked_worktree,
+    };
+
     let (head_kind, head_branch, head_oid) =
-        probe_head_state_readonly(runner, &paths, cancel).await?;
+        probe_head_state_readonly(runner, &paths, &binding, cancel).await?;
 
     let anchor = RepoConsistencyAnchor {
         canonical_worktree_root: canon_wt,
@@ -1219,6 +1651,7 @@ async fn probe_consistency_anchor(
 async fn probe_head_state_readonly(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
+    binding: &GitRepoBinding,
     cancel: Option<&CancellationToken>,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     check_cancelled(cancel, "HEAD probe cancelled")?;
@@ -1238,7 +1671,7 @@ async fn probe_head_state_readonly(
         } => {
             probe_head_via_readonly_cli(
                 runner,
-                &paths.worktree_root,
+                binding,
                 invalid_placeholder_without_backend,
                 cancel,
             )
@@ -1323,10 +1756,11 @@ fn try_probe_head_files_backend(paths: &state::RepoGitPaths) -> Result<HeadFiles
 
 async fn probe_head_via_readonly_cli(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     invalid_placeholder_without_backend: bool,
     cancel: Option<&CancellationToken>,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
+    let worktree_root = &binding.worktree_root;
     let sym_args = [
         OsString::from("symbolic-ref"),
         OsString::from("-q"),
@@ -1334,7 +1768,7 @@ async fn probe_head_via_readonly_cli(
     ];
     let sym_out = run_readonly_git(
         runner,
-        worktree_root,
+        binding,
         &[],
         &sym_args,
         cancel,
@@ -1386,7 +1820,7 @@ async fn probe_head_via_readonly_cli(
     ];
     let rev_out = run_readonly_git(
         runner,
-        worktree_root,
+        binding,
         &[],
         &rev_args,
         cancel,
@@ -1703,15 +2137,70 @@ fn probe_sequencer_todo_operation(git_dir: &Path) -> Option<RepoOperationKind> {
     None
 }
 
-/// 组装带全套防写入与防颜色污染参数的只读 Git 子进程并异步执行
-async fn run_readonly_git(
+/// 已确认的规范仓库身份绑定（用于将只读 Git 子进程显式锁定至 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitRepoBinding {
+    worktree_root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    is_linked_worktree: bool,
+}
+
+impl GitRepoBinding {
+    fn from_handle(handle: &RepoHandle) -> Self {
+        Self {
+            worktree_root: handle.worktree_root().to_path_buf(),
+            git_dir: handle.git_dir().to_path_buf(),
+            common_dir: handle.common_dir().to_path_buf(),
+            is_linked_worktree: handle.is_linked_worktree(),
+        }
+    }
+
+    fn from_anchor(anchor: &RepoConsistencyAnchor) -> Self {
+        Self {
+            worktree_root: anchor.canonical_worktree_root.clone(),
+            git_dir: anchor.canonical_git_dir.clone(),
+            common_dir: anchor.canonical_common_dir.clone(),
+            is_linked_worktree: anchor.is_linked_worktree,
+        }
+    }
+
+    fn from_frozen(frozen: &FrozenRepoIdentity) -> Self {
+        Self {
+            worktree_root: frozen.worktree_root.clone(),
+            git_dir: frozen.git_dir.clone(),
+            common_dir: frozen.common_dir.clone(),
+            is_linked_worktree: frozen.is_linked_worktree,
+        }
+    }
+}
+
+/// 为 Git CLI 环境变量准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
+fn path_for_git_env(path: &Path) -> OsString {
+    if platform::current_platform() == platform::PlatformTarget::Windows {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return OsString::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return OsString::from(rest);
+                }
+            }
+        }
+    }
+    path.as_os_str().to_os_string()
+}
+
+/// 构造显式绑定仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 适用时 `GIT_COMMON_DIR`）并清理外部干扰 `GIT_*` 的只读 Git 命令
+fn build_readonly_git_command(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    cwd: &Path,
+    binding: Option<&GitRepoBinding>,
     extra_global_args: &[OsString],
     subcommand_args: &[OsString],
-    cancel: Option<&CancellationToken>,
-    timeout: Duration,
-) -> Result<CommandOutput, AppError> {
+) -> std::process::Command {
     let mut full_args: Vec<OsString> = Vec::with_capacity(
         READONLY_GIT_GLOBAL_ARGS.len() + extra_global_args.len() + subcommand_args.len(),
     );
@@ -1725,13 +2214,153 @@ async fn run_readonly_git(
     let mut cmd = runner.build_git_std_command(
         None,
         &arg_refs,
-        Some(worktree_root),
+        Some(cwd),
         AuthMode::BackgroundNonInteractive,
         PathResolutionMode::BuiltinFastPaths,
     );
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(repo_binding) = binding {
+        cmd.env("GIT_DIR", path_for_git_env(&repo_binding.git_dir));
+        cmd.env(
+            "GIT_WORK_TREE",
+            path_for_git_env(&repo_binding.worktree_root),
+        );
+        if repo_binding.common_dir != repo_binding.git_dir {
+            cmd.env("GIT_COMMON_DIR", path_for_git_env(&repo_binding.common_dir));
+        } else {
+            cmd.env_remove("GIT_COMMON_DIR");
+        }
+    }
+    platform::strip_unconfigured_inherited_git_env(&mut cmd);
+    cmd
+}
 
+/// 组装显式绑定仓库规范身份并带全套防写入与防颜色污染参数的只读 Git 子进程并异步执行
+async fn run_readonly_git(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let cmd = build_readonly_git_command(
+        runner,
+        &binding.worktree_root,
+        Some(binding),
+        extra_global_args,
+        subcommand_args,
+    );
     runner.run_command(cmd, cancel, Some(timeout)).await
+}
+
+/// 在排他临时目录内执行无仓库上下文的只读 Git 命令（仅供 `git diff --no-index` 使用，不绑定仓库 `GIT_DIR`）
+async fn run_readonly_git_no_repo(
+    runner: &ProcessRunner,
+    cwd: &Path,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let cmd = build_readonly_git_command(runner, cwd, None, extra_global_args, subcommand_args);
+    runner.run_command(cmd, cancel, Some(timeout)).await
+}
+
+fn resolve_stale_versions_for_repo_hint(
+    repo_id_hint: Option<&str>,
+    fallback_index_version: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if let Some(repo_id) = repo_id_hint {
+        if let Ok(handle) = crate::repo_manager::RepoManager::shared().get_handle(repo_id) {
+            let (s, i) = handle.current_versions();
+            return (Some(s), Some(i));
+        }
+    }
+    (None, fallback_index_version)
+}
+
+/// 同步核验当前工作区 `.git` 解析得到的规范仓库身份是否仍与预期 `GitRepoBinding` 完全一致
+fn verify_live_binding_matches_sync(
+    worktree_path: &Path,
+    expected: &GitRepoBinding,
+    repo_id_hint: Option<&str>,
+    fallback_index_version: Option<u64>,
+) -> Result<(), AppError> {
+    let (latest_state, latest_index) =
+        resolve_stale_versions_for_repo_hint(repo_id_hint, fallback_index_version);
+    let make_drift =
+        |detail: String| AppError::stale_state(detail, None, latest_state, latest_index);
+
+    let paths = state::resolve_git_paths(worktree_path).map_err(|err| {
+        make_drift(format!(
+            "Repository identity drifted or became unavailable at '{}': {}",
+            worktree_path.display(),
+            err.message
+        ))
+    })?;
+    let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root").map_err(|err| {
+        make_drift(format!(
+            "Worktree root identity drifted at '{}': {}",
+            worktree_path.display(),
+            err.message
+        ))
+    })?;
+    let canon_git = canonicalize_path(&paths.git_dir, "git_dir").map_err(|err| {
+        make_drift(format!(
+            "Git dir identity drifted at '{}': {}",
+            worktree_path.display(),
+            err.message
+        ))
+    })?;
+    let canon_common = canonicalize_path(&paths.common_dir, "common_dir").map_err(|err| {
+        make_drift(format!(
+            "Git common_dir identity drifted at '{}': {}",
+            worktree_path.display(),
+            err.message
+        ))
+    })?;
+
+    if canon_wt != expected.worktree_root
+        || canon_git != expected.git_dir
+        || canon_common != expected.common_dir
+        || paths.is_linked_worktree != expected.is_linked_worktree
+    {
+        return Err(make_drift(format!(
+            "Repository identity drifted during readonly snapshot read at '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+            worktree_path.display(),
+            expected.worktree_root.display(),
+            expected.git_dir.display(),
+            expected.common_dir.display(),
+            expected.is_linked_worktree,
+            canon_wt.display(),
+            canon_git.display(),
+            canon_common.display(),
+            paths.is_linked_worktree,
+        )));
+    }
+
+    Ok(())
+}
+
+async fn verify_live_binding_matches_async(
+    worktree_path: &Path,
+    expected: &GitRepoBinding,
+    repo_id_hint: Option<&str>,
+    fallback_index_version: Option<u64>,
+) -> Result<(), AppError> {
+    let wt = worktree_path.to_path_buf();
+    let exp = expected.clone();
+    let repo_id = repo_id_hint.map(ToString::to_string);
+    tokio::task::spawn_blocking(move || {
+        verify_live_binding_matches_sync(&wt, &exp, repo_id.as_deref(), fallback_index_version)
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining post-read repository identity verification: {err}"
+        ))
+    })?
 }
 
 fn check_cancelled(cancel: Option<&CancellationToken>, message: &str) -> Result<(), AppError> {
@@ -2757,7 +3386,7 @@ fn build_raw_diff_args(
 /// 检查指定字面路径是否存在于当前 Git Index 中（纯只读 `git ls-files --error-unmatch`）
 async fn is_path_tracked_in_index(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     path_spec: &OsStr,
     cancel: Option<&CancellationToken>,
 ) -> Result<bool, AppError> {
@@ -2767,15 +3396,8 @@ async fn is_path_tracked_in_index(
         OsString::from("--"),
         path_spec.to_os_string(),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -2793,7 +3415,7 @@ async fn is_path_tracked_in_index(
     Err(output.to_git_error(
         &format!(
             "git ls-files --error-unmatch failed in {}",
-            worktree_root.display()
+            binding.worktree_root.display()
         ),
         None,
     ))
@@ -2854,7 +3476,7 @@ fn read_worktree_file_for_diff(
 async fn read_untracked_file_raw_diff(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     repo_path: &str,
     valid_target: &ValidatedRepoPath,
     cancel: Option<&CancellationToken>,
@@ -2864,14 +3486,14 @@ async fn read_untracked_file_raw_diff(
     let detected_filters = discover_attributes_filters(
         runner,
         paths,
-        canonical_worktree_root,
+        binding,
         RawDiffBasis::Unstaged,
         Some(valid_target.os_path_spec.as_os_str()),
         cancel,
     )
     .await?;
 
-    let wt_owned = canonical_worktree_root.to_path_buf();
+    let wt_owned = binding.worktree_root.clone();
     let rel_owned = valid_target.rel_path.clone();
     let wt_file =
         tokio::task::spawn_blocking(move || read_worktree_file_for_diff(&wt_owned, &rel_owned))
@@ -3047,7 +3669,7 @@ struct TreeBlobEntry {
 /// 通过只读 `git ls-tree -r -z` 读取不可变 HEAD 提交树中的路径与对象 OID 映射（对象不可用时返回 `StaleState`）
 async fn read_head_tree_entries(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     head_oid: &str,
     path_spec: Option<&OsStr>,
     cancel: Option<&CancellationToken>,
@@ -3063,15 +3685,8 @@ async fn read_head_tree_entries(
         args.push(p.to_os_string());
     }
 
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3151,11 +3766,11 @@ fn parse_ls_tree_z(stdout: &[u8]) -> Result<BTreeMap<String, TreeBlobEntry>, App
 /// 从不可变对象库读取固定快照中的单个 blob 字节（对象缺失或已清理时明确返回 `StaleState`）
 async fn read_git_blob_by_oid_for_fixed_snapshot(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     blob_oid: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<u8>, AppError> {
-    let size = read_git_object_size(runner, worktree_root, blob_oid, cancel)
+    let size = read_git_object_size(runner, binding, blob_oid, cancel)
         .await?
         .ok_or_else(|| {
             AppError::stale_state(
@@ -3179,15 +3794,8 @@ async fn read_git_blob_by_oid_for_fixed_snapshot(
         OsString::from("blob"),
         OsString::from(blob_oid),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3213,17 +3821,17 @@ async fn read_git_blob_by_oid_for_fixed_snapshot(
 /// 纯只读查询对象字节大小（对象不存在时返回 `Ok(None)`）
 async fn read_git_object_size(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     oid: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<u64>, AppError> {
-    read_git_object_size_os(runner, worktree_root, OsStr::new(oid), cancel).await
+    read_git_object_size_os(runner, binding, OsStr::new(oid), cancel).await
 }
 
 /// 纯只读查询对象或 `HEAD:<path>` 规范的字节大小（独立参数 + `--no-optional-locks`，对象不存在时返回 `Ok(None)`）
 async fn read_git_object_size_os(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     object_spec: &OsStr,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<u64>, AppError> {
@@ -3232,15 +3840,8 @@ async fn read_git_object_size_os(
         OsString::from("-s"),
         object_spec.to_os_string(),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3259,7 +3860,7 @@ async fn read_git_object_size_os(
 /// 严格读取已知存在 Git 对象的字节大小（用于树/Index 条目已确认存在但对象读取失败时返回结构化错误，绝不降级为缺侧）
 async fn read_git_object_size_strict(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     blob_oid: &str,
     side_label: &str,
     cancel: Option<&CancellationToken>,
@@ -3269,15 +3870,8 @@ async fn read_git_object_size_strict(
         OsString::from("-s"),
         OsString::from(blob_oid),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3341,11 +3935,11 @@ async fn read_git_object_size_strict(
 /// 若对象大小不超过 LFS 指针最大体积（1024 字节），只读读取对象内容用于 LFS 指针识别
 async fn read_git_blob_prefix_if_small(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     blob_oid: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<Vec<u8>>, AppError> {
-    let Some(size) = read_git_object_size(runner, worktree_root, blob_oid, cancel).await? else {
+    let Some(size) = read_git_object_size(runner, binding, blob_oid, cancel).await? else {
         return Ok(None);
     };
     if size == 0 || size > MAX_LFS_POINTER_BYTES {
@@ -3356,15 +3950,8 @@ async fn read_git_blob_prefix_if_small(
         OsString::from("blob"),
         OsString::from(blob_oid),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3382,7 +3969,7 @@ async fn read_git_blob_prefix_if_small(
 /// 为一对不可变对象条目生成精确 unified diff 与 LFS 指针判断（支持新增/删除/修改/mode 变更/gitlink）
 async fn build_fixed_pair_diff(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     raw_path_bytes: &[u8],
     left: Option<&TreeBlobEntry>,
     right: Option<&TreeBlobEntry>,
@@ -3437,8 +4024,7 @@ async fn build_fixed_pair_diff(
         (None, None) => Ok((Vec::new(), false)),
         (None, Some(r)) => {
             let right_bytes =
-                read_git_blob_by_oid_for_fixed_snapshot(runner, worktree_root, &r.oid, cancel)
-                    .await?;
+                read_git_blob_by_oid_for_fixed_snapshot(runner, binding, &r.oid, cancel).await?;
             let is_lfs = contains_subslice(
                 &right_bytes[..right_bytes.len().min(LFS_HEAD_PEEK_BYTES * 2)],
                 LFS_POINTER_VERSION_PREFIX,
@@ -3449,8 +4035,7 @@ async fn build_fixed_pair_diff(
         }
         (Some(l), None) => {
             let left_bytes =
-                read_git_blob_by_oid_for_fixed_snapshot(runner, worktree_root, &l.oid, cancel)
-                    .await?;
+                read_git_blob_by_oid_for_fixed_snapshot(runner, binding, &l.oid, cancel).await?;
             let is_lfs = contains_subslice(
                 &left_bytes[..left_bytes.len().min(LFS_HEAD_PEEK_BYTES * 2)],
                 LFS_POINTER_VERSION_PREFIX,
@@ -3471,11 +4056,9 @@ async fn build_fixed_pair_diff(
                 return Ok((header.into_bytes(), false));
             }
             let left_bytes =
-                read_git_blob_by_oid_for_fixed_snapshot(runner, worktree_root, &l.oid, cancel)
-                    .await?;
+                read_git_blob_by_oid_for_fixed_snapshot(runner, binding, &l.oid, cancel).await?;
             let right_bytes =
-                read_git_blob_by_oid_for_fixed_snapshot(runner, worktree_root, &r.oid, cancel)
-                    .await?;
+                read_git_blob_by_oid_for_fixed_snapshot(runner, binding, &r.oid, cancel).await?;
             let is_lfs = contains_subslice(
                 &right_bytes[..right_bytes.len().min(LFS_HEAD_PEEK_BYTES * 2)],
                 LFS_POINTER_VERSION_PREFIX,
@@ -3547,7 +4130,7 @@ async fn diff_two_byte_slices_with_git_no_index(
         OsString::from("left"),
         OsString::from("right"),
     ];
-    let output = run_readonly_git(
+    let output = run_readonly_git_no_repo(
         runner,
         temp_dir.path(),
         &extra_no_index_args,
@@ -3667,7 +4250,7 @@ fn config_uses_sha256_objects(dir: &Path) -> bool {
 async fn discover_attributes_filters(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     basis: RawDiffBasis,
     path_spec: Option<&OsStr>,
     cancel: Option<&CancellationToken>,
@@ -3689,7 +4272,7 @@ async fn discover_attributes_filters(
 
         if let Ok(output) = run_readonly_git(
             runner,
-            canonical_worktree_root,
+            binding,
             &[],
             &check_args,
             cancel,
@@ -3720,14 +4303,13 @@ async fn discover_attributes_filters(
         filters.extend(info_filters);
 
         let index_attr_filters =
-            collect_staged_index_gitattributes_filters(runner, canonical_worktree_root, cancel)
-                .await?;
+            collect_staged_index_gitattributes_filters(runner, binding, cancel).await?;
         filters.extend(index_attr_filters);
         return Ok(filters.into_iter().collect());
     }
 
     // Unstaged 文件兜底：严格拒绝符号链接与非普通文件、校验规范路径位于根内、限制单文件 256 KiB 并支持取消
-    let wt_clone = canonical_worktree_root.to_path_buf();
+    let wt_clone = binding.worktree_root.clone();
     let git_dir_clone = paths.git_dir.clone();
     let common_dir_clone = paths.common_dir.clone();
     let target_rel_clone = path_spec.map(PathBuf::from);
@@ -3754,7 +4336,7 @@ async fn discover_attributes_filters(
 /// 仅从 Index 读取所有已暂存的 `.gitattributes` blob 内容解析 `filter=<name>`（绝不读取工作区文件）
 async fn collect_staged_index_gitattributes_filters(
     runner: &ProcessRunner,
-    worktree_root: &Path,
+    binding: &GitRepoBinding,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<String>, AppError> {
     let args = [
@@ -3762,15 +4344,8 @@ async fn collect_staged_index_gitattributes_filters(
         OsString::from("-s"),
         OsString::from("-z"),
     ];
-    let output = run_readonly_git(
-        runner,
-        worktree_root,
-        &[],
-        &args,
-        cancel,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output =
+        run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -3804,8 +4379,7 @@ async fn collect_staged_index_gitattributes_filters(
             break;
         }
 
-        let Some(size) =
-            read_git_object_size(runner, worktree_root, &entry.blob_oid, cancel).await?
+        let Some(size) = read_git_object_size(runner, binding, &entry.blob_oid, cancel).await?
         else {
             continue;
         };
@@ -3820,7 +4394,7 @@ async fn collect_staged_index_gitattributes_filters(
         ];
         if let Ok(cat_out) = run_readonly_git(
             runner,
-            worktree_root,
+            binding,
             &[],
             &cat_args,
             cancel,
@@ -4194,7 +4768,7 @@ fn is_generic_shell_cmd(token: &str) -> bool {
 async fn collect_all_filter_configs(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     cancel: Option<&CancellationToken>,
 ) -> BTreeMap<String, FilterDriverConfig> {
     let mut configs = collect_local_config_filter_entries(&paths.git_dir, &paths.common_dir);
@@ -4207,7 +4781,7 @@ async fn collect_all_filter_configs(
     ];
     if let Ok(output) = run_readonly_git(
         runner,
-        canonical_worktree_root,
+        binding,
         &[],
         &cfg_args,
         cancel,
@@ -4463,7 +5037,7 @@ struct FilterRecoveredOutput {
 async fn run_readonly_git_with_filter_recovery(
     runner: &ProcessRunner,
     paths: &state::RepoGitPaths,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     subcommand_args: &[OsString],
     initial_attr_filters: &[String],
     path_spec: Option<&OsStr>,
@@ -4472,15 +5046,9 @@ async fn run_readonly_git_with_filter_recovery(
     timeout: Duration,
     cmd_label: &str,
 ) -> Result<FilterRecoveredOutput, AppError> {
-    let first_output = run_readonly_git(
-        runner,
-        canonical_worktree_root,
-        &[],
-        subcommand_args,
-        cancel,
-        timeout,
-    )
-    .await?;
+    let canonical_worktree_root = &binding.worktree_root;
+    let first_output =
+        run_readonly_git(runner, binding, &[], subcommand_args, cancel, timeout).await?;
 
     if first_output.cancelled {
         return Err(AppError::cancelled(
@@ -4511,7 +5079,7 @@ async fn run_readonly_git_with_filter_recovery(
         ));
     }
 
-    let configs = collect_all_filter_configs(runner, paths, canonical_worktree_root, cancel).await;
+    let configs = collect_all_filter_configs(runner, paths, binding, cancel).await;
     let mut known_attr_filters: Vec<String> = initial_attr_filters.to_vec();
     let mut current_stderr = first_stderr.clone();
     let mut current_output = first_output;
@@ -4552,15 +5120,8 @@ async fn run_readonly_git_with_filter_recovery(
                 .collect();
 
         if newly_identified.is_empty() && !attributes_loaded {
-            if let Ok(found) = discover_attributes_filters(
-                runner,
-                paths,
-                canonical_worktree_root,
-                basis,
-                path_spec,
-                cancel,
-            )
-            .await
+            if let Ok(found) =
+                discover_attributes_filters(runner, paths, binding, basis, path_spec, cancel).await
             {
                 known_attr_filters = found;
             }
@@ -4580,7 +5141,7 @@ async fn run_readonly_git_with_filter_recovery(
             let override_configs = build_filter_passthrough_configs(&overridden_filters);
             let retry_output = run_readonly_git(
                 runner,
-                canonical_worktree_root,
+                binding,
                 &override_configs,
                 subcommand_args,
                 cancel,
@@ -4627,7 +5188,7 @@ async fn run_readonly_git_with_filter_recovery(
 
         match probe_single_failing_filter(
             runner,
-            canonical_worktree_root,
+            binding,
             subcommand_args,
             &overridden_filters,
             &current_stderr,
@@ -4683,7 +5244,7 @@ enum ProbeFilterResult {
 #[allow(clippy::too_many_arguments)]
 async fn probe_single_failing_filter(
     runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     subcommand_args: &[OsString],
     already_overridden: &BTreeSet<String>,
     baseline_stderr: &str,
@@ -4720,7 +5281,7 @@ async fn probe_single_failing_filter(
         let trial_configs = build_filter_passthrough_configs(&trial);
         let out = run_readonly_git(
             runner,
-            canonical_worktree_root,
+            binding,
             &trial_configs,
             subcommand_args,
             cancel,
@@ -4801,7 +5362,7 @@ fn is_non_filter_fatal_error(stderr: &str) -> bool {
 /// - Unstaged：检查 diff 字节与受边界保护的工作区普通文件头
 async fn detect_lfs_pointer_for_basis(
     runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     basis: RawDiffBasis,
     diff_bytes: &[u8],
     validated: Option<&ValidatedRepoPath>,
@@ -4825,15 +5386,9 @@ async fn detect_lfs_pointer_for_basis(
                 OsString::from("--"),
                 target.os_path_spec.clone(),
             ];
-            let ls_out = run_readonly_git(
-                runner,
-                canonical_worktree_root,
-                &[],
-                &ls_args,
-                cancel,
-                READONLY_GIT_TIMEOUT,
-            )
-            .await?;
+            let ls_out =
+                run_readonly_git(runner, binding, &[], &ls_args, cancel, READONLY_GIT_TIMEOUT)
+                    .await?;
             if ls_out.cancelled {
                 return Err(AppError::cancelled(
                     None,
@@ -4852,13 +5407,8 @@ async fn detect_lfs_pointer_for_basis(
             if stage0.mode == 0o160000 {
                 return Ok(false);
             }
-            let Some(blob_head) = read_git_blob_prefix_if_small(
-                runner,
-                canonical_worktree_root,
-                &stage0.blob_oid,
-                cancel,
-            )
-            .await?
+            let Some(blob_head) =
+                read_git_blob_prefix_if_small(runner, binding, &stage0.blob_oid, cancel).await?
             else {
                 return Ok(false);
             };
@@ -4869,7 +5419,7 @@ async fn detect_lfs_pointer_for_basis(
             ))
         }
         RawDiffBasis::Unstaged => {
-            let wt_root = canonical_worktree_root.to_path_buf();
+            let wt_root = binding.worktree_root.clone();
             let rel = target.rel_path.clone();
             tokio::task::spawn_blocking(move || {
                 let candidate = wt_root.join(&rel);
@@ -5589,6 +6139,36 @@ fn verify_live_repo_paths_match_handle_sync(
     Ok((paths, canon_wt, canon_git, canon_common))
 }
 
+/// 异步复核实时工作区 `.git` 解析得到的规范仓库身份是否仍与 `RepoHandle` 完全一致（漂移时携带最新版本返回 `StaleState`）
+async fn verify_live_repo_paths_match_handle_async(
+    handle: &RepoHandle,
+    repo_id: &str,
+) -> Result<(), AppError> {
+    let expected_wt = handle.worktree_root().to_path_buf();
+    let expected_git = handle.git_dir().to_path_buf();
+    let expected_common = handle.common_dir().to_path_buf();
+    let expected_linked = handle.is_linked_worktree();
+    let repo_id_owned = repo_id.to_string();
+    let versions = handle.current_versions();
+    tokio::task::spawn_blocking(move || {
+        verify_live_repo_paths_match_handle_sync(
+            &expected_wt,
+            &expected_git,
+            &expected_common,
+            expected_linked,
+            &repo_id_owned,
+            versions,
+        )
+        .map(|_| ())
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining post-read handle repository identity check: {err}"
+        ))
+    })?
+}
+
 fn expected_staged_index_entries(
     fixed: &FixedIndexSnapshot,
     canonical_repo_path: &str,
@@ -5610,7 +6190,7 @@ fn expected_staged_index_entries(
 /// 纯只读读取指定路径在实时 `.git/index` 中的规范条目签名（stage、mode 与 blob OID）
 async fn probe_live_staged_index_entries(
     runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     path_spec: &OsStr,
     canonical_repo_path: &str,
 ) -> Result<Vec<StagedIndexEntrySig>, AppError> {
@@ -5621,15 +6201,7 @@ async fn probe_live_staged_index_entries(
         OsString::from("--"),
         path_spec.to_os_string(),
     ];
-    let output = run_readonly_git(
-        runner,
-        canonical_worktree_root,
-        &[],
-        &args,
-        None,
-        READONLY_GIT_TIMEOUT,
-    )
-    .await?;
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
     if output.cancelled {
         return Err(AppError::cancelled(
             None,
@@ -5642,7 +6214,7 @@ async fn probe_live_staged_index_entries(
         return Err(output.to_git_error(
             &format!(
                 "git ls-files -s -z failed while verifying staged target in {}",
-                canonical_worktree_root.display()
+                binding.worktree_root.display()
             ),
             None,
         ));
@@ -5675,6 +6247,13 @@ struct LiveAnchorProbeCtx<'a> {
 /// 实时重验规范 git_dir、HEAD 指向、`.git/index` 指纹及目标文件来源（Unstaged 工作区 mtime+len+内容摘要 / Staged Index blob OID）
 async fn probe_and_verify_live_source_anchor(
     ctx: &LiveAnchorProbeCtx<'_>,
+) -> Result<(state::RepoGitPaths, LiveDiffSourceAnchor), AppError> {
+    probe_and_verify_live_source_anchor_internal(ctx, None).await
+}
+
+async fn probe_and_verify_live_source_anchor_internal(
+    ctx: &LiveAnchorProbeCtx<'_>,
+    after_async_reads_hook: Option<PostReadHook>,
 ) -> Result<(state::RepoGitPaths, LiveDiffSourceAnchor), AppError> {
     let expected_wt = ctx.handle.worktree_root().to_path_buf();
     let expected_git = ctx.handle.git_dir().to_path_buf();
@@ -5722,6 +6301,14 @@ async fn probe_and_verify_live_source_anchor(
             ))
         })??;
 
+    // 构造已核验的实时规范仓库绑定，确保后续只读 Git 子进程显式锁定 GIT_DIR / GIT_WORK_TREE
+    let live_binding = GitRepoBinding {
+        worktree_root: canon_wt.clone(),
+        git_dir: canon_git.clone(),
+        common_dir: canon_common.clone(),
+        is_linked_worktree: live_paths.is_linked_worktree,
+    };
+
     // 校验实时 `.git/index` 内容指纹是否仍与当前快照固定 Index 一致
     if !live_index_fp.content_equals(&ctx.fixed.index_fingerprint) {
         return Err(make_stale_state_error(
@@ -5735,7 +6322,7 @@ async fn probe_and_verify_live_source_anchor(
 
     // 校验实时 HEAD 指向（kind / branch / oid）是否仍与当前快照一致
     let (live_head_kind, live_head_branch, live_head_oid) =
-        match probe_head_state_readonly(ctx.runner, &live_paths, None).await {
+        match probe_head_state_readonly(ctx.runner, &live_paths, &live_binding, None).await {
             Ok(head) => head,
             Err(err) => {
                 return Err(make_stale_state_error(
@@ -5763,13 +6350,21 @@ async fn probe_and_verify_live_source_anchor(
     let target = match ctx.basis {
         RawDiffBasis::Staged => {
             let expected_sigs = expected_staged_index_entries(ctx.fixed, ctx.canonical_repo_path);
-            let live_sigs = probe_live_staged_index_entries(
+            let live_sigs = match probe_live_staged_index_entries(
                 ctx.runner,
-                &canon_wt,
+                &live_binding,
                 &ctx.validated.os_path_spec,
                 ctx.canonical_repo_path,
             )
-            .await?;
+            .await
+            {
+                Ok(sigs) => sigs,
+                Err(err) => {
+                    verify_live_repo_paths_match_handle_async(ctx.handle, &ctx.snapshot.repo_id)
+                        .await?;
+                    return Err(err);
+                }
+            };
             if live_sigs != expected_sigs {
                 return Err(make_stale_state_error(
                     ctx.handle,
@@ -5804,6 +6399,15 @@ async fn probe_and_verify_live_source_anchor(
         }
     };
 
+    if let Some(hook) = after_async_reads_hook {
+        tokio::task::spawn_blocking(hook).await.map_err(|err| {
+            AppError::internal_error(format!("Failed joining post-anchor-read test hook: {err}"))
+        })?;
+    }
+
+    // P1-01：在全部异步读取（HEAD 探针与 Staged Index 条目读取）完成后，再次按冻结的 RepoHandle 规范身份执行实时复核
+    verify_live_repo_paths_match_handle_async(ctx.handle, &ctx.snapshot.repo_id).await?;
+
     let anchor = LiveDiffSourceAnchor {
         canonical_worktree_root: canon_wt,
         canonical_git_dir: canon_git,
@@ -5834,6 +6438,15 @@ pub async fn read_file_diff_with_env(
     handle: &RepoHandle,
     request: DiffRequest,
     env_state: &EnvFixState,
+) -> Result<DiffResponse, AppError> {
+    read_file_diff_with_env_internal(handle, request, env_state, None).await
+}
+
+async fn read_file_diff_with_env_internal(
+    handle: &RepoHandle,
+    request: DiffRequest,
+    env_state: &EnvFixState,
+    mut after_last_async_read_hook: Option<PostReadHook>,
 ) -> Result<DiffResponse, AppError> {
     let snapshot = handle.latest_snapshot();
     let fixed = handle.latest_fixed_index_snapshot();
@@ -5999,8 +6612,11 @@ pub async fn read_file_diff_with_env(
         ) && request.hunk_index.is_some();
         let mut response = build_response_from_cached(&cached, &snapshot, &request, handle).await?;
         if needs_post_disk_recheck {
-            let (_after_paths, after_anchor) =
-                probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
+            let (_after_paths, after_anchor) = probe_and_verify_live_source_anchor_internal(
+                &anchor_probe_ctx,
+                after_last_async_read_hook.take(),
+            )
+            .await?;
             if after_anchor != before_anchor {
                 return Err(make_stale_state_error(
                     handle,
@@ -6010,6 +6626,16 @@ pub async fn read_file_diff_with_env(
                     ),
                 ));
             }
+        } else {
+            if let Some(hook) = after_last_async_read_hook.take() {
+                tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining cached diff post-read test hook: {err}"
+                    ))
+                })?;
+            }
+            // 即使命中内存缓存也在返回前按冻结规范身份复核工作区 `.git`，防止目录/指针漂移后继续返回旧仓数据
+            verify_live_repo_paths_match_handle_async(handle, &snapshot.repo_id).await?;
         }
         let (after_state, after_index) = handle.current_versions();
         if after_state != snapshot.state_version || after_index != snapshot.index_version {
@@ -6132,10 +6758,11 @@ pub async fn read_file_diff_with_env(
             DiffFingerprintPayload::RawDiffBytes(Vec::new()),
         )
     } else {
+        let repo_binding = GitRepoBinding::from_handle(handle);
         let fetch_ctx = TrackedDiffFetchCtx {
             runner: &runner,
             paths: &paths,
-            canonical_worktree_root: &before_anchor.canonical_worktree_root,
+            binding: &repo_binding,
             snapshot: &snapshot,
             validated: &validated,
             canonical_repo_path: &canonical_repo_path,
@@ -6250,7 +6877,7 @@ pub async fn read_file_diff_with_env(
                         // P1-06：确认存在内容变更的候选图片，直接在完整文本 diff 前按有界流式方式读取双侧并评估
                         let image_ctx = TrackedImageReadCtx {
                             runner: &runner,
-                            canonical_worktree_root: &before_anchor.canonical_worktree_root,
+                            binding: &repo_binding,
                             snapshot: &snapshot,
                             fixed: &fixed,
                             validated: &validated,
@@ -6371,7 +6998,7 @@ pub async fn read_file_diff_with_env(
             let known_binary_bytes = if parsed.kind == DiffKind::Binary {
                 probe_binary_byte_size_readonly(
                     &runner,
-                    &before_anchor.canonical_worktree_root,
+                    &repo_binding,
                     &snapshot,
                     &fixed,
                     &validated,
@@ -6399,9 +7026,12 @@ pub async fn read_file_diff_with_env(
     let cached_arc = Arc::new(built_cached);
     let mut response = build_response_from_cached(&cached_arc, &snapshot, &request, handle).await?;
 
-    // P1-05 读后二次实时来源一致性校验 + 内存版本号复核，严禁跨状态拼接或返回过期差异
-    let (_after_paths, after_anchor) =
-        probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
+    // P1-05 / P1-01 读后二次实时来源一致性校验 + 最终规范身份复核（严格位于最后一次异步读取之后）+ 内存版本号复核
+    let (_after_paths, after_anchor) = probe_and_verify_live_source_anchor_internal(
+        &anchor_probe_ctx,
+        after_last_async_read_hook.take(),
+    )
+    .await?;
     if after_anchor != before_anchor {
         return Err(make_stale_state_error(
             handle,
@@ -6439,7 +7069,7 @@ pub async fn read_file_diff_with_env(
 struct TrackedDiffFetchCtx<'a> {
     runner: &'a ProcessRunner,
     paths: &'a state::RepoGitPaths,
-    canonical_worktree_root: &'a Path,
+    binding: &'a GitRepoBinding,
     snapshot: &'a RepoSnapshot,
     validated: &'a ValidatedRepoPath,
     canonical_repo_path: &'a str,
@@ -6531,10 +7161,9 @@ fn collect_tracked_path_specs(
             ) {
                 detect_copies = entry.index_status == FileChangeStatus::Copied;
                 if let Some(old_path_encoded) = entry.old_path.as_deref() {
-                    if let Ok(validated_old) = validate_and_resolve_repo_path(
-                        ctx.canonical_worktree_root,
-                        old_path_encoded,
-                    ) {
+                    if let Ok(validated_old) =
+                        validate_and_resolve_repo_path(&ctx.binding.worktree_root, old_path_encoded)
+                    {
                         path_specs.push(validated_old.os_path_spec);
                     }
                 }
@@ -6629,7 +7258,7 @@ async fn fetch_tracked_raw_diff_entries(
     let detected_filters = discover_attributes_filters(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
         None,
@@ -6662,7 +7291,7 @@ async fn fetch_tracked_raw_diff_entries(
     let recovered = run_readonly_git_with_filter_recovery(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         &args,
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
@@ -6684,7 +7313,7 @@ async fn check_tracked_numstat_changed_unfiltered(
     let detected_filters = discover_attributes_filters(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
         None,
@@ -6716,7 +7345,7 @@ async fn check_tracked_numstat_changed_unfiltered(
     let recovered = run_readonly_git_with_filter_recovery(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         &args,
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
@@ -6864,39 +7493,14 @@ async fn fetch_tracked_file_diff_payload(
     let detected_filters = discover_attributes_filters(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
         None,
     )
     .await?;
 
-    let mut path_specs = Vec::with_capacity(2);
-    let mut detect_copies = false;
-    if basis == RawDiffBasis::Staged {
-        if let Some(entry) = ctx
-            .snapshot
-            .files
-            .iter()
-            .find(|item| item.repo_path == ctx.canonical_repo_path)
-        {
-            if matches!(
-                entry.index_status,
-                FileChangeStatus::Renamed | FileChangeStatus::Copied
-            ) {
-                detect_copies = entry.index_status == FileChangeStatus::Copied;
-                if let Some(old_path_encoded) = entry.old_path.as_deref() {
-                    if let Ok(validated_old) = validate_and_resolve_repo_path(
-                        ctx.canonical_worktree_root,
-                        old_path_encoded,
-                    ) {
-                        path_specs.push(validated_old.os_path_spec);
-                    }
-                }
-            }
-        }
-    }
-    path_specs.push(ctx.validated.os_path_spec.clone());
+    let (path_specs, detect_copies) = collect_tracked_path_specs(ctx, basis);
 
     let empty_tree_oid = select_empty_tree_oid(&ctx.paths.git_dir, &ctx.paths.common_dir);
     let diff_args = build_structured_diff_args(
@@ -6911,7 +7515,7 @@ async fn fetch_tracked_file_diff_payload(
     let recovered = run_readonly_git_with_filter_recovery(
         ctx.runner,
         ctx.paths,
-        ctx.canonical_worktree_root,
+        ctx.binding,
         &diff_args,
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
@@ -7661,7 +8265,7 @@ fn build_untracked_text_parsed_diff(
 /// 纯只读探测已跟踪二进制文件的字节大小用于摘要提示（P2-01：暂存删除二进制文件通过 `git cat-file -s HEAD:<path>` 读取旧 blob 实际字节数）
 async fn probe_binary_byte_size_readonly(
     runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     snapshot: &RepoSnapshot,
     fixed: &FixedIndexSnapshot,
     validated: &ValidatedRepoPath,
@@ -7669,7 +8273,7 @@ async fn probe_binary_byte_size_readonly(
     basis: RawDiffBasis,
 ) -> Option<usize> {
     if basis == RawDiffBasis::Unstaged {
-        let wt_owned = canonical_worktree_root.to_path_buf();
+        let wt_owned = binding.worktree_root.clone();
         let rel_owned = validated.rel_path.clone();
         let wt_size = tokio::task::spawn_blocking(move || {
             let candidate = wt_owned.join(rel_owned);
@@ -7694,7 +8298,7 @@ async fn probe_binary_byte_size_readonly(
     {
         if entry.mode != 0o160000 && entry.mode != 0o120000 {
             if let Ok(Some(size)) =
-                read_git_object_size(runner, canonical_worktree_root, &entry.blob_oid, None).await
+                read_git_object_size(runner, binding, &entry.blob_oid, None).await
             {
                 return Some(usize::try_from(size).unwrap_or(usize::MAX));
             }
@@ -7708,7 +8312,7 @@ async fn probe_binary_byte_size_readonly(
         if let Ok(head_spec_path) = platform::path_buf_from_raw_bytes(&head_spec_bytes) {
             let head_spec_os = head_spec_path.into_os_string();
             if let Ok(Some(size)) =
-                read_git_object_size_os(runner, canonical_worktree_root, &head_spec_os, None).await
+                read_git_object_size_os(runner, binding, &head_spec_os, None).await
             {
                 return Some(usize::try_from(size).unwrap_or(usize::MAX));
             }
@@ -10547,7 +11151,7 @@ fn parse_dimensions_for_format(
     }
 }
 
-/// 解析 PNG IHDR 像素尺寸并核验完整 chunk 边界与 IEND 结尾（P1-05：零越界、零截断漏放）
+/// 解析 PNG IHDR 像素尺寸并核验完整 chunk 结构（P0-13：首 chunk 必为 IHDR、至少存在一个有效非空 IDAT 且连续并遍历至 IEND）
 fn parse_png_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32), String> {
     if !has_image_magic(bytes, ImageFormat::Png) {
         return Err("missing PNG signature".to_string());
@@ -10586,6 +11190,9 @@ fn parse_png_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32)
         let mut pos = 8usize;
         let mut chunks_seen = 0usize;
         let mut saw_iend = false;
+        let mut saw_idat = false;
+        let mut idat_ended = false;
+        let mut has_non_empty_idat = false;
         while pos < bytes.len() && chunks_seen < 65_536 {
             chunks_seen += 1;
             let header_end = pos
@@ -10612,17 +11219,40 @@ fn parse_png_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32)
             if chunk_end > bytes.len() {
                 return Err("truncated PNG chunk payload or CRC".to_string());
             }
+            if chunks_seen == 1 {
+                if chunk_type != b"IHDR" || chunk_len != 13 {
+                    return Err("PNG first chunk must be 13-byte IHDR".to_string());
+                }
+            } else if chunk_type == b"IHDR" {
+                return Err("duplicate PNG IHDR chunk".to_string());
+            }
             pos = chunk_end;
-            if chunk_type == b"IEND" {
+            if chunk_type == b"IDAT" {
+                if idat_ended {
+                    return Err("non-consecutive PNG IDAT chunks".to_string());
+                }
+                saw_idat = true;
+                if chunk_len > 0 {
+                    has_non_empty_idat = true;
+                }
+            } else if chunk_type == b"IEND" {
                 if chunk_len != 0 {
                     return Err("invalid non-empty PNG IEND chunk".to_string());
                 }
                 saw_iend = true;
                 break;
+            } else if saw_idat {
+                idat_ended = true;
             }
         }
         if !saw_iend {
             return Err("truncated PNG stream missing IEND chunk".to_string());
+        }
+        if !saw_idat {
+            return Err("invalid PNG stream missing IDAT image data chunk".to_string());
+        }
+        if !has_non_empty_idat {
+            return Err("invalid PNG stream with only empty zero-length IDAT chunk".to_string());
         }
     }
 
@@ -12299,19 +12929,13 @@ impl Drop for OversizedCatFileTreeGuard {
 /// - 对象大小或正文读取失败一律返回明确结构化错误（`details.reason = "git_object_read_failed"`），绝不静默伪装成缺侧。
 async fn read_git_blob_image_source_required(
     runner: &ProcessRunner,
-    canonical_worktree_root: &Path,
+    binding: &GitRepoBinding,
     blob_oid: &str,
     side_label: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<RawImageSource, AppError> {
-    let byte_size = read_git_object_size_strict(
-        runner,
-        canonical_worktree_root,
-        blob_oid,
-        side_label,
-        cancel,
-    )
-    .await?;
+    let byte_size =
+        read_git_object_size_strict(runner, binding, blob_oid, side_label, cancel).await?;
 
     if byte_size <= MAX_IMAGE_PREVIEW_BYTES {
         let args = [
@@ -12319,15 +12943,8 @@ async fn read_git_blob_image_source_required(
             OsString::from("blob"),
             OsString::from(blob_oid),
         ];
-        let output = run_readonly_git(
-            runner,
-            canonical_worktree_root,
-            &[],
-            &args,
-            cancel,
-            READONLY_GIT_TIMEOUT,
-        )
-        .await?;
+        let output =
+            run_readonly_git(runner, binding, &[], &args, cancel, READONLY_GIT_TIMEOUT).await?;
         if output.cancelled {
             return Err(AppError::cancelled(
                 None,
@@ -12367,25 +12984,20 @@ async fn read_git_blob_image_source_required(
         });
     }
 
-    // > 10 MiB 的 Git blob：受超时/取消与 ProcessTreeHandle 回收保护的恒定内存流式读取
+    // > 10 MiB 的 Git blob：受超时/取消与 ProcessTreeHandle 回收保护的恒定内存流式读取（显式绑定 GIT_DIR / GIT_WORK_TREE）
     check_cancelled(cancel, "Git oversized image blob read cancelled")?;
-    let mut full_args: Vec<OsString> = Vec::with_capacity(READONLY_GIT_GLOBAL_ARGS.len() + 3);
-    for arg in READONLY_GIT_GLOBAL_ARGS {
-        full_args.push(OsString::from(arg));
-    }
-    full_args.push(OsString::from("cat-file"));
-    full_args.push(OsString::from("blob"));
-    full_args.push(OsString::from(blob_oid));
-    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
-    let mut std_cmd = runner.build_git_std_command(
-        None,
-        &arg_refs,
-        Some(canonical_worktree_root),
-        AuthMode::BackgroundNonInteractive,
-        PathResolutionMode::BuiltinFastPaths,
+    let cat_args = [
+        OsString::from("cat-file"),
+        OsString::from("blob"),
+        OsString::from(blob_oid),
+    ];
+    let mut std_cmd = build_readonly_git_command(
+        runner,
+        &binding.worktree_root,
+        Some(binding),
+        &[],
+        &cat_args,
     );
-    std_cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    platform::strip_unconfigured_inherited_git_env(&mut std_cmd);
     let mut tree = platform::ProcessTreeHandle::prepare(&mut std_cmd);
     let pipe_monitor = platform::PipeEofMonitor::new(true, false);
     tree.set_pipe_eof_monitor(pipe_monitor.clone());
@@ -12727,7 +13339,7 @@ async fn read_git_blob_image_source_required(
 /// 读取已跟踪图片双侧来源所需的上下文参数（P1-10：携带无损 `--raw -z` 记录，绝不反编码展示字符串）
 struct TrackedImageReadCtx<'a> {
     runner: &'a ProcessRunner,
-    canonical_worktree_root: &'a Path,
+    binding: &'a GitRepoBinding,
     snapshot: &'a RepoSnapshot,
     fixed: &'a FixedIndexSnapshot,
     validated: &'a ValidatedRepoPath,
@@ -12765,7 +13377,7 @@ async fn read_tracked_image_sides(
                         Some(
                             read_git_blob_image_source_required(
                                 ctx.runner,
-                                ctx.canonical_worktree_root,
+                                ctx.binding,
                                 old_oid,
                                 "old",
                                 None,
@@ -12798,7 +13410,7 @@ async fn read_tracked_image_sides(
 
                 let tree_entries = read_head_tree_entries(
                     ctx.runner,
-                    ctx.canonical_worktree_root,
+                    ctx.binding,
                     head_oid,
                     Some(old_path_spec.as_os_str()),
                     None,
@@ -12809,7 +13421,7 @@ async fn read_tracked_image_sides(
                         Some(
                             read_git_blob_image_source_required(
                                 ctx.runner,
-                                ctx.canonical_worktree_root,
+                                ctx.binding,
                                 &entry.oid,
                                 "old",
                                 None,
@@ -12834,7 +13446,7 @@ async fn read_tracked_image_sides(
                         Some(
                             read_git_blob_image_source_required(
                                 ctx.runner,
-                                ctx.canonical_worktree_root,
+                                ctx.binding,
                                 new_oid,
                                 "new",
                                 None,
@@ -12852,7 +13464,7 @@ async fn read_tracked_image_sides(
                     Some(entry) if matches!(entry.mode, 0o100644 | 0o100755) => Some(
                         read_git_blob_image_source_required(
                             ctx.runner,
-                            ctx.canonical_worktree_root,
+                            ctx.binding,
                             &entry.blob_oid,
                             "new",
                             None,
@@ -12870,7 +13482,7 @@ async fn read_tracked_image_sides(
                 Some(entry) if matches!(entry.mode, 0o100644 | 0o100755) => Some(
                     read_git_blob_image_source_required(
                         ctx.runner,
-                        ctx.canonical_worktree_root,
+                        ctx.binding,
                         &entry.blob_oid,
                         "old",
                         None,
@@ -12886,7 +13498,7 @@ async fn read_tracked_image_sides(
                             Some(
                                 read_git_blob_image_source_required(
                                     ctx.runner,
-                                    ctx.canonical_worktree_root,
+                                    ctx.binding,
                                     old_oid,
                                     "old",
                                     None,
@@ -12901,7 +13513,7 @@ async fn read_tracked_image_sides(
                 },
             };
 
-            let wt_owned = ctx.canonical_worktree_root.to_path_buf();
+            let wt_owned = ctx.binding.worktree_root.clone();
             let rel_owned = ctx.validated.rel_path.clone();
             let wt_source = tokio::task::spawn_blocking(move || {
                 read_worktree_image_source(&wt_owned, &rel_owned)
@@ -16103,5 +16715,695 @@ mod tests {
         );
 
         let _ = release_image_previews_for_repo(&snap.repo_id);
+    }
+
+    #[test]
+    fn readonly_git_command_explicitly_binds_repo_identity_and_strips_interfering_git_env() {
+        let env_state = EnvFixState::new();
+        let runner = ProcessRunner::new(env_state);
+
+        let wt = PathBuf::from("/tmp/turret-binding-wt");
+        let git_dir = PathBuf::from("/tmp/turret-binding-wt/.git");
+        let normal_binding = GitRepoBinding {
+            worktree_root: wt.clone(),
+            git_dir: git_dir.clone(),
+            common_dir: git_dir.clone(),
+            is_linked_worktree: false,
+        };
+        let cmd_normal = build_readonly_git_command(
+            &runner,
+            &wt,
+            Some(&normal_binding),
+            &[],
+            &[OsString::from("status")],
+        );
+        let envs_normal: HashMap<OsString, Option<OsString>> = cmd_normal
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs_normal.get(OsStr::new("GIT_DIR")),
+            Some(&Some(path_for_git_env(&git_dir)))
+        );
+        assert_eq!(
+            envs_normal.get(OsStr::new("GIT_WORK_TREE")),
+            Some(&Some(path_for_git_env(&wt)))
+        );
+        assert_eq!(
+            envs_normal.get(OsStr::new("GIT_OPTIONAL_LOCKS")),
+            Some(&Some(OsString::from("0")))
+        );
+        assert_eq!(envs_normal.get(OsStr::new("GIT_COMMON_DIR")), Some(&None));
+        assert_eq!(envs_normal.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(
+            envs_normal.get(OsStr::new("GIT_OBJECT_DIRECTORY")),
+            Some(&None)
+        );
+
+        // 关联工作树（common_dir != git_dir）必须显式绑定 GIT_COMMON_DIR
+        let common_dir = PathBuf::from("/tmp/turret-binding-main/.git");
+        let linked_git_dir = PathBuf::from("/tmp/turret-binding-main/.git/worktrees/wt1");
+        let linked_binding = GitRepoBinding {
+            worktree_root: wt.clone(),
+            git_dir: linked_git_dir.clone(),
+            common_dir: common_dir.clone(),
+            is_linked_worktree: true,
+        };
+        let cmd_linked = build_readonly_git_command(
+            &runner,
+            &wt,
+            Some(&linked_binding),
+            &[],
+            &[OsString::from("status")],
+        );
+        let envs_linked: HashMap<OsString, Option<OsString>> = cmd_linked
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs_linked.get(OsStr::new("GIT_DIR")),
+            Some(&Some(path_for_git_env(&linked_git_dir)))
+        );
+        assert_eq!(
+            envs_linked.get(OsStr::new("GIT_WORK_TREE")),
+            Some(&Some(path_for_git_env(&wt)))
+        );
+        assert_eq!(
+            envs_linked.get(OsStr::new("GIT_COMMON_DIR")),
+            Some(&Some(path_for_git_env(&common_dir)))
+        );
+    }
+
+    #[test]
+    fn fixed_snapshot_read_rejects_mid_read_git_pointer_drift_with_stale_state() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-10b-p002-fixed-drift");
+        let root_a = sandbox.path().join("repo-a");
+        let root_b = sandbox.path().join("repo-b");
+        let git_store = sandbox.path().join("git-store");
+        fs::create_dir_all(&root_a).expect("create repo-a");
+        fs::create_dir_all(&root_b).expect("create repo-b");
+        fs::create_dir_all(&git_store).expect("create git-store");
+
+        // 初始化仓 A 并将其 .git 目录迁移至独立 gitdir，用 `.git` 指针文件指向仓 A
+        assert_git_ok(&root_a, &["init"]);
+        assert_git_ok(&root_a, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_a,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&root_a, &["config", "--local", "core.autocrlf", "false"]);
+        write_file_rel(&root_a, "app.txt", b"base\n");
+        assert_git_ok(&root_a, &["add", "app.txt"]);
+        assert_git_ok(&root_a, &["commit", "-m", "init repo-a"]);
+
+        let real_git_a = git_store.join("repo-a.git");
+        fs::rename(root_a.join(".git"), &real_git_a).expect("move repo-a .git");
+        let pointer_a = format!("gitdir: {}\n", real_git_a.display());
+        fs::write(root_a.join(".git"), &pointer_a).expect("write repo-a .git pointer");
+
+        // 制造同时包含 Staged 与 Unstaged 的变更
+        write_file_rel(&root_a, "app.txt", b"base\nstaged-change\n");
+        assert_git_ok(&root_a, &["add", "app.txt"]);
+        write_file_rel(
+            &root_a,
+            "app.txt",
+            b"base\nstaged-change\nunstaged-change\n",
+        );
+
+        // 初始化独立仓 B 作为漂移目标
+        assert_git_ok(&root_b, &["init"]);
+        assert_git_ok(&root_b, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_b,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        write_file_rel(&root_b, "other.txt", b"repo-b\n");
+        assert_git_ok(&root_b, &["add", "other.txt"]);
+        assert_git_ok(&root_b, &["commit", "-m", "init repo-b"]);
+        let real_git_b = root_b.join(".git");
+        let pointer_b = format!("gitdir: {}\n", real_git_b.display());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _snap) =
+            block_on(manager.open_repo_handle(&root_a, None)).expect("open repo-a handle");
+        let fixed = handle.latest_fixed_index_snapshot();
+
+        // 1. Staged 固定快照路径：最后一次异步读取完成后、返回前 `.git` 指针被切向仓 B -> 立即拒绝并返回 StaleState
+        let dot_git_for_staged = root_a.join(".git");
+        let pointer_b_for_staged = pointer_b.clone();
+        let staged_err = block_on(read_raw_diff_for_fixed_snapshot_internal(
+            &fixed,
+            RawDiffBasis::Staged,
+            Some("app.txt"),
+            &env_state,
+            None,
+            None,
+            Some(Box::new(move || {
+                fs::write(&dot_git_for_staged, &pointer_b_for_staged)
+                    .expect("tamper .git pointer during staged fixed read");
+            })),
+        ))
+        .expect_err("mid-read .git drift during staged fixed snapshot read must fail");
+        assert_eq!(staged_err.code, AppErrorCode::StaleState);
+        assert_eq!(staged_err.latest_index_version, Some(fixed.index_version));
+
+        // 恢复仓 A `.git` 指针后再测 Unstaged 路径
+        fs::write(root_a.join(".git"), &pointer_a).expect("restore repo-a .git pointer");
+        let dot_git_for_unstaged = root_a.join(".git");
+        let pointer_b_for_unstaged = pointer_b.clone();
+        let unstaged_err = block_on(read_raw_diff_for_fixed_snapshot_internal(
+            &fixed,
+            RawDiffBasis::Unstaged,
+            Some("app.txt"),
+            &env_state,
+            None,
+            None,
+            Some(Box::new(move || {
+                fs::write(&dot_git_for_unstaged, &pointer_b_for_unstaged)
+                    .expect("tamper .git pointer during unstaged fixed read");
+            })),
+        ))
+        .expect_err("mid-read .git drift during unstaged fixed snapshot read must fail");
+        assert_eq!(unstaged_err.code, AppErrorCode::StaleState);
+        assert_eq!(unstaged_err.latest_index_version, Some(fixed.index_version));
+    }
+
+    #[test]
+    fn read_file_diff_cache_hit_rejects_git_pointer_drift_with_stale_state() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-10b-p002-diff-cache-drift");
+        let root_a = sandbox.path().join("repo-a");
+        let root_b = sandbox.path().join("repo-b");
+        let git_store = sandbox.path().join("git-store");
+        fs::create_dir_all(&root_a).expect("create repo-a");
+        fs::create_dir_all(&root_b).expect("create repo-b");
+        fs::create_dir_all(&git_store).expect("create git-store");
+
+        assert_git_ok(&root_a, &["init"]);
+        assert_git_ok(&root_a, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_a,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&root_a, &["config", "--local", "core.autocrlf", "false"]);
+        write_file_rel(&root_a, "notes.txt", b"v1\n");
+        assert_git_ok(&root_a, &["add", "notes.txt"]);
+        assert_git_ok(&root_a, &["commit", "-m", "init repo-a"]);
+
+        let real_git_a = git_store.join("repo-a.git");
+        fs::rename(root_a.join(".git"), &real_git_a).expect("move repo-a .git");
+        fs::write(
+            root_a.join(".git"),
+            format!("gitdir: {}\n", real_git_a.display()),
+        )
+        .expect("write repo-a .git pointer");
+        write_file_rel(&root_a, "notes.txt", b"v1\nv2\n");
+
+        assert_git_ok(&root_b, &["init"]);
+        assert_git_ok(&root_b, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_b,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        write_file_rel(&root_b, "notes.txt", b"other\n");
+        assert_git_ok(&root_b, &["add", "notes.txt"]);
+        assert_git_ok(&root_b, &["commit", "-m", "init repo-b"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(&root_a, None)).expect("open repo-a");
+
+        // 首次读取写入 Diff 会话缓存
+        let first = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "notes.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("initial diff read must succeed");
+        assert_eq!(first.kind, DiffKind::Text);
+
+        // 将工作区 `.git` 指针漂移到仓 B 后再次读取，绝不得复用旧缓存返回数据
+        fs::write(
+            root_a.join(".git"),
+            format!("gitdir: {}\n", root_b.join(".git").display()),
+        )
+        .expect("drift .git pointer to repo-b");
+
+        let drifted_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "notes.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect_err("cached diff read after .git drift must return StaleState");
+        assert_eq!(drifted_err.code, AppErrorCode::StaleState);
+        assert_eq!(drifted_err.latest_state_version, Some(snap.state_version));
+        assert_eq!(drifted_err.latest_index_version, Some(snap.index_version));
+    }
+
+    fn build_png_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        for (chunk_type, payload) in chunks {
+            let len = u32::try_from(payload.len()).expect("png chunk len fits u32");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(*chunk_type);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        }
+        out
+    }
+
+    fn make_ihdr_payload(width: u32, height: u32) -> [u8; 13] {
+        let mut payload = [0u8; 13];
+        payload[0..4].copy_from_slice(&width.to_be_bytes());
+        payload[4..8].copy_from_slice(&height.to_be_bytes());
+        payload[8] = 8; // bit depth
+        payload[9] = 6; // RGBA
+        payload[10] = 0; // compression
+        payload[11] = 0; // filter
+        payload[12] = 0; // interlace
+        payload
+    }
+
+    fn create_test_dir_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
+        if platform::current_platform() == PlatformTarget::Windows {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/D"])
+                .arg(link_path)
+                .arg(target)
+                .status()
+                .map_err(|err| format!("spawn cmd mklink failed: {err}"))?;
+            if !status.success() {
+                return Err(format!("mklink /D failed with status: {status}"));
+            }
+        } else {
+            let status = Command::new("ln")
+                .args(["-s"])
+                .arg(target)
+                .arg(link_path)
+                .status()
+                .map_err(|err| format!("spawn ln -s failed: {err}"))?;
+            if !status.success() {
+                return Err(format!("ln -s failed with status: {status}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_png_dimensions_requires_first_ihdr_and_non_empty_idat_before_iend() {
+        use crate::repo_manager::RepoManager;
+
+        let ihdr_buf = make_ihdr_payload(4, 3);
+        let ihdr: &[u8] = &ihdr_buf;
+        let empty: &[u8] = &[];
+        let idat_bytes: &[u8] = &[0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01];
+        let idat_tail: &[u8] = &[0x01, 0x00];
+        let text_bytes: &[u8] = b"k\0v";
+
+        // 1. 合法 PNG（首块 IHDR + 非空 IDAT + IEND）以及连续多块 IDAT（含 0 字节 + 非空）应通过
+        let valid_single =
+            build_png_with_chunks(&[(b"IHDR", ihdr), (b"IDAT", idat_bytes), (b"IEND", empty)]);
+        assert_eq!(parse_png_dimensions(&valid_single, false), Ok((4, 3)));
+
+        let valid_multi_idat = build_png_with_chunks(&[
+            (b"IHDR", ihdr),
+            (b"IDAT", empty),
+            (b"IDAT", idat_bytes),
+            (b"IDAT", idat_tail),
+            (b"IEND", empty),
+        ]);
+        assert_eq!(parse_png_dimensions(&valid_multi_idat, false), Ok((4, 3)));
+
+        // 前缀探测模式（>10 MiB 截断前 64 KiB）只需完整签名与 IHDR 元信息
+        assert_eq!(parse_png_dimensions(&valid_single[..29], true), Ok((4, 3)));
+
+        // 2. 缺失 IDAT 的空壳 PNG（仅 IHDR + IEND）必须拒绝
+        let shell_no_idat = build_png_with_chunks(&[(b"IHDR", ihdr), (b"IEND", empty)]);
+        let no_idat_err = parse_png_dimensions(&shell_no_idat, false)
+            .expect_err("PNG missing IDAT must be rejected");
+        assert!(
+            no_idat_err.contains("missing IDAT"),
+            "unexpected error: {no_idat_err}"
+        );
+
+        // 3. 仅含 0 长度 IDAT 的空壳 PNG 必须拒绝
+        let shell_zero_idat =
+            build_png_with_chunks(&[(b"IHDR", ihdr), (b"IDAT", empty), (b"IEND", empty)]);
+        let zero_idat_err = parse_png_dimensions(&shell_zero_idat, false)
+            .expect_err("PNG with only zero-length IDAT must be rejected");
+        assert!(
+            zero_idat_err.contains("empty zero-length IDAT"),
+            "unexpected error: {zero_idat_err}"
+        );
+
+        let shell_two_zero_idat = build_png_with_chunks(&[
+            (b"IHDR", ihdr),
+            (b"IDAT", empty),
+            (b"IDAT", empty),
+            (b"IEND", empty),
+        ]);
+        assert!(parse_png_dimensions(&shell_two_zero_idat, false).is_err());
+
+        // 4. IDAT 位于 IEND 之后必须拒绝
+        let idat_after_iend =
+            build_png_with_chunks(&[(b"IHDR", ihdr), (b"IEND", empty), (b"IDAT", idat_bytes)]);
+        assert!(parse_png_dimensions(&idat_after_iend, false).is_err());
+
+        // 5. 非 IHDR 位于首个 chunk（例如 tEXt 在前）必须拒绝
+        let text_before_ihdr = build_png_with_chunks(&[
+            (b"tEXt", text_bytes),
+            (b"IHDR", ihdr),
+            (b"IDAT", idat_bytes),
+            (b"IEND", empty),
+        ]);
+        assert!(parse_png_dimensions(&text_before_ihdr, false).is_err());
+
+        // 6. 重复 IHDR 必须拒绝
+        let dup_ihdr = build_png_with_chunks(&[
+            (b"IHDR", ihdr),
+            (b"IHDR", ihdr),
+            (b"IDAT", idat_bytes),
+            (b"IEND", empty),
+        ]);
+        let dup_err = parse_png_dimensions(&dup_ihdr, false)
+            .expect_err("duplicate IHDR chunk must be rejected");
+        assert!(
+            dup_err.contains("duplicate PNG IHDR"),
+            "unexpected error: {dup_err}"
+        );
+
+        // 7. 非连续 IDAT（中间夹杂其他 chunk）必须拒绝
+        let split_idat = build_png_with_chunks(&[
+            (b"IHDR", ihdr),
+            (b"IDAT", idat_bytes),
+            (b"tEXt", text_bytes),
+            (b"IDAT", idat_bytes),
+            (b"IEND", empty),
+        ]);
+        let split_err = parse_png_dimensions(&split_idat, false)
+            .expect_err("non-consecutive IDAT chunks must be rejected");
+        assert!(
+            split_err.contains("non-consecutive"),
+            "unexpected error: {split_err}"
+        );
+
+        // 8. 端到端通过 read_file_diff_with_env 验证空壳 PNG 绝不签发预览句柄且返回 Corrupted 诊断
+        let repo = init_fixture_repo("turret-reader-p013-shell-png");
+        let root = repo.path();
+        write_file_rel(root, "shell_no_idat.png", &shell_no_idat);
+        write_file_rel(root, "shell_zero_idat.png", &shell_zero_idat);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open shell png repo");
+
+        for fname in ["shell_no_idat.png", "shell_zero_idat.png"] {
+            let diff = block_on(read_file_diff_with_env(
+                &handle,
+                make_diff_request(&snap, fname, DiffBasis::Unstaged, false),
+                &env_state,
+            ))
+            .expect("shell PNG must return controlled corrupted diff response");
+            assert_eq!(diff.kind, DiffKind::Image);
+            let side = diff
+                .image_diff
+                .as_ref()
+                .and_then(|m| m.new_side.as_ref())
+                .expect("shell PNG new_side metadata");
+            assert!(
+                side.preview_handle.is_none(),
+                "shell PNG '{fname}' must never be issued a preview handle"
+            );
+            assert_eq!(side.width, 0);
+            assert_eq!(side.height, 0);
+            assert!(
+                diff.content_text
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Corrupted 'png'"),
+                "shell PNG '{fname}' must report Corrupted png diagnostic, got: {:?}",
+                diff.content_text
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_snapshot_and_diff_reject_double_drift_and_common_dir_drift_using_frozen_identity() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-p101-double-drift");
+        let slot_path = sandbox.path().join("slot");
+        let moved_a = sandbox.path().join("repo-a-moved");
+        let repo_b = sandbox.path().join("repo-b");
+        fs::create_dir_all(&slot_path).expect("create slot repo-a");
+        fs::create_dir_all(&repo_b).expect("create repo-b");
+
+        // 初始化仓 A（在 slot 路径下）并制造 Staged 与 Unstaged 变更
+        assert_git_ok(&slot_path, &["init"]);
+        assert_git_ok(
+            &slot_path,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        assert_git_ok(
+            &slot_path,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&slot_path, &["config", "--local", "core.autocrlf", "false"]);
+        write_file_rel(&slot_path, "item.txt", b"a-base\n");
+        assert_git_ok(&slot_path, &["add", "item.txt"]);
+        assert_git_ok(&slot_path, &["commit", "-m", "init a"]);
+        write_file_rel(&slot_path, "item.txt", b"a-base\na-staged\n");
+        assert_git_ok(&slot_path, &["add", "item.txt"]);
+        write_file_rel(&slot_path, "item.txt", b"a-base\na-staged\na-unstaged\n");
+
+        // 初始化独立仓 B
+        assert_git_ok(&repo_b, &["init"]);
+        assert_git_ok(&repo_b, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &repo_b,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        write_file_rel(&repo_b, "item.txt", b"b-base\n");
+        assert_git_ok(&repo_b, &["add", "item.txt"]);
+        assert_git_ok(&repo_b, &["commit", "-m", "init b"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle_a, snap_a) =
+            block_on(manager.open_repo_handle(&slot_path, None)).expect("open repo-a at slot");
+        let fixed_a = handle_a.latest_fixed_index_snapshot();
+        assert_eq!(
+            fixed_a.frozen_canonical_identity(),
+            (
+                handle_a.worktree_root(),
+                handle_a.git_dir(),
+                handle_a.common_dir(),
+                handle_a.is_linked_worktree(),
+            )
+        );
+
+        // 1. 双漂移测试：将原工作区目录移走并在原路径建立指向 repo-b 的目录符号链接；
+        //    若预期路径被重新 canonicalize 会造成双漂移漏检，冻结预期身份必须精准返回 StaleState
+        fs::rename(&slot_path, &moved_a).expect("move slot repo-a away");
+        let swapped = create_test_dir_symlink(&repo_b, &slot_path).is_ok();
+        if platform::current_platform() != PlatformTarget::Windows {
+            assert!(swapped, "POSIX directory symlink swap must succeed");
+        }
+        if swapped {
+            let fixed_staged_err = block_on(read_raw_diff_for_fixed_snapshot(
+                &fixed_a,
+                RawDiffBasis::Staged,
+                Some("item.txt"),
+                &env_state,
+                None,
+            ))
+            .expect_err("double-drift symlink swap must be rejected on staged fixed diff");
+            assert_eq!(fixed_staged_err.code, AppErrorCode::StaleState);
+
+            let fixed_unstaged_err = block_on(read_raw_diff_for_fixed_snapshot(
+                &fixed_a,
+                RawDiffBasis::Unstaged,
+                Some("item.txt"),
+                &env_state,
+                None,
+            ))
+            .expect_err("double-drift symlink swap must be rejected on unstaged fixed diff");
+            assert_eq!(fixed_unstaged_err.code, AppErrorCode::StaleState);
+
+            let handle_fixed_err = block_on(read_raw_diff_for_handle_fixed_snapshot(
+                &handle_a,
+                &fixed_a,
+                RawDiffBasis::Staged,
+                Some("item.txt"),
+                &env_state,
+                None,
+            ))
+            .expect_err("double-drift symlink swap must be rejected on handle fixed diff");
+            assert_eq!(handle_fixed_err.code, AppErrorCode::StaleState);
+
+            let file_diff_err = block_on(read_file_diff_with_env(
+                &handle_a,
+                make_diff_request(&snap_a, "item.txt", DiffBasis::Unstaged, false),
+                &env_state,
+            ))
+            .expect_err("double-drift symlink swap must be rejected on read_file_diff");
+            assert_eq!(file_diff_err.code, AppErrorCode::StaleState);
+        }
+
+        // 2. 关联工作树 common_dir 漂移测试（全平台无符号链接特权依赖）：
+        //    保持 worktree_root 与 git_dir 路径不变，仅篡改 linked worktree 的 commondir 指向仓 B 的 `.git`
+        let linked_wt = sandbox.path().join("linked-wt");
+        let linked_wt_str = linked_wt.to_string_lossy().into_owned();
+        assert_git_ok(
+            &moved_a,
+            &["worktree", "add", "-b", "wt-drift", &linked_wt_str, "HEAD"],
+        );
+        write_file_rel(&linked_wt, "item.txt", b"a-base\nlinked-change\n");
+
+        let (wt_handle, wt_snap) =
+            block_on(manager.open_repo_handle(&linked_wt, None)).expect("open linked worktree");
+        let wt_fixed = wt_handle.latest_fixed_index_snapshot();
+        assert!(wt_handle.is_linked_worktree());
+        assert!(wt_fixed.is_linked_worktree);
+        assert_ne!(wt_fixed.common_dir_path, wt_fixed.git_dir_path);
+
+        // 篡改 linked worktree 对应 git_dir 中的 commondir 文件指向 repo_b/.git
+        let commondir_file = wt_handle.git_dir().join("commondir");
+        fs::write(
+            &commondir_file,
+            format!("{}\n", repo_b.join(".git").display()),
+        )
+        .expect("tamper linked worktree commondir");
+
+        let wt_fixed_err = block_on(read_raw_diff_for_fixed_snapshot(
+            &wt_fixed,
+            RawDiffBasis::Unstaged,
+            Some("item.txt"),
+            &env_state,
+            None,
+        ))
+        .expect_err("common_dir drift must be rejected on fixed snapshot read");
+        assert_eq!(wt_fixed_err.code, AppErrorCode::StaleState);
+
+        let wt_diff_err = block_on(read_file_diff_with_env(
+            &wt_handle,
+            make_diff_request(&wt_snap, "item.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect_err("common_dir drift must be rejected on read_file_diff");
+        assert_eq!(wt_diff_err.code, AppErrorCode::StaleState);
+    }
+
+    #[test]
+    fn read_file_diff_verifies_live_identity_after_last_async_read() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-p101-post-async-check");
+        let root_a = sandbox.path().join("repo-a");
+        let root_b = sandbox.path().join("repo-b");
+        let git_store = sandbox.path().join("git-store");
+        fs::create_dir_all(&root_a).expect("create repo-a");
+        fs::create_dir_all(&root_b).expect("create repo-b");
+        fs::create_dir_all(&git_store).expect("create git-store");
+
+        assert_git_ok(&root_a, &["init"]);
+        assert_git_ok(&root_a, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_a,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&root_a, &["config", "--local", "core.autocrlf", "false"]);
+        write_file_rel(&root_a, "doc.txt", b"v1\n");
+        assert_git_ok(&root_a, &["add", "doc.txt"]);
+        assert_git_ok(&root_a, &["commit", "-m", "init a"]);
+
+        let real_git_a = git_store.join("repo-a.git");
+        fs::rename(root_a.join(".git"), &real_git_a).expect("move repo-a .git");
+        let pointer_a = format!("gitdir: {}\n", real_git_a.display());
+        fs::write(root_a.join(".git"), &pointer_a).expect("write repo-a pointer");
+
+        write_file_rel(&root_a, "doc.txt", b"v1\nv2-staged\n");
+        assert_git_ok(&root_a, &["add", "doc.txt"]);
+        write_file_rel(&root_a, "doc.txt", b"v1\nv2-staged\nv3-unstaged\n");
+
+        assert_git_ok(&root_b, &["init"]);
+        assert_git_ok(&root_b, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &root_b,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        write_file_rel(&root_b, "doc.txt", b"b\n");
+        assert_git_ok(&root_b, &["add", "doc.txt"]);
+        assert_git_ok(&root_b, &["commit", "-m", "init b"]);
+        let pointer_b = format!("gitdir: {}\n", root_b.join(".git").display());
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(&root_a, None)).expect("open repo-a");
+
+        // 1. Staged 缓存未命中路径：在最后一次异步探针（probe_head_state_readonly + probe_live_staged_index_entries）
+        //    完成后、返回前触发 `.git` 漂移 -> 必须被最终实时复核拦截并返回 StaleState
+        let dot_git_staged = root_a.join(".git");
+        let pointer_b_staged = pointer_b.clone();
+        let staged_err = block_on(read_file_diff_with_env_internal(
+            &handle,
+            make_diff_request(&snap, "doc.txt", DiffBasis::Staged, false),
+            &env_state,
+            Some(Box::new(move || {
+                fs::write(&dot_git_staged, &pointer_b_staged)
+                    .expect("drift .git pointer after last async read in staged diff");
+            })),
+        ))
+        .expect_err("drift after final async read in staged read_file_diff must fail");
+        assert_eq!(staged_err.code, AppErrorCode::StaleState);
+        assert_eq!(staged_err.latest_state_version, Some(snap.state_version));
+        assert_eq!(staged_err.latest_index_version, Some(snap.index_version));
+
+        // 2. Unstaged 缓存未命中路径：同上，在最后一次异步读取完成后漂移必须返回 StaleState
+        fs::write(root_a.join(".git"), &pointer_a).expect("restore repo-a pointer");
+        let dot_git_unstaged = root_a.join(".git");
+        let pointer_b_unstaged = pointer_b.clone();
+        let unstaged_err = block_on(read_file_diff_with_env_internal(
+            &handle,
+            make_diff_request(&snap, "doc.txt", DiffBasis::Unstaged, false),
+            &env_state,
+            Some(Box::new(move || {
+                fs::write(&dot_git_unstaged, &pointer_b_unstaged)
+                    .expect("drift .git pointer after last async read in unstaged diff");
+            })),
+        ))
+        .expect_err("drift after final async read in unstaged read_file_diff must fail");
+        assert_eq!(unstaged_err.code, AppErrorCode::StaleState);
+
+        // 3. 恢复后首次正常读取写缓存，随后在缓存命中路径返回前漂移 -> 同样必须返回 StaleState
+        fs::write(root_a.join(".git"), &pointer_a).expect("restore repo-a pointer");
+        let cached_ok = block_on(read_file_diff_with_env(
+            &handle,
+            make_diff_request(&snap, "doc.txt", DiffBasis::Unstaged, false),
+            &env_state,
+        ))
+        .expect("populate diff cache");
+        assert_eq!(cached_ok.kind, DiffKind::Text);
+
+        let dot_git_cached = root_a.join(".git");
+        let cached_err = block_on(read_file_diff_with_env_internal(
+            &handle,
+            make_diff_request(&snap, "doc.txt", DiffBasis::Unstaged, false),
+            &env_state,
+            Some(Box::new(move || {
+                fs::write(&dot_git_cached, &pointer_b)
+                    .expect("drift .git pointer right before cached return check");
+            })),
+        ))
+        .expect_err("drift before cached return check must fail with StaleState");
+        assert_eq!(cached_err.code, AppErrorCode::StaleState);
     }
 }
