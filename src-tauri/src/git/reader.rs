@@ -13025,15 +13025,39 @@ async fn read_git_blob_image_source_required(
 
     let Some(mut stdout) = child.stdout.take() else {
         pipe_monitor.mark_stdout_eof();
+        let mut status_opt = if let Some(tree_ref) = guard.tree.as_mut() {
+            tree_ref.try_wait_tokio_child(&mut child).ok().flatten()
+        } else {
+            child.try_wait().ok().flatten()
+        };
+        let root_exited_early = status_opt.is_some();
         if let Some(tree_ref) = guard.tree.as_mut() {
             let _ = tree_ref
-                .terminate_tree_async(false, PROCESS_TERM_GRACE, POST_KILL_CONFIRM_TIMEOUT, || {
-                    let _ = child.try_wait();
-                })
+                .terminate_tree_async(
+                    root_exited_early,
+                    PROCESS_TERM_GRACE,
+                    POST_KILL_CONFIRM_TIMEOUT,
+                    || {
+                        if status_opt.is_none() {
+                            if let Ok(Some(st)) = child.try_wait() {
+                                status_opt = Some(st);
+                            }
+                        }
+                    },
+                )
                 .await;
         }
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+        if status_opt.is_none() {
+            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                if let Some(tree_ref) = guard.tree.as_mut() {
+                    tree_ref.wait_tokio_child(&mut child).await
+                } else {
+                    child.wait().await
+                }
+            })
+            .await;
+        }
         guard.completed_cleanly = true;
         return Err(AppError::git_error(
             format!("Missing stdout pipe for {side_label} Git image blob '{blob_oid}'"),
@@ -13135,7 +13159,11 @@ async fn read_git_blob_image_source_required(
         if !pipe_monitor.is_stdout_eof() && !pipe_monitor.is_stdout_failed() {
             pipe_monitor.mark_stdout_eof();
         }
-        let mut status_opt = child.try_wait().ok().flatten();
+        let mut status_opt = if let Some(tree_ref) = guard.tree.as_mut() {
+            tree_ref.try_wait_tokio_child(&mut child).ok().flatten()
+        } else {
+            child.try_wait().ok().flatten()
+        };
         let root_exited_early = status_opt.is_some();
         if let Some(tree_ref) = guard.tree.as_mut() {
             let _ = tree_ref
@@ -13155,7 +13183,14 @@ async fn read_git_blob_image_source_required(
         }
         let _ = child.start_kill();
         if status_opt.is_none() {
-            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                if let Some(tree_ref) = guard.tree.as_mut() {
+                    tree_ref.wait_tokio_child(&mut child).await
+                } else {
+                    child.wait().await
+                }
+            })
+            .await;
         }
         guard.completed_cleanly = true;
 
@@ -13229,7 +13264,13 @@ async fn read_git_blob_image_source_required(
             }
         });
         let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
-        let mut wait_fut = std::pin::pin!(child.wait());
+        let mut wait_fut = std::pin::pin!(async {
+            if let Some(tree_ref) = guard.tree.as_mut() {
+                tree_ref.wait_tokio_child(&mut child).await
+            } else {
+                child.wait().await
+            }
+        });
         std::future::poll_fn(|cx| {
             if cancel_fut.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(WaitStep::Cancelled);
@@ -13288,20 +13329,39 @@ async fn read_git_blob_image_source_required(
         }
         WaitStep::Cancelled | WaitStep::TimedOut => {
             let is_cancel = matches!(wait_step, WaitStep::Cancelled);
+            let mut status_opt = if let Some(tree_ref) = guard.tree.as_mut() {
+                tree_ref.try_wait_tokio_child(&mut child).ok().flatten()
+            } else {
+                child.try_wait().ok().flatten()
+            };
+            let root_exited_early = status_opt.is_some();
             if let Some(tree_ref) = guard.tree.as_mut() {
                 let _ = tree_ref
                     .terminate_tree_async(
-                        false,
+                        root_exited_early,
                         PROCESS_TERM_GRACE,
                         POST_KILL_CONFIRM_TIMEOUT,
                         || {
-                            let _ = child.try_wait();
+                            if status_opt.is_none() {
+                                if let Ok(Some(st)) = child.try_wait() {
+                                    status_opt = Some(st);
+                                }
+                            }
                         },
                     )
                     .await;
             }
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+            if status_opt.is_none() {
+                let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                    if let Some(tree_ref) = guard.tree.as_mut() {
+                        tree_ref.wait_tokio_child(&mut child).await
+                    } else {
+                        child.wait().await
+                    }
+                })
+                .await;
+            }
             guard.completed_cleanly = true;
             if is_cancel {
                 return Err(AppError::cancelled(

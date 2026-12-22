@@ -21,7 +21,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 
 use crate::env_fix::CancellationToken;
-use crate::git::reader::decode_repo_path_bytes;
+use crate::git::reader::{
+    decode_repo_path_bytes, scan_repo_snapshot_with_expected_identity, FrozenRepoIdentity,
+};
 use crate::ipc::{sanitize_diagnostic, AppError, AppErrorCode, RepoSnapshot};
 use crate::platform;
 use crate::repo_manager::{derive_repo_id, resolve_canonical_repo_paths, RepoHandle};
@@ -322,8 +324,17 @@ struct WatchMetricsAtomic {
 }
 
 impl WatchMetricsAtomic {
+    fn last_event_kind(&self) -> Option<WatchEventKind> {
+        WatchEventKind::from_u8(self.last_event_kind.load(Ordering::SeqCst))
+    }
+
     fn set_last_event_kind(&self, kind: WatchEventKind) {
         self.last_event_kind.store(kind.to_u8(), Ordering::SeqCst);
+    }
+
+    fn set_last_event_kind_opt(&self, kind: Option<WatchEventKind>) {
+        let code = kind.map_or(0, WatchEventKind::to_u8);
+        self.last_event_kind.store(code, Ordering::SeqCst);
     }
 
     fn snapshot(&self) -> WatchMetrics {
@@ -1958,8 +1969,30 @@ impl ProbeSyncState {
     }
 }
 
-fn infer_snapshot_change_kind(before: &RepoSnapshot, after: &RepoSnapshot) -> WatchEventKind {
-    let git_meta_changed = before.index_version != after.index_version
+/// 比较两份快照除版本号外的全部业务内容是否一致（与 `RepoHandle::try_commit_read_scan` 保持同源判定）
+fn snapshot_content_equals(a: &RepoSnapshot, b: &RepoSnapshot) -> bool {
+    a.worktree_path == b.worktree_path
+        && a.git_dir_path == b.git_dir_path
+        && a.head_kind == b.head_kind
+        && a.head_branch == b.head_branch
+        && a.head_oid == b.head_oid
+        && a.operation_kind == b.operation_kind
+        && a.operation_step == b.operation_step
+        && a.operation_total == b.operation_total
+        && a.conflict_count == b.conflict_count
+        && a.conflicted_paths == b.conflicted_paths
+        && a.files == b.files
+        && a.allowed_actions == b.allowed_actions
+}
+
+/// 根据快照前后差异（含尚未递增 `index_version` 的 Index 内容指纹变化标志）推断变更事件类型
+fn infer_snapshot_change_kind_with_index_hint(
+    before: &RepoSnapshot,
+    after: &RepoSnapshot,
+    index_changed: bool,
+) -> WatchEventKind {
+    let git_meta_changed = index_changed
+        || before.index_version != after.index_version
         || before.head_kind != after.head_kind
         || before.head_branch != after.head_branch
         || before.head_oid != after.head_oid
@@ -1971,6 +2004,10 @@ fn infer_snapshot_change_kind(before: &RepoSnapshot, after: &RepoSnapshot) -> Wa
     } else {
         WatchEventKind::Worktree
     }
+}
+
+fn infer_snapshot_change_kind(before: &RepoSnapshot, after: &RepoSnapshot) -> WatchEventKind {
+    infer_snapshot_change_kind_with_index_hint(before, after, false)
 }
 
 enum PollDecision {
@@ -2113,7 +2150,7 @@ impl WatcherShared {
         })?
     }
 
-    async fn run_refresh_snapshot(&self) -> Result<RepoSnapshot, AppError> {
+    fn consume_injected_refresh_failure(&self) -> Result<(), AppError> {
         #[cfg(test)]
         {
             let mut current = self.test_fail_refreshes.load(Ordering::SeqCst);
@@ -2133,7 +2170,114 @@ impl WatcherShared {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn run_refresh_snapshot(&self) -> Result<RepoSnapshot, AppError> {
+        self.consume_injected_refresh_failure()?;
         self.handle.refresh_snapshot(Some(&self.cancel_token)).await
+    }
+
+    /// 启动期校验专用刷新：先执行纯只读扫描并与当前权威基线对比，在调用
+    /// `RepoHandle::try_commit_read_scan` 对外发布/广播新快照之前即完成 `last_event_kind` 更新，
+    /// 彻底消除订阅者收到新快照瞬间读取 `metrics().last_event_kind` 仍滞后为 `None` 或旧值的竞态。
+    async fn run_refresh_snapshot_aligning_event_kind(
+        &self,
+        before_snap: &RepoSnapshot,
+    ) -> Result<RepoSnapshot, AppError> {
+        self.consume_injected_refresh_failure()?;
+        if self.cancel_token.is_cancelled() {
+            let (cur_state, cur_index) = self.handle.current_versions();
+            return Err(AppError::cancelled(
+                None,
+                "Snapshot refresh cancelled before execution",
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+
+        // 复用只读入口完成实时身份复核并取得 EnvFixState，随后按与 `RepoHandle::refresh_snapshot`
+        // 相同的票据 + 冻结身份流程执行纯只读扫描（此时尚未对外发布快照）
+        let cancel = Some(&self.cancel_token);
+        let env_state = self
+            .handle
+            .run_readonly_task(cancel, |ctx| async move { Ok(ctx.env_state) })
+            .await?;
+
+        let ticket = self.handle.begin_read_ticket();
+        let expected_identity = FrozenRepoIdentity {
+            worktree_root: self.identity.worktree_root.clone(),
+            git_dir: self.identity.git_dir.clone(),
+            common_dir: self.identity.common_dir.clone(),
+            is_linked_worktree: self.identity.is_linked_worktree,
+        };
+        let scan = scan_repo_snapshot_with_expected_identity(
+            self.handle.repo_id(),
+            self.handle.worktree_root(),
+            Some(&expected_identity),
+            ticket.captured_state_version,
+            ticket.captured_index_version,
+            &env_state,
+            cancel,
+        )
+        .await?;
+
+        // 提交前再次核验实时仓库身份，并在同一只读状态读中捕获最新权威基线用于预推断事件类型
+        let (latest_snap, latest_fixed) = self
+            .handle
+            .run_readonly_task(cancel, |ctx| async move {
+                Ok((ctx.snapshot, ctx.fixed_index_snapshot))
+            })
+            .await?;
+
+        let index_changed = !scan
+            .index_fingerprint
+            .content_equals(&latest_fixed.index_fingerprint);
+        let content_changed = !snapshot_content_equals(&scan.snapshot, &latest_snap);
+        let likely_will_commit = !ticket.started_during_write
+            && latest_snap.state_version == ticket.captured_state_version
+            && latest_snap.index_version == ticket.captured_index_version
+            && (index_changed || content_changed);
+
+        let prev_kind = self.metrics.last_event_kind();
+        let pre_updated = if likely_will_commit {
+            let inferred = infer_snapshot_change_kind_with_index_hint(
+                &latest_snap,
+                &scan.snapshot,
+                index_changed,
+            );
+            self.metrics.set_last_event_kind(inferred);
+            true
+        } else {
+            false
+        };
+
+        let outcome = match self.handle.try_commit_read_scan(ticket, scan) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if pre_updated {
+                    self.metrics.set_last_event_kind_opt(prev_kind);
+                }
+                return Err(err);
+            }
+        };
+
+        if outcome.applied {
+            // 若本次仅由 `worktree_fingerprint` 变化触发提交（例如同一脏文件二次编辑），兜底补齐指标
+            if !pre_updated {
+                let inferred = infer_snapshot_change_kind(before_snap, &outcome.snapshot);
+                self.metrics.set_last_event_kind(inferred);
+            }
+        } else if outcome.snapshot.state_version > before_snap.state_version {
+            // 扫描期间并发写入/刷新推进了快照版本：按实际版本跨度对齐事件类型
+            let inferred = infer_snapshot_change_kind(before_snap, &outcome.snapshot);
+            self.metrics.set_last_event_kind(inferred);
+        } else if pre_updated {
+            // 未发生任何版本推进（如被并发写代际拒收且版本未前进），还原预写指标避免脏值残留
+            self.metrics.set_last_event_kind_opt(prev_kind);
+        }
+
+        Ok(outcome.snapshot)
     }
 
     /// 刷新成功后补齐新纳入 `FixedIndexSnapshot` 的已追踪路径基线并做一次幂等复核：
@@ -2142,6 +2286,7 @@ impl WatcherShared {
         &self,
         pre_scan_probe: &mut ProbeState,
         after_snap: RepoSnapshot,
+        align_event_kind_before_publish: bool,
     ) -> Result<RepoSnapshot, ProbeError> {
         let current_tracked = collect_tracked_repo_paths(&self.handle);
         pre_scan_probe
@@ -2213,10 +2358,15 @@ impl WatcherShared {
             pre_scan_probe.metadata_incomplete || pre_scan_probe.worktree_incomplete;
 
         // 幂等复核：若新追踪路径在首次刷新到探测基线之间发生了变更，此次刷新会推进版本；若无变化则不虚增版本
-        let verified_snap = self
-            .run_refresh_snapshot()
-            .await
-            .map_err(ProbeError::Failed)?;
+        let verified_snap = if align_event_kind_before_publish {
+            self.run_refresh_snapshot_aligning_event_kind(&after_snap)
+                .await
+                .map_err(ProbeError::Failed)?
+        } else {
+            self.run_refresh_snapshot()
+                .await
+                .map_err(ProbeError::Failed)?
+        };
         let latest_tracked = collect_tracked_repo_paths(&self.handle);
         pre_scan_probe
             .tracked_files
@@ -2247,7 +2397,7 @@ impl WatcherShared {
     }
 
     /// 启动期权威校验：核对盘面与 `RepoHandle` 已发布初始快照是否一致，确保启动前变更不被吸收为基线（P1-10）；
-    /// 无真实变化时 `refresh_snapshot` 幂等不虚增版本，有变化时立即发布新快照且不虚增事件触发统计。
+    /// 无真实变化时 `refresh_snapshot` 幂等不虚增版本，有变化时在快照对外发布前对齐 `last_event_kind` 且不虚增事件触发统计。
     async fn reconcile_startup_if_needed(&self) {
         let _scan_guard = self.scan_mutex.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
@@ -2282,13 +2432,18 @@ impl WatcherShared {
             return;
         }
 
-        match self.run_refresh_snapshot().await {
+        match self
+            .run_refresh_snapshot_aligning_event_kind(&before_snap)
+            .await
+        {
             Ok(after_snap) => match self
-                .reconcile_newly_tracked_paths(&mut pre_scan_probe, after_snap)
+                .reconcile_newly_tracked_paths(&mut pre_scan_probe, after_snap, true)
                 .await
             {
                 Ok(final_snap) => {
-                    if final_snap.state_version > before_snap.state_version {
+                    if final_snap.state_version > before_snap.state_version
+                        && self.metrics.last_event_kind().is_none()
+                    {
                         let inferred = infer_snapshot_change_kind(&before_snap, &final_snap);
                         self.metrics.set_last_event_kind(inferred);
                     }
@@ -2366,7 +2521,7 @@ impl WatcherShared {
 
         match self.run_refresh_snapshot().await {
             Ok(snapshot) => match self
-                .reconcile_newly_tracked_paths(&mut pre_scan_probe, snapshot)
+                .reconcile_newly_tracked_paths(&mut pre_scan_probe, snapshot, false)
                 .await
             {
                 Ok(final_snap) => {
@@ -2837,7 +2992,7 @@ impl RepoWatcher {
         match self.shared.run_refresh_snapshot().await {
             Ok(snapshot) => match self
                 .shared
-                .reconcile_newly_tracked_paths(&mut pre_scan_probe, snapshot)
+                .reconcile_newly_tracked_paths(&mut pre_scan_probe, snapshot, false)
                 .await
             {
                 Ok(final_snap) => {
@@ -4092,6 +4247,8 @@ mod tests {
             };
             let watcher =
                 RepoWatcher::start(Arc::clone(&wt_handle), config).expect("start linked watcher");
+            // 先落定启动期校验基线，确保后续步骤真实由轮询链路检出且避免与启动期探测产生 ABA 交错
+            let _ = watcher.flush().await.expect("settle startup");
             let mut rx = wt_handle.subscribe();
 
             // 1. 写入 linked worktree 专属 `git_dir/MERGE_HEAD`，轮询应检出并刷新为 Merging 状态
@@ -4103,6 +4260,15 @@ mod tests {
                 .expect("watch channel active");
             let merging_snap = rx.borrow_and_update().clone();
             assert_eq!(merging_snap.operation_kind, RepoOperationKind::Merging);
+            let merge_metric_deadline = TokioInstant::now() + Duration::from_secs(3);
+            while watcher.metrics().last_event_kind != Some(WatchEventKind::GitMetadata) {
+                assert!(
+                    TokioInstant::now() < merge_metric_deadline,
+                    "watcher metrics.last_event_kind must reflect GitMetadata after MERGE_HEAD creation (metrics={:?})",
+                    watcher.metrics()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert_eq!(
                 watcher.metrics().last_event_kind,
                 Some(WatchEventKind::GitMetadata)
@@ -4116,16 +4282,23 @@ mod tests {
                 .expect("watch channel active");
             let clean_snap = rx.borrow_and_update().clone();
             assert_eq!(clean_snap.operation_kind, RepoOperationKind::None);
+            let _ = watcher.flush().await.expect("settle MERGE_HEAD removal");
 
             let scans_before_ref = watcher.metrics().scans_triggered;
             run_git(&main_dir, &["branch", "shared-ref-check"]);
             run_git(&main_dir, &["pack-refs", "--all"]);
 
             let deadline = TokioInstant::now() + Duration::from_secs(3);
-            while watcher.metrics().scans_triggered <= scans_before_ref {
+            loop {
+                let m = watcher.metrics();
+                if m.scans_triggered > scans_before_ref
+                    && m.last_event_kind == Some(WatchEventKind::GitMetadata)
+                {
+                    break;
+                }
                 assert!(
                     TokioInstant::now() < deadline,
-                    "poller must detect common_dir refs/ and packed-refs updates"
+                    "poller must detect common_dir refs/ and packed-refs updates (metrics={m:?})"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -4135,6 +4308,109 @@ mod tests {
             );
 
             watcher.stop_and_wait().await;
+        });
+    }
+
+    #[test]
+    fn startup_reconciliation_updates_last_event_kind_before_publishing_snapshot() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("startup-metrics-before-publish");
+            let main_dir = tmp.path().join("main-repo");
+            init_test_repo(&main_dir);
+
+            let linked_dir = tmp.path().join("linked-wt");
+            let linked_str = linked_dir.to_string_lossy().into_owned();
+            run_git(
+                &main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feature-startup-order",
+                    &linked_str,
+                ],
+            );
+
+            let repo_mgr = RepoManager::new(EnvFixState::new());
+            let (wt_handle, init_snap) = repo_mgr
+                .open_repo_handle(&linked_dir, None)
+                .await
+                .expect("open linked worktree");
+            let head_oid = init_snap
+                .head_oid
+                .expect("linked worktree should have valid head_oid");
+
+            let long_poll_cfg = WatchConfig {
+                poll_interval: Duration::from_secs(30),
+                debounce_window: Duration::from_millis(20),
+                max_debounce_wait: Duration::from_millis(80),
+                storm_coalesce_threshold: 8,
+            };
+
+            // 1. 干净仓库启动期校验不得污染 last_event_kind 且不虚增 scans_triggered
+            let clean_watcher = RepoWatcher::start(Arc::clone(&wt_handle), long_poll_cfg.clone())
+                .expect("start clean watcher");
+            let _ = clean_watcher.flush().await.expect("settle clean startup");
+            let clean_metrics = clean_watcher.metrics();
+            assert_eq!(clean_metrics.last_event_kind, None);
+            assert_eq!(clean_metrics.scans_triggered, 0);
+            clean_watcher.stop_and_wait().await;
+
+            // 2. 启动前写入 MERGE_HEAD：仅靠启动期校验发布 Merging 快照，收到广播瞬间即须可见 GitMetadata（零等待）
+            let merge_head_path = wt_handle.git_dir().join("MERGE_HEAD");
+            let mut rx_meta = wt_handle.subscribe();
+            fs::write(&merge_head_path, format!("{head_oid}\n")).expect("write MERGE_HEAD");
+
+            let meta_watcher = RepoWatcher::start(Arc::clone(&wt_handle), long_poll_cfg.clone())
+                .expect("start startup git-metadata watcher");
+            tokio::time::timeout(Duration::from_secs(3), rx_meta.changed())
+                .await
+                .expect("startup reconciliation must broadcast MERGE_HEAD change")
+                .expect("watch channel active");
+            let immediate_meta_kind = meta_watcher.metrics().last_event_kind;
+            let merging_snap = rx_meta.borrow_and_update().clone();
+            assert_eq!(merging_snap.operation_kind, RepoOperationKind::Merging);
+            assert_eq!(
+                immediate_meta_kind,
+                Some(WatchEventKind::GitMetadata),
+                "last_event_kind must be updated before snapshot publication"
+            );
+            assert_eq!(meta_watcher.metrics().scans_triggered, 0);
+            meta_watcher.stop_and_wait().await;
+
+            // 3. 恢复干净基线后在启动前修改工作区文件：收到广播瞬间即须可见 Worktree（零等待）
+            fs::remove_file(&merge_head_path).expect("remove MERGE_HEAD");
+            let _ = wt_handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh after removing MERGE_HEAD");
+            let mut rx_wt = wt_handle.subscribe();
+            fs::write(
+                wt_handle.worktree_root().join("README.md"),
+                "modified before startup reconciliation\n",
+            )
+            .expect("modify README.md");
+
+            let wt_watcher = RepoWatcher::start(Arc::clone(&wt_handle), long_poll_cfg)
+                .expect("start startup worktree watcher");
+            tokio::time::timeout(Duration::from_secs(3), rx_wt.changed())
+                .await
+                .expect("startup reconciliation must broadcast worktree change")
+                .expect("watch channel active");
+            let immediate_wt_kind = wt_watcher.metrics().last_event_kind;
+            let wt_snap = rx_wt.borrow_and_update().clone();
+            assert!(wt_snap.files.iter().any(|entry| {
+                entry.repo_path == "README.md"
+                    && entry.worktree_status == FileChangeStatus::Modified
+            }));
+            assert_eq!(
+                immediate_wt_kind,
+                Some(WatchEventKind::Worktree),
+                "last_event_kind must be updated before worktree snapshot publication"
+            );
+            assert_eq!(wt_watcher.metrics().scans_triggered, 0);
+            wt_watcher.stop_and_wait().await;
         });
     }
 

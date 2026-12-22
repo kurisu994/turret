@@ -3197,7 +3197,13 @@ async fn run_command_with_stdin_file(
                 None => std::future::pending::<()>().await,
             }
         });
-        let mut wait_fut = std::pin::pin!(child.wait());
+        let mut wait_fut = std::pin::pin!(async {
+            if let Some(tree) = guard.tree.as_mut() {
+                tree.wait_tokio_child(&mut child).await
+            } else {
+                child.wait().await
+            }
+        });
 
         std::future::poll_fn(|cx| {
             if cancel_fut.as_mut().poll(cx).is_ready() {
@@ -3267,7 +3273,11 @@ async fn run_command_with_stdin_file(
 
     if cancelled || timed_out || stream_drain_timed_out {
         if status_opt.is_none() {
-            if let Ok(Some(exit_status)) = child.try_wait() {
+            if let Some(tree) = guard.tree.as_mut() {
+                if let Ok(Some(exit_status)) = tree.try_wait_tokio_child(&mut child) {
+                    status_opt = Some(exit_status);
+                }
+            } else if let Ok(Some(exit_status)) = child.try_wait() {
                 status_opt = Some(exit_status);
             }
         }
@@ -3296,7 +3306,14 @@ async fn run_command_with_stdin_file(
             | platform::TerminationOutcome::ExitUnconfirmed(detail) => {
                 let _ = child.start_kill();
                 if status_opt.is_none() {
-                    let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                        if let Some(tree) = guard.tree.as_mut() {
+                            tree.wait_tokio_child(&mut child).await
+                        } else {
+                            child.wait().await
+                        }
+                    })
+                    .await;
                 }
                 if let Some(handle) = stdout_task.take() {
                     handle.abort();
@@ -3318,8 +3335,14 @@ async fn run_command_with_stdin_file(
         }
 
         if status_opt.is_none() {
-            if let Ok(Ok(status)) =
-                tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await
+            if let Ok(Ok(status)) = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                if let Some(tree) = guard.tree.as_mut() {
+                    tree.wait_tokio_child(&mut child).await
+                } else {
+                    child.wait().await
+                }
+            })
+            .await
             {
                 status_opt = Some(status);
             }
@@ -5935,6 +5958,437 @@ mod tests {
             assert!(fail_err.message.contains("[REDACTED]"));
             assert!(err_stderr.contains("[REDACTED]"));
             assert!(fail_joined_sink.contains("[REDACTED]"));
+        });
+    }
+
+    #[test]
+    fn commit_hook_stream_and_diagnostics_redact_shared_key_colon_headers_idempotently() {
+        // 1. 直接验证 Hook 脱敏入口对 SharedKey 含冒号多词元值及自定义连字符敏感头的 1/2/3 轮严格幂等性
+        let direct_samples = [
+            (
+                "X-Auth-Token: SharedKey demo:YWJjZA==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "Authorization: SharedKey account:YWJjZA==",
+                "Authorization: [REDACTED]",
+            ),
+            (
+                "X-Custom-Secret: CustomScheme svc:c2VjcmV0PQ==",
+                "X-Custom-Secret: [REDACTED]",
+            ),
+            (
+                "X-Service-Credential: SharedKeyLite acct:YWJjZA== extra_part",
+                "X-Service-Credential: [REDACTED]",
+            ),
+            (
+                "X-Custom-Key: MyScheme kid:a2V5X3ZhbA==",
+                "X-Custom-Key: [REDACTED]",
+            ),
+            (
+                "X-Service-Auth: SharedKey tenant:YXV0aF92YWw=",
+                "X-Service-Auth: [REDACTED]",
+            ),
+        ];
+        for (raw, expected) in direct_samples {
+            let p1 = sanitize_hook_diagnostic(raw);
+            let p2 = sanitize_hook_diagnostic(&p1);
+            let p3 = sanitize_hook_diagnostic(&p2);
+            assert_eq!(
+                p1, expected,
+                "hook diagnostic redaction mismatch for {raw:?}"
+            );
+            assert_eq!(
+                p2, p1,
+                "hook diagnostic 2nd pass must be idempotent for {raw:?}"
+            );
+            assert_eq!(
+                p3, p1,
+                "hook diagnostic 3rd pass must be idempotent for {raw:?}"
+            );
+        }
+
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-writer-p0-06-sharedkey-hook", true);
+            let manager = RepoManager::new(repo.env_state.clone());
+            let (handle, _) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open sharedkey hook repo");
+
+            let pre_hook = handle.common_dir().join("hooks").join("pre-commit");
+            fs::create_dir_all(pre_hook.parent().expect("hooks dir")).expect("create hooks dir");
+
+            let leaked_fragments = [
+                "demo:YWJjZA==",
+                "account:YWJjZA==",
+                "YWJjZA==",
+                "demo:",
+                "account:",
+                "c2VjcmV0PQ==",
+                "extra_part",
+                "a2V5X3ZhbA==",
+            ];
+
+            // 2. 成功路径（含分片写入与无末尾换行尾行）：实时 Hook 输出流与 CommitOutcome 均完整脱敏且 1/2/3 轮幂等
+            fs::write(
+                &pre_hook,
+                concat!(
+                    "#!/bin/sh\n",
+                    "printf 'X-Auth-Token: SharedKey '\n",
+                    "printf 'demo:YWJjZA==\\n'\n",
+                    "echo 'Authorization: SharedKey account:YWJjZA==' >&2\n",
+                    "echo 'X-Custom-Secret: CustomScheme svc:c2VjcmV0PQ==' >&2\n",
+                    "printf 'X-Service-Credential: SharedKeyLite acct:YWJjZA== extra_part' >&2\n",
+                    "exit 0\n",
+                ),
+            )
+            .expect("write succeeding sharedkey pre-commit hook");
+            platform::set_executable_permissions(&pre_hook).expect("chmod pre-commit");
+
+            repo.write_file("sharedkey_ok.txt", b"ok\n");
+            let s0 = handle.refresh_snapshot(None).await.expect("refresh ok");
+            let s1 = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["sharedkey_ok.txt".to_string()],
+                    operation_id: "op-p0-06-stage-ok".to_string(),
+                    expected_state_version: s0.state_version,
+                    expected_index_version: s0.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("stage sharedkey_ok.txt");
+
+            let ok_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let ok_lines_cb = Arc::clone(&ok_lines);
+            let ok_sink: HookOutputSink = Arc::new(move |line: &str| {
+                ok_lines_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.to_string());
+            });
+
+            let ok_outcome = commit(
+                &handle,
+                CommitRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    subject: "chore: verify colon-header hook stream redaction".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-p0-06-commit-ok".to_string(),
+                    expected_state_version: s1.state_version,
+                    expected_index_version: s1.index_version,
+                },
+                Some(ok_sink),
+                None,
+            )
+            .await
+            .expect("commit with succeeding sharedkey hook must succeed");
+
+            let ok_stream_joined = ok_lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join("\n");
+            for surface in [
+                ok_stream_joined.as_str(),
+                ok_outcome.hook_stdout.as_str(),
+                ok_outcome.hook_stderr.as_str(),
+            ] {
+                for secret in leaked_fragments {
+                    assert!(
+                        !surface.contains(secret),
+                        "SharedKey secret fragment {secret:?} leaked in success surface: {surface:?}"
+                    );
+                }
+                let r2 = sanitize_hook_diagnostic(surface);
+                let r3 = sanitize_hook_diagnostic(&r2);
+                assert_eq!(r2, surface, "2nd pass must be idempotent on success surface");
+                assert_eq!(r3, surface, "3rd pass must be idempotent on success surface");
+            }
+            assert!(ok_stream_joined.contains("X-Auth-Token: [REDACTED]"));
+            assert!(ok_stream_joined.contains("Authorization: [REDACTED]"));
+            assert!(ok_stream_joined.contains("X-Custom-Secret: [REDACTED]"));
+            assert!(ok_stream_joined.contains("X-Service-Credential: [REDACTED]"));
+
+            // 3. 失败路径：实时回调、AppError.message 与 AppError.details.stderr 全部完整脱敏且 1/2/3 轮幂等
+            fs::write(
+                &pre_hook,
+                concat!(
+                    "#!/bin/sh\n",
+                    "echo 'X-Auth-Token: SharedKey demo:YWJjZA==' >&2\n",
+                    "echo 'Authorization: SharedKey account:YWJjZA==' >&2\n",
+                    "echo 'X-Custom-Key: MyScheme kid:a2V5X3ZhbA==' >&2\n",
+                    "exit 1\n",
+                ),
+            )
+            .expect("write failing sharedkey pre-commit hook");
+            platform::set_executable_permissions(&pre_hook).expect("chmod failing pre-commit");
+
+            repo.write_file("sharedkey_fail.txt", b"fail\n");
+            let s2 = handle.refresh_snapshot(None).await.expect("refresh fail");
+            let s3 = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["sharedkey_fail.txt".to_string()],
+                    operation_id: "op-p0-06-stage-fail".to_string(),
+                    expected_state_version: s2.state_version,
+                    expected_index_version: s2.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("stage sharedkey_fail.txt");
+
+            let fail_lines = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let fail_lines_cb = Arc::clone(&fail_lines);
+            let fail_sink: HookOutputSink = Arc::new(move |line: &str| {
+                fail_lines_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.to_string());
+            });
+
+            let fail_err = commit(
+                &handle,
+                CommitRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    subject: "chore: verify colon-header hook failure redaction".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-p0-06-commit-fail".to_string(),
+                    expected_state_version: s3.state_version,
+                    expected_index_version: s3.index_version,
+                },
+                Some(fail_sink),
+                None,
+            )
+            .await
+            .expect_err("failing sharedkey hook must return HookFailed");
+
+            assert_eq!(fail_err.code, AppErrorCode::HookFailed);
+            let fail_stream_joined = fail_lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .join("\n");
+            let fail_err_stderr = fail_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("stderr"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            for surface in [
+                fail_stream_joined.as_str(),
+                fail_err.message.as_str(),
+                fail_err_stderr,
+            ] {
+                for secret in leaked_fragments {
+                    assert!(
+                        !surface.contains(secret),
+                        "SharedKey secret fragment {secret:?} leaked in failure surface: {surface:?}"
+                    );
+                }
+                let r2 = sanitize_hook_diagnostic(surface);
+                let r3 = sanitize_hook_diagnostic(&r2);
+                assert_eq!(r2, surface, "2nd pass must be idempotent on failure surface");
+                assert_eq!(r3, surface, "3rd pass must be idempotent on failure surface");
+            }
+            assert!(fail_stream_joined.contains("X-Auth-Token: [REDACTED]"));
+            assert!(fail_stream_joined.contains("Authorization: [REDACTED]"));
+            assert!(fail_stream_joined.contains("X-Custom-Key: [REDACTED]"));
+            assert!(fail_err_stderr.contains("X-Auth-Token: [REDACTED]"));
+            assert!(fail_err_stderr.contains("Authorization: [REDACTED]"));
+            assert!(fail_err_stderr.contains("X-Custom-Key: [REDACTED]"));
+        });
+    }
+
+    #[test]
+    fn run_command_with_stdin_file_terminates_early_exit_orphan_and_protects_post_reap_pgid_member()
+    {
+        if !matches!(
+            platform::current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        async fn wait_pid_file_async(path: &Path, label: &str) -> u32 {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(path) {
+                    if let Ok(parsed) = text.trim().parse::<u32>() {
+                        if parsed > 1 {
+                            return parsed;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            panic!("{label} pid file not written in time: {}", path.display());
+        }
+
+        async fn wait_process_exited_async(pid: u32, label: &str) {
+            for _ in 0..200 {
+                if !platform::is_process_alive(pid) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{label} pid {pid} did not exit in time");
+        }
+
+        async fn cleanup_pgid_and_wait_async(pgid: u32, target_pid: u32) {
+            let _ = platform::terminate_process_tree_step(pgid, true);
+            for _ in 0..60 {
+                if !platform::is_process_alive(target_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let tmp_dir = ExclusiveTempDir::new_or_panic("turret-cli-writer-prereap-p002");
+            let env_state = EnvFixState::new();
+            let stdin_path = tmp_dir.path().join("stdin.txt");
+            fs::write(&stdin_path, b"stdin-payload\n").expect("write stdin payload");
+
+            // 1. 正例：run_command_with_stdin_file 根进程派生孤儿（持管）并提前退出 ->
+            //    wait_tokio_child 精确锁定回收前上界 -> 取消/排流终止时可靠清理孤儿（不再漏杀或返回 ExitUnconfirmed）
+            let owned_root_file = tmp_dir.path().join("owned_root.pid");
+            let owned_orphan_file = tmp_dir.path().join("owned_orphan.pid");
+            let owned_root_str = owned_root_file.to_string_lossy().into_owned();
+            let owned_orphan_str = owned_orphan_file.to_string_lossy().into_owned();
+            let mut owned_cmd = std::process::Command::new("/bin/sh");
+            owned_cmd.args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 sleep 15 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$2.tmp\"; mv \"$2.tmp\" \"$2\"; \
+                 sleep 0.03; exit 0",
+                "_",
+                &owned_root_str,
+                &owned_orphan_str,
+            ]);
+            let owned_stdin = fs::File::open(&stdin_path).expect("open owned stdin");
+            let owned_cancel = CancellationToken::new();
+            let owned_cancel_task = owned_cancel.clone();
+            let owned_env = env_state.clone();
+            let owned_task = tokio::spawn(async move {
+                run_command_with_stdin_file(
+                    &owned_env,
+                    owned_cmd,
+                    owned_stdin,
+                    Some(&owned_cancel_task),
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            });
+
+            let owned_root_pid = wait_pid_file_async(&owned_root_file, "writer owned root").await;
+            let owned_orphan_pid =
+                wait_pid_file_async(&owned_orphan_file, "writer owned orphan").await;
+            wait_process_exited_async(owned_root_pid, "writer owned root").await;
+            assert!(
+                platform::is_process_alive(owned_orphan_pid),
+                "early-exit orphan pid {owned_orphan_pid} should still hold pipes before cancel"
+            );
+
+            owned_cancel.cancel();
+            let owned_res = owned_task.await.expect("join owned cli_writer task");
+            if platform::is_process_alive(owned_orphan_pid) {
+                cleanup_pgid_and_wait_async(owned_root_pid, owned_orphan_pid).await;
+                panic!(
+                    "early-exit orphan pid {owned_orphan_pid} leaked after run_command_with_stdin_file cancellation: {owned_res:?}"
+                );
+            }
+            let owned_out = owned_res
+                .expect("early-exit orphan must be cleaned cleanly without ExitUnconfirmed");
+            assert!(
+                owned_out.cancelled || owned_out.timed_out,
+                "expected cancelled or timed_out output after early-exit orphan cleanup"
+            );
+
+            // 2. 反例：根进程提前退出并经 wait_tokio_child 锁定回收前上界 T_reap 后，
+            //    新成员严格晚于 T_reap 以同 PGID 无令牌启动 -> 取消进入终止流程时绝不可误杀新成员
+            let post_root_file = tmp_dir.path().join("post_root.pid");
+            let post_trigger_file = tmp_dir.path().join("post_late.trigger");
+            let post_late_file = tmp_dir.path().join("post_late.pid");
+            let post_relay_file = tmp_dir.path().join("post_relay.pid");
+            let post_root_str = post_root_file.to_string_lossy().into_owned();
+            let post_trigger_str = post_trigger_file.to_string_lossy().into_owned();
+            let post_late_str = post_late_file.to_string_lossy().into_owned();
+            let post_relay_str = post_relay_file.to_string_lossy().into_owned();
+
+            let mut post_cmd = std::process::Command::new("/bin/sh");
+            post_cmd.args([
+                "-c",
+                "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                 printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 (while [ ! -f \"$2\" ]; do sleep 0.01; done; \
+                  sleep 15 & lpid=$!; \
+                  printf '%s\\n' \"$lpid\" > \"$3.tmp\"; mv \"$3.tmp\" \"$3\") & \
+                 rpid=$!; \
+                 printf '%s\\n' \"$rpid\" > \"$4.tmp\"; mv \"$4.tmp\" \"$4\"; \
+                 sleep 0.03; exit 0",
+                "_",
+                &post_root_str,
+                &post_trigger_str,
+                &post_late_str,
+                &post_relay_str,
+            ]);
+            let post_stdin = fs::File::open(&stdin_path).expect("open post-reap stdin");
+            let post_cancel = CancellationToken::new();
+            let post_cancel_task = post_cancel.clone();
+            let post_env = env_state.clone();
+            let post_task = tokio::spawn(async move {
+                run_command_with_stdin_file(
+                    &post_env,
+                    post_cmd,
+                    post_stdin,
+                    Some(&post_cancel_task),
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            });
+
+            let post_root_pid = wait_pid_file_async(&post_root_file, "writer post root").await;
+            let post_relay_pid = wait_pid_file_async(&post_relay_file, "writer post relay").await;
+            wait_process_exited_async(post_root_pid, "writer post root").await;
+
+            // 严格跨越回收时刻 T_reap 后再派生同 PGID 新成员
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            fs::write(&post_trigger_file, b"go\n").expect("trigger late member");
+            let late_pid = wait_pid_file_async(&post_late_file, "writer post late member").await;
+            wait_process_exited_async(post_relay_pid, "writer post relay").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                platform::is_process_alive(late_pid),
+                "post-reap late member pid {late_pid} should be alive before cancellation"
+            );
+
+            post_cancel.cancel();
+            let post_res = post_task.await.expect("join post-reap cli_writer task");
+            let still_alive = platform::is_process_alive(late_pid);
+            cleanup_pgid_and_wait_async(post_root_pid, late_pid).await;
+            assert!(
+                still_alive,
+                "post-reap same-PGID member pid {late_pid} must NOT be killed by run_command_with_stdin_file"
+            );
+            let err = post_res.expect_err(
+                "run_command_with_stdin_file must fail with ExitUnconfirmed when post-reap PGID member remains alive",
+            );
+            assert!(
+                err.message.contains("Failed to terminate process tree"),
+                "unexpected error message: {}",
+                err.message
+            );
         });
     }
 }

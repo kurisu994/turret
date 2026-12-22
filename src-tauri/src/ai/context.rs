@@ -1744,7 +1744,13 @@ async fn run_supervised_std_command_with_stdin_file(
             }
         });
         let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
-        let mut wait_fut = std::pin::pin!(child.wait());
+        let mut wait_fut = std::pin::pin!(async {
+            if let Some(tree_handle) = guard.tree.as_mut() {
+                tree_handle.wait_tokio_child(&mut child).await
+            } else {
+                child.wait().await
+            }
+        });
 
         std::future::poll_fn(|cx| {
             if cancel_fut.as_mut().poll(cx).is_ready() {
@@ -1809,7 +1815,11 @@ async fn run_supervised_std_command_with_stdin_file(
 
     if cancelled || timed_out || stream_drain_timed_out {
         if status_opt.is_none() {
-            if let Ok(Some(exit_status)) = child.try_wait() {
+            if let Some(tree_handle) = guard.tree.as_mut() {
+                if let Ok(Some(exit_status)) = tree_handle.try_wait_tokio_child(&mut child) {
+                    status_opt = Some(exit_status);
+                }
+            } else if let Ok(Some(exit_status)) = child.try_wait() {
                 status_opt = Some(exit_status);
             }
         }
@@ -1839,7 +1849,14 @@ async fn run_supervised_std_command_with_stdin_file(
             | TerminationOutcome::ExitUnconfirmed(detail) => {
                 let _ = child.start_kill();
                 if status_opt.is_none() {
-                    let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+                    let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                        if let Some(tree_handle) = guard.tree.as_mut() {
+                            tree_handle.wait_tokio_child(&mut child).await
+                        } else {
+                            child.wait().await
+                        }
+                    })
+                    .await;
                 }
                 if let Some(handle) = stdout_task.take() {
                     handle.abort();
@@ -1863,8 +1880,14 @@ async fn run_supervised_std_command_with_stdin_file(
         }
 
         if status_opt.is_none() {
-            if let Ok(Ok(status)) =
-                tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await
+            if let Ok(Ok(status)) = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, async {
+                if let Some(tree_handle) = guard.tree.as_mut() {
+                    tree_handle.wait_tokio_child(&mut child).await
+                } else {
+                    child.wait().await
+                }
+            })
+            .await
             {
                 status_opt = Some(status);
             }
@@ -4855,6 +4878,184 @@ mod tests {
             assert_eq!(
                 fs::read(canon_git.join("index")).expect("read real index after"),
                 real_index_before
+            );
+        });
+    }
+
+    #[test]
+    fn run_supervised_std_command_with_stdin_file_terminates_early_exit_orphan_and_protects_post_reap_pgid_member(
+    ) {
+        if !matches!(
+            platform::current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        async fn wait_pid_file_async(path: &Path, label: &str) -> u32 {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(path) {
+                    if let Ok(parsed) = text.trim().parse::<u32>() {
+                        if parsed > 1 {
+                            return parsed;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            panic!("{label} pid file not written in time: {}", path.display());
+        }
+
+        async fn wait_process_exited_async(pid: u32, label: &str) {
+            for _ in 0..200 {
+                if !platform::is_process_alive(pid) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{label} pid {pid} did not exit in time");
+        }
+
+        async fn cleanup_pgid_and_wait_async(pgid: u32, target_pid: u32) {
+            let _ = platform::terminate_process_tree_step(pgid, true);
+            for _ in 0..60 {
+                if !platform::is_process_alive(target_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let rt = build_rt();
+        rt.block_on(async {
+            let tmp_dir = ExclusiveTempDir::new_or_panic("turret-ai-context-prereap-p002");
+            let stdin_path = tmp_dir.path().join("stdin.txt");
+            fs::write(&stdin_path, b"stdin-payload\n").expect("write stdin payload");
+
+            // 1. 正例：run_supervised_std_command_with_stdin_file 根进程派生孤儿并提前退出 ->
+            //    wait_tokio_child 锁定回收前上界 -> 取消时可靠清理孤儿，不再漏杀或返回 ExitUnconfirmed
+            let owned_root_file = tmp_dir.path().join("ctx_owned_root.pid");
+            let owned_orphan_file = tmp_dir.path().join("ctx_owned_orphan.pid");
+            let owned_root_str = owned_root_file.to_string_lossy().into_owned();
+            let owned_orphan_str = owned_orphan_file.to_string_lossy().into_owned();
+            let mut owned_cmd = std::process::Command::new("/bin/sh");
+            owned_cmd.args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 sleep 15 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$2.tmp\"; mv \"$2.tmp\" \"$2\"; \
+                 sleep 0.03; exit 0",
+                "_",
+                &owned_root_str,
+                &owned_orphan_str,
+            ]);
+            let owned_stdin = fs::File::open(&stdin_path).expect("open owned stdin");
+            let owned_cancel = CancellationToken::new();
+            let owned_cancel_task = owned_cancel.clone();
+            let owned_task = tokio::spawn(async move {
+                run_supervised_std_command_with_stdin_file(
+                    owned_cmd,
+                    owned_stdin,
+                    Some(&owned_cancel_task),
+                    Duration::from_secs(10),
+                )
+                .await
+            });
+
+            let owned_root_pid = wait_pid_file_async(&owned_root_file, "ctx owned root").await;
+            let owned_orphan_pid =
+                wait_pid_file_async(&owned_orphan_file, "ctx owned orphan").await;
+            wait_process_exited_async(owned_root_pid, "ctx owned root").await;
+            assert!(
+                platform::is_process_alive(owned_orphan_pid),
+                "ctx early-exit orphan pid {owned_orphan_pid} should remain alive before cancel"
+            );
+
+            owned_cancel.cancel();
+            let owned_res = owned_task.await.expect("join owned ai::context task");
+            if platform::is_process_alive(owned_orphan_pid) {
+                cleanup_pgid_and_wait_async(owned_root_pid, owned_orphan_pid).await;
+                panic!(
+                    "ctx early-exit orphan pid {owned_orphan_pid} leaked after cancellation: {owned_res:?}"
+                );
+            }
+            let owned_out = owned_res
+                .expect("ctx early-exit orphan must be terminated cleanly without ExitUnconfirmed");
+            assert!(
+                owned_out.cancelled || owned_out.timed_out,
+                "expected cancelled or timed_out output after ctx early-exit orphan cleanup"
+            );
+
+            // 2. 反例：根进程提前退出并锁定回收前上界 T_reap 后，新成员严格晚于 T_reap 以同 PGID 无令牌启动 ->
+            //    取消时绝不可误杀新成员，必须返回进程树终止未确认错误
+            let post_root_file = tmp_dir.path().join("ctx_post_root.pid");
+            let post_trigger_file = tmp_dir.path().join("ctx_post_late.trigger");
+            let post_late_file = tmp_dir.path().join("ctx_post_late.pid");
+            let post_relay_file = tmp_dir.path().join("ctx_post_relay.pid");
+            let post_root_str = post_root_file.to_string_lossy().into_owned();
+            let post_trigger_str = post_trigger_file.to_string_lossy().into_owned();
+            let post_late_str = post_late_file.to_string_lossy().into_owned();
+            let post_relay_str = post_relay_file.to_string_lossy().into_owned();
+
+            let mut post_cmd = std::process::Command::new("/bin/sh");
+            post_cmd.args([
+                "-c",
+                "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                 printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 (while [ ! -f \"$2\" ]; do sleep 0.01; done; \
+                  sleep 15 & lpid=$!; \
+                  printf '%s\\n' \"$lpid\" > \"$3.tmp\"; mv \"$3.tmp\" \"$3\") & \
+                 rpid=$!; \
+                 printf '%s\\n' \"$rpid\" > \"$4.tmp\"; mv \"$4.tmp\" \"$4\"; \
+                 sleep 0.03; exit 0",
+                "_",
+                &post_root_str,
+                &post_trigger_str,
+                &post_late_str,
+                &post_relay_str,
+            ]);
+            let post_stdin = fs::File::open(&stdin_path).expect("open post-reap stdin");
+            let post_cancel = CancellationToken::new();
+            let post_cancel_task = post_cancel.clone();
+            let post_task = tokio::spawn(async move {
+                run_supervised_std_command_with_stdin_file(
+                    post_cmd,
+                    post_stdin,
+                    Some(&post_cancel_task),
+                    Duration::from_secs(10),
+                )
+                .await
+            });
+
+            let post_root_pid = wait_pid_file_async(&post_root_file, "ctx post root").await;
+            let post_relay_pid = wait_pid_file_async(&post_relay_file, "ctx post relay").await;
+            wait_process_exited_async(post_root_pid, "ctx post root").await;
+
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            fs::write(&post_trigger_file, b"go\n").expect("trigger ctx late member");
+            let late_pid = wait_pid_file_async(&post_late_file, "ctx post late member").await;
+            wait_process_exited_async(post_relay_pid, "ctx post relay").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                platform::is_process_alive(late_pid),
+                "ctx post-reap late member pid {late_pid} should be alive before cancellation"
+            );
+
+            post_cancel.cancel();
+            let post_res = post_task.await.expect("join post-reap ai::context task");
+            let still_alive = platform::is_process_alive(late_pid);
+            cleanup_pgid_and_wait_async(post_root_pid, late_pid).await;
+            assert!(
+                still_alive,
+                "ctx post-reap same-PGID member pid {late_pid} must NOT be killed"
+            );
+            let err = post_res.expect_err(
+                "run_supervised_std_command_with_stdin_file must fail with ExitUnconfirmed when post-reap PGID member remains alive",
+            );
+            assert!(
+                err.message.contains("Failed to terminate process tree"),
+                "unexpected error message: {}",
+                err.message
             );
         });
     }

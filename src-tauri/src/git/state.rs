@@ -1593,9 +1593,11 @@ fn run_std_command_with_timeout(
     let mut exit_status: Option<std::process::ExitStatus> = None;
 
     loop {
+        let pre_reap_bound = platform::ProcessTreeHandle::sample_pre_reap_bound();
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_status = Some(status);
+                tree.record_root_exited_early_with_bound(pre_reap_bound);
                 break;
             }
             Ok(None) => {
@@ -1610,8 +1612,10 @@ fn run_std_command_with_timeout(
             }
             Err(err) => {
                 if exit_status.is_none() {
+                    let retry_pre_reap = platform::ProcessTreeHandle::sample_pre_reap_bound();
                     if let Ok(Some(status)) = child.try_wait() {
                         exit_status = Some(status);
+                        tree.record_root_exited_early_with_bound(retry_pre_reap);
                     }
                 }
                 let root_exited_early = exit_status.is_some();
@@ -1680,8 +1684,10 @@ fn run_std_command_with_timeout(
 
     if timed_out {
         if exit_status.is_none() {
+            let pre_reap_bound = platform::ProcessTreeHandle::sample_pre_reap_bound();
             if let Ok(Some(status)) = child.try_wait() {
                 exit_status = Some(status);
+                tree.record_root_exited_early_with_bound(pre_reap_bound);
             }
         }
         let root_exited_early = exit_status.is_some();
@@ -1765,6 +1771,13 @@ fn run_std_command_with_timeout(
         || stderr_read_err.is_some()
         || tree.pipe_eof_monitor().has_read_failure()
     {
+        if exit_status.is_none() {
+            let pre_reap_bound = platform::ProcessTreeHandle::sample_pre_reap_bound();
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_status = Some(status);
+                tree.record_root_exited_early_with_bound(pre_reap_bound);
+            }
+        }
         let root_exited_early = exit_status.is_some();
         let cleanup_outcome = tree.terminate_tree_sync(
             root_exited_early,
@@ -5642,6 +5655,157 @@ mod tests {
                 "descendant pid {descendant_pid} holding stdout open must be killed on timeout"
             );
         }
+    }
+
+    #[test]
+    fn run_std_command_with_timeout_refuses_to_signal_post_reap_pgid_member_and_returns_io_error() {
+        if !matches!(
+            platform::current_platform(),
+            platform::PlatformTarget::MacOs | platform::PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        fn wait_pid_file(path: &Path) -> Option<u32> {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(path) {
+                    if let Ok(parsed) = text.trim().parse::<u32>() {
+                        if parsed > 1 {
+                            return Some(parsed);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        }
+
+        let tmp = platform::ExclusiveTempDir::new_or_panic("turret_state_post_reap_pgid");
+        let root_pid_file = tmp.path().join("root.pid");
+        let relay_pid_file = tmp.path().join("relay.pid");
+        let trigger_file = tmp.path().join("late.trigger");
+        let late_pid_file = tmp.path().join("late.pid");
+
+        let root_pid_str = root_pid_file.to_string_lossy().into_owned();
+        let relay_pid_str = relay_pid_file.to_string_lossy().into_owned();
+        let trigger_str = trigger_file.to_string_lossy().into_owned();
+        let late_pid_str = late_pid_file.to_string_lossy().into_owned();
+
+        let helper_root_file = root_pid_file.clone();
+        let helper_relay_file = relay_pid_file.clone();
+        let helper_trigger_file = trigger_file.clone();
+        let helper_late_file = late_pid_file.clone();
+        let helper = std::thread::spawn(move || -> Result<(u32, u32, u32), String> {
+            let root_pid = wait_pid_file(&helper_root_file)
+                .ok_or_else(|| "root pid file not written in time".to_string())?;
+            let relay_pid = wait_pid_file(&helper_relay_file)
+                .ok_or_else(|| "relay pid file not written in time".to_string())?;
+
+            // 等待 run_std_command_with_timeout 的 child.try_wait() 提前回收根进程并锁定 T_reap
+            let mut root_reaped = false;
+            for _ in 0..200 {
+                if !platform::is_process_alive(root_pid) {
+                    root_reaped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !root_reaped {
+                return Err(format!("root pid {root_pid} was not reaped in time"));
+            }
+
+            // 在根已被提前回收后的管道排空窗口中延迟再触发同 PGID 新成员启动（严格晚于 T_reap）
+            std::thread::sleep(Duration::from_millis(80));
+            fs::write(&helper_trigger_file, b"go\n")
+                .map_err(|err| format!("failed to write trigger file: {err}"))?;
+            let late_pid = wait_pid_file(&helper_late_file)
+                .ok_or_else(|| "late member pid file not written in time".to_string())?;
+
+            let mut relay_exited = false;
+            for _ in 0..200 {
+                if !platform::is_process_alive(relay_pid) {
+                    relay_exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !relay_exited {
+                return Err(format!(
+                    "relay pid {relay_pid} did not exit after spawning late member"
+                ));
+            }
+            Ok((root_pid, relay_pid, late_pid))
+        });
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+             printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+             (while [ ! -f \"$3\" ]; do sleep 0.01; done; \
+              sleep 15 & lpid=$!; \
+              printf '%s\\n' \"$lpid\" > \"$4.tmp\"; mv \"$4.tmp\" \"$4\") & \
+             rpid=$!; \
+             printf '%s\\n' \"$rpid\" > \"$2.tmp\"; mv \"$2.tmp\" \"$2\"; \
+             sleep 0.03; exit 0",
+            "_",
+            &root_pid_str,
+            &relay_pid_str,
+            &trigger_str,
+            &late_pid_str,
+        ]);
+
+        let err = run_std_command_with_timeout(
+            cmd,
+            Duration::from_millis(1200),
+            "early root reap post-reap pgid member test",
+        )
+        .expect_err("post-reap same-PGID member holding stdout must fail timeout without mis-kill");
+
+        let helper_res = helper.join().expect("helper thread panicked");
+        let (root_pid, relay_pid, late_pid) = match helper_res {
+            Ok(pids) => pids,
+            Err(setup_err) => {
+                if let Some(root_pid) = wait_pid_file(&root_pid_file) {
+                    let _ = platform::terminate_process_tree_step(root_pid, true);
+                }
+                panic!("test setup failed: {setup_err}");
+            }
+        };
+
+        let late_still_alive = platform::is_process_alive(late_pid);
+        let _ = platform::terminate_process_tree_step(root_pid, true);
+        for _ in 0..40 {
+            if !platform::is_process_alive(late_pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_ne!(
+            late_pid, relay_pid,
+            "post-reap member must be freshly forked after T_reap"
+        );
+        assert!(
+            late_still_alive,
+            "post-reap same-PGID member pid {late_pid} must NOT be signaled after early root reap"
+        );
+        assert_eq!(
+            err.code,
+            AppErrorCode::IoError,
+            "unproven post-reap PGID member must surface ExitUnconfirmed as IoError, got: {err:?}"
+        );
+        assert!(
+            err.message
+                .contains("process-tree termination was incomplete"),
+            "expected incomplete termination diagnostic, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("process group"),
+            "expected process group liveness diagnostic, got: {}",
+            err.message
+        );
     }
 
     fn create_test_symlink(target: &Path, link: &Path) -> bool {

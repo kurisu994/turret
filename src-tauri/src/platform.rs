@@ -1184,6 +1184,58 @@ impl ProcessStartTime {
             _ => false,
         }
     }
+
+    /// 比较两个同平台启动时间戳是否满足 `self <= other`
+    #[allow(dead_code)]
+    fn is_not_after(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::MacOs {
+                    sec: lhs_sec,
+                    usec: lhs_usec,
+                },
+                Self::MacOs {
+                    sec: rhs_sec,
+                    usec: rhs_usec,
+                },
+            ) => (lhs_sec, lhs_usec) <= (rhs_sec, rhs_usec),
+            (Self::LinuxJiffies(lhs), Self::LinuxJiffies(rhs)) => lhs <= rhs,
+            _ => false,
+        }
+    }
+}
+
+/// 根进程回收前采样的单调时间上界快照：
+/// 在调用 `try_wait` / `wait` 之前采样，确认根进程被内核回收后再锁定至 `ProcessTreeHandle`，
+/// 确保记录上界严格不晚于实际内核回收时刻，不受回收后调度延迟影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReapBoundSnapshot {
+    timestamp: Option<ProcessStartTime>,
+}
+
+impl ReapBoundSnapshot {
+    fn from_raw(timestamp: Option<ProcessStartTime>) -> Self {
+        Self { timestamp }
+    }
+
+    fn into_raw(self) -> Option<ProcessStartTime> {
+        self.timestamp
+    }
+
+    /// 返回当前快照是否捕获了有效的平台时间戳（Windows 依赖 Job Object，恒为 `false`）
+    #[allow(dead_code)]
+    pub(crate) fn is_captured(&self) -> bool {
+        self.timestamp.is_some()
+    }
+
+    /// 校验当前时间上界是否严格不晚于目标快照（`self <= other`）
+    #[allow(dead_code)]
+    pub(crate) fn is_not_after(self, other: Self) -> bool {
+        match (self.timestamp, other.timestamp) {
+            (Some(lhs), Some(rhs)) => lhs.is_not_after(rhs),
+            _ => false,
+        }
+    }
 }
 
 /// POSIX 进程身份核验四态结果（严格区分身份匹配、PID 复用变更、确认已退出与无法核验）
@@ -1341,7 +1393,8 @@ enum CandidateIdentityCheck {
 /// 核验候选后代进程身份：
 /// - 若 `discovered_start` 为 `Some(baseline)`，必须验证当前存活态与 `current_start` 严格等于 `baseline`，
 ///   禁止丢弃 `baseline` 并重新读取新值作为身份基线；
-/// - 若 `discovered_start` 为 `None`（由 `ppid`/`pgid` 首次展开），仅在读到合法 `current_start` 且不早于根时保留。
+/// - 若 `discovered_start` 为 `None`（首次发现时未能取得可靠启动时间），严禁使用后读时间 `current_start`
+///   建立身份基线：仅当内核明确返回 `ESRCH`（`probe_alive == Ok(false)`）才安全忽略，其余一律返回 `Unverifiable`。
 #[allow(dead_code)]
 fn verify_candidate_descendant_identity(
     discovered_start: Option<ProcessStartTime>,
@@ -1349,32 +1402,54 @@ fn verify_candidate_descendant_identity(
     current_start: Option<ProcessStartTime>,
     root_start: ProcessStartTime,
 ) -> CandidateIdentityCheck {
-    if let Some(baseline) = discovered_start {
-        return match classify_process_identity_state(probe_alive, Some(baseline), current_start) {
-            ProcessIdentityState::Matched => {
-                if baseline.is_not_older_than_root(root_start) {
-                    CandidateIdentityCheck::Keep(baseline)
-                } else {
-                    CandidateIdentityCheck::Skip
-                }
-            }
-            ProcessIdentityState::DefinitelyExited | ProcessIdentityState::Changed => {
-                CandidateIdentityCheck::Skip
-            }
-            ProcessIdentityState::Unverifiable => CandidateIdentityCheck::Unverifiable,
+    let Some(baseline) = discovered_start else {
+        return match probe_alive {
+            Ok(false) => CandidateIdentityCheck::Skip,
+            Ok(true) | Err(()) => CandidateIdentityCheck::Unverifiable,
         };
-    }
+    };
 
-    match (probe_alive, current_start) {
-        (Ok(false), _) => CandidateIdentityCheck::Skip,
-        (Ok(true), Some(ts)) => {
-            if ts.is_not_older_than_root(root_start) {
-                CandidateIdentityCheck::Keep(ts)
+    match classify_process_identity_state(probe_alive, Some(baseline), current_start) {
+        ProcessIdentityState::Matched => {
+            if baseline.is_not_older_than_root(root_start) {
+                CandidateIdentityCheck::Keep(baseline)
             } else {
                 CandidateIdentityCheck::Skip
             }
         }
-        (Ok(true), None) | (Err(()), _) => CandidateIdentityCheck::Unverifiable,
+        ProcessIdentityState::DefinitelyExited | ProcessIdentityState::Changed => {
+            CandidateIdentityCheck::Skip
+        }
+        ProcessIdentityState::Unverifiable => CandidateIdentityCheck::Unverifiable,
+    }
+}
+
+/// 推导生效的根进程回收时刻上界（单调只写一次，严禁放宽）：
+/// - 若句柄已锁定 `recorded_reap_bound`（例如提前退出回收瞬间记录），必须原样保留，严禁被更晚墙钟覆盖；
+/// - 若 `root_exited_early == true`（调用方已提前回收根进程），严禁使用进入终止流程时的当前墙钟时间补写上界；
+/// - 仅当 `!root_exited_early` 且当前终止流程内已实证根进程处于 `Matched` 态（`allow_capture_current_reap == true`），
+///   并在本次回收后首次观测到 `DefinitelyExited | Changed` 时，才允许使用当前回收时刻锁定上界。
+#[allow(dead_code)]
+fn resolve_effective_reap_wall_bound(
+    recorded_reap_bound: Option<ProcessStartTime>,
+    root_exited_early: bool,
+    allow_capture_current_reap: bool,
+    root_identity: ProcessIdentityState,
+    current_reap_wall_candidate: Option<ProcessStartTime>,
+) -> Option<ProcessStartTime> {
+    if recorded_reap_bound.is_some() {
+        return recorded_reap_bound;
+    }
+    if root_exited_early || !allow_capture_current_reap {
+        return None;
+    }
+    if matches!(
+        root_identity,
+        ProcessIdentityState::DefinitelyExited | ProcessIdentityState::Changed
+    ) {
+        current_reap_wall_candidate
+    } else {
+        None
     }
 }
 
@@ -3197,6 +3272,10 @@ pub mod os_adapter {
         super::classify_windows_tasklist_output(pid, &output)
     }
 
+    pub(super) fn sample_reap_bound() -> Option<super::ProcessStartTime> {
+        None
+    }
+
     impl OsProcessTreeState {
         pub(crate) fn new(_token: super::ProcessTreeToken) -> Self {
             Self {
@@ -3223,6 +3302,29 @@ pub mod os_adapter {
             if let Some(job) = self.job.as_ref() {
                 self.job_assigned = job.assign_pid(pid).is_ok();
             }
+        }
+
+        pub(crate) fn record_root_exited_early(&mut self) {}
+
+        pub(super) fn record_root_exited_early_with_bound(
+            &mut self,
+            _bound: Option<super::ProcessStartTime>,
+        ) {
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_reap_bound(&self) -> bool {
+            false
+        }
+
+        #[allow(dead_code)]
+        pub(super) fn recorded_reap_bound(&self) -> Option<super::ProcessStartTime> {
+            None
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_root_start_time(&self) -> bool {
+            self.root_pid.is_some()
         }
 
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
@@ -4297,6 +4399,10 @@ pub mod os_adapter {
         })
     }
 
+    pub(super) fn sample_reap_bound() -> Option<super::ProcessStartTime> {
+        current_wall_start_time()
+    }
+
     fn current_pgrp() -> Option<u32> {
         let pg = unsafe { getpgrp() };
         (pg > 0).then_some(pg as u32)
@@ -4577,11 +4683,12 @@ pub mod os_adapter {
                 sec: bsd_info.pbi_start_tvsec,
                 usec: bsd_info.pbi_start_tvusec,
             };
+            // 冻结首次发现候选时读取的 cand_start，严禁在后续过滤阶段丢弃并重读覆盖基线；
+            // 即使早于根进程也先记录基线，避免后续 ppid/pgid 候选因缺失基线被误判为 Unverifiable
+            discovered_starts.insert(row.pid, cand_start);
             if !cand_start.is_not_older_than_root(root_start) {
                 continue;
             }
-            // 冻结首次发现候选时读取的 cand_start，严禁在后续过滤阶段丢弃并重读覆盖基线
-            discovered_starts.insert(row.pid, cand_start);
 
             let token_matched = has_token && macos_pid_has_tree_tokens(row.pid, token);
             let sip_eligible_prefilter = !token_matched
@@ -4663,11 +4770,28 @@ pub mod os_adapter {
         Ok(filtered)
     }
 
+    /// 仅在尚未锁定回收上界时单调写入一次，严禁以更晚时刻覆盖或放宽上界
+    fn record_reap_bound_once(
+        slot: &std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
+        bound: Option<super::ProcessStartTime>,
+    ) {
+        let Some(ts) = bound else {
+            return;
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(ts);
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) struct OsSupervisedStdChild {
         child: std::process::Child,
         stdout: Option<std::fs::File>,
         stderr: Option<std::fs::File>,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
     }
 
     #[allow(dead_code)]
@@ -4681,6 +4805,7 @@ pub mod os_adapter {
         let mut child = cmd.spawn()?;
         let mut state = OsProcessTreeState::new(token);
         state.attach_pid(child.id());
+        let reap_bound = state.reap_bound_handle();
         let stdout = child
             .stdout
             .take()
@@ -4694,6 +4819,7 @@ pub mod os_adapter {
                 child,
                 stdout,
                 stderr,
+                reap_bound,
             },
             state,
         ))
@@ -4714,7 +4840,13 @@ pub mod os_adapter {
         }
 
         pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            self.child.try_wait()
+            // 先于内核 waitpid 采样回收上界，确保记录时刻严格 <= 实际内核回收时刻
+            let pre_reap_bound = current_wall_start_time();
+            let result = self.child.try_wait()?;
+            if result.is_some() {
+                record_reap_bound_once(&self.reap_bound, pre_reap_bound);
+            }
+            Ok(result)
         }
 
         pub(crate) fn kill(&mut self) -> std::io::Result<()> {
@@ -4726,6 +4858,7 @@ pub mod os_adapter {
     #[allow(dead_code)]
     pub(crate) struct OsSupervisedAsyncChild {
         child: tokio::process::Child,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
     }
 
     #[cfg(not(platform_branch_harness))]
@@ -4745,7 +4878,8 @@ pub mod os_adapter {
         if let Some(pid) = child.id() {
             state.attach_pid(pid);
         }
-        Ok((OsSupervisedAsyncChild { child }, state))
+        let reap_bound = state.reap_bound_handle();
+        Ok((OsSupervisedAsyncChild { child, reap_bound }, state))
     }
 
     #[cfg(not(platform_branch_harness))]
@@ -4784,11 +4918,30 @@ pub mod os_adapter {
         }
 
         pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-            self.child.wait().await
+            // 每次 poll 实际调用 waitpid(WNOHANG) 前采样上界：Pending 时丢弃（不锁死早退时间戳），
+            // 仅在真正回收子进程的同一次 poll 中写入，保证严格 <= 内核回收时刻且覆盖等待期间派生的合法孤儿
+            let reap_bound = &self.reap_bound;
+            let mut wait_fut = std::pin::pin!(self.child.wait());
+            std::future::poll_fn(|cx| {
+                let pre_reap_bound = current_wall_start_time();
+                match std::future::Future::poll(wait_fut.as_mut(), cx) {
+                    std::task::Poll::Ready(Ok(status)) => {
+                        record_reap_bound_once(reap_bound, pre_reap_bound);
+                        std::task::Poll::Ready(Ok(status))
+                    }
+                    other => other,
+                }
+            })
+            .await
         }
 
         pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            self.child.try_wait()
+            let pre_reap_bound = current_wall_start_time();
+            let result = self.child.try_wait()?;
+            if result.is_some() {
+                record_reap_bound_once(&self.reap_bound, pre_reap_bound);
+            }
+            Ok(result)
         }
 
         pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
@@ -4800,7 +4953,8 @@ pub mod os_adapter {
         root_pid: Option<u32>,
         root_start_time: Option<super::ProcessStartTime>,
         fallback_root_start_time: Option<super::ProcessStartTime>,
-        root_reap_wall_bound: Option<super::ProcessStartTime>,
+        last_matched_wall: Option<super::ProcessStartTime>,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
         token: super::ProcessTreeToken,
         tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
@@ -4811,10 +4965,25 @@ pub mod os_adapter {
                 root_pid: None,
                 root_start_time: None,
                 fallback_root_start_time: current_wall_start_time(),
-                root_reap_wall_bound: None,
+                last_matched_wall: None,
+                reap_bound: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 token,
                 tracked_pids: std::collections::BTreeMap::new(),
             }
+        }
+
+        #[allow(dead_code)]
+        fn reap_bound_handle(
+            &self,
+        ) -> std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>> {
+            std::sync::Arc::clone(&self.reap_bound)
+        }
+
+        fn current_reap_bound(&self) -> Option<super::ProcessStartTime> {
+            *self
+                .reap_bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
         pub(crate) fn root_pid(&self) -> Option<u32> {
@@ -4824,30 +4993,125 @@ pub mod os_adapter {
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
             self.root_start_time = read_process_start_time(pid);
-            self.root_reap_wall_bound = None;
+            self.last_matched_wall = None;
+            let mut guard = self
+                .reap_bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+        }
+
+        /// 在根进程提前退出/回收瞬间单调锁定回收时刻上界（首次写入后永不放宽）
+        pub(crate) fn record_root_exited_early(&mut self) {
+            record_reap_bound_once(&self.reap_bound, current_wall_start_time());
+        }
+
+        /// 使用回收前采样的精确上界单调锁定回收时刻（严格不晚于内核回收时刻，首次写入后永不放宽）
+        pub(super) fn record_root_exited_early_with_bound(
+            &mut self,
+            bound: Option<super::ProcessStartTime>,
+        ) {
+            record_reap_bound_once(&self.reap_bound, bound);
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_reap_bound(&self) -> bool {
+            self.current_reap_bound().is_some()
+        }
+
+        #[allow(dead_code)]
+        pub(super) fn recorded_reap_bound(&self) -> Option<super::ProcessStartTime> {
+            self.current_reap_bound()
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_root_start_time(&self) -> bool {
+            self.root_start_time.is_some()
         }
 
         fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
             self.root_start_time.or(self.fallback_root_start_time)
         }
 
-        /// 查询根进程四态身份并在首次确认根退出/复用前单调锁定 `root_reap_wall_bound` 时钟上界
-        fn query_root_identity_and_record_reap_bound(
+        /// 查询根进程四态身份并在严格受控条件下单调锁定回收时刻上界：
+        /// - 一旦 `root_exited_early == true` 或已有更早回收上界，绝不以当前墙钟放宽上界；
+        /// - 严禁在观测到 `DefinitelyExited | Changed` 后再采样当前墙钟，仅使用回收前已实证 `Matched` 时的采样上界。
+        fn query_root_identity_and_maybe_record_reap_bound(
             &mut self,
             root_pid: u32,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
+            pre_reap_wall_candidate: Option<super::ProcessStartTime>,
         ) -> super::ProcessIdentityState {
+            let before_probe_wall = if !root_exited_early {
+                current_wall_start_time()
+            } else {
+                None
+            };
             let state = query_process_identity_state(root_pid, self.root_start_time);
-            if self.root_reap_wall_bound.is_none()
+            if !root_exited_early && state == super::ProcessIdentityState::Matched {
+                *root_observed_matched = true;
+                if before_probe_wall.is_some() {
+                    self.last_matched_wall = before_probe_wall;
+                }
+            }
+            let recorded = self.current_reap_bound();
+            let candidate = if recorded.is_none()
+                && !root_exited_early
+                && *root_observed_matched
                 && matches!(
                     state,
                     super::ProcessIdentityState::DefinitelyExited
                         | super::ProcessIdentityState::Changed
-                )
-            {
-                self.root_reap_wall_bound = reap_wall_candidate.or_else(current_wall_start_time);
+                ) {
+                pre_reap_wall_candidate.or(self.last_matched_wall)
+            } else {
+                None
+            };
+            let resolved = super::resolve_effective_reap_wall_bound(
+                recorded,
+                root_exited_early,
+                *root_observed_matched,
+                state,
+                candidate,
+            );
+            if recorded.is_none() && resolved.is_some() {
+                record_reap_bound_once(&self.reap_bound, resolved);
             }
             state
+        }
+
+        /// 在不放宽既有回收上界的前提下先采样回收前时间上界、再执行 `try_reap` 并返回当前根进程四态身份
+        fn reap_and_query_root_identity<F: FnMut()>(
+            &mut self,
+            root_pid: u32,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
+            try_reap: &mut F,
+        ) -> super::ProcessIdentityState {
+            let mut pre_reap_wall = None;
+            if !root_exited_early {
+                let before_probe_wall = current_wall_start_time();
+                if query_process_identity_state(root_pid, self.root_start_time)
+                    == super::ProcessIdentityState::Matched
+                {
+                    *root_observed_matched = true;
+                    // 仅在实证根进程尚未被回收的瞬间先采样上界再执行 try_reap()，
+                    // 确保记录上界严格 <= 实际内核回收时刻，不受回收后调度延迟影响。
+                    let sampled = current_wall_start_time().or(before_probe_wall);
+                    if sampled.is_some() {
+                        self.last_matched_wall = sampled;
+                    }
+                    pre_reap_wall = sampled;
+                }
+            }
+            try_reap();
+            self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                pre_reap_wall,
+            )
         }
 
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
@@ -4860,7 +5124,7 @@ pub mod os_adapter {
                 root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 std::time::Duration::from_millis(200),
             )
@@ -4871,14 +5135,19 @@ pub mod os_adapter {
             &mut self,
             root_pid: u32,
             sig: std::ffi::c_int,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
         ) -> std::io::Result<()> {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            let root_identity =
-                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                None,
+            );
             if super::should_signal_root_pgid(root_pid, root_pid, self_pid, own_pgid, root_identity)
             {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
@@ -4941,13 +5210,18 @@ pub mod os_adapter {
         fn check_all_targets_exited(
             &mut self,
             root_pid: u32,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
             last_probe_err: &mut Option<String>,
         ) -> bool {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let root_identity =
-                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                None,
+            );
             let pgid_alive = match super::evaluate_root_pgid_exit_state(
                 root_pid,
                 self_pid,
@@ -4984,15 +5258,14 @@ pub mod os_adapter {
 
         pub(crate) fn terminate_tree_sync(
             &mut self,
-            _root_exited_early: bool,
+            root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
-            let mut last_before_reap_wall = current_wall_start_time();
-            try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
                 return super::finalize_termination_with_pipes(
                     super::TerminationOutcome::ConfirmedExited,
                     "POSIX",
@@ -5005,15 +5278,20 @@ pub mod os_adapter {
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
             let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
 
-            let initial_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let initial_root_identity = self.reap_and_query_root_identity(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut try_reap,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 initial_root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 scan_timeout,
             ) {
@@ -5028,8 +5306,12 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited =
-                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
+            let initial_exited = self.check_all_targets_exited(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut probe_err,
+            );
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
@@ -5044,22 +5326,24 @@ pub mod os_adapter {
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = std::time::Instant::now();
                 loop {
-                    last_before_reap_wall = current_wall_start_time();
-                    try_reap();
+                    let root_identity = self.reap_and_query_root_identity(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        &mut try_reap,
+                    );
                     if pipe_monitor.has_read_failure() {
                         try_reap();
                         return super::TerminationOutcome::ExitUnconfirmed(
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5067,7 +5351,8 @@ pub mod os_adapter {
                             let mut fast_probe_err = None;
                             if self.check_all_targets_exited(
                                 pid,
-                                last_before_reap_wall,
+                                root_exited_early,
+                                &mut root_observed_matched,
                                 &mut fast_probe_err,
                             ) {
                                 if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
@@ -5116,22 +5401,37 @@ pub mod os_adapter {
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
+            let term_err = self
+                .signal_tree(pid, SIGTERM, root_exited_early, &mut root_observed_matched)
+                .err();
 
             let grace_start = std::time::Instant::now();
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                if self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut loop_err,
+                ) {
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5164,14 +5464,18 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
-            let pre_kill_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let pre_kill_root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                None,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 pre_kill_root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 scan_timeout,
             ) {
@@ -5185,7 +5489,9 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
+            if let Err(kill_err) =
+                self.signal_tree(pid, SIGKILL, root_exited_early, &mut root_observed_matched)
+            {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -5199,20 +5505,32 @@ pub mod os_adapter {
             let confirm_start = std::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut iter_probe_err = None;
-                let targets_exited =
-                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
+                let targets_exited = self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut iter_probe_err,
+                );
                 if targets_exited {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5230,9 +5548,12 @@ pub mod os_adapter {
                             for (d, ts) in more {
                                 self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) =
-                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
-                            {
+                            if let Err(kill_err) = self.signal_tree(
+                                pid,
+                                SIGKILL,
+                                root_exited_early,
+                                &mut root_observed_matched,
+                            ) {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -5292,15 +5613,14 @@ pub mod os_adapter {
         #[cfg(not(platform_branch_harness))]
         pub(crate) async fn terminate_tree_async(
             &mut self,
-            _root_exited_early: bool,
+            root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
-            let mut last_before_reap_wall = current_wall_start_time();
-            try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
                 return super::finalize_termination_with_pipes(
                     super::TerminationOutcome::ConfirmedExited,
                     "POSIX",
@@ -5313,15 +5633,20 @@ pub mod os_adapter {
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
             let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
 
-            let initial_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let initial_root_identity = self.reap_and_query_root_identity(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut try_reap,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 initial_root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 scan_timeout,
             ) {
@@ -5336,8 +5661,12 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited =
-                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
+            let initial_exited = self.check_all_targets_exited(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut probe_err,
+            );
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
@@ -5354,22 +5683,24 @@ pub mod os_adapter {
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = tokio::time::Instant::now();
                 loop {
-                    last_before_reap_wall = current_wall_start_time();
-                    try_reap();
+                    let root_identity = self.reap_and_query_root_identity(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        &mut try_reap,
+                    );
                     if pipe_monitor.has_read_failure() {
                         try_reap();
                         return super::TerminationOutcome::ExitUnconfirmed(
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5377,7 +5708,8 @@ pub mod os_adapter {
                             let mut fast_probe_err = None;
                             if self.check_all_targets_exited(
                                 pid,
-                                last_before_reap_wall,
+                                root_exited_early,
+                                &mut root_observed_matched,
                                 &mut fast_probe_err,
                             ) {
                                 if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
@@ -5427,22 +5759,37 @@ pub mod os_adapter {
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
+            let term_err = self
+                .signal_tree(pid, SIGTERM, root_exited_early, &mut root_observed_matched)
+                .err();
 
             let grace_start = tokio::time::Instant::now();
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                if self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut loop_err,
+                ) {
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5477,14 +5824,18 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
-            let pre_kill_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let pre_kill_root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                None,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 pre_kill_root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 scan_timeout,
             ) {
@@ -5498,7 +5849,9 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
+            if let Err(kill_err) =
+                self.signal_tree(pid, SIGKILL, root_exited_early, &mut root_observed_matched)
+            {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -5512,20 +5865,32 @@ pub mod os_adapter {
             let confirm_start = tokio::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut iter_probe_err = None;
-                let targets_exited =
-                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
+                let targets_exited = self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut iter_probe_err,
+                );
                 if targets_exited {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
                         self.effective_root_start_bound(),
                         self.root_start_time,
-                        self.root_reap_wall_bound,
+                        self.current_reap_bound(),
                         &self.token,
                         scan_timeout,
                     ) {
@@ -5545,9 +5910,12 @@ pub mod os_adapter {
                             for (d, ts) in more {
                                 self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) =
-                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
-                            {
+                            if let Err(kill_err) = self.signal_tree(
+                                pid,
+                                SIGKILL,
+                                root_exited_early,
+                                &mut root_observed_matched,
+                            ) {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -5611,8 +5979,14 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let before_wall = current_wall_start_time();
-            let root_identity = self.query_root_identity_and_record_reap_bound(pid, before_wall);
+            // Drop 阶段严禁以当前墙钟补写或放宽回收上界，仅沿用已锁定的 reap_bound
+            let mut allow_capture = false;
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                true,
+                &mut allow_capture,
+                None,
+            );
             if super::should_signal_root_pgid(pid, pid, self_pid, own_pgid, root_identity) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
@@ -5622,7 +5996,7 @@ pub mod os_adapter {
                 root_identity,
                 self.effective_root_start_bound(),
                 self.root_start_time,
-                self.root_reap_wall_bound,
+                self.current_reap_bound(),
                 &self.token,
                 scan_timeout,
             ) {
@@ -5630,7 +6004,7 @@ pub mod os_adapter {
                     self.tracked_pids.entry(d).or_insert(ts);
                 }
             }
-            let _ = self.signal_tree(pid, SIGKILL, before_wall);
+            let _ = self.signal_tree(pid, SIGKILL, true, &mut allow_capture);
         }
     }
 
@@ -6323,6 +6697,10 @@ pub mod os_adapter {
         Some(super::ProcessStartTime::LinuxJiffies(jiffies))
     }
 
+    pub(super) fn sample_reap_bound() -> Option<super::ProcessStartTime> {
+        current_wall_start_time()
+    }
+
     fn query_process_identity_state(
         pid: u32,
         recorded_start: Option<super::ProcessStartTime>,
@@ -6364,11 +6742,12 @@ pub mod os_adapter {
             let Some(cand_start) = read_process_start_time(row.pid) else {
                 continue;
             };
+            // 冻结首次发现候选时读取的 cand_start，禁止在后续过滤阶段丢弃并重读覆盖身份基线；
+            // 即使早于根进程也先记录基线，避免后续 ppid/pgid 候选因缺失基线被误判为 Unverifiable
+            discovered_starts.insert(row.pid, cand_start);
             if !cand_start.is_not_older_than_root(root_start) {
                 continue;
             }
-            // 冻结首次发现候选时读取的 cand_start，禁止在后续过滤阶段丢弃并重读覆盖身份基线
-            discovered_starts.insert(row.pid, cand_start);
             if !has_token {
                 continue;
             }
@@ -6468,11 +6847,28 @@ pub mod os_adapter {
         Ok(filtered)
     }
 
+    /// 仅在尚未锁定回收上界时单调写入一次，严禁以更晚时刻覆盖或放宽上界
+    fn record_reap_bound_once(
+        slot: &std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
+        bound: Option<super::ProcessStartTime>,
+    ) {
+        let Some(ts) = bound else {
+            return;
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(ts);
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) struct OsSupervisedStdChild {
         child: std::process::Child,
         stdout: Option<std::fs::File>,
         stderr: Option<std::fs::File>,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
     }
 
     #[allow(dead_code)]
@@ -6486,6 +6882,7 @@ pub mod os_adapter {
         let mut child = cmd.spawn()?;
         let mut state = OsProcessTreeState::new(token);
         state.attach_pid(child.id());
+        let reap_bound = state.reap_bound_handle();
         let stdout = child
             .stdout
             .take()
@@ -6499,6 +6896,7 @@ pub mod os_adapter {
                 child,
                 stdout,
                 stderr,
+                reap_bound,
             },
             state,
         ))
@@ -6519,7 +6917,13 @@ pub mod os_adapter {
         }
 
         pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            self.child.try_wait()
+            // 先于内核 waitpid 采样回收上界，确保记录时刻严格 <= 实际内核回收时刻
+            let pre_reap_bound = current_wall_start_time();
+            let result = self.child.try_wait()?;
+            if result.is_some() {
+                record_reap_bound_once(&self.reap_bound, pre_reap_bound);
+            }
+            Ok(result)
         }
 
         pub(crate) fn kill(&mut self) -> std::io::Result<()> {
@@ -6531,6 +6935,7 @@ pub mod os_adapter {
     #[allow(dead_code)]
     pub(crate) struct OsSupervisedAsyncChild {
         child: tokio::process::Child,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
     }
 
     #[cfg(not(platform_branch_harness))]
@@ -6550,7 +6955,8 @@ pub mod os_adapter {
         if let Some(pid) = child.id() {
             state.attach_pid(pid);
         }
-        Ok((OsSupervisedAsyncChild { child }, state))
+        let reap_bound = state.reap_bound_handle();
+        Ok((OsSupervisedAsyncChild { child, reap_bound }, state))
     }
 
     #[cfg(not(platform_branch_harness))]
@@ -6589,11 +6995,30 @@ pub mod os_adapter {
         }
 
         pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-            self.child.wait().await
+            // 每次 poll 实际调用 waitpid(WNOHANG) 前采样上界：Pending 时丢弃（不锁死早退时间戳），
+            // 仅在真正回收子进程的同一次 poll 中写入，保证严格 <= 内核回收时刻且覆盖等待期间派生的合法孤儿
+            let reap_bound = &self.reap_bound;
+            let mut wait_fut = std::pin::pin!(self.child.wait());
+            std::future::poll_fn(|cx| {
+                let pre_reap_bound = current_wall_start_time();
+                match std::future::Future::poll(wait_fut.as_mut(), cx) {
+                    std::task::Poll::Ready(Ok(status)) => {
+                        record_reap_bound_once(reap_bound, pre_reap_bound);
+                        std::task::Poll::Ready(Ok(status))
+                    }
+                    other => other,
+                }
+            })
+            .await
         }
 
         pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-            self.child.try_wait()
+            let pre_reap_bound = current_wall_start_time();
+            let result = self.child.try_wait()?;
+            if result.is_some() {
+                record_reap_bound_once(&self.reap_bound, pre_reap_bound);
+            }
+            Ok(result)
         }
 
         pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
@@ -6605,7 +7030,8 @@ pub mod os_adapter {
         root_pid: Option<u32>,
         root_start_time: Option<super::ProcessStartTime>,
         fallback_root_start_time: Option<super::ProcessStartTime>,
-        root_reap_wall_bound: Option<super::ProcessStartTime>,
+        last_matched_wall: Option<super::ProcessStartTime>,
+        reap_bound: std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>>,
         token: super::ProcessTreeToken,
         tracked_pids: std::collections::BTreeMap<u32, super::ProcessStartTime>,
     }
@@ -6616,10 +7042,25 @@ pub mod os_adapter {
                 root_pid: None,
                 root_start_time: None,
                 fallback_root_start_time: read_process_start_time(std::process::id()),
-                root_reap_wall_bound: None,
+                last_matched_wall: None,
+                reap_bound: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 token,
                 tracked_pids: std::collections::BTreeMap::new(),
             }
+        }
+
+        #[allow(dead_code)]
+        fn reap_bound_handle(
+            &self,
+        ) -> std::sync::Arc<std::sync::Mutex<Option<super::ProcessStartTime>>> {
+            std::sync::Arc::clone(&self.reap_bound)
+        }
+
+        fn current_reap_bound(&self) -> Option<super::ProcessStartTime> {
+            *self
+                .reap_bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
         pub(crate) fn root_pid(&self) -> Option<u32> {
@@ -6629,30 +7070,125 @@ pub mod os_adapter {
         pub(crate) fn attach_pid(&mut self, pid: u32) {
             self.root_pid = Some(pid);
             self.root_start_time = read_process_start_time(pid);
-            self.root_reap_wall_bound = None;
+            self.last_matched_wall = None;
+            let mut guard = self
+                .reap_bound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+        }
+
+        /// 在根进程提前退出/回收瞬间单调锁定回收时刻上界（首次写入后永不放宽）
+        pub(crate) fn record_root_exited_early(&mut self) {
+            record_reap_bound_once(&self.reap_bound, current_wall_start_time());
+        }
+
+        /// 使用回收前采样的精确上界单调锁定回收时刻（严格不晚于内核回收时刻，首次写入后永不放宽）
+        pub(super) fn record_root_exited_early_with_bound(
+            &mut self,
+            bound: Option<super::ProcessStartTime>,
+        ) {
+            record_reap_bound_once(&self.reap_bound, bound);
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_reap_bound(&self) -> bool {
+            self.current_reap_bound().is_some()
+        }
+
+        #[allow(dead_code)]
+        pub(super) fn recorded_reap_bound(&self) -> Option<super::ProcessStartTime> {
+            self.current_reap_bound()
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn has_root_start_time(&self) -> bool {
+            self.root_start_time.is_some()
         }
 
         fn effective_root_start_bound(&self) -> Option<super::ProcessStartTime> {
             self.root_start_time.or(self.fallback_root_start_time)
         }
 
-        /// 查询根进程四态身份并在首次确认根退出/复用前单调锁定 `root_reap_wall_bound` 时钟上界
-        fn query_root_identity_and_record_reap_bound(
+        /// 查询根进程四态身份并在严格受控条件下单调锁定回收时刻上界：
+        /// - 一旦 `root_exited_early == true` 或已有更早回收上界，绝不以当前墙钟放宽上界；
+        /// - 严禁在观测到 `DefinitelyExited | Changed` 后再采样当前墙钟，仅使用回收前已实证 `Matched` 时的采样上界。
+        fn query_root_identity_and_maybe_record_reap_bound(
             &mut self,
             root_pid: u32,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
+            pre_reap_wall_candidate: Option<super::ProcessStartTime>,
         ) -> super::ProcessIdentityState {
+            let before_probe_wall = if !root_exited_early {
+                current_wall_start_time()
+            } else {
+                None
+            };
             let state = query_process_identity_state(root_pid, self.root_start_time);
-            if self.root_reap_wall_bound.is_none()
+            if !root_exited_early && state == super::ProcessIdentityState::Matched {
+                *root_observed_matched = true;
+                if before_probe_wall.is_some() {
+                    self.last_matched_wall = before_probe_wall;
+                }
+            }
+            let recorded = self.current_reap_bound();
+            let candidate = if recorded.is_none()
+                && !root_exited_early
+                && *root_observed_matched
                 && matches!(
                     state,
                     super::ProcessIdentityState::DefinitelyExited
                         | super::ProcessIdentityState::Changed
-                )
-            {
-                self.root_reap_wall_bound = reap_wall_candidate.or_else(current_wall_start_time);
+                ) {
+                pre_reap_wall_candidate.or(self.last_matched_wall)
+            } else {
+                None
+            };
+            let resolved = super::resolve_effective_reap_wall_bound(
+                recorded,
+                root_exited_early,
+                *root_observed_matched,
+                state,
+                candidate,
+            );
+            if recorded.is_none() && resolved.is_some() {
+                record_reap_bound_once(&self.reap_bound, resolved);
             }
             state
+        }
+
+        /// 在不放宽既有回收上界的前提下先采样回收前时间上界、再执行 `try_reap` 并返回当前根进程四态身份
+        fn reap_and_query_root_identity<F: FnMut()>(
+            &mut self,
+            root_pid: u32,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
+            try_reap: &mut F,
+        ) -> super::ProcessIdentityState {
+            let mut pre_reap_wall = None;
+            if !root_exited_early {
+                let before_probe_wall = current_wall_start_time();
+                if query_process_identity_state(root_pid, self.root_start_time)
+                    == super::ProcessIdentityState::Matched
+                {
+                    *root_observed_matched = true;
+                    // 仅在实证根进程尚未被回收的瞬间先采样上界再执行 try_reap()，
+                    // 确保记录上界严格 <= 实际内核回收时刻，不受回收后调度延迟影响。
+                    let sampled = current_wall_start_time().or(before_probe_wall);
+                    if sampled.is_some() {
+                        self.last_matched_wall = sampled;
+                    }
+                    pre_reap_wall = sampled;
+                }
+            }
+            try_reap();
+            self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                pre_reap_wall,
+            )
         }
 
         pub(crate) fn snapshot_descendants(&self) -> std::io::Result<Vec<u32>> {
@@ -6674,14 +7210,19 @@ pub mod os_adapter {
             &mut self,
             root_pid: u32,
             sig: std::ffi::c_int,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
         ) -> std::io::Result<()> {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
             let mut first_err: Option<std::io::Error> = None;
 
-            let root_identity =
-                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                None,
+            );
             if super::should_signal_root_pgid(root_pid, root_pid, self_pid, own_pgid, root_identity)
             {
                 if let Err(err) = send_signal_pgid(root_pid, sig) {
@@ -6744,13 +7285,18 @@ pub mod os_adapter {
         fn check_all_targets_exited(
             &mut self,
             root_pid: u32,
-            reap_wall_candidate: Option<super::ProcessStartTime>,
+            root_exited_early: bool,
+            root_observed_matched: &mut bool,
             last_probe_err: &mut Option<String>,
         ) -> bool {
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let root_identity =
-                self.query_root_identity_and_record_reap_bound(root_pid, reap_wall_candidate);
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                root_pid,
+                root_exited_early,
+                root_observed_matched,
+                None,
+            );
             let pgid_alive = match super::evaluate_root_pgid_exit_state(
                 root_pid,
                 self_pid,
@@ -6787,15 +7333,14 @@ pub mod os_adapter {
 
         pub(crate) fn terminate_tree_sync(
             &mut self,
-            _root_exited_early: bool,
+            root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
-            let mut last_before_reap_wall = current_wall_start_time();
-            try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
                 return super::finalize_termination_with_pipes(
                     super::TerminationOutcome::ConfirmedExited,
                     "POSIX",
@@ -6808,9 +7353,14 @@ pub mod os_adapter {
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
             let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
 
-            let initial_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let initial_root_identity = self.reap_and_query_root_identity(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut try_reap,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 initial_root_identity,
@@ -6829,8 +7379,12 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited =
-                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
+            let initial_exited = self.check_all_targets_exited(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut probe_err,
+            );
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
@@ -6845,16 +7399,18 @@ pub mod os_adapter {
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = std::time::Instant::now();
                 loop {
-                    last_before_reap_wall = current_wall_start_time();
-                    try_reap();
+                    let root_identity = self.reap_and_query_root_identity(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        &mut try_reap,
+                    );
                     if pipe_monitor.has_read_failure() {
                         try_reap();
                         return super::TerminationOutcome::ExitUnconfirmed(
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -6866,7 +7422,8 @@ pub mod os_adapter {
                             let mut fast_probe_err = None;
                             if self.check_all_targets_exited(
                                 pid,
-                                last_before_reap_wall,
+                                root_exited_early,
+                                &mut root_observed_matched,
                                 &mut fast_probe_err,
                             ) {
                                 if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
@@ -6915,16 +7472,31 @@ pub mod os_adapter {
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
+            let term_err = self
+                .signal_tree(pid, SIGTERM, root_exited_early, &mut root_observed_matched)
+                .err();
 
             let grace_start = std::time::Instant::now();
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                if self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut loop_err,
+                ) {
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -6961,8 +7533,12 @@ pub mod os_adapter {
                 std::thread::sleep(poll_interval.min(grace.saturating_sub(elapsed)));
             }
 
-            let pre_kill_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let pre_kill_root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                None,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 pre_kill_root_identity,
@@ -6980,7 +7556,9 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
+            if let Err(kill_err) =
+                self.signal_tree(pid, SIGKILL, root_exited_early, &mut root_observed_matched)
+            {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -6994,14 +7572,26 @@ pub mod os_adapter {
             let confirm_start = std::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut iter_probe_err = None;
-                let targets_exited =
-                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
+                let targets_exited = self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut iter_probe_err,
+                );
                 if targets_exited {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -7023,9 +7613,12 @@ pub mod os_adapter {
                             for (d, ts) in more {
                                 self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) =
-                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
-                            {
+                            if let Err(kill_err) = self.signal_tree(
+                                pid,
+                                SIGKILL,
+                                root_exited_early,
+                                &mut root_observed_matched,
+                            ) {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -7085,15 +7678,14 @@ pub mod os_adapter {
         #[cfg(not(platform_branch_harness))]
         pub(crate) async fn terminate_tree_async(
             &mut self,
-            _root_exited_early: bool,
+            root_exited_early: bool,
             grace: std::time::Duration,
             confirm_timeout: std::time::Duration,
             pipe_monitor: &super::PipeEofMonitor,
             mut try_reap: impl FnMut(),
         ) -> super::TerminationOutcome {
-            let mut last_before_reap_wall = current_wall_start_time();
-            try_reap();
             let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
                 return super::finalize_termination_with_pipes(
                     super::TerminationOutcome::ConfirmedExited,
                     "POSIX",
@@ -7106,9 +7698,14 @@ pub mod os_adapter {
             let poll_interval = std::time::Duration::from_millis(15);
             let mut scan_err: Option<String> = None;
             let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
 
-            let initial_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let initial_root_identity = self.reap_and_query_root_identity(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut try_reap,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 initial_root_identity,
@@ -7127,8 +7724,12 @@ pub mod os_adapter {
             }
 
             let mut probe_err = None;
-            let initial_exited =
-                self.check_all_targets_exited(pid, last_before_reap_wall, &mut probe_err);
+            let initial_exited = self.check_all_targets_exited(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                &mut probe_err,
+            );
             if scan_err.is_none() {
                 scan_err = probe_err;
             }
@@ -7145,16 +7746,18 @@ pub mod os_adapter {
                 let pipe_deadline = confirm_timeout.min(std::time::Duration::from_millis(200));
                 let pipe_start = tokio::time::Instant::now();
                 loop {
-                    last_before_reap_wall = current_wall_start_time();
-                    try_reap();
+                    let root_identity = self.reap_and_query_root_identity(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        &mut try_reap,
+                    );
                     if pipe_monitor.has_read_failure() {
                         try_reap();
                         return super::TerminationOutcome::ExitUnconfirmed(
                             pipe_monitor.read_failure_diagnostic("POSIX", pid),
                         );
                     }
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -7166,7 +7769,8 @@ pub mod os_adapter {
                             let mut fast_probe_err = None;
                             if self.check_all_targets_exited(
                                 pid,
-                                last_before_reap_wall,
+                                root_exited_early,
+                                &mut root_observed_matched,
                                 &mut fast_probe_err,
                             ) {
                                 if let Some(outcome) = pipe_tracker.evaluate_when_tracked_empty(
@@ -7216,16 +7820,31 @@ pub mod os_adapter {
                 }
             }
 
-            let term_err = self.signal_tree(pid, SIGTERM, last_before_reap_wall).err();
+            let term_err = self
+                .signal_tree(pid, SIGTERM, root_exited_early, &mut root_observed_matched)
+                .err();
 
             let grace_start = tokio::time::Instant::now();
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut loop_err = None;
-                if self.check_all_targets_exited(pid, last_before_reap_wall, &mut loop_err) {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                if self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut loop_err,
+                ) {
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -7264,8 +7883,12 @@ pub mod os_adapter {
                 tokio::time::sleep(poll_interval.min(grace.saturating_sub(elapsed))).await;
             }
 
-            let pre_kill_root_identity =
-                self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+            let pre_kill_root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                root_exited_early,
+                &mut root_observed_matched,
+                None,
+            );
             match snapshot_descendants_with_identity(
                 pid,
                 pre_kill_root_identity,
@@ -7283,7 +7906,9 @@ pub mod os_adapter {
                 }
             }
 
-            if let Err(kill_err) = self.signal_tree(pid, SIGKILL, last_before_reap_wall) {
+            if let Err(kill_err) =
+                self.signal_tree(pid, SIGKILL, root_exited_early, &mut root_observed_matched)
+            {
                 try_reap();
                 let detail = match term_err {
                     Some(te) => format!("{kill_err} (after SIGTERM error: {te})"),
@@ -7297,14 +7922,26 @@ pub mod os_adapter {
             let confirm_start = tokio::time::Instant::now();
             let mut last_probe_err = scan_err;
             loop {
-                last_before_reap_wall = current_wall_start_time();
-                try_reap();
+                let _ = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
                 let mut iter_probe_err = None;
-                let targets_exited =
-                    self.check_all_targets_exited(pid, last_before_reap_wall, &mut iter_probe_err);
+                let targets_exited = self.check_all_targets_exited(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut iter_probe_err,
+                );
                 if targets_exited {
-                    let root_identity =
-                        self.query_root_identity_and_record_reap_bound(pid, last_before_reap_wall);
+                    let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                        pid,
+                        root_exited_early,
+                        &mut root_observed_matched,
+                        None,
+                    );
                     match snapshot_descendants_with_identity(
                         pid,
                         root_identity,
@@ -7328,9 +7965,12 @@ pub mod os_adapter {
                             for (d, ts) in more {
                                 self.tracked_pids.entry(d).or_insert(ts);
                             }
-                            if let Err(kill_err) =
-                                self.signal_tree(pid, SIGKILL, last_before_reap_wall)
-                            {
+                            if let Err(kill_err) = self.signal_tree(
+                                pid,
+                                SIGKILL,
+                                root_exited_early,
+                                &mut root_observed_matched,
+                            ) {
                                 try_reap();
                                 return super::TerminationOutcome::TerminationFailed(format!(
                                     "Failed to SIGKILL newly discovered descendant for pid {pid}: {kill_err}"
@@ -7394,8 +8034,14 @@ pub mod os_adapter {
             };
             let self_pid = std::process::id();
             let own_pgid = current_pgrp();
-            let before_wall = current_wall_start_time();
-            let root_identity = self.query_root_identity_and_record_reap_bound(pid, before_wall);
+            // Drop 阶段严禁以当前墙钟补写或放宽回收上界，仅沿用已锁定的 reap_bound
+            let mut allow_capture = false;
+            let root_identity = self.query_root_identity_and_maybe_record_reap_bound(
+                pid,
+                true,
+                &mut allow_capture,
+                None,
+            );
             if super::should_signal_root_pgid(pid, pid, self_pid, own_pgid, root_identity) {
                 let _ = send_signal_pgid(pid, SIGKILL);
             }
@@ -7411,7 +8057,7 @@ pub mod os_adapter {
                     self.tracked_pids.entry(d).or_insert(ts);
                 }
             }
-            let _ = self.signal_tree(pid, SIGKILL, before_wall);
+            let _ = self.signal_tree(pid, SIGKILL, true, &mut allow_capture);
         }
     }
 
@@ -7852,6 +8498,88 @@ impl ProcessTreeHandle {
     /// 绑定已启动根进程的 PID（Windows 立即通过 `OpenProcess` 挂载到 Job Object）
     pub fn attach_pid(&mut self, pid: u32) {
         self.inner.attach_pid(pid);
+    }
+
+    /// 在调用 `try_wait` / `wait` 之前采样精确回收前时间上界快照（保证记录上界严格 <= 实际内核回收时刻）
+    pub fn sample_pre_reap_bound() -> ReapBoundSnapshot {
+        ReapBoundSnapshot::from_raw(os_adapter::sample_reap_bound())
+    }
+
+    /// 记录根进程已提前退出并被回收，单调锁定回收时刻上界（首次锁定后永不放宽）
+    pub fn record_root_exited_early(&mut self) {
+        self.inner.record_root_exited_early();
+    }
+
+    /// 使用调用方在 `try_wait` / `wait` 前采样的上界快照单调锁定回收时刻（严格不晚于内核回收时刻）
+    pub fn record_root_exited_early_with_bound(&mut self, bound: ReapBoundSnapshot) {
+        self.inner
+            .record_root_exited_early_with_bound(bound.into_raw());
+    }
+
+    /// 在同步 `std::process::Child::try_wait()` 前先采样回收上界，仅在确认回收时单调锁定上界
+    pub fn try_wait_std_child(
+        &mut self,
+        child: &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let pre_reap_bound = Self::sample_pre_reap_bound();
+        let result = child.try_wait()?;
+        if result.is_some() {
+            self.record_root_exited_early_with_bound(pre_reap_bound);
+        }
+        Ok(result)
+    }
+
+    /// 在异步 `tokio::process::Child::try_wait()` 前先采样回收上界，仅在确认回收时单调锁定上界
+    #[cfg(not(platform_branch_harness))]
+    pub fn try_wait_tokio_child(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let pre_reap_bound = Self::sample_pre_reap_bound();
+        let result = child.try_wait()?;
+        if result.is_some() {
+            self.record_root_exited_early_with_bound(pre_reap_bound);
+        }
+        Ok(result)
+    }
+
+    /// 包装异步 `tokio::process::Child::wait()`：每次 poll 调用底层 `waitpid(WNOHANG)` 前采样上界，
+    /// `Pending` 时丢弃，仅在实际回收子进程的同一次 poll 中单调锁定，既不受回收后调度延迟影响也不漏杀等待期间派生的合法孤儿
+    #[cfg(not(platform_branch_harness))]
+    pub async fn wait_tokio_child(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut wait_fut = std::pin::pin!(child.wait());
+        std::future::poll_fn(|cx| {
+            let pre_reap_bound = Self::sample_pre_reap_bound();
+            match std::future::Future::poll(wait_fut.as_mut(), cx) {
+                std::task::Poll::Ready(Ok(status)) => {
+                    self.record_root_exited_early_with_bound(pre_reap_bound);
+                    std::task::Poll::Ready(Ok(status))
+                }
+                other => other,
+            }
+        })
+        .await
+    }
+
+    /// 返回是否已锁定根进程回收时刻上界
+    #[allow(dead_code)]
+    pub(crate) fn has_reap_bound(&self) -> bool {
+        self.inner.has_reap_bound()
+    }
+
+    /// 返回当前已锁定的回收时刻上界快照（未锁定时为空快照）
+    #[allow(dead_code)]
+    pub(crate) fn recorded_reap_bound_snapshot(&self) -> ReapBoundSnapshot {
+        ReapBoundSnapshot::from_raw(self.inner.recorded_reap_bound())
+    }
+
+    /// 返回是否已捕获根进程的精确启动时间戳
+    #[allow(dead_code)]
+    pub(crate) fn has_root_start_time(&self) -> bool {
+        self.inner.has_root_start_time()
     }
 
     /// 绑定输出管道 EOF 观测器（作为整树退出确认前置条件）
@@ -9785,37 +10513,89 @@ mod platform_args {
             PlatformTarget::MacOs | PlatformTarget::Linux
         ) {
             let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", "exit 0"]);
+            cmd.args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
             let mut tree = ProcessTreeHandle::prepare(&mut cmd);
             let mut child = cmd
                 .spawn()
                 .expect("spawn short sh for unknown holder check");
             tree.attach_pid(child.id());
 
+            // 确定性等待短命根进程完成退出与回收，避免固定 sleep 在高负载下未退出导致竞态
+            let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut reaped = false;
+            while std::time::Instant::now() < reap_deadline {
+                if tree
+                    .try_wait_std_child(&mut child)
+                    .expect("poll short sh exit")
+                    .is_some()
+                {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                reaped,
+                "short sh process should exit and be reaped before terminate_tree_sync"
+            );
+
             let delayed_monitor = PipeEofMonitor::new(true, true);
+            let monitor_check = delayed_monitor.clone();
             tree.set_pipe_eof_monitor(delayed_monitor.clone());
 
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            // 确定性握手：第 1 次 try_reap 位于扫描与首次 evaluate_when_tracked_empty 之前；
+            // 第 2 次 try_reap 进入管道等待循环时，unknown_holder_observed 已必定锁存，
+            // 此时才放行未知持管者关闭管道，彻底消除高负载下 50ms 固定延迟的竞态假绿。
+            let (holder_observed_tx, holder_observed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (pipes_closed_tx, pipes_closed_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let closer = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let observed = holder_observed_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
                 delayed_monitor.mark_stdout_eof();
                 delayed_monitor.mark_stderr_eof();
+                let _ = pipes_closed_tx.send(());
+                observed
             });
 
+            let mut reap_calls = 0usize;
+            let mut holder_observed_tx = Some(holder_observed_tx);
             let outcome = tree.terminate_tree_sync(
                 true,
                 std::time::Duration::from_millis(100),
-                std::time::Duration::from_millis(300),
+                std::time::Duration::from_secs(2),
                 || {
                     let _ = child.try_wait();
+                    reap_calls += 1;
+                    if reap_calls == 2 {
+                        if let Some(tx) = holder_observed_tx.take() {
+                            let _ = tx.send(());
+                            let _ = pipes_closed_rx.recv_timeout(std::time::Duration::from_secs(2));
+                        }
+                    }
                 },
             );
-            closer.join().expect("delayed eof closer joined");
+            let handshake_completed = closer.join().expect("delayed eof closer joined");
+            assert!(
+                handshake_completed,
+                "closer thread must wait until terminate_tree_sync latched unknown pipe holder"
+            );
+            assert!(
+                monitor_check.all_pipes_eof(),
+                "delayed pipes must have reached EOF during terminate_tree_sync"
+            );
             match outcome {
                 TerminationOutcome::ExitUnconfirmed(detail) => {
                     assert!(
                         detail.contains("exit unconfirmed"),
                         "unexpected detail: {detail}"
+                    );
+                    assert!(
+                        detail.contains("untracked pipe holder"),
+                        "expected untracked pipe holder diagnostic after delayed EOF, got: {detail}"
                     );
                 }
                 other => panic!(
@@ -10390,21 +11170,38 @@ mod platform_args {
             verify_candidate_descendant_identity(Some(cand_initial), Err(()), None, mac_root),
             CandidateIdentityCheck::Unverifiable
         );
-        assert_eq!(
-            verify_candidate_descendant_identity(None, Ok(true), Some(cand_initial), mac_root),
-            CandidateIdentityCheck::Keep(cand_initial)
-        );
+        // 首次发现时已取得启动时间且早于根进程的无关进程应安全 Skip（而非 Unverifiable）
+        let older_mac = ProcessStartTime::MacOs {
+            sec: 1_700_000_090,
+            usec: 0,
+        };
         assert_eq!(
             verify_candidate_descendant_identity(
-                None,
+                Some(older_mac),
                 Ok(true),
-                Some(ProcessStartTime::MacOs {
-                    sec: 1_700_000_090,
-                    usec: 0,
-                }),
+                Some(older_mac),
                 mac_root
             ),
             CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                Some(ProcessStartTime::LinuxJiffies(9_999)),
+                Ok(true),
+                Some(ProcessStartTime::LinuxJiffies(9_999)),
+                linux_root
+            ),
+            CandidateIdentityCheck::Skip
+        );
+        // P0-02：首次发现时未能取得可靠启动时间（discovered_start == None），严禁使用后读时间建立身份基线；
+        // macOS 与 Linux 均仅在内核明确返回 ESRCH（Ok(false)）时 Skip，其余一律按 Unverifiable 处理。
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(true), Some(cand_initial), mac_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(true), Some(older_mac), mac_root),
+            CandidateIdentityCheck::Unverifiable
         );
         assert_eq!(
             verify_candidate_descendant_identity(None, Ok(false), None, mac_root),
@@ -10414,6 +11211,151 @@ mod platform_args {
             verify_candidate_descendant_identity(None, Ok(true), None, mac_root),
             CandidateIdentityCheck::Unverifiable
         );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Err(()), None, mac_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                None,
+                Ok(true),
+                Some(ProcessStartTime::LinuxJiffies(10_025)),
+                linux_root
+            ),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(
+                None,
+                Ok(true),
+                Some(ProcessStartTime::LinuxJiffies(9_999)),
+                linux_root
+            ),
+            CandidateIdentityCheck::Unverifiable
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Ok(false), None, linux_root),
+            CandidateIdentityCheck::Skip
+        );
+        assert_eq!(
+            verify_candidate_descendant_identity(None, Err(()), None, linux_root),
+            CandidateIdentityCheck::Unverifiable
+        );
+
+        // 3b. 回收上界单调不可放宽矩阵（P0-02：root_exited_early == true 严禁使用进入终止时的墙钟时间补写或放宽上界）
+        let later_terminate_wall = ProcessStartTime::MacOs {
+            sec: 1_700_000_110,
+            usec: 0,
+        };
+        let post_reap_reused_cand = ProcessStartTime::MacOs {
+            sec: 1_700_000_105,
+            usec: 0,
+        };
+        let linux_later_wall = ProcessStartTime::LinuxJiffies(10_200);
+        // 已锁定的回收上界在任何参数组合下均严禁放宽
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                Some(mac_reap_bound),
+                true,
+                false,
+                ProcessIdentityState::DefinitelyExited,
+                Some(later_terminate_wall),
+            ),
+            Some(mac_reap_bound)
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                Some(mac_reap_bound),
+                false,
+                true,
+                ProcessIdentityState::DefinitelyExited,
+                Some(later_terminate_wall),
+            ),
+            Some(mac_reap_bound)
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                Some(linux_bound),
+                true,
+                false,
+                ProcessIdentityState::DefinitelyExited,
+                Some(linux_later_wall),
+            ),
+            Some(linux_bound)
+        );
+        // root_exited_early == true 且此前未锁定上界时，严禁使用终止入口墙钟时间放宽上界
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                true,
+                true,
+                ProcessIdentityState::DefinitelyExited,
+                Some(later_terminate_wall),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                true,
+                false,
+                ProcessIdentityState::Changed,
+                Some(linux_later_wall),
+            ),
+            None
+        );
+        // root_exited_early == false 但未实证根在本次终止期间存活/未回收（allow_capture_current_reap == false）同样禁止补写
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                false,
+                false,
+                ProcessIdentityState::DefinitelyExited,
+                Some(later_terminate_wall),
+            ),
+            None
+        );
+        // 仅当 !root_exited_early && allow_capture_current_reap 且首次观测到 DefinitelyExited/Changed 才锁定
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                false,
+                true,
+                ProcessIdentityState::DefinitelyExited,
+                Some(mac_reap_bound),
+            ),
+            Some(mac_reap_bound)
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                false,
+                true,
+                ProcessIdentityState::Changed,
+                Some(linux_bound),
+            ),
+            Some(linux_bound)
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                false,
+                true,
+                ProcessIdentityState::Matched,
+                Some(mac_reap_bound),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_effective_reap_wall_bound(
+                None,
+                false,
+                true,
+                ProcessIdentityState::Unverifiable,
+                Some(mac_reap_bound),
+            ),
+            None
+        );
 
         // 4. macOS SIP 剥离 envp 兜底准入全条件矩阵
         let orphan_row = PsTreeRow {
@@ -10421,6 +11363,14 @@ mod platform_args {
             ppid: 1,
             pgid: 5000,
         };
+        let locked_bound = resolve_effective_reap_wall_bound(
+            Some(mac_reap_bound),
+            true,
+            false,
+            ProcessIdentityState::DefinitelyExited,
+            Some(later_terminate_wall),
+        );
+        // 锁定上界下：回收前派生的真实孤儿放行，回收后进入终止前复用 PGID 的新成员必须拒绝
         assert!(can_admit_macos_sip_stripped_candidate(
             ProcessIdentityState::DefinitelyExited,
             orphan_row,
@@ -10430,7 +11380,48 @@ mod platform_args {
             501,
             cand_initial,
             Some(mac_root),
-            Some(mac_reap_bound),
+            locked_bound,
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            post_reap_reused_cand,
+            Some(mac_root),
+            locked_bound,
+        ));
+        // root_exited_early == true 但未记录回收上界时，resolve 返回 None，任何 SIP 候选一律拒绝
+        let missing_early_bound = resolve_effective_reap_wall_bound(
+            None,
+            true,
+            true,
+            ProcessIdentityState::DefinitelyExited,
+            Some(later_terminate_wall),
+        );
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            cand_initial,
+            Some(mac_root),
+            missing_early_bound,
+        ));
+        assert!(!can_admit_macos_sip_stripped_candidate(
+            ProcessIdentityState::DefinitelyExited,
+            orphan_row,
+            5000,
+            true,
+            Some(501),
+            501,
+            post_reap_reused_cand,
+            Some(mac_root),
+            missing_early_bound,
         ));
         assert!(can_admit_macos_sip_stripped_candidate(
             ProcessIdentityState::DefinitelyExited,
@@ -10701,10 +11692,53 @@ mod platform_args {
             return;
         }
 
+        fn wait_pid_file(path: &std::path::Path, label: &str) -> u32 {
+            for _ in 0..150 {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(parsed) = text.trim().parse::<u32>() {
+                        if parsed > 1 {
+                            return parsed;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            panic!("{label} pid file not written in time: {}", path.display());
+        }
+
+        fn cleanup_pgid_and_wait(pgid: u32, target_pid: u32) {
+            let _ = terminate_process_tree_step(pgid, true);
+            for _ in 0..40 {
+                if !is_process_alive(target_pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        fn reap_std_child_with_tree(
+            tree: &mut ProcessTreeHandle,
+            child: &mut std::process::Child,
+            label: &str,
+        ) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if tree
+                    .try_wait_std_child(child)
+                    .unwrap_or_else(|err| panic!("poll {label} child failed: {err}"))
+                    .is_some()
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("{label} child did not exit within timeout");
+        }
+
         let tmp_dir = ExclusiveTempDir::new_or_panic("turret-orphan-pgid-p002");
 
-        // 1. 反例：根进程已退出且无精确 root_start_time、同 PGID 孤儿清除了双因子令牌 -> 无法证明归属
-        //    必须严禁发送任何信号，且因 probe_pgid_alive(root_pid) == Ok(true) 返回 ExitUnconfirmed（防误杀 + 防漏放行）
+        // 1. 反例 A（保留既有反例）：根进程已被回收后再 attach_pid，使 root_start_time 为 None，
+        //    同 PGID 孤儿清除了双因子令牌 -> 严禁发信号且返回 ExitUnconfirmed
         let unproven_pid_file = tmp_dir.path().join("unproven_orphan.pid");
         let unproven_pid_str = unproven_pid_file.to_string_lossy().into_owned();
         let mut cmd_unproven = std::process::Command::new("/bin/sh");
@@ -10724,22 +11758,13 @@ mod platform_args {
         let mut child_unproven = cmd_unproven.spawn().expect("spawn unproven root");
         let unproven_root_pid = child_unproven.id();
 
-        let mut unproven_orphan_pid: Option<u32> = None;
-        for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(&unproven_pid_file) {
-                if let Ok(parsed) = text.trim().parse::<u32>() {
-                    if parsed > 1 {
-                        unproven_orphan_pid = Some(parsed);
-                        break;
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        let unproven_orphan_pid = unproven_orphan_pid.expect("unproven orphan pid written");
+        let unproven_orphan_pid = wait_pid_file(&unproven_pid_file, "unproven orphan");
         let _ = child_unproven.wait().expect("reap unproven root");
-        // 在根进程已被回收后再 attach_pid，使 root_start_time 为 None，模拟无法证明归属的孤儿进程组
         tree_unproven.attach_pid(unproven_root_pid);
+        assert!(
+            !tree_unproven.has_root_start_time(),
+            "post-reap attach_pid must observe root_start_time == None"
+        );
 
         let unproven_outcome = tree_unproven.terminate_tree_sync(
             true,
@@ -10748,14 +11773,7 @@ mod platform_args {
             || {},
         );
         let still_alive_after_unproven = is_process_alive(unproven_orphan_pid);
-        // 测试结束前主动清理该孤儿，避免遗留后台进程
-        let _ = terminate_process_tree_step(unproven_root_pid, true);
-        for _ in 0..40 {
-            if !is_process_alive(unproven_orphan_pid) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        cleanup_pgid_and_wait(unproven_root_pid, unproven_orphan_pid);
 
         assert!(
             still_alive_after_unproven,
@@ -10773,40 +11791,219 @@ mod platform_args {
             ),
         }
 
-        // 2. 正例：正常 attach_pid 记录精确 root_start_time 后，根进程派生同组 sleep 并提前退出
-        //    （macOS SIP 剥离 envp 兜底或 Linux 双因子令牌均应合法纳入追踪、安全清理并返回 ConfirmedExited）
+        // 2. 反例 B（P0-02：已取得精确 root_start_time -> 根提前退出回收但未记录回收时间上界 ->
+        //    延迟后以 root_exited_early == true 进入终止 -> 严禁使用进入终止时的墙钟时间补写上界放行 SIP 兜底）
+        let missing_bound_pid_file = tmp_dir.path().join("missing_bound_orphan.pid");
+        let missing_bound_exit_file = tmp_dir.path().join("missing_bound_root.exit");
+        let missing_bound_pid_str = missing_bound_pid_file.to_string_lossy().into_owned();
+        let missing_bound_exit_str = missing_bound_exit_file.to_string_lossy().into_owned();
+        let mut cmd_missing_bound = std::process::Command::new("/bin/sh");
+        cmd_missing_bound
+            .args([
+                "-c",
+                "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                 sleep 15 >/dev/null 2>&1 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
+                "_",
+                &missing_bound_pid_str,
+                &missing_bound_exit_str,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut tree_missing_bound = ProcessTreeHandle::prepare(&mut cmd_missing_bound);
+        let mut child_missing_bound = cmd_missing_bound.spawn().expect("spawn missing-bound root");
+        let missing_bound_root_pid = child_missing_bound.id();
+
+        let missing_bound_orphan_pid =
+            wait_pid_file(&missing_bound_pid_file, "missing-bound orphan");
+        // 根进程存活期间绑定 PID，确保捕获到精确 root_start_time（杜绝因缺 root_start_time 造成假绿）
+        tree_missing_bound.attach_pid(missing_bound_root_pid);
+        assert!(
+            tree_missing_bound.has_root_start_time(),
+            "alive attach_pid must capture exact root_start_time"
+        );
+        std::fs::write(&missing_bound_exit_file, b"go\n").expect("signal missing-bound root exit");
+        let _ = child_missing_bound.wait().expect("reap missing-bound root");
+        // 故意不调用 record_root_exited_early() 且延迟后进入 terminate_tree_sync(true, ...)
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(is_process_alive(missing_bound_orphan_pid));
+
+        let missing_bound_outcome = tree_missing_bound.terminate_tree_sync(
+            true,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(90),
+            || {},
+        );
+        let still_alive_after_missing_bound = is_process_alive(missing_bound_orphan_pid);
+        cleanup_pgid_and_wait(missing_bound_root_pid, missing_bound_orphan_pid);
+
+        assert!(
+            still_alive_after_missing_bound,
+            "pid {missing_bound_orphan_pid} must NOT be signaled when root_exited_early=true without recorded reap bound"
+        );
+        match missing_bound_outcome {
+            TerminationOutcome::ExitUnconfirmed(detail) => {
+                assert!(
+                    detail.contains("process group"),
+                    "expected process group liveness diagnostic, got: {detail}"
+                );
+            }
+            other => panic!(
+                "expected ExitUnconfirmed when root_exited_early=true lacks reap bound, got {other:?}"
+            ),
+        }
+
+        // 3. 反例 C（P0-02 真实路径：已取得 root_start_time -> 根提前退出并被回收且锁定 T_reap ->
+        //    模拟管道排空延迟 -> 新进程在回收后以同 PGID/同 UID/无令牌（macOS SIP 空环境）启动 ->
+        //    延迟后进入 terminate_tree_sync(true, ...) -> 严禁放宽 T_reap 误杀新进程，必须返回 ExitUnconfirmed）
+        let relay_pid_file = tmp_dir.path().join("post_reap_relay.pid");
+        let post_reap_root_exit_file = tmp_dir.path().join("post_reap_root.exit");
+        let late_spawn_trigger_file = tmp_dir.path().join("post_reap_late.trigger");
+        let late_pid_file = tmp_dir.path().join("post_reap_late.pid");
+        let relay_pid_str = relay_pid_file.to_string_lossy().into_owned();
+        let post_reap_root_exit_str = post_reap_root_exit_file.to_string_lossy().into_owned();
+        let late_spawn_trigger_str = late_spawn_trigger_file.to_string_lossy().into_owned();
+        let late_pid_str = late_pid_file.to_string_lossy().into_owned();
+        let mut cmd_post_reap = std::process::Command::new("/bin/sh");
+        cmd_post_reap
+            .args([
+                "-c",
+                "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                 (while [ ! -f \"$3\" ]; do sleep 0.01; done; \
+                  sleep 15 >/dev/null 2>&1 & lpid=$!; \
+                  printf '%s\\n' \"$lpid\" > \"$4.tmp\"; mv \"$4.tmp\" \"$4\") & \
+                 rpid=$!; \
+                 printf '%s\\n' \"$rpid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
+                "_",
+                &relay_pid_str,
+                &post_reap_root_exit_str,
+                &late_spawn_trigger_str,
+                &late_pid_str,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut tree_post_reap = ProcessTreeHandle::prepare(&mut cmd_post_reap);
+        let mut child_post_reap = cmd_post_reap.spawn().expect("spawn post-reap root");
+        let post_reap_root_pid = child_post_reap.id();
+
+        let relay_pid = wait_pid_file(&relay_pid_file, "post-reap relay");
+        tree_post_reap.attach_pid(post_reap_root_pid);
+        assert!(
+            tree_post_reap.has_root_start_time(),
+            "alive attach_pid must capture exact root_start_time before early exit"
+        );
+        std::fs::write(&post_reap_root_exit_file, b"go\n").expect("signal post-reap root exit");
+        reap_std_child_with_tree(&mut tree_post_reap, &mut child_post_reap, "post-reap root");
+        let post_reap_after_wall = ProcessTreeHandle::sample_pre_reap_bound();
+        assert!(
+            tree_post_reap.has_reap_bound(),
+            "try_wait_std_child must record exact pre-reap bound"
+        );
+        assert!(
+            tree_post_reap
+                .recorded_reap_bound_snapshot()
+                .is_not_after(post_reap_after_wall),
+            "recorded pre-reap bound must not exceed post-reap wall time"
+        );
+
+        // 模拟根提前回收后的管道排空延迟窗口，随后在同 PGID 内派生新成员（严格晚于 T_reap）
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::fs::write(&late_spawn_trigger_file, b"go\n").expect("trigger late pgid member");
+        let late_pid = wait_pid_file(&late_pid_file, "post-reap late member");
+        assert_ne!(
+            late_pid, relay_pid,
+            "post-reap member must be freshly forked after T_reap"
+        );
+        let mut relay_exited = false;
+        for _ in 0..150 {
+            if !is_process_alive(relay_pid) {
+                relay_exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !relay_exited {
+            cleanup_pgid_and_wait(post_reap_root_pid, late_pid);
+            panic!("relay pid {relay_pid} did not exit after spawning post-reap member");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            is_process_alive(late_pid),
+            "post-reap member pid {late_pid} should be alive before terminate_tree_sync"
+        );
+
+        let post_reap_outcome = tree_post_reap.terminate_tree_sync(
+            true,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(90),
+            || {},
+        );
+        let still_alive_after_post_reap = is_process_alive(late_pid);
+        cleanup_pgid_and_wait(post_reap_root_pid, late_pid);
+
+        assert!(
+            still_alive_after_post_reap,
+            "post-reap same-PGID member pid {late_pid} must NOT be signaled when started after T_reap"
+        );
+        match post_reap_outcome {
+            TerminationOutcome::ExitUnconfirmed(detail) => {
+                assert!(
+                    detail.contains("process group"),
+                    "expected process group liveness diagnostic, got: {detail}"
+                );
+            }
+            other => {
+                panic!("expected ExitUnconfirmed for post-reap same-PGID member, got {other:?}")
+            }
+        }
+
+        // 4. 正例：正常在存活期 attach_pid 捕获 root_start_time -> 根派生同组 sleep 并提前退出 ->
+        //    回收瞬间锁定 T_reap -> 延迟后进入 terminate_tree_sync(true, ...) -> 真实回收前孤儿仍须可靠清理
         let owned_pid_file = tmp_dir.path().join("owned_orphan.pid");
+        let owned_exit_file = tmp_dir.path().join("owned_root.exit");
         let owned_pid_str = owned_pid_file.to_string_lossy().into_owned();
+        let owned_exit_str = owned_exit_file.to_string_lossy().into_owned();
         let mut cmd_owned = std::process::Command::new("/bin/sh");
         cmd_owned
             .args([
                 "-c",
                 "sleep 15 >/dev/null 2>&1 & pid=$!; \
-                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exit 0",
+                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
                 "_",
                 &owned_pid_str,
+                &owned_exit_str,
             ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut tree_owned = ProcessTreeHandle::prepare(&mut cmd_owned);
         let mut child_owned = cmd_owned.spawn().expect("spawn owned root");
-        tree_owned.attach_pid(child_owned.id());
 
-        let mut owned_orphan_pid: Option<u32> = None;
-        for _ in 0..100 {
-            if let Ok(text) = std::fs::read_to_string(&owned_pid_file) {
-                if let Ok(parsed) = text.trim().parse::<u32>() {
-                    if parsed > 1 {
-                        owned_orphan_pid = Some(parsed);
-                        break;
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        let owned_orphan_pid = owned_orphan_pid.expect("owned orphan pid written");
-        let _ = child_owned.wait().expect("reap owned root");
+        let owned_orphan_pid = wait_pid_file(&owned_pid_file, "owned orphan");
+        tree_owned.attach_pid(child_owned.id());
+        assert!(
+            tree_owned.has_root_start_time(),
+            "alive attach_pid must capture exact root_start_time for owned case"
+        );
+        std::fs::write(&owned_exit_file, b"go\n").expect("signal owned root exit");
+        reap_std_child_with_tree(&mut tree_owned, &mut child_owned, "owned root");
+        let owned_after_wall = ProcessTreeHandle::sample_pre_reap_bound();
+        assert!(
+            tree_owned.has_reap_bound(),
+            "try_wait_std_child must record exact pre-reap bound for owned case"
+        );
+        assert!(
+            tree_owned
+                .recorded_reap_bound_snapshot()
+                .is_not_after(owned_after_wall),
+            "owned pre-reap bound must not exceed post-reap wall time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(is_process_alive(owned_orphan_pid));
 
         let owned_outcome = tree_owned.terminate_tree_sync(
@@ -10941,5 +12138,332 @@ mod platform_args {
             &r"C:\Windows\..\Temp".encode_utf16().collect::<Vec<_>>()
         )
         .is_err());
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[test]
+    fn posix_async_pre_reap_bound_terminates_early_exit_orphan_and_protects_post_reap_pgid_member()
+    {
+        // 1. 纯逻辑验证：精确时间戳偏序与单调只写一次上界（全平台必跑）
+        let t_a = ProcessStartTime::MacOs {
+            sec: 1_700_000_000,
+            usec: 100,
+        };
+        let t_b = ProcessStartTime::MacOs {
+            sec: 1_700_000_000,
+            usec: 101,
+        };
+        assert!(t_a.is_not_after(t_a));
+        assert!(t_a.is_not_after(t_b));
+        assert!(!t_b.is_not_after(t_a));
+        assert!(ProcessStartTime::LinuxJiffies(50).is_not_after(ProcessStartTime::LinuxJiffies(50)));
+        assert!(ProcessStartTime::LinuxJiffies(50).is_not_after(ProcessStartTime::LinuxJiffies(51)));
+        assert!(
+            !ProcessStartTime::LinuxJiffies(52).is_not_after(ProcessStartTime::LinuxJiffies(51))
+        );
+        assert!(!ReapBoundSnapshot::from_raw(None).is_captured());
+        assert!(ReapBoundSnapshot::from_raw(Some(t_a))
+            .is_not_after(ReapBoundSnapshot::from_raw(Some(t_b))));
+        assert!(!ReapBoundSnapshot::from_raw(Some(t_b))
+            .is_not_after(ReapBoundSnapshot::from_raw(Some(t_a))));
+
+        if !matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        // 2. 单调锁定验证：首次写入较早回收前上界后，后续更晚快照或 record_root_exited_early() 严禁放宽
+        let mut mono_cmd = std::process::Command::new("/bin/sh");
+        let mut mono_tree = ProcessTreeHandle::prepare(&mut mono_cmd);
+        let earlier = ProcessTreeHandle::sample_pre_reap_bound();
+        assert!(earlier.is_captured());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let later = ProcessTreeHandle::sample_pre_reap_bound();
+        assert!(later.is_captured());
+        assert!(earlier.is_not_after(later));
+        mono_tree.record_root_exited_early_with_bound(earlier);
+        assert_eq!(mono_tree.recorded_reap_bound_snapshot(), earlier);
+        mono_tree.record_root_exited_early_with_bound(later);
+        mono_tree.record_root_exited_early();
+        assert_eq!(mono_tree.recorded_reap_bound_snapshot(), earlier);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime for pre-reap async test");
+
+        async fn wait_pid_file_async(path: &std::path::Path, label: &str) -> u32 {
+            for _ in 0..200 {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(parsed) = text.trim().parse::<u32>() {
+                        if parsed > 1 {
+                            return parsed;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            panic!("{label} pid file not written in time: {}", path.display());
+        }
+
+        async fn cleanup_pgid_and_wait_async(pgid: u32, target_pid: u32) {
+            let _ = terminate_process_tree_step(pgid, true);
+            for _ in 0..60 {
+                if !is_process_alive(target_pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        rt.block_on(async {
+            let tmp_dir = ExclusiveTempDir::new_or_panic("turret-async-prereap-p002");
+
+            // 3. 长时 wait_tokio_child 场景：首次 poll 返回 Pending 后根进程才派生合法孤儿并退出，
+            //    回收时锁定严格 <= 内核回收时刻的上界，且不能因首次 poll 过早采样而漏杀等待期间派生的合法孤儿
+            let long_ready_file = tmp_dir.path().join("long_ready.flag");
+            let long_trigger_file = tmp_dir.path().join("long_spawn.trigger");
+            let long_orphan_file = tmp_dir.path().join("long_orphan.pid");
+            let long_ready_str = long_ready_file.to_string_lossy().into_owned();
+            let long_trigger_str = long_trigger_file.to_string_lossy().into_owned();
+            let long_orphan_str = long_orphan_file.to_string_lossy().into_owned();
+
+            let mut long_cmd = std::process::Command::new("/bin/sh");
+            long_cmd
+                .args([
+                    "-c",
+                    "printf 'ready\\n' > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                     while [ ! -f \"$2\" ]; do sleep 0.01; done; \
+                     sleep 15 >/dev/null 2>&1 & pid=$!; \
+                     printf '%s\\n' \"$pid\" > \"$3.tmp\"; mv \"$3.tmp\" \"$3\"; \
+                     exit 0",
+                    "_",
+                    &long_ready_str,
+                    &long_trigger_str,
+                    &long_orphan_str,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut long_tree = ProcessTreeHandle::prepare(&mut long_cmd);
+            let mut long_tokio_cmd = tokio::process::Command::from(long_cmd);
+            long_tokio_cmd.kill_on_drop(true);
+            let mut long_child = long_tokio_cmd.spawn().expect("spawn long-wait async root");
+            let long_root_pid = long_child.id().expect("long-wait root pid");
+            long_tree.attach_pid(long_root_pid);
+
+            let ready_wait_path = long_ready_file.clone();
+            let trigger_write_path = long_trigger_file.clone();
+            let trigger_task = tokio::spawn(async move {
+                for _ in 0..200 {
+                    if ready_wait_path.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(ready_wait_path.exists(), "long-wait root did not become ready");
+                // 在当前线程运行时上，本任务仅在 wait_tokio_child 首次 poll 返回 Pending 后才会开始调度；
+                // 延迟 60ms 后再触发根进程派生孤儿，证明长时 wait 绝不会锁死首次 poll 的过早时间戳。
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                std::fs::write(&trigger_write_path, b"go\n")
+                    .expect("trigger long-wait orphan spawn");
+            });
+
+            let long_status = long_tree
+                .wait_tokio_child(&mut long_child)
+                .await
+                .expect("wait_tokio_child should reap long-wait root");
+            let long_post_reap_wall = ProcessTreeHandle::sample_pre_reap_bound();
+            trigger_task.await.expect("long-wait trigger task joined");
+            assert!(long_status.success());
+            assert!(
+                long_tree.has_reap_bound(),
+                "wait_tokio_child must lock pre-reap bound upon reaping"
+            );
+            assert!(
+                long_tree
+                    .recorded_reap_bound_snapshot()
+                    .is_not_after(long_post_reap_wall),
+                "wait_tokio_child bound must be <= post-reap wall time"
+            );
+
+            let long_orphan_pid = wait_pid_file_async(&long_orphan_file, "long-wait orphan").await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                is_process_alive(long_orphan_pid),
+                "long-wait orphan pid {long_orphan_pid} should remain alive before termination"
+            );
+
+            let long_outcome = long_tree
+                .terminate_tree_async(
+                    true,
+                    std::time::Duration::from_millis(120),
+                    std::time::Duration::from_millis(400),
+                    || {},
+                )
+                .await;
+            if is_process_alive(long_orphan_pid) {
+                cleanup_pgid_and_wait_async(long_root_pid, long_orphan_pid).await;
+                panic!(
+                    "long-wait orphan pid {long_orphan_pid} was not terminated (outcome={long_outcome:?})"
+                );
+            }
+            assert_eq!(long_outcome, TerminationOutcome::ConfirmedExited);
+
+            // 4. 异步 wait_tokio_child 回收后同 PGID 复用反例：新进程严格晚于 T_reap 启动，严禁误杀
+            let relay_pid_file = tmp_dir.path().join("async_relay.pid");
+            let root_exit_file = tmp_dir.path().join("async_root.exit");
+            let late_trigger_file = tmp_dir.path().join("async_late.trigger");
+            let late_pid_file = tmp_dir.path().join("async_late.pid");
+            let relay_pid_str = relay_pid_file.to_string_lossy().into_owned();
+            let root_exit_str = root_exit_file.to_string_lossy().into_owned();
+            let late_trigger_str = late_trigger_file.to_string_lossy().into_owned();
+            let late_pid_str = late_pid_file.to_string_lossy().into_owned();
+
+            let mut post_cmd = std::process::Command::new("/bin/sh");
+            post_cmd
+                .args([
+                    "-c",
+                    "unset TURRET_PROCESS_TREE_ID TURRET_PROCESS_TREE_NONCE; \
+                     (while [ ! -f \"$3\" ]; do sleep 0.01; done; \
+                      sleep 15 >/dev/null 2>&1 & lpid=$!; \
+                      printf '%s\\n' \"$lpid\" > \"$4.tmp\"; mv \"$4.tmp\" \"$4\") & \
+                     rpid=$!; \
+                     printf '%s\\n' \"$rpid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                     while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
+                    "_",
+                    &relay_pid_str,
+                    &root_exit_str,
+                    &late_trigger_str,
+                    &late_pid_str,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut post_tree = ProcessTreeHandle::prepare(&mut post_cmd);
+            let mut post_tokio_cmd = tokio::process::Command::from(post_cmd);
+            post_tokio_cmd.kill_on_drop(true);
+            let mut post_child = post_tokio_cmd.spawn().expect("spawn async post-reap root");
+            let post_root_pid = post_child.id().expect("async post-reap root pid");
+
+            let relay_pid = wait_pid_file_async(&relay_pid_file, "async post-reap relay").await;
+            post_tree.attach_pid(post_root_pid);
+            assert!(post_tree.has_root_start_time());
+            std::fs::write(&root_exit_file, b"go\n").expect("signal async post-reap root exit");
+            let post_status = post_tree
+                .wait_tokio_child(&mut post_child)
+                .await
+                .expect("wait_tokio_child should reap post-reap root");
+            let post_after_wall = ProcessTreeHandle::sample_pre_reap_bound();
+            assert!(post_status.success());
+            assert!(post_tree.has_reap_bound());
+            assert!(
+                post_tree
+                    .recorded_reap_bound_snapshot()
+                    .is_not_after(post_after_wall),
+                "async pre-reap bound must not exceed post-reap wall time"
+            );
+
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            std::fs::write(&late_trigger_file, b"go\n")
+                .expect("trigger async late pgid member");
+            let late_pid = wait_pid_file_async(&late_pid_file, "async post-reap late member").await;
+            assert_ne!(late_pid, relay_pid);
+            let mut relay_exited = false;
+            for _ in 0..150 {
+                if !is_process_alive(relay_pid) {
+                    relay_exited = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if !relay_exited {
+                cleanup_pgid_and_wait_async(post_root_pid, late_pid).await;
+                panic!("async relay pid {relay_pid} did not exit after spawning late member");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(is_process_alive(late_pid));
+
+            let post_outcome = post_tree
+                .terminate_tree_async(
+                    true,
+                    std::time::Duration::from_millis(30),
+                    std::time::Duration::from_millis(90),
+                    || {},
+                )
+                .await;
+            let still_alive_after_post = is_process_alive(late_pid);
+            cleanup_pgid_and_wait_async(post_root_pid, late_pid).await;
+            assert!(
+                still_alive_after_post,
+                "post-reap same-PGID member pid {late_pid} must NOT be signaled in async path"
+            );
+            match post_outcome {
+                TerminationOutcome::ExitUnconfirmed(detail) => {
+                    assert!(
+                        detail.contains("process group"),
+                        "expected process group diagnostic, got: {detail}"
+                    );
+                }
+                other => panic!(
+                    "expected ExitUnconfirmed for post-reap same-PGID member in async path, got {other:?}"
+                ),
+            }
+
+            // 5. SupervisedAsyncChild::wait() 回收前上界锁定与早退孤儿清理验证
+            let sup_orphan_file = tmp_dir.path().join("sup_orphan.pid");
+            let sup_exit_file = tmp_dir.path().join("sup_root.exit");
+            let sup_orphan_str = sup_orphan_file.to_string_lossy().into_owned();
+            let sup_exit_str = sup_exit_file.to_string_lossy().into_owned();
+            let mut sup_cmd = std::process::Command::new("/bin/sh");
+            sup_cmd.args([
+                "-c",
+                "sleep 15 >/dev/null 2>&1 & pid=$!; \
+                 printf '%s\\n' \"$pid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 while [ ! -f \"$2\" ]; do sleep 0.01; done; exit 0",
+                "_",
+                &sup_orphan_str,
+                &sup_exit_str,
+            ]);
+            let (mut sup_child, mut sup_tree) =
+                spawn_supervised_async(sup_cmd).expect("spawn supervised async root");
+            let sup_root_pid = sup_child.id().expect("supervised async root pid");
+            let sup_orphan_pid =
+                wait_pid_file_async(&sup_orphan_file, "supervised async orphan").await;
+            std::fs::write(&sup_exit_file, b"go\n").expect("signal supervised async root exit");
+            let sup_status = sup_child
+                .wait()
+                .await
+                .expect("SupervisedAsyncChild::wait should succeed");
+            let sup_after_wall = ProcessTreeHandle::sample_pre_reap_bound();
+            assert!(sup_status.success());
+            assert!(sup_tree.has_reap_bound());
+            assert!(
+                sup_tree
+                    .recorded_reap_bound_snapshot()
+                    .is_not_after(sup_after_wall),
+                "SupervisedAsyncChild::wait bound must be <= post-reap wall time"
+            );
+
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(is_process_alive(sup_orphan_pid));
+            let sup_outcome = sup_tree
+                .terminate_tree_async(
+                    true,
+                    std::time::Duration::from_millis(120),
+                    std::time::Duration::from_millis(400),
+                    || {},
+                )
+                .await;
+            if is_process_alive(sup_orphan_pid) {
+                cleanup_pgid_and_wait_async(sup_root_pid, sup_orphan_pid).await;
+                panic!(
+                    "supervised async orphan pid {sup_orphan_pid} was not terminated (outcome={sup_outcome:?})"
+                );
+            }
+            assert_eq!(sup_outcome, TerminationOutcome::ConfirmedExited);
+        });
     }
 }
