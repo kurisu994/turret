@@ -11,8 +11,25 @@ import {
 } from '$lib/actions';
 import { normalizeCommandError } from '$lib/ipc';
 
-/** 当前波次已交付上线的波次编号集合（后续集成波次由协调者更新） */
+/** 10P 冻结基线波次集合（保持向后兼容 10P/10B.3 既有契约与单测默认行为） */
 export const CURRENT_DELIVERED_WAVES: ReadonlySet<string> = new Set(['10P']);
+
+/** 10E 生产应用已交付开放波次集合（覆盖 10P 至 10E.3 全部生产已实现动作） */
+export const PRODUCTION_DELIVERED_WAVES: ReadonlySet<string> = new Set([
+  '10P',
+  '10B.3',
+  '10C.1',
+  '10D.2',
+  '10D.4',
+  '10E.1',
+  '10E.2',
+  '10E.3',
+]);
+
+/** 动作 Store 创建选项（缺省保持 10P 基线以兼容契约单测，生产单例使用 PRODUCTION_DELIVERED_WAVES） */
+export interface CreateActionsStoreOptions {
+  deliveredWaves?: ReadonlySet<string> | readonly string[];
+}
 
 /** 互斥主视图动作集合：重复点击已选视图不得取消选中 */
 export const EXCLUSIVE_MAIN_VIEW_IDS: ReadonlySet<string> = new Set([
@@ -27,9 +44,17 @@ export const EXCLUSIVE_DIFF_MODE_IDS: ReadonlySet<string> = new Set([
   'view.diff_split',
 ]);
 
-/** 判断动作在当前已交付波次中是否已真实实现 */
-export function isActionImplemented(action: ActionDefinition): boolean {
-  return CURRENT_DELIVERED_WAVES.has(action.implementedInWave);
+/** 判断动作在指定已交付波次集合中是否已真实实现（缺省按 CURRENT_DELIVERED_WAVES 评估） */
+export function isActionImplemented(
+  action: ActionDefinition,
+  deliveredWaves: ReadonlySet<string> = CURRENT_DELIVERED_WAVES,
+): boolean {
+  return deliveredWaves.has(action.implementedInWave);
+}
+
+/** 判断动作在 10E 生产应用已交付波次集合中是否已开放 */
+export function isActionDeliveredInProduction(action: ActionDefinition): boolean {
+  return PRODUCTION_DELIVERED_WAVES.has(action.implementedInWave);
 }
 
 /**
@@ -52,12 +77,13 @@ export function shouldInterceptShortcut(
   );
 }
 
-/** 评估动作在当前运行时上下文中是否处于启用状态 */
+/** 评估动作在当前运行时上下文中是否处于启用状态（缺省按 CURRENT_DELIVERED_WAVES 评估） */
 export function evaluateActionEnablement(
   action: ActionDefinition,
   ctx: ActionRuntimeContext,
+  deliveredWaves: ReadonlySet<string> = CURRENT_DELIVERED_WAVES,
 ): boolean {
-  if (!isActionImplemented(action)) {
+  if (!isActionImplemented(action, deliveredWaves)) {
     return false;
   }
 
@@ -146,7 +172,14 @@ function formatKeyboardEventShortcut(
 export type LocalActionHandler = (ctx: ActionRuntimeContext) => void | Promise<void>;
 
 /** 创建响应式动作管理 Store 实例 */
-export function createActionsStore() {
+export function createActionsStore(options?: CreateActionsStoreOptions) {
+  const storeDeliveredWaves: ReadonlySet<string> =
+    options?.deliveredWaves !== undefined
+      ? options.deliveredWaves instanceof Set
+        ? options.deliveredWaves
+        : new Set(options.deliveredWaves)
+      : CURRENT_DELIVERED_WAVES;
+
   let activeFocusScope = $state<FocusScope>('working_copy');
   let isTextInputFocused = $state<boolean>(false);
   let checkedActionIds = $state<ReadonlySet<string>>(new Set(['view.working_copy']));
@@ -192,7 +225,10 @@ export function createActionsStore() {
     if (!action) {
       return false;
     }
-    return evaluateActionEnablement(action, ctx) && localHandlers.has(action.id);
+    return (
+      evaluateActionEnablement(action, ctx, storeDeliveredWaves) &&
+      localHandlers.has(action.id)
+    );
   }
 
   function isChecked(actionId: string): boolean {
@@ -244,7 +280,7 @@ export function createActionsStore() {
       return missingResult;
     }
 
-    if (!isActionImplemented(action)) {
+    if (!isActionImplemented(action, storeDeliveredWaves)) {
       const unimplementedResult: ActionDispatchResult = {
         actionId,
         executed: false,
@@ -263,7 +299,7 @@ export function createActionsStore() {
       return unimplementedResult;
     }
 
-    if (!evaluateActionEnablement(action, ctx)) {
+    if (!evaluateActionEnablement(action, ctx, storeDeliveredWaves)) {
       const disabledResult: ActionDispatchResult = {
         actionId,
         executed: false,
@@ -353,7 +389,7 @@ export function createActionsStore() {
         };
       }
 
-      if (!evaluateActionEnablement(action, ctx)) {
+      if (!evaluateActionEnablement(action, ctx, storeDeliveredWaves)) {
         continue;
       }
 
@@ -403,5 +439,7 @@ export function createActionsStore() {
 
 export type ActionsStore = ReturnType<typeof createActionsStore>;
 
-/** 全局动作管理 Store 单例 */
-export const actionsStore: ActionsStore = createActionsStore();
+/** 全局动作管理 Store 单例（生产入口默认开放至 10E 全部已交付动作波次） */
+export const actionsStore: ActionsStore = createActionsStore({
+  deliveredWaves: PRODUCTION_DELIVERED_WAVES,
+});
