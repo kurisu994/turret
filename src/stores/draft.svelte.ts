@@ -18,12 +18,20 @@ import {
   type AiGenerateCommitRequest,
   type CommandError,
   type CommitRequest,
+  type HeadKind,
   type IpcChannelBinding,
   type IpcChannelLike,
   type IpcStreamFrame,
+  type RepoOperationKind,
   type RepoSnapshot,
   type UnlistenFn,
 } from '$lib/ipc';
+import {
+  repoGetAmendBaseline,
+  type AmendBaselineRequest,
+  type AmendBaselineResponse,
+  type RefTreeSnapshot,
+} from '$lib/ipc_m11';
 import {
   getActionById,
   normalizeShortcut,
@@ -376,6 +384,7 @@ export type AiGenerationSkipReason =
   | 'stale_index_version'
   | 'stale_base_oid'
   | 'commit_mode_mismatch'
+  | 'amend_baseline_not_ready'
   | 'disposed';
 
 /** 单次 AI 流式生成会话终态结果 */
@@ -410,6 +419,8 @@ export interface DraftCommitParams {
   stateVersion: number;
   indexVersion: number;
   operationId?: string;
+  /** 可选提交前复核的当前仓库 HEAD OID（Amend 模式下与已确认基准双保险校验） */
+  expectedHeadOid?: string | null;
 }
 
 /** 仓库状态落后或 Hook 修改后待确认的最新版本信息 */
@@ -480,17 +491,83 @@ export interface ParsedCommitPreview {
   body: string;
 }
 
+/** 可注入的 Amend 基准信息加载器（默认直连后端 `repo_get_amend_baseline`） */
+export type AmendBaselineLoader = (
+  request: AmendBaselineRequest,
+) => Promise<AmendBaselineResponse>;
+
+/** 勾选 Amend 前保存的普通模式原稿备份（用于取消勾选 Amend 时无损恢复） */
+export interface PreAmendDraftBackup {
+  subject: string;
+  body: string;
+}
+
+/** 规范化后的 Amend 基准状态视图（严格基于冻结 AmendBaselineResponse 派生，供 DraftStore 与 Composer 消费） */
+export interface AmendBaselineState {
+  repoId: string;
+  stateVersion: number;
+  indexVersion: number;
+  headOid: string;
+  parentOids: readonly string[];
+  parentCount: number;
+  subject: string;
+  body: string;
+  /** 与冻结字段 subject 一致的便捷别名 */
+  headSubject: string;
+  /** 与冻结字段 body 一致的便捷别名 */
+  headBody: string;
+  /** 当前仓库是否存在有效 HEAD 提交 */
+  hasHead: boolean;
+  /** 当前仓库状态是否允许执行 Amend（与后端 canAmendMessageOnly / check_amend_allowed 对齐） */
+  canAmend: boolean;
+  /** 是否允许无新增暂存变更的仅改说明 Amend 提交 */
+  canAmendMessageOnly: boolean;
+  /** 与 canAmendMessageOnly 一致的便捷别名 */
+  allowMessageOnlyAmend: boolean;
+  isRootCommit: boolean;
+  isMergeCommit: boolean;
+  isPushedToUpstream: boolean;
+  upstreamRef: string | null;
+  /** 已推送至上游分支时的客观风险提示文案（仅提示不阻断；未推送时为 null） */
+  warningMessage: string | null;
+  /** Amend 模式下 AI 生成 commit message 的 Diff 对比首父 OID（根提交为 null，表示相对空树） */
+  aiDiffParentOid: string | null;
+  /** 根提交或多父合并提交的 Amend 基准说明（普通单父提交时为 null） */
+  commitStructureNote: string | null;
+}
+
+/** 切换 Amend 模式时的可选配置项 */
+export interface SetAmendOptions {
+  /** 可选注入自定义 Amend 基准加载器（单测或自定义链路） */
+  baselineLoader?: AmendBaselineLoader;
+  /** 已处于 Amend 模式时是否强制重新拉取基准（默认 false） */
+  forceReload?: boolean;
+}
+
+/** 切换或加载 Amend 基准返回的结构化结果（永不 reject） */
+export interface AmendToggleResult {
+  ok: boolean;
+  amend: boolean;
+  /** 若异步加载期间发生取消 Amend、切仓、HEAD 漂移或被更新请求取代，则标记为 true */
+  stale: boolean;
+  baseline: AmendBaselineState | null;
+  error: AppError | null;
+}
+
 /** createDraftStore 初始化选项 */
 export interface CreateDraftStoreOptions {
   repoId?: string | null;
   indexVersion?: number | null;
   headOid?: string | null;
+  headKind?: HeadKind | null;
   windowId?: string;
   initialSubject?: string;
   initialBody?: string;
   initialDraftRevision?: number;
   refreshSnapshot?: SnapshotRefresher;
   onSnapshotRefreshed?: SnapshotApplier;
+  /** 可选注入默认 Amend 基准加载器（缺省在 Tauri 或 IPC 适配器环境下直连 repoGetAmendBaseline） */
+  amendBaselineLoader?: AmendBaselineLoader;
   aiTransport?: AiGenerationTransport;
   onCancelError?: AiCancelErrorCallback;
   maxRequestHistory?: number;
@@ -500,6 +577,41 @@ export interface CreateDraftStoreOptions {
   confirmedAiConfigBinding?: AiConfirmedConfigBinding | null;
 }
 
+/** 按字段独立追踪 Amend 基准加载期间的用户修改标记（避免单字段编辑造成混稿或失败丢稿，R1-P1-02） */
+export interface AmendDraftModifiedFields {
+  subject: boolean;
+  body: boolean;
+}
+
+/** Amend 基准就绪校验所需的最小仓库快照字段集合 */
+export type AmendSnapshotCheckTarget = Pick<
+  RepoSnapshot,
+  'repoId' | 'headOid' | 'headKind' | 'operationKind' | 'conflictCount'
+>;
+
+/** 确认 HEAD 漂移后的新 Amend 目标时的可选参数 */
+export interface ConfirmAmendTargetOptions {
+  /** 是否用新 HEAD 基准的原提交说明覆盖当前草稿（默认 false，保留用户已编辑内容） */
+  applyBaselineMessage?: boolean;
+}
+
+/** 同步仓库引用树或重验 Amend 已推送风险时的可选参数（R1-P2-05） */
+export interface SyncRepoRefsOptions {
+  /** 可选注入自定义 Amend 基准加载器 */
+  baselineLoader?: AmendBaselineLoader;
+  /** 当 refs 指纹未变化时是否仍强制触发重验（默认 false） */
+  forceReverify?: boolean;
+}
+
+/** 基于 RefTreeSnapshot 评估当前 HEAD 提交已推送上游风险的确定性结果（R1-P2-05） */
+export interface AmendPushedRiskEvaluation {
+  determined: boolean;
+  isPushedToUpstream: boolean;
+  upstreamRef: string | null;
+  /** 是否通过非标准 refs/remotes/ 前缀的自定义跟踪引用映射完成判定 */
+  usedCustomTrackingRef: boolean;
+}
+
 /** 单个仓库的隔离草稿与提交状态槽 */
 interface RepoDraftSlot {
   subject: string;
@@ -507,12 +619,25 @@ interface RepoDraftSlot {
   draftRevision: number;
   noVerify: boolean;
   amend: boolean;
+  preAmendDraft: PreAmendDraftBackup | null;
+  amendBaseline: AmendBaselineState | null;
+  amendBaselineError: AppError | null;
+  amendBaselineApplied: boolean;
+  amendDraftModifiedFields: AmendDraftModifiedFields;
+  amendTargetConfirmationRequired: boolean;
+  amendDriftedFromHeadOid: string | null;
+  amendBaselineAttempted: boolean;
+  latestRepoRefs: RefTreeSnapshot | null;
+  lastSyncedRefsFingerprint: string | null;
   hookLogs: string[];
   lastError: AppError | null;
   lastErrorStderr: string | null;
   knownIndexVersion: number | null;
   knownHeadOid: string | null;
   hasKnownHeadOid: boolean;
+  knownHeadKind: HeadKind | null;
+  knownOperationKind: RepoOperationKind;
+  knownConflictCount: number;
   requiresRefreshReview: boolean;
   pendingLatestVersions: PendingLatestVersions | null;
   refreshedSnapshot: RepoSnapshot | null;
@@ -528,12 +653,25 @@ function createEmptyRepoSlot(overrides?: Partial<RepoDraftSlot>): RepoDraftSlot 
     draftRevision: 1,
     noVerify: false,
     amend: false,
+    preAmendDraft: null,
+    amendBaseline: null,
+    amendBaselineError: null,
+    amendBaselineApplied: false,
+    amendDraftModifiedFields: { subject: false, body: false },
+    amendTargetConfirmationRequired: false,
+    amendDriftedFromHeadOid: null,
+    amendBaselineAttempted: false,
+    latestRepoRefs: null,
+    lastSyncedRefsFingerprint: null,
     hookLogs: [],
     lastError: null,
     lastErrorStderr: null,
     knownIndexVersion: null,
     knownHeadOid: null,
     hasKnownHeadOid: false,
+    knownHeadKind: null,
+    knownOperationKind: 'None',
+    knownConflictCount: 0,
     requiresRefreshReview: false,
     pendingLatestVersions: null,
     refreshedSnapshot: null,
@@ -838,6 +976,301 @@ export function invokeRepoCommit(request: CommitRequest): Promise<RepoSnapshot> 
 /** 通过冻结 IPC 命令通道调用后端 `repo_get_snapshot` */
 export function invokeRepoGetSnapshot(repoId: string): Promise<RepoSnapshot> {
   return invokeCommand(IPC_COMMANDS.REPO_GET_SNAPSHOT, { repoId });
+}
+
+/** 通过冻结 M1.1 IPC 命令通道调用后端 `repo_get_amend_baseline` */
+export function invokeRepoGetAmendBaseline(
+  request: AmendBaselineRequest,
+): Promise<AmendBaselineResponse> {
+  return repoGetAmendBaseline(request);
+}
+
+/** 将远端上游全引用名（如 `refs/remotes/origin/main`）格式化为简洁可读名称 */
+export function formatUpstreamRefLabel(upstreamRef: string | null): string | null {
+  if (upstreamRef === null) {
+    return null;
+  }
+  const trimmed = upstreamRef.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith('refs/remotes/')) {
+    return trimmed.slice('refs/remotes/'.length);
+  }
+  return trimmed;
+}
+
+/** 根据已推送标记与上游引用名生成统一的客观风险提示文案（仅提示不阻断） */
+export function buildAmendPushedWarningMessage(
+  isPushedToUpstream: boolean,
+  upstreamRef: string | null,
+): string | null {
+  if (!isPushedToUpstream) {
+    return null;
+  }
+  const upstreamLabel = formatUpstreamRefLabel(upstreamRef);
+  return upstreamLabel !== null
+    ? `当前 HEAD 提交已推送至上游分支（${upstreamLabel}）。Amend 将改写提交历史并生成新 SHA，后续推送可能需要安全强推（Force Push with Lease）；此提示不会阻断您继续 Amend。`
+    : '当前 HEAD 提交已推送至上游远端分支。Amend 将改写提交历史并生成新 SHA，后续推送可能需要安全强推（Force Push with Lease）；此提示不会阻断您继续 Amend。';
+}
+
+/** 基于最新已推送状态与上游引用构造更新后的 AmendBaselineState 不可变副本 */
+function applyPushedRiskToAmendBaseline(
+  baseline: AmendBaselineState,
+  isPushedToUpstream: boolean,
+  upstreamRef: string | null,
+): AmendBaselineState {
+  const warningMessage = buildAmendPushedWarningMessage(
+    isPushedToUpstream,
+    upstreamRef,
+  );
+  if (
+    baseline.isPushedToUpstream === isPushedToUpstream &&
+    baseline.upstreamRef === upstreamRef &&
+    baseline.warningMessage === warningMessage
+  ) {
+    return baseline;
+  }
+  return {
+    ...baseline,
+    isPushedToUpstream,
+    upstreamRef,
+    warningMessage,
+  };
+}
+
+/** 计算 RefTreeSnapshot 的确定性指纹，用于检测 HEAD 不变时的远端/跟踪引用变动（R1-P2-05） */
+function computeRepoRefsFingerprint(refs: RefTreeSnapshot): string {
+  const localSig = refs.localBranches
+    .map((branch) => ({
+      fullName: branch.fullName,
+      targetOid: normalizeOid(branch.targetOid) ?? '',
+      isHead: branch.isHead,
+      upstreamFullName: branch.upstreamFullName ?? null,
+      ahead: branch.aheadBehind?.ahead ?? null,
+      behind: branch.aheadBehind?.behind ?? null,
+      diverged: branch.aheadBehind?.diverged ?? null,
+    }))
+    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  const remoteSig = refs.remoteBranches
+    .map((remote) => ({
+      fullName: remote.fullName,
+      targetOid: normalizeOid(remote.targetOid) ?? '',
+      remoteName: remote.remoteName ?? null,
+    }))
+    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  return JSON.stringify({
+    repoId: refs.repoId,
+    headRef: refs.headRef ?? null,
+    headOid: normalizeOid(refs.headOid),
+    localBranches: localSig,
+    remoteBranches: remoteSig,
+  });
+}
+
+/**
+ * 基于前端已持有的 RefTreeSnapshot 重新核实指定 HEAD 提交的远端已推送风险（R1-P2-05）：
+ * - 排除 `refs/heads/...` 本地跟踪分支（与后端 `remote=.` 边界保持一致）；
+ * - 同时支持标准 `refs/remotes/...` 与自定义跟踪引用命名空间（如 `refs/tracked/...`、`refs/custom-remotes/...`）；
+ * - 通过远端引用 OID 精确命中或 `aheadBehind.ahead === 0` 准确判断 HEAD 是否已被远端包含。
+ */
+export function evaluateAmendPushedRiskFromRefs(
+  refs: RefTreeSnapshot,
+  headOid: string,
+): AmendPushedRiskEvaluation {
+  const normalizedHeadOid = normalizeOid(headOid);
+  if (normalizedHeadOid === null) {
+    return {
+      determined: false,
+      isPushedToUpstream: false,
+      upstreamRef: null,
+      usedCustomTrackingRef: false,
+    };
+  }
+
+  const refsHeadOid = normalizeOid(refs.headOid);
+  if (refsHeadOid !== null && refsHeadOid !== normalizedHeadOid) {
+    return {
+      determined: false,
+      isPushedToUpstream: false,
+      upstreamRef: null,
+      usedCustomTrackingRef: false,
+    };
+  }
+
+  const headBranch =
+    refs.localBranches.find((branch) => branch.isHead) ??
+    (refs.headRef !== null
+      ? refs.localBranches.find((branch) => branch.fullName === refs.headRef)
+      : undefined);
+
+  if (headBranch === undefined) {
+    // 分离头指针（Detached HEAD）不绑定分支上游
+    return {
+      determined: true,
+      isPushedToUpstream: false,
+      upstreamRef: null,
+      usedCustomTrackingRef: false,
+    };
+  }
+
+  if (normalizeOid(headBranch.targetOid) !== normalizedHeadOid) {
+    return {
+      determined: false,
+      isPushedToUpstream: false,
+      upstreamRef: null,
+      usedCustomTrackingRef: false,
+    };
+  }
+
+  const rawUpstream = headBranch.upstreamFullName?.trim() ?? '';
+  if (rawUpstream.length === 0 || rawUpstream.startsWith('refs/heads/')) {
+    return {
+      determined: true,
+      isPushedToUpstream: false,
+      upstreamRef: null,
+      usedCustomTrackingRef: false,
+    };
+  }
+
+  const usedCustomTrackingRef = !rawUpstream.startsWith('refs/remotes/');
+  const matchedRemote = refs.remoteBranches.find(
+    (remote) => remote.fullName.trim() === rawUpstream,
+  );
+
+  if (
+    matchedRemote !== undefined &&
+    normalizeOid(matchedRemote.targetOid) === normalizedHeadOid
+  ) {
+    return {
+      determined: true,
+      isPushedToUpstream: true,
+      upstreamRef: rawUpstream,
+      usedCustomTrackingRef,
+    };
+  }
+
+  if (headBranch.aheadBehind !== null) {
+    return {
+      determined: true,
+      isPushedToUpstream: headBranch.aheadBehind.ahead === 0,
+      upstreamRef: rawUpstream,
+      usedCustomTrackingRef,
+    };
+  }
+
+  if (matchedRemote !== undefined) {
+    // 远端跟踪引用存在但 OID 与 HEAD 不同且缺少 aheadBehind 时，需由后端祖先检查裁定
+    return {
+      determined: false,
+      isPushedToUpstream: false,
+      upstreamRef: rawUpstream,
+      usedCustomTrackingRef,
+    };
+  }
+
+  // 上游跟踪引用已失效（[gone]）且无 aheadBehind
+  return {
+    determined: true,
+    isPushedToUpstream: false,
+    upstreamRef: null,
+    usedCustomTrackingRef,
+  };
+}
+
+/**
+ * 将后端冻结 DTO `AmendBaselineResponse` 确定性映射为前端消费的 `AmendBaselineState`：
+ * - 保留全部原始冻结字段，并派生 `parentCount`、`aiDiffParentOid`（首父 HEAD^1 或根提交 null）、
+ *   已推送上游风险提示 `warningMessage`（只提示不阻断）及根提交/多父合并提交说明 `commitStructureNote`。
+ */
+export function deriveAmendBaselineState(
+  response: AmendBaselineResponse,
+): AmendBaselineState {
+  const normalizedHeadOid = normalizeOid(response.headOid) ?? response.headOid.trim();
+  const normalizedParents = response.parentOids
+    .map((oid) => normalizeOid(oid))
+    .filter((oid): oid is string => oid !== null);
+  const parentCount = normalizedParents.length;
+  const isRootCommit = response.isRootCommit || parentCount === 0;
+  const isMergeCommit = response.isMergeCommit || parentCount >= 2;
+  const hasHead = normalizedHeadOid.length > 0;
+  const canAmend = hasHead && response.canAmendMessageOnly;
+  const aiDiffParentOid = isRootCommit ? null : (normalizedParents[0] ?? null);
+
+  const warningMessage = buildAmendPushedWarningMessage(
+    response.isPushedToUpstream,
+    response.upstreamRef,
+  );
+
+  const commitStructureNote = isRootCommit
+    ? '当前 HEAD 为根提交（0 个父提交）：Amend 后仍保持为无父根提交，AI 生成将相对空树（Empty Tree）计算变更范围。'
+    : isMergeCommit
+      ? `当前 HEAD 为多父合并提交（${parentCount} 个父提交）：Amend 将保留原有全部父提交关系，AI 生成将相对首父（HEAD^1）计算变更范围。`
+      : null;
+
+  return {
+    repoId: response.repoId,
+    stateVersion: response.stateVersion,
+    indexVersion: response.indexVersion,
+    headOid: normalizedHeadOid,
+    parentOids: Object.freeze([...normalizedParents]),
+    parentCount,
+    subject: response.subject,
+    body: response.body,
+    headSubject: response.subject,
+    headBody: response.body,
+    hasHead,
+    canAmend,
+    canAmendMessageOnly: response.canAmendMessageOnly,
+    allowMessageOnlyAmend: response.canAmendMessageOnly,
+    isRootCommit,
+    isMergeCommit,
+    isPushedToUpstream: response.isPushedToUpstream,
+    upstreamRef: response.upstreamRef,
+    warningMessage,
+    aiDiffParentOid,
+    commitStructureNote,
+  };
+}
+
+/** 统一评估当前仓库是否禁用 Amend 并给出清晰中文原因（允许 Amend 时返回 null） */
+export function getAmendUnavailableReason(context: {
+  hasRepo?: boolean;
+  headKind?: HeadKind | null;
+  operationKind?: RepoOperationKind | null;
+  conflictCount?: number;
+  baseline?: AmendBaselineState | null;
+}): string | null {
+  if (context.hasRepo === false) {
+    return '请先打开本地仓库后再启用 Amend';
+  }
+  if (context.headKind === 'Unborn') {
+    return '空仓库（Unborn HEAD）尚无历史提交，无法执行 Amend';
+  }
+  if ((context.conflictCount ?? 0) > 0) {
+    return '工作区存在未解决冲突，请先解决冲突后再执行 Amend';
+  }
+  if (context.operationKind && context.operationKind !== 'None') {
+    switch (context.operationKind) {
+      case 'Merging':
+        return '当前正在进行 Merge 操作，无法执行 Amend';
+      case 'Rebasing':
+        return '当前正在进行 Rebase 操作，无法执行 Amend';
+      case 'CherryPicking':
+        return '当前正在进行 Cherry-pick 操作，无法执行 Amend';
+      case 'Reverting':
+        return '当前正在进行 Revert 操作，无法执行 Amend';
+    }
+  }
+  if (context.baseline !== undefined && context.baseline !== null) {
+    if (!context.baseline.hasHead) {
+      return '当前仓库尚无历史提交，无法执行 Amend';
+    }
+    if (!context.baseline.canAmend) {
+      return '当前仓库状态不允许执行 Amend（存在进行中操作或未解决冲突）';
+    }
+  }
+  return null;
 }
 
 function isPromiseLikeChannel(
@@ -1983,6 +2416,7 @@ export function createDraftStore(
   const initialIndexVersion = optionsObj?.indexVersion ?? null;
   const hasInitialHeadOid = optionsObj?.headOid !== undefined;
   const initialHeadOid = hasInitialHeadOid ? normalizeOid(optionsObj.headOid) : null;
+  const initialHeadKind = optionsObj?.headKind ?? null;
   const initialWindowId =
     typeof optionsObj?.windowId === 'string' && optionsObj.windowId.trim().length > 0
       ? optionsObj.windowId.trim()
@@ -1997,6 +2431,7 @@ export function createDraftStore(
       : 1;
   const defaultRefreshSnapshot = optionsObj?.refreshSnapshot ?? null;
   const defaultOnSnapshotRefreshed = optionsObj?.onSnapshotRefreshed ?? null;
+  const defaultAmendBaselineLoader = optionsObj?.amendBaselineLoader ?? null;
   const defaultAiTransport = optionsObj?.aiTransport ?? defaultAiGenerationTransport;
   const defaultOnCancelError = optionsObj?.onCancelError ?? null;
   const maxRequestHistory =
@@ -2023,6 +2458,20 @@ export function createDraftStore(
   let draftRevision = $state<number>(initialDraftRevision);
   let noVerify = $state<boolean>(false);
   let amend = $state<boolean>(false);
+  let preAmendDraft = $state<PreAmendDraftBackup | null>(null);
+  let amendBaseline = $state<AmendBaselineState | null>(null);
+  let amendBaselineLoading = $state<boolean>(false);
+  let amendBaselineError = $state<AppError | null>(null);
+  let amendBaselineApplied = $state<boolean>(false);
+  let amendDraftModifiedFields = $state<AmendDraftModifiedFields>({
+    subject: false,
+    body: false,
+  });
+  let amendTargetConfirmationRequired = $state<boolean>(false);
+  let amendDriftedFromHeadOid = $state<string | null>(null);
+  let amendBaselineAttempted = $state<boolean>(false);
+  let latestRepoRefs = $state<RefTreeSnapshot | null>(null);
+  let lastSyncedRefsFingerprint = $state<string | null>(null);
   let submitting = $state<boolean>(false);
   let refreshInFlight = $state<boolean>(false);
   let hookLogs = $state<string[]>([]);
@@ -2053,6 +2502,8 @@ export function createDraftStore(
   let activeStreamCommitMode = $state<AiCommitMode>('normal');
   let activeStreamBaseOid = $state<string | null>(null);
   let activeStreamHasBaseOid = $state<boolean>(false);
+  let activeStreamHeadOid = $state<string | null>(null);
+  let activeStreamHasHeadOid = $state<boolean>(false);
   let activeStreamWindowId = $state<string>(initialWindowId);
   let preGenerationDraft = $state<AiDraftSnapshot | null>(null);
   let manuallyEditedFields = $state<AiManuallyEditedFields>({
@@ -2127,6 +2578,12 @@ export function createDraftStore(
   let knownIndexVersion = $state<number | null>(initialIndexVersion);
   let knownHeadOid = $state<string | null>(initialHeadOid);
   let hasKnownHeadOid = $state<boolean>(hasInitialHeadOid);
+  let knownHeadKind = $state<HeadKind | null>(initialHeadKind);
+  let knownOperationKind = $state<RepoOperationKind>('None');
+  let knownConflictCount = $state<number>(0);
+  let amendBaselineRequestSeq = 0;
+  let amendRiskReverifySeq = 0;
+  const lastAmendBaselineLoaders = new Map<string, AmendBaselineLoader>();
   let activeCommitOperationId = $state<string | null>(null);
   let onCancelStream: AiStreamCancelCallback | null = null;
   let onCancelErrorStream: AiCancelErrorCallback | null = null;
@@ -2168,6 +2625,7 @@ export function createDraftStore(
         knownIndexVersion: initialIndexVersion,
         knownHeadOid: initialHeadOid,
         hasKnownHeadOid,
+        knownHeadKind: initialHeadKind,
       }),
     );
   }
@@ -2177,6 +2635,209 @@ export function createDraftStore(
   const subjectOverLimit = $derived<boolean>(subjectLength > SUBJECT_SOFT_LIMIT);
   const bodyMaxLineLength = $derived<number>(computeBodyMaxLineLength(body));
   const bodyOverLimit = $derived<boolean>(bodyMaxLineLength > BODY_LINE_SOFT_LIMIT);
+
+  // ── Amend 能力门控、严格基准就绪校验与当前 AI 基准派生值（R1-P1-01 / R1-P1-02） ──
+  const amendDisabledReason = $derived<string | null>(
+    getAmendUnavailableReason({
+      hasRepo: repoId !== null,
+      headKind: knownHeadKind,
+      operationKind: knownOperationKind,
+      conflictCount: knownConflictCount,
+      baseline: amendBaseline,
+    }),
+  );
+  const canAmendCurrentRepo = $derived<boolean>(amendDisabledReason === null);
+
+  /**
+   * 评估当前 Amend 基准是否已加载、与仓库/HEAD 完全匹配且已通过 HEAD 漂移目标确认（R1-P1-01）：
+   * - 非 Amend 模式下返回 `{ ready: true, reason: null }`；
+   * - Amend 模式下严禁接受空基准、错仓基准、旧 HEAD 基准或未经确认的漂移目标。
+   */
+  function evaluateAmendReadiness(
+    snapshotOverride?: AmendSnapshotCheckTarget | null,
+  ): { ready: boolean; reason: string | null } {
+    if (!amend) {
+      return { ready: true, reason: null };
+    }
+    if (amendBaselineLoading) {
+      return {
+        ready: false,
+        reason: '正在加载 Amend 基准信息，请稍候',
+      };
+    }
+
+    if (snapshotOverride !== undefined) {
+      if (snapshotOverride === null) {
+        return {
+          ready: false,
+          reason: '请先打开本地仓库后再执行 Amend',
+        };
+      }
+      if (repoId === null || snapshotOverride.repoId !== repoId) {
+        return {
+          ready: false,
+          reason: '正在同步当前仓库 Amend 基准绑定，请稍候',
+        };
+      }
+      const snapUnavailable = getAmendUnavailableReason({
+        hasRepo: true,
+        headKind: snapshotOverride.headKind,
+        operationKind: snapshotOverride.operationKind,
+        conflictCount: snapshotOverride.conflictCount,
+        baseline: amendBaseline,
+      });
+      if (snapUnavailable !== null) {
+        return { ready: false, reason: snapUnavailable };
+      }
+    } else if (amendDisabledReason !== null) {
+      return { ready: false, reason: amendDisabledReason };
+    }
+
+    const expectedHead =
+      snapshotOverride !== undefined && snapshotOverride !== null
+        ? normalizeOid(snapshotOverride.headOid)
+        : hasKnownHeadOid
+          ? knownHeadOid
+          : undefined;
+
+    if (amendTargetConfirmationRequired) {
+      if (
+        amendBaseline === null ||
+        repoId === null ||
+        amendBaseline.repoId !== repoId ||
+        (expectedHead !== undefined &&
+          (expectedHead === null || amendBaseline.headOid !== expectedHead))
+      ) {
+        return {
+          ready: false,
+          reason: '仓库 HEAD 已发生变化，请先重新加载新 HEAD 基准并确认 Amend 目标后再继续',
+        };
+      }
+      return {
+        ready: false,
+        reason: '仓库 HEAD 已发生变化，请先确认是否以新 HEAD 作为 Amend 目标（或取消 Amend）后再继续',
+      };
+    }
+
+    if (amendBaseline === null) {
+      return {
+        ready: false,
+        reason: 'Amend 基准信息尚未加载完成，请先重新加载当前 HEAD 基准后再执行 Amend',
+      };
+    }
+    if (repoId === null || amendBaseline.repoId !== repoId) {
+      return {
+        ready: false,
+        reason: 'Amend 基准所属仓库与当前仓库不匹配，请重新加载基准后再执行 Amend',
+      };
+    }
+    if (!amendBaseline.hasHead || !amendBaseline.canAmend) {
+      return {
+        ready: false,
+        reason: '当前仓库状态不允许执行 Amend（存在进行中操作或未解决冲突）',
+      };
+    }
+    if (
+      expectedHead !== undefined &&
+      (expectedHead === null || amendBaseline.headOid !== expectedHead)
+    ) {
+      return {
+        ready: false,
+        reason: 'Amend 基准与当前仓库 HEAD 不匹配，请先重新加载并确认新目标后再执行 Amend',
+      };
+    }
+    return { ready: true, reason: null };
+  }
+
+  const amendReadiness = $derived(evaluateAmendReadiness());
+  const isAmendBaselineReady = $derived<boolean>(amend && amendReadiness.ready);
+  const amendNotReadyReason = $derived<string | null>(
+    amend && !amendReadiness.ready ? amendReadiness.reason : null,
+  );
+  const canAmendMessageOnlyNow = $derived<boolean>(
+    amend &&
+      canAmendCurrentRepo &&
+      isAmendBaselineReady &&
+      amendBaseline !== null &&
+      amendBaseline.allowMessageOnlyAmend,
+  );
+
+  /** 供 App.svelte / Composer.svelte 结合实时快照复核当前 Amend 基准是否已就绪 */
+  function isAmendBaselineReadyFor(
+    snapshotOverride?: AmendSnapshotCheckTarget | null,
+  ): boolean {
+    if (!amend) {
+      return false;
+    }
+    return evaluateAmendReadiness(snapshotOverride).ready;
+  }
+
+  /**
+   * 评估当前 Amend 模式下是否允许发起 AI 生成（R1-P1-01）：
+   * - 生产与全部已知 HEAD / 存在基准加载器 / 发生过漂移的场景均严格要求 `isAmendBaselineReady`；
+   * - 仅在无头且未注入加载器、未绑定 HEAD、无漂移与无错误的纯兼容单测模式下保留既有无加载器回退。
+   */
+  function evaluateAmendAiReadiness(
+    snapshotOverride?: AmendSnapshotCheckTarget | null,
+  ): { allowed: boolean; reason: string | null } {
+    if (!amend) {
+      return { allowed: true, reason: null };
+    }
+    const readiness = evaluateAmendReadiness(snapshotOverride);
+    if (readiness.ready) {
+      return { allowed: true, reason: null };
+    }
+    const isLegacyHeadlessNoLoader =
+      !amendBaselineLoading &&
+      amendBaseline === null &&
+      amendBaselineError === null &&
+      !amendBaselineAttempted &&
+      !amendTargetConfirmationRequired &&
+      !hasKnownHeadOid &&
+      resolveAmendBaselineLoader() === null &&
+      (snapshotOverride === undefined ||
+        (snapshotOverride !== null &&
+          snapshotOverride.headKind !== 'Unborn' &&
+          snapshotOverride.conflictCount === 0 &&
+          snapshotOverride.operationKind === 'None'));
+    if (isLegacyHeadlessNoLoader) {
+      return { allowed: true, reason: null };
+    }
+    return { allowed: false, reason: readiness.reason };
+  }
+
+  /** 解析当前提交模式下 AI 生成应使用的基准 OID（普通模式取 HEAD，Amend 模式优先取首父 HEAD^1，根提交为 null） */
+  function resolveAiBaseOid(fallbackHeadOid?: string | null): string | null {
+    const fallbackNormalized =
+      fallbackHeadOid !== undefined
+        ? normalizeOid(fallbackHeadOid)
+        : hasKnownHeadOid
+          ? knownHeadOid
+          : null;
+    if (amend && amendBaseline !== null && amendBaseline.hasHead) {
+      if (!hasKnownHeadOid || knownHeadOid === null || amendBaseline.headOid === knownHeadOid) {
+        return amendBaseline.aiDiffParentOid;
+      }
+    }
+    return fallbackNormalized;
+  }
+
+  /** 判定指定 baseOid 是否与当前提交模式及实时 HEAD/Amend 基准匹配 */
+  function isBaseOidMatchingCurrentContext(candidateBaseOid: string | null): boolean {
+    if (amend && amendBaseline !== null && amendBaseline.hasHead) {
+      if (candidateBaseOid === amendBaseline.aiDiffParentOid) {
+        return !hasKnownHeadOid || knownHeadOid === null || amendBaseline.headOid === knownHeadOid;
+      }
+      // 与后端 lib.rs 保持一致：Amend 模式下亦兼容直接传入待修订 HEAD OID 的既有调用方
+      if (hasKnownHeadOid && candidateBaseOid === knownHeadOid) {
+        return true;
+      }
+      return false;
+    }
+    return !hasKnownHeadOid || candidateBaseOid === knownHeadOid;
+  }
+
+  const effectiveAiBaseOid = $derived<string | null>(resolveAiBaseOid());
 
   // ── 当前提交模式与 AI 控制状态机派生值 ──
   const commitMode = $derived<AiCommitMode>(amend ? 'amend' : 'normal');
@@ -2218,11 +2879,15 @@ export function createDraftStore(
       previewBody.trim().length > 0 ||
       streamBuffer.trim().length > 0,
   );
-  const baseOidMatchesActiveStream = $derived<boolean>(
-    !activeStreamHasBaseOid ||
-      !hasKnownHeadOid ||
-      activeStreamBaseOid === knownHeadOid,
-  );
+  const baseOidMatchesActiveStream = $derived.by<boolean>(() => {
+    if (activeStreamHasHeadOid && hasKnownHeadOid && activeStreamHeadOid !== knownHeadOid) {
+      return false;
+    }
+    if (!activeStreamHasBaseOid) {
+      return true;
+    }
+    return isBaseOidMatchingCurrentContext(activeStreamBaseOid);
+  });
   const canAdoptPreview = $derived<boolean>(
     !previewInvalidated &&
       activeStream !== null &&
@@ -2256,12 +2921,25 @@ export function createDraftStore(
       draftRevision,
       noVerify,
       amend,
+      preAmendDraft: preAmendDraft === null ? null : { ...preAmendDraft },
+      amendBaseline,
+      amendBaselineError,
+      amendBaselineApplied,
+      amendDraftModifiedFields: { ...amendDraftModifiedFields },
+      amendTargetConfirmationRequired,
+      amendDriftedFromHeadOid,
+      amendBaselineAttempted,
+      latestRepoRefs,
+      lastSyncedRefsFingerprint,
       hookLogs: [...hookLogs],
       lastError,
       lastErrorStderr,
       knownIndexVersion,
       knownHeadOid,
       hasKnownHeadOid,
+      knownHeadKind,
+      knownOperationKind,
+      knownConflictCount,
       requiresRefreshReview,
       pendingLatestVersions:
         pendingLatestVersions === null ? null : { ...pendingLatestVersions },
@@ -2279,12 +2957,25 @@ export function createDraftStore(
     draftRevision = slot.draftRevision;
     noVerify = slot.noVerify;
     amend = slot.amend;
+    preAmendDraft = slot.preAmendDraft === null ? null : { ...slot.preAmendDraft };
+    amendBaseline = slot.amendBaseline;
+    amendBaselineError = slot.amendBaselineError;
+    amendBaselineApplied = slot.amendBaselineApplied;
+    amendDraftModifiedFields = { ...slot.amendDraftModifiedFields };
+    amendTargetConfirmationRequired = slot.amendTargetConfirmationRequired;
+    amendDriftedFromHeadOid = slot.amendDriftedFromHeadOid;
+    amendBaselineAttempted = slot.amendBaselineAttempted;
+    latestRepoRefs = slot.latestRepoRefs;
+    lastSyncedRefsFingerprint = slot.lastSyncedRefsFingerprint;
     hookLogs = [...slot.hookLogs];
     lastError = slot.lastError;
     lastErrorStderr = slot.lastErrorStderr;
     knownIndexVersion = slot.knownIndexVersion;
     knownHeadOid = slot.knownHeadOid;
     hasKnownHeadOid = slot.hasKnownHeadOid;
+    knownHeadKind = slot.knownHeadKind;
+    knownOperationKind = slot.knownOperationKind;
+    knownConflictCount = slot.knownConflictCount;
     requiresRefreshReview = slot.requiresRefreshReview;
     pendingLatestVersions =
       slot.pendingLatestVersions === null ? null : { ...slot.pendingLatestVersions };
@@ -3347,6 +4038,8 @@ export function createDraftStore(
     activeStreamCommitMode = amend ? 'amend' : 'normal';
     activeStreamBaseOid = null;
     activeStreamHasBaseOid = false;
+    activeStreamHeadOid = null;
+    activeStreamHasHeadOid = false;
     activeStreamWindowId = windowId;
     preGenerationDraft = null;
     manuallyEditedFields = { subject: false, body: false };
@@ -3363,10 +4056,13 @@ export function createDraftStore(
     onCancelErrorStream = null;
   }
 
-  /** 更新提交标题（完整保留原文绝不截断，递增草稿修订号；direct 单字段手改时保留手改标题并恢复未手改原正文） */
+  /** 更新提交标题（完整保留原文绝不截断，递增草稿修订号；按字段独立记录 Amend 标题修改，R1-P1-02） */
   function setSubject(value: string): void {
     subject = value;
     draftRevision += 1;
+    if (amend) {
+      amendDraftModifiedFields = { ...amendDraftModifiedFields, subject: true };
+    }
     manuallyEditedFields = { ...manuallyEditedFields, subject: true };
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
@@ -3380,10 +4076,13 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
-  /** 更新提交正文（完整保留原文绝不截断，递增草稿修订号；direct 单字段手改时保留手改正文并恢复未手改原标题） */
+  /** 更新提交正文（完整保留原文绝不截断，递增草稿修订号；按字段独立记录 Amend 正文修改，R1-P1-02） */
   function setBody(value: string): void {
     body = value;
     draftRevision += 1;
+    if (amend) {
+      amendDraftModifiedFields = { ...amendDraftModifiedFields, body: true };
+    }
     manuallyEditedFields = { ...manuallyEditedFields, body: true };
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
@@ -3397,7 +4096,7 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
-  /** 原子更新标题与/或正文（绝不截断，按字段记录手改并在单字段编辑时恢复另一未手改字段原稿） */
+  /** 原子更新标题与/或正文（绝不截断，按字段记录手改并在单字段编辑时保留另一未手改字段原稿，R1-P1-02） */
   function updateDraft(patch: DraftUpdatePatch): void {
     if (patch.subject === undefined && patch.body === undefined) {
       return;
@@ -3413,6 +4112,12 @@ export function createDraftStore(
     }
     manuallyEditedFields = nextEdited;
     draftRevision += 1;
+    if (amend) {
+      amendDraftModifiedFields = {
+        subject: amendDraftModifiedFields.subject || patch.subject !== undefined,
+        body: amendDraftModifiedFields.body || patch.body !== undefined,
+      };
+    }
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
     } else {
@@ -3431,14 +4136,795 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
-  /** 切换 `--amend` 标志（按仓库槽独立隔离）；切换时立即中止或作废 AI 预览防止模式错配 */
-  function setAmend(value: boolean): void {
-    if (amend === value) {
+  /** 解析当前可用的 Amend 基准加载器（未注入且非 Tauri/IPC 适配器环境时返回 null，保持既有无头单测零回归） */
+  function resolveAmendBaselineLoader(
+    override?: AmendBaselineLoader,
+  ): AmendBaselineLoader | null {
+    return (
+      override ??
+      defaultAmendBaselineLoader ??
+      (isTauriRuntime() || getIpcTransportAdapter() !== null
+        ? invokeRepoGetAmendBaseline
+        : null)
+    );
+  }
+
+  /** 清除最近一次 Amend 基准加载错误提示 */
+  function clearAmendBaselineError(): void {
+    amendBaselineError = null;
+    persistCurrentSlot();
+  }
+
+  /** 从普通原稿备份恢复草稿并退出 Amend 模式（加载失败回滚时保留用户在加载期间的新编辑，R1-P1-02） */
+  function restorePreAmendDraftAndResetFields(options?: {
+    preserveBaseline?: AmendBaselineState | null;
+    preserveError?: AppError | null;
+    preserveEditedDuringLoad?: boolean;
+  }): void {
+    const backup = preAmendDraft;
+    const prevModified: AmendDraftModifiedFields = { ...amendDraftModifiedFields };
+    amend = false;
+    amendBaselineLoading = false;
+    amendBaselineApplied = false;
+    amendDraftModifiedFields = { subject: false, body: false };
+    amendTargetConfirmationRequired = false;
+    amendDriftedFromHeadOid = null;
+    preAmendDraft = null;
+    amendBaseline = options?.preserveBaseline ?? null;
+    amendBaselineError = options?.preserveError ?? null;
+
+    if (backup !== null) {
+      const nextSubject =
+        options?.preserveEditedDuringLoad === true && prevModified.subject
+          ? subject
+          : backup.subject;
+      const nextBody =
+        options?.preserveEditedDuringLoad === true && prevModified.body
+          ? body
+          : backup.body;
+      const changed = subject !== nextSubject || body !== nextBody;
+      subject = nextSubject;
+      body = nextBody;
+      if (changed) {
+        draftRevision += 1;
+      }
+    }
+    persistCurrentSlot();
+  }
+
+  /** 将前端已知的自定义跟踪引用映射已推送判定合并到后端返回的 AmendBaselineState（R1-P2-05） */
+  function reconcileBaselineWithKnownRefs(
+    derived: AmendBaselineState,
+    targetRepoId: string,
+  ): AmendBaselineState {
+    if (latestRepoRefs === null || latestRepoRefs.repoId !== targetRepoId) {
+      return derived;
+    }
+    const refsEval = evaluateAmendPushedRiskFromRefs(
+      latestRepoRefs,
+      derived.headOid,
+    );
+    if (refsEval.determined && refsEval.usedCustomTrackingRef) {
+      return applyPushedRiskToAmendBaseline(
+        derived,
+        refsEval.isPushedToUpstream,
+        refsEval.upstreamRef,
+      );
+    }
+    return derived;
+  }
+
+  /**
+   * 异步拉取当前仓库的 Amend 基准信息（带单调请求序号、切仓代际及 `(repoId, headOid)` 三重竞态保护）：
+   * - 迟到响应在取消 Amend、切换仓库、HEAD 漂移或被更新请求取代后一律静默丢弃（`stale: true`）；
+   * - 成功且 `hasHead && canAmend` 时，按字段独立判断（R1-P1-02）：仅对加载期间未被用户手改的字段执行回填，杜绝单字段编辑时把旧普通草稿的另一字段混入 Amend；
+   * - 若处于 HEAD 漂移后的目标重新加载（`preserveUserDraft: true`），保留用户已有编辑且保持 `amendTargetConfirmationRequired = true` 直至用户显式确认目标（R1-P1-01）；
+   * - 遇到 Unborn HEAD、`!canAmend` 或 IPC 失败时，退出 Amend 并保留用户在加载期间的新编辑，同时保留脱敏错误供 UI 提示。
+   */
+  async function fetchAndApplyAmendBaseline(
+    loader: AmendBaselineLoader,
+    targetRepoId: string,
+    revertOnFailure: boolean,
+    fetchOptions?: {
+      preserveUserDraft?: boolean;
+      keepConfirmationRequired?: boolean;
+    },
+  ): Promise<AmendToggleResult> {
+    const capturedReqSeq = (amendBaselineRequestSeq += 1);
+    amendRiskReverifySeq += 1;
+    const capturedRepoGen = repoSwitchGeneration;
+    const capturedHasHeadOid = hasKnownHeadOid;
+    const capturedHeadOid = knownHeadOid;
+
+    amendBaselineAttempted = true;
+    lastAmendBaselineLoaders.set(targetRepoId, loader);
+    amendBaselineLoading = true;
+    amendBaselineError = null;
+    persistCurrentSlot();
+
+    try {
+      const response = await loader({ repoId: targetRepoId });
+
+      // 三重竞态护栏：序号、切仓/仓库归属、仍处于 Amend 模式，以及响应归属与 HEAD OID 一致性
+      if (
+        disposed ||
+        capturedReqSeq !== amendBaselineRequestSeq ||
+        capturedRepoGen !== repoSwitchGeneration ||
+        repoId !== targetRepoId ||
+        !amend
+      ) {
+        return {
+          ok: false,
+          amend,
+          stale: true,
+          baseline: null,
+          error: null,
+        };
+      }
+
+      const normalizedRespHead = normalizeOid(response.headOid);
+      if (
+        response.repoId !== targetRepoId ||
+        (capturedHasHeadOid &&
+          capturedHeadOid !== null &&
+          normalizedRespHead !== capturedHeadOid) ||
+        (hasKnownHeadOid &&
+          knownHeadOid !== null &&
+          normalizedRespHead !== knownHeadOid)
+      ) {
+        amendBaselineLoading = false;
+        return {
+          ok: false,
+          amend,
+          stale: true,
+          baseline: null,
+          error: null,
+        };
+      }
+
+      const derived = reconcileBaselineWithKnownRefs(
+        deriveAmendBaselineState(response),
+        targetRepoId,
+      );
+      amendBaselineLoading = false;
+
+      // 同步基线中确认的 HEAD OID 与暂存版本（仅在当前尚未记录或版本前进时更新）
+      if (normalizedRespHead !== null && !hasKnownHeadOid) {
+        knownHeadOid = normalizedRespHead;
+        hasKnownHeadOid = true;
+      }
+      if (knownHeadKind === null && derived.hasHead) {
+        knownHeadKind = 'Normal';
+      }
+
+      if (!derived.hasHead || !derived.canAmend) {
+        const unavailableReason =
+          getAmendUnavailableReason({
+            hasRepo: true,
+            headKind: knownHeadKind,
+            operationKind: knownOperationKind,
+            conflictCount: knownConflictCount,
+            baseline: derived,
+          }) ?? '当前仓库状态不允许执行 Amend';
+        const unavailableErr: AppError = {
+          code: knownConflictCount > 0 ? 'RepoConflict' : 'InvalidInput',
+          message: unavailableReason,
+          retryable: false,
+          details: {
+            reason: 'amend_not_allowed',
+            headOid: derived.headOid,
+            canAmendMessageOnly: derived.canAmendMessageOnly,
+          },
+        };
+        if (revertOnFailure) {
+          restorePreAmendDraftAndResetFields({
+            preserveBaseline: derived,
+            preserveError: unavailableErr,
+            preserveEditedDuringLoad: true,
+          });
+        } else {
+          amendBaseline = derived;
+          amendBaselineError = unavailableErr;
+          persistCurrentSlot();
+        }
+        return {
+          ok: false,
+          amend,
+          stale: false,
+          baseline: derived,
+          error: unavailableErr,
+        };
+      }
+
+      amendBaseline = derived;
+      amendBaselineError = null;
+
+      // 仅在非漂移保稿重载时执行按字段独立回填，杜绝单字段编辑导致旧普通草稿另一字段混入 Amend（R1-P1-02）
+      if (fetchOptions?.preserveUserDraft !== true) {
+        const nextSubject = amendDraftModifiedFields.subject
+          ? subject
+          : derived.headSubject;
+        const nextBody = amendDraftModifiedFields.body
+          ? body
+          : derived.headBody;
+        const changed = subject !== nextSubject || body !== nextBody;
+        subject = nextSubject;
+        body = nextBody;
+        amendBaselineApplied = true;
+        if (changed) {
+          draftRevision += 1;
+        }
+      }
+
+      if (fetchOptions?.keepConfirmationRequired === true) {
+        amendTargetConfirmationRequired = true;
+      }
+
+      persistCurrentSlot();
+      return {
+        ok: true,
+        amend: true,
+        stale: false,
+        baseline: derived,
+        error: null,
+      };
+    } catch (err) {
+      if (
+        disposed ||
+        capturedReqSeq !== amendBaselineRequestSeq ||
+        capturedRepoGen !== repoSwitchGeneration ||
+        repoId !== targetRepoId ||
+        !amend
+      ) {
+        return {
+          ok: false,
+          amend,
+          stale: true,
+          baseline: null,
+          error: null,
+        };
+      }
+
+      const normalizedErr = normalizeAndSanitizeError(err);
+      amendBaselineLoading = false;
+
+      // 识别后端返回的 Unborn HEAD 不可 Amend 错误，同步标记 knownHeadKind 以便 UI 持久禁用并展示原因
+      if (
+        normalizedErr.code === 'InvalidInput' &&
+        /unborn/i.test(normalizedErr.message)
+      ) {
+        knownHeadKind = 'Unborn';
+      }
+
+      if (revertOnFailure) {
+        restorePreAmendDraftAndResetFields({
+          preserveBaseline: null,
+          preserveError: normalizedErr,
+          preserveEditedDuringLoad: true,
+        });
+      } else {
+        amendBaselineError = normalizedErr;
+        persistCurrentSlot();
+      }
+
+      return {
+        ok: false,
+        amend,
+        stale: false,
+        baseline: null,
+        error: normalizedErr,
+      };
+    }
+  }
+
+  /**
+   * 仅重新核实当前 Amend 基准的远端已推送风险与可 Amend 状态（R1-P2-05）：
+   * - 不触碰用户草稿、不改变 `amendTargetConfirmationRequired`、不闪烁 `amendBaselineLoading`；
+   * - 仅在 HEAD OID 仍与预期完全一致时增量更新风险字段，并在存在自定义跟踪引用映射时保留前端精确判定。
+   */
+  async function reverifyAmendBaselineRiskInBackground(
+    loader: AmendBaselineLoader,
+    targetRepoId: string,
+    expectedHeadOid: string,
+  ): Promise<AmendToggleResult | null> {
+    const capturedRiskSeq = (amendRiskReverifySeq += 1);
+    const capturedRepoGen = repoSwitchGeneration;
+    lastAmendBaselineLoaders.set(targetRepoId, loader);
+
+    try {
+      const response = await loader({ repoId: targetRepoId });
+      if (
+        disposed ||
+        capturedRiskSeq !== amendRiskReverifySeq ||
+        capturedRepoGen !== repoSwitchGeneration ||
+        repoId !== targetRepoId ||
+        !amend ||
+        amendBaseline === null
+      ) {
+        return {
+          ok: false,
+          amend,
+          stale: true,
+          baseline: null,
+          error: null,
+        };
+      }
+
+      const normalizedRespHead = normalizeOid(response.headOid);
+      if (
+        response.repoId !== targetRepoId ||
+        normalizedRespHead !== expectedHeadOid ||
+        amendBaseline.headOid !== expectedHeadOid ||
+        (hasKnownHeadOid && knownHeadOid !== null && knownHeadOid !== expectedHeadOid)
+      ) {
+        return {
+          ok: false,
+          amend,
+          stale: true,
+          baseline: null,
+          error: null,
+        };
+      }
+
+      const derived = reconcileBaselineWithKnownRefs(
+        deriveAmendBaselineState(response),
+        targetRepoId,
+      );
+      amendBaseline = {
+        ...amendBaseline,
+        stateVersion: derived.stateVersion,
+        indexVersion: derived.indexVersion,
+        canAmend: derived.canAmend,
+        canAmendMessageOnly: derived.canAmendMessageOnly,
+        allowMessageOnlyAmend: derived.allowMessageOnlyAmend,
+        isPushedToUpstream: derived.isPushedToUpstream,
+        upstreamRef: derived.upstreamRef,
+        warningMessage: derived.warningMessage,
+      };
+      persistCurrentSlot();
+      return {
+        ok: true,
+        amend: true,
+        stale: false,
+        baseline: amendBaseline,
+        error: null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 统一处理当前仓库 HEAD 发生漂移时的 Amend 基准失效、保稿、目标确认门控与自动重载（R1-P1-01）：
+   * - 立即作废一切旧 HEAD 的在途基准请求与风险核实请求；
+   * - 保留用户已编辑草稿与 `preAmendDraft`，但置位 `amendTargetConfirmationRequired = true` 阻断提交与 AI 生成；
+   * - 如有可用基准加载器，自动后台拉取新 HEAD 基准供用户确认（不覆写用户手改内容）。
+   */
+  function handleAmendHeadDrift(
+    prevHeadOid: string | null,
+    nextHeadOid: string | null,
+  ): void {
+    amendBaselineRequestSeq += 1;
+    amendRiskReverifySeq += 1;
+    amendBaselineLoading = false;
+
+    if (nextHeadOid === null && knownHeadKind === 'Unborn' && amend) {
+      restorePreAmendDraftAndResetFields({
+        preserveBaseline: null,
+        preserveError: null,
+      });
       return;
     }
-    amend = value;
-    invalidateExistingPreview('amend_toggled');
+
+    if (amend) {
+      if (amendDriftedFromHeadOid === null) {
+        amendDriftedFromHeadOid = amendBaseline?.headOid ?? prevHeadOid;
+      }
+      amendBaseline = null;
+      amendBaselineApplied = false;
+      amendBaselineError = null;
+      amendTargetConfirmationRequired = true;
+      persistCurrentSlot();
+
+      if (nextHeadOid !== null && repoId !== null && repoId.trim().length > 0) {
+        const reloadLoader =
+          lastAmendBaselineLoaders.get(repoId) ?? resolveAmendBaselineLoader();
+        if (reloadLoader !== null) {
+          void fetchAndApplyAmendBaseline(reloadLoader, repoId, false, {
+            preserveUserDraft: true,
+            keepConfirmationRequired: true,
+          });
+        }
+      }
+      return;
+    }
+
+    if (amendBaseline !== null && amendBaseline.headOid !== nextHeadOid) {
+      amendBaseline = null;
+      amendBaselineApplied = false;
+    }
+  }
+
+  /**
+   * 用户在 HEAD 发生漂移并重新加载新 HEAD 基准后显式确认以新 HEAD 作为 Amend 目标（R1-P1-01）：
+   * - 仅当新 HEAD 基准已加载完成且与当前仓库、当前 HEAD OID 完全匹配且允许 Amend 时返回 `true`；
+   * - 默认保留用户已编辑草稿，传 `applyBaselineMessage: true` 时改用新 HEAD 的原始提交说明。
+   */
+  function confirmAmendTarget(options?: ConfirmAmendTargetOptions): boolean {
+    if (
+      disposed ||
+      !amend ||
+      amendBaselineLoading ||
+      amendBaseline === null ||
+      repoId === null ||
+      amendBaseline.repoId !== repoId ||
+      !amendBaseline.hasHead ||
+      !amendBaseline.canAmend
+    ) {
+      return false;
+    }
+    if (
+      hasKnownHeadOid &&
+      (knownHeadOid === null || amendBaseline.headOid !== knownHeadOid)
+    ) {
+      return false;
+    }
+
+    if (options?.applyBaselineMessage === true) {
+      const changed =
+        subject !== amendBaseline.headSubject || body !== amendBaseline.headBody;
+      subject = amendBaseline.headSubject;
+      body = amendBaseline.headBody;
+      amendDraftModifiedFields = { subject: false, body: false };
+      amendBaselineApplied = true;
+      if (changed) {
+        draftRevision += 1;
+      }
+    }
+
+    amendTargetConfirmationRequired = false;
+    amendDriftedFromHeadOid = null;
+    amendBaselineError = null;
     persistCurrentSlot();
+    return true;
+  }
+
+  /**
+   * 切换 `--amend` 提交模式（按仓库槽独立隔离，支持可逆原稿恢复、AI 竞态中止与异步加载 AmendBaseline）：
+   * - 勾选 Amend（`true`）：
+   *   1) 若已知仓库不可 Amend（如 Unborn HEAD / 冲突 / 进行中操作），拒绝开启并记录明确原因；
+   *   2) 立即中止在途 AI 流并作废旧预览（`reason: 'amend_toggled'`），确保 direct 模式下先还原出真实用户原稿；
+   *   3) 将普通模式原稿保存到当前仓库槽的可逆备份 `preAmendDraft`；
+   *   4) 在有可用 `baselineLoader` 时异步调用 `repoGetAmendBaseline({ repoId })` 并按字段独立回填 `headSubject`/`headBody` 与 `amendBaseline`。
+   * - 取消勾选 Amend（`false`）：
+   *   1) 递增请求序号作废一切在途 `AmendBaseline` 响应；
+   *   2) 立即中止在途 AI 流并作废旧预览（`reason: 'amend_toggled'`）；
+   *   3) 从 `preAmendDraft` 无损恢复勾选 Amend 前保存的普通原稿，清空 Amend 基准与漂移确认提示。
+   */
+  function setAmend(
+    value: boolean,
+    options?: SetAmendOptions,
+  ): Promise<AmendToggleResult> {
+    if (disposed) {
+      return Promise.resolve({
+        ok: false,
+        amend,
+        stale: false,
+        baseline: amendBaseline,
+        error: {
+          code: 'InvalidInput',
+          message: '当前草稿状态库已销毁，无法切换 Amend 模式。',
+          retryable: false,
+          details: null,
+        },
+      });
+    }
+
+    if (value) {
+      // 同步前置门控：已知未开仓、Unborn HEAD、存在未解决冲突或进行中操作时直接拒绝开启并提示原因
+      const preReason = getAmendUnavailableReason({
+        hasRepo: repoId !== null,
+        headKind: knownHeadKind,
+        operationKind: knownOperationKind,
+        conflictCount: knownConflictCount,
+      });
+      if (preReason !== null) {
+        const blockedErr: AppError = {
+          code: knownConflictCount > 0 ? 'RepoConflict' : 'InvalidInput',
+          message: preReason,
+          retryable: false,
+          details: {
+            reason: 'amend_unavailable',
+            headKind: knownHeadKind,
+            operationKind: knownOperationKind,
+            conflictCount: knownConflictCount,
+          },
+        };
+        amendBaselineError = blockedErr;
+        persistCurrentSlot();
+        return Promise.resolve({
+          ok: false,
+          amend: false,
+          stale: false,
+          baseline: amendBaseline,
+          error: blockedErr,
+        });
+      }
+
+      if (amend) {
+        if (options?.forceReload === true) {
+          return loadAmendBaseline(options.baselineLoader);
+        }
+        return Promise.resolve({
+          ok: true,
+          amend: true,
+          stale: false,
+          baseline: amendBaseline,
+          error: amendBaselineError,
+        });
+      }
+
+      // 先中止在途 AI 生成（direct 模式下会先恢复真实普通原稿），再捕获干净原稿备份并切换模式
+      invalidateExistingPreview('amend_toggled');
+      preAmendDraft = {
+        subject,
+        body,
+      };
+      amend = true;
+      amendBaseline = null;
+      amendBaselineError = null;
+      amendBaselineApplied = false;
+      amendDraftModifiedFields = { subject: false, body: false };
+      amendTargetConfirmationRequired = false;
+      amendDriftedFromHeadOid = null;
+      persistCurrentSlot();
+
+      const effectiveLoader = resolveAmendBaselineLoader(options?.baselineLoader);
+      if (effectiveLoader === null || repoId === null || repoId.trim().length === 0) {
+        return Promise.resolve({
+          ok: true,
+          amend: true,
+          stale: false,
+          baseline: amendBaseline,
+          error: null,
+        });
+      }
+
+      return fetchAndApplyAmendBaseline(effectiveLoader, repoId, true);
+    }
+
+    // 取消勾选 Amend：无论此前处于加载中还是已就绪，均立即作废在途基准请求与 AI 流并无损恢复原稿
+    amendBaselineRequestSeq += 1;
+    amendRiskReverifySeq += 1;
+    if (
+      !amend &&
+      !amendBaselineLoading &&
+      amendBaseline === null &&
+      amendBaselineError === null &&
+      !amendTargetConfirmationRequired
+    ) {
+      return Promise.resolve({
+        ok: true,
+        amend: false,
+        stale: false,
+        baseline: null,
+        error: null,
+      });
+    }
+
+    const wasAmend = amend;
+    amend = false;
+    amendBaselineLoading = false;
+    if (wasAmend) {
+      invalidateExistingPreview('amend_toggled');
+    }
+    restorePreAmendDraftAndResetFields({
+      preserveBaseline: null,
+      preserveError: null,
+      preserveEditedDuringLoad: false,
+    });
+
+    return Promise.resolve({
+      ok: true,
+      amend: false,
+      stale: false,
+      baseline: null,
+      error: null,
+    });
+  }
+
+  /** 切换 Amend 勾选状态（等价于 `setAmend(!amend, options)`） */
+  function toggleAmend(options?: SetAmendOptions): Promise<AmendToggleResult> {
+    return setAmend(!amend, options);
+  }
+
+  /** 在已勾选 Amend 状态下显式加载或刷新 Amend 基准信息（漂移待确认期间保留用户已编辑草稿并继续要求确认） */
+  function loadAmendBaseline(
+    loaderOverride?: AmendBaselineLoader,
+  ): Promise<AmendToggleResult> {
+    if (disposed || !amend || repoId === null || repoId.trim().length === 0) {
+      return Promise.resolve({
+        ok: false,
+        amend,
+        stale: false,
+        baseline: amendBaseline,
+        error: null,
+      });
+    }
+    const effectiveLoader = resolveAmendBaselineLoader(
+      loaderOverride ?? lastAmendBaselineLoaders.get(repoId),
+    );
+    if (effectiveLoader === null) {
+      return Promise.resolve({
+        ok: false,
+        amend: true,
+        stale: false,
+        baseline: amendBaseline,
+        error: null,
+      });
+    }
+    return fetchAndApplyAmendBaseline(effectiveLoader, repoId, false, {
+      preserveUserDraft: amendTargetConfirmationRequired,
+      keepConfirmationRequired: amendTargetConfirmationRequired,
+    });
+  }
+
+  /**
+   * 同步仓库引用树快照（R1-P2-05）：
+   * - 若检测到 HEAD OID 漂移，立即走 `onHeadOidChanged` 触发 Amend 目标漂移保护；
+   * - 若 HEAD OID 未变但远端引用、跟踪引用或领先/落后状态变化，即时依据 `refs`（含自定义跟踪引用映射）重新核实 `isPushedToUpstream` / `upstreamRef` / `warningMessage`，并在有可用加载器时后台重验。
+   */
+  function syncRepoRefs(
+    refs: RefTreeSnapshot | null,
+    options?: SyncRepoRefsOptions,
+  ): Promise<AmendToggleResult | null> {
+    if (disposed || refs === null || repoId === null || refs.repoId !== repoId) {
+      return Promise.resolve(null);
+    }
+
+    const nextRefsHead = normalizeOid(refs.headOid);
+    if (hasKnownHeadOid && nextRefsHead !== knownHeadOid) {
+      latestRepoRefs = refs;
+      lastSyncedRefsFingerprint = computeRepoRefsFingerprint(refs);
+      onHeadOidChanged(nextRefsHead);
+      return Promise.resolve(null);
+    }
+
+    const nextFingerprint = computeRepoRefsFingerprint(refs);
+    const refsChanged = nextFingerprint !== lastSyncedRefsFingerprint;
+    latestRepoRefs = refs;
+    lastSyncedRefsFingerprint = nextFingerprint;
+
+    if (!refsChanged && options?.forceReverify !== true) {
+      persistCurrentSlot();
+      return Promise.resolve(null);
+    }
+
+    if (!amend || amendBaseline === null || amendBaseline.repoId !== repoId) {
+      persistCurrentSlot();
+      return Promise.resolve(null);
+    }
+
+    const riskEval = evaluateAmendPushedRiskFromRefs(refs, amendBaseline.headOid);
+    if (riskEval.determined) {
+      amendBaseline = applyPushedRiskToAmendBaseline(
+        amendBaseline,
+        riskEval.isPushedToUpstream,
+        riskEval.upstreamRef,
+      );
+      persistCurrentSlot();
+      // 自定义跟踪引用映射（非 refs/remotes/）由前端 refs 权威判定，避免被仅认 refs/remotes/ 的后端覆盖回 false
+      if (riskEval.usedCustomTrackingRef) {
+        return Promise.resolve({
+          ok: true,
+          amend: true,
+          stale: false,
+          baseline: amendBaseline,
+          error: null,
+        });
+      }
+    } else {
+      persistCurrentSlot();
+    }
+
+    const effectiveLoader = resolveAmendBaselineLoader(
+      options?.baselineLoader ?? lastAmendBaselineLoaders.get(repoId),
+    );
+    if (effectiveLoader === null) {
+      return Promise.resolve({
+        ok: true,
+        amend: true,
+        stale: false,
+        baseline: amendBaseline,
+        error: null,
+      });
+    }
+
+    return reverifyAmendBaselineRiskInBackground(
+      effectiveLoader,
+      repoId,
+      amendBaseline.headOid,
+    );
+  }
+
+  /** 显式重新核实当前 Amend 基准的远端已推送风险（HEAD OID 不变但外部发生 Push/Fetch/Upstream 变化时调用，R1-P2-05） */
+  function reverifyAmendPushedRisk(
+    options?: SyncRepoRefsOptions,
+  ): Promise<AmendToggleResult | null> {
+    if (
+      disposed ||
+      !amend ||
+      amendBaseline === null ||
+      repoId === null ||
+      amendBaseline.repoId !== repoId
+    ) {
+      return Promise.resolve(null);
+    }
+    const effectiveLoader = resolveAmendBaselineLoader(
+      options?.baselineLoader ?? lastAmendBaselineLoaders.get(repoId),
+    );
+    if (effectiveLoader === null) {
+      return Promise.resolve({
+        ok: true,
+        amend: true,
+        stale: false,
+        baseline: amendBaseline,
+        error: null,
+      });
+    }
+    return reverifyAmendBaselineRiskInBackground(
+      effectiveLoader,
+      repoId,
+      amendBaseline.headOid,
+    );
+  }
+
+  /** 同步仓库快照的 HEAD 类型、进行中操作与冲突数（不触发切仓，供 Composer 与 syncRepoSnapshot 共用） */
+  function syncRepoMetadata(snapshot: RepoSnapshot | null): void {
+    if (snapshot === null || repoId !== snapshot.repoId) {
+      return;
+    }
+    const prevHeadKind = knownHeadKind;
+    const prevOpKind = knownOperationKind;
+    const prevConflicts = knownConflictCount;
+
+    knownHeadKind = snapshot.headKind;
+    knownOperationKind = snapshot.operationKind;
+    knownConflictCount = snapshot.conflictCount;
+
+    // 若仓库变为 Unborn HEAD（无历史提交可修正），立即安全退出 Amend 并恢复原稿
+    if (snapshot.headKind === 'Unborn' && amend) {
+      amendBaselineRequestSeq += 1;
+      invalidateExistingPreview('head_changed');
+      restorePreAmendDraftAndResetFields({
+        preserveBaseline: null,
+        preserveError: null,
+      });
+      return;
+    }
+
+    // 若之前因 Unborn、冲突或进行中操作留下了不可 Amend 基准/错误，在阻断条件全部解除后自动清理以便重新勾选
+    const isNowCleanForAmend =
+      knownHeadKind !== 'Unborn' &&
+      knownOperationKind === 'None' &&
+      knownConflictCount === 0;
+    const metadataChanged =
+      prevHeadKind !== knownHeadKind ||
+      prevOpKind !== knownOperationKind ||
+      prevConflicts !== knownConflictCount;
+
+    if (metadataChanged && !amend && isNowCleanForAmend) {
+      if (amendBaseline !== null && !amendBaseline.canAmend) {
+        amendBaseline = null;
+      }
+      if (amendBaselineError !== null) {
+        amendBaselineError = null;
+      }
+    }
+
+    if (metadataChanged) {
+      persistCurrentSlot();
+    }
   }
 
   /** 更新当前 Store 所属窗口标识；窗口归属变化时立即中止或作废在途 AI 请求（P1-16） */
@@ -3501,8 +4987,7 @@ export function createDraftStore(
       identity.baseOid !== undefined ? normalizeOid(identity.baseOid) : undefined;
     if (
       normalizedIdentityBaseOid !== undefined &&
-      hasKnownHeadOid &&
-      normalizedIdentityBaseOid !== knownHeadOid
+      !isBaseOidMatchingCurrentContext(normalizedIdentityBaseOid)
     ) {
       return false;
     }
@@ -3539,15 +5024,21 @@ export function createDraftStore(
     };
 
     const resolvedHasBaseOid =
-      normalizedIdentityBaseOid !== undefined || hasKnownHeadOid;
+      normalizedIdentityBaseOid !== undefined ||
+      hasKnownHeadOid ||
+      (amend && amendBaseline !== null && amendBaseline.hasHead);
     const resolvedBaseOid =
-      normalizedIdentityBaseOid !== undefined ? normalizedIdentityBaseOid : knownHeadOid;
+      normalizedIdentityBaseOid !== undefined
+        ? normalizedIdentityBaseOid
+        : resolveAiBaseOid();
 
     activeStream = boundIdentity;
     activeStreamAmend = amend;
     activeStreamCommitMode = identity.commitMode ?? currentMode;
     activeStreamBaseOid = resolvedBaseOid;
     activeStreamHasBaseOid = resolvedHasBaseOid;
+    activeStreamHeadOid = hasKnownHeadOid ? knownHeadOid : null;
+    activeStreamHasHeadOid = hasKnownHeadOid;
     activeStreamWindowId =
       identity.windowId && identity.windowId.trim().length > 0
         ? identity.windowId.trim()
@@ -3684,18 +5175,25 @@ export function createDraftStore(
       return false;
     }
     if (
-      activeStreamHasBaseOid &&
+      activeStreamHasHeadOid &&
       hasKnownHeadOid &&
-      activeStreamBaseOid !== knownHeadOid
+      activeStreamHeadOid !== knownHeadOid
     ) {
       return false;
     }
-    const contextOidInput =
-      context?.currentBaseOid !== undefined
-        ? context.currentBaseOid
-        : context?.currentHeadOid;
-    if (contextOidInput !== undefined && activeStreamHasBaseOid) {
-      if (normalizeOid(contextOidInput) !== activeStreamBaseOid) {
+    if (
+      activeStreamHasBaseOid &&
+      !isBaseOidMatchingCurrentContext(activeStreamBaseOid)
+    ) {
+      return false;
+    }
+    if (context?.currentHeadOid !== undefined && activeStreamHasHeadOid) {
+      if (normalizeOid(context.currentHeadOid) !== activeStreamHeadOid) {
+        return false;
+      }
+    }
+    if (context?.currentBaseOid !== undefined && activeStreamHasBaseOid) {
+      if (normalizeOid(context.currentBaseOid) !== activeStreamBaseOid) {
         return false;
       }
     }
@@ -4115,8 +5613,7 @@ export function createDraftStore(
     }
     if (
       params.baseOid !== undefined &&
-      hasKnownHeadOid &&
-      normalizeOid(params.baseOid) !== knownHeadOid
+      !isBaseOidMatchingCurrentContext(normalizeOid(params.baseOid))
     ) {
       return makeRejected('stale_base_oid');
     }
@@ -4124,6 +5621,9 @@ export function createDraftStore(
     const expectedMode: AiCommitMode = amend ? 'amend' : 'normal';
     if (params.commitMode !== undefined && params.commitMode !== expectedMode) {
       return makeRejected('commit_mode_mismatch');
+    }
+    if (amend && !evaluateAmendAiReadiness().allowed) {
+      return makeRejected('amend_baseline_not_ready');
     }
 
     // P0-07：解析并校验 AI 配置绑定字段（优先显式 params，缺省自动读取 store 已确认绑定）
@@ -4172,8 +5672,8 @@ export function createDraftStore(
     const resolvedBaseOidParam =
       params.baseOid !== undefined
         ? params.baseOid
-        : hasKnownHeadOid
-          ? knownHeadOid
+        : hasKnownHeadOid || (amend && amendBaseline !== null && amendBaseline.hasHead)
+          ? resolveAiBaseOid()
           : undefined;
 
     const baseIdentity = issueAiStreamIdentity({
@@ -4219,7 +5719,7 @@ export function createDraftStore(
       operationId: identity.operationId,
       indexVersion: identity.indexVersion,
       commitMode: expectedMode,
-      baseOid: params.baseOid ?? (hasKnownHeadOid ? knownHeadOid : null),
+      baseOid: params.baseOid !== undefined ? params.baseOid : resolveAiBaseOid(),
       draftRevision: identity.draftRevision,
       ...(resolvedConfigVersion !== undefined
         ? { configVersion: resolvedConfigVersion }
@@ -4317,9 +5817,11 @@ export function createDraftStore(
         repoSwitchGeneration !== boundRepoGeneration ||
         windowId !== boundWindowId ||
         (knownIndexVersion !== null && knownIndexVersion !== identity.indexVersion) ||
-        (activeStreamHasBaseOid &&
+        (activeStreamHasHeadOid &&
           hasKnownHeadOid &&
-          activeStreamBaseOid !== knownHeadOid) ||
+          activeStreamHeadOid !== knownHeadOid) ||
+        (activeStreamHasBaseOid &&
+          !isBaseOidMatchingCurrentContext(activeStreamBaseOid)) ||
         draftRevision !== identity.draftRevision ||
         activeStreamAmend !== amend ||
         channel.isCancelled ||
@@ -4909,6 +6411,7 @@ export function createDraftStore(
     if (knownIndexVersion !== nextSnapshot.indexVersion) {
       onIndexVersionChanged(nextSnapshot.indexVersion);
     }
+    syncRepoMetadata(nextSnapshot);
     onHeadOidChanged(nextSnapshot.headOid);
 
     if (requiresRefreshReview) {
@@ -5108,6 +6611,66 @@ export function createDraftStore(
       };
     }
 
+    if (amend) {
+      if (params.expectedHeadOid !== undefined) {
+        const normalizedExpectedHead = normalizeOid(params.expectedHeadOid);
+        if (
+          (hasKnownHeadOid && normalizedExpectedHead !== knownHeadOid) ||
+          (!hasKnownHeadOid &&
+            amendBaseline !== null &&
+            normalizedExpectedHead !== amendBaseline.headOid)
+        ) {
+          onHeadOidChanged(normalizedExpectedHead);
+        }
+      }
+
+      const readiness = evaluateAmendReadiness();
+      if (!readiness.ready) {
+        const isDriftOrMismatch =
+          amendTargetConfirmationRequired ||
+          (amendBaseline !== null &&
+            (amendBaseline.repoId !== repoId ||
+              (hasKnownHeadOid &&
+                (knownHeadOid === null || amendBaseline.headOid !== knownHeadOid))));
+        const amendNotReadyErr: AppError = {
+          code: isDriftOrMismatch
+            ? 'StaleState'
+            : knownConflictCount > 0
+              ? 'RepoConflict'
+              : 'InvalidInput',
+          message:
+            readiness.reason ??
+            'Amend 基准尚未就绪或 HEAD 已发生变化，请先重新加载并确认 Amend 目标后再提交。',
+          retryable: amendBaselineLoading || isDriftOrMismatch,
+          details: {
+            reason: amendBaselineLoading
+              ? 'amend_baseline_loading'
+              : amendTargetConfirmationRequired
+                ? 'amend_target_confirmation_required'
+                : amendBaseline === null
+                  ? 'amend_baseline_missing'
+                  : 'amend_not_allowed',
+            headKind: knownHeadKind,
+            operationKind: knownOperationKind,
+            conflictCount: knownConflictCount,
+            driftedFromHeadOid: amendDriftedFromHeadOid,
+            knownHeadOid,
+            baselineHeadOid: amendBaseline?.headOid ?? null,
+          },
+        };
+        lastError = amendNotReadyErr;
+        lastErrorStderr = null;
+        persistCurrentSlot();
+        return {
+          ok: false,
+          stale: false,
+          snapshot: null,
+          error: amendNotReadyErr,
+          request: null,
+        };
+      }
+    }
+
     if (subject.trim().length === 0) {
       const emptySubjectErr: AppError = {
         code: 'InvalidInput',
@@ -5226,6 +6789,17 @@ export function createDraftStore(
       subject = '';
       body = '';
       amend = false;
+      preAmendDraft = null;
+      amendBaseline = null;
+      amendBaselineError = null;
+      amendBaselineLoading = false;
+      amendBaselineApplied = false;
+      amendDraftModifiedFields = { subject: false, body: false };
+      amendTargetConfirmationRequired = false;
+      amendDriftedFromHeadOid = null;
+      amendBaselineAttempted = false;
+      amendBaselineRequestSeq += 1;
+      amendRiskReverifySeq += 1;
       noVerify = false;
       lastError = null;
       lastErrorStderr = null;
@@ -5233,6 +6807,9 @@ export function createDraftStore(
       pendingLatestVersions = null;
       snapshotAppliedForReview = false;
       refreshedSnapshot = nextSnapshot;
+      knownHeadKind = nextSnapshot.headKind;
+      knownOperationKind = nextSnapshot.operationKind;
+      knownConflictCount = nextSnapshot.conflictCount;
       if (
         minRequiredStateVersion === null ||
         nextSnapshot.stateVersion > minRequiredStateVersion
@@ -5377,6 +6954,7 @@ export function createDraftStore(
               ) {
                 minRequiredIndexVersion = fetched.indexVersion;
               }
+              syncRepoMetadata(fetched);
               onHeadOidChanged(fetched.headOid);
               onIndexVersionChanged(fetched.indexVersion);
               refreshedSnapshot = fetched;
@@ -5517,6 +7095,9 @@ export function createDraftStore(
     persistCurrentSlot();
 
     repoSwitchGeneration += 1;
+    amendBaselineRequestSeq += 1;
+    amendRiskReverifySeq += 1;
+    amendBaselineLoading = false;
     clearPreviewState();
 
     submitting = false;
@@ -5551,9 +7132,18 @@ export function createDraftStore(
       slotUpdated = true;
     }
     if (nextHasHeadOid) {
+      // 切仓回切原仓时检测离开期间 HEAD 是否已经发生外部漂移（R1-P1-01）
+      const prevSlotHeadOid = knownHeadOid;
+      const headChangedWhileAway =
+        (hasKnownHeadOid && prevSlotHeadOid !== normalizedNextHeadOid) ||
+        (amendBaseline !== null && amendBaseline.headOid !== normalizedNextHeadOid);
       knownHeadOid = normalizedNextHeadOid;
       hasKnownHeadOid = true;
       slotUpdated = true;
+      if (headChangedWhileAway) {
+        handleAmendHeadDrift(prevSlotHeadOid, normalizedNextHeadOid);
+        return;
+      }
     }
     if (slotUpdated) {
       persistCurrentSlot();
@@ -5573,25 +7163,37 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
-  /** HEAD/base OID 漂移时立即中止旧 AI 流并作废旧预览，即使 indexVersion 未变也禁止采纳（P1-14） */
+  /** HEAD/base OID 漂移时立即中止旧 AI 流并作废旧预览，并在 Amend 模式下失效旧基准、保留用户编辑并要求显式确认新目标（P1-14 / R1-P1-01） */
   function onHeadOidChanged(newHeadOid: string | null): void {
     const normalizedNext = normalizeOid(newHeadOid);
     const prevKnown = knownHeadOid;
     const wasKnown = hasKnownHeadOid;
+    const headActuallyChanged =
+      (wasKnown && prevKnown !== normalizedNext) ||
+      (amendBaseline !== null && amendBaseline.headOid !== normalizedNext);
     knownHeadOid = normalizedNext;
     hasKnownHeadOid = true;
 
+    if (headActuallyChanged) {
+      handleAmendHeadDrift(prevKnown, normalizedNext);
+    }
+
     if (activeStream !== null) {
-      if (activeStreamHasBaseOid && activeStreamBaseOid !== normalizedNext) {
+      if (activeStreamHasHeadOid && activeStreamHeadOid !== normalizedNext) {
         invalidateExistingPreview('head_changed');
-      } else if (!activeStreamHasBaseOid && wasKnown && prevKnown !== normalizedNext) {
+      } else if (
+        activeStreamHasBaseOid &&
+        !isBaseOidMatchingCurrentContext(activeStreamBaseOid)
+      ) {
+        invalidateExistingPreview('head_changed');
+      } else if (!activeStreamHasBaseOid && headActuallyChanged) {
         invalidateExistingPreview('head_changed');
       }
     }
     persistCurrentSlot();
   }
 
-  /** 按外部 RepoSnapshot 同步仓库归属、indexVersion 与 HEAD OID（触发切仓、暂存变更或 HEAD 漂移取消保护） */
+  /** 按外部 RepoSnapshot 同步仓库归属、indexVersion、HEAD OID 与操作/冲突元数据（触发切仓、暂存变更或 HEAD 漂移取消保护） */
   function syncRepoSnapshot(nextSnapshot: RepoSnapshot | null): void {
     if (nextSnapshot === null) {
       resetForRepoSwitch(null);
@@ -5603,6 +7205,7 @@ export function createDraftStore(
         nextSnapshot.indexVersion,
         nextSnapshot.headOid,
       );
+      syncRepoMetadata(nextSnapshot);
       return;
     }
     if (knownIndexVersion === null) {
@@ -5611,6 +7214,7 @@ export function createDraftStore(
     } else if (knownIndexVersion !== nextSnapshot.indexVersion) {
       onIndexVersionChanged(nextSnapshot.indexVersion);
     }
+    syncRepoMetadata(nextSnapshot);
     onHeadOidChanged(nextSnapshot.headOid);
   }
 
@@ -5638,6 +7242,9 @@ export function createDraftStore(
       return;
     }
     disposed = true;
+    amendBaselineRequestSeq += 1;
+    amendRiskReverifySeq += 1;
+    amendBaselineLoading = false;
     for (const session of trackedSessions.values()) {
       clearSessionTerminalGraceTimer(session);
     }
@@ -5665,6 +7272,10 @@ export function createDraftStore(
     disposed = false;
     repoSwitchGeneration += 1;
     streamSessionGeneration += 1;
+    amendBaselineRequestSeq += 1;
+    amendRiskReverifySeq += 1;
+    amendBaselineLoading = false;
+    lastAmendBaselineLoaders.clear();
     for (const session of trackedSessions.values()) {
       clearSessionTerminalGraceTimer(session);
     }
@@ -5729,6 +7340,45 @@ export function createDraftStore(
     },
     get amend() {
       return amend;
+    },
+    get amendBaseline(): AmendBaselineState | null {
+      return amendBaseline;
+    },
+    get amendBaselineLoading() {
+      return amendBaselineLoading;
+    },
+    get amendBaselineError() {
+      return amendBaselineError;
+    },
+    get amendDraftModifiedFields(): Readonly<AmendDraftModifiedFields> {
+      return { ...amendDraftModifiedFields };
+    },
+    get amendTargetConfirmationRequired() {
+      return amendTargetConfirmationRequired;
+    },
+    get amendDriftedFromHeadOid() {
+      return amendDriftedFromHeadOid;
+    },
+    get isAmendBaselineReady() {
+      return isAmendBaselineReady;
+    },
+    get amendNotReadyReason() {
+      return amendNotReadyReason;
+    },
+    get canAmendMessageOnlyNow() {
+      return canAmendMessageOnlyNow;
+    },
+    get preAmendDraft(): Readonly<PreAmendDraftBackup> | null {
+      return preAmendDraft === null ? null : { ...preAmendDraft };
+    },
+    get canAmendCurrentRepo() {
+      return canAmendCurrentRepo;
+    },
+    get amendDisabledReason() {
+      return amendDisabledReason;
+    },
+    get effectiveAiBaseOid() {
+      return effectiveAiBaseOid;
     },
     get commitMode() {
       return commitMode;
@@ -5902,6 +7552,16 @@ export function createDraftStore(
     updateDraft,
     setNoVerify,
     setAmend,
+    toggleAmend,
+    loadAmendBaseline,
+    confirmAmendTarget,
+    isAmendBaselineReadyFor,
+    evaluateAmendAiReadiness,
+    syncRepoRefs,
+    reverifyAmendPushedRisk,
+    clearAmendBaselineError,
+    resolveAiBaseOid,
+    syncRepoMetadata,
     setWindowId,
     setConfirmedAiConfigBinding,
     issueAiStreamIdentity,
@@ -6056,13 +7716,21 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     if (snap === null) {
       return false;
     }
+    const store = resolveStore();
+    if (store.amend && !store.evaluateAmendAiReadiness(snap).allowed) {
+      return false;
+    }
     if (snap.allowedActions.hasStagedChanges) {
       return true;
     }
     return (
       resolveAllowAmendWithoutStaged() &&
-      resolveStore().amend &&
-      snap.headKind !== 'Unborn'
+      store.amend &&
+      snap.headKind !== 'Unborn' &&
+      snap.conflictCount === 0 &&
+      snap.operationKind === 'None' &&
+      store.evaluateAmendAiReadiness(snap).allowed &&
+      (store.amendBaseline === null || store.amendBaseline.canAmend)
     );
   }
 
@@ -6072,6 +7740,9 @@ export function createAiControlsController(source: AiControlsControllerSource) {
 
     if (store.submitting) {
       return '正在执行 Git 提交，请稍候';
+    }
+    if (store.amend && store.amendBaselineLoading) {
+      return '正在加载 Amend 基准信息，请稍候';
     }
     if (resolveIsBusy()) {
       return '仓库正在执行其他写操作，请稍候';
@@ -6087,6 +7758,15 @@ export function createAiControlsController(source: AiControlsControllerSource) {
       return custom && custom.trim().length > 0
         ? custom.trim()
         : '尚未配置 AI 接口或 API Key，请先在设置中完成配置';
+    }
+    if (store.amend) {
+      const amendAiReadiness = store.evaluateAmendAiReadiness(snap);
+      if (!amendAiReadiness.allowed) {
+        return (
+          amendAiReadiness.reason ??
+          'Amend 基准信息尚未就绪，请先重新加载并确认 Amend 目标后再使用 AI 生成'
+        );
+      }
     }
     if (snap !== undefined && snap !== null && !computeCanGenerateForMode()) {
       return '当前暂存区没有可生成的变更，请先暂存文件';
@@ -6195,6 +7875,9 @@ export function createAiControlsController(source: AiControlsControllerSource) {
 
     if (store.repoId !== nextRepoId) {
       store.resetForRepoSwitch(nextRepoId, nextIndexVersion ?? null, nextHeadOid);
+      if (snapshot !== null) {
+        store.syncRepoMetadata(snapshot);
+      }
     } else if (snapshot !== null) {
       if (
         nextIndexVersion !== undefined &&
@@ -6205,6 +7888,7 @@ export function createAiControlsController(source: AiControlsControllerSource) {
       } else if (nextIndexVersion !== undefined && lastSyncedIndexVersion === undefined) {
         store.syncRepoSnapshot(snapshot);
       }
+      store.syncRepoMetadata(snapshot);
       // P1-14：即使 indexVersion 未变，只要 HEAD OID 变化也立即中止旧流并作废旧预览
       if (lastSyncedHeadOid === undefined || normalizeOid(nextHeadOid) !== normalizeOid(lastSyncedHeadOid)) {
         store.onHeadOidChanged(nextHeadOid);
@@ -6239,7 +7923,7 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     const snap = resolveSnapshot();
     const targetRepoId = snap?.repoId ?? store.repoId ?? '';
     const targetIndexVersion = snap?.indexVersion ?? 1;
-    const targetBaseOid = snap?.headOid ?? null;
+    const targetBaseOid = store.resolveAiBaseOid(snap?.headOid ?? null);
     const targetWindowId = source.getWindowId?.();
     const activeBinding =
       source.getAiConfigBinding?.() ?? store.confirmedAiConfigBinding;

@@ -76,8 +76,14 @@
     focus?: FocusStore;
     /** 快捷键平台覆盖（默认按宿主自动检测） */
     platform?: KeyboardPlatform;
+    /** 是否在侧边栏顶部展示 Bookmarks 视图切换入口（默认 false 以 100% 兼容既有 10B.3 单测） */
+    showBookmarksEntry?: boolean;
+    /** Bookmarks 视图当前是否处于激活态 */
+    bookmarksSelected?: boolean;
     /** 单击或 Enter 选中可用侧边栏项回调 */
     onSelect?: (item: SidebarSelectionItem) => void;
+    /** 单击顶部 Bookmarks 入口回调 */
+    onSelectBookmarks?: () => void;
     /** 折叠或展开分区/文件夹/远端回调 */
     onToggleCollapse?: (nodeId: string, collapsed: boolean) => void;
   }
@@ -94,7 +100,10 @@
     deliveredWaves = undefined,
     focus = focusStore,
     platform = detectKeyboardPlatform(),
+    showBookmarksEntry = false,
+    bookmarksSelected = false,
     onSelect,
+    onSelectBookmarks,
     onToggleCollapse,
   }: SidebarProps = $props();
 
@@ -368,6 +377,40 @@
   aria-label="仓库导航侧边栏"
   onfocusin={handleSidebarFocusIn}
 >
+  {#if showBookmarksEntry}
+    <div class="sidebar-bookmarks-bar" data-testid="sidebar-bookmarks-bar">
+      <button
+        type="button"
+        class={[
+          'sidebar-bookmarks-btn',
+          bookmarksSelected && 'sidebar-bookmarks-btn-selected',
+        ]}
+        data-testid="sidebar-item-bookmarks"
+        aria-current={bookmarksSelected ? 'page' : undefined}
+        onclick={() => {
+          focus.setScope('sidebar', { isTextInputFocused: false });
+          onSelectBookmarks?.();
+        }}
+      >
+        <svg
+          class="node-icon"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4 2.5h8v11l-4-2.8-4 2.8z" />
+        </svg>
+        <span class="row-label">Bookmarks</span>
+      </button>
+    </div>
+  {/if}
+
   <div
     {@attach (node) => { treeElement = node; return () => { treeElement = null; }; }}
     class="sidebar-tree"
@@ -703,6 +746,48 @@
     overflow-y: auto;
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  .sidebar-bookmarks-bar {
+    padding: var(--space-2) var(--space-2) var(--space-1);
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .sidebar-bookmarks-btn {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    width: 100%;
+    padding: var(--space-1) var(--space-2);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-sm);
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sidebar-bookmarks-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .sidebar-bookmarks-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  .sidebar-bookmarks-btn-selected {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
+    font-weight: 600;
+  }
+
+  .sidebar-bookmarks-btn-selected:hover {
+    background: var(--bg-selected);
   }
 
   .sidebar-tree {

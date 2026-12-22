@@ -81,6 +81,8 @@ export interface ActionRuntimeContext {
   hasActiveOperation: boolean;
   hasUpstream: boolean;
   isBusy: boolean;
+  /** 是否处于已就绪且允许仅修改提交说明的 Amend 模式（统一放行 repo.commit 与 composer.ai_generate，消除 App 与 Toolbar 启用矛盾） */
+  allowMessageOnlyAmend?: boolean;
 }
 
 /** 动作派发未执行原因 */
@@ -1020,6 +1022,28 @@ export const PRODUCTION_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   ...WINDOW_LIFECYCLE_ACTION_IDS,
 ] as const;
 
+/** 11B 阶段主壳额外接通的视图、Amend 与生产同步动作 ID 清单（与 Rust lib.rs 原生菜单白名单精确一致） */
+export const M11B_SHELL_ACTION_IDS = [
+  'view.history',
+  'window.bookmarks',
+  'repo.amend_toggle',
+  'remote.fetch',
+  'remote.pull',
+  'remote.push',
+] as const;
+
+/** 11B 主壳额外放行的动作 ID 白名单（保持 PRODUCTION_EXTRA_DELIVERED_ACTION_IDS 对 10E/a14 契约单测向后兼容） */
+export const M11B_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
+  ...PRODUCTION_EXTRA_DELIVERED_ACTION_IDS,
+  ...M11B_SHELL_ACTION_IDS,
+]);
+
+/** 11B 生产主壳与原生菜单统一同步、监听并分发的完整动作 ID 清单 */
+export const M11B_NATIVE_MENU_ACTION_IDS: readonly string[] = [
+  ...PRODUCTION_NATIVE_MENU_ACTION_IDS,
+  ...M11B_SHELL_ACTION_IDS,
+] as const;
+
 /** 动作触发入口来源（用于统一 keyboard 与 native_menu 焦点保护规则） */
 export type ActionTriggerSource =
   | 'keyboard'
@@ -1059,6 +1083,32 @@ export interface BuildNativeMenuSyncItemsOptions {
   canSkipOperation?: boolean;
   canAbortOperation?: boolean;
   canAiGenerate?: boolean;
+  canAmendToggle?: boolean;
+  canFetch?: boolean;
+  canPull?: boolean;
+  canPush?: boolean;
+}
+
+/**
+ * 统一裁决动作的 `requiresStagedChanges` 前提是否满足：
+ * - 普通动作严格要求 `ctx.hasStagedChanges === true`；
+ * - 仅修改说明的 Amend 模式（`ctx.allowMessageOnlyAmend === true`）统一放行 `repo.commit` 与 `composer.ai_generate`，
+ *   供原生菜单同步（`buildNativeMenuSyncItems`）与工具栏/菜单执行（`Toolbar.svelte`）共用，彻底消除启用判断矛盾。
+ */
+export function isActionStagedChangesSatisfied(
+  action: ActionDefinition,
+  ctx: ActionRuntimeContext,
+): boolean {
+  if (!action.enabledWhen.requiresStagedChanges) {
+    return true;
+  }
+  if (ctx.hasStagedChanges) {
+    return true;
+  }
+  return (
+    ctx.allowMessageOnlyAmend === true &&
+    (action.id === 'repo.commit' || action.id === 'composer.ai_generate')
+  );
 }
 
 /**
@@ -1126,7 +1176,7 @@ export function buildNativeMenuSyncItems(
         enabled = false;
       } else if (rule.requiresNonEmptySelection && !ctx.hasSelection) {
         enabled = false;
-      } else if (rule.requiresStagedChanges && !ctx.hasStagedChanges) {
+      } else if (!isActionStagedChangesSatisfied(action, ctx)) {
         enabled = false;
       } else if (rule.requiresUnstagedChanges && !ctx.hasUnstagedChanges) {
         enabled = false;
@@ -1176,6 +1226,26 @@ export function buildNativeMenuSyncItems(
           break;
         case 'composer.ai_generate':
           if (options.canAiGenerate === false) {
+            enabled = false;
+          }
+          break;
+        case 'repo.amend_toggle':
+          if (options.canAmendToggle === false) {
+            enabled = false;
+          }
+          break;
+        case 'remote.fetch':
+          if (options.canFetch === false) {
+            enabled = false;
+          }
+          break;
+        case 'remote.pull':
+          if (options.canPull === false) {
+            enabled = false;
+          }
+          break;
+        case 'remote.push':
+          if (options.canPush === false) {
             enabled = false;
           }
           break;

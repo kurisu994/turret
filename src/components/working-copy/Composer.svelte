@@ -1,33 +1,32 @@
-<script lang="ts">
-  // Working Copy 提交编写面板：按仓库严格隔离草稿、Subject/Body 50/72 软提示、--no-verify 范围说明、AI 独立流式预览区、换绑销毁清理与脱敏诊断面板
-  import { untrack } from 'svelte';
+<script module lang="ts">
+  // 导出 Composer 组件属性类型与 Amend 基准辅助，供父级应用壳与单元测试直接消费
   import type { CommandError, RepoSnapshot } from '$lib/ipc';
-  import {
-    BODY_LINE_SOFT_LIMIT,
-    NO_VERIFY_SCOPE_NOTE,
-    SUBJECT_SOFT_LIMIT,
-    draftStore,
-    getCommitErrorGuidance,
-    sanitizeAiError,
-    sanitizeAiErrorMessage,
-    type CommitExecutor,
-    type DraftCommitSettledContext,
-    type DraftCommitStartContext,
-    type DraftStore,
-    type SnapshotRefresher,
+  import type { RefTreeSnapshot } from '$lib/ipc_m11';
+  import type {
+    AmendBaselineLoader,
+    AmendToggleResult,
+    CommitExecutor,
+    DraftCommitSettledContext,
+    DraftCommitStartContext,
+    DraftStore,
+    SnapshotRefresher,
   } from '$stores/draft.svelte';
 
-  interface ComposerProps {
+  export interface ComposerProps {
     /** 可注入独立 DraftStore 实例，缺省使用全局单例 */
     store?: DraftStore;
     /** 当前仓库快照，用于提供 repoId/版本/HEAD 与提交门控 */
     snapshot?: RepoSnapshot | null;
+    /** 可选当前仓库引用树快照，用于在 HEAD OID 不变时重新核实 Amend 已推送风险（R1-P2-05） */
+    refs?: RefTreeSnapshot | null;
     /** 外部全局忙碌态（如其他写操作在途） */
     isBusy?: boolean;
     /** 自定义提交执行器，默认调用后端 repo_commit */
     commitExecutor?: CommitExecutor;
     /** 自定义快照刷新器，Hook 拒绝或 StaleState 后主动拉取最新快照 */
     refreshSnapshot?: SnapshotRefresher;
+    /** 可选自定义 Amend 基准加载器（缺省在 Tauri 或 IPC 适配器环境下直连 repo_get_amend_baseline） */
+    amendBaselineLoader?: AmendBaselineLoader;
     /** 可选预分配提交 operationId（配合 Activity 关联真实取消链路） */
     commitOperationId?: string;
     /** 提交启动前同步回调（透传 repoId 与真实 operationId，供 Activity 绑定取消令牌） */
@@ -40,22 +39,43 @@
     onCommitError?: (error: CommandError) => void;
     /** 失败后自动或手动刷新快照成功回调，通知上层更新仓库快照 */
     onSnapshotRefreshed?: (snapshot: RepoSnapshot) => void;
+    /** Amend 模式切换结果回调（便于上层同步原生菜单勾选态或触发联动） */
+    onAmendChange?: (result: AmendToggleResult) => void;
     /** 初始详细输出面板展开状态（缺省在存在日志或 stderr 时默认展开） */
     defaultDetailsExpanded?: boolean;
   }
+</script>
+
+<script lang="ts">
+  // Working Copy 提交编写面板：按仓库严格隔离草稿、Subject/Body 50/72 软提示、Amend 基准与已推送提示、--no-verify 范围说明、AI 独立流式预览区、换绑销毁清理与脱敏诊断面板
+  import { untrack } from 'svelte';
+  import {
+    BODY_LINE_SOFT_LIMIT,
+    NO_VERIFY_SCOPE_NOTE,
+    SUBJECT_SOFT_LIMIT,
+    draftStore,
+    getAmendUnavailableReason,
+    getCommitErrorGuidance,
+    sanitizeAiError,
+    sanitizeAiErrorMessage,
+    type AmendBaselineState,
+  } from '$stores/draft.svelte';
 
   let {
     store,
     snapshot,
+    refs,
     isBusy = false,
     commitExecutor,
     refreshSnapshot,
+    amendBaselineLoader,
     commitOperationId,
     onCommitStart,
     onCommitSettled,
     onCommitSuccess,
     onCommitError,
     onSnapshotRefreshed,
+    onAmendChange,
     defaultDetailsExpanded,
   }: ComposerProps = $props();
 
@@ -110,6 +130,9 @@
           nextIndexVersion ?? null,
           nextSnapshot === null ? undefined : nextHeadOid,
         );
+        if (nextSnapshot !== null) {
+          currentStore.syncRepoMetadata(nextSnapshot);
+        }
         userDetailsExpanded = null;
         submitAttemptSeq += 1;
       } else if (nextSnapshot !== null) {
@@ -123,6 +146,7 @@
         ) {
           currentStore.onIndexVersionChanged(nextIndexVersion);
         }
+        currentStore.syncRepoMetadata(nextSnapshot);
         if (lastSyncedHeadOid === undefined || nextHeadOid !== lastSyncedHeadOid) {
           currentStore.onHeadOidChanged(nextHeadOid);
         }
@@ -134,6 +158,23 @@
       lastSyncedStateVersion = nextStateVersion;
       lastSyncedIndexVersion = nextIndexVersion;
       lastSyncedHeadOid = nextSnapshot === null ? undefined : nextHeadOid;
+    });
+  });
+
+  // R1-P2-05：当外部传入最新引用树快照时，同步至 DraftStore 重新核实 HEAD 不变场景下的 Amend 已推送风险（内部自带指纹去重）
+  $effect(() => {
+    const currentStore = activeStore;
+    const nextRefs = refs;
+    const loader = amendBaselineLoader;
+    if (nextRefs === undefined || nextRefs === null) {
+      return;
+    }
+    untrack(() => {
+      if (currentStore.repoId === nextRefs.repoId) {
+        void currentStore.syncRepoRefs(nextRefs, {
+          baselineLoader: loader,
+        });
+      }
     });
   });
 
@@ -171,6 +212,55 @@
   const displayNoVerify = $derived<boolean>(
     isRepoBindingMismatch ? false : activeStore.noVerify,
   );
+  const displayAmend = $derived<boolean>(
+    isRepoBindingMismatch ? false : activeStore.amend,
+  );
+  const displayAmendLoading = $derived<boolean>(
+    isRepoBindingMismatch ? false : activeStore.amendBaselineLoading,
+  );
+  const displayAmendBaseline = $derived<AmendBaselineState | null>(
+    isRepoBindingMismatch ? null : activeStore.amendBaseline,
+  );
+  const displayAmendTargetConfirmationRequired = $derived<boolean>(
+    isRepoBindingMismatch ? false : activeStore.amendTargetConfirmationRequired,
+  );
+  const displayAmendDriftedFromHeadOid = $derived<string | null>(
+    isRepoBindingMismatch ? null : activeStore.amendDriftedFromHeadOid,
+  );
+  const currentEffectiveHeadOid = $derived<string | null>(
+    effectiveSnapshot !== undefined
+      ? (effectiveSnapshot?.headOid ?? null)
+      : activeStore.knownHeadOid,
+  );
+  const isAmendBaselineMatchedForHead = $derived<boolean>(
+    !isRepoBindingMismatch &&
+      displayAmend &&
+      !displayAmendLoading &&
+      displayAmendBaseline !== null &&
+      displayAmendBaseline.repoId === activeStore.repoId &&
+      displayAmendBaseline.hasHead &&
+      displayAmendBaseline.canAmend &&
+      (currentEffectiveHeadOid === null ||
+        displayAmendBaseline.headOid === currentEffectiveHeadOid.trim().toLowerCase()),
+  );
+  const isAmendReady = $derived<boolean>(
+    !isRepoBindingMismatch &&
+      displayAmend &&
+      (effectiveSnapshot !== undefined
+        ? activeStore.isAmendBaselineReadyFor(effectiveSnapshot)
+        : activeStore.isAmendBaselineReady),
+  );
+  const amendNotReadyReason = $derived<string | null>(
+    isRepoBindingMismatch || !displayAmend
+      ? null
+      : (activeStore.amendNotReadyReason ??
+          (!isAmendReady
+            ? 'Amend 基准信息尚未就绪或与当前 HEAD 不匹配，请先重新加载并确认 Amend 目标后再提交'
+            : null)),
+  );
+  const sanitizedAmendError = $derived<CommandError | null>(
+    isRepoBindingMismatch ? null : sanitizeAiError(activeStore.amendBaselineError),
+  );
   const displaySubjectLength = $derived<number>(
     isRepoBindingMismatch ? 0 : activeStore.subjectLength,
   );
@@ -188,6 +278,67 @@
     isBusy || activeStore.submitting || activeStore.refreshInFlight,
   );
   const hasSubject = $derived<boolean>(displaySubject.trim().length > 0);
+  const hasStagedChanges = $derived<boolean>(
+    effectiveSnapshot === undefined
+      ? true
+      : (effectiveSnapshot?.allowedActions.hasStagedChanges ?? false),
+  );
+
+  const amendDisabledReason = $derived.by<string | null>(() => {
+    if (isRepoBindingMismatch) {
+      return '正在同步当前仓库草稿绑定，请稍候';
+    }
+    if (effectiveSnapshot === null) {
+      return '请先打开本地仓库后再启用 Amend';
+    }
+    if (effectiveSnapshot !== undefined) {
+      return getAmendUnavailableReason({
+        hasRepo: true,
+        headKind: effectiveSnapshot.headKind,
+        operationKind: effectiveSnapshot.operationKind,
+        conflictCount: effectiveSnapshot.conflictCount,
+        baseline: displayAmendBaseline,
+      });
+    }
+    return activeStore.amendDisabledReason;
+  });
+
+  // 放在 amendDisabledReason 声明之后，避免 SSR 同步求值时触发暂时性死区（TDZ）
+  const showAmendTargetConfirmationBanner = $derived<boolean>(
+    !isRepoBindingMismatch &&
+      displayAmend &&
+      amendDisabledReason === null &&
+      (displayAmendTargetConfirmationRequired || (!displayAmendLoading && !isAmendReady)),
+  );
+
+  // 已勾选 Amend 时即使外部刚出现冲突/操作也允许取消勾选以无损恢复原稿
+  const amendCheckboxDisabled = $derived<boolean>(
+    effectiveBusy ||
+      isRepoBindingMismatch ||
+      (!displayAmend && amendDisabledReason !== null),
+  );
+
+  const isMessageOnlyAmend = $derived<boolean>(
+    !isRepoBindingMismatch &&
+      displayAmend &&
+      effectiveSnapshot !== undefined &&
+      effectiveSnapshot !== null &&
+      !hasStagedChanges &&
+      amendDisabledReason === null &&
+      isAmendReady &&
+      displayAmendBaseline !== null &&
+      displayAmendBaseline.allowMessageOnlyAmend,
+  );
+
+  const commitButtonLabel = $derived.by<string>(() => {
+    if (activeStore.submitting) {
+      return '提交中...';
+    }
+    if (displayAmend) {
+      return isMessageOnlyAmend ? 'Amend（仅改说明）' : 'Amend Commit';
+    }
+    return 'Commit';
+  });
 
   const isSnapshotBehindRequired = $derived.by<boolean>(() => {
     if (effectiveSnapshot === undefined || effectiveSnapshot === null) {
@@ -207,6 +358,9 @@
     }
     if (activeStore.refreshInFlight) {
       return '正在刷新最新仓库快照，请稍候';
+    }
+    if (displayAmendLoading) {
+      return '正在加载 Amend 基准信息，请稍候';
     }
     if (isBusy) {
       return '仓库正在执行其他操作，请稍候';
@@ -229,11 +383,35 @@
       if (effectiveSnapshot.conflictCount > 0) {
         return '工作区存在未解决冲突，请先解决冲突并暂存';
       }
-      if (!activeStore.amend && !effectiveSnapshot.allowedActions.canCommit) {
+      if (!displayAmend && !effectiveSnapshot.allowedActions.canCommit) {
         return '当前暂存区没有可提交的变更';
       }
-      if (activeStore.amend && effectiveSnapshot.headKind === 'Unborn') {
-        return '空仓库尚无历史提交，无法执行 Amend';
+      if (displayAmend) {
+        if (amendDisabledReason !== null) {
+          return amendDisabledReason;
+        }
+        if (!isAmendReady) {
+          return (
+            amendNotReadyReason ??
+            'Amend 基准尚未就绪或 HEAD 已发生变化，请先重新加载并确认 Amend 目标后再提交'
+          );
+        }
+        if (
+          !hasStagedChanges &&
+          (displayAmendBaseline === null || !displayAmendBaseline.allowMessageOnlyAmend)
+        ) {
+          return '当前仓库状态不允许仅修改提交说明的 Amend';
+        }
+      }
+    } else if (displayAmend) {
+      if (amendDisabledReason !== null) {
+        return amendDisabledReason;
+      }
+      if (!isAmendReady) {
+        return (
+          amendNotReadyReason ??
+          'Amend 基准尚未就绪或 HEAD 已发生变化，请先重新加载并确认 Amend 目标后再提交'
+        );
       }
     }
     if (!hasSubject) {
@@ -391,6 +569,9 @@
         repoId: targetRepoId,
         stateVersion: targetStateVersion,
         indexVersion: targetIndexVersion,
+        ...(effectiveSnapshot !== undefined
+          ? { expectedHeadOid: effectiveSnapshot?.headOid ?? null }
+          : {}),
         ...(commitOperationId && commitOperationId.trim().length > 0
           ? { operationId: commitOperationId.trim() }
           : {}),
@@ -458,6 +639,50 @@
     }
   }
 
+  async function handleAmendToggle(
+    nextChecked: boolean,
+    inputEl?: HTMLInputElement | null,
+  ): Promise<void> {
+    if (isRepoBindingMismatch || effectiveBusy) {
+      if (inputEl) {
+        inputEl.checked = displayAmend;
+      }
+      return;
+    }
+    const capturedStore = activeStore;
+    const capturedRepoId = capturedStore.repoId;
+    const capturedRepoGen = capturedStore.repoGeneration;
+    const result = await capturedStore.setAmend(nextChecked, {
+      baselineLoader: amendBaselineLoader,
+    });
+    if (
+      result.stale ||
+      activeStore !== capturedStore ||
+      capturedStore.repoId !== capturedRepoId ||
+      capturedStore.repoGeneration !== capturedRepoGen
+    ) {
+      return;
+    }
+    if (inputEl && inputEl.checked !== capturedStore.amend) {
+      inputEl.checked = capturedStore.amend;
+    }
+    onAmendChange?.(result);
+  }
+
+  async function handleReloadAmendBaseline(): Promise<void> {
+    if (isRepoBindingMismatch || effectiveBusy || displayAmendLoading) {
+      return;
+    }
+    await activeStore.loadAmendBaseline(amendBaselineLoader);
+  }
+
+  function handleConfirmAmendTarget(applyBaselineMessage: boolean): void {
+    if (isRepoBindingMismatch || effectiveBusy || displayAmendLoading) {
+      return;
+    }
+    activeStore.confirmAmendTarget({ applyBaselineMessage });
+  }
+
   function handleFormSubmit(event: SubmitEvent): void {
     event.preventDefault();
     void handleSubmit();
@@ -481,6 +706,12 @@
   data-testid="composer-root"
   data-repo-id={activeStore.repoId ?? ''}
   data-submitting={activeStore.submitting ? 'true' : 'false'}
+  data-amend={displayAmend ? 'true' : 'false'}
+  data-amend-loading={displayAmendLoading ? 'true' : 'false'}
+  data-amend-ready={displayAmend && isAmendReady ? 'true' : 'false'}
+  data-amend-confirmation-required={displayAmend && displayAmendTargetConfirmationRequired ? 'true' : 'false'}
+  data-amend-pushed={displayAmend && displayAmendBaseline?.isPushedToUpstream ? 'true' : 'false'}
+  data-message-only-amend={isMessageOnlyAmend ? 'true' : 'false'}
   data-stream-phase={activeStore.streamPhase}
   data-requires-refresh-review={activeStore.requiresRefreshReview ? 'true' : 'false'}
   aria-label="提交信息编写面板"
@@ -551,26 +782,196 @@
       </div>
     </div>
 
+    <!-- Amend 目标漂移/基准未就绪确认横幅（R1-P1-01：保留用户已编辑内容，未显式确认新 HEAD 前阻断提交与 AI 生成） -->
+    {#if showAmendTargetConfirmationBanner}
+      <div
+        class="amend-banner amend-banner-warning"
+        role="alert"
+        data-testid="composer-amend-drift-banner"
+        data-drifted-from={displayAmendDriftedFromHeadOid ?? ''}
+        data-current-head={currentEffectiveHeadOid ?? ''}
+        data-baseline-matched={isAmendBaselineMatchedForHead ? 'true' : 'false'}
+      >
+        <strong class="amend-banner-title">
+          {displayAmendTargetConfirmationRequired
+            ? '仓库 HEAD 已变更，请先确认 Amend 目标'
+            : 'Amend 基准尚未就绪'}
+        </strong>
+        <p class="amend-banner-text">
+          {#if displayAmendTargetConfirmationRequired}
+            当前仓库 HEAD 已从
+            {displayAmendDriftedFromHeadOid ? displayAmendDriftedFromHeadOid.slice(0, 7) : '旧提交'}
+            变更为
+            {currentEffectiveHeadOid ? currentEffectiveHeadOid.slice(0, 7) : '新提交'}
+            {#if isAmendBaselineMatchedForHead && displayAmendBaseline}
+              （新 HEAD 标题：{displayAmendBaseline.headSubject}）
+            {/if}
+            。您的当前编辑内容已完整保留，确认目标或取消 Amend 前已暂停提交与 AI 生成。
+          {:else}
+            {amendNotReadyReason ?? '当前 Amend 基准尚未加载完成或与 HEAD 不匹配，请重新加载基准后再执行 Amend。'}
+          {/if}
+        </p>
+        <div class="amend-drift-actions">
+          {#if !isAmendBaselineMatchedForHead}
+            <button
+              type="button"
+              class="composer-btn composer-btn-compact composer-btn-primary"
+              data-testid="composer-amend-reload-baseline-btn"
+              disabled={effectiveBusy || displayAmendLoading}
+              onclick={() => void handleReloadAmendBaseline()}
+            >
+              {displayAmendLoading ? '正在加载新 HEAD 基准...' : '重新加载新 HEAD 基准'}
+            </button>
+          {:else if displayAmendTargetConfirmationRequired}
+            <button
+              type="button"
+              class="composer-btn composer-btn-compact composer-btn-primary"
+              data-testid="composer-amend-confirm-keep-draft-btn"
+              disabled={effectiveBusy || displayAmendLoading}
+              onclick={() => handleConfirmAmendTarget(false)}
+            >
+              保留当前编辑并确认 Amend 新 HEAD
+            </button>
+            <button
+              type="button"
+              class="composer-btn composer-btn-compact"
+              data-testid="composer-amend-confirm-use-new-message-btn"
+              disabled={effectiveBusy || displayAmendLoading}
+              onclick={() => handleConfirmAmendTarget(true)}
+            >
+              改用新 HEAD 提交说明并确认
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="composer-btn composer-btn-compact"
+            data-testid="composer-amend-cancel-from-drift-btn"
+            disabled={effectiveBusy}
+            onclick={() => void handleAmendToggle(false)}
+          >
+            取消 Amend（恢复原稿）
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Amend 基准风险、结构与仅改说明提示区 -->
+    {#if displayAmend && displayAmendBaseline?.isPushedToUpstream && displayAmendBaseline.warningMessage}
+      <div
+        class="amend-banner amend-banner-warning"
+        role="status"
+        data-testid="composer-amend-pushed-warning"
+        data-upstream-ref={displayAmendBaseline.upstreamRef ?? ''}
+      >
+        <strong class="amend-banner-title">已推送至上游提示（仅提示，不阻断）</strong>
+        <p class="amend-banner-text">{displayAmendBaseline.warningMessage}</p>
+      </div>
+    {/if}
+
+    {#if displayAmend && displayAmendBaseline?.commitStructureNote}
+      <div
+        class="amend-banner amend-banner-info"
+        role="status"
+        data-testid="composer-amend-structure-note"
+        data-commit-structure={displayAmendBaseline.isRootCommit ? 'root' : 'merge'}
+        data-parent-count={displayAmendBaseline.parentCount}
+      >
+        <strong class="amend-banner-title">
+          {displayAmendBaseline.isRootCommit ? '根提交 Amend 基准' : '多父合并提交 Amend 基准'}
+        </strong>
+        <p class="amend-banner-text">{displayAmendBaseline.commitStructureNote}</p>
+      </div>
+    {/if}
+
+    {#if isMessageOnlyAmend}
+      <p
+        class="amend-banner amend-banner-info amend-banner-text"
+        role="status"
+        data-testid="composer-amend-message-only-note"
+      >
+        当前无新增暂存变更，将以“仅修改提交说明（Message-only Amend）”方式更新上次提交，文件树内容保持不变。
+      </p>
+    {/if}
+
+    {#if sanitizedAmendError !== null}
+      <div
+        class="amend-banner amend-banner-error"
+        role="alert"
+        data-testid="composer-amend-error"
+        data-error-code={sanitizedAmendError.code}
+      >
+        <div class="amend-error-row">
+          <span>
+            <strong>Amend 基准加载失败（[{sanitizedAmendError.code}]）</strong>
+            {sanitizedAmendError.message}（原草稿已完整保留）
+          </span>
+          <button
+            type="button"
+            class="composer-btn composer-btn-compact"
+            data-testid="composer-amend-error-dismiss"
+            onclick={() => activeStore.clearAmendBaselineError()}
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+    {/if}
+
     <!-- 提交选项与提交主按钮 -->
     <div class="composer-footer">
-      <div class="no-verify-block">
-        <label class="checkbox-label">
-          <input
-            type="checkbox"
-            class="checkbox-input"
-            data-testid="composer-no-verify-checkbox"
-            checked={displayNoVerify}
-            disabled={effectiveBusy || isRepoBindingMismatch}
-            onchange={(event) => activeStore.setNoVerify(event.currentTarget.checked)}
-          />
-          <span class="checkbox-title">跳过钩子 (--no-verify / Skip Hooks)</span>
-        </label>
-        <p
-          class={['no-verify-note', displayNoVerify && 'no-verify-note-active']}
-          data-testid="composer-no-verify-note"
-        >
-          {NO_VERIFY_SCOPE_NOTE}
-        </p>
+      <div class="composer-options">
+        <div class="amend-block">
+          <div class="amend-toggle-row">
+            <label class="checkbox-label" title={amendDisabledReason ?? '修正最近一次提交（可逆恢复原稿）'}>
+              <input
+                type="checkbox"
+                class="checkbox-input"
+                data-testid="composer-amend-checkbox"
+                checked={displayAmend}
+                disabled={amendCheckboxDisabled}
+                aria-disabled={amendCheckboxDisabled ? 'true' : undefined}
+                aria-busy={displayAmendLoading ? 'true' : undefined}
+                onchange={(event) =>
+                  void handleAmendToggle(event.currentTarget.checked, event.currentTarget)}
+              />
+              <span class="checkbox-title">修正上次提交 (Amend)</span>
+            </label>
+            {#if displayAmendLoading}
+              <span
+                class="status-pill status-pill-info"
+                role="status"
+                data-testid="composer-amend-loading"
+              >
+                正在加载上次提交...
+              </span>
+            {/if}
+          </div>
+          {#if amendDisabledReason !== null && !displayAmend}
+            <p class="amend-disabled-note" data-testid="composer-amend-disabled-reason">
+              {amendDisabledReason}
+            </p>
+          {/if}
+        </div>
+
+        <div class="no-verify-block">
+          <label class="checkbox-label">
+            <input
+              type="checkbox"
+              class="checkbox-input"
+              data-testid="composer-no-verify-checkbox"
+              checked={displayNoVerify}
+              disabled={effectiveBusy || isRepoBindingMismatch}
+              onchange={(event) => activeStore.setNoVerify(event.currentTarget.checked)}
+            />
+            <span class="checkbox-title">跳过钩子 (--no-verify / Skip Hooks)</span>
+          </label>
+          <p
+            class={['no-verify-note', displayNoVerify && 'no-verify-note-active']}
+            data-testid="composer-no-verify-note"
+          >
+            {NO_VERIFY_SCOPE_NOTE}
+          </p>
+        </div>
       </div>
 
       <div class="submit-actions">
@@ -581,13 +982,12 @@
           disabled={!canSubmit}
           aria-disabled={!canSubmit ? 'true' : undefined}
           aria-busy={activeStore.submitting ? 'true' : undefined}
-          title={submitDisabledReason ?? '执行 Git 提交 (Cmd/Ctrl + Enter)'}
+          title={submitDisabledReason ??
+            (displayAmend
+              ? '执行 Amend 提交 (Cmd/Ctrl + Enter)'
+              : '执行 Git 提交 (Cmd/Ctrl + Enter)')}
         >
-          {#if activeStore.submitting}
-            提交中...
-          {:else}
-            Commit
-          {/if}
+          {commitButtonLabel}
         </button>
       </div>
     </div>
@@ -952,12 +1352,87 @@
     gap: var(--space-2);
   }
 
-  .no-verify-block {
+  .composer-options {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .amend-block,
+  .no-verify-block {
+    display: flex;
+    flex-direction: column;
     gap: var(--space-half);
+  }
+
+  .amend-toggle-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .amend-disabled-note {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+  }
+
+  .amend-banner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-half);
+    padding: var(--space-2);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    font-size: var(--font-size-xs);
+  }
+
+  .amend-banner-warning {
+    border-color: var(--status-warning-text);
+    background: var(--status-warning-bg);
+    color: var(--status-warning-text);
+  }
+
+  .amend-banner-info {
+    border-color: var(--accent-primary);
+    background: var(--bg-selected);
+    color: var(--text-primary);
+  }
+
+  .amend-banner-error {
+    border-color: var(--status-error-text);
+    background: var(--status-error-bg);
+    color: var(--status-error-text);
+  }
+
+  .amend-banner-title {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+  }
+
+  .amend-banner-text {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    word-break: break-word;
+  }
+
+  .amend-error-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .amend-drift-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1);
+    margin-top: var(--space-half);
   }
 
   .checkbox-label {

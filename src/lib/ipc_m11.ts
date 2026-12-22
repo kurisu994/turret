@@ -734,6 +734,10 @@ export interface SyncOperationResponse {
   rejectedNonFastForward: boolean;
   hasConflicts: boolean;
   diagnosticOutput: string;
+  /** 写入已成功但写后快照/引用刷新失败时的标记（后端为 false 时序列化省略） */
+  refreshFailed?: boolean;
+  /** 写入成功后的刷新失败原因摘要（后端为 None 时序列化省略） */
+  refreshError?: string | null;
 }
 
 // ============================================================================
@@ -1890,7 +1894,67 @@ export function validateFetchRequest(
   return { ok: errors.length === 0, errors };
 }
 
-/** 校验远程 Pull 请求参数 */
+/**
+ * 校验同步请求中的单一来源/目标本地分支短名（与 Rust `ipc_m11.rs` 规则严格同源）：
+ * - 拒绝 `:` refspec 映射、完整 `refs/` 前缀及 Git 非法分支名字符/结构；
+ * - Pull 路径额外观测 `forbidLeadingPlus: true`，禁止 `+` 强推前缀；
+ * - Push 路径允许合法本地分支短名（如 `+main`），由后端构造显式 `refs/heads/<src>:refs/heads/<dst>` 映射。
+ */
+function validateOptionalSyncBranchShortName(
+  value: unknown,
+  fieldName: string,
+  options: { forbidLeadingPlus: boolean },
+  errors: string[],
+): void {
+  if (value === null) {
+    return;
+  }
+  validateRequiredGitArgField(value, fieldName, errors);
+  if (typeof value !== 'string') {
+    return;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return;
+  }
+  if (trimmed.includes(':')) {
+    errors.push(`${fieldName} 不得包含 ':'（禁止携带 src:dst refspec 写入语义）。`);
+  }
+  if (options.forbidLeadingPlus && trimmed.startsWith('+')) {
+    errors.push(`${fieldName} 不得以 '+' 开头（Pull 禁止强制更新前缀）。`);
+  }
+  if (trimmed.startsWith('refs/')) {
+    errors.push(`${fieldName} 必须为分支短名，不得以 'refs/' 开头。`);
+  }
+  if (trimmed === 'HEAD' || trimmed === '@') {
+    errors.push(`${fieldName} 不得为保留名 "${trimmed}"。`);
+  }
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('@{') ||
+    trimmed.includes('//') ||
+    /[~^?*[\\]/.test(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.endsWith('/') ||
+    trimmed.endsWith('.')
+  ) {
+    errors.push(`${fieldName} 包含非法的 Git 分支名字符或格式。`);
+    return;
+  }
+  const segments = trimmed.split('/');
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment.startsWith('.') ||
+      segment.endsWith('.lock')
+    ) {
+      errors.push(`${fieldName} 的分支路径段 "${segment}" 不符合 Git 引用命名规范。`);
+      break;
+    }
+  }
+}
+
+/** 校验远程 Pull 请求参数（收紧 branchName，仅允许合法单一来源分支短名，拒绝 ':'、'+' 与非法分支名） */
 export function validatePullRequest(request: PullRequest): M11ValidationResult {
   const errors: string[] = [];
   if (!isPlainObject(request)) {
@@ -1899,7 +1963,12 @@ export function validatePullRequest(request: PullRequest): M11ValidationResult {
 
   validateRequiredNonEmptyField(request.repoId, 'repoId', errors);
   validateOptionalGitArgField(request.remoteName, 'remoteName', errors);
-  validateOptionalGitArgField(request.branchName, 'branchName', errors);
+  validateOptionalSyncBranchShortName(
+    request.branchName,
+    'branchName',
+    { forbidLeadingPlus: true },
+    errors,
+  );
   if (!isPullStrategy(request.strategy)) {
     errors.push(`strategy 必须为 ${PULL_STRATEGIES.join(' / ')} 之一。`);
   }
@@ -1917,7 +1986,8 @@ export function validatePullRequest(request: PullRequest): M11ValidationResult {
 }
 
 /**
- * 校验远程 Push 请求参数（P1-08 & P1-09）：
+ * 校验远程 Push 请求参数（P1-08 & P1-09 & R1-P0-01）：
+ * - 拒绝 `:` refspec、`refs/` 前缀及非法分支名字符，允许合法本地分支短名（如 `+main`）；
  * - 严格拒绝 `publish === true && authMode === 'nonInteractive'`（发布推送必须采用前台交互认证）；
  * - 校验 `expectedStateVersion` 位于 `MIN_EXPECTED_STATE_VERSION..=MAX_JS_SAFE_INT`。
  */
@@ -1929,7 +1999,12 @@ export function validatePushRequest(request: PushRequest): M11ValidationResult {
 
   validateRequiredNonEmptyField(request.repoId, 'repoId', errors);
   validateOptionalGitArgField(request.remoteName, 'remoteName', errors);
-  validateOptionalGitArgField(request.branchName, 'branchName', errors);
+  validateOptionalSyncBranchShortName(
+    request.branchName,
+    'branchName',
+    { forbidLeadingPlus: false },
+    errors,
+  );
   if (typeof request.setUpstream !== 'boolean') {
     errors.push('setUpstream 必须为布尔值。');
   }

@@ -6,6 +6,7 @@
     TAURI_ACTION_EVENT_NAME,
     evaluateTextInputFocusGuard,
     getActionById,
+    isActionStagedChangesSatisfied,
     normalizeShortcut,
     type ActionDefinition,
     type ActionRuntimeContext,
@@ -15,12 +16,15 @@
     invokeCommand,
     listenCurrentWindowIpcEvent,
     normalizeCommandError,
+    windowFocusOrOpenRepo,
     type CommandError,
     type HeadKind,
     type IpcEventEnvelope,
     type RepoOperationKind,
     type RepoSnapshot,
     type UnlistenFn,
+    type WindowFocusRequest,
+    type WindowFocusResponse,
   } from '$lib/ipc';
   import {
     CURRENT_DELIVERED_WAVES,
@@ -221,8 +225,12 @@
     subscribeEvent?: typeof listenCurrentWindowIpcEvent;
     /** 允许执行的交付波次集合（默认包含 PRODUCTION_DELIVERED_WAVES 与 10E.3） */
     deliveredWaves?: DeliveredWavesOption;
+    /** 动态读取交付波次集合（组件 props 变更时实时生效） */
+    getDeliveredWaves?: () => DeliveredWavesOption | undefined;
     /** 允许额外执行的单个动作 ID 白名单（未传时在默认/生产波次下自动包含 PRODUCTION_EXTRA_DELIVERED_ACTION_IDS） */
     deliveredActionIds?: ReadonlySet<string> | readonly string[];
+    /** 动态读取额外放行的单个动作 ID 白名单 */
+    getDeliveredActionIds?: () => ReadonlySet<string> | readonly string[] | undefined;
     /** 同源防双触发时间窗（毫秒，默认 80ms；传入 0 仅保留 in-flight 与 invocationId 幂等） */
     dedupWindowMs?: number;
     /** 可注入时钟函数，供单元测试确定性验证防双触发窗口 */
@@ -237,6 +245,12 @@
     onOpenRepo?: LocalActionHandler;
     /** 手动刷新仓库处理器（绑定至 repo.refresh） */
     onRefreshRepo?: LocalActionHandler;
+    /** 远端 Fetch 处理器（绑定至 remote.fetch，11B R1-P1-03） */
+    onFetchRepo?: LocalActionHandler;
+    /** 远端 Pull 处理器（绑定至 remote.pull，11B R1-P1-03） */
+    onPullRepo?: LocalActionHandler;
+    /** 远端 Push 处理器（绑定至 remote.push，11B R1-P1-03） */
+    onPushRepo?: LocalActionHandler;
   }
 
   /** 原生菜单事件处理附加校验选项 */
@@ -576,7 +590,7 @@
     if (rule.requiresNonEmptySelection && !ctx.hasSelection) {
       return { enabled: false, implemented: true, reason: 'no_selection' };
     }
-    if (rule.requiresStagedChanges && !ctx.hasStagedChanges) {
+    if (!isActionStagedChangesSatisfied(action, ctx)) {
       return { enabled: false, implemented: true, reason: 'no_staged_changes' };
     }
     if (rule.requiresUnstagedChanges && !ctx.hasUnstagedChanges) {
@@ -653,6 +667,7 @@
     ctx: ActionRuntimeContext,
     options?: {
       deliveredWaves?: DeliveredWavesOption;
+      deliveredActionIds?: ReadonlySet<string> | readonly string[];
       inFlightActionIds?: ReadonlySet<string>;
       hasHandler?: (actionId: string) => boolean;
       platform?: KeyboardPlatform;
@@ -670,6 +685,7 @@
       }
       const evalResult = evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves: options?.deliveredWaves,
+        deliveredActionIds: options?.deliveredActionIds,
         inFlightActionIds: options?.inFlightActionIds,
         hasHandler: options?.hasHandler ? options.hasHandler(actionId) : undefined,
         enforceFocusScope: true,
@@ -795,8 +811,15 @@
     options: ToolbarControllerOptions = {},
   ): ToolbarController {
     let linkedActions: ActionsStore = options.actions ?? actionsStore;
-    const deliveredWaves = options.deliveredWaves;
-    const deliveredActionIds = options.deliveredActionIds;
+    const getEffectiveDeliveredWaves = (): DeliveredWavesOption | undefined =>
+      options.getDeliveredWaves ? options.getDeliveredWaves() : options.deliveredWaves;
+    const getEffectiveDeliveredActionIds = ():
+      | ReadonlySet<string>
+      | readonly string[]
+      | undefined =>
+      options.getDeliveredActionIds
+        ? options.getDeliveredActionIds()
+        : options.deliveredActionIds;
     const dedupWindowMs = Math.max(0, options.dedupWindowMs ?? DEFAULT_DEDUP_WINDOW_MS);
     const now = options.now ?? (() => Date.now());
     const defaultPlatform = options.platform;
@@ -1030,6 +1053,15 @@
     if (options.onRefreshRepo) {
       registerActionHandler(TOOLBAR_ACTION_IDS.REFRESH, options.onRefreshRepo);
     }
+    if (options.onFetchRepo) {
+      registerActionHandler(TOOLBAR_ACTION_IDS.FETCH, options.onFetchRepo);
+    }
+    if (options.onPullRepo) {
+      registerActionHandler(TOOLBAR_ACTION_IDS.PULL, options.onPullRepo);
+    }
+    if (options.onPushRepo) {
+      registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, options.onPushRepo);
+    }
 
     function hasHandler(actionId: string): boolean {
       return coreHandlers.has(actionId) || linkedActions.hasHandler(actionId);
@@ -1046,8 +1078,8 @@
     ): ToolbarActionEnablement {
       const ctx = getContext(evalOpts?.contextOverride);
       return evaluateToolbarActionEnablement(actionId, ctx, {
-        deliveredWaves,
-        deliveredActionIds,
+        deliveredWaves: getEffectiveDeliveredWaves(),
+        deliveredActionIds: getEffectiveDeliveredActionIds(),
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(actionId),
         enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
@@ -1064,7 +1096,8 @@
     ): ToolbarButtonDescriptor[] {
       const ctx = getContext(descOpts?.contextOverride);
       return buildToolbarButtonDescriptors(ctx, {
-        deliveredWaves,
+        deliveredWaves: getEffectiveDeliveredWaves(),
+        deliveredActionIds: getEffectiveDeliveredActionIds(),
         inFlightActionIds: inFlightActions,
         hasHandler,
         platform: descOpts?.platform ?? defaultPlatform,
@@ -1200,12 +1233,20 @@
       }
 
       const ctx = getContext(meta?.contextOverride);
+      const actionDef = getActionById(actionId);
+      // 原生菜单栏点击不依赖单面板焦点（非选区动作与 menu.sync 启用规则严格同源），文本输入保护仍由 evaluateTextInputFocusGuard 无条件执行
+      const enforceFocusScope =
+        source === 'native_menu' &&
+        actionDef !== undefined &&
+        actionDef.enabledWhen.requiresNonEmptySelection !== true
+          ? false
+          : true;
       const enablement = evaluateToolbarActionEnablement(actionId, ctx, {
-        deliveredWaves,
-        deliveredActionIds,
+        deliveredWaves: getEffectiveDeliveredWaves(),
+        deliveredActionIds: getEffectiveDeliveredActionIds(),
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(actionId),
-        enforceFocusScope: true,
+        enforceFocusScope,
         source,
         isShortcut: source === 'keyboard',
       });
@@ -1268,19 +1309,34 @@
             }
           }
         } else {
+          // 11B 扩展动作（如 view.history / window.bookmarks / repo.amend_toggle / remote.*）及仅改说明 Amend 下的 repo.commit / composer.ai_generate
+          // 已通过上方 evaluateToolbarActionEnablement 完整门禁；优先执行控制器核心处理器，否则回退调用 actionsStore 已注册处理器保持同源。
           const coreHandler = coreHandlers.get(actionId);
-          if (!coreHandler) {
-            const noHandlerOutcome: ToolbarDispatchOutcome = {
-              actionId,
-              source,
-              executed: false,
-              deduplicated: false,
-              reason: 'no_handler',
-            };
-            lastDispatch = noHandlerOutcome;
-            return noHandlerOutcome;
+          if (coreHandler) {
+            await coreHandler(ctx);
+          } else {
+            const storeHandler = linkedActions.getHandler(actionId);
+            if (!storeHandler) {
+              const noHandlerOutcome: ToolbarDispatchOutcome = {
+                actionId,
+                source,
+                executed: false,
+                deduplicated: false,
+                reason: 'no_handler',
+              };
+              lastDispatch = noHandlerOutcome;
+              return noHandlerOutcome;
+            }
+            const handoffToken = Symbol(`toolbar-handoff:${actionId}`);
+            pendingControllerHandoff.set(actionId, handoffToken);
+            try {
+              await storeHandler(ctx);
+            } finally {
+              if (pendingControllerHandoff.get(actionId) === handoffToken) {
+                pendingControllerHandoff.delete(actionId);
+              }
+            }
           }
-          await coreHandler(ctx);
         }
 
         dispatchCountByAction.set(
@@ -1392,8 +1448,8 @@
       }
 
       const enablement = evaluateToolbarActionEnablement(action.id, ctx, {
-        deliveredWaves,
-        deliveredActionIds,
+        deliveredWaves: getEffectiveDeliveredWaves(),
+        deliveredActionIds: getEffectiveDeliveredActionIds(),
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(action.id),
         enforceFocusScope: true,
@@ -1694,9 +1750,50 @@
     };
   }
 
-  /** 通过冻结 IPC 调用后端打开本地仓库 */
+  /** 通过冻结 IPC 调用后端打开本地仓库（兼容 M1.0 单测与历史测试桩） */
   export function invokeOpenRepo(path: string): Promise<RepoSnapshot> {
     return invokeCommand(IPC_COMMANDS.REPO_OPEN, { path });
+  }
+
+  /** 通过冻结 M1.1 IPC 执行带窗口归属判定的聚焦/开窗命令（5.3 节防跨窗错配权威路径） */
+  export function invokeFocusOrOpenRepo(
+    request: WindowFocusRequest,
+  ): Promise<WindowFocusResponse> {
+    return windowFocusOrOpenRepo(request);
+  }
+
+  /**
+   * 判定 `window_focus_or_open_repo` 异常是否仅来自未实现该命令的 M1.0 历史测试桩：
+   * 真实后端的业务错误（InvalidInput / NotGitRepo / IoError / RepoLocked 等）一律不降级，直接上抛。
+   */
+  export function isWindowFocusFallbackError(error: CommandError): boolean {
+    if (error.code === 'NotImplemented') {
+      return true;
+    }
+    return (
+      error.code === 'Internal' &&
+      error.message.includes('Unexpected IPC command') &&
+      error.message.includes(IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO)
+    );
+  }
+
+  /**
+   * 判断普通打开返回的 `WindowFocusResponse` 是否应更新当前窗口的仓库快照（5.3 节防跨窗状态错配）：
+   * 仅当结果非 `ReservedConcurrent`、归属窗口标签与当前窗口精确一致且携带非空快照时允许消费；
+   * 若已归属其他窗口（`FocusedExisting` / `OpenedNew` 于他窗）或并发占位（`ReservedConcurrent`），绝不切换当前窗口状态。
+   */
+  export function shouldConsumeWindowFocusSnapshot(
+    response: WindowFocusResponse,
+    currentWindowLabel: string | null,
+  ): boolean {
+    if (response.outcome === 'ReservedConcurrent' || response.snapshot === null) {
+      return false;
+    }
+    const normalizedCurrent =
+      typeof currentWindowLabel === 'string' && currentWindowLabel.trim().length > 0
+        ? currentWindowLabel.trim()
+        : 'main';
+    return response.windowLabel.trim() === normalizedCurrent;
   }
 
   /** 通过冻结 IPC 调用后端重新读取指定仓库最新快照 */
@@ -1733,12 +1830,18 @@
     hasSelection?: boolean;
     /** 当前分支是否已配置上游跟踪分支 */
     hasUpstream?: boolean;
+    /** 是否处于已就绪且允许仅修改提交说明的 Amend 模式（与 App 侧菜单启用判定保持 100% 一致） */
+    allowMessageOnlyAmend?: boolean;
     /** 外部全局忙碌态（控制 disabledDuringBusy 动作启用/禁用） */
     isBusy?: boolean;
     /** 快捷键展示与识别平台 */
     platform?: KeyboardPlatform;
     /** 可选交付波次覆盖（默认 PRODUCTION_DELIVERED_WAVES + 10E.3） */
     deliveredWaves?: DeliveredWavesOption;
+    /** 可选额外放行的单个动作 ID 白名单（如 11B 视图/Amend/同步动作） */
+    deliveredActionIds?: ReadonlySet<string> | readonly string[];
+    /** 已知已打开仓库 ID 到窗口标签的映射（普通打开入口降级路径用于防跨窗错配） */
+    openWindowsByRepoId?: Readonly<Record<string, string>>;
     /** 活动输出面板当前展开状态 */
     activityOpen?: boolean;
     /** 活动输出面板 DOM ID（供 aria-controls 绑定） */
@@ -1757,6 +1860,14 @@
     onOpenRepo?: (path?: string) => void | RepoSnapshot | Promise<void | RepoSnapshot>;
     /** 自定义手动刷新处理器 */
     onRefreshRepo?: (repoId: string) => void | RepoSnapshot | Promise<void | RepoSnapshot>;
+    /** 自定义远端 Fetch 处理器（绑定至 remote.fetch，11B R1-P1-03） */
+    onFetchRepo?: () => void | Promise<void>;
+    /** 自定义远端 Pull 处理器（绑定至 remote.pull，11B R1-P1-03） */
+    onPullRepo?: () => void | Promise<void>;
+    /** 自定义远端 Push 处理器（绑定至 remote.push，11B R1-P1-03） */
+    onPushRepo?: () => void | Promise<void>;
+    /** 通过默认 windowFocusOrOpenRepo 完成聚焦/开窗时的结构化回调 */
+    onWindowFocusRepoResult?: (response: WindowFocusResponse) => void;
     /** 通过默认 IPC 打开或刷新成功后回传最新快照 */
     onSnapshotUpdated?: (snapshot: RepoSnapshot) => void;
     /** 切换活动输出面板展开/收起回调 */
@@ -1775,9 +1886,12 @@
     isTextInputFocused = undefined,
     hasSelection = false,
     hasUpstream = false,
+    allowMessageOnlyAmend = false,
     isBusy = false,
     platform = detectKeyboardPlatform(),
     deliveredWaves = undefined,
+    deliveredActionIds = undefined,
+    openWindowsByRepoId = undefined,
     activityOpen = false,
     activityControlsId = 'turret-activity-panel',
     activitySummary = null,
@@ -1787,6 +1901,10 @@
     onOpenQuickly,
     onOpenRepo,
     onRefreshRepo,
+    onFetchRepo,
+    onPullRepo,
+    onPushRepo,
+    onWindowFocusRepoResult,
     onSnapshotUpdated,
     onToggleActivity,
   }: ToolbarProps = $props();
@@ -1865,43 +1983,110 @@
         currentSnapshot !== null && currentSnapshot.operationKind !== 'None',
       hasUpstream,
       isBusy,
+      allowMessageOnlyAmend,
     };
   });
 
   const repoSummary = $derived<ToolbarRepoSummary>(buildToolbarRepoSummary(snapshot));
+  let openRepoRequestSeq = 0;
+
+  function isRepoOwnedByOtherWindow(repoId: string): boolean {
+    if (!openWindowsByRepoId) {
+      return false;
+    }
+    const owner = openWindowsByRepoId[repoId];
+    if (typeof owner !== 'string' || owner.trim().length === 0) {
+      return false;
+    }
+    const normalizedCurrent =
+      typeof windowLabel === 'string' && windowLabel.trim().length > 0
+        ? windowLabel.trim()
+        : 'main';
+    return owner.trim() !== normalizedCurrent;
+  }
 
   async function executeOpenRepoAction(): Promise<void> {
     const capturedGeneration = effectiveRepoGeneration;
+    const hasDraftInput = repoPathDraft.trim().length > 0;
+    const hasDefaultInput = defaultRepoPath.trim().length > 0;
+    // 保留合法前导/尾随空格路径原文（11A P1-10），仅用 trim 判空
+    const candidatePath = hasDraftInput
+      ? repoPathDraft
+      : hasDefaultInput
+        ? defaultRepoPath
+        : '';
+
     if (onOpenRepo) {
-      const result = await onOpenRepo(
-        repoPathDraft.trim().length > 0 ? repoPathDraft.trim() : undefined,
-      );
+      const result = await onOpenRepo(hasDraftInput ? repoPathDraft : undefined);
       if (
         !componentDisposed &&
         result &&
-        effectiveRepoGeneration === capturedGeneration
+        effectiveRepoGeneration === capturedGeneration &&
+        !isRepoOwnedByOtherWindow(result.repoId)
       ) {
         onSnapshotUpdated?.(result);
       }
       if (!componentDisposed) {
         repoPathPromptOpen = false;
+        if (hasDraftInput) {
+          repoPathDraft = '';
+        }
       }
       return;
     }
 
-    const candidatePath = (repoPathDraft.trim() || defaultRepoPath.trim()).trim();
     if (candidatePath.length === 0) {
       repoPathPromptOpen = true;
       return;
     }
 
+    const normalizedWindowLabel =
+      typeof windowLabel === 'string' && windowLabel.trim().length > 0
+        ? windowLabel.trim()
+        : 'main';
+    openRepoRequestSeq += 1;
+    const requestId = `toolbar-open-${Date.now()}-${openRepoRequestSeq}`;
+
+    // 5.3 节修复：普通打开入口优先经 windowFocusOrOpenRepo 检查目标窗口归属，已归属他窗时仅聚焦原窗绝不串仓
+    try {
+      const response = await invokeFocusOrOpenRepo({
+        path: candidatePath,
+        preferredWindowLabel: snapshot === null ? normalizedWindowLabel : null,
+        requestId,
+      });
+      if (componentDisposed) {
+        return;
+      }
+      repoPathPromptOpen = false;
+      repoPathDraft = '';
+      if (onWindowFocusRepoResult) {
+        // 当上层显式接管 WindowFocusResponse 时，由上层统一完成归属判定、提示与快照消费，避免重复触发 onSnapshotUpdated
+        onWindowFocusRepoResult(response);
+      } else if (
+        effectiveRepoGeneration === capturedGeneration &&
+        shouldConsumeWindowFocusSnapshot(response, normalizedWindowLabel) &&
+        response.snapshot !== null
+      ) {
+        onSnapshotUpdated?.(response.snapshot);
+      }
+      return;
+    } catch (focusErr) {
+      const normalizedErr = normalizeCommandError(focusErr);
+      if (!isWindowFocusFallbackError(normalizedErr)) {
+        throw normalizedErr;
+      }
+    }
+
+    // 仅在未实现 window_focus_or_open_repo 的 M1.0 历史测试桩环境回退至 repo_open，并仍校验外部窗口归属防串仓
     const opened = await invokeOpenRepo(candidatePath);
     if (componentDisposed || effectiveRepoGeneration !== capturedGeneration) {
       return;
     }
     repoPathPromptOpen = false;
     repoPathDraft = '';
-    onSnapshotUpdated?.(opened);
+    if (!isRepoOwnedByOtherWindow(opened.repoId)) {
+      onSnapshotUpdated?.(opened);
+    }
   }
 
   async function executeRefreshRepoAction(): Promise<void> {
@@ -1944,6 +2129,8 @@
     getActiveRepoId: () => snapshot?.repoId ?? null,
     getSelectionEpoch: () => effectiveRepoGeneration,
     getRepoGeneration: () => effectiveRepoGeneration,
+    getDeliveredWaves: () => deliveredWaves,
+    getDeliveredActionIds: () => deliveredActionIds,
     isWindowActive: () => effectiveWindowActive,
     bindStoreImmediately: false,
     onOpenRepo: executeOpenRepoAction,
@@ -1952,13 +2139,16 @@
 
   const activeController = $derived<ToolbarController>(controller ?? fallbackController);
 
-  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly 与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
+  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly / 同步动作与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
   $effect(() => {
     const target = activeController;
     const targetActions = actions;
     const isOwnedFallback = controller === undefined;
     const menuActionIds = nativeMenuActionIds;
     const openQuicklyHandler = onOpenQuickly;
+    const fetchHandler = onFetchRepo;
+    const pullHandler = onPullRepo;
+    const pushHandler = onPushRepo;
 
     const unsubscribe = target.subscribe(() => {
       untrack(() => {
@@ -1969,6 +2159,24 @@
       isOwnedFallback && openQuicklyHandler !== undefined
         ? target.registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY, async () => {
             await openQuicklyHandler();
+          })
+        : null;
+    const unregFetch =
+      isOwnedFallback && fetchHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.FETCH, async () => {
+            await fetchHandler();
+          })
+        : null;
+    const unregPull =
+      isOwnedFallback && pullHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.PULL, async () => {
+            await pullHandler();
+          })
+        : null;
+    const unregPush =
+      isOwnedFallback && pushHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, async () => {
+            await pushHandler();
           })
         : null;
     const unbindStore = isOwnedFallback
@@ -1999,6 +2207,9 @@
       unbindMenu = null;
       unbindStore?.();
       unregOpenQuickly?.();
+      unregFetch?.();
+      unregPull?.();
+      unregPush?.();
     };
   });
 
@@ -2017,6 +2228,7 @@
     void stateTick;
     return buildToolbarButtonDescriptors(runtimeContext, {
       deliveredWaves,
+      deliveredActionIds,
       inFlightActionIds: new Set(controllerState.inFlightActionIds),
       hasHandler: (actionId) => activeController.hasHandler(actionId),
       platform,
