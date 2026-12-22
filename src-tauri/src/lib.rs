@@ -13,6 +13,7 @@ pub mod ai;
 pub mod env_fix;
 pub mod git;
 pub mod ipc;
+pub mod ipc_m11;
 pub mod platform;
 pub mod repo_manager;
 pub mod thresholds;
@@ -2281,6 +2282,7 @@ pub mod commands {
 
     use crate::ai;
     use crate::git;
+    use crate::ipc;
     use crate::ipc::{
         AiCommitMode, AiGenerateCommitRequest, AppBootstrapResponse, AppError, CommitRequest,
         DiffRequest, DiffResponse, HeadKind, IpcStreamFrame, LayoutSnapshot, PingRequest,
@@ -2485,9 +2487,7 @@ pub mod commands {
     }
 
     /// 关闭指定已打开仓库：取消在途 AI 与写操作、停止并移除对应 `RepoWatcher`，再清理图片预览并注销句柄
-    ///
-    /// 注：10P 冻结契约 `tests/fixtures/contracts/ipc-commands.json` 固定 13 个 IPC 命令，
-    /// 暂不改动 `REGISTERED_IPC_COMMANDS`，同时可通过 `action_dispatch("repo.close", Some(repo_id))` 触发。
+    #[tauri::command]
     pub async fn repo_close(repo_id: String) -> Result<bool, AppError> {
         crate::AppState::shared().close_repo(&repo_id).await
     }
@@ -2559,6 +2559,7 @@ pub mod commands {
     /// 获取指定文件或 Hunk 的结构化 Diff（支持 Text / Image / ModeOnly / RenameOnly / Binary）
     #[tauri::command]
     pub async fn repo_get_diff(request: DiffRequest) -> Result<DiffResponse, AppError> {
+        ipc::validate_commit_diff_request(&request)?;
         let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
         git::reader::read_file_diff(&handle, request).await
     }
@@ -3109,6 +3110,210 @@ pub mod commands {
             other => Err(AppError::not_implemented(other, "unscheduled")),
         }
     }
+
+    // ========================================================================
+    // M1.1（波次 11P）冻结 IPC 命令桩（按目标波次返回显式 NotImplemented）
+    // ========================================================================
+
+    /// 查询书签与最近打开仓库列表（11P 冻结桩，计划波次 11A.1 实现）
+    #[tauri::command]
+    pub async fn bookmarks_list() -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
+        Err(AppError::not_implemented("bookmarks_list", "11A.1"))
+    }
+
+    /// 变更书签、分组文件夹与排序（11P 冻结桩，计划波次 11A.1 实现）
+    #[tauri::command]
+    pub async fn bookmarks_mutate(
+        request: ipc::BookmarkMutationRequest,
+    ) -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("bookmarks_mutate", "11A.1"))
+    }
+
+    /// 按仓库路径聚焦已有窗口或开启新窗口（11P 冻结桩，计划波次 11A.1 实现）
+    #[tauri::command]
+    pub async fn window_focus_or_open_repo(
+        request: ipc::WindowFocusRequest,
+    ) -> Result<ipc::WindowFocusResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented(
+            "window_focus_or_open_repo",
+            "11A.1",
+        ))
+    }
+
+    /// 列出指定仓库的本地分支、远端分支与标签引用树（11P 冻结桩，计划波次 11A.2 实现）
+    #[tauri::command]
+    pub async fn repo_list_refs(
+        request: ipc::ListRefsRequest,
+    ) -> Result<ipc::RefTreeSnapshot, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_list_refs", "11A.2"))
+    }
+
+    /// 分页列出指定仓库或引用的提交历史（11P 冻结桩，计划波次 11A.2 实现）
+    #[tauri::command]
+    pub async fn repo_list_history(
+        request: ipc::CommitHistoryRequest,
+    ) -> Result<ipc::CommitHistoryPage, ipc::AppError> {
+        ipc::validate_history_request(&request)?;
+        Err(AppError::not_implemented("repo_list_history", "11A.2"))
+    }
+
+    /// 获取指定提交的完整元数据与变更文件详情（11P 冻结桩，计划波次 11A.2 实现）
+    #[tauri::command]
+    pub async fn repo_get_commit_detail(
+        request: ipc::CommitDetailRequest,
+    ) -> Result<ipc::CommitDetailResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_get_commit_detail", "11A.2"))
+    }
+
+    /// 获取 Amend 提交所需的 HEAD 基线元数据（11P 冻结桩，计划波次 11A.2 实现）
+    #[tauri::command]
+    pub async fn repo_get_amend_baseline(
+        request: ipc::AmendBaselineRequest,
+    ) -> Result<ipc::AmendBaselineResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented(
+            "repo_get_amend_baseline",
+            "11A.2",
+        ))
+    }
+
+    /// 初始化本地新 Git 仓库（11P 冻结桩，计划波次 11A.3 实现）
+    #[tauri::command]
+    pub async fn repo_init(
+        request: ipc::InitRepoRequest,
+    ) -> Result<ipc::InitRepoResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_init", "11A.3"))
+    }
+
+    /// 克隆远端 Git 仓库并通过 Channel 推送流式进度与终态帧（11P 冻结桩，计划波次 11A.3 实现）
+    #[tauri::command]
+    pub async fn repo_clone(
+        request: ipc::CloneRepoRequest,
+        on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
+        ipc::validate_clone_request(&request)?;
+        let _ = on_event;
+        Err(AppError::not_implemented("repo_clone", "11A.3"))
+    }
+
+    /// 取消进行中的克隆操作并汇报临时目录清理结果（11P 冻结桩，计划波次 11A.3 实现）
+    #[tauri::command]
+    pub async fn repo_clone_cancel(
+        request: ipc::CloneCancelRequest,
+    ) -> Result<ipc::CloneCancelResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_clone_cancel", "11A.3"))
+    }
+
+    /// 执行远端 Fetch 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    #[tauri::command]
+    pub async fn repo_fetch(
+        request: ipc::FetchRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        ipc::validate_fetch_request(&request)?;
+        let _ = on_event;
+        Err(AppError::not_implemented("repo_fetch", "11B.4"))
+    }
+
+    /// 执行远端 Pull 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    #[tauri::command]
+    pub async fn repo_pull(
+        request: ipc::PullRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        ipc::validate_pull_request(&request)?;
+        let _ = on_event;
+        Err(AppError::not_implemented("repo_pull", "11B.4"))
+    }
+
+    /// 执行远端 Push 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    #[tauri::command]
+    pub async fn repo_push(
+        request: ipc::PushRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        ipc::validate_push_request(&request)?;
+        let _ = on_event;
+        Err(AppError::not_implemented("repo_push", "11B.4"))
+    }
+
+    /// 创建本地分支并可选立即检出（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_branch_create(
+        request: ipc::BranchCreateRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_branch_create", "11C.1"))
+    }
+
+    /// 重命名本地分支（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_branch_rename(
+        request: ipc::BranchRenameRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_branch_rename", "11C.1"))
+    }
+
+    /// 删除本地分支（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_branch_delete(
+        request: ipc::BranchDeleteRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_branch_delete", "11C.1"))
+    }
+
+    /// 检出目标引用（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_checkout_ref(
+        request: ipc::CheckoutRefRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        ipc::validate_checkout_ref_request(&request)?;
+        Err(AppError::not_implemented("repo_checkout_ref", "11C.1"))
+    }
+
+    /// 合并指定源分支到当前分支（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_merge_branch(
+        request: ipc::MergeBranchRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_merge_branch", "11C.1"))
+    }
+
+    /// 将当前分支变基至目标引用（11P 冻结桩，计划波次 11C.1 实现）
+    #[tauri::command]
+    pub async fn repo_rebase_branch(
+        request: ipc::RebaseBranchRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_rebase_branch", "11C.1"))
+    }
+
+    /// 读取单仓身份配置快照（11P 冻结桩，计划波次 11D.3 实现）
+    #[tauri::command]
+    pub async fn repo_get_identity(
+        request: ipc::RepoIdentityRequest,
+    ) -> Result<ipc::RepoIdentitySnapshot, ipc::AppError> {
+        let _ = request;
+        Err(AppError::not_implemented("repo_get_identity", "11D.3"))
+    }
+
+    /// 按白名单局部更新单仓 `--local` 身份配置（11P 冻结桩，计划波次 11D.3 实现）
+    #[tauri::command]
+    pub async fn repo_set_identity(
+        request: ipc::RepoIdentityUpdateRequest,
+    ) -> Result<ipc::RepoIdentityUpdateResponse, ipc::AppError> {
+        ipc::validate_repo_identity_update_request(&request)?;
+        Err(AppError::not_implemented("repo_set_identity", "11D.3"))
+    }
 }
 
 /// 单一权威 IPC 命令表宏：由唯一列表同时生成 `REGISTERED_IPC_COMMANDS` 与 `tauri::generate_handler!`
@@ -3127,7 +3332,29 @@ macro_rules! with_ipc_commands {
             ai_cancel_generation,
             layout_save,
             layout_load,
-            action_dispatch
+            action_dispatch,
+            repo_close,
+            bookmarks_list,
+            bookmarks_mutate,
+            window_focus_or_open_repo,
+            repo_list_refs,
+            repo_list_history,
+            repo_get_commit_detail,
+            repo_get_amend_baseline,
+            repo_init,
+            repo_clone,
+            repo_clone_cancel,
+            repo_fetch,
+            repo_pull,
+            repo_push,
+            repo_branch_create,
+            repo_branch_rename,
+            repo_branch_delete,
+            repo_checkout_ref,
+            repo_merge_branch,
+            repo_rebase_branch,
+            repo_get_identity,
+            repo_set_identity
         }
     };
 }
@@ -3147,14 +3374,19 @@ macro_rules! build_tauri_invoke_handler {
 
 with_ipc_commands!(define_registered_ipc_commands);
 
-// 按函数名显式重导出以保持 crate root（如验收测试）调用兼容，避免通配重导出命令宏引发冲突
+// 按函数名显式重导出全部 35 个已注册命令及测试辅助入口以保持 crate root 调用兼容，避免通配重导出命令宏引发冲突
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message,
     ai_generate_commit_message_production_with_keychain,
     ai_generate_commit_message_production_with_keychain_and_window,
     ai_generate_commit_message_with_fallible_sink, ai_generate_commit_message_with_sink,
-    layout_load, layout_save, repo_close, repo_commit, repo_commit_with_hook_sink, repo_get_diff,
-    repo_get_snapshot, repo_open, repo_stage_paths, repo_unstage_paths,
+    app_bootstrap, bookmarks_list, bookmarks_mutate, layout_load, layout_save, ping,
+    repo_branch_create, repo_branch_delete, repo_branch_rename, repo_checkout_ref, repo_clone,
+    repo_clone_cancel, repo_close, repo_commit, repo_commit_with_hook_sink, repo_fetch,
+    repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff, repo_get_identity,
+    repo_get_snapshot, repo_init, repo_list_history, repo_list_refs, repo_merge_branch, repo_open,
+    repo_pull, repo_push, repo_rebase_branch, repo_set_identity, repo_stage_paths,
+    repo_unstage_paths, window_focus_or_open_repo,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 pub use watcher::RepoWatcherRegistry;
@@ -5252,6 +5484,63 @@ pub async fn dispatch_ipc_smoke(
             .map_err(|err| AppError::serialization_error(format!("Failed to serialize IPC: {err}")))
     }
 
+    /// 严格校验流式命令 `onEvent` 通道参数：必须存在且为非空无控制字符字符串或非空对象通道标识
+    fn validate_smoke_on_event_payload(
+        command: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let Some(obj) = payload.as_object() else {
+            return Err(AppError::invalid_input(format!(
+                "{command} 参数载体必须为 JSON 对象"
+            )));
+        };
+        let Some(on_event) = obj.get("onEvent") else {
+            return Err(AppError::invalid_input(format!(
+                "{command} 缺少必填流式通道参数 onEvent"
+            )));
+        };
+        match on_event {
+            serde_json::Value::String(raw) => {
+                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                    return Err(AppError::invalid_input(format!(
+                        "{command} 的 onEvent 字符串通道标识不能为空、纯空白或包含控制字符"
+                    )));
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(map) => {
+                if map.is_empty() {
+                    return Err(AppError::invalid_input(format!(
+                        "{command} 的 onEvent 对象通道标识不能为空对象"
+                    )));
+                }
+                for key in ["id", "channelId"] {
+                    if let Some(val) = map.get(key) {
+                        match val {
+                            serde_json::Value::Null => {
+                                return Err(AppError::invalid_input(format!(
+                                    "{command} 的 onEvent.{key} 不能为 null"
+                                )));
+                            }
+                            serde_json::Value::String(s)
+                                if s.trim().is_empty() || s.chars().any(char::is_control) =>
+                            {
+                                return Err(AppError::invalid_input(format!(
+                                    "{command} 的 onEvent.{key} 不能为空、纯空白或包含控制字符"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(AppError::invalid_input(format!(
+                "{command} 的 onEvent 必须为非空字符串通道标识或非空对象通道标识"
+            ))),
+        }
+    }
+
     match command {
         "ping" => {
             let args: PingArgs = parse_args(payload)?;
@@ -5286,6 +5575,7 @@ pub async fn dispatch_ipc_smoke(
         }
         "repo_get_diff" => {
             let args: DiffArgs = parse_args(payload)?;
+            ipc::validate_commit_diff_request(&args.request)?;
             to_json(commands::repo_get_diff(args.request).await?)
         }
         "ai_generate_commit_message" => {
@@ -5319,6 +5609,214 @@ pub async fn dispatch_ipc_smoke(
             let args: ActionDispatchArgs = parse_args(payload)?;
             let result = commands::action_dispatch(args.action_id, args.repo_id).await?;
             Ok(result.unwrap_or(serde_json::Value::Null))
+        }
+        "repo_close" => {
+            let args: RepoGetSnapshotArgs = parse_args(payload)?;
+            to_json(commands::repo_close(args.repo_id).await?)
+        }
+        "bookmarks_list" => to_json(commands::bookmarks_list().await?),
+        "bookmarks_mutate" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::BookmarkMutationRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::bookmarks_mutate(args.request).await?)
+        }
+        "window_focus_or_open_repo" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::WindowFocusRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::window_focus_or_open_repo(args.request).await?)
+        }
+        "repo_list_refs" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::ListRefsRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_list_refs(args.request).await?)
+        }
+        "repo_list_history" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::CommitHistoryRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            ipc::validate_history_request(&args.request)?;
+            to_json(commands::repo_list_history(args.request).await?)
+        }
+        "repo_get_commit_detail" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::CommitDetailRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_get_commit_detail(args.request).await?)
+        }
+        "repo_get_amend_baseline" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::AmendBaselineRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_get_amend_baseline(args.request).await?)
+        }
+        "repo_init" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::InitRepoRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_init(args.request).await?)
+        }
+        "repo_clone" => {
+            validate_smoke_on_event_payload("repo_clone", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::CloneRepoRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_clone_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(commands::repo_clone(args.request, channel).await?)
+        }
+        "repo_clone_cancel" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::CloneCancelRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_clone_cancel(args.request).await?)
+        }
+        "repo_fetch" => {
+            validate_smoke_on_event_payload("repo_fetch", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::FetchRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_fetch_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(commands::repo_fetch(args.request, channel).await?)
+        }
+        "repo_pull" => {
+            validate_smoke_on_event_payload("repo_pull", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::PullRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_pull_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(commands::repo_pull(args.request, channel).await?)
+        }
+        "repo_push" => {
+            validate_smoke_on_event_payload("repo_push", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::PushRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_push_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(commands::repo_push(args.request, channel).await?)
+        }
+        "repo_branch_create" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::BranchCreateRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_branch_create(args.request).await?)
+        }
+        "repo_branch_rename" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::BranchRenameRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_branch_rename(args.request).await?)
+        }
+        "repo_branch_delete" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::BranchDeleteRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_branch_delete(args.request).await?)
+        }
+        "repo_checkout_ref" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::CheckoutRefRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            ipc::validate_checkout_ref_request(&args.request)?;
+            to_json(commands::repo_checkout_ref(args.request).await?)
+        }
+        "repo_merge_branch" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::MergeBranchRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_merge_branch(args.request).await?)
+        }
+        "repo_rebase_branch" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RebaseBranchRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_rebase_branch(args.request).await?)
+        }
+        "repo_get_identity" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RepoIdentityRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(commands::repo_get_identity(args.request).await?)
+        }
+        "repo_set_identity" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RepoIdentityUpdateRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            ipc::validate_repo_identity_update_request(&args.request)?;
+            to_json(commands::repo_set_identity(args.request).await?)
         }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
@@ -5466,7 +5964,7 @@ pub async fn execute_ipc_smoke_report(
         layout_900px,
         repo_commit_error_code: repo_commit_err.code,
         ai_generate_error_code: ai_err.code,
-        passed: REGISTERED_IPC_COMMANDS.len() == 13,
+        passed: REGISTERED_IPC_COMMANDS.len() == 35,
     })
 }
 
@@ -5639,8 +6137,56 @@ mod tests {
     }
 
     #[test]
-    fn tauri_builder_compiles_with_all_13_registered_commands() {
-        assert_eq!(REGISTERED_IPC_COMMANDS.len(), 13);
+    fn tauri_builder_compiles_with_all_35_registered_commands() {
+        assert_eq!(REGISTERED_IPC_COMMANDS.len(), 35);
+        let unique: HashSet<&str> = REGISTERED_IPC_COMMANDS.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            35,
+            "REGISTERED_IPC_COMMANDS must not contain duplicates"
+        );
+        for expected in [
+            "ping",
+            "app_bootstrap",
+            "repo_open",
+            "repo_get_snapshot",
+            "repo_stage_paths",
+            "repo_unstage_paths",
+            "repo_commit",
+            "repo_get_diff",
+            "ai_generate_commit_message",
+            "ai_cancel_generation",
+            "layout_save",
+            "layout_load",
+            "action_dispatch",
+            "repo_close",
+            "bookmarks_list",
+            "bookmarks_mutate",
+            "window_focus_or_open_repo",
+            "repo_list_refs",
+            "repo_list_history",
+            "repo_get_commit_detail",
+            "repo_get_amend_baseline",
+            "repo_init",
+            "repo_clone",
+            "repo_clone_cancel",
+            "repo_fetch",
+            "repo_pull",
+            "repo_push",
+            "repo_branch_create",
+            "repo_branch_rename",
+            "repo_branch_delete",
+            "repo_checkout_ref",
+            "repo_merge_branch",
+            "repo_rebase_branch",
+            "repo_get_identity",
+            "repo_set_identity",
+        ] {
+            assert!(
+                unique.contains(expected),
+                "Missing expected IPC command '{expected}' in REGISTERED_IPC_COMMANDS"
+            );
+        }
         let _builder = create_tauri_builder();
     }
 
@@ -6344,6 +6890,8 @@ mod tests {
                 request_id: Some("req-preview-proto".to_string()),
                 hunk_index: None,
                 chunk_index: None,
+                commit_oid: None,
+                parent_oid: None,
             })
             .await
             .expect("staged image diff must succeed");
@@ -8580,5 +9128,167 @@ mod tests {
                 .as_deref(),
             Some("main")
         );
+    }
+
+    #[test]
+    fn dispatch_ipc_smoke_validates_stream_on_event_and_m11_validators() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread tokio runtime");
+
+        rt.block_on(async {
+            let clone_req = serde_json::json!({
+                "remoteUrl": "https://example.com/org/repo.git",
+                "targetPath": "/tmp/turret-smoke-clone",
+                "branch": "main",
+                "authMode": "foregroundInteractive",
+                "operationId": "op-clone-smoke"
+            });
+            let fetch_req = serde_json::json!({
+                "repoId": "repo-1",
+                "remoteName": "origin",
+                "prune": true,
+                "authMode": "foregroundInteractive",
+                "operationId": "op-fetch-smoke",
+                "expectedStateVersion": 1
+            });
+            let pull_req = serde_json::json!({
+                "repoId": "repo-1",
+                "remoteName": "origin",
+                "branchName": "main",
+                "strategy": "rebase",
+                "authMode": "foregroundInteractive",
+                "operationId": "op-pull-smoke",
+                "expectedStateVersion": 1
+            });
+            let push_req = serde_json::json!({
+                "repoId": "repo-1",
+                "remoteName": "origin",
+                "branchName": "main",
+                "setUpstream": true,
+                "publish": true,
+                "authMode": "foregroundInteractive",
+                "operationId": "op-push-smoke",
+                "expectedStateVersion": 1
+            });
+
+            // 1. 缺失、null、空/空白字符串、空对象与非字符串非对象 onEvent 均必须返回 InvalidInput
+            for (cmd, req) in [
+                ("repo_clone", &clone_req),
+                ("repo_fetch", &fetch_req),
+                ("repo_pull", &pull_req),
+                ("repo_push", &push_req),
+            ] {
+                let missing_err =
+                    dispatch_ipc_smoke(cmd, serde_json::json!({ "request": req }), None)
+                        .await
+                        .expect_err("missing onEvent must fail");
+                assert_eq!(missing_err.code, ipc::AppErrorCode::InvalidInput);
+
+                for bad_on_event in [
+                    serde_json::Value::Null,
+                    serde_json::json!(""),
+                    serde_json::json!("   \t "),
+                    serde_json::json!({}),
+                    serde_json::json!([]),
+                    serde_json::json!(123),
+                    serde_json::json!(true),
+                    serde_json::json!({ "id": null }),
+                    serde_json::json!({ "channelId": "   " }),
+                ] {
+                    let err = dispatch_ipc_smoke(
+                        cmd,
+                        serde_json::json!({ "request": req, "onEvent": bad_on_event }),
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid onEvent must fail");
+                    assert_eq!(
+                        err.code,
+                        ipc::AppErrorCode::InvalidInput,
+                        "{cmd} must reject invalid onEvent={bad_on_event:?}"
+                    );
+                }
+
+                // 合法字符串通道标识与合法对象通道标识通过通道校验并进入命令桩返回 NotImplemented
+                for ok_on_event in [
+                    serde_json::json!("__CHANNEL__:1"),
+                    serde_json::json!({ "id": 1, "channelId": "ch-smoke" }),
+                ] {
+                    let err = dispatch_ipc_smoke(
+                        cmd,
+                        serde_json::json!({ "request": req, "onEvent": ok_on_event }),
+                        None,
+                    )
+                    .await
+                    .expect_err("valid stub command must return NotImplemented");
+                    assert_eq!(
+                        err.code,
+                        ipc::AppErrorCode::NotImplemented,
+                        "{cmd} with valid onEvent={ok_on_event:?} should reach stub"
+                    );
+                }
+            }
+
+            // 2. publish=true + nonInteractive 通过 dispatch_ipc_smoke 返回 InvalidInput
+            let bad_push_err = dispatch_ipc_smoke(
+                "repo_push",
+                serde_json::json!({
+                    "request": {
+                        "repoId": "repo-1",
+                        "remoteName": "origin",
+                        "branchName": "feat/new",
+                        "setUpstream": true,
+                        "publish": true,
+                        "authMode": "nonInteractive",
+                        "operationId": "op-push-bad",
+                        "expectedStateVersion": 1
+                    },
+                    "onEvent": "__CHANNEL__:2"
+                }),
+                None,
+            )
+            .await
+            .expect_err("publish=true + nonInteractive must fail");
+            assert_eq!(bad_push_err.code, ipc::AppErrorCode::InvalidInput);
+
+            // 3. repo_checkout_ref 拒绝 BrowseHistory
+            let bad_checkout_err = dispatch_ipc_smoke(
+                "repo_checkout_ref",
+                serde_json::json!({
+                    "request": {
+                        "repoId": "repo-1",
+                        "targetRef": "refs/heads/main",
+                        "intent": "BrowseHistory",
+                        "operationId": "op-co-bad",
+                        "expectedStateVersion": 1
+                    }
+                }),
+                None,
+            )
+            .await
+            .expect_err("BrowseHistory must be rejected by repo_checkout_ref");
+            assert_eq!(bad_checkout_err.code, ipc::AppErrorCode::InvalidInput);
+
+            // 4. repo_get_diff 对缺失 commitOid 的 Commit 请求返回 InvalidInput
+            let bad_diff_err = dispatch_ipc_smoke(
+                "repo_get_diff",
+                serde_json::json!({
+                    "request": {
+                        "repoId": "repo-1",
+                        "repoPath": "README.md",
+                        "basis": "Commit",
+                        "ignoreWhitespace": false,
+                        "stateVersion": 1,
+                        "indexVersion": 0
+                    }
+                }),
+                None,
+            )
+            .await
+            .expect_err("Commit diff without commitOid must fail");
+            assert_eq!(bad_diff_err.code, ipc::AppErrorCode::InvalidInput);
+        });
     }
 }

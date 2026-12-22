@@ -9,6 +9,8 @@ use tauri::Manager;
 use crate::platform::{self, AuthMode, PathResolutionMode, PlatformTarget};
 use crate::thresholds;
 
+pub use crate::ipc_m11::*;
+
 /// 冷启动 Git 版本探测超时上限（毫秒），避免阻塞应用冷启动首帧
 pub const GIT_PROBE_TIMEOUT_MS: u64 = 1_500;
 
@@ -1838,6 +1840,10 @@ pub struct DiffRequest {
     pub hunk_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_oid: Option<String>,
 }
 
 /// 单文件 Diff 响应（含行号、hunkId、分块定位及图片两侧预览元数据）
@@ -1875,6 +1881,10 @@ pub struct DiffResponse {
     pub chunks: Vec<DiffChunkSlice>,
     pub content_text: Option<String>,
     pub image_diff: Option<ImageDiffMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_oid: Option<String>,
 }
 
 /// 暂存指定路径请求 DTO（绑定操作标识与写前预期版本）
@@ -2813,5 +2823,110 @@ mod tests {
             sanitize_diagnostic(&sanitize_diagnostic("[token=secret123]")),
             "[token=[REDACTED]]"
         );
+    }
+
+    #[test]
+    fn diff_request_and_response_optional_commit_parent_fields_preserve_m10_golden_json() {
+        let legacy_req = DiffRequest {
+            repo_id: "repo-1".to_string(),
+            repo_path: "src/lib.rs".to_string(),
+            basis: DiffBasis::Unstaged,
+            ignore_whitespace: true,
+            state_version: 4,
+            index_version: 2,
+            request_id: Some("diff-req-1".to_string()),
+            hunk_index: Some(0),
+            chunk_index: Some(0),
+            commit_oid: None,
+            parent_oid: None,
+        };
+        let encoded_req = serde_json::to_value(&legacy_req).expect("serialize legacy DiffRequest");
+        let req_obj = encoded_req.as_object().expect("DiffRequest JSON object");
+        assert!(!req_obj.contains_key("commitOid"));
+        assert!(!req_obj.contains_key("parentOid"));
+        let decoded_req: DiffRequest =
+            serde_json::from_value(encoded_req).expect("deserialize legacy DiffRequest");
+        assert_eq!(decoded_req, legacy_req);
+
+        let commit_req = DiffRequest {
+            basis: DiffBasis::Commit,
+            commit_oid: Some("cccccccccccccccccccccccccccccccccccccccc".to_string()),
+            parent_oid: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+            ..legacy_req
+        };
+        let encoded_commit_req =
+            serde_json::to_value(&commit_req).expect("serialize commit DiffRequest");
+        assert_eq!(
+            encoded_commit_req["commitOid"],
+            serde_json::json!("cccccccccccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(
+            encoded_commit_req["parentOid"],
+            serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        let decoded_commit_req: DiffRequest =
+            serde_json::from_value(encoded_commit_req).expect("deserialize commit DiffRequest");
+        assert_eq!(decoded_commit_req, commit_req);
+
+        let root_req_json = serde_json::json!({
+            "repoId": "repo-1",
+            "repoPath": "README.md",
+            "basis": "Commit",
+            "ignoreWhitespace": false,
+            "stateVersion": 11,
+            "indexVersion": 4,
+            "requestId": "commit-diff-req-root",
+            "hunkIndex": 0,
+            "chunkIndex": 0,
+            "commitOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parentOid": null
+        });
+        let root_req: DiffRequest =
+            serde_json::from_value(root_req_json).expect("deserialize root commit DiffRequest");
+        assert_eq!(
+            root_req.commit_oid.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(root_req.parent_oid, None);
+
+        let legacy_res = DiffResponse {
+            repo_id: "repo-1".to_string(),
+            repo_path: "src/main.ts".to_string(),
+            display_path: "src/main.ts".to_string(),
+            basis: DiffBasis::Unstaged,
+            kind: DiffKind::Text,
+            state_version: 5,
+            index_version: 3,
+            request_id: Some("diff-req-text-1".to_string()),
+            ignore_whitespace: false,
+            source_fingerprint: "sha256:text-sample".to_string(),
+            total_lines: 0,
+            total_bytes: 0,
+            max_line_chars: 0,
+            summary_only: false,
+            truncated_reasons: Vec::new(),
+            old_mode: Some("100644".to_string()),
+            new_mode: Some("100644".to_string()),
+            old_path: None,
+            new_path: None,
+            hunk_count: 0,
+            chunk_index: 0,
+            total_chunks: 1,
+            offset_lines: 0,
+            offset_bytes: 0,
+            lines: Vec::new(),
+            chunks: Vec::new(),
+            content_text: None,
+            image_diff: None,
+            commit_oid: None,
+            parent_oid: None,
+        };
+        let encoded_res = serde_json::to_value(&legacy_res).expect("serialize legacy DiffResponse");
+        let res_obj = encoded_res.as_object().expect("DiffResponse JSON object");
+        assert!(!res_obj.contains_key("commitOid"));
+        assert!(!res_obj.contains_key("parentOid"));
+        let decoded_res: DiffResponse =
+            serde_json::from_value(encoded_res).expect("deserialize legacy DiffResponse");
+        assert_eq!(decoded_res, legacy_res);
     }
 }

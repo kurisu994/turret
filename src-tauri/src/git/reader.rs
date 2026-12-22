@@ -9526,6 +9526,8 @@ async fn build_response_from_cached(
                 chunks: Vec::new(),
                 content_text: Some(summary_text.clone()),
                 image_diff: None,
+                commit_oid: None,
+                parent_oid: None,
             })
         }
         CachedFileDiffPayload::Image {
@@ -9572,6 +9574,8 @@ async fn build_response_from_cached(
                 chunks: Vec::new(),
                 content_text: diagnostic_text.clone(),
                 image_diff: Some(image_diff),
+                commit_oid: None,
+                parent_oid: None,
             })
         }
         CachedFileDiffPayload::GiantTextSummary { summary_text } => {
@@ -9609,6 +9613,8 @@ async fn build_response_from_cached(
                 chunks: Vec::new(),
                 content_text: Some(summary_text.clone()),
                 image_diff: None,
+                commit_oid: None,
+                parent_oid: None,
             })
         }
         CachedFileDiffPayload::InMemoryText { hunks, all_chunks } => {
@@ -9659,6 +9665,8 @@ async fn build_response_from_cached(
                     chunks: built_hunk.slices.clone(),
                     content_text: None,
                     image_diff: None,
+                    commit_oid: None,
+                    parent_oid: None,
                 });
             }
 
@@ -9693,6 +9701,8 @@ async fn build_response_from_cached(
                     chunks: all_chunks.clone(),
                     content_text: None,
                     image_diff: None,
+                    commit_oid: None,
+                    parent_oid: None,
                 });
             }
 
@@ -9732,6 +9742,8 @@ async fn build_response_from_cached(
                 chunks: all_chunks.clone(),
                 content_text: None,
                 image_diff: None,
+                commit_oid: None,
+                parent_oid: None,
             })
         }
         CachedFileDiffPayload::OversizedUntracked {
@@ -9799,6 +9811,8 @@ async fn build_response_from_cached(
                     chunks: all_chunks.clone(),
                     content_text: None,
                     image_diff: None,
+                    commit_oid: None,
+                    parent_oid: None,
                 });
             }
 
@@ -9832,6 +9846,8 @@ async fn build_response_from_cached(
                 chunks: all_chunks.clone(),
                 content_text: None,
                 image_diff: None,
+                commit_oid: None,
+                parent_oid: None,
             })
         }
     }
@@ -15144,6 +15160,8 @@ mod tests {
             request_id: Some("req-10d1-test".to_string()),
             hunk_index: None,
             chunk_index: None,
+            commit_oid: None,
+            parent_oid: None,
         }
     }
 
