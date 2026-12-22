@@ -2,6 +2,8 @@
 
 #[path = "cases/a.rs"]
 mod a;
+#[path = "cases/b.rs"]
+mod b;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,7 @@ const ACTIONS_EXPECTED_FIXTURE: &str =
     include_str!("../../tests/fixtures/contracts/actions-expected.json");
 const CASES_A_SOURCE: &str = include_str!("cases/a.rs");
 const CASES_A_STUB_SOURCE: &str = include_str!("cases_a.rs");
+const CASES_B_SOURCE: &str = include_str!("cases/b.rs");
 
 fn load_fixture(raw: &str) -> Value {
     serde_json::from_str(raw).expect("shared contract fixture must be valid JSON")
@@ -207,6 +210,106 @@ fn contract_acceptance_manifest_integrity() {
             code_line.is_empty(),
             "src-tauri/tests/cases_a.rs must remain a comment-only stub to avoid duplicate compilation, found code at line {}: {code_line}",
             idx + 1
+        );
+    }
+}
+
+#[test]
+fn contract_acceptance_b_manifest_integrity() {
+    // C-R1-P1-11：校验正式验收入口 acceptance.rs 注册的 cases/b.rs 完整覆盖 b01..=b07、并发多窗与全部 11C R2 回归用例，
+    // 确保 `cargo test --locked --test acceptance b01` 等命令精确命中且零漂移
+    let test_fns = collect_rust_test_fn_names(CASES_B_SOURCE);
+    assert!(
+        !test_fns.is_empty(),
+        "cases/b.rs must define executable #[test] functions"
+    );
+
+    let mut unique_names = BTreeSet::new();
+    for name in &test_fns {
+        assert!(
+            unique_names.insert(name.clone()),
+            "duplicate #[test] function name detected in cases/b.rs: {name}"
+        );
+    }
+
+    let required_b_ids: Vec<String> = (1..=7).map(|n| format!("b{n:02}")).collect();
+    for id in &required_b_ids {
+        let prefix = format!("{id}_");
+        let matched: Vec<&String> = test_fns
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "expected exactly 1 acceptance test for {id} in cases/b.rs, found {matched:?}"
+        );
+    }
+
+    let discovered_b_ids: BTreeSet<String> = test_fns
+        .iter()
+        .filter_map(|name| {
+            let bytes = name.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'b'
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()
+                && bytes[3] == b'_'
+            {
+                Some(name[..3].to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected_b_id_set: BTreeSet<String> = required_b_ids.into_iter().collect();
+    assert_eq!(
+        discovered_b_ids, expected_b_id_set,
+        "bXX test IDs in cases/b.rs must exactly match b01..=b07 without gaps or extras"
+    );
+
+    let required_extra_names = [
+        "concurrent_multi_window_no_stream_cross_talk",
+        "regression_11c_r2_p0_01_ignore_file_overwrite_guard",
+        "regression_11c_r2_p0_02_force_delete_expected_oid_and_worktree_guard",
+        "regression_11c_r2_p0_03_dual_writable_remotes_push_remote_priority",
+        "regression_11c_r2_p1_01_heterogeneous_upstream_pull_no_args",
+        "regression_11c_r2_p1_02_ambiguous_same_name_branch_and_tag",
+        "regression_11c_r2_p1_03_merge_respects_repo_merge_ff_config",
+        "regression_11c_r2_p1_04_post_checkout_hook_failure_and_refresh_recovery_block",
+        "regression_11c_r2_p1_06_p1_08_native_menu_branch_actions_and_cross_repo_pre_cancel_isolation",
+        "regression_11c_r2_p1_15_fetch_success_with_existing_merge_conflict",
+        "regression_11c_r2_p2_01_p1_10_trace2_non_hook_pre_push_counterexample_and_env_isolation",
+    ];
+    for expected_name in required_extra_names {
+        let matched: Vec<&String> = test_fns
+            .iter()
+            .filter(|name| name.as_str() == expected_name)
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "expected exactly 1 acceptance b-track test '{expected_name}', found {matched:?}"
+        );
+    }
+
+    let expected_total = 7 + required_extra_names.len();
+    assert_eq!(
+        test_fns.len(),
+        expected_total,
+        "cases/b.rs test manifest in acceptance.rs must contain exactly {expected_total} tests, found: {test_fns:?}"
+    );
+
+    for forbidden in [
+        "tokio::select!",
+        "tokio::join!",
+        "tokio::try_join!",
+        "#[tokio::test]",
+        "target_os",
+    ] {
+        assert!(
+            !CASES_B_SOURCE.contains(forbidden),
+            "cases/b.rs must not contain forbidden token '{forbidden}'"
         );
     }
 }

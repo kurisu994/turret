@@ -1321,7 +1321,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
         .expect_err("repo_push with unregistered repo_id must return InvalidInput");
         assert_eq!(err_repo_push.code, AppErrorCode::InvalidInput);
 
-        // 3b. 其余 8 个 11C.1 / 11D.3 桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
+        // 3b. 11C.1 已实现的 6 个分支写命令在未注册 repoId 下返回 `AppErrorCode::InvalidInput`，
+        //     其余 2 个 11D.3 身份桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
 
         let err_branch_create = commands::repo_branch_create(BranchCreateRequest {
             repo_id: "repo-11p".to_string(),
@@ -1332,8 +1333,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_branch_create stub must return NotImplemented");
-        assert_eq!(err_branch_create.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_branch_create with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_branch_create.code, AppErrorCode::InvalidInput);
 
         let err_branch_rename = commands::repo_branch_rename(BranchRenameRequest {
             repo_id: "repo-11p".to_string(),
@@ -1343,19 +1344,20 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_branch_rename stub must return NotImplemented");
-        assert_eq!(err_branch_rename.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_branch_rename with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_branch_rename.code, AppErrorCode::InvalidInput);
 
         let err_branch_delete = commands::repo_branch_delete(BranchDeleteRequest {
             repo_id: "repo-11p".to_string(),
             name: "feat/11p-v2".to_string(),
             force: false,
+            expected_oid: None,
             operation_id: "op-br-delete-11p".to_string(),
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_branch_delete stub must return NotImplemented");
-        assert_eq!(err_branch_delete.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_branch_delete with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_branch_delete.code, AppErrorCode::InvalidInput);
 
         let err_checkout_ref = commands::repo_checkout_ref(CheckoutRefRequest {
             repo_id: "repo-11p".to_string(),
@@ -1365,8 +1367,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_checkout_ref stub must return NotImplemented");
-        assert_eq!(err_checkout_ref.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_checkout_ref with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_checkout_ref.code, AppErrorCode::InvalidInput);
 
         let err_merge_branch = commands::repo_merge_branch(MergeBranchRequest {
             repo_id: "repo-11p".to_string(),
@@ -1376,8 +1378,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_merge_branch stub must return NotImplemented");
-        assert_eq!(err_merge_branch.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_merge_branch with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_merge_branch.code, AppErrorCode::InvalidInput);
 
         let err_rebase_branch = commands::repo_rebase_branch(RebaseBranchRequest {
             repo_id: "repo-11p".to_string(),
@@ -1386,8 +1388,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             expected_state_version: 1,
         })
         .await
-        .expect_err("repo_rebase_branch stub must return NotImplemented");
-        assert_eq!(err_rebase_branch.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_rebase_branch with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_rebase_branch.code, AppErrorCode::InvalidInput);
 
         let err_get_identity = commands::repo_get_identity(RepoIdentityRequest {
             repo_id: "repo-11p".to_string(),
@@ -3639,4 +3641,241 @@ fn wave_11p_isolated_git_config_local_only_and_zero_global_mutation() {
         host_after, host_before,
         "host ~/.gitconfig metadata and SHA-256 digest must remain unchanged"
     );
+}
+
+#[test]
+fn c_r1_p0_02_branch_delete_expected_oid_contract_compatibility_and_validation() {
+    // 1. 兼容旧载荷：省略 expectedOid 时反序列化为 None，重新序列化时省略该可选字段
+    let legacy_json = json!({
+        "repoId": "repo-11c-r2",
+        "name": "feat/legacy",
+        "force": true,
+        "operationId": "op-legacy-del",
+        "expectedStateVersion": 3
+    });
+    let parsed_legacy: BranchDeleteRequest =
+        serde_json::from_value(legacy_json).expect("legacy BranchDeleteRequest must deserialize");
+    assert_eq!(parsed_legacy.expected_oid, None);
+    let reencoded_legacy =
+        serde_json::to_value(&parsed_legacy).expect("serialize legacy BranchDeleteRequest");
+    assert!(
+        reencoded_legacy.get("expectedOid").is_none(),
+        "None expected_oid must be omitted during serialization"
+    );
+
+    // 2. 合法 40 位 SHA-1 与 64 位 SHA-256 expectedOid 往返与校验通过
+    let sha1_oid = "0123456789abcdef0123456789abcdef01234567";
+    let sha256_oid = "0123456789ABCDEF0123456789ABCDEF0123456789abcdef0123456789abcdef";
+    for valid_oid in [sha1_oid, sha256_oid] {
+        ipc::validate_optional_commit_oid("expectedOid", Some(valid_oid))
+            .expect("valid commit OID must pass");
+        let req_json = json!({
+            "repoId": "repo-11c-r2",
+            "name": "refs/heads/feat/oid-bound",
+            "force": true,
+            "expectedOid": valid_oid,
+            "operationId": "op-oid-del",
+            "expectedStateVersion": 5
+        });
+        let parsed: BranchDeleteRequest =
+            serde_json::from_value(req_json).expect("expectedOid BranchDeleteRequest must parse");
+        assert_eq!(parsed.expected_oid.as_deref(), Some(valid_oid));
+    }
+    ipc::validate_optional_commit_oid("expectedOid", None).expect("None expectedOid must pass");
+
+    // 3. 非法 expectedOid 一律返回 InvalidInput
+    for bad_oid in [
+        "",
+        "   ",
+        "abc123",
+        "-0123456789abcdef0123456789abcdef0123456",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "0123456789abcdef0123456789abcdef01234567 ",
+        "0123456789abcdef0123456789abcdef0123456700",
+    ] {
+        let err = ipc::validate_optional_commit_oid("expectedOid", Some(bad_oid))
+            .expect_err("invalid expectedOid must be rejected");
+        assert_eq!(
+            err.code,
+            AppErrorCode::InvalidInput,
+            "expected InvalidInput for bad oid '{bad_oid}'"
+        );
+    }
+}
+
+#[test]
+fn c_r1_p0_02_smoke_and_commands_branch_delete_enforce_full_ref_and_expected_oid() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread tokio runtime");
+
+    rt.block_on(async {
+        let isolated = IsolatedGitConfigFixture::new("turret-11p-cr1-p002");
+        let app_data_guard =
+            ExclusiveTempDir::new("turret-11p-cr1-p002-data").expect("create isolated app data");
+        let app_data_dir = app_data_guard.path().to_path_buf();
+
+        // 在隔离仓内关闭签名、创建 main 初始提交及未合并分支 feat/to-delete 并读取真实提交 OID
+        let run_git = |args: &[&str]| -> String {
+            let out = isolated
+                .git_command(args)
+                .env("GIT_AUTHOR_NAME", "Turret 11P Test")
+                .env("GIT_AUTHOR_EMAIL", "11p@turret.local")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_NAME", "Turret 11P Test")
+                .env("GIT_COMMITTER_EMAIL", "11p@turret.local")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .output()
+                .expect("run isolated git command");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        run_git(&["config", "--local", "commit.gpgsign", "false"]);
+        run_git(&["config", "--local", "tag.gpgsign", "false"]);
+        fs::write(isolated.repo_path().join("README.md"), b"# 11p test\n")
+            .expect("write README.md");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "chore: initial commit"]);
+
+        run_git(&["checkout", "-b", "feat/to-delete"]);
+        fs::write(isolated.repo_path().join("branch_only.txt"), b"unmerged\n")
+            .expect("write branch_only.txt");
+        run_git(&["add", "branch_only.txt"]);
+        run_git(&["commit", "-m", "feat: branch commit"]);
+        let target_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&["checkout", "main"]);
+
+        // 经隔离 app_data_dir 的 dispatch_ipc_smoke 打开仓库
+        let open_val = dispatch_ipc_smoke(
+            "repo_open",
+            json!({ "path": isolated.repo_path().to_string_lossy() }),
+            Some(app_data_dir.clone()),
+        )
+        .await
+        .expect("smoke repo_open must succeed");
+        let repo_id = open_val["repoId"]
+            .as_str()
+            .expect("repoId string")
+            .to_string();
+        let state_ver = open_val["stateVersion"].as_u64().expect("stateVersion u64");
+
+        // 1. 拒绝非本地引用命名空间与非法 expectedOid
+        for bad_name in ["refs/tags/v1", "refs/remotes/origin/main"] {
+            let err = dispatch_ipc_smoke(
+                "repo_branch_delete",
+                json!({
+                    "request": {
+                        "repoId": repo_id,
+                        "name": bad_name,
+                        "force": true,
+                        "expectedOid": target_oid,
+                        "operationId": "op-11p-bad-ns",
+                        "expectedStateVersion": state_ver
+                    }
+                }),
+                Some(app_data_dir.clone()),
+            )
+            .await
+            .expect_err("non-local ref namespace must be rejected");
+            assert_eq!(err.code, AppErrorCode::InvalidInput);
+        }
+
+        let bad_oid_err = dispatch_ipc_smoke(
+            "repo_branch_delete",
+            json!({
+                "request": {
+                    "repoId": repo_id,
+                    "name": "refs/heads/feat/to-delete",
+                    "force": true,
+                    "expectedOid": "deadbeef",
+                    "operationId": "op-11p-bad-oid",
+                    "expectedStateVersion": state_ver
+                }
+            }),
+            Some(app_data_dir.clone()),
+        )
+        .await
+        .expect_err("short expectedOid must fail validation");
+        assert_eq!(bad_oid_err.code, AppErrorCode::InvalidInput);
+
+        // 2. 携带过期/不匹配的 40 位 expectedOid 返回 StaleState + branch_target_oid_changed + requiresReconfirmation=true
+        let wrong_oid = if target_oid.starts_with('0') {
+            "1111111111111111111111111111111111111111"
+        } else {
+            "0000000000000000000000000000000000000000"
+        };
+        let stale_err = dispatch_ipc_smoke(
+            "repo_branch_delete",
+            json!({
+                "request": {
+                    "repoId": repo_id,
+                    "name": "refs/heads/feat/to-delete",
+                    "force": true,
+                    "expectedOid": wrong_oid,
+                    "operationId": "op-11p-stale-oid",
+                    "expectedStateVersion": state_ver
+                }
+            }),
+            Some(app_data_dir.clone()),
+        )
+        .await
+        .expect_err("mismatched expectedOid must return StaleState");
+        assert_eq!(stale_err.code, AppErrorCode::StaleState);
+        let stale_details = stale_err.details.as_ref().expect("stale details");
+        assert_eq!(
+            stale_details.get("reason").and_then(Value::as_str),
+            Some("branch_target_oid_changed")
+        );
+        assert_eq!(
+            stale_details
+                .get("requiresReconfirmation")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 目标 OID 不匹配的强删失败后无论成败都会重扫，状态版本可能推进；后续成功删除改用错误回执给出的最新版本
+        let fresh_state_ver = stale_err.latest_state_version.unwrap_or(state_ver);
+
+        // 3. 携带匹配 expectedOid 与完整 refs/heads/ 引用成功强删分支
+        let del_val = dispatch_ipc_smoke(
+            "repo_branch_delete",
+            json!({
+                "request": {
+                    "repoId": repo_id,
+                    "name": "refs/heads/feat/to-delete",
+                    "force": true,
+                    "expectedOid": target_oid,
+                    "operationId": "op-11p-del-ok",
+                    "expectedStateVersion": fresh_state_ver
+                }
+            }),
+            Some(app_data_dir.clone()),
+        )
+        .await
+        .expect("matching expectedOid smoke delete must succeed");
+        let parsed_resp: BranchOperationResponse =
+            serde_json::from_value(del_val).expect("parse BranchOperationResponse");
+        assert_eq!(
+            parsed_resp.snapshot.state_version,
+            parsed_resp.refs.state_version
+        );
+        assert!(!parsed_resp
+            .refs
+            .local_branches
+            .iter()
+            .any(|b| b.short_name == "feat/to-delete"));
+
+        let _ = dispatch_ipc_smoke(
+            "repo_close",
+            json!({ "repoId": repo_id }),
+            Some(app_data_dir),
+        )
+        .await;
+    });
 }

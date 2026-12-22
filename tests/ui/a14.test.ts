@@ -521,7 +521,7 @@ describe('M1.0 UI Acceptance a14 (10F P0-08 / P0-09)', () => {
         );
       expect(continueDispatches).toHaveLength(1);
       expect(readActionDispatchString(continueDispatches[0].args)).toMatch(
-        /^operation\.exit:continue:(?:op-)?operation-continue-\d+(?:-\d+)?:\d+:\d+$/,
+        /^operation\.exit:continue:(?:op-)?operation-continue-(?:\d+(?:-\d+)?|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):\d+:\d+$/,
       );
       expect(readActionDispatchString(continueDispatches[0].args)).not.toContain(':skip:');
       expect(readArgRepoId(continueDispatches[0].args)).toBe(repoId);
@@ -538,7 +538,7 @@ describe('M1.0 UI Acceptance a14 (10F P0-08 / P0-09)', () => {
         );
       expect(skipDispatches).toHaveLength(1);
       expect(readActionDispatchString(skipDispatches[0].args)).toMatch(
-        /^operation\.exit:skip:(?:op-)?operation-skip-\d+(?:-\d+)?:\d+:\d+$/,
+        /^operation\.exit:skip:(?:op-)?operation-skip-(?:\d+(?:-\d+)?|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):\d+:\d+$/,
       );
       expect(readActionDispatchString(skipDispatches[0].args)).not.toContain(':continue:');
       expect(readArgRepoId(skipDispatches[0].args)).toBe(repoId);
