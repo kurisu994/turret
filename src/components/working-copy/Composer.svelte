@@ -1,5 +1,6 @@
 <script lang="ts">
-  // Working Copy 提交编写面板：按仓库严格隔离草稿、Subject/Body 50/72 软提示、--no-verify 范围说明、AI 独立流式预览区与 Hook/刷新确认诊断面板
+  // Working Copy 提交编写面板：按仓库严格隔离草稿、Subject/Body 50/72 软提示、--no-verify 范围说明、AI 独立流式预览区、换绑销毁清理与脱敏诊断面板
+  import { untrack } from 'svelte';
   import type { CommandError, RepoSnapshot } from '$lib/ipc';
   import {
     BODY_LINE_SOFT_LIMIT,
@@ -7,7 +8,11 @@
     SUBJECT_SOFT_LIMIT,
     draftStore,
     getCommitErrorGuidance,
+    sanitizeAiError,
+    sanitizeAiErrorMessage,
     type CommitExecutor,
+    type DraftCommitSettledContext,
+    type DraftCommitStartContext,
     type DraftStore,
     type SnapshotRefresher,
   } from '$stores/draft.svelte';
@@ -15,7 +20,7 @@
   interface ComposerProps {
     /** 可注入独立 DraftStore 实例，缺省使用全局单例 */
     store?: DraftStore;
-    /** 当前仓库快照，用于提供 repoId/版本与提交门控 */
+    /** 当前仓库快照，用于提供 repoId/版本/HEAD 与提交门控 */
     snapshot?: RepoSnapshot | null;
     /** 外部全局忙碌态（如其他写操作在途） */
     isBusy?: boolean;
@@ -23,6 +28,12 @@
     commitExecutor?: CommitExecutor;
     /** 自定义快照刷新器，Hook 拒绝或 StaleState 后主动拉取最新快照 */
     refreshSnapshot?: SnapshotRefresher;
+    /** 可选预分配提交 operationId（配合 Activity 关联真实取消链路） */
+    commitOperationId?: string;
+    /** 提交启动前同步回调（透传 repoId 与真实 operationId，供 Activity 绑定取消令牌） */
+    onCommitStart?: (context: DraftCommitStartContext) => void;
+    /** 提交落定（成功、失败、取消或 stale）回调，供 Activity 结束任务并解绑 */
+    onCommitSettled?: (context: DraftCommitSettledContext) => void;
     /** 提交成功回调，通知上层同步最新快照 */
     onCommitSuccess?: (snapshot: RepoSnapshot) => void;
     /** 提交失败回调 */
@@ -39,6 +50,9 @@
     isBusy = false,
     commitExecutor,
     refreshSnapshot,
+    commitOperationId,
+    onCommitStart,
+    onCommitSettled,
     onCommitSuccess,
     onCommitError,
     onSnapshotRefreshed,
@@ -51,49 +65,76 @@
   let lastSyncedStore: DraftStore | undefined = undefined;
   let lastSyncedStateVersion: number | undefined = undefined;
   let lastSyncedIndexVersion: number | undefined = undefined;
+  let lastSyncedHeadOid: string | null | undefined = undefined;
   let submitAttemptSeq = 0;
 
-  // P1-11：首次挂载与后续任意仓库/Store/快照变化时均立即同步绑定当前 snapshot.repoId，绝不串仓
+  // P1-16：换绑 DraftStore 或组件销毁卸载时，主动取消并释放旧 store 所属在途 AI 请求
+  $effect(() => {
+    const boundStore = activeStore;
+    return () => {
+      untrack(() => {
+        if (boundStore.isGenerating) {
+          void boundStore.stopAiGeneration('disposed');
+        }
+      });
+    };
+  });
+
+  // P1-11 / P1-14：首次挂载与后续任意仓库/Store/快照（含 HEAD OID）变化时均立即同步绑定，并用 untrack 隔离写入防止重入循环
   $effect(() => {
     const currentStore = activeStore;
-    if (lastSyncedStore !== currentStore) {
-      lastSyncedStore = currentStore;
-      lastSyncedStateVersion = undefined;
-      lastSyncedIndexVersion = undefined;
-      userDetailsExpanded = null;
-      submitAttemptSeq += 1;
-    }
+    const nextSnapshot = snapshot;
 
-    if (snapshot === undefined) {
-      return;
-    }
-
-    const nextRepoId = snapshot?.repoId ?? null;
-    const nextStateVersion = snapshot?.stateVersion;
-    const nextIndexVersion = snapshot?.indexVersion;
-
-    if (currentStore.repoId !== nextRepoId) {
-      currentStore.resetForRepoSwitch(nextRepoId, nextIndexVersion ?? null);
-      userDetailsExpanded = null;
-      submitAttemptSeq += 1;
-    } else if (snapshot !== null) {
-      const versionChanged =
-        nextStateVersion !== lastSyncedStateVersion ||
-        nextIndexVersion !== lastSyncedIndexVersion;
-      if (
-        nextIndexVersion !== undefined &&
-        lastSyncedIndexVersion !== undefined &&
-        nextIndexVersion !== lastSyncedIndexVersion
-      ) {
-        currentStore.onIndexVersionChanged(nextIndexVersion);
+    untrack(() => {
+      if (lastSyncedStore !== currentStore) {
+        lastSyncedStore = currentStore;
+        lastSyncedStateVersion = undefined;
+        lastSyncedIndexVersion = undefined;
+        lastSyncedHeadOid = undefined;
+        userDetailsExpanded = null;
+        submitAttemptSeq += 1;
       }
-      if (versionChanged && currentStore.requiresRefreshReview) {
-        currentStore.applyRefreshedSnapshot(snapshot);
-      }
-    }
 
-    lastSyncedStateVersion = nextStateVersion;
-    lastSyncedIndexVersion = nextIndexVersion;
+      if (nextSnapshot === undefined) {
+        return;
+      }
+
+      const nextRepoId = nextSnapshot?.repoId ?? null;
+      const nextStateVersion = nextSnapshot?.stateVersion;
+      const nextIndexVersion = nextSnapshot?.indexVersion;
+      const nextHeadOid = nextSnapshot?.headOid ?? null;
+
+      if (currentStore.repoId !== nextRepoId) {
+        currentStore.resetForRepoSwitch(
+          nextRepoId,
+          nextIndexVersion ?? null,
+          nextSnapshot === null ? undefined : nextHeadOid,
+        );
+        userDetailsExpanded = null;
+        submitAttemptSeq += 1;
+      } else if (nextSnapshot !== null) {
+        const versionChanged =
+          nextStateVersion !== lastSyncedStateVersion ||
+          nextIndexVersion !== lastSyncedIndexVersion;
+        if (
+          nextIndexVersion !== undefined &&
+          lastSyncedIndexVersion !== undefined &&
+          nextIndexVersion !== lastSyncedIndexVersion
+        ) {
+          currentStore.onIndexVersionChanged(nextIndexVersion);
+        }
+        if (lastSyncedHeadOid === undefined || nextHeadOid !== lastSyncedHeadOid) {
+          currentStore.onHeadOidChanged(nextHeadOid);
+        }
+        if (versionChanged && currentStore.requiresRefreshReview) {
+          currentStore.applyRefreshedSnapshot(nextSnapshot);
+        }
+      }
+
+      lastSyncedStateVersion = nextStateVersion;
+      lastSyncedIndexVersion = nextIndexVersion;
+      lastSyncedHeadOid = nextSnapshot === null ? undefined : nextHeadOid;
+    });
   });
 
   const snapshotRepoId = $derived<string | null | undefined>(
@@ -249,8 +290,12 @@
     switch (activeStore.previewInvalidReason) {
       case 'index_changed':
         return '暂存区内容已发生变化，当前 AI 预览已失效且禁止采纳，请重新生成。';
+      case 'head_changed':
+        return '仓库 HEAD 提交已发生变化，当前 AI 预览已失效且禁止采纳，请重新生成。';
       case 'amend_toggled':
         return '提交模式（Amend）已切换，当前 AI 预览已失效且禁止采纳，请重新生成。';
+      case 'committed':
+        return '提交已完成，旧 AI 预览已自动失效。';
       case 'manual_edit':
         return '检测到草稿已手动修改，旧 AI 预览已失效且禁止采纳。';
       case 'user_cancel':
@@ -264,9 +309,27 @@
     }
   });
 
+  // P1-18：Composer 展示出口统一兜底脱敏，确保绝不回显原始 API Key、环境变量密钥、认证头或 URL 凭据
+  const sanitizedStreamError = $derived<CommandError | null>(
+    isRepoBindingMismatch ? null : sanitizeAiError(activeStore.streamError),
+  );
+  const sanitizedLastError = $derived<CommandError | null>(
+    isRepoBindingMismatch ? null : sanitizeAiError(activeStore.lastError),
+  );
+  const sanitizedLastErrorStderr = $derived<string | null>(
+    isRepoBindingMismatch || activeStore.lastErrorStderr === null
+      ? null
+      : sanitizeAiErrorMessage(activeStore.lastErrorStderr),
+  );
+  const sanitizedHookLogs = $derived<readonly string[]>(
+    isRepoBindingMismatch
+      ? []
+      : activeStore.hookLogs.map((line) => sanitizeAiErrorMessage(line)),
+  );
+
   const hasOutputDetails = $derived<boolean>(
     !isRepoBindingMismatch &&
-      (activeStore.lastErrorStderr !== null || activeStore.hookLogs.length > 0),
+      (sanitizedLastErrorStderr !== null || sanitizedHookLogs.length > 0),
   );
 
   const detailsExpanded = $derived<boolean>(
@@ -280,13 +343,13 @@
       (activeStore.submitting ||
         activeStore.refreshInFlight ||
         activeStore.requiresRefreshReview ||
-        activeStore.lastError !== null ||
+        sanitizedLastError !== null ||
         hasOutputDetails),
   );
 
   const errorGuidance = $derived<string | null>(
-    !isRepoBindingMismatch && activeStore.lastError !== null
-      ? getCommitErrorGuidance(activeStore.lastError)
+    !isRepoBindingMismatch && sanitizedLastError !== null
+      ? getCommitErrorGuidance(sanitizedLastError)
       : null,
   );
 
@@ -328,10 +391,15 @@
         repoId: targetRepoId,
         stateVersion: targetStateVersion,
         indexVersion: targetIndexVersion,
+        ...(commitOperationId && commitOperationId.trim().length > 0
+          ? { operationId: commitOperationId.trim() }
+          : {}),
       },
       commitExecutor,
       {
         refreshSnapshot,
+        onCommitStart,
+        onCommitSettled,
         onSnapshotRefreshed: (latestSnap) => {
           if (
             !isSameCallbackContext(
@@ -602,15 +670,15 @@
         </p>
       {/if}
 
-      {#if activeStore.streamError}
+      {#if sanitizedStreamError}
         <div
           class="preview-notice preview-notice-error"
           role="alert"
           data-testid="composer-ai-preview-error"
-          data-error-code={activeStore.streamError.code}
+          data-error-code={sanitizedStreamError.code}
         >
-          <strong>[{activeStore.streamError.code}]</strong>
-          <span>{activeStore.streamError.message}</span>
+          <strong>[{sanitizedStreamError.code}]</strong>
+          <span>{sanitizedStreamError.message}</span>
           <span>（原有草稿已完整保留）</span>
         </div>
       {/if}
@@ -691,19 +759,19 @@
         </div>
       {/if}
 
-      {#if activeStore.lastError !== null}
+      {#if sanitizedLastError !== null}
         <div
           class="error-card"
           role="alert"
           aria-live="assertive"
           data-testid="composer-error-panel"
-          data-error-code={activeStore.lastError.code}
+          data-error-code={sanitizedLastError.code}
         >
           <div class="error-card-header">
             <div class="error-title-group">
               <strong class="section-title">提交未完成</strong>
               <span class="status-pill status-pill-error" data-testid="composer-error-code">
-                {activeStore.lastError.code}
+                {sanitizedLastError.code}
               </span>
             </div>
             <button
@@ -725,7 +793,7 @@
           {/if}
 
           <p class="error-message" data-testid="composer-error-message">
-            {activeStore.lastError.message}
+            {sanitizedLastError.message}
           </p>
         </div>
       {/if}
@@ -747,16 +815,16 @@
 
           {#if detailsExpanded}
             <div class="hook-details-body" data-testid="composer-hook-details">
-              {#if activeStore.lastErrorStderr !== null}
+              {#if sanitizedLastErrorStderr !== null}
                 <div class="output-block">
                   <span class="output-heading">stderr 输出</span>
-                  <pre class="output-pre" data-testid="composer-error-stderr">{activeStore.lastErrorStderr}</pre>
+                  <pre class="output-pre" data-testid="composer-error-stderr">{sanitizedLastErrorStderr}</pre>
                 </div>
               {/if}
-              {#if activeStore.hookLogs.length > 0}
+              {#if sanitizedHookLogs.length > 0}
                 <div class="output-block">
-                  <span class="output-heading">Hook 日志 ({activeStore.hookLogs.length} 行)</span>
-                  <pre class="output-pre" data-testid="composer-hook-logs">{activeStore.hookLogs.join('\n')}</pre>
+                  <span class="output-heading">Hook 日志 ({sanitizedHookLogs.length} 行)</span>
+                  <pre class="output-pre" data-testid="composer-hook-logs">{sanitizedHookLogs.join('\n')}</pre>
                 </div>
               {/if}
             </div>

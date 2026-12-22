@@ -2,18 +2,41 @@
 
 import {
   IPC_COMMANDS,
+  aiGenerateCommitMessage,
+  createIpcChannel,
   getIpcTransportAdapter,
   invokeCommand,
   isCommandError,
   isTauriRuntime,
   listenIpcEvent,
   normalizeCommandError,
+  type AiCommitMode,
+  type AiGenerateCommitRequest,
   type CommandError,
   type CommitRequest,
+  type IpcChannelBinding,
+  type IpcChannelLike,
   type IpcStreamFrame,
   type RepoSnapshot,
   type UnlistenFn,
 } from '$lib/ipc';
+import {
+  getActionById,
+  normalizeShortcut,
+  type ActionRuntimeContext,
+  type FocusScope,
+} from '$lib/actions';
+import {
+  actionsStore,
+  shouldInterceptShortcut,
+  type ActionsStore,
+} from '$stores/actions.svelte';
+import {
+  redactSecretFromMessage,
+  validateBaseUrl,
+  validateModel,
+  type AiSettingsState,
+} from '$stores/settings.svelte';
 
 /** 与后端 AppError 等价的前端结构化错误别名 */
 export type AppError = CommandError;
@@ -37,10 +60,87 @@ export interface CommitHookOutputEvent {
   operationId: string;
   seq: number;
   line: string;
+  stream?: 'stdout' | 'stderr';
 }
+
+/** AI 终态历史与取消状态缓存的最大有界保留条数（FIFO 淘汰，防止长期运行内存累积） */
+export const MAX_AI_REQUEST_TERMINALS = 256;
+
+/** 已见 requestId 防重集合的最大有界保留条数（FIFO 淘汰，绝不淘汰当前活跃请求） */
+export const MAX_SEEN_REQUEST_IDS = 1024;
+
+/** 默认窗口归属标识 */
+export const DEFAULT_DRAFT_WINDOW_ID = 'window-main';
+
+/** 冻结的 AI 提交信息生成动作 ID（与 src/lib/actions.ts 中 ACTION_CATALOG 一致） */
+export const AI_GENERATE_ACTION_ID = 'composer.ai_generate';
 
 /** AI 流式预览生命周期状态 */
 export type AiStreamPhase = 'idle' | 'streaming' | 'completed' | 'failed' | 'cancelled';
+
+/** 单个 AI 流式请求的唯一终态分类 */
+export type AiStreamTerminalKind = 'completed' | 'cancelled' | 'failed';
+
+/** AI 流式输出写入模式：默认隔离预览（10D.2 契约），可选直接流式填充草稿并在失败/停止时回滚原稿 */
+export type AiStreamApplyMode = 'preview' | 'direct';
+
+/** AiControls 面板按钮与反馈状态机枚举 */
+export type AiControlsUiState = 'idle' | 'generating' | 'completed' | 'cancelled' | 'error';
+
+/** AI 快捷键展示与裁决平台标识 */
+export type AiShortcutPlatform = 'macos' | 'windows';
+
+/** 真实 DOM 焦点解析兼容的最小元素节点结构（同时兼容真实 Element 与无头测试桩） */
+export interface DomFocusElementLike {
+  tagName?: string;
+  type?: string;
+  readOnly?: boolean;
+  disabled?: boolean;
+  isContentEditable?: boolean;
+  parentElement?: DomFocusElementLike | null;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => DomFocusElementLike | null;
+}
+
+/** 类 KeyboardEvent 接口（兼容真实浏览器事件与 Node 单测桩） */
+export interface AiKeyboardEventLike {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+  target?: EventTarget | DomFocusElementLike | null;
+  preventDefault?: () => void;
+  stopPropagation?: () => void;
+}
+
+/** 发起 AI 生成前捕获的用户原稿快照（供停止或失败时完整恢复） */
+export interface AiDraftSnapshot {
+  subject: string;
+  body: string;
+  draftRevision: number;
+}
+
+/** 按字段独立追踪的用户手改状态（用于 direct 模式下单字段手改不丢失另一字段原稿） */
+export interface AiManuallyEditedFields {
+  subject: boolean;
+  body: boolean;
+}
+
+/** AI 配置就绪检查结果 */
+export interface AiConfigurationReadiness {
+  configured: boolean;
+  reason: string | null;
+}
+
+/** 真实 DOM 焦点归属解析结果 */
+export interface ResolvedDomFocusContext {
+  focusScope: FocusScope;
+  isTextInputFocused: boolean;
+}
 
 /** AI 流式生成中止或预览失效原因 */
 export type AiStreamCancelReason =
@@ -48,26 +148,102 @@ export type AiStreamCancelReason =
   | 'user_cancel'
   | 'repo_switch'
   | 'index_changed'
+  | 'head_changed'
   | 'amend_toggled'
+  | 'committed'
   | 'adopted'
   | 'dismissed'
   | 'superseded'
+  | 'disposed'
   | 'reset';
 
-/** 冻结单次 AI 流式请求的完整身份三元组与草稿修订号 */
+/** 冻结单次 AI 流式请求的完整身份四元组（requestId / repoId / indexVersion / draftRevision）与关联元数据 */
 export interface AiStreamIdentity {
   requestId: string;
   operationId: string;
   repoId: string;
   indexVersion: number;
   draftRevision: number;
+  commitMode?: AiCommitMode;
+  baseOid?: string | null;
+  windowId?: string;
 }
 
-/** 喂入流式帧时可选传入的当前外部仓库/暂存/会话代际上下文 */
+/** 当前活跃 AI 请求绑定的完整仓库与窗口元数据 */
+export interface AiActiveStreamMetadata {
+  requestId: string;
+  operationId: string;
+  repoId: string;
+  windowId: string;
+  indexVersion: number;
+  draftRevision: number;
+  commitMode: AiCommitMode;
+  baseOid: string | null;
+}
+
+/** 单个 AI 流式请求的不可变唯一终态记录 */
+export interface AiStreamTerminalRecord {
+  requestId: string;
+  operationId: string;
+  repoId: string;
+  windowId: string;
+  indexVersion: number;
+  draftRevision: number;
+  commitMode: AiCommitMode;
+  baseOid: string | null;
+  terminal: AiStreamTerminalKind;
+  reason: AiStreamCancelReason | null;
+  error: AppError | null;
+  lastSeq: number;
+  terminalTransitionCount: number;
+}
+
+/** 底层取消命令调用状态 */
+export type AiCancelAttemptStatus = 'in_flight' | 'succeeded' | 'failed';
+
+/** 单个 requestId 的取消状态追踪记录（可观测且支持失败后重试） */
+export interface AiCancelStatusRecord {
+  requestId: string;
+  operationId: string | null;
+  repoId: string | null;
+  windowId: string;
+  status: AiCancelAttemptStatus;
+  attempts: number;
+  error: AppError | null;
+}
+
+/** 重试取消操作返回结果 */
+export interface AiCancelRetryResult {
+  ok: boolean;
+  requestId: string | null;
+  status: AiCancelAttemptStatus | 'not_found';
+  attempts: number;
+  error: AppError | null;
+}
+
+/** 取消失败可观测回调上下文 */
+export interface AiCancelErrorContext {
+  requestId: string;
+  operationId?: string | null;
+  repoId?: string | null;
+  windowId?: string;
+}
+
+/** 底层取消失败回调签名 */
+export type AiCancelErrorCallback = (
+  identity: AiCancelErrorContext,
+  error: AppError,
+) => void;
+
+/** 喂入流式帧时可选传入的当前外部仓库/暂存/草稿/模式/HEAD/窗口/会话代际上下文 */
 export interface AiStreamFrameContext {
   currentRepoId?: string | null;
   currentIndexVersion?: number;
   currentDraftRevision?: number;
+  currentCommitMode?: AiCommitMode;
+  currentBaseOid?: string | null;
+  currentHeadOid?: string | null;
+  currentWindowId?: string;
   sessionGeneration?: number;
 }
 
@@ -76,6 +252,81 @@ export type AiStreamCancelCallback = (
   identity: AiStreamIdentity,
   reason: AiStreamCancelReason,
 ) => void | Promise<void>;
+
+/** 可注入的 AI 流式生成传输层接口（默认直连冻结 IPC 命令与安全 Channel） */
+export interface AiGenerationTransport {
+  /** 创建绑定双 ID 的安全流式 Channel（缺省使用 ipc.ts 的 createIpcChannel） */
+  createChannel?: (
+    onMessage: (frame: IpcStreamFrame) => void,
+    binding: IpcChannelBinding,
+  ) => Promise<IpcChannelLike<IpcStreamFrame>> | IpcChannelLike<IpcStreamFrame>;
+  /** 发起底层 AI 流式生成请求 */
+  generateCommitMessage: (
+    request: AiGenerateCommitRequest,
+    channel: IpcChannelLike<IpcStreamFrame>,
+  ) => Promise<void>;
+  /** 取消底层进行中的 AI 生成请求（终止 Rust HTTP 连接） */
+  cancelGeneration: (requestId: string) => Promise<void> | void;
+}
+
+/** 发起 AI 流式生成入参 */
+export interface StartAiGenerationParams {
+  repoId?: string;
+  indexVersion: number;
+  baseOid?: string | null;
+  commitMode?: AiCommitMode;
+  requestId?: string;
+  operationId?: string;
+  windowId?: string;
+  applyMode?: AiStreamApplyMode;
+}
+
+/** 发起 AI 生成调用的可选扩展项 */
+export interface StartAiGenerationOptions {
+  transport?: AiGenerationTransport;
+  /** 若为 true，先取消进行中的旧请求再立即启动新请求（用于重新生成） */
+  replaceActive?: boolean;
+  onCancel?: AiStreamCancelCallback;
+  onCancelError?: AiCancelErrorCallback;
+}
+
+/** 停止 AI 生成调用可选扩展项 */
+export interface StopAiGenerationOptions {
+  /** 若上次底层取消命令失败，传 true 时允许立即重新向后端发送取消命令 */
+  retryFailed?: boolean;
+}
+
+/** 跳过发起 AI 生成的原因 */
+export type AiGenerationSkipReason =
+  | 'already_streaming'
+  | 'invalid_params'
+  | 'repo_mismatch'
+  | 'window_mismatch'
+  | 'duplicate_request_id'
+  | 'stale_index_version'
+  | 'stale_base_oid'
+  | 'commit_mode_mismatch'
+  | 'disposed';
+
+/** 单次 AI 流式生成会话终态结果 */
+export interface AiGenerationOutcome {
+  requestId: string | null;
+  operationId: string | null;
+  terminal: AiStreamTerminalKind | 'rejected';
+  reason: AiStreamCancelReason | null;
+  error: AppError | null;
+  subject: string;
+  body: string;
+}
+
+/** 发起 AI 生成返回的会话句柄 */
+export interface AiGenerationHandle {
+  started: boolean;
+  skipReason?: AiGenerationSkipReason;
+  request: AiGenerateCommitRequest | null;
+  identity: AiStreamIdentity | null;
+  done: Promise<AiGenerationOutcome>;
+}
 
 /** 批量更新草稿字段入参 */
 export interface DraftUpdatePatch {
@@ -106,10 +357,32 @@ export type SnapshotRefresher = (repoId: string) => Promise<RepoSnapshot>;
 /** 接收刷新后最新快照的上层应用回调 */
 export type SnapshotApplier = (snapshot: RepoSnapshot) => void | boolean;
 
+/** 提交启动时通知上层（如 Activity 关联真实 operationId 与取消令牌） */
+export interface DraftCommitStartContext {
+  repoId: string;
+  operationId: string;
+  request: CommitRequest;
+}
+
+/** 提交落定（成功、失败、取消或 stale）时通知上层 */
+export interface DraftCommitSettledContext {
+  repoId: string;
+  operationId: string;
+  result: DraftCommitResult;
+}
+
+/** 可注入的提交操作取消器（默认走后端 action_dispatch `operation.cancel:<operationId>`） */
+export type CommitOperationCanceller = (
+  operationId: string,
+  repoId: string,
+) => Promise<void> | void;
+
 /** 提交调用可选扩展项 */
 export interface DraftCommitOptions {
   refreshSnapshot?: SnapshotRefresher;
   onSnapshotRefreshed?: SnapshotApplier;
+  onCommitStart?: (context: DraftCommitStartContext) => void;
+  onCommitSettled?: (context: DraftCommitSettledContext) => void;
 }
 
 /** 提交操作结构化结果 */
@@ -141,11 +414,16 @@ export interface ParsedCommitPreview {
 export interface CreateDraftStoreOptions {
   repoId?: string | null;
   indexVersion?: number | null;
+  headOid?: string | null;
+  windowId?: string;
   initialSubject?: string;
   initialBody?: string;
   initialDraftRevision?: number;
   refreshSnapshot?: SnapshotRefresher;
   onSnapshotRefreshed?: SnapshotApplier;
+  aiTransport?: AiGenerationTransport;
+  onCancelError?: AiCancelErrorCallback;
+  maxRequestHistory?: number;
 }
 
 /** 单个仓库的隔离草稿与提交状态槽 */
@@ -159,6 +437,8 @@ interface RepoDraftSlot {
   lastError: AppError | null;
   lastErrorStderr: string | null;
   knownIndexVersion: number | null;
+  knownHeadOid: string | null;
+  hasKnownHeadOid: boolean;
   requiresRefreshReview: boolean;
   pendingLatestVersions: PendingLatestVersions | null;
   refreshedSnapshot: RepoSnapshot | null;
@@ -178,6 +458,8 @@ function createEmptyRepoSlot(overrides?: Partial<RepoDraftSlot>): RepoDraftSlot 
     lastError: null,
     lastErrorStderr: null,
     knownIndexVersion: null,
+    knownHeadOid: null,
+    hasKnownHeadOid: false,
     requiresRefreshReview: false,
     pendingLatestVersions: null,
     refreshedSnapshot: null,
@@ -484,6 +766,952 @@ export function invokeRepoGetSnapshot(repoId: string): Promise<RepoSnapshot> {
   return invokeCommand(IPC_COMMANDS.REPO_GET_SNAPSHOT, { repoId });
 }
 
+function isPromiseLikeChannel(
+  value: IpcChannelLike<IpcStreamFrame> | Promise<IpcChannelLike<IpcStreamFrame>>,
+): value is Promise<IpcChannelLike<IpcStreamFrame>> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'then') === 'function'
+  );
+}
+
+/** 通过冻结 IPC 命令通道调用后端 `ai_generate_commit_message` */
+export function invokeAiGenerateCommitMessage(
+  request: AiGenerateCommitRequest,
+  channel: IpcChannelLike<IpcStreamFrame>,
+): Promise<void> {
+  return aiGenerateCommitMessage(request, channel);
+}
+
+/** 通过冻结 IPC 命令通道调用后端 `ai_cancel_generation` 终止底层 Rust HTTP 请求 */
+export function invokeAiCancelGeneration(requestId: string): Promise<void> {
+  return invokeCommand(IPC_COMMANDS.AI_CANCEL_GENERATION, { requestId });
+}
+
+/** 通过冻结 `action_dispatch` 取消后端进行中的真实 Git/Hook 操作（P0-06） */
+export function invokeCancelOperation(
+  operationId: string,
+  repoId: string | null = null,
+): Promise<void> {
+  const trimmed = operationId.trim();
+  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId: `operation.cancel:${trimmed}`,
+    repoId,
+  });
+}
+
+/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（P0-04） */
+export interface AiRuntimeConfigSyncPayload {
+  baseUrl: string;
+  model: string;
+  systemPrompt?: string;
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  keychainAccount?: string;
+  allowInsecureRemoteHttp?: boolean;
+  charBudget?: number;
+  includeRecentTitles?: boolean;
+  recentTitleLimit?: number;
+  apiKeyConfigured?: boolean;
+}
+
+/** 通过冻结 `action_dispatch` 将已校验的 AI 配置同步到后端运行时（P0-04） */
+export function invokeSyncAiRuntimeConfig(
+  payload: AiRuntimeConfigSyncPayload,
+): Promise<void> {
+  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId: `ai.config.sync:${JSON.stringify(payload)}`,
+    repoId: null,
+  });
+}
+
+/** 通过冻结 `action_dispatch` 清除后端 AI 已配置状态（P0-04） */
+export function invokeClearAiRuntimeConfig(): Promise<void> {
+  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId: 'ai.config.clear',
+    repoId: null,
+  });
+}
+
+/** 通过冻结 `action_dispatch` 取消并清理指定仓库的全部在途 AI 请求（P1-16） */
+export function invokeCancelRepoAiGenerations(repoId: string): Promise<void> {
+  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId: 'ai.cancel_repo',
+    repoId,
+  });
+}
+
+/** 默认生产 AI 生成传输层（直连冻结 IPC 命令与安全 Channel） */
+const defaultAiGenerationTransportImpl: AiGenerationTransport = {
+  createChannel: (onMessage, binding) =>
+    createIpcChannel<IpcStreamFrame>(onMessage, binding),
+  generateCommitMessage: invokeAiGenerateCommitMessage,
+  cancelGeneration: invokeAiCancelGeneration,
+};
+export const defaultAiGenerationTransport: Readonly<AiGenerationTransport> = Object.freeze(
+  defaultAiGenerationTransportImpl,
+);
+
+const URL_USERINFO_TERMINATORS: ReadonlySet<string> = new Set([
+  '/',
+  '?',
+  '#',
+  '"',
+  "'",
+  '<',
+  '>',
+  ' ',
+  '\t',
+  '\r',
+  '\n',
+]);
+
+const EXACT_SENSITIVE_KEY_NAMES: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy_authorization',
+  'api_key',
+  'apikey',
+  'x_api_key',
+  'x_auth_token',
+  'x_access_token',
+  'x_secret_key',
+  'x_token',
+  'x_key',
+  'auth_token',
+  'access_token',
+  'accesstoken',
+  'refresh_token',
+  'refreshtoken',
+  'id_token',
+  'private_token',
+  'csrf_token',
+  'session_token',
+  'client_secret',
+  'clientsecret',
+  'private_key',
+  'privatekey',
+  'secret_key',
+  'secretkey',
+  'signing_key',
+  'encryption_key',
+  'raw_key',
+  'rawkey',
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'token',
+  'credential',
+  'credentials',
+  'bearer',
+  'cookie',
+  'set_cookie',
+]);
+
+const SENSITIVE_KEY_SUFFIXES: readonly string[] = [
+  '_api_key',
+  '_apikey',
+  '_auth_token',
+  '_access_token',
+  '_refresh_token',
+  '_private_token',
+  '_session_token',
+  '_id_token',
+  '_csrf_token',
+  '_token',
+  '_secret',
+  '_secret_key',
+  '_access_key',
+  '_private_key',
+  '_signing_key',
+  '_encryption_key',
+  '_auth_key',
+  '_password',
+  '_passwd',
+  '_authorization',
+  '_credential',
+  '_credentials',
+];
+
+const SENSITIVE_KEY_SEGMENTS: ReadonlySet<string> = new Set([
+  'secret',
+  'password',
+  'passwd',
+  'apikey',
+  'authorization',
+  'credential',
+  'credentials',
+]);
+
+const AUTH_HEADER_MULTI_PARAM_SCHEMES: ReadonlySet<string> = new Set([
+  'digest',
+  'aws4-hmac-sha256',
+]);
+
+const STANDALONE_AUTH_SCHEME_RE =
+  /(^|[^A-Za-z0-9_-])(Bearer|Basic)([ \t]+)([^\s"',;}\])]+)/gi;
+
+const STANDALONE_TOKEN_PREFIX_RE =
+  /(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{4,}|(?:github_pat_|ghp_|gho_|ghu_|ghs_|ghr_|glpat-|gldt-|glrt-|xox[bpoas]-)[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})/g;
+
+function normalizeKeyForSensitivityCheck(rawKey: string): string {
+  return rawKey
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/-/g, '_')
+    .toLowerCase();
+}
+
+/** 判断环境变量名、HTTP Header 名或错误详情属性名是否属于敏感凭据键（支持任意下划线/连字符前缀） */
+function isSensitiveFieldKey(rawKey: string): boolean {
+  const normalized = normalizeKeyForSensitivityCheck(rawKey);
+  if (normalized.length === 0) {
+    return false;
+  }
+  if (EXACT_SENSITIVE_KEY_NAMES.has(normalized)) {
+    return true;
+  }
+  for (const suffix of SENSITIVE_KEY_SUFFIXES) {
+    if (normalized.endsWith(suffix)) {
+      return true;
+    }
+  }
+  const segments = normalized.split('_').filter((part) => part.length > 0);
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (SENSITIVE_KEY_SEGMENTS.has(seg)) {
+      return true;
+    }
+    const next = segments[i + 1];
+    if (
+      next !== undefined &&
+      ((seg === 'api' && next === 'key') ||
+        (seg === 'private' && next === 'key') ||
+        (seg === 'access' && next === 'key') ||
+        (seg === 'auth' && (next === 'key' || next === 'token')) ||
+        ((seg === 'access' || seg === 'refresh' || seg === 'bearer') &&
+          next === 'token'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 确定性扫描并脱敏 URL authority 内嵌凭据（兼容密码中含 `@` 的场景） */
+function redactUrlCredentialsInText(input: string): string {
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < input.length) {
+    const schemeIdx = input.indexOf('://', cursor);
+    if (schemeIdx === -1) {
+      out += input.slice(cursor);
+      break;
+    }
+
+    const schemeEnd = schemeIdx + 3;
+    out += input.slice(cursor, schemeEnd);
+
+    let authorityEnd = schemeEnd;
+    while (
+      authorityEnd < input.length &&
+      !URL_USERINFO_TERMINATORS.has(input[authorityEnd])
+    ) {
+      authorityEnd += 1;
+    }
+
+    const authority = input.slice(schemeEnd, authorityEnd);
+    const lastAtRel = authority.lastIndexOf('@');
+    if (lastAtRel >= 0) {
+      const userinfo = authority.slice(0, lastAtRel);
+      if (userinfo.includes(':')) {
+        out += '***:***@';
+      } else if (userinfo.length > 0) {
+        out += '***@';
+      } else {
+        out += '@';
+      }
+      cursor = schemeEnd + lastAtRel + 1;
+    } else {
+      cursor = schemeEnd;
+    }
+  }
+
+  return out;
+}
+
+function isKeyIdentChar(ch: string): boolean {
+  return /[A-Za-z0-9_-]/.test(ch);
+}
+
+function isUnquotedSecretDelimiter(ch: string): boolean {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\r' ||
+    ch === '\n' ||
+    ch === '&' ||
+    ch === ';' ||
+    ch === ',' ||
+    ch === '}' ||
+    ch === ']' ||
+    ch === ')' ||
+    ch === '"' ||
+    ch === "'"
+  );
+}
+
+function matchSensitiveKeyTokenAt(
+  input: string,
+  idx: number,
+): { rawKey: string; normalizedKey: string; afterKey: number } | null {
+  // 1. 转义引号键，例如 \"OPENAI_API_KEY\" 或 \"x-api-key\"
+  if (input.startsWith('\\"', idx)) {
+    let end = idx + 2;
+    while (end < input.length && isKeyIdentChar(input[end])) {
+      end += 1;
+    }
+    if (end > idx + 2 && input.startsWith('\\"', end)) {
+      const rawKey = input.slice(idx + 2, end);
+      if (isSensitiveFieldKey(rawKey)) {
+        return {
+          rawKey,
+          normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
+          afterKey: end + 2,
+        };
+      }
+    }
+    return null;
+  }
+
+  // 2. 标准单/双引号键，例如 "apiKey" 或 'X-Auth-Token'
+  const ch = input[idx];
+  if ((ch === '"' || ch === "'") && (idx === 0 || input[idx - 1] !== '\\')) {
+    let end = idx + 1;
+    while (end < input.length && isKeyIdentChar(input[end])) {
+      end += 1;
+    }
+    if (end > idx + 1 && end < input.length && input[end] === ch) {
+      const rawKey = input.slice(idx + 1, end);
+      if (isSensitiveFieldKey(rawKey)) {
+        return {
+          rawKey,
+          normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
+          afterKey: end + 1,
+        };
+      }
+    }
+    return null;
+  }
+
+  // 3. 无引号完整标识符（要求前后都不是标识符字符，彻底避免下划线边界漏匹配与普通词误伤）
+  if (
+    /[A-Za-z]/.test(ch) &&
+    (idx === 0 || !isKeyIdentChar(input[idx - 1]))
+  ) {
+    let end = idx + 1;
+    while (end < input.length && isKeyIdentChar(input[end])) {
+      end += 1;
+    }
+    const rawKey = input.slice(idx, end);
+    if (isSensitiveFieldKey(rawKey)) {
+      return {
+        rawKey,
+        normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
+        afterKey: end,
+      };
+    }
+  }
+
+  return null;
+}
+
+/** 扫描并脱敏环境变量、HTTP 认证头（含自定义认证头）与 JSON 凭据键值对 */
+function redactSensitiveKeyValues(input: string): string {
+  let out = '';
+  let idx = 0;
+
+  while (idx < input.length) {
+    const matched = matchSensitiveKeyTokenAt(input, idx);
+    if (matched !== null) {
+      let sepIdx = matched.afterKey;
+      while (sepIdx < input.length && (input[sepIdx] === ' ' || input[sepIdx] === '\t')) {
+        sepIdx += 1;
+      }
+
+      if (sepIdx < input.length && (input[sepIdx] === '=' || input[sepIdx] === ':')) {
+        let valStart = sepIdx + 1;
+        while (
+          valStart < input.length &&
+          (input[valStart] === ' ' || input[valStart] === '\t')
+        ) {
+          valStart += 1;
+        }
+
+        if (valStart < input.length && input[valStart] !== '\r' && input[valStart] !== '\n') {
+          // A. 转义引号值 \"...\"
+          if (input.startsWith('\\"', valStart)) {
+            let scan = valStart + 2;
+            let closed = false;
+            while (scan < input.length) {
+              if (input[scan] === '\r' || input[scan] === '\n') {
+                break;
+              }
+              if (input.startsWith('\\"', scan)) {
+                scan += 2;
+                closed = true;
+                break;
+              }
+              if (input[scan] === '\\' && scan + 1 < input.length) {
+                scan += 2;
+              } else {
+                scan += 1;
+              }
+            }
+            if (closed) {
+              out += `${input.slice(idx, valStart)}\\"[REDACTED]\\"`;
+              idx = scan;
+              continue;
+            }
+          }
+
+          // B. 标准单/双引号值 "..." / '...'
+          const quote = input[valStart];
+          if (quote === '"' || quote === "'") {
+            let scan = valStart + 1;
+            let closed = false;
+            while (scan < input.length) {
+              if (input[scan] === '\r' || input[scan] === '\n') {
+                break;
+              }
+              if (input[scan] === '\\' && scan + 1 < input.length) {
+                scan += 2;
+                continue;
+              }
+              if (input[scan] === quote) {
+                scan += 1;
+                closed = true;
+                break;
+              }
+              scan += 1;
+            }
+            if (closed) {
+              out += `${input.slice(idx, valStart)}${quote}[REDACTED]${quote}`;
+              idx = scan;
+              continue;
+            }
+          }
+
+          // C. 无引号值（含 Authorization / Proxy-Authorization 的方案+凭据与多参数方案）
+          let firstEnd = valStart;
+          while (
+            firstEnd < input.length &&
+            !isUnquotedSecretDelimiter(input[firstEnd])
+          ) {
+            firstEnd += 1;
+          }
+
+          if (firstEnd > valStart) {
+            const firstToken = input.slice(valStart, firstEnd);
+            const firstLower = firstToken.toLowerCase();
+            const isAuthHeader =
+              matched.normalizedKey === 'authorization' ||
+              matched.normalizedKey === 'proxy_authorization' ||
+              matched.normalizedKey.endsWith('_authorization');
+
+            if (isAuthHeader) {
+              let afterFirstSpaces = firstEnd;
+              while (
+                afterFirstSpaces < input.length &&
+                (input[afterFirstSpaces] === ' ' || input[afterFirstSpaces] === '\t')
+              ) {
+                afterFirstSpaces += 1;
+              }
+
+              if (
+                AUTH_HEADER_MULTI_PARAM_SCHEMES.has(firstLower) &&
+                afterFirstSpaces > firstEnd &&
+                afterFirstSpaces < input.length &&
+                input[afterFirstSpaces] !== '\r' &&
+                input[afterFirstSpaces] !== '\n'
+              ) {
+                let paramEnd = afterFirstSpaces;
+                while (
+                  paramEnd < input.length &&
+                  input[paramEnd] !== '\r' &&
+                  input[paramEnd] !== '\n' &&
+                  input[paramEnd] !== ';' &&
+                  input[paramEnd] !== '}' &&
+                  input[paramEnd] !== ']' &&
+                  input[paramEnd] !== ')'
+                ) {
+                  paramEnd += 1;
+                }
+                out += `${input.slice(idx, afterFirstSpaces)}[REDACTED]`;
+                idx = paramEnd;
+                continue;
+              }
+
+              // 形如 Authorization: Bearer <tok> 或 Authorization: CustomScheme <tok>
+              if (
+                /^[A-Za-z][A-Za-z0-9._-]{1,31}$/.test(firstToken) &&
+                afterFirstSpaces > firstEnd &&
+                afterFirstSpaces < input.length &&
+                !isUnquotedSecretDelimiter(input[afterFirstSpaces])
+              ) {
+                let credEnd = afterFirstSpaces;
+                while (
+                  credEnd < input.length &&
+                  !isUnquotedSecretDelimiter(input[credEnd])
+                ) {
+                  credEnd += 1;
+                }
+                const nextToken = input.slice(afterFirstSpaces, credEnd);
+                // 避免吞掉紧随其后的下一个 Header 名（如 `X-Next:`）
+                if (!nextToken.endsWith(':')) {
+                  out += `${input.slice(idx, afterFirstSpaces)}[REDACTED]`;
+                  idx = credEnd;
+                  continue;
+                }
+              }
+            }
+
+            out += `${input.slice(idx, valStart)}[REDACTED]`;
+            idx = firstEnd;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += input[idx];
+    idx += 1;
+  }
+
+  return out;
+}
+
+/** 脱敏错误消息、stderr 与 Hook 日志中可能残留的环境变量密钥、认证头、API Key、Bearer/Basic 或 URL 凭据（P1-18） */
+export function sanitizeAiErrorMessage(message: string): string {
+  if (message.length === 0) {
+    return message;
+  }
+  let scrubbed = redactUrlCredentialsInText(message);
+  scrubbed = redactSensitiveKeyValues(scrubbed);
+  scrubbed = scrubbed.replace(
+    STANDALONE_AUTH_SCHEME_RE,
+    (_match, lead: string, scheme: string, space: string) =>
+      `${lead}${scheme}${space}[REDACTED]`,
+  );
+  scrubbed = scrubbed.replace(STANDALONE_TOKEN_PREFIX_RE, '$1[REDACTED]');
+  return redactSecretFromMessage(scrubbed);
+}
+
+function sanitizeUnknownErrorDetail(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (depth > 8 || value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return sanitizeAiErrorMessage(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return '[CIRCULAR]';
+    }
+    seen.add(value);
+    return value.map((item) => sanitizeUnknownErrorDetail(item, depth + 1, seen));
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) {
+      return '[CIRCULAR]';
+    }
+    seen.add(value);
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (isSensitiveFieldKey(key)) {
+        if (typeof entry === 'string') {
+          cleaned[key] = entry.length > 0 ? '[REDACTED]' : '';
+        } else if (entry !== null && typeof entry === 'object') {
+          cleaned[key] = sanitizeUnknownErrorDetail(entry, depth + 1, seen);
+        } else {
+          cleaned[key] = '[REDACTED]';
+        }
+      } else {
+        cleaned[key] = sanitizeUnknownErrorDetail(entry, depth + 1, seen);
+      }
+    }
+    return cleaned;
+  }
+  return value;
+}
+
+/** 构造脱敏后的错误副本供 Store 入库与界面展示（覆盖 message 与嵌套 details，绝不泄露明文凭据） */
+export function sanitizeAiError(error: AppError | null): AppError | null {
+  if (error === null) {
+    return null;
+  }
+  return {
+    ...error,
+    message: sanitizeAiErrorMessage(error.message),
+    details: sanitizeUnknownErrorDetail(error.details),
+  };
+}
+
+/** 归一化并统一脱敏未知异常为可安全入库的 AppError */
+function normalizeAndSanitizeError(err: unknown): AppError {
+  const normalized = normalizeCommandError(err);
+  return sanitizeAiError(normalized) ?? {
+    ...normalized,
+    message: sanitizeAiErrorMessage(normalized.message),
+  };
+}
+
+/** 基于真实 AI 设置与凭据就绪状态评估是否允许启用 AI 生成入口（P0-04，绝不静默回退默认外部服务） */
+export function evaluateAiConfigurationReadiness(
+  aiSettings:
+    | Pick<AiSettingsState, 'baseUrl' | 'model' | 'apiKeyConfigured'>
+    | null
+    | undefined,
+  options?: {
+    apiKeyUnavailable?: boolean;
+    apiKeyError?: string | null;
+  },
+): AiConfigurationReadiness {
+  if (aiSettings === null || aiSettings === undefined) {
+    return {
+      configured: false,
+      reason: '尚未加载 AI 配置，请先在设置中完成端点、模型与 API Key 配置',
+    };
+  }
+  const baseUrlErr = validateBaseUrl(aiSettings.baseUrl);
+  if (baseUrlErr !== null) {
+    return {
+      configured: false,
+      reason: `AI 接口地址未就绪：${baseUrlErr}`,
+    };
+  }
+  const modelErr = validateModel(aiSettings.model);
+  if (modelErr !== null) {
+    return {
+      configured: false,
+      reason: `AI 模型未就绪：${modelErr}`,
+    };
+  }
+  if (options?.apiKeyUnavailable === true) {
+    const customErr = options.apiKeyError?.trim();
+    return {
+      configured: false,
+      reason:
+        customErr && customErr.length > 0
+          ? customErr
+          : '系统凭据库当前不可用，API Key 未就绪，已禁用 AI 生成',
+    };
+  }
+  if (!aiSettings.apiKeyConfigured) {
+    return {
+      configured: false,
+      reason: '尚未配置 AI API Key，请先在设置中保存凭据后再生成',
+    };
+  }
+  return {
+    configured: true,
+    reason: null,
+  };
+}
+
+const VALID_DOM_FOCUS_SCOPES: ReadonlySet<FocusScope> = new Set<FocusScope>([
+  'global',
+  'bookmarks',
+  'sidebar',
+  'working_copy',
+  'file_list',
+  'composer',
+  'commit_list',
+  'stash_list',
+  'diff_viewer',
+  'text_input',
+]);
+
+const NON_TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+function asDomElementLike(value: unknown): DomFocusElementLike | null {
+  if (value === null || typeof value !== 'object') {
+    return null;
+  }
+  const candidate = value as DomFocusElementLike;
+  if (
+    typeof candidate.tagName === 'string' ||
+    typeof candidate.getAttribute === 'function' ||
+    typeof candidate.closest === 'function'
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
+function isEditableDomElement(el: DomFocusElementLike | null): boolean {
+  if (el === null) {
+    return false;
+  }
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (tag === 'TEXTAREA') {
+    return el.readOnly !== true && el.disabled !== true;
+  }
+  if (tag === 'INPUT') {
+    const inputType = (el.type ?? el.getAttribute?.('type') ?? 'text').toLowerCase();
+    if (NON_TEXT_INPUT_TYPES.has(inputType)) {
+      return false;
+    }
+    return el.readOnly !== true && el.disabled !== true;
+  }
+  return false;
+}
+
+function findFocusScopeFromDomElement(el: DomFocusElementLike | null): FocusScope | null {
+  if (el === null) {
+    return null;
+  }
+  if (typeof el.closest === 'function') {
+    const host = el.closest('[data-focus-scope]');
+    const raw = host?.getAttribute?.('data-focus-scope') ?? null;
+    if (raw !== null && VALID_DOM_FOCUS_SCOPES.has(raw as FocusScope)) {
+      return raw as FocusScope;
+    }
+  }
+  let cursor: DomFocusElementLike | null = el;
+  let guard = 0;
+  while (cursor !== null && guard < 64) {
+    const raw = cursor.getAttribute?.('data-focus-scope') ?? null;
+    if (raw !== null && VALID_DOM_FOCUS_SCOPES.has(raw as FocusScope)) {
+      return raw as FocusScope;
+    }
+    cursor = cursor.parentElement ?? null;
+    guard += 1;
+  }
+  return null;
+}
+
+/** 基于真实事件目标或 `document.activeElement` 解析当前 DOM 焦点作用域与文本输入态（P1-17） */
+export function resolveDomFocusContext(
+  target?: EventTarget | Element | DomFocusElementLike | null,
+  fallbackScope: FocusScope = 'global',
+): ResolvedDomFocusContext {
+  const activeEl =
+    typeof document !== 'undefined' ? asDomElementLike(document.activeElement) : null;
+  const targetEl = asDomElementLike(target);
+
+  // 若事件 target 是有效子元素（而非 window/document/body），优先使用真实焦点元素或 target
+  const primaryEl =
+    activeEl !== null && (activeEl.tagName ?? '').toUpperCase() !== 'BODY'
+      ? activeEl
+      : targetEl ?? activeEl;
+
+  const resolvedScope =
+    findFocusScopeFromDomElement(primaryEl) ??
+    (primaryEl !== targetEl ? findFocusScopeFromDomElement(targetEl) : null) ??
+    fallbackScope;
+
+  const isTextInputFocused =
+    isEditableDomElement(primaryEl) ||
+    (primaryEl !== targetEl && isEditableDomElement(targetEl));
+
+  return {
+    focusScope: resolvedScope,
+    isTextInputFocused,
+  };
+}
+
+function normalizeOid(oid: string | null | undefined): string | null {
+  if (typeof oid !== 'string') {
+    return null;
+  }
+  const trimmed = oid.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+// 模块级单调序列与实例标识：确保跨 store、跨窗口、同仓并发签发的 requestId / operationId 全局唯一（P1-16）
+let globalStoreInstanceSeq = 0;
+let globalAiRequestSeq = 0;
+let globalCommitOpSeq = 0;
+
+function generateUniqueEntropy(): string {
+  if (
+    typeof globalThis !== 'undefined' &&
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.randomUUID === 'function'
+  ) {
+    return globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  }
+  const timePart = Date.now().toString(36);
+  const randPart = Math.floor(Math.random() * 0xffffffff)
+    .toString(36)
+    .padStart(7, '0');
+  return `${timePart}${randPart}`;
+}
+
+function addBoundedSetEntry(
+  set: Set<string>,
+  value: string,
+  maxSize: number,
+  protectedValue?: string | null,
+): void {
+  if (set.has(value)) {
+    return;
+  }
+  while (set.size >= maxSize) {
+    let evicted = false;
+    for (const oldest of set) {
+      if (oldest === protectedValue) {
+        continue;
+      }
+      set.delete(oldest);
+      evicted = true;
+      break;
+    }
+    if (!evicted) {
+      break;
+    }
+  }
+  set.add(value);
+}
+
+function setBoundedMapEntry<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  maxSize: number,
+  protectedKey?: string | null,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  while (map.size >= maxSize) {
+    let evicted = false;
+    for (const oldestKey of map.keys()) {
+      if (oldestKey === protectedKey) {
+        continue;
+      }
+      map.delete(oldestKey);
+      evicted = true;
+      break;
+    }
+    if (!evicted) {
+      break;
+    }
+  }
+  map.set(key, value);
+}
+
+const IGNORED_AI_MODIFIER_KEYS: ReadonlySet<string> = new Set([
+  'Meta',
+  'Control',
+  'Alt',
+  'Shift',
+  'CapsLock',
+]);
+
+/** 检测当前运行环境的快捷键平台家族（macOS vs Windows/Linux） */
+export function detectAiShortcutPlatform(): AiShortcutPlatform {
+  if (typeof navigator === 'undefined') {
+    return 'macos';
+  }
+  const source = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`;
+  return /Mac|iPhone|iPad|iPod/i.test(source) ? 'macos' : 'windows';
+}
+
+/** 从冻结动作目录读取 `composer.ai_generate` 在指定平台的标准快捷键提示文本 */
+export function getAiGenerateShortcutLabel(
+  platform: AiShortcutPlatform = detectAiShortcutPlatform(),
+): string {
+  const action = getActionById(AI_GENERATE_ACTION_ID);
+  const shortcut =
+    platform === 'macos' ? action?.macosShortcut : action?.windowsShortcut;
+  return shortcut ?? (platform === 'macos' ? 'Cmd+Shift+G' : 'Ctrl+Shift+G');
+}
+
+/** 将键盘事件归一化为与 ACTION_CATALOG 一致的快捷键表达式 */
+export function formatAiKeyboardEventShortcut(
+  event: AiKeyboardEventLike,
+  platform: AiShortcutPlatform,
+): string | null {
+  if (!event.key && !event.code) {
+    return null;
+  }
+  if (IGNORED_AI_MODIFIER_KEYS.has(event.key)) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (platform === 'macos') {
+    if (event.metaKey) {
+      parts.push('Cmd');
+    }
+    if (event.ctrlKey) {
+      parts.push('Ctrl');
+    }
+  } else {
+    if (event.ctrlKey) {
+      parts.push('Ctrl');
+    }
+    if (event.metaKey) {
+      parts.push('Meta');
+    }
+  }
+
+  if (event.altKey) {
+    parts.push('Alt');
+  }
+  if (event.shiftKey) {
+    parts.push('Shift');
+  }
+
+  let keyToken = event.key === ' ' || event.code === 'Space' ? 'Space' : event.key;
+  if (event.code) {
+    const keyMatch = /^Key([A-Z])$/.exec(event.code);
+    const digitMatch = /^Digit([0-9])$/.exec(event.code);
+    if (event.altKey && keyMatch) {
+      keyToken = keyMatch[1];
+    } else if (event.altKey && digitMatch) {
+      keyToken = digitMatch[1];
+    } else if ((!keyToken || keyToken.length === 0) && keyMatch) {
+      keyToken = keyMatch[1];
+    }
+  }
+
+  parts.push(keyToken);
+  const normalized = normalizeShortcut(parts.join('+'));
+  return normalized.length > 0 ? normalized : null;
+}
+
+/** 判定键盘事件是否精确命中当前平台下的 AI 生成快捷键（Cmd+Shift+G / Ctrl+Shift+G） */
+export function matchesAiGenerateShortcut(
+  event: AiKeyboardEventLike,
+  platform: AiShortcutPlatform = detectAiShortcutPlatform(),
+): boolean {
+  const expected = normalizeShortcut(getAiGenerateShortcutLabel(platform));
+  const actual = formatAiKeyboardEventShortcut(event, platform);
+  return actual !== null && expected.length > 0 && actual === expected;
+}
+
 /** 创建按仓库隔离草稿与提交选项、并严格隔离 AI 流式预览的 Store 实例 */
 export function createDraftStore(
   initial?: string | null | CreateDraftStoreOptions,
@@ -495,6 +1723,12 @@ export function createDraftStore(
       ? initial
       : (optionsObj?.repoId ?? null);
   const initialIndexVersion = optionsObj?.indexVersion ?? null;
+  const hasInitialHeadOid = optionsObj?.headOid !== undefined;
+  const initialHeadOid = hasInitialHeadOid ? normalizeOid(optionsObj.headOid) : null;
+  const initialWindowId =
+    typeof optionsObj?.windowId === 'string' && optionsObj.windowId.trim().length > 0
+      ? optionsObj.windowId.trim()
+      : DEFAULT_DRAFT_WINDOW_ID;
   const initialSubject = optionsObj?.initialSubject ?? '';
   const initialBody = optionsObj?.initialBody ?? '';
   const initialDraftRevision =
@@ -505,12 +1739,23 @@ export function createDraftStore(
       : 1;
   const defaultRefreshSnapshot = optionsObj?.refreshSnapshot ?? null;
   const defaultOnSnapshotRefreshed = optionsObj?.onSnapshotRefreshed ?? null;
+  const defaultAiTransport = optionsObj?.aiTransport ?? defaultAiGenerationTransport;
+  const defaultOnCancelError = optionsObj?.onCancelError ?? null;
+  const maxRequestHistory =
+    optionsObj?.maxRequestHistory !== undefined &&
+    isFiniteNumber(optionsObj.maxRequestHistory) &&
+    optionsObj.maxRequestHistory >= 1
+      ? Math.floor(optionsObj.maxRequestHistory)
+      : MAX_AI_REQUEST_TERMINALS;
+  const maxSeenRequestIds = Math.max(MAX_SEEN_REQUEST_IDS, maxRequestHistory * 2);
+  const storeInstanceId = `s${++globalStoreInstanceSeq}-${generateUniqueEntropy().slice(0, 6)}`;
 
   // 按 repoId 独立维护各仓库草稿槽与提交诊断状态，切仓 A->B->A 绝不串仓也绝不丢稿
   const repoSlots = new Map<string, RepoDraftSlot>();
 
   // ── 当前激活仓库的用户草稿与提交状态（与 AI 流式预览严格隔离） ──
   let repoId = $state<string | null>(initialRepoId);
+  let windowId = $state<string>(initialWindowId);
   let subject = $state<string>(initialSubject);
   let body = $state<string>(initialBody);
   let draftRevision = $state<number>(initialDraftRevision);
@@ -531,28 +1776,66 @@ export function createDraftStore(
   // ── AI 流式预览状态（不经用户显式采纳绝不回写草稿；失效后禁止采纳） ──
   let streamPhase = $state<AiStreamPhase>('idle');
   let activeStream = $state<AiStreamIdentity | null>(null);
+  let activeRequest = $state<AiGenerateCommitRequest | null>(null);
   let streamBuffer = $state<string>('');
   let previewSubject = $state<string>('');
   let previewBody = $state<string>('');
   let lastSeq = $state<number>(0);
   let terminalSeen = $state<boolean>(false);
   let streamError = $state<AppError | null>(null);
+  let streamProgressMessage = $state<string | null>(null);
   let cancelledByManualEdit = $state<boolean>(false);
   let previewInvalidated = $state<boolean>(false);
   let previewInvalidReason = $state<AiStreamCancelReason | null>(null);
   let activeStreamAmend = $state<boolean>(false);
+  let activeStreamCommitMode = $state<AiCommitMode>('normal');
+  let activeStreamBaseOid = $state<string | null>(null);
+  let activeStreamHasBaseOid = $state<boolean>(false);
+  let activeStreamWindowId = $state<string>(initialWindowId);
+  let preGenerationDraft = $state<AiDraftSnapshot | null>(null);
+  let manuallyEditedFields = $state<AiManuallyEditedFields>({
+    subject: false,
+    body: false,
+  });
+  let directAppliedFields = $state<AiManuallyEditedFields>({
+    subject: false,
+    body: false,
+  });
+  let lastTerminalRecord = $state<AiStreamTerminalRecord | null>(null);
+  let lastCancelError = $state<AppError | null>(null);
+  let lastCancelErrorRequestId: string | null = null;
+  let lastCancelRecord = $state<AiCancelStatusRecord | null>(null);
   let streamSessionGeneration = $state<number>(0);
 
-  // 内部代际、已消费请求集合与取消句柄（隔离跨仓在途提交、旧快照刷新与旧 AI 会话帧）
+  // 内部代际、已消费请求集合、有界终态记录与可重试取消状态（隔离跨仓在途提交、旧快照刷新与旧 AI 会话帧）
   let knownIndexVersion = $state<number | null>(initialIndexVersion);
+  let knownHeadOid = $state<string | null>(initialHeadOid);
+  let hasKnownHeadOid = $state<boolean>(hasInitialHeadOid);
+  let activeCommitOperationId = $state<string | null>(null);
   let onCancelStream: AiStreamCancelCallback | null = null;
+  let onCancelErrorStream: AiCancelErrorCallback | null = null;
+  let activeApplyMode: AiStreamApplyMode = 'preview';
+  let activeChannel: IpcChannelLike<IpcStreamFrame> | null = null;
+  let activeTransport: AiGenerationTransport | null = null;
+  let activeTransportRequestId: string | null = null;
+  let activeTransportInFlight = false;
+  let disposed = false;
+  let activeFinalizeCallback:
+    | ((
+        terminal: AiStreamTerminalKind,
+        reason: AiStreamCancelReason | null,
+        error: AppError | null,
+      ) => void)
+    | null = null;
   let repoSwitchGeneration = $state<number>(1);
   let activeStreamSessionGen = 0;
-  let commitOpCounter = 0;
-  let aiIdentityCounter = 0;
-  let activeCommitOperationId: string | null = null;
   let lastHookEventSeq = 0;
   const seenRequestIds = new Set<string>();
+  const requestTerminals = new Map<string, AiStreamTerminalRecord>();
+  const inFlightBackendCancelPromises = new Map<string, Promise<AiCancelRetryResult>>();
+  const succeededCancelRequestIds = new Set<string>();
+  const cancelStatuses = new Map<string, AiCancelStatusRecord>();
+  const failedCancelTransports = new Map<string, AiGenerationTransport>();
 
   if (initialRepoId !== null) {
     repoSlots.set(
@@ -562,6 +1845,8 @@ export function createDraftStore(
         body: initialBody,
         draftRevision: initialDraftRevision,
         knownIndexVersion: initialIndexVersion,
+        knownHeadOid: initialHeadOid,
+        hasKnownHeadOid,
       }),
     );
   }
@@ -572,11 +1857,50 @@ export function createDraftStore(
   const bodyMaxLineLength = $derived<number>(computeBodyMaxLineLength(body));
   const bodyOverLimit = $derived<boolean>(bodyMaxLineLength > BODY_LINE_SOFT_LIMIT);
 
-  // ── AI 预览是否处于可安全采纳的有效态（取消、失败、手改、indexVersion/mode 漂移或换仓均禁止采纳） ──
+  // ── 当前提交模式与 AI 控制状态机派生值 ──
+  const commitMode = $derived<AiCommitMode>(amend ? 'amend' : 'normal');
+  const isGenerating = $derived<boolean>(streamPhase === 'streaming' && !terminalSeen);
+  const aiUiState = $derived.by<AiControlsUiState>(() => {
+    switch (streamPhase) {
+      case 'streaming':
+        return 'generating';
+      case 'completed':
+        return 'completed';
+      case 'cancelled':
+        return 'cancelled';
+      case 'failed':
+        return 'error';
+      case 'idle':
+        return 'idle';
+    }
+  });
+
+  // ── 当前活跃流式会话元数据（绑定 repoId 与 windowId，P1-16） ──
+  const activeStreamMeta = $derived<AiActiveStreamMetadata | null>(
+    activeStream === null
+      ? null
+      : {
+          requestId: activeStream.requestId,
+          operationId: activeStream.operationId,
+          repoId: activeStream.repoId,
+          windowId: activeStreamWindowId,
+          indexVersion: activeStream.indexVersion,
+          draftRevision: activeStream.draftRevision,
+          commitMode: activeStreamCommitMode,
+          baseOid: activeStreamBaseOid,
+        },
+  );
+
+  // ── AI 预览是否处于可安全采纳的有效态（取消、失败、手改、indexVersion/HEAD/mode/window 漂移或换仓均禁止采纳） ──
   const hasPreviewText = $derived<boolean>(
     previewSubject.trim().length > 0 ||
       previewBody.trim().length > 0 ||
       streamBuffer.trim().length > 0,
+  );
+  const baseOidMatchesActiveStream = $derived<boolean>(
+    !activeStreamHasBaseOid ||
+      !hasKnownHeadOid ||
+      activeStreamBaseOid === knownHeadOid,
   );
   const canAdoptPreview = $derived<boolean>(
     !previewInvalidated &&
@@ -584,19 +1908,30 @@ export function createDraftStore(
       (streamPhase === 'completed' || streamPhase === 'streaming') &&
       hasPreviewText &&
       (repoId === null || activeStream.repoId === repoId) &&
+      activeStreamWindowId === windowId &&
       (knownIndexVersion === null || activeStream.indexVersion === knownIndexVersion) &&
+      baseOidMatchesActiveStream &&
       activeStream.draftRevision === draftRevision &&
       activeStreamAmend === amend,
   );
 
-  /** 将当前激活仓库的草稿与提交选项状态写回对应槽位 */
+  /** 将当前激活仓库的草稿与提交选项状态写回对应槽位（direct 未完成流期间对未手改字段持久保留原稿，绝不丢稿） */
   function persistCurrentSlot(): void {
     if (repoId === null) {
       return;
     }
+    const preDraft =
+      activeApplyMode === 'direct' && streamPhase === 'streaming' && !terminalSeen
+        ? preGenerationDraft
+        : null;
+    const persistedSubject =
+      preDraft !== null && !manuallyEditedFields.subject ? preDraft.subject : subject;
+    const persistedBody =
+      preDraft !== null && !manuallyEditedFields.body ? preDraft.body : body;
+
     repoSlots.set(repoId, {
-      subject,
-      body,
+      subject: persistedSubject,
+      body: persistedBody,
       draftRevision,
       noVerify,
       amend,
@@ -604,6 +1939,8 @@ export function createDraftStore(
       lastError,
       lastErrorStderr,
       knownIndexVersion,
+      knownHeadOid,
+      hasKnownHeadOid,
       requiresRefreshReview,
       pendingLatestVersions:
         pendingLatestVersions === null ? null : { ...pendingLatestVersions },
@@ -625,6 +1962,8 @@ export function createDraftStore(
     lastError = slot.lastError;
     lastErrorStderr = slot.lastErrorStderr;
     knownIndexVersion = slot.knownIndexVersion;
+    knownHeadOid = slot.knownHeadOid;
+    hasKnownHeadOid = slot.hasKnownHeadOid;
     requiresRefreshReview = slot.requiresRefreshReview;
     pendingLatestVersions =
       slot.pendingLatestVersions === null ? null : { ...slot.pendingLatestVersions };
@@ -635,15 +1974,19 @@ export function createDraftStore(
   }
 
   function createCommitOperationId(targetRepoId: string): string {
-    commitOpCounter += 1;
-    return `op-commit-${targetRepoId}-${repoSwitchGeneration}-${commitOpCounter}`;
+    globalCommitOpSeq += 1;
+    const entropy = generateUniqueEntropy().slice(0, 8);
+    return `op-commit-${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${globalCommitOpSeq}-${entropy}`;
   }
 
-  /** 签发全新的全局唯一 AI 流式请求身份（杜绝重复使用旧 requestId / operationId） */
+  /** 签发全新的全局唯一 AI 流式请求身份（模块级单调序列 + 实例标识 + 随机熵，杜绝跨 store/跨窗口碰撞，P1-16） */
   function issueAiStreamIdentity(params: {
     repoId?: string;
     indexVersion: number;
     draftRevision?: number;
+    commitMode?: AiCommitMode;
+    baseOid?: string | null;
+    windowId?: string;
   }): AiStreamIdentity | null {
     const targetRepoId = params.repoId ?? repoId;
     if (
@@ -657,37 +2000,340 @@ export function createDraftStore(
     if (!isFiniteNumber(targetRevision)) {
       return null;
     }
-    aiIdentityCounter += 1;
-    const suffix = `${targetRepoId}-${repoSwitchGeneration}-${streamSessionGeneration + 1}-${aiIdentityCounter}`;
+    globalAiRequestSeq += 1;
+    const entropy = generateUniqueEntropy();
+    const suffix = `${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${streamSessionGeneration + 1}-${globalAiRequestSeq}-${entropy}`;
     return {
       requestId: `ai-req-${suffix}`,
       operationId: `op-ai-${suffix}`,
       repoId: targetRepoId,
       indexVersion: params.indexVersion,
       draftRevision: targetRevision,
+      ...(params.commitMode !== undefined ? { commitMode: params.commitMode } : {}),
+      ...(params.baseOid !== undefined ? { baseOid: params.baseOid } : {}),
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
     };
   }
 
-  /** 立即中止当前进行中的 AI 流、使当前本地会话代际失效并触发外部取消回调 */
+  /** 为单个 requestId 写入有界唯一终态记录（FIFO 淘汰）；已存在终态时直接忽略以杜绝二次终态跳变 */
+  function recordRequestTerminal(
+    identity: AiStreamIdentity,
+    terminal: AiStreamTerminalKind,
+    reason: AiStreamCancelReason | null,
+    error: AppError | null,
+  ): boolean {
+    if (requestTerminals.has(identity.requestId)) {
+      return false;
+    }
+    const sanitizedError = sanitizeAiError(error);
+    const record: AiStreamTerminalRecord = {
+      requestId: identity.requestId,
+      operationId: identity.operationId,
+      repoId: identity.repoId,
+      windowId: identity.windowId ?? activeStreamWindowId,
+      indexVersion: identity.indexVersion,
+      draftRevision: identity.draftRevision,
+      commitMode: identity.commitMode ?? activeStreamCommitMode,
+      baseOid:
+        identity.baseOid !== undefined
+          ? normalizeOid(identity.baseOid)
+          : activeStreamBaseOid,
+      terminal,
+      reason,
+      error: sanitizedError,
+      lastSeq,
+      terminalTransitionCount: 1,
+    };
+    setBoundedMapEntry(
+      requestTerminals,
+      identity.requestId,
+      record,
+      maxRequestHistory,
+      activeStream?.requestId ?? null,
+    );
+    lastTerminalRecord = record;
+    return true;
+  }
+
+  /**
+   * 按 requestId 调用底层 aiCancelGeneration（P0-05 + P2-05）：
+   * - 同 requestId 并发在途去重，已成功取消则幂等返回；
+   * - 已 settle 的在途 Promise 在 finally 立即清理，绝不永久累积；
+   * - 取消失败不可静默吞错：写入脱敏 lastCancelError/cancelStatuses 并触发 onCancelError 回调，且保留重试能力。
+   */
+  function requestBackendCancel(
+    targetRequestId: string,
+    transport: AiGenerationTransport | null,
+    meta?: {
+      operationId?: string | null;
+      repoId?: string | null;
+      windowId?: string;
+      onCancelError?: AiCancelErrorCallback | null;
+    },
+  ): Promise<AiCancelRetryResult> {
+    const trimmedId = targetRequestId.trim();
+    if (transport === null || trimmedId.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        requestId: trimmedId.length > 0 ? trimmedId : null,
+        status: 'not_found',
+        attempts: 0,
+        error: null,
+      });
+    }
+
+    if (succeededCancelRequestIds.has(trimmedId)) {
+      const existing = cancelStatuses.get(trimmedId);
+      return Promise.resolve({
+        ok: true,
+        requestId: trimmedId,
+        status: 'succeeded',
+        attempts: existing?.attempts ?? 1,
+        error: null,
+      });
+    }
+
+    const inFlight = inFlightBackendCancelPromises.get(trimmedId);
+    if (inFlight !== undefined) {
+      return inFlight;
+    }
+
+    const prevStatus = cancelStatuses.get(trimmedId);
+    const nextAttempts = (prevStatus?.attempts ?? 0) + 1;
+    const boundOperationId = meta?.operationId ?? prevStatus?.operationId ?? null;
+    const boundRepoId = meta?.repoId ?? prevStatus?.repoId ?? repoId;
+    const boundWindowId = meta?.windowId ?? prevStatus?.windowId ?? windowId;
+    const errorCallback = meta?.onCancelError ?? onCancelErrorStream ?? defaultOnCancelError;
+
+    const inFlightRecord: AiCancelStatusRecord = {
+      requestId: trimmedId,
+      operationId: boundOperationId,
+      repoId: boundRepoId,
+      windowId: boundWindowId,
+      status: 'in_flight',
+      attempts: nextAttempts,
+      error: null,
+    };
+    setBoundedMapEntry(
+      cancelStatuses,
+      trimmedId,
+      inFlightRecord,
+      maxRequestHistory,
+      activeStream?.requestId ?? null,
+    );
+    lastCancelRecord = inFlightRecord;
+
+    const handleCancelSucceeded = (): AiCancelRetryResult => {
+      addBoundedSetEntry(
+        succeededCancelRequestIds,
+        trimmedId,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      failedCancelTransports.delete(trimmedId);
+      const okRecord: AiCancelStatusRecord = {
+        requestId: trimmedId,
+        operationId: boundOperationId,
+        repoId: boundRepoId,
+        windowId: boundWindowId,
+        status: 'succeeded',
+        attempts: nextAttempts,
+        error: null,
+      };
+      setBoundedMapEntry(
+        cancelStatuses,
+        trimmedId,
+        okRecord,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      lastCancelRecord = okRecord;
+      if (lastCancelErrorRequestId === trimmedId) {
+        lastCancelError = null;
+        lastCancelErrorRequestId = null;
+      }
+      return {
+        ok: true,
+        requestId: trimmedId,
+        status: 'succeeded',
+        attempts: nextAttempts,
+        error: null,
+      };
+    };
+
+    const handleCancelFailed = (err: unknown): AiCancelRetryResult => {
+      const sanitizedErr = normalizeAndSanitizeError(err);
+      setBoundedMapEntry(
+        failedCancelTransports,
+        trimmedId,
+        transport,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      const failRecord: AiCancelStatusRecord = {
+        requestId: trimmedId,
+        operationId: boundOperationId,
+        repoId: boundRepoId,
+        windowId: boundWindowId,
+        status: 'failed',
+        attempts: nextAttempts,
+        error: sanitizedErr,
+      };
+      setBoundedMapEntry(
+        cancelStatuses,
+        trimmedId,
+        failRecord,
+        maxRequestHistory,
+        activeStream?.requestId ?? null,
+      );
+      lastCancelRecord = failRecord;
+      lastCancelError = sanitizedErr;
+      lastCancelErrorRequestId = trimmedId;
+      try {
+        errorCallback?.(
+          {
+            requestId: trimmedId,
+            operationId: boundOperationId,
+            repoId: boundRepoId,
+            windowId: boundWindowId,
+          },
+          sanitizedErr,
+        );
+      } catch {
+        // 隔离外部观测回调异常，避免破坏取消状态机
+      }
+      return {
+        ok: false,
+        requestId: trimmedId,
+        status: 'failed',
+        attempts: nextAttempts,
+        error: sanitizedErr,
+      };
+    };
+
+    let cancelPromise: Promise<AiCancelRetryResult>;
+    try {
+      const invoked = transport.cancelGeneration(trimmedId);
+      cancelPromise = Promise.resolve(invoked)
+        .then(handleCancelSucceeded)
+        .catch(handleCancelFailed);
+    } catch (err) {
+      cancelPromise = Promise.resolve(handleCancelFailed(err));
+    }
+
+    inFlightBackendCancelPromises.set(trimmedId, cancelPromise);
+    void cancelPromise.finally(() => {
+      if (inFlightBackendCancelPromises.get(trimmedId) === cancelPromise) {
+        inFlightBackendCancelPromises.delete(trimmedId);
+      }
+    });
+
+    return cancelPromise;
+  }
+
+  /** 按字段恢复未手改的原稿（P0-07：手改字段始终保留，未手改字段完整恢复用户原稿） */
+  function restorePreGenerationDraftFields(options?: { forceUneditedOnly?: boolean }): void {
+    const snapshot = preGenerationDraft;
+    preGenerationDraft = null;
+    const hadDirectApplied = directAppliedFields;
+    directAppliedFields = { subject: false, body: false };
+    if (snapshot === null) {
+      return;
+    }
+
+    const restoreSubject =
+      !manuallyEditedFields.subject &&
+      (options?.forceUneditedOnly === true
+        ? hadDirectApplied.subject || subject !== snapshot.subject
+        : draftRevision === snapshot.draftRevision);
+    const restoreBody =
+      !manuallyEditedFields.body &&
+      (options?.forceUneditedOnly === true
+        ? hadDirectApplied.body || body !== snapshot.body
+        : draftRevision === snapshot.draftRevision);
+
+    let changed = false;
+    if (restoreSubject && subject !== snapshot.subject) {
+      subject = snapshot.subject;
+      changed = true;
+    }
+    if (restoreBody && body !== snapshot.body) {
+      body = snapshot.body;
+      changed = true;
+    }
+    if (changed) {
+      persistCurrentSlot();
+    }
+  }
+
+  /** 立即中止当前进行中的 AI 流、释放 Channel、触发底层取消并锁定唯一终态 */
   function terminateActiveStream(reason: AiStreamCancelReason): void {
     const prevIdentity = activeStream;
     const cancelCb = onCancelStream;
+    const cancelErrCb = onCancelErrorStream;
+    const finalizeCb = activeFinalizeCallback;
+    const channelToCancel = activeChannel;
+    const transportForCancel = activeTransport;
+    const prevWindowId = activeStreamWindowId;
     const wasStreaming = streamPhase === 'streaming' && !terminalSeen;
+    const wasTransportInFlight = activeTransportInFlight;
 
     onCancelStream = null;
+    onCancelErrorStream = null;
+    activeFinalizeCallback = null;
+    activeChannel = null;
+    activeTransport = null;
+    activeTransportRequestId = null;
+    activeTransportInFlight = false;
     activeStreamSessionGen = 0;
 
+    if (channelToCancel !== null && !channelToCancel.isCancelled) {
+      channelToCancel.cancel();
+    }
+
     if (wasStreaming) {
+      if (reason === 'manual_edit') {
+        // P0-07：单字段手改时保留手改字段，并立即恢复另一未被手改字段的原稿
+        restorePreGenerationDraftFields({ forceUneditedOnly: true });
+      } else if (reason === 'adopted' || reason === 'committed') {
+        preGenerationDraft = null;
+        directAppliedFields = { subject: false, body: false };
+      } else {
+        restorePreGenerationDraftFields();
+      }
+
       streamPhase = 'cancelled';
       terminalSeen = true;
       previewInvalidated = true;
       previewInvalidReason = reason;
+      streamProgressMessage = null;
       if (reason === 'manual_edit') {
         cancelledByManualEdit = true;
       }
+
+      if (prevIdentity !== null) {
+        recordRequestTerminal(prevIdentity, 'cancelled', reason, null);
+        void requestBackendCancel(prevIdentity.requestId, transportForCancel, {
+          operationId: prevIdentity.operationId,
+          repoId: prevIdentity.repoId,
+          windowId: prevWindowId,
+          onCancelError: cancelErrCb,
+        });
+      }
+
+      finalizeCb?.('cancelled', reason, null);
+
       if (prevIdentity !== null && cancelCb !== null) {
         void cancelCb(prevIdentity, reason);
       }
+    } else if (wasTransportInFlight && prevIdentity !== null) {
+      // 末帧竞争保护：若终态帧先到但底层 invoke 尚未落定，仍通知底层取消清理，同时严禁改变已锁定的唯一终态
+      void requestBackendCancel(prevIdentity.requestId, transportForCancel, {
+        operationId: prevIdentity.operationId,
+        repoId: prevIdentity.repoId,
+        windowId: prevWindowId,
+        onCancelError: cancelErrCb,
+      });
     }
   }
 
@@ -698,72 +2344,127 @@ export function createDraftStore(
       return;
     }
     if (activeStream !== null || streamPhase !== 'idle' || streamBuffer.length > 0) {
+      if (activeTransportInFlight && activeStream !== null) {
+        void requestBackendCancel(activeStream.requestId, activeTransport, {
+          operationId: activeStream.operationId,
+          repoId: activeStream.repoId,
+          windowId: activeStreamWindowId,
+          onCancelError: onCancelErrorStream,
+        });
+        activeTransportInFlight = false;
+        activeTransport = null;
+        activeTransportRequestId = null;
+      }
+      if (activeChannel !== null && !activeChannel.isDisposed) {
+        activeChannel.dispose();
+        activeChannel = null;
+      }
       terminalSeen = true;
       activeStreamSessionGen = 0;
       previewInvalidated = true;
       previewInvalidReason = reason;
+      streamProgressMessage = null;
       onCancelStream = null;
+      onCancelErrorStream = null;
+      activeFinalizeCallback = null;
     }
   }
 
   /** 清空全部 AI 流式预览状态（不触碰用户草稿） */
   function clearPreviewState(): void {
+    if (activeChannel !== null && !activeChannel.isDisposed) {
+      activeChannel.dispose();
+    }
     streamPhase = 'idle';
     activeStream = null;
+    activeRequest = null;
     streamBuffer = '';
     previewSubject = '';
     previewBody = '';
     lastSeq = 0;
     terminalSeen = false;
     streamError = null;
+    streamProgressMessage = null;
     cancelledByManualEdit = false;
     previewInvalidated = false;
     previewInvalidReason = null;
     activeStreamAmend = amend;
+    activeStreamCommitMode = amend ? 'amend' : 'normal';
+    activeStreamBaseOid = null;
+    activeStreamHasBaseOid = false;
+    activeStreamWindowId = windowId;
+    preGenerationDraft = null;
+    manuallyEditedFields = { subject: false, body: false };
+    directAppliedFields = { subject: false, body: false };
+    activeApplyMode = 'preview';
+    activeChannel = null;
+    activeTransport = null;
+    activeTransportRequestId = null;
+    activeTransportInFlight = false;
+    activeFinalizeCallback = null;
     activeStreamSessionGen = 0;
     onCancelStream = null;
+    onCancelErrorStream = null;
   }
 
-  /** 更新提交标题（完整保留原文绝不截断，递增草稿修订号；触发手动编辑优先中止/失效当前 AI 预览） */
+  /** 更新提交标题（完整保留原文绝不截断，递增草稿修订号；direct 单字段手改时保留手改标题并恢复未手改原正文） */
   function setSubject(value: string): void {
     subject = value;
     draftRevision += 1;
+    manuallyEditedFields = { ...manuallyEditedFields, subject: true };
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
-    } else if (activeStream !== null || streamPhase === 'completed') {
-      invalidateExistingPreview('manual_edit');
+    } else {
+      preGenerationDraft = null;
+      directAppliedFields = { subject: false, body: false };
+      if (activeStream !== null || streamPhase === 'completed') {
+        invalidateExistingPreview('manual_edit');
+      }
     }
     persistCurrentSlot();
   }
 
-  /** 更新提交正文（完整保留原文绝不截断，递增草稿修订号；触发手动编辑优先中止/失效当前 AI 预览） */
+  /** 更新提交正文（完整保留原文绝不截断，递增草稿修订号；direct 单字段手改时保留手改正文并恢复未手改原标题） */
   function setBody(value: string): void {
     body = value;
     draftRevision += 1;
+    manuallyEditedFields = { ...manuallyEditedFields, body: true };
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
-    } else if (activeStream !== null || streamPhase === 'completed') {
-      invalidateExistingPreview('manual_edit');
+    } else {
+      preGenerationDraft = null;
+      directAppliedFields = { subject: false, body: false };
+      if (activeStream !== null || streamPhase === 'completed') {
+        invalidateExistingPreview('manual_edit');
+      }
     }
     persistCurrentSlot();
   }
 
-  /** 原子更新标题与/或正文（绝不截断，触发手动编辑优先策略） */
+  /** 原子更新标题与/或正文（绝不截断，按字段记录手改并在单字段编辑时恢复另一未手改字段原稿） */
   function updateDraft(patch: DraftUpdatePatch): void {
     if (patch.subject === undefined && patch.body === undefined) {
       return;
     }
+    const nextEdited: AiManuallyEditedFields = { ...manuallyEditedFields };
     if (patch.subject !== undefined) {
       subject = patch.subject;
+      nextEdited.subject = true;
     }
     if (patch.body !== undefined) {
       body = patch.body;
+      nextEdited.body = true;
     }
+    manuallyEditedFields = nextEdited;
     draftRevision += 1;
     if (streamPhase === 'streaming') {
       terminateActiveStream('manual_edit');
-    } else if (activeStream !== null || streamPhase === 'completed') {
-      invalidateExistingPreview('manual_edit');
+    } else {
+      preGenerationDraft = null;
+      directAppliedFields = { subject: false, body: false };
+      if (activeStream !== null || streamPhase === 'completed') {
+        invalidateExistingPreview('manual_edit');
+      }
     }
     persistCurrentSlot();
   }
@@ -784,12 +2485,27 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
+  /** 更新当前 Store 所属窗口标识；窗口归属变化时立即中止或作废在途 AI 请求（P1-16） */
+  function setWindowId(nextWindowId: string): void {
+    const trimmed = nextWindowId.trim();
+    if (trimmed.length === 0 || trimmed === windowId) {
+      return;
+    }
+    if (streamPhase === 'streaming') {
+      terminateActiveStream('repo_switch');
+    } else if (activeStream !== null || streamPhase !== 'idle') {
+      invalidateExistingPreview('repo_switch');
+    }
+    windowId = trimmed;
+  }
+
   /** 开启新的 AI 流式预览会话（不清空用户原草稿；递增本地会话代际并拒绝复用历史 requestId） */
   function beginAiStream(
     identity: AiStreamIdentity,
     onCancel?: AiStreamCancelCallback,
   ): boolean {
     if (
+      disposed ||
       identity.requestId.trim().length === 0 ||
       identity.operationId.trim().length === 0 ||
       identity.repoId.trim().length === 0 ||
@@ -807,10 +2523,31 @@ export function createDraftStore(
     if (repoId !== null && repoId !== identity.repoId) {
       return false;
     }
+    if (
+      identity.windowId !== undefined &&
+      identity.windowId.trim().length > 0 &&
+      identity.windowId.trim() !== windowId
+    ) {
+      return false;
+    }
     if (knownIndexVersion !== null && identity.indexVersion < knownIndexVersion) {
       return false;
     }
     if (identity.draftRevision !== draftRevision) {
+      return false;
+    }
+    const currentMode: AiCommitMode = amend ? 'amend' : 'normal';
+    if (identity.commitMode !== undefined && identity.commitMode !== currentMode) {
+      return false;
+    }
+
+    const normalizedIdentityBaseOid =
+      identity.baseOid !== undefined ? normalizeOid(identity.baseOid) : undefined;
+    if (
+      normalizedIdentityBaseOid !== undefined &&
+      hasKnownHeadOid &&
+      normalizedIdentityBaseOid !== knownHeadOid
+    ) {
       return false;
     }
 
@@ -826,16 +2563,56 @@ export function createDraftStore(
 
     streamSessionGeneration += 1;
     activeStreamSessionGen = streamSessionGeneration;
-    seenRequestIds.add(identity.requestId);
+    addBoundedSetEntry(
+      seenRequestIds,
+      identity.requestId,
+      maxSeenRequestIds,
+      identity.requestId,
+    );
 
-    activeStream = {
+    // 精确保持 10D.2 identity 字段形状，仅当调用方传入可选字段时附带
+    const boundIdentity: AiStreamIdentity = {
       requestId: identity.requestId,
       operationId: identity.operationId,
       repoId: identity.repoId,
       indexVersion: identity.indexVersion,
       draftRevision: identity.draftRevision,
+      ...(identity.commitMode !== undefined ? { commitMode: identity.commitMode } : {}),
+      ...(identity.baseOid !== undefined ? { baseOid: identity.baseOid } : {}),
+      ...(identity.windowId !== undefined ? { windowId: identity.windowId } : {}),
     };
+
+    const resolvedHasBaseOid =
+      normalizedIdentityBaseOid !== undefined || hasKnownHeadOid;
+    const resolvedBaseOid =
+      normalizedIdentityBaseOid !== undefined ? normalizedIdentityBaseOid : knownHeadOid;
+
+    activeStream = boundIdentity;
     activeStreamAmend = amend;
+    activeStreamCommitMode = identity.commitMode ?? currentMode;
+    activeStreamBaseOid = resolvedBaseOid;
+    activeStreamHasBaseOid = resolvedHasBaseOid;
+    activeStreamWindowId =
+      identity.windowId && identity.windowId.trim().length > 0
+        ? identity.windowId.trim()
+        : windowId;
+    activeRequest = {
+      repoId: identity.repoId,
+      requestId: identity.requestId,
+      operationId: identity.operationId,
+      indexVersion: identity.indexVersion,
+      commitMode: activeStreamCommitMode,
+      baseOid: identity.baseOid ?? null,
+      draftRevision: identity.draftRevision,
+    };
+    preGenerationDraft = {
+      subject,
+      body,
+      draftRevision,
+    };
+    manuallyEditedFields = { subject: false, body: false };
+    directAppliedFields = { subject: false, body: false };
+    activeApplyMode = 'preview';
     streamPhase = 'streaming';
     streamBuffer = '';
     previewSubject = '';
@@ -843,10 +2620,12 @@ export function createDraftStore(
     lastSeq = 0;
     terminalSeen = false;
     streamError = null;
+    streamProgressMessage = null;
     cancelledByManualEdit = false;
     previewInvalidated = false;
     previewInvalidReason = null;
     onCancelStream = onCancel ?? null;
+    onCancelErrorStream = defaultOnCancelError;
     return true;
   }
 
@@ -876,7 +2655,8 @@ export function createDraftStore(
       activeStream === null ||
       streamPhase !== 'streaming' ||
       terminalSeen ||
-      activeStreamSessionGen <= 0
+      activeStreamSessionGen <= 0 ||
+      requestTerminals.has(activeStream.requestId)
     ) {
       return false;
     }
@@ -904,9 +2684,18 @@ export function createDraftStore(
     if (repoId !== null && activeStream.repoId !== repoId) {
       return false;
     }
+    if (activeStreamWindowId !== windowId) {
+      return false;
+    }
     if (
       context?.currentRepoId !== undefined &&
       context.currentRepoId !== activeStream.repoId
+    ) {
+      return false;
+    }
+    if (
+      context?.currentWindowId !== undefined &&
+      context.currentWindowId.trim() !== activeStreamWindowId
     ) {
       return false;
     }
@@ -918,6 +2707,22 @@ export function createDraftStore(
       context.currentIndexVersion !== activeStream.indexVersion
     ) {
       return false;
+    }
+    if (
+      activeStreamHasBaseOid &&
+      hasKnownHeadOid &&
+      activeStreamBaseOid !== knownHeadOid
+    ) {
+      return false;
+    }
+    const contextOidInput =
+      context?.currentBaseOid !== undefined
+        ? context.currentBaseOid
+        : context?.currentHeadOid;
+    if (contextOidInput !== undefined && activeStreamHasBaseOid) {
+      if (normalizeOid(contextOidInput) !== activeStreamBaseOid) {
+        return false;
+      }
     }
     if (activeStream.draftRevision !== draftRevision) {
       return false;
@@ -931,6 +2736,12 @@ export function createDraftStore(
     if (activeStreamAmend !== amend) {
       return false;
     }
+    if (
+      context?.currentCommitMode !== undefined &&
+      context.currentCommitMode !== activeStreamCommitMode
+    ) {
+      return false;
+    }
 
     if (frame.seq <= lastSeq) {
       return false;
@@ -940,6 +2751,7 @@ export function createDraftStore(
 
     switch (frame.kind) {
       case 'progress':
+        streamProgressMessage = sanitizeAiErrorMessage(frame.message ?? frame.phase);
         return true;
 
       case 'delta': {
@@ -947,40 +2759,603 @@ export function createDraftStore(
         const parsed = parseCommitMessagePreview(streamBuffer);
         previewSubject = parsed.subject;
         previewBody = parsed.body;
+        if (activeApplyMode === 'direct') {
+          let changed = false;
+          // P0-07：分离生成缓冲与用户原稿，仅在对应字段有非空生成内容且未被手改时更新展示，绝不用空正文清空原稿
+          if (!manuallyEditedFields.subject && parsed.subject.length > 0) {
+            if (subject !== parsed.subject) {
+              subject = parsed.subject;
+              changed = true;
+            }
+            if (!directAppliedFields.subject) {
+              directAppliedFields = { ...directAppliedFields, subject: true };
+            }
+          }
+          if (!manuallyEditedFields.body && parsed.body.length > 0) {
+            if (body !== parsed.body) {
+              body = parsed.body;
+              changed = true;
+            }
+            if (!directAppliedFields.body) {
+              directAppliedFields = { ...directAppliedFields, body: true };
+            }
+          }
+          if (changed) {
+            persistCurrentSlot();
+          }
+        }
         return true;
       }
 
-      case 'completed':
+      case 'completed': {
+        const finalizedIdentity = activeStream;
+        const finalizeCb = activeFinalizeCallback;
+        const channelToDispose = activeChannel;
         terminalSeen = true;
         streamPhase = 'completed';
+        streamProgressMessage = null;
         activeStreamSessionGen = 0;
         onCancelStream = null;
+        onCancelErrorStream = null;
+        activeFinalizeCallback = null;
+        activeChannel = null;
+        preGenerationDraft = null;
+        directAppliedFields = { subject: false, body: false };
+        if (activeApplyMode === 'direct') {
+          persistCurrentSlot();
+        }
+        if (channelToDispose !== null && !channelToDispose.isDisposed) {
+          channelToDispose.dispose();
+        }
+        recordRequestTerminal(finalizedIdentity, 'completed', null, null);
+        finalizeCb?.('completed', null, null);
         return true;
+      }
 
-      case 'failed':
+      case 'failed': {
+        const finalizedIdentity = activeStream;
+        const finalizeCb = activeFinalizeCallback;
+        const channelToDispose = activeChannel;
+        const normalizedErr = normalizeAndSanitizeError(frame.error);
+        restorePreGenerationDraftFields();
         terminalSeen = true;
         streamPhase = 'failed';
-        streamError = normalizeCommandError(frame.error);
+        streamError = normalizedErr;
+        streamProgressMessage = null;
         previewInvalidated = true;
         previewInvalidReason = null;
         activeStreamSessionGen = 0;
         onCancelStream = null;
+        onCancelErrorStream = null;
+        activeFinalizeCallback = null;
+        activeChannel = null;
+        activeTransport = null;
+        activeTransportRequestId = null;
+        activeTransportInFlight = false;
+        if (channelToDispose !== null && !channelToDispose.isDisposed) {
+          channelToDispose.dispose();
+        }
+        recordRequestTerminal(finalizedIdentity, 'failed', null, normalizedErr);
+        finalizeCb?.('failed', null, normalizedErr);
         return true;
+      }
 
-      case 'cancelled':
+      case 'cancelled': {
+        const finalizedIdentity = activeStream;
+        const finalizeCb = activeFinalizeCallback;
+        const channelToDispose = activeChannel;
+        restorePreGenerationDraftFields();
         terminalSeen = true;
         streamPhase = 'cancelled';
+        streamProgressMessage = null;
         previewInvalidated = true;
         previewInvalidReason = 'user_cancel';
         activeStreamSessionGen = 0;
         onCancelStream = null;
+        onCancelErrorStream = null;
+        activeFinalizeCallback = null;
+        activeChannel = null;
+        activeTransport = null;
+        activeTransportRequestId = null;
+        activeTransportInFlight = false;
+        if (channelToDispose !== null && !channelToDispose.isDisposed) {
+          channelToDispose.dispose();
+        }
+        recordRequestTerminal(finalizedIdentity, 'cancelled', 'user_cancel', null);
+        finalizeCb?.('cancelled', 'user_cancel', null);
         return true;
+      }
     }
+  }
+
+  /** 处理底层传输层 invoke / createChannel 失败：统一脱敏入库、仅当尚未进入终态时落盘唯一终态并恢复原稿 */
+  function handleTransportFailure(
+    boundGeneration: number,
+    expectedIdentity: AiStreamIdentity,
+    err: unknown,
+  ): void {
+    if (
+      activeStreamSessionGen !== boundGeneration ||
+      activeStream === null ||
+      activeStream.requestId !== expectedIdentity.requestId ||
+      streamPhase !== 'streaming' ||
+      terminalSeen ||
+      requestTerminals.has(expectedIdentity.requestId)
+    ) {
+      return;
+    }
+
+    const normalizedErr = normalizeAndSanitizeError(err);
+    const finalizeCb = activeFinalizeCallback;
+    const channelToDispose = activeChannel;
+
+    restorePreGenerationDraftFields();
+    terminalSeen = true;
+    streamProgressMessage = null;
+    previewInvalidated = true;
+    activeStreamSessionGen = 0;
+    onCancelStream = null;
+    onCancelErrorStream = null;
+    activeFinalizeCallback = null;
+    activeChannel = null;
+    activeTransport = null;
+    activeTransportRequestId = null;
+    activeTransportInFlight = false;
+
+    if (channelToDispose !== null && !channelToDispose.isDisposed) {
+      channelToDispose.dispose();
+    }
+
+    if (normalizedErr.code === 'Cancelled') {
+      streamPhase = 'cancelled';
+      previewInvalidReason = 'user_cancel';
+      recordRequestTerminal(expectedIdentity, 'cancelled', 'user_cancel', null);
+      finalizeCb?.('cancelled', 'user_cancel', null);
+    } else {
+      streamPhase = 'failed';
+      streamError = normalizedErr;
+      previewInvalidReason = null;
+      recordRequestTerminal(expectedIdentity, 'failed', null, normalizedErr);
+      finalizeCb?.('failed', null, normalizedErr);
+    }
+  }
+
+  /** 处理 P1-15：底层 invoke 已正常结束但流式通道未收到任何终态事件时的明确收口，彻底避免会话永久悬空在 streaming */
+  function handleMissingTerminal(
+    boundGeneration: number,
+    expectedIdentity: AiStreamIdentity,
+  ): void {
+    if (
+      activeStreamSessionGen !== boundGeneration ||
+      activeStream === null ||
+      activeStream.requestId !== expectedIdentity.requestId ||
+      streamPhase !== 'streaming' ||
+      terminalSeen ||
+      requestTerminals.has(expectedIdentity.requestId)
+    ) {
+      return;
+    }
+
+    const missingTerminalErr: AppError = {
+      code: 'Internal',
+      message: 'AI 生成流已结束但未收到终态事件，已自动中止并保留原提交草稿。',
+      retryable: true,
+      details: {
+        reason: 'missing_terminal_frame',
+        requestId: expectedIdentity.requestId,
+        operationId: expectedIdentity.operationId,
+      },
+    };
+    const finalizeCb = activeFinalizeCallback;
+    const channelToDispose = activeChannel;
+
+    restorePreGenerationDraftFields();
+    terminalSeen = true;
+    streamPhase = 'failed';
+    streamError = missingTerminalErr;
+    streamProgressMessage = null;
+    previewInvalidated = true;
+    previewInvalidReason = null;
+    activeStreamSessionGen = 0;
+    onCancelStream = null;
+    onCancelErrorStream = null;
+    activeFinalizeCallback = null;
+    activeChannel = null;
+    activeTransport = null;
+    activeTransportRequestId = null;
+    activeTransportInFlight = false;
+
+    if (channelToDispose !== null && !channelToDispose.isDisposed) {
+      channelToDispose.dispose();
+    }
+
+    recordRequestTerminal(expectedIdentity, 'failed', null, missingTerminalErr);
+    finalizeCb?.('failed', null, missingTerminalErr);
+  }
+
+  /**
+   * 通过可注入传输层（默认冻结 IPC `ai_generate_commit_message` / `ai_cancel_generation`）发起完整 AI 流式生成：
+   * - 绑定全局唯一 requestId/operationId、repoId、windowId、indexVersion、HEAD/baseOid 与 draftRevision；
+   * - 在实际 invoke 前再次复核全部会话/代数/归属/终态条件，杜绝微任务窗口下的 cancel -> generate 乱序；
+   * - 生成期间不阻塞暂存/取消暂存等工作区操作；
+   * - invoke 结束但未收到终态事件时提供明确收口，绝不永久停留在 streaming。
+   */
+  function startAiGeneration(
+    params: StartAiGenerationParams,
+    options?: StartAiGenerationOptions,
+  ): AiGenerationHandle {
+    const makeRejected = (skipReason: AiGenerationSkipReason): AiGenerationHandle => ({
+      started: false,
+      skipReason,
+      request: null,
+      identity: null,
+      done: Promise.resolve({
+        requestId: null,
+        operationId: null,
+        terminal: 'rejected',
+        reason: null,
+        error: null,
+        subject,
+        body,
+      }),
+    });
+
+    if (disposed) {
+      return makeRejected('disposed');
+    }
+
+    const targetRepoId = params.repoId ?? repoId;
+    if (
+      targetRepoId === null ||
+      targetRepoId.trim().length === 0 ||
+      !isFiniteNumber(params.indexVersion)
+    ) {
+      return makeRejected('invalid_params');
+    }
+
+    if (repoId !== null && repoId !== targetRepoId) {
+      return makeRejected('repo_mismatch');
+    }
+    const targetWindowId =
+      params.windowId && params.windowId.trim().length > 0
+        ? params.windowId.trim()
+        : windowId;
+    if (targetWindowId !== windowId) {
+      return makeRejected('window_mismatch');
+    }
+    if (knownIndexVersion !== null && params.indexVersion < knownIndexVersion) {
+      return makeRejected('stale_index_version');
+    }
+    if (
+      params.baseOid !== undefined &&
+      hasKnownHeadOid &&
+      normalizeOid(params.baseOid) !== knownHeadOid
+    ) {
+      return makeRejected('stale_base_oid');
+    }
+
+    const expectedMode: AiCommitMode = amend ? 'amend' : 'normal';
+    if (params.commitMode !== undefined && params.commitMode !== expectedMode) {
+      return makeRejected('commit_mode_mismatch');
+    }
+
+    // 已有进行中请求：若非显式重新生成（replaceActive），阻止重复触发
+    if (streamPhase === 'streaming' && !terminalSeen) {
+      if (options?.replaceActive !== true) {
+        return makeRejected('already_streaming');
+      }
+      terminateActiveStream('superseded');
+    }
+
+    const resolvedBaseOidParam =
+      params.baseOid !== undefined
+        ? params.baseOid
+        : hasKnownHeadOid
+          ? knownHeadOid
+          : undefined;
+
+    const baseIdentity = issueAiStreamIdentity({
+      repoId: targetRepoId,
+      indexVersion: params.indexVersion,
+      draftRevision,
+      commitMode: expectedMode,
+      ...(resolvedBaseOidParam !== undefined ? { baseOid: resolvedBaseOidParam } : {}),
+      ...(params.windowId !== undefined ? { windowId: targetWindowId } : {}),
+    });
+    if (baseIdentity === null) {
+      return makeRejected('invalid_params');
+    }
+
+    const identity: AiStreamIdentity = {
+      ...baseIdentity,
+      requestId:
+        params.requestId && params.requestId.trim().length > 0
+          ? params.requestId.trim()
+          : baseIdentity.requestId,
+      operationId:
+        params.operationId && params.operationId.trim().length > 0
+          ? params.operationId.trim()
+          : baseIdentity.operationId,
+    };
+
+    if (seenRequestIds.has(identity.requestId)) {
+      return makeRejected('duplicate_request_id');
+    }
+
+    if (!beginAiStream(identity, options?.onCancel)) {
+      return makeRejected('invalid_params');
+    }
+
+    const effectiveTransport = options?.transport ?? defaultAiTransport;
+    const request: AiGenerateCommitRequest = {
+      repoId: identity.repoId,
+      requestId: identity.requestId,
+      operationId: identity.operationId,
+      indexVersion: identity.indexVersion,
+      commitMode: expectedMode,
+      baseOid: params.baseOid ?? (hasKnownHeadOid ? knownHeadOid : null),
+      draftRevision: identity.draftRevision,
+    };
+
+    activeApplyMode = params.applyMode ?? 'preview';
+    activeRequest = request;
+    activeStreamCommitMode = expectedMode;
+    if (params.baseOid !== undefined) {
+      activeStreamBaseOid = normalizeOid(params.baseOid);
+      activeStreamHasBaseOid = true;
+    }
+    activeStreamWindowId = targetWindowId;
+    activeTransport = effectiveTransport;
+    activeTransportRequestId = request.requestId;
+    activeTransportInFlight = false;
+    onCancelErrorStream = options?.onCancelError ?? defaultOnCancelError;
+
+    const boundGeneration = activeStreamSessionGen;
+    const boundRepoGeneration = repoSwitchGeneration;
+    const boundWindowId = targetWindowId;
+    const sessionFrameHandler = createSessionFrameHandler();
+
+    let sessionFinalized = false;
+    let resolveDone!: (outcome: AiGenerationOutcome) => void;
+    const done = new Promise<AiGenerationOutcome>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const finalizeSession = (
+      terminal: AiStreamTerminalKind,
+      reason: AiStreamCancelReason | null,
+      error: AppError | null,
+    ): void => {
+      if (sessionFinalized) {
+        return;
+      }
+      sessionFinalized = true;
+      resolveDone({
+        requestId: identity.requestId,
+        operationId: identity.operationId,
+        terminal,
+        reason,
+        error,
+        subject: previewSubject,
+        body: previewBody,
+      });
+    };
+
+    activeFinalizeCallback = finalizeSession;
+
+    const createChannelFn =
+      effectiveTransport.createChannel ??
+      ((onMsg, binding) => createIpcChannel<IpcStreamFrame>(onMsg, binding));
+
+    const canDispatchToTransport = (channel: IpcChannelLike<IpcStreamFrame>): boolean => {
+      if (
+        disposed ||
+        sessionFinalized ||
+        activeStreamSessionGen !== boundGeneration ||
+        activeStream === null ||
+        activeStream.requestId !== identity.requestId ||
+        activeStream.operationId !== identity.operationId ||
+        streamPhase !== 'streaming' ||
+        terminalSeen ||
+        requestTerminals.has(identity.requestId) ||
+        repoId !== identity.repoId ||
+        repoSwitchGeneration !== boundRepoGeneration ||
+        windowId !== boundWindowId ||
+        (knownIndexVersion !== null && knownIndexVersion !== identity.indexVersion) ||
+        (activeStreamHasBaseOid &&
+          hasKnownHeadOid &&
+          activeStreamBaseOid !== knownHeadOid) ||
+        draftRevision !== identity.draftRevision ||
+        activeStreamAmend !== amend ||
+        channel.isCancelled ||
+        channel.isDisposed
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const startTransportWithChannel = (channel: IpcChannelLike<IpcStreamFrame>): void => {
+      if (!canDispatchToTransport(channel)) {
+        if (!channel.isCancelled) {
+          channel.cancel();
+        }
+        return;
+      }
+
+      activeChannel = channel;
+      activeTransportInFlight = true;
+
+      let dispatchedToBackend = false;
+
+      void Promise.resolve()
+        .then(() => {
+          // P0-05：实际 invoke 前再次校验会话、代数、仓库/窗口归属、HEAD/Index 与终态，彻底杜绝 cancel -> generate 乱序
+          if (!canDispatchToTransport(channel)) {
+            if (!channel.isCancelled) {
+              channel.cancel();
+            }
+            return;
+          }
+          dispatchedToBackend = true;
+          return effectiveTransport.generateCommitMessage(request, channel);
+        })
+        .then(() => {
+          // P1-15：底层 invoke 已 resolve，先让一轮微任务排空同轮已排队末帧，若仍无终态则明确收口
+          if (
+            !dispatchedToBackend ||
+            sessionFinalized ||
+            terminalSeen ||
+            activeStreamSessionGen !== boundGeneration ||
+            activeStream === null ||
+            activeStream.requestId !== identity.requestId ||
+            requestTerminals.has(identity.requestId)
+          ) {
+            return;
+          }
+          return Promise.resolve().then(() => {
+            handleMissingTerminal(boundGeneration, identity);
+          });
+        })
+        .catch((err) => {
+          handleTransportFailure(boundGeneration, identity, err);
+        })
+        .finally(() => {
+          if (activeTransportRequestId === request.requestId) {
+            activeTransportInFlight = false;
+            if (terminalSeen || sessionFinalized) {
+              activeTransport = null;
+              activeTransportRequestId = null;
+            }
+          }
+        });
+    };
+
+    try {
+      const maybeChannel = createChannelFn(
+        (frame) => {
+          sessionFrameHandler(frame);
+        },
+        {
+          requestId: request.requestId,
+          operationId: request.operationId,
+        },
+      );
+
+      if (isPromiseLikeChannel(maybeChannel)) {
+        void maybeChannel
+          .then((channel) => {
+            startTransportWithChannel(channel);
+          })
+          .catch((err) => {
+            handleTransportFailure(boundGeneration, identity, err);
+          });
+      } else {
+        startTransportWithChannel(maybeChannel);
+      }
+    } catch (err) {
+      handleTransportFailure(boundGeneration, identity, err);
+    }
+
+    return {
+      started: true,
+      request,
+      identity,
+      done,
+    };
+  }
+
+  /** 重新生成 AI 提交信息：若已有进行中请求则先取消底层旧请求，再以全新 requestId 启动新请求 */
+  function regenerateAiCommitMessage(
+    params: StartAiGenerationParams,
+    options?: Omit<StartAiGenerationOptions, 'replaceActive'>,
+  ): AiGenerationHandle {
+    return startAiGeneration(params, {
+      ...options,
+      replaceActive: true,
+    });
   }
 
   /** 主动中止进行中的 AI 流式预览（保留用户草稿与已收预览文本，同时禁止采纳该已取消预览） */
   function cancelAiStream(reason: AiStreamCancelReason = 'user_cancel'): void {
     terminateActiveStream(reason);
+  }
+
+  /** 重试先前失败的底层取消请求（不永久缓存失败 Promise，允许失败后显式重试，P0-05） */
+  function retryCancelAiGeneration(
+    requestId?: string,
+    transportOverride?: AiGenerationTransport,
+  ): Promise<AiCancelRetryResult> {
+    const targetId =
+      requestId && requestId.trim().length > 0
+        ? requestId.trim()
+        : (lastCancelRecord?.requestId ?? activeStream?.requestId ?? '');
+    if (targetId.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        requestId: null,
+        status: 'not_found',
+        attempts: 0,
+        error: null,
+      });
+    }
+    if (succeededCancelRequestIds.has(targetId)) {
+      const existing = cancelStatuses.get(targetId);
+      return Promise.resolve({
+        ok: true,
+        requestId: targetId,
+        status: 'succeeded',
+        attempts: existing?.attempts ?? 1,
+        error: null,
+      });
+    }
+    const existingInFlight = inFlightBackendCancelPromises.get(targetId);
+    if (existingInFlight !== undefined) {
+      return existingInFlight;
+    }
+    const transport =
+      transportOverride ??
+      failedCancelTransports.get(targetId) ??
+      (activeTransportRequestId === targetId ? activeTransport : null) ??
+      defaultAiTransport;
+    const prevRecord = cancelStatuses.get(targetId);
+    return requestBackendCancel(targetId, transport, {
+      operationId: prevRecord?.operationId ?? null,
+      repoId: prevRecord?.repoId ?? repoId,
+      windowId: prevRecord?.windowId ?? windowId,
+    });
+  }
+
+  /** 停止当前进行中的 AI 生成并等待底层取消命令落定；传 `{ retryFailed: true }` 时支持对失败的取消重试 */
+  function stopAiGeneration(
+    reason: AiStreamCancelReason = 'user_cancel',
+    options?: StopAiGenerationOptions,
+  ): Promise<void> {
+    const prevRequestId = activeStream?.requestId ?? null;
+    terminateActiveStream(reason);
+    if (prevRequestId !== null) {
+      const inFlight = inFlightBackendCancelPromises.get(prevRequestId);
+      if (inFlight !== undefined) {
+        return inFlight.then(() => undefined);
+      }
+      if (
+        options?.retryFailed === true &&
+        cancelStatuses.get(prevRequestId)?.status === 'failed'
+      ) {
+        return retryCancelAiGeneration(prevRequestId).then(() => undefined);
+      }
+    }
+    return Promise.resolve();
+  }
+
+  /** 查询指定 requestId 的唯一终态记录（未终结、不存在或已超出有界保留上限返回 null） */
+  function getRequestTerminal(requestId: string): AiStreamTerminalRecord | null {
+    return requestTerminals.get(requestId) ?? null;
+  }
+
+  /** 查询指定 requestId 的底层取消调用状态与失败详情（可观测，P0-05） */
+  function getCancelStatus(requestId: string): AiCancelStatusRecord | null {
+    return cancelStatuses.get(requestId) ?? null;
   }
 
   /** 显式将有效 AI 预览内容采纳回用户草稿，递增 draftRevision 并清理预览区；已失效/取消/失败预览一律拒绝 */
@@ -998,6 +3373,7 @@ export function createDraftStore(
       return false;
     }
 
+    preGenerationDraft = null;
     if (streamPhase === 'streaming') {
       terminateActiveStream('adopted');
     }
@@ -1088,14 +3464,14 @@ export function createDraftStore(
       return false;
     }
     lastHookEventSeq = event.seq;
-    hookLogs = [...hookLogs, event.line];
+    hookLogs = [...hookLogs, sanitizeAiErrorMessage(event.line)];
     persistCurrentSlot();
     return true;
   }
 
-  /** 向当前仓库槽的 Hook 活动日志追加实时输出行 */
+  /** 向当前仓库槽的 Hook 活动日志追加实时脱敏输出行 */
   function appendHookLog(line: string): void {
-    hookLogs = [...hookLogs, line];
+    hookLogs = [...hookLogs, sanitizeAiErrorMessage(line)];
     persistCurrentSlot();
   }
 
@@ -1135,6 +3511,7 @@ export function createDraftStore(
     if (knownIndexVersion !== nextSnapshot.indexVersion) {
       onIndexVersionChanged(nextSnapshot.indexVersion);
     }
+    onHeadOidChanged(nextSnapshot.headOid);
 
     if (requiresRefreshReview) {
       const targetState = pendingLatestVersions?.stateVersion ?? null;
@@ -1379,6 +3756,16 @@ export function createDraftStore(
     lastHookEventSeq = 0;
     persistCurrentSlot();
 
+    try {
+      options?.onCommitStart?.({
+        repoId: capturedRepoId,
+        operationId,
+        request,
+      });
+    } catch {
+      // 隔离外部观测回调异常，避免阻断提交执行
+    }
+
     // 订阅后端实时脱敏 Hook 输出事件（非阻塞启动，确保 executor 同步触发且 finally 必然释放监听）
     let unlistenHook: UnlistenFn | null = null;
     let hookSubscriptionDisposed = false;
@@ -1407,6 +3794,8 @@ export function createDraftStore(
         // 降级环境无法订阅事件时不影响提交主流程
       });
 
+    let settledResult: DraftCommitResult | null = null;
+
     try {
       const nextSnapshot = await executor(request);
 
@@ -1416,13 +3805,23 @@ export function createDraftStore(
         repoId !== capturedRepoId ||
         nextSnapshot.repoId !== capturedRepoId
       ) {
-        return {
+        settledResult = {
           ok: false,
           stale: true,
           snapshot: null,
           error: null,
           request,
         };
+        return settledResult;
+      }
+
+      // P1-15：提交成功清空草稿前，无论 indexVersion 是否改变，均主动终止并取消在途 AI 会话
+      preGenerationDraft = null;
+      directAppliedFields = { subject: false, body: false };
+      if (streamPhase === 'streaming') {
+        terminateActiveStream('committed');
+      } else if (activeStream !== null || streamPhase !== 'idle') {
+        invalidateExistingPreview('committed');
       }
 
       submitting = false;
@@ -1449,33 +3848,37 @@ export function createDraftStore(
         minRequiredIndexVersion = nextSnapshot.indexVersion;
       }
       draftRevision += 1;
+      onHeadOidChanged(nextSnapshot.headOid);
       onIndexVersionChanged(nextSnapshot.indexVersion);
       persistCurrentSlot();
 
-      return {
+      settledResult = {
         ok: true,
         stale: false,
         snapshot: nextSnapshot,
         error: null,
         request,
       };
+      return settledResult;
     } catch (err) {
-      const normalized = normalizeCommandError(err);
+      const normalized = normalizeAndSanitizeError(err);
 
       // P1-12：在途失败若已切换仓库或代际变化，明确标记 stale=true，绝不污染当前激活仓库
       if (capturedGeneration !== repoSwitchGeneration || repoId !== capturedRepoId) {
-        return {
+        settledResult = {
           ok: false,
           stale: true,
           snapshot: null,
           error: null,
           request,
         };
+        return settledResult;
       }
 
       lastError = normalized;
 
-      const stderrText = extractErrorStderr(normalized);
+      const stderrRaw = extractErrorStderr(normalized);
+      const stderrText = stderrRaw !== null ? sanitizeAiErrorMessage(stderrRaw) : null;
       lastErrorStderr = stderrText;
       const stderrLines = extractHookLogLines(stderrText);
       if (stderrLines.length > 0) {
@@ -1516,6 +3919,7 @@ export function createDraftStore(
 
       const isStaleError = normalized.code === 'StaleState';
       const isHookError = normalized.code === 'HookFailed';
+      const isCancelledError = normalized.code === 'Cancelled';
       const hasHigherErrorVersion =
         (latestState !== null && latestState > params.stateVersion) ||
         (latestIndex !== null && latestIndex > params.indexVersion);
@@ -1530,7 +3934,7 @@ export function createDraftStore(
       }
 
       let refreshedSnap: RepoSnapshot | null = null;
-      if (isStaleError || isHookError) {
+      if (isStaleError || isHookError || isCancelledError) {
         const refresher =
           options?.refreshSnapshot ??
           defaultRefreshSnapshot ??
@@ -1546,7 +3950,7 @@ export function createDraftStore(
               capturedGeneration !== repoSwitchGeneration ||
               repoId !== capturedRepoId
             ) {
-              return {
+              settledResult = {
                 ok: false,
                 stale: true,
                 snapshot: null,
@@ -1554,6 +3958,7 @@ export function createDraftStore(
                 request,
                 refreshedSnapshot: null,
               };
+              return settledResult;
             }
 
             if (fetched.repoId === capturedRepoId) {
@@ -1574,6 +3979,7 @@ export function createDraftStore(
               ) {
                 minRequiredIndexVersion = fetched.indexVersion;
               }
+              onHeadOidChanged(fetched.headOid);
               onIndexVersionChanged(fetched.indexVersion);
               refreshedSnapshot = fetched;
 
@@ -1605,7 +4011,7 @@ export function createDraftStore(
               capturedGeneration !== repoSwitchGeneration ||
               repoId !== capturedRepoId
             ) {
-              return {
+              settledResult = {
                 ok: false,
                 stale: true,
                 snapshot: null,
@@ -1613,6 +4019,7 @@ export function createDraftStore(
                 request,
                 refreshedSnapshot: null,
               };
+              return settledResult;
             }
             if (isStaleError || hasHigherErrorVersion) {
               requiresRefreshReview = true;
@@ -1633,7 +4040,7 @@ export function createDraftStore(
       persistCurrentSlot();
 
       // 失败与 Hook 拒绝时绝不清空 subject / body，供用户确认最新暂存内容与修复后重试
-      return {
+      settledResult = {
         ok: false,
         stale: false,
         snapshot: null,
@@ -1641,6 +4048,7 @@ export function createDraftStore(
         request,
         refreshedSnapshot: refreshedSnap,
       };
+      return settledResult;
     } finally {
       hookSubscriptionDisposed = true;
       // 监听句柄在异步回调中赋值，这里经局部变量读取以避免控制流窄化为 never
@@ -1654,13 +4062,38 @@ export function createDraftStore(
         submitting = false;
         refreshInFlight = false;
       }
+      if (settledResult !== null) {
+        try {
+          options?.onCommitSettled?.({
+            repoId: capturedRepoId,
+            operationId,
+            result: settledResult,
+          });
+        } catch {
+          // 隔离外部观测回调异常
+        }
+      }
     }
+  }
+
+  /** 请求取消当前在途 Git 提交（P0-06：走真实后端取消令牌链路，绝不本地伪造已取消） */
+  async function cancelActiveCommit(
+    canceller: CommitOperationCanceller = invokeCancelOperation,
+  ): Promise<boolean> {
+    if (!submitting || activeCommitOperationId === null || repoId === null) {
+      return false;
+    }
+    const targetOpId = activeCommitOperationId;
+    const targetRepoId = repoId;
+    await canceller(targetOpId, targetRepoId);
+    return true;
   }
 
   /** 切换仓库时封存原仓独立草稿槽并恢复目标仓草稿槽，同时立即作废进行中的流式预览与旧仓在途提交 */
   function resetForRepoSwitch(
     newRepoId: string | null,
     nextIndexVersion?: number | null,
+    nextHeadOid?: string | null,
   ): void {
     if (newRepoId === repoId) {
       if (isFiniteNumber(nextIndexVersion)) {
@@ -1671,18 +4104,21 @@ export function createDraftStore(
           onIndexVersionChanged(nextIndexVersion);
         }
       }
+      if (nextHeadOid !== undefined) {
+        onHeadOidChanged(nextHeadOid);
+      }
       return;
     }
 
-    // 先保存当前激活仓库的完整草稿与提交选项，确保 A->B->A 零丢稿且绝不串仓
-    persistCurrentSlot();
-
-    repoSwitchGeneration += 1;
+    // 先中止进行中的 AI 流（direct 模式下先恢复原仓原稿，并立即取消底层请求），再封存原仓草稿槽，确保 A->B->A 零丢稿且绝不串仓
     if (streamPhase === 'streaming') {
       terminateActiveStream('repo_switch');
     } else if (activeStream !== null || streamPhase !== 'idle') {
       invalidateExistingPreview('repo_switch');
     }
+    persistCurrentSlot();
+
+    repoSwitchGeneration += 1;
     clearPreviewState();
 
     submitting = false;
@@ -1696,22 +4132,37 @@ export function createDraftStore(
       return;
     }
 
+    const normalizedNextHeadOid =
+      nextHeadOid !== undefined ? normalizeOid(nextHeadOid) : null;
+    const nextHasHeadOid = nextHeadOid !== undefined;
+
     let targetSlot = repoSlots.get(newRepoId);
     if (targetSlot === undefined) {
       targetSlot = createEmptyRepoSlot({
         knownIndexVersion: isFiniteNumber(nextIndexVersion) ? nextIndexVersion : null,
+        knownHeadOid: normalizedNextHeadOid,
+        hasKnownHeadOid: nextHasHeadOid,
       });
       repoSlots.set(newRepoId, targetSlot);
     }
 
     loadSlotIntoState(targetSlot);
+    let slotUpdated = false;
     if (isFiniteNumber(nextIndexVersion)) {
       knownIndexVersion = nextIndexVersion;
+      slotUpdated = true;
+    }
+    if (nextHasHeadOid) {
+      knownHeadOid = normalizedNextHeadOid;
+      hasKnownHeadOid = true;
+      slotUpdated = true;
+    }
+    if (slotUpdated) {
       persistCurrentSlot();
     }
   }
 
-  /** 暂存区 indexVersion 变化时立即使旧版 AI 流式预览失效（不可再采纳，不触碰用户草稿） */
+  /** 暂存区 indexVersion 变化时立即使旧版 AI 流式预览失效并取消进行中的底层请求（不阻塞暂存，不触碰用户草稿） */
   function onIndexVersionChanged(newIndexVersion: number): void {
     if (!isFiniteNumber(newIndexVersion)) {
       return;
@@ -1724,8 +4175,89 @@ export function createDraftStore(
     persistCurrentSlot();
   }
 
+  /** HEAD/base OID 漂移时立即中止旧 AI 流并作废旧预览，即使 indexVersion 未变也禁止采纳（P1-14） */
+  function onHeadOidChanged(newHeadOid: string | null): void {
+    const normalizedNext = normalizeOid(newHeadOid);
+    const prevKnown = knownHeadOid;
+    const wasKnown = hasKnownHeadOid;
+    knownHeadOid = normalizedNext;
+    hasKnownHeadOid = true;
+
+    if (activeStream !== null) {
+      if (activeStreamHasBaseOid && activeStreamBaseOid !== normalizedNext) {
+        invalidateExistingPreview('head_changed');
+      } else if (!activeStreamHasBaseOid && wasKnown && prevKnown !== normalizedNext) {
+        invalidateExistingPreview('head_changed');
+      }
+    }
+    persistCurrentSlot();
+  }
+
+  /** 按外部 RepoSnapshot 同步仓库归属、indexVersion 与 HEAD OID（触发切仓、暂存变更或 HEAD 漂移取消保护） */
+  function syncRepoSnapshot(nextSnapshot: RepoSnapshot | null): void {
+    if (nextSnapshot === null) {
+      resetForRepoSwitch(null);
+      return;
+    }
+    if (repoId !== nextSnapshot.repoId) {
+      resetForRepoSwitch(
+        nextSnapshot.repoId,
+        nextSnapshot.indexVersion,
+        nextSnapshot.headOid,
+      );
+      return;
+    }
+    if (knownIndexVersion === null) {
+      knownIndexVersion = nextSnapshot.indexVersion;
+      persistCurrentSlot();
+    } else if (knownIndexVersion !== nextSnapshot.indexVersion) {
+      onIndexVersionChanged(nextSnapshot.indexVersion);
+    }
+    onHeadOidChanged(nextSnapshot.headOid);
+  }
+
+  /** 关闭指定仓库或当前仓库：主动中止并取消所属在途 AI 请求并释放通道（P1-16） */
+  async function closeRepo(targetRepoId?: string | null): Promise<void> {
+    const closingRepoId = targetRepoId ?? repoId;
+    if (closingRepoId === null || closingRepoId.trim().length === 0) {
+      return;
+    }
+    if (repoId === closingRepoId) {
+      const pendingRequestId = activeStream?.requestId ?? null;
+      resetForRepoSwitch(null);
+      if (pendingRequestId !== null) {
+        const inFlight = inFlightBackendCancelPromises.get(pendingRequestId);
+        if (inFlight !== undefined) {
+          await inFlight;
+        }
+      }
+    }
+  }
+
+  /** 组件销毁或 Store 退场清理：主动取消并释放所有在途 AI 请求与 Channel（P1-16） */
+  async function dispose(): Promise<void> {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    const pendingRequestId = activeStream?.requestId ?? null;
+    if (streamPhase === 'streaming') {
+      terminateActiveStream('disposed');
+    } else if (activeStream !== null || streamPhase !== 'idle') {
+      invalidateExistingPreview('disposed');
+    }
+    clearPreviewState();
+    if (pendingRequestId !== null) {
+      const inFlight = inFlightBackendCancelPromises.get(pendingRequestId);
+      if (inFlight !== undefined) {
+        await inFlight;
+      }
+    }
+  }
+
   /** 完整重置全部仓库草稿槽、请求历史与流式预览状态 */
   function reset(): void {
+    disposed = false;
     repoSwitchGeneration += 1;
     streamSessionGeneration += 1;
     if (streamPhase === 'streaming') {
@@ -1734,6 +4266,15 @@ export function createDraftStore(
     clearPreviewState();
     repoSlots.clear();
     seenRequestIds.clear();
+    requestTerminals.clear();
+    inFlightBackendCancelPromises.clear();
+    succeededCancelRequestIds.clear();
+    cancelStatuses.clear();
+    failedCancelTransports.clear();
+    lastTerminalRecord = null;
+    lastCancelError = null;
+    lastCancelErrorRequestId = null;
+    lastCancelRecord = null;
     repoId = null;
     submitting = false;
     refreshInFlight = false;
@@ -1748,6 +4289,9 @@ export function createDraftStore(
     },
     get activeRepoId() {
       return repoId;
+    },
+    get windowId() {
+      return windowId;
     },
     get repoGeneration() {
       return repoSwitchGeneration;
@@ -1767,8 +4311,14 @@ export function createDraftStore(
     get amend() {
       return amend;
     },
+    get commitMode() {
+      return commitMode;
+    },
     get submitting() {
       return submitting;
+    },
+    get activeCommitOperationId() {
+      return activeCommitOperationId;
     },
     get refreshInFlight() {
       return refreshInFlight;
@@ -1784,6 +4334,9 @@ export function createDraftStore(
     },
     get lastErrorStderr() {
       return lastErrorStderr;
+    },
+    get knownHeadOid() {
+      return knownHeadOid;
     },
     get requiresRefreshReview() {
       return requiresRefreshReview;
@@ -1818,8 +4371,26 @@ export function createDraftStore(
     get streamPhase() {
       return streamPhase;
     },
+    get isGenerating() {
+      return isGenerating;
+    },
+    get aiUiState() {
+      return aiUiState;
+    },
     get activeStream() {
       return activeStream;
+    },
+    get activeStreamMeta() {
+      return activeStreamMeta;
+    },
+    get activeRequest() {
+      return activeRequest;
+    },
+    get activeStreamCommitMode() {
+      return activeStreamCommitMode;
+    },
+    get activeStreamBaseOid() {
+      return activeStreamBaseOid;
     },
     get streamBuffer() {
       return streamBuffer;
@@ -1838,6 +4409,30 @@ export function createDraftStore(
     },
     get streamError() {
       return streamError;
+    },
+    get streamProgressMessage() {
+      return streamProgressMessage;
+    },
+    get preGenerationDraft() {
+      return preGenerationDraft;
+    },
+    get manuallyEditedFields(): Readonly<AiManuallyEditedFields> {
+      return manuallyEditedFields;
+    },
+    get lastTerminalRecord() {
+      return lastTerminalRecord;
+    },
+    get lastCancelError() {
+      return lastCancelError;
+    },
+    get lastCancelRecord() {
+      return lastCancelRecord;
+    },
+    get requestTerminalHistorySize() {
+      return requestTerminals.size;
+    },
+    get pendingBackendCancelCount() {
+      return inFlightBackendCancelPromises.size;
     },
     get cancelledByManualEdit() {
       return cancelledByManualEdit;
@@ -1859,11 +4454,18 @@ export function createDraftStore(
     updateDraft,
     setNoVerify,
     setAmend,
+    setWindowId,
     issueAiStreamIdentity,
     beginAiStream,
+    startAiGeneration,
+    regenerateAiCommitMessage,
     createSessionFrameHandler,
     applyStreamFrame,
     cancelAiStream,
+    stopAiGeneration,
+    retryCancelAiGeneration,
+    getRequestTerminal,
+    getCancelStatus,
     adoptAiPreview,
     acceptPreview: adoptAiPreview,
     dismissAiPreview,
@@ -1877,9 +4479,14 @@ export function createDraftStore(
     confirmSnapshotRefresh: acknowledgeSnapshotRefresh,
     refreshLatestSnapshot,
     commit,
+    cancelActiveCommit,
     switchRepo: resetForRepoSwitch,
     resetForRepoSwitch,
     onIndexVersionChanged,
+    onHeadOidChanged,
+    syncRepoSnapshot,
+    closeRepo,
+    dispose,
     reset,
   };
 }
@@ -1888,3 +4495,562 @@ export type DraftStore = ReturnType<typeof createDraftStore>;
 
 /** 全局默认提交草稿与流式预览 Store 单例 */
 export const draftStore: DraftStore = createDraftStore();
+
+/** AiControls 控制器输入源（通过 getter 兼容 Svelte 5 响应式 props 与独立单测） */
+export interface AiControlsControllerSource {
+  getStore: () => DraftStore;
+  getActions?: () => ActionsStore | null | undefined;
+  getSnapshot?: () => RepoSnapshot | null | undefined;
+  getAiConfigured?: () => boolean;
+  getAiUnconfiguredReason?: () => string | null | undefined;
+  getAllowAmendWithoutStaged?: () => boolean;
+  getIsBusy?: () => boolean;
+  getPlatform?: () => AiShortcutPlatform | undefined;
+  getTransport?: () => AiGenerationTransport | undefined;
+  getApplyMode?: () => AiStreamApplyMode;
+  getWindowId?: () => string | undefined;
+  onGenerateStart?: (request: AiGenerateCommitRequest) => void;
+  onGenerateCancel?: (reason: AiStreamCancelReason) => void;
+  onCancelError?: AiCancelErrorCallback;
+}
+
+/** AiControls 键盘快捷键裁决与分发结果 */
+export interface AiControlsShortcutResult {
+  handled: boolean;
+  triggered: boolean;
+  reason:
+    | 'dispatched_via_actions'
+    | 'triggered_directly'
+    | 'already_handled'
+    | 'unmatched'
+    | 'ignored_repeat'
+    | 'scope_mismatch'
+    | 'already_streaming'
+    | 'disabled';
+  disabledReason?: string | null;
+  handle?: AiGenerationHandle;
+}
+
+/** 记录已被处理的键盘事件对象，避免局部监听与全局动作分发对同一事件双触发 */
+const handledAiShortcutEvents = new WeakSet<object>();
+
+/** 创建 AiControls 组件与单测共用的按钮状态机、动作表注册及 Cmd/Ctrl+Shift+G 防双触发控制器 */
+export function createAiControlsController(source: AiControlsControllerSource) {
+  const lastActionHandleRef: { current: AiGenerationHandle | null } = { current: null };
+  let lastSyncedStore: DraftStore | undefined = undefined;
+  let lastSyncedIndexVersion: number | undefined = undefined;
+  let lastSyncedHeadOid: string | null | undefined = undefined;
+  let activeUnregisterAction: (() => void) | null = null;
+
+  function resolveStore(): DraftStore {
+    return source.getStore();
+  }
+
+  function resolveActions(): ActionsStore | null {
+    const provided = source.getActions?.();
+    return provided === undefined ? actionsStore : provided;
+  }
+
+  function resolveSnapshot(): RepoSnapshot | null | undefined {
+    return source.getSnapshot?.();
+  }
+
+  function resolvePlatform(): AiShortcutPlatform {
+    return source.getPlatform?.() ?? detectAiShortcutPlatform();
+  }
+
+  // P0-04：默认未配置（false），必须由真实设置与凭据就绪态显式开启，绝不静默回退默认外部服务
+  function resolveAiConfigured(): boolean {
+    return source.getAiConfigured?.() ?? false;
+  }
+
+  function resolveAllowAmendWithoutStaged(): boolean {
+    return source.getAllowAmendWithoutStaged?.() ?? true;
+  }
+
+  function resolveIsBusy(): boolean {
+    return source.getIsBusy?.() ?? false;
+  }
+
+  function resolveApplyMode(): AiStreamApplyMode {
+    return source.getApplyMode?.() ?? 'preview';
+  }
+
+  function computeIsRepoMismatch(): boolean {
+    const snap = resolveSnapshot();
+    if (snap === undefined) {
+      return false;
+    }
+    const snapRepoId = snap?.repoId ?? null;
+    return resolveStore().repoId !== snapRepoId;
+  }
+
+  function computeHasStagedChanges(): boolean {
+    const snap = resolveSnapshot();
+    if (snap === undefined) {
+      return true;
+    }
+    return snap?.allowedActions.hasStagedChanges ?? false;
+  }
+
+  function computeCanGenerateForMode(): boolean {
+    const snap = resolveSnapshot();
+    if (snap === undefined) {
+      return true;
+    }
+    if (snap === null) {
+      return false;
+    }
+    if (snap.allowedActions.hasStagedChanges) {
+      return true;
+    }
+    return (
+      resolveAllowAmendWithoutStaged() &&
+      resolveStore().amend &&
+      snap.headKind !== 'Unborn'
+    );
+  }
+
+  function computeDisabledReason(): string | null {
+    const store = resolveStore();
+    const snap = resolveSnapshot();
+
+    if (store.submitting) {
+      return '正在执行 Git 提交，请稍候';
+    }
+    if (resolveIsBusy()) {
+      return '仓库正在执行其他写操作，请稍候';
+    }
+    if (computeIsRepoMismatch()) {
+      return '正在同步当前仓库草稿绑定，请稍候';
+    }
+    if (snap === null || (snap === undefined && store.repoId === null)) {
+      return '请先打开本地仓库后再使用 AI 生成';
+    }
+    if (!resolveAiConfigured()) {
+      const custom = source.getAiUnconfiguredReason?.();
+      return custom && custom.trim().length > 0
+        ? custom.trim()
+        : '尚未配置 AI 接口或 API Key，请先在设置中完成配置';
+    }
+    if (snap !== undefined && snap !== null && !computeCanGenerateForMode()) {
+      return '当前暂存区没有可生成的变更，请先暂存文件';
+    }
+    return null;
+  }
+
+  function buildActionContext(
+    override?: Partial<ActionRuntimeContext>,
+    eventTarget?: EventTarget | DomFocusElementLike | null,
+  ): ActionRuntimeContext {
+    const actions = resolveActions();
+    const snap = resolveSnapshot();
+    const store = resolveStore();
+    const hasRepo =
+      snap !== undefined
+        ? snap !== null && store.repoId === snap.repoId
+        : store.repoId !== null;
+    const hasStaged = computeCanGenerateForMode();
+    const hasUnstaged = snap
+      ? snap.files.some((file) => file.worktreeStatus !== 'Unmodified')
+      : false;
+
+    // P1-17：仅在明确未传入焦点覆盖时，优先按真实 DOM 焦点或 actionsStore 焦点计算，绝不硬编码误判为 composer
+    let resolvedScope: FocusScope;
+    let resolvedTextInput: boolean;
+    if (
+      override?.focusScope !== undefined &&
+      override?.isTextInputFocused !== undefined
+    ) {
+      resolvedScope = override.focusScope;
+      resolvedTextInput = override.isTextInputFocused;
+    } else {
+      const hasDomFocus =
+        eventTarget !== undefined ||
+        (typeof document !== 'undefined' &&
+          document.activeElement !== null &&
+          document.activeElement.tagName !== 'BODY');
+      if (hasDomFocus) {
+        const domFocus = resolveDomFocusContext(
+          eventTarget ?? null,
+          actions?.activeFocusScope ?? 'global',
+        );
+        resolvedScope = override?.focusScope ?? domFocus.focusScope;
+        resolvedTextInput =
+          override?.isTextInputFocused ?? domFocus.isTextInputFocused;
+      } else {
+        resolvedScope = override?.focusScope ?? actions?.activeFocusScope ?? 'global';
+        resolvedTextInput =
+          override?.isTextInputFocused ?? actions?.isTextInputFocused ?? false;
+      }
+    }
+
+    return {
+      focusScope: resolvedScope,
+      isTextInputFocused: resolvedTextInput,
+      hasRepo: override?.hasRepo ?? hasRepo,
+      hasSelection: override?.hasSelection ?? false,
+      hasStagedChanges: override?.hasStagedChanges ?? hasStaged,
+      hasUnstagedChanges: override?.hasUnstagedChanges ?? hasUnstaged,
+      hasActiveOperation:
+        override?.hasActiveOperation ??
+        (snap !== null && snap !== undefined && snap.operationKind !== 'None'),
+      hasUpstream: override?.hasUpstream ?? false,
+      isBusy: override?.isBusy ?? (resolveIsBusy() || store.submitting),
+    };
+  }
+
+  /** 释放旧 Store 绑定或组件销毁时，主动取消并清理所属在途 AI 请求（P1-16） */
+  function releaseStoreBinding(
+    targetStore: DraftStore | undefined = lastSyncedStore ?? resolveStore(),
+    reason: AiStreamCancelReason = 'disposed',
+  ): Promise<void> {
+    if (targetStore === undefined) {
+      return Promise.resolve();
+    }
+    if (targetStore.isGenerating) {
+      return targetStore.stopAiGeneration(reason);
+    }
+    return Promise.resolve();
+  }
+
+  function syncSnapshot(snapshot: RepoSnapshot | null | undefined): void {
+    const store = resolveStore();
+    if (lastSyncedStore !== store) {
+      // P1-16：换绑到新的 DraftStore 时，立即中止并清理旧 Store 残留的在途 AI 请求
+      if (lastSyncedStore !== undefined && lastSyncedStore.isGenerating) {
+        void lastSyncedStore.stopAiGeneration('repo_switch');
+      }
+      lastSyncedStore = store;
+      lastSyncedIndexVersion = undefined;
+      lastSyncedHeadOid = undefined;
+    }
+
+    const customWindowId = source.getWindowId?.();
+    if (customWindowId && customWindowId.trim().length > 0) {
+      store.setWindowId(customWindowId);
+    }
+
+    if (snapshot === undefined) {
+      return;
+    }
+    const nextRepoId = snapshot?.repoId ?? null;
+    const nextIndexVersion = snapshot?.indexVersion;
+    const nextHeadOid = snapshot?.headOid ?? null;
+
+    if (store.repoId !== nextRepoId) {
+      store.resetForRepoSwitch(nextRepoId, nextIndexVersion ?? null, nextHeadOid);
+    } else if (snapshot !== null) {
+      if (
+        nextIndexVersion !== undefined &&
+        lastSyncedIndexVersion !== undefined &&
+        nextIndexVersion !== lastSyncedIndexVersion
+      ) {
+        store.onIndexVersionChanged(nextIndexVersion);
+      } else if (nextIndexVersion !== undefined && lastSyncedIndexVersion === undefined) {
+        store.syncRepoSnapshot(snapshot);
+      }
+      // P1-14：即使 indexVersion 未变，只要 HEAD OID 变化也立即中止旧流并作废旧预览
+      if (lastSyncedHeadOid === undefined || normalizeOid(nextHeadOid) !== normalizeOid(lastSyncedHeadOid)) {
+        store.onHeadOidChanged(nextHeadOid);
+      }
+    }
+
+    lastSyncedIndexVersion = nextIndexVersion;
+    lastSyncedHeadOid = snapshot === null ? undefined : nextHeadOid;
+  }
+
+  function invokeGeneration(replaceActive: boolean): AiGenerationHandle {
+    const store = resolveStore();
+    const disabledReason = computeDisabledReason();
+    if (disabledReason !== null) {
+      return {
+        started: false,
+        skipReason: 'invalid_params',
+        request: null,
+        identity: null,
+        done: Promise.resolve({
+          requestId: null,
+          operationId: null,
+          terminal: 'rejected',
+          reason: null,
+          error: null,
+          subject: store.subject,
+          body: store.body,
+        }),
+      };
+    }
+
+    const snap = resolveSnapshot();
+    const targetRepoId = snap?.repoId ?? store.repoId ?? '';
+    const targetIndexVersion = snap?.indexVersion ?? 1;
+    const targetBaseOid = snap?.headOid ?? null;
+    const targetWindowId = source.getWindowId?.();
+
+    const handle = store.startAiGeneration(
+      {
+        repoId: targetRepoId,
+        indexVersion: targetIndexVersion,
+        baseOid: targetBaseOid,
+        commitMode: store.commitMode,
+        applyMode: resolveApplyMode(),
+        ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+      },
+      {
+        transport: source.getTransport?.(),
+        replaceActive,
+        onCancel: (_identity, reason) => {
+          source.onGenerateCancel?.(reason);
+        },
+        onCancelError: source.onCancelError,
+      },
+    );
+
+    if (handle.started && handle.request !== null) {
+      source.onGenerateStart?.(handle.request);
+    }
+
+    return handle;
+  }
+
+  /** 启动一次新的 AI 生成（若当前已在流式生成中则忽略重复触发） */
+  function startGenerate(): AiGenerationHandle {
+    return invokeGeneration(false);
+  }
+
+  /** 重新生成：若当前正在流式生成中，先取消底层旧请求再以全新 requestId 启动新生成 */
+  function regenerate(): AiGenerationHandle {
+    return invokeGeneration(true);
+  }
+
+  /** 停止当前进行中的 AI 生成并触发底层取消 */
+  function stop(
+    reason: AiStreamCancelReason = 'user_cancel',
+    options?: StopAiGenerationOptions,
+  ): Promise<void> {
+    return resolveStore().stopAiGeneration(reason, options);
+  }
+
+  /** 在 actionsStore 注册 `composer.ai_generate` 统一动作处理器，返回清理函数 */
+  function mountActionHandler(): () => void {
+    activeUnregisterAction?.();
+    activeUnregisterAction = null;
+    const actions = resolveActions();
+    if (actions === null) {
+      return () => {};
+    }
+    const unregister = actions.registerHandler(AI_GENERATE_ACTION_ID, () => {
+      lastActionHandleRef.current = startGenerate();
+    });
+    activeUnregisterAction = unregister;
+    return () => {
+      if (activeUnregisterAction === unregister) {
+        activeUnregisterAction = null;
+      }
+      unregister();
+    };
+  }
+
+  /** 销毁控制器：注销动作处理器并主动取消所属在途 AI 请求（P1-16） */
+  function dispose(): Promise<void> {
+    activeUnregisterAction?.();
+    activeUnregisterAction = null;
+    const bound = lastSyncedStore ?? resolveStore();
+    lastSyncedStore = undefined;
+    lastSyncedIndexVersion = undefined;
+    lastSyncedHeadOid = undefined;
+    return releaseStoreBinding(bound, 'disposed');
+  }
+
+  /** 优先经由 actionsStore 统一分发生成动作，在动作波次尚未开放时回退至同一处理器执行 */
+  async function triggerGenerate(
+    ctxOverride?: Partial<ActionRuntimeContext>,
+  ): Promise<AiGenerationHandle> {
+    const store = resolveStore();
+    if (store.isGenerating) {
+      return startGenerate();
+    }
+    const disabledReason = computeDisabledReason();
+    if (disabledReason !== null) {
+      return startGenerate();
+    }
+
+    const actions = resolveActions();
+    const ctx = buildActionContext(ctxOverride);
+    if (actions !== null && actions.canExecute(AI_GENERATE_ACTION_ID, ctx)) {
+      lastActionHandleRef.current = null;
+      const result = await actions.dispatchAction(AI_GENERATE_ACTION_ID, ctx);
+      if (result.executed && lastActionHandleRef.current !== null) {
+        return lastActionHandleRef.current;
+      }
+    }
+
+    return startGenerate();
+  }
+
+  /** 处理键盘快捷键 Cmd/Ctrl+Shift+G：依据真实 DOM 焦点与动作表作用域裁决，严防局部与全局双触发（P1-17） */
+  async function handleKeyDown(
+    event: AiKeyboardEventLike,
+    ctxOverride?: Partial<ActionRuntimeContext>,
+  ): Promise<AiControlsShortcutResult> {
+    if (event.defaultPrevented === true || handledAiShortcutEvents.has(event)) {
+      return {
+        handled: false,
+        triggered: false,
+        reason: 'already_handled',
+      };
+    }
+
+    const platform = resolvePlatform();
+    if (!matchesAiGenerateShortcut(event, platform)) {
+      return {
+        handled: false,
+        triggered: false,
+        reason: 'unmatched',
+      };
+    }
+
+    const actionDef = getActionById(AI_GENERATE_ACTION_ID);
+    const ctx = buildActionContext(ctxOverride, event.target);
+    if (actionDef !== undefined && !shouldInterceptShortcut(actionDef, ctx)) {
+      return {
+        handled: false,
+        triggered: false,
+        reason: 'scope_mismatch',
+      };
+    }
+
+    if (event.repeat === true) {
+      handledAiShortcutEvents.add(event);
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      return {
+        handled: true,
+        triggered: false,
+        reason: 'ignored_repeat',
+      };
+    }
+
+    const store = resolveStore();
+    if (store.isGenerating) {
+      handledAiShortcutEvents.add(event);
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      return {
+        handled: true,
+        triggered: false,
+        reason: 'already_streaming',
+      };
+    }
+
+    const disabledReason = computeDisabledReason();
+    if (disabledReason !== null) {
+      return {
+        handled: false,
+        triggered: false,
+        reason: 'disabled',
+        disabledReason,
+      };
+    }
+
+    handledAiShortcutEvents.add(event);
+    event.preventDefault?.();
+    event.stopPropagation?.();
+
+    const actions = resolveActions();
+    if (actions !== null && actions.canExecute(AI_GENERATE_ACTION_ID, ctx)) {
+      lastActionHandleRef.current = null;
+      const dispatchRes = await actions.dispatchAction(AI_GENERATE_ACTION_ID, ctx);
+      if (dispatchRes.executed) {
+        const currentHandle = lastActionHandleRef.current as AiGenerationHandle | null;
+        const dispatchedHandle = currentHandle ?? undefined;
+        return {
+          handled: true,
+          triggered: dispatchedHandle?.started ?? true,
+          reason: 'dispatched_via_actions',
+          handle: dispatchedHandle,
+        };
+      }
+    }
+
+    const handle = startGenerate();
+    return {
+      handled: true,
+      triggered: handle.started,
+      reason: handle.started ? 'triggered_directly' : 'already_streaming',
+      handle,
+    };
+  }
+
+  return {
+    get uiState(): AiControlsUiState {
+      return resolveStore().aiUiState;
+    },
+    get isGenerating(): boolean {
+      return resolveStore().isGenerating;
+    },
+    get shortcutLabel(): string {
+      return getAiGenerateShortcutLabel(resolvePlatform());
+    },
+    get isRepoBindingMismatch(): boolean {
+      return computeIsRepoMismatch();
+    },
+    get hasStagedChanges(): boolean {
+      return computeHasStagedChanges();
+    },
+    get aiConfigured(): boolean {
+      return resolveAiConfigured();
+    },
+    get generateDisabledReason(): string | null {
+      return computeDisabledReason();
+    },
+    get canStartGenerate(): boolean {
+      return !resolveStore().isGenerating && computeDisabledReason() === null;
+    },
+    get canRegenerate(): boolean {
+      return computeDisabledReason() === null;
+    },
+    get canStop(): boolean {
+      return resolveStore().isGenerating;
+    },
+    get sanitizedError(): AppError | null {
+      return sanitizeAiError(resolveStore().streamError);
+    },
+    get lastCancelError(): AppError | null {
+      return sanitizeAiError(resolveStore().lastCancelError);
+    },
+    get statusText(): string {
+      const store = resolveStore();
+      switch (store.aiUiState) {
+        case 'generating':
+          return store.streamProgressMessage
+            ? `AI 生成中 · ${sanitizeAiErrorMessage(store.streamProgressMessage)}`
+            : 'AI 流式生成中...';
+        case 'completed':
+          return store.previewInvalidated
+            ? 'AI 预览已失效（请重新生成）'
+            : 'AI 提交信息已生成';
+        case 'cancelled':
+          return store.cancelledByManualEdit
+            ? '已因手动编辑中止（保留当前手改内容）'
+            : '已停止生成（已保留原提交草稿）';
+        case 'error':
+          return 'AI 生成失败（已保留原提交草稿）';
+        case 'idle':
+          return '就绪';
+      }
+    },
+    syncSnapshot,
+    releaseStoreBinding,
+    dispose,
+    buildActionContext,
+    startGenerate,
+    regenerate,
+    stop,
+    mountActionHandler,
+    triggerGenerate,
+    handleKeyDown,
+  };
+}
+
+export type AiControlsController = ReturnType<typeof createAiControlsController>;
