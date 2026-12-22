@@ -691,16 +691,67 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         .expect_err("repo_commit with unregistered repoId must return structured InvalidInput");
         assert_eq!(commit_err.code, AppErrorCode::InvalidInput);
 
+        // 10E.4 已接入真实 repo_get_diff / ai_generate_commit_message / ai_cancel_generation
+        let diff_err = dispatch_ipc_smoke(
+            "repo_get_diff",
+            json!({ "request": golden["diffRequest"] }),
+            None,
+        )
+        .await
+        .expect_err("repo_get_diff with unregistered repoId must return structured InvalidInput");
+        assert_eq!(diff_err.code, AppErrorCode::InvalidInput);
+
+        let ai_generate_err = dispatch_ipc_smoke(
+            "ai_generate_commit_message",
+            json!({
+                "request": golden["aiGenerateCommitRequest"],
+                "onEvent": { "kind": "channel" }
+            }),
+            None,
+        )
+        .await
+        .expect_err(
+            "ai_generate_commit_message with unregistered repoId must return structured InvalidInput",
+        );
+        assert_eq!(ai_generate_err.code, AppErrorCode::InvalidInput);
+
+        let ai_cancel_empty_err =
+            dispatch_ipc_smoke("ai_cancel_generation", json!({ "requestId": "   " }), None)
+                .await
+                .expect_err(
+                    "ai_cancel_generation with blank requestId must return structured InvalidInput",
+                );
+        assert_eq!(ai_cancel_empty_err.code, AppErrorCode::InvalidInput);
+
+        let ai_cancel_ok = dispatch_ipc_smoke(
+            "ai_cancel_generation",
+            json!({ "requestId": "ai-req-1" }),
+            None,
+        )
+        .await
+        .expect("ai_cancel_generation with non-empty requestId must succeed idempotently");
+        assert_eq!(ai_cancel_ok, json!(null));
+
+        // 10E 已接通已交付动作的 action_dispatch：view.working_copy 返回 Ok，未注册仓 repo.refresh 返回 InvalidInput
+        let working_copy_action_ok = dispatch_ipc_smoke(
+            "action_dispatch",
+            json!({ "actionId": "view.working_copy", "repoId": null }),
+            None,
+        )
+        .await
+        .expect("10E delivered action view.working_copy must succeed");
+        assert_eq!(working_copy_action_ok, json!(null));
+
+        let missing_repo_refresh_err = dispatch_ipc_smoke(
+            "action_dispatch",
+            json!({ "actionId": "repo.refresh", "repoId": "repo-1" }),
+            None,
+        )
+        .await
+        .expect_err("repo.refresh on unregistered repoId must return InvalidInput");
+        assert_eq!(missing_repo_refresh_err.code, AppErrorCode::InvalidInput);
+
         let unimplemented_cases: Vec<(&str, Value)> = vec![
-            ("repo_get_diff", json!({ "request": golden["diffRequest"] })),
-            (
-                "ai_generate_commit_message",
-                json!({
-                    "request": golden["aiGenerateCommitRequest"],
-                    "onEvent": { "kind": "channel" }
-                }),
-            ),
-            ("ai_cancel_generation", json!({ "requestId": "ai-req-1" })),
             ("layout_save", json!({ "layout": golden["defaultLayout"] })),
             (
                 "layout_load",
@@ -708,7 +759,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
             ),
             (
                 "action_dispatch",
-                json!({ "actionId": "view.working_copy", "repoId": null }),
+                json!({ "actionId": "view.history", "repoId": null }),
             ),
         ];
 
@@ -747,7 +798,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         assert_eq!(report.ping.pong, "pong");
         assert_eq!(report.bootstrap.app_name, "Turret");
         assert_eq!(report.repo_commit_error_code, AppErrorCode::InvalidInput);
-        assert_eq!(report.ai_generate_error_code, AppErrorCode::NotImplemented);
+        assert_eq!(report.ai_generate_error_code, AppErrorCode::InvalidInput);
         assert_eq!(
             report.layout_900px.sidebar_width
                 + report.layout_900px.middle_width

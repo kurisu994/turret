@@ -3,18 +3,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::future::Future;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, UNIX_EPOCH};
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::watch;
 
 use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunner};
 use crate::git::state;
 use crate::ipc::{
     sanitize_diagnostic, AppError, DiffBasis, DiffChunkSlice, DiffKind, DiffLine, DiffLineKind,
     DiffRequest, DiffResponse, DiffTruncatedReason, FileChangeStatus, FileStatusEntry, HeadKind,
-    RepoOperationKind, RepoSnapshot,
+    ImageDiffMetadata, ImageSideMetadata, RepoOperationKind, RepoSnapshot,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, GitRawPath, PathResolutionMode};
 use crate::repo_manager::RepoHandle;
@@ -69,6 +76,39 @@ const WORKTREE_FINGERPRINT_SAMPLE_BYTES: usize = 64 * 1024;
 
 /// 未跟踪文件与固定快照 blob 只读 Diff 的单文件内存全量读取上限（16 MiB）
 const MAX_READONLY_DIFF_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 图片预览与元数据解析单侧字节硬上限（10 MiB）
+pub const MAX_IMAGE_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
+
+/// 图片解码内存预算硬上限（防止小体积压缩炸弹触发巨量 RGBA 解码分配）
+pub const MAX_IMAGE_DECODE_DIMENSION: u32 = 16_384;
+pub const MAX_IMAGE_DECODE_PIXELS: u64 = 64_000_000;
+pub const MAX_IMAGE_DECODE_RGBA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ICO_DIRECTORY_ENTRIES: usize = 64;
+const MAX_GIF_FRAMES: usize = 1_024;
+
+/// SVG 安全审计与线性复杂度保护硬上限
+const MAX_SVG_ENTITY_SCAN_WINDOW: usize = 64;
+const MAX_SVG_ELEMENTS: usize = 20_000;
+const MAX_SVG_ATTRIBUTES: usize = 80_000;
+const MAX_SVG_STYLE_BLOCKS: usize = 256;
+const MAX_SVG_STYLE_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_SVG_AUDIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// 超大对象受控子进程树终止宽限与退出确认窗口
+const PROCESS_TERM_GRACE: Duration = Duration::from_millis(200);
+const POST_KILL_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 超限图片仅嗅探魔数与头部尺寸时的有界前缀大小（64 KiB）
+const IMAGE_HEADER_SNIFF_BYTES: usize = 64 * 1024;
+
+/// 超限图片流式计算完整指纹时的硬读取上限（256 MiB），防止极端恶意巨型对象导致长时间阻塞
+const MAX_OVERSIZED_IMAGE_HASH_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 进程级安全图片预览缓存的共享字节预算、共享对象上限与独立租约上限
+const MAX_IMAGE_PREVIEW_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_ENTRIES: usize = 64;
+const MAX_IMAGE_PREVIEW_LEASES: usize = 256;
 
 /// 超大未跟踪纯文本按需流式建索引与单分片寻址上限（64 MiB；超过该体积仍返回有界摘要而非报错）
 const MAX_OVERSIZED_UNTRACKED_INDEX_BYTES: u64 = 64 * 1024 * 1024;
@@ -1804,6 +1844,8 @@ fn validate_and_resolve_repo_path(
 
     // 检查祖先目录段是否存在指向仓外的符号链接穿越（Git 中符号链接只能作为叶节点，不能作为目录前缀穿越）
     ensure_no_symlink_parent_traversal(canonical_worktree_root, &rel_path)?;
+    // 检查叶节点自身若为工作区符号链接，不得指向工作区根之外
+    ensure_leaf_not_escaping_symlink(canonical_worktree_root, &rel_path)?;
 
     let os_path_spec = rel_path.as_os_str().to_os_string();
     Ok(ValidatedRepoPath {
@@ -1811,6 +1853,78 @@ fn validate_and_resolve_repo_path(
         rel_path,
         os_path_spec,
     })
+}
+
+/// 纯词法路径归一化（用于判断悬空符号链接目标是否逃逸出工作区根目录）
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 校验目标路径末端若为工作区符号链接，不得指向工作区根目录之外（拒绝绝对越界与相对 `..` 逃逸）
+fn ensure_leaf_not_escaping_symlink(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+) -> Result<(), AppError> {
+    let full_path = canonical_worktree_root.join(rel_path);
+    let Ok(meta) = fs::symlink_metadata(&full_path) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    let link_target = fs::read_link(&full_path).map_err(|err| {
+        AppError::invalid_input(format!(
+            "Failed to inspect symbolic link target for '{}': {err}",
+            rel_path.display()
+        ))
+    })?;
+
+    // 目标存在时以真实 OS canonicalize 为准；目标悬空时以词法解析路径判定是否逃出工作区
+    let stays_inside = match fs::canonicalize(&full_path) {
+        Ok(canon_target) => canon_target.starts_with(canonical_worktree_root),
+        Err(_) => {
+            let resolved_lexical = if link_target.is_absolute() {
+                normalize_lexical_path(&link_target)
+            } else {
+                let base_dir = full_path.parent().unwrap_or(canonical_worktree_root);
+                normalize_lexical_path(&base_dir.join(&link_target))
+            };
+            let canon_root_lexical = normalize_lexical_path(canonical_worktree_root);
+            resolved_lexical.starts_with(canonical_worktree_root)
+                || resolved_lexical.starts_with(&canon_root_lexical)
+        }
+    };
+
+    if !stays_inside {
+        return Err(AppError::invalid_input(format!(
+            "Symbolic link '{}' points outside repository worktree root",
+            rel_path.display()
+        )));
+    }
+
+    Ok(())
 }
 
 /// 校验 `rel_path` 的所有父目录段均不是符号链接且不逃出 `canonical_worktree_root`
@@ -1853,6 +1967,277 @@ fn ensure_no_symlink_parent_traversal(
             Err(_) => break,
         }
     }
+    Ok(())
+}
+
+/// 经逐级符号链接核验与打开后元数据身份复核的安全工作区普通文件句柄（P1-01：纯标准库跨平台防 TOCTOU）
+struct SafeOpenedWorktreeFile {
+    file: fs::File,
+    canonical_path: PathBuf,
+    opened_meta: fs::Metadata,
+    mode: u32,
+}
+
+/// 比较两次 `fs::Metadata` 是否仍指向同一普通文件身份（类型、大小、只读标志与修改时间一致）
+fn metadata_identity_matches(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.is_file()
+        && b.is_file()
+        && !a.file_type().is_symlink()
+        && !b.file_type().is_symlink()
+        && a.len() == b.len()
+        && a.permissions().readonly() == b.permissions().readonly()
+        && a.modified().ok() == b.modified().ok()
+}
+
+/// 逐级校验工作区相对路径的父目录与叶节点（严禁穿越符号链接目录或逃逸出工作区根目录）
+fn verify_worktree_path_chain(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+    reject_symlink_as_error: bool,
+) -> Result<Option<(PathBuf, fs::Metadata, PathBuf)>, AppError> {
+    let components: Vec<&OsStr> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(AppError::invalid_input("Repository path cannot be empty"));
+    }
+
+    let mut cursor = canonical_worktree_root.to_path_buf();
+    for seg in &components[..components.len() - 1] {
+        cursor.push(seg);
+        let dir_meta = match fs::symlink_metadata(&cursor) {
+            Ok(m) => m,
+            Err(err)
+                if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "Failed to inspect worktree parent directory {}: {err}",
+                    cursor.display()
+                )));
+            }
+        };
+        if dir_meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input(
+                "Repository path traverses a symbolic link directory",
+            ));
+        }
+        if !dir_meta.is_dir() {
+            return Err(AppError::invalid_input(
+                "Repository path parent segment is not a directory",
+            ));
+        }
+        let canon_dir = fs::canonicalize(&cursor).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to canonicalize worktree parent directory {}: {err}",
+                cursor.display()
+            ))
+        })?;
+        if !canon_dir.starts_with(canonical_worktree_root) {
+            return Err(AppError::invalid_input(
+                "Repository path escapes worktree root",
+            ));
+        }
+    }
+
+    ensure_leaf_not_escaping_symlink(canonical_worktree_root, rel_path)?;
+    cursor.push(components[components.len() - 1]);
+
+    let leaf_meta = match fs::symlink_metadata(&cursor) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "Failed to inspect worktree file {}: {err}",
+                cursor.display()
+            )));
+        }
+    };
+
+    if leaf_meta.file_type().is_symlink() {
+        if reject_symlink_as_error {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to follow symbolic link for worktree file: {}",
+                rel_path.display()
+            )));
+        }
+        return Ok(None);
+    }
+    if !leaf_meta.is_file() {
+        if reject_symlink_as_error {
+            return Err(AppError::invalid_input(format!(
+                "Target path is not a regular worktree file: {}",
+                rel_path.display()
+            )));
+        }
+        return Ok(None);
+    }
+
+    let canonical_file = fs::canonicalize(&cursor).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to canonicalize worktree file {}: {err}",
+            cursor.display()
+        ))
+    })?;
+    if !canonical_file.starts_with(canonical_worktree_root) {
+        return Err(AppError::invalid_input(
+            "Target file escapes repository worktree root",
+        ));
+    }
+
+    Ok(Some((cursor, leaf_meta, canonical_file)))
+}
+
+/// 安全打开工作区普通文件并在打开后核验描述符元数据与路径归属，缩小并检测符号链接替换 TOCTOU 窗口（P1-01）
+fn open_regular_worktree_file_safely(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+    reject_symlink_as_error: bool,
+) -> Result<Option<SafeOpenedWorktreeFile>, AppError> {
+    let Some((full_path, meta_before, canonical_before)) =
+        verify_worktree_path_chain(canonical_worktree_root, rel_path, reject_symlink_as_error)?
+    else {
+        return Ok(None);
+    };
+
+    let file = match fs::File::open(&full_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(AppError::stale_state(
+                format!(
+                    "Worktree file '{}' disappeared while opening; refresh repository snapshot",
+                    rel_path.display()
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "Failed to open worktree file {}: {err}",
+                full_path.display()
+            )));
+        }
+    };
+
+    let fd_meta = file.metadata().map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to inspect opened worktree file descriptor {}: {err}",
+            full_path.display()
+        ))
+    })?;
+    if fd_meta.file_type().is_symlink() || !fd_meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Opened worktree target '{}' is not a regular file",
+            rel_path.display()
+        )));
+    }
+
+    // 打开后再次逐级校验父目录、叶节点符号链接与规范归属，并与已打开描述符元数据比对
+    let Some((_, meta_after, canonical_after)) =
+        verify_worktree_path_chain(canonical_worktree_root, rel_path, true)?
+    else {
+        return Err(AppError::stale_state(
+            format!(
+                "Worktree file '{}' changed or disappeared immediately after opening",
+                rel_path.display()
+            ),
+            None,
+            None,
+            None,
+        ));
+    };
+
+    if canonical_after != canonical_before
+        || !metadata_identity_matches(&fd_meta, &meta_before)
+        || !metadata_identity_matches(&fd_meta, &meta_after)
+    {
+        return Err(AppError::stale_state(
+            format!(
+                "Worktree file '{}' changed concurrently while opening; refresh repository snapshot",
+                rel_path.display()
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let mode = if platform::is_executable_file(&canonical_after) {
+        0o100755
+    } else {
+        0o100644
+    };
+
+    Ok(Some(SafeOpenedWorktreeFile {
+        file,
+        canonical_path: canonical_after,
+        opened_meta: fd_meta,
+        mode,
+    }))
+}
+
+/// 在文件字节读取完成后复核已打开描述符与工作区规范路径未发生符号链接替换或内容漂移（P1-01）
+fn verify_opened_worktree_file_identity(
+    file: &fs::File,
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+    expected_canonical: &Path,
+    expected_meta: &fs::Metadata,
+) -> Result<(), AppError> {
+    let fd_meta_post = file.metadata().map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to re-verify opened worktree file descriptor {}: {err}",
+            expected_canonical.display()
+        ))
+    })?;
+    if !metadata_identity_matches(&fd_meta_post, expected_meta) {
+        return Err(AppError::stale_state(
+            format!(
+                "Worktree file '{}' changed while reading; refresh repository snapshot",
+                rel_path.display()
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let Some((_, meta_now, canonical_now)) =
+        verify_worktree_path_chain(canonical_worktree_root, rel_path, true)?
+    else {
+        return Err(AppError::stale_state(
+            format!(
+                "Worktree file '{}' was removed while reading; refresh repository snapshot",
+                rel_path.display()
+            ),
+            None,
+            None,
+            None,
+        ));
+    };
+
+    if canonical_now != expected_canonical || !metadata_identity_matches(&fd_meta_post, &meta_now) {
+        return Err(AppError::stale_state(
+            format!(
+                "Worktree file '{}' was replaced while reading; refresh repository snapshot",
+                rel_path.display()
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
     Ok(())
 }
 
@@ -2419,70 +2804,29 @@ enum WorktreeFileForDiff {
     Regular { mode: u32, bytes: Vec<u8> },
 }
 
-/// 安全只读读取工作区仓内普通文件（拒绝符号链接、非普通文件、越界路径与超限体积；读取失败返回明确 `IoError`）
+/// 安全只读读取工作区仓内普通文件（拒绝符号链接、非普通文件、越界路径与超限体积；读取前后核验描述符身份防 TOCTOU）
 fn read_worktree_file_for_diff(
     canonical_worktree_root: &Path,
     rel_path: &Path,
 ) -> Result<WorktreeFileForDiff, AppError> {
-    ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path)?;
-    let full_path = canonical_worktree_root.join(rel_path);
-
-    let meta = match fs::symlink_metadata(&full_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(WorktreeFileForDiff::Missing),
-        Err(err) => {
-            return Err(AppError::io_error(format!(
-                "Failed to inspect worktree file {}: {err}",
-                full_path.display()
-            )));
-        }
+    let Some(opened) = open_regular_worktree_file_safely(canonical_worktree_root, rel_path, true)?
+    else {
+        return Ok(WorktreeFileForDiff::Missing);
     };
 
-    if meta.file_type().is_symlink() {
+    let file_len = opened.opened_meta.len();
+    if file_len > MAX_READONLY_DIFF_FILE_BYTES {
         return Err(AppError::invalid_input(format!(
-            "Refusing to follow symbolic link for untracked/worktree raw diff: {}",
-            rel_path.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(AppError::invalid_input(format!(
-            "Target path for raw diff is not a regular file: {}",
-            rel_path.display()
+            "File exceeds maximum readonly diff size limit ({file_len} bytes > {MAX_READONLY_DIFF_FILE_BYTES} bytes)"
         )));
     }
 
-    let canonical_file = fs::canonicalize(&full_path).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to canonicalize worktree file {}: {err}",
-            full_path.display()
-        ))
-    })?;
-    if !canonical_file.starts_with(canonical_worktree_root) {
-        return Err(AppError::invalid_input(
-            "Target file escapes repository worktree root",
-        ));
-    }
-
-    if meta.len() > MAX_READONLY_DIFF_FILE_BYTES {
-        return Err(AppError::invalid_input(format!(
-            "File exceeds maximum readonly diff size limit ({} bytes > {} bytes)",
-            meta.len(),
-            MAX_READONLY_DIFF_FILE_BYTES
-        )));
-    }
-
-    let file = fs::File::open(&canonical_file).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to open worktree file {}: {err}",
-            canonical_file.display()
-        ))
-    })?;
-    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
-    let mut limited = file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
+    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024) as usize);
+    let mut limited = opened.file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
     limited.read_to_end(&mut bytes).map_err(|err| {
         AppError::io_error(format!(
             "Failed to read worktree file {}: {err}",
-            canonical_file.display()
+            opened.canonical_path.display()
         ))
     })?;
     if (bytes.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES {
@@ -2491,12 +2835,19 @@ fn read_worktree_file_for_diff(
         )));
     }
 
-    let mode = if platform::is_executable_file(&canonical_file) {
-        0o100755
-    } else {
-        0o100644
-    };
-    Ok(WorktreeFileForDiff::Regular { mode, bytes })
+    let file_after = limited.into_inner();
+    verify_opened_worktree_file_identity(
+        &file_after,
+        canonical_worktree_root,
+        rel_path,
+        &opened.canonical_path,
+        &opened.opened_meta,
+    )?;
+
+    Ok(WorktreeFileForDiff::Regular {
+        mode: opened.mode,
+        bytes,
+    })
 }
 
 /// 为未跟踪文件生成空侧 `/dev/null` 到工作区普通文件的只读 unified diff（区分空文件、二进制文件与读取失败）
@@ -2903,6 +3254,88 @@ async fn read_git_object_size_os(
     }
     let text = std::str::from_utf8(trim_ascii_bytes(&output.stdout)).ok();
     Ok(text.and_then(|s| s.parse::<u64>().ok()))
+}
+
+/// 严格读取已知存在 Git 对象的字节大小（用于树/Index 条目已确认存在但对象读取失败时返回结构化错误，绝不降级为缺侧）
+async fn read_git_object_size_strict(
+    runner: &ProcessRunner,
+    worktree_root: &Path,
+    blob_oid: &str,
+    side_label: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<u64, AppError> {
+    let args = [
+        OsString::from("cat-file"),
+        OsString::from("-s"),
+        OsString::from(blob_oid),
+    ];
+    let output = run_readonly_git(
+        runner,
+        worktree_root,
+        &[],
+        &args,
+        cancel,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Git object size check cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(AppError::git_error(
+            format!(
+                "Failed to read size of {side_label} Git object '{blob_oid}': {}",
+                output.sanitized_stderr()
+            ),
+            output.status_code,
+            Some(output.sanitized_stderr()),
+            None,
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "git_object_read_failed",
+            "side": side_label,
+            "blobOid": blob_oid,
+            "exitCode": output.status_code,
+            "stderr": output.sanitized_stderr(),
+        })));
+    }
+    let text = std::str::from_utf8(trim_ascii_bytes(&output.stdout)).map_err(|_| {
+        AppError::git_error(
+            format!("Malformed non-UTF-8 size output for {side_label} Git object '{blob_oid}'"),
+            output.status_code,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "git_object_read_failed",
+            "side": side_label,
+            "blobOid": blob_oid,
+        }))
+    })?;
+    text.parse::<u64>().map_err(|_| {
+        AppError::git_error(
+            format!("Unparseable size '{text}' for {side_label} Git object '{blob_oid}'"),
+            output.status_code,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "git_object_read_failed",
+            "side": side_label,
+            "blobOid": blob_oid,
+        }))
+    })
 }
 
 /// 若对象大小不超过 LFS 指针最大体积（1024 字节），只读读取对象内容用于 LFS 指针识别
@@ -4793,10 +5226,22 @@ struct OversizedChunkSpan {
     append_no_newline: bool,
 }
 
+/// 缓存后的单侧图片快照（数据与句柄解耦：不预签发全局句柄，按消费方请求独立签发租约）
+#[derive(Clone)]
+struct CachedImageSide {
+    metadata: ImageSideMetadata,
+    preview_blob: Option<Arc<ImagePreviewBlob>>,
+}
+
 /// 缓存后的单文件结构化 Diff 载荷形态
 enum CachedFileDiffPayload {
     Binary {
         summary_text: String,
+    },
+    Image {
+        old_side: Option<CachedImageSide>,
+        new_side: Option<CachedImageSide>,
+        diagnostic_text: Option<String>,
     },
     InMemoryText {
         hunks: Vec<BuiltHunkChunks>,
@@ -5529,7 +5974,7 @@ pub async fn read_file_diff_with_env(
         ignore_whitespace: request.ignore_whitespace,
     };
 
-    // P1-08：命中同来源缓存时直接按片返回，避免每次分片展开重复执行 `git diff` 与全量行解析
+    // P1-08：命中同来源缓存时复用解析产物与共享图片字节，并在所有校验通过后为本次消费签发独立租约句柄
     if let Some(cached) = get_cached_file_diff(&cache_key) {
         if cached.source_anchor != before_anchor {
             evict_diff_caches_for_path(
@@ -5547,11 +5992,12 @@ pub async fn read_file_diff_with_env(
                 ),
             ));
         }
+
         let needs_post_disk_recheck = matches!(
             cached.payload,
             CachedFileDiffPayload::OversizedUntracked { .. }
         ) && request.hunk_index.is_some();
-        let response = build_response_from_cached(&cached, &snapshot, &request, handle).await?;
+        let mut response = build_response_from_cached(&cached, &snapshot, &request, handle).await?;
         if needs_post_disk_recheck {
             let (_after_paths, after_anchor) =
                 probe_and_verify_live_source_anchor(&anchor_probe_ctx).await?;
@@ -5579,32 +6025,79 @@ pub async fn read_file_diff_with_env(
                 ),
             ));
         }
+        // 所有来源与版本复核全部通过后，为本次消费方签发独立图片预览租约（P1-07 / P1-08）
+        attach_fresh_image_preview_leases(&cached, handle, &snapshot, &mut response);
         return Ok(response);
     }
 
-    // 缓存未命中：按分支构造结构化 Diff（未跟踪文件直构结构化 Diff，不拼接假补丁头二次解析）
+    // 缓存未命中：按分支构造结构化 Diff（未跟踪文件先按扩展名+魔数双重校验识别图片，再回落直构文本/二进制）
     let built_cached = if raw_basis == RawDiffBasis::Unstaged && is_snapshot_untracked {
-        let wt_owned = before_anchor.canonical_worktree_root.clone();
-        let rel_owned = validated.rel_path.clone();
-        let untracked = tokio::task::spawn_blocking(move || {
-            read_untracked_structured_diff_direct(&wt_owned, &rel_owned)
-        })
-        .await
-        .map_err(|err| {
-            AppError::internal_error(format!(
-                "Failed joining direct untracked diff build task: {err}"
-            ))
-        })??;
+        let maybe_ext_fmt = detect_image_format_by_extension_bytes(&validated.raw_bytes);
+        let maybe_image_cached = if let Some(expected_fmt) = maybe_ext_fmt {
+            let wt_owned = before_anchor.canonical_worktree_root.clone();
+            let rel_owned = validated.rel_path.clone();
+            let snapshot_cloned = snapshot.clone();
+            let request_cloned = request.clone();
+            let canonical_repo_path_cloned = canonical_repo_path.clone();
+            let display_path_cloned = display_path.clone();
+            let anchor_cloned = before_anchor.clone();
+            let target_git_path_cloned = target_git_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<CachedFileDiff>, AppError> {
+                let Some((mode, source)) = read_worktree_image_source(&wt_owned, &rel_owned)?
+                else {
+                    return Ok(None);
+                };
+                let mode_str = format!("{mode:06o}");
+                Ok(try_build_cached_image_diff(ImageDiffBuildInput {
+                    snapshot: &snapshot_cloned,
+                    request: &request_cloned,
+                    canonical_repo_path: canonical_repo_path_cloned,
+                    display_path: display_path_cloned,
+                    source_anchor: anchor_cloned,
+                    expected_format: expected_fmt,
+                    old_source: None,
+                    new_source: Some(source),
+                    old_mode: None,
+                    new_mode: Some(mode_str),
+                    old_path: None,
+                    new_path: Some(target_git_path_cloned),
+                }))
+            })
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining untracked image read/audit task: {err}"
+                ))
+            })??
+        } else {
+            None
+        };
 
-        build_cached_from_untracked(
-            &snapshot,
-            &request,
-            canonical_repo_path.clone(),
-            display_path,
-            &target_git_path,
-            before_anchor.clone(),
-            untracked,
-        )
+        if let Some(image_cached) = maybe_image_cached {
+            image_cached
+        } else {
+            let wt_owned = before_anchor.canonical_worktree_root.clone();
+            let rel_owned = validated.rel_path.clone();
+            let untracked = tokio::task::spawn_blocking(move || {
+                read_untracked_structured_diff_direct(&wt_owned, &rel_owned)
+            })
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining direct untracked diff build task: {err}"
+                ))
+            })??;
+
+            build_cached_from_untracked(
+                &snapshot,
+                &request,
+                canonical_repo_path.clone(),
+                display_path,
+                &target_git_path,
+                before_anchor.clone(),
+                untracked,
+            )
+        }
     } else if raw_basis == RawDiffBasis::Unstaged && !in_fixed_index {
         // 暂存删除且快照认定工作区不存在（非未跟踪）：校验工作区仍为缺失状态，若外部重新创建则报 StaleState
         if !matches!(
@@ -5647,16 +6140,23 @@ pub async fn read_file_diff_with_env(
             validated: &validated,
             canonical_repo_path: &canonical_repo_path,
         };
-        let raw_bytes =
-            fetch_tracked_file_diff_payload(&fetch_ctx, raw_basis, request.ignore_whitespace)
-                .await?;
 
-        // 若快照认定目标文件在工作区未修改，而实时 Unstaged diff 非空，则说明工作区在未刷新前已被外部修改
+        // P1-06 / P1-09 / P1-10：在完整拉取文本 git diff 前，先执行极轻量 `--raw -z`（不含 `-w`，保留原始路径字节、mode 与原始 blob OID）
+        let raw_entries = fetch_tracked_raw_diff_entries(&fetch_ctx, raw_basis).await?;
+        let matching_raw_entries: Vec<&TrackedRawDiffEntry> = raw_entries
+            .iter()
+            .filter(|entry| {
+                entry.new_encoded_path == canonical_repo_path
+                    || entry.old_encoded_path == canonical_repo_path
+            })
+            .collect();
+
+        // 若快照认定目标文件在工作区未修改，而实时 Unstaged `--raw` 非空，说明工作区已被外部修改
         let snapshot_worktree_unmodified = snapshot_entry
             .is_none_or(|entry| entry.worktree_status == FileChangeStatus::Unmodified);
         if raw_basis == RawDiffBasis::Unstaged
             && snapshot_worktree_unmodified
-            && !raw_bytes.is_empty()
+            && !matching_raw_entries.is_empty()
         {
             return Err(make_stale_state_error(
                 handle,
@@ -5667,36 +6167,248 @@ pub async fn read_file_diff_with_env(
             ));
         }
 
-        let parsed = parse_single_file_unified_diff(&raw_bytes, &target_git_path, false);
-        let known_binary_bytes = if parsed.kind == DiffKind::Binary {
-            probe_binary_byte_size_readonly(
-                &runner,
-                &before_anchor.canonical_worktree_root,
-                &snapshot,
-                &fixed,
-                &validated,
-                &canonical_repo_path,
-                raw_basis,
-            )
-            .await
+        // 仅当匹配单条普通文件记录（排除 TypeChange 双区段与 symlink/submodule 特殊 mode）时，启用前置图片与纯元数据分流（P1-06）
+        let single_raw_entry = if matching_raw_entries.len() == 1 {
+            let entry = matching_raw_entries[0];
+            if entry.status_code != b'T'
+                && !is_non_regular_mode_pair(entry.old_mode.as_deref(), entry.new_mode.as_deref())
+            {
+                Some(entry)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        build_cached_from_parsed(
-            &snapshot,
-            &request,
-            canonical_repo_path.clone(),
-            display_path,
-            before_anchor.clone(),
-            parsed,
-            known_binary_bytes,
-            DiffFingerprintPayload::RawDiffBytes(raw_bytes),
-        )
+        let mut pre_resolved_cached: Option<CachedFileDiff> = None;
+        let mut unfiltered_content_changed_cache: Option<bool> = None;
+
+        if let Some(raw_entry) = single_raw_entry {
+            let candidate_img_fmt = detect_image_format_by_extension_bytes(&validated.raw_bytes)
+                .or_else(|| detect_image_format_by_extension_bytes(&raw_entry.old_path_bytes));
+            if let Some(expected_fmt) = candidate_img_fmt {
+                let content_changed =
+                    check_raw_entry_content_changed_unfiltered(&fetch_ctx, raw_basis, raw_entry)
+                        .await?;
+                unfiltered_content_changed_cache = Some(content_changed);
+
+                let mode_changed = raw_entry.old_mode.is_some()
+                    && raw_entry.new_mode.is_some()
+                    && raw_entry.old_mode != raw_entry.new_mode;
+                let path_changed = matches!(raw_entry.status_code, b'R' | b'C')
+                    && raw_entry.old_path_bytes != raw_entry.new_path_bytes;
+
+                if !content_changed && mode_changed && !path_changed {
+                    let meta_path = Some(format_git_diff_path(&raw_entry.new_path_bytes));
+                    let mode_only = ParsedUnifiedDiff {
+                        kind: DiffKind::ModeOnly,
+                        old_mode: raw_entry.old_mode.clone(),
+                        new_mode: raw_entry.new_mode.clone(),
+                        old_path: meta_path.clone(),
+                        new_path: meta_path,
+                        hunks: Vec::new(),
+                        binary_notice: None,
+                    };
+                    pre_resolved_cached = Some(build_cached_from_parsed(
+                        &snapshot,
+                        &request,
+                        canonical_repo_path.clone(),
+                        display_path.clone(),
+                        before_anchor.clone(),
+                        mode_only,
+                        None,
+                        DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
+                    ));
+                } else if !content_changed && path_changed && !mode_changed {
+                    let rename_only = ParsedUnifiedDiff {
+                        kind: DiffKind::RenameOnly,
+                        old_mode: raw_entry.old_mode.clone(),
+                        new_mode: raw_entry.new_mode.clone(),
+                        old_path: Some(format_git_diff_path(&raw_entry.old_path_bytes)),
+                        new_path: Some(format_git_diff_path(&raw_entry.new_path_bytes)),
+                        hunks: Vec::new(),
+                        binary_notice: None,
+                    };
+                    pre_resolved_cached = Some(build_cached_from_parsed(
+                        &snapshot,
+                        &request,
+                        canonical_repo_path.clone(),
+                        display_path.clone(),
+                        before_anchor.clone(),
+                        rename_only,
+                        None,
+                        DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
+                    ));
+                } else if content_changed {
+                    // P1-06：确认存在内容变更的候选图片，直接在完整文本 diff 前按有界流式方式读取双侧并评估
+                    let image_ctx = TrackedImageReadCtx {
+                        runner: &runner,
+                        canonical_worktree_root: &before_anchor.canonical_worktree_root,
+                        snapshot: &snapshot,
+                        fixed: &fixed,
+                        validated: &validated,
+                        canonical_repo_path: &canonical_repo_path,
+                        snapshot_entry,
+                        raw_entry: Some(raw_entry),
+                        basis: raw_basis,
+                    };
+                    let (old_source, new_source) = read_tracked_image_sides(&image_ctx).await?;
+                    let old_path_meta = if raw_entry.status_code == b'A' {
+                        None
+                    } else {
+                        Some(format_git_diff_path(&raw_entry.old_path_bytes))
+                    };
+                    let new_path_meta = if raw_entry.status_code == b'D' {
+                        None
+                    } else {
+                        Some(format_git_diff_path(&raw_entry.new_path_bytes))
+                    };
+
+                    let snapshot_cloned = snapshot.clone();
+                    let request_cloned = request.clone();
+                    let canonical_repo_path_cloned = canonical_repo_path.clone();
+                    let display_path_cloned = display_path.clone();
+                    let anchor_cloned = before_anchor.clone();
+                    let old_mode_cloned = raw_entry.old_mode.clone();
+                    let new_mode_cloned = raw_entry.new_mode.clone();
+
+                    pre_resolved_cached = tokio::task::spawn_blocking(move || {
+                        try_build_cached_image_diff(ImageDiffBuildInput {
+                            snapshot: &snapshot_cloned,
+                            request: &request_cloned,
+                            canonical_repo_path: canonical_repo_path_cloned,
+                            display_path: display_path_cloned,
+                            source_anchor: anchor_cloned,
+                            expected_format: expected_fmt,
+                            old_source,
+                            new_source,
+                            old_mode: old_mode_cloned,
+                            new_mode: new_mode_cloned,
+                            old_path: old_path_meta,
+                            new_path: new_path_meta,
+                        })
+                    })
+                    .await
+                    .map_err(|err| {
+                        AppError::internal_error(format!(
+                            "Failed joining tracked image audit task: {err}"
+                        ))
+                    })?;
+                }
+            }
+        }
+
+        if let Some(resolved) = pre_resolved_cached {
+            resolved
+        } else {
+            let raw_bytes =
+                fetch_tracked_file_diff_payload(&fetch_ctx, raw_basis, request.ignore_whitespace)
+                    .await?;
+
+            if raw_basis == RawDiffBasis::Unstaged
+                && snapshot_worktree_unmodified
+                && !raw_bytes.is_empty()
+            {
+                return Err(make_stale_state_error(
+                    handle,
+                    format!(
+                        "Tracked file '{}' was modified externally in worktree after snapshot was captured",
+                        request.repo_path
+                    ),
+                ));
+            }
+
+            let mut parsed = parse_single_file_unified_diff(&raw_bytes, &target_git_path, false);
+
+            // P1-09：忽略空白仅作用于显示层；先核对原始 blob OID 与未过滤内容是否真正一致，
+            // 若真实内容存在差异（如混合 Mode/Rename + 缩进空白改动），严禁误归类为 ModeOnly / RenameOnly
+            if request.ignore_whitespace
+                && matches!(parsed.kind, DiffKind::ModeOnly | DiffKind::RenameOnly)
+            {
+                let content_actually_changed = match unfiltered_content_changed_cache {
+                    Some(v) => v,
+                    None => match single_raw_entry {
+                        Some(raw_entry) => {
+                            check_raw_entry_content_changed_unfiltered(
+                                &fetch_ctx, raw_basis, raw_entry,
+                            )
+                            .await?
+                        }
+                        None => {
+                            check_tracked_numstat_changed_unfiltered(&fetch_ctx, raw_basis).await?
+                        }
+                    },
+                };
+                if content_actually_changed {
+                    parsed.kind = DiffKind::Text;
+                }
+            }
+
+            // 纯重命名在 Git 输出中不含 mode 行，尽量从 Index 补齐一致的 old_mode / new_mode 元数据
+            if parsed.kind == DiffKind::RenameOnly
+                && parsed.old_mode.is_none()
+                && parsed.new_mode.is_none()
+            {
+                if let Some(entry) = fixed
+                    .entries
+                    .iter()
+                    .find(|item| item.stage == 0 && item.repo_path == canonical_repo_path)
+                {
+                    let mode_str = format!("{:06o}", entry.mode);
+                    parsed.old_mode = Some(mode_str.clone());
+                    parsed.new_mode = Some(mode_str);
+                }
+            }
+
+            // 改名同时改模式但内容未变的二进制文件：嗅探 blob 确认是否为 Binary，避免误归为 Text
+            if parsed.kind == DiffKind::Text
+                && parsed.hunks.is_empty()
+                && parsed.old_path != parsed.new_path
+                && parsed.old_mode.is_some()
+                && parsed.new_mode.is_some()
+                && parsed.old_mode != parsed.new_mode
+                && is_index_entry_binary(
+                    &runner,
+                    &before_anchor.canonical_worktree_root,
+                    &fixed,
+                    &canonical_repo_path,
+                )
+                .await
+            {
+                parsed.kind = DiffKind::Binary;
+            }
+
+            let known_binary_bytes = if parsed.kind == DiffKind::Binary {
+                probe_binary_byte_size_readonly(
+                    &runner,
+                    &before_anchor.canonical_worktree_root,
+                    &snapshot,
+                    &fixed,
+                    &validated,
+                    &canonical_repo_path,
+                    raw_basis,
+                )
+                .await
+            } else {
+                None
+            };
+
+            build_cached_from_parsed(
+                &snapshot,
+                &request,
+                canonical_repo_path.clone(),
+                display_path,
+                before_anchor.clone(),
+                parsed,
+                known_binary_bytes,
+                DiffFingerprintPayload::RawDiffBytes(raw_bytes),
+            )
+        }
     };
 
     let cached_arc = Arc::new(built_cached);
-    let response = build_response_from_cached(&cached_arc, &snapshot, &request, handle).await?;
+    let mut response = build_response_from_cached(&cached_arc, &snapshot, &request, handle).await?;
 
     // P1-05 读后二次实时来源一致性校验 + 内存版本号复核，严禁跨状态拼接或返回过期差异
     let (_after_paths, after_anchor) =
@@ -5726,9 +6438,10 @@ pub async fn read_file_diff_with_env(
         ));
     }
 
-    // 读前读后来源均一致后，绑定会话锚点并写入有界缓存供后续分片复用
+    // 读前读后来源与版本均复核通过后，再绑定会话锚点、写入缓存并签发图片预览租约句柄（P1-07 / P1-08）
     bind_source_anchor(anchor_key, before_anchor);
-    insert_cached_file_diff(cache_key, cached_arc);
+    insert_cached_file_diff(cache_key, Arc::clone(&cached_arc));
+    attach_fresh_image_preview_leases(&cached_arc, handle, &snapshot, &mut response);
 
     Ok(response)
 }
@@ -5741,6 +6454,347 @@ struct TrackedDiffFetchCtx<'a> {
     snapshot: &'a RepoSnapshot,
     validated: &'a ValidatedRepoPath,
     canonical_repo_path: &'a str,
+}
+
+/// `git diff --raw -z` 解析出的单条原始字节元数据记录（不含正文，完整保留非 UTF-8 路径字节与原始 OID）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedRawDiffEntry {
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    old_oid: Option<String>,
+    new_oid: Option<String>,
+    status_code: u8,
+    status_score: Option<u8>,
+    old_path_bytes: Vec<u8>,
+    new_path_bytes: Vec<u8>,
+    old_encoded_path: String,
+    new_encoded_path: String,
+}
+
+impl TrackedRawDiffEntry {
+    fn fingerprint_seed(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(b"raw-meta-v1\0");
+        out.push(self.status_code);
+        out.push(0);
+        if let Some(m) = self.old_mode.as_deref() {
+            out.extend_from_slice(m.as_bytes());
+        }
+        out.push(0);
+        if let Some(m) = self.new_mode.as_deref() {
+            out.extend_from_slice(m.as_bytes());
+        }
+        out.push(0);
+        if let Some(o) = self.old_oid.as_deref() {
+            out.extend_from_slice(o.as_bytes());
+        }
+        out.push(0);
+        if let Some(o) = self.new_oid.as_deref() {
+            out.extend_from_slice(o.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&self.old_path_bytes);
+        out.push(0);
+        out.extend_from_slice(&self.new_path_bytes);
+        out
+    }
+}
+
+fn is_all_zero_oid(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b == b'0')
+}
+
+fn normalize_raw_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'0') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn normalize_raw_oid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_all_zero_oid(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// 构造已跟踪单文件查询所需的原始 pathspec 列表与是否开启 `-C` 复制检测
+fn collect_tracked_path_specs(
+    ctx: &TrackedDiffFetchCtx<'_>,
+    basis: RawDiffBasis,
+) -> (Vec<OsString>, bool) {
+    let mut path_specs = Vec::with_capacity(2);
+    let mut detect_copies = false;
+    if basis == RawDiffBasis::Staged {
+        if let Some(entry) = ctx
+            .snapshot
+            .files
+            .iter()
+            .find(|item| item.repo_path == ctx.canonical_repo_path)
+        {
+            if matches!(
+                entry.index_status,
+                FileChangeStatus::Renamed | FileChangeStatus::Copied
+            ) {
+                detect_copies = entry.index_status == FileChangeStatus::Copied;
+                if let Some(old_path_encoded) = entry.old_path.as_deref() {
+                    if let Ok(validated_old) = validate_and_resolve_repo_path(
+                        ctx.canonical_worktree_root,
+                        old_path_encoded,
+                    ) {
+                        path_specs.push(validated_old.os_path_spec);
+                    }
+                }
+            }
+        }
+    }
+    path_specs.push(ctx.validated.os_path_spec.clone());
+    (path_specs, detect_copies)
+}
+
+/// 解析 `git diff --raw -z` 输出为无损原始字节记录列表
+fn parse_git_diff_raw_z(stdout: &[u8]) -> Vec<TrackedRawDiffEntry> {
+    let parts: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    let mut entries = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < parts.len() {
+        let meta_bytes = parts[idx];
+        idx += 1;
+        if meta_bytes.is_empty() || !meta_bytes.starts_with(b":") {
+            continue;
+        }
+        let Ok(meta_str) = std::str::from_utf8(&meta_bytes[1..]) else {
+            continue;
+        };
+        let mut fields = meta_str.split_ascii_whitespace();
+        let (
+            Some(old_mode_raw),
+            Some(new_mode_raw),
+            Some(old_oid_raw),
+            Some(new_oid_raw),
+            Some(status_raw),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+        let Some(&status_code) = status_raw.as_bytes().first() else {
+            continue;
+        };
+        let status_score = status_raw
+            .get(1..)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u8>().ok());
+
+        let (old_path_bytes, new_path_bytes) = if matches!(status_code, b'R' | b'C') {
+            if idx + 1 >= parts.len() {
+                break;
+            }
+            let old_p = parts[idx].to_vec();
+            let new_p = parts[idx + 1].to_vec();
+            idx += 2;
+            (old_p, new_p)
+        } else {
+            if idx >= parts.len() {
+                break;
+            }
+            let p = parts[idx].to_vec();
+            idx += 1;
+            (p.clone(), p)
+        };
+
+        let old_encoded_path = encode_repo_path_bytes(&old_path_bytes);
+        let new_encoded_path = encode_repo_path_bytes(&new_path_bytes);
+        entries.push(TrackedRawDiffEntry {
+            old_mode: normalize_raw_mode(old_mode_raw),
+            new_mode: normalize_raw_mode(new_mode_raw),
+            old_oid: normalize_raw_oid(old_oid_raw),
+            new_oid: normalize_raw_oid(new_oid_raw),
+            status_code,
+            status_score,
+            old_path_bytes,
+            new_path_bytes,
+            old_encoded_path,
+            new_encoded_path,
+        });
+    }
+
+    entries
+}
+
+/// 纯只读执行极轻量 `git diff --raw -z`（无正文差异、不传 `-w`），用于前置图片/纯元数据识别与非 UTF-8 路径保真
+async fn fetch_tracked_raw_diff_entries(
+    ctx: &TrackedDiffFetchCtx<'_>,
+    basis: RawDiffBasis,
+) -> Result<Vec<TrackedRawDiffEntry>, AppError> {
+    let detected_filters = discover_attributes_filters(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        basis,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        None,
+    )
+    .await?;
+    let (path_specs, detect_copies) = collect_tracked_path_specs(ctx, basis);
+    let empty_tree_oid = select_empty_tree_oid(&ctx.paths.git_dir, &ctx.paths.common_dir);
+
+    let mut args = vec![OsString::from("diff")];
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from("--cached"));
+    }
+    args.push(OsString::from("--raw"));
+    args.push(OsString::from("-z"));
+    args.push(OsString::from("--no-abbrev"));
+    args.push(OsString::from("--no-color"));
+    args.push(OsString::from("--no-ext-diff"));
+    args.push(OsString::from("--no-textconv"));
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from(if detect_copies { "-C" } else { "-M" }));
+        if ctx.snapshot.head_kind == HeadKind::Unborn {
+            args.push(OsString::from(empty_tree_oid));
+        }
+    }
+    if !path_specs.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(path_specs);
+    }
+
+    let recovered = run_readonly_git_with_filter_recovery(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        &args,
+        &detected_filters,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        basis,
+        None,
+        READONLY_GIT_TIMEOUT,
+        "git diff --raw",
+    )
+    .await?;
+
+    Ok(parse_git_diff_raw_z(&recovered.output.stdout))
+}
+
+/// 通过极轻量无 `-w` 的 `git diff --numstat -z` 判定已跟踪目标的真实内容是否发生变化（绝不受忽略空白影响）
+async fn check_tracked_numstat_changed_unfiltered(
+    ctx: &TrackedDiffFetchCtx<'_>,
+    basis: RawDiffBasis,
+) -> Result<bool, AppError> {
+    let detected_filters = discover_attributes_filters(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        basis,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        None,
+    )
+    .await?;
+    let (path_specs, detect_copies) = collect_tracked_path_specs(ctx, basis);
+    let empty_tree_oid = select_empty_tree_oid(&ctx.paths.git_dir, &ctx.paths.common_dir);
+
+    let mut args = vec![OsString::from("diff")];
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from("--cached"));
+    }
+    args.push(OsString::from("--numstat"));
+    args.push(OsString::from("-z"));
+    args.push(OsString::from("--no-color"));
+    args.push(OsString::from("--no-ext-diff"));
+    args.push(OsString::from("--no-textconv"));
+    if basis == RawDiffBasis::Staged {
+        args.push(OsString::from(if detect_copies { "-C" } else { "-M" }));
+        if ctx.snapshot.head_kind == HeadKind::Unborn {
+            args.push(OsString::from(empty_tree_oid));
+        }
+    }
+    if !path_specs.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(path_specs);
+    }
+
+    let recovered = run_readonly_git_with_filter_recovery(
+        ctx.runner,
+        ctx.paths,
+        ctx.canonical_worktree_root,
+        &args,
+        &detected_filters,
+        Some(ctx.validated.os_path_spec.as_os_str()),
+        basis,
+        None,
+        READONLY_GIT_TIMEOUT,
+        "git diff --numstat",
+    )
+    .await?;
+
+    let parts: Vec<&[u8]> = recovered.output.stdout.split(|&b| b == 0).collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let rec = parts[idx];
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let mut tabs = rec.splitn(3, |&b| b == b'\t');
+        let (Some(adds), Some(dels), Some(path_part)) = (tabs.next(), tabs.next(), tabs.next())
+        else {
+            continue;
+        };
+        let entry_encoded = if path_part.is_empty() {
+            // 重命名/复制格式：`adds\tdels\t\0old\0new\0`
+            if idx + 1 >= parts.len() {
+                break;
+            }
+            let new_p = parts[idx + 1];
+            idx += 2;
+            encode_repo_path_bytes(new_p)
+        } else {
+            encode_repo_path_bytes(path_part)
+        };
+        if entry_encoded != ctx.canonical_repo_path {
+            continue;
+        }
+        // 二进制 `-\t-` 或任一增删行数非 0 均说明真实内容存在差异
+        if adds == b"-" || dels == b"-" || adds != b"0" || dels != b"0" {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// 基于 `--raw -z` 原始 OID（必要时辅以无 `-w` `--numstat`）精准判定文件真实内容是否变化（P1-09）
+async fn check_raw_entry_content_changed_unfiltered(
+    ctx: &TrackedDiffFetchCtx<'_>,
+    basis: RawDiffBasis,
+    raw_entry: &TrackedRawDiffEntry,
+) -> Result<bool, AppError> {
+    if matches!(raw_entry.status_code, b'A' | b'D') {
+        return Ok(true);
+    }
+    if let (Some(old_oid), Some(new_oid)) =
+        (raw_entry.old_oid.as_deref(), raw_entry.new_oid.as_deref())
+    {
+        return Ok(!old_oid.eq_ignore_ascii_case(new_oid));
+    }
+    if matches!(raw_entry.status_code, b'R' | b'C')
+        && raw_entry.status_score.is_some_and(|s| s < 100)
+    {
+        return Ok(true);
+    }
+    // Unstaged 工作区条目 `new_oid` 为全零时，通过无 `-w` 的 `--numstat -z` 精准校验内容是否实际一致
+    check_tracked_numstat_changed_unfiltered(ctx, basis).await
 }
 
 /// 未跟踪工作区文件的直接结构化读取结果（严禁先拼接未转义假补丁再二次解析）
@@ -5797,6 +6851,8 @@ struct ParsedUnifiedDiff {
 struct RawParsedSection {
     old_mode: Option<String>,
     new_mode: Option<String>,
+    old_oid: Option<String>,
+    new_oid: Option<String>,
     old_path: Option<String>,
     new_path: Option<String>,
     diff_header_matches_target: bool,
@@ -5914,75 +6970,38 @@ fn build_structured_diff_args(
     args
 }
 
-/// 纯只读直接读取未跟踪工作区普通文件（支持 <=16 MiB 内存直构、16~64 MiB 流式分片建索引、>64 MiB 有界摘要及任意体积二进制摘要）
+/// 纯只读直接读取未跟踪工作区普通文件（支持 <=16 MiB 内存直构、16~64 MiB 流式分片建索引、>64 MiB 有界摘要及任意体积二进制摘要；P1-01 打开后与读后身份复核）
 fn read_untracked_structured_diff_direct(
     canonical_worktree_root: &Path,
     rel_path: &Path,
 ) -> Result<UntrackedDirectOutcome, AppError> {
-    ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path)?;
-    let full_path = canonical_worktree_root.join(rel_path);
-
-    let meta = match fs::symlink_metadata(&full_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(UntrackedDirectOutcome::Missing);
-        }
-        Err(err) => {
-            return Err(AppError::io_error(format!(
-                "Failed to inspect untracked worktree file {}: {err}",
-                full_path.display()
-            )));
-        }
+    let Some(mut opened) =
+        open_regular_worktree_file_safely(canonical_worktree_root, rel_path, true)?
+    else {
+        return Ok(UntrackedDirectOutcome::Missing);
     };
 
-    if meta.file_type().is_symlink() {
-        return Err(AppError::invalid_input(format!(
-            "Refusing to follow symbolic link for untracked file diff: {}",
-            rel_path.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(AppError::invalid_input(format!(
-            "Target path for untracked file diff is not a regular file: {}",
-            rel_path.display()
-        )));
-    }
+    let mode = opened.mode;
+    let file_len = opened.opened_meta.len();
+    let canonical_file = opened.canonical_path.clone();
 
-    let canonical_file = fs::canonicalize(&full_path).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to canonicalize untracked file {}: {err}",
-            full_path.display()
-        ))
-    })?;
-    if !canonical_file.starts_with(canonical_worktree_root) {
-        return Err(AppError::invalid_input(
-            "Target file escapes repository worktree root",
-        ));
-    }
-
-    let mode = if platform::is_executable_file(&canonical_file) {
-        0o100755
-    } else {
-        0o100644
-    };
-    let file_len = meta.len();
-
-    // 超出 64 MiB：有界嗅探并产出二进制或超大文本摘要，不再无界分配内存或硬拒绝文本文件
+    // 超出 64 MiB：有界嗅探已打开句柄并产出二进制或超大文本摘要，不再二次按路径打开
     if file_len > MAX_OVERSIZED_UNTRACKED_INDEX_BYTES {
-        let mut file = fs::File::open(&canonical_file).map_err(|err| {
-            AppError::io_error(format!(
-                "Failed to open oversized untracked file {}: {err}",
-                canonical_file.display()
-            ))
-        })?;
         let mut head = [0u8; BINARY_SNIFF_LEN];
-        let n = read_up_to(&mut file, &mut head).map_err(|err| {
+        let n = read_up_to(&mut opened.file, &mut head).map_err(|err| {
             AppError::io_error(format!(
                 "Failed to sniff oversized untracked file {}: {err}",
                 canonical_file.display()
             ))
         })?;
         let bounded_digest = hash_regular_file_bounded(&canonical_file, file_len).ok();
+        verify_opened_worktree_file_identity(
+            &opened.file,
+            canonical_worktree_root,
+            rel_path,
+            &canonical_file,
+            &opened.opened_meta,
+        )?;
         let mut hasher = Sha256::new();
         hasher.update(b"giant-untracked-v1\0");
         hasher.update(&file_len.to_be_bytes());
@@ -6005,33 +7024,44 @@ fn read_untracked_structured_diff_direct(
         });
     }
 
-    // 16 MiB ~ 64 MiB：流式恒定内存建索引，支持按片 O(1) 磁盘寻址（同时检测全量是否含 NUL）
+    // 16 MiB ~ 64 MiB：流式恒定内存建索引，支持按片 O(1) 磁盘寻址，并在索引后复核句柄未漂移
     if file_len > MAX_READONLY_DIFF_FILE_BYTES {
-        return index_oversized_untracked_file(&canonical_file, mode, file_len);
+        let outcome = index_oversized_untracked_file(&canonical_file, mode, file_len)?;
+        verify_opened_worktree_file_identity(
+            &opened.file,
+            canonical_worktree_root,
+            rel_path,
+            &canonical_file,
+            &opened.opened_meta,
+        )?;
+        return Ok(outcome);
     }
 
-    let file = fs::File::open(&canonical_file).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to open untracked worktree file {}: {err}",
-            canonical_file.display()
-        ))
-    })?;
     let mut bytes = Vec::with_capacity(file_len.min(64 * 1024) as usize);
-    let mut limited = file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
+    let mut limited = opened.file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
     limited.read_to_end(&mut bytes).map_err(|err| {
         AppError::io_error(format!(
             "Failed to read untracked worktree file {}: {err}",
             canonical_file.display()
         ))
     })?;
+    let file_after = limited.into_inner();
     if (bytes.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES {
-        // 文件在读取瞬间膨胀超过 16 MiB：转交有界流式索引处理（若继续变化则由读后 P1-05 锚点拦截）
+        // 文件在读取瞬间膨胀超过 16 MiB：转交有界流式索引处理（若继续变化则由读后身份与锚点拦截）
         return index_oversized_untracked_file(
             &canonical_file,
             mode,
             MAX_OVERSIZED_UNTRACKED_INDEX_BYTES,
         );
     }
+
+    verify_opened_worktree_file_identity(
+        &file_after,
+        canonical_worktree_root,
+        rel_path,
+        &canonical_file,
+        &opened.opened_meta,
+    )?;
 
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
@@ -6799,6 +7829,8 @@ fn merge_typechange_sections(
     RawParsedSection {
         old_mode: del_sec.old_mode.or(new_sec.old_mode),
         new_mode: new_sec.new_mode.or(del_sec.new_mode),
+        old_oid: del_sec.old_oid.or(new_sec.old_oid),
+        new_oid: new_sec.new_oid.or(del_sec.new_oid),
         old_path: del_sec.old_path.or_else(|| Some(target_path.to_string())),
         new_path: new_sec.new_path.or_else(|| Some(target_path.to_string())),
         diff_header_matches_target: true,
@@ -6890,17 +7922,26 @@ fn parse_single_file_unified_diff(
         }
     }
 
+    let mode_changed = chosen.old_mode.is_some()
+        && chosen.new_mode.is_some()
+        && chosen.old_mode != chosen.new_mode;
+    let path_changed = chosen.is_rename
+        && chosen.old_path.is_some()
+        && chosen.new_path.is_some()
+        && chosen.old_path != chosen.new_path;
+    let blob_oids_differ = match (chosen.old_oid.as_deref(), chosen.new_oid.as_deref()) {
+        (Some(old_oid), Some(new_oid)) => !old_oid.eq_ignore_ascii_case(new_oid),
+        _ => false,
+    };
+
     let kind = if chosen.is_binary {
         chosen.hunks.clear();
         DiffKind::Binary
-    } else if !chosen.hunks.is_empty() {
+    } else if !chosen.hunks.is_empty() || blob_oids_differ {
         DiffKind::Text
-    } else if chosen.is_rename {
+    } else if path_changed && !mode_changed {
         DiffKind::RenameOnly
-    } else if chosen.old_mode.is_some()
-        && chosen.new_mode.is_some()
-        && chosen.old_mode != chosen.new_mode
-    {
+    } else if mode_changed && !path_changed {
         DiffKind::ModeOnly
     } else {
         DiffKind::Text
@@ -6927,6 +7968,8 @@ fn parse_diff_section_raw(
     let mut section = RawParsedSection {
         old_mode: None,
         new_mode: None,
+        old_oid: None,
+        new_oid: None,
         old_path: None,
         new_path: None,
         diff_header_matches_target: false,
@@ -6983,7 +8026,12 @@ fn parse_diff_section_raw(
                 section.saw_deleted_file_mode = true;
             } else if let Some(rest) = line.strip_prefix("index ") {
                 let mut parts = rest.split_ascii_whitespace();
-                let _oids = parts.next();
+                if let Some(oids_tok) = parts.next() {
+                    if let Some((left_oid, right_oid)) = oids_tok.split_once("..") {
+                        section.old_oid = normalize_raw_oid(left_oid);
+                        section.new_oid = normalize_raw_oid(right_oid);
+                    }
+                }
                 if let Some(mode_tok) = parts.next() {
                     if !section.saw_new_file_mode
                         && !section.saw_deleted_file_mode
@@ -7391,13 +8439,19 @@ fn slice_hunk_into_chunks(
     }
 }
 
-/// 来源指纹输入载荷（区分已跟踪原始 diff 字节与未跟踪文件直接内容哈希）
+/// 来源指纹输入载荷（区分已跟踪原始 diff 字节、未跟踪文件直接内容哈希与双侧图片元数据）
 enum DiffFingerprintPayload {
     RawDiffBytes(Vec<u8>),
     UntrackedContentHash {
         mode: u32,
         byte_len: u64,
         sha256_hex: String,
+    },
+    ImagePair {
+        old_fingerprint: Option<String>,
+        old_byte_size: u64,
+        new_fingerprint: Option<String>,
+        new_byte_size: u64,
     },
 }
 
@@ -7477,6 +8531,32 @@ fn compute_diff_source_fingerprint(
             hasher.update(&byte_len.to_be_bytes());
             hasher.update(&(sha256_hex.len() as u64).to_be_bytes());
             hasher.update(sha256_hex.as_bytes());
+        }
+        DiffFingerprintPayload::ImagePair {
+            old_fingerprint,
+            old_byte_size,
+            new_fingerprint,
+            new_byte_size,
+        } => {
+            hasher.update(b"image\0");
+            match old_fingerprint {
+                Some(fp) => {
+                    hasher.update(b"1");
+                    hasher.update(&(fp.len() as u64).to_be_bytes());
+                    hasher.update(fp.as_bytes());
+                }
+                None => hasher.update(b"0"),
+            }
+            hasher.update(&old_byte_size.to_be_bytes());
+            match new_fingerprint {
+                Some(fp) => {
+                    hasher.update(b"1");
+                    hasher.update(&(fp.len() as u64).to_be_bytes());
+                    hasher.update(fp.as_bytes());
+                }
+                None => hasher.update(b"0"),
+            }
+            hasher.update(&new_byte_size.to_be_bytes());
         }
     }
 
@@ -7854,6 +8934,52 @@ async fn build_response_from_cached(
                 image_diff: None,
             })
         }
+        CachedFileDiffPayload::Image {
+            old_side,
+            new_side,
+            diagnostic_text,
+        } => {
+            if request.hunk_index.is_some() {
+                return Err(AppError::invalid_input(format!(
+                    "Image diff for '{}' has no text hunks to slice",
+                    request.repo_path
+                )));
+            }
+            let image_diff = ImageDiffMetadata {
+                old_side: old_side.as_ref().map(|side| side.metadata.clone()),
+                new_side: new_side.as_ref().map(|side| side.metadata.clone()),
+            };
+            Ok(DiffResponse {
+                repo_id: snapshot.repo_id.clone(),
+                repo_path: cached.canonical_repo_path.clone(),
+                display_path: cached.display_path.clone(),
+                basis: request.basis,
+                kind: DiffKind::Image,
+                state_version: snapshot.state_version,
+                index_version: snapshot.index_version,
+                request_id: request.request_id.clone(),
+                ignore_whitespace: request.ignore_whitespace,
+                source_fingerprint: cached.source_fingerprint.clone(),
+                total_lines: 0,
+                total_bytes: cached.total_bytes,
+                max_line_chars: 0,
+                summary_only: cached.summary_only,
+                truncated_reasons: cached.truncated_reasons.clone(),
+                old_mode: cached.old_mode.clone(),
+                new_mode: cached.new_mode.clone(),
+                old_path: cached.old_path.clone(),
+                new_path: cached.new_path.clone(),
+                hunk_count: 0,
+                chunk_index: 0,
+                total_chunks: 1,
+                offset_lines: 0,
+                offset_bytes: 0,
+                lines: Vec::new(),
+                chunks: Vec::new(),
+                content_text: diagnostic_text.clone(),
+                image_diff: Some(image_diff),
+            })
+        }
         CachedFileDiffPayload::GiantTextSummary { summary_text } => {
             if let Some(hi) = request.hunk_index {
                 return Err(AppError::invalid_input(format!(
@@ -8114,6 +9240,3525 @@ async fn build_response_from_cached(
                 image_diff: None,
             })
         }
+    }
+}
+
+// ============================================================================
+// 10E.4：六种图片纯 Rust 识别与尺寸解析、SVG 安全审计、双侧读取与有界预览句柄表
+// ============================================================================
+
+/// 支持可视化预览与元数据解析的六种图片格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Svg,
+    Webp,
+    Gif,
+    Ico,
+}
+
+impl ImageFormat {
+    /// 返回冻结契约中的小写图片格式名称
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Svg => "svg",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+            Self::Ico => "ico",
+        }
+    }
+
+    /// 返回对应的安全预览 MIME 类型
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Svg => "image/svg+xml",
+            Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+            Self::Ico => "image/x-icon",
+        }
+    }
+}
+
+/// 共享不可变图片预览数据块（多个独立租约句柄通过 `Arc` 零拷贝共享字节，互不影响释放生命周期）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImagePreviewBlob {
+    repo_id: String,
+    state_version: u64,
+    index_version: u64,
+    fingerprint: String,
+    format: String,
+    mime_type: String,
+    width: u32,
+    height: u32,
+    byte_size: u64,
+    bytes: Vec<u8>,
+}
+
+/// 通过安全 `preview_handle` 解析得到的有界图片预览数据载荷
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePreviewPayload {
+    pub repo_id: String,
+    pub state_version: u64,
+    pub index_version: u64,
+    pub fingerprint: String,
+    pub format: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl ImagePreviewPayload {
+    fn from_blob(blob: &ImagePreviewBlob) -> Self {
+        Self {
+            repo_id: blob.repo_id.clone(),
+            state_version: blob.state_version,
+            index_version: blob.index_version,
+            fingerprint: blob.fingerprint.clone(),
+            format: blob.format.clone(),
+            mime_type: blob.mime_type.clone(),
+            width: blob.width,
+            height: blob.height,
+            byte_size: blob.byte_size,
+            bytes: blob.bytes.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImagePreviewBlobKey {
+    repo_id: String,
+    state_version: u64,
+    index_version: u64,
+    fingerprint: String,
+}
+
+struct ImagePreviewBlobSlot {
+    blob: Arc<ImagePreviewBlob>,
+    ref_count: usize,
+    last_access_seq: u64,
+}
+
+struct ImagePreviewLease {
+    blob_key: ImagePreviewBlobKey,
+    repo_id: String,
+    state_version: u64,
+    index_version: u64,
+    blob: Arc<ImagePreviewBlob>,
+    live_snapshot_rx: watch::Receiver<RepoSnapshot>,
+    access_seq: u64,
+}
+
+/// 进程级有界图片预览租约与共享数据缓存表（P1-07 / P1-08）：
+/// - `blobs` 按去重内容共享图片字节并严守 32 MiB / 64 对象上限；
+/// - `leases` 为每次消费签发独立句柄，单个消费方释放仅递减引用计数，绝不影响其他消费方；
+/// - 每条租约绑定仓库实时 `watch::Receiver<RepoSnapshot>`，版本升级或关仓后旧句柄立即失效。
+#[derive(Default)]
+struct ImagePreviewStore {
+    blobs: HashMap<ImagePreviewBlobKey, ImagePreviewBlobSlot>,
+    leases: HashMap<String, ImagePreviewLease>,
+    total_bytes: usize,
+}
+
+impl ImagePreviewStore {
+    fn decrement_blob_ref(&mut self, key: &ImagePreviewBlobKey) {
+        let remove_blob = if let Some(slot) = self.blobs.get_mut(key) {
+            slot.ref_count = slot.ref_count.saturating_sub(1);
+            slot.ref_count == 0
+        } else {
+            false
+        };
+        if remove_blob {
+            if let Some(removed) = self.blobs.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.blob.bytes.len());
+            }
+        }
+    }
+
+    fn remove_lease(&mut self, handle: &str) -> bool {
+        if let Some(lease) = self.leases.remove(handle) {
+            self.decrement_blob_ref(&lease.blob_key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_repo_leases_matching<F>(&mut self, repo_id: &str, mut should_remove: F) -> usize
+    where
+        F: FnMut(&ImagePreviewLease) -> bool,
+    {
+        let victim_handles: Vec<String> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| lease.repo_id == repo_id && should_remove(lease))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = victim_handles.len();
+        for handle in victim_handles {
+            let _ = self.remove_lease(&handle);
+        }
+        count
+    }
+
+    fn evict_oldest_blob(&mut self) -> bool {
+        let Some(oldest_blob_key) = self
+            .blobs
+            .iter()
+            .min_by_key(|(_, slot)| slot.last_access_seq)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        let attached_leases: Vec<String> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| lease.blob_key == oldest_blob_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for handle in attached_leases {
+            let _ = self.leases.remove(&handle);
+        }
+        if let Some(removed) = self.blobs.remove(&oldest_blob_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.blob.bytes.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_oldest_lease(&mut self) -> bool {
+        let Some(oldest_handle) = self
+            .leases
+            .iter()
+            .min_by_key(|(_, lease)| lease.access_seq)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        self.remove_lease(&oldest_handle)
+    }
+}
+
+static NEXT_IMAGE_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+static IMAGE_PREVIEW_STORE: OnceLock<StdMutex<ImagePreviewStore>> = OnceLock::new();
+
+fn sanitize_preview_handle_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "repo".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn image_preview_store() -> &'static StdMutex<ImagePreviewStore> {
+    IMAGE_PREVIEW_STORE.get_or_init(|| StdMutex::new(ImagePreviewStore::default()))
+}
+
+/// 为已通过全部来源与版本复核的单侧图片签发独立租约句柄（共享底层 `Arc<ImagePreviewBlob>` 并绑定实时仓库生命周期）
+fn issue_image_preview_lease(
+    side_label: &str,
+    blob: Arc<ImagePreviewBlob>,
+    live_snapshot_rx: watch::Receiver<RepoSnapshot>,
+) -> Option<String> {
+    let payload_len = blob.bytes.len();
+    let exceeds_single = (payload_len as u64) > MAX_IMAGE_PREVIEW_BYTES;
+    let exceeds_cache = payload_len > MAX_IMAGE_PREVIEW_CACHE_BYTES;
+    if exceeds_single || exceeds_cache {
+        return None;
+    }
+
+    let blob_key = ImagePreviewBlobKey {
+        repo_id: blob.repo_id.clone(),
+        state_version: blob.state_version,
+        index_version: blob.index_version,
+        fingerprint: blob.fingerprint.clone(),
+    };
+
+    let store_lock = image_preview_store();
+    let mut store = lock_std_mutex(store_lock);
+
+    // 清理同仓库旧状态/旧 Index 版本的租约，确保历史版本及时失效释放
+    let target_state = blob.state_version;
+    let target_index = blob.index_version;
+    let _ = store.remove_repo_leases_matching(&blob.repo_id, |lease| {
+        lease.state_version < target_state || lease.index_version < target_index
+    });
+
+    let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    if let Some(existing_slot) = store.blobs.get_mut(&blob_key) {
+        existing_slot.ref_count = existing_slot.ref_count.saturating_add(1);
+        existing_slot.last_access_seq = access_seq;
+    } else {
+        while store.blobs.len() >= MAX_IMAGE_PREVIEW_ENTRIES
+            || store.total_bytes.saturating_add(payload_len) > MAX_IMAGE_PREVIEW_CACHE_BYTES
+        {
+            if !store.evict_oldest_blob() {
+                break;
+            }
+        }
+        store.total_bytes = store.total_bytes.saturating_add(payload_len);
+        store.blobs.insert(
+            blob_key.clone(),
+            ImagePreviewBlobSlot {
+                blob: Arc::clone(&blob),
+                ref_count: 1,
+                last_access_seq: access_seq,
+            },
+        );
+    }
+
+    while store.leases.len() >= MAX_IMAGE_PREVIEW_LEASES {
+        if !store.evict_oldest_lease() {
+            break;
+        }
+    }
+
+    let handle_seq = NEXT_IMAGE_PREVIEW_SEQ.fetch_add(1, Ordering::SeqCst);
+    let handle = format!(
+        "preview://{}/v{}-{}/{}/{}",
+        sanitize_preview_handle_segment(&blob.repo_id),
+        blob.state_version,
+        blob.index_version,
+        side_label,
+        handle_seq,
+    );
+
+    store.leases.insert(
+        handle.clone(),
+        ImagePreviewLease {
+            blob_key,
+            repo_id: blob.repo_id.clone(),
+            state_version: blob.state_version,
+            index_version: blob.index_version,
+            blob,
+            live_snapshot_rx,
+            access_seq,
+        },
+    );
+    Some(handle)
+}
+
+/// 在读前/读后来源与版本复核全部通过后，为图片 Diff 响应签发本次消费专属的独立预览租约句柄（P1-07 / P1-08）
+fn attach_fresh_image_preview_leases(
+    cached: &CachedFileDiff,
+    handle: &RepoHandle,
+    snapshot: &RepoSnapshot,
+    response: &mut DiffResponse,
+) {
+    let CachedFileDiffPayload::Image {
+        old_side, new_side, ..
+    } = &cached.payload
+    else {
+        return;
+    };
+    let Some(img_meta) = response.image_diff.as_mut() else {
+        return;
+    };
+
+    if let (Some(cached_old), Some(resp_old)) = (old_side.as_ref(), img_meta.old_side.as_mut()) {
+        if let Some(blob) = cached_old.preview_blob.as_ref() {
+            let rx = handle.subscribe();
+            let live_ver = rx.borrow();
+            let version_ok = live_ver.state_version == snapshot.state_version
+                && live_ver.index_version == snapshot.index_version;
+            drop(live_ver);
+            if version_ok {
+                resp_old.preview_handle = issue_image_preview_lease("old", Arc::clone(blob), rx);
+            }
+        }
+    }
+
+    if let (Some(cached_new), Some(resp_new)) = (new_side.as_ref(), img_meta.new_side.as_mut()) {
+        if let Some(blob) = cached_new.preview_blob.as_ref() {
+            let rx = handle.subscribe();
+            let live_ver = rx.borrow();
+            let version_ok = live_ver.state_version == snapshot.state_version
+                && live_ver.index_version == snapshot.index_version;
+            drop(live_ver);
+            if version_ok {
+                resp_new.preview_handle = issue_image_preview_lease("new", Arc::clone(blob), rx);
+            }
+        }
+    }
+}
+
+/// 按仓库实时会话、当前版本与预期版本校验并解析已签发的 `preview_handle`
+/// （畸形句柄返回 `InvalidInput`，已过期/仓库已升版或关闭/已释放/版本错配返回 `StaleState` 并撤销旧条目）
+pub fn resolve_image_preview_handle(
+    preview_handle: &str,
+    expected_repo_id: &str,
+    expected_state_version: u64,
+    expected_index_version: u64,
+) -> Result<ImagePreviewPayload, AppError> {
+    if preview_handle.trim().is_empty()
+        || !preview_handle.starts_with("preview://")
+        || preview_handle.contains("..")
+        || preview_handle.contains('\0')
+    {
+        return Err(AppError::invalid_input(
+            "Malformed or unsupported image preview handle",
+        ));
+    }
+    if expected_repo_id.trim().is_empty() {
+        return Err(AppError::invalid_input(
+            "Expected repository id cannot be empty when resolving preview handle",
+        ));
+    }
+
+    let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
+        return Err(AppError::stale_state(
+            "Image preview handle is unavailable or has expired",
+            None,
+            Some(expected_state_version),
+            Some(expected_index_version),
+        ));
+    };
+
+    // 先检查全局共享 RepoManager 中若存在该仓实时句柄，提前读取当前权威版本
+    let shared_live_versions = crate::repo_manager::RepoManager::shared()
+        .get_handle(expected_repo_id)
+        .ok()
+        .map(|h| h.current_versions());
+
+    let mut store = lock_std_mutex(store_lock);
+    let Some((
+        lease_repo_id,
+        lease_state,
+        lease_index,
+        blob_key,
+        live_state,
+        live_index,
+        session_alive,
+    )) = store.leases.get(preview_handle).map(|lease| {
+        let snap = lease.live_snapshot_rx.borrow();
+        let ls = snap.state_version;
+        let li = snap.index_version;
+        drop(snap);
+        let alive = lease.live_snapshot_rx.has_changed().is_ok();
+        (
+            lease.repo_id.clone(),
+            lease.state_version,
+            lease.index_version,
+            lease.blob_key.clone(),
+            ls,
+            li,
+            alive,
+        )
+    })
+    else {
+        return Err(AppError::stale_state(
+            "Image preview handle has expired or been released",
+            None,
+            Some(expected_state_version),
+            Some(expected_index_version),
+        ));
+    };
+
+    // P1-07：核对真实仓库会话存活状态与当前权威版本（不仅信任调用方传入的 expected 版本）
+    if !session_alive {
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |_| true);
+        return Err(AppError::stale_state(
+            format!("Repository session '{lease_repo_id}' has been closed; preview handle revoked"),
+            None,
+            Some(live_state),
+            Some(live_index),
+        ));
+    }
+
+    let (authoritative_state, authoritative_index) = match shared_live_versions {
+        Some((ss, si)) => (live_state.max(ss), live_index.max(si)),
+        None => (live_state, live_index),
+    };
+
+    if authoritative_state != lease_state || authoritative_index != lease_index {
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
+            l.state_version != authoritative_state || l.index_version != authoritative_index
+        });
+        return Err(AppError::stale_state(
+            format!(
+                "Image preview handle invalidated by newer repository version: handle bound to (state={lease_state}, index={lease_index}), current repository is (state={authoritative_state}, index={authoritative_index})"
+            ),
+            None,
+            Some(authoritative_state),
+            Some(authoritative_index),
+        ));
+    }
+
+    if lease_repo_id != expected_repo_id
+        || lease_state != expected_state_version
+        || lease_index != expected_index_version
+    {
+        return Err(AppError::stale_state(
+            format!(
+                "Image preview handle version mismatch: expected ({expected_repo_id}, state={expected_state_version}, index={expected_index_version}), handle bound to ({lease_repo_id}, state={lease_state}, index={lease_index})"
+            ),
+            None,
+            Some(authoritative_state),
+            Some(authoritative_index),
+        ));
+    }
+
+    let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(slot) = store.blobs.get_mut(&blob_key) {
+        slot.last_access_seq = access_seq;
+    }
+    let lease = store
+        .leases
+        .get_mut(preview_handle)
+        .expect("lease presence verified above");
+    lease.access_seq = access_seq;
+    Ok(ImagePreviewPayload::from_blob(&lease.blob))
+}
+
+/// 显式释放单个安全图片预览租约句柄（幂等；仅撤销该消费方租约，不影响共享同图数据的其他租约）
+pub fn release_image_preview_handle(preview_handle: &str) -> bool {
+    let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
+        return false;
+    };
+    let mut store = lock_std_mutex(store_lock);
+    store.remove_lease(preview_handle)
+}
+
+/// 释放指定仓库下所有已缓存的图片预览租约句柄（用于切仓/关仓清理），返回释放条目数
+pub fn release_image_previews_for_repo(repo_id: &str) -> usize {
+    let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
+        return 0;
+    };
+    let mut store = lock_std_mutex(store_lock);
+    store.remove_repo_leases_matching(repo_id, |_| true)
+}
+
+/// 当仓库版本推进时主动撤销该仓库低于当前版本的旧预览租约（P1-07），返回撤销数量
+pub fn invalidate_image_previews_for_version(
+    repo_id: &str,
+    current_state_version: u64,
+    current_index_version: u64,
+) -> usize {
+    let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
+        return 0;
+    };
+    let mut store = lock_std_mutex(store_lock);
+    store.remove_repo_leases_matching(repo_id, |lease| {
+        lease.state_version != current_state_version || lease.index_version != current_index_version
+    })
+}
+
+/// 按路径扩展名识别候选图片格式（不区分大小写；仅作候选，必须再与魔数/头部双重校验）
+pub fn detect_image_format_by_extension(path: &str) -> Option<ImageFormat> {
+    detect_image_format_by_extension_bytes(path.as_bytes())
+}
+
+/// 按原始路径字节识别候选图片扩展名（P1-10：完整兼容非 UTF-8 文件名）
+fn detect_image_format_by_extension_bytes(raw_path: &[u8]) -> Option<ImageFormat> {
+    let file_name = raw_path
+        .rsplit(|&b| b == b'/' || b == b'\\')
+        .next()
+        .unwrap_or(raw_path);
+    let dot_idx = file_name.iter().rposition(|&b| b == b'.')?;
+    if dot_idx == 0 || dot_idx + 1 >= file_name.len() {
+        return None;
+    }
+    let ext = &file_name[dot_idx + 1..];
+    if ext.eq_ignore_ascii_case(b"png") {
+        Some(ImageFormat::Png)
+    } else if ext.eq_ignore_ascii_case(b"jpg") || ext.eq_ignore_ascii_case(b"jpeg") {
+        Some(ImageFormat::Jpeg)
+    } else if ext.eq_ignore_ascii_case(b"svg") {
+        Some(ImageFormat::Svg)
+    } else if ext.eq_ignore_ascii_case(b"webp") {
+        Some(ImageFormat::Webp)
+    } else if ext.eq_ignore_ascii_case(b"gif") {
+        Some(ImageFormat::Gif)
+    } else if ext.eq_ignore_ascii_case(b"ico") {
+        Some(ImageFormat::Ico)
+    } else {
+        None
+    }
+}
+
+/// 校验字节前缀是否具备指定图片格式的真实魔数或 SVG 根元素特征
+pub fn has_image_magic(bytes: &[u8], expected: ImageFormat) -> bool {
+    match expected {
+        ImageFormat::Png => {
+            bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        }
+        ImageFormat::Jpeg => {
+            bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+        }
+        ImageFormat::Gif => {
+            bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a")
+        }
+        ImageFormat::Webp => {
+            bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+        }
+        ImageFormat::Ico => bytes.len() >= 6 && bytes[..4] == [0x00, 0x00, 0x01, 0x00],
+        ImageFormat::Svg => has_svg_root_element(bytes),
+    }
+}
+
+/// 判断给定两侧 Git 模式是否包含非普通文件类型（如符号链接 `120000` 或子模块 `160000`）
+fn is_non_regular_mode_pair(old_mode: Option<&str>, new_mode: Option<&str>) -> bool {
+    let is_special = |mode: &str| matches!(mode.trim(), "120000" | "160000");
+    old_mode.is_some_and(is_special) || new_mode.is_some_and(is_special)
+}
+
+/// 单侧原始图片来源数据（区分 10 MiB 以内全量内存与超限仅保留 64 KiB 头部）
+enum RawImageSource {
+    InMemory {
+        bytes: Vec<u8>,
+        byte_size: u64,
+        fingerprint: String,
+    },
+    Oversized {
+        prefix: Vec<u8>,
+        byte_size: u64,
+        fingerprint: String,
+    },
+}
+
+impl RawImageSource {
+    fn byte_size(&self) -> u64 {
+        match self {
+            Self::InMemory { byte_size, .. } | Self::Oversized { byte_size, .. } => *byte_size,
+        }
+    }
+
+    fn fingerprint(&self) -> &str {
+        match self {
+            Self::InMemory { fingerprint, .. } | Self::Oversized { fingerprint, .. } => fingerprint,
+        }
+    }
+}
+
+/// 单侧图片解析与安全审计结果
+enum EvaluatedImageSide {
+    /// 与扩展名对应魔数完全不匹配（伪装扩展名，非该格式图片）
+    NotMatchingMagic { byte_size: u64, fingerprint: String },
+    /// 合法且安全，可按消费方按需签发独立租约预览句柄
+    Valid {
+        width: u32,
+        height: u32,
+        byte_size: u64,
+        fingerprint: String,
+        preview_bytes: Vec<u8>,
+    },
+    /// 魔数匹配但超过压缩字节上限或解码内存预算（P1-04），禁用预览并保留宽高/字节数/指纹
+    Oversized {
+        width: u32,
+        height: u32,
+        byte_size: u64,
+        fingerprint: String,
+        diagnostic: String,
+    },
+    /// 魔数匹配但文件头损坏或截断，禁用预览并保留字节数/指纹
+    Corrupted {
+        byte_size: u64,
+        fingerprint: String,
+        diagnostic: String,
+    },
+    /// SVG 包含脚本、事件处理器、DTD/实体、动画或外部资源引用，禁用预览并保留宽高/字节数/指纹
+    UnsafeSvg {
+        width: u32,
+        height: u32,
+        byte_size: u64,
+        fingerprint: String,
+        diagnostic: String,
+    },
+}
+
+impl EvaluatedImageSide {
+    fn is_recognized_image(&self) -> bool {
+        !matches!(self, Self::NotMatchingMagic { .. })
+    }
+}
+
+/// 构造 `CachedFileDiff`（Image 分支）的完整上下文入参
+struct ImageDiffBuildInput<'a> {
+    snapshot: &'a RepoSnapshot,
+    request: &'a DiffRequest,
+    canonical_repo_path: String,
+    display_path: String,
+    source_anchor: LiveDiffSourceAnchor,
+    expected_format: ImageFormat,
+    old_source: Option<RawImageSource>,
+    new_source: Option<RawImageSource>,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    old_path: Option<String>,
+    new_path: Option<String>,
+}
+
+/// 对双侧原始图片来源执行双重校验、解码内存预算校验与 SVG 安全审计（不预签发全局预览句柄，延迟至来源复核通过后再签发租约）
+fn try_build_cached_image_diff(input: ImageDiffBuildInput<'_>) -> Option<CachedFileDiff> {
+    let ImageDiffBuildInput {
+        snapshot,
+        request,
+        canonical_repo_path,
+        display_path,
+        source_anchor,
+        expected_format,
+        old_source,
+        new_source,
+        old_mode,
+        new_mode,
+        old_path,
+        new_path,
+    } = input;
+
+    let old_eval = old_source.map(|src| evaluate_image_side(src, expected_format));
+    let new_eval = new_source.map(|src| evaluate_image_side(src, expected_format));
+
+    let any_recognized = old_eval
+        .as_ref()
+        .is_some_and(EvaluatedImageSide::is_recognized_image)
+        || new_eval
+            .as_ref()
+            .is_some_and(EvaluatedImageSide::is_recognized_image);
+    if !any_recognized {
+        return None;
+    }
+
+    let mut any_oversized = false;
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut approx_blob_bytes = 0usize;
+
+    let finalize_side = |eval_opt: Option<EvaluatedImageSide>,
+                         side_label: &str,
+                         oversized_flag: &mut bool,
+                         diags: &mut Vec<String>,
+                         mem_acc: &mut usize|
+     -> Option<CachedImageSide> {
+        let eval = eval_opt?;
+        let fmt_str = expected_format.as_str().to_string();
+        match eval {
+            EvaluatedImageSide::Valid {
+                width,
+                height,
+                byte_size,
+                fingerprint,
+                preview_bytes,
+            } => {
+                let preview_blob = if (preview_bytes.len() as u64) <= MAX_IMAGE_PREVIEW_BYTES
+                    && preview_bytes.len() <= MAX_IMAGE_PREVIEW_CACHE_BYTES
+                {
+                    *mem_acc = mem_acc.saturating_add(preview_bytes.len());
+                    Some(Arc::new(ImagePreviewBlob {
+                        repo_id: snapshot.repo_id.clone(),
+                        state_version: snapshot.state_version,
+                        index_version: snapshot.index_version,
+                        fingerprint: fingerprint.clone(),
+                        format: fmt_str.clone(),
+                        mime_type: expected_format.mime_type().to_string(),
+                        width,
+                        height,
+                        byte_size,
+                        bytes: preview_bytes,
+                    }))
+                } else {
+                    None
+                };
+                Some(CachedImageSide {
+                    metadata: ImageSideMetadata {
+                        fingerprint,
+                        preview_handle: None,
+                        width,
+                        height,
+                        byte_size,
+                        format: fmt_str,
+                    },
+                    preview_blob,
+                })
+            }
+            EvaluatedImageSide::Oversized {
+                width,
+                height,
+                byte_size,
+                fingerprint,
+                diagnostic,
+            } => {
+                *oversized_flag = true;
+                diags.push(format!("{side_label}: {diagnostic}"));
+                Some(CachedImageSide {
+                    metadata: ImageSideMetadata {
+                        fingerprint,
+                        preview_handle: None,
+                        width,
+                        height,
+                        byte_size,
+                        format: fmt_str,
+                    },
+                    preview_blob: None,
+                })
+            }
+            EvaluatedImageSide::Corrupted {
+                byte_size,
+                fingerprint,
+                diagnostic,
+            } => {
+                diags.push(format!("{side_label}: {diagnostic}"));
+                Some(CachedImageSide {
+                    metadata: ImageSideMetadata {
+                        fingerprint,
+                        preview_handle: None,
+                        width: 0,
+                        height: 0,
+                        byte_size,
+                        format: fmt_str,
+                    },
+                    preview_blob: None,
+                })
+            }
+            EvaluatedImageSide::UnsafeSvg {
+                width,
+                height,
+                byte_size,
+                fingerprint,
+                diagnostic,
+            } => {
+                diags.push(format!("{side_label}: {diagnostic}"));
+                Some(CachedImageSide {
+                    metadata: ImageSideMetadata {
+                        fingerprint,
+                        preview_handle: None,
+                        width,
+                        height,
+                        byte_size,
+                        format: fmt_str,
+                    },
+                    preview_blob: None,
+                })
+            }
+            EvaluatedImageSide::NotMatchingMagic {
+                byte_size,
+                fingerprint,
+            } => {
+                diags.push(format!(
+                    "{side_label}: image bytes do not match expected '{}' header",
+                    expected_format.as_str()
+                ));
+                Some(CachedImageSide {
+                    metadata: ImageSideMetadata {
+                        fingerprint,
+                        preview_handle: None,
+                        width: 0,
+                        height: 0,
+                        byte_size,
+                        format: fmt_str,
+                    },
+                    preview_blob: None,
+                })
+            }
+        }
+    };
+
+    let old_side = finalize_side(
+        old_eval,
+        "old",
+        &mut any_oversized,
+        &mut diagnostics,
+        &mut approx_blob_bytes,
+    );
+    let new_side = finalize_side(
+        new_eval,
+        "new",
+        &mut any_oversized,
+        &mut diagnostics,
+        &mut approx_blob_bytes,
+    );
+
+    let total_bytes_u64 = new_side
+        .as_ref()
+        .map(|s| s.metadata.byte_size)
+        .or_else(|| old_side.as_ref().map(|s| s.metadata.byte_size))
+        .unwrap_or(0);
+    let total_bytes = usize::try_from(total_bytes_u64).unwrap_or(usize::MAX);
+
+    let fp_meta = DiffFingerprintMeta {
+        kind: DiffKind::Image,
+        old_mode: old_mode.as_deref(),
+        new_mode: new_mode.as_deref(),
+        old_path: old_path.as_deref(),
+        new_path: new_path.as_deref(),
+    };
+    let fp_payload = DiffFingerprintPayload::ImagePair {
+        old_fingerprint: old_side.as_ref().map(|s| s.metadata.fingerprint.clone()),
+        old_byte_size: old_side.as_ref().map_or(0, |s| s.metadata.byte_size),
+        new_fingerprint: new_side.as_ref().map(|s| s.metadata.fingerprint.clone()),
+        new_byte_size: new_side.as_ref().map_or(0, |s| s.metadata.byte_size),
+    };
+    let source_fingerprint = compute_diff_source_fingerprint(
+        snapshot,
+        request,
+        &canonical_repo_path,
+        &fp_meta,
+        &fp_payload,
+    );
+
+    let truncated_reasons = if any_oversized {
+        vec![DiffTruncatedReason::MaxBytes]
+    } else {
+        Vec::new()
+    };
+    let diagnostic_text = if diagnostics.is_empty() {
+        None
+    } else {
+        Some(diagnostics.join("; "))
+    };
+    let approx_memory_bytes = diagnostic_text
+        .as_ref()
+        .map_or(0, String::len)
+        .saturating_add(approx_blob_bytes)
+        .saturating_add(512);
+
+    Some(CachedFileDiff {
+        canonical_repo_path,
+        display_path,
+        source_anchor,
+        source_fingerprint,
+        kind: DiffKind::Image,
+        total_lines: 0,
+        total_bytes,
+        max_line_chars: 0,
+        summary_only: any_oversized,
+        truncated_reasons,
+        old_mode,
+        new_mode,
+        old_path,
+        new_path,
+        hunk_count: 0,
+        approx_memory_bytes,
+        payload: CachedFileDiffPayload::Image {
+            old_side,
+            new_side,
+            diagnostic_text,
+        },
+    })
+}
+
+/// 纯 Rust 图片头部与资源预算解析统一返回形态
+enum ParsedImageMetrics {
+    Ok {
+        width: u32,
+        height: u32,
+        total_decode_pixels: u64,
+        unsafe_reason: Option<String>,
+    },
+    ExceedsDecodeBudget {
+        width: u32,
+        height: u32,
+        reason: String,
+    },
+    Corrupted(String),
+}
+
+/// 使用 `checked_mul` 严格校验图片最大边长、单图/累计像素数与估算 RGBA 解码字节预算（P1-04）
+fn check_image_decode_budget(
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    total_decode_pixels: u64,
+) -> Result<(), String> {
+    if width > MAX_IMAGE_DECODE_DIMENSION || height > MAX_IMAGE_DECODE_DIMENSION {
+        return Err(format!(
+            "Image '{}' dimensions ({width}x{height}) exceed max dimension budget ({MAX_IMAGE_DECODE_DIMENSION}px); preview disabled",
+            format.as_str()
+        ));
+    }
+
+    let single_pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| {
+            format!(
+                "Image '{}' pixel count overflow ({width}x{height}); preview disabled",
+                format.as_str()
+            )
+        })?;
+    let effective_pixels = total_decode_pixels.max(single_pixels);
+    if effective_pixels > MAX_IMAGE_DECODE_PIXELS {
+        return Err(format!(
+            "Image '{}' pixel budget ({effective_pixels} pixels) exceeds max decode pixel limit ({MAX_IMAGE_DECODE_PIXELS}); preview disabled",
+            format.as_str()
+        ));
+    }
+
+    let rgba_bytes = effective_pixels.checked_mul(4).ok_or_else(|| {
+        format!(
+            "Image '{}' RGBA decode byte budget overflow; preview disabled",
+            format.as_str()
+        )
+    })?;
+    if rgba_bytes > MAX_IMAGE_DECODE_RGBA_BYTES {
+        return Err(format!(
+            "Image '{}' estimated RGBA decode memory ({rgba_bytes} bytes) exceeds limit ({MAX_IMAGE_DECODE_RGBA_BYTES} bytes); preview disabled",
+            format.as_str()
+        ));
+    }
+
+    Ok(())
+}
+
+/// 评估单侧图片的魔数、尺寸、压缩字节上限、解码内存预算与 SVG 安全策略
+fn evaluate_image_side(source: RawImageSource, expected: ImageFormat) -> EvaluatedImageSide {
+    let byte_size = source.byte_size();
+    let fingerprint = source.fingerprint().to_string();
+
+    match source {
+        RawImageSource::Oversized { prefix, .. } => {
+            if !has_image_magic(&prefix, expected) {
+                return EvaluatedImageSide::NotMatchingMagic {
+                    byte_size,
+                    fingerprint,
+                };
+            }
+            let (width, height) = match parse_dimensions_for_format(&prefix, expected, true) {
+                ParsedImageMetrics::Ok { width, height, .. }
+                | ParsedImageMetrics::ExceedsDecodeBudget { width, height, .. } => (width, height),
+                ParsedImageMetrics::Corrupted(_) => (0, 0),
+            };
+            EvaluatedImageSide::Oversized {
+                width,
+                height,
+                byte_size,
+                fingerprint,
+                diagnostic: format!(
+                    "Image '{}' ({byte_size} bytes) exceeds preview byte limit ({MAX_IMAGE_PREVIEW_BYTES} bytes); preview disabled",
+                    expected.as_str()
+                ),
+            }
+        }
+        RawImageSource::InMemory { bytes, .. } => {
+            if !has_image_magic(&bytes, expected) {
+                return EvaluatedImageSide::NotMatchingMagic {
+                    byte_size,
+                    fingerprint,
+                };
+            }
+            match parse_dimensions_for_format(&bytes, expected, false) {
+                ParsedImageMetrics::Ok {
+                    width,
+                    height,
+                    total_decode_pixels,
+                    unsafe_reason,
+                } => {
+                    if let Some(reason) = unsafe_reason {
+                        return EvaluatedImageSide::UnsafeSvg {
+                            width,
+                            height,
+                            byte_size,
+                            fingerprint,
+                            diagnostic: reason,
+                        };
+                    }
+                    if let Err(budget_reason) =
+                        check_image_decode_budget(expected, width, height, total_decode_pixels)
+                    {
+                        return EvaluatedImageSide::Oversized {
+                            width,
+                            height,
+                            byte_size,
+                            fingerprint,
+                            diagnostic: budget_reason,
+                        };
+                    }
+                    EvaluatedImageSide::Valid {
+                        width,
+                        height,
+                        byte_size,
+                        fingerprint,
+                        preview_bytes: bytes,
+                    }
+                }
+                ParsedImageMetrics::ExceedsDecodeBudget {
+                    width,
+                    height,
+                    reason,
+                } => EvaluatedImageSide::Oversized {
+                    width,
+                    height,
+                    byte_size,
+                    fingerprint,
+                    diagnostic: reason,
+                },
+                ParsedImageMetrics::Corrupted(reason) => EvaluatedImageSide::Corrupted {
+                    byte_size,
+                    fingerprint,
+                    diagnostic: format!(
+                        "Corrupted '{}' image header ({reason}); preview disabled",
+                        expected.as_str()
+                    ),
+                },
+            }
+        }
+    }
+}
+
+/// 按格式解析纯 Rust 像素宽高、多帧/多图解码像素总预算与可选 SVG 安全拦截原因
+fn parse_dimensions_for_format(
+    bytes: &[u8],
+    format: ImageFormat,
+    is_prefix_only: bool,
+) -> ParsedImageMetrics {
+    match format {
+        ImageFormat::Png => match parse_png_dimensions(bytes, is_prefix_only) {
+            Ok((width, height)) => ParsedImageMetrics::Ok {
+                width,
+                height,
+                total_decode_pixels: u64::from(width).saturating_mul(u64::from(height)),
+                unsafe_reason: None,
+            },
+            Err(err) => ParsedImageMetrics::Corrupted(err),
+        },
+        ImageFormat::Jpeg => match parse_jpeg_dimensions(bytes, is_prefix_only) {
+            Ok((width, height)) => ParsedImageMetrics::Ok {
+                width,
+                height,
+                total_decode_pixels: u64::from(width).saturating_mul(u64::from(height)),
+                unsafe_reason: None,
+            },
+            Err(err) => ParsedImageMetrics::Corrupted(err),
+        },
+        ImageFormat::Webp => match parse_webp_dimensions(bytes, is_prefix_only) {
+            Ok((width, height)) => ParsedImageMetrics::Ok {
+                width,
+                height,
+                total_decode_pixels: u64::from(width).saturating_mul(u64::from(height)),
+                unsafe_reason: None,
+            },
+            Err(err) => ParsedImageMetrics::Corrupted(err),
+        },
+        ImageFormat::Gif => parse_gif_dimensions(bytes, is_prefix_only),
+        ImageFormat::Ico => parse_ico_dimensions(bytes, is_prefix_only),
+        ImageFormat::Svg => match parse_and_audit_svg(bytes, is_prefix_only) {
+            Ok(inspection) => ParsedImageMetrics::Ok {
+                width: inspection.width,
+                height: inspection.height,
+                total_decode_pixels: u64::from(inspection.width)
+                    .saturating_mul(u64::from(inspection.height)),
+                unsafe_reason: inspection.unsafe_reason,
+            },
+            Err(err) => ParsedImageMetrics::Corrupted(err),
+        },
+    }
+}
+
+/// 解析 PNG IHDR 像素尺寸并核验完整 chunk 边界与 IEND 结尾（P1-05：零越界、零截断漏放）
+fn parse_png_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32), String> {
+    if !has_image_magic(bytes, ImageFormat::Png) {
+        return Err("missing PNG signature".to_string());
+    }
+    let min_len = if is_prefix_only { 29 } else { 33 };
+    if bytes.len() < min_len {
+        return Err("truncated PNG IHDR chunk".to_string());
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err("invalid or missing PNG IHDR chunk".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 || width > 0x7FFF_FFFF || height > 0x7FFF_FFFF {
+        return Err("PNG dimensions out of valid range".to_string());
+    }
+
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    let compression = bytes[26];
+    let filter = bytes[27];
+    let interlace = bytes[28];
+
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth || compression != 0 || filter != 0 || interlace > 1 {
+        return Err("invalid PNG IHDR metadata fields".to_string());
+    }
+
+    if !is_prefix_only {
+        let mut pos = 8usize;
+        let mut chunks_seen = 0usize;
+        let mut saw_iend = false;
+        while pos < bytes.len() && chunks_seen < 65_536 {
+            chunks_seen += 1;
+            let header_end = pos
+                .checked_add(8)
+                .ok_or_else(|| "PNG chunk header offset overflow".to_string())?;
+            if header_end > bytes.len() {
+                return Err("truncated PNG chunk header".to_string());
+            }
+            let chunk_len = usize::try_from(u32::from_be_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]))
+            .map_err(|_| "PNG chunk length exceeds usize".to_string())?;
+            let chunk_type = &bytes[pos + 4..pos + 8];
+            if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+                return Err("invalid PNG chunk type bytes".to_string());
+            }
+            let chunk_end = header_end
+                .checked_add(chunk_len)
+                .and_then(|v| v.checked_add(4))
+                .ok_or_else(|| "PNG chunk end offset overflow".to_string())?;
+            if chunk_end > bytes.len() {
+                return Err("truncated PNG chunk payload or CRC".to_string());
+            }
+            pos = chunk_end;
+            if chunk_type == b"IEND" {
+                if chunk_len != 0 {
+                    return Err("invalid non-empty PNG IEND chunk".to_string());
+                }
+                saw_iend = true;
+                break;
+            }
+        }
+        if !saw_iend {
+            return Err("truncated PNG stream missing IEND chunk".to_string());
+        }
+    }
+
+    Ok((width, height))
+}
+
+/// 解析 JPEG 帧头（P1-05：先严格校验完整 SOF segment 边界与组件表 `8 + 3 * components` 一致性再读宽高）
+fn parse_jpeg_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32), String> {
+    if !has_image_magic(bytes, ImageFormat::Jpeg) || bytes.len() < 4 {
+        return Err("missing JPEG SOI marker".to_string());
+    }
+
+    let mut pos = 2usize;
+    let mut iterations = 0usize;
+    while pos < bytes.len() && iterations < 4_096 {
+        iterations += 1;
+        if bytes[pos] != 0xFF {
+            return Err("invalid JPEG marker alignment".to_string());
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err("truncated JPEG marker".to_string());
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        // 跳过无载荷独立标记（TEM / RST0..RST7 / SOI）
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        // EOI 或 SOS 到达前尚未找到 SOF，说明缺少有效帧头
+        if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+            return Err("missing JPEG SOF frame header".to_string());
+        }
+
+        if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
+            return Err("truncated JPEG segment length".to_string());
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 {
+            return Err("invalid JPEG segment length".to_string());
+        }
+        let seg_end = pos
+            .checked_add(seg_len)
+            .ok_or_else(|| "JPEG segment offset overflow".to_string())?;
+        if seg_end > bytes.len() {
+            return Err("truncated JPEG segment payload".to_string());
+        }
+
+        // 所有标准 SOF 标记（排除 0xC4 DHT、0xC8 JPG、0xCC DAC）
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if seg_len < 8 {
+                return Err("truncated JPEG SOF segment header".to_string());
+            }
+            let precision = bytes[pos + 2];
+            let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            let components = usize::from(bytes[pos + 7]);
+            if !matches!(precision, 8 | 12 | 16)
+                || components == 0
+                || components > 4
+                || width == 0
+                || height == 0
+            {
+                return Err("invalid JPEG SOF metadata or dimensions".to_string());
+            }
+            // P1-05：严格核对 SOF 段声明长度与组件表（每个组件占 3 字节）精确吻合且不截断
+            let expected_seg_len = components
+                .checked_mul(3)
+                .and_then(|v| v.checked_add(8))
+                .ok_or_else(|| "JPEG SOF component table length overflow".to_string())?;
+            if seg_len != expected_seg_len {
+                return Err("inconsistent JPEG SOF segment length for component table".to_string());
+            }
+            for comp_idx in 0..components {
+                let comp_off = pos + 8 + comp_idx * 3;
+                let sampling = bytes[comp_off + 1];
+                if (sampling >> 4) == 0 || (sampling & 0x0F) == 0 {
+                    return Err("invalid JPEG SOF component sampling factor".to_string());
+                }
+            }
+            if !is_prefix_only && seg_end.checked_add(2).is_none_or(|end| end > bytes.len()) {
+                return Err("truncated JPEG stream after SOF segment".to_string());
+            }
+            return Ok((width, height));
+        }
+
+        pos = seg_end;
+    }
+
+    Err("JPEG SOF header not found within scan limit".to_string())
+}
+
+/// 解析 WebP（VP8 / VP8L / VP8X 三种编码格式）像素尺寸并核验 RIFF 声明长度与实际字节边界（P1-05）
+fn parse_webp_dimensions(bytes: &[u8], is_prefix_only: bool) -> Result<(u32, u32), String> {
+    if !has_image_magic(bytes, ImageFormat::Webp) || bytes.len() < 20 {
+        return Err("missing or truncated WebP RIFF header".to_string());
+    }
+    let riff_size = usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+        .map_err(|_| "WebP RIFF size exceeds usize".to_string())?;
+    if riff_size < 12 {
+        return Err("invalid WebP RIFF payload size".to_string());
+    }
+    let declared_end = 8usize
+        .checked_add(riff_size)
+        .ok_or_else(|| "WebP RIFF declared end overflow".to_string())?;
+    if !is_prefix_only {
+        if declared_end > bytes.len() {
+            return Err("truncated WebP file shorter than RIFF declared size".to_string());
+        }
+        // 允许 RIFF 尾部至多 1 字节偶数对齐填充，超出说明声明长度与实际载荷矛盾
+        if bytes.len() > declared_end.saturating_add(1) {
+            return Err("WebP RIFF declared size inconsistent with actual byte length".to_string());
+        }
+    }
+    let scan_limit = if is_prefix_only {
+        bytes.len()
+    } else {
+        declared_end
+    };
+
+    let mut pos = 12usize;
+    let mut chunks_seen = 0usize;
+    let mut resolved_dims: Option<(u32, u32)> = None;
+    while pos < scan_limit && chunks_seen < 256 {
+        chunks_seen += 1;
+        let data_start = pos
+            .checked_add(8)
+            .ok_or_else(|| "WebP chunk offset overflow".to_string())?;
+        if data_start > scan_limit {
+            return Err("truncated WebP chunk header".to_string());
+        }
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_size = usize::try_from(u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]))
+        .map_err(|_| "WebP chunk size exceeds usize".to_string())?;
+        let chunk_data_end = data_start
+            .checked_add(chunk_size)
+            .ok_or_else(|| "WebP chunk end offset overflow".to_string())?;
+
+        if !is_prefix_only && chunk_data_end > scan_limit {
+            return Err("truncated WebP chunk payload".to_string());
+        }
+
+        if resolved_dims.is_none() {
+            match fourcc {
+                b"VP8X" => {
+                    if chunk_size != 10
+                        || data_start
+                            .checked_add(10)
+                            .is_none_or(|end| end > scan_limit)
+                    {
+                        return Err("invalid or truncated WebP VP8X chunk".to_string());
+                    }
+                    let w_minus_1 = u32::from(bytes[data_start + 4])
+                        | (u32::from(bytes[data_start + 5]) << 8)
+                        | (u32::from(bytes[data_start + 6]) << 16);
+                    let h_minus_1 = u32::from(bytes[data_start + 7])
+                        | (u32::from(bytes[data_start + 8]) << 8)
+                        | (u32::from(bytes[data_start + 9]) << 16);
+                    let width = w_minus_1
+                        .checked_add(1)
+                        .ok_or_else(|| "WebP VP8X width overflow".to_string())?;
+                    let height = h_minus_1
+                        .checked_add(1)
+                        .ok_or_else(|| "WebP VP8X height overflow".to_string())?;
+                    resolved_dims = Some((width, height));
+                    if is_prefix_only {
+                        return Ok((width, height));
+                    }
+                }
+                b"VP8L" => {
+                    if chunk_size < 5
+                        || data_start.checked_add(5).is_none_or(|end| end > scan_limit)
+                    {
+                        return Err("truncated WebP VP8L chunk".to_string());
+                    }
+                    if bytes[data_start] != 0x2F {
+                        return Err("invalid WebP VP8L signature byte".to_string());
+                    }
+                    let bits = u32::from_le_bytes([
+                        bytes[data_start + 1],
+                        bytes[data_start + 2],
+                        bytes[data_start + 3],
+                        bytes[data_start + 4],
+                    ]);
+                    if (bits >> 29) != 0 {
+                        return Err("unsupported WebP VP8L version".to_string());
+                    }
+                    let width = (bits & 0x3FFF) + 1;
+                    let height = ((bits >> 14) & 0x3FFF) + 1;
+                    resolved_dims = Some((width, height));
+                    if is_prefix_only {
+                        return Ok((width, height));
+                    }
+                }
+                b"VP8 " => {
+                    if chunk_size < 10
+                        || data_start
+                            .checked_add(10)
+                            .is_none_or(|end| end > scan_limit)
+                    {
+                        return Err("truncated WebP VP8 chunk".to_string());
+                    }
+                    // VP8 帧头最低位为 0 表示关键帧，随后 3 字节固定起始码 0x9D 0x01 0x2A
+                    if (bytes[data_start] & 0x01) != 0
+                        || bytes[data_start + 3] != 0x9D
+                        || bytes[data_start + 4] != 0x01
+                        || bytes[data_start + 5] != 0x2A
+                    {
+                        return Err("invalid WebP VP8 keyframe start code".to_string());
+                    }
+                    let raw_w = u16::from_le_bytes([bytes[data_start + 6], bytes[data_start + 7]]);
+                    let raw_h = u16::from_le_bytes([bytes[data_start + 8], bytes[data_start + 9]]);
+                    let width = u32::from(raw_w & 0x3FFF);
+                    let height = u32::from(raw_h & 0x3FFF);
+                    if width == 0 || height == 0 {
+                        return Err("invalid zero WebP VP8 dimensions".to_string());
+                    }
+                    resolved_dims = Some((width, height));
+                    if is_prefix_only {
+                        return Ok((width, height));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let pad = usize::from(!chunk_size.is_multiple_of(2));
+        let next_pos = chunk_data_end
+            .checked_add(pad)
+            .ok_or_else(|| "WebP chunk next offset overflow".to_string())?;
+        if !is_prefix_only && next_pos > scan_limit && chunk_data_end == scan_limit {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    resolved_dims.ok_or_else(|| "missing WebP VP8/VP8L/VP8X header chunk".to_string())
+}
+
+/// 跳过 GIF 子块序列（每块 1 字节长度前缀 + 载荷，遇到 0 字节终结块停止）
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
+    let mut blocks = 0usize;
+    while pos < bytes.len() && blocks < 65_536 {
+        blocks += 1;
+        let block_len = usize::from(bytes[pos]);
+        pos += 1;
+        if block_len == 0 {
+            return Ok(pos);
+        }
+        let next = pos
+            .checked_add(block_len)
+            .ok_or_else(|| "GIF sub-block offset overflow".to_string())?;
+        if next > bytes.len() {
+            return Err("truncated GIF data sub-block".to_string());
+        }
+        pos = next;
+    }
+    Err("unterminated GIF sub-block sequence".to_string())
+}
+
+/// 解析 GIF（GIF87a / GIF89a）逻辑屏幕尺寸、完整块结构、帧数上限与累计解码像素预算（P1-04 / P1-05）
+fn parse_gif_dimensions(bytes: &[u8], is_prefix_only: bool) -> ParsedImageMetrics {
+    if !has_image_magic(bytes, ImageFormat::Gif) || bytes.len() < 13 {
+        return ParsedImageMetrics::Corrupted(
+            "missing or truncated GIF logical screen descriptor".to_string(),
+        );
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if width == 0 || height == 0 {
+        return ParsedImageMetrics::Corrupted("invalid zero GIF dimensions".to_string());
+    }
+
+    let screen_pixels = match u64::from(width).checked_mul(u64::from(height)) {
+        Some(p) => p,
+        None => {
+            return ParsedImageMetrics::ExceedsDecodeBudget {
+                width,
+                height,
+                reason: "GIF screen pixel count overflow".to_string(),
+            }
+        }
+    };
+
+    if is_prefix_only {
+        return ParsedImageMetrics::Ok {
+            width,
+            height,
+            total_decode_pixels: screen_pixels,
+            unsafe_reason: None,
+        };
+    }
+
+    let packed = bytes[10];
+    let gct_bytes = if (packed & 0x80) != 0 {
+        3usize << ((packed & 0x07) + 1)
+    } else {
+        0usize
+    };
+    let mut pos = match 13usize.checked_add(gct_bytes) {
+        Some(end) if end <= bytes.len() => end,
+        _ => {
+            return ParsedImageMetrics::Corrupted("truncated GIF global color table".to_string());
+        }
+    };
+
+    let mut frame_count = 0usize;
+    let mut total_frame_pixels: u64 = 0;
+    let mut saw_trailer = false;
+
+    while pos < bytes.len() {
+        let introducer = bytes[pos];
+        pos += 1;
+        match introducer {
+            0x3B => {
+                saw_trailer = true;
+                break;
+            }
+            0x2C => {
+                frame_count += 1;
+                if frame_count > MAX_GIF_FRAMES {
+                    return ParsedImageMetrics::ExceedsDecodeBudget {
+                        width,
+                        height,
+                        reason: format!(
+                            "GIF animation frame count exceeds limit ({MAX_GIF_FRAMES} frames); preview disabled"
+                        ),
+                    };
+                }
+                if pos.checked_add(9).is_none_or(|end| end > bytes.len()) {
+                    return ParsedImageMetrics::Corrupted(
+                        "truncated GIF image descriptor".to_string(),
+                    );
+                }
+                let frame_w = u32::from(u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]));
+                let frame_h = u32::from(u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]));
+                let frame_packed = bytes[pos + 8];
+                pos += 9;
+                if frame_w == 0 || frame_h == 0 {
+                    return ParsedImageMetrics::Corrupted(
+                        "invalid zero GIF frame dimensions".to_string(),
+                    );
+                }
+                let frame_pixels = match u64::from(frame_w).checked_mul(u64::from(frame_h)) {
+                    Some(p) => p,
+                    None => {
+                        return ParsedImageMetrics::ExceedsDecodeBudget {
+                            width,
+                            height,
+                            reason: "GIF frame pixel count overflow".to_string(),
+                        };
+                    }
+                };
+                total_frame_pixels = match total_frame_pixels.checked_add(frame_pixels) {
+                    Some(acc) if acc <= MAX_IMAGE_DECODE_PIXELS => acc,
+                    _ => {
+                        return ParsedImageMetrics::ExceedsDecodeBudget {
+                            width,
+                            height,
+                            reason: format!(
+                                "GIF cumulative multi-frame pixels exceed decode budget ({MAX_IMAGE_DECODE_PIXELS} pixels); preview disabled"
+                            ),
+                        };
+                    }
+                };
+                if (frame_packed & 0x80) != 0 {
+                    let lct_bytes = 3usize << ((frame_packed & 0x07) + 1);
+                    pos = match pos.checked_add(lct_bytes) {
+                        Some(end) if end <= bytes.len() => end,
+                        _ => {
+                            return ParsedImageMetrics::Corrupted(
+                                "truncated GIF local color table".to_string(),
+                            );
+                        }
+                    };
+                }
+                if pos >= bytes.len() {
+                    return ParsedImageMetrics::Corrupted(
+                        "truncated GIF LZW code size".to_string(),
+                    );
+                }
+                let lzw_min_code = bytes[pos];
+                if !(2..=12).contains(&lzw_min_code) {
+                    return ParsedImageMetrics::Corrupted(
+                        "invalid GIF LZW min code size".to_string(),
+                    );
+                }
+                pos += 1;
+                pos = match skip_gif_sub_blocks(bytes, pos) {
+                    Ok(next) => next,
+                    Err(err) => return ParsedImageMetrics::Corrupted(err),
+                };
+            }
+            0x21 => {
+                if pos >= bytes.len() {
+                    return ParsedImageMetrics::Corrupted(
+                        "truncated GIF extension block".to_string(),
+                    );
+                }
+                pos += 1;
+                pos = match skip_gif_sub_blocks(bytes, pos) {
+                    Ok(next) => next,
+                    Err(err) => return ParsedImageMetrics::Corrupted(err),
+                };
+            }
+            0x00 => {
+                // 容忍规范外的零填充字节继续向后查找 Trailer
+                continue;
+            }
+            _ => {
+                return ParsedImageMetrics::Corrupted(
+                    "invalid GIF block introducer byte".to_string(),
+                );
+            }
+        }
+    }
+
+    if !saw_trailer {
+        return ParsedImageMetrics::Corrupted(
+            "truncated GIF stream missing 0x3B trailer".to_string(),
+        );
+    }
+
+    ParsedImageMetrics::Ok {
+        width,
+        height,
+        total_decode_pixels: total_frame_pixels.max(screen_pixels),
+        unsafe_reason: None,
+    }
+}
+
+/// 解析 ICO（ICONDIR + ICONDIRENTRY；核对条目上限、完整载荷边界、内嵌 PNG/DIB 头合法性与累计像素预算，P1-04 / P1-05）
+fn parse_ico_dimensions(bytes: &[u8], is_prefix_only: bool) -> ParsedImageMetrics {
+    if !has_image_magic(bytes, ImageFormat::Ico) {
+        return ParsedImageMetrics::Corrupted("missing ICO ICONDIR header".to_string());
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if count == 0 {
+        return ParsedImageMetrics::Corrupted("ICO contains zero directory entries".to_string());
+    }
+    if count > MAX_ICO_DIRECTORY_ENTRIES {
+        let (hint_w, hint_h) = if bytes.len() >= 22 {
+            let w = if bytes[6] == 0 {
+                256
+            } else {
+                u32::from(bytes[6])
+            };
+            let h = if bytes[7] == 0 {
+                256
+            } else {
+                u32::from(bytes[7])
+            };
+            (w, h)
+        } else {
+            (0, 0)
+        };
+        return ParsedImageMetrics::ExceedsDecodeBudget {
+            width: hint_w,
+            height: hint_h,
+            reason: format!(
+                "ICO entry count ({count}) exceeds limit ({MAX_ICO_DIRECTORY_ENTRIES} entries); preview disabled"
+            ),
+        };
+    }
+    let dir_bytes = match count.checked_mul(16) {
+        Some(v) => v,
+        None => return ParsedImageMetrics::Corrupted("ICO directory size overflow".to_string()),
+    };
+    let dir_end = match 6usize.checked_add(dir_bytes) {
+        Some(v) => v,
+        None => return ParsedImageMetrics::Corrupted("ICO header offset overflow".to_string()),
+    };
+    if dir_end > bytes.len() {
+        return ParsedImageMetrics::Corrupted("truncated ICO ICONDIRENTRY table".to_string());
+    }
+
+    let mut best: Option<(u32, u32, u64)> = None;
+    let mut total_pixels: u64 = 0;
+
+    for i in 0..count {
+        let entry_off = 6 + i * 16;
+        let raw_w = bytes[entry_off];
+        let raw_h = bytes[entry_off + 1];
+        // ICO 规范：宽度或高度字段为 0 表示 256 像素
+        let mut width = if raw_w == 0 { 256 } else { u32::from(raw_w) };
+        let mut height = if raw_h == 0 { 256 } else { u32::from(raw_h) };
+        let bytes_in_res = u64::from(u32::from_le_bytes([
+            bytes[entry_off + 8],
+            bytes[entry_off + 9],
+            bytes[entry_off + 10],
+            bytes[entry_off + 11],
+        ]));
+        let image_offset = u64::from(u32::from_le_bytes([
+            bytes[entry_off + 12],
+            bytes[entry_off + 13],
+            bytes[entry_off + 14],
+            bytes[entry_off + 15],
+        ]));
+
+        if bytes_in_res == 0 || image_offset < dir_end as u64 {
+            return ParsedImageMetrics::Corrupted(
+                "invalid ICO entry offset or byte count".to_string(),
+            );
+        }
+        if !is_prefix_only {
+            let entry_end = match image_offset.checked_add(bytes_in_res) {
+                Some(end) if end <= bytes.len() as u64 => end,
+                _ => {
+                    return ParsedImageMetrics::Corrupted(
+                        "ICO entry image payload exceeds file bounds".to_string(),
+                    );
+                }
+            };
+            let start_usize = match usize::try_from(image_offset) {
+                Ok(v) => v,
+                Err(_) => {
+                    return ParsedImageMetrics::Corrupted(
+                        "ICO entry offset exceeds usize".to_string(),
+                    );
+                }
+            };
+            let end_usize = match usize::try_from(entry_end) {
+                Ok(v) => v,
+                Err(_) => {
+                    return ParsedImageMetrics::Corrupted(
+                        "ICO entry end offset exceeds usize".to_string(),
+                    );
+                }
+            };
+            let entry_payload = &bytes[start_usize..end_usize];
+            if has_image_magic(entry_payload, ImageFormat::Png) {
+                match parse_png_dimensions(entry_payload, false) {
+                    Ok((png_w, png_h)) => {
+                        width = png_w;
+                        height = png_h;
+                    }
+                    Err(err) => {
+                        return ParsedImageMetrics::Corrupted(format!(
+                            "corrupted PNG payload inside ICO entry #{i}: {err}"
+                        ));
+                    }
+                }
+            } else {
+                // BMP DIB 载荷基础头校验（至少 40 字节 BITMAPINFOHEADER 且宽高有效）
+                if entry_payload.len() < 40 {
+                    return ParsedImageMetrics::Corrupted(format!(
+                        "truncated BMP DIB payload inside ICO entry #{i}"
+                    ));
+                }
+                let dib_size = u32::from_le_bytes([
+                    entry_payload[0],
+                    entry_payload[1],
+                    entry_payload[2],
+                    entry_payload[3],
+                ]);
+                let dib_w = i32::from_le_bytes([
+                    entry_payload[4],
+                    entry_payload[5],
+                    entry_payload[6],
+                    entry_payload[7],
+                ]);
+                let dib_h = i32::from_le_bytes([
+                    entry_payload[8],
+                    entry_payload[9],
+                    entry_payload[10],
+                    entry_payload[11],
+                ]);
+                if !matches!(dib_size, 40 | 52 | 56 | 108 | 124)
+                    || (dib_size as usize) > entry_payload.len()
+                    || dib_w <= 0
+                    || dib_h == 0
+                {
+                    return ParsedImageMetrics::Corrupted(format!(
+                        "invalid BMP DIB header inside ICO entry #{i}"
+                    ));
+                }
+            }
+        }
+
+        let area = match u64::from(width).checked_mul(u64::from(height)) {
+            Some(a) => a,
+            None => {
+                return ParsedImageMetrics::ExceedsDecodeBudget {
+                    width,
+                    height,
+                    reason: "ICO entry pixel area overflow".to_string(),
+                };
+            }
+        };
+        total_pixels = match total_pixels.checked_add(area) {
+            Some(acc) => acc,
+            None => {
+                return ParsedImageMetrics::ExceedsDecodeBudget {
+                    width,
+                    height,
+                    reason: "ICO cumulative pixel budget overflow".to_string(),
+                };
+            }
+        };
+
+        let replace = match best {
+            None => true,
+            Some((best_w, _, best_area)) => {
+                area > best_area || (area == best_area && width > best_w)
+            }
+        };
+        if replace {
+            best = Some((width, height, area));
+        }
+    }
+
+    match best {
+        Some((w, h, _)) => {
+            if total_pixels > MAX_IMAGE_DECODE_PIXELS {
+                return ParsedImageMetrics::ExceedsDecodeBudget {
+                    width: w,
+                    height: h,
+                    reason: format!(
+                        "ICO cumulative entry pixels ({total_pixels}) exceed decode budget ({MAX_IMAGE_DECODE_PIXELS}); preview disabled"
+                    ),
+                };
+            }
+            ParsedImageMetrics::Ok {
+                width: w,
+                height: h,
+                total_decode_pixels: total_pixels,
+                unsafe_reason: None,
+            }
+        }
+        None => ParsedImageMetrics::Corrupted("no valid ICO entries found".to_string()),
+    }
+}
+
+/// SVG 解析与安全审计结果
+struct SvgInspection {
+    width: u32,
+    height: u32,
+    unsafe_reason: Option<String>,
+}
+
+/// 跳过 SVG 前导空白、XML 声明、注释与 `<!DOCTYPE ...>`（支持嵌套 `[...]` 子集）
+fn skip_xml_prolog(mut s: &str) -> &str {
+    s = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+    for _ in 0..64 {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                break;
+            };
+            s = &rest[end + 2..];
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                break;
+            };
+            s = &rest[end + 3..];
+        } else if s.len() >= 9 && s.as_bytes()[..9].eq_ignore_ascii_case(b"<!doctype") {
+            let bytes = s.as_bytes();
+            let mut idx = 9usize;
+            let mut bracket_depth = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut closed_end = None;
+            while idx < bytes.len() {
+                let b = bytes[idx];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'[' => bracket_depth = bracket_depth.saturating_add(1),
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b'>' if bracket_depth == 0 => {
+                            closed_end = Some(idx + 1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                idx += 1;
+            }
+            let Some(end_idx) = closed_end else {
+                break;
+            };
+            s = &s[end_idx..];
+        } else {
+            break;
+        }
+    }
+    s.trim_start()
+}
+
+fn has_svg_root_element(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(err) => {
+            // 对截断前缀嗅探（例如 64 KiB 尾部切在 UTF-8 字符中间）容忍尾部半字符
+            if err.error_len().is_some() || err.valid_up_to() == 0 {
+                return false;
+            }
+            match std::str::from_utf8(&bytes[..err.valid_up_to()]) {
+                Ok(prefix) => prefix,
+                Err(_) => return false,
+            }
+        }
+    };
+    let after_prolog = skip_xml_prolog(text);
+    let rest_bytes = after_prolog.as_bytes();
+    if rest_bytes.len() < 4 || !rest_bytes[..4].eq_ignore_ascii_case(b"<svg") {
+        return false;
+    }
+    rest_bytes
+        .get(4)
+        .is_some_and(|&next| next.is_ascii_whitespace() || next == b'>' || next == b'/')
+}
+
+/// 在 XML 起始标签 `<tag ...>` 中定位闭合 `>`（跳过单/双引号内部字符）
+fn find_xml_tag_close(tag_slice: &str) -> Option<usize> {
+    let bytes = tag_slice.as_bytes();
+    let mut idx = 1usize;
+    let mut quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// 有界解析单个 XML 起始标签内的属性 `(name, raw_value)`（超预算立即中断，防属性炸弹）
+fn parse_xml_tag_attributes_bounded(
+    attrs_region: &str,
+    max_attrs: usize,
+) -> Result<Vec<(String, String)>, String> {
+    let bytes = attrs_region.as_bytes();
+    let mut attrs = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b'/' || bytes[idx] == b'>')
+        {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+
+        if attrs.len() >= max_attrs {
+            return Err(
+                "SVG preview blocked by security policy: exceeded SVG attribute scan budget"
+                    .to_string(),
+            );
+        }
+
+        let name_start = idx;
+        while idx < bytes.len()
+            && !bytes[idx].is_ascii_whitespace()
+            && !matches!(bytes[idx], b'=' | b'/' | b'>' | b'"' | b'\'')
+        {
+            idx += 1;
+        }
+        if idx == name_start {
+            idx += 1;
+            continue;
+        }
+        let name = attrs_region[name_start..idx].to_string();
+
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'=' {
+            attrs.push((name, String::new()));
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            attrs.push((name, String::new()));
+            break;
+        }
+
+        let value = if matches!(bytes[idx], b'"' | b'\'') {
+            let quote = bytes[idx];
+            idx += 1;
+            let val_start = idx;
+            while idx < bytes.len() && bytes[idx] != quote {
+                idx += 1;
+            }
+            let val = attrs_region[val_start..idx].to_string();
+            if idx < bytes.len() {
+                idx += 1;
+            }
+            val
+        } else {
+            let val_start = idx;
+            while idx < bytes.len()
+                && !bytes[idx].is_ascii_whitespace()
+                && !matches!(bytes[idx], b'/' | b'>')
+            {
+                idx += 1;
+            }
+            attrs_region[val_start..idx].to_string()
+        };
+
+        attrs.push((name, value));
+    }
+
+    Ok(attrs)
+}
+
+/// 解析单个 XML 起始标签内的全部属性 `(name, raw_value)`（受全局属性预算保护）
+fn parse_xml_tag_attributes(attrs_region: &str) -> Vec<(String, String)> {
+    parse_xml_tag_attributes_bounded(attrs_region, MAX_SVG_ATTRIBUTES).unwrap_or_default()
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('%') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, factor) = if let Some(v) = lower.strip_suffix("px") {
+        (v, 1.0)
+    } else if let Some(v) = lower.strip_suffix("pt") {
+        (v, 96.0 / 72.0)
+    } else if let Some(v) = lower.strip_suffix("pc") {
+        (v, 16.0)
+    } else if let Some(v) = lower.strip_suffix("in") {
+        (v, 96.0)
+    } else if let Some(v) = lower.strip_suffix("cm") {
+        (v, 96.0 / 2.54)
+    } else if let Some(v) = lower.strip_suffix("mm") {
+        (v, 96.0 / 25.4)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let val = num_str.trim().parse::<f64>().ok()?;
+    let px = val * factor;
+    if px.is_finite() && px > 0.0 && px <= 16_777_216.0 {
+        Some(px)
+    } else {
+        None
+    }
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = raw
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<f64>().ok())
+        .collect::<Option<Vec<f64>>>()?;
+    if nums.len() != 4 {
+        return None;
+    }
+    let w = nums[2];
+    let h = nums[3];
+    let valid_dim = |v: f64| v.is_finite() && v > 0.0 && v <= 16_777_216.0;
+    if valid_dim(w) && valid_dim(h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn f64_px_to_u32(px: f64) -> u32 {
+    if !px.is_finite() || px <= 0.0 {
+        return 0;
+    }
+    let clamped = px.round().clamp(1.0, 16_777_216.0);
+    clamped as u32
+}
+
+/// 线性复杂度解码常见 XML 命名/数字实体（P1-03：单次 `;` 扫描限定 64 字节窗口，彻底消除二次复杂度）
+fn decode_xml_entities_for_audit(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if bytes[idx] == b'&' {
+            let search_end = (idx + 1 + MAX_SVG_ENTITY_SCAN_WINDOW).min(bytes.len());
+            if let Some(rel_semi) = bytes[idx + 1..search_end]
+                .iter()
+                .position(|&b| b == b';')
+                .filter(|&pos| pos > 0 && pos <= 16)
+            {
+                let entity = &input[idx + 1..idx + 1 + rel_semi];
+                let decoded = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else if entity.eq_ignore_ascii_case("amp") {
+                    Some('&')
+                } else if entity.eq_ignore_ascii_case("lt") {
+                    Some('<')
+                } else if entity.eq_ignore_ascii_case("gt") {
+                    Some('>')
+                } else if entity.eq_ignore_ascii_case("quot") {
+                    Some('"')
+                } else if entity.eq_ignore_ascii_case("apos") {
+                    Some('\'')
+                } else {
+                    None
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    idx += rel_semi + 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[idx..].chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// 剥除 CSS `/*...*/` 注释并解码反斜杠转义（防止 `u/*x*/rl(...)` 或 `\75rl(...)` 绕过安全审计）
+fn normalize_css_for_audit(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        // 剥除 CSS 块注释
+        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            if let Some(rel_end) = input[idx + 2..].find("*/") {
+                idx += 2 + rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        // 解码 CSS 反斜杠转义（1~6 位十六进制 + 可选单个空白，或普通单字符转义）
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            let mut hex_end = idx + 1;
+            let max_hex_end = (idx + 7).min(bytes.len());
+            while hex_end < max_hex_end && bytes[hex_end].is_ascii_hexdigit() {
+                hex_end += 1;
+            }
+            if hex_end > idx + 1 {
+                if let Ok(code) = u32::from_str_radix(&input[idx + 1..hex_end], 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                }
+                idx = hex_end;
+                if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                    if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+            idx += 1;
+            if let Some(ch) = input[idx..].chars().next() {
+                out.push(ch);
+                idx += ch.len_utf8();
+            }
+            continue;
+        }
+        if let Some(ch) = input[idx..].chars().next() {
+            out.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn contains_disallowed_uri_scheme(decoded_value: &str) -> bool {
+    let compact: String = decoded_value
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("livescript:")
+        || compact.contains("file:")
+        || compact.contains("data:")
+        || compact.contains("blob:")
+        || compact.contains("filesystem:")
+        || compact.contains("ws:")
+        || compact.contains("wss:")
+        || compact.contains("about:")
+}
+
+/// 检测文本中是否包含指向外部资源（非 `#id` 内部片段）的 CSS `url(...)` 或危险 CSS 构造
+fn contains_external_css_url(decoded_text: &str) -> bool {
+    let normalized = normalize_css_for_audit(decoded_text);
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("@import")
+        || lower.contains("@namespace")
+        || lower.contains("expression(")
+        || lower.contains("behavior:")
+        || lower.contains("-moz-binding")
+        || lower.contains("image-set(")
+    {
+        return true;
+    }
+
+    let bytes = lower.as_bytes();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let Some(rel) = lower[idx..].find("url") else {
+            break;
+        };
+        let pos = idx + rel;
+        let boundary_ok = pos == 0
+            || (!bytes[pos - 1].is_ascii_alphanumeric()
+                && bytes[pos - 1] != b'_'
+                && bytes[pos - 1] != b'-');
+        idx = pos + 3;
+        if !boundary_ok {
+            continue;
+        }
+        let mut scan = idx;
+        while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+            scan += 1;
+        }
+        if scan >= bytes.len() || bytes[scan] != b'(' {
+            continue;
+        }
+        let inner_start = scan + 1;
+        let Some(rel_close) = lower[inner_start..].find(')') else {
+            return true;
+        };
+        let target = lower[inner_start..inner_start + rel_close]
+            .trim()
+            .trim_matches(|ch| matches!(ch, '"' | '\''))
+            .trim();
+        if !target.is_empty() && !target.starts_with('#') {
+            return true;
+        }
+        idx = inner_start + rel_close + 1;
+    }
+
+    false
+}
+
+fn contains_external_url_scheme(decoded_value: &str) -> bool {
+    let lower = decoded_value.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ftp://")
+        || trimmed.starts_with("//")
+        || lower.contains(" //")
+}
+
+fn is_allowed_xml_namespace_uri(value: &str) -> bool {
+    let trimmed = value.trim();
+    matches!(
+        trimmed,
+        "http://www.w3.org/2000/svg"
+            | "https://www.w3.org/2000/svg"
+            | "http://www.w3.org/1999/xlink"
+            | "https://www.w3.org/1999/xlink"
+            | "http://www.w3.org/XML/1998/namespace"
+            | "http://www.w3.org/2000/xmlns/"
+            | "http://www.w3.org/2001/xml-events"
+            | "http://www.w3.org/1999/xhtml"
+            | "http://purl.org/dc/elements/1.1/"
+            | "http://creativecommons.org/ns#"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            | "http://www.inkscape.org/namespaces/inkscape"
+            | "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+            | "http://www.serif.com/"
+            | "http://ns.adobe.com/AdobeIllustrator/10.0/"
+            | "http://ns.adobe.com/AdobeSVGViewerExtensions/3.0/"
+    )
+}
+
+fn is_event_handler_attr(attr_name_lower: &str) -> bool {
+    let local = attr_name_lower
+        .rsplit(':')
+        .next()
+        .unwrap_or(attr_name_lower);
+    attr_name_lower == "ev:event"
+        || (local.len() >= 3
+            && local.starts_with("on")
+            && local[2..].bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn is_reference_attr(attr_name_lower: &str) -> bool {
+    let local = attr_name_lower
+        .rsplit(':')
+        .next()
+        .unwrap_or(attr_name_lower);
+    matches!(
+        local,
+        "href"
+            | "src"
+            | "action"
+            | "formaction"
+            | "poster"
+            | "background"
+            | "cite"
+            | "data"
+            | "ping"
+            | "srcset"
+    )
+}
+
+fn is_disallowed_svg_element(local_tag_name: &str) -> bool {
+    matches!(
+        local_tag_name,
+        "script"
+            | "foreignobject"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "applet"
+            | "handler"
+            | "animate"
+            | "set"
+            | "animatetransform"
+            | "animatemotion"
+            | "animatecolor"
+            | "mpath"
+            | "discard"
+            | "feimage"
+            | "audio"
+            | "video"
+            | "canvas"
+            | "link"
+            | "meta"
+            | "base"
+            | "form"
+            | "input"
+            | "button"
+            | "textarea"
+    )
+}
+
+/// 严格线性复杂度安全审计 SVG 全文（P1-02 + P1-03）：
+/// 拦截任意 `<!DOCTYPE`/`<!ENTITY`/DTD 声明、脚本/动画/动态元素、事件属性、`javascript:`/`data:` 非安全 URI、外链 CSS 与扫描超限
+fn audit_svg_security(text: &str) -> Option<String> {
+    if text.len() > MAX_SVG_AUDIT_BYTES {
+        return Some(
+            "SVG preview blocked by security policy: SVG exceeds audit byte budget".to_string(),
+        );
+    }
+
+    // `to_ascii_lowercase` 严格保持每个 UTF-8 字符的字节长度不变，索引与 `text` 一一对应
+    let lower_full = text.to_ascii_lowercase();
+    if lower_full.contains("<!doctype") {
+        return Some(
+            "SVG preview blocked by security policy: disallowed <!DOCTYPE> declaration".to_string(),
+        );
+    }
+    if lower_full.contains("<!entity") {
+        return Some(
+            "SVG preview blocked by security policy: disallowed <!ENTITY> declaration".to_string(),
+        );
+    }
+    if lower_full.contains("<!element")
+        || lower_full.contains("<!attlist")
+        || lower_full.contains("<!notation")
+    {
+        return Some(
+            "SVG preview blocked by security policy: disallowed DTD declaration".to_string(),
+        );
+    }
+    if lower_full.contains("<?xml-stylesheet") {
+        return Some(
+            "SVG preview blocked by security policy: disallowed <?xml-stylesheet?> external stylesheet"
+                .to_string(),
+        );
+    }
+
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    let mut elements_seen = 0usize;
+    let mut attrs_seen = 0usize;
+    let mut style_blocks_seen = 0usize;
+    let mut style_bytes_seen = 0usize;
+
+    while idx < bytes.len() {
+        let Some(rel_lt) = text[idx..].find('<') else {
+            break;
+        };
+        let tag_start = idx + rel_lt;
+        let rest = &text[tag_start..];
+        let rest_lower = &lower_full[tag_start..];
+
+        // 注释必须正常闭合
+        if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return Some(
+                    "SVG preview blocked by security policy: unclosed XML comment".to_string(),
+                );
+            };
+            idx = tag_start + end + 3;
+            continue;
+        }
+
+        // CDATA 必须正常闭合，且内部同样执行脚本与外链审计
+        if rest_lower.starts_with("<![cdata[") {
+            let Some(end) = rest.find("]]>") else {
+                return Some(
+                    "SVG preview blocked by security policy: unclosed CDATA section".to_string(),
+                );
+            };
+            let cdata_body = decode_xml_entities_for_audit(&rest[9..end]);
+            let cdata_lower = cdata_body.to_ascii_lowercase();
+            if cdata_lower.contains("<script")
+                || contains_disallowed_uri_scheme(&cdata_body)
+                || contains_external_css_url(&cdata_body)
+                || contains_external_url_scheme(&cdata_body)
+            {
+                return Some(
+                    "SVG preview blocked by security policy: disallowed active content inside CDATA"
+                        .to_string(),
+                );
+            }
+            idx = tag_start + end + 3;
+            continue;
+        }
+
+        // 仅允许标准 `<?xml ...?>` 声明，拒绝其他所有处理指令
+        if rest.starts_with("<?") {
+            let Some(end) = rest.find("?>") else {
+                return Some(
+                    "SVG preview blocked by security policy: unclosed XML processing instruction"
+                        .to_string(),
+                );
+            };
+            let is_xml_decl = rest_lower.starts_with("<?xml")
+                && rest
+                    .as_bytes()
+                    .get(5)
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'?');
+            if !is_xml_decl {
+                return Some(
+                    "SVG preview blocked by security policy: disallowed XML processing instruction"
+                        .to_string(),
+                );
+            }
+            idx = tag_start + end + 2;
+            continue;
+        }
+
+        // 拒绝除注释与 CDATA 外的一切 `<!...` 声明（涵盖所有 DTD 变体）
+        if rest.starts_with("<!") {
+            return Some(
+                "SVG preview blocked by security policy: disallowed <!...> declaration".to_string(),
+            );
+        }
+
+        let Some(close_rel) = find_xml_tag_close(rest) else {
+            return Some("SVG preview blocked by security policy: unclosed XML tag".to_string());
+        };
+
+        elements_seen += 1;
+        if elements_seen > MAX_SVG_ELEMENTS {
+            return Some(
+                "SVG preview blocked by security policy: exceeded SVG element scan budget"
+                    .to_string(),
+            );
+        }
+
+        let tag_inner = &rest[1..close_rel];
+        let trimmed_inner = tag_inner.trim_start();
+        let is_closing = trimmed_inner.starts_with('/');
+        let name_region = trimmed_inner.trim_start_matches('/').trim_start();
+        let name_end = name_region
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .unwrap_or(name_region.len());
+        let raw_tag_name = &name_region[..name_end];
+        let local_tag_name = raw_tag_name
+            .rsplit(':')
+            .next()
+            .unwrap_or(raw_tag_name)
+            .to_ascii_lowercase();
+
+        if is_disallowed_svg_element(&local_tag_name) {
+            return Some(format!(
+                "SVG preview blocked by security policy: disallowed <{local_tag_name}> element"
+            ));
+        }
+
+        if !is_closing {
+            let attrs_region = &name_region[name_end..];
+            let remaining_attr_budget = MAX_SVG_ATTRIBUTES.saturating_sub(attrs_seen);
+            let parsed_attrs =
+                match parse_xml_tag_attributes_bounded(attrs_region, remaining_attr_budget) {
+                    Ok(attrs) => attrs,
+                    Err(budget_err) => return Some(budget_err),
+                };
+            attrs_seen = attrs_seen.saturating_add(parsed_attrs.len());
+
+            for (attr_name, raw_val) in parsed_attrs {
+                let attr_lower = attr_name.to_ascii_lowercase();
+                if is_event_handler_attr(&attr_lower) {
+                    return Some(format!(
+                        "SVG preview blocked by security policy: disallowed event attribute '{attr_lower}'"
+                    ));
+                }
+                if attr_lower == "xml:base" {
+                    return Some(
+                        "SVG preview blocked by security policy: disallowed 'xml:base' attribute"
+                            .to_string(),
+                    );
+                }
+
+                let decoded_val = decode_xml_entities_for_audit(&raw_val);
+                let normalized_css_val = normalize_css_for_audit(&decoded_val);
+
+                if contains_disallowed_uri_scheme(&decoded_val)
+                    || contains_disallowed_uri_scheme(&normalized_css_val)
+                {
+                    return Some(format!(
+                        "SVG preview blocked by security policy: disallowed URI scheme in '{attr_lower}'"
+                    ));
+                }
+
+                if attr_lower == "xmlns" || attr_lower.starts_with("xmlns:") {
+                    let ns_val = decoded_val.trim();
+                    if !ns_val.is_empty() && !is_allowed_xml_namespace_uri(ns_val) {
+                        return Some(format!(
+                            "SVG preview blocked by security policy: untrusted namespace URI in '{attr_lower}'"
+                        ));
+                    }
+                    continue;
+                }
+
+                if is_reference_attr(&attr_lower) {
+                    let trimmed_val = decoded_val.trim();
+                    if !trimmed_val.is_empty() && !trimmed_val.starts_with('#') {
+                        return Some(format!(
+                            "SVG preview blocked by security policy: external or dynamic reference in '{attr_lower}'"
+                        ));
+                    }
+                }
+
+                if contains_external_css_url(&decoded_val) {
+                    return Some(format!(
+                        "SVG preview blocked by security policy: external or unsafe CSS in '{attr_lower}'"
+                    ));
+                }
+
+                if contains_external_url_scheme(&decoded_val)
+                    || contains_external_url_scheme(&normalized_css_val)
+                {
+                    return Some(format!(
+                        "SVG preview blocked by security policy: external URL reference in '{attr_lower}'"
+                    ));
+                }
+            }
+
+            // 线性审计 `<style>...</style>` 内联样式块（复用 `lower_full`，绝不对剩余全文重复小写拷贝）
+            if local_tag_name == "style" && !tag_inner.trim_end().ends_with('/') {
+                style_blocks_seen += 1;
+                if style_blocks_seen > MAX_SVG_STYLE_BLOCKS {
+                    return Some(
+                        "SVG preview blocked by security policy: exceeded SVG style block scan budget"
+                            .to_string(),
+                    );
+                }
+                let style_body_start = tag_start + close_rel + 1;
+                let Some(body_end) = lower_full[style_body_start..].find("</style") else {
+                    return Some(
+                        "SVG preview blocked by security policy: unclosed <style> element"
+                            .to_string(),
+                    );
+                };
+                style_bytes_seen = style_bytes_seen.saturating_add(body_end);
+                if style_bytes_seen > MAX_SVG_STYLE_TOTAL_BYTES {
+                    return Some(
+                        "SVG preview blocked by security policy: exceeded SVG style byte scan budget"
+                            .to_string(),
+                    );
+                }
+
+                let mut raw_style_body = &text[style_body_start..style_body_start + body_end];
+                let trimmed_style = raw_style_body.trim();
+                if trimmed_style.len() >= 12
+                    && trimmed_style.as_bytes()[..9].eq_ignore_ascii_case(b"<![cdata[")
+                    && trimmed_style.ends_with("]]>")
+                {
+                    raw_style_body = &trimmed_style[9..trimmed_style.len() - 3];
+                }
+                let style_body = decode_xml_entities_for_audit(raw_style_body);
+                let normalized_style = normalize_css_for_audit(&style_body);
+                if contains_disallowed_uri_scheme(&style_body)
+                    || contains_disallowed_uri_scheme(&normalized_style)
+                    || contains_external_css_url(&style_body)
+                    || contains_external_url_scheme(&style_body)
+                    || contains_external_url_scheme(&normalized_style)
+                {
+                    return Some(
+                        "SVG preview blocked by security policy: disallowed external or script CSS inside <style>"
+                            .to_string(),
+                    );
+                }
+
+                let close_tag_start = style_body_start + body_end;
+                let Some(close_tag_rel) = find_xml_tag_close(&text[close_tag_start..]) else {
+                    return Some(
+                        "SVG preview blocked by security policy: unclosed </style> closing tag"
+                            .to_string(),
+                    );
+                };
+                idx = close_tag_start + close_tag_rel + 1;
+                continue;
+            }
+        }
+
+        idx = tag_start + close_rel + 1;
+    }
+
+    None
+}
+
+/// 解析 SVG 根元素尺寸并执行完整安全审计
+fn parse_and_audit_svg(bytes: &[u8], is_prefix_only: bool) -> Result<SvgInspection, String> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err("invalid binary bytes in SVG".to_string());
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(err) if is_prefix_only && err.error_len().is_none() && err.valid_up_to() > 0 => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()])
+                .map_err(|_| "invalid UTF-8 in SVG prefix".to_string())?
+        }
+        Err(_) => return Err("invalid UTF-8 encoding in SVG".to_string()),
+    };
+
+    let after_prolog = skip_xml_prolog(text);
+    if after_prolog.len() < 4 || !after_prolog.as_bytes()[..4].eq_ignore_ascii_case(b"<svg") {
+        return Err("missing <svg> root element".to_string());
+    }
+    let Some(open_close_idx) = find_xml_tag_close(after_prolog) else {
+        return Err("unclosed <svg> opening tag".to_string());
+    };
+
+    let open_tag_inner = &after_prolog[4..open_close_idx];
+    let is_self_closing = open_tag_inner.trim_end().ends_with('/');
+    if !is_prefix_only && !is_self_closing {
+        let lower_rest = after_prolog[open_close_idx + 1..].to_ascii_lowercase();
+        if !lower_rest.contains("</svg") {
+            return Err("missing </svg> closing tag".to_string());
+        }
+    }
+
+    let attrs = parse_xml_tag_attributes(open_tag_inner);
+    let mut width_px: Option<f64> = None;
+    let mut height_px: Option<f64> = None;
+    let mut viewbox_dims: Option<(f64, f64)> = None;
+
+    for (name, raw_val) in attrs {
+        if name.eq_ignore_ascii_case("width") {
+            width_px = parse_svg_length_px(&raw_val);
+        } else if name.eq_ignore_ascii_case("height") {
+            height_px = parse_svg_length_px(&raw_val);
+        } else if name.eq_ignore_ascii_case("viewBox") {
+            viewbox_dims = parse_svg_viewbox(&raw_val);
+        }
+    }
+
+    let (width, height) = match (width_px, height_px, viewbox_dims) {
+        (Some(w), Some(h), _) => (f64_px_to_u32(w), f64_px_to_u32(h)),
+        (Some(w), None, Some((vb_w, vb_h))) => {
+            let scaled_h = w * (vb_h / vb_w);
+            (f64_px_to_u32(w), f64_px_to_u32(scaled_h))
+        }
+        (None, Some(h), Some((vb_w, vb_h))) => {
+            let scaled_w = h * (vb_w / vb_h);
+            (f64_px_to_u32(scaled_w), f64_px_to_u32(h))
+        }
+        (None, None, Some((vb_w, vb_h))) => (f64_px_to_u32(vb_w), f64_px_to_u32(vb_h)),
+        (Some(w), None, None) => (f64_px_to_u32(w), 0),
+        (None, Some(h), None) => (0, f64_px_to_u32(h)),
+        (None, None, None) => (0, 0),
+    };
+
+    let unsafe_reason = if is_prefix_only {
+        None
+    } else {
+        audit_svg_security(text)
+    };
+    Ok(SvgInspection {
+        width,
+        height,
+        unsafe_reason,
+    })
+}
+
+/// 纯只读安全读取工作区图片文件（<=10 MiB 全量加载；>10 MiB 恒定内存流式哈希并仅保留 64 KiB 头部；P1-01 打开后与读后身份复核防 TOCTOU）
+fn read_worktree_image_source(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+) -> Result<Option<(u32, RawImageSource)>, AppError> {
+    let Some(mut opened) =
+        open_regular_worktree_file_safely(canonical_worktree_root, rel_path, false)?
+    else {
+        return Ok(None);
+    };
+
+    let mode = opened.mode;
+    let initial_len = opened.opened_meta.len();
+    let canonical_file = opened.canonical_path.clone();
+
+    if initial_len <= MAX_IMAGE_PREVIEW_BYTES {
+        let mut bytes = Vec::with_capacity(initial_len.min(64 * 1024) as usize);
+        let mut limited = opened.file.take(MAX_IMAGE_PREVIEW_BYTES + 1);
+        limited.read_to_end(&mut bytes).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to read worktree image file {}: {err}",
+                canonical_file.display()
+            ))
+        })?;
+        let mut inner_file = limited.into_inner();
+        if (bytes.len() as u64) <= MAX_IMAGE_PREVIEW_BYTES {
+            verify_opened_worktree_file_identity(
+                &inner_file,
+                canonical_worktree_root,
+                rel_path,
+                &canonical_file,
+                &opened.opened_meta,
+            )?;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+            let byte_size = bytes.len() as u64;
+            return Ok(Some((
+                mode,
+                RawImageSource::InMemory {
+                    bytes,
+                    byte_size,
+                    fingerprint,
+                },
+            )));
+        }
+        // 读取瞬间文件增长超过 10 MiB：将已读字节流式计入指纹并继续消费剩余字节，仅保留 64 KiB 头部
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let prefix = bytes[..bytes.len().min(IMAGE_HEADER_SNIFF_BYTES)].to_vec();
+        let mut total_read = bytes.len() as u64;
+        drop(bytes);
+        let mut buf = [0u8; 16 * 1024];
+        while total_read < MAX_OVERSIZED_IMAGE_HASH_BYTES {
+            match inner_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total_read = total_read.saturating_add(n as u64);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "Failed streaming oversized image {}: {err}",
+                        canonical_file.display()
+                    )));
+                }
+            }
+        }
+        let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+        return Ok(Some((
+            mode,
+            RawImageSource::Oversized {
+                prefix,
+                byte_size: total_read.max(initial_len),
+                fingerprint,
+            },
+        )));
+    }
+
+    // > 10 MiB：恒定 16 KiB 缓冲流式计算精确指纹，并仅保留前 64 KiB 解析魔数与尺寸
+    let mut prefix = Vec::with_capacity(IMAGE_HEADER_SNIFF_BYTES);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total_read = 0u64;
+    while total_read < MAX_OVERSIZED_IMAGE_HASH_BYTES {
+        match opened.file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if prefix.len() < IMAGE_HEADER_SNIFF_BYTES {
+                    let take = (IMAGE_HEADER_SNIFF_BYTES - prefix.len()).min(n);
+                    prefix.extend_from_slice(&buf[..take]);
+                }
+                hasher.update(&buf[..n]);
+                total_read = total_read.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "Failed streaming oversized worktree image {}: {err}",
+                    canonical_file.display()
+                )));
+            }
+        }
+    }
+    verify_opened_worktree_file_identity(
+        &opened.file,
+        canonical_worktree_root,
+        rel_path,
+        &canonical_file,
+        &opened.opened_meta,
+    )?;
+    let byte_size = total_read.max(initial_len);
+    if total_read < byte_size {
+        hasher.update(b"\0oversized-capped\0");
+        hasher.update(&byte_size.to_be_bytes());
+    }
+    let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+    Ok(Some((
+        mode,
+        RawImageSource::Oversized {
+            prefix,
+            byte_size,
+            fingerprint,
+        },
+    )))
+}
+
+/// 受控超大 `git cat-file blob` 进程树 Drop 守卫（Future 被外部取消丢弃时兜底同步强杀整树）
+struct OversizedCatFileTreeGuard {
+    tree: Option<platform::ProcessTreeHandle>,
+    completed_cleanly: bool,
+}
+
+impl Drop for OversizedCatFileTreeGuard {
+    fn drop(&mut self) {
+        if !self.completed_cleanly {
+            if let Some(mut tree) = self.tree.take() {
+                tree.drop_kill_sync();
+            }
+        }
+    }
+}
+
+/// 纯只读从 Git 对象库严格读取已知存在的图片 blob（P1-06 + P1-11）：
+/// - `<= 10 MiB` 全量读取；`> 10 MiB` 通过受超时/取消与进程树回收保护的异步管道流式哈希并仅保留 64 KiB 头部；
+/// - 对象大小或正文读取失败一律返回明确结构化错误（`details.reason = "git_object_read_failed"`），绝不静默伪装成缺侧。
+async fn read_git_blob_image_source_required(
+    runner: &ProcessRunner,
+    canonical_worktree_root: &Path,
+    blob_oid: &str,
+    side_label: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<RawImageSource, AppError> {
+    let byte_size = read_git_object_size_strict(
+        runner,
+        canonical_worktree_root,
+        blob_oid,
+        side_label,
+        cancel,
+    )
+    .await?;
+
+    if byte_size <= MAX_IMAGE_PREVIEW_BYTES {
+        let args = [
+            OsString::from("cat-file"),
+            OsString::from("blob"),
+            OsString::from(blob_oid),
+        ];
+        let output = run_readonly_git(
+            runner,
+            canonical_worktree_root,
+            &[],
+            &args,
+            cancel,
+            READONLY_GIT_TIMEOUT,
+        )
+        .await?;
+        if output.cancelled {
+            return Err(AppError::cancelled(
+                None,
+                "Git image blob read cancelled",
+                None,
+                None,
+            ));
+        }
+        if !output.success {
+            return Err(AppError::git_error(
+                format!(
+                    "Failed to read {side_label} Git image blob '{blob_oid}': {}",
+                    output.sanitized_stderr()
+                ),
+                output.status_code,
+                Some(output.sanitized_stderr()),
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_object_read_failed",
+                "side": side_label,
+                "blobOid": blob_oid,
+                "exitCode": output.status_code,
+                "stderr": output.sanitized_stderr(),
+            })));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&output.stdout);
+        let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+        let actual_size = output.stdout.len() as u64;
+        return Ok(RawImageSource::InMemory {
+            bytes: output.stdout,
+            byte_size: actual_size,
+            fingerprint,
+        });
+    }
+
+    // > 10 MiB 的 Git blob：受超时/取消与 ProcessTreeHandle 回收保护的恒定内存流式读取
+    check_cancelled(cancel, "Git oversized image blob read cancelled")?;
+    let mut full_args: Vec<OsString> = Vec::with_capacity(READONLY_GIT_GLOBAL_ARGS.len() + 3);
+    for arg in READONLY_GIT_GLOBAL_ARGS {
+        full_args.push(OsString::from(arg));
+    }
+    full_args.push(OsString::from("cat-file"));
+    full_args.push(OsString::from("blob"));
+    full_args.push(OsString::from(blob_oid));
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut std_cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(canonical_worktree_root),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    std_cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    platform::strip_unconfigured_inherited_git_env(&mut std_cmd);
+    let mut tree = platform::ProcessTreeHandle::prepare(&mut std_cmd);
+    let pipe_monitor = platform::PipeEofMonitor::new(true, false);
+    tree.set_pipe_eof_monitor(pipe_monitor.clone());
+
+    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+    tokio_cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = tokio_cmd.spawn().map_err(|err| {
+        AppError::io_error(format!(
+            "Failed spawning git cat-file for {side_label} oversized image blob '{blob_oid}': {err}"
+        ))
+    })?;
+    if let Some(pid) = child.id() {
+        tree.attach_pid(pid);
+    }
+
+    let mut guard = OversizedCatFileTreeGuard {
+        tree: Some(tree),
+        completed_cleanly: false,
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        pipe_monitor.mark_stdout_eof();
+        if let Some(tree_ref) = guard.tree.as_mut() {
+            let _ = tree_ref
+                .terminate_tree_async(false, PROCESS_TERM_GRACE, POST_KILL_CONFIRM_TIMEOUT, || {
+                    let _ = child.try_wait();
+                })
+                .await;
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+        guard.completed_cleanly = true;
+        return Err(AppError::git_error(
+            format!("Missing stdout pipe for {side_label} Git image blob '{blob_oid}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "git_object_read_failed",
+            "side": side_label,
+            "blobOid": blob_oid,
+        })));
+    };
+
+    enum StreamStep {
+        Bytes(usize),
+        ReadErr(std::io::Error),
+        Cancelled,
+        TimedOut,
+    }
+
+    let deadline = tokio::time::Instant::now() + READONLY_GIT_TIMEOUT;
+    let mut prefix = Vec::with_capacity(IMAGE_HEADER_SNIFF_BYTES);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total_read = 0u64;
+    let mut hit_cap = false;
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let mut read_err: Option<std::io::Error> = None;
+
+    loop {
+        if total_read >= MAX_OVERSIZED_IMAGE_HASH_BYTES {
+            hit_cap = true;
+            break;
+        }
+        let step = {
+            let mut cancel_fut = std::pin::pin!(async {
+                match cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            });
+            let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
+            let stdout_ref = &mut stdout;
+            let buf_ref = &mut buf[..];
+            std::future::poll_fn(|cx| {
+                if cancel_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(StreamStep::Cancelled);
+                }
+                if timeout_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(StreamStep::TimedOut);
+                }
+                let mut read_buf = ReadBuf::new(&mut *buf_ref);
+                match Pin::new(&mut *stdout_ref).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(StreamStep::Bytes(read_buf.filled().len())),
+                    Poll::Ready(Err(err)) => Poll::Ready(StreamStep::ReadErr(err)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        };
+
+        match step {
+            StreamStep::Bytes(0) => {
+                pipe_monitor.mark_stdout_eof();
+                break;
+            }
+            StreamStep::Bytes(n) => {
+                if prefix.len() < IMAGE_HEADER_SNIFF_BYTES {
+                    let take = (IMAGE_HEADER_SNIFF_BYTES - prefix.len()).min(n);
+                    prefix.extend_from_slice(&buf[..take]);
+                }
+                hasher.update(&buf[..n]);
+                total_read = total_read.saturating_add(n as u64);
+            }
+            StreamStep::ReadErr(err) if err.kind() == ErrorKind::Interrupted => continue,
+            StreamStep::ReadErr(err) => {
+                pipe_monitor.mark_stdout_failed();
+                read_err = Some(err);
+                break;
+            }
+            StreamStep::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            StreamStep::TimedOut => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    drop(stdout);
+
+    if hit_cap || cancelled || timed_out || read_err.is_some() {
+        if !pipe_monitor.is_stdout_eof() && !pipe_monitor.is_stdout_failed() {
+            pipe_monitor.mark_stdout_eof();
+        }
+        let mut status_opt = child.try_wait().ok().flatten();
+        let root_exited_early = status_opt.is_some();
+        if let Some(tree_ref) = guard.tree.as_mut() {
+            let _ = tree_ref
+                .terminate_tree_async(
+                    root_exited_early,
+                    PROCESS_TERM_GRACE,
+                    POST_KILL_CONFIRM_TIMEOUT,
+                    || {
+                        if status_opt.is_none() {
+                            if let Ok(Some(st)) = child.try_wait() {
+                                status_opt = Some(st);
+                            }
+                        }
+                    },
+                )
+                .await;
+        }
+        let _ = child.start_kill();
+        if status_opt.is_none() {
+            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+        }
+        guard.completed_cleanly = true;
+
+        if cancelled {
+            return Err(AppError::cancelled(
+                None,
+                format!("Cancelled reading {side_label} oversized Git image blob '{blob_oid}'"),
+                None,
+                None,
+            ));
+        }
+        if timed_out {
+            return Err(AppError::git_error(
+                format!(
+                    "Timed out reading {side_label} oversized Git image blob '{blob_oid}' after {}s",
+                    READONLY_GIT_TIMEOUT.as_secs()
+                ),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_object_read_failed",
+                "side": side_label,
+                "blobOid": blob_oid,
+                "timedOut": true,
+            })));
+        }
+        if let Some(err) = read_err {
+            return Err(AppError::git_error(
+                format!("Failed streaming {side_label} Git image blob '{blob_oid}': {err}"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_object_read_failed",
+                "side": side_label,
+                "blobOid": blob_oid,
+            })));
+        }
+
+        // 达到 256 MiB 哈希预算上限后安全终止进程树并返回有界指纹
+        hasher.update(b"\0git-blob-capped\0");
+        hasher.update(blob_oid.as_bytes());
+        hasher.update(&byte_size.to_be_bytes());
+        let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+        return Ok(RawImageSource::Oversized {
+            prefix,
+            byte_size: total_read.max(byte_size),
+            fingerprint,
+        });
+    }
+
+    // 正常读到 EOF 后在剩余截止时间与取消令牌约束下回收退出码
+    enum WaitStep {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+        TimedOut,
+    }
+
+    let wait_step = {
+        let mut cancel_fut = std::pin::pin!(async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        });
+        let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
+        let mut wait_fut = std::pin::pin!(child.wait());
+        std::future::poll_fn(|cx| {
+            if cancel_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(WaitStep::Cancelled);
+            }
+            if timeout_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(WaitStep::TimedOut);
+            }
+            match wait_fut.as_mut().poll(cx) {
+                Poll::Ready(res) => Poll::Ready(WaitStep::Exited(res)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    };
+
+    match wait_step {
+        WaitStep::Exited(Ok(status)) => {
+            guard.completed_cleanly = true;
+            if !status.success() {
+                return Err(AppError::git_error(
+                    format!(
+                        "git cat-file failed for {side_label} oversized image blob '{blob_oid}' (exit={:?})",
+                        status.code()
+                    ),
+                    status.code(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "git_object_read_failed",
+                    "side": side_label,
+                    "blobOid": blob_oid,
+                    "exitCode": status.code(),
+                })));
+            }
+        }
+        WaitStep::Exited(Err(err)) => {
+            guard.completed_cleanly = true;
+            return Err(AppError::git_error(
+                format!(
+                    "Failed waiting git cat-file for {side_label} oversized image blob '{blob_oid}': {err}"
+                ),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_object_read_failed",
+                "side": side_label,
+                "blobOid": blob_oid,
+            })));
+        }
+        WaitStep::Cancelled | WaitStep::TimedOut => {
+            let is_cancel = matches!(wait_step, WaitStep::Cancelled);
+            if let Some(tree_ref) = guard.tree.as_mut() {
+                let _ = tree_ref
+                    .terminate_tree_async(
+                        false,
+                        PROCESS_TERM_GRACE,
+                        POST_KILL_CONFIRM_TIMEOUT,
+                        || {
+                            let _ = child.try_wait();
+                        },
+                    )
+                    .await;
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await;
+            guard.completed_cleanly = true;
+            if is_cancel {
+                return Err(AppError::cancelled(
+                    None,
+                    format!("Cancelled waiting {side_label} oversized Git image blob '{blob_oid}'"),
+                    None,
+                    None,
+                ));
+            }
+            return Err(AppError::git_error(
+                format!("Timed out waiting git cat-file for {side_label} image blob '{blob_oid}'"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_object_read_failed",
+                "side": side_label,
+                "blobOid": blob_oid,
+                "timedOut": true,
+            })));
+        }
+    }
+
+    let fingerprint = format!("sha256:{}", hasher.finalize_hex());
+    Ok(RawImageSource::Oversized {
+        prefix,
+        byte_size: total_read.max(byte_size),
+        fingerprint,
+    })
+}
+
+/// 读取已跟踪图片双侧来源所需的上下文参数（P1-10：携带无损 `--raw -z` 记录，绝不反编码展示字符串）
+struct TrackedImageReadCtx<'a> {
+    runner: &'a ProcessRunner,
+    canonical_worktree_root: &'a Path,
+    snapshot: &'a RepoSnapshot,
+    fixed: &'a FixedIndexSnapshot,
+    validated: &'a ValidatedRepoPath,
+    canonical_repo_path: &'a str,
+    snapshot_entry: Option<&'a FileStatusEntry>,
+    raw_entry: Option<&'a TrackedRawDiffEntry>,
+    basis: RawDiffBasis,
+}
+
+fn is_regular_git_mode_str(mode: Option<&str>) -> bool {
+    matches!(mode.map(str::trim), Some("100644" | "100755"))
+}
+
+/// 按当前基准（Staged: HEAD→Index；Unstaged: Index→Working Tree）纯只读加载双侧图片数据：
+/// - P1-10：全链路使用无损 `canonical_repo_path` 与 `--raw -z` 原始 OID/字节路径；
+/// - P1-11：严格区分树条目不存在（`Ok(None)`）与已知对象读取失败（返回明确 `AppError::git_error`）。
+async fn read_tracked_image_sides(
+    ctx: &TrackedImageReadCtx<'_>,
+) -> Result<(Option<RawImageSource>, Option<RawImageSource>), AppError> {
+    let index_stage0 = ctx
+        .fixed
+        .entries
+        .iter()
+        .find(|entry| entry.stage == 0 && entry.repo_path == ctx.canonical_repo_path);
+
+    match ctx.basis {
+        RawDiffBasis::Staged => {
+            let old_source = if ctx.snapshot.head_kind == HeadKind::Unborn {
+                None
+            } else if let Some(raw_entry) = ctx.raw_entry {
+                if raw_entry.status_code == b'A' {
+                    None
+                } else if let Some(old_oid) = raw_entry.old_oid.as_deref() {
+                    if is_regular_git_mode_str(raw_entry.old_mode.as_deref()) {
+                        Some(
+                            read_git_blob_image_source_required(
+                                ctx.runner,
+                                ctx.canonical_worktree_root,
+                                old_oid,
+                                "old",
+                                None,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if let Some(head_oid) = ctx.snapshot.head_oid.as_deref() {
+                let old_encoded_path = ctx
+                    .snapshot_entry
+                    .filter(|e| {
+                        matches!(
+                            e.index_status,
+                            FileChangeStatus::Renamed | FileChangeStatus::Copied
+                        )
+                    })
+                    .and_then(|e| e.old_path.as_deref())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| ctx.canonical_repo_path.to_string());
+
+                let old_path_spec = validate_repo_path_syntax(&old_encoded_path)
+                    .ok()
+                    .map(|(_, rel)| rel.into_os_string())
+                    .unwrap_or_else(|| ctx.validated.os_path_spec.clone());
+
+                let tree_entries = read_head_tree_entries(
+                    ctx.runner,
+                    ctx.canonical_worktree_root,
+                    head_oid,
+                    Some(old_path_spec.as_os_str()),
+                    None,
+                )
+                .await?;
+                if let Some(entry) = tree_entries.get(&old_encoded_path) {
+                    if matches!(entry.mode, 0o100644 | 0o100755) {
+                        Some(
+                            read_git_blob_image_source_required(
+                                ctx.runner,
+                                ctx.canonical_worktree_root,
+                                &entry.oid,
+                                "old",
+                                None,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let new_source = if let Some(raw_entry) = ctx.raw_entry {
+                if raw_entry.status_code == b'D' {
+                    None
+                } else if let Some(new_oid) = raw_entry.new_oid.as_deref() {
+                    if is_regular_git_mode_str(raw_entry.new_mode.as_deref()) {
+                        Some(
+                            read_git_blob_image_source_required(
+                                ctx.runner,
+                                ctx.canonical_worktree_root,
+                                new_oid,
+                                "new",
+                                None,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                match index_stage0 {
+                    Some(entry) if matches!(entry.mode, 0o100644 | 0o100755) => Some(
+                        read_git_blob_image_source_required(
+                            ctx.runner,
+                            ctx.canonical_worktree_root,
+                            &entry.blob_oid,
+                            "new",
+                            None,
+                        )
+                        .await?,
+                    ),
+                    _ => None,
+                }
+            };
+
+            Ok((old_source, new_source))
+        }
+        RawDiffBasis::Unstaged => {
+            let old_source = match index_stage0 {
+                Some(entry) if matches!(entry.mode, 0o100644 | 0o100755) => Some(
+                    read_git_blob_image_source_required(
+                        ctx.runner,
+                        ctx.canonical_worktree_root,
+                        &entry.blob_oid,
+                        "old",
+                        None,
+                    )
+                    .await?,
+                ),
+                _ => match ctx.raw_entry {
+                    Some(raw_entry)
+                        if raw_entry.status_code != b'A'
+                            && is_regular_git_mode_str(raw_entry.old_mode.as_deref()) =>
+                    {
+                        if let Some(old_oid) = raw_entry.old_oid.as_deref() {
+                            Some(
+                                read_git_blob_image_source_required(
+                                    ctx.runner,
+                                    ctx.canonical_worktree_root,
+                                    old_oid,
+                                    "old",
+                                    None,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+            };
+
+            let wt_owned = ctx.canonical_worktree_root.to_path_buf();
+            let rel_owned = ctx.validated.rel_path.clone();
+            let wt_source = tokio::task::spawn_blocking(move || {
+                read_worktree_image_source(&wt_owned, &rel_owned)
+            })
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!("Failed joining worktree image read task: {err}"))
+            })??;
+            let new_source = wt_source.map(|(_, src)| src);
+
+            Ok((old_source, new_source))
+        }
+    }
+}
+
+/// 嗅探当前 Index 中目标路径对应 blob 前 8000 字节是否含 NUL（用于改名同时改模式的混合二进制分类）
+async fn is_index_entry_binary(
+    runner: &ProcessRunner,
+    canonical_worktree_root: &Path,
+    fixed: &FixedIndexSnapshot,
+    canonical_repo_path: &str,
+) -> bool {
+    let Some(entry) = fixed
+        .entries
+        .iter()
+        .find(|item| item.stage == 0 && item.repo_path == canonical_repo_path)
+    else {
+        return false;
+    };
+    if !matches!(entry.mode, 0o100644 | 0o100755) {
+        return false;
+    }
+    match read_git_blob_image_source_required(
+        runner,
+        canonical_worktree_root,
+        &entry.blob_oid,
+        "index",
+        None,
+    )
+    .await
+    {
+        Ok(RawImageSource::InMemory { bytes, .. }) => is_binary_buffer(&bytes),
+        Ok(RawImageSource::Oversized { prefix, .. }) => is_binary_buffer(&prefix),
+        Err(_) => false,
     }
 }
 

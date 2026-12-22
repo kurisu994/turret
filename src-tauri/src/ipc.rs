@@ -65,12 +65,48 @@ pub struct AppError {
     pub latest_index_version: Option<u64>,
 }
 
-/// 对错误消息与 stderr 诊断文本执行统一凭据脱敏（屏蔽 Bearer、URL user:pass、token/password、sk-/ghp_ 等密钥）
+/// 对错误消息与 stderr 诊断文本执行统一凭据脱敏（屏蔽 Bearer/Basic、URL 凭据、环境变量/自定义认证头键值对、JSON 凭据与常见令牌前缀）
 pub fn sanitize_diagnostic(raw: &str) -> String {
     let step1 = redact_url_credentials(raw);
     let step2 = redact_auth_schemes(&step1);
     let step3 = redact_kv_secrets(&step2);
     redact_token_prefixes(&step3)
+}
+
+/// 对嵌套结构化错误详情（`serde_json::Value`）执行递归脱敏：
+/// 1. 任意字符串值均经过 `sanitize_diagnostic`；
+/// 2. 对象的敏感键（含下划线环境变量名与自定义认证头名）对应的字符串值统一替换为 `[REDACTED]`。
+pub fn sanitize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(sanitize_diagnostic(&text)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sanitize_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut sanitized = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                let is_secret_field = is_sensitive_key_name(key.as_bytes());
+                let next_val = if is_secret_field {
+                    match val {
+                        serde_json::Value::Null => serde_json::Value::Null,
+                        serde_json::Value::Bool(b) => serde_json::Value::Bool(b),
+                        serde_json::Value::String(s) if s.is_empty() => {
+                            serde_json::Value::String(String::new())
+                        }
+                        serde_json::Value::String(_) | serde_json::Value::Number(_) => {
+                            serde_json::Value::String("[REDACTED]".to_string())
+                        }
+                        other => sanitize_json_value(other),
+                    }
+                } else {
+                    sanitize_json_value(val)
+                };
+                sanitized.insert(key, next_val);
+            }
+            serde_json::Value::Object(sanitized)
+        }
+        other => other,
+    }
 }
 
 fn is_url_userinfo_terminator(byte: u8) -> bool {
@@ -89,21 +125,15 @@ fn redact_url_credentials(input: &str) -> String {
         out.push_str(&input[cursor..scheme_end]);
 
         let bytes = input.as_bytes();
-        let mut scan = scheme_end;
-        let mut at_pos = None;
-        while scan < bytes.len() {
-            let b = bytes[scan];
-            if b == b'@' {
-                at_pos = Some(scan);
-                break;
-            }
-            if is_url_userinfo_terminator(b) {
-                break;
-            }
-            scan += 1;
+        let mut authority_end = scheme_end;
+        while authority_end < bytes.len() && !is_url_userinfo_terminator(bytes[authority_end]) {
+            authority_end += 1;
         }
 
-        if let Some(at) = at_pos {
+        // 在 authority 区间内取最后一个 `@`，兼容密码本身包含 `@` 字符的 URL 凭据
+        let authority = &bytes[scheme_end..authority_end];
+        if let Some(last_at_rel) = authority.iter().rposition(|&b| b == b'@') {
+            let at = scheme_end + last_at_rel;
             let userinfo = &input[scheme_end..at];
             if userinfo.contains(':') {
                 out.push_str("***:***@");
@@ -124,6 +154,150 @@ fn redact_url_credentials(input: &str) -> String {
 
 fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
     idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_')
+}
+
+fn is_key_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// 判定完整键名（支持下划线环境变量名、连字符 HTTP 自定义认证头与驼峰 JSON 字段名）是否属于敏感凭据键
+fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
+    const EXACT_KEYS: &[&str] = &[
+        "access_token",
+        "accesstoken",
+        "access-token",
+        "refresh_token",
+        "refreshtoken",
+        "refresh-token",
+        "client_secret",
+        "clientsecret",
+        "client-secret",
+        "private_key",
+        "privatekey",
+        "private-key",
+        "api_key",
+        "apikey",
+        "api-key",
+        "api_secret",
+        "apisecret",
+        "api-secret",
+        "auth_token",
+        "authtoken",
+        "auth-token",
+        "auth_key",
+        "authkey",
+        "auth-key",
+        "session_token",
+        "sessiontoken",
+        "session-token",
+        "bearer_token",
+        "bearer-token",
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+        "password",
+        "passwd",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "secret-key",
+        "token",
+        "credential",
+        "credentials",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x_api_key",
+        "x-auth-token",
+        "x_auth_token",
+        "x-access-token",
+        "x_access_token",
+        "x-secret-key",
+        "x_secret_key",
+        "x-token",
+        "x_token",
+        "x-auth",
+        "x_auth",
+        "x-credential",
+        "x_credential",
+        "x-password",
+        "x_password",
+    ];
+
+    const SENSITIVE_SUFFIXES: &[&str] = &[
+        "api_key",
+        "api-key",
+        "apikey",
+        "api_secret",
+        "api-secret",
+        "apisecret",
+        "access_token",
+        "access-token",
+        "accesstoken",
+        "refresh_token",
+        "refresh-token",
+        "refreshtoken",
+        "auth_token",
+        "auth-token",
+        "authtoken",
+        "auth_key",
+        "auth-key",
+        "authkey",
+        "access_key",
+        "access-key",
+        "accesskey",
+        "secret_key",
+        "secret-key",
+        "secretkey",
+        "private_key",
+        "private-key",
+        "privatekey",
+        "client_secret",
+        "client-secret",
+        "clientsecret",
+        "session_token",
+        "session-token",
+        "authorization",
+        "credential",
+        "credentials",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+    ];
+
+    if raw_key.is_empty() || raw_key.len() > 128 {
+        return false;
+    }
+    let lowered: String = raw_key
+        .iter()
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect();
+    if EXACT_KEYS.contains(&lowered.as_str()) {
+        return true;
+    }
+    for &suffix in SENSITIVE_SUFFIXES {
+        if let Some(prefix) = lowered.strip_suffix(suffix) {
+            if !prefix.is_empty() && (prefix.ends_with('_') || prefix.ends_with('-')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_authorization_header_key(raw_key: &[u8]) -> bool {
+    if raw_key.eq_ignore_ascii_case(b"authorization")
+        || raw_key.eq_ignore_ascii_case(b"proxy-authorization")
+        || raw_key.eq_ignore_ascii_case(b"proxy_authorization")
+    {
+        return true;
+    }
+    let lowered: String = raw_key
+        .iter()
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect();
+    lowered.ends_with("-authorization") || lowered.ends_with("_authorization")
 }
 
 fn redact_auth_schemes(input: &str) -> String {
@@ -174,53 +348,50 @@ fn redact_auth_schemes(input: &str) -> String {
     out
 }
 
-fn match_secret_key(
-    bytes: &[u8],
-    idx: usize,
-    secret_keys: &[&'static [u8]],
-) -> Option<(&'static [u8], usize)> {
-    // 1. 匹配转义引号键（如日志或嵌套 JSON 中的 \"token\"）
+fn match_secret_key(bytes: &[u8], idx: usize) -> Option<(&[u8], usize)> {
+    // 1. 匹配转义引号键（如日志或嵌套 JSON 中的 \"token\" / \"OPENAI_API_KEY\"）
     if bytes[idx..].starts_with(b"\\\"") {
         let key_start = idx + 2;
-        for &key in secret_keys {
-            let key_end = key_start + key.len();
-            if key_end + 2 <= bytes.len()
-                && bytes[key_start..key_end].eq_ignore_ascii_case(key)
-                && &bytes[key_end..key_end + 2] == b"\\\""
-            {
-                return Some((key, key_end + 2));
-            }
+        let mut key_end = key_start;
+        while key_end < bytes.len() && is_key_ident_byte(bytes[key_end]) {
+            key_end += 1;
+        }
+        if key_end > key_start
+            && bytes[key_end..].starts_with(b"\\\"")
+            && is_sensitive_key_name(&bytes[key_start..key_end])
+        {
+            return Some((&bytes[key_start..key_end], key_end + 2));
         }
         return None;
     }
 
-    // 2. 匹配标准单/双引号键（如 JSON 中的 "apiKey" 或 'secret'）
+    // 2. 匹配标准单/双引号键（如 JSON 中的 "apiKey"、"X-API-Key" 或 'secret'）
     if matches!(bytes[idx], b'"' | b'\'') && (idx == 0 || bytes[idx - 1] != b'\\') {
         let quote = bytes[idx];
         let key_start = idx + 1;
-        for &key in secret_keys {
-            let key_end = key_start + key.len();
-            if key_end < bytes.len()
-                && bytes[key_start..key_end].eq_ignore_ascii_case(key)
-                && bytes[key_end] == quote
-            {
-                return Some((key, key_end + 1));
-            }
+        let mut key_end = key_start;
+        while key_end < bytes.len() && is_key_ident_byte(bytes[key_end]) {
+            key_end += 1;
+        }
+        if key_end > key_start
+            && key_end < bytes.len()
+            && bytes[key_end] == quote
+            && is_sensitive_key_name(&bytes[key_start..key_end])
+        {
+            return Some((&bytes[key_start..key_end], key_end + 1));
         }
         return None;
     }
 
-    // 3. 匹配无引号键（如 CLI / env / header 中的 token = ... 或 api_key: ...）
-    if is_word_boundary_before(bytes, idx) {
-        for &key in secret_keys {
-            let key_end = idx + key.len();
-            if key_end <= bytes.len() && bytes[idx..key_end].eq_ignore_ascii_case(key) {
-                let boundary_after = key_end == bytes.len()
-                    || (!bytes[key_end].is_ascii_alphanumeric() && bytes[key_end] != b'_');
-                if boundary_after {
-                    return Some((key, key_end));
-                }
-            }
+    // 3. 匹配无引号完整键名（支持 OPENAI_API_KEY=..., GITHUB_TOKEN=..., X-Auth-Token: ... 等）
+    if bytes[idx].is_ascii_alphanumeric() && (idx == 0 || !is_key_ident_byte(bytes[idx - 1])) {
+        let mut key_end = idx;
+        while key_end < bytes.len() && is_key_ident_byte(bytes[key_end]) {
+            key_end += 1;
+        }
+        let key_slice = &bytes[idx..key_end];
+        if is_sensitive_key_name(key_slice) {
+            return Some((key_slice, key_end));
         }
     }
 
@@ -233,128 +404,127 @@ fn is_unquoted_value_delimiter(byte: u8) -> bool {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
-    const SECRET_KEYS: &[&[u8]] = &[
-        b"access_token",
-        b"accesstoken",
-        b"refresh_token",
-        b"refreshtoken",
-        b"client_secret",
-        b"clientsecret",
-        b"api_key",
-        b"apikey",
-        b"authorization",
-        b"password",
-        b"passwd",
-        b"secret",
-        b"token",
-    ];
-
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut idx = 0usize;
 
     while idx < bytes.len() {
-        if let Some((key, after_key)) = match_secret_key(bytes, idx, SECRET_KEYS) {
-            let mut sep_idx = after_key;
-            while sep_idx < bytes.len() && matches!(bytes[sep_idx], b' ' | b'\t') {
-                sep_idx += 1;
-            }
-
-            if sep_idx < bytes.len() && matches!(bytes[sep_idx], b'=' | b':') {
-                let mut val_start = sep_idx + 1;
-                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                    val_start += 1;
+        if bytes[idx] < 0x80 {
+            if let Some((key, after_key)) = match_secret_key(bytes, idx) {
+                let mut sep_idx = after_key;
+                while sep_idx < bytes.len() && matches!(bytes[sep_idx], b' ' | b'\t') {
+                    sep_idx += 1;
                 }
 
-                if val_start < bytes.len() {
-                    // 情况 A：转义双引号包裹的值 \"...\"
-                    if bytes[val_start..].starts_with(b"\\\"") {
-                        let mut scan = val_start + 2;
-                        let mut closed = false;
-                        while scan < bytes.len() {
-                            if matches!(bytes[scan], b'\n' | b'\r') {
-                                break;
-                            }
-                            if bytes[scan..].starts_with(b"\\\"") {
-                                scan += 2;
-                                closed = true;
-                                break;
-                            }
-                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                                scan += 2;
-                            } else {
-                                scan += 1;
-                            }
-                        }
-                        out.push_str(&input[idx..val_start]);
-                        out.push_str("\\\"[REDACTED]");
-                        if closed {
-                            out.push_str("\\\"");
-                        }
-                        idx = scan;
-                        continue;
+                if sep_idx < bytes.len() && matches!(bytes[sep_idx], b'=' | b':') {
+                    let mut val_start = sep_idx + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
                     }
 
-                    // 情况 B：普通单/双引号包裹的值 "..." 或 '...'
-                    if matches!(bytes[val_start], b'"' | b'\'') {
-                        let quote = bytes[val_start];
-                        let mut scan = val_start + 1;
-                        let mut closed = false;
-                        while scan < bytes.len() {
-                            if matches!(bytes[scan], b'\n' | b'\r') {
-                                break;
+                    if val_start < bytes.len() {
+                        // 情况 A：转义双引号包裹的值 \"...\"
+                        if bytes[val_start..].starts_with(b"\\\"") {
+                            let mut scan = val_start + 2;
+                            let mut closed = false;
+                            while scan < bytes.len() {
+                                if matches!(bytes[scan], b'\n' | b'\r') {
+                                    break;
+                                }
+                                if bytes[scan..].starts_with(b"\\\"") {
+                                    scan += 2;
+                                    closed = true;
+                                    break;
+                                }
+                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                    scan += 2;
+                                } else {
+                                    scan += 1;
+                                }
                             }
-                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                                scan += 2;
-                            } else if bytes[scan] == quote {
-                                scan += 1;
-                                closed = true;
-                                break;
-                            } else {
-                                scan += 1;
+                            out.push_str(&input[idx..val_start]);
+                            out.push_str("\\\"[REDACTED]");
+                            if closed {
+                                out.push_str("\\\"");
                             }
+                            idx = scan;
+                            continue;
                         }
-                        out.push_str(&input[idx..val_start]);
-                        out.push(quote as char);
-                        out.push_str("[REDACTED]");
-                        if closed {
+
+                        // 情况 B：普通单/双引号包裹的值 "..." 或 '...'
+                        if matches!(bytes[val_start], b'"' | b'\'') {
+                            let quote = bytes[val_start];
+                            let mut scan = val_start + 1;
+                            let mut closed = false;
+                            while scan < bytes.len() {
+                                if matches!(bytes[scan], b'\n' | b'\r') {
+                                    break;
+                                }
+                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                    scan += 2;
+                                } else if bytes[scan] == quote {
+                                    scan += 1;
+                                    closed = true;
+                                    break;
+                                } else {
+                                    scan += 1;
+                                }
+                            }
+                            out.push_str(&input[idx..val_start]);
                             out.push(quote as char);
-                        }
-                        idx = scan;
-                        continue;
-                    }
-
-                    // 情况 C：无引号值（支持 authorization = Scheme Credential 双词形式）
-                    let mut val_end = val_start;
-                    while val_end < bytes.len() && !is_unquoted_value_delimiter(bytes[val_end]) {
-                        val_end += 1;
-                    }
-                    if key.eq_ignore_ascii_case(b"authorization") && val_end > val_start {
-                        let mut next = val_end;
-                        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
-                            next += 1;
-                        }
-                        if next > val_end && next < bytes.len() {
-                            let mut second_end = next;
-                            while second_end < bytes.len()
-                                && !is_unquoted_value_delimiter(bytes[second_end])
-                            {
-                                second_end += 1;
+                            out.push_str("[REDACTED]");
+                            if closed {
+                                out.push(quote as char);
                             }
-                            if second_end > next
-                                && !bytes[next..second_end].contains(&b'=')
-                                && !bytes[next..second_end].contains(&b':')
-                            {
-                                val_end = second_end;
+                            idx = scan;
+                            continue;
+                        }
+
+                        // 情况 C：无引号值（支持 Authorization / Proxy-Authorization 的 Scheme Credential 双词及多参数形式）
+                        let mut val_end = val_start;
+                        while val_end < bytes.len() && !is_unquoted_value_delimiter(bytes[val_end])
+                        {
+                            val_end += 1;
+                        }
+                        if is_authorization_header_key(key) && val_end > val_start {
+                            let first_tok = &bytes[val_start..val_end];
+                            let is_multi_param = first_tok.eq_ignore_ascii_case(b"digest")
+                                || first_tok.eq_ignore_ascii_case(b"aws4-hmac-sha256");
+                            if is_multi_param {
+                                // 多参数认证头（如 Digest / AWS4-HMAC-SHA256）脱敏至行尾
+                                while val_end < bytes.len()
+                                    && !matches!(bytes[val_end], b'\r' | b'\n')
+                                {
+                                    val_end += 1;
+                                }
+                            } else {
+                                let mut next = val_end;
+                                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                                    next += 1;
+                                }
+                                if next > val_end && next < bytes.len() {
+                                    let mut second_end = next;
+                                    while second_end < bytes.len()
+                                        && !is_unquoted_value_delimiter(bytes[second_end])
+                                    {
+                                        second_end += 1;
+                                    }
+                                    if second_end > next
+                                        && !bytes[next..second_end].contains(&b'=')
+                                        && !bytes[next..second_end].contains(&b':')
+                                    {
+                                        val_end = second_end;
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    if val_end > val_start {
-                        out.push_str(&input[idx..val_start]);
-                        out.push_str("[REDACTED]");
-                        idx = val_end;
-                        continue;
+                        if val_end > val_start {
+                            out.push_str(&input[idx..val_start]);
+                            out.push_str("[REDACTED]");
+                            idx = val_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -381,6 +551,11 @@ fn redact_token_prefixes(input: &str) -> String {
         (b"ghs_", 10, "[REDACTED_TOKEN]"),
         (b"ghr_", 10, "[REDACTED_TOKEN]"),
         (b"glpat-", 10, "[REDACTED_TOKEN]"),
+        (b"gldt-", 10, "[REDACTED_TOKEN]"),
+        (b"glrt-", 10, "[REDACTED_TOKEN]"),
+        (b"xoxb-", 10, "[REDACTED_TOKEN]"),
+        (b"xoxp-", 10, "[REDACTED_TOKEN]"),
+        (b"xoxa-", 10, "[REDACTED_TOKEN]"),
         (b"sk-", 8, "[REDACTED_KEY]"),
     ];
 
@@ -448,7 +623,8 @@ impl AppError {
             code: AppErrorCode::ExternalLock,
             message: sanitize_diagnostic(&message.into()),
             retryable: true,
-            details: lock_path.map(|path| serde_json::json!({ "lockPath": path })),
+            details: lock_path
+                .map(|path| sanitize_json_value(serde_json::json!({ "lockPath": path }))),
             operation_id: None,
             latest_state_version: None,
             latest_index_version: None,
@@ -642,6 +818,19 @@ impl AppError {
     ) -> Self {
         self.latest_state_version = latest_state_version;
         self.latest_index_version = latest_index_version;
+        self
+    }
+
+    /// 附加经递归凭据脱敏的结构化错误详情
+    pub fn with_sanitized_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(sanitize_json_value(details));
+        self
+    }
+
+    /// 对当前 `AppError` 的消息与嵌套 `details` 执行统一脱敏兜底
+    pub fn sanitize(mut self) -> Self {
+        self.message = sanitize_diagnostic(&self.message);
+        self.details = self.details.map(sanitize_json_value);
         self
     }
 }
@@ -1372,6 +1561,65 @@ mod tests {
         }
         assert!(cleaned_spaced.contains("tokenizer = safe_word"));
         assert!(cleaned_spaced.contains("token_count = 7"));
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_env_vars_custom_headers_at_url_and_nested_details() {
+        let raw = concat!(
+            "OPENAI_API_KEY=opaque_value_42 ",
+            "GITHUB_TOKEN=opaque_value_42 ",
+            "CUSTOM_SERVICE_SECRET=\"quoted secret 99\" ",
+            "X-API-Key: custom_x_api_key_88 ",
+            "X-Auth-Token: custom_x_auth_77 ",
+            "X-Custom-Token: custom_hdr_66 ",
+            "Proxy-Authorization: Basic cHJveHk6c2VjcmV0 ",
+            "https://alice:p@ss!w0rd@git.example.com/org/repo.git ",
+            "sk-live-abcdef123456"
+        );
+        let cleaned = sanitize_diagnostic(raw);
+        for leaked in [
+            "opaque_value_42",
+            "quoted secret 99",
+            "custom_x_api_key_88",
+            "custom_x_auth_77",
+            "custom_hdr_66",
+            "cHJveHk6c2VjcmV0",
+            "p@ss!w0rd",
+            "sk-live-abcdef123456",
+        ] {
+            assert!(
+                !cleaned.contains(leaked),
+                "Sensitive value '{leaked}' leaked in: {cleaned}"
+            );
+        }
+
+        let err = AppError::internal_error("failed with OPENAI_API_KEY=env_secret_123")
+            .with_sanitized_details(serde_json::json!({
+                "nested": {
+                    "OPENAI_API_KEY": "nested_key_456",
+                    "X-API-Key": "nested_hdr_789",
+                    "headers": [
+                        "Authorization: Bearer nested_bearer_001",
+                        "GITHUB_TOKEN=nested_gh_002"
+                    ],
+                    "safeCount": 3,
+                    "tokenizer": "safe_tok"
+                }
+            }));
+        let err_json = serde_json::to_string(&err).expect("serialize sanitized AppError");
+        for leaked in [
+            "env_secret_123",
+            "nested_key_456",
+            "nested_hdr_789",
+            "nested_bearer_001",
+            "nested_gh_002",
+        ] {
+            assert!(
+                !err_json.contains(leaked),
+                "Nested detail secret '{leaked}' leaked in: {err_json}"
+            );
+        }
+        assert!(err_json.contains("safe_tok"));
     }
 
     #[test]

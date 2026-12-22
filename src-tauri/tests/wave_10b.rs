@@ -1227,7 +1227,7 @@ fn wave_10b_lib_ipc_wiring_external_write_invalidation_and_smoke_report() {
 
         assert!(RepoManager::shared().close_repo(&snap1.repo_id));
 
-        // 4. 验证 execute_ipc_smoke_report 保持全绿且未到波次命令继续返回 NotImplemented
+        // 4. 验证 execute_ipc_smoke_report 保持全绿且已接线命令对未注册仓返回 InvalidInput
         let data_dir = ExclusiveTempDir::new_or_panic("turret-10b-ipc-smoke-data");
         let report = execute_ipc_smoke_report(
             Ok(data_dir.path().to_path_buf()),
@@ -1236,11 +1236,10 @@ fn wave_10b_lib_ipc_wiring_external_write_invalidation_and_smoke_report() {
         )
         .await
         .expect("execute_ipc_smoke_report must stay green");
-        let not_impl = AppErrorCode::NotImplemented;
         assert!(report.passed);
         assert_eq!(report.registered_command_count, 13);
         assert_eq!(report.repo_commit_error_code, AppErrorCode::InvalidInput);
-        assert_eq!(report.ai_generate_error_code, not_impl);
+        assert_eq!(report.ai_generate_error_code, AppErrorCode::InvalidInput);
     });
 }
 
