@@ -9,6 +9,7 @@
     detectAiShortcutPlatform,
     evaluateAiConfigurationReadiness,
     formatAiKeyboardEventShortcut,
+    getAiErrorGuidance,
     getAiGenerateShortcutLabel,
     invokeAiCancelGeneration,
     invokeAiGenerateCommitMessage,
@@ -233,6 +234,7 @@
   const canRegenerate = $derived<boolean>(controller.canRegenerate);
   const canStop = $derived<boolean>(controller.canStop);
   const sanitizedError = $derived<AppError | null>(controller.sanitizedError);
+  const errorGuidance = $derived<string | null>(controller.errorGuidance);
   const sanitizedCancelError = $derived<AppError | null>(
     sanitizeAiError(activeStore.lastCancelError),
   );
@@ -498,9 +500,19 @@
     >
       <strong class="ai-error-code">[{sanitizedError.code}]</strong>
       <span class="ai-error-message" data-testid="ai-controls-error-message">
-        {sanitizedError.message}
+        {errorGuidance ?? sanitizedError.message}
       </span>
       <span class="ai-error-preserved">（原有提交草稿已完整保留）</span>
+      {#if errorGuidance !== null && onOpenAiSettings}
+        <button
+          type="button"
+          class="ai-btn ai-btn-compact"
+          data-testid="ai-controls-error-open-settings-button"
+          onclick={() => onOpenAiSettings?.()}
+        >
+          前往 AI 设置
+        </button>
+      {/if}
     </div>
   {/if}
 </section>

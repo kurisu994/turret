@@ -54,14 +54,17 @@ export interface DisplayRect {
   isPrimary?: boolean;
 }
 
-/** 带多窗口并发归属元数据（writerId / writeEpoch）与可选快照来源 DPI 的布局快照扩展类型（与只读 LayoutSnapshot 双向兼容） */
+/** 带多窗口并发归属元数据（writerId / writeEpoch / expectedBase*）与可选快照来源 DPI 的布局快照扩展类型（与只读 LayoutSnapshot 双向兼容） */
 export interface VersionedLayoutSnapshot extends LayoutSnapshot {
-  /** 写入方窗口或 Store 实例唯一标识 */
-  writerId?: string;
-  /** 写入方代际号（同 writer 沿用当前 epoch，新 writer 接管时自已加载代际递增） */
-  writeEpoch?: number;
   /** 可选记录保存该快照时的来源显示器缩放因子（缺省表示未记录来源 DPI，恢复时保持逻辑尺寸不变，10I P1-08） */
   sourceScaleFactor?: number;
+}
+
+/** 指定作用域已确认（已加载采纳或保存真正落盘成功）的布局读取基线版本三元组（P0-10） */
+export interface LayoutConfirmedBaseline {
+  writerId: string | null;
+  writeEpoch: number;
+  writeSequence: number;
 }
 
 /** 布局持久化过期写入冲突详情（发生 StaleState 时立即暂停该作用域写入，禁止自动重编号覆盖） */
@@ -171,7 +174,7 @@ function generateLayoutWriterId(): string {
   return `layout-writer-${globalLayoutWriterCounter}-${entropy}`;
 }
 
-/** 克隆布局快照（保留可选并发元数据），防止外部意外就地修改内部缓存 */
+/** 克隆布局快照（保留可选并发与基线元数据），防止外部意外就地修改内部缓存 */
 function cloneLayout(layout: VersionedLayoutSnapshot): VersionedLayoutSnapshot {
   const copy: VersionedLayoutSnapshot = {
     version: layout.version,
@@ -198,9 +201,29 @@ function cloneLayout(layout: VersionedLayoutSnapshot): VersionedLayoutSnapshot {
   if (isPositiveSafeInteger(layout.writeEpoch)) {
     copy.writeEpoch = layout.writeEpoch;
   }
+  if (isNonEmptyString(layout.expectedBaseWriterId)) {
+    copy.expectedBaseWriterId = layout.expectedBaseWriterId.trim();
+  }
+  if (isPositiveSafeInteger(layout.expectedBaseEpoch)) {
+    copy.expectedBaseEpoch = layout.expectedBaseEpoch;
+  }
+  if (isPositiveSafeInteger(layout.expectedBaseSequence)) {
+    copy.expectedBaseSequence = layout.expectedBaseSequence;
+  }
   if (isPositiveFiniteNumber(layout.sourceScaleFactor)) {
     copy.sourceScaleFactor = layout.sourceScaleFactor;
   }
+  return copy;
+}
+
+/** 克隆并剥离仅用于单次保存 CAS 校验的 expectedBase* 字段（用于缓存、内存持久化与状态展示） */
+function stripExpectedBaseFields(
+  layout: VersionedLayoutSnapshot,
+): VersionedLayoutSnapshot {
+  const copy = cloneLayout(layout);
+  delete copy.expectedBaseWriterId;
+  delete copy.expectedBaseEpoch;
+  delete copy.expectedBaseSequence;
   return copy;
 }
 
@@ -809,6 +832,39 @@ export function sanitizeLayoutSnapshot(
     writeEpoch = safeBase.writeEpoch;
   }
 
+  let expectedBaseWriterId: string | undefined = undefined;
+  if (input.expectedBaseWriterId !== undefined) {
+    if (isNonEmptyString(input.expectedBaseWriterId)) {
+      expectedBaseWriterId = input.expectedBaseWriterId.trim();
+    } else {
+      reasons.push(
+        `基线写入方标识 expectedBaseWriterId 非法 (${String(input.expectedBaseWriterId)})，已忽略`,
+      );
+    }
+  }
+
+  let expectedBaseEpoch: number | undefined = undefined;
+  if (input.expectedBaseEpoch !== undefined) {
+    if (isPositiveSafeInteger(input.expectedBaseEpoch)) {
+      expectedBaseEpoch = input.expectedBaseEpoch;
+    } else {
+      reasons.push(
+        `基线写入代际 expectedBaseEpoch 非法 (${String(input.expectedBaseEpoch)})，已忽略`,
+      );
+    }
+  }
+
+  let expectedBaseSequence: number | undefined = undefined;
+  if (input.expectedBaseSequence !== undefined) {
+    if (isPositiveSafeInteger(input.expectedBaseSequence)) {
+      expectedBaseSequence = input.expectedBaseSequence;
+    } else {
+      reasons.push(
+        `基线写入序号 expectedBaseSequence 非法 (${String(input.expectedBaseSequence)})，已忽略`,
+      );
+    }
+  }
+
   let sourceScaleFactor: number | undefined = undefined;
   if (input.sourceScaleFactor !== undefined) {
     if (isPositiveFiniteNumber(input.sourceScaleFactor)) {
@@ -846,6 +902,15 @@ export function sanitizeLayoutSnapshot(
   }
   if (writeEpoch !== undefined) {
     finalSnapshot.writeEpoch = writeEpoch;
+  }
+  if (expectedBaseWriterId !== undefined) {
+    finalSnapshot.expectedBaseWriterId = expectedBaseWriterId;
+  }
+  if (expectedBaseEpoch !== undefined) {
+    finalSnapshot.expectedBaseEpoch = expectedBaseEpoch;
+  }
+  if (expectedBaseSequence !== undefined) {
+    finalSnapshot.expectedBaseSequence = expectedBaseSequence;
   }
   if (sourceScaleFactor !== undefined) {
     finalSnapshot.sourceScaleFactor = sourceScaleFactor;
@@ -1278,6 +1343,16 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
         ? clean.writeSequence
         : null;
 
+      const expectedBaseWriter = isNonEmptyString(clean.expectedBaseWriterId)
+        ? clean.expectedBaseWriterId.trim()
+        : null;
+      const expectedBaseEpoch = isPositiveSafeInteger(clean.expectedBaseEpoch)
+        ? clean.expectedBaseEpoch
+        : null;
+      const expectedBaseSeq = isPositiveSafeInteger(clean.expectedBaseSequence)
+        ? clean.expectedBaseSequence
+        : null;
+
       const buildStaleError = (reason: string, message: string): CommandError => ({
         code: 'StaleState',
         message,
@@ -1287,6 +1362,9 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
           existingWriterId: existingWriter,
           existingWriteEpoch: existingEpoch,
           existingWriteSequence: existingSeq,
+          expectedBaseWriterId: expectedBaseWriter,
+          expectedBaseEpoch: expectedBaseEpoch,
+          expectedBaseSequence: expectedBaseSeq,
           incomingWriterId: incomingWriter,
           incomingWriteEpoch: incomingEpoch,
           incomingWriteSequence: incomingSeq,
@@ -1336,8 +1414,33 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
           );
         }
       }
+
+      // P0-10：与 Rust lib.rs layout_save_in_dir 保持 100% 同构的读取基线 CAS 校验：
+      // 既有单调/归属检查通过后，在准许覆盖/接管前强校验 expectedBase(WriterId/Epoch/Sequence) 与当前落盘版本完全一致
+      const hasTrackedExistingVersion =
+        existingWriter !== null || existingEpoch !== null || existingSeq !== null;
+      if (hasTrackedExistingVersion) {
+        const baseWriterMatches =
+          existingWriter === null
+            ? expectedBaseWriter === null
+            : expectedBaseWriter === existingWriter;
+        const baseEpochMatches =
+          existingEpoch === null
+            ? expectedBaseEpoch === null
+            : expectedBaseEpoch === existingEpoch;
+        const baseSeqMatches =
+          existingSeq === null
+            ? expectedBaseSeq === null
+            : expectedBaseSeq === existingSeq;
+        if (!baseWriterMatches || !baseEpochMatches || !baseSeqMatches) {
+          throw buildStaleError(
+            'stale_layout_base_version',
+            `Stale layout base version expected (${String(expectedBaseWriter)}, epoch=${String(expectedBaseEpoch)}, seq=${String(expectedBaseSeq)}) against stored (${String(existingWriter)}, epoch=${storedEpochVal}, seq=${storedSeqVal})`,
+          );
+        }
+      }
     }
-    memoryStore.set(key, cloneLayout(clean));
+    memoryStore.set(key, stripExpectedBaseFields(clean));
   }
 
   return {
@@ -1373,10 +1476,12 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
         if (!ownership.valid) {
           return createFallbackSnapshot(normalizedRepo, windowKind);
         }
-        const clean = sanitizeLayoutSnapshot(
-          loaded,
-          createFallbackSnapshot(normalizedRepo, windowKind),
-        ).snapshot;
+        const clean = stripExpectedBaseFields(
+          sanitizeLayoutSnapshot(
+            loaded,
+            createFallbackSnapshot(normalizedRepo, windowKind),
+          ).snapshot,
+        );
         memoryStore.set(key, cloneLayout(clean));
         return clean;
       } catch (err) {
@@ -1402,7 +1507,7 @@ export function createDefaultLayoutPersistenceAdapter(): LayoutPersistenceAdapte
 
       try {
         await invokeCommand(IPC_COMMANDS.LAYOUT_SAVE, { layout: clean });
-        memoryStore.set(key, cloneLayout(clean));
+        memoryStore.set(key, stripExpectedBaseFields(clean));
       } catch (err) {
         const normalized = normalizeCommandError(err);
         if (!isTauriRuntime() && normalized.code === 'NotImplemented') {
@@ -1697,12 +1802,26 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
           const scopeWriteEpoch = resolveWriteEpochForKey(key);
           const nextScopeSeq = (writeSequenceByKey.get(key) ?? 0) + 1;
           writeSequenceByKey.set(key, nextScopeSeq);
+          // P0-10：每次写盘携带当前已确认（仅加载采纳或保存真正成功后更新）的读取基线版本；
+          // 普通 I/O 失败绝不推进 confirmed* 基线，确保迟到重试/flush() 仍携带原基线并由后端拦截冲突
+          const confirmedBaseWriter = confirmedWriterIdByKey.get(key) ?? null;
+          const confirmedBaseEpoch = confirmedWriteEpochByKey.get(key) ?? 0;
+          const confirmedBaseSeq = confirmedWriteSequenceByKey.get(key) ?? 0;
           const payloadWithMeta: VersionedLayoutSnapshot = {
-            ...cloneLayout(currentLayoutToSave),
+            ...stripExpectedBaseFields(currentLayoutToSave),
             writerId,
             writeEpoch: scopeWriteEpoch,
             writeSequence: nextScopeSeq,
           };
+          if (isNonEmptyString(confirmedBaseWriter)) {
+            payloadWithMeta.expectedBaseWriterId = confirmedBaseWriter.trim();
+          }
+          if (isPositiveSafeInteger(confirmedBaseEpoch)) {
+            payloadWithMeta.expectedBaseEpoch = confirmedBaseEpoch;
+          }
+          if (isPositiveSafeInteger(confirmedBaseSeq)) {
+            payloadWithMeta.expectedBaseSequence = confirmedBaseSeq;
+          }
           inFlightRevisionByKey.set(key, currentRevisionToSave);
 
           try {
@@ -2346,9 +2465,11 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
 
       const fallback = createScopedDefault(targetRepoId, targetWindowKind);
       const sanitized = ownership.valid
-        ? sanitizeLayoutSnapshot(loaded, fallback, {
-            referenceViewportWidth: hasExplicitViewportWidth ? viewportWidth : undefined,
-          }).snapshot
+        ? stripExpectedBaseFields(
+            sanitizeLayoutSnapshot(loaded, fallback, {
+              referenceViewportWidth: hasExplicitViewportWidth ? viewportWidth : undefined,
+            }).snapshot,
+          )
         : fallback;
 
       // 10F P0-02 / 10I P1-08：窗口恢复链路唯一一次可见屏钳位；快照未记录来源 DPI 时不缩放逻辑尺寸
@@ -2620,7 +2741,10 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
       const inFlightRev = inFlightRevisionByKey.get(scopeKey) ?? -1;
       const latestScheduledRev = Math.max(queuedRev, inFlightRev);
 
-      if (localRev > committedRev && localRev > latestScheduledRev) {
+      if (
+        (localRev > committedRev || !inFlightPromiseByKey.has(scopeKey)) &&
+        localRev > latestScheduledRev
+      ) {
         const snapshotToSave =
           scopeKey === activeKey
             ? cloneLayout({
@@ -2710,6 +2834,23 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     if (key === getActiveKey()) {
       staleConflict = null;
     }
+  }
+
+  /** 读取指定作用域当前已确认的读取/持久化基线版本三元组（P0-10，仅在加载采纳或保存成功后更新） */
+  function getConfirmedBaseline(
+    repoId: string | null = activeRepoId,
+    windowKindOverride?: WindowKind,
+  ): LayoutConfirmedBaseline {
+    const targetRepo = normalizeRepoId(repoId);
+    const targetKind: WindowKind = isValidWindowKind(windowKindOverride)
+      ? windowKindOverride
+      : windowKind;
+    const key = makeLayoutScopeKey(targetRepo, targetKind);
+    return {
+      writerId: confirmedWriterIdByKey.get(key) ?? null,
+      writeEpoch: confirmedWriteEpochByKey.get(key) ?? 0,
+      writeSequence: confirmedWriteSequenceByKey.get(key) ?? 0,
+    };
   }
 
   /** 读取指定作用域当前已分配的最高 writeSequence */
@@ -2855,6 +2996,7 @@ export function createLayoutStore(options?: LayoutStoreOptions) {
     isScopeWritePaused,
     resolveStaleConflictByReload,
     clearStaleConflict,
+    getConfirmedBaseline,
     getWriteSequence,
     getWriteEpoch,
     getCachedLayout,

@@ -85,17 +85,38 @@ export interface MemoryStorageAdapter extends StorageAdapter {
   snapshot(): Record<string, string>;
 }
 
+/** 写入系统凭据时的可选上下文（用于绑定已确认端点指纹，R2-NEW-P0-01） */
+export interface SecretSetOptions {
+  baseUrl?: string;
+}
+
+/** 系统凭据非敏感元数据快照（零明文密钥读取，R2-NEW-P0-01 / R2-NEW-P1-01 / P0-07） */
+export interface SecretMetadataSnapshot {
+  configured: boolean;
+  confirmedConfigVersion: number | null;
+  activeConfigVersion?: number | null;
+  boundEndpointFingerprint: string | null;
+  hasBoundEndpoint: boolean;
+  endpointBindingRequired?: boolean;
+}
+
 /**
  * 系统凭据适配器接口：
  * 故意不提供任何读取明文密钥的 getApiKey 方法，启动与打开设置页仅可查询布尔配置状态，
  * 从类型与接口契约层彻底阻断明文回显。
  */
 export interface SecretAdapter {
-  setApiKey(account: string, apiKey: string): Promise<void> | void;
+  setApiKey(
+    account: string,
+    apiKey: string,
+    options?: SecretSetOptions,
+  ): Promise<void> | void;
   clearApiKey(account: string): Promise<void> | void;
   hasApiKey(account: string): Promise<boolean> | boolean;
   /** 可选读取最近一次 `ai.secret.status` 探测回报的后端 `details.confirmedConfigVersion` 水位（10I P0-07） */
   getLastConfirmedConfigVersion?(): number | null;
+  /** 可选读取最近一次 `ai.secret.status` 探测回报的非敏感元数据快照（R2-NEW-P0-01 / P1-01） */
+  getLastSecretMetadata?(): SecretMetadataSnapshot | null;
 }
 
 /** 常规设置字段联合类型 */
@@ -165,10 +186,23 @@ export class SecretAdapterError extends Error implements CommandError {
   }
 }
 
+/** 设置恢复阻断原因代码（R2-NEW-P0-01：防止配置异常回落默认端点或旧未绑定凭据外发私有密钥与代码上下文） */
+export type SettingsRecoveryBlockReasonCode =
+  | 'storage_read_failed'
+  | 'json_corrupted'
+  | 'base_url_sanitized'
+  | 'missing_settings_with_credentials'
+  | 'bound_endpoint_mismatch'
+  | 'unbound_endpoint_credential';
+
 /** 设置加载结果 */
 export interface SettingsLoadResult {
   ok: boolean;
   error: string | null;
+  endpointConfirmationRequired: boolean;
+  recoveryBlocked: boolean;
+  recoveryBlockReason: string | null;
+  recoveryBlockCode: SettingsRecoveryBlockReasonCode | null;
 }
 
 /** 重置范围 */
@@ -339,19 +373,67 @@ export function isLoopbackHostname(
   return false;
 }
 
-/** Base URL 百分号编码有限最大解码轮次（10I P0-04，与后端 client.rs 严格对齐） */
-export const MAX_BASE_URL_PERCENT_DECODE_PASSES = 4;
+/** Base URL 迭代百分号解码最大轮次（10I P0-04，与后端 client.rs `MAX_BASE_URL_PERCENT_DECODE_ROUNDS = 16` 严格对齐） */
+export const MAX_BASE_URL_PERCENT_DECODE_PASSES = 16;
 
-const ENCODED_QUERY_RE = /%3f/i;
-const ENCODED_FRAGMENT_RE = /%23/i;
-const ENCODED_AT_RE = /%40/i;
-const ENCODED_SEMICOLON_RE = /%3b/i;
-const ENCODED_EQUALS_RE = /%3d/i;
-const RESIDUAL_SENSITIVE_PERCENT_RE = /%(?:3b|3d|3f|23|40|25)/i;
-const MATRIX_CREDENTIAL_KEY_RE =
-  /(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|key|authorization|auth|credential)/i;
-const PATH_CREDENTIAL_ASSIGNMENT_RE =
-  /(?:^|[\/;&,%])(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|key|authorization|auth|credential)\s*=/i;
+/** Base URL 路径参数与凭据赋值拦截敏感键集合（25 项 ASCII 小写，与后端 client.rs `BASE_URL_CREDENTIAL_KEYS` 100% 一致） */
+export const BASE_URL_CREDENTIAL_KEYS: readonly string[] = Object.freeze([
+  'api_key',
+  'api-key',
+  'apikey',
+  'access_token',
+  'access-token',
+  'accesstoken',
+  'refresh_token',
+  'refresh-token',
+  'refreshtoken',
+  'auth_token',
+  'auth-token',
+  'authtoken',
+  'client_secret',
+  'client-secret',
+  'clientsecret',
+  'token',
+  'secret',
+  'password',
+  'passwd',
+  'pwd',
+  'key',
+  'authorization',
+  'auth',
+  'credentials',
+  'credential',
+]);
+
+function isHexDigitCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+/** 校验字符串中全部百分号序列均合法且完整（`%` 后必须紧跟两位十六进制字符 `[0-9a-fA-F]{2}`，与后端 client.rs 对齐） */
+function validatePercentEncodingSyntax(input: string): string | null {
+  let i = 0;
+  while (i < input.length) {
+    if (input.charCodeAt(i) === 0x25) {
+      if (i + 2 >= input.length) {
+        return 'Base URL 包含不完整的百分号编码序列';
+      }
+      if (
+        !isHexDigitCharCode(input.charCodeAt(i + 1)) ||
+        !isHexDigitCharCode(input.charCodeAt(i + 2))
+      ) {
+        return 'Base URL 包含非法的百分号编码序列';
+      }
+      i += 3;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
 
 /**
  * 仅对单字节 ASCII 百分号转义（%00–%7F）执行单轮安全解码，避免畸形序列抛错或破坏多字节 UTF-8。
@@ -363,45 +445,108 @@ function decodeAsciiPercentOnce(input: string): string {
   });
 }
 
+/** 检查字符串是否仍包含任何可解码的 `%[0-9a-fA-F]{2}` 百分号编码序列 */
+function containsPercentHexSequence(input: string): boolean {
+  for (let i = 0; i + 2 < input.length; i += 1) {
+    if (
+      input.charCodeAt(i) === 0x25 &&
+      isHexDigitCharCode(input.charCodeAt(i + 1)) &&
+      isHexDigitCharCode(input.charCodeAt(i + 2))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 检查路径段中是否存在 `;...=` 形式的矩阵参数赋值 */
+function pathHasMatrixAssignment(path: string): boolean {
+  let offset = 0;
+  while (offset < path.length) {
+    const semiIdx = path.indexOf(';', offset);
+    if (semiIdx === -1) {
+      return false;
+    }
+    const afterSemi = path.slice(semiIdx + 1);
+    const slashIdx = afterSemi.indexOf('/');
+    const segment = slashIdx === -1 ? afterSemi : afterSemi.slice(0, slashIdx);
+    if (segment.includes('=')) {
+      return true;
+    }
+    offset = semiIdx + 1;
+  }
+  return false;
+}
+
+function pathContainsCredentialKeywordCi(path: string): boolean {
+  const lowered = path.toLowerCase();
+  return BASE_URL_CREDENTIAL_KEYS.some((key) => lowered.includes(key));
+}
+
+/** 检查路径中是否存在 `(/|;|&|,|%|^)<凭据键>=` 赋值结构（大小写不敏感，与后端 client.rs 逐项一致） */
+function pathHasCredentialAssignment(path: string): boolean {
+  const lowered = path.toLowerCase();
+  for (let idx = 0; idx < lowered.length; idx += 1) {
+    const prev = idx === 0 ? '' : lowered[idx - 1];
+    const validPrefix =
+      idx === 0 ||
+      prev === '/' ||
+      prev === ';' ||
+      prev === '&' ||
+      prev === ',' ||
+      prev === '%';
+    if (!validPrefix) {
+      continue;
+    }
+    const tail = lowered.slice(idx);
+    for (const key of BASE_URL_CREDENTIAL_KEYS) {
+      if (tail.startsWith(key)) {
+        const afterKey = tail.slice(key.length).replace(/^[ \t\r\n]+/, '');
+        if (afterKey.startsWith('=')) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** 校验单层（原始或任一解码轮次）Base URL 是否包含敏感分隔符或路径参数凭据注入结构 */
 function checkBaseUrlLayerInjection(
   wholeLayer: string,
   pathLayer: string,
 ): string | null {
-  if (ENCODED_QUERY_RE.test(wholeLayer)) {
-    return 'Base URL 不允许包含百分号编码的查询分隔符 (%3F)，请勿在 URL 中携带查询参数或凭据';
-  }
-  if (ENCODED_FRAGMENT_RE.test(wholeLayer)) {
-    return 'Base URL 不允许包含百分号编码的片段标识符 (%23)';
-  }
-  if (ENCODED_AT_RE.test(wholeLayer)) {
-    return 'Base URL 不允许包含百分号编码的凭据分隔符 (%40)，请通过下方 API Key 区域配置凭据';
-  }
   if (hasControlCharacters(wholeLayer)) {
     return 'Base URL 不允许包含百分号编码的控制字符';
   }
   if (wholeLayer.includes('?')) {
-    return 'Base URL 不允许包含编码后的查询参数 (?)，请勿在 URL 中携带 API Key 或查询参数';
+    return 'Base URL 不允许包含查询参数或编码后的查询分隔符 (? / %3F)，请勿在 URL 中携带 API Key 或查询参数';
   }
   if (wholeLayer.includes('#')) {
-    return 'Base URL 不允许包含编码后的片段标识符 (#)';
+    return 'Base URL 不允许包含片段标识符或编码后的片段分隔符 (# / %23)';
   }
   if (wholeLayer.includes('@')) {
-    return 'Base URL 不允许内嵌或编码用户名/凭据 (@)，请通过下方 API Key 区域配置凭据';
+    return 'Base URL 不允许内嵌或编码用户名/凭据 (@ / %40)，请通过下方 API Key 区域配置凭据';
+  }
+  if (wholeLayer.includes('{') || wholeLayer.includes('}')) {
+    return 'Base URL 不允许包含花括号 ({})';
+  }
+  if (wholeLayer.includes('\\')) {
+    return 'Base URL 不允许包含反斜杠 (\\)';
+  }
+  if (pathLayer.includes('[') || pathLayer.includes(']')) {
+    return 'Base URL 路径不允许包含方括号 ([])';
   }
 
-  // 检查路径参数（;param=value、;api_key=...、;token=...、;key=... 等，大小写不敏感）及 %3B / %3D 编码结构
-  if (pathLayer.includes(';') || ENCODED_SEMICOLON_RE.test(pathLayer)) {
-    if (
-      /;[^/]*=/.test(pathLayer) ||
-      (ENCODED_SEMICOLON_RE.test(pathLayer) && ENCODED_EQUALS_RE.test(pathLayer)) ||
-      MATRIX_CREDENTIAL_KEY_RE.test(pathLayer)
-    ) {
-      return 'Base URL 路径不允许包含路径参数或凭据赋值结构 (; / %3B)，请通过下方 API Key 区域配置凭据';
-    }
+  // 检查路径参数（;param=value、;api_key=...、;credentials=...、;token=... 等，大小写不敏感）
+  if (
+    pathLayer.includes(';') &&
+    (pathHasMatrixAssignment(pathLayer) || pathContainsCredentialKeywordCi(pathLayer))
+  ) {
+    return 'Base URL 路径不允许包含路径参数或凭据赋值结构 (; / %3B)，请通过下方 API Key 区域配置凭据';
   }
 
-  if (PATH_CREDENTIAL_ASSIGNMENT_RE.test(pathLayer)) {
+  if (pathHasCredentialAssignment(pathLayer)) {
     return 'Base URL 路径不允许包含凭据键值对赋值（含 %3D 编码赋值），请通过下方 API Key 区域配置凭据';
   }
 
@@ -410,13 +555,23 @@ function checkBaseUrlLayerInjection(
 
 /**
  * 检测 Base URL 中的路径参数凭据赋值与多层百分号编码敏感分隔/凭据结构（10D P0-01 / 10I P0-04）：
- * - 执行最多 4 轮有限 ASCII 百分号解码，第 0 轮、每轮中间态与最终态均拦截路径参数凭据与敏感分隔符；
- * - 达到 4 轮上限后若仍残余 %3B/%3D/%3F/%23/%40/%25（大小写不敏感）敏感编码结构直接拒绝。
+ * - 迭代执行 ASCII 百分号解码直至不动点（上限 16 轮）；
+ * - 第 0 轮（解码前）及每轮解码后均执行百分号语法完整性校验（任意非法/不完整 `%` 立即拒绝）与敏感参数/凭据键/userinfo/query/fragment 检查；
+ * - 达到 16 轮上限仍未收敛到不动点且仍包含任何 `%[0-9a-fA-F]{2}` 时立即拒绝。
  */
 function detectBaseUrlCredentialInjection(
   trimmed: string,
   rawPath: string,
 ): string | null {
+  const initialWholeSyntaxErr = validatePercentEncodingSyntax(trimmed);
+  if (initialWholeSyntaxErr !== null) {
+    return initialWholeSyntaxErr;
+  }
+  const initialPathSyntaxErr = validatePercentEncodingSyntax(rawPath);
+  if (initialPathSyntaxErr !== null) {
+    return initialPathSyntaxErr;
+  }
+
   let currentWhole = trimmed;
   let currentPath = rawPath;
 
@@ -425,35 +580,94 @@ function detectBaseUrlCredentialInjection(
     return initialError;
   }
 
-  let reachedDecodeLimit = false;
+  let converged = false;
   for (let pass = 0; pass < MAX_BASE_URL_PERCENT_DECODE_PASSES; pass += 1) {
     const nextWhole = decodeAsciiPercentOnce(currentWhole);
     const nextPath = decodeAsciiPercentOnce(currentPath);
     if (nextWhole === currentWhole && nextPath === currentPath) {
+      converged = true;
       break;
     }
     currentWhole = nextWhole;
     currentPath = nextPath;
 
+    const wholeSyntaxErr = validatePercentEncodingSyntax(currentWhole);
+    if (wholeSyntaxErr !== null) {
+      return wholeSyntaxErr;
+    }
+    const pathSyntaxErr = validatePercentEncodingSyntax(currentPath);
+    if (pathSyntaxErr !== null) {
+      return pathSyntaxErr;
+    }
+
     const layerError = checkBaseUrlLayerInjection(currentWhole, currentPath);
     if (layerError !== null) {
       return layerError;
     }
-
-    if (pass === MAX_BASE_URL_PERCENT_DECODE_PASSES - 1) {
-      reachedDecodeLimit = true;
-    }
   }
 
   if (
-    reachedDecodeLimit &&
-    (RESIDUAL_SENSITIVE_PERCENT_RE.test(currentWhole) ||
-      RESIDUAL_SENSITIVE_PERCENT_RE.test(currentPath))
+    !converged &&
+    (containsPercentHexSequence(currentWhole) ||
+      containsPercentHexSequence(currentPath))
   ) {
-    return 'Base URL 包含超出解码上限的多层百分号敏感编码结构 (%3B/%3D/%3F/%23/%40/%25)，已拒绝以防凭据注入绕过';
+    return 'Base URL 达到最大百分号解码轮次（16 轮）后仍未收敛，仍包含可解码的百分号编码序列，已拒绝以防凭据注入绕过';
   }
 
   return null;
+}
+
+/**
+ * 计算 AI Base URL 的权威规范化端点指纹（与后端 client.rs `normalize_endpoint_fingerprint` 逐字符一致）：
+ * - 先经过完整 Base URL 安全校验，非法输入返回 null；
+ * - scheme 与 host 转小写、IPv6 采用标准压缩形式、省略协议默认端口（http:80 / https:443）、
+ *   合并连续斜杠去尾斜杠并补齐标准 Chat Completions 路径。
+ */
+export function normalizeAiEndpointFingerprint(
+  rawUrl: string,
+  options?: ValidateBaseUrlOptions,
+): string | null {
+  if (validateBaseUrl(rawUrl, options) !== null) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  const scheme = parsed.protocol === 'http:' ? 'http' : 'https';
+  const defaultPort = scheme === 'http' ? '80' : '443';
+  const canonicalHost = parsed.hostname.toLowerCase();
+  const portSuffix =
+    parsed.port.length > 0 && parsed.port !== defaultPort ? `:${parsed.port}` : '';
+
+  const schemeSepIdx = trimmed.indexOf('://');
+  const rest = trimmed.slice(schemeSepIdx + 3);
+  const slashIdx = rest.indexOf('/');
+  const rawPath = slashIdx === -1 ? '' : rest.slice(slashIdx);
+
+  let collapsed = '';
+  let prevSlash = false;
+  for (let i = 0; i < rawPath.length; i += 1) {
+    const ch = rawPath[i];
+    if (ch === '/') {
+      if (!prevSlash) {
+        collapsed += '/';
+        prevSlash = true;
+      }
+    } else {
+      collapsed += ch;
+      prevSlash = false;
+    }
+  }
+  while (collapsed.endsWith('/')) {
+    collapsed = collapsed.slice(0, -1);
+  }
+
+  const normalizedPath = collapsed.endsWith('/chat/completions')
+    ? collapsed
+    : collapsed.endsWith('/v1')
+      ? `${collapsed}/chat/completions`
+      : `${collapsed}/v1/chat/completions`;
+
+  return `${scheme}://${canonicalHost}${portSuffix}${normalizedPath}`;
 }
 
 /**
@@ -811,12 +1025,15 @@ function hasUnknownKeys(
 interface ParsedSettingsAuditResult {
   payload: PersistedSettingsPayload;
   sanitized: boolean;
+  storageMissing: boolean;
+  jsonCorrupted: boolean;
+  baseUrlSanitized: boolean;
 }
 
 /**
- * 解析持久化 JSON 并标记是否触发脏数据净化：
+ * 解析持久化 JSON 并标记是否触发脏数据净化与端点回落审计（R2-NEW-P0-01）：
  * 若存在损坏结构、未知/敏感字段或任何未通过当前安全校验的字段（如含 query/fragment/userinfo/非回环 http 的 baseUrl），
- * 均回退至安全默认值并置 sanitized=true，供 load() 尽力回写净化结果。
+ * 均回退至安全默认值并记录精确审计标记，供 load() 尽力回写净化结果并阻断未经确认的默认端点同步。
  */
 function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAuditResult {
   const defaults = toPersistedSettingsPayload(
@@ -824,26 +1041,51 @@ function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAudi
     DEFAULT_AI_SETTINGS,
   );
   if (raw === null) {
-    return { payload: defaults, sanitized: false };
+    return {
+      payload: defaults,
+      sanitized: false,
+      storageMissing: true,
+      jsonCorrupted: false,
+      baseUrlSanitized: false,
+    };
   }
   if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return { payload: defaults, sanitized: true };
+    return {
+      payload: defaults,
+      sanitized: true,
+      storageMissing: false,
+      jsonCorrupted: true,
+      baseUrlSanitized: true,
+    };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { payload: defaults, sanitized: true };
+    return {
+      payload: defaults,
+      sanitized: true,
+      storageMissing: false,
+      jsonCorrupted: true,
+      baseUrlSanitized: true,
+    };
   }
 
   if (!isPlainRecord(parsed)) {
-    return { payload: defaults, sanitized: true };
+    return {
+      payload: defaults,
+      sanitized: true,
+      storageMissing: false,
+      jsonCorrupted: true,
+      baseUrlSanitized: true,
+    };
   }
 
   let sanitized =
     parsed.version !== SETTINGS_SCHEMA_VERSION ||
     hasUnknownKeys(parsed, ALLOWED_ROOT_KEYS);
+  let jsonCorrupted = false;
 
   const rawGeneral = isPlainRecord(parsed.general) ? parsed.general : null;
   if (rawGeneral === null) {
@@ -855,6 +1097,7 @@ function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAudi
   const rawAi = isPlainRecord(parsed.ai) ? parsed.ai : null;
   if (rawAi === null) {
     sanitized = true;
+    jsonCorrupted = true;
   } else if (hasUnknownKeys(rawAi, ALLOWED_AI_KEYS)) {
     sanitized = true;
   }
@@ -893,6 +1136,7 @@ function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAudi
   }
 
   let baseUrl = defaults.ai.baseUrl;
+  let baseUrlSanitized = false;
   if (
     rawAi !== null &&
     typeof rawAi.baseUrl === 'string' &&
@@ -901,6 +1145,7 @@ function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAudi
     baseUrl = rawAi.baseUrl.trim();
   } else {
     sanitized = true;
+    baseUrlSanitized = true;
   }
 
   let model = defaults.ai.model;
@@ -972,6 +1217,9 @@ function parsePersistedSettingsWithAudit(raw: string | null): ParsedSettingsAudi
       },
     },
     sanitized,
+    storageMissing: false,
+    jsonCorrupted,
+    baseUrlSanitized,
   };
 }
 
@@ -1046,7 +1294,13 @@ export interface SecretErrorClassification {
 
 const SECRET_ERROR_MESSAGES: Readonly<
   Record<
-    'NotImplemented' | 'AuthFailed' | 'InvalidInput' | 'Cancelled' | 'IoError' | 'Internal',
+    | 'NotImplemented'
+    | 'AuthFailed'
+    | 'InvalidInput'
+    | 'Cancelled'
+    | 'IoError'
+    | 'SerializationError'
+    | 'Internal',
     Readonly<Record<SecretOperationKind, string>>
   >
 > = {
@@ -1074,6 +1328,11 @@ const SECRET_ERROR_MESSAGES: Readonly<
     save: '系统凭据库通信失败或暂时不可用，无法保存 API Key，请稍后重试',
     clear: '系统凭据库通信失败或暂时不可用，无法清除 API Key，请稍后重试',
     check: '系统凭据库通信失败或暂时不可用，无法查询 API Key 配置状态，请稍后重试',
+  },
+  SerializationError: {
+    save: '系统凭据库响应格式异常，无法确认保存 API Key',
+    clear: '系统凭据库响应格式异常，无法确认清除 API Key',
+    check: '系统凭据状态响应格式异常（缺少有效布尔 configured 字段），已按未配置阻断',
   },
   Internal: {
     save: '保存 API Key 到系统凭据库失败（原始异常详情已脱敏隐藏）',
@@ -1116,6 +1375,7 @@ export function classifySecretAdapterError(
       err.code === 'InvalidInput' ||
       err.code === 'Cancelled' ||
       err.code === 'IoError' ||
+      err.code === 'SerializationError' ||
       err.code === 'Internal'
     ) {
       code = err.code;
@@ -1144,7 +1404,8 @@ export function classifySecretAdapterError(
     code === 'AuthFailed' ||
     code === 'InvalidInput' ||
     code === 'Cancelled' ||
-    code === 'IoError'
+    code === 'IoError' ||
+    code === 'SerializationError'
       ? code
       : 'Internal';
 
@@ -1320,15 +1581,21 @@ export function createDefaultStorageAdapter(): StorageAdapter {
 }
 
 /**
- * 创建正式生产系统凭据 IPC 适配器（10E P0-04 / 10I P0-07）：
+ * 创建正式生产系统凭据 IPC 适配器（10E P0-04 / 10I P0-07 / R2-NEW-P0-01 / R2-NEW-P1-01 / R2-NEW-P2-02）：
  * - 经冻结 IPC_COMMANDS.ACTION_DISPATCH 路由对接后端钥匙串命令（ai.secret.set / ai.secret.clear / ai.secret.status）；
- * - 仅返回布尔配置状态并同步记录 `ai.secret.status` 响应 `details.confirmedConfigVersion`，绝不提供读取明文密钥的接口，全部异常归一化为脱敏 SecretAdapterError。
+ * - `ai.secret.status` 走后端零密钥读取非敏感元数据契约并严格校验布尔 `configured`，同步记录 `confirmedConfigVersion` 与 `boundEndpointFingerprint`；
+ * - 绝不提供读取明文密钥的接口，全部异常归一化为脱敏 SecretAdapterError。
  */
 export function createIpcSecretAdapter(): SecretAdapter {
   let lastConfirmedConfigVersion: number | null = null;
+  let lastSecretMetadata: SecretMetadataSnapshot | null = null;
 
   return {
-    async setApiKey(account: string, apiKey: string): Promise<void> {
+    async setApiKey(
+      account: string,
+      apiKey: string,
+      options?: SecretSetOptions,
+    ): Promise<void> {
       const normalizedAccount = normalizeKeychainAccount(account);
       const validationErr = validateApiKeyInput(apiKey);
       if (validationErr !== null) {
@@ -1341,14 +1608,44 @@ export function createIpcSecretAdapter(): SecretAdapter {
           },
         });
       }
+      const trimmedBaseUrl =
+        typeof options?.baseUrl === 'string' && validateBaseUrl(options.baseUrl) === null
+          ? options.baseUrl.trim()
+          : undefined;
+      const payload: { apiKey: string; baseUrl?: string } = {
+        apiKey: apiKey.trim(),
+        ...(trimmedBaseUrl !== undefined ? { baseUrl: trimmedBaseUrl } : {}),
+      };
       try {
         await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-          actionId: `ai.secret.set:${JSON.stringify({ apiKey: apiKey.trim() })}`,
+          actionId: `ai.secret.set:${JSON.stringify(payload)}`,
           repoId: null,
         });
+        const boundFingerprint =
+          trimmedBaseUrl !== undefined
+            ? normalizeAiEndpointFingerprint(trimmedBaseUrl)
+            : null;
+        const nextHasBound = boundFingerprint !== null;
+        lastSecretMetadata = {
+          configured: true,
+          confirmedConfigVersion: lastConfirmedConfigVersion,
+          activeConfigVersion: lastSecretMetadata?.activeConfigVersion ?? null,
+          boundEndpointFingerprint: boundFingerprint,
+          hasBoundEndpoint: nextHasBound,
+          endpointBindingRequired: !nextHasBound,
+        };
       } catch (err) {
         const normalized = normalizeCommandError(err);
         const classified = classifySecretAdapterError(normalized, 'save');
+        // R2-NEW-P0-01：后端凭据更新任一步失败均 fail-closed 失效磁盘与内存旧绑定，前端同步清除缓存绑定状态
+        lastSecretMetadata = {
+          configured: false,
+          confirmedConfigVersion: lastConfirmedConfigVersion,
+          activeConfigVersion: lastSecretMetadata?.activeConfigVersion ?? null,
+          boundEndpointFingerprint: null,
+          hasBoundEndpoint: false,
+          endpointBindingRequired: false,
+        };
         throw new SecretAdapterError(classified.code, classified.message, {
           retryable: normalized.retryable,
           details: {
@@ -1367,6 +1664,14 @@ export function createIpcSecretAdapter(): SecretAdapter {
           actionId: 'ai.secret.clear',
           repoId: null,
         });
+        lastSecretMetadata = {
+          configured: false,
+          confirmedConfigVersion: lastConfirmedConfigVersion,
+          activeConfigVersion: lastSecretMetadata?.activeConfigVersion ?? null,
+          boundEndpointFingerprint: null,
+          hasBoundEndpoint: false,
+          endpointBindingRequired: false,
+        };
       } catch (err) {
         const normalized = normalizeCommandError(err);
         const classified = classifySecretAdapterError(normalized, 'clear');
@@ -1385,6 +1690,14 @@ export function createIpcSecretAdapter(): SecretAdapter {
       const normalizedAccount = normalizeKeychainAccount(account);
       const probe = await invokeAiSecretStatus();
       lastConfirmedConfigVersion = probe.confirmedConfigVersion;
+      lastSecretMetadata = {
+        configured: probe.configured,
+        confirmedConfigVersion: probe.confirmedConfigVersion,
+        activeConfigVersion: probe.activeConfigVersion,
+        boundEndpointFingerprint: probe.boundEndpointFingerprint,
+        hasBoundEndpoint: probe.hasBoundEndpoint,
+        endpointBindingRequired: probe.endpointBindingRequired,
+      };
       if (probe.error === null) {
         return probe.configured;
       }
@@ -1398,12 +1711,24 @@ export function createIpcSecretAdapter(): SecretAdapter {
           ...(probe.confirmedConfigVersion !== null
             ? { confirmedConfigVersion: probe.confirmedConfigVersion }
             : {}),
+          ...(probe.activeConfigVersion !== null
+            ? { activeConfigVersion: probe.activeConfigVersion }
+            : {}),
+          ...(probe.boundEndpointFingerprint !== null
+            ? { boundEndpointFingerprint: probe.boundEndpointFingerprint }
+            : {}),
+          hasBoundEndpoint: probe.hasBoundEndpoint,
+          endpointBindingRequired: probe.endpointBindingRequired,
         },
       });
     },
 
     getLastConfirmedConfigVersion(): number | null {
       return lastConfirmedConfigVersion;
+    },
+
+    getLastSecretMetadata(): SecretMetadataSnapshot | null {
+      return lastSecretMetadata ? { ...lastSecretMetadata } : null;
     },
   };
 }
@@ -1485,8 +1810,18 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   let inFlightKeyOps = $state<number>(0);
   let lastSavedSection = $state<SettingsSavedSection | null>(null);
   let lastSavedAt = $state<number | null>(null);
+  let aiSaveRevision = $state<number>(0);
   let confirmedConfigVersion = $state<number>(0);
+  let activeConfigVersion = $state<number | null>(null);
   let hasConfirmedConfigVersionProbe = $state<boolean>(false);
+  let hasSecretMetadataProbe = $state<boolean>(false);
+  let endpointConfirmationRequired = $state<boolean>(false);
+  let recoveryBlocked = $state<boolean>(false);
+  let recoveryBlockReason = $state<string | null>(null);
+  let recoveryBlockCode = $state<SettingsRecoveryBlockReasonCode | null>(null);
+  let boundEndpointFingerprint = $state<string | null>(null);
+  let hasBoundEndpoint = $state<boolean>(false);
+  let endpointBindingRequiredMeta = $state<boolean>(false);
 
   // 凭据变更序号与共享单调代际计数器：保存/清除在启动与完成时均递增代际，彻底阻断正向与反向竞态
   let secretMutationSeq = 0;
@@ -1522,6 +1857,23 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   const apiKeyUnavailable = $derived<boolean>(apiKeyErrorCode === 'NotImplemented');
   const hasGeneralErrors = $derived<boolean>(Object.keys(generalErrors).length > 0);
   const hasAiErrors = $derived<boolean>(Object.keys(aiErrors).length > 0);
+  const endpointBindingMismatch = $derived.by<boolean>(() => {
+    if (boundEndpointFingerprint === null) {
+      return false;
+    }
+    const currentFingerprint = normalizeAiEndpointFingerprint(ai.baseUrl);
+    return currentFingerprint === null || currentFingerprint !== boundEndpointFingerprint;
+  });
+  const endpointBindingRequired = $derived.by<boolean>(() => {
+    if (!ai.apiKeyConfigured || !hasSecretMetadataProbe) {
+      return false;
+    }
+    return (
+      endpointBindingRequiredMeta ||
+      !hasBoundEndpoint ||
+      boundEndpointFingerprint === null
+    );
+  });
 
   /**
    * 统一安全落盘入口（10D P0-01）：
@@ -1580,16 +1932,21 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     }
   }
 
-  /** 仅查询系统凭据库是否存在当前账号的 API Key（绝不读取明文密钥，受单调代际防护，并同步记录后端 confirmedConfigVersion） */
+  /** 仅查询系统凭据库非敏感元数据配置态（零明文密钥读取，受单调代际防护，并同步记录 confirmedConfigVersion 与绑定端点指纹） */
   async function refreshApiKeyStatus(): Promise<boolean> {
     const observedGeneration = secretGeneration;
     const currentRefreshSeq = ++refreshStatusSeq;
     const supportsVersionProbe =
       typeof secrets.getLastConfirmedConfigVersion === 'function';
+    const supportsMetadataProbe =
+      typeof secrets.getLastSecretMetadata === 'function';
     try {
       const configured = Boolean(await secrets.hasApiKey(keychainAccount));
       const observedVersion = supportsVersionProbe
         ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
+        : null;
+      const observedMetadata = supportsMetadataProbe
+        ? (secrets.getLastSecretMetadata?.() ?? null)
         : null;
       if (supportsVersionProbe) {
         hasConfirmedConfigVersionProbe = true;
@@ -1606,6 +1963,15 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
           ...ai,
           apiKeyConfigured: configured,
         };
+        if (observedMetadata !== null) {
+          hasSecretMetadataProbe = true;
+          boundEndpointFingerprint = observedMetadata.boundEndpointFingerprint;
+          hasBoundEndpoint = observedMetadata.hasBoundEndpoint;
+          activeConfigVersion = observedMetadata.activeConfigVersion ?? null;
+          endpointBindingRequiredMeta =
+            observedMetadata.endpointBindingRequired ??
+            (observedMetadata.configured && !observedMetadata.hasBoundEndpoint);
+        }
         apiKeyError = null;
         apiKeyErrorCode = null;
       }
@@ -1615,6 +1981,9 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
         (supportsVersionProbe
           ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
           : null) ?? extractConfirmedAiConfigVersion(err);
+      const observedMetadata = supportsMetadataProbe
+        ? (secrets.getLastSecretMetadata?.() ?? null)
+        : null;
       if (supportsVersionProbe) {
         hasConfirmedConfigVersionProbe = true;
       }
@@ -1627,11 +1996,23 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
         inFlightKeyOps === 0
       ) {
         const classified = classifySecretAdapterError(err, 'check');
-        if (classified.code === 'NotImplemented') {
+        if (
+          classified.code === 'NotImplemented' ||
+          classified.code === 'SerializationError'
+        ) {
           ai = {
             ...ai,
             apiKeyConfigured: false,
           };
+        }
+        if (observedMetadata !== null) {
+          hasSecretMetadataProbe = true;
+          boundEndpointFingerprint = observedMetadata.boundEndpointFingerprint;
+          hasBoundEndpoint = observedMetadata.hasBoundEndpoint;
+          activeConfigVersion = observedMetadata.activeConfigVersion ?? null;
+          endpointBindingRequiredMeta =
+            observedMetadata.endpointBindingRequired ??
+            (observedMetadata.configured && !observedMetadata.hasBoundEndpoint);
         }
         apiKeyError = classified.message;
         apiKeyErrorCode = classified.code;
@@ -1640,7 +2021,12 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     }
   }
 
-  /** 加载持久化非敏感设置（含历史脏数据安全净化与尽力回写），并仅查询系统凭据库的已配置布尔状态 */
+  /**
+   * 加载持久化非敏感设置（含历史脏数据安全净化、R2-NEW-P0-01 恢复异常端点未确认阻断与零密钥读取元数据探测）：
+   * - 当本地存储读取失败、JSON 损坏、原 Base URL 被校验拒绝回退默认端点、配置缺失但存在历史凭据元数据，
+   *   或当前恢复端点与历史凭据绑定端点不一致时，强制置 `endpointConfirmationRequired = true` 与 `recoveryBlocked = true`；
+   * - 仅在用户在设置中显式保存并重新确认端点（必要时重新保存凭据）后才解除阻断。
+   */
   async function load(): Promise<SettingsLoadResult> {
     isBusy = true;
     let loadError: string | null = null;
@@ -1654,11 +2040,18 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
         storageError = loadError;
       }
 
-      const { payload: parsedRestored, sanitized } = parsePersistedSettingsWithAudit(raw);
+      const {
+        payload: parsedRestored,
+        sanitized,
+        storageMissing,
+        jsonCorrupted,
+        baseUrlSanitized,
+      } = parsePersistedSettingsWithAudit(raw);
       const restoredValidation = validatePersistedSettingsPayload(parsedRestored);
       const restored = restoredValidation.valid
         ? parsedRestored
         : toPersistedSettingsPayload(DEFAULT_GENERAL_SETTINGS, DEFAULT_AI_SETTINGS);
+      const effectiveBaseUrlSanitized = baseUrlSanitized || !restoredValidation.valid;
       const shouldWriteBack = sanitized || !restoredValidation.valid;
       if (shouldWriteBack && loadError === null) {
         try {
@@ -1676,10 +2069,59 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       aiErrors = {};
 
       await refreshApiKeyStatus();
+
+      const hasHistoricalCredentials =
+        ai.apiKeyConfigured || hasBoundEndpoint || boundEndpointFingerprint !== null;
+      const loadedEndpointFingerprint = normalizeAiEndpointFingerprint(restored.ai.baseUrl);
+      const hasBoundEndpointMismatch =
+        boundEndpointFingerprint !== null &&
+        (loadedEndpointFingerprint === null ||
+          loadedEndpointFingerprint !== boundEndpointFingerprint);
+
+      let nextBlockCode: SettingsRecoveryBlockReasonCode | null = null;
+      let nextBlockReason: string | null = null;
+
+      if (loadError !== null) {
+        nextBlockCode = 'storage_read_failed';
+        nextBlockReason = `本地设置读取失败（${loadError}），为防止将私有凭据与代码上下文外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL 并显式保存确认。`;
+      } else if (jsonCorrupted) {
+        nextBlockCode = 'json_corrupted';
+        nextBlockReason =
+          '本地设置 JSON 已损坏或缺少 AI 配置段并已回退默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL 并显式保存确认。';
+      } else if (effectiveBaseUrlSanitized) {
+        nextBlockCode = 'base_url_sanitized';
+        nextBlockReason =
+          '原有 AI Base URL 未通过安全校验并已净化回退至默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中重新输入有效 Base URL 并显式保存确认。';
+      } else if (storageMissing && hasHistoricalCredentials) {
+        nextBlockCode = 'missing_settings_with_credentials';
+        nextBlockReason =
+          '本地 AI 设置缺失但检测到历史凭据元数据，当前仅回退默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL（必要时重新保存凭据）并显式保存确认。';
+      } else if (hasBoundEndpointMismatch) {
+        nextBlockCode = 'bound_endpoint_mismatch';
+        nextBlockReason =
+          '当前恢复的 AI Base URL 与历史凭据绑定的端点不一致，已阻断自动同步与 AI 生成，请在设置中核对端点并重新保存配置与凭据。';
+      } else if (endpointBindingRequired) {
+        nextBlockCode = 'unbound_endpoint_credential';
+        nextBlockReason =
+          '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
+      }
+
+      // 仅本地端点恢复异常时要求先保存 AI 配置确认 Base URL；旧未绑定凭据场景允许在核对当前 Base URL 后直接重新保存 API Key 建立绑定
+      endpointConfirmationRequired =
+        nextBlockCode !== null && nextBlockCode !== 'unbound_endpoint_credential';
+      recoveryBlocked = nextBlockCode !== null;
+      recoveryBlockCode = nextBlockCode;
+      recoveryBlockReason = nextBlockReason;
+
       isLoaded = true;
+      const ok = loadError === null && apiKeyError === null;
       return {
-        ok: loadError === null && apiKeyError === null,
+        ok,
         error: loadError ?? apiKeyError,
+        endpointConfirmationRequired,
+        recoveryBlocked,
+        recoveryBlockReason,
+        recoveryBlockCode,
       };
     } finally {
       isBusy = false;
@@ -1760,6 +2202,20 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       apiKeyConfigured: ai.apiKeyConfigured,
     };
     aiErrors = {};
+    // 仅当用户在设置中显式保存并重新确认有效端点后，才解除端点未确认阻断；
+    // 若系统凭据仍处于未绑定端点状态（R2-NEW-P0-01），继续保持未绑定阻断直至用户重新保存 API Key 建立绑定
+    endpointConfirmationRequired = false;
+    if (endpointBindingRequired) {
+      recoveryBlocked = true;
+      recoveryBlockCode = 'unbound_endpoint_credential';
+      recoveryBlockReason =
+        '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
+    } else {
+      recoveryBlocked = false;
+      recoveryBlockCode = null;
+      recoveryBlockReason = null;
+    }
+    aiSaveRevision += 1;
     lastSavedSection = 'ai';
     lastSavedAt = Date.now();
     return {
@@ -1788,14 +2244,41 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     inFlightKeyOps += 1;
     apiKeyError = null;
     apiKeyErrorCode = null;
+    // 端点尚未确认时严禁把默认端点绑定写入密钥元数据（R2-NEW-P0-01）；
+    // 仅当本地端点已确认（或仅因旧凭据未绑定端点触发阻断）且当前 Base URL 合法时允许携带当前 Base URL 建立绑定
+    const canBindCurrentEndpoint =
+      !endpointConfirmationRequired &&
+      (!recoveryBlocked || recoveryBlockCode === 'unbound_endpoint_credential') &&
+      validateBaseUrl(ai.baseUrl) === null;
+    const confirmedBaseUrl = canBindCurrentEndpoint ? ai.baseUrl.trim() : undefined;
+    const supportsMetadataProbe = typeof secrets.getLastSecretMetadata === 'function';
     try {
-      await secrets.setApiKey(keychainAccount, rawKey.trim());
+      await secrets.setApiKey(
+        keychainAccount,
+        rawKey.trim(),
+        confirmedBaseUrl !== undefined ? { baseUrl: confirmedBaseUrl } : undefined,
+      );
       secretGeneration += 1;
       if (myMutationSeq === secretMutationSeq) {
         ai = {
           ...ai,
           apiKeyConfigured: true,
         };
+        if (confirmedBaseUrl !== undefined) {
+          const nextFingerprint = normalizeAiEndpointFingerprint(confirmedBaseUrl);
+          boundEndpointFingerprint = nextFingerprint;
+          hasBoundEndpoint = nextFingerprint !== null;
+          endpointBindingRequiredMeta = !hasBoundEndpoint;
+          if (hasBoundEndpoint && recoveryBlockCode === 'unbound_endpoint_credential') {
+            recoveryBlocked = false;
+            recoveryBlockCode = null;
+            recoveryBlockReason = null;
+          }
+        } else if (supportsMetadataProbe) {
+          boundEndpointFingerprint = null;
+          hasBoundEndpoint = false;
+          endpointBindingRequiredMeta = true;
+        }
         apiKeyError = null;
         apiKeyErrorCode = null;
         lastSavedSection = 'apiKey';
@@ -1815,6 +2298,29 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
             ...ai,
             apiKeyConfigured: false,
           };
+        } else if (supportsMetadataProbe) {
+          // 同步后端 fail-closed 状态：凭据更新异常后失效旧绑定，防止陈旧前端状态误判已就绪
+          const observedMeta = secrets.getLastSecretMetadata?.() ?? null;
+          if (observedMeta !== null) {
+            hasSecretMetadataProbe = true;
+            ai = {
+              ...ai,
+              apiKeyConfigured: observedMeta.configured,
+            };
+            boundEndpointFingerprint = observedMeta.boundEndpointFingerprint;
+            hasBoundEndpoint = observedMeta.hasBoundEndpoint;
+            endpointBindingRequiredMeta =
+              observedMeta.endpointBindingRequired ??
+              (observedMeta.configured && !observedMeta.hasBoundEndpoint);
+          } else {
+            ai = {
+              ...ai,
+              apiKeyConfigured: false,
+            };
+            boundEndpointFingerprint = null;
+            hasBoundEndpoint = false;
+            endpointBindingRequiredMeta = false;
+          }
         }
         apiKeyError = classified.message;
         apiKeyErrorCode = classified.code;
@@ -1845,6 +2351,14 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
           ...ai,
           apiKeyConfigured: false,
         };
+        boundEndpointFingerprint = null;
+        hasBoundEndpoint = false;
+        endpointBindingRequiredMeta = false;
+        if (recoveryBlockCode === 'unbound_endpoint_credential') {
+          recoveryBlocked = false;
+          recoveryBlockCode = null;
+          recoveryBlockReason = null;
+        }
         apiKeyError = null;
         apiKeyErrorCode = null;
         lastSavedSection = 'apiKey';
@@ -1998,11 +2512,41 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
     get lastSavedAt() {
       return lastSavedAt;
     },
+    get aiSaveRevision() {
+      return aiSaveRevision;
+    },
     get confirmedConfigVersion() {
       return confirmedConfigVersion;
     },
+    get activeConfigVersion() {
+      return activeConfigVersion;
+    },
     get hasConfirmedConfigVersionProbe() {
       return hasConfirmedConfigVersionProbe;
+    },
+    get endpointConfirmationRequired() {
+      return endpointConfirmationRequired;
+    },
+    get recoveryBlocked() {
+      return recoveryBlocked;
+    },
+    get recoveryBlockReason() {
+      return recoveryBlockReason;
+    },
+    get recoveryBlockCode() {
+      return recoveryBlockCode;
+    },
+    get boundEndpointFingerprint() {
+      return boundEndpointFingerprint;
+    },
+    get hasBoundEndpoint() {
+      return hasBoundEndpoint;
+    },
+    get endpointBindingRequired() {
+      return endpointBindingRequired;
+    },
+    get endpointBindingMismatch() {
+      return endpointBindingMismatch;
     },
     get keychainAccount() {
       return keychainAccount;

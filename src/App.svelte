@@ -1,15 +1,41 @@
 <script module lang="ts">
-  // 导出主应用壳纯生产接线辅助（图片预览协议解析、快照后文件与基准同步、垂直分隔线跨仓会话拖动控制器），供生产组件与测试共用
+  // 导出主应用壳纯生产接线辅助（图片预览协议解析、快照后文件与基准同步、AI 配置恢复与版本协同控制器、垂直分隔线跨仓会话拖动控制器），供生产组件与测试共用
   import {
+    extractActiveAiConfigVersionInfo,
+    extractConfirmedAiConfigVersion,
     fetchTurretPreviewBytes,
+    getIpcTransportAdapter,
+    invokeAiSecretStatus,
     isTauriRuntime,
+    normalizeCommandError,
+    type AiConfigAuthorityState,
+    type AiGenerateCommitRequest,
+    type AiSecretStatusProbeResult,
+    type CommandError,
     type DiffBasis,
     type FileStatusEntry,
     type NativeWindowBridge,
     type PlatformTarget,
   } from '$lib/ipc';
-  import type { DraftStore } from '$stores/draft.svelte';
+  import {
+    evaluateAiConfigurationReadiness,
+    invokeClearAiRuntimeConfig,
+    invokeSyncAiRuntimeConfig,
+    sanitizeAiError,
+    syncDispatchedAiConfigVersionFloor,
+    type AiConfigurationReadiness,
+    type AiGenerationHandle,
+    type AiRuntimeConfigSyncPayload,
+    type DraftStore,
+    type StartAiGenerationOptions,
+    type StartAiGenerationParams,
+  } from '$stores/draft.svelte';
   import type { VerticalSplitterKind } from '$stores/layout.svelte';
+  import {
+    validateAiSettings,
+    type AiSettingsState,
+    type SettingsStore,
+  } from '$stores/settings.svelte';
   import {
     isStagedStatus,
     isUnstagedStatus,
@@ -77,6 +103,844 @@
       return remoteConfirmedVersion;
     }
     return currentLatestVersion;
+  }
+
+  /** 计算 AI 非敏感配置指纹，用于自动检测配置变化并触发单调版本同步 */
+  export function computeAiSyncFingerprint(aiState: AiSettingsState): string {
+    return JSON.stringify({
+      baseUrl: aiState.baseUrl,
+      model: aiState.model,
+      systemPrompt: aiState.systemPrompt,
+      charBudget: aiState.charBudget,
+      includeRecentTitles: aiState.includeRecentTitles,
+      recentTitleLimit: aiState.recentTitleLimit,
+    });
+  }
+
+  /** App 级 AI 运行时配置同步、恢复阻断与生成绑定状态快照（R2-NEW-P0-01 / P0-07） */
+  export interface AppAiConfigState {
+    latestConfigVersion: number;
+    authoritativeWatermark: number;
+    authoritativeActiveVersion: number | null;
+    confirmedConfigVersion: number;
+    confirmedBaseUrl: string | null;
+    confirmedModel: string | null;
+    bootstrapped: boolean;
+    syncInFlight: boolean;
+    syncError: CommandError | null;
+    recoveryBlocked: boolean;
+    recoveryBlockReason: string | null;
+    endpointBindingRequired: boolean;
+    configConfirmed: boolean;
+  }
+
+  /** App 级 AI 配置控制器启动结果 */
+  export interface AppAiBootstrapOutcome {
+    ok: boolean;
+    synced: boolean;
+    cleared: boolean;
+  }
+
+  /** App 级 AI 配置协同控制器入参 */
+  export interface AppAiConfigControllerOptions {
+    settings: SettingsStore;
+    draft: DraftStore;
+    syncConfig?: (
+      payload: AiRuntimeConfigSyncPayload,
+    ) => Promise<AiConfigAuthorityState | void>;
+    clearConfig?: (
+      configVersion?: number | null,
+      expectedBaseConfigVersion?: number | null,
+    ) => Promise<AiConfigAuthorityState | void>;
+    probeSecretStatus?: () => Promise<AiSecretStatusProbeResult>;
+    canDispatchIpc?: () => boolean;
+    onStateChange?: (state: AppAiConfigState) => void;
+  }
+
+  /** App 级 AI 配置协同控制器接口（供 App.svelte 生产运行与 10I 单测共用同一实现） */
+  export interface AppAiConfigController {
+    getState(): AppAiConfigState;
+    getLastSyncedFingerprint(): string | null;
+    raiseVersionFloor(
+      remoteConfirmedVersion: number | null | undefined,
+      remoteActiveVersion?: number | null,
+    ): void;
+    bootstrap(options?: { isMounted?: () => boolean }): Promise<AppAiBootstrapOutcome>;
+    clearBackendConfig(options?: {
+      markRecoveryBlocked?: boolean;
+      blockReason?: string | null;
+      unboundCredentialOnly?: boolean;
+    }): Promise<boolean>;
+    syncRuntimeConfig(aiState: AiSettingsState): Promise<boolean>;
+    handleUserExplicitAiSave(savedAi: AiSettingsState): Promise<boolean>;
+    handleUserResetAi(resetAi: AiSettingsState): Promise<boolean>;
+    handleUserApiKeyChange(): Promise<boolean>;
+    evaluateReadiness(): AiConfigurationReadiness;
+    startGuardedAiGeneration(
+      params: StartAiGenerationParams,
+      options?: StartAiGenerationOptions,
+    ): AiGenerationHandle;
+  }
+
+  const MAX_AI_SYNC_CONFLICT_RETRIES = 2;
+  const MAX_AI_CLEAR_CONFLICT_RETRIES = 1;
+
+  /**
+   * 创建 App 级 AI 配置启动恢复守卫、后端权威水位协同与生成绑定控制器（R2-NEW-P0-01 / P0-07）：
+   * - 启动加载设置后强校验 `load().ok`、`endpointConfirmationRequired`、`recoveryBlocked` 与 `endpointBindingRequired`；
+   * - 未确认/恢复异常/旧未绑定端点凭据时严禁向后端同步默认端点，立即清空不比本次更新的本地确认绑定并携带 CAS 基线发送 `ai.config.clear`，阻断生成入口；
+   * - 版本分配以最新观测到的后端权威水位为准：`clear` 携带 `expectedBaseConfigVersion` 做 CAS，若远端已被其他窗口同步更新的合法配置则绝不盲目重试清除；
+   * - 同步/清除的迟到失败或成功回调按单调请求序号与版本号护栏隔离，仅允许清理不比失败请求更新的本地确认绑定（v7 确认后，v6 迟到失败绝不清空 v7 绑定）。
+   */
+  export function createAppAiConfigController(
+    options: AppAiConfigControllerOptions,
+  ): AppAiConfigController {
+    const { settings, draft } = options;
+    const syncConfigFn = options.syncConfig ?? invokeSyncAiRuntimeConfig;
+    const clearConfigFn = options.clearConfig ?? invokeClearAiRuntimeConfig;
+    const probeSecretStatusFn = options.probeSecretStatus ?? invokeAiSecretStatus;
+    const canDispatchIpcFn =
+      options.canDispatchIpc ??
+      (() =>
+        options.syncConfig !== undefined ||
+        options.clearConfig !== undefined ||
+        isTauriRuntime() ||
+        getIpcTransportAdapter() !== null);
+
+    let latestConfigVersion = 0;
+    let authoritativeWatermark = 0;
+    let authoritativeActiveVersion: number | null = null;
+    let confirmedConfigVersion = 0;
+    let confirmedBaseUrl: string | null = null;
+    let confirmedModel: string | null = null;
+    let bootstrapped = false;
+    let syncInFlight = false;
+    let syncError: CommandError | null = null;
+    let recoveryBlocked = false;
+    let recoveryBlockReason: string | null = null;
+    let blockedAtAiSaveRevision = -1;
+    let blockedOnlyByUnboundCredential = false;
+    let probeDetectedUnboundCredential = false;
+    let lastSyncedFingerprint: string | null = null;
+    let latestRequestSeq = 0;
+
+    function isEndpointBindingBlocked(): boolean {
+      if (settings.endpointBindingRequired) {
+        return true;
+      }
+      if (probeDetectedUnboundCredential) {
+        if (!settings.ai.apiKeyConfigured || settings.hasBoundEndpoint) {
+          probeDetectedUnboundCredential = false;
+          return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function isStillRecoveryBlocked(): boolean {
+      if (settings.endpointConfirmationRequired || settings.recoveryBlocked) {
+        if (!recoveryBlocked || blockedAtAiSaveRevision < 0) {
+          blockedAtAiSaveRevision = settings.aiSaveRevision;
+        }
+        recoveryBlocked = true;
+        blockedOnlyByUnboundCredential =
+          !settings.endpointConfirmationRequired &&
+          settings.recoveryBlockCode === 'unbound_endpoint_credential';
+        recoveryBlockReason =
+          settings.recoveryBlockReason ??
+          recoveryBlockReason ??
+          '本地 AI 设置未能安全恢复，端点尚未重新确认，已阻断同步默认端点与 AI 生成';
+        return true;
+      }
+      if (isEndpointBindingBlocked()) {
+        if (!recoveryBlocked) {
+          blockedOnlyByUnboundCredential = true;
+        }
+        recoveryBlocked = true;
+        recoveryBlockReason =
+          settings.recoveryBlockReason ??
+          recoveryBlockReason ??
+          '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
+        return true;
+      }
+      if (recoveryBlocked) {
+        if (blockedOnlyByUnboundCredential) {
+          recoveryBlocked = false;
+          recoveryBlockReason = null;
+          blockedAtAiSaveRevision = -1;
+          blockedOnlyByUnboundCredential = false;
+          return false;
+        }
+        if (
+          blockedAtAiSaveRevision >= 0 &&
+          settings.aiSaveRevision > blockedAtAiSaveRevision
+        ) {
+          recoveryBlocked = false;
+          recoveryBlockReason = null;
+          blockedAtAiSaveRevision = -1;
+          return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function snapshotState(): AppAiConfigState {
+      const blockedNow = isStillRecoveryBlocked();
+      const bindingRequiredNow = isEndpointBindingBlocked();
+      const confirmedNow =
+        !blockedNow &&
+        !bindingRequiredNow &&
+        !settings.endpointBindingMismatch &&
+        latestConfigVersion > 0 &&
+        confirmedConfigVersion === latestConfigVersion &&
+        confirmedBaseUrl !== null &&
+        confirmedModel !== null &&
+        syncError === null &&
+        !syncInFlight;
+      return {
+        latestConfigVersion,
+        authoritativeWatermark,
+        authoritativeActiveVersion,
+        confirmedConfigVersion,
+        confirmedBaseUrl,
+        confirmedModel,
+        bootstrapped,
+        syncInFlight,
+        syncError,
+        recoveryBlocked: blockedNow,
+        recoveryBlockReason: blockedNow
+          ? (settings.recoveryBlockReason ?? recoveryBlockReason)
+          : null,
+        endpointBindingRequired: bindingRequiredNow,
+        configConfirmed: confirmedNow,
+      };
+    }
+
+    function emitState(): void {
+      options.onStateChange?.(snapshotState());
+    }
+
+    function clearLocalConfirmedBinding(): void {
+      confirmedConfigVersion = 0;
+      confirmedBaseUrl = null;
+      confirmedModel = null;
+      draft.setConfirmedAiConfigBinding(null);
+    }
+
+    /** 仅当当前已确认绑定不比指定请求版本更新时才清理，杜绝迟到旧回调清空新确认绑定（P0-07） */
+    function clearLocalConfirmedBindingIfNotNewerThan(requestVersion: number): void {
+      const binding = draft.confirmedAiConfigBinding;
+      const currentConfirmed = Math.max(
+        confirmedConfigVersion,
+        binding?.configVersion ?? 0,
+      );
+      if (currentConfirmed > requestVersion) {
+        return;
+      }
+      clearLocalConfirmedBinding();
+    }
+
+    function applyAuthorityObservation(
+      remoteConfirmedVersion: number | null | undefined,
+      remoteActiveVersion?: number | null,
+      hasActiveField = false,
+    ): void {
+      const prevWatermark = authoritativeWatermark;
+      if (
+        typeof remoteConfirmedVersion === 'number' &&
+        Number.isSafeInteger(remoteConfirmedVersion) &&
+        remoteConfirmedVersion >= authoritativeWatermark
+      ) {
+        authoritativeWatermark = remoteConfirmedVersion;
+        if (
+          hasActiveField &&
+          (remoteConfirmedVersion > prevWatermark || remoteActiveVersion !== undefined)
+        ) {
+          authoritativeActiveVersion = remoteActiveVersion ?? null;
+        }
+      } else if (
+        hasActiveField &&
+        (remoteConfirmedVersion === null || remoteConfirmedVersion === undefined) &&
+        remoteActiveVersion !== undefined
+      ) {
+        authoritativeActiveVersion = remoteActiveVersion;
+      }
+
+      const raised = syncLocalAiConfigVersionFloor(
+        latestConfigVersion,
+        remoteConfirmedVersion,
+      );
+      if (raised > latestConfigVersion) {
+        latestConfigVersion = raised;
+        syncDispatchedAiConfigVersionFloor(raised);
+      }
+    }
+
+    function raiseVersionFloor(
+      remoteConfirmedVersion: number | null | undefined,
+      remoteActiveVersion?: number | null,
+    ): void {
+      applyAuthorityObservation(
+        remoteConfirmedVersion,
+        remoteActiveVersion,
+        remoteActiveVersion !== undefined,
+      );
+    }
+
+    function allocateNextVersionFromAuthority(): {
+      baseVersion: number;
+      targetVersion: number;
+    } {
+      const baseVersion = authoritativeWatermark;
+      const nextVersion =
+        Math.max(authoritativeWatermark, latestConfigVersion, 0) + 1;
+      latestConfigVersion = nextVersion;
+      syncDispatchedAiConfigVersionFloor(nextVersion);
+      return { baseVersion, targetVersion: nextVersion };
+    }
+
+    async function clearBackendConfig(clearOptions?: {
+      markRecoveryBlocked?: boolean;
+      blockReason?: string | null;
+      unboundCredentialOnly?: boolean;
+    }): Promise<boolean> {
+      if (clearOptions?.markRecoveryBlocked === true) {
+        recoveryBlocked = true;
+        blockedOnlyByUnboundCredential =
+          clearOptions.unboundCredentialOnly === true &&
+          !settings.endpointConfirmationRequired;
+        recoveryBlockReason =
+          clearOptions.blockReason ??
+          settings.recoveryBlockReason ??
+          recoveryBlockReason ??
+          'AI 端点尚未重新确认，已清除后端配置并阻断生成';
+        blockedAtAiSaveRevision = settings.aiSaveRevision;
+      }
+
+      const myRequestSeq = ++latestRequestSeq;
+      lastSyncedFingerprint = null;
+
+      // 捕获本次清除意图所针对的初始权威水位基线，供后端 CAS 校验及冲突分流使用（P0-07）
+      const intentBaseWatermark = authoritativeWatermark;
+      let { baseVersion: currentBaseVersion, targetVersion } =
+        allocateNextVersionFromAuthority();
+      clearLocalConfirmedBindingIfNotNewerThan(targetVersion);
+      syncInFlight = true;
+      syncError = null;
+      emitState();
+
+      if (!canDispatchIpcFn()) {
+        if (myRequestSeq === latestRequestSeq) {
+          syncInFlight = false;
+          syncError = null;
+          emitState();
+        }
+        return true;
+      }
+
+      for (let attempt = 0; attempt <= MAX_AI_CLEAR_CONFLICT_RETRIES; attempt += 1) {
+        try {
+          const authorityResult = await clearConfigFn(
+            targetVersion,
+            currentBaseVersion,
+          );
+          const resolvedWatermark =
+            authorityResult &&
+            typeof authorityResult.confirmedConfigVersion === 'number'
+              ? authorityResult.confirmedConfigVersion
+              : targetVersion;
+          const resolvedActive =
+            authorityResult && authorityResult.hasActiveConfigVersionField
+              ? authorityResult.activeConfigVersion
+              : null;
+          applyAuthorityObservation(resolvedWatermark, resolvedActive, true);
+          clearLocalConfirmedBindingIfNotNewerThan(resolvedWatermark);
+
+          if (myRequestSeq === latestRequestSeq) {
+            syncInFlight = false;
+            syncError = null;
+            emitState();
+          }
+          return true;
+        } catch (err) {
+          const normalized =
+            sanitizeAiError(normalizeCommandError(err)) ??
+            normalizeCommandError(err);
+          const observedWatermark = extractConfirmedAiConfigVersion(normalized);
+          const observedActiveInfo = extractActiveAiConfigVersionInfo(normalized);
+          if (observedWatermark !== null || observedActiveInfo.present) {
+            applyAuthorityObservation(
+              observedWatermark,
+              observedActiveInfo.value,
+              observedActiveInfo.present,
+            );
+          }
+
+          const isLatestRequest = myRequestSeq === latestRequestSeq;
+          if (normalized.code === 'StaleState' && isLatestRequest) {
+            // 远端已明确无活跃配置（activeConfigVersion === null）：清除语义已满足，同步权威水位后直接收口
+            if (observedActiveInfo.present && observedActiveInfo.value === null) {
+              clearLocalConfirmedBindingIfNotNewerThan(
+                observedWatermark ?? targetVersion,
+              );
+              syncInFlight = false;
+              syncError = null;
+              emitState();
+              return true;
+            }
+
+            // 若远端已有更新的合法活跃配置（activeConfigVersion > 本次清除基线）或活跃态未知，严禁盲目重试清掉另一窗口的新配置！
+            const remoteHasNewerActive =
+              !observedActiveInfo.present ||
+              (observedActiveInfo.value !== null &&
+                observedActiveInfo.value > intentBaseWatermark);
+
+            if (
+              !remoteHasNewerActive &&
+              observedWatermark !== null &&
+              attempt < MAX_AI_CLEAR_CONFLICT_RETRIES
+            ) {
+              const retryAlloc = allocateNextVersionFromAuthority();
+              currentBaseVersion = retryAlloc.baseVersion;
+              targetVersion = retryAlloc.targetVersion;
+              continue;
+            }
+          }
+
+          clearLocalConfirmedBindingIfNotNewerThan(targetVersion);
+          if (isLatestRequest) {
+            syncInFlight = false;
+            syncError = normalized;
+            emitState();
+          }
+          return false;
+        }
+      }
+
+      return false;
+    }
+
+    async function syncRuntimeConfig(aiState: AiSettingsState): Promise<boolean> {
+      if (isStillRecoveryBlocked()) {
+        const onlyUnbound =
+          !settings.endpointConfirmationRequired &&
+          (settings.recoveryBlockCode === 'unbound_endpoint_credential' ||
+            isEndpointBindingBlocked());
+        await clearBackendConfig({
+          markRecoveryBlocked: true,
+          unboundCredentialOnly: onlyUnbound,
+          blockReason:
+            settings.recoveryBlockReason ??
+            recoveryBlockReason ??
+            (onlyUnbound
+              ? '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。'
+              : '本地 AI 设置尚未重新确认，严禁向后端同步默认端点'),
+        });
+        return false;
+      }
+
+      const validation = validateAiSettings(aiState);
+      if (!validation.valid) {
+        await clearBackendConfig();
+        return false;
+      }
+
+      const normalizedBaseUrl = aiState.baseUrl.trim();
+      const normalizedModel = aiState.model.trim();
+      const fingerprint = computeAiSyncFingerprint(aiState);
+      lastSyncedFingerprint = fingerprint;
+
+      const myRequestSeq = ++latestRequestSeq;
+      let targetVersion = allocateNextVersionFromAuthority().targetVersion;
+      clearLocalConfirmedBindingIfNotNewerThan(targetVersion);
+      syncInFlight = true;
+      syncError = null;
+      emitState();
+
+      if (!canDispatchIpcFn()) {
+        if (myRequestSeq === latestRequestSeq) {
+          syncInFlight = false;
+          emitState();
+        }
+        return false;
+      }
+
+      for (let attempt = 0; attempt <= MAX_AI_SYNC_CONFLICT_RETRIES; attempt += 1) {
+        try {
+          const authorityResult = await syncConfigFn({
+            configVersion: targetVersion,
+            baseUrl: normalizedBaseUrl,
+            model: normalizedModel,
+            systemPrompt: aiState.systemPrompt,
+            charBudget: aiState.charBudget,
+            includeRecentTitles: aiState.includeRecentTitles,
+            recentTitleLimit: aiState.recentTitleLimit,
+          });
+          const resolvedVersion =
+            authorityResult &&
+            typeof authorityResult.confirmedConfigVersion === 'number'
+              ? authorityResult.confirmedConfigVersion
+              : targetVersion;
+          const resolvedActive =
+            authorityResult && authorityResult.hasActiveConfigVersionField
+              ? authorityResult.activeConfigVersion
+              : resolvedVersion;
+          applyAuthorityObservation(resolvedVersion, resolvedActive, true);
+
+          if (
+            myRequestSeq === latestRequestSeq &&
+            resolvedVersion >= confirmedConfigVersion &&
+            !isStillRecoveryBlocked() &&
+            !isEndpointBindingBlocked()
+          ) {
+            confirmedConfigVersion = resolvedVersion;
+            confirmedBaseUrl = normalizedBaseUrl;
+            confirmedModel = normalizedModel;
+            syncError = null;
+            syncInFlight = false;
+            draft.setConfirmedAiConfigBinding({
+              configVersion: resolvedVersion,
+              expectedBaseUrl: normalizedBaseUrl,
+              expectedModel: normalizedModel,
+            });
+            emitState();
+            return true;
+          }
+          if (myRequestSeq === latestRequestSeq) {
+            syncInFlight = false;
+          }
+          emitState();
+          return false;
+        } catch (err) {
+          const normalized =
+            sanitizeAiError(normalizeCommandError(err)) ??
+            normalizeCommandError(err);
+          const observedWatermark = extractConfirmedAiConfigVersion(normalized);
+          const observedActiveInfo = extractActiveAiConfigVersionInfo(normalized);
+          if (observedWatermark !== null || observedActiveInfo.present) {
+            applyAuthorityObservation(
+              observedWatermark,
+              observedActiveInfo.value,
+              observedActiveInfo.present,
+            );
+          }
+
+          const isLatestRequest = myRequestSeq === latestRequestSeq;
+          if (
+            normalized.code === 'StaleState' &&
+            isLatestRequest &&
+            attempt < MAX_AI_SYNC_CONFLICT_RETRIES &&
+            observedWatermark !== null &&
+            observedWatermark >= targetVersion &&
+            !isStillRecoveryBlocked() &&
+            !isEndpointBindingBlocked()
+          ) {
+            targetVersion = allocateNextVersionFromAuthority().targetVersion;
+            continue;
+          }
+
+          // P0-07：同步失败回调仅允许清除不比失败请求更新的本地确认绑定，绝不清空已确认的更新版本绑定（如 v7 已确认时 v6 迟到失败）
+          clearLocalConfirmedBindingIfNotNewerThan(targetVersion);
+          if (isLatestRequest) {
+            syncError = normalized;
+            syncInFlight = false;
+            emitState();
+          }
+          return false;
+        }
+      }
+
+      return false;
+    }
+
+    async function bootstrap(bootstrapOptions?: {
+      isMounted?: () => boolean;
+    }): Promise<AppAiBootstrapOutcome> {
+      const checkMounted = bootstrapOptions?.isMounted ?? (() => true);
+      const loadResult = await settings.load();
+      if (!checkMounted()) {
+        return { ok: false, synced: false, cleared: false };
+      }
+
+      // 10I P0-07：初始化先按 ai.secret.status 回报的后端权威水位与活跃配置版本同步基线
+      applyAuthorityObservation(
+        settings.confirmedConfigVersion,
+        settings.activeConfigVersion,
+        settings.hasConfirmedConfigVersionProbe,
+      );
+
+      let probeSerializationFailed = false;
+      probeDetectedUnboundCredential = false;
+      if (!settings.hasConfirmedConfigVersionProbe && canDispatchIpcFn()) {
+        const probe = await probeSecretStatusFn();
+        if (!checkMounted()) {
+          return { ok: false, synced: false, cleared: false };
+        }
+        applyAuthorityObservation(
+          probe.confirmedConfigVersion,
+          probe.activeConfigVersion,
+          true,
+        );
+        if (probe.error !== null && probe.error.code === 'SerializationError') {
+          probeSerializationFailed = true;
+        }
+        if (
+          probe.error === null &&
+          (probe.endpointBindingRequired ||
+            (probe.configured &&
+              (!probe.hasBoundEndpoint || probe.boundEndpointFingerprint === null)))
+        ) {
+          probeDetectedUnboundCredential = true;
+        }
+      }
+
+      bootstrapped = true;
+
+      const unboundOnly =
+        !probeSerializationFailed &&
+        loadResult.ok &&
+        !loadResult.endpointConfirmationRequired &&
+        !settings.endpointConfirmationRequired &&
+        (settings.recoveryBlockCode === 'unbound_endpoint_credential' ||
+          settings.endpointBindingRequired ||
+          probeDetectedUnboundCredential);
+
+      const blockedByLoad =
+        !loadResult.ok ||
+        loadResult.endpointConfirmationRequired ||
+        loadResult.recoveryBlocked ||
+        settings.endpointConfirmationRequired ||
+        settings.recoveryBlocked ||
+        settings.endpointBindingRequired ||
+        probeDetectedUnboundCredential ||
+        probeSerializationFailed;
+
+      if (blockedByLoad) {
+        const reason = probeSerializationFailed
+          ? '系统凭据状态响应格式异常（缺少有效布尔 configured 字段），已阻断自动同步与 AI 生成'
+          : unboundOnly
+            ? (settings.recoveryBlockReason ??
+              '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。')
+            : (settings.recoveryBlockReason ??
+              loadResult.recoveryBlockReason ??
+              loadResult.error ??
+              '本地 AI 设置未能安全恢复，已阻断同步默认端点，请在设置中显式保存确认');
+        await clearBackendConfig({
+          markRecoveryBlocked: true,
+          unboundCredentialOnly: unboundOnly,
+          blockReason: reason,
+        });
+        return { ok: false, synced: false, cleared: true };
+      }
+
+      recoveryBlocked = false;
+      recoveryBlockReason = null;
+      blockedAtAiSaveRevision = -1;
+      blockedOnlyByUnboundCredential = false;
+      emitState();
+
+      const currentFingerprint = computeAiSyncFingerprint(settings.ai);
+      if (
+        lastSyncedFingerprint !== currentFingerprint ||
+        confirmedConfigVersion < latestConfigVersion ||
+        latestConfigVersion === 0
+      ) {
+        const synced = await syncRuntimeConfig(settings.ai);
+        return { ok: synced, synced, cleared: false };
+      }
+      return { ok: true, synced: false, cleared: false };
+    }
+
+    async function handleUserExplicitAiSave(
+      savedAi: AiSettingsState,
+    ): Promise<boolean> {
+      if (
+        settings.endpointConfirmationRequired ||
+        settings.recoveryBlocked ||
+        isEndpointBindingBlocked()
+      ) {
+        const onlyUnbound =
+          !settings.endpointConfirmationRequired &&
+          (settings.recoveryBlockCode === 'unbound_endpoint_credential' ||
+            isEndpointBindingBlocked());
+        await clearBackendConfig({
+          markRecoveryBlocked: true,
+          unboundCredentialOnly: onlyUnbound,
+          blockReason: settings.recoveryBlockReason,
+        });
+        return false;
+      }
+      recoveryBlocked = false;
+      recoveryBlockReason = null;
+      blockedAtAiSaveRevision = -1;
+      blockedOnlyByUnboundCredential = false;
+      emitState();
+      return await syncRuntimeConfig(savedAi);
+    }
+
+    async function handleUserResetAi(resetAi: AiSettingsState): Promise<boolean> {
+      // 重置默认不能绕过恢复确认态或未绑定凭据阻断；未确认时严禁向后端同步默认端点
+      if (isStillRecoveryBlocked()) {
+        await clearBackendConfig({
+          markRecoveryBlocked: true,
+          unboundCredentialOnly: blockedOnlyByUnboundCredential,
+          blockReason:
+            settings.recoveryBlockReason ??
+            recoveryBlockReason ??
+            '恢复默认端点后尚未显式保存确认，已阻止向后端同步默认端点',
+        });
+        return false;
+      }
+      return await syncRuntimeConfig(resetAi);
+    }
+
+    async function handleUserApiKeyChange(): Promise<boolean> {
+      // 端点未确认或凭据仍未绑定端点时均不得顺带向后端同步未经确认的默认端点；
+      // 若原仅因旧凭据未绑定而阻断且用户刚重新保存密钥建立了有效绑定，则自动解除阻断并同步当前已确认端点
+      if (isStillRecoveryBlocked()) {
+        await clearBackendConfig({
+          markRecoveryBlocked: true,
+          unboundCredentialOnly: blockedOnlyByUnboundCredential,
+          blockReason:
+            settings.recoveryBlockReason ??
+            recoveryBlockReason ??
+            'AI 端点尚未在设置中显式保存确认，已阻止向后端同步默认端点',
+        });
+        return false;
+      }
+      return await syncRuntimeConfig(settings.ai);
+    }
+
+    function evaluateReadiness(): AiConfigurationReadiness {
+      if (isStillRecoveryBlocked()) {
+        return {
+          configured: false,
+          reason:
+            settings.recoveryBlockReason ??
+            recoveryBlockReason ??
+            '本地 AI 设置未能安全恢复或端点尚未确认，已阻止 AI 生成，请在设置中核对 Base URL 并显式保存确认',
+        };
+      }
+      if (isEndpointBindingBlocked()) {
+        return {
+          configured: false,
+          reason:
+            '已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点），请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定',
+        };
+      }
+      if (settings.endpointBindingMismatch) {
+        return {
+          configured: false,
+          reason:
+            '当前 AI Base URL 与已保存凭据绑定的端点不一致，已阻止生成，请在设置中重新保存该端点对应的 API Key',
+        };
+      }
+      const base = evaluateAiConfigurationReadiness(settings.ai, {
+        apiKeyUnavailable: settings.apiKeyUnavailable,
+        apiKeyError: settings.apiKeyError,
+        endpointBindingRequired: isEndpointBindingBlocked(),
+        endpointBindingMismatch: settings.endpointBindingMismatch,
+      });
+      if (!base.configured) {
+        return base;
+      }
+      if (syncInFlight) {
+        return {
+          configured: false,
+          reason: '正在向后端同步最新 AI 配置，待确认完成后即可生成',
+        };
+      }
+      if (syncError !== null) {
+        return {
+          configured: false,
+          reason: `AI 配置同步到后端失败（[${syncError.code}] ${syncError.message}），已阻止使用旧配置生成`,
+        };
+      }
+      const binding = draft.confirmedAiConfigBinding;
+      const expectedBaseUrl = settings.ai.baseUrl.trim();
+      const expectedModel = settings.ai.model.trim();
+      const isConfirmed =
+        latestConfigVersion > 0 &&
+        confirmedConfigVersion === latestConfigVersion &&
+        confirmedBaseUrl === expectedBaseUrl &&
+        confirmedModel === expectedModel &&
+        binding !== null &&
+        binding.configVersion === confirmedConfigVersion &&
+        binding.expectedBaseUrl === expectedBaseUrl &&
+        binding.expectedModel === expectedModel;
+      if (!isConfirmed) {
+        return {
+          configured: false,
+          reason: '最新 AI 配置尚未获得后端确认，已阻止生成，请保存设置后重试',
+        };
+      }
+      return base;
+    }
+
+    function startGuardedAiGeneration(
+      params: StartAiGenerationParams,
+      genOptions?: StartAiGenerationOptions,
+    ): AiGenerationHandle {
+      const readiness = evaluateReadiness();
+      const binding = draft.confirmedAiConfigBinding;
+      if (!readiness.configured || binding === null) {
+        const unboundBlocked = isEndpointBindingBlocked();
+        return {
+          started: false,
+          skipReason: 'invalid_params',
+          request: null,
+          identity: null,
+          done: Promise.resolve({
+            requestId: null,
+            operationId: null,
+            terminal: 'rejected',
+            reason: null,
+            error: {
+              code: unboundBlocked ? 'AuthFailed' : 'InvalidInput',
+              message:
+                readiness.reason ??
+                'AI 配置尚未确认，已阻止发起提交信息生成',
+              retryable: false,
+              details: {
+                reason: unboundBlocked
+                  ? 'ai_endpoint_binding_missing'
+                  : isStillRecoveryBlocked()
+                    ? 'ai_endpoint_confirmation_required'
+                    : 'ai_config_unconfirmed',
+              },
+            },
+            subject: draft.subject,
+            body: draft.body,
+          }),
+        };
+      }
+
+      return draft.startAiGeneration(
+        {
+          ...params,
+          configVersion: binding.configVersion,
+          expectedBaseUrl: binding.expectedBaseUrl,
+          expectedModel: binding.expectedModel,
+        },
+        genOptions,
+      );
+    }
+
+    return {
+      getState: snapshotState,
+      getLastSyncedFingerprint: () => lastSyncedFingerprint,
+      raiseVersionFloor,
+      bootstrap,
+      clearBackendConfig,
+      syncRuntimeConfig,
+      handleUserExplicitAiSave,
+      handleUserResetAi,
+      handleUserApiKeyChange,
+      evaluateReadiness,
+      startGuardedAiGeneration,
+    };
   }
 
   /** AI 生成与 Activity 面板任务协同器入参（10E P0-06 / 10I P0-09，供 App.svelte 与测试共用真实生产回调） */
@@ -705,15 +1569,10 @@
   } from '$lib/actions';
   import {
     IPC_COMMANDS,
-    extractConfirmedAiConfigVersion,
-    getIpcTransportAdapter,
     getNativeWindowBridge,
-    invokeAiSecretStatus,
     invokeCommand,
     invokeRepoOperationExit,
     listenIpcEvent,
-    normalizeCommandError,
-    type CommandError,
     type CommitRequest,
     type LayoutSnapshot,
     type NativeMonitorInfo,
@@ -729,12 +1588,7 @@
   } from '$stores/actions.svelte';
   import {
     draftStore,
-    evaluateAiConfigurationReadiness,
-    invokeClearAiRuntimeConfig,
-    invokeSyncAiRuntimeConfig,
     resolveDomFocusContext,
-    sanitizeAiError,
-    syncDispatchedAiConfigVersionFloor,
   } from '$stores/draft.svelte';
   import {
     createFocusStore,
@@ -751,8 +1605,6 @@
   import { repoStore } from '$stores/repo.svelte';
   import {
     settingsStore,
-    validateAiSettings,
-    type AiSettingsState,
   } from '$stores/settings.svelte';
   import Sidebar from './components/sidebar/Sidebar.svelte';
   import Toolbar, {
@@ -854,13 +1706,30 @@
   let isClosingNativeWindow = false;
   let nativeBoundsCommitTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // AI 后端配置同步单调确认版本号与错误态（10E P0-04 / 10I P0-07：先对齐后端 confirmedConfigVersion 水位，绝不从 0 撞墙）
-  let latestAiConfigVersion = $state<number>(0);
-  let confirmedAiConfigVersion = $state<number>(0);
-  let aiStatusBootstrapped = $state<boolean>(false);
-  let aiConfigSyncInFlight = $state<boolean>(false);
-  let aiConfigSyncError = $state<CommandError | null>(null);
-  let lastSyncedAiFingerprint: string | null = null;
+  // AI 后端配置同步单调确认版本号、恢复阻断态与生成绑定协同状态（R2-NEW-P0-01 / 10E P0-04 / 10I P0-07）
+  let aiConfigState = $state<AppAiConfigState>({
+    latestConfigVersion: 0,
+    authoritativeWatermark: 0,
+    authoritativeActiveVersion: null,
+    confirmedConfigVersion: 0,
+    confirmedBaseUrl: null,
+    confirmedModel: null,
+    bootstrapped: false,
+    syncInFlight: false,
+    syncError: null,
+    recoveryBlocked: false,
+    recoveryBlockReason: null,
+    endpointBindingRequired: false,
+    configConfirmed: false,
+  });
+
+  const aiConfigController = createAppAiConfigController({
+    settings: settingsStore,
+    draft: draftStore,
+    onStateChange: (nextState) => {
+      aiConfigState = nextState;
+    },
+  });
 
   // 原生菜单状态同步去重缓存（10F P0-07）
   let lastMenuSyncSerialized: string | null = null;
@@ -880,11 +1749,26 @@
 
   const currentWindowLabel = $derived<string>(resolveCurrentWindowLabel(windowLabel));
 
+  const aiRecoveryBlocked = $derived.by<boolean>(() => {
+    void settingsStore.aiSaveRevision;
+    void settingsStore.endpointBindingRequired;
+    void settingsStore.hasBoundEndpoint;
+    void settingsStore.ai.apiKeyConfigured;
+    void aiConfigState;
+    return (
+      settingsStore.endpointConfirmationRequired ||
+      settingsStore.recoveryBlocked ||
+      settingsStore.endpointBindingRequired ||
+      aiConfigController.getState().recoveryBlocked
+    );
+  });
+
   const aiConfigConfirmed = $derived<boolean>(
-    latestAiConfigVersion > 0 &&
-      confirmedAiConfigVersion === latestAiConfigVersion &&
-      aiConfigSyncError === null &&
-      !aiConfigSyncInFlight,
+    !aiRecoveryBlocked &&
+      aiConfigState.configConfirmed &&
+      !settingsStore.endpointBindingRequired &&
+      !settingsStore.endpointBindingMismatch &&
+      draftStore.confirmedAiConfigBinding !== null,
   );
 
   const keyboardPlatform = $derived<KeyboardPlatform>(detectKeyboardPlatform());
@@ -972,34 +1856,20 @@
     };
   });
 
-  /** 计算 AI 生产配置就绪态：除本地设置与钥匙串外，还必须满足最新 configVersion 已获后端确认（10E P0-04） */
+  /** 计算 AI 生产配置就绪态：覆盖恢复阻断、未绑定凭据、端点绑定一致、钥匙串元数据与后端最新 configVersion 确认（R2-NEW-P0-01 / 10E P0-04 / P0-07） */
   const aiReadiness = $derived.by(() => {
-    const base = evaluateAiConfigurationReadiness(settingsStore.ai, {
-      apiKeyUnavailable: settingsStore.apiKeyUnavailable,
-      apiKeyError: settingsStore.apiKeyError,
-    });
-    if (!base.configured) {
-      return base;
-    }
-    if (aiConfigSyncInFlight) {
-      return {
-        configured: false,
-        reason: '正在向后端同步最新 AI 配置，待确认完成后即可生成',
-      };
-    }
-    if (aiConfigSyncError !== null) {
-      return {
-        configured: false,
-        reason: `AI 配置同步到后端失败（[${aiConfigSyncError.code}] ${aiConfigSyncError.message}），已阻止使用旧配置生成`,
-      };
-    }
-    if (!aiConfigConfirmed) {
-      return {
-        configured: false,
-        reason: '最新 AI 配置尚未获得后端确认，已阻止生成，请保存设置后重试',
-      };
-    }
-    return base;
+    void settingsStore.ai;
+    void settingsStore.aiSaveRevision;
+    void settingsStore.apiKeyUnavailable;
+    void settingsStore.apiKeyError;
+    void settingsStore.endpointConfirmationRequired;
+    void settingsStore.recoveryBlocked;
+    void settingsStore.recoveryBlockReason;
+    void settingsStore.endpointBindingRequired;
+    void settingsStore.endpointBindingMismatch;
+    void draftStore.confirmedAiConfigBinding;
+    void aiConfigState;
+    return aiConfigController.evaluateReadiness();
   });
 
   const bootstrapHealthText = $derived.by(() => {
@@ -1697,97 +2567,6 @@
     }
   }
 
-  /** 计算 AI 非敏感配置指纹，用于自动检测配置变化并触发单调版本同步 */
-  function computeAiSyncFingerprint(aiState: AiSettingsState): string {
-    return JSON.stringify({
-      baseUrl: aiState.baseUrl,
-      model: aiState.model,
-      systemPrompt: aiState.systemPrompt,
-      charBudget: aiState.charBudget,
-      includeRecentTitles: aiState.includeRecentTitles,
-      recentTitleLimit: aiState.recentTitleLimit,
-    });
-  }
-
-  /** 按后端回报的 confirmedConfigVersion 单调抬高本地 AI 配置版本计数器（10I P0-07） */
-  function raiseLocalAiConfigVersionFloor(
-    remoteConfirmedVersion: number | null | undefined,
-  ): void {
-    const raised = syncLocalAiConfigVersionFloor(
-      latestAiConfigVersion,
-      remoteConfirmedVersion,
-    );
-    if (raised > latestAiConfigVersion) {
-      latestAiConfigVersion = raised;
-      syncDispatchedAiConfigVersionFloor(raised);
-    }
-  }
-
-  /**
-   * 将已校验的 AI 非敏感设置携带单调递增 configVersion 同步到 Rust 运行时配置（10E P0-04 / 10I P0-07）：
-   * - 发起前立即递增 latestAiConfigVersion 使确认态失效并阻断并发生成；
-   * - 严禁静默吞掉同步失败错误，失败时保留未确认态并向 UI 呈现脱敏错误，同时按返回水位抬高下限防重复撞墙。
-   */
-  async function syncAiRuntimeConfigToBackend(aiState: AiSettingsState): Promise<boolean> {
-    const fingerprint = computeAiSyncFingerprint(aiState);
-    lastSyncedAiFingerprint = fingerprint;
-
-    latestAiConfigVersion += 1;
-    const targetVersion = latestAiConfigVersion;
-    aiConfigSyncInFlight = true;
-    aiConfigSyncError = null;
-
-    const validation = validateAiSettings(aiState);
-    if (!validation.valid) {
-      try {
-        await invokeClearAiRuntimeConfig();
-        if (targetVersion === latestAiConfigVersion) {
-          aiConfigSyncInFlight = false;
-          aiConfigSyncError = null;
-        }
-      } catch (err) {
-        const normalized =
-          sanitizeAiError(normalizeCommandError(err)) ?? normalizeCommandError(err);
-        if (targetVersion === latestAiConfigVersion) {
-          aiConfigSyncInFlight = false;
-          aiConfigSyncError = normalized;
-        }
-      }
-      return false;
-    }
-
-    try {
-      await invokeSyncAiRuntimeConfig({
-        configVersion: targetVersion,
-        baseUrl: aiState.baseUrl,
-        model: aiState.model,
-        systemPrompt: aiState.systemPrompt,
-        charBudget: aiState.charBudget,
-        includeRecentTitles: aiState.includeRecentTitles,
-        recentTitleLimit: aiState.recentTitleLimit,
-      });
-      if (targetVersion === latestAiConfigVersion) {
-        confirmedAiConfigVersion = targetVersion;
-        aiConfigSyncError = null;
-        aiConfigSyncInFlight = false;
-      }
-      return true;
-    } catch (err) {
-      const normalized =
-        sanitizeAiError(normalizeCommandError(err)) ?? normalizeCommandError(err);
-      const isLatestBeforeRaise = targetVersion === latestAiConfigVersion;
-      const observedBackendVersion = extractConfirmedAiConfigVersion(normalized);
-      if (observedBackendVersion !== null) {
-        raiseLocalAiConfigVersionFloor(observedBackendVersion);
-      }
-      if (isLatestBeforeRaise) {
-        aiConfigSyncError = normalized;
-        aiConfigSyncInFlight = false;
-      }
-      return false;
-    }
-  }
-
   function handleSelectFile(entry: FileStatusEntry | null): void {
     selectedFilePath = entry?.repoPath ?? null;
     if (!entry) {
@@ -1809,11 +2588,25 @@
     }
   }
 
-  function handleAiGenerateStart(request: {
-    repoId: string;
-    requestId: string;
-    operationId: string;
-  }): void {
+  function handleAiGenerateStart(request: AiGenerateCommitRequest): void {
+    const state = aiConfigController.getState();
+    const expectedBinding = draftStore.confirmedAiConfigBinding;
+    if (
+      !state.configConfirmed ||
+      state.recoveryBlocked ||
+      state.endpointBindingRequired ||
+      settingsStore.endpointConfirmationRequired ||
+      settingsStore.recoveryBlocked ||
+      settingsStore.endpointBindingRequired ||
+      settingsStore.endpointBindingMismatch ||
+      expectedBinding === null ||
+      request.configVersion !== expectedBinding.configVersion ||
+      request.expectedBaseUrl !== expectedBinding.expectedBaseUrl ||
+      request.expectedModel !== expectedBinding.expectedModel
+    ) {
+      void draftStore.stopAiGeneration('user_cancel');
+      return;
+    }
     aiActivityCoordinator.trackGeneration(request);
   }
 
@@ -1870,16 +2663,39 @@
     });
   });
 
-  // 监测 AI 非敏感配置经任意入口变更：须在初始化水位对齐后再自动发起单调 configVersion 后端同步（10E P0-04 / 10I P0-07）
+  // 监测 AI 非敏感配置经任意入口变更：恢复阻断/端点未确认/旧凭据未绑定期间严禁自动同步默认端点，确认后再发起单调 configVersion 后端同步（R2-NEW-P0-01 / 10E P0-04 / 10I P0-07）
   $effect(() => {
-    if (!settingsStore.isLoaded || !aiStatusBootstrapped) {
+    if (!settingsStore.isLoaded || !aiConfigState.bootstrapped) {
+      return;
+    }
+    void settingsStore.aiSaveRevision;
+    void settingsStore.endpointBindingRequired;
+    if (aiRecoveryBlocked || settingsStore.endpointBindingRequired) {
+      if (aiConfigState.configConfirmed || draftStore.confirmedAiConfigBinding !== null) {
+        const onlyUnbound =
+          !settingsStore.endpointConfirmationRequired &&
+          (settingsStore.recoveryBlockCode === 'unbound_endpoint_credential' ||
+            settingsStore.endpointBindingRequired);
+        untrack(() => {
+          void aiConfigController.clearBackendConfig({
+            markRecoveryBlocked: true,
+            unboundCredentialOnly: onlyUnbound,
+            blockReason:
+              settingsStore.recoveryBlockReason ??
+              aiConfigState.recoveryBlockReason ??
+              (settingsStore.endpointBindingRequired
+                ? '已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点），请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定'
+                : null),
+          });
+        });
+      }
       return;
     }
     const aiSnapshot = settingsStore.ai;
     const fingerprint = computeAiSyncFingerprint(aiSnapshot);
-    if (fingerprint !== lastSyncedAiFingerprint) {
+    if (fingerprint !== aiConfigController.getLastSyncedFingerprint()) {
       untrack(() => {
-        void syncAiRuntimeConfigToBackend(aiSnapshot);
+        void aiConfigController.syncRuntimeConfig(aiSnapshot);
       });
     }
   });
@@ -2379,34 +3195,7 @@
         void loadAndRestoreRepoLayout(null, repoStore.selectionGeneration);
       }
     });
-    void (async () => {
-      await settingsStore.load();
-      if (!mounted) {
-        return;
-      }
-      // 10I P0-07：初始化先按 ai.secret.status 回报的 details.confirmedConfigVersion 抬高本地版本计数器，
-      // 确保重载或多窗口首次同步不会从 0 撞墙
-      raiseLocalAiConfigVersionFloor(settingsStore.confirmedConfigVersion);
-      if (
-        !settingsStore.hasConfirmedConfigVersionProbe &&
-        (isTauriRuntime() || getIpcTransportAdapter() !== null)
-      ) {
-        const probe = await invokeAiSecretStatus();
-        if (!mounted) {
-          return;
-        }
-        raiseLocalAiConfigVersionFloor(probe.confirmedConfigVersion);
-      }
-      aiStatusBootstrapped = true;
-      const currentFingerprint = computeAiSyncFingerprint(settingsStore.ai);
-      if (
-        lastSyncedAiFingerprint !== currentFingerprint ||
-        confirmedAiConfigVersion < latestAiConfigVersion ||
-        latestAiConfigVersion === 0
-      ) {
-        await syncAiRuntimeConfigToBackend(settingsStore.ai);
-      }
-    })();
+    void aiConfigController.bootstrap({ isMounted: () => mounted });
 
     return () => {
       mounted = false;
@@ -2462,9 +3251,10 @@
   data-sidebar-visible={sidebarVisible ? 'true' : 'false'}
   data-window-label={currentWindowLabel}
   data-layout-stale-conflict={layoutStore.isWritePaused ? 'true' : 'false'}
-  data-ai-config-latest-version={latestAiConfigVersion}
-  data-ai-config-confirmed-version={confirmedAiConfigVersion}
+  data-ai-config-latest-version={aiConfigState.latestConfigVersion}
+  data-ai-config-confirmed-version={aiConfigState.confirmedConfigVersion}
   data-ai-config-confirmed={aiConfigConfirmed ? 'true' : 'false'}
+  data-ai-recovery-blocked={aiRecoveryBlocked ? 'true' : 'false'}
 >
   <!-- 顶部工具栏：正式接入 Toolbar.svelte（本地打开仓库、手动刷新、同源菜单/快捷键防重与活动切换） -->
   <div class="turret-toolbar-slot" data-testid="toolbar-slot">
@@ -2552,17 +3342,44 @@
       </div>
       <div class="settings-drawer-body">
         {#if settingsTab === 'ai'}
+          {#if settingsStore.endpointBindingRequired && !settingsStore.endpointConfirmationRequired && (settingsStore.recoveryBlockCode === null || settingsStore.recoveryBlockCode === 'unbound_endpoint_credential')}
+            <div
+              class="error-banner"
+              role="alert"
+              data-testid="settings-endpoint-binding-required-banner"
+            >
+              已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点），请核对 Base URL 并重新保存 API Key 以建立端点绑定。
+            </div>
+          {:else if aiRecoveryBlocked}
+            <div
+              class="error-banner"
+              role="alert"
+              data-testid="settings-endpoint-confirmation-banner"
+            >
+              {settingsStore.recoveryBlockReason ??
+                aiConfigState.recoveryBlockReason ??
+                '本地 AI 设置未能安全恢复，已阻止自动同步默认端点，请核对 Base URL 并点击「保存 AI 配置」重新确认。'}
+            </div>
+          {:else if settingsStore.endpointBindingMismatch}
+            <div
+              class="error-banner"
+              role="alert"
+              data-testid="settings-endpoint-binding-mismatch-banner"
+            >
+              当前 AI Base URL 与已保存凭据绑定的端点不一致，请重新保存对应端点的 API Key 后再生成。
+            </div>
+          {/if}
           <AiSettings
             store={settingsStore}
             autoLoad={false}
             onSaved={(savedAi) => {
-              void syncAiRuntimeConfigToBackend(savedAi);
+              void aiConfigController.handleUserExplicitAiSave(savedAi);
             }}
             onReset={(resetAi) => {
-              void syncAiRuntimeConfigToBackend(resetAi);
+              void aiConfigController.handleUserResetAi(resetAi);
             }}
             onApiKeyChange={() => {
-              void syncAiRuntimeConfigToBackend(settingsStore.ai);
+              void aiConfigController.handleUserApiKeyChange();
             }}
           />
         {:else}

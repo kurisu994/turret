@@ -3,6 +3,8 @@
 import {
   IPC_COMMANDS,
   aiGenerateCommitMessage,
+  buildAiConfigClearActionId,
+  classifyAiEndpointBindingError,
   createIpcChannel,
   getIpcTransportAdapter,
   invokeCommand,
@@ -10,7 +12,9 @@ import {
   isTauriRuntime,
   listenIpcEvent,
   normalizeCommandError,
+  parseAiConfigMutationResponse,
   type AiCommitMode,
+  type AiConfigAuthorityState,
   type AiGenerateCommitRequest,
   type CommandError,
   type CommitRequest,
@@ -68,6 +72,16 @@ export const MAX_AI_REQUEST_TERMINALS = 256;
 
 /** 已见 requestId 防重集合的最大有界保留条数（FIFO 淘汰，绝不淘汰当前活跃请求） */
 export const MAX_SEEN_REQUEST_IDS = 1024;
+
+/** 生成 invoke 先于终态 Channel 帧到达时的默认宽限等待窗口（毫秒，R2-NEW-P1-02） */
+export const DEFAULT_TERMINAL_FRAME_GRACE_MS = 1_000;
+
+/** 与后端当前已确认 AI 运行时配置严格绑定的生成预期身份（P0-07 / R2-NEW-P0-01） */
+export interface AiConfirmedConfigBinding {
+  configVersion: number;
+  expectedBaseUrl: string;
+  expectedModel: string;
+}
 
 /** 默认窗口归属标识 */
 export const DEFAULT_DRAFT_WINDOW_ID = 'window-main';
@@ -327,6 +341,12 @@ export interface StartAiGenerationParams {
   operationId?: string;
   windowId?: string;
   applyMode?: AiStreamApplyMode;
+  /** 可选绑定的后端已确认 AI 配置版本号（P0-07，缺省读取 store.confirmedAiConfigBinding） */
+  configVersion?: number;
+  /** 可选绑定的预期 AI 端点 Base URL（P0-07 / R2-NEW-P0-01，缺省读取 store.confirmedAiConfigBinding） */
+  expectedBaseUrl?: string;
+  /** 可选绑定的预期 AI 模型名称（P0-07，缺省读取 store.confirmedAiConfigBinding） */
+  expectedModel?: string;
 }
 
 /** 发起 AI 生成调用的可选扩展项 */
@@ -334,6 +354,8 @@ export interface StartAiGenerationOptions {
   transport?: AiGenerationTransport;
   /** 若为 true，先取消进行中的旧请求再立即启动新请求（用于重新生成） */
   replaceActive?: boolean;
+  /** 可选覆盖本次请求的终态 Channel 帧宽限等待时间（毫秒，R2-NEW-P1-02） */
+  terminalFrameGraceMs?: number;
   onCancel?: AiStreamCancelCallback;
   onCancelError?: AiCancelErrorCallback;
 }
@@ -472,6 +494,10 @@ export interface CreateDraftStoreOptions {
   aiTransport?: AiGenerationTransport;
   onCancelError?: AiCancelErrorCallback;
   maxRequestHistory?: number;
+  /** 可选自定义生成 invoke resolve 后等待终态 Channel 帧的宽限时长（毫秒，默认 1000ms，R2-NEW-P1-02） */
+  terminalFrameGraceMs?: number;
+  /** 可选初始已确认 AI 配置绑定（P0-07） */
+  confirmedAiConfigBinding?: AiConfirmedConfigBinding | null;
 }
 
 /** 单个仓库的隔离草稿与提交状态槽 */
@@ -838,20 +864,21 @@ export function invokeAiCancelGeneration(requestId: string): Promise<void> {
 }
 
 /** 通过冻结 `action_dispatch` 取消后端进行中的真实 Git/Hook 操作（P0-06） */
-export function invokeCancelOperation(
+export async function invokeCancelOperation(
   operationId: string,
   repoId: string | null = null,
 ): Promise<void> {
   const trimmed = operationId.trim();
-  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
     actionId: `operation.cancel:${trimmed}`,
     repoId,
   });
 }
 
-/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（10E P0-04：携带单调 configVersion，严禁传伪造密钥/不安全标志） */
+/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（10E P0-04 / P0-07：携带正整数单调 configVersion 与可选 CAS 基线 expectedBaseConfigVersion，严禁传伪造密钥/不安全标志） */
 export interface AiRuntimeConfigSyncPayload {
   configVersion?: number;
+  expectedBaseConfigVersion?: number | null;
   baseUrl: string;
   model: string;
   systemPrompt?: string;
@@ -874,13 +901,25 @@ export function syncDispatchedAiConfigVersionFloor(confirmedVersion: number): nu
   return lastDispatchedAiConfigVersion;
 }
 
-/** 分配或推进单调递增的 AI 配置同步版本号 */
+/** 分配或推进单调递增的 AI 配置同步版本号（显式传入非正或非整数版本直接抛 InvalidInput） */
 function resolveNextAiConfigVersion(requestedVersion?: number): number {
-  if (
-    typeof requestedVersion === 'number' &&
-    Number.isSafeInteger(requestedVersion) &&
-    requestedVersion >= 1
-  ) {
+  if (requestedVersion !== undefined) {
+    if (
+      typeof requestedVersion !== 'number' ||
+      !Number.isSafeInteger(requestedVersion) ||
+      requestedVersion < 1
+    ) {
+      const err: CommandError = {
+        code: 'InvalidInput',
+        message: 'ai.config.sync configVersion must be a positive safe integer (>= 1).',
+        retryable: false,
+        details: {
+          reason: 'invalid_config_version',
+          configVersion: requestedVersion,
+        },
+      };
+      throw err;
+    }
     lastDispatchedAiConfigVersion = Math.max(
       lastDispatchedAiConfigVersion,
       requestedVersion,
@@ -891,13 +930,36 @@ function resolveNextAiConfigVersion(requestedVersion?: number): number {
   return lastDispatchedAiConfigVersion;
 }
 
-/** 通过冻结 `action_dispatch` 将已校验的 AI 非敏感配置按白名单与单调版本同步到后端运行时（10E P0-04） */
-export function invokeSyncAiRuntimeConfig(
+/** 通过冻结 `action_dispatch` 将已校验的 AI 非敏感配置按白名单与单调版本同步到后端运行时，并返回后端权威水位快照（10E P0-04 / P0-07） */
+export async function invokeSyncAiRuntimeConfig(
   payload: AiRuntimeConfigSyncPayload,
-): Promise<void> {
+): Promise<AiConfigAuthorityState> {
+  const hasBase =
+    payload.expectedBaseConfigVersion !== undefined &&
+    payload.expectedBaseConfigVersion !== null;
+  if (
+    hasBase &&
+    (typeof payload.expectedBaseConfigVersion !== 'number' ||
+      !Number.isSafeInteger(payload.expectedBaseConfigVersion) ||
+      payload.expectedBaseConfigVersion < 0)
+  ) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message:
+        'ai.config.sync expectedBaseConfigVersion must be a non-negative safe integer (>= 0).',
+      retryable: false,
+      details: {
+        reason: 'invalid_expected_base_config_version',
+        expectedBaseConfigVersion: payload.expectedBaseConfigVersion,
+      },
+    };
+    throw err;
+  }
+
   const configVersion = resolveNextAiConfigVersion(payload.configVersion);
   const sanitizedPayload: {
     configVersion: number;
+    expectedBaseConfigVersion?: number;
     baseUrl: string;
     model: string;
     systemPrompt?: string;
@@ -909,6 +971,9 @@ export function invokeSyncAiRuntimeConfig(
     baseUrl: payload.baseUrl,
     model: payload.model,
   };
+  if (hasBase && typeof payload.expectedBaseConfigVersion === 'number') {
+    sanitizedPayload.expectedBaseConfigVersion = payload.expectedBaseConfigVersion;
+  }
   if (payload.systemPrompt !== undefined) {
     sanitizedPayload.systemPrompt = payload.systemPrompt;
   }
@@ -922,23 +987,50 @@ export function invokeSyncAiRuntimeConfig(
     sanitizedPayload.recentTitleLimit = payload.recentTitleLimit;
   }
 
-  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+  const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
     actionId: `ai.config.sync:${JSON.stringify(sanitizedPayload)}`,
     repoId: null,
   });
+  const authority = parseAiConfigMutationResponse(raw);
+  if (authority.confirmedConfigVersion !== null) {
+    syncDispatchedAiConfigVersionFloor(authority.confirmedConfigVersion);
+  }
+  return authority;
 }
 
-/** 通过冻结 `action_dispatch` 清除后端 AI 已配置状态（P0-04） */
-export function invokeClearAiRuntimeConfig(): Promise<void> {
-  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId: 'ai.config.clear',
+/** 通过冻结 `action_dispatch` 清除后端 AI 已配置状态（P0-04 / P0-07：支持携带正整数 configVersion 与可选 CAS 基线 expectedBaseConfigVersion，并返回后端权威水位快照） */
+export async function invokeClearAiRuntimeConfig(
+  configVersion?: number | null,
+  expectedBaseConfigVersion?: number | null,
+): Promise<AiConfigAuthorityState> {
+  const actionId = buildAiConfigClearActionId(
+    configVersion,
+    expectedBaseConfigVersion,
+  );
+  if (
+    typeof configVersion === 'number' &&
+    Number.isSafeInteger(configVersion) &&
+    configVersion >= 1
+  ) {
+    lastDispatchedAiConfigVersion = Math.max(
+      lastDispatchedAiConfigVersion,
+      configVersion,
+    );
+  }
+  const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId,
     repoId: null,
   });
+  const authority = parseAiConfigMutationResponse(raw);
+  if (authority.confirmedConfigVersion !== null) {
+    syncDispatchedAiConfigVersionFloor(authority.confirmedConfigVersion);
+  }
+  return authority;
 }
 
 /** 通过冻结 `action_dispatch` 取消并清理指定仓库的全部在途 AI 请求（P1-16） */
-export function invokeCancelRepoAiGenerations(repoId: string): Promise<void> {
-  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+export async function invokeCancelRepoAiGenerations(repoId: string): Promise<void> {
+  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
     actionId: 'ai.cancel_repo',
     repoId,
   });
@@ -1473,7 +1565,19 @@ function normalizeAndSanitizeError(err: unknown): AppError {
   };
 }
 
-/** 基于真实 AI 设置与凭据就绪状态评估是否允许启用 AI 生成入口（P0-04，绝不静默回退默认外部服务） */
+/** 为后端 AI 生成错误提供可理解、可操作的中文指引（R2-NEW-P0-01：重点识别未绑定端点与端点不一致拒绝错误） */
+export function getAiErrorGuidance(error: AppError | null): string | null {
+  const bindingError = classifyAiEndpointBindingError(error);
+  if (bindingError === 'missing') {
+    return '已保存的 API Key 尚未绑定 AI 端点，已拒绝生成（绝不静默回落默认端点）。请前往设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
+  }
+  if (bindingError === 'mismatch') {
+    return '当前 AI Base URL 与已保存凭据绑定的端点不一致，已拒绝生成。请前往设置页核对端点并重新保存 API Key。';
+  }
+  return null;
+}
+
+/** 基于真实 AI 设置与凭据就绪状态评估是否允许启用 AI 生成入口（P0-04 / R2-NEW-P0-01，绝不静默回退默认外部服务） */
 export function evaluateAiConfigurationReadiness(
   aiSettings:
     | Pick<AiSettingsState, 'baseUrl' | 'model' | 'apiKeyConfigured'>
@@ -1482,6 +1586,8 @@ export function evaluateAiConfigurationReadiness(
   options?: {
     apiKeyUnavailable?: boolean;
     apiKeyError?: string | null;
+    endpointBindingRequired?: boolean;
+    endpointBindingMismatch?: boolean;
   },
 ): AiConfigurationReadiness {
   if (aiSettings === null || aiSettings === undefined) {
@@ -1518,6 +1624,20 @@ export function evaluateAiConfigurationReadiness(
     return {
       configured: false,
       reason: '尚未配置 AI API Key，请先在设置中保存凭据后再生成',
+    };
+  }
+  if (options?.endpointBindingRequired === true) {
+    return {
+      configured: false,
+      reason:
+        '已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点），请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定',
+    };
+  }
+  if (options?.endpointBindingMismatch === true) {
+    return {
+      configured: false,
+      reason:
+        '当前 AI Base URL 与已保存凭据绑定的端点不一致，已阻止生成，请在设置中重新保存该端点对应的 API Key',
     };
   }
   return {
@@ -1814,6 +1934,42 @@ export function matchesAiGenerateShortcut(
   return actual !== null && expected.length > 0 && actual === expected;
 }
 
+function normalizeConfirmedAiConfigBinding(
+  binding: AiConfirmedConfigBinding | null | undefined,
+): AiConfirmedConfigBinding | null {
+  if (binding === null || binding === undefined || typeof binding !== 'object') {
+    return null;
+  }
+  const { configVersion, expectedBaseUrl, expectedModel } = binding;
+  if (
+    typeof configVersion !== 'number' ||
+    !Number.isSafeInteger(configVersion) ||
+    configVersion < 1 ||
+    typeof expectedBaseUrl !== 'string' ||
+    expectedBaseUrl.trim().length === 0 ||
+    typeof expectedModel !== 'string' ||
+    expectedModel.trim().length === 0
+  ) {
+    return null;
+  }
+  return {
+    configVersion,
+    expectedBaseUrl: expectedBaseUrl.trim(),
+    expectedModel: expectedModel.trim(),
+  };
+}
+
+function resolveTerminalFrameGraceMs(
+  overrideMs: number | undefined,
+  fallbackMs: number,
+): number {
+  const candidate = overrideMs !== undefined ? overrideMs : fallbackMs;
+  if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+    return Math.floor(candidate);
+  }
+  return DEFAULT_TERMINAL_FRAME_GRACE_MS;
+}
+
 /** 创建按仓库隔离草稿与提交选项、并严格隔离 AI 流式预览的 Store 实例 */
 export function createDraftStore(
   initial?: string | null | CreateDraftStoreOptions,
@@ -1850,6 +2006,10 @@ export function createDraftStore(
       ? Math.floor(optionsObj.maxRequestHistory)
       : MAX_AI_REQUEST_TERMINALS;
   const maxSeenRequestIds = Math.max(MAX_SEEN_REQUEST_IDS, maxRequestHistory * 2);
+  const defaultTerminalFrameGraceMs = resolveTerminalFrameGraceMs(
+    optionsObj?.terminalFrameGraceMs,
+    DEFAULT_TERMINAL_FRAME_GRACE_MS,
+  );
   const storeInstanceId = `s${++globalStoreInstanceSeq}-${generateUniqueEntropy().slice(0, 6)}`;
 
   // 按 repoId 独立维护各仓库草稿槽与提交诊断状态，切仓 A->B->A 绝不串仓也绝不丢稿
@@ -1912,6 +2072,9 @@ export function createDraftStore(
   let streamSessionGeneration = $state<number>(0);
   let discardPreview = $state<boolean>(false);
   let activeDispatchState = $state<AiRequestDispatchState | null>(null);
+  let confirmedAiConfigBinding = $state<AiConfirmedConfigBinding | null>(
+    normalizeConfirmedAiConfigBinding(optionsObj?.confirmedAiConfigBinding ?? null),
+  );
 
   interface TrackedAiRequestSession {
     readonly identity: AiStreamIdentity;
@@ -1922,12 +2085,42 @@ export function createDraftStore(
     discardPreview: boolean;
     cancelReason: AiStreamCancelReason | null;
     channel: IpcChannelLike<IpcStreamFrame> | null;
+    terminalGraceTimer: ReturnType<typeof setTimeout> | null;
     lastSeq: number;
     finalizeDone: (
       terminal: AiStreamTerminalKind,
       reason: AiStreamCancelReason | null,
       error: AppError | null,
     ) => void;
+  }
+
+  /** 清理单个追踪会话的终态帧宽限等待定时器（防定时器泄漏与过期触发，R2-NEW-P1-02） */
+  function clearSessionTerminalGraceTimer(
+    session: TrackedAiRequestSession | null,
+  ): void {
+    if (session !== null && session.terminalGraceTimer !== null) {
+      clearTimeout(session.terminalGraceTimer);
+      session.terminalGraceTimer = null;
+    }
+  }
+
+  /** 判定指定请求是否处于后端取消在途或 cancel_failed 态（严禁宽限定时器覆写待重试取消失败态，R2-NEW-P1-02） */
+  function isPendingOrFailedBackendCancel(requestId: string): boolean {
+    if (inFlightBackendCancelPromises.has(requestId)) {
+      return true;
+    }
+    const cancelStatus = cancelStatuses.get(requestId);
+    if (cancelStatus !== undefined && cancelStatus.status === 'failed') {
+      return true;
+    }
+    return cancelLifecycles.get(requestId)?.phase === 'cancel_failed';
+  }
+
+  /** 同步或清除当前已获后端确认的 AI 配置绑定（供 App.svelte 在同步确认/清空/恢复阻断时更新，P0-07 / R2-NEW-P0-01） */
+  function setConfirmedAiConfigBinding(
+    binding: AiConfirmedConfigBinding | null,
+  ): void {
+    confirmedAiConfigBinding = normalizeConfirmedAiConfigBinding(binding);
   }
 
   // 内部代际、已消费请求集合、有界终态记录、按请求隔离的在途会话与可重试取消状态（10I P0-09）
@@ -2288,7 +2481,7 @@ export function createDraftStore(
     }
   }
 
-  /** 释放并从活跃映射摘除已进入终态的传输会话（确保 Channel 零泄漏） */
+  /** 释放并从活跃映射摘除已进入终态的传输会话（确保 Channel 与宽限定时器零泄漏） */
   function releaseTrackedSession(
     requestId: string,
     disposeChannel = true,
@@ -2298,6 +2491,7 @@ export function createDraftStore(
       setRequestDispatchState(requestId, 'terminal');
       return null;
     }
+    clearSessionTerminalGraceTimer(session);
     session.dispatchState = 'terminal';
     setRequestDispatchState(requestId, 'terminal');
     trackedSessions.delete(requestId);
@@ -2902,6 +3096,7 @@ export function createDraftStore(
 
       // 分支 A：已由 startAiGeneration 创建但尚未发出底层 invoke（uninvoked）-> 直接本地收口，不发后端取消
       if (trackedSession !== null && trackedSession.dispatchState === 'uninvoked') {
+        clearSessionTerminalGraceTimer(trackedSession);
         trackedSession.discardPreview = true;
         trackedSession.cancelReason = reason;
         trackedSession.dispatchState = 'terminal';
@@ -2953,8 +3148,9 @@ export function createDraftStore(
         return;
       }
 
-      // 分支 B：底层 invoke 已发出（in_flight）-> 仅停止更新草稿/预览，保持 Channel 开放等待后端真实终态或取消确认
+      // 分支 B：底层 invoke 已发出（in_flight）-> 立即清理终态宽限定时器并停止更新草稿/预览，保持 Channel 开放等待后端真实终态或取消确认
       if (trackedSession !== null && trackedSession.dispatchState === 'in_flight') {
+        clearSessionTerminalGraceTimer(trackedSession);
         trackedSession.discardPreview = true;
         trackedSession.cancelReason = reason;
         activeChannel = null;
@@ -3035,6 +3231,7 @@ export function createDraftStore(
       // 末帧竞争保护：若本地已标终态但底层仍在途且此前未发起过底层取消，则发起一次清理；
       // 若此前取消已失败/在途/确认，严禁隐式自动重发，仅允许显式 retryFailed / retryCancelAiGeneration 重试。
       if (trackedSession !== null) {
+        clearSessionTerminalGraceTimer(trackedSession);
         trackedSession.discardPreview = true;
         trackedSession.cancelReason = reason;
       }
@@ -3073,6 +3270,7 @@ export function createDraftStore(
       const tracked =
         activeStream !== null ? (trackedSessions.get(activeStream.requestId) ?? null) : null;
       if (tracked !== null && tracked.dispatchState === 'in_flight') {
+        clearSessionTerminalGraceTimer(tracked);
         tracked.discardPreview = true;
         tracked.cancelReason = reason;
         if (!shouldSkipImplicitBackendCancel(activeStream!.requestId)) {
@@ -3798,24 +3996,18 @@ export function createDraftStore(
     };
 
     const tracked = trackedSessions.get(expectedIdentity.requestId) ?? null;
+    clearSessionTerminalGraceTimer(tracked);
+    if (isPendingOrFailedBackendCancel(expectedIdentity.requestId)) {
+      // R2-NEW-P1-02 / 10E-P0-05：后端取消正在进行或已失败（cancel_failed）时，
+      // 绝不覆写 cancel_failed 记录、不清除 lastCancelError，也不提前关闭等待真实终态帧的 Channel。
+      return;
+    }
     if (
       tracked !== null &&
       tracked.discardPreview &&
       tracked.dispatchState === 'in_flight' &&
       !requestTerminals.has(expectedIdentity.requestId)
     ) {
-      const pendingCancel = inFlightBackendCancelPromises.get(expectedIdentity.requestId);
-      if (pendingCancel !== undefined) {
-        void pendingCancel.finally(() => {
-          if (
-            tracked.dispatchState === 'in_flight' &&
-            !requestTerminals.has(expectedIdentity.requestId)
-          ) {
-            settleDiscardedInFlightSession(tracked, 'failed', null, missingTerminalErr);
-          }
-        });
-        return;
-      }
       settleDiscardedInFlightSession(tracked, 'failed', null, missingTerminalErr);
       return;
     }
@@ -3828,6 +4020,15 @@ export function createDraftStore(
       terminalSeen ||
       requestTerminals.has(expectedIdentity.requestId)
     ) {
+      if (
+        tracked !== null &&
+        tracked.dispatchState === 'in_flight' &&
+        !tracked.discardPreview &&
+        !isPendingOrFailedBackendCancel(expectedIdentity.requestId) &&
+        !requestTerminals.has(expectedIdentity.requestId)
+      ) {
+        releaseTrackedSession(expectedIdentity.requestId, true);
+      }
       return;
     }
 
@@ -3925,6 +4126,41 @@ export function createDraftStore(
       return makeRejected('commit_mode_mismatch');
     }
 
+    // P0-07：解析并校验 AI 配置绑定字段（优先显式 params，缺省自动读取 store 已确认绑定）
+    const resolvedConfigVersion =
+      params.configVersion !== undefined
+        ? params.configVersion
+        : confirmedAiConfigBinding?.configVersion;
+    const resolvedExpectedBaseUrl =
+      params.expectedBaseUrl !== undefined
+        ? params.expectedBaseUrl.trim()
+        : confirmedAiConfigBinding?.expectedBaseUrl;
+    const resolvedExpectedModel =
+      params.expectedModel !== undefined
+        ? params.expectedModel.trim()
+        : confirmedAiConfigBinding?.expectedModel;
+
+    if (
+      resolvedConfigVersion !== undefined &&
+      (typeof resolvedConfigVersion !== 'number' ||
+        !Number.isSafeInteger(resolvedConfigVersion) ||
+        resolvedConfigVersion < 1)
+    ) {
+      return makeRejected('invalid_params');
+    }
+    if (
+      resolvedExpectedBaseUrl !== undefined &&
+      resolvedExpectedBaseUrl.length === 0
+    ) {
+      return makeRejected('invalid_params');
+    }
+    if (
+      resolvedExpectedModel !== undefined &&
+      resolvedExpectedModel.length === 0
+    ) {
+      return makeRejected('invalid_params');
+    }
+
     // 已有进行中请求：若非显式重新生成（replaceActive），阻止重复触发
     if (streamPhase === 'streaming' && !terminalSeen) {
       if (options?.replaceActive !== true) {
@@ -3973,6 +4209,10 @@ export function createDraftStore(
     }
 
     const effectiveTransport = options?.transport ?? defaultAiTransport;
+    const effectiveTerminalGraceMs = resolveTerminalFrameGraceMs(
+      options?.terminalFrameGraceMs,
+      defaultTerminalFrameGraceMs,
+    );
     const request: AiGenerateCommitRequest = {
       repoId: identity.repoId,
       requestId: identity.requestId,
@@ -3981,6 +4221,15 @@ export function createDraftStore(
       commitMode: expectedMode,
       baseOid: params.baseOid ?? (hasKnownHeadOid ? knownHeadOid : null),
       draftRevision: identity.draftRevision,
+      ...(resolvedConfigVersion !== undefined
+        ? { configVersion: resolvedConfigVersion }
+        : {}),
+      ...(resolvedExpectedBaseUrl !== undefined
+        ? { expectedBaseUrl: resolvedExpectedBaseUrl }
+        : {}),
+      ...(resolvedExpectedModel !== undefined
+        ? { expectedModel: resolvedExpectedModel }
+        : {}),
     };
 
     activeApplyMode = params.applyMode ?? 'preview';
@@ -4039,6 +4288,7 @@ export function createDraftStore(
       discardPreview: false,
       cancelReason: null,
       channel: null,
+      terminalGraceTimer: null,
       lastSeq: 0,
       finalizeDone: finalizeSession,
     };
@@ -4111,28 +4361,51 @@ export function createDraftStore(
           return effectiveTransport.generateCommitMessage(request, channel);
         })
         .then(() => {
-          // P1-15 / P0-09：底层 invoke 已 resolve，先让一轮微任务排空同轮已排队末帧，若仍无终态则明确收口（含 discardPreview 态）
+          // P1-15 / P0-09 / R2-NEW-P1-02：底层 invoke 已 resolve 但大帧或终态 Channel 帧可能仍在跨边界传递；
+          // 启用可取消的定时宽限窗口（setTimeout），期间保持 Channel 开放，终态帧一到达立即正常结单并 clearTimeout；
+          // 仅在超过宽限仍未收到终态帧时才判定 missing_terminal_frame 并清理 Channel。
           if (
             !dispatchedToBackend ||
+            disposed ||
+            sessionFinalized ||
             session.dispatchState === 'terminal' ||
+            session.discardPreview ||
+            isPendingOrFailedBackendCancel(identity.requestId) ||
             requestTerminals.has(identity.requestId)
           ) {
+            clearSessionTerminalGraceTimer(session);
             return;
           }
-          return Promise.resolve().then(() => {
+          clearSessionTerminalGraceTimer(session);
+          session.terminalGraceTimer = setTimeout(() => {
+            session.terminalGraceTimer = null;
+            if (
+              disposed ||
+              sessionFinalized ||
+              session.dispatchState === 'terminal' ||
+              session.discardPreview ||
+              isPendingOrFailedBackendCancel(identity.requestId) ||
+              requestTerminals.has(identity.requestId)
+            ) {
+              return;
+            }
             handleMissingTerminal(boundGeneration, identity);
-          });
+          }, effectiveTerminalGraceMs);
         })
         .catch((err) => {
+          clearSessionTerminalGraceTimer(session);
           handleTransportFailure(boundGeneration, identity, err);
         })
         .finally(() => {
-          if (activeTransportRequestId === request.requestId) {
+          if (
+            activeTransportRequestId === request.requestId &&
+            (!dispatchedToBackend ||
+              session.dispatchState === 'terminal' ||
+              sessionFinalized)
+          ) {
             activeTransportInFlight = false;
-            if (session.dispatchState === 'terminal' || sessionFinalized) {
-              activeTransport = null;
-              activeTransportRequestId = null;
-            }
+            activeTransport = null;
+            activeTransportRequestId = null;
           }
         });
     };
@@ -5359,12 +5632,15 @@ export function createDraftStore(
     }
   }
 
-  /** 组件销毁或 Store 退场清理：主动取消并释放所有在途 AI 请求与 Channel（P1-16 / 10I P0-09） */
+  /** 组件销毁或 Store 退场清理：主动取消并释放所有在途 AI 请求、宽限定时器与 Channel（P1-16 / 10I P0-09 / R2-NEW-P1-02） */
   async function dispose(): Promise<void> {
     if (disposed) {
       return;
     }
     disposed = true;
+    for (const session of trackedSessions.values()) {
+      clearSessionTerminalGraceTimer(session);
+    }
     const pendingRequestId = activeStream?.requestId ?? null;
     if (streamPhase === 'streaming') {
       terminateActiveStream('disposed');
@@ -5384,11 +5660,14 @@ export function createDraftStore(
     trackedSessions.clear();
   }
 
-  /** 完整重置全部仓库草稿槽、请求历史与流式预览状态 */
+  /** 完整重置全部仓库草稿槽、请求历史、宽限定时器与流式预览状态 */
   function reset(): void {
     disposed = false;
     repoSwitchGeneration += 1;
     streamSessionGeneration += 1;
+    for (const session of trackedSessions.values()) {
+      clearSessionTerminalGraceTimer(session);
+    }
     if (streamPhase === 'streaming') {
       terminateActiveStream('reset');
     }
@@ -5397,6 +5676,7 @@ export function createDraftStore(
     }
     trackedSessions.clear();
     clearPreviewState();
+    confirmedAiConfigBinding = null;
     repoSlots.clear();
     seenRequestIds.clear();
     requestTerminals.clear();
@@ -5588,6 +5868,20 @@ export function createDraftStore(
     get pendingBackendCancelCount() {
       return inFlightBackendCancelPromises.size;
     },
+    get pendingTerminalGraceTimerCount() {
+      let count = 0;
+      for (const session of trackedSessions.values()) {
+        if (session.terminalGraceTimer !== null) {
+          count += 1;
+        }
+      }
+      return count;
+    },
+    get confirmedAiConfigBinding(): Readonly<AiConfirmedConfigBinding> | null {
+      return confirmedAiConfigBinding === null
+        ? null
+        : { ...confirmedAiConfigBinding };
+    },
     get cancelledByManualEdit() {
       return cancelledByManualEdit;
     },
@@ -5609,6 +5903,7 @@ export function createDraftStore(
     setNoVerify,
     setAmend,
     setWindowId,
+    setConfirmedAiConfigBinding,
     issueAiStreamIdentity,
     beginAiStream,
     startAiGeneration,
@@ -5667,6 +5962,8 @@ export interface AiControlsControllerSource {
   getTransport?: () => AiGenerationTransport | undefined;
   getApplyMode?: () => AiStreamApplyMode;
   getWindowId?: () => string | undefined;
+  /** 可选提供当前已确认的 AI 配置绑定（缺省自动读取 DraftStore.confirmedAiConfigBinding，P0-07） */
+  getAiConfigBinding?: () => AiConfirmedConfigBinding | null | undefined;
   onGenerateStart?: (request: AiGenerateCommitRequest) => void;
   onGenerateCancel?: (reason: AiStreamCancelReason) => void;
   onCancelError?: AiCancelErrorCallback;
@@ -5944,6 +6241,8 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     const targetIndexVersion = snap?.indexVersion ?? 1;
     const targetBaseOid = snap?.headOid ?? null;
     const targetWindowId = source.getWindowId?.();
+    const activeBinding =
+      source.getAiConfigBinding?.() ?? store.confirmedAiConfigBinding;
 
     const handle = store.startAiGeneration(
       {
@@ -5953,6 +6252,13 @@ export function createAiControlsController(source: AiControlsControllerSource) {
         commitMode: store.commitMode,
         applyMode: resolveApplyMode(),
         ...(targetWindowId !== undefined ? { windowId: targetWindowId } : {}),
+        ...(activeBinding !== null && activeBinding !== undefined
+          ? {
+              configVersion: activeBinding.configVersion,
+              expectedBaseUrl: activeBinding.expectedBaseUrl,
+              expectedModel: activeBinding.expectedModel,
+            }
+          : {}),
       },
       {
         transport: source.getTransport?.(),
@@ -6183,6 +6489,9 @@ export function createAiControlsController(source: AiControlsControllerSource) {
     },
     get sanitizedError(): AppError | null {
       return sanitizeAiError(resolveStore().streamError);
+    },
+    get errorGuidance(): string | null {
+      return getAiErrorGuidance(sanitizeAiError(resolveStore().streamError));
     },
     get lastCancelError(): AppError | null {
       return sanitizeAiError(resolveStore().lastCancelError);

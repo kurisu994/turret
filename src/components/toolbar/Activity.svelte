@@ -202,22 +202,20 @@
   }
 
   /** 通过冻结 IPC action_dispatch 向后端发送基于 operationId 的真实操作取消指令 */
-  export function invokeCancelBackendOperation(
+  export async function invokeCancelBackendOperation(
     operationId: string,
     repoId: string | null = null,
   ): Promise<void> {
     const trimmed = operationId.trim();
     if (trimmed.length === 0) {
-      return Promise.reject(
-        normalizeCommandError({
-          code: 'InvalidInput',
-          message: 'Operation cancellation requires a non-empty operationId.',
-          retryable: false,
-          details: null,
-        }),
-      );
+      throw normalizeCommandError({
+        code: 'InvalidInput',
+        message: 'Operation cancellation requires a non-empty operationId.',
+        retryable: false,
+        details: null,
+      });
     }
-    return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
       actionId: `${BACKEND_OPERATION_CANCEL_PREFIX}${trimmed}`,
       repoId,
     });

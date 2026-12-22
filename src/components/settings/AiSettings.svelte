@@ -301,6 +301,24 @@
         密钥仅写入操作系统 Keychain / Credential Manager；保存成功后输入框立即清空，重新打开设置页仅显示配置状态，零明文回显。
       </p>
 
+      {#if store.endpointBindingRequired}
+        <p
+          class="field-error"
+          role="alert"
+          data-testid="ai-api-key-binding-required-warning"
+        >
+          已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请核对上方 Base URL 并重新保存 API Key 以建立端点绑定。
+        </p>
+      {:else if store.endpointBindingMismatch}
+        <p
+          class="field-error"
+          role="alert"
+          data-testid="ai-api-key-binding-mismatch-warning"
+        >
+          当前 AI Base URL 与已保存凭据绑定的端点不一致，请重新保存对应端点的 API Key 后再生成。
+        </p>
+      {/if}
+
       {#if form.apiKeyError}
         <p
           id={apiKeyErrorId}
