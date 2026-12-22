@@ -25,7 +25,8 @@ use turret_lib::ai::client::{
 use turret_lib::ai::context::{build_ai_commit_context, AiContextOptions};
 use turret_lib::ai::keychain::{
     sanitize_keychain_diagnostic, KeychainBackend, KeychainBackendError, KeychainManager,
-    SecretString, DEFAULT_SECRET_CACHE_TTL,
+    SecretAccountMetadata, SecretString, DEFAULT_SECRET_CACHE_TTL, KEYCHAIN_METADATA_FILE_NAME,
+    KEYCHAIN_SERVICE,
 };
 use turret_lib::env_fix::{CancellationToken, EnvFixState, EnvPathStatus, ProcessRunner};
 use turret_lib::git::cli_writer::{
@@ -1859,11 +1860,14 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
             .contains("UNTRACKED_PRIVATE_MARKER"));
     });
 
-    // 3. KeychainManager 凭据零启动回读、按需探测/重启恢复与 Debug/Display/诊断脱敏（含 10I R2 P0-08）
+    // 3. KeychainManager 非敏感元数据零启动读取、重启恢复、端点绑定护栏、陈旧元数据自愈与脱敏（R2-NEW-P0-01 / R2-NEW-P1-01）
+    let meta_dir = ExclusiveTempDir::new("turret-a10-kc-meta").expect("create isolated meta dir");
+    let meta_file = meta_dir.path().join(KEYCHAIN_METADATA_FILE_NAME);
     let backend = Arc::new(CountingMemoryKeychain::new());
-    let keychain = KeychainManager::with_backend(
+    let keychain = KeychainManager::with_backend_and_app_data_dir(
         Arc::clone(&backend) as Arc<dyn KeychainBackend>,
         DEFAULT_SECRET_CACHE_TTL,
+        meta_dir.path(),
     );
     assert_eq!(
         backend.get_calls(),
@@ -1871,10 +1875,13 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
         "initializing KeychainManager must not read OS keychain"
     );
     assert!(!keychain.is_configured("default").expect("is_configured"));
+    assert!(!keychain
+        .has_secret_configured("default")
+        .expect("has_secret_configured"));
     assert_eq!(
         backend.get_calls(),
-        1,
-        "cold cache is_configured must probe KeychainBackend once to distinguish NotFound vs persisted key"
+        0,
+        "startup and settings configuration checks must NEVER call get_secret()"
     );
 
     let raw_secret = "sk-turret-super-secret-value-998877";
@@ -1882,33 +1889,114 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
     assert_eq!(format!("{secret}"), "[REDACTED]");
 
-    keychain
-        .set_api_key("default", secret)
-        .expect("set_api_key should succeed");
+    let private_endpoint = "https://private-a10.example.test/v1/";
+    let expected_fp = "https://private-a10.example.test/v1/chat/completions";
+    let bound_fp = keychain
+        .set_api_key_for_endpoint("default", secret, private_endpoint)
+        .expect("set_api_key_for_endpoint should succeed");
+    assert_eq!(bound_fp, expected_fp);
     assert!(keychain.is_configured("default").expect("configured true"));
     assert_eq!(
         backend.get_calls(),
-        1,
-        "set_api_key + cached is_configured must not trigger additional get_secret calls"
+        0,
+        "set_api_key_for_endpoint + is_configured must keep 0 get_secret calls"
     );
+    let persisted_meta = fs::read_to_string(&meta_file).expect("read persisted metadata file");
+    assert!(!persisted_meta.contains(raw_secret));
+    assert!(persisted_meta.contains(expected_fp));
 
-    // 模拟应用重启新建 KeychainManager：构造零回读，首次 is_configured 探测底层恢复已保存凭据，再次查询命中缓存
-    let restarted_keychain = KeychainManager::with_backend(
+    // 模拟应用重启新建 KeychainManager：通过非敏感元数据恢复配置态与绑定端点，全程严格 0 次调用 get_secret()
+    let restarted_keychain = KeychainManager::with_backend_and_app_data_dir(
         Arc::clone(&backend) as Arc<dyn KeychainBackend>,
         DEFAULT_SECRET_CACHE_TTL,
+        meta_dir.path(),
     );
     assert_eq!(
         backend.get_calls(),
-        1,
+        0,
         "restarted KeychainManager construction must remain zero-read"
     );
     assert!(restarted_keychain
         .is_configured("default")
-        .expect("restarted is_configured should recover persisted secret"));
-    assert_eq!(backend.get_calls(), 2);
+        .expect("restarted is_configured should recover from non-sensitive metadata"));
     assert!(restarted_keychain
-        .is_configured("default")
-        .expect("second is_configured should hit memory cache"));
+        .has_secret_configured("default")
+        .expect("restarted has_secret_configured should stay zero-read"));
+    assert_eq!(
+        restarted_keychain
+            .secret_metadata("default")
+            .expect("secret_metadata"),
+        SecretAccountMetadata {
+            configured: true,
+            bound_endpoint_fingerprint: Some(expected_fp.to_string()),
+        }
+    );
+    assert_eq!(
+        backend.get_calls(),
+        0,
+        "restarted status checks must NEVER call get_secret()"
+    );
+
+    // 端点不匹配（例如设置恢复失败回落默认端点）必须拒绝生成且 0 次调用 get_secret()
+    let mismatch_err = restarted_keychain
+        .resolve_api_key_for_endpoint("default", "https://api.openai.com/v1")
+        .expect_err("endpoint mismatch must be rejected before reading keychain");
+    assert_eq!(mismatch_err.code, AppErrorCode::AuthFailed);
+    assert_eq!(
+        mismatch_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some("ai_endpoint_binding_mismatch")
+    );
+    assert_eq!(backend.get_calls(), 0);
+
+    // 仅在端点匹配且实际触发生成时，才首次按需调用 get_secret() 读取真实密钥并缓存
+    let resolved = restarted_keychain
+        .resolve_api_key_for_endpoint("default", "https://PRIVATE-A10.EXAMPLE.TEST:443/v1")
+        .expect("first matching generation must resolve secret on demand");
+    assert_eq!(resolved.expose_secret(), raw_secret);
+    assert_eq!(backend.get_calls(), 1);
+    let cached_again = restarted_keychain
+        .resolve_api_key_for_endpoint("default", private_endpoint)
+        .expect("subsequent generation within TTL should hit cache");
+    assert_eq!(cached_again.expose_secret(), raw_secret);
+    assert_eq!(backend.get_calls(), 1);
+
+    // 外部删除底层系统密钥后重启：启动查询仍 0 次读取，首次生成返回清晰未配置错误并自愈清理陈旧元数据
+    backend
+        .delete_secret(KEYCHAIN_SERVICE, "default")
+        .expect("simulate external deletion in OS keychain");
+    let restarted_after_del = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        meta_dir.path(),
+    );
+    assert!(restarted_after_del.is_configured("default").unwrap());
+    assert_eq!(backend.get_calls(), 1);
+    let missing_err = restarted_after_del
+        .resolve_api_key_for_endpoint("default", private_endpoint)
+        .expect_err("externally deleted secret must fail cleanly on generation");
+    assert_eq!(missing_err.code, AppErrorCode::AuthFailed);
+    assert_eq!(
+        missing_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some("keychain_missing")
+    );
+    assert_eq!(
+        missing_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("staleMetadataCleared"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(backend.get_calls(), 2);
+    assert!(!restarted_after_del.is_configured("default").unwrap());
     assert_eq!(backend.get_calls(), 2);
 
     let diag = sanitize_keychain_diagnostic(
@@ -1988,8 +2076,12 @@ fn a11_ai_base_url_normalization_ssrf_sse_utf8_fence_and_timeout() {
     let backend = Arc::new(CountingMemoryKeychain::new());
     let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
     keychain
-        .set_api_key("default", SecretString::new("sk-a11-local-test-secret"))
-        .expect("seed key");
+        .set_api_key_for_endpoint(
+            "default",
+            SecretString::new("sk-a11-local-test-secret"),
+            &server.url("/v1"),
+        )
+        .expect("seed key bound to local mock SSE endpoint");
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
@@ -2103,8 +2195,12 @@ fn a12_ai_cancel_race_pre_first_frame_mid_stream_and_identity_guards() {
     let backend = Arc::new(CountingMemoryKeychain::new());
     let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
     keychain
-        .set_api_key("default", SecretString::new("sk-a12-cancel-test-key"))
-        .expect("seed key");
+        .set_api_key_for_endpoint(
+            "default",
+            SecretString::new("sk-a12-cancel-test-key"),
+            &server.url("/v1"),
+        )
+        .expect("seed key bound to local mock SSE endpoint");
 
     let cfg = AiClientConfig {
         base_url: server.url("/v1"),
@@ -2139,6 +2235,9 @@ fn a12_ai_cancel_race_pre_first_frame_mid_stream_and_identity_guards() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &cfg,
             AiContextOptions::default(),
@@ -2172,6 +2271,9 @@ fn a12_ai_cancel_race_pre_first_frame_mid_stream_and_identity_guards() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &cfg,
             AiContextOptions::default(),
@@ -2191,6 +2293,9 @@ fn a12_ai_cancel_race_pre_first_frame_mid_stream_and_identity_guards() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: Some("0000000000000000000000000000000000000000".to_string()),
                 draft_revision: 1,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &cfg,
             AiContextOptions::default(),
@@ -2214,6 +2319,9 @@ fn a12_ai_cancel_race_pre_first_frame_mid_stream_and_identity_guards() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap.head_oid.clone(),
             draft_revision: 2,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let cfg_clone = cfg.clone();
         let task = tokio::spawn(async move {
@@ -4472,7 +4580,7 @@ fn regression_10i_layout_multi_window_optimistic_concurrency_and_fixture_guard()
     };
     layout_save_in_dir(app_data.path(), win_a_v1.clone()).expect("window-a initial save ok");
 
-    // 窗口 B 读取后携带严格递增的 writeEpoch=2 & writeSequence=2 合法接管
+    // 窗口 B 读取后携带已确认基线 (window-a, 1, 1) 与严格递增的 writeEpoch=2 & writeSequence=2 合法接管
     let win_b_v2 = LayoutSnapshot {
         repo_id: Some("repo-10i-occ".to_string()),
         sidebar_ratio: 0.30,
@@ -4481,6 +4589,9 @@ fn regression_10i_layout_multi_window_optimistic_concurrency_and_fixture_guard()
         write_sequence: Some(2),
         writer_id: Some("window-b".to_string()),
         write_epoch: Some(2),
+        expected_base_writer_id: Some("window-a".to_string()),
+        expected_base_epoch: Some(1),
+        expected_base_sequence: Some(1),
         ..LayoutSnapshot::default_main()
     };
     layout_save_in_dir(app_data.path(), win_b_v2.clone()).expect("window-b takeover save ok");
@@ -4861,8 +4972,12 @@ fn e2e_10i_main_workflow_integration_acceptance() {
     let backend = Arc::new(CountingMemoryKeychain::new());
     let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
     keychain
-        .set_api_key("default", SecretString::new("sk-10i-e2e-mock-key"))
-        .expect("seed keychain key");
+        .set_api_key_for_endpoint(
+            "default",
+            SecretString::new("sk-10i-e2e-mock-key"),
+            &sse_server.url("/v1"),
+        )
+        .expect("seed keychain key with bound endpoint");
 
     let ai_cfg = AiClientConfig {
         base_url: sse_server.url("/v1"),
@@ -5008,6 +5123,9 @@ fn e2e_10i_main_workflow_integration_acceptance() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap_half.head_oid.clone(),
             draft_revision: 1,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let ai_cfg_clone = ai_cfg.clone();
         let ai_task = tokio::spawn(async move {

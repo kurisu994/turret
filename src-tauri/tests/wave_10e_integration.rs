@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use support::fixtures::FixtureRepo;
 use support::sse::{DisconnectReason, MockSseServer, SseScript};
-use turret_lib::ai::client::AiClientConfig;
+use turret_lib::ai::client::{normalize_endpoint_fingerprint, AiClientConfig};
 use turret_lib::ai::context::AiContextOptions;
 use turret_lib::ai::keychain::{
     KeychainBackend, KeychainBackendError, KeychainManager, SecretString, DEFAULT_SECRET_CACHE_TTL,
+    KEYCHAIN_METADATA_FILE_NAME,
 };
 use turret_lib::env_fix::EnvFixState;
 use turret_lib::git::reader::{
@@ -41,9 +42,11 @@ use turret_lib::platform::{
 use turret_lib::repo_manager::RepoManager;
 use turret_lib::{
     active_ai_generation_count, active_operation_count, cancel_ai_generation_with_status,
-    clear_ai_runtime_config, commands, dispatch_ipc_smoke, get_configured_ai_runtime_config,
-    get_confirmed_ai_config_version, is_ai_runtime_configured, set_ai_runtime_config,
-    shared_ai_session_registry, AiCancelStatus, AiRuntimeConfig,
+    clear_ai_runtime_config, commands, dispatch_ipc_smoke, get_active_ai_config_version,
+    get_configured_ai_runtime_config, get_confirmed_ai_config_version,
+    handle_ai_secret_set_with_keychain, handle_ai_secret_status_with_keychain,
+    is_ai_runtime_configured, set_ai_runtime_config, shared_ai_session_registry, AiCancelStatus,
+    AiRuntimeConfig,
 };
 
 /// 构造单线程 Tokio 运行时（Cargo.toml 锁定未启用 tokio macros 特性）
@@ -108,16 +111,22 @@ impl Drop for SharedRepoGuard {
     }
 }
 
-/// 离线内存密钥后端，供 AI IPC 集成测试隔离系统钥匙串
+/// 离线内存密钥后端，供 AI IPC 集成测试隔离系统钥匙串并统计底层 `get_secret` 调用次数
 struct MemoryKeychainBackend {
     entries: Mutex<HashMap<(String, String), SecretString>>,
+    get_calls: AtomicUsize,
 }
 
 impl MemoryKeychainBackend {
     fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            get_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -141,6 +150,7 @@ impl KeychainBackend for MemoryKeychainBackend {
         service: &str,
         account: &str,
     ) -> Result<SecretString, KeychainBackendError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
         let guard = self
             .entries
             .lock()
@@ -1676,9 +1686,6 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
         // 2. AI 生成参数与版本校验 + 流式成功
         let backend = Arc::new(MemoryKeychainBackend::new());
         let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
-        keychain
-            .set_api_key("default", SecretString::new("sk-test-10e4-valid-key"))
-            .expect("seed memory keychain");
 
         let ok_script = SseScript::new()
             .push_chunk_str(&make_openai_sse_chunk("feat(diff): "), Duration::ZERO)
@@ -1714,6 +1721,14 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
         let server = MockSseServer::start_sequence(vec![ok_script, amend_ok_script, hang_script])
             .expect("start MockSseServer");
 
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-test-10e4-valid-key"),
+                &server.url("/v1"),
+            )
+            .expect("seed memory keychain bound to local mock SSE endpoint");
+
         let client_cfg = AiClientConfig {
             base_url: server.url("/v1"),
             model: "gpt-4o-mini".to_string(),
@@ -1732,6 +1747,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap.head_oid.clone(),
             draft_revision: 1,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let invalid_err = commands::ai_generate_commit_message_with_sink(
             invalid_req,
@@ -1752,6 +1770,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap.head_oid.clone(),
             draft_revision: 0,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let zero_draft_err = commands::ai_generate_commit_message_with_sink(
             zero_draft_req,
@@ -1773,6 +1794,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap.head_oid.clone(),
             draft_revision: 1,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let stale_ai_err = commands::ai_generate_commit_message_with_sink(
             stale_ai_req,
@@ -1794,6 +1818,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
             commit_mode: AiCommitMode::Normal,
             base_oid: Some("0000000000000000000000000000000000000000".to_string()),
             draft_revision: 1,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
         let wrong_base_err = commands::ai_generate_commit_message_with_sink(
             wrong_base_req,
@@ -1824,6 +1851,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 2,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             AiContextOptions::default(),
@@ -1900,6 +1930,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
                 commit_mode: AiCommitMode::Amend,
                 base_oid: Some("1111111111111111111111111111111111111111".to_string()),
                 draft_revision: 3,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             amend_ctx_opts.clone(),
@@ -1943,6 +1976,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
                 commit_mode: AiCommitMode::Amend,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 4,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             amend_ctx_opts,
@@ -1985,6 +2021,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
             commit_mode: AiCommitMode::Normal,
             base_oid: snap.head_oid.clone(),
             draft_revision: 3,
+            config_version: None,
+            expected_base_url: None,
+            expected_model: None,
         };
 
         let gen_handle = tokio::spawn(async move {
@@ -2136,6 +2175,9 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: Some(1),
+                expected_base_url: None,
+                expected_model: None,
             },
             &keychain,
             |_| Ok(()),
@@ -2172,6 +2214,7 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         let ver_a_no_key = base_config_version + 1;
         let ver_a_ready = base_config_version + 2;
         let ver_b_ready = base_config_version + 3;
+        let ver_b_clear = base_config_version + 4;
 
         let sync_a_no_key = format!(
             "ai.config.sync:{}",
@@ -2200,6 +2243,9 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: Some(ver_a_no_key),
+                expected_base_url: Some(server_a.url("/v1")),
+                expected_model: Some("local-model-a".to_string()),
             },
             &keychain,
             |_| Ok(()),
@@ -2218,10 +2264,14 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         assert!(server_a.recorded_requests().is_empty());
         assert!(server_b.recorded_requests().is_empty());
 
-        // 3. 写入账号 A 凭据并同步为就绪态 -> 流量真实路由至端点 A
+        // 3. 写入账号 A 凭据（绑定端点 A）并同步为就绪态 -> 流量真实路由至端点 A
         keychain
-            .set_api_key("default", SecretString::new("sk-local-endpoint-a-secret"))
-            .expect("set key for acct-a");
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-local-endpoint-a-secret"),
+                &server_a.url("/v1"),
+            )
+            .expect("set key bound to endpoint A");
         let sync_a_ready = format!(
             "ai.config.sync:{}",
             json!({
@@ -2248,6 +2298,9 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: Some(ver_a_ready),
+                expected_base_url: Some(server_a.url("/v1")),
+                expected_model: Some("local-model-a".to_string()),
             },
             &keychain,
             |_| Ok(()),
@@ -2266,10 +2319,14 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
             "request to endpoint A must carry configured model"
         );
 
-        // 4. 切换至端点 B（不同账号、不同模型、开启 recent titles）-> 流量路由至端点 B 且端点 A 不再收请求
+        // 4. 切换至端点 B（绑定端点 B、不同模型、开启 recent titles）-> 流量路由至端点 B 且端点 A 不再收请求
         keychain
-            .set_api_key("default", SecretString::new("sk-local-endpoint-b-secret"))
-            .expect("set key for acct-b");
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-local-endpoint-b-secret"),
+                &server_b.url("/v1"),
+            )
+            .expect("set key bound to endpoint B");
         let sync_b_ready = format!(
             "ai.config.sync:{}",
             json!({
@@ -2297,6 +2354,9 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 2,
+                config_version: Some(ver_b_ready),
+                expected_base_url: Some(server_b.url("/v1")),
+                expected_model: Some("local-model-b".to_string()),
             },
             &keychain,
             |_| Ok(()),
@@ -2315,12 +2375,46 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
             "request to endpoint B must carry switched model"
         );
 
-        // 5. 通过 ai.config.clear 清除配置后再次拒绝生成，同时保留单调水位 confirmedConfigVersion
-        commands::action_dispatch("ai.config.clear".to_string(), None)
+        // 5. 同版本 clear 必须被拒绝（P0-07）；仅严格递增版本 + 匹配基线的 ai.config.clear 才允许清除并推进单调水位
+        let bare_clear_err = commands::action_dispatch("ai.config.clear".to_string(), None)
             .await
-            .expect("ai.config.clear must succeed");
+            .expect_err("bare ai.config.clear must be rejected once watermark > 0");
+        assert_eq!(bare_clear_err.code, AppErrorCode::StaleState);
+        assert!(is_ai_runtime_configured());
+
+        let same_ver_clear_err = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({ "configVersion": ver_b_ready })
+            ),
+            None,
+        )
+        .await
+        .expect_err("same-version ai.config.clear must be rejected");
+        assert_eq!(same_ver_clear_err.code, AppErrorCode::StaleState);
+        assert!(is_ai_runtime_configured());
+
+        let clear_res = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({
+                    "configVersion": ver_b_clear,
+                    "expectedBaseConfigVersion": ver_b_ready
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("strictly newer versioned ai.config.clear must succeed");
+        assert_eq!(
+            clear_res,
+            Some(json!({
+                "confirmedConfigVersion": ver_b_clear,
+                "activeConfigVersion": serde_json::Value::Null
+            }))
+        );
         assert!(!is_ai_runtime_configured());
-        assert_eq!(get_confirmed_ai_config_version(), ver_b_ready);
+        assert_eq!(get_confirmed_ai_config_version(), ver_b_clear);
         let after_clear_err = commands::ai_generate_commit_message_production_with_keychain(
             AiGenerateCommitRequest {
                 repo_id: snap.repo_id.clone(),
@@ -2330,6 +2424,9 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 3,
+                config_version: Some(ver_b_ready),
+                expected_base_url: Some(server_b.url("/v1")),
+                expected_model: Some("local-model-b".to_string()),
             },
             &keychain,
             |_| Ok(()),
@@ -2391,6 +2488,7 @@ fn wave_10e_r2_p0_07_config_version_monotonic_clear_watermark_and_secret_status(
         let v1 = base_ver + 1;
         let v2 = base_ver + 2;
         let v3 = base_ver + 3;
+        let v4 = base_ver + 4;
 
         // 1. 首次版本化同步 v1 成功并推进确认水位
         let sync_v1 = format!(
@@ -2490,26 +2588,73 @@ fn wave_10e_r2_p0_07_config_version_monotonic_clear_watermark_and_secret_status(
         let status_v2 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
         assert_eq!(extract_secret_status_confirmed_version(status_v2), v2);
 
-        // 4. ai.config.clear 清除配置但必须保留单调水位 v2，严禁旧版本号或无版本号复活配置
-        commands::action_dispatch("ai.config.clear".to_string(), None)
+        // 4. 缺失、过期或同版本的 ai.config.clear 必须被 StaleState 拒收；携带严格大于水位且基线匹配的版本清除才生效并推进单调水位至 v3
+        let stale_clear_bare = commands::action_dispatch("ai.config.clear".to_string(), None)
             .await
-            .expect("ai.config.clear must succeed");
+            .expect_err("bare ai.config.clear must be rejected when watermark > 0");
+        assert_eq!(stale_clear_bare.code, AppErrorCode::StaleState);
+        let stale_clear_old = commands::action_dispatch(
+            format!("ai.config.clear:{}", json!({ "configVersion": v1 })),
+            None,
+        )
+        .await
+        .expect_err("stale ai.config.clear with version < watermark must be rejected");
+        assert_eq!(stale_clear_old.code, AppErrorCode::StaleState);
+        let stale_clear_same = commands::action_dispatch(
+            format!("ai.config.clear:{}", json!({ "configVersion": v2 })),
+            None,
+        )
+        .await
+        .expect_err("same-version ai.config.clear (== watermark) must be rejected");
+        assert_eq!(stale_clear_same.code, AppErrorCode::StaleState);
+        assert!(is_ai_runtime_configured());
+
+        let clear_v3_res = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({ "configVersion": v3, "expectedBaseConfigVersion": v2 })
+            ),
+            None,
+        )
+        .await
+        .expect("strictly newer versioned ai.config.clear with matching baseline must succeed");
+        assert_eq!(
+            clear_v3_res,
+            Some(json!({
+                "confirmedConfigVersion": v3,
+                "activeConfigVersion": serde_json::Value::Null
+            }))
+        );
         assert!(!is_ai_runtime_configured());
         assert!(get_configured_ai_runtime_config().is_none());
         assert_eq!(
             get_confirmed_ai_config_version(),
-            v2,
-            "ai.config.clear must preserve monotonic confirmedConfigVersion watermark"
+            v3,
+            "ai.config.clear must advance monotonic confirmedConfigVersion watermark"
         );
 
         let status_after_clear =
             commands::action_dispatch("ai.secret.status".to_string(), None).await;
         assert_eq!(
             extract_secret_status_confirmed_version(status_after_clear),
-            v2
+            v3
         );
 
-        for stale_payload in [&sync_v1, &sync_v2, &missing_ver_payload, &null_ver_payload] {
+        let sync_v3_blocked = format!(
+            "ai.config.sync:{}",
+            json!({
+                "configVersion": v3,
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-v3-blocked"
+            })
+        );
+        for stale_payload in [
+            &sync_v1,
+            &sync_v2,
+            &sync_v3_blocked,
+            &missing_ver_payload,
+            &null_ver_payload,
+        ] {
             let err = commands::action_dispatch((*stale_payload).clone(), None)
                 .await
                 .expect_err("stale or unversioned payload must NOT resurrect config after clear");
@@ -2520,29 +2665,37 @@ fn wave_10e_r2_p0_07_config_version_monotonic_clear_watermark_and_secret_status(
             );
         }
 
-        // 5. 仅严格大于水位的新版本 v3 才允许重新生效，且 ai.secret.status 同步反映 v3
-        let sync_v3 = format!(
+        // 5. 仅严格大于水位的新版本 v4 才允许重新生效，且 ai.secret.status 同步反映 v4
+        let sync_v4 = format!(
             "ai.config.sync:{}",
             json!({
-                "configVersion": v3,
+                "configVersion": v4,
+                "expectedBaseConfigVersion": v3,
                 "baseUrl": "http://127.0.0.1:11434/v1",
-                "model": "p0-07-model-v3"
+                "model": "p0-07-model-v4"
             })
         );
-        commands::action_dispatch(sync_v3, None)
+        let sync_v4_res = commands::action_dispatch(sync_v4, None)
             .await
-            .expect("newer configVersion v3 must succeed after clear");
+            .expect("newer configVersion v4 must succeed after clear");
+        assert_eq!(
+            sync_v4_res,
+            Some(json!({
+                "confirmedConfigVersion": v4,
+                "activeConfigVersion": v4
+            }))
+        );
         assert!(is_ai_runtime_configured());
-        assert_eq!(get_confirmed_ai_config_version(), v3);
+        assert_eq!(get_confirmed_ai_config_version(), v4);
         assert_eq!(
             get_configured_ai_runtime_config()
-                .expect("active v3 config")
+                .expect("active v4 config")
                 .client_config
                 .model,
-            "p0-07-model-v3"
+            "p0-07-model-v4"
         );
-        let status_v3 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
-        assert_eq!(extract_secret_status_confirmed_version(status_v3), v3);
+        let status_v4 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
+        assert_eq!(extract_secret_status_confirmed_version(status_v4), v4);
     });
 }
 
@@ -2562,9 +2715,6 @@ fn wave_10e_r1_p0_05_pre_first_frame_cancel_race_prevents_http_and_reports_statu
 
         let backend = Arc::new(MemoryKeychainBackend::new());
         let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
-        keychain
-            .set_api_key("default", SecretString::new("sk-p0-05-test-key"))
-            .expect("seed key");
 
         let server = MockSseServer::start_sequence(vec![SseScript::new()
             .push_chunk_str(
@@ -2573,6 +2723,13 @@ fn wave_10e_r1_p0_05_pre_first_frame_cancel_race_prevents_http_and_reports_statu
             )
             .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
         .expect("start MockSseServer");
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-p0-05-test-key"),
+                &server.url("/v1"),
+            )
+            .expect("seed key bound to local mock SSE endpoint");
         let client_cfg = AiClientConfig {
             base_url: server.url("/v1"),
             model: "gpt-4o-mini".to_string(),
@@ -2599,6 +2756,9 @@ fn wave_10e_r1_p0_05_pre_first_frame_cancel_race_prevents_http_and_reports_statu
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             AiContextOptions::default(),
@@ -3558,9 +3718,6 @@ fn wave_10e_r1_p1_14_p1_15_p1_16_head_drift_channel_disconnect_and_repo_close() 
 
         let backend = Arc::new(MemoryKeychainBackend::new());
         let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
-        keychain
-            .set_api_key("default", SecretString::new("sk-p1-14-15-16-key"))
-            .expect("seed key");
 
         // 1. P1-15：Channel/sink 返回发送失败时立即中止底层 SSE 连接并显式返回错误（绝不静默吞错）
         let hang_disconnect_script = SseScript::new()
@@ -3573,6 +3730,13 @@ fn wave_10e_r1_p1_14_p1_15_p1_16_head_drift_channel_disconnect_and_repo_close() 
             .with_io_timeout(Duration::from_secs(5));
         let server = MockSseServer::start_sequence(vec![hang_disconnect_script, hang_close_script])
             .expect("start MockSseServer for P1-15/16");
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-p1-14-15-16-key"),
+                &server.url("/v1"),
+            )
+            .expect("seed key bound to local mock SSE endpoint");
 
         let client_cfg = AiClientConfig {
             base_url: server.url("/v1"),
@@ -3594,6 +3758,9 @@ fn wave_10e_r1_p1_14_p1_15_p1_16_head_drift_channel_disconnect_and_repo_close() 
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             AiContextOptions::default(),
@@ -3637,6 +3804,9 @@ fn wave_10e_r1_p1_14_p1_15_p1_16_head_drift_channel_disconnect_and_repo_close() 
                 commit_mode: AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 2,
+                config_version: None,
+                expected_base_url: None,
+                expected_model: None,
             },
             &client_cfg,
             AiContextOptions::default(),
@@ -3674,6 +3844,9 @@ fn wave_10e_r1_p1_14_p1_15_p1_16_head_drift_channel_disconnect_and_repo_close() 
                     commit_mode: AiCommitMode::Normal,
                     base_oid: task_base,
                     draft_revision: 3,
+                    config_version: None,
+                    expected_base_url: None,
+                    expected_model: None,
                 },
                 &client_cfg,
                 AiContextOptions::default(),
@@ -3911,5 +4084,1068 @@ fn wave_10e_r1_p2_06_ico_three_distinct_sizes_and_four_sides_byte_exact() {
         }
 
         let _ = release_image_previews_for_repo(&snap.repo_id);
+    });
+}
+
+#[test]
+fn wave_10e_r2_p0_01_endpoint_binding_guard_and_zero_read_status_blocks_default_endpoint() {
+    let repo = FixtureRepo::normal_repo(2026_1022);
+    repo.try_write_repo_file(
+        "src/private_code.rs",
+        b"pub const PRIVATE_GUARD_SECRET_DIFF: &str = \"internal-corp-only\";\n",
+    )
+    .expect("write src/private_code.rs");
+    run_fixture_git_ok(&repo, &["add", "src/private_code.rs"]);
+
+    let tmp_meta = ExclusiveTempDir::new("turret-10e-r2-p0-01-meta").expect("create meta temp dir");
+    let meta_dir = tmp_meta.path().join("app-data");
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let _cfg_lock = ai_config_test_lock().lock().await;
+        clear_ai_runtime_config();
+        let _reset_guard = AiRuntimeConfigResetGuard;
+
+        let snap = commands::repo_open(repo.path().to_string_lossy().into_owned())
+            .await
+            .expect("open repo for R2-NEW-P0-01 test");
+        let guard = SharedRepoGuard::new(snap.repo_id.clone());
+
+        let private_server = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(private): generated strictly on bound endpoint\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start private mock SSE server");
+
+        let default_fallback_server = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(default): allowed only after explicit re-save\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start default fallback mock SSE server");
+
+        let private_url = private_server.url("/v1");
+        let fallback_url = default_fallback_server.url("/v1");
+        let expected_private_fp =
+            normalize_endpoint_fingerprint(&private_url).expect("normalize private endpoint");
+
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            &meta_dir,
+        );
+
+        // 1. 首次配置私有端点并保存密钥，绑定规范化端点指纹到非敏感元数据（全程 0 次读取系统密钥）
+        let base_ver = get_confirmed_ai_config_version();
+        let v1 = base_ver + 1;
+        let v2 = base_ver + 2;
+        let v3 = base_ver + 3;
+        let v4 = base_ver + 4;
+        let v5 = base_ver + 5;
+
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v1,
+                    "baseUrl": private_url,
+                    "model": "corp-private-model"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("sync private endpoint v1");
+
+        handle_ai_secret_set_with_keychain(
+            &json!({ "apiKey": "sk-corp-private-only-secret-9988" }).to_string(),
+            &keychain,
+        )
+        .expect("save API key bound to confirmed private active endpoint");
+
+        let status_before_restart = handle_ai_secret_status_with_keychain(&keychain)
+            .expect("status query before restart must succeed");
+        assert_eq!(status_before_restart["configured"], json!(true));
+        assert_eq!(status_before_restart["hasBoundEndpoint"], json!(true));
+        assert_eq!(
+            status_before_restart["boundEndpointFingerprint"],
+            json!(expected_private_fp)
+        );
+        assert_eq!(
+            backend.get_calls(),
+            0,
+            "status query must make 0 OS keychain get_secret calls"
+        );
+
+        // 2. 模拟应用重启：新建 KeychainManager 指向同一非敏感元数据目录，启动/打开设置页严格 0 次 get_secret()
+        let restarted_keychain = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            &meta_dir,
+        );
+        let status_after_restart = handle_ai_secret_status_with_keychain(&restarted_keychain)
+            .expect("restarted status query must restore metadata with zero keychain reads");
+        assert_eq!(status_after_restart["configured"], json!(true));
+        assert_eq!(status_after_restart["hasBoundEndpoint"], json!(true));
+        assert_eq!(
+            status_after_restart["boundEndpointFingerprint"],
+            json!(expected_private_fp)
+        );
+        assert_eq!(
+            backend.get_calls(),
+            0,
+            "restart + opening settings must perform strictly 0 OS keychain get_secret calls"
+        );
+
+        // 3. 模拟重启后设置恢复失败回落至未确认默认/替身端点（未重新保存密钥）：后端硬护栏必须直接拒绝生成
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v2,
+                    "baseUrl": fallback_url,
+                    "model": "gpt-4o-mini"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("sync fallback endpoint v2");
+
+        let mismatch_local_err =
+            commands::ai_generate_commit_message_production_with_keychain_and_window(
+                AiGenerateCommitRequest {
+                    repo_id: snap.repo_id.clone(),
+                    request_id: "r2-p0-01-mismatch-local".to_string(),
+                    operation_id: "op-r2-p0-01-mismatch-local".to_string(),
+                    index_version: snap.index_version,
+                    commit_mode: AiCommitMode::Normal,
+                    base_oid: snap.head_oid.clone(),
+                    draft_revision: 1,
+                    config_version: Some(v2),
+                    expected_base_url: Some(fallback_url.clone()),
+                    expected_model: Some("gpt-4o-mini".to_string()),
+                },
+                &restarted_keychain,
+                Some("main".to_string()),
+                |_| Ok(()),
+            )
+            .await
+            .expect_err("generation to endpoint mismatched with key binding must be rejected");
+        assert_eq!(mismatch_local_err.code, AppErrorCode::AuthFailed);
+        assert_eq!(
+            mismatch_local_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("ai_endpoint_binding_mismatch")
+        );
+        assert_eq!(
+            backend.get_calls(),
+            0,
+            "endpoint mismatch rejection must happen before reading OS keychain"
+        );
+        assert!(
+            default_fallback_server.recorded_requests().is_empty(),
+            "default fallback endpoint must receive 0 HTTP requests on binding mismatch"
+        );
+
+        // 同步到官方默认 https://api.openai.com/v1 同样在密钥读取与网络前即刻拦截
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v3,
+                    "baseUrl": "https://api.openai.com/v1",
+                    "model": "gpt-4o-mini"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("sync default openai endpoint v3");
+
+        let mismatch_openai_err =
+            commands::ai_generate_commit_message_production_with_keychain_and_window(
+                AiGenerateCommitRequest {
+                    repo_id: snap.repo_id.clone(),
+                    request_id: "r2-p0-01-mismatch-openai".to_string(),
+                    operation_id: "op-r2-p0-01-mismatch-openai".to_string(),
+                    index_version: snap.index_version,
+                    commit_mode: AiCommitMode::Normal,
+                    base_oid: snap.head_oid.clone(),
+                    draft_revision: 1,
+                    config_version: Some(v3),
+                    expected_base_url: Some("https://api.openai.com/v1".to_string()),
+                    expected_model: Some("gpt-4o-mini".to_string()),
+                },
+                &restarted_keychain,
+                Some("main".to_string()),
+                |_| Ok(()),
+            )
+            .await
+            .expect_err(
+                "private key must NEVER be sent to https://api.openai.com/v1 without re-save",
+            );
+        assert_eq!(mismatch_openai_err.code, AppErrorCode::AuthFailed);
+        assert_eq!(
+            mismatch_openai_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("ai_endpoint_binding_mismatch")
+        );
+        assert_eq!(backend.get_calls(), 0);
+
+        // 4. 恢复到与密钥绑定的私有端点后，首次实际生成按需读取系统钥匙串（恰好 1 次）并成功完成
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v4,
+                    "baseUrl": private_url,
+                    "model": "corp-private-model"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("restore bound private endpoint v4");
+
+        let private_res = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "r2-p0-01-private-ok".to_string(),
+                operation_id: "op-r2-p0-01-private-ok".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(v4),
+                expected_base_url: Some(private_url.clone()),
+                expected_model: Some("corp-private-model".to_string()),
+            },
+            &restarted_keychain,
+            Some("main".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect("generation to matching bound private endpoint must succeed");
+        assert_eq!(
+            private_res.parsed.subject,
+            "feat(private): generated strictly on bound endpoint"
+        );
+        assert_eq!(
+            backend.get_calls(),
+            1,
+            "first actual generation must lazily read OS keychain exactly once"
+        );
+        assert_eq!(private_server.recorded_requests().len(), 1);
+        assert!(default_fallback_server.recorded_requests().is_empty());
+
+        // 5. 用户显式重新保存密钥确认新端点后，新端点生成才放行
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v5,
+                    "baseUrl": fallback_url,
+                    "model": "gpt-4o-mini"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("sync fallback endpoint v5");
+        handle_ai_secret_set_with_keychain(
+            &json!({
+                "apiKey": "sk-new-explicit-fallback-key",
+                "baseUrl": fallback_url
+            })
+            .to_string(),
+            &restarted_keychain,
+        )
+        .expect("re-save key explicitly bound to new endpoint");
+
+        let fallback_ok = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "r2-p0-01-fallback-after-resave".to_string(),
+                operation_id: "op-r2-p0-01-fallback-after-resave".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 2,
+                config_version: Some(v5),
+                expected_base_url: Some(fallback_url.clone()),
+                expected_model: Some("gpt-4o-mini".to_string()),
+            },
+            &restarted_keychain,
+            Some("main".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect("generation to new endpoint must succeed after explicit key re-save");
+        assert_eq!(
+            fallback_ok.parsed.subject,
+            "feat(default): allowed only after explicit re-save"
+        );
+        assert_eq!(default_fallback_server.recorded_requests().len(), 1);
+
+        assert!(guard.close_async().await);
+    });
+}
+
+#[test]
+fn wave_10e_r2_p0_07_dual_window_config_binding_versioned_clear_and_malformed_sync() {
+    let repo = FixtureRepo::normal_repo(2026_1023);
+    repo.try_write_repo_file("src/dual_window.rs", b"pub const DUAL_WIN: u32 = 7;\n")
+        .expect("write src/dual_window.rs");
+    run_fixture_git_ok(&repo, &["add", "src/dual_window.rs"]);
+
+    let tmp_meta = ExclusiveTempDir::new("turret-10e-r2-p0-07-meta").expect("create meta temp dir");
+    let meta_dir = tmp_meta.path().join("app-data");
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let _cfg_lock = ai_config_test_lock().lock().await;
+        clear_ai_runtime_config();
+        let _reset_guard = AiRuntimeConfigResetGuard;
+
+        let snap = commands::repo_open(repo.path().to_string_lossy().into_owned())
+            .await
+            .expect("open repo for P0-07 dual-window test");
+        let guard = SharedRepoGuard::new(snap.repo_id.clone());
+
+        let server_a = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(win-a): should never be called when stale\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start mock HTTP endpoint A");
+
+        let server_b = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(win-b): generated cleanly by window B\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start mock HTTP endpoint B");
+
+        let url_a = server_a.url("/v1");
+        let url_b = server_b.url("/v1");
+
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            &meta_dir,
+        );
+
+        let base_ver = get_confirmed_ai_config_version();
+        let ver_a = base_ver + 1;
+        let ver_b = base_ver + 2;
+        let ver_bad_sync = base_ver + 3;
+        let ver_clear_b = base_ver + 4;
+
+        // 1. 窗口 A 确认端点 A（ver_a），随后窗口 B 确认端点 B（ver_b）并绑定密钥到端点 B
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": ver_a,
+                    "baseUrl": url_a,
+                    "model": "model-win-a"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("window A syncs endpoint A");
+        assert_eq!(get_confirmed_ai_config_version(), ver_a);
+        assert_eq!(get_active_ai_config_version(), Some(ver_a));
+
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": ver_b,
+                    "baseUrl": url_b,
+                    "model": "model-win-b"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("window B syncs endpoint B");
+        handle_ai_secret_set_with_keychain(
+            &json!({ "apiKey": "sk-window-b-bound-secret", "baseUrl": url_b }).to_string(),
+            &keychain,
+        )
+        .expect("window B binds key to endpoint B");
+        assert_eq!(get_confirmed_ai_config_version(), ver_b);
+        assert_eq!(get_active_ai_config_version(), Some(ver_b));
+
+        // 2. 窗口 A 持旧 configVersion (ver_a) 发起生成 -> 必须被拒绝且端点 B 零收到请求
+        let stale_win_a_err = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-win-a-stale-ver".to_string(),
+                operation_id: "op-p0-07-win-a-stale-ver".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(ver_a),
+                expected_base_url: Some(url_a.clone()),
+                expected_model: Some("model-win-a".to_string()),
+            },
+            &keychain,
+            Some("win-a".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("window A with stale configVersion must be rejected instead of calling endpoint B");
+        assert_eq!(stale_win_a_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            stale_win_a_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("ai_config_version_mismatch")
+        );
+        assert!(server_a.recorded_requests().is_empty());
+        assert!(server_b.recorded_requests().is_empty());
+
+        // 缺失 configVersion 或端点/模型绑定不符的生成请求同样全部拒绝且零 HTTP 请求
+        let missing_cfg_ver_err = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-missing-cfg-ver".to_string(),
+                operation_id: "op-p0-07-missing-cfg-ver".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: None,
+                expected_base_url: Some(url_b.clone()),
+                expected_model: Some("model-win-b".to_string()),
+            },
+            &keychain,
+            Some("win-a".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("generation missing configVersion must be rejected");
+        assert_eq!(missing_cfg_ver_err.code, AppErrorCode::InvalidInput);
+
+        let mismatched_url_err = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-mismatch-url".to_string(),
+                operation_id: "op-p0-07-mismatch-url".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(ver_b),
+                expected_base_url: Some(url_a.clone()),
+                expected_model: Some("model-win-b".to_string()),
+            },
+            &keychain,
+            Some("win-a".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("generation with mismatched expectedBaseUrl must be rejected");
+        assert_eq!(mismatched_url_err.code, AppErrorCode::StaleState);
+
+        let mismatched_model_err = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-mismatch-model".to_string(),
+                operation_id: "op-p0-07-mismatch-model".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(ver_b),
+                expected_base_url: Some(url_b.clone()),
+                expected_model: Some("model-win-a".to_string()),
+            },
+            &keychain,
+            Some("win-a".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("generation with mismatched expectedModel must be rejected");
+        assert_eq!(mismatched_model_err.code, AppErrorCode::StaleState);
+        assert!(server_b.recorded_requests().is_empty());
+
+        // 3. 窗口 A 迟到的旧版本 / 同版本 / 无版本 ai.config.clear 必须被拒绝且不清除端点 B
+        for stale_clear in [
+            "ai.config.clear".to_string(),
+            format!("ai.config.clear:{}", json!({ "configVersion": ver_a })),
+            format!("ai.config.clear:{}", json!({ "configVersion": ver_b })),
+            r#"ai.config.clear:{"configVersion":null}"#.to_string(),
+            r#"ai.config.clear:{"configVersion":0}"#.to_string(),
+        ] {
+            let clear_err = commands::action_dispatch(stale_clear, None)
+                .await
+                .expect_err("late/stale ai.config.clear must be rejected");
+            assert_eq!(clear_err.code, AppErrorCode::StaleState);
+            assert!(is_ai_runtime_configured());
+            assert_eq!(get_confirmed_ai_config_version(), ver_b);
+            assert_eq!(get_active_ai_config_version(), Some(ver_b));
+            assert_eq!(
+                get_configured_ai_runtime_config()
+                    .expect("endpoint B must remain active")
+                    .client_config
+                    .base_url,
+                url_b
+            );
+        }
+
+        // 4. 畸形 ai.config.sync 载荷绝不得清空或篡改已有活跃配置 B
+        for malformed_sync in [
+            "ai.config.sync:".to_string(),
+            "ai.config.sync:{not-json".to_string(),
+            "ai.config.sync:[\"not-an-object\"]".to_string(),
+            r#"ai.config.sync:{"configVersion":"invalid","baseUrl":"http://127.0.0.1:1/v1","model":"x"}"#.to_string(),
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": ver_bad_sync,
+                    "baseUrl": "http://remote.insecure.example/v1",
+                    "model": "bad-model"
+                })
+            ),
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": ver_bad_sync,
+                    "baseUrl": "",
+                    "model": "bad-model"
+                })
+            ),
+        ] {
+            let bad_err = commands::action_dispatch(malformed_sync, None)
+                .await
+                .expect_err("malformed ai.config.sync must return InvalidInput");
+            assert_eq!(bad_err.code, AppErrorCode::InvalidInput);
+            assert!(is_ai_runtime_configured());
+            assert_eq!(get_confirmed_ai_config_version(), ver_b);
+            assert_eq!(get_active_ai_config_version(), Some(ver_b));
+            let active = get_configured_ai_runtime_config().expect("active B preserved");
+            assert_eq!(active.client_config.base_url, url_b);
+            assert_eq!(active.client_config.model, "model-win-b");
+        }
+
+        // 5. 窗口 B 持匹配配置版本与端点发起生成 -> 精准路由至端点 B 并成功返回
+        let win_b_res = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-win-b-ok".to_string(),
+                operation_id: "op-p0-07-win-b-ok".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(ver_b),
+                expected_base_url: Some(url_b.clone()),
+                expected_model: Some("model-win-b".to_string()),
+            },
+            &keychain,
+            Some("win-b".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect("window B generation with matching configVersion & endpoint must succeed");
+        assert_eq!(
+            win_b_res.parsed.subject,
+            "feat(win-b): generated cleanly by window B"
+        );
+        assert_eq!(server_b.recorded_requests().len(), 1);
+        assert!(server_a.recorded_requests().is_empty());
+
+        // 6. 窗口 B 使用合法递增版本清除配置 -> 清除 active 并推进水位至 ver_clear_b
+        commands::action_dispatch(
+            format!("ai.config.clear:{}", json!({ "configVersion": ver_clear_b })),
+            None,
+        )
+        .await
+        .expect("versioned clear > watermark must succeed");
+        assert!(!is_ai_runtime_configured());
+        assert_eq!(get_active_ai_config_version(), None);
+        assert_eq!(get_confirmed_ai_config_version(), ver_clear_b);
+
+        assert!(guard.close_async().await);
+    });
+}
+
+#[test]
+fn wave_10e_r2_p0_01_unbound_credentials_and_metadata_write_failure_block_generation() {
+    let repo = FixtureRepo::normal_repo(2026_1024);
+    repo.try_write_repo_file(
+        "src/unbound_guard.rs",
+        b"pub const UNBOUND_GUARD: &str = \"must-require-endpoint-binding\";\n",
+    )
+    .expect("write src/unbound_guard.rs");
+    run_fixture_git_ok(&repo, &["add", "src/unbound_guard.rs"]);
+
+    let tmp_meta =
+        ExclusiveTempDir::new("turret-10e-r2-p0-01-unbound").expect("create meta temp dir");
+    let meta_dir = tmp_meta.path().join("app-data");
+    let meta_file_path = meta_dir.join(KEYCHAIN_METADATA_FILE_NAME);
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let _cfg_lock = ai_config_test_lock().lock().await;
+        clear_ai_runtime_config();
+        let _reset_guard = AiRuntimeConfigResetGuard;
+
+        let snap = commands::repo_open(repo.path().to_string_lossy().into_owned())
+            .await
+            .expect("open repo for R2-NEW-P0-01 unbound/fail-closed test");
+        let guard = SharedRepoGuard::new(snap.repo_id.clone());
+
+        let target_server = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(auth): allowed after explicit endpoint binding\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start target mock SSE server");
+        let target_url = target_server.url("/v1");
+
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            &meta_dir,
+        );
+
+        // 1. 无 active 且无 baseUrl 时保存旧式未绑定凭据：status 显式报告 endpointBindingRequired=true，严格 0 次 get_secret()
+        handle_ai_secret_set_with_keychain(
+            &json!({ "apiKey": "sk-legacy-unbound-cred-01" }).to_string(),
+            &keychain,
+        )
+        .expect("save legacy unbound credential");
+        let unbound_status = handle_ai_secret_status_with_keychain(&keychain)
+            .expect("status for unbound credential");
+        assert_eq!(unbound_status["configured"], json!(true));
+        assert_eq!(unbound_status["hasBoundEndpoint"], json!(false));
+        assert_eq!(unbound_status["endpointBindingRequired"], json!(true));
+        assert_eq!(backend.get_calls(), 0);
+
+        let base_ver = get_confirmed_ai_config_version();
+        let v1 = base_ver + 1;
+        commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v1,
+                    "baseUrl": target_url,
+                    "model": "gpt-4o-mini"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("sync target endpoint v1");
+
+        // 未绑定凭据发起生产生成必须被拒绝（AuthFailed + ai_endpoint_binding_missing），严格 0 次 get_secret() 且 0 HTTP 请求
+        let unbound_gen_err =
+            commands::ai_generate_commit_message_production_with_keychain_and_window(
+                AiGenerateCommitRequest {
+                    repo_id: snap.repo_id.clone(),
+                    request_id: "r2-p0-01-unbound-reject".to_string(),
+                    operation_id: "op-r2-p0-01-unbound-reject".to_string(),
+                    index_version: snap.index_version,
+                    commit_mode: AiCommitMode::Normal,
+                    base_oid: snap.head_oid.clone(),
+                    draft_revision: 1,
+                    config_version: Some(v1),
+                    expected_base_url: Some(target_url.clone()),
+                    expected_model: Some("gpt-4o-mini".to_string()),
+                },
+                &keychain,
+                Some("main".to_string()),
+                |_| Ok(()),
+            )
+            .await
+            .expect_err("configured but unbound credential must be rejected");
+        assert_eq!(unbound_gen_err.code, AppErrorCode::AuthFailed);
+        assert!(!unbound_gen_err.retryable);
+        assert_eq!(
+            unbound_gen_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("ai_endpoint_binding_missing")
+        );
+        assert_eq!(backend.get_calls(), 0);
+        assert!(target_server.recorded_requests().is_empty());
+
+        // 2. 元数据持久化写入失败时必须保持 fail-closed 不可生成态（用同名目录阻塞元数据路径模拟磁盘写失败）
+        if meta_file_path.exists() {
+            fs::remove_file(&meta_file_path).expect("remove existing metadata file");
+        }
+        fs::create_dir_all(&meta_file_path).expect("create blocking directory at metadata file");
+
+        let meta_err = handle_ai_secret_set_with_keychain(
+            &json!({
+                "apiKey": "sk-meta-write-fail-02",
+                "baseUrl": target_url
+            })
+            .to_string(),
+            &keychain,
+        )
+        .expect_err("metadata write failure during ai.secret.set must return IoError");
+        assert_eq!(meta_err.code, AppErrorCode::IoError);
+
+        let failed_status = handle_ai_secret_status_with_keychain(&keychain)
+            .expect("status after failed update remains fail-closed");
+        assert_eq!(failed_status["configured"], json!(false));
+        assert_eq!(failed_status["hasBoundEndpoint"], json!(false));
+        assert_eq!(failed_status["endpointBindingRequired"], json!(false));
+        assert_eq!(backend.get_calls(), 0);
+
+        let after_meta_fail_err =
+            commands::ai_generate_commit_message_production_with_keychain_and_window(
+                AiGenerateCommitRequest {
+                    repo_id: snap.repo_id.clone(),
+                    request_id: "r2-p0-01-after-meta-fail".to_string(),
+                    operation_id: "op-r2-p0-01-after-meta-fail".to_string(),
+                    index_version: snap.index_version,
+                    commit_mode: AiCommitMode::Normal,
+                    base_oid: snap.head_oid.clone(),
+                    draft_revision: 2,
+                    config_version: Some(v1),
+                    expected_base_url: Some(target_url.clone()),
+                    expected_model: Some("gpt-4o-mini".to_string()),
+                },
+                &keychain,
+                Some("main".to_string()),
+                |_| Ok(()),
+            )
+            .await
+            .expect_err("generation after metadata persistence failure must be blocked");
+        assert_eq!(after_meta_fail_err.code, AppErrorCode::AuthFailed);
+        assert_eq!(backend.get_calls(), 0);
+        assert!(target_server.recorded_requests().is_empty());
+
+        // 3. 恢复磁盘并重新保存密钥建立端点绑定后，状态恢复正常且匹配端点生成放行
+        fs::remove_dir(&meta_file_path).expect("remove blocking directory");
+        handle_ai_secret_set_with_keychain(
+            &json!({
+                "apiKey": "sk-bound-and-ready-03",
+                "baseUrl": target_url
+            })
+            .to_string(),
+            &keychain,
+        )
+        .expect("re-save credential with valid binding must succeed");
+
+        let bound_status = handle_ai_secret_status_with_keychain(&keychain).expect("bound status");
+        assert_eq!(bound_status["configured"], json!(true));
+        assert_eq!(bound_status["hasBoundEndpoint"], json!(true));
+        assert_eq!(bound_status["endpointBindingRequired"], json!(false));
+        assert_eq!(backend.get_calls(), 0);
+
+        let gen_ok = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "r2-p0-01-bound-ok".to_string(),
+                operation_id: "op-r2-p0-01-bound-ok".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 3,
+                config_version: Some(v1),
+                expected_base_url: Some(target_url.clone()),
+                expected_model: Some("gpt-4o-mini".to_string()),
+            },
+            &keychain,
+            Some("main".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect("generation must succeed once valid endpoint binding is established");
+        assert_eq!(
+            gen_ok.parsed.subject,
+            "feat(auth): allowed after explicit endpoint binding"
+        );
+        assert_eq!(backend.get_calls(), 1);
+        assert_eq!(target_server.recorded_requests().len(), 1);
+
+        assert!(guard.close_async().await);
+    });
+}
+
+#[test]
+fn wave_10e_r2_p0_07_same_version_cross_window_clear_race_and_cas_watermark() {
+    let repo = FixtureRepo::normal_repo(2026_1025);
+    repo.try_write_repo_file(
+        "src/p0_07_cas_race.rs",
+        b"pub const P0_07_CAS_RACE: u64 = 6;\n",
+    )
+    .expect("write src/p0_07_cas_race.rs");
+    run_fixture_git_ok(&repo, &["add", "src/p0_07_cas_race.rs"]);
+
+    let tmp_meta =
+        ExclusiveTempDir::new("turret-10e-r2-p0-07-cas-meta").expect("create meta temp dir");
+    let meta_dir = tmp_meta.path().join("app-data");
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let _cfg_lock = ai_config_test_lock().lock().await;
+        clear_ai_runtime_config();
+        let _reset_guard = AiRuntimeConfigResetGuard;
+
+        let snap = commands::repo_open(repo.path().to_string_lossy().into_owned())
+            .await
+            .expect("open repo for P0-07 same-version clear race test");
+        let guard = SharedRepoGuard::new(snap.repo_id.clone());
+
+        let server_b = MockSseServer::start_sequence(vec![SseScript::new()
+            .push_chunk_str(
+                &make_openai_sse_chunk("feat(p0-07): window B v6 preserved against late clear\n"),
+                Duration::ZERO,
+            )
+            .push_chunk_str("data: [DONE]\n\n", Duration::ZERO)])
+        .expect("start window B mock SSE server");
+        let url_a = "https://window-a-baseline.example.test/v1".to_string();
+        let url_b = server_b.url("/v1");
+
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            &meta_dir,
+        );
+
+        // 1. 建立双窗口共同观测到的基线水位 v5（基于当前进程单调水位偏移确保无跨测试冲突）
+        let v5 = get_confirmed_ai_config_version() + 5;
+        let v6 = v5 + 1;
+        let v7 = v5 + 2;
+
+        let sync_v5_res = commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v5,
+                    "baseUrl": url_a,
+                    "model": "model-shared-v5"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("establish shared baseline v5");
+        assert_eq!(
+            sync_v5_res,
+            Some(json!({
+                "confirmedConfigVersion": v5,
+                "activeConfigVersion": v5
+            }))
+        );
+        let status_v5 =
+            handle_ai_secret_status_with_keychain(&keychain).expect("status at baseline v5");
+        assert_eq!(status_v5["confirmedConfigVersion"], json!(v5));
+        assert_eq!(status_v5["activeConfigVersion"], json!(v5));
+
+        // 2. 窗口 B 从共享基线 v5 抢先同步成为 v6，并绑定凭据至端点 B
+        let sync_v6_res = commands::action_dispatch(
+            format!(
+                "ai.config.sync:{}",
+                json!({
+                    "configVersion": v6,
+                    "expectedBaseConfigVersion": v5,
+                    "baseUrl": url_b,
+                    "model": "model-win-b-v6"
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("window B sync v6 with matching baseline v5 must succeed");
+        assert_eq!(
+            sync_v6_res,
+            Some(json!({
+                "confirmedConfigVersion": v6,
+                "activeConfigVersion": v6
+            }))
+        );
+        handle_ai_secret_set_with_keychain(
+            &json!({ "apiKey": "sk-win-b-v6-secret", "baseUrl": url_b }).to_string(),
+            &keychain,
+        )
+        .expect("window B binds secret to endpoint B");
+
+        // 3. 窗口 A 从同水位 v5 出发，迟到发出同版本 clear(v6) / 同版本+旧基线 clear(v6, base=v5) / 高版本+旧基线 clear(v7, base=v5)：
+        // 全部必须被拒绝返回 StaleState 且暴露权威水位 v6，绝不可清除窗口 B 的 active v6！
+        let same_ver_no_base_err = commands::action_dispatch(
+            format!("ai.config.clear:{}", json!({ "configVersion": v6 })),
+            None,
+        )
+        .await
+        .expect_err("window A same-version clear(v6) without baseline must be rejected");
+        assert_eq!(same_ver_no_base_err.code, AppErrorCode::StaleState);
+        let d1 = same_ver_no_base_err
+            .details
+            .as_ref()
+            .expect("stale details");
+        assert_eq!(d1["reason"], json!("stale_config_version"));
+        assert_eq!(
+            d1["conflictKind"],
+            json!("version_not_greater_than_watermark")
+        );
+        assert_eq!(d1["confirmedConfigVersion"], json!(v6));
+        assert_eq!(d1["latestConfigVersion"], json!(v6));
+        assert_eq!(d1["activeConfigVersion"], json!(v6));
+        assert_eq!(d1["incomingConfigVersion"], json!(v6));
+
+        let same_ver_old_base_err = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({
+                    "configVersion": v6,
+                    "expectedBaseConfigVersion": v5
+                })
+            ),
+            None,
+        )
+        .await
+        .expect_err("window A same-version clear(v6, base=v5) must be rejected");
+        assert_eq!(same_ver_old_base_err.code, AppErrorCode::StaleState);
+        let d2 = same_ver_old_base_err
+            .details
+            .as_ref()
+            .expect("stale details");
+        assert_eq!(d2["reason"], json!("stale_config_version"));
+        assert_eq!(d2["conflictKind"], json!("base_version_mismatch"));
+        assert_eq!(d2["confirmedConfigVersion"], json!(v6));
+        assert_eq!(d2["activeConfigVersion"], json!(v6));
+        assert_eq!(d2["expectedBaseConfigVersion"], json!(v5));
+
+        let higher_ver_old_base_err = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({
+                    "configVersion": v7,
+                    "expectedBaseConfigVersion": v5
+                })
+            ),
+            None,
+        )
+        .await
+        .expect_err("window A higher-version clear(v7) with stale baseline v5 must be rejected");
+        assert_eq!(higher_ver_old_base_err.code, AppErrorCode::StaleState);
+        let d3 = higher_ver_old_base_err
+            .details
+            .as_ref()
+            .expect("stale details");
+        assert_eq!(d3["conflictKind"], json!("base_version_mismatch"));
+        assert_eq!(d3["confirmedConfigVersion"], json!(v6));
+        assert_eq!(d3["activeConfigVersion"], json!(v6));
+
+        let invalid_base_err = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({
+                    "configVersion": v7,
+                    "expectedBaseConfigVersion": -1
+                })
+            ),
+            None,
+        )
+        .await
+        .expect_err("negative expectedBaseConfigVersion must fail with InvalidInput");
+        assert_eq!(invalid_base_err.code, AppErrorCode::InvalidInput);
+        assert_eq!(
+            invalid_base_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("invalid_expected_base_config_version")
+        );
+
+        // 4. 校验窗口 B 的 active v6 保持原封不动且可正常完成生成
+        assert!(is_ai_runtime_configured());
+        assert_eq!(get_active_ai_config_version(), Some(v6));
+        assert_eq!(get_confirmed_ai_config_version(), v6);
+        let intact_b = get_configured_ai_runtime_config().expect("window B v6 must remain active");
+        assert_eq!(intact_b.client_config.base_url, url_b);
+        assert_eq!(intact_b.client_config.model, "model-win-b-v6");
+
+        let win_b_gen = commands::ai_generate_commit_message_production_with_keychain_and_window(
+            AiGenerateCommitRequest {
+                repo_id: snap.repo_id.clone(),
+                request_id: "p0-07-cas-win-b-v6-ok".to_string(),
+                operation_id: "op-p0-07-cas-win-b-v6-ok".to_string(),
+                index_version: snap.index_version,
+                commit_mode: AiCommitMode::Normal,
+                base_oid: snap.head_oid.clone(),
+                draft_revision: 1,
+                config_version: Some(v6),
+                expected_base_url: Some(url_b.clone()),
+                expected_model: Some("model-win-b-v6".to_string()),
+            },
+            &keychain,
+            Some("win-b".to_string()),
+            |_| Ok(()),
+        )
+        .await
+        .expect("window B generation on preserved v6 must succeed");
+        assert_eq!(
+            win_b_gen.parsed.subject,
+            "feat(p0-07): window B v6 preserved against late clear"
+        );
+        assert_eq!(server_b.recorded_requests().len(), 1);
+
+        // 5. 窗口 B 使用合法递增版本 v7 + 匹配基线 v6 清除 -> 正常生效并返回最新权威水位
+        let valid_clear_res = commands::action_dispatch(
+            format!(
+                "ai.config.clear:{}",
+                json!({
+                    "configVersion": v7,
+                    "expectedBaseConfigVersion": v6
+                })
+            ),
+            None,
+        )
+        .await
+        .expect("strictly newer clear(v7) with matching baseline v6 must succeed");
+        assert_eq!(
+            valid_clear_res,
+            Some(json!({
+                "confirmedConfigVersion": v7,
+                "activeConfigVersion": serde_json::Value::Null
+            }))
+        );
+        assert!(!is_ai_runtime_configured());
+        assert_eq!(get_active_ai_config_version(), None);
+        assert_eq!(get_confirmed_ai_config_version(), v7);
+
+        let status_after_v7_clear =
+            handle_ai_secret_status_with_keychain(&keychain).expect("status after v7 clear");
+        assert_eq!(status_after_v7_clear["confirmedConfigVersion"], json!(v7));
+        assert_eq!(
+            status_after_v7_clear["activeConfigVersion"],
+            serde_json::Value::Null
+        );
+
+        assert!(guard.close_async().await);
     });
 }

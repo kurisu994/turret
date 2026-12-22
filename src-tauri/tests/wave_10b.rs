@@ -13,8 +13,8 @@ use support::fixtures::FixtureRepo;
 use tokio::sync::{Barrier, Notify};
 use turret_lib::ai::keychain::{
     map_keychain_error, normalize_account_name, sanitize_keychain_diagnostic, KeychainBackend,
-    KeychainBackendError, KeychainManager, OsKeychainBackend, SecretString,
-    DEFAULT_SECRET_CACHE_TTL, KEYCHAIN_SERVICE,
+    KeychainBackendError, KeychainManager, OsKeychainBackend, SecretAccountMetadata, SecretString,
+    DEFAULT_SECRET_CACHE_TTL, KEYCHAIN_METADATA_FILE_NAME, KEYCHAIN_SERVICE,
 };
 use turret_lib::env_fix::{CancellationToken, EnvFixState};
 use turret_lib::git::reader::{self, RawDiffBasis, RepoScanResult, EMPTY_TREE_OID};
@@ -1458,12 +1458,12 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
 
     manager.seed_configured_accounts(["  OpenAI  ".to_string(), "Anthropic".to_string()]);
     assert!(manager.is_configured("openai").unwrap());
-    assert!(manager.is_configured("OPENAI").unwrap());
+    assert!(manager.has_secret_configured("OPENAI").unwrap());
     assert!(manager.is_configured("anthropic").unwrap());
-    assert_eq!(backend.get_calls(), 0);
-    // 10I P0-08：未命中本地已配置缓存的账号须探测底层钥匙串，NotFound 返回 false
+    // 严格零密钥读取：未配置账号状态查询必须仅读非敏感元数据，保持 0 次 get_secret()
     assert!(!manager.is_configured("gemini").unwrap());
-    assert_eq!(backend.get_calls(), 1);
+    assert!(!manager.has_secret_configured("gemini").unwrap());
+    assert_eq!(backend.get_calls(), 0);
 
     let t0 = Instant::now();
     let first = manager
@@ -1472,7 +1472,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
     assert_eq!(first.expose_secret(), "sk-wave10b-initial-0001");
     assert_eq!(format!("{first:?}"), "[REDACTED]");
     assert_eq!(format!("{first}"), "[REDACTED]");
-    assert_eq!(backend.get_calls(), 2);
+    assert_eq!(backend.get_calls(), 1);
 
     let _ = manager
         .read_api_key_for_generation_at("Anthropic", t0 + Duration::from_secs(100))
@@ -1485,7 +1485,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("OPENAI", t0 + Duration::from_secs(299))
         .expect("within TTL must hit cache");
     assert_eq!(cached.expose_secret(), "sk-wave10b-initial-0001");
-    assert_eq!(backend.get_calls(), 3);
+    assert_eq!(backend.get_calls(), 2);
 
     // P2-05：达到 openai TTL 时 purge_expired_at 立即清理过期条目并挥发清零
     let purged = manager.purge_expired_at(t0 + Duration::from_secs(300));
@@ -1496,7 +1496,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("openai", t0 + Duration::from_secs(300))
         .expect("past TTL must re-read backend");
     assert_eq!(refreshed.expose_secret(), "sk-wave10b-rotated-0002");
-    assert_eq!(backend.get_calls(), 4);
+    assert_eq!(backend.get_calls(), 3);
 
     // P2-06：拒绝含控制字符或空白的密钥
     for bad in ["", "   ", "sk-nul\0bad", "sk-lf\n", "sk-cr\r"] {
@@ -1516,7 +1516,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("OpenAI", t0 + Duration::from_secs(310))
         .expect("read after set should see new key");
     assert_eq!(after_set.expose_secret(), "sk-wave10b-updated-0003");
-    assert_eq!(backend.get_calls(), 5);
+    assert_eq!(backend.get_calls(), 4);
 
     manager
         .clear_api_key("openai")
@@ -1717,4 +1717,107 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
     clear_t.join().unwrap();
     assert!(!ser_backend.has_entry(KEYCHAIN_SERVICE, "openai"));
     assert!(!ser_manager.is_configured("openai").unwrap());
+}
+
+#[test]
+fn wave_10b_keychain_metadata_restart_zero_read_and_endpoint_binding_guard() {
+    let app_data = ExclusiveTempDir::new("turret-10b-kc-meta").expect("create isolated meta dir");
+    let meta_path = app_data.path().join(KEYCHAIN_METADATA_FILE_NAME);
+    let backend = Arc::new(IntegrationMockKeychain::new());
+    let raw_secret = "sk-wave10b-private-bound-key-7788";
+    let private_endpoint = "https://corp-ai.internal.example/v1/";
+    let expected_fp = "https://corp-ai.internal.example/v1/chat/completions";
+
+    // 1. 首次写入绑定私有端点的密钥，磁盘仅写入非敏感元数据（零明文密钥）
+    {
+        let first = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        let fp = first
+            .set_api_key_for_endpoint("default", SecretString::new(raw_secret), private_endpoint)
+            .expect("save secret bound to private endpoint");
+        assert_eq!(fp, expected_fp);
+        assert_eq!(backend.get_calls(), 0);
+    }
+
+    let persisted_text = fs::read_to_string(&meta_path).expect("read metadata json");
+    assert!(!persisted_text.contains(raw_secret));
+    assert!(persisted_text.contains(expected_fp));
+
+    // 2. 重启后新实例：启动与打开设置查询严格 0 次调用 get_secret()，直接恢复配置态与绑定端点
+    let restarted = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        app_data.path(),
+    );
+    assert!(restarted.is_configured("default").unwrap());
+    assert!(restarted.has_secret_configured("default").unwrap());
+    assert_eq!(
+        restarted.secret_metadata("default").unwrap(),
+        SecretAccountMetadata {
+            configured: true,
+            bound_endpoint_fingerprint: Some(expected_fp.to_string()),
+        }
+    );
+    assert_eq!(backend.get_calls(), 0);
+
+    // 3. 回落默认端点 https://api.openai.com/v1 时拒绝生成且 0 次调用 get_secret()
+    let mismatch = restarted
+        .resolve_api_key_for_endpoint("default", "https://api.openai.com/v1")
+        .expect_err("endpoint mismatch must be blocked before keychain read");
+    assert_eq!(mismatch.code, AppErrorCode::AuthFailed);
+    assert!(!mismatch.retryable);
+    assert_eq!(
+        mismatch
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("ai_endpoint_binding_mismatch")
+    );
+    assert_eq!(backend.get_calls(), 0);
+
+    // 4. 仅当匹配端点实际生成时才按需触发第 1 次 get_secret()
+    let resolved = restarted
+        .resolve_api_key_for_endpoint("default", "https://CORP-AI.INTERNAL.EXAMPLE:443/v1")
+        .expect("matching endpoint should resolve secret on demand");
+    assert_eq!(resolved.expose_secret(), raw_secret);
+    assert_eq!(backend.get_calls(), 1);
+
+    // 5. 系统钥匙串被外部删除后重启：启动查询仍 0 次读取，首次生成自动清理陈旧元数据并返回清晰未配置错误
+    backend
+        .delete_secret(KEYCHAIN_SERVICE, "default")
+        .expect("simulate external keychain deletion");
+    let restarted_missing = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        app_data.path(),
+    );
+    assert!(restarted_missing.is_configured("default").unwrap());
+    assert_eq!(backend.get_calls(), 1);
+
+    let missing_err = restarted_missing
+        .resolve_api_key_for_endpoint("default", private_endpoint)
+        .expect_err("deleted OS keychain secret must fail cleanly on generation");
+    assert_eq!(missing_err.code, AppErrorCode::AuthFailed);
+    assert_eq!(
+        missing_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("keychain_missing")
+    );
+    assert_eq!(backend.get_calls(), 2);
+    assert!(!restarted_missing.is_configured("default").unwrap());
+
+    let restarted_cleaned = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        app_data.path(),
+    );
+    assert!(!restarted_cleaned.is_configured("default").unwrap());
+    assert_eq!(backend.get_calls(), 2);
 }

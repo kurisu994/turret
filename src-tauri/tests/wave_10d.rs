@@ -1504,6 +1504,9 @@ fn wave_10d3_a11_a12_ai_sse_urls_utf8_fences_and_wire_replay_contract() {
         ];
 
         for (idx, (base_url, _expected_path)) in base_variants.iter().enumerate() {
+            keychain
+                .seed_configured_account_with_endpoint("openai-url", base_url)
+                .expect("bind URL variant endpoint");
             let config = make_ai_config(base_url.clone(), 2_000, "openai-url");
             let identity = make_ai_identity(&format!("req-url-{idx}"), &format!("op-url-{idx}"));
             let res = stream_commit_message(
@@ -1614,6 +1617,9 @@ fn wave_10d3_a11_a12_ai_sse_urls_utf8_fences_and_wire_replay_contract() {
             2_000,
             "openai-url",
         );
+        keychain
+            .seed_configured_account_with_endpoint("openai-url", &config.base_url)
+            .expect("bind UTF-8 mock SSE endpoint");
         let identity = make_ai_identity("req-10d3-utf8-ok", "op-10d3-utf8-ok");
         let collected_frames: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let frames_cb = Arc::clone(&collected_frames);
@@ -1715,6 +1721,9 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
             150,
             "openai-idle",
         );
+        idle_keychain
+            .seed_configured_account_with_endpoint("openai-idle", &idle_config.base_url)
+            .expect("bind idle mock SSE endpoint");
         let idle_identity = make_ai_identity("req-10d3-idle-timeout", "op-10d3-idle-timeout");
         let idle_frames_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let idle_frames_cb = Arc::clone(&idle_frames_arc);
@@ -1783,6 +1792,9 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
             5_000,
             "openai-idle",
         );
+        idle_keychain
+            .seed_configured_account_with_endpoint("openai-idle", &pre_config.base_url)
+            .expect("bind pre-first-frame cancel mock SSE endpoint");
         let pre_identity = make_ai_identity("req-10d3-cancel-pre", "op-10d3-cancel-pre");
         let pre_frames_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let pre_frames_cb = Arc::clone(&pre_frames_arc);
@@ -1847,6 +1859,9 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
             5_000,
             "openai-idle",
         );
+        idle_keychain
+            .seed_configured_account_with_endpoint("openai-idle", &mid_config.base_url)
+            .expect("bind mid-stream cancel mock SSE endpoint");
         let mid_identity = make_ai_identity("req-10d3-cancel-mid", "op-10d3-cancel-mid");
         let mid_frames_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let mid_frames_cb = Arc::clone(&mid_frames_arc);
@@ -1947,11 +1962,15 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         ])
         .expect("start 401/500 MockSseServer");
 
-        let missing_cfg = make_ai_config(
-            format!("http://{}", err_server.addr()),
-            2_000,
-            "acct-missing",
-        );
+        let err_server_url = format!("http://{}", err_server.addr());
+        sec_keychain
+            .seed_configured_account_with_endpoint("acct-401", &err_server_url)
+            .expect("bind acct-401 to 401/500 mock server");
+        sec_keychain
+            .seed_configured_account_with_endpoint("acct-500", &err_server_url)
+            .expect("bind acct-500 to 401/500 mock server");
+
+        let missing_cfg = make_ai_config(err_server_url.clone(), 2_000, "acct-missing");
         let missing_id = make_ai_identity("req-10d3-missing-key", "op-10d3-missing-key");
         let missing_frames_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let missing_frames_cb = Arc::clone(&missing_frames_arc);
@@ -1973,7 +1992,19 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         .await
         .expect_err("missing API key must fail");
         assert_eq!(missing_err.code, AppErrorCode::AuthFailed);
-        assert_eq!(sec_backend.get_calls(), 1);
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str),
+            Some("ai_endpoint_binding_missing")
+        );
+        assert_eq!(
+            sec_backend.get_calls(),
+            0,
+            "unbound/missing account must be rejected before reading OS keychain"
+        );
         assert!(err_server.recorded_requests().is_empty());
         let missing_frames = missing_frames_arc
             .lock()
@@ -1987,11 +2018,7 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         );
 
         // 4b. HTTP 401 -> AuthFailed，错误诊断与 Failed 帧绝不泄露明文 Key
-        let cfg_401 = make_ai_config(
-            format!("http://{}", err_server.addr()),
-            2_000,
-            "acct-401",
-        );
+        let cfg_401 = make_ai_config(err_server_url.clone(), 2_000, "acct-401");
         let id_401 = make_ai_identity("req-10d3-http-401", "op-10d3-http-401");
         let frames_401_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let frames_401_cb = Arc::clone(&frames_401_arc);
@@ -2012,7 +2039,7 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         assert_eq!(err_401.code, AppErrorCode::AuthFailed);
         assert_eq!(
             sec_backend.get_calls(),
-            2,
+            1,
             "acct-401 must be read on-demand exactly once"
         );
 
@@ -2039,11 +2066,7 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         );
 
         // 4c. HTTP 500 -> 失败终态，错误诊断与 Failed 帧绝不泄露非 sk- 前缀明文 Key
-        let cfg_500 = make_ai_config(
-            format!("http://{}", err_server.addr()),
-            2_000,
-            "acct-500",
-        );
+        let cfg_500 = make_ai_config(err_server_url, 2_000, "acct-500");
         let id_500 = make_ai_identity("req-10d3-http-500", "op-10d3-http-500");
         let frames_500_arc: Arc<Mutex<Vec<IpcStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
         let frames_500_cb = Arc::clone(&frames_500_arc);
@@ -2065,7 +2088,7 @@ fn wave_10d3_a11_a12_ai_sse_idle_timeout_cancel_and_keychain_redaction() {
         assert_ne!(err_500.code, AppErrorCode::Cancelled);
         assert_eq!(
             sec_backend.get_calls(),
-            3,
+            2,
             "acct-500 must be read on-demand exactly once"
         );
 
@@ -2667,6 +2690,9 @@ fn wave_10d3_p1_22_real_rust_to_ts_stream_replay_fixture_contract() {
             Duration::from_secs(300),
         );
         let ok_cfg = make_ai_config(format!("http://{}", ok_server.addr()), 2_000, "replay-safe");
+        keychain
+            .seed_configured_account_with_endpoint("replay-safe", &ok_cfg.base_url)
+            .expect("bind P1-22 case 1 endpoint");
         let mut ok_frames = Vec::new();
         let ok_gen = stream_commit_message(
             &ok_cfg,
@@ -2722,6 +2748,9 @@ fn wave_10d3_p1_22_real_rust_to_ts_stream_replay_fixture_contract() {
             5_000,
             "replay-safe",
         );
+        keychain
+            .seed_configured_account_with_endpoint("replay-safe", &cancel_cfg.base_url)
+            .expect("bind P1-22 case 2 endpoint");
         let cancel_handle = AiCancelHandle::new();
         let cancel_in_cb = cancel_handle.clone();
         let mut cancel_frames = Vec::new();
@@ -2788,6 +2817,9 @@ fn wave_10d3_p1_22_real_rust_to_ts_stream_replay_fixture_contract() {
             5_000,
             "replay-leak",
         );
+        keychain
+            .seed_configured_account_with_endpoint("replay-leak", &leak_cfg.base_url)
+            .expect("bind P1-22 case 3 endpoint");
         let mut leak_frames = Vec::new();
         let leak_err = stream_commit_message(
             &leak_cfg,
@@ -2856,6 +2888,12 @@ fn wave_10d3_p1_23_a10_real_repo_context_to_sse_request_messages() {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             Duration::from_secs(300),
         );
+        keychain
+            .seed_configured_account_with_endpoint(
+                "a10-real-context",
+                &format!("http://{}", sse_server.addr()),
+            )
+            .expect("bind P1-23 mock SSE endpoint");
 
         // ==================== 1. Unborn 仓库：EMPTY_TREE 基线、Amend 拒收与零未暂存哨兵泄露 ====================
         let unborn_repo = FixtureRepo::empty_unborn(10_430);
@@ -3275,6 +3313,9 @@ fn wave_10d3_ai_client_hardening_secret_guard_protocol_and_races() {
             5_000,
             "acct-p002",
         );
+        p002_keychain
+            .seed_configured_account_with_endpoint("acct-p002", &p002_cfg.base_url)
+            .expect("bind P0-02 mock SSE endpoint");
         let p002_id = make_ai_identity("req-p002-split-key", "op-p002-split-key");
         let mut p002_frames = Vec::new();
         let p002_err = stream_commit_message(
@@ -3471,6 +3512,9 @@ fn wave_10d3_ai_client_hardening_secret_guard_protocol_and_races() {
             2_000,
             "acct-p116",
         );
+        p116_keychain
+            .seed_configured_account_with_endpoint("acct-p116", &p116_cfg.base_url)
+            .expect("bind P1-16 mock SSE endpoint");
         for case_label in ["truncated-cl", "missing-chunked-zero", "empty-200-body"] {
             let req_id = format!("req-p116-{case_label}");
             let op_id = format!("op-p116-{case_label}");
@@ -3511,6 +3555,9 @@ fn wave_10d3_ai_client_hardening_secret_guard_protocol_and_races() {
             2_000,
             "acct-p116",
         );
+        p116_keychain
+            .seed_configured_account_with_endpoint("acct-p116", &p117_cfg.base_url)
+            .expect("bind P1-17 mock SSE endpoint");
         let p117_id = make_ai_identity("req-p117-data-before-error", "op-p117-data-before-error");
         let mut p117_frames = Vec::new();
         let p117_err = stream_commit_message(
@@ -3575,6 +3622,9 @@ fn wave_10d3_ai_client_hardening_secret_guard_protocol_and_races() {
             2_000,
             "acct-p116",
         );
+        p116_keychain
+            .seed_configured_account_with_endpoint("acct-p116", &det_race_cfg.base_url)
+            .expect("bind P1-19 deterministic mock SSE endpoint");
         let det_race_id = make_ai_identity("req-p119-det", "op-p119-det");
         let det_cancel = AiCancelHandle::new();
         let det_cancel_cb = det_cancel.clone();
@@ -3625,6 +3675,9 @@ fn wave_10d3_ai_client_hardening_secret_guard_protocol_and_races() {
             2_000,
             "acct-p116",
         );
+        p116_keychain
+            .seed_configured_account_with_endpoint("acct-p116", &conc_cfg.base_url)
+            .expect("bind P1-19 concurrent mock SSE endpoint");
         for round in 0..race_rounds {
             let req_id = format!("req-p119-conc-{round}");
             let op_id = format!("op-p119-conc-{round}");
