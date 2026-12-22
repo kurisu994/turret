@@ -668,15 +668,19 @@ describe('10E.2 全量 6 种竞态取消场景 × 3 个时机（首帧前 / 流�
         expect(store.applyStreamFrame(frame)).toBe(false);
       }
 
-      // 校验第一请求的唯一终态记录（绝不发生二次终态跳变）
+      // 校验第一请求的唯一终态记录（绝不发生二次终态跳变）：
+      // 10I P0-09：末帧竞争中，若后端 completed 帧在取消确认前先经开放 Channel 到达，真实终态落定为 completed（同时本地保持 discardPreview/保稿且禁止采纳）
+      const expectedTerminal = timing === 'final_frame_race' ? 'completed' : 'cancelled';
+      const expectedReason =
+        timing === 'final_frame_race' ? null : EXPECTED_CANCEL_REASON[scenario];
       const firstOutcome = await firstHandle.done;
-      expect(firstOutcome.terminal).toBe('cancelled');
-      expect(firstOutcome.reason).toBe(EXPECTED_CANCEL_REASON[scenario]);
+      expect(firstOutcome.terminal).toBe(expectedTerminal);
+      expect(firstOutcome.reason).toBe(expectedReason);
 
       const terminalRecord = store.getRequestTerminal(firstRequest.requestId);
       expect(terminalRecord).not.toBeNull();
-      expect(terminalRecord?.terminal).toBe('cancelled');
-      expect(terminalRecord?.reason).toBe(EXPECTED_CANCEL_REASON[scenario]);
+      expect(terminalRecord?.terminal).toBe(expectedTerminal);
+      expect(terminalRecord?.reason).toBe(expectedReason);
       expect(terminalRecord?.terminalTransitionCount).toBe(1);
 
       // 按场景分别校验草稿归属与新请求生命期
@@ -738,7 +742,7 @@ describe('10E.2 全量 6 种竞态取消场景 × 3 个时机（首帧前 / 流�
     },
   );
 
-  it('首帧前极早期同步取消（createIpcChannel 尚未解析）：仍立即调用 aiCancelGeneration、不启动孤儿请求且零 Channel 泄漏', async () => {
+  it('首帧前极早期同步取消（createIpcChannel 尚未解析，uninvoked）：本地直接收口、零后端无效取消、不启动孤儿请求且零 Channel 泄漏', async () => {
     const mock = createMockAiTransport();
     const store = createDraftStore({
       repoId: 'repo-early',
@@ -754,25 +758,28 @@ describe('10E.2 全量 6 种竞态取消场景 × 3 个时机（首帧前 / 流�
     expect(handle.started).toBe(true);
     const reqId = handle.request?.requestId ?? '';
     expect(reqId.length).toBeGreaterThan(0);
+    expect(store.getRequestDispatchState(reqId)).toBe('uninvoked');
 
-    // 同步立即取消（早于 createIpcChannel 的第一个微任务）
+    // 同步立即取消（早于 createIpcChannel 的第一个微任务）：10I P0-09 uninvoked 直接本地收口，不发无谓后端取消
     store.cancelAiStream('user_cancel');
 
-    expect(mock.cancelGeneration).toHaveBeenCalledTimes(1);
-    expect(mock.cancelGeneration).toHaveBeenCalledWith(reqId);
+    expect(mock.cancelGeneration).not.toHaveBeenCalled();
 
     await flushMicrotasks();
 
     // createIpcChannel 解析后发现已取消，绝不发起多余的 generateCommitMessage 且立即销毁 Channel
     expect(mock.generateCommitMessage).not.toHaveBeenCalled();
+    expect(mock.cancelGeneration).not.toHaveBeenCalled();
     expect(store.getRequestTerminal(reqId)?.terminal).toBe('cancelled');
+    expect(store.getCancelLifecycle(reqId)?.cancelledBeforeInvoke).toBe(true);
+    expect(store.getCancelLifecycle(reqId)?.backendConfirmed).toBe(false);
     expect(store.subject).toBe('keep early draft');
     expect(getActiveIpcChannelCount()).toBe(0);
   });
 });
 
 describe('10E.2 幂等取消、取消失败容错、唯一终态与错上下文帧拦截（a12）', () => {
-  it('同一 requestId 重复取消严格幂等（仅调一次 aiCancelGeneration），且取消命令异步拒绝或同步抛出均不泄漏状态', async () => {
+  it('同一 requestId 重复取消严格幂等（仅调一次 aiCancelGeneration），取消失败保留开放 Channel 等待真实终态后零泄漏收口', async () => {
     // 1. 取消命令异步拒绝
     const asyncFailMock = createMockAiTransport({
       onCancel: () => Promise.reject(new Error('backend request already evicted')),
@@ -787,6 +794,7 @@ describe('10E.2 幂等取消、取消失败容错、唯一终态与错上下文�
     const h1 = store1.startAiGeneration({ repoId: 'repo-idem', indexVersion: 2 });
     await flushMicrotasks();
     const reqId1 = h1.request?.requestId ?? '';
+    const call1 = asyncFailMock.getLastCall();
 
     await store1.stopAiGeneration('user_cancel');
     await store1.stopAiGeneration('user_cancel');
@@ -796,6 +804,18 @@ describe('10E.2 幂等取消、取消失败容错、唯一终态与错上下文�
     expect(asyncFailMock.cancelGeneration).toHaveBeenCalledTimes(1);
     expect(asyncFailMock.cancelGeneration).toHaveBeenCalledWith(reqId1);
     expect(store1.streamError).toBeNull();
+    expect(store1.getCancelLifecycle(reqId1)?.phase).toBe('cancel_failed');
+    expect(store1.isPreviewDiscarded(reqId1)).toBe(true);
+    // 10I P0-09：in_flight 取消失败且尚未收到后端终态帧时，Channel 保持开放以承接真实终态
+    expect(getActiveIpcChannelCount()).toBe(1);
+
+    call1.emit({
+      kind: 'cancelled',
+      requestId: reqId1,
+      operationId: call1.request.operationId,
+      seq: 1,
+    });
+    expect(store1.getRequestTerminal(reqId1)?.terminal).toBe('cancelled');
     expect(getActiveIpcChannelCount()).toBe(0);
 
     // 2. 取消命令同步抛出异常
@@ -814,13 +834,27 @@ describe('10E.2 幂等取消、取消失败容错、唯一终态与错上下文�
     const h2 = store2.startAiGeneration({ repoId: 'repo-idem-2', indexVersion: 2 });
     await flushMicrotasks();
     const reqId2 = h2.request?.requestId ?? '';
+    const call2 = syncThrowMock.getLastCall();
 
     expect(() => store2.setSubject('user manual edit despite cancel throw')).not.toThrow();
     expect(syncThrowMock.cancelGeneration).toHaveBeenCalledTimes(1);
     expect(syncThrowMock.cancelGeneration).toHaveBeenCalledWith(reqId2);
     expect(store2.subject).toBe('user manual edit despite cancel throw');
     expect(store2.streamPhase).toBe('cancelled');
+    // 10I P0-09：取消异常时绝不伪造后端终态也不提前关闭 Channel，待真实终态到达后安全收口释放
+    expect(store2.getRequestTerminal(reqId2)).toBeNull();
+    expect(store2.getCancelLifecycle(reqId2)?.phase).toBe('cancel_failed');
+    expect(store2.isPreviewDiscarded(reqId2)).toBe(true);
+    expect(getActiveIpcChannelCount()).toBe(1);
+
+    call2.emit({
+      kind: 'cancelled',
+      requestId: reqId2,
+      operationId: call2.request.operationId,
+      seq: 1,
+    });
     expect(store2.getRequestTerminal(reqId2)?.terminal).toBe('cancelled');
+    expect(store2.subject).toBe('user manual edit despite cancel throw');
     expect(getActiveIpcChannelCount()).toBe(0);
   });
 
@@ -1304,12 +1338,13 @@ describe('10E.2 生成期间不阻塞暂存操作与 indexVersion 竞态取消�
     currentSnap = stagedSnap;
     controller.syncSnapshot(currentSnap);
 
-    // 旧请求立即按场景 5 取消并释放 Channel，原草稿保持不变
+    // 旧请求立即按场景 5 取消并待底层确认后释放 Channel，原草稿保持不变
     expect(mock.cancelGeneration).toHaveBeenCalledTimes(1);
     expect(mock.cancelGeneration).toHaveBeenCalledWith(call1.request.requestId);
     expect(draftStore.streamPhase).toBe('cancelled');
     expect(draftStore.previewInvalidReason).toBe('index_changed');
     expect(draftStore.subject).toBe('wip: keep while staging');
+    await flushMicrotasks();
     expect(getActiveIpcChannelCount()).toBe(0);
 
     // 旧 indexVersion=3 的迟到完成帧被丢弃
@@ -1734,7 +1769,7 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
     });
   });
 
-  it('P0-05：同步 Channel transport 下首帧前同轮取消彻底杜绝 cancel -> generate 乱序发送，且取消失败可观测、脱敏并允许重试', async () => {
+  it('P0-05：同步 Channel transport 下首帧前同轮取消彻底杜绝 cancel -> generate 乱序发送，且 in_flight 取消失败可观测、脱敏并允许重试', async () => {
     const callOrder: string[] = [];
     let cancelAttempts = 0;
 
@@ -1768,8 +1803,9 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
 
     const syncTransport: AiGenerationTransport = {
       createChannel: (onMessage) => createSyncChannel(onMessage),
-      generateCommitMessage: async () => {
+      generateCommitMessage: () => {
         callOrder.push('generate');
+        return new Promise<void>(() => {});
       },
       cancelGeneration: async () => {
         callOrder.push('cancel');
@@ -1797,6 +1833,28 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
       },
     });
 
+    // 1. 同一同步轮（uninvoked）立即停止：绝不得在后续微任务发出 generate，也不发送无谓后端取消
+    const handleUninvoked = store.startAiGeneration({
+      repoId: 'repo-p005',
+      indexVersion: 3,
+    });
+    expect(handleUninvoked.started).toBe(true);
+    const uninvokedReqId = handleUninvoked.request?.requestId ?? '';
+    expect(uninvokedReqId.length).toBeGreaterThan(0);
+    expect(store.getRequestDispatchState(uninvokedReqId)).toBe('uninvoked');
+
+    const uninvokedStopRes = await store.stopAiGeneration('user_cancel');
+    await flushMicrotasks();
+
+    expect(callOrder).toEqual([]);
+    expect(uninvokedStopRes.ok).toBe(true);
+    expect(uninvokedStopRes.cancelledBeforeInvoke).toBe(true);
+    expect(uninvokedStopRes.dispatchState).toBe('uninvoked');
+    expect(store.streamPhase).toBe('cancelled');
+    expect(store.getRequestTerminal(uninvokedReqId)?.terminal).toBe('cancelled');
+    expect(store.pendingBackendCancelCount).toBe(0);
+
+    // 2. 进入 in_flight 后停止：验证取消失败可观测、脱敏并允许显式重试（绝不永久缓存失败 Promise）
     const handle = store.startAiGeneration({
       repoId: 'repo-p005',
       indexVersion: 3,
@@ -1805,14 +1863,16 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
     const reqId = handle.request?.requestId ?? '';
     expect(reqId.length).toBeGreaterThan(0);
 
-    // 同一同步轮立即停止：绝不得在后续微任务继续发出 generate
-    const stopPromise = store.stopAiGeneration('user_cancel');
-    await stopPromise;
+    await flushMicrotasks();
+    expect(store.getRequestDispatchState(reqId)).toBe('in_flight');
+    expect(callOrder).toEqual(['generate']);
+
+    const stopRes = await store.stopAiGeneration('user_cancel');
     await flushMicrotasks();
 
-    expect(callOrder).toEqual(['cancel']);
+    expect(stopRes.ok).toBe(false);
+    expect(callOrder).toEqual(['generate', 'cancel']);
     expect(store.streamPhase).toBe('cancelled');
-    expect(store.getRequestTerminal(reqId)?.terminal).toBe('cancelled');
     expect(store.pendingBackendCancelCount).toBe(0);
 
     // 首次取消失败可观测且已脱敏，绝不静默吞错
@@ -1837,6 +1897,7 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
     expect(cancelAttempts).toBe(2);
     expect(store.lastCancelError).toBeNull();
     expect(store.getCancelStatus(reqId)?.status).toBe('succeeded');
+    expect(store.getRequestTerminal(reqId)?.terminal).toBe('cancelled');
     expect(store.pendingBackendCancelCount).toBe(0);
 
     // 成功后再次重试保持幂等，不再重发
@@ -1934,6 +1995,7 @@ describe('10E.2 R1 缺陷修复回归套件（P0-04 / P0-05 / P0-06 / P0-07 / P1
     store.setBody('handwritten body wins');
     expect(store.subject).toBe(origSubject);
     expect(store.body).toBe('handwritten body wins');
+    await flushMicrotasks();
     expect(getActiveIpcChannelCount()).toBe(0);
   });
 

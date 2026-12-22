@@ -42,8 +42,8 @@ use turret_lib::repo_manager::RepoManager;
 use turret_lib::{
     active_ai_generation_count, active_operation_count, cancel_ai_generation_with_status,
     clear_ai_runtime_config, commands, dispatch_ipc_smoke, get_configured_ai_runtime_config,
-    is_ai_runtime_configured, set_ai_runtime_config, shared_ai_session_registry, AiCancelStatus,
-    AiRuntimeConfig,
+    get_confirmed_ai_config_version, is_ai_runtime_configured, set_ai_runtime_config,
+    shared_ai_session_registry, AiCancelStatus, AiRuntimeConfig,
 };
 
 /// 构造单线程 Tokio 运行时（Cargo.toml 锁定未启用 tokio macros 特性）
@@ -167,17 +167,47 @@ impl KeychainBackend for MemoryKeychainBackend {
     }
 }
 
-/// 构造最小结构合法 PNG 字节（含完整 8 字节签名、IHDR 宽高与 IEND 尾块）
+/// 计算 PNG chunk 的 IEEE CRC32 校验和
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// 构造最小结构合法 PNG 字节（含完整 8 字节签名、IHDR 宽高、有效非空 IDAT 与 IEND 尾块）
 fn make_valid_png_header(width: u32, height: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(45);
+    if width <= 64 && height <= 64 {
+        return support::fixtures::make_minimal_png(width, height, [0x20, 0x60, 0xd0, 0xff]);
+    }
+    let mut bytes = Vec::with_capacity(68);
     bytes.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-    bytes.extend_from_slice(&13u32.to_be_bytes());
-    bytes.extend_from_slice(b"IHDR");
-    bytes.extend_from_slice(&width.to_be_bytes());
-    bytes.extend_from_slice(&height.to_be_bytes());
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
     // bit_depth=8, color_type=6 (RGBA), compression=0, filter=0, interlace=0
-    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
-    bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(&ihdr);
+    bytes.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+
+    // 大尺寸样本写入非空合法 zlib 载荷 IDAT（避免为 20000x20000 解码炸弹分配巨额像素内存，同时满足非空 IDAT 要求）
+    let minimal_zlib: [u8; 11] = [
+        0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let mut idat = Vec::with_capacity(4 + minimal_zlib.len());
+    idat.extend_from_slice(b"IDAT");
+    idat.extend_from_slice(&minimal_zlib);
+    bytes.extend_from_slice(&(minimal_zlib.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&idat);
+    bytes.extend_from_slice(&png_crc32(&idat).to_be_bytes());
+
     bytes.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     bytes
 }
@@ -2037,7 +2067,9 @@ fn wave_10e_ipc_wiring_repo_get_diff_and_ai_stream_cancel() {
         );
 
         // 幂等重复取消与空 request_id 拒绝
-        commands::ai_cancel_generation(cancel_req_id).expect("repeated cancel must be idempotent");
+        let repeated_cancel = commands::ai_cancel_generation(cancel_req_id)
+            .expect_err("repeated cancel on non-active request must return StaleState (10E P0-06)");
+        assert_eq!(repeated_cancel.code, AppErrorCode::StaleState);
         let empty_cancel = commands::ai_cancel_generation("   ".to_string())
             .expect_err("blank request_id cancel must fail");
         assert_eq!(empty_cancel.code, AppErrorCode::InvalidInput);
@@ -2135,10 +2167,16 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         let server_a = MockSseServer::start_sequence(vec![script_a]).expect("start server A");
         let server_b = MockSseServer::start_sequence(vec![script_b]).expect("start server B");
 
-        // 2. 通过 action_dispatch("ai.config.sync:<json>") 配置端点 A 但凭据未就绪 -> AuthFailed 且零 HTTP 请求
+        // 2. 通过 action_dispatch("ai.config.sync:<json>") 配置端点 A（携带单调递增 configVersion）但凭据未就绪 -> AuthFailed 且零 HTTP 请求
+        let base_config_version = get_confirmed_ai_config_version();
+        let ver_a_no_key = base_config_version + 1;
+        let ver_a_ready = base_config_version + 2;
+        let ver_b_ready = base_config_version + 3;
+
         let sync_a_no_key = format!(
             "ai.config.sync:{}",
             json!({
+                "configVersion": ver_a_no_key,
                 "baseUrl": server_a.url("/v1"),
                 "model": "local-model-a",
                 "keychainAccount": "acct-a",
@@ -2151,6 +2189,7 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
             .await
             .expect("ai.config.sync should validate and store config");
         assert!(is_ai_runtime_configured());
+        assert_eq!(get_confirmed_ai_config_version(), ver_a_no_key);
 
         let no_cred_err = commands::ai_generate_commit_message_production_with_keychain(
             AiGenerateCommitRequest {
@@ -2181,11 +2220,12 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
 
         // 3. 写入账号 A 凭据并同步为就绪态 -> 流量真实路由至端点 A
         keychain
-            .set_api_key("acct-a", SecretString::new("sk-local-endpoint-a-secret"))
+            .set_api_key("default", SecretString::new("sk-local-endpoint-a-secret"))
             .expect("set key for acct-a");
         let sync_a_ready = format!(
             "ai.config.sync:{}",
             json!({
+                "configVersion": ver_a_ready,
                 "baseUrl": server_a.url("/v1"),
                 "model": "local-model-a",
                 "keychainAccount": "acct-a",
@@ -2197,6 +2237,7 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         commands::action_dispatch(sync_a_ready, None)
             .await
             .expect("sync endpoint A ready");
+        assert_eq!(get_confirmed_ai_config_version(), ver_a_ready);
 
         let res_a = commands::ai_generate_commit_message_production_with_keychain(
             AiGenerateCommitRequest {
@@ -2227,11 +2268,12 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
 
         // 4. 切换至端点 B（不同账号、不同模型、开启 recent titles）-> 流量路由至端点 B 且端点 A 不再收请求
         keychain
-            .set_api_key("acct-b", SecretString::new("sk-local-endpoint-b-secret"))
+            .set_api_key("default", SecretString::new("sk-local-endpoint-b-secret"))
             .expect("set key for acct-b");
         let sync_b_ready = format!(
             "ai.config.sync:{}",
             json!({
+                "configVersion": ver_b_ready,
                 "baseUrl": server_b.url("/v1"),
                 "model": "local-model-b",
                 "keychainAccount": "acct-b",
@@ -2244,6 +2286,7 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         commands::action_dispatch(sync_b_ready, None)
             .await
             .expect("sync endpoint B ready");
+        assert_eq!(get_confirmed_ai_config_version(), ver_b_ready);
 
         let res_b = commands::ai_generate_commit_message_production_with_keychain(
             AiGenerateCommitRequest {
@@ -2272,11 +2315,12 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
             "request to endpoint B must carry switched model"
         );
 
-        // 5. 通过 ai.config.clear 清除配置后再次拒绝生成
+        // 5. 通过 ai.config.clear 清除配置后再次拒绝生成，同时保留单调水位 confirmedConfigVersion
         commands::action_dispatch("ai.config.clear".to_string(), None)
             .await
             .expect("ai.config.clear must succeed");
         assert!(!is_ai_runtime_configured());
+        assert_eq!(get_confirmed_ai_config_version(), ver_b_ready);
         let after_clear_err = commands::ai_generate_commit_message_production_with_keychain(
             AiGenerateCommitRequest {
                 repo_id: snap.repo_id.clone(),
@@ -2296,6 +2340,209 @@ fn wave_10e_r1_p0_04_ai_config_no_default_fallback_and_endpoint_switching() {
         assert_eq!(server_b.recorded_requests().len(), 1);
 
         assert!(guard.close_async().await);
+    });
+}
+
+/// 从 `action_dispatch("ai.secret.status", None)` 的 `Ok(Some(..))` 或 `Err(AppError)` 双分支统一提取 `confirmedConfigVersion`
+fn extract_secret_status_confirmed_version(
+    res: Result<Option<serde_json::Value>, AppError>,
+) -> u64 {
+    match res {
+        Ok(Some(val)) => {
+            let from_details = val
+                .get("details")
+                .and_then(|d| d.get("confirmedConfigVersion"))
+                .and_then(|v| v.as_u64());
+            let from_top = val
+                .get("confirmedConfigVersion")
+                .and_then(|v| v.as_u64());
+            assert_eq!(
+                from_details, from_top,
+                "ai.secret.status Ok payload must expose consistent details.confirmedConfigVersion: {val}"
+            );
+            from_details.expect("ai.secret.status Ok payload must include details.confirmedConfigVersion")
+        }
+        Ok(None) => {
+            panic!("ai.secret.status Ok branch must return payload containing confirmedConfigVersion")
+        }
+        Err(err) => err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("confirmedConfigVersion"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                panic!(
+                    "ai.secret.status Err branch must include details.confirmedConfigVersion: {err:?}"
+                )
+            }),
+    }
+}
+
+#[test]
+fn wave_10e_r2_p0_07_config_version_monotonic_clear_watermark_and_secret_status() {
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let _cfg_lock = ai_config_test_lock().lock().await;
+        clear_ai_runtime_config();
+        let _reset_guard = AiRuntimeConfigResetGuard;
+
+        // 基于当前单调水位递增（确保同进程内无论测试执行顺序如何均严格递增）
+        let base_ver = get_confirmed_ai_config_version();
+        let v1 = base_ver + 1;
+        let v2 = base_ver + 2;
+        let v3 = base_ver + 3;
+
+        // 1. 首次版本化同步 v1 成功并推进确认水位
+        let sync_v1 = format!(
+            "ai.config.sync:{}",
+            json!({
+                "configVersion": v1,
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-v1"
+            })
+        );
+        commands::action_dispatch(sync_v1.clone(), None)
+            .await
+            .expect("versioned sync v1 must succeed");
+        assert!(is_ai_runtime_configured());
+        assert_eq!(get_confirmed_ai_config_version(), v1);
+        assert_eq!(
+            get_configured_ai_runtime_config()
+                .expect("active v1 config")
+                .client_config
+                .model,
+            "p0-07-model-v1"
+        );
+
+        // 核对 ai.secret.status 返回当前 confirmedConfigVersion == v1
+        let status_v1 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
+        assert_eq!(extract_secret_status_confirmed_version(status_v1), v1);
+
+        // 2. 版本化同步后，缺省 configVersion / null configVersion / 重复旧版本均必须被 StaleState 拒收
+        let missing_ver_payload = format!(
+            "ai.config.sync:{}",
+            json!({
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-missing-ver"
+            })
+        );
+        let missing_err = commands::action_dispatch(missing_ver_payload.clone(), None)
+            .await
+            .expect_err("omitted configVersion after versioned sync must be rejected");
+        assert_eq!(missing_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("stale_config_version")
+        );
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("confirmedConfigVersion"))
+                .and_then(|v| v.as_u64()),
+            Some(v1)
+        );
+
+        let null_ver_payload = format!(
+            "ai.config.sync:{}",
+            json!({
+                "configVersion": serde_json::Value::Null,
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-null-ver"
+            })
+        );
+        let null_err = commands::action_dispatch(null_ver_payload.clone(), None)
+            .await
+            .expect_err("null configVersion after versioned sync must be rejected");
+        assert_eq!(null_err.code, AppErrorCode::StaleState);
+
+        let replay_v1_err = commands::action_dispatch(sync_v1.clone(), None)
+            .await
+            .expect_err("replaying same configVersion v1 must be rejected");
+        assert_eq!(replay_v1_err.code, AppErrorCode::StaleState);
+
+        // 活跃配置仍完整保持 v1，未被非法同步覆盖
+        assert_eq!(
+            get_configured_ai_runtime_config()
+                .expect("active v1 preserved")
+                .client_config
+                .model,
+            "p0-07-model-v1"
+        );
+
+        // 3. 推进到 v2 并核对 ai.secret.status 返回 confirmedConfigVersion == v2
+        let sync_v2 = format!(
+            "ai.config.sync:{}",
+            json!({
+                "configVersion": v2,
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-v2"
+            })
+        );
+        commands::action_dispatch(sync_v2.clone(), None)
+            .await
+            .expect("versioned sync v2 must succeed");
+        assert_eq!(get_confirmed_ai_config_version(), v2);
+        let status_v2 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
+        assert_eq!(extract_secret_status_confirmed_version(status_v2), v2);
+
+        // 4. ai.config.clear 清除配置但必须保留单调水位 v2，严禁旧版本号或无版本号复活配置
+        commands::action_dispatch("ai.config.clear".to_string(), None)
+            .await
+            .expect("ai.config.clear must succeed");
+        assert!(!is_ai_runtime_configured());
+        assert!(get_configured_ai_runtime_config().is_none());
+        assert_eq!(
+            get_confirmed_ai_config_version(),
+            v2,
+            "ai.config.clear must preserve monotonic confirmedConfigVersion watermark"
+        );
+
+        let status_after_clear =
+            commands::action_dispatch("ai.secret.status".to_string(), None).await;
+        assert_eq!(
+            extract_secret_status_confirmed_version(status_after_clear),
+            v2
+        );
+
+        for stale_payload in [&sync_v1, &sync_v2, &missing_ver_payload, &null_ver_payload] {
+            let err = commands::action_dispatch((*stale_payload).clone(), None)
+                .await
+                .expect_err("stale or unversioned payload must NOT resurrect config after clear");
+            assert_eq!(err.code, AppErrorCode::StaleState);
+            assert!(
+                !is_ai_runtime_configured(),
+                "rejected stale payload must keep runtime config cleared"
+            );
+        }
+
+        // 5. 仅严格大于水位的新版本 v3 才允许重新生效，且 ai.secret.status 同步反映 v3
+        let sync_v3 = format!(
+            "ai.config.sync:{}",
+            json!({
+                "configVersion": v3,
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "p0-07-model-v3"
+            })
+        );
+        commands::action_dispatch(sync_v3, None)
+            .await
+            .expect("newer configVersion v3 must succeed after clear");
+        assert!(is_ai_runtime_configured());
+        assert_eq!(get_confirmed_ai_config_version(), v3);
+        assert_eq!(
+            get_configured_ai_runtime_config()
+                .expect("active v3 config")
+                .client_config
+                .model,
+            "p0-07-model-v3"
+        );
+        let status_v3 = commands::action_dispatch("ai.secret.status".to_string(), None).await;
+        assert_eq!(extract_secret_status_confirmed_version(status_v3), v3);
     });
 }
 

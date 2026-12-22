@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::support::fixtures::{make_valid_ico, FixtureHookKind, FixtureRepo};
+use crate::support::fixtures::{make_minimal_png, make_valid_ico, FixtureHookKind, FixtureRepo};
 use crate::support::sse::{DisconnectReason, MockSseServer, SseScript};
 
 use turret_lib::ai::client::{
@@ -30,15 +30,16 @@ use turret_lib::ai::keychain::{
 use turret_lib::env_fix::{CancellationToken, EnvFixState, EnvPathStatus, ProcessRunner};
 use turret_lib::git::cli_writer::{
     commit, create_branch_at_head, execute_operation_exit, stage_paths, unstage_paths,
-    CreateBranchAtHeadRequest, OperationExitRequest,
+    CreateBranchAtHeadRequest, HookOutputSink, OperationExitRequest,
 };
 use turret_lib::git::reader::{
     compute_index_fingerprint, invalidate_image_previews_for_version, is_partially_staged,
-    read_file_diff, release_image_preview_handle, release_image_previews_for_repo,
-    resolve_image_preview_handle, resolve_image_preview_handle_strict,
+    read_file_diff, read_raw_diff_for_fixed_snapshot, release_image_preview_handle,
+    release_image_previews_for_repo, resolve_image_preview_handle,
+    resolve_image_preview_handle_strict, RawDiffBasis,
 };
 use turret_lib::git::state::{
-    probe_repo_state, validate_state_action, OperationExitAction, StateAction,
+    probe_repo_state, resolve_git_paths, validate_state_action, OperationExitAction, StateAction,
 };
 use turret_lib::ipc::{
     sanitize_diagnostic, AiCommitMode, AiGenerateCommitRequest, AppErrorCode, CommitRequest,
@@ -1858,7 +1859,7 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
             .contains("UNTRACKED_PRIVATE_MARKER"));
     });
 
-    // 3. KeychainManager 凭据零启动回读与 Debug/Display/诊断脱敏
+    // 3. KeychainManager 凭据零启动回读、按需探测/重启恢复与 Debug/Display/诊断脱敏（含 10I R2 P0-08）
     let backend = Arc::new(CountingMemoryKeychain::new());
     let keychain = KeychainManager::with_backend(
         Arc::clone(&backend) as Arc<dyn KeychainBackend>,
@@ -1872,8 +1873,8 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
     assert!(!keychain.is_configured("default").expect("is_configured"));
     assert_eq!(
         backend.get_calls(),
-        0,
-        "is_configured must never read OS keychain"
+        1,
+        "cold cache is_configured must probe KeychainBackend once to distinguish NotFound vs persisted key"
     );
 
     let raw_secret = "sk-turret-super-secret-value-998877";
@@ -1887,9 +1888,28 @@ fn a10_ai_context_staged_only_empty_reject_budget_truncation_and_keychain_zero_r
     assert!(keychain.is_configured("default").expect("configured true"));
     assert_eq!(
         backend.get_calls(),
-        0,
-        "set_api_key + is_configured must never trigger get_secret"
+        1,
+        "set_api_key + cached is_configured must not trigger additional get_secret calls"
     );
+
+    // 模拟应用重启新建 KeychainManager：构造零回读，首次 is_configured 探测底层恢复已保存凭据，再次查询命中缓存
+    let restarted_keychain = KeychainManager::with_backend(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+    );
+    assert_eq!(
+        backend.get_calls(),
+        1,
+        "restarted KeychainManager construction must remain zero-read"
+    );
+    assert!(restarted_keychain
+        .is_configured("default")
+        .expect("restarted is_configured should recover persisted secret"));
+    assert_eq!(backend.get_calls(), 2);
+    assert!(restarted_keychain
+        .is_configured("default")
+        .expect("second is_configured should hit memory cache"));
+    assert_eq!(backend.get_calls(), 2);
 
     let diag = sanitize_keychain_diagnostic(
         &format!("Authorization: Bearer {raw_secret} TURRET_API_KEY=\"{raw_secret}\""),
@@ -2797,6 +2817,32 @@ fn a15_six_image_formats_dual_basis_svg_security_and_handle_invalidation() {
     repo.try_write_repo_file("assets/malicious.svg", unsafe_svg.as_bytes())
         .expect("write malicious.svg");
 
+    // 10F P0-10：显式写入仅含 8 字节 PNG 签名 + 25 字节 IHDR（缺失 IDAT/IEND）的 33 字节截断 PNG 样本
+    let full_png_for_trunc = make_minimal_png(4, 3, [0x25, 0x63, 0xeb, 0xff]);
+    let truncated_png_33 = &full_png_for_trunc[..33];
+    assert_eq!(truncated_png_33.len(), 33);
+    repo.try_write_repo_file("assets/truncated_33.png", truncated_png_33)
+        .expect("write 33-byte truncated PNG");
+
+    // 10I R2 P0-13：显式写入仅含合法 IHDR + IEND、缺失 IDAT 的 45 字节空壳 PNG 样本（必须被完整结构校验拒收）
+    let mut empty_shell_no_idat = Vec::with_capacity(45);
+    empty_shell_no_idat.extend_from_slice(&full_png_for_trunc[..33]);
+    empty_shell_no_idat.extend_from_slice(&full_png_for_trunc[full_png_for_trunc.len() - 12..]);
+    assert_eq!(empty_shell_no_idat.len(), 45);
+    repo.try_write_repo_file("assets/empty_shell_no_idat.png", &empty_shell_no_idat)
+        .expect("write 45-byte empty-shell PNG missing IDAT");
+
+    // 10I R2 P0-13：同时构造仅含 IHDR + 0 字节空 IDAT 块 + IEND 的 57 字节空壳 PNG 样本（必须同样拒收）
+    let mut empty_idat_zero = Vec::with_capacity(57);
+    empty_idat_zero.extend_from_slice(&full_png_for_trunc[..33]);
+    // 0 字节 IDAT chunk：len=0, type="IDAT", IEEE CRC32("IDAT") = 0x35AF061E
+    empty_idat_zero
+        .extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T', 0x35, 0xAF, 0x06, 0x1E]);
+    empty_idat_zero.extend_from_slice(&full_png_for_trunc[full_png_for_trunc.len() - 12..]);
+    assert_eq!(empty_idat_zero.len(), 57);
+    repo.try_write_repo_file("assets/empty_idat_zero.png", &empty_idat_zero)
+        .expect("write 57-byte zero-length IDAT PNG");
+
     let rt = build_current_thread_rt();
     rt.block_on(async {
         let manager = RepoManager::new(EnvFixState::new());
@@ -3015,6 +3061,87 @@ fn a15_six_image_formats_dual_basis_svg_security_and_handle_invalidation() {
             .as_deref()
             .unwrap_or("")
             .contains("security policy"));
+
+        // 10F P0-10：33 字节截断 PNG（仅签名 + IHDR，无 IDAT/IEND）必须被完整结构校验拒绝，绝不签发预览句柄
+        let truncated_png_diff = read_file_diff(
+            &handle,
+            make_diff_req(
+                &snap.repo_id,
+                "assets/truncated_33.png",
+                DiffBasis::Unstaged,
+                false,
+                snap.state_version,
+                snap.index_version,
+                "req-a15-truncated-png-33",
+            ),
+        )
+        .await
+        .expect("truncated 33-byte png returns controlled corrupted diagnostic diff");
+        assert_eq!(truncated_png_diff.kind, DiffKind::Image);
+        let trunc_side = truncated_png_diff
+            .image_diff
+            .as_ref()
+            .and_then(|m| m.new_side.as_ref())
+            .expect("truncated png new_side metadata");
+        assert!(
+            trunc_side.preview_handle.is_none(),
+            "33-byte truncated PNG must never be issued a preview handle"
+        );
+        assert_eq!(trunc_side.width, 0);
+        assert_eq!(trunc_side.height, 0);
+        assert_eq!(trunc_side.byte_size, 33);
+        assert!(
+            truncated_png_diff
+                .content_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Corrupted 'png'"),
+            "truncated 33-byte PNG must report corrupted PNG diagnostic, got: {:?}",
+            truncated_png_diff.content_text
+        );
+
+        // 10I R2 P0-13：缺失 IDAT（仅 IHDR+IEND）与 0 字节空 IDAT 的空壳 PNG 均必须被完整结构校验拒收且不签发预览句柄
+        for (shell_path, expected_len, req_id) in [
+            ("assets/empty_shell_no_idat.png", 45u64, "req-a15-no-idat-png"),
+            ("assets/empty_idat_zero.png", 57u64, "req-a15-zero-idat-png"),
+        ] {
+            let shell_diff = read_file_diff(
+                &handle,
+                make_diff_req(
+                    &snap.repo_id,
+                    shell_path,
+                    DiffBasis::Unstaged,
+                    false,
+                    snap.state_version,
+                    snap.index_version,
+                    req_id,
+                ),
+            )
+            .await
+            .expect("empty-shell PNG without valid IDAT returns controlled corrupted diagnostic");
+            assert_eq!(shell_diff.kind, DiffKind::Image, "case {shell_path}");
+            let shell_side = shell_diff
+                .image_diff
+                .as_ref()
+                .and_then(|m| m.new_side.as_ref())
+                .expect("empty-shell png new_side metadata");
+            assert!(
+                shell_side.preview_handle.is_none(),
+                "empty-shell PNG '{shell_path}' without non-empty IDAT must never receive preview handle"
+            );
+            assert_eq!(shell_side.width, 0, "case {shell_path}");
+            assert_eq!(shell_side.height, 0, "case {shell_path}");
+            assert_eq!(shell_side.byte_size, expected_len, "case {shell_path}");
+            assert!(
+                shell_diff
+                    .content_text
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Corrupted 'png'"),
+                "empty-shell PNG '{shell_path}' must report corrupted PNG diagnostic, got: {:?}",
+                shell_diff.content_text
+            );
+        }
 
         // 升版失效 + turret-preview 返回 404 + 显式释放验证
         let invalidated_count = invalidate_image_previews_for_version(
@@ -3849,4 +3976,1239 @@ fn q0_q10_pure_tool_audit_invariants() {
         registered_cmds, contract_cmds,
         "REGISTERED_IPC_COMMANDS must match frozen 13 IPC commands in ipc-commands.json"
     );
+}
+
+// ============================================================================
+// 10I 回归 1（10C P0-01 & R2 P1-03）：配置型 hook.<name>.event=post-index-change 零触发、双标记分离与同 Git 二进制非隔离正对照
+// ============================================================================
+#[test]
+fn regression_10i_config_hook_post_index_change_zero_trigger_during_ai_context() {
+    let repo = FixtureRepo::normal_repo(2026_1901);
+    repo.try_write_repo_file(
+        "src/ai_context_isolated.rs",
+        b"pub fn isolated_context_probe() -> usize { 42 }\n",
+    )
+    .expect("write staged target file");
+    run_git_ok(&repo, &["add", "src/ai_context_isolated.rs"]);
+
+    // 10I R2 P1-03：严格分离配置型 Hook 与传统 Hook 标记文件，杜绝单标记混淆触发来源
+    let config_marker_path = repo.root_dir().join("post-index-change-config-hook.marker");
+    let legacy_marker_path = repo.root_dir().join("post-index-change-legacy-hook.marker");
+    let config_marker_posix = config_marker_path.to_string_lossy().replace('\\', "/");
+    let legacy_marker_posix = legacy_marker_path.to_string_lossy().replace('\\', "/");
+
+    let config_spy_cmd = if current_platform() == PlatformTarget::Windows {
+        format!(
+            "cmd /C echo config-triggered > \"{}\"",
+            config_marker_path.display()
+        )
+    } else {
+        format!("sh -c 'printf config-triggered > \"$1\"' _ '{config_marker_posix}'")
+    };
+
+    // 同时配置 Git 2.54+ 配置型 hook.<name>.event=post-index-change 与传统 hooks 目录脚本（分别写入不同标记）
+    run_git_ok(
+        &repo,
+        &["config", "--local", "hook.spy.event", "post-index-change"],
+    );
+    run_git_ok(
+        &repo,
+        &["config", "--local", "hook.spy.command", &config_spy_cmd],
+    );
+
+    let legacy_hook = repo.isolated_hooks_path().join("post-index-change");
+    fs::create_dir_all(legacy_hook.parent().expect("hooks parent"))
+        .expect("ensure isolated hooks dir");
+    fs::write(
+        &legacy_hook,
+        format!("#!/bin/sh\nprintf legacy-triggered > \"{legacy_marker_posix}\"\nexit 0\n"),
+    )
+    .expect("write legacy post-index-change hook");
+    set_executable_permissions(&legacy_hook).expect("chmod post-index-change hook");
+
+    let index_bytes_before = read_git_index_bytes(&repo);
+
+    let rt = build_current_thread_rt();
+    rt.block_on(async {
+        let manager = RepoManager::new(EnvFixState::new());
+        let (handle, _snap) = manager
+            .open_repo_handle(repo.path(), None)
+            .await
+            .expect("open repo for AI context hook isolation");
+        let fixed = handle.latest_fixed_index_snapshot();
+
+        let ctx = build_ai_commit_context(&handle, &fixed, AiContextOptions::default(), None)
+            .await
+            .expect("build_ai_commit_context must succeed with isolated GIT_DIR");
+        assert_eq!(ctx.files.len(), 1);
+        assert_eq!(ctx.files[0].repo_path, "src/ai_context_isolated.rs");
+        assert!(ctx.prompt_text.contains("isolated_context_probe"));
+    });
+
+    assert!(
+        !config_marker_path.exists(),
+        "config-based post-index-change hook must NEVER fire during AI context materialization"
+    );
+    assert!(
+        !legacy_marker_path.exists(),
+        "legacy file-based post-index-change hook must NEVER fire during AI context materialization"
+    );
+    assert_eq!(
+        read_git_index_bytes(&repo),
+        index_bytes_before,
+        "AI context extraction must remain strictly read-only on repository .git/index"
+    );
+
+    // 10I R2 P1-03 同 Git 二进制非隔离正对照：
+    // 1) 先探测当前 Git 二进制是否原生支持配置型 Hook（Git 2.54+ 或 `git hook list post-index-change` 列出 spy）
+    let hook_list_out = repo
+        .git_command(&["hook", "list", "post-index-change"])
+        .output()
+        .expect("probe git hook list capability");
+    let hook_list_reports_spy = hook_list_out.status.success()
+        && String::from_utf8_lossy(&hook_list_out.stdout).contains("spy");
+
+    let version_out = run_git_ok(&repo, &["--version"]);
+    let version_str = String::from_utf8_lossy(&version_out.stdout);
+    let version_ge_2_54 = version_str
+        .split_whitespace()
+        .find(|token| token.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .and_then(|ver| {
+            let mut nums = ver.split('.');
+            let major = nums.next()?.parse::<u32>().ok()?;
+            let minor_raw = nums.next()?;
+            let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+            let minor = minor_digits.parse::<u32>().ok()?;
+            Some((major, minor) >= (2, 54))
+        })
+        .unwrap_or(false);
+    let git_supports_config_hooks = hook_list_reports_spy || version_ge_2_54;
+
+    // 2) 使用同一 Git 二进制对真实仓库执行非隔离写索引（git add），验证 Hook 在非隔离路径真实触发
+    repo.try_write_repo_file(
+        "src/positive_control_probe.txt",
+        b"trigger post-index-change on non-isolated index write\n",
+    )
+    .expect("write positive control probe file");
+    run_git_ok(&repo, &["add", "src/positive_control_probe.txt"]);
+
+    // 传统 post-index-change Hook 必须在非隔离写索引下真实触发并仅写入传统标记
+    assert!(
+        legacy_marker_path.exists(),
+        "non-isolated positive control with the same Git binary must trigger legacy post-index-change hook"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_marker_path).expect("read legacy hook marker"),
+        "legacy-triggered"
+    );
+
+    // 确认非隔离 Git 能直接读到仓库本地配置型 Hook 定义
+    let local_event = String::from_utf8_lossy(
+        &run_git_ok(&repo, &["config", "--local", "--get", "hook.spy.event"]).stdout,
+    )
+    .trim()
+    .to_string();
+    let local_cmd = String::from_utf8_lossy(
+        &run_git_ok(&repo, &["config", "--local", "--get", "hook.spy.command"]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(local_event, "post-index-change");
+    assert_eq!(local_cmd, config_spy_cmd);
+
+    if git_supports_config_hooks {
+        // Git 2.54+ 支持配置型 Hook 时，非隔离写索引必须同步触发配置型 Hook 并写入独立标记
+        assert!(
+            config_marker_path.exists(),
+            "non-isolated positive control on config-hook-capable Git binary must trigger hook.spy.command"
+        );
+        assert!(fs::read_to_string(&config_marker_path)
+            .expect("read config hook marker")
+            .contains("config-triggered"));
+    } else {
+        // Git < 2.54 不执行配置型 Hook 时，确认传统 Hook 绝未误写配置型 Hook 独立标记
+        assert!(
+            !config_marker_path.exists(),
+            "legacy hook positive control must not cross-contaminate separate config-hook marker"
+        );
+    }
+}
+
+// ============================================================================
+// 10I 回归 2（10B P0-02）：.git 指针路径尾随空格保留与快照读取身份漂移返回 StaleState
+// ============================================================================
+#[test]
+fn regression_10i_dot_git_trailing_space_and_snapshot_drift_stale_state() {
+    let repo_a = FixtureRepo::normal_repo(2026_1902);
+    let repo_b = FixtureRepo::normal_repo(2026_1903);
+
+    repo_a
+        .try_write_repo_file("notes.txt", b"repo-a-base\n")
+        .expect("write repo-a notes");
+    run_git_ok(&repo_a, &["add", "notes.txt"]);
+    run_git_ok(&repo_a, &["commit", "-m", "chore: baseline notes"]);
+    repo_a
+        .try_write_repo_file("notes.txt", b"repo-a-base\nrepo-a-staged\n")
+        .expect("write repo-a staged");
+    run_git_ok(&repo_a, &["add", "notes.txt"]);
+    repo_a
+        .try_write_repo_file(
+            "notes.txt",
+            b"repo-a-base\nrepo-a-staged\nrepo-a-unstaged\n",
+        )
+        .expect("write repo-a unstaged");
+
+    // 将 repo_a 的 .git 目录迁移至独立目录：非 Windows 平台显式保留目录名尾随空格
+    let moved_git_name = if current_platform() == PlatformTarget::Windows {
+        "sep-gitdir"
+    } else {
+        "sep-gitdir "
+    };
+    let moved_git_dir = repo_a.root_dir().join(moved_git_name);
+    fs::rename(repo_a.path().join(".git"), &moved_git_dir)
+        .expect("move repo_a .git dir to external gitdir");
+    let pointer_a = format!("gitdir: {}\n", moved_git_dir.display());
+    fs::write(repo_a.path().join(".git"), &pointer_a).expect("write .git pointer for repo_a");
+
+    // 1. 验证 resolve_git_paths 完整保留 gitdir 指针中的尾随空格（不 trim）
+    let resolved = resolve_git_paths(repo_a.path())
+        .expect("resolve_git_paths must succeed for external gitdir pointer");
+    assert_eq!(
+        fs::canonicalize(&resolved.git_dir).expect("canonical resolved git_dir"),
+        fs::canonicalize(&moved_git_dir).expect("canonical moved git_dir")
+    );
+    if current_platform() != PlatformTarget::Windows {
+        assert!(
+            resolved.git_dir.to_string_lossy().ends_with(' '),
+            "resolved git_dir must preserve trailing space: {}",
+            resolved.git_dir.display()
+        );
+    }
+
+    let rt = build_current_thread_rt();
+    rt.block_on(async {
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) = manager
+            .open_repo_handle(repo_a.path(), None)
+            .await
+            .expect("open repo_a via trailing-space .git pointer");
+        let fixed = handle.latest_fixed_index_snapshot();
+
+        // 2. 首次读取成功并写入 Diff 会话缓存
+        let initial_diff = read_file_diff(
+            &handle,
+            make_diff_req(
+                &snap.repo_id,
+                "notes.txt",
+                DiffBasis::Unstaged,
+                false,
+                snap.state_version,
+                snap.index_version,
+                "req-10i-drift-initial",
+            ),
+        )
+        .await
+        .expect("initial diff read through trailing-space .git pointer must succeed");
+        assert_eq!(initial_diff.kind, DiffKind::Text);
+
+        // 3. 将 repo_a 工作区的 .git 指针篡改为指向独立仓 repo_b（模拟仓库身份漂移）
+        let pointer_b = format!("gitdir: {}\n", repo_b.path().join(".git").display());
+        fs::write(repo_a.path().join(".git"), &pointer_b)
+            .expect("overwrite repo_a .git pointer to simulate identity drift");
+
+        // 缓存命中路径（read_file_diff）必须复核身份并返回 StaleState，绝不返回旧仓缓存
+        let cached_drift_err = read_file_diff(
+            &handle,
+            make_diff_req(
+                &snap.repo_id,
+                "notes.txt",
+                DiffBasis::Unstaged,
+                false,
+                snap.state_version,
+                snap.index_version,
+                "req-10i-drift-cached",
+            ),
+        )
+        .await
+        .expect_err("read_file_diff after .git identity drift must return StaleState");
+        assert_eq!(cached_drift_err.code, AppErrorCode::StaleState);
+
+        // 固定快照读取路径（Staged / Unstaged）同样必须拒绝并返回 StaleState
+        let fixed_staged_err = read_raw_diff_for_fixed_snapshot(
+            &fixed,
+            RawDiffBasis::Staged,
+            Some("notes.txt"),
+            &env_state,
+            None,
+        )
+        .await
+        .expect_err("fixed staged diff after .git drift must return StaleState");
+        assert_eq!(fixed_staged_err.code, AppErrorCode::StaleState);
+
+        let fixed_unstaged_err = read_raw_diff_for_fixed_snapshot(
+            &fixed,
+            RawDiffBasis::Unstaged,
+            Some("notes.txt"),
+            &env_state,
+            None,
+        )
+        .await
+        .expect_err("fixed unstaged diff after .git drift must return StaleState");
+        assert_eq!(fixed_unstaged_err.code, AppErrorCode::StaleState);
+    });
+}
+
+// ============================================================================
+// 10I 回归 3（10D R2-NEW-P0-01）：OPENAI_API_KEY / X-Api-Key 在 Hook 成功与失败全路径均零泄露
+// ============================================================================
+#[test]
+fn regression_10i_hook_output_secret_redaction_success_and_failure() {
+    // 1. 直接验证 ipc::sanitize_diagnostic 对环境变量与连字符请求头凭据脱敏且不误伤普通词
+    let raw_diag = concat!(
+        "OPENAI_API_KEY=sk-direct-11111 ",
+        "OPENAI_API_KEY_PROD=sk-direct-22222 ",
+        "X-Api-Key: hdr-direct-33333 ",
+        "X-Auth-Token: tok-direct-44444 ",
+        "normal words: tokenize keyboard"
+    );
+    let cleaned = sanitize_diagnostic(raw_diag);
+    for leaked in [
+        "sk-direct-11111",
+        "sk-direct-22222",
+        "hdr-direct-33333",
+        "tok-direct-44444",
+    ] {
+        assert!(
+            !cleaned.contains(leaked),
+            "leaked secret '{leaked}' in: {cleaned}"
+        );
+    }
+    assert!(cleaned.contains("[REDACTED]"));
+    assert!(cleaned.contains("tokenize"));
+    assert!(cleaned.contains("keyboard"));
+
+    // 2. 真实 Git commit Hook 成功与失败双路径全链路零泄露（HookOutputSink + outcome + AppError）
+    let repo = FixtureRepo::normal_repo(2026_1904);
+    let pre_hook = repo.isolated_hooks_path().join("pre-commit");
+    fs::create_dir_all(pre_hook.parent().expect("hooks dir")).expect("create hooks dir");
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let manager = RepoManager::new(EnvFixState::new());
+        let (handle, _) = manager
+            .open_repo_handle(repo.path(), None)
+            .await
+            .expect("open hook secret redaction repo");
+
+        // 2a. Hook 成功路径（exit 0）
+        fs::write(
+            &pre_hook,
+            "#!/bin/sh\necho \"OPENAI_API_KEY=sk-10i-ok-secret-11111\"\necho \"X-Api-Key: hdr-10i-ok-22222\" >&2\necho \"X-Auth-Token: tok-10i-ok-33333\" >&2\nexit 0\n",
+        )
+        .expect("write succeeding secret hook");
+        set_executable_permissions(&pre_hook).expect("chmod succeeding hook");
+
+        repo.try_write_repo_file("hook_ok.txt", b"ok content\n")
+            .expect("write hook_ok.txt");
+        let s0 = handle.refresh_snapshot(None).await.expect("refresh 1");
+        let s1 = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: s0.repo_id.clone(),
+                paths: vec!["hook_ok.txt".to_string()],
+                operation_id: "op-10i-hook-stage-ok".to_string(),
+                expected_state_version: s0.state_version,
+                expected_index_version: s0.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("stage hook_ok.txt");
+
+        let ok_sink_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ok_sink_ref = Arc::clone(&ok_sink_lines);
+        let ok_sink: HookOutputSink = Arc::new(move |line: &str| {
+            ok_sink_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_string());
+        });
+
+        let ok_outcome = commit(
+            &handle,
+            CommitRequest {
+                repo_id: s1.repo_id.clone(),
+                subject: "chore: verify hook success redaction".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-10i-hook-commit-ok".to_string(),
+                expected_state_version: s1.state_version,
+                expected_index_version: s1.index_version,
+            },
+            Some(ok_sink),
+            None,
+        )
+        .await
+        .expect("commit with succeeding hook must succeed");
+
+        let ok_sink_joined = ok_sink_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n");
+        for surface in [
+            ok_sink_joined.as_str(),
+            ok_outcome.hook_stdout.as_str(),
+            ok_outcome.hook_stderr.as_str(),
+        ] {
+            assert!(!surface.contains("sk-10i-ok-secret-11111"));
+            assert!(!surface.contains("hdr-10i-ok-22222"));
+            assert!(!surface.contains("tok-10i-ok-33333"));
+        }
+        assert!(ok_sink_joined.contains("[REDACTED]"));
+        assert!(ok_outcome.hook_stdout.contains("[REDACTED]") || ok_outcome.hook_stderr.contains("[REDACTED]"));
+        assert!(ok_outcome.hook_stderr.contains("[REDACTED]"));
+
+        // 2b. Hook 失败路径（exit 1）
+        fs::write(
+            &pre_hook,
+            "#!/bin/sh\necho \"OPENAI_API_KEY=sk-10i-fail-secret-44444\"\necho \"X-Api-Key: hdr-10i-fail-55555\" >&2\nexit 1\n",
+        )
+        .expect("write failing secret hook");
+        set_executable_permissions(&pre_hook).expect("chmod failing hook");
+
+        repo.try_write_repo_file("hook_fail.txt", b"fail content\n")
+            .expect("write hook_fail.txt");
+        let s2 = handle.refresh_snapshot(None).await.expect("refresh 2");
+        let s3 = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: s2.repo_id.clone(),
+                paths: vec!["hook_fail.txt".to_string()],
+                operation_id: "op-10i-hook-stage-fail".to_string(),
+                expected_state_version: s2.state_version,
+                expected_index_version: s2.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("stage hook_fail.txt");
+
+        let fail_sink_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fail_sink_ref = Arc::clone(&fail_sink_lines);
+        let fail_sink: HookOutputSink = Arc::new(move |line: &str| {
+            fail_sink_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_string());
+        });
+
+        let fail_err = commit(
+            &handle,
+            CommitRequest {
+                repo_id: s3.repo_id.clone(),
+                subject: "chore: verify hook failure redaction".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-10i-hook-commit-fail".to_string(),
+                expected_state_version: s3.state_version,
+                expected_index_version: s3.index_version,
+            },
+            Some(fail_sink),
+            None,
+        )
+        .await
+        .expect_err("commit with failing hook must return HookFailed");
+
+        assert_eq!(fail_err.code, AppErrorCode::HookFailed);
+        let fail_sink_joined = fail_sink_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join("\n");
+        let err_stderr = fail_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("stderr"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let err_details_json = fail_err
+            .details
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        for surface in [
+            fail_sink_joined.as_str(),
+            fail_err.message.as_str(),
+            err_stderr,
+            err_details_json.as_str(),
+        ] {
+            assert!(!surface.contains("sk-10i-fail-secret-44444"));
+            assert!(!surface.contains("hdr-10i-fail-55555"));
+        }
+        assert!(fail_sink_joined.contains("[REDACTED]"));
+        assert!(fail_err.message.contains("[REDACTED]") || err_stderr.contains("[REDACTED]"));
+    });
+}
+
+// ============================================================================
+// 10I 回归 4（10F P0-03 + 10A P0-02）：布局多窗口乐观并发拒绝旧窗口覆盖 + 夹具 Git 顶层选项/组合短选项校验
+// ============================================================================
+#[test]
+fn regression_10i_layout_multi_window_optimistic_concurrency_and_fixture_guard() {
+    // 1. 布局 writerId + writeEpoch + writeSequence 多窗口乐观并发控制
+    let app_data = ExclusiveTempDir::new("turret-10i-layout-occ").expect("create layout dir");
+
+    let mut win_a_v1 = LayoutSnapshot {
+        repo_id: Some("repo-10i-occ".to_string()),
+        sidebar_ratio: 0.22,
+        middle_ratio: 0.44,
+        right_ratio: 0.34,
+        write_sequence: Some(1),
+        writer_id: Some("window-a".to_string()),
+        write_epoch: Some(1),
+        ..LayoutSnapshot::default_main()
+    };
+    layout_save_in_dir(app_data.path(), win_a_v1.clone()).expect("window-a initial save ok");
+
+    // 窗口 B 读取后携带严格递增的 writeEpoch=2 & writeSequence=2 合法接管
+    let win_b_v2 = LayoutSnapshot {
+        repo_id: Some("repo-10i-occ".to_string()),
+        sidebar_ratio: 0.30,
+        middle_ratio: 0.40,
+        right_ratio: 0.30,
+        write_sequence: Some(2),
+        writer_id: Some("window-b".to_string()),
+        write_epoch: Some(2),
+        ..LayoutSnapshot::default_main()
+    };
+    layout_save_in_dir(app_data.path(), win_b_v2.clone()).expect("window-b takeover save ok");
+
+    // 窗口 A 使用旧代次 (epoch=1, seq=2) 或同代次 (epoch=2, seq=3) 尝试回写 -> 均必须被 StaleState 拒绝
+    win_a_v1.sidebar_ratio = 0.16;
+    win_a_v1.middle_ratio = 0.48;
+    win_a_v1.right_ratio = 0.36;
+    win_a_v1.write_sequence = Some(2);
+    win_a_v1.write_epoch = Some(1);
+    let stale_old_epoch = layout_save_in_dir(app_data.path(), win_a_v1.clone())
+        .expect_err("stale window-a with old epoch must be rejected");
+    assert_eq!(stale_old_epoch.code, AppErrorCode::StaleState);
+    assert_eq!(
+        stale_old_epoch
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some("stale_layout_writer")
+    );
+
+    win_a_v1.write_sequence = Some(3);
+    win_a_v1.write_epoch = Some(2);
+    let stale_same_epoch = layout_save_in_dir(app_data.path(), win_a_v1)
+        .expect_err("different writer with non-incremented epoch must be rejected");
+    assert_eq!(stale_same_epoch.code, AppErrorCode::StaleState);
+    assert_eq!(
+        stale_same_epoch
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some("stale_layout_writer")
+    );
+
+    // 未携带 writerId 的写入试图覆盖已绑定 writerId 的槽位 -> 同样必须被拒绝
+    let unidentified = LayoutSnapshot {
+        repo_id: Some("repo-10i-occ".to_string()),
+        sidebar_ratio: 0.25,
+        middle_ratio: 0.45,
+        right_ratio: 0.30,
+        write_sequence: Some(99),
+        writer_id: None,
+        write_epoch: None,
+        ..LayoutSnapshot::default_main()
+    };
+    let unid_err = layout_save_in_dir(app_data.path(), unidentified)
+        .expect_err("unidentified writer must not overwrite versioned writer slot");
+    assert_eq!(unid_err.code, AppErrorCode::StaleState);
+
+    // 校验磁盘保留的是窗口 B 的布局与元数据，绝不被旧窗口覆盖
+    let reloaded = layout_load_in_dir(
+        app_data.path(),
+        Some("repo-10i-occ".to_string()),
+        WindowKind::Main,
+    )
+    .expect("reload intact window-b layout");
+    assert!((reloaded.sidebar_ratio - 0.30).abs() < 1e-6);
+    assert_eq!(reloaded.writer_id.as_deref(), Some("window-b"));
+    assert_eq!(reloaded.write_epoch, Some(2));
+    assert_eq!(reloaded.write_sequence, Some(2));
+
+    // 2. 10A P0-02：fixtures.rs Git 写前仓界校验同步加固验证
+    let guard_repo = FixtureRepo::normal_repo(2026_1905);
+    let outside = ExclusiveTempDir::new("turret-10i-fixture-outside").expect("create outside dir");
+    let ext_shallow = outside.path().join("shallow.file");
+    let ext_wt = outside.path().join("escaped_wt");
+    let ext_clone = outside.path().join("escaped_clone");
+    let ext_shallow_str = ext_shallow.to_string_lossy().into_owned();
+    let ext_wt_str = ext_wt.to_string_lossy().into_owned();
+    let ext_clone_str = ext_clone.to_string_lossy().into_owned();
+
+    // 未识别顶层长选项 --shallow-file 必须直接拒绝，绝不静默跳过
+    let shallow_err = guard_repo
+        .try_git_command(&["--shallow-file", &ext_shallow_str, "status"])
+        .expect_err("unrecognized --shallow-file must be rejected");
+    assert!(
+        shallow_err.contains("unsupported git top-level"),
+        "unexpected shallow-file error: {shallow_err}"
+    );
+    assert!(guard_repo
+        .try_git_command(&["--unknown-top-opt", "arg", "status"])
+        .is_err());
+
+    // 组合短选项 worktree add -fb review <ext> HEAD 与 clone -qb main . <ext> 必须正确消费参数并拦截仓外目标
+    assert!(guard_repo
+        .try_git_command(&["worktree", "add", "-fb", "review", &ext_wt_str, "HEAD"])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&["clone", "-qb", "main", ".", &ext_clone_str])
+        .is_err());
+    assert!(!ext_wt.exists());
+    assert!(!ext_clone.exists());
+
+    // 合法仓内组合短选项应正常放行
+    let in_root_wt = guard_repo.root_dir().join("valid_wt_fb");
+    let in_root_wt_str = in_root_wt.to_string_lossy().into_owned();
+    run_git_ok(
+        &guard_repo,
+        &[
+            "worktree",
+            "add",
+            "-fb",
+            "review-10i",
+            &in_root_wt_str,
+            "HEAD",
+        ],
+    );
+    assert!(in_root_wt.join(".git").is_file());
+
+    let in_root_clone = guard_repo.root_dir().join("valid_clone_qb");
+    let in_root_clone_str = in_root_clone.to_string_lossy().into_owned();
+    run_git_ok(
+        &guard_repo,
+        &["clone", "-qb", "main", ".", &in_root_clone_str],
+    );
+    assert!(in_root_clone.join(".git").is_dir());
+
+    // 10I R2 P0-03：git init-db 别名与 git init 统一拦截仓外目标目录、--separate-git-dir 与 --template
+    let ext_init_db = outside.path().join("escaped_init_db");
+    let ext_init_db_sep = outside.path().join("escaped_init_db_sep");
+    let ext_init_db_tpl = outside.path().join("escaped_init_db_tpl");
+    let ext_init_db_str = ext_init_db.to_string_lossy().into_owned();
+    let ext_init_db_sep_str = ext_init_db_sep.to_string_lossy().into_owned();
+    let ext_init_db_tpl_str = ext_init_db_tpl.to_string_lossy().into_owned();
+    let in_root_init_db = guard_repo.root_dir().join("valid_init_db_in_root");
+    let in_root_init_db_str = in_root_init_db.to_string_lossy().into_owned();
+
+    assert!(guard_repo
+        .try_git_command(&["init", &ext_init_db_str])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&["init-db", &ext_init_db_str])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&["init-db", "--bare", &ext_init_db_str])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&["init-db", "--", &ext_init_db_str])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&["init-db", "../../escaped_init_db_rel"])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&[
+            "init-db",
+            "--separate-git-dir",
+            &ext_init_db_sep_str,
+            &in_root_init_db_str,
+        ])
+        .is_err());
+    assert!(guard_repo
+        .try_git_command(&[
+            "init-db",
+            "--template",
+            &ext_init_db_tpl_str,
+            &in_root_init_db_str,
+        ])
+        .is_err());
+    assert!(!ext_init_db.exists());
+    assert!(!ext_init_db_sep.exists());
+
+    // 合法仓内 init-db 目标应正常放行并初始化在夹具根目录内
+    run_git_ok(
+        &guard_repo,
+        &["init-db", "--template=", "-b", "main", &in_root_init_db_str],
+    );
+    assert!(in_root_init_db.join(".git").is_dir());
+}
+
+// ============================================================================
+// 10I 回归 5（10F P0-N01 + 10C P1-01）：后端重命名单路径成对撤销兜底 + 暂存文件-目录祖先冲突阻断
+// ============================================================================
+#[test]
+fn regression_10i_rename_single_path_unstage_fallback_and_stage_ancestor_conflict() {
+    let repo = FixtureRepo::normal_repo(2026_1906);
+    repo.try_write_repo_file(
+        "src/old_mod.rs",
+        b"pub fn mod_identity() -> &'static str {\n    \"turret-10i-rename-pair\"\n}\n",
+    )
+    .expect("write src/old_mod.rs");
+    repo.try_write_repo_file("d", b"tracked-file-d\n")
+        .expect("write tracked file d");
+    repo.try_write_repo_file("dir_item/child.txt", b"tracked-child\n")
+        .expect("write dir_item/child.txt");
+    run_git_ok(&repo, &["add", "src/old_mod.rs", "d", "dir_item/child.txt"]);
+    run_git_ok(
+        &repo,
+        &["commit", "-m", "chore: seed rename and d/f baseline"],
+    );
+
+    // 暂存重命名 src/old_mod.rs -> src/new_mod.rs
+    run_git_ok(&repo, &["mv", "src/old_mod.rs", "src/new_mod.rs"]);
+
+    let rt = build_current_thread_rt();
+    rt.block_on(async {
+        let manager = RepoManager::new(EnvFixState::new());
+        let (handle, snap1) = manager
+            .open_repo_handle(repo.path(), None)
+            .await
+            .expect("open rename & d/f repo");
+        assert!(snap1.files.iter().any(|f| {
+            f.repo_path == "src/new_mod.rs"
+                && f.index_status == FileChangeStatus::Renamed
+                && f.old_path.as_deref() == Some("src/old_mod.rs")
+        }));
+
+        // 1a. 仅传入新路径触发 unstage_paths：后端必须自动补齐 [old_path, new_path]，零孤立暂存删除
+        let snap_after_new = unstage_paths(
+            &handle,
+            UnstagePathsRequest {
+                repo_id: snap1.repo_id.clone(),
+                paths: vec!["src/new_mod.rs".to_string()],
+                operation_id: "op-10i-unstage-rename-new".to_string(),
+                expected_state_version: snap1.state_version,
+                expected_index_version: snap1.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("unstage rename with single new_path must pair old_path");
+        assert!(!snap_after_new.allowed_actions.has_staged_changes);
+        assert!(
+            String::from_utf8_lossy(
+                &run_git_ok(&repo, &["diff", "--cached", "--name-only"]).stdout
+            )
+            .trim()
+            .is_empty(),
+            "unstaging rename by new_path only must leave zero orphan staged entries"
+        );
+
+        // 1b. 重新暂存重命名后仅传入旧路径触发 unstage_paths：零孤立暂存新增
+        run_git_ok(&repo, &["rm", "--cached", "src/old_mod.rs"]);
+        run_git_ok(&repo, &["add", "src/new_mod.rs"]);
+        let snap2 = handle
+            .refresh_snapshot(None)
+            .await
+            .expect("refresh re-staged rename");
+        let snap_after_old = unstage_paths(
+            &handle,
+            UnstagePathsRequest {
+                repo_id: snap2.repo_id.clone(),
+                paths: vec!["src/old_mod.rs".to_string()],
+                operation_id: "op-10i-unstage-rename-old".to_string(),
+                expected_state_version: snap2.state_version,
+                expected_index_version: snap2.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("unstage rename with single old_path must pair new_path");
+        assert!(!snap_after_old.allowed_actions.has_staged_changes);
+        assert!(
+            String::from_utf8_lossy(
+                &run_git_ok(&repo, &["diff", "--cached", "--name-only"]).stdout
+            )
+            .trim()
+            .is_empty(),
+            "unstaging rename by old_path only must leave zero orphan staged entries"
+        );
+
+        // 2. 暂存双向文件-目录祖先冲突阻断（不改写 Index）
+        // 方向 A：删除工作区文件 d 并替换为目录 d/private.txt，仅暂存 d/private.txt 必被 RepoConflict 拒绝
+        fs::remove_file(repo.path().join("d")).expect("remove tracked file d in worktree");
+        repo.try_write_repo_file("d/private.txt", b"child-under-d\n")
+            .expect("write d/private.txt");
+
+        // 方向 B：删除工作区目录 dir_item 并替换为普通文件 dir_item，仅暂存 dir_item 必被 RepoConflict 拒绝
+        fs::remove_dir_all(repo.path().join("dir_item"))
+            .expect("remove tracked dir_item in worktree");
+        repo.try_write_repo_file("dir_item", b"file-replacing-dir\n")
+            .expect("write file dir_item");
+
+        let snap_df = handle
+            .refresh_snapshot(None)
+            .await
+            .expect("refresh d/f state");
+        let index_before_df = read_git_index_bytes(&repo);
+
+        let err_dir_a = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: snap_df.repo_id.clone(),
+                paths: vec!["d/private.txt".to_string()],
+                operation_id: "op-10i-df-a-reject".to_string(),
+                expected_state_version: snap_df.state_version,
+                expected_index_version: snap_df.index_version,
+            },
+            None,
+        )
+        .await
+        .expect_err("staging d/private.txt without selecting ancestor file d must be blocked");
+        assert_eq!(err_dir_a.code, AppErrorCode::RepoConflict);
+        assert_eq!(
+            err_dir_a
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str),
+            Some("file_directory_ancestor_conflict")
+        );
+
+        let cur_snap = handle.latest_snapshot();
+        let err_dir_b = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: cur_snap.repo_id.clone(),
+                paths: vec!["dir_item".to_string()],
+                operation_id: "op-10i-df-b-reject".to_string(),
+                expected_state_version: cur_snap.state_version,
+                expected_index_version: cur_snap.index_version,
+            },
+            None,
+        )
+        .await
+        .expect_err("staging file dir_item without selecting tracked children must be blocked");
+        assert_eq!(err_dir_b.code, AppErrorCode::RepoConflict);
+        assert_eq!(
+            err_dir_b
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str),
+            Some("file_directory_ancestor_conflict")
+        );
+
+        // 两次拒绝后 Index 字节完全未被改写
+        assert_eq!(read_git_index_bytes(&repo), index_before_df);
+
+        // 显式同时选中双方 ["d", "d/private.txt"] 时允许成功暂存
+        let snap_joint = handle.latest_snapshot();
+        let _after_joint = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: snap_joint.repo_id.clone(),
+                paths: vec!["d".to_string(), "d/private.txt".to_string()],
+                operation_id: "op-10i-df-a-joint".to_string(),
+                expected_state_version: snap_joint.state_version,
+                expected_index_version: snap_joint.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("explicit joint stage of ancestor and child must succeed");
+        let ls_d_child = String::from_utf8_lossy(
+            &run_git_ok(&repo, &["ls-files", "--", "d/private.txt"]).stdout,
+        )
+        .into_owned();
+        assert_eq!(ls_d_child.trim(), "d/private.txt");
+    });
+}
+
+// ============================================================================
+// 10I 端到端主链路集成验收：
+// 重启布局恢复 -> 外部修改刷新 -> 半选双基准 Diff -> AI 流式生成后用户手改保留
+// -> Hook 拒绝保稿再提交 -> 重读 HEAD 校验 -> 冲突状态机退出（Continue / Skip / Abort）
+// ============================================================================
+#[test]
+fn e2e_10i_main_workflow_integration_acceptance() {
+    let app_data = ExclusiveTempDir::new("turret-10i-e2e-data").expect("create e2e app_data");
+    let repo = FixtureRepo::normal_repo(2026_1910);
+    repo.try_write_repo_file("src/flow.rs", b"pub const VERSION: u32 = 1;\n")
+        .expect("seed src/flow.rs");
+    run_git_ok(&repo, &["add", "src/flow.rs"]);
+    run_git_ok(&repo, &["commit", "-m", "chore: seed e2e flow"]);
+
+    let hang_script = SseScript::new()
+        .with_status(200, "OK")
+        .push_chunk_str(
+            &make_sse_chunk("feat: ai draft before manual override\n"),
+            Duration::ZERO,
+        )
+        .with_hang_after_chunks(true)
+        .with_io_timeout(Duration::from_secs(5));
+    let sse_server = MockSseServer::start_sequence(vec![hang_script]).expect("start local SSE");
+
+    let backend = Arc::new(CountingMemoryKeychain::new());
+    let keychain = KeychainManager::with_backend(backend, DEFAULT_SECRET_CACHE_TTL);
+    keychain
+        .set_api_key("default", SecretString::new("sk-10i-e2e-mock-key"))
+        .expect("seed keychain key");
+
+    let ai_cfg = AiClientConfig {
+        base_url: sse_server.url("/v1"),
+        model: "local-e2e-model".to_string(),
+        connect_timeout_ms: 2_000,
+        idle_timeout_ms: 3_000,
+        keychain_account: "default".to_string(),
+        ..AiClientConfig::default()
+    };
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let initial_snap = commands::repo_open(repo.path().to_string_lossy().into_owned())
+            .await
+            .expect("open e2e repo via shared commands");
+        let guard = SharedRepoGuard::new(initial_snap.repo_id.clone());
+        let handle = RepoManager::shared()
+            .get_handle(&initial_snap.repo_id)
+            .expect("get shared handle");
+
+        // 1. 重启布局恢复（含 writerId / writeEpoch / writeSequence 完整往返）
+        let saved_layout = LayoutSnapshot {
+            repo_id: Some(initial_snap.repo_id.clone()),
+            window_kind: WindowKind::Main,
+            display_id: Some("e2e-display-1".to_string()),
+            x: 80,
+            y: 60,
+            width: 1440,
+            height: 920,
+            sidebar_width: 288,
+            right_panel_width: 504,
+            sidebar_ratio: 0.20,
+            middle_ratio: 0.45,
+            right_ratio: 0.35,
+            working_copy_composer_ratio: 0.32,
+            write_sequence: Some(1),
+            writer_id: Some("e2e-main-window".to_string()),
+            write_epoch: Some(1),
+            ..LayoutSnapshot::default_main()
+        };
+        layout_save_in_dir(app_data.path(), saved_layout.clone()).expect("save e2e layout");
+        let restored_layout = layout_load_in_dir(
+            app_data.path(),
+            Some(initial_snap.repo_id.clone()),
+            WindowKind::Main,
+        )
+        .expect("restore e2e layout after restart");
+        assert_eq!(restored_layout, saved_layout);
+
+        // 2. 外部修改文件 -> refresh_snapshot 捕获变更并推进 state_version
+        repo.try_write_repo_file("src/flow.rs", b"pub const VERSION: u32 = 2;\n")
+            .expect("external edit v2");
+        let snap_ext = handle
+            .refresh_snapshot(None)
+            .await
+            .expect("refresh after external modification");
+        assert!(snap_ext.state_version > initial_snap.state_version);
+        assert!(snap_ext.files.iter().any(
+            |f| f.repo_path == "src/flow.rs" && f.worktree_status == FileChangeStatus::Modified
+        ));
+
+        // 3. 暂存 v2 并继续修改工作区为 v3 -> 半选双基准 Diff（Staged = v1->v2, Unstaged = v2->v3）
+        let snap_staged = stage_paths(
+            &handle,
+            StagePathsRequest {
+                repo_id: snap_ext.repo_id.clone(),
+                paths: vec!["src/flow.rs".to_string()],
+                operation_id: "op-10i-e2e-stage-v2".to_string(),
+                expected_state_version: snap_ext.state_version,
+                expected_index_version: snap_ext.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("stage v2");
+        assert!(snap_staged.allowed_actions.has_staged_changes);
+        repo.try_write_repo_file("src/flow.rs", b"pub const VERSION: u32 = 3;\n")
+            .expect("edit worktree to v3 for half-staged");
+        let snap_half = handle
+            .refresh_snapshot(None)
+            .await
+            .expect("refresh half-staged");
+        let half_entry = snap_half
+            .files
+            .iter()
+            .find(|f| f.repo_path == "src/flow.rs")
+            .expect("half-staged src/flow.rs");
+        assert!(is_partially_staged(half_entry));
+
+        let staged_diff = read_file_diff(
+            &handle,
+            make_diff_req(
+                &snap_half.repo_id,
+                "src/flow.rs",
+                DiffBasis::Staged,
+                false,
+                snap_half.state_version,
+                snap_half.index_version,
+                "req-10i-e2e-staged",
+            ),
+        )
+        .await
+        .expect("read staged diff");
+        let unstaged_diff = read_file_diff(
+            &handle,
+            make_diff_req(
+                &snap_half.repo_id,
+                "src/flow.rs",
+                DiffBasis::Unstaged,
+                false,
+                snap_half.state_version,
+                snap_half.index_version,
+                "req-10i-e2e-unstaged",
+            ),
+        )
+        .await
+        .expect("read unstaged diff");
+
+        let staged_text: String = staged_diff
+            .lines
+            .iter()
+            .map(|l| l.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let unstaged_text: String = unstaged_diff
+            .lines
+            .iter()
+            .map(|l| l.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(staged_text.contains("VERSION: u32 = 2") && !staged_text.contains("= 3"));
+        assert!(unstaged_text.contains("VERSION: u32 = 3") && !unstaged_text.contains("= 1"));
+
+        // 4. AI 流式生成中用户手动改写 -> 立即取消流式生成并完整保留用户手改提交草稿
+        let ai_req_id = "e2e-10i-ai-req-001".to_string();
+        let captured_frames = Arc::new(Mutex::new(Vec::<IpcStreamFrame>::new()));
+        let captured_cb = Arc::clone(&captured_frames);
+        let ai_req = AiGenerateCommitRequest {
+            repo_id: snap_half.repo_id.clone(),
+            request_id: ai_req_id.clone(),
+            operation_id: "op-10i-e2e-ai".to_string(),
+            index_version: snap_half.index_version,
+            commit_mode: AiCommitMode::Normal,
+            base_oid: snap_half.head_oid.clone(),
+            draft_revision: 1,
+        };
+        let ai_cfg_clone = ai_cfg.clone();
+        let ai_task = tokio::spawn(async move {
+            commands::ai_generate_commit_message_with_sink(
+                ai_req,
+                &ai_cfg_clone,
+                AiContextOptions::default(),
+                &keychain,
+                move |frame| {
+                    captured_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let saw_delta = captured_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|f| matches!(f, IpcStreamFrame::Delta { .. }));
+            if saw_delta && shared_ai_session_registry().contains(&ai_req_id) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for e2e AI delta"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 模拟用户手动编辑草稿并中止 AI 流
+        let user_manual_subject = "feat(e2e): preserve manual edit after cancelling AI stream";
+        let user_manual_body =
+            "Verified end-to-end draft retention across AI cancel and pre-commit hook retry.";
+        commands::ai_cancel_generation(ai_req_id.clone())
+            .expect("cancel active AI generation on manual edit");
+        let ai_err = ai_task
+            .await
+            .expect("join AI task")
+            .expect_err("cancelled AI task must return Cancelled");
+        assert_eq!(ai_err.code, AppErrorCode::Cancelled);
+        assert!(!shared_ai_session_registry().contains(&ai_req_id));
+
+        // 5. pre-commit Hook 拒绝提交 -> 返回 HookFailed 保留手改草稿 -> 修复钩子后原稿再提交成功
+        let pre_hook = repo.isolated_hooks_path().join("pre-commit");
+        fs::create_dir_all(pre_hook.parent().expect("hooks dir")).expect("ensure hooks dir");
+        fs::write(
+            &pre_hook,
+            "#!/bin/sh\necho 'lint failed temporarily' >&2\nexit 1\n",
+        )
+        .expect("write rejecting pre-commit hook");
+        set_executable_permissions(&pre_hook).expect("chmod rejecting pre-commit");
+
+        let hook_err = commit(
+            &handle,
+            CommitRequest {
+                repo_id: snap_half.repo_id.clone(),
+                subject: user_manual_subject.to_string(),
+                body: user_manual_body.to_string(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-10i-e2e-commit-rejected".to_string(),
+                expected_state_version: snap_half.state_version,
+                expected_index_version: snap_half.index_version,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect_err("rejecting pre-commit must return HookFailed");
+        assert_eq!(hook_err.code, AppErrorCode::HookFailed);
+
+        // 修复 Hook 后使用保留的同一份用户手改草稿重新提交
+        fs::write(&pre_hook, "#!/bin/sh\necho 'hook passed' >&2\nexit 0\n")
+            .expect("write passing pre-commit hook");
+        set_executable_permissions(&pre_hook).expect("chmod passing pre-commit");
+
+        let snap_before_retry = handle.latest_snapshot();
+        let commit_outcome = commit(
+            &handle,
+            CommitRequest {
+                repo_id: snap_before_retry.repo_id.clone(),
+                subject: user_manual_subject.to_string(),
+                body: user_manual_body.to_string(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-10i-e2e-commit-ok".to_string(),
+                expected_state_version: snap_before_retry.state_version,
+                expected_index_version: snap_before_retry.index_version,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("re-commit with preserved manual draft must succeed");
+
+        // 6. 重读真实 Git HEAD 校验提交 OID 与完整提交消息（且工作区未暂存 v3 保持完好）
+        let real_head_oid =
+            String::from_utf8_lossy(&run_git_ok(&repo, &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(real_head_oid, commit_outcome.commit_oid);
+        assert_eq!(
+            commit_outcome.snapshot.head_oid.as_deref(),
+            Some(real_head_oid.as_str())
+        );
+        let real_commit_msg =
+            String::from_utf8_lossy(&run_git_ok(&repo, &["log", "-1", "--format=%B"]).stdout)
+                .into_owned();
+        assert!(real_commit_msg.contains(user_manual_subject));
+        assert!(real_commit_msg.contains(user_manual_body));
+        assert_eq!(
+            fs::read_to_string(repo.path().join("src/flow.rs")).expect("read worktree v3"),
+            "pub const VERSION: u32 = 3;\n"
+        );
+
+        assert!(guard.close_async().await);
+
+        // 7. 冲突状态机真实退出链路验证（Continue / Skip / Abort）
+        let conflict_mgr = RepoManager::new(EnvFixState::new());
+
+        // 7a. Rebase 冲突解决并暂存后执行 Continue 成功收口
+        let rebase_continue_repo = FixtureRepo::rebase_conflict(2026_1911);
+        let (rc_handle, rc_snap) = conflict_mgr
+            .open_repo_handle(rebase_continue_repo.path(), None)
+            .await
+            .expect("open rebase continue repo");
+        assert_eq!(rc_snap.operation_kind, RepoOperationKind::Rebasing);
+        assert!(rc_snap.conflict_count > 0);
+        rebase_continue_repo
+            .try_write_repo_file("conflict.txt", b"resolved rebase content\n")
+            .expect("resolve conflict.txt");
+        let rc_staged = stage_paths(
+            &rc_handle,
+            StagePathsRequest {
+                repo_id: rc_snap.repo_id.clone(),
+                paths: vec!["conflict.txt".to_string()],
+                operation_id: "op-10i-e2e-resolve-stage".to_string(),
+                expected_state_version: rc_snap.state_version,
+                expected_index_version: rc_snap.index_version,
+            },
+            None,
+        )
+        .await
+        .expect("stage resolved conflict.txt");
+        assert!(rc_staged.allowed_actions.can_continue_operation);
+        let rc_done = execute_operation_exit(
+            &rc_handle,
+            OperationExitRequest::new(OperationExitAction::Continue, "op-10i-e2e-rebase-continue")
+                .with_expected_versions(
+                    Some(rc_staged.state_version),
+                    Some(rc_staged.index_version),
+                ),
+            None,
+        )
+        .await
+        .expect("rebase continue after conflict resolution must succeed");
+        assert_eq!(rc_done.operation_kind, RepoOperationKind::None);
+        assert_eq!(rc_done.conflict_count, 0);
+
+        // 7b. Rebase 冲突执行 Skip 成功跳过当前步收口
+        let rebase_skip_repo = FixtureRepo::rebase_conflict(2026_1912);
+        let (rs_handle, rs_snap) = conflict_mgr
+            .open_repo_handle(rebase_skip_repo.path(), None)
+            .await
+            .expect("open rebase skip repo");
+        assert!(rs_snap.allowed_actions.can_skip_operation);
+        let rs_done = execute_operation_exit(
+            &rs_handle,
+            OperationExitRequest::new(OperationExitAction::Skip, "op-10i-e2e-rebase-skip")
+                .with_expected_versions(Some(rs_snap.state_version), Some(rs_snap.index_version)),
+            None,
+        )
+        .await
+        .expect("rebase skip must succeed");
+        assert_eq!(rs_done.operation_kind, RepoOperationKind::None);
+        assert_eq!(rs_done.conflict_count, 0);
+
+        // 7c. Merge 冲突执行 Abort 完整回退并收口
+        let merge_abort_repo = FixtureRepo::merge_conflict(2026_1913);
+        let (ma_handle, ma_snap) = conflict_mgr
+            .open_repo_handle(merge_abort_repo.path(), None)
+            .await
+            .expect("open merge abort repo");
+        assert_eq!(ma_snap.operation_kind, RepoOperationKind::Merging);
+        assert!(!ma_snap.allowed_actions.can_skip_operation);
+        assert!(ma_snap.allowed_actions.can_abort_operation);
+        let ma_done = execute_operation_exit(
+            &ma_handle,
+            OperationExitRequest::new(OperationExitAction::Abort, "op-10i-e2e-merge-abort")
+                .with_expected_versions(Some(ma_snap.state_version), Some(ma_snap.index_version)),
+            None,
+        )
+        .await
+        .expect("merge abort must succeed");
+        assert_eq!(ma_done.operation_kind, RepoOperationKind::None);
+        assert_eq!(ma_done.conflict_count, 0);
+    });
 }

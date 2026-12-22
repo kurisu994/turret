@@ -1460,8 +1460,10 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
     assert!(manager.is_configured("openai").unwrap());
     assert!(manager.is_configured("OPENAI").unwrap());
     assert!(manager.is_configured("anthropic").unwrap());
-    assert!(!manager.is_configured("gemini").unwrap());
     assert_eq!(backend.get_calls(), 0);
+    // 10I P0-08：未命中本地已配置缓存的账号须探测底层钥匙串，NotFound 返回 false
+    assert!(!manager.is_configured("gemini").unwrap());
+    assert_eq!(backend.get_calls(), 1);
 
     let t0 = Instant::now();
     let first = manager
@@ -1470,7 +1472,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
     assert_eq!(first.expose_secret(), "sk-wave10b-initial-0001");
     assert_eq!(format!("{first:?}"), "[REDACTED]");
     assert_eq!(format!("{first}"), "[REDACTED]");
-    assert_eq!(backend.get_calls(), 1);
+    assert_eq!(backend.get_calls(), 2);
 
     let _ = manager
         .read_api_key_for_generation_at("Anthropic", t0 + Duration::from_secs(100))
@@ -1483,7 +1485,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("OPENAI", t0 + Duration::from_secs(299))
         .expect("within TTL must hit cache");
     assert_eq!(cached.expose_secret(), "sk-wave10b-initial-0001");
-    assert_eq!(backend.get_calls(), 2);
+    assert_eq!(backend.get_calls(), 3);
 
     // P2-05：达到 openai TTL 时 purge_expired_at 立即清理过期条目并挥发清零
     let purged = manager.purge_expired_at(t0 + Duration::from_secs(300));
@@ -1494,7 +1496,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("openai", t0 + Duration::from_secs(300))
         .expect("past TTL must re-read backend");
     assert_eq!(refreshed.expose_secret(), "sk-wave10b-rotated-0002");
-    assert_eq!(backend.get_calls(), 3);
+    assert_eq!(backend.get_calls(), 4);
 
     // P2-06：拒绝含控制字符或空白的密钥
     for bad in ["", "   ", "sk-nul\0bad", "sk-lf\n", "sk-cr\r"] {
@@ -1514,7 +1516,7 @@ fn wave_10b_keychain_native_ffi_security_normalization_concurrency_and_sanitizat
         .read_api_key_for_generation_at("OpenAI", t0 + Duration::from_secs(310))
         .expect("read after set should see new key");
     assert_eq!(after_set.expose_secret(), "sk-wave10b-updated-0003");
-    assert_eq!(backend.get_calls(), 4);
+    assert_eq!(backend.get_calls(), 5);
 
     manager
         .clear_api_key("openai")

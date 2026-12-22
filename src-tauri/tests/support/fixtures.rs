@@ -215,7 +215,7 @@ impl FixtureRepo {
             .map(strip_windows_verbatim_prefix);
 
         match parsed.subcommand {
-            Some(b"init") => {
+            Some(b"init" | b"init-db") => {
                 let init_target_dir = parsed
                     .init_target_dir
                     .as_deref()
@@ -1351,7 +1351,7 @@ impl FixtureRepo {
         Ok(out.status.success())
     }
 
-    /// 校验 `git init` 目标目录：若目标目录或其向夹具根方向已存在 `.git`、显式指定了已存在的
+    /// 校验 `git init` / `git init-db` 目标目录：若目标目录或其向夹具根方向已存在 `.git`、显式指定了已存在的
     /// `--git-dir`/`--separate-git-dir`，或在夹具边界内探测出已有仓库，则强制执行完整仓界校验
     fn verify_init_target_within_root(
         &self,
@@ -2197,21 +2197,74 @@ fn validate_git_args_within_root<'a>(
                 i += 1;
                 continue;
             }
-            if val_opt.is_none()
-                && (long_opt_matches_prefix(name, b"namespace", 2)
-                    || long_opt_matches_prefix(name, b"super-prefix", 2)
-                    || long_opt_matches_prefix(name, b"attr-source", 2)
-                    || long_opt_matches_prefix(name, b"list-cmds", 3))
-            {
-                i = if i + 1 < args.len() { i + 2 } else { i + 1 };
+            if long_opt_matches_prefix(name, b"list-cmds", 4) {
+                if val_opt.is_none() {
+                    return Err(
+                        "git --list-cmds requires inline '=...' groups argument".to_string()
+                    );
+                }
+                i += 1;
                 continue;
             }
+            if long_opt_matches_prefix(name, b"namespace", 2)
+                || long_opt_matches_prefix(name, b"super-prefix", 2)
+                || long_opt_matches_prefix(name, b"attr-source", 2)
+            {
+                if val_opt.is_some() {
+                    i += 1;
+                } else if args.get(i + 1).is_some() {
+                    i += 2;
+                } else {
+                    return Err(format!(
+                        "git top-level option '--{}' requires a value argument",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                continue;
+            }
+            // 明确顶层布尔选项白名单，禁止未识别长选项（如 --shallow-file）通过 i += 1 静默跳过
+            const SAFE_TOP_LEVEL_BOOL_LONG_OPTS: &[&[u8]] = &[
+                b"bare",
+                b"paginate",
+                b"no-pager",
+                b"no-replace-objects",
+                b"no-lazy-fetch",
+                b"no-optional-locks",
+                b"no-advice",
+                b"literal-pathspecs",
+                b"glob-pathspecs",
+                b"noglob-pathspecs",
+                b"icase-pathspecs",
+                b"version",
+                b"help",
+                b"html-path",
+                b"man-path",
+                b"info-path",
+            ];
+            if SAFE_TOP_LEVEL_BOOL_LONG_OPTS.contains(&name) {
+                if val_opt.is_some() {
+                    return Err(format!(
+                        "git top-level boolean option '--{}' does not accept '=' value",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                i += 1;
+                continue;
+            }
+            return Err(format!(
+                "unsupported git top-level long option '--{}' is rejected in fixture repo",
+                String::from_utf8_lossy(name)
+            ));
+        }
+        if matches!(bytes, b"-p" | b"-P" | b"-v" | b"-h") {
             i += 1;
             continue;
         }
         if bytes.starts_with(b"-") {
-            i += 1;
-            continue;
+            return Err(format!(
+                "unsupported git top-level short option '{}' is rejected in fixture repo",
+                String::from_utf8_lossy(bytes)
+            ));
         }
         subcommand = Some(bytes);
         subcommand_args_start = i + 1;
@@ -2290,7 +2343,7 @@ fn validate_subcommand_args_within_root(
     args: &[&OsStr],
 ) -> Result<Option<InitArgsValidation>, String> {
     match subcommand {
-        b"init" => validate_init_args(canonical_root, effective_cwd, args).map(Some),
+        b"init" | b"init-db" => validate_init_args(canonical_root, effective_cwd, args).map(Some),
         b"config" => {
             validate_config_args(canonical_root, effective_cwd, args)?;
             Ok(None)
@@ -2811,48 +2864,129 @@ fn validate_clone_args(
                     }
                     continue;
                 }
-                if val_opt.is_none()
-                    && (long_opt_matches_prefix(name, b"branch", 2)
-                        || long_opt_matches_prefix(name, b"origin", 2)
-                        || long_opt_matches_prefix(name, b"depth", 2)
-                        || long_opt_matches_prefix(name, b"shallow-since", 9)
-                        || long_opt_matches_prefix(name, b"shallow-exclude", 9)
-                        || long_opt_matches_prefix(name, b"filter", 2)
-                        || long_opt_matches_prefix(name, b"jobs", 2)
-                        || long_opt_matches_prefix(name, b"upload-pack", 2)
-                        || long_opt_matches_prefix(name, b"server-option", 3)
-                        || long_opt_matches_prefix(name, b"bundle-uri", 2))
+                if long_opt_matches_prefix(name, b"branch", 2)
+                    || long_opt_matches_prefix(name, b"origin", 2)
+                    || long_opt_matches_prefix(name, b"depth", 2)
+                    || long_opt_matches_prefix(name, b"shallow-since", 9)
+                    || long_opt_matches_prefix(name, b"shallow-exclude", 9)
+                    || long_opt_matches_prefix(name, b"filter", 2)
+                    || long_opt_matches_prefix(name, b"jobs", 2)
+                    || long_opt_matches_prefix(name, b"upload-pack", 2)
+                    || long_opt_matches_prefix(name, b"server-option", 3)
+                    || long_opt_matches_prefix(name, b"bundle-uri", 2)
+                    || long_opt_matches_prefix(name, b"revision", 3)
                 {
-                    i = if i + 1 < args.len() { i + 2 } else { i + 1 };
+                    if val_opt.is_some() {
+                        i += 1;
+                    } else if args.get(i + 1).is_some() {
+                        i += 2;
+                    } else {
+                        return Err(format!(
+                            "git clone option '--{}' requires a value argument",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
                     continue;
                 }
-                i += 1;
-                continue;
+                if long_opt_matches_prefix(name, b"recurse-submodules", 5)
+                    || matches!(name, b"recursive")
+                {
+                    i += 1;
+                    continue;
+                }
+                const SAFE_CLONE_BOOL_LONG_OPTS: &[&[u8]] = &[
+                    b"local",
+                    b"no-hardlinks",
+                    b"shared",
+                    b"dissociate",
+                    b"quiet",
+                    b"verbose",
+                    b"progress",
+                    b"no-checkout",
+                    b"bare",
+                    b"mirror",
+                    b"single-branch",
+                    b"no-single-branch",
+                    b"no-tags",
+                    b"shallow-submodules",
+                    b"no-shallow-submodules",
+                    b"remote-submodules",
+                    b"no-remote-submodules",
+                    b"sparse",
+                    b"reject-shallow",
+                    b"no-reject-shallow",
+                    b"also-filter-submodules",
+                    b"ipv4",
+                    b"ipv6",
+                    b"help",
+                ];
+                if SAFE_CLONE_BOOL_LONG_OPTS.contains(&name) {
+                    if val_opt.is_some() {
+                        return Err(format!(
+                            "git clone boolean option '--{}' does not accept '=' value",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "unsupported git clone long option '--{}' is rejected in fixture repo",
+                    String::from_utf8_lossy(name)
+                ));
             }
-            if bytes == b"-c" {
-                let next = args
-                    .get(i + 1)
-                    .ok_or_else(|| "git clone -c/--config requires key=value".to_string())?;
-                validate_config_override(
-                    canonical_root,
-                    effective_cwd,
-                    next.as_encoded_bytes(),
-                    false,
-                )?;
-                i += 2;
-                continue;
-            }
-            if let Some(val) = bytes.strip_prefix(b"-c").filter(|v| !v.is_empty()) {
-                validate_config_override(canonical_root, effective_cwd, val, false)?;
-                i += 1;
-                continue;
-            }
-            if matches!(bytes, b"-b" | b"-o" | b"-j" | b"-u") {
-                i = if i + 1 < args.len() { i + 2 } else { i + 1 };
-                continue;
-            }
-            if bytes.starts_with(b"-") {
-                i += 1;
+            if let Some(cluster) = bytes.strip_prefix(b"-").filter(|r| !r.is_empty()) {
+                // 逐字节解析组合短选项（如 -qb main . <dir>、-qc key=val . <dir>），防止漏消费参数错位目标目录
+                let mut consumed_extra = false;
+                let mut idx = 0usize;
+                while idx < cluster.len() {
+                    match cluster[idx] {
+                        b'l' | b's' | b'q' | b'v' | b'n' | b'4' | b'6' | b'h' => {
+                            idx += 1;
+                        }
+                        b'c' => {
+                            if idx + 1 < cluster.len() {
+                                validate_config_override(
+                                    canonical_root,
+                                    effective_cwd,
+                                    &cluster[idx + 1..],
+                                    false,
+                                )?;
+                            } else {
+                                let next = args.get(i + 1).ok_or_else(|| {
+                                    "git clone -c/--config requires key=value".to_string()
+                                })?;
+                                validate_config_override(
+                                    canonical_root,
+                                    effective_cwd,
+                                    next.as_encoded_bytes(),
+                                    false,
+                                )?;
+                                consumed_extra = true;
+                            }
+                            break;
+                        }
+                        b'b' | b'o' | b'j' | b'u' => {
+                            if idx + 1 >= cluster.len() {
+                                if args.get(i + 1).is_none() {
+                                    return Err(format!(
+                                        "git clone short option '{}' requires a value argument",
+                                        String::from_utf8_lossy(bytes)
+                                    ));
+                                }
+                                consumed_extra = true;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "unsupported git clone short option '{}' is rejected in fixture repo",
+                                String::from_utf8_lossy(bytes)
+                            ));
+                        }
+                    }
+                }
+                i += if consumed_extra { 2 } else { 1 };
                 continue;
             }
         }
@@ -2899,13 +3033,39 @@ fn validate_worktree_args(
             i += 1;
             break;
         }
-        i += 1;
+        if matches!(
+            bytes,
+            b"-v" | b"--verbose" | b"-q" | b"--quiet" | b"-h" | b"--help"
+        ) {
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "unsupported git worktree option '{}' before subcommand is rejected in fixture repo",
+            String::from_utf8_lossy(bytes)
+        ));
     }
     let Some(action) = action else {
         return Ok(());
     };
     let rest = &args[i..];
     if action == b"add" {
+        const SAFE_WORKTREE_ADD_BOOL_LONG_OPTS: &[&[u8]] = &[
+            b"force",
+            b"detach",
+            b"checkout",
+            b"no-checkout",
+            b"guess-remote",
+            b"no-guess-remote",
+            b"track",
+            b"no-track",
+            b"lock",
+            b"quiet",
+            b"orphan",
+            b"relative-paths",
+            b"no-relative-paths",
+            b"help",
+        ];
         let mut j = 0usize;
         let mut after_double_dash = false;
         while j < rest.len() {
@@ -2917,20 +3077,64 @@ fn validate_worktree_args(
                     continue;
                 }
                 if let Some((name, val_opt)) = split_long_option(bytes) {
-                    if val_opt.is_none() && long_opt_matches_prefix(name, b"reason", 2) {
-                        j = if j + 1 < rest.len() { j + 2 } else { j + 1 };
+                    if long_opt_matches_prefix(name, b"reason", 2) {
+                        if val_opt.is_some() {
+                            j += 1;
+                        } else if rest.get(j + 1).is_some() {
+                            j += 2;
+                        } else {
+                            return Err(
+                                "git worktree add --reason requires a value argument".to_string()
+                            );
+                        }
                         continue;
                     }
                     // `--orphan`、`--detach`、`--force` 等为无值布尔标志，绝不可跳过后续 `<path>` 参数
-                    j += 1;
-                    continue;
+                    if SAFE_WORKTREE_ADD_BOOL_LONG_OPTS.contains(&name) {
+                        if val_opt.is_some() {
+                            return Err(format!(
+                                "git worktree add boolean option '--{}' does not accept '=' value",
+                                String::from_utf8_lossy(name)
+                            ));
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported git worktree add long option '--{}' is rejected in fixture repo",
+                        String::from_utf8_lossy(name)
+                    ));
                 }
-                if matches!(bytes, b"-b" | b"-B") {
-                    j = if j + 1 < rest.len() { j + 2 } else { j + 1 };
-                    continue;
-                }
-                if bytes.starts_with(b"-") {
-                    j += 1;
+                if let Some(cluster) = bytes.strip_prefix(b"-").filter(|r| !r.is_empty()) {
+                    // 逐字节解析组合短选项（如 worktree add -fb review <dir> HEAD），精确识别 -f 无参、-b/-B 消费新分支名
+                    let mut consumed_extra = false;
+                    let mut idx = 0usize;
+                    while idx < cluster.len() {
+                        match cluster[idx] {
+                            b'f' | b'd' | b'q' | b'h' => {
+                                idx += 1;
+                            }
+                            b'b' | b'B' => {
+                                if idx + 1 >= cluster.len() {
+                                    if rest.get(j + 1).is_none() {
+                                        return Err(format!(
+                                            "git worktree add short option '{}' requires a branch name argument",
+                                            String::from_utf8_lossy(bytes)
+                                        ));
+                                    }
+                                    consumed_extra = true;
+                                }
+                                break;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "unsupported git worktree add short option '{}' is rejected in fixture repo",
+                                    String::from_utf8_lossy(bytes)
+                                ));
+                            }
+                        }
+                    }
+                    j += if consumed_extra { 2 } else { 1 };
                     continue;
                 }
             }
@@ -2944,6 +3148,7 @@ fn validate_worktree_args(
             break;
         }
     } else if action == b"move" {
+        const SAFE_WORKTREE_MOVE_BOOL_LONG_OPTS: &[&[u8]] = &[b"force", b"quiet", b"help"];
         let mut j = 0usize;
         let mut after_double_dash = false;
         let mut positionals: Vec<&[u8]> = Vec::new();
@@ -2956,14 +3161,40 @@ fn validate_worktree_args(
                     continue;
                 }
                 if let Some((name, val_opt)) = split_long_option(bytes) {
-                    if val_opt.is_none() && long_opt_matches_prefix(name, b"reason", 2) {
-                        j = if j + 1 < rest.len() { j + 2 } else { j + 1 };
+                    if long_opt_matches_prefix(name, b"reason", 2) {
+                        if val_opt.is_some() {
+                            j += 1;
+                        } else if rest.get(j + 1).is_some() {
+                            j += 2;
+                        } else {
+                            return Err(
+                                "git worktree move --reason requires a value argument".to_string()
+                            );
+                        }
                         continue;
                     }
-                    j += 1;
-                    continue;
+                    if SAFE_WORKTREE_MOVE_BOOL_LONG_OPTS.contains(&name) {
+                        if val_opt.is_some() {
+                            return Err(format!(
+                                "git worktree move boolean option '--{}' does not accept '=' value",
+                                String::from_utf8_lossy(name)
+                            ));
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported git worktree move long option '--{}' is rejected in fixture repo",
+                        String::from_utf8_lossy(name)
+                    ));
                 }
-                if bytes.starts_with(b"-") {
+                if let Some(cluster) = bytes.strip_prefix(b"-").filter(|r| !r.is_empty()) {
+                    if !cluster.iter().all(|&b| matches!(b, b'f' | b'q' | b'h')) {
+                        return Err(format!(
+                            "unsupported git worktree move short option '{}' is rejected in fixture repo",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
                     j += 1;
                     continue;
                 }

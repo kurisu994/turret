@@ -1147,6 +1147,8 @@ describe('10E.3 同源动作分发与绝不双触发（工具栏按钮 / 快捷�
       actionId: 'file.open_repo',
       repoId: null,
       invocationId: null,
+      windowLabel: null,
+      selectionEpoch: null,
     });
     expect(
       parseNativeMenuActionPayload('turret:action:repo/refresh', {
@@ -1156,6 +1158,8 @@ describe('10E.3 同源动作分发与绝不双触发（工具栏按钮 / 快捷�
       actionId: 'repo.refresh',
       repoId: null,
       invocationId: 'inv-9',
+      windowLabel: null,
+      selectionEpoch: null,
     });
     expect(parseNativeMenuActionPayload(TAURI_ACTION_EVENT_NAME, { actionId: 'unknown' })).toBeNull();
   });

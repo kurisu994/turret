@@ -173,6 +173,12 @@ fn contract_acceptance_manifest_integrity() {
         "fault_injection_layout_cross_repo_leak",
         "fault_injection_menu_action_envelope",
         "q0_q10_pure_tool_audit",
+        "regression_10i_config_hook_post_index_change_zero_trigger_during_ai_context",
+        "regression_10i_dot_git_trailing_space_and_snapshot_drift_stale_state",
+        "regression_10i_hook_output_secret_redaction_success_and_failure",
+        "regression_10i_layout_multi_window_optimistic_concurrency_and_fixture_guard",
+        "regression_10i_rename_single_path_unstage_fallback_and_stage_ancestor_conflict",
+        "e2e_10i_main_workflow_integration_acceptance",
     ];
     for prefix in required_extra_prefixes {
         let matched: Vec<&String> = test_fns
@@ -182,14 +188,15 @@ fn contract_acceptance_manifest_integrity() {
         assert_eq!(
             matched.len(),
             1,
-            "expected exactly 1 fault-injection/audit test for prefix '{prefix}', found {matched:?}"
+            "expected exactly 1 extra/regression/audit test for prefix '{prefix}', found {matched:?}"
         );
     }
 
     assert_eq!(
         test_fns.len(),
         16 + required_extra_prefixes.len(),
-        "cases/a.rs test manifest must contain exactly 20 tests (a01-a16 + 3 fault injections + Q0/Q10), found: {test_fns:?}"
+        "cases/a.rs test manifest must contain exactly {} tests (a01-a16 + 3 fault injections + Q0/Q10 + 10I regressions/e2e), found: {test_fns:?}",
+        16 + required_extra_prefixes.len()
     );
 
     // 校验 src-tauri/tests/cases_a.rs 为纯说明性存根，不重复注册 mod 或 #[test]，保持 acceptance.rs 为单一权威入口
@@ -887,14 +894,29 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
                 );
         assert_eq!(ai_cancel_empty_err.code, AppErrorCode::InvalidInput);
 
-        let ai_cancel_ok = dispatch_ipc_smoke(
+        // 10E P0-05/P0-06：对未注册/非活跃请求调用 ai_cancel_generation 必须明确返回 StaleState（绝不假成功 Ok(null)）
+        let ai_cancel_missing_err = dispatch_ipc_smoke(
             "ai_cancel_generation",
             json!({ "requestId": "ai-req-1" }),
             None,
         )
         .await
-        .expect("ai_cancel_generation with non-empty requestId must succeed idempotently");
-        assert_eq!(ai_cancel_ok, json!(null));
+        .expect_err(
+            "ai_cancel_generation for unregistered/inactive requestId must return structured StaleState",
+        );
+        assert_eq!(ai_cancel_missing_err.code, AppErrorCode::StaleState);
+        let cancel_details = ai_cancel_missing_err
+            .details
+            .as_ref()
+            .expect("stale ai_cancel_generation error must include details");
+        assert_eq!(
+            cancel_details.get("reason").and_then(Value::as_str),
+            Some("ai_request_not_found")
+        );
+        assert_eq!(
+            cancel_details.get("requestId").and_then(Value::as_str),
+            Some("ai-req-1")
+        );
 
         // 10E 已接通已交付动作的 action_dispatch：view.working_copy 返回 Ok，未注册仓 repo.refresh 返回 InvalidInput
         let working_copy_action_ok = dispatch_ipc_smoke(
