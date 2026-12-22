@@ -295,6 +295,7 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
         "secret",
         "secrets",
         "password",
+        "passwords",
         "passwd",
         "credential",
         "credentials",
@@ -319,6 +320,11 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
         ("refresh", "token"),
         ("secret", "key"),
         ("private", "key"),
+        ("signing", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("client", "key"),
+        ("service", "key"),
         ("client", "secret"),
         ("session", "token"),
         ("bearer", "token"),
@@ -336,7 +342,13 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
         return false;
     }
 
-    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
+    if segments.iter().any(|seg| {
+        SENSITIVE_SEGMENTS.contains(seg)
+            || seg.starts_with("credential")
+            || seg.starts_with("password")
+            || seg.starts_with("passwd")
+            || (seg.starts_with("secret") && *seg != "secretary")
+    }) {
         return true;
     }
 
@@ -345,6 +357,24 @@ fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
         .any(|pair| SENSITIVE_ADJACENT_PAIRS.contains(&(pair[0], pair[1])))
     {
         return true;
+    }
+
+    // 连字符敏感 HTTP 头名模式覆盖 `*-Auth*`（排除 author/authored/authority 等普通词）与 `*-Key`
+    if lowered.contains('-') {
+        if segments.iter().any(|seg| {
+            *seg == "auth"
+                || *seg == "authn"
+                || *seg == "authz"
+                || (seg.starts_with("auth") && !seg.starts_with("author"))
+        }) {
+            return true;
+        }
+        if segments
+            .last()
+            .is_some_and(|&last| last == "key" || last == "keys")
+        {
+            return true;
+        }
     }
 
     if segments
@@ -441,13 +471,366 @@ fn is_auth_scheme_prefix(tok: &[u8]) -> bool {
         || tok.eq_ignore_ascii_case(b"pat")
 }
 
-/// 判断无引号词元是否形如独立的 `key=value` 赋值（允许 Base64 末尾 `=` / `==` 填充不被误判为赋值）
+/// 判断无引号词元是否形如独立的 `key=value` 赋值（要求 `=` 左侧为合法标识符且右侧非纯 Base64 `=` 填充，
+/// 避免将 `SharedKey demo:YWJjZA==` 或含冒号凭据 `acct:sig=abc` 误判为独立赋值）
 fn is_kv_assignment_token(tok: &[u8]) -> bool {
     let Some(eq_pos) = tok.iter().position(|&b| b == b'=') else {
         return false;
     };
+    if eq_pos == 0 {
+        return false;
+    }
+    let before_eq = &tok[..eq_pos];
+    if !before_eq[0].is_ascii_alphabetic() || !before_eq.iter().all(|&b| is_key_ident_byte(b)) {
+        return false;
+    }
     let after_eq = &tok[eq_pos + 1..];
     !after_eq.is_empty() && !after_eq.iter().all(|&b| b == b'=')
+}
+
+/// 判定 `bytes[start..]` 是否起始一个新的 `<Ident>:` 头名或标签（冒号位于标识符末尾且后接空白与值，
+/// 与凭据内部冒号如 `demo:YWJjZA==` 明确区分）
+fn is_colon_header_or_label_at(bytes: &[u8], start: usize) -> bool {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_key_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    if end == start || end >= bytes.len() || bytes[end] != b':' {
+        return false;
+    }
+    let mut after_colon = end + 1;
+    let mut saw_ws = false;
+    while after_colon < bytes.len() && matches!(bytes[after_colon], b' ' | b'\t') {
+        saw_ws = true;
+        after_colon += 1;
+    }
+    saw_ws && after_colon < bytes.len() && !matches!(bytes[after_colon], b'\r' | b'\n')
+}
+
+/// 判定 `bytes[start..]` 是否起始一个带空格的独立赋值 `ident = value`（如 `tokenizer = safe_word`）
+fn is_spaced_kv_assignment_at(bytes: &[u8], start: usize) -> bool {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_key_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    if end == start || end >= bytes.len() || !matches!(bytes[end], b' ' | b'\t') {
+        return false;
+    }
+    let mut eq = end;
+    while eq < bytes.len() && matches!(bytes[eq], b' ' | b'\t') {
+        eq += 1;
+    }
+    if eq >= bytes.len() || bytes[eq] != b'=' {
+        return false;
+    }
+    let mut after_eq = eq + 1;
+    while after_eq < bytes.len() && matches!(bytes[after_eq], b' ' | b'\t') {
+        after_eq += 1;
+    }
+    after_eq < bytes.len() && !matches!(bytes[after_eq], b'\r' | b'\n')
+}
+
+/// 当前键所处的外层语法边界（防止整值脱敏吞掉外层括号、JSON 引号或转义双引号）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnclosingBoundary {
+    None,
+    Byte(u8),
+    EscapedDoubleQuote,
+}
+
+/// 检测当前键起始位置 `idx` 是否处于未闭合括号、外层双/单引号或转义双引号 `\"...\"` 字符串内
+fn detect_enclosing_delimiter(bytes: &[u8], idx: usize) -> EnclosingBoundary {
+    if idx >= 2 && bytes[idx - 2] == b'\\' && bytes[idx - 1] == b'"' {
+        return EnclosingBoundary::EscapedDoubleQuote;
+    }
+    if let Some(prev) = idx.checked_sub(1).map(|i| bytes[i]) {
+        match prev {
+            b'(' => return EnclosingBoundary::Byte(b')'),
+            b'[' => return EnclosingBoundary::Byte(b']'),
+            b'{' => return EnclosingBoundary::Byte(b'}'),
+            b'"' => return EnclosingBoundary::Byte(b'"'),
+            b'\'' if idx < 2 || bytes[idx - 2] != b'\\' => return EnclosingBoundary::Byte(b'\''),
+            _ => {}
+        }
+    }
+    let mut line_start = idx;
+    while line_start > 0 && !matches!(bytes[line_start - 1], b'\n' | b'\r') {
+        line_start -= 1;
+    }
+    let mut in_double_quote = false;
+    let mut in_escaped_double_quote = false;
+    let mut scan = line_start;
+    while scan < idx {
+        if bytes[scan] == b'\\' && scan + 1 < idx && bytes[scan + 1] < 0x80 {
+            if !in_double_quote && bytes[scan + 1] == b'"' {
+                in_escaped_double_quote = !in_escaped_double_quote;
+            }
+            scan += 2;
+            continue;
+        }
+        if bytes[scan] == b'"' {
+            in_double_quote = !in_double_quote;
+        }
+        scan += 1;
+    }
+    if in_double_quote {
+        EnclosingBoundary::Byte(b'"')
+    } else if in_escaped_double_quote {
+        EnclosingBoundary::EscapedDoubleQuote
+    } else {
+        EnclosingBoundary::None
+    }
+}
+
+/// 消费整行敏感 HTTP 头（`Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`）的值区间，尊重外层括号/JSON 引号边界
+fn consume_full_line_header_value(
+    bytes: &[u8],
+    val_start: usize,
+    enclosing: EnclosingBoundary,
+) -> usize {
+    let mut scan = val_start;
+    while scan < bytes.len() && !matches!(bytes[scan], b'\r' | b'\n') {
+        if enclosing == EnclosingBoundary::Byte(b'"')
+            && bytes[scan] == b'\\'
+            && scan + 1 < bytes.len()
+            && bytes[scan + 1] < 0x80
+        {
+            scan += 2;
+            continue;
+        }
+        if enclosing == EnclosingBoundary::EscapedDoubleQuote && bytes[scan..].starts_with(b"\\\"")
+        {
+            break;
+        }
+        if let Some(ph_len) = match_redacted_placeholder(bytes, scan) {
+            scan += ph_len;
+            continue;
+        }
+        if let EnclosingBoundary::Byte(close) = enclosing {
+            if bytes[scan] == close {
+                break;
+            }
+        }
+        scan += 1;
+    }
+    let stopped_at_boundary = match enclosing {
+        EnclosingBoundary::None => false,
+        EnclosingBoundary::Byte(close) => scan < bytes.len() && bytes[scan] == close,
+        EnclosingBoundary::EscapedDoubleQuote => bytes[scan..].starts_with(b"\\\""),
+    };
+    if stopped_at_boundary {
+        while scan > val_start && matches!(bytes[scan - 1], b' ' | b'\t') {
+            scan -= 1;
+        }
+    }
+    scan
+}
+
+fn is_header_token_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b';' | b',' | b'}' | b']' | b')' | b'"' | b'\'')
+}
+
+/// 扫描敏感 HTTP 头内部带引号词元（仅对 ASCII 转义步进 2 字节，始终保持合法 UTF-8 边界）
+fn scan_header_quoted_token(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut scan = start + 1;
+    while scan < bytes.len() && !matches!(bytes[scan], b'\r' | b'\n') {
+        if bytes[scan] == b'\\' && scan + 1 < bytes.len() && bytes[scan + 1] < 0x80 {
+            scan += 2;
+        } else if bytes[scan] == quote {
+            scan += 1;
+            break;
+        } else {
+            scan += 1;
+        }
+    }
+    scan
+}
+
+/// 识别 HTTP 认证参数 `key="value"` / `key='value'` 并返回参数结束偏移
+fn scan_quoted_auth_param(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || !bytes[start].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut eq = start;
+    while eq < bytes.len() && is_key_ident_byte(bytes[eq]) {
+        eq += 1;
+    }
+    if eq == start || eq >= bytes.len() || bytes[eq] != b'=' {
+        return None;
+    }
+    let val_pos = eq + 1;
+    if val_pos < bytes.len() && matches!(bytes[val_pos], b'"' | b'\'') {
+        Some(scan_header_quoted_token(bytes, val_pos))
+    } else {
+        None
+    }
+}
+
+/// 扫描敏感连字符/自定义 HTTP 头冒号后的完整值区间：
+/// - 完整消费含冒号/Base64 填充/空格分隔的多词元凭据（如 `SharedKey demo:YWJjZA==`、`CustomScheme acct:tok==`）；
+/// - 完整消费多参数认证头（`Digest` / `AWS4-HMAC-SHA256` / 带 `,`/`;` 续段的头参数）及已有占位符后的残余凭据；
+/// - 遇到行尾、外层闭合括号/引号、同行新头名/标签或独立非认证 `key=value` 赋值时准确停界。
+fn consume_sensitive_http_header_value(
+    bytes: &[u8],
+    val_start: usize,
+    enclosing: EnclosingBoundary,
+) -> usize {
+    let inside_json_str = enclosing == EnclosingBoundary::Byte(b'"');
+    let inside_escaped_str = enclosing == EnclosingBoundary::EscapedDoubleQuote;
+
+    let scan_unquoted_token = |start: usize| -> usize {
+        let mut end = start;
+        while end < bytes.len() {
+            if inside_escaped_str && bytes[end..].starts_with(b"\\\"") {
+                break;
+            }
+            if !inside_escaped_str && bytes[end..].starts_with(b"\\\"") {
+                end += 2;
+                continue;
+            }
+            if is_header_token_delimiter(bytes[end]) {
+                break;
+            }
+            end += 1;
+        }
+        end
+    };
+
+    let mut val_end = if let Some(ph_len) = match_redacted_placeholder(bytes, val_start) {
+        val_start + ph_len
+    } else if let Some(q_end) = (!inside_json_str)
+        .then(|| scan_quoted_auth_param(bytes, val_start))
+        .flatten()
+    {
+        q_end
+    } else {
+        scan_unquoted_token(val_start)
+    };
+
+    if val_end == val_start {
+        return val_start;
+    }
+
+    let first_tok = &bytes[val_start..val_end];
+    let mut in_param_continuation = is_multi_param_auth_scheme(first_tok);
+
+    loop {
+        let mut next = val_end;
+        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+            next += 1;
+        }
+        if next >= bytes.len() || matches!(bytes[next], b'\r' | b'\n' | b')' | b']' | b'}') {
+            break;
+        }
+        if inside_escaped_str && bytes[next..].starts_with(b"\\\"") {
+            break;
+        }
+        if let EnclosingBoundary::Byte(close) = enclosing {
+            if bytes[next] == close {
+                break;
+            }
+        }
+
+        // 处理 `,` / `;` 参数续段：后接闭合边界或同行新头名/标签则停界，否则继续消费参数续段
+        if matches!(bytes[next], b',' | b';') {
+            let mut after_sep = next + 1;
+            while after_sep < bytes.len() && matches!(bytes[after_sep], b' ' | b'\t') {
+                after_sep += 1;
+            }
+            let hits_close = match enclosing {
+                EnclosingBoundary::None => false,
+                EnclosingBoundary::Byte(close) => {
+                    after_sep < bytes.len() && bytes[after_sep] == close
+                }
+                EnclosingBoundary::EscapedDoubleQuote => bytes[after_sep..].starts_with(b"\\\""),
+            };
+            if after_sep >= bytes.len()
+                || matches!(bytes[after_sep], b'\r' | b'\n' | b')' | b']' | b'}')
+                || hits_close
+                || is_colon_header_or_label_at(bytes, after_sep)
+            {
+                break;
+            }
+            in_param_continuation = true;
+            val_end = next + 1;
+            continue;
+        }
+
+        // 处理带引号的续段凭据词元（仅在前有空白或分隔符且非外层闭合引号时消费）
+        if matches!(bytes[next], b'"' | b'\'') {
+            let preceded_by_ws_or_sep = next > val_end
+                || (val_end > val_start && matches!(bytes[val_end - 1], b',' | b';'));
+            let looks_like_closing_quote = next + 1 >= bytes.len()
+                || matches!(
+                    bytes[next + 1],
+                    b',' | b'}' | b']' | b')' | b'\r' | b'\n' | b' ' | b'\t'
+                );
+            if !inside_json_str && preceded_by_ws_or_sep && !looks_like_closing_quote {
+                val_end = scan_header_quoted_token(bytes, next);
+                continue;
+            }
+            break;
+        }
+
+        // 消费已有完整占位符（例如 `Bearer`/`Basic`/`SharedKey` 预脱敏后的 `[REDACTED]`）
+        if let Some(ph_len) = match_redacted_placeholder(bytes, next) {
+            val_end = next + ph_len;
+            continue;
+        }
+
+        // 遇到新的 `<Header-Name>: ` 或 `<label>: ` 则停界（不误判凭据内部冒号 `demo:YWJjZA==`）
+        if is_colon_header_or_label_at(bytes, next) {
+            break;
+        }
+
+        // 非多参数续段内遇到独立的带空格赋值 `ident = value` 则停界
+        if !in_param_continuation && is_spaced_kv_assignment_at(bytes, next) {
+            break;
+        }
+
+        if let Some(q_end) = (!inside_json_str)
+            .then(|| scan_quoted_auth_param(bytes, next))
+            .flatten()
+        {
+            val_end = q_end;
+            continue;
+        }
+
+        let tok_end = scan_unquoted_token(next);
+        if tok_end == next {
+            break;
+        }
+
+        let tok = &bytes[next..tok_end];
+        if is_kv_assignment_token(tok) {
+            let mut peek_after = tok_end;
+            while peek_after < bytes.len() && matches!(bytes[peek_after], b' ' | b'\t') {
+                peek_after += 1;
+            }
+            let followed_by_param_sep =
+                peek_after < bytes.len() && matches!(bytes[peek_after], b',' | b';');
+            if in_param_continuation || followed_by_param_sep {
+                val_end = tok_end;
+                continue;
+            }
+            break;
+        }
+
+        val_end = tok_end;
+    }
+
+    while val_end > val_start && matches!(bytes[val_end - 1], b',' | b';') {
+        val_end -= 1;
+    }
+
+    val_end
 }
 
 fn redact_auth_schemes(input: &str) -> String {
@@ -457,6 +840,16 @@ fn redact_auth_schemes(input: &str) -> String {
 
     while idx < bytes.len() {
         let matched = if is_word_boundary_before(bytes, idx)
+            && bytes.len() - idx >= 14
+            && bytes[idx..idx + 14].eq_ignore_ascii_case(b"sharedkeylite ")
+        {
+            Some(("SharedKeyLite", 14usize))
+        } else if is_word_boundary_before(bytes, idx)
+            && bytes.len() - idx >= 10
+            && bytes[idx..idx + 10].eq_ignore_ascii_case(b"sharedkey ")
+        {
+            Some(("SharedKey", 10usize))
+        } else if is_word_boundary_before(bytes, idx)
             && bytes.len() - idx >= 7
             && bytes[idx..idx + 7].eq_ignore_ascii_case(b"bearer ")
         {
@@ -490,6 +883,7 @@ fn redact_auth_schemes(input: &str) -> String {
                     bytes[val_end],
                     b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
                 )
+                && !bytes[val_end..].starts_with(b"\\\"")
             {
                 val_end += 1;
             }
@@ -586,14 +980,19 @@ fn redact_kv_secrets(input: &str) -> String {
                     if val_start < bytes.len() && !matches!(bytes[val_start], b'\r' | b'\n') {
                         let is_header_colon = !was_quoted && bytes[sep_idx] == b':';
 
-                        // 情况 0：整行整值脱敏的敏感 HTTP 头（Authorization / Proxy-Authorization / Cookie / Set-Cookie）
+                        // 情况 0：整行整值脱敏的标准敏感 HTTP 头（Authorization / Proxy-Authorization / Cookie / Set-Cookie）
                         if is_header_colon && is_full_line_sensitive_header_key(key) {
-                            let mut val_end = val_start;
-                            while val_end < bytes.len() && !matches!(bytes[val_end], b'\r' | b'\n')
-                            {
-                                val_end += 1;
-                            }
+                            let enclosing_close = detect_enclosing_delimiter(bytes, idx);
+                            let val_end =
+                                consume_full_line_header_value(bytes, val_start, enclosing_close);
                             if val_end > val_start {
+                                if match_redacted_placeholder(bytes, val_start)
+                                    .is_some_and(|ph_len| val_end == val_start + ph_len)
+                                {
+                                    out.push_str(&input[idx..val_end]);
+                                    idx = val_end;
+                                    continue;
+                                }
                                 out.push_str(&input[idx..val_start]);
                                 out.push_str("[REDACTED]");
                                 idx = val_end;
@@ -614,7 +1013,10 @@ fn redact_kv_secrets(input: &str) -> String {
                                     closed = true;
                                     break;
                                 }
-                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                if bytes[scan] == b'\\'
+                                    && scan + 1 < bytes.len()
+                                    && bytes[scan + 1] < 0x80
+                                {
                                     scan += 2;
                                 } else {
                                     scan += 1;
@@ -638,7 +1040,10 @@ fn redact_kv_secrets(input: &str) -> String {
                                 if matches!(bytes[scan], b'\n' | b'\r') {
                                     break;
                                 }
-                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                if bytes[scan] == b'\\'
+                                    && scan + 1 < bytes.len()
+                                    && bytes[scan + 1] < 0x80
+                                {
                                     scan += 2;
                                 } else if bytes[scan] == quote {
                                     scan += 1;
@@ -658,14 +1063,38 @@ fn redact_kv_secrets(input: &str) -> String {
                             continue;
                         }
 
-                        // 情况 B2：识别已有完整脱敏占位符（[REDACTED] / [REDACTED_TOKEN] / [REDACTED_KEY]），确保重复脱敏严格幂等
+                        // 情况 B1：敏感连字符 / X-* HTTP 头（X-Auth-Token / X-Api-Key / X-Access-Token / *-Token / *-Auth* / *-Key / *-Secret* / *-Credential* / *-Password*）
+                        // 在冒号后整值脱敏（含 SharedKey demo:YWJjZA== 等含冒号多词元值与多参数认证头，同时捕获占位符后的残余凭据）
+                        if is_header_colon && is_sensitive_http_header_key(key) {
+                            let enclosing_close = detect_enclosing_delimiter(bytes, idx);
+                            let val_end = consume_sensitive_http_header_value(
+                                bytes,
+                                val_start,
+                                enclosing_close,
+                            );
+                            if val_end > val_start {
+                                if match_redacted_placeholder(bytes, val_start)
+                                    .is_some_and(|ph_len| val_end == val_start + ph_len)
+                                {
+                                    out.push_str(&input[idx..val_end]);
+                                    idx = val_end;
+                                    continue;
+                                }
+                                out.push_str(&input[idx..val_start]);
+                                out.push_str("[REDACTED]");
+                                idx = val_end;
+                                continue;
+                            }
+                        }
+
+                        // 情况 B2：非 HTTP 头键值识别已有完整脱敏占位符（[REDACTED] / [REDACTED_TOKEN] / [REDACTED_KEY]），确保重复脱敏严格幂等
                         if let Some(ph_len) = match_redacted_placeholder(bytes, val_start) {
                             out.push_str(&input[idx..val_start + ph_len]);
                             idx = val_start + ph_len;
                             continue;
                         }
 
-                        // 情况 C：无引号值（支持敏感 HTTP 头的 Scheme Base64(=/==) 凭据与多参数整值脱敏）
+                        // 情况 C：非 HTTP 头无引号值（支持 `=` 赋值场景的认证方案 + 含冒号/Base64 凭据与多参数方案）
                         let mut val_end = val_start;
                         while val_end < bytes.len() && !is_unquoted_value_delimiter(bytes[val_end])
                         {
@@ -674,18 +1103,14 @@ fn redact_kv_secrets(input: &str) -> String {
                         if val_end > val_start {
                             let first_tok = &bytes[val_start..val_end];
                             let is_auth_key = is_authorization_header_key(key);
-                            let is_http_hdr = is_header_colon && is_sensitive_http_header_key(key);
                             let is_multi_param = is_multi_param_auth_scheme(first_tok);
                             let is_scheme_prefix = is_auth_scheme_prefix(first_tok);
 
-                            if (is_auth_key || is_http_hdr) && is_multi_param {
-                                // 多参数认证头（如 Digest / AWS4-HMAC-SHA256 / OAuth / Hawk）整值脱敏至行尾
-                                while val_end < bytes.len()
-                                    && !matches!(bytes[val_end], b'\r' | b'\n')
-                                {
-                                    val_end += 1;
-                                }
-                            } else if is_auth_key || is_http_hdr {
+                            if is_auth_key && is_multi_param {
+                                let enclosing = detect_enclosing_delimiter(bytes, idx);
+                                val_end =
+                                    consume_full_line_header_value(bytes, val_start, enclosing);
+                            } else if is_auth_key || is_scheme_prefix {
                                 let mut next = val_end;
                                 while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
                                     next += 1;
@@ -694,27 +1119,29 @@ fn redact_kv_secrets(input: &str) -> String {
                                     && next < bytes.len()
                                     && !matches!(bytes[next], b'\r' | b'\n')
                                 {
-                                    let candidate = if let Some(ph_len) =
-                                        match_redacted_placeholder(bytes, next)
-                                    {
-                                        Some(next + ph_len)
+                                    let enclosing = detect_enclosing_delimiter(bytes, idx);
+                                    if let Some(ph_len) = match_redacted_placeholder(bytes, next) {
+                                        val_end = next + ph_len;
                                     } else if matches!(bytes[next], b'"' | b'\'') {
-                                        let quote = bytes[next];
-                                        let mut scan = next + 1;
-                                        while scan < bytes.len()
-                                            && !matches!(bytes[scan], b'\r' | b'\n')
-                                        {
-                                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                                                scan += 2;
-                                            } else if bytes[scan] == quote {
-                                                scan += 1;
-                                                break;
-                                            } else {
-                                                scan += 1;
-                                            }
+                                        let hits_enclosing =
+                                            enclosing == EnclosingBoundary::Byte(bytes[next]);
+                                        let looks_like_closing = next + 1 >= bytes.len()
+                                            || matches!(
+                                                bytes[next + 1],
+                                                b',' | b'}'
+                                                    | b']'
+                                                    | b')'
+                                                    | b'\r'
+                                                    | b'\n'
+                                                    | b' '
+                                                    | b'\t'
+                                            );
+                                        if !hits_enclosing && !looks_like_closing {
+                                            val_end = scan_header_quoted_token(bytes, next);
                                         }
-                                        Some(scan)
-                                    } else {
+                                    } else if !is_colon_header_or_label_at(bytes, next)
+                                        && !is_spaced_kv_assignment_at(bytes, next)
+                                    {
                                         let mut second_end = next;
                                         while second_end < bytes.len()
                                             && !is_unquoted_value_delimiter(bytes[second_end])
@@ -722,51 +1149,9 @@ fn redact_kv_secrets(input: &str) -> String {
                                             second_end += 1;
                                         }
                                         let second_tok = &bytes[next..second_end];
-                                        if second_end > next
-                                            && !is_kv_assignment_token(second_tok)
-                                            && !second_tok.contains(&b':')
+                                        if second_end > next && !is_kv_assignment_token(second_tok)
                                         {
-                                            Some(second_end)
-                                        } else {
-                                            None
-                                        }
-                                    };
-
-                                    if let Some(cand_end) = candidate {
-                                        if is_auth_key || is_scheme_prefix {
-                                            val_end = cand_end;
-                                        } else if is_http_hdr {
-                                            // 自定义 HTTP 头的未知方案 + 凭据：仅当后接行尾或 `,`/`;` 头参数分隔符时消费，避免误吞同行普通文本
-                                            let mut after_cand = cand_end;
-                                            while after_cand < bytes.len()
-                                                && matches!(bytes[after_cand], b' ' | b'\t')
-                                            {
-                                                after_cand += 1;
-                                            }
-                                            if after_cand == bytes.len()
-                                                || matches!(
-                                                    bytes[after_cand],
-                                                    b'\r' | b'\n' | b',' | b';'
-                                                )
-                                            {
-                                                val_end = cand_end;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 敏感 HTTP 头若后接 `,` 或 `;` 参数续段（如 `X-Api-Key: k1=v1; k2=v2` 或 `X-Auth-Token: Token YWJjZA==, scope=admin`），整值脱敏至行尾
-                                if is_http_hdr {
-                                    let mut peek = val_end;
-                                    while peek < bytes.len() && matches!(bytes[peek], b' ' | b'\t')
-                                    {
-                                        peek += 1;
-                                    }
-                                    if peek < bytes.len() && matches!(bytes[peek], b',' | b';') {
-                                        while val_end < bytes.len()
-                                            && !matches!(bytes[val_end], b'\r' | b'\n')
-                                        {
-                                            val_end += 1;
+                                            val_end = second_end;
                                         }
                                     }
                                 }
@@ -1217,6 +1602,15 @@ pub struct LayoutSnapshot {
     /// 可选单调写入代次（跨窗口接管时必须严格递增；None 时不序列化以保持黄金契约兼容）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_epoch: Option<u64>,
+    /// 可选读取基线写入方标识（声明本次保存基于的已确认磁盘版本 writerId；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_writer_id: Option<String>,
+    /// 可选读取基线写入代次（声明本次保存基于的已确认磁盘版本 writeEpoch；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_epoch: Option<u64>,
+    /// 可选读取基线写入序号（声明本次保存基于的已确认磁盘版本 writeSequence；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_sequence: Option<u64>,
 }
 
 impl LayoutSnapshot {
@@ -1240,6 +1634,9 @@ impl LayoutSnapshot {
             write_sequence: None,
             writer_id: None,
             write_epoch: None,
+            expected_base_writer_id: None,
+            expected_base_epoch: None,
+            expected_base_sequence: None,
         }
     }
 
@@ -1524,7 +1921,7 @@ pub enum AiCommitMode {
     Amend,
 }
 
-/// AI 生成 Commit Message 请求 DTO（冻结 1:1 requestId/operationId 及草稿修订号）
+/// AI 生成 Commit Message 请求 DTO（冻结 1:1 requestId/operationId、草稿修订号与可选配置版本/端点绑定）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiGenerateCommitRequest {
@@ -1535,6 +1932,15 @@ pub struct AiGenerateCommitRequest {
     pub commit_mode: AiCommitMode,
     pub base_oid: Option<String>,
     pub draft_revision: u64,
+    /// 可选绑定的已确认 AI 配置版本号（生产生成入口校验与当前进程级 active 一致；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u64>,
+    /// 可选绑定的预期 AI 端点 Base URL（与当前进程级 active 端点一致；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_url: Option<String>,
+    /// 可选绑定的预期 AI 模型名称（与当前进程级 active 模型一致；None 时不序列化以保持黄金契约兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_model: Option<String>,
 }
 
 /// IPC 连通性探测请求
@@ -2039,19 +2445,275 @@ mod tests {
         assert!(!obj.contains_key("writeSequence"));
         assert!(!obj.contains_key("writerId"));
         assert!(!obj.contains_key("writeEpoch"));
+        assert!(!obj.contains_key("expectedBaseWriterId"));
+        assert!(!obj.contains_key("expectedBaseEpoch"));
+        assert!(!obj.contains_key("expectedBaseSequence"));
+
+        // 旧版不含基线字段的 JSON 必须向后兼容反序列化为 None
+        let legacy_decoded: LayoutSnapshot =
+            serde_json::from_value(default_json).expect("deserialize legacy default layout");
+        assert_eq!(legacy_decoded, LayoutSnapshot::default_main());
 
         let mut versioned = LayoutSnapshot::default_main();
         versioned.write_sequence = Some(3);
         versioned.writer_id = Some("win-main-1".to_string());
         versioned.write_epoch = Some(2);
+        versioned.expected_base_writer_id = Some("win-main-0".to_string());
+        versioned.expected_base_epoch = Some(1);
+        versioned.expected_base_sequence = Some(2);
         let encoded = serde_json::to_value(&versioned).expect("serialize versioned layout");
         assert_eq!(encoded["writeSequence"], serde_json::json!(3));
         assert_eq!(encoded["writerId"], serde_json::json!("win-main-1"));
         assert_eq!(encoded["writeEpoch"], serde_json::json!(2));
+        assert_eq!(
+            encoded["expectedBaseWriterId"],
+            serde_json::json!("win-main-0")
+        );
+        assert_eq!(encoded["expectedBaseEpoch"], serde_json::json!(1));
+        assert_eq!(encoded["expectedBaseSequence"], serde_json::json!(2));
 
         let decoded: LayoutSnapshot =
             serde_json::from_value(encoded).expect("deserialize versioned layout");
         assert_eq!(decoded, versioned);
+    }
+
+    #[test]
+    fn ai_generate_commit_request_optional_binding_fields_preserve_backward_compatibility() {
+        let legacy_json = serde_json::json!({
+            "repoId": "repo-1",
+            "requestId": "ai-req-legacy",
+            "operationId": "op-ai-legacy",
+            "indexVersion": 3,
+            "commitMode": "normal",
+            "baseOid": "0123456789abcdef0123456789abcdef01234567",
+            "draftRevision": 1
+        });
+        let legacy_req: AiGenerateCommitRequest =
+            serde_json::from_value(legacy_json.clone()).expect("deserialize legacy ai request");
+        assert_eq!(legacy_req.config_version, None);
+        assert_eq!(legacy_req.expected_base_url, None);
+        assert_eq!(legacy_req.expected_model, None);
+        assert_eq!(
+            serde_json::to_value(&legacy_req).expect("re-serialize legacy ai request"),
+            legacy_json
+        );
+
+        let bound_req = AiGenerateCommitRequest {
+            repo_id: "repo-1".to_string(),
+            request_id: "ai-req-bound".to_string(),
+            operation_id: "op-ai-bound".to_string(),
+            index_version: 5,
+            commit_mode: AiCommitMode::Amend,
+            base_oid: Some("abcdef0123456789abcdef0123456789abcdef01".to_string()),
+            draft_revision: 2,
+            config_version: Some(7),
+            expected_base_url: Some("https://private.example.com/v1".to_string()),
+            expected_model: Some("custom-model-v2".to_string()),
+        };
+        let encoded = serde_json::to_value(&bound_req).expect("serialize bound ai request");
+        assert_eq!(encoded["configVersion"], serde_json::json!(7));
+        assert_eq!(
+            encoded["expectedBaseUrl"],
+            serde_json::json!("https://private.example.com/v1")
+        );
+        assert_eq!(
+            encoded["expectedModel"],
+            serde_json::json!("custom-model-v2")
+        );
+        let roundtrip: AiGenerateCommitRequest =
+            serde_json::from_value(encoded).expect("deserialize bound ai request");
+        assert_eq!(roundtrip, bound_req);
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_shared_key_colon_headers_hyphen_patterns_and_is_idempotent() {
+        let exact_cases = [
+            (
+                "X-Auth-Token: SharedKey demo:YWJjZA==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "x-auth-token: sharedkey demo:YWJjZA==",
+                "x-auth-token: [REDACTED]",
+            ),
+            (
+                "Authorization: SharedKey account:YWJjZA==",
+                "Authorization: [REDACTED]",
+            ),
+            (
+                "Proxy-Authorization: SharedKey proxyacct:YWJjZA==",
+                "Proxy-Authorization: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: SharedKeyLite liteacct:YWJjZA==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: SharedKey demo:YWJjZA== extra_sig:9988==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: [REDACTED] demo:YWJjZA==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Api-Key: SharedKey apiacct:c2VjcmV0PQ==",
+                "X-Api-Key: [REDACTED]",
+            ),
+            (
+                "X-Access-Token: CustomScheme acc:dG9rZW4=",
+                "X-Access-Token: [REDACTED]",
+            ),
+            (
+                "X-Custom-Secret: SharedKey svc:c2VjcmV0X3ZhbA==",
+                "X-Custom-Secret: [REDACTED]",
+            ),
+            (
+                "X-Service-Credential: CustomScheme cred_user:Y3JlZF9wYXNz== extra_part",
+                "X-Service-Credential: [REDACTED]",
+            ),
+            (
+                "X-Custom-Key: MyKeyScheme kid:a2V5X3ZhbA==",
+                "X-Custom-Key: [REDACTED]",
+            ),
+            (
+                "X-Service-Auth: SharedKey tenant:YXV0aF92YWw=",
+                "X-Service-Auth: [REDACTED]",
+            ),
+            (
+                "X-User-Password: my secret:p@ss&w0rd==",
+                "X-User-Password: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: Basic dXNlcjpwYXNz==",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: Digest username=\"alice\", realm=\"api\", nonce=\"abc123\", response=\"deadbeef\"",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                "X-Auth-Token: AWS4-HMAC-SHA256 Credential=AKIA1234/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=cafebabe",
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                r#"{"error": "X-Auth-Token: SharedKey demo:YWJjZA==", "ok": true}"#,
+                r#"{"error": "X-Auth-Token: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"{"error": "Authorization: SharedKey account:YWJjZA==", "ok": true}"#,
+                r#"{"error": "Authorization: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"{"error": "X-Auth-Token: Digest username=\"alice\", response=\"deadbeef\"", "ok": true}"#,
+                r#"{"error": "X-Auth-Token: [REDACTED]", "ok": true}"#,
+            ),
+            (
+                r#"\"error\": \"X-Auth-Token: SharedKey demo:YWJjZA==\", \"ok\": true"#,
+                r#"\"error\": \"X-Auth-Token: [REDACTED]\", \"ok\": true"#,
+            ),
+            (
+                r#"X-Auth-Token: Digest username=\"alice\", response=\"deadbeef\""#,
+                "X-Auth-Token: [REDACTED]",
+            ),
+            (
+                r#"{"error": "token=Basic ", "ok": true}"#,
+                r#"{"error": "token=[REDACTED] ", "ok": true}"#,
+            ),
+            (
+                "failed (X-Auth-Token: SharedKey demo:YWJjZA==) status=401",
+                "failed (X-Auth-Token: [REDACTED]) status=401",
+            ),
+            (
+                "headers=[X-Auth-Token: SharedKey demo:YWJjZA==, X-Safe: ok]",
+                "headers=[X-Auth-Token: [REDACTED], X-Safe: ok]",
+            ),
+            (
+                "X-Auth-Token: SharedKey demo:YWJjZA==\nCo-authored-by: Alice <alice@example.com>\nX-Safe-Header: visible_ok",
+                "X-Auth-Token: [REDACTED]\nCo-authored-by: Alice <alice@example.com>\nX-Safe-Header: visible_ok",
+            ),
+        ];
+
+        let forbidden_fragments = [
+            "demo:YWJjZA==",
+            "account:YWJjZA==",
+            "YWJjZA==",
+            "demo:",
+            "account:",
+            "proxyacct",
+            "liteacct",
+            "extra_sig",
+            "9988==",
+            "apiacct",
+            "c2VjcmV0PQ==",
+            "dG9rZW4=",
+            "c2VjcmV0X3ZhbA==",
+            "cred_user",
+            "Y3JlZF9wYXNz==",
+            "extra_part",
+            "a2V5X3ZhbA==",
+            "YXV0aF92YWw=",
+            "p@ss&w0rd==",
+            "dXNlcjpwYXNz==",
+            "deadbeef",
+            "AKIA1234",
+            "cafebabe",
+        ];
+
+        for (raw, expected) in exact_cases {
+            let pass1 = sanitize_diagnostic(raw);
+            let pass2 = sanitize_diagnostic(&pass1);
+            let pass3 = sanitize_diagnostic(&pass2);
+
+            assert_eq!(pass1, expected, "first redaction pass mismatch for {raw:?}");
+            assert_eq!(
+                pass2, pass1,
+                "second redaction pass must be strictly idempotent for {raw:?}"
+            );
+            assert_eq!(
+                pass3, pass1,
+                "third redaction pass must be strictly idempotent for {raw:?}"
+            );
+            assert!(
+                !pass1.contains("[REDACTED][REDACTED]") && !pass1.contains("[REDACTED] [REDACTED]"),
+                "placeholder inflation detected in {pass1:?}"
+            );
+            for secret in forbidden_fragments {
+                assert!(
+                    !pass1.contains(secret),
+                    "secret fragment {secret:?} leaked in {pass1:?} from {raw:?}"
+                );
+            }
+        }
+
+        // 结构化 JSON 嵌套对象同样覆盖自定义连字符敏感头键与含冒号认证头日志字符串
+        let nested = sanitize_json_value(serde_json::json!({
+            "X-Custom-Key": "kid:secret_key_val==",
+            "X-Service-Auth": "SharedKey tenant:auth_secret==",
+            "X-Service-Credential": "CustomScheme user:cred_secret==",
+            "X-Custom-Secret": "svc:custom_secret==",
+            "logs": [
+                "X-Auth-Token: SharedKey demo:YWJjZA==",
+                "Authorization: SharedKey account:YWJjZA=="
+            ],
+            "Co-authored-by": "Alice <alice@example.com>"
+        }));
+        let nested_str = serde_json::to_string(&nested).expect("serialize sanitized nested json");
+        for leaked in [
+            "secret_key_val==",
+            "auth_secret==",
+            "cred_secret==",
+            "custom_secret==",
+            "demo:YWJjZA==",
+            "account:YWJjZA==",
+            "YWJjZA==",
+        ] {
+            assert!(
+                !nested_str.contains(leaked),
+                "nested json leaked {leaked:?}: {nested_str}"
+            );
+        }
+        assert!(nested_str.contains("Alice <alice@example.com>"));
     }
 
     #[test]

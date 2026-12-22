@@ -517,11 +517,11 @@ fn parse_valid_port(port_str: &str) -> Result<u16, AppError> {
     Ok(port)
 }
 
-/// Base URL 有限百分号解码最大轮次（与前端 `settings.svelte.ts` 对齐，阻断深层编码绕过）
-const MAX_BASE_URL_PERCENT_DECODE_ROUNDS: usize = 4;
+/// Base URL 迭代百分号解码最大轮次（至不动点，与前端 `settings.svelte.ts` 严格对齐）
+pub const MAX_BASE_URL_PERCENT_DECODE_ROUNDS: usize = 16;
 
-/// 路径参数与凭据赋值拦截敏感键集合（大小写不敏感，与前端 `settings.svelte.ts` 对齐）
-const BASE_URL_CREDENTIAL_KEYS: &[&str] = &[
+/// 路径参数与凭据赋值拦截敏感键全集（ASCII 小写，大小写不敏感匹配，与前端 `settings.svelte.ts` 逐项一致）
+pub const BASE_URL_CREDENTIAL_KEYS: &[&str] = &[
     "api_key",
     "api-key",
     "apikey",
@@ -545,8 +545,8 @@ const BASE_URL_CREDENTIAL_KEYS: &[&str] = &[
     "key",
     "authorization",
     "auth",
-    "credential",
     "credentials",
+    "credential",
 ];
 
 fn decode_url_hex_nibble(byte: u8) -> Option<u8> {
@@ -556,6 +556,32 @@ fn decode_url_hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// 校验字符串中全部百分号序列均合法且完整（`%` 后必须紧跟两位十六进制字符 `[0-9a-fA-F]{2}`）
+fn validate_percent_encoding_syntax(input: &str) -> Result<(), AppError> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(AppError::invalid_input(
+                    "AI Base URL 包含不完整的百分号编码序列",
+                ));
+            }
+            if decode_url_hex_nibble(bytes[i + 1]).is_none()
+                || decode_url_hex_nibble(bytes[i + 2]).is_none()
+            {
+                return Err(AppError::invalid_input(
+                    "AI Base URL 包含非法的百分号编码序列",
+                ));
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// 执行单轮安全 ASCII 百分号解码（仅解码 `%00`–`%7F`，完整保留多字节 UTF-8 与非 ASCII 转义）
@@ -583,19 +609,16 @@ fn decode_ascii_percent_once(input: &str) -> String {
     String::from_utf8(out).expect("ASCII percent decode preserves UTF-8")
 }
 
-/// 检查字符串是否仍残余敏感百分号编码（`%3B`/`%3D`/`%3F`/`%23`/`%40`/`%25`，大小写不敏感）
-fn contains_residual_sensitive_percent_encoding(input: &str) -> bool {
+/// 检查字符串是否仍包含任何可解码的 `%[0-9a-fA-F]{2}` 百分号编码序列
+fn contains_percent_hex_sequence(input: &str) -> bool {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i + 2 < bytes.len() {
-        if bytes[i] == b'%' {
-            let pair = [
-                bytes[i + 1].to_ascii_uppercase(),
-                bytes[i + 2].to_ascii_uppercase(),
-            ];
-            if matches!(&pair, b"3B" | b"3D" | b"3F" | b"23" | b"40" | b"25") {
-                return true;
-            }
+        if bytes[i] == b'%'
+            && decode_url_hex_nibble(bytes[i + 1]).is_some()
+            && decode_url_hex_nibble(bytes[i + 2]).is_some()
+        {
+            return true;
         }
         i += 1;
     }
@@ -695,29 +718,40 @@ fn check_decoded_base_url_layer(whole: &str, path: &str) -> Result<(), AppError>
     Ok(())
 }
 
-/// 执行有限多层（最多 4 轮）百分号解码，逐层拦截路径参数凭据注入，并拒绝超深编码残余敏感编码结构
+/// 执行迭代百分号解码直至不动点（上限 16 轮）：
+/// - 每轮解码前（第 0 轮）与解码后均校验百分号序列语法完整性及敏感分隔符/凭据键值注入；
+/// - 任意非法或不完整百分号序列立即拒绝；
+/// - 若达到 16 轮上限仍未收敛且仍包含任意 `%[0-9a-fA-F]{2}`，立即拒绝。
 fn detect_base_url_credential_injection(trimmed: &str, raw_path: &str) -> Result<(), AppError> {
+    validate_percent_encoding_syntax(trimmed)?;
+    validate_percent_encoding_syntax(raw_path)?;
     check_decoded_base_url_layer(trimmed, raw_path)?;
 
     let mut current_whole = trimmed.to_string();
     let mut current_path = raw_path.to_string();
+    let mut converged = false;
+
     for _ in 0..MAX_BASE_URL_PERCENT_DECODE_ROUNDS {
         let next_whole = decode_ascii_percent_once(&current_whole);
         let next_path = decode_ascii_percent_once(&current_path);
         if next_whole == current_whole && next_path == current_path {
+            converged = true;
             break;
         }
         current_whole = next_whole;
         current_path = next_path;
+        validate_percent_encoding_syntax(&current_whole)?;
+        validate_percent_encoding_syntax(&current_path)?;
         check_decoded_base_url_layer(&current_whole, &current_path)?;
     }
 
-    // 达到最大解码轮次后若仍残余 %3B/%3D/%3F/%23/%40/%25（大小写不敏感）敏感编码结构，直接拒绝
-    if contains_residual_sensitive_percent_encoding(&current_whole)
-        || contains_residual_sensitive_percent_encoding(&current_path)
+    // 达到最大解码轮次（16 轮）后仍未收敛到不动点且残余任何可解码的 %[0-9a-fA-F]{2}，直接拒绝
+    if !converged
+        && (contains_percent_hex_sequence(&current_whole)
+            || contains_percent_hex_sequence(&current_path))
     {
         return Err(AppError::invalid_input(
-            "AI Base URL 达到最大百分号解码轮次后仍残余敏感编码结构 (%3B/%3D/%3F/%23/%40/%25)，已拒绝",
+            "AI Base URL 达到最大百分号解码轮次（16 轮）后仍未收敛，仍包含可解码的百分号编码序列，已拒绝",
         ));
     }
 
@@ -823,6 +857,33 @@ fn parse_and_normalize_endpoint(
     })
 }
 
+impl ParsedEndpoint {
+    /// 生成与协议默认端口、主机大小写、IPv6 展开形态无关的权威规范化端点指纹
+    fn canonical_fingerprint(&self) -> String {
+        let canonical_host = if let Ok(v6) = self.host.parse::<Ipv6Addr>() {
+            format!("[{v6}]")
+        } else {
+            self.host.to_ascii_lowercase()
+        };
+        if self.port == self.scheme.default_port() {
+            format!(
+                "{}://{}{}",
+                self.scheme.as_str(),
+                canonical_host,
+                self.request_target
+            )
+        } else {
+            format!(
+                "{}://{}:{}{}",
+                self.scheme.as_str(),
+                canonical_host,
+                self.port,
+                self.request_target
+            )
+        }
+    }
+}
+
 /// 归一化 OpenAI 兼容 Chat Completions 完整请求 URL
 ///
 /// 安全与归一化规则（与前端设置校验完全对齐）：
@@ -831,6 +892,23 @@ fn parse_and_normalize_endpoint(
 /// - 路径已以 `/chat/completions` 结尾时原样保留；以 `/v1` 结尾时补全 `/chat/completions`；其余情况补全 `/v1/chat/completions`。
 pub fn normalize_chat_completions_url(base_url: &str) -> Result<String, AppError> {
     parse_and_normalize_endpoint(base_url, false).map(|endpoint| endpoint.full_url)
+}
+
+/// 计算 AI 服务 Base URL 的权威规范化端点指纹（供 `keychain.rs` 与 `lib.rs` 做端点绑定比对）：
+/// - 强制经过完整 Base URL 安全校验（默认禁止非回环明文 `http://`）；
+/// - 协议与主机统一转小写、IPv6 采用标准压缩形式、省略协议默认端口（http:80 / https:443），
+///   并补齐标准 Chat Completions 路径（例如 `https://api.openai.com/v1/chat/completions`）。
+pub fn normalize_endpoint_fingerprint(base_url: &str) -> Result<String, AppError> {
+    normalize_endpoint_fingerprint_with_options(base_url, false)
+}
+
+/// 按指定明文远程 HTTP 策略计算 AI 服务 Base URL 的权威规范化端点指纹
+pub fn normalize_endpoint_fingerprint_with_options(
+    base_url: &str,
+    allow_insecure_remote_http: bool,
+) -> Result<String, AppError> {
+    parse_and_normalize_endpoint(base_url, allow_insecure_remote_http)
+        .map(|endpoint| endpoint.canonical_fingerprint())
 }
 
 /// 解析单行 Markdown 代码围栏头或尾（要求开头连续至少 3 个 `` ` `` 或 `~`；反引号围栏的 info 不得含 `` ` ``）
@@ -3316,6 +3394,7 @@ where
 /// 安全与协议保障：
 /// - 身份（`request_id`、`operation_id`）为空时直接返回 `Err(AppError::invalid_input(...))` 且零帧发射；
 /// - 调用钥匙串前强绑定校验 `repo_id`、`snapshot_id`、`prompt_text` 与 `identity.index_version == context.index_version`，错配立即发唯一 `Failed` 且零密钥读取、零网络请求；
+/// - 读取凭据处强制要求「存在有效且与目标端点一致的密钥绑定」（R2-NEW-P0-01），未绑定（`ai_endpoint_binding_missing`）或端点不匹配（`ai_endpoint_binding_mismatch`）立即发唯一 `Failed` 且零密钥读取、零网络请求；
 /// - 全程经 `StreamSecretGuard` 跨分片拦截当前 API 密钥及其常见编码形态，零明文密钥回传前端；
 /// - 通过单一 `AtomicU8` 状态机（`Running=0 / Finalizing=1 / Terminal=2`）对 `Cancel / Complete / Fail` 执行 `compare_exchange` 原子裁决；
 /// - 严格校验 HTTP `Content-Length` / `chunked` 0 长度终结块、WHATWG SSE 空行边界及非空 `subject`，并在有界缓冲与有界通道（64）超限时立即断连。
@@ -3395,7 +3474,11 @@ where
         ));
     }
 
-    let secret = match keychain.read_api_key_for_generation(&config.keychain_account) {
+    let secret = match keychain.resolve_api_key_for_endpoint_with_options(
+        &config.keychain_account,
+        &config.base_url,
+        config.allow_insecure_remote_http,
+    ) {
         Ok(sec) => Arc::new(sec),
         Err(err) => {
             return Err(finish_as_failed_or_cancelled(
@@ -4043,7 +4126,20 @@ mod tests {
 
     #[test]
     fn normalize_chat_completions_url_rejects_multilayer_encoded_and_matrix_credentials() {
-        // 覆盖原始路径参数、1/2/3/4 层百分号编码与超深 5+/6+ 层残余敏感编码结构
+        assert_eq!(MAX_BASE_URL_PERCENT_DECODE_ROUNDS, 16);
+        assert!(BASE_URL_CREDENTIAL_KEYS.contains(&"credentials"));
+        assert!(BASE_URL_CREDENTIAL_KEYS.contains(&"credential"));
+
+        // 构造超 16 轮仍未收敛到不动点的深层百分号编码向量（17 轮编码）
+        let nested_17_plain_a = format!("https://example.test/v1/{}61", "%25".repeat(16));
+        let nested_17_api_key =
+            format!("https://example.test/v1/api_{}6Bey=demo", "%25".repeat(16));
+        let nested_17_non_ascii = format!("https://example.test/v1/{}E4", "%25".repeat(16));
+        let nested_16_api_key =
+            format!("https://example.test/v1/api_{}6Bey=demo", "%25".repeat(15));
+
+        // 覆盖原始路径参数、凭据键编码（含 5 层 /api_%252525256Bey=demo 与 /credentials=demo）、
+        // 16 轮内暴露凭据、超 16 轮未收敛编码与非法/不完整百分号序列
         let malicious_urls = [
             "https://example.test/v1;api_key=demo",
             "https://example.test/v1;API_KEY=demo",
@@ -4051,21 +4147,42 @@ mod tests {
             "https://example.test/v1;Token=demo",
             "https://example.test/v1;key=demo",
             "https://example.test/v1;secret=demo",
+            "https://example.test/v1;credentials=demo",
             "https://example.test/v1/api_key=demo",
+            "https://example.test/v1/credentials=demo",
+            "https://example.test/v1/CREDENTIALS=demo",
+            "https://example.test/v1/credential=demo",
+            "https://example.test/credentials=demo",
+            // P0-04 核心向量：5 层编码键名本身，经 5 轮迭代解码露出 /api_key=demo 并拒绝
+            "https://example.test/api_%252525256Bey=demo",
+            "https://example.test/v1/api_%252525256Bey=demo",
             "https://example.test/v1%3Bapi_key%3Ddemo",
             "https://example.test/v1%3bapi_key%3ddemo",
             "https://example.test/v1%253Bapi_key%253Ddemo",
             "https://example.test/v1%25253Bapi_key%25253Ddemo",
             "https://example.test/v1%25253bTOKEN%25253ddemo",
             "https://example.test/v1%2525253Bkey%2525253Ddemo",
-            // 5 层编码：4 轮解码后残余 %3B / %3D / %3F / %23 / %40，必须直接拒绝
+            // 5 层编码分隔符
             "https://example.test/v1%252525253Bapi_key%252525253Ddemo",
             "https://example.test/v1%252525253fapi_key=demo",
             "https://example.test/v1%2525252523frag",
             "https://user%2525252540example.test/v1",
-            // 6 层编码：4 轮解码后仍残余 %25，必须直接拒绝
+            // 6 层编码及孤立 %25 链（解码后暴露不完整百分号序列）
             "https://example.test/v1%25252525253Bapi_key%25252525253Ddemo",
             "https://example.test/v1%252525252525",
+            // 非法与不完整百分号序列（原始及解码中间态）
+            "https://example.test/v1%",
+            "https://example.test/v1%2",
+            "https://example.test/v1%2G",
+            "https://example.test/v1%ZZ/chat",
+            "https://example.test/v1%G0/chat",
+            "https://example.test/v1/%25ZZ",
+            "https://example.test/v1/%25",
+            // 16 轮刚好露出的凭据键 & 超 16 轮未收敛到不动点的深层编码
+            nested_16_api_key.as_str(),
+            nested_17_plain_a.as_str(),
+            nested_17_api_key.as_str(),
+            nested_17_non_ascii.as_str(),
             // 多层编码控制字符与单层 %3F / %23 / %40
             "https://example.test/v1%3Fapi_key%3Ddemo",
             "https://example.test/v1%23frag",
@@ -4092,7 +4209,7 @@ mod tests {
             );
         }
 
-        // 合法含非 ASCII UTF-8 百分号编码路径与普通路径正常放行
+        // 合法含非 ASCII UTF-8 百分号编码路径与普通路径在第 1 轮即收敛放行
         assert_eq!(
             normalize_chat_completions_url("https://example.test/proxy/%E4%B8%AD%E6%96%87/v1")
                 .expect("UTF-8 percent-encoded path must be permitted"),
@@ -4103,6 +4220,169 @@ mod tests {
                 .expect("plain path segment containing 'tokens' without assignment must pass"),
             "https://example.test/tokens/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn normalize_endpoint_fingerprint_canonicalizes_host_default_port_ipv6_and_path() {
+        let openai_variants = [
+            "https://api.openai.com",
+            "https://api.openai.com/",
+            "https://API.OPENAI.COM/v1/",
+            "https://api.openai.com:443/v1",
+            "HTTPS://Api.OpenAI.Com:443/v1/chat/completions/",
+        ];
+        for variant in openai_variants {
+            assert_eq!(
+                normalize_endpoint_fingerprint(variant).expect("valid openai variant"),
+                "https://api.openai.com/v1/chat/completions",
+                "variant={variant}"
+            );
+        }
+
+        assert_eq!(
+            normalize_endpoint_fingerprint("http://LOCALHOST:80/v1/")
+                .expect("loopback default port omitted"),
+            "http://localhost/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_fingerprint("http://LOCALHOST:11434/v1/")
+                .expect("loopback non-default port preserved"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_fingerprint("http://[0:0:0:0:0:0:0:1]:8080/v1")
+                .expect("ipv6 compressed"),
+            "http://[::1]:8080/v1/chat/completions"
+        );
+        assert_ne!(
+            normalize_endpoint_fingerprint("https://private.corp.example/v1").unwrap(),
+            normalize_endpoint_fingerprint("https://api.openai.com/v1").unwrap()
+        );
+        assert_eq!(
+            normalize_endpoint_fingerprint("http://remote.example.com/v1")
+                .expect_err("remote plaintext http rejected by default")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            normalize_endpoint_fingerprint_with_options("http://REMOTE.EXAMPLE.COM:80/v1", true)
+                .expect("explicit remote http allowed"),
+            "http://remote.example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn stream_commit_message_rejects_endpoint_binding_mismatch_with_zero_keychain_reads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+        );
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-private-endpoint-secret-9999"),
+                "https://private-gateway.example.test/v1",
+            )
+            .expect("bind key to private endpoint");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mismatched_cfg = AiClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            ..AiClientConfig::default()
+        };
+        let mut frames = Vec::new();
+        let err = rt
+            .block_on(stream_commit_message(
+                &mismatched_cfg,
+                &sample_identity(),
+                &sample_context(),
+                &keychain,
+                AiCancelHandle::new(),
+                10,
+                |frame| frames.push(frame),
+            ))
+            .expect_err("mismatched target endpoint must be rejected before keychain read");
+
+        assert_eq!(err.code, AppErrorCode::AuthFailed);
+        assert!(!err.retryable);
+        assert_eq!(
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_endpoint_binding_mismatch")
+        );
+        assert_eq!(backend.get_calls(), 0);
+        assert!(listener.accept().is_err());
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            &frames[0],
+            IpcStreamFrame::Failed { seq: 1, error, .. } if error.code == AppErrorCode::AuthFailed
+        ));
+    }
+
+    #[test]
+    fn stream_commit_message_rejects_unbound_credentials_with_zero_keychain_reads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = Arc::new(MemoryKeychainBackend::new());
+        let keychain = KeychainManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+        );
+        // 已配置但未绑定任何端点的旧凭据必须被 stream_commit_message 直接拒绝，严禁读取密钥或发起网络请求
+        keychain
+            .set_api_key("default", SecretString::new("sk-unbound-legacy-key-8888"))
+            .expect("seed unbound legacy key");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let cfg = AiClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            ..AiClientConfig::default()
+        };
+        let mut frames = Vec::new();
+        let err = rt
+            .block_on(stream_commit_message(
+                &cfg,
+                &sample_identity(),
+                &sample_context(),
+                &keychain,
+                AiCancelHandle::new(),
+                11,
+                |frame| frames.push(frame),
+            ))
+            .expect_err("unbound credentials must be rejected before reading keychain");
+
+        assert_eq!(err.code, AppErrorCode::AuthFailed);
+        assert!(!err.retryable);
+        assert_eq!(
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_endpoint_binding_missing")
+        );
+        assert_eq!(
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("configured"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(backend.get_calls(), 0);
+        assert!(listener.accept().is_err());
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            &frames[0],
+            IpcStreamFrame::Failed { seq: 1, error, .. } if error.code == AppErrorCode::AuthFailed
+        ));
     }
 
     #[test]
@@ -4568,13 +4848,17 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
         );
-        keychain
-            .set_api_key("default", SecretString::new("sk-never-read-12345678"))
-            .unwrap();
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-never-read-12345678"),
+                &format!("http://{addr}"),
+            )
+            .unwrap();
 
         let cfg = AiClientConfig {
             base_url: format!("http://{addr}"),
@@ -4683,7 +4967,11 @@ mod tests {
             DEFAULT_SECRET_CACHE_TTL,
         );
         keychain
-            .set_api_key("default", SecretString::new(secret))
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new(secret),
+                &format!("http://{addr}"),
+            )
             .unwrap();
 
         let cfg = AiClientConfig {
@@ -4750,9 +5038,6 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
         );
-        keychain
-            .set_api_key("default", SecretString::new("sk-integrity-check-12345"))
-            .unwrap();
 
         let responses: [(&str, String); 5] = [
             (
@@ -4823,6 +5108,13 @@ mod tests {
                 idle_timeout_ms: 2_000,
                 ..AiClientConfig::default()
             };
+            keychain
+                .set_api_key_for_endpoint(
+                    "default",
+                    SecretString::new("sk-integrity-check-12345"),
+                    &cfg.base_url,
+                )
+                .unwrap();
             let mut frames = Vec::new();
             let err = match rt.block_on(stream_commit_message(
                 &cfg,
@@ -4883,7 +5175,11 @@ mod tests {
             DEFAULT_SECRET_CACHE_TTL,
         );
         keychain
-            .set_api_key("default", SecretString::new("sk-whatwg-error-123456"))
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-whatwg-error-123456"),
+                &format!("http://{addr}"),
+            )
             .unwrap();
 
         let cfg = AiClientConfig {
@@ -4920,9 +5216,6 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
         );
-        keychain
-            .set_api_key("default", SecretString::new("sk-bounded-limit-123456"))
-            .unwrap();
 
         // 1. 单行无换行超 256 KiB -> 立刻断连并仅发唯一 Failed
         let listener_line = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4963,6 +5256,13 @@ mod tests {
             idle_timeout_ms: 5_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-bounded-limit-123456"),
+                &cfg_line.base_url,
+            )
+            .unwrap();
         let mut line_frames = Vec::new();
         let line_err = rt
             .block_on(stream_commit_message(
@@ -5026,6 +5326,13 @@ mod tests {
             idle_timeout_ms: 5_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-bounded-limit-123456"),
+                &cfg_total.base_url,
+            )
+            .unwrap();
         let mut total_frames = Vec::new();
         let total_err = rt
             .block_on(stream_commit_message(
@@ -5055,9 +5362,6 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
         );
-        keychain
-            .set_api_key("default", SecretString::new("sk-atomic-arb-123456"))
-            .unwrap();
 
         // 场景 A：确定性屏障保证取消先于 Runner 原子进入 Finalizing(1) -> 必得 Cancelled
         let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5095,6 +5399,13 @@ mod tests {
             idle_timeout_ms: 2_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-atomic-arb-123456"),
+                &cfg_a.base_url,
+            )
+            .unwrap();
         let mut frames_a = Vec::new();
         let res_a = rt.block_on(stream_commit_message(
             &cfg_a,
@@ -5157,6 +5468,13 @@ mod tests {
             idle_timeout_ms: 2_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-atomic-arb-123456"),
+                &cfg_b.base_url,
+            )
+            .unwrap();
         let mut frames_b = Vec::new();
         let res_b = rt
             .block_on(stream_commit_message(
@@ -5216,9 +5534,6 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
         );
-        keychain
-            .set_api_key("default", SecretString::new("sk-connect-cancel-12345"))
-            .unwrap();
 
         // 1. 建连后等待响应头阶段被外部取消：在短时间内退出并确保服务端收到明确断连
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5249,6 +5564,13 @@ mod tests {
             idle_timeout_ms: 5_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-connect-cancel-12345"),
+                &cfg.base_url,
+            )
+            .unwrap();
         let started = Instant::now();
         let mut frames = Vec::new();
         let err = rt
@@ -5287,6 +5609,13 @@ mod tests {
             idle_timeout_ms: 2_000,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-connect-cancel-12345"),
+                &closed_cfg.base_url,
+            )
+            .unwrap();
         let mut closed_frames = Vec::new();
         let closed_err = rt
             .block_on(stream_commit_message(
@@ -5342,7 +5671,11 @@ mod tests {
             DEFAULT_SECRET_CACHE_TTL,
         );
         keychain
-            .set_api_key("default", SecretString::new("custom-opaque-secret-9981"))
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("custom-opaque-secret-9981"),
+                &format!("http://{addr}/"),
+            )
             .unwrap();
 
         let config = AiClientConfig {
@@ -5448,11 +5781,15 @@ mod tests {
 
         // 3. HTTP 401 回显明文自定义密钥：返回 AuthFailed 且消息与 Failed 帧彻底脱敏
         let secret_literal = "opaque-provider-secret-never-leak-777";
-        keychain
-            .set_api_key("default", SecretString::new(secret_literal))
-            .unwrap();
         let listener_401 = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_401 = listener_401.local_addr().unwrap();
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new(secret_literal),
+                &format!("http://{addr_401}"),
+            )
+            .unwrap();
         let server_401 = thread::spawn(move || {
             let (mut stream, _) = listener_401.accept().unwrap();
             let _ = read_request_until_end(&mut stream);
@@ -5514,6 +5851,13 @@ mod tests {
             idle_timeout_ms: 100,
             ..AiClientConfig::default()
         };
+        keychain
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new(secret_literal),
+                &cfg_idle.base_url,
+            )
+            .unwrap();
         let mut idle_frames = Vec::new();
         let idle_err = rt
             .block_on(stream_commit_message(
@@ -5561,7 +5905,11 @@ mod tests {
             DEFAULT_SECRET_CACHE_TTL,
         );
         keychain
-            .set_api_key("default", SecretString::new("sk-cancel-mid-12345678"))
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-cancel-mid-12345678"),
+                &format!("http://{addr}"),
+            )
             .unwrap();
 
         let cfg = AiClientConfig {

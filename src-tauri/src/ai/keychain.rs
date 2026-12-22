@@ -2,15 +2,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use crate::ai::client::{
+    normalize_endpoint_fingerprint, normalize_endpoint_fingerprint_with_options,
+};
 use crate::ipc::{sanitize_diagnostic, AppError};
 use crate::platform::{self, NativeKeychainError};
 
 /// 固定的系统钥匙串 Service 标识
 pub const KEYCHAIN_SERVICE: &str = "cn.turret.desktop.ai";
+
+/// 非敏感密钥元数据默认文件名（持久化于应用数据目录，仅记录布尔配置态与绑定端点指纹，绝不存明文密钥）
+pub const KEYCHAIN_METADATA_FILE_NAME: &str = "ai-secret-metadata.json";
 
 /// 短期内存密钥缓存默认过期时间（5 分钟）
 pub const DEFAULT_SECRET_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -20,6 +31,177 @@ pub const MAX_ACCOUNT_NAME_BYTES: usize = 256;
 
 /// 并发读写发生账号代际变化时的最大有界重试次数
 const MAX_READ_EPOCH_RETRIES: usize = 3;
+
+/// 非敏感密钥元数据持久化文件结构版本号
+const KEYCHAIN_METADATA_SCHEMA_VERSION: u32 = 1;
+
+static NEXT_METADATA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_metadata_schema_version() -> u32 {
+    KEYCHAIN_METADATA_SCHEMA_VERSION
+}
+
+/// 单个系统钥匙串账号的非敏感配置元数据（绝不含任何明文密钥）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretAccountMetadata {
+    /// 是否已在系统钥匙串保存密钥（纯非敏感布尔态）
+    pub configured: bool,
+    /// 保存该密钥时绑定的权威规范化端点指纹（如 `https://api.openai.com/v1/chat/completions`）；
+    /// `None` 表示未绑定特定端点（兼容旧测试或无端点保存场景）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_endpoint_fingerprint: Option<String>,
+}
+
+/// 持久化于应用数据目录的非敏感密钥元数据文件根结构（按 `service -> account` 隔离，零明文密钥）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretMetadataFile {
+    #[serde(default = "default_metadata_schema_version")]
+    version: u32,
+    #[serde(default)]
+    services: HashMap<String, HashMap<String, SecretAccountMetadata>>,
+}
+
+enum ReadMetadataFileOutcome {
+    Loaded(SecretMetadataFile),
+    NotFound,
+    CorruptJson,
+}
+
+/// 临时元数据文件独占清理守卫：仅在 `create_new` 成功后激活，防止失败残留临时文件
+struct OwnedMetadataTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedMetadataTempGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedMetadataTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 读取非敏感密钥元数据文件：仅 `NotFound` 或损坏 JSON 安全视为空状态，其他真实 I/O 错误直接向上报告
+fn read_metadata_file(path: &Path) -> Result<ReadMetadataFileOutcome, AppError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadMetadataFileOutcome::NotFound);
+        }
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "读取 AI 凭据非敏感元数据文件 '{}' 失败: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    match serde_json::from_slice::<SecretMetadataFile>(&bytes) {
+        Ok(file) => Ok(ReadMetadataFileOutcome::Loaded(file)),
+        Err(_) => Ok(ReadMetadataFileOutcome::CorruptJson),
+    }
+}
+
+/// 原子写入非敏感密钥元数据文件（`create_new` 唯一临时文件 + `sync_all` + 平台原生原子替换）
+fn atomic_write_metadata_file(target_path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| AppError::io_error("AI 凭据元数据路径缺少父目录"))?;
+    fs::create_dir_all(parent).map_err(|err| {
+        AppError::io_error(format!(
+            "创建 AI 凭据元数据目录 '{}' 失败: {err}",
+            parent.display()
+        ))
+    })?;
+
+    let seq = NEXT_METADATA_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".ai-secret-metadata.{pid}.{seq}.{nonce}.tmp"));
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            AppError::io_error(format!(
+                "创建 AI 凭据元数据临时文件 '{}' 失败: {err}",
+                tmp_path.display()
+            ))
+        })?;
+    let mut tmp_guard = OwnedMetadataTempGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    file.write_all(bytes).map_err(|err| {
+        AppError::io_error(format!(
+            "写入 AI 凭据元数据临时文件 '{}' 失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.flush().map_err(|err| {
+        AppError::io_error(format!(
+            "刷新 AI 凭据元数据临时文件 '{}' 失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        AppError::io_error(format!(
+            "同步 AI 凭据元数据临时文件 '{}' 至磁盘失败: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(file);
+
+    platform::atomic_replace_file(&tmp_path, target_path).map_err(|err| {
+        AppError::io_error(format!(
+            "原子替换 AI 凭据元数据文件 '{}' 失败: {err}",
+            target_path.display()
+        ))
+    })?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// 校验并提取磁盘元数据文件中指定 `service` 下的合法非敏感账号条目（损坏或非法指纹条目安全忽略）
+fn sanitize_service_metadata_entries(
+    file: &SecretMetadataFile,
+    service: &str,
+) -> HashMap<String, Option<String>> {
+    let mut out = HashMap::new();
+    let Some(accounts) = file.services.get(service) else {
+        return out;
+    };
+    for (raw_account, meta) in accounts {
+        if !meta.configured {
+            continue;
+        }
+        let Ok(normalized_account) = normalize_account_name(raw_account) else {
+            continue;
+        };
+        let sanitized_fp = match meta.bound_endpoint_fingerprint.as_deref() {
+            Some(raw_fp) => {
+                // 元数据里若记录了非法/被篡改的端点指纹，直接丢弃该条目以免绕过绑定护栏
+                match normalize_endpoint_fingerprint_with_options(raw_fp, true) {
+                    Ok(valid_fp) => Some(valid_fp),
+                    Err(_) => continue,
+                }
+            }
+            None => None,
+        };
+        out.insert(normalized_account, sanitized_fp);
+    }
+    out
+}
 
 /// 获取互斥锁并在毒化时平滑恢复，避免跨线程级联 panic
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -764,6 +946,8 @@ impl Drop for InFlightLeaderGuard<'_> {
 
 struct KeychainManagerState {
     configured_accounts: HashSet<String>,
+    /// 按规范化账号记录的非敏感绑定端点指纹（仅在 `configured_accounts` 存在时有效）
+    bound_endpoints: HashMap<String, String>,
     cache: HashMap<String, CachedSecret>,
     mutation_epoch: u64,
     global_invalidation_epoch: u64,
@@ -776,6 +960,7 @@ impl KeychainManagerState {
     fn new() -> Self {
         Self {
             configured_accounts: HashSet::new(),
+            bound_endpoints: HashMap::new(),
             cache: HashMap::new(),
             mutation_epoch: 0,
             global_invalidation_epoch: 0,
@@ -833,11 +1018,30 @@ fn stale_concurrent_read_error() -> AppError {
     )
 }
 
-/// 系统凭据与短期内存缓存管理器（零启动密钥读取 + 首次 AI 生成按需读取 + 并发读合并 + 按账号串行写 + 短期 TTL 缓存）
+fn keychain_missing_on_generation_error(
+    normalized_account: &str,
+    stale_metadata_cleared: bool,
+) -> AppError {
+    AppError::auth_failed(
+        "读取 API 密钥失败：系统钥匙串中未配置或已删除该账号的 API 密钥，请前往设置重新保存",
+        Some("category=NotFound".to_string()),
+    )
+    .with_sanitized_details(serde_json::json!({
+        "reason": "keychain_missing",
+        "category": "NotFound",
+        "stderr": "category=NotFound",
+        "account": normalized_account,
+        "staleMetadataCleared": stale_metadata_cleared,
+    }))
+}
+
+/// 系统凭据与短期内存缓存管理器（非敏感元数据持久恢复 + 启动/设置严格零钥匙串读取 + 端点绑定硬护栏 + 首次 AI 生成按需读取 + 并发读合并 + 按账号串行写 + 短期 TTL 缓存）
 pub struct KeychainManager {
     backend: Arc<dyn KeychainBackend>,
     service: String,
     cache_ttl: Duration,
+    metadata_path: Mutex<Option<PathBuf>>,
+    metadata_io_lock: Mutex<()>,
     account_write_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     state: Mutex<KeychainManagerState>,
 }
@@ -850,18 +1054,22 @@ impl Default for KeychainManager {
 
 impl fmt::Debug for KeychainManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (configured_count, cached_count, mutation_epoch) = {
+        let (configured_count, bound_endpoint_count, cached_count, mutation_epoch) = {
             let guard = self.lock_state();
             (
                 guard.configured_accounts.len(),
+                guard.bound_endpoints.len(),
                 guard.cache.len(),
                 guard.mutation_epoch,
             )
         };
+        let has_metadata_path = lock_unpoisoned(&self.metadata_path).is_some();
         f.debug_struct("KeychainManager")
             .field("service", &self.service)
             .field("cache_ttl", &self.cache_ttl)
+            .field("has_metadata_path", &has_metadata_path)
             .field("configured_count", &configured_count)
+            .field("bound_endpoint_count", &bound_endpoint_count)
             .field("cached_count", &cached_count)
             .field("mutation_epoch", &mutation_epoch)
             .finish()
@@ -881,15 +1089,45 @@ impl KeychainManager {
         Self::with_backend(backend, DEFAULT_SECRET_CACHE_TTL)
     }
 
-    /// 使用自定义凭据后端与缓存 TTL 构造管理器（生产固定绑定 `KEYCHAIN_SERVICE`，绝不触发初始钥匙串读取）
+    /// 使用自定义凭据后端与缓存 TTL 构造纯内存态管理器（生产固定绑定 `KEYCHAIN_SERVICE`，不读写宿主磁盘且零初始钥匙串读取）
     pub fn with_backend(backend: Arc<dyn KeychainBackend>, cache_ttl: Duration) -> Self {
         Self {
             backend,
             service: KEYCHAIN_SERVICE.to_string(),
             cache_ttl,
+            metadata_path: Mutex::new(None),
+            metadata_io_lock: Mutex::new(()),
             account_write_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(KeychainManagerState::new()),
         }
+    }
+
+    /// 使用自定义凭据后端、缓存 TTL 与可注入的非敏感元数据文件路径构造管理器：
+    /// 立即从非敏感元数据文件恢复已配置态与绑定端点指纹，全程严格 0 次调用底层系统钥匙串 `get_secret()`
+    pub fn with_backend_and_metadata_path(
+        backend: Arc<dyn KeychainBackend>,
+        cache_ttl: Duration,
+        metadata_path: impl Into<PathBuf>,
+    ) -> Self {
+        let manager = Self::with_backend(backend, cache_ttl);
+        let path = metadata_path.into();
+        if !path.as_os_str().is_empty() {
+            let _ = manager.configure_metadata_path(path);
+        }
+        manager
+    }
+
+    /// 使用自定义凭据后端、缓存 TTL 与应用数据目录构造管理器（自动使用 `<app_data_dir>/ai-secret-metadata.json`，全程 0 次读取系统钥匙串）
+    pub fn with_backend_and_app_data_dir(
+        backend: Arc<dyn KeychainBackend>,
+        cache_ttl: Duration,
+        app_data_dir: impl AsRef<Path>,
+    ) -> Self {
+        Self::with_backend_and_metadata_path(
+            backend,
+            cache_ttl,
+            app_data_dir.as_ref().join(KEYCHAIN_METADATA_FILE_NAME),
+        )
     }
 
     /// 测试专用：允许指定自定义 Service 名称构造管理器（生产入口严禁替换固定 `KEYCHAIN_SERVICE`）
@@ -904,9 +1142,94 @@ impl KeychainManager {
             backend,
             service: normalized_service,
             cache_ttl,
+            metadata_path: Mutex::new(None),
+            metadata_io_lock: Mutex::new(()),
             account_write_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(KeychainManagerState::new()),
         })
+    }
+
+    /// 为已构造的管理器（如 `KeychainManager::shared()`）绑定非敏感元数据文件路径并从磁盘恢复配置态（严格 0 次调用 `get_secret()`）
+    pub fn configure_metadata_path(
+        &self,
+        metadata_path: impl Into<PathBuf>,
+    ) -> Result<(), AppError> {
+        let path = metadata_path.into();
+        if path.as_os_str().is_empty() {
+            return Err(AppError::invalid_input("AI 凭据元数据文件路径不能为空"));
+        }
+
+        let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+        *lock_unpoisoned(&self.metadata_path) = Some(path.clone());
+
+        let disk_entries = match read_metadata_file(&path)? {
+            ReadMetadataFileOutcome::Loaded(file) => {
+                sanitize_service_metadata_entries(&file, &self.service)
+            }
+            ReadMetadataFileOutcome::NotFound | ReadMetadataFileOutcome::CorruptJson => {
+                HashMap::new()
+            }
+        };
+
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        for (account, bound_fp) in disk_entries {
+            // 若本进程尚未对该账号执行过写/清操作，则从持久化非敏感元数据安全恢复
+            let locally_mutated = guard.account_epoch.get(&account).copied().unwrap_or(0) > 0
+                || guard.cleared_at_epoch.contains_key(&account);
+            if locally_mutated {
+                continue;
+            }
+            guard.configured_accounts.insert(account.clone());
+            if let Some(fp) = bound_fp {
+                guard.bound_endpoints.insert(account, fp);
+            } else {
+                guard.bound_endpoints.remove(&account);
+            }
+        }
+        Ok(())
+    }
+
+    /// 为已构造的管理器绑定应用数据目录（使用 `<app_data_dir>/ai-secret-metadata.json`）并恢复非敏感元数据（0 次读取系统钥匙串）
+    pub fn configure_metadata_dir(&self, app_data_dir: impl AsRef<Path>) -> Result<(), AppError> {
+        let dir = app_data_dir.as_ref();
+        if dir.as_os_str().is_empty() {
+            return Err(AppError::invalid_input("AI 凭据元数据应用数据目录不能为空"));
+        }
+        self.configure_metadata_path(dir.join(KEYCHAIN_METADATA_FILE_NAME))
+    }
+
+    /// 返回当前绑定的非敏感元数据持久化路径（纯内存只读查询）
+    pub fn metadata_path(&self) -> Option<PathBuf> {
+        lock_unpoisoned(&self.metadata_path).clone()
+    }
+
+    /// 从当前绑定的非敏感元数据文件重新加载本 service 下的配置态（严格 0 次调用 `get_secret()`）
+    pub fn reload_metadata_from_disk(&self) -> Result<(), AppError> {
+        let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+        let Some(path) = self.metadata_path() else {
+            return Ok(());
+        };
+        let disk_entries = match read_metadata_file(&path)? {
+            ReadMetadataFileOutcome::Loaded(file) => {
+                sanitize_service_metadata_entries(&file, &self.service)
+            }
+            ReadMetadataFileOutcome::NotFound | ReadMetadataFileOutcome::CorruptJson => {
+                HashMap::new()
+            }
+        };
+
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        guard.configured_accounts.clear();
+        guard.bound_endpoints.clear();
+        for (account, bound_fp) in disk_entries {
+            guard.configured_accounts.insert(account.clone());
+            if let Some(fp) = bound_fp {
+                guard.bound_endpoints.insert(account, fp);
+            }
+        }
+        Ok(())
     }
 
     /// 返回当前管理器绑定的系统钥匙串 Service 名称
@@ -964,6 +1287,64 @@ impl KeychainManager {
         count
     }
 
+    /// 持 `metadata_io_lock` 更新或删除磁盘非敏感元数据文件中的单个账号记录（绝不写入任何明文密钥）
+    fn persist_account_metadata_locked(
+        &self,
+        normalized_account: &str,
+        entry: Option<SecretAccountMetadata>,
+    ) -> Result<(), AppError> {
+        let Some(path) = self.metadata_path() else {
+            return Ok(());
+        };
+        let mut file = match read_metadata_file(&path)? {
+            ReadMetadataFileOutcome::Loaded(existing) => existing,
+            ReadMetadataFileOutcome::NotFound | ReadMetadataFileOutcome::CorruptJson => {
+                SecretMetadataFile {
+                    version: KEYCHAIN_METADATA_SCHEMA_VERSION,
+                    services: HashMap::new(),
+                }
+            }
+        };
+
+        match entry {
+            Some(meta) if meta.configured => {
+                file.services
+                    .entry(self.service.clone())
+                    .or_default()
+                    .insert(normalized_account.to_string(), meta);
+            }
+            _ => {
+                if let Some(svc_map) = file.services.get_mut(&self.service) {
+                    svc_map.remove(normalized_account);
+                    if svc_map.is_empty() {
+                        file.services.remove(&self.service);
+                    }
+                }
+            }
+        }
+
+        file.version = KEYCHAIN_METADATA_SCHEMA_VERSION;
+        let encoded = serde_json::to_vec_pretty(&file).map_err(|err| {
+            AppError::serialization_error(format!("序列化 AI 凭据非敏感元数据失败: {err}"))
+        })?;
+        atomic_write_metadata_file(&path, &encoded)
+    }
+
+    /// 在锁外自愈清理陈旧磁盘元数据：仅当复核内存态仍未重新配置该账号时才从磁盘移除，避免误删并发新写入
+    fn clear_stale_disk_metadata_if_unconfigured(&self, normalized_account: &str) {
+        let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+        if self.metadata_path().is_none() {
+            return;
+        }
+        let still_unconfigured = {
+            let guard = self.lock_state();
+            !guard.configured_accounts.contains(normalized_account)
+        };
+        if still_unconfigured {
+            let _ = self.persist_account_metadata_locked(normalized_account, None);
+        }
+    }
+
     /// 清理全表所有已过期短期缓存条目并立即挥发清零，返回本次清理的条目数
     pub fn purge_expired(&self) -> usize {
         self.purge_expired_at(Instant::now())
@@ -987,97 +1368,186 @@ impl KeychainManager {
         }
     }
 
-    /// 查询指定账号是否已配置密钥：
-    /// - 优先命中本地内存缓存（`configured_accounts` 或未过期 `cache`），避免重复读取系统钥匙串；
-    /// - 未命中内存缓存时探测底层 `KeychainBackend`（支持应用重启/跨 `KeychainManager` 实例恢复凭据状态）：
-    ///   - 命中时写入内存缓存并返回 `Ok(true)`（绝不返回明文）；
-    ///   - 底层返回 `NotFound` 时返回 `Ok(false)`；
-    ///   - 底层返回 `AccessDenied` / `Unavailable` / `Io` 时返回对应受控错误。
-    pub fn is_configured(&self, account: &str) -> Result<bool, AppError> {
-        self.is_configured_at(account, Instant::now())
-    }
-
-    fn is_configured_at(&self, account: &str, now: Instant) -> Result<bool, AppError> {
+    /// 从非敏感应用元数据灌入单个带规范化端点绑定的已配置账号（严格零系统钥匙串访问）
+    pub fn seed_configured_account_with_endpoint(
+        &self,
+        account: &str,
+        base_url: &str,
+    ) -> Result<String, AppError> {
         let normalized = normalize_account_name(account)?;
-
-        for attempt in 0..=MAX_READ_EPOCH_RETRIES {
-            let observed_gen = {
-                let mut guard = self.lock_state();
-                Self::purge_expired_locked(&mut guard, now);
-                if guard.configured_accounts.contains(&normalized) {
-                    return Ok(true);
-                }
-                if guard.cache.contains_key(&normalized) {
-                    guard.configured_accounts.insert(normalized.clone());
-                    return Ok(true);
-                }
-                guard.account_generation(&normalized)
-            };
-
-            let backend_res = self.backend.get_secret(&self.service, &normalized);
-
-            let mut guard = self.lock_state();
-            Self::purge_expired_locked(&mut guard, now);
-            let current_gen = guard.account_generation(&normalized);
-            if current_gen != observed_gen {
-                let cleared = guard.was_cleared_after(&normalized, observed_gen.1);
-                let now_configured = guard.configured_accounts.contains(&normalized)
-                    || guard.cache.contains_key(&normalized);
-                drop(guard);
-                drop(backend_res);
-                if cleared {
-                    return Ok(false);
-                }
-                if now_configured {
-                    return Ok(true);
-                }
-                if attempt < MAX_READ_EPOCH_RETRIES {
-                    continue;
-                }
-                return Err(stale_concurrent_read_error());
-            }
-
-            match backend_res {
-                Ok(secret) => {
-                    guard.configured_accounts.insert(normalized.clone());
-                    guard.cleared_at_epoch.remove(&normalized);
-                    if let Some(expires_at) = compute_cache_expiry(now, self.cache_ttl) {
-                        guard
-                            .cache
-                            .insert(normalized.clone(), CachedSecret { secret, expires_at });
-                    }
-                    return Ok(true);
-                }
-                Err(KeychainBackendError::NotFound) => {
-                    guard.configured_accounts.remove(&normalized);
-                    guard.cache.remove(&normalized);
-                    return Ok(false);
-                }
-                Err(err) => {
-                    drop(guard);
-                    let controlled = redact_backend_error_to_controlled(err);
-                    return Err(map_keychain_error(controlled, "查询 API 密钥状态失败"));
-                }
-            }
-        }
-
-        Err(stale_concurrent_read_error())
+        let fingerprint = normalize_endpoint_fingerprint(base_url)?;
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        guard.cleared_at_epoch.remove(&normalized);
+        guard.configured_accounts.insert(normalized.clone());
+        guard
+            .bound_endpoints
+            .insert(normalized, fingerprint.clone());
+        Ok(fingerprint)
     }
 
-    /// 按账号串行写入或更新 API 密钥，标记已配置并立即使该账号短期缓存与在途旧读失效
+    /// 查询指定账号是否已配置密钥（仅读内存/已加载的非敏感元数据，启动与打开设置页严格 0 次调用底层 `get_secret()`）
+    pub fn is_configured(&self, account: &str) -> Result<bool, AppError> {
+        let normalized = normalize_account_name(account)?;
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        if guard.configured_accounts.contains(&normalized) {
+            return Ok(true);
+        }
+        if guard.cache.contains_key(&normalized) {
+            guard.configured_accounts.insert(normalized);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 查询指定账号是否已配置密钥（与 `is_configured` 同源，启动与打开设置页严格 0 次调用底层 `get_secret()`）
+    pub fn has_secret_configured(&self, account: &str) -> Result<bool, AppError> {
+        self.is_configured(account)
+    }
+
+    /// 查询指定账号的非敏感元数据（配置态 + 绑定端点指纹；绝不触碰底层系统钥匙串）
+    pub fn secret_metadata(&self, account: &str) -> Result<SecretAccountMetadata, AppError> {
+        let normalized = normalize_account_name(account)?;
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        let configured = if guard.configured_accounts.contains(&normalized) {
+            true
+        } else if guard.cache.contains_key(&normalized) {
+            guard.configured_accounts.insert(normalized.clone());
+            true
+        } else {
+            false
+        };
+        let bound_endpoint_fingerprint = if configured {
+            guard.bound_endpoints.get(&normalized).cloned()
+        } else {
+            None
+        };
+        Ok(SecretAccountMetadata {
+            configured,
+            bound_endpoint_fingerprint,
+        })
+    }
+
+    /// 查询指定账号保存密钥时绑定的权威规范化端点指纹（严格 0 次调用底层 `get_secret()`）
+    pub fn bound_endpoint_fingerprint(&self, account: &str) -> Result<Option<String>, AppError> {
+        Ok(self.secret_metadata(account)?.bound_endpoint_fingerprint)
+    }
+
+    /// 按账号串行写入或更新 API 密钥（兼容无绑定端点签名），更新非敏感元数据并立即使短期缓存与在途旧读失效
     pub fn set_api_key(&self, account: &str, secret: SecretString) -> Result<(), AppError> {
+        self.set_api_key_internal(account, secret, None)
+    }
+
+    /// 按账号串行写入或更新 API 密钥并绑定规范化端点指纹（默认禁止非回环明文 `http://`），原子持久化非敏感元数据
+    pub fn set_api_key_for_endpoint(
+        &self,
+        account: &str,
+        secret: SecretString,
+        base_url: &str,
+    ) -> Result<String, AppError> {
+        self.set_api_key_for_endpoint_with_options(account, secret, base_url, false)
+    }
+
+    /// 按指定明文 HTTP 策略写入 API 密钥并绑定规范化端点指纹，原子持久化非敏感元数据后返回权威端点指纹
+    pub fn set_api_key_for_endpoint_with_options(
+        &self,
+        account: &str,
+        secret: SecretString,
+        base_url: &str,
+        allow_insecure_remote_http: bool,
+    ) -> Result<String, AppError> {
+        let fingerprint =
+            normalize_endpoint_fingerprint_with_options(base_url, allow_insecure_remote_http)?;
+        self.set_api_key_internal(account, secret, Some(fingerprint.clone()))?;
+        Ok(fingerprint)
+    }
+
+    /// 写入或更新 API 密钥，可选绑定规范化端点指纹（`Some(url_or_fp)` 经 `normalize_endpoint_fingerprint` 校验归一化，`None` 不绑定特定端点）
+    pub fn set_api_key_with_endpoint_fingerprint(
+        &self,
+        account: &str,
+        secret: SecretString,
+        base_url_or_fingerprint: Option<&str>,
+    ) -> Result<(), AppError> {
+        let normalized_fp = match base_url_or_fingerprint {
+            Some(raw) => Some(normalize_endpoint_fingerprint(raw)?),
+            None => None,
+        };
+        self.set_api_key_internal(account, secret, normalized_fp)
+    }
+
+    /// 在凭据更新任一步失败时，原子撤销该账号的内存可生成态（清空配置态、端点绑定、短期缓存与在途读并记录清除代际），确保 fail-closed
+    fn revoke_account_memory_state_on_failure_locked(
+        guard: &mut KeychainManagerState,
+        normalized_account: &str,
+    ) {
+        Self::purge_expired_locked(guard, Instant::now());
+        guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
+        let next_epoch = guard.bump_account_epoch(normalized_account);
+        guard.configured_accounts.remove(normalized_account);
+        guard.bound_endpoints.remove(normalized_account);
+        guard.cache.remove(normalized_account);
+        guard.in_flight.remove(normalized_account);
+        guard
+            .cleared_at_epoch
+            .insert(normalized_account.to_string(), next_epoch);
+    }
+
+    fn set_api_key_internal(
+        &self,
+        account: &str,
+        secret: SecretString,
+        bound_endpoint_fingerprint: Option<String>,
+    ) -> Result<(), AppError> {
         let normalized = normalize_account_name(account)?;
         validate_secret_value(&secret)?;
 
         let write_lock = self.account_write_lock(&normalized);
         let _write_guard = lock_unpoisoned(&write_lock);
 
-        self.backend
-            .set_secret(&self.service, &normalized, &secret)
-            .map_err(|err| {
-                let controlled = redact_backend_error_to_controlled(err);
-                map_keychain_error(controlled, "保存 API 密钥失败")
-            })?;
+        // 阶段 1（fail-closed 预失效）：写系统凭据前先撤销内存配置态/端点绑定/短期缓存/在途读并清除磁盘旧绑定，
+        // 避免后续任一步失败后两份状态不一致仍残留旧绑定并放行生成
+        {
+            let mut guard = self.lock_state();
+            Self::purge_expired_locked(&mut guard, Instant::now());
+            guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
+            guard.bump_account_epoch(&normalized);
+            guard.configured_accounts.remove(&normalized);
+            guard.bound_endpoints.remove(&normalized);
+            guard.cache.remove(&normalized);
+            guard.in_flight.remove(&normalized);
+        }
+        {
+            let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+            if let Err(err) = self.persist_account_metadata_locked(&normalized, None) {
+                let mut guard = self.lock_state();
+                Self::revoke_account_memory_state_on_failure_locked(&mut guard, &normalized);
+                return Err(err);
+            }
+        }
+
+        // 阶段 2：写入系统凭据后端；失败时保持内存与磁盘均处于不可生成态（fail-closed）
+        if let Err(err) = self.backend.set_secret(&self.service, &normalized, &secret) {
+            let mut guard = self.lock_state();
+            Self::revoke_account_memory_state_on_failure_locked(&mut guard, &normalized);
+            let controlled = redact_backend_error_to_controlled(err);
+            return Err(map_keychain_error(controlled, "保存 API 密钥失败"));
+        }
+
+        // 阶段 3：原子持久化新非敏感元数据；失败时清理元数据并撤销内存态，确保后续生成必被拒绝
+        let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+        let meta_record = SecretAccountMetadata {
+            configured: true,
+            bound_endpoint_fingerprint: bound_endpoint_fingerprint.clone(),
+        };
+        if let Err(err) = self.persist_account_metadata_locked(&normalized, Some(meta_record)) {
+            let _ = self.persist_account_metadata_locked(&normalized, None);
+            let mut guard = self.lock_state();
+            Self::revoke_account_memory_state_on_failure_locked(&mut guard, &normalized);
+            return Err(err);
+        }
 
         let mut guard = self.lock_state();
         Self::purge_expired_locked(&mut guard, Instant::now());
@@ -1086,11 +1556,19 @@ impl KeychainManager {
         guard.cleared_at_epoch.remove(&normalized);
         guard.cache.remove(&normalized);
         guard.in_flight.remove(&normalized);
-        guard.configured_accounts.insert(normalized);
+        guard.configured_accounts.insert(normalized.clone());
+        match bound_endpoint_fingerprint {
+            Some(fp) => {
+                guard.bound_endpoints.insert(normalized, fp);
+            }
+            None => {
+                guard.bound_endpoints.remove(&normalized);
+            }
+        }
         Ok(())
     }
 
-    /// 按账号串行清除 API 密钥（系统钥匙串不存在时视为幂等成功），同步清除已配置标记与短期缓存
+    /// 按账号串行清除 API 密钥（系统钥匙串不存在时视为幂等成功），同步清除内存与持久化非敏感元数据及短期缓存
     pub fn clear_api_key(&self, account: &str) -> Result<(), AppError> {
         let normalized = normalize_account_name(account)?;
         let write_lock = self.account_write_lock(&normalized);
@@ -1100,15 +1578,21 @@ impl KeychainManager {
 
         match backend_result {
             Ok(()) | Err(KeychainBackendError::NotFound) => {
+                let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+                let persist_res = self.persist_account_metadata_locked(&normalized, None);
+
                 let mut guard = self.lock_state();
                 Self::purge_expired_locked(&mut guard, Instant::now());
                 guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
                 let next_epoch = guard.bump_account_epoch(&normalized);
                 guard.configured_accounts.remove(&normalized);
+                guard.bound_endpoints.remove(&normalized);
                 guard.cache.remove(&normalized);
                 guard.in_flight.remove(&normalized);
                 guard.cleared_at_epoch.insert(normalized, next_epoch);
-                Ok(())
+                drop(guard);
+
+                persist_res
             }
             Err(err) => {
                 let mut guard = self.lock_state();
@@ -1145,15 +1629,137 @@ impl KeychainManager {
         }
     }
 
+    /// 在持有 `state` 锁期间校验账号端点绑定完整性与一致性（零锁外 TOCTOU、0 次调用 `get_secret()`）
+    fn verify_endpoint_binding_locked(
+        guard: &KeychainManagerState,
+        normalized: &str,
+        target_fp: &str,
+    ) -> Result<(), AppError> {
+        let configured =
+            guard.configured_accounts.contains(normalized) || guard.cache.contains_key(normalized);
+        let bound_fp = if configured {
+            guard.bound_endpoints.get(normalized)
+        } else {
+            None
+        };
+        match bound_fp {
+            Some(expected_fp) => {
+                if expected_fp.as_str() != target_fp {
+                    let mut err = AppError::auth_failed(
+                        "当前目标 AI 端点与保存 API 密钥时绑定的端点不一致，已拒绝发送请求；请前往设置重新确认端点并保存 API 密钥",
+                        None,
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "ai_endpoint_binding_mismatch",
+                        "account": normalized,
+                        "boundEndpointFingerprint": expected_fp,
+                        "targetEndpointFingerprint": target_fp,
+                    }));
+                    err.retryable = false;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            None => {
+                let message = if configured {
+                    "已保存的 API 密钥尚未绑定有效的目标 AI 端点，已拒绝发送请求；请前往设置核对 Base URL 并重新保存 API 密钥以建立端点绑定"
+                } else {
+                    "当前账号尚未配置并绑定有效的目标 AI 端点，已拒绝发送请求；请前往设置核对 Base URL 并保存 API 密钥以建立端点绑定"
+                };
+                let mut err = AppError::auth_failed(message, None).with_sanitized_details(
+                    serde_json::json!({
+                        "reason": "ai_endpoint_binding_missing",
+                        "account": normalized,
+                        "configured": configured,
+                        "hasBoundEndpoint": false,
+                        "targetEndpointFingerprint": target_fp,
+                    }),
+                );
+                err.retryable = false;
+                Err(err)
+            }
+        }
+    }
+
+    /// 校验目标 AI 端点与密钥非敏感元数据中记录的绑定端点指纹是否一致（严格 0 次调用底层 `get_secret()`）：
+    /// - 存在有效且与目标端点一致的绑定是所有生产生成的必要条件（R2-NEW-P0-01）；
+    /// - 若账号尚未建立有效端点绑定（含已配置但未绑定端点的旧凭据，或元数据缺失绑定），立即返回 `AuthFailed`（`retryable = false`，`details.reason = "ai_endpoint_binding_missing"`）；
+    /// - 若已绑定端点指纹与目标规范化端点指纹不一致，立即返回 `AuthFailed`（`retryable = false`，`details.reason = "ai_endpoint_binding_mismatch"`）。
+    pub fn verify_endpoint_binding(
+        &self,
+        account: &str,
+        target_base_url: &str,
+        allow_insecure_remote_http: bool,
+    ) -> Result<(), AppError> {
+        let normalized = normalize_account_name(account)?;
+        let target_fp = normalize_endpoint_fingerprint_with_options(
+            target_base_url,
+            allow_insecure_remote_http,
+        )?;
+        let mut guard = self.lock_state();
+        Self::purge_expired_locked(&mut guard, Instant::now());
+        Self::verify_endpoint_binding_locked(&guard, &normalized, &target_fp)
+    }
+
+    /// 实际触发生成时先校验端点绑定再按需读取系统密钥（默认禁止非回环明文 `http://`）：
+    /// - 端点不匹配时严格 0 次调用底层 `get_secret()` 并立即拒绝；
+    /// - 端点匹配时首次生成按需读取系统密钥；若系统钥匙串已删除则清理陈旧元数据并返回清晰未配置错误。
+    pub fn resolve_api_key_for_endpoint(
+        &self,
+        account: &str,
+        target_base_url: &str,
+    ) -> Result<SecretString, AppError> {
+        self.resolve_api_key_for_endpoint_at(account, target_base_url, false, Instant::now())
+    }
+
+    /// 按指定明文 HTTP 策略先校验端点绑定再按需读取系统密钥
+    pub fn resolve_api_key_for_endpoint_with_options(
+        &self,
+        account: &str,
+        target_base_url: &str,
+        allow_insecure_remote_http: bool,
+    ) -> Result<SecretString, AppError> {
+        self.resolve_api_key_for_endpoint_at(
+            account,
+            target_base_url,
+            allow_insecure_remote_http,
+            Instant::now(),
+        )
+    }
+
+    /// 指定时钟时刻先校验端点绑定再按需读取系统密钥（供确定性测试验证 TTL 与端点绑定护栏，含代际重试期原子复核防 TOCTOU）
+    pub fn resolve_api_key_for_endpoint_at(
+        &self,
+        account: &str,
+        target_base_url: &str,
+        allow_insecure_remote_http: bool,
+        now: Instant,
+    ) -> Result<SecretString, AppError> {
+        let target_fp = normalize_endpoint_fingerprint_with_options(
+            target_base_url,
+            allow_insecure_remote_http,
+        )?;
+        self.read_api_key_for_generation_internal(account, Some(&target_fp), now)
+    }
+
     /// 仅在 AI 真正发起生成时按需读取 API 密钥（优先命中未过期缓存，并发首次读合并并复核账号代际）
     pub fn read_api_key_for_generation(&self, account: &str) -> Result<SecretString, AppError> {
         self.read_api_key_for_generation_at(account, Instant::now())
     }
 
-    /// 指定时钟时刻按需读取 API 密钥（供确定性验证 TTL 缓存命中、并发读合并与代际复核）
+    /// 指定时钟时刻按需读取 API 密钥（供确定性验证 TTL 缓存命中、并发读合并与代际复核；若系统钥匙串已删则自愈清理陈旧元数据）
     pub fn read_api_key_for_generation_at(
         &self,
         account: &str,
+        now: Instant,
+    ) -> Result<SecretString, AppError> {
+        self.read_api_key_for_generation_internal(account, None, now)
+    }
+
+    fn read_api_key_for_generation_internal(
+        &self,
+        account: &str,
+        required_endpoint_fp: Option<&str>,
         now: Instant,
     ) -> Result<SecretString, AppError> {
         let normalized = normalize_account_name(account)?;
@@ -1174,6 +1780,9 @@ impl KeychainManager {
             let plan = {
                 let mut guard = self.lock_state();
                 Self::purge_expired_locked(&mut guard, now);
+                if let Some(target_fp) = required_endpoint_fp {
+                    Self::verify_endpoint_binding_locked(&guard, &normalized, target_fp)?;
+                }
                 if let Some(entry) = guard.cache.get(&normalized) {
                     ReadPlan::Hit(entry.secret.clone())
                 } else {
@@ -1221,6 +1830,8 @@ impl KeychainManager {
                         Retry,
                     }
 
+                    let mut should_clean_stale_disk_metadata = false;
+
                     let (slot_outcome, disposition) = {
                         let mut guard = self.lock_state();
                         Self::purge_expired_locked(&mut guard, now);
@@ -1251,31 +1862,52 @@ impl KeychainManager {
                         } else {
                             match backend_res {
                                 Ok(secret) => {
-                                    guard.configured_accounts.insert(normalized.clone());
-                                    guard.cleared_at_epoch.remove(&normalized);
-                                    if let Some(expires_at) =
-                                        compute_cache_expiry(now, self.cache_ttl)
-                                    {
-                                        guard.cache.insert(
-                                            normalized.clone(),
-                                            CachedSecret {
-                                                secret: secret.clone(),
-                                                expires_at,
-                                            },
-                                        );
+                                    let binding_res = match required_endpoint_fp {
+                                        Some(target_fp) => Self::verify_endpoint_binding_locked(
+                                            &guard,
+                                            &normalized,
+                                            target_fp,
+                                        ),
+                                        None => Ok(()),
+                                    };
+                                    if let Err(binding_err) = binding_res {
+                                        drop(secret);
+                                        (
+                                            InFlightOutcome::Stale,
+                                            LeaderDisposition::Return(Err(binding_err)),
+                                        )
+                                    } else {
+                                        guard.configured_accounts.insert(normalized.clone());
+                                        guard.cleared_at_epoch.remove(&normalized);
+                                        if let Some(expires_at) =
+                                            compute_cache_expiry(now, self.cache_ttl)
+                                        {
+                                            guard.cache.insert(
+                                                normalized.clone(),
+                                                CachedSecret {
+                                                    secret: secret.clone(),
+                                                    expires_at,
+                                                },
+                                            );
+                                        }
+                                        let shared = InFlightOutcome::Finished(Ok(secret.clone()));
+                                        (shared, LeaderDisposition::Return(Ok(secret)))
                                     }
-                                    let shared = InFlightOutcome::Finished(Ok(secret.clone()));
-                                    (shared, LeaderDisposition::Return(Ok(secret)))
                                 }
                                 Err(KeychainBackendError::NotFound) => {
-                                    guard.configured_accounts.remove(&normalized);
+                                    let removed_configured =
+                                        guard.configured_accounts.remove(&normalized);
+                                    let removed_binding =
+                                        guard.bound_endpoints.remove(&normalized).is_some();
+                                    let had_stale_metadata = removed_configured || removed_binding;
                                     guard.cache.remove(&normalized);
+                                    should_clean_stale_disk_metadata = had_stale_metadata;
                                     let shared = InFlightOutcome::Finished(Err(
                                         KeychainBackendError::NotFound,
                                     ));
-                                    let app_err = map_keychain_error(
-                                        KeychainBackendError::NotFound,
-                                        "读取 API 密钥失败",
+                                    let app_err = keychain_missing_on_generation_error(
+                                        &normalized,
+                                        had_stale_metadata,
                                     );
                                     (shared, LeaderDisposition::Return(Err(app_err)))
                                 }
@@ -1290,6 +1922,10 @@ impl KeychainManager {
                         }
                     };
 
+                    if should_clean_stale_disk_metadata {
+                        self.clear_stale_disk_metadata_if_unconfigured(&normalized);
+                    }
+
                     slot.complete(slot_outcome);
 
                     match disposition {
@@ -1299,12 +1935,19 @@ impl KeychainManager {
                 }
                 ReadPlan::Follow { observed_gen, slot } => {
                     let outcome = slot.wait_outcome();
-                    let (current_gen, cleared) = {
+                    let (current_gen, cleared, binding_check) = {
                         let mut guard = self.lock_state();
                         Self::purge_expired_locked(&mut guard, now);
+                        let binding_res = match required_endpoint_fp {
+                            Some(target_fp) => {
+                                Self::verify_endpoint_binding_locked(&guard, &normalized, target_fp)
+                            }
+                            None => Ok(()),
+                        };
                         (
                             guard.account_generation(&normalized),
                             guard.was_cleared_after(&normalized, observed_gen.1),
+                            binding_res,
                         )
                     };
 
@@ -1316,11 +1959,21 @@ impl KeychainManager {
                         if attempt < MAX_READ_EPOCH_RETRIES {
                             continue;
                         }
+                        binding_check?;
                         return Err(stale_concurrent_read_error());
                     }
 
                     match outcome {
-                        InFlightOutcome::Finished(Ok(secret)) => return Ok(secret),
+                        InFlightOutcome::Finished(Ok(secret)) => {
+                            if let Err(binding_err) = binding_check {
+                                drop(secret);
+                                return Err(binding_err);
+                            }
+                            return Ok(secret);
+                        }
+                        InFlightOutcome::Finished(Err(KeychainBackendError::NotFound)) => {
+                            return Err(keychain_missing_on_generation_error(&normalized, false));
+                        }
                         InFlightOutcome::Finished(Err(err)) => {
                             let controlled = redact_backend_error_to_controlled(err);
                             return Err(map_keychain_error(controlled, "读取 API 密钥失败"));
@@ -1663,6 +2316,7 @@ mod tests {
     fn startup_and_settings_configuration_checks_never_read_keychain() {
         let backend = Arc::new(MockKeychainBackend::new());
         backend.insert_raw(KEYCHAIN_SERVICE, "openai", "sk-live-secret-0001");
+        backend.insert_raw(KEYCHAIN_SERVICE, "legacy-untracked", "sk-legacy-only-0002");
         let manager = KeychainManager::with_backend(
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
@@ -1676,15 +2330,20 @@ mod tests {
         ]);
 
         assert!(manager.is_configured("openai").unwrap());
-        assert!(manager.is_configured("  OPENAI ").unwrap());
+        assert!(manager.has_secret_configured("  OPENAI ").unwrap());
         assert!(manager.is_configured("anthropic").unwrap());
-        assert_eq!(backend.get_calls(), 0);
-        assert_eq!(backend.set_calls(), 0);
-        assert_eq!(backend.delete_calls(), 0);
-
-        // 未命中本地已配置缓存的账号按需探测底层后端：NotFound 返回 Ok(false)
+        // 严格零密钥读取：未配置或仅有历史底层密钥但无非敏感元数据的账号查询必须保持 0 次 get_secret()
         assert!(!manager.is_configured("gemini").unwrap());
-        assert_eq!(backend.get_calls(), 1);
+        assert!(!manager.has_secret_configured("gemini").unwrap());
+        assert!(!manager.is_configured("legacy-untracked").unwrap());
+        assert_eq!(
+            manager.secret_metadata("gemini").unwrap(),
+            SecretAccountMetadata {
+                configured: false,
+                bound_endpoint_fingerprint: None,
+            }
+        );
+        assert_eq!(backend.get_calls(), 0);
         assert_eq!(backend.set_calls(), 0);
         assert_eq!(backend.delete_calls(), 0);
     }
@@ -2191,80 +2850,485 @@ mod tests {
     }
 
     #[test]
-    fn cross_instance_restart_recovers_persisted_credentials_and_propagates_backend_errors() {
+    fn cross_instance_restart_recovers_metadata_zero_read_guards_endpoint_and_cleans_stale_entry() {
+        let app_data = platform::ExclusiveTempDir::new("turret-keychain-meta-restart")
+            .expect("create isolated metadata dir");
+        let meta_file_path = app_data.path().join(KEYCHAIN_METADATA_FILE_NAME);
         let backend = Arc::new(MockKeychainBackend::new());
+        let secret_plain = "sk-persisted-across-restart-99";
+        let private_url = "https://private.gateway.example:8443/v1/";
+        let expected_fp = "https://private.gateway.example:8443/v1/chat/completions";
 
-        // 1. 首个 KeychainManager 实例写入密钥后销毁（模拟进程重启）
+        // 1. 首个 KeychainManager 实例绑定私有端点保存密钥后销毁（模拟进程退出），持久化非敏感元数据文件绝不含明文密钥
         {
-            let first_instance = KeychainManager::with_backend(
+            let first_instance = KeychainManager::with_backend_and_app_data_dir(
                 Arc::clone(&backend) as Arc<dyn KeychainBackend>,
                 DEFAULT_SECRET_CACHE_TTL,
+                app_data.path(),
             );
-            first_instance
-                .set_api_key(
-                    "default",
-                    SecretString::new("sk-persisted-across-restart-99"),
-                )
-                .expect("first instance must save secret");
+            let fp = first_instance
+                .set_api_key_for_endpoint("default", SecretString::new(secret_plain), private_url)
+                .expect("first instance must save secret with bound endpoint");
+            assert_eq!(fp, expected_fp);
             assert!(first_instance.is_configured("default").unwrap());
+            assert_eq!(
+                first_instance
+                    .bound_endpoint_fingerprint("default")
+                    .unwrap(),
+                Some(expected_fp.to_string())
+            );
             assert_eq!(backend.get_calls(), 0);
         }
 
-        // 2. 重启后的全新 KeychainManager 实例（空内存集合）：构造期零后端读取，is_configured 自动探测底层并回填缓存
-        let restarted = KeychainManager::with_backend(
+        let raw_meta_json =
+            fs::read_to_string(&meta_file_path).expect("metadata file must exist on disk");
+        assert!(!raw_meta_json.contains(secret_plain));
+        assert!(raw_meta_json.contains(expected_fp));
+
+        // 2. 重启后的全新 KeychainManager 实例：构造与打开设置查询状态严格 0 次调用 get_secret()，直接从非敏感元数据恢复配置态与绑定端点
+        let restarted = KeychainManager::with_backend_and_app_data_dir(
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
         );
         assert_eq!(backend.get_calls(), 0);
         assert!(restarted.is_configured("default").unwrap());
+        assert!(restarted.has_secret_configured("DEFAULT").unwrap());
+        assert_eq!(
+            restarted.secret_metadata("default").unwrap(),
+            SecretAccountMetadata {
+                configured: true,
+                bound_endpoint_fingerprint: Some(expected_fp.to_string()),
+            }
+        );
+        assert!(!restarted.is_configured("missing-acct").unwrap());
+        assert_eq!(backend.get_calls(), 0);
+        assert_eq!(restarted.cached_account_count(), 0);
+
+        // 3. 端点绑定硬护栏：若目标端点回落默认 https://api.openai.com/v1，拒绝生成且 0 次调用 get_secret()
+        let mismatch_err = restarted
+            .resolve_api_key_for_endpoint("default", "https://api.openai.com/v1")
+            .expect_err("endpoint mismatch must be rejected before reading keychain");
+        assert_eq!(mismatch_err.code, AppErrorCode::AuthFailed);
+        assert!(!mismatch_err.retryable);
+        assert_eq!(
+            mismatch_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_endpoint_binding_mismatch")
+        );
+        assert_eq!(backend.get_calls(), 0);
+
+        // 4. 端点匹配（含大小写与尾斜杠等价变体）实际触发生成：首次才按需调用 1 次 get_secret() 并写入短期缓存
+        let recovered = restarted
+            .resolve_api_key_for_endpoint("default", "https://PRIVATE.GATEWAY.EXAMPLE:8443/v1")
+            .expect("matching endpoint must read persisted secret on demand");
+        assert_eq!(recovered.expose_secret(), secret_plain);
         assert_eq!(backend.get_calls(), 1);
         assert_eq!(restarted.cached_account_count(), 1);
 
-        // 命中缓存后的二次状态检查与实际读取不再额外访问后端
-        assert!(restarted.is_configured("DEFAULT").unwrap());
-        let recovered = restarted
-            .read_api_key_for_generation("default")
-            .expect("recovered secret must be readable from cache");
-        assert_eq!(recovered.expose_secret(), "sk-persisted-across-restart-99");
+        // 二次生成命中缓存，不再访问底层系统钥匙串
+        let cached = restarted
+            .resolve_api_key_for_endpoint("default", private_url)
+            .expect("second generation must hit memory cache");
+        assert_eq!(cached.expose_secret(), secret_plain);
         assert_eq!(backend.get_calls(), 1);
 
-        // 3. 缺失账号探测返回 Ok(false)
-        assert!(!restarted.is_configured("missing-acct").unwrap());
-        assert_eq!(backend.get_calls(), 2);
-
-        // 4. AccessDenied 与 Unavailable 必须映射为对应结构化错误，绝不伪造 Ok(false)
-        let denied_mgr = KeychainManager::with_backend(
+        // 5. 模拟外部从系统钥匙串删除密钥后重启：启动查询仍 0 次读取，首次生成返回清晰未配置错误并自愈清理内存与磁盘陈旧元数据
+        backend.delete_secret(KEYCHAIN_SERVICE, "default").unwrap();
+        let after_external_delete = KeychainManager::with_backend_and_app_data_dir(
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
         );
+        assert!(after_external_delete.is_configured("default").unwrap());
+        assert_eq!(backend.get_calls(), 1);
+
+        let missing_err = after_external_delete
+            .resolve_api_key_for_endpoint("default", private_url)
+            .expect_err("externally deleted keychain entry must return AuthFailed");
+        assert_eq!(missing_err.code, AppErrorCode::AuthFailed);
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("keychain_missing")
+        );
+        assert_eq!(
+            missing_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("staleMetadataCleared"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(backend.get_calls(), 2);
+        assert!(!after_external_delete.is_configured("default").unwrap());
+        assert_eq!(
+            after_external_delete
+                .bound_endpoint_fingerprint("default")
+                .unwrap(),
+            None
+        );
+
+        // 再次重启确认磁盘上的陈旧元数据已被彻底清理（且仍 0 次调用 get_secret()）
+        let restarted_after_cleanup = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        assert!(!restarted_after_cleanup.is_configured("default").unwrap());
+        assert_eq!(backend.get_calls(), 2);
+
+        // 6. 实际生成读取遇到 AccessDenied 与 Unavailable 必须映射为对应结构化错误且不误清元数据
+        restarted_after_cleanup
+            .set_api_key_for_endpoint("default", SecretString::new(secret_plain), private_url)
+            .unwrap();
         backend.set_forced_get_error(Some(KeychainBackendError::AccessDenied(
             "os_status=-25308".to_string(),
         )));
-        let denied_err = denied_mgr
-            .is_configured("default")
+        let denied_err = restarted_after_cleanup
+            .resolve_api_key_for_endpoint("default", private_url)
             .expect_err("AccessDenied must propagate as AuthFailed");
         assert_eq!(denied_err.code, AppErrorCode::AuthFailed);
         assert!(serde_json::to_string(&denied_err)
             .unwrap()
             .contains("category=AccessDenied"));
+        assert!(restarted_after_cleanup.is_configured("default").unwrap());
 
         backend.set_forced_get_error(Some(KeychainBackendError::Unavailable(
             "os_status=-25291".to_string(),
         )));
-        let unavail_err = denied_mgr
-            .is_configured("default")
+        let unavail_err = restarted_after_cleanup
+            .resolve_api_key_for_endpoint("default", private_url)
             .expect_err("Unavailable must propagate as IoError");
         assert_eq!(unavail_err.code, AppErrorCode::IoError);
         assert!(unavail_err.message.contains("category=Unavailable"));
-
         backend.set_forced_get_error(None);
 
-        // 5. 清除密钥后新重启实例探测返回 Ok(false)
-        restarted.clear_api_key("default").unwrap();
-        let after_clear = KeychainManager::with_backend(
+        // 7. 清除密钥同步移除持久化元数据；重启实例查询返回 false 且 0 次调用 get_secret()
+        let calls_before_clear = backend.get_calls();
+        restarted_after_cleanup.clear_api_key("default").unwrap();
+        let after_clear = KeychainManager::with_backend_and_app_data_dir(
             Arc::clone(&backend) as Arc<dyn KeychainBackend>,
             DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
         );
         assert!(!after_clear.is_configured("default").unwrap());
+        assert_eq!(
+            after_clear.bound_endpoint_fingerprint("default").unwrap(),
+            None
+        );
+        assert_eq!(backend.get_calls(), calls_before_clear);
+
+        // 8. 损坏元数据文件安全回退未配置，严格 0 次调用 get_secret()
+        fs::write(&meta_file_path, b"{corrupt json!!!").expect("corrupt metadata file");
+        let after_corrupt = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        assert!(!after_corrupt.is_configured("default").unwrap());
+        assert_eq!(backend.get_calls(), calls_before_clear);
+    }
+
+    #[test]
+    fn unbound_credentials_are_rejected_with_zero_keychain_reads_until_bound() {
+        let app_data = platform::ExclusiveTempDir::new("turret-keychain-unbound-reject")
+            .expect("create isolated metadata dir");
+        let backend = Arc::new(MockKeychainBackend::new());
+        let manager = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+
+        // 1. 未配置且未绑定账号直接触发绑定校验与读取：严格拒绝且 0 次 get_secret()
+        let unconfigured_err = manager
+            .resolve_api_key_for_endpoint("default", "https://api.openai.com/v1")
+            .expect_err("unconfigured unbound account must be rejected");
+        assert_eq!(unconfigured_err.code, AppErrorCode::AuthFailed);
+        assert!(!unconfigured_err.retryable);
+        assert_eq!(
+            unconfigured_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_endpoint_binding_missing")
+        );
+        assert_eq!(
+            unconfigured_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("configured"))
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(backend.get_calls(), 0);
+
+        // 2. 已配置但未绑定端点的旧凭据（set_api_key 无端点 + 重启磁盘旧元数据恢复）：
+        // 查询状态保持 configured=true 且 0 次 get_secret()，但任何目标端点生成一律拒绝
+        manager
+            .set_api_key("default", SecretString::new("sk-legacy-unbound-secret-42"))
+            .expect("legacy unbound set_api_key succeeds without binding");
+        assert!(manager.is_configured("default").unwrap());
+        assert_eq!(manager.bound_endpoint_fingerprint("default").unwrap(), None);
+        assert_eq!(backend.get_calls(), 0);
+
+        let restarted = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        assert_eq!(
+            restarted.secret_metadata("default").unwrap(),
+            SecretAccountMetadata {
+                configured: true,
+                bound_endpoint_fingerprint: None,
+            }
+        );
+        assert_eq!(backend.get_calls(), 0);
+
+        for target in [
+            "https://api.openai.com/v1",
+            "https://private.corp.example/v1",
+        ] {
+            let err = restarted
+                .resolve_api_key_for_endpoint("default", target)
+                .expect_err("configured but unbound secret must be rejected");
+            assert_eq!(err.code, AppErrorCode::AuthFailed);
+            assert!(!err.retryable);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ai_endpoint_binding_missing")
+            );
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("configured"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("hasBoundEndpoint"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+        }
+        assert_eq!(
+            backend.get_calls(),
+            0,
+            "rejecting unbound credentials must perform strictly 0 OS keychain get_secret calls"
+        );
+
+        // 3. 重新保存密钥并建立端点绑定后，仅匹配端点允许生成且首次按需读取 1 次
+        let private_url = "https://private.corp.example/v1";
+        restarted
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-bound-after-resave-99"),
+                private_url,
+            )
+            .expect("re-save key with explicit endpoint binding");
+        let resolved = restarted
+            .resolve_api_key_for_endpoint("default", private_url)
+            .expect("bound matching endpoint must succeed");
+        assert_eq!(resolved.expose_secret(), "sk-bound-after-resave-99");
+        assert_eq!(backend.get_calls(), 1);
+
+        let mismatch = restarted
+            .resolve_api_key_for_endpoint("default", "https://api.openai.com/v1")
+            .expect_err("mismatched endpoint after binding must still be rejected");
+        assert_eq!(mismatch.code, AppErrorCode::AuthFailed);
+        assert_eq!(
+            mismatch
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("ai_endpoint_binding_mismatch")
+        );
+        assert_eq!(backend.get_calls(), 1);
+    }
+
+    #[test]
+    fn credential_update_metadata_or_backend_failure_remains_fail_closed_across_restart() {
+        let app_data = platform::ExclusiveTempDir::new("turret-keychain-update-fail-closed")
+            .expect("create isolated metadata dir");
+        let meta_file_path = app_data.path().join(KEYCHAIN_METADATA_FILE_NAME);
+        let backend = Arc::new(MockKeychainBackend::new());
+        let manager = Arc::new(KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        ));
+
+        let url_a = "https://endpoint-a.example.test/v1";
+        let url_b = "https://endpoint-b.example.test/v1";
+
+        // 先建立端点 A 有效绑定并填充短期内存缓存
+        manager
+            .set_api_key_for_endpoint("default", SecretString::new("sk-endpoint-a-old"), url_a)
+            .expect("initial bind to endpoint A");
+        let initial = manager
+            .resolve_api_key_for_endpoint("default", url_a)
+            .expect("read initial endpoint A key");
+        assert_eq!(initial.expose_secret(), "sk-endpoint-a-old");
+        assert_eq!(backend.get_calls(), 1);
+        assert_eq!(manager.cached_account_count(), 1);
+
+        // 1. 阶段 2 系统凭据写失败：必须清空内存缓存、配置态、绑定及磁盘旧绑定，后续生成必拒
+        backend.set_forced_set_error(Some(KeychainBackendError::AccessDenied(
+            "os_status=-25308".to_string(),
+        )));
+        let backend_fail_err = manager
+            .set_api_key_for_endpoint("default", SecretString::new("sk-endpoint-b-new"), url_b)
+            .expect_err("backend set_secret failure must propagate");
+        assert_eq!(backend_fail_err.code, AppErrorCode::AuthFailed);
+        backend.set_forced_set_error(None);
+
+        assert!(!manager.is_configured("default").unwrap());
+        assert_eq!(manager.bound_endpoint_fingerprint("default").unwrap(), None);
+        assert_eq!(manager.cached_account_count(), 0);
+        for target in [url_a, url_b] {
+            let err = manager
+                .resolve_api_key_for_endpoint("default", target)
+                .expect_err("generation after backend update failure must be blocked");
+            assert_eq!(err.code, AppErrorCode::AuthFailed);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ai_endpoint_binding_missing")
+            );
+        }
+        assert_eq!(backend.get_calls(), 1);
+
+        let restarted_after_backend_fail = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        assert!(!restarted_after_backend_fail
+            .is_configured("default")
+            .unwrap());
+        assert_eq!(
+            restarted_after_backend_fail
+                .bound_endpoint_fingerprint("default")
+                .unwrap(),
+            None
+        );
+
+        // 2. 阶段 2 系统凭据写成功，但阶段 3 最终元数据持久化失败：
+        // 即使系统钥匙串已写入端点 B 新密钥，阶段 1 已擦除旧磁盘绑定且阶段 3 失败撤销内存态，绝不放行向 A 或 B 生成
+        manager
+            .set_api_key_for_endpoint("default", SecretString::new("sk-endpoint-a-v2"), url_a)
+            .expect("re-establish endpoint A binding");
+        let cached_a = manager
+            .resolve_api_key_for_endpoint("default", url_a)
+            .expect("warm cache for endpoint A");
+        assert_eq!(cached_a.expose_secret(), "sk-endpoint-a-v2");
+        assert_eq!(backend.get_calls(), 2);
+        assert_eq!(manager.cached_account_count(), 1);
+
+        let set_enter = Arc::new(Barrier::new(2));
+        let set_resume = Arc::new(Barrier::new(2));
+        backend.set_set_barriers(Arc::clone(&set_enter), Arc::clone(&set_resume));
+
+        let update_mgr = Arc::clone(&manager);
+        let update_thread = std::thread::spawn(move || {
+            update_mgr.set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-endpoint-b-partial-commit"),
+                url_b,
+            )
+        });
+
+        // 等待进入阶段 2（此时阶段 1 已清空内存与磁盘旧绑定）
+        set_enter.wait();
+        let disk_during_stage2 =
+            fs::read_to_string(&meta_file_path).expect("metadata file exists during stage 2");
+        assert!(
+            !disk_during_stage2.contains("endpoint-a.example.test"),
+            "stage 1 must revoke old disk binding before writing new OS secret"
+        );
+        // 用同名目录替换元数据文件，触发阶段 3 真实磁盘 I/O 失败
+        fs::remove_file(&meta_file_path).expect("remove metadata file before fault injection");
+        fs::create_dir(&meta_file_path).expect("create blocking directory at metadata path");
+        set_resume.wait();
+
+        let meta_fail_err = update_thread
+            .join()
+            .unwrap()
+            .expect_err("stage 3 metadata write failure must return IoError");
+        assert_eq!(meta_fail_err.code, AppErrorCode::IoError);
+
+        // 内存处于严格 fail-closed 不可生成态，且绝不再调用 get_secret()
+        assert!(!manager.is_configured("default").unwrap());
+        assert_eq!(manager.bound_endpoint_fingerprint("default").unwrap(), None);
+        assert_eq!(manager.cached_account_count(), 0);
+        for target in [url_a, url_b] {
+            let err = manager
+                .resolve_api_key_for_endpoint("default", target)
+                .expect_err("generation after stage 3 metadata write failure must be blocked");
+            assert_eq!(err.code, AppErrorCode::AuthFailed);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ai_endpoint_binding_missing")
+            );
+        }
+        assert_eq!(backend.get_calls(), 2);
+
+        // 移除故障目录模拟磁盘恢复后重启：仍处于未绑定/不可生成态，直至用户重新保存建立绑定
+        fs::remove_dir(&meta_file_path).expect("remove blocking directory");
+        let restarted_after_meta_fail = KeychainManager::with_backend_and_app_data_dir(
+            Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+            DEFAULT_SECRET_CACHE_TTL,
+            app_data.path(),
+        );
+        assert!(!restarted_after_meta_fail.is_configured("default").unwrap());
+        assert_eq!(
+            restarted_after_meta_fail
+                .resolve_api_key_for_endpoint("default", url_a)
+                .expect_err("restarted instance after failed metadata write must block endpoint A")
+                .code,
+            AppErrorCode::AuthFailed
+        );
+        assert_eq!(
+            restarted_after_meta_fail
+                .resolve_api_key_for_endpoint("default", url_b)
+                .expect_err("restarted instance after failed metadata write must block endpoint B")
+                .code,
+            AppErrorCode::AuthFailed
+        );
+        assert_eq!(backend.get_calls(), 2);
+
+        // 重新正常保存绑定到端点 B 后恢复可用，仅端点 B 放行
+        restarted_after_meta_fail
+            .set_api_key_for_endpoint(
+                "default",
+                SecretString::new("sk-endpoint-b-recovered"),
+                url_b,
+            )
+            .expect("re-save to endpoint B after recovery must succeed");
+        let recovered = restarted_after_meta_fail
+            .resolve_api_key_for_endpoint("default", url_b)
+            .expect("endpoint B generation must succeed after clean re-save");
+        assert_eq!(recovered.expose_secret(), "sk-endpoint-b-recovered");
+        assert_eq!(backend.get_calls(), 3);
     }
 }

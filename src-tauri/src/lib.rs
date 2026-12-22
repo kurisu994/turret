@@ -287,6 +287,23 @@ pub fn validate_layout_snapshot_for_save(
             ));
         }
     }
+    if layout.expected_base_sequence == Some(0) {
+        return Err(ipc::AppError::invalid_input(
+            "Layout expectedBaseSequence must be greater than 0 when specified",
+        ));
+    }
+    if layout.expected_base_epoch == Some(0) {
+        return Err(ipc::AppError::invalid_input(
+            "Layout expectedBaseEpoch must be greater than 0 when specified",
+        ));
+    }
+    if let Some(ref base_writer_id) = layout.expected_base_writer_id {
+        if base_writer_id.trim().is_empty() || base_writer_id.chars().any(char::is_control) {
+            return Err(ipc::AppError::invalid_input(
+                "Layout expectedBaseWriterId must be non-empty and contain no control characters when specified",
+            ));
+        }
+    }
     if !layout.has_valid_column_ratios() {
         return Err(ipc::AppError::invalid_input(
             "Layout column ratios must be finite positive numbers summing to 1.0",
@@ -491,15 +508,35 @@ fn atomic_write_layout_store(
     Ok(())
 }
 
-/// 在指定应用数据目录内按 `(window_kind, repo_id)` 独立原子持久化布局快照（严禁写入任何 Git 仓库目录；校验窗口写入方、代次与单调写入序号防旧覆新）
+/// 在指定应用数据目录内按 `(window_kind, repo_id)` 独立原子持久化布局快照（严禁写入任何 Git 仓库目录；校验窗口写入方、代次、单调写入序号与读取基线版本防旧覆新）
 pub fn layout_save_in_dir(
     app_data_dir: &std::path::Path,
-    mut layout: ipc::LayoutSnapshot,
+    layout: ipc::LayoutSnapshot,
 ) -> Result<(), ipc::AppError> {
+    layout_save_in_dir_with_writer(app_data_dir, layout, atomic_write_layout_store)
+}
+
+/// 可注入磁盘写函数的布局保存核心实现（供生产原子替换与单测确定性模拟普通 I/O 失败共用同一校验路径）
+fn layout_save_in_dir_with_writer<W>(
+    app_data_dir: &std::path::Path,
+    mut layout: ipc::LayoutSnapshot,
+    write_store: W,
+) -> Result<(), ipc::AppError>
+where
+    W: FnOnce(&std::path::Path, &[u8]) -> Result<(), ipc::AppError>,
+{
     let validated_dir = validate_layout_app_data_dir(app_data_dir)?;
     layout.repo_id = normalize_layout_repo_id(layout.repo_id.as_deref());
     validate_layout_snapshot_for_save(&layout)?;
     layout.writer_id = layout.writer_id.map(|writer| writer.trim().to_string());
+
+    // 提取并规范化写入者声明的读取基线版本（CAS 前置条件），不将其持久化进布局条目正文
+    let expected_base_writer = layout
+        .expected_base_writer_id
+        .take()
+        .map(|writer| writer.trim().to_string());
+    let expected_base_epoch = layout.expected_base_epoch.take();
+    let expected_base_seq = layout.expected_base_sequence.take();
 
     let storage_key = layout_storage_key(layout.window_kind, layout.repo_id.as_deref());
     let layout_value = serde_json::to_value(&layout).map_err(|err| {
@@ -576,30 +613,36 @@ pub fn layout_save_in_dir(
         .map(ToString::to_string)
         .or(embedded_writer);
 
-    let has_stored_record = store.entries.contains_key(&storage_key)
-        || stored_seq.is_some()
-        || stored_epoch.is_some()
-        || stored_writer.is_some();
+    let has_versioned_record =
+        stored_seq.is_some() || stored_epoch.is_some() || stored_writer.is_some();
+    let has_stored_record = store.entries.contains_key(&storage_key) || has_versioned_record;
+    let has_incoming_baseline = expected_base_writer.is_some()
+        || expected_base_epoch.is_some()
+        || expected_base_seq.is_some();
+
+    let incoming_writer = layout.writer_id.as_deref();
+    let incoming_epoch = layout.write_epoch;
+    let incoming_seq = layout.write_sequence;
+
+    let make_stale_details = |reason: &str| {
+        serde_json::json!({
+            "reason": reason,
+            "storageKey": storage_key,
+            "existingWriteSequence": stored_seq,
+            "incomingWriteSequence": incoming_seq,
+            "existingWriterId": stored_writer,
+            "incomingWriterId": incoming_writer,
+            "existingWriteEpoch": stored_epoch,
+            "incomingWriteEpoch": incoming_epoch,
+            "expectedBaseWriterId": expected_base_writer.as_deref(),
+            "expectedBaseEpoch": expected_base_epoch,
+            "expectedBaseSequence": expected_base_seq,
+        })
+    };
 
     if has_stored_record {
         let stored_seq_val = stored_seq.unwrap_or(0);
         let stored_epoch_val = stored_epoch.unwrap_or(0);
-        let incoming_writer = layout.writer_id.as_deref();
-        let incoming_epoch = layout.write_epoch;
-        let incoming_seq = layout.write_sequence;
-
-        let make_stale_details = |reason: &str| {
-            serde_json::json!({
-                "reason": reason,
-                "storageKey": storage_key,
-                "existingWriteSequence": stored_seq,
-                "incomingWriteSequence": incoming_seq,
-                "existingWriterId": stored_writer,
-                "incomingWriterId": incoming_writer,
-                "existingWriteEpoch": stored_epoch,
-                "incomingWriteEpoch": incoming_epoch,
-            })
-        };
 
         // P1-07：已有受追踪写入方或代次水位（含完整 `(writerId, writeEpoch, writeSequence)` 记录）时，
         // 严禁缺少 `writerId` 或 `writeEpoch` 的不完整写入绕过归属/代次校验
@@ -660,6 +703,26 @@ pub fn layout_save_in_dir(
         }
     }
 
+    // P0-10：磁盘已有版本记录（或写入者显式声明基线）时，强制执行基线版本 CAS 校验，
+    // 要求写入者声明的读取基线与磁盘当前实际版本 `(writerId, writeEpoch, writeSequence)` 完全一致，
+    // 防止普通 I/O 失败后未重读的旧布局凭借更高 epoch/sequence 覆盖其他窗口已落盘的新布局。
+    if has_versioned_record || has_incoming_baseline {
+        let base_matches = expected_base_writer.as_deref() == stored_writer.as_deref()
+            && expected_base_epoch == stored_epoch
+            && expected_base_seq == stored_seq;
+        if !base_matches {
+            return Err(ipc::AppError::stale_state(
+                format!(
+                    "拒绝基线版本不匹配的布局写入：键 '{storage_key}' 磁盘当前版本为 ({stored_writer:?}, epoch={stored_epoch:?}, seq={stored_seq:?})，写入者声明基线为 ({expected_base_writer:?}, epoch={expected_base_epoch:?}, seq={expected_base_seq:?})"
+                ),
+                None,
+                None,
+                None,
+            )
+            .with_sanitized_details(make_stale_details("stale_layout_base_version")));
+        }
+    }
+
     if let Some(incoming_seq) = layout.write_sequence {
         store
             .write_sequences
@@ -682,7 +745,7 @@ pub fn layout_save_in_dir(
     let serialized = serde_json::to_vec_pretty(&store).map_err(|err| {
         ipc::AppError::serialization_error(format!("Failed to serialize layout store JSON: {err}"))
     })?;
-    atomic_write_layout_store(&store_path, &serialized)
+    write_store(&store_path, &serialized)
 }
 
 /// 从指定应用数据目录加载 `(window_kind, repo_id)` 对应的布局快照；
@@ -793,10 +856,11 @@ impl Default for AiRuntimeConfig {
 /// 生产路径固定使用的系统钥匙串账户名（严禁调用方传入自定义账户覆盖）
 const FIXED_AI_KEYCHAIN_ACCOUNT: &str = "default";
 
-/// 进程级 AI 运行时配置状态（维护单调确认版本号，新版本同步失败时立即失效旧配置）
+/// 进程级 AI 运行时配置状态（维护单调确认版本号与当前活跃配置对应版本）
 #[derive(Debug, Clone, Default)]
 struct AiRuntimeConfigState {
     active: Option<AiRuntimeConfig>,
+    active_config_version: Option<u64>,
     confirmed_config_version: u64,
 }
 
@@ -826,6 +890,8 @@ struct AiConfigSyncPayload {
 #[serde(rename_all = "camelCase")]
 struct AiSecretSetPayload {
     api_key: String,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 /// AI 生成取消结果分类（准确区分活跃取消、提前取消登记与已结束幂等）
@@ -931,12 +997,99 @@ pub fn get_confirmed_ai_config_version() -> u64 {
     lock_mutex(shared_ai_runtime_config_lock()).confirmed_config_version
 }
 
+/// 读取当前处于活跃状态的 AI 配置对应确认版本号（未配置时返回 `None`）
+pub fn get_active_ai_config_version() -> Option<u64> {
+    lock_mutex(shared_ai_runtime_config_lock()).active_config_version
+}
+
+/// 原子读取当前单调确认水位与活跃配置版本号（避免分次加锁观察到不一致快照）
+fn get_ai_config_watermarks() -> (u64, Option<u64>) {
+    let guard = lock_mutex(shared_ai_runtime_config_lock());
+    (guard.confirmed_config_version, guard.active_config_version)
+}
+
+/// 构造 `ai.config.sync` / `ai.config.clear` 成功后的后端权威水位响应载荷（P0-07）
+fn build_ai_config_watermark_response(
+    confirmed_config_version: u64,
+    active_config_version: Option<u64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "confirmedConfigVersion": confirmed_config_version,
+        "activeConfigVersion": active_config_version,
+    })
+}
+
+/// 从 `ai.config.clear` / `ai.config.sync` JSON 对象解析可选 CAS 基线版本 `expectedBaseConfigVersion`（非负整数 >= 0）
+fn parse_optional_expected_base_config_version(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    action_name: &str,
+    cur_watermark: u64,
+    cur_active_version: Option<u64>,
+) -> Result<Option<u64>, ipc::AppError> {
+    match obj.get("expectedBaseConfigVersion") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(base_val) => {
+            let Some(base_ver) = base_val.as_u64() else {
+                return Err(attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input(format!(
+                        "{action_name} expectedBaseConfigVersion must be a non-negative integer (>= 0)"
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "invalid_expected_base_config_version",
+                    })),
+                    cur_watermark,
+                    cur_active_version,
+                ));
+            };
+            Ok(Some(base_ver))
+        }
+    }
+}
+
+/// 构造统一的 AI 配置版本冲突 `StaleState` 错误，暴露后端权威水位与活跃配置版本供多窗口感知（P0-07）
+fn build_stale_ai_config_error(
+    message: String,
+    conflict_kind: &str,
+    cur_watermark: u64,
+    cur_active_version: Option<u64>,
+    incoming_version: serde_json::Value,
+    expected_base_version: Option<u64>,
+) -> ipc::AppError {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_string(),
+        serde_json::json!("stale_config_version"),
+    );
+    details.insert("conflictKind".to_string(), serde_json::json!(conflict_kind));
+    details.insert(
+        "latestConfigVersion".to_string(),
+        serde_json::json!(cur_watermark),
+    );
+    details.insert(
+        "confirmedConfigVersion".to_string(),
+        serde_json::json!(cur_watermark),
+    );
+    details.insert(
+        "activeConfigVersion".to_string(),
+        serde_json::json!(cur_active_version),
+    );
+    details.insert("incomingConfigVersion".to_string(), incoming_version);
+    if let Some(expected_base) = expected_base_version {
+        details.insert(
+            "expectedBaseConfigVersion".to_string(),
+            serde_json::json!(expected_base),
+        );
+    }
+    ipc::AppError::stale_state(message, None, None, None)
+        .with_sanitized_details(serde_json::Value::Object(details))
+}
+
 /// 查询当前进程是否已显式配置有效 AI 运行时设置
 pub fn is_ai_runtime_configured() -> bool {
     lock_mutex(shared_ai_runtime_config_lock()).active.is_some()
 }
 
-/// 更新进程级 AI 运行时配置（写入前严格校验端点、模型名、超时与字符预算，强制固定安全策略）
+/// 更新进程级 AI 运行时配置（写入前严格校验端点、模型名、超时与字符预算，强制固定安全策略并推进确认版本）
 pub fn set_ai_runtime_config(mut config: AiRuntimeConfig) -> Result<(), ipc::AppError> {
     config.client_config.keychain_account = FIXED_AI_KEYCHAIN_ACCOUNT.to_string();
     config.client_config.allow_insecure_remote_http = false;
@@ -947,7 +1100,10 @@ pub fn set_ai_runtime_config(mut config: AiRuntimeConfig) -> Result<(), ipc::App
         ));
     }
     let mut guard = lock_mutex(shared_ai_runtime_config_lock());
+    let next_ver = guard.confirmed_config_version.saturating_add(1).max(1);
     guard.active = Some(config);
+    guard.active_config_version = Some(next_ver);
+    guard.confirmed_config_version = next_ver;
     Ok(())
 }
 
@@ -964,12 +1120,216 @@ pub fn set_ai_runtime_config_with_credential_state(
 pub fn clear_ai_runtime_config() {
     let mut guard = lock_mutex(shared_ai_runtime_config_lock());
     guard.active = None;
+    guard.active_config_version = None;
 }
 
-/// 将当前单调 `confirmedConfigVersion` 合并写入错误 `details`，供前端重载/多窗口同步起始版本号
+#[cfg(test)]
+fn reset_ai_runtime_config_state_for_test() {
+    let mut guard = lock_mutex(shared_ai_runtime_config_lock());
+    guard.active = None;
+    guard.active_config_version = None;
+    guard.confirmed_config_version = 0;
+}
+
+/// 按版本与可选 CAS 基线校验清除进程级 AI 运行时配置（P0-07）：
+/// - 仅当无活跃配置且水位为 0 时允许无版本幂等清除（若显式携带 `expectedBaseConfigVersion` 则必须为 0）；
+/// - 一旦存在版本水位（`confirmed_config_version > 0`）或活跃配置，清除必须提供严格大于当前水位的正整数 `configVersion > confirmed_config_version`（同版本 `==` 一律拒绝），
+///   且若携带可选 `expectedBaseConfigVersion` 必须严格等于当前水位，否则返回 `StaleState` 并绝不清除已有 `active`；
+/// - 合法清除时清空 `active`、将单调水位推进至 `incoming_version`，并返回最新后端权威水位 JSON。
+pub fn clear_ai_runtime_config_versioned_with_status(
+    raw_json: Option<&str>,
+) -> Result<serde_json::Value, ipc::AppError> {
+    enum ParsedClearVersion {
+        OmittedOrNull,
+        Positive(u64),
+        Zero,
+    }
+
+    let mut state = lock_mutex(shared_ai_runtime_config_lock());
+    let cur_watermark = state.confirmed_config_version;
+    let cur_active_version = state.active_config_version;
+    let has_active = state.active.is_some();
+
+    let (parsed_version, expected_base_version) = match raw_json {
+        None => (ParsedClearVersion::OmittedOrNull, None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input("ai.config.clear JSON payload must not be empty")
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "invalid_config_version",
+                        })),
+                    cur_watermark,
+                    cur_active_version,
+                ));
+            }
+            let raw_val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input(format!(
+                        "Invalid ai.config.clear JSON payload: {}",
+                        ipc::sanitize_diagnostic(&err.to_string())
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "invalid_config_version",
+                    })),
+                    cur_watermark,
+                    cur_active_version,
+                )
+            })?;
+            let Some(obj) = raw_val.as_object() else {
+                return Err(attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input(
+                        "Invalid ai.config.clear JSON payload: expected JSON object",
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "invalid_config_version",
+                    })),
+                    cur_watermark,
+                    cur_active_version,
+                ));
+            };
+            let expected_base = parse_optional_expected_base_config_version(
+                obj,
+                "ai.config.clear",
+                cur_watermark,
+                cur_active_version,
+            )?;
+            let parsed_ver = match obj.get("configVersion") {
+                None | Some(serde_json::Value::Null) => ParsedClearVersion::OmittedOrNull,
+                Some(ver_val) => {
+                    let Some(ver) = ver_val.as_u64() else {
+                        return Err(attach_confirmed_config_version_to_error(
+                            ipc::AppError::invalid_input(
+                                "ai.config.clear configVersion must be a positive integer (>= 1)",
+                            )
+                            .with_sanitized_details(
+                                serde_json::json!({
+                                    "reason": "invalid_config_version",
+                                }),
+                            ),
+                            cur_watermark,
+                            cur_active_version,
+                        ));
+                    };
+                    if ver == 0 {
+                        ParsedClearVersion::Zero
+                    } else {
+                        ParsedClearVersion::Positive(ver)
+                    }
+                }
+            };
+            (parsed_ver, expected_base)
+        }
+    };
+
+    match parsed_version {
+        ParsedClearVersion::OmittedOrNull => {
+            if cur_watermark == 0 && !has_active {
+                if let Some(expected_base) = expected_base_version.filter(|&b| b != 0) {
+                    return Err(build_stale_ai_config_error(
+                        format!(
+                            "拒绝基线不匹配的 AI 配置清除：期望基线版本为 {expected_base}，当前已确认版本水位为 0"
+                        ),
+                        "base_version_mismatch",
+                        0,
+                        None,
+                        serde_json::Value::Null,
+                        Some(expected_base),
+                    ));
+                }
+                return Ok(build_ai_config_watermark_response(0, None));
+            }
+            let conflict_kind = if expected_base_version.is_some_and(|base| base != cur_watermark) {
+                "base_version_mismatch"
+            } else {
+                "version_not_greater_than_watermark"
+            };
+            Err(build_stale_ai_config_error(
+                format!(
+                    "拒绝缺少有效 configVersion 的 AI 配置清除：当前已确认版本水位为 {cur_watermark}"
+                ),
+                conflict_kind,
+                cur_watermark,
+                cur_active_version,
+                serde_json::Value::Null,
+                expected_base_version,
+            ))
+        }
+        ParsedClearVersion::Zero => {
+            if cur_watermark > 0 || has_active {
+                let conflict_kind =
+                    if expected_base_version.is_some_and(|base| base != cur_watermark) {
+                        "base_version_mismatch"
+                    } else {
+                        "version_not_greater_than_watermark"
+                    };
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝过期 AI 配置清除：收到 configVersion=0，当前已确认版本水位为 {cur_watermark}"
+                    ),
+                    conflict_kind,
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::json!(0),
+                    expected_base_version,
+                ));
+            }
+            Err(attach_confirmed_config_version_to_error(
+                ipc::AppError::invalid_input(
+                    "ai.config.clear configVersion must be a positive integer (>= 1)",
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "invalid_config_version",
+                })),
+                0,
+                None,
+            ))
+        }
+        ParsedClearVersion::Positive(ver) => {
+            if let Some(expected_base) = expected_base_version.filter(|&b| b != cur_watermark) {
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝基线过期的 AI 配置清除：期望基线版本为 {expected_base}，当前已确认版本水位为 {cur_watermark}"
+                    ),
+                    "base_version_mismatch",
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::json!(ver),
+                    Some(expected_base),
+                ));
+            }
+            // P0-07：严格要求 ver > cur_watermark，杜绝双窗口同版本（ver == cur_watermark）迟到 clear 清除另一窗口的新 active 配置
+            if ver <= cur_watermark {
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝过期或同版本 AI 配置清除：收到 configVersion={ver}，必须严格大于当前已确认版本水位 {cur_watermark}"
+                    ),
+                    "version_not_greater_than_watermark",
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::json!(ver),
+                    expected_base_version,
+                ));
+            }
+            state.active = None;
+            state.active_config_version = None;
+            state.confirmed_config_version = ver;
+            Ok(build_ai_config_watermark_response(ver, None))
+        }
+    }
+}
+
+/// 按版本校验清除进程级 AI 运行时配置（保留无返回值签名供既有调用方复用）
+pub fn clear_ai_runtime_config_versioned(raw_json: Option<&str>) -> Result<(), ipc::AppError> {
+    clear_ai_runtime_config_versioned_with_status(raw_json).map(|_| ())
+}
+
+/// 将当前单调 `confirmedConfigVersion` 与 `activeConfigVersion` 合并写入错误 `details`，供前端重载/多窗口同步权威水位
 fn attach_confirmed_config_version_to_error(
     mut err: ipc::AppError,
     confirmed_version: u64,
+    active_version: Option<u64>,
 ) -> ipc::AppError {
     match err.details.as_mut() {
         Some(serde_json::Value::Object(map)) => {
@@ -977,24 +1337,33 @@ fn attach_confirmed_config_version_to_error(
                 "confirmedConfigVersion".to_string(),
                 serde_json::json!(confirmed_version),
             );
+            map.insert(
+                "activeConfigVersion".to_string(),
+                serde_json::json!(active_version),
+            );
         }
         Some(other) => {
             let previous = other.clone();
             err.details = Some(serde_json::json!({
                 "detail": previous,
                 "confirmedConfigVersion": confirmed_version,
+                "activeConfigVersion": active_version,
             }));
         }
         None => {
             err.details = Some(serde_json::json!({
                 "confirmedConfigVersion": confirmed_version,
+                "activeConfigVersion": active_version,
             }));
         }
     }
     err
 }
 
-/// 通过指定 `KeychainManager` 执行 `ai.secret.set:<json>` 写入系统凭据（固定 `KEYCHAIN_SERVICE` 与 `"default"` 账户，错误零明文）
+/// 通过指定 `KeychainManager` 执行 `ai.secret.set:<json>` 写入系统凭据与规范化端点绑定元数据（固定 `KEYCHAIN_SERVICE` 与 `"default"` 账户，错误零明文）：
+/// - 若请求携带合法 `baseUrl` 则优先校验并绑定其规范化端点指纹；
+/// - 否则若进程已存在确认的 `active` 配置则绑定该 `active.base_url`；
+/// - 两者均缺失时绝不盲目绑定默认端点（`https://api.openai.com/v1`）。
 pub fn handle_ai_secret_set_with_keychain(
     raw_json: &str,
     keychain: &crate::ai::keychain::KeychainManager,
@@ -1011,8 +1380,32 @@ pub fn handle_ai_secret_set_with_keychain(
             "Invalid ai.secret.set JSON payload: expected {\"apiKey\":\"...\"}",
         )
     })?;
+
+    let target_base_url: Option<String> = match parsed.base_url.as_deref() {
+        Some(raw_url) => {
+            let trimmed_url = raw_url.trim();
+            if trimmed_url.is_empty() {
+                return Err(ipc::AppError::invalid_input(
+                    "ai.secret.set baseUrl must not be empty when specified",
+                ));
+            }
+            let _ = crate::ai::client::normalize_endpoint_fingerprint(trimmed_url)?;
+            Some(trimmed_url.to_string())
+        }
+        None => get_configured_ai_runtime_config().map(|cfg| cfg.client_config.base_url),
+    };
+
     let secret = crate::ai::keychain::SecretString::new(parsed.api_key);
-    keychain.set_api_key(FIXED_AI_KEYCHAIN_ACCOUNT, secret)
+    match target_base_url {
+        Some(ref base_url) => {
+            let _ =
+                keychain.set_api_key_for_endpoint(FIXED_AI_KEYCHAIN_ACCOUNT, secret, base_url)?;
+            Ok(())
+        }
+        None => {
+            keychain.set_api_key_with_endpoint_fingerprint(FIXED_AI_KEYCHAIN_ACCOUNT, secret, None)
+        }
+    }
 }
 
 /// 通过指定 `KeychainManager` 执行 `ai.secret.clear` 清除固定 `"default"` 账户凭据并令缓存失效（幂等）
@@ -1024,213 +1417,333 @@ pub fn handle_ai_secret_clear_with_keychain(
     Ok(())
 }
 
-/// 通过指定 `KeychainManager` 执行 `ai.secret.status` 查询固定 `"default"` 账户是否已配置（P0-07 / P0-08）：
-/// - 未命中内存缓存时探测底层系统钥匙串，确保跨实例/应用重启后已保存凭据立即可用；
-/// - 在成功响应与错误 `details` 中均附带当前单调水位 `"confirmedConfigVersion"`，供前端重载/多窗口同步起始版本号。
+/// 通过指定 `KeychainManager` 执行 `ai.secret.status` 查询固定 `"default"` 账户非敏感元数据状态（R2-NEW-P0-01 / R2-NEW-P1-01 / P0-07）：
+/// - 严格走 `keychain.secret_metadata` 非敏感元数据查询，启动与打开设置页 0 次调用底层系统钥匙串 `get_secret()`；
+/// - 已配置与未配置均返回明确包含布尔 `configured`、单调水位 `confirmedConfigVersion`、活跃配置版本 `activeConfigVersion`、
+///   绑定端点指纹及 `endpointBindingRequired` 指示的对象；
+/// - 仅在元数据存储读取异常时返回 `Err(AppError)` 并附带 `details.confirmedConfigVersion` 与 `details.activeConfigVersion`。
 pub fn handle_ai_secret_status_with_keychain(
     keychain: &crate::ai::keychain::KeychainManager,
 ) -> Result<serde_json::Value, ipc::AppError> {
-    let confirmed_version = get_confirmed_ai_config_version();
-    match keychain.is_configured(FIXED_AI_KEYCHAIN_ACCOUNT) {
-        Ok(true) => Ok(serde_json::json!({
-            "configured": true,
-            "confirmedConfigVersion": confirmed_version,
-            "details": {
-                "account": FIXED_AI_KEYCHAIN_ACCOUNT,
+    let (confirmed_version, active_version) = get_ai_config_watermarks();
+    match keychain.secret_metadata(FIXED_AI_KEYCHAIN_ACCOUNT) {
+        Ok(meta) => {
+            let has_bound_endpoint = meta.bound_endpoint_fingerprint.is_some();
+            let endpoint_binding_required = meta.configured && !has_bound_endpoint;
+            Ok(serde_json::json!({
+                "configured": meta.configured,
                 "confirmedConfigVersion": confirmed_version,
-            },
-        })),
-        Ok(false) => Err(ipc::AppError::auth_failed(
-            "AI API key is not configured in system keychain",
-            Some("category=NotFound".to_string()),
-        )
-        .with_sanitized_details(serde_json::json!({
-            "reason": "keychain_missing",
-            "category": "NotFound",
-            "account": FIXED_AI_KEYCHAIN_ACCOUNT,
-            "confirmedConfigVersion": confirmed_version,
-        }))),
+                "activeConfigVersion": active_version,
+                "boundEndpointFingerprint": meta.bound_endpoint_fingerprint,
+                "hasBoundEndpoint": has_bound_endpoint,
+                "endpointBindingRequired": endpoint_binding_required,
+                "details": {
+                    "account": FIXED_AI_KEYCHAIN_ACCOUNT,
+                    "confirmedConfigVersion": confirmed_version,
+                    "activeConfigVersion": active_version,
+                    "boundEndpointFingerprint": meta.bound_endpoint_fingerprint,
+                    "hasBoundEndpoint": has_bound_endpoint,
+                    "endpointBindingRequired": endpoint_binding_required,
+                },
+            }))
+        }
         Err(err) => Err(attach_confirmed_config_version_to_error(
             err,
             confirmed_version,
+            active_version,
         )),
     }
 }
 
-/// 按单调 `configVersion` 同步生产 AI 运行时配置（10E P0-04 / 10I P0-07）：
+/// 按单调 `configVersion` 与可选 CAS 基线 `expectedBaseConfigVersion` 同步生产 AI 运行时配置并返回权威水位（10E P0-04 / 10I P0-07）：
 /// - 强制固定 `keychain_account = "default"`、`allow_insecure_remote_http = false`，忽略调用方绕过字段；
-/// - 一旦进程存在已确认版本（`confirmed_config_version > 0`），缺省、`null` 或 `<= confirmed_config_version` 一律返回 `StaleState` 且不覆盖较新配置；
-/// - 较新版本解析/校验失败时立即清除当前活跃配置并推进单调水位，绝不保留旧配置继续生成。
-pub fn sync_ai_runtime_config_json(raw_json: &str) -> Result<(), ipc::AppError> {
+/// - 严格要求正整数 `configVersion >= 1` 且严格大于当前水位（若携带 `expectedBaseConfigVersion` 则额外要求等于当前水位）；
+/// - 所有 JSON 解析、版本/CAS 校验与 URL/模型/预算校验均在修改 `active` 之前完成，畸形或校验失败载荷绝不清空或篡改已有 `active`。
+pub fn sync_ai_runtime_config_json_with_status(
+    raw_json: &str,
+) -> Result<serde_json::Value, ipc::AppError> {
     let payload_str = raw_json.trim();
     let mut state = lock_mutex(shared_ai_runtime_config_lock());
+    let cur_watermark = state.confirmed_config_version;
+    let cur_active_version = state.active_config_version;
 
     if payload_str.is_empty() {
-        state.active = None;
-        return Err(ipc::AppError::invalid_input(
-            "ai.config.sync requires a non-empty JSON configuration payload",
+        return Err(attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input(
+                "ai.config.sync requires a non-empty JSON configuration payload",
+            ),
+            cur_watermark,
+            cur_active_version,
         ));
     }
 
-    let raw_value: serde_json::Value = match serde_json::from_str(payload_str) {
-        Ok(val) => val,
-        Err(err) => {
-            state.active = None;
-            return Err(ipc::AppError::invalid_input(format!(
-                "Invalid ai.config.sync JSON payload: {}",
-                ipc::sanitize_diagnostic(&err.to_string())
-            )));
-        }
-    };
-
-    let Some(obj) = raw_value.as_object() else {
-        state.active = None;
-        return Err(ipc::AppError::invalid_input(
-            "Invalid ai.config.sync JSON payload: expected JSON object",
-        ));
-    };
-
-    let incoming_version = match obj.get("configVersion") {
-        None | Some(serde_json::Value::Null) => {
-            if state.confirmed_config_version > 0 {
-                return Err(ipc::AppError::stale_state(
-                    format!(
-                        "拒绝缺少有效 configVersion 的 AI 配置同步：当前已确认版本为 {}",
-                        state.confirmed_config_version
-                    ),
-                    None,
-                    None,
-                    None,
-                )
-                .with_sanitized_details(serde_json::json!({
-                    "reason": "stale_config_version",
-                    "latestConfigVersion": state.confirmed_config_version,
-                    "confirmedConfigVersion": state.confirmed_config_version,
-                    "incomingConfigVersion": serde_json::Value::Null,
-                })));
-            }
-            None
-        }
-        Some(ver_val) => {
-            let Some(ver) = ver_val.as_u64() else {
-                state.active = None;
-                return Err(ipc::AppError::invalid_input(
-                    "ai.config.sync configVersion must be a positive integer",
-                ));
-            };
-            if state.confirmed_config_version > 0 && ver <= state.confirmed_config_version {
-                return Err(ipc::AppError::stale_state(
-                    format!(
-                        "拒绝过期 AI 配置同步：收到 configVersion={ver}，当前已确认版本为 {}",
-                        state.confirmed_config_version
-                    ),
-                    None,
-                    None,
-                    None,
-                )
-                .with_sanitized_details(serde_json::json!({
-                    "reason": "stale_config_version",
-                    "latestConfigVersion": state.confirmed_config_version,
-                    "confirmedConfigVersion": state.confirmed_config_version,
-                    "incomingConfigVersion": ver,
-                })));
-            }
-            if ver == 0 {
-                state.active = None;
-                return Err(ipc::AppError::invalid_input(
-                    "ai.config.sync configVersion must be a positive integer",
-                ));
-            }
-            Some(ver)
-        }
-    };
-
-    let validate_payload = || -> Result<AiRuntimeConfig, ipc::AppError> {
-        let parsed: AiConfigSyncPayload = serde_json::from_value(raw_value).map_err(|err| {
+    let raw_value: serde_json::Value = serde_json::from_str(payload_str).map_err(|err| {
+        attach_confirmed_config_version_to_error(
             ipc::AppError::invalid_input(format!(
                 "Invalid ai.config.sync JSON payload: {}",
                 ipc::sanitize_diagnostic(&err.to_string())
-            ))
-        })?;
-        if parsed.base_url.trim().is_empty() {
-            return Err(ipc::AppError::invalid_input(
-                "ai.config.sync requires a non-empty baseUrl",
-            ));
-        }
-        if parsed.model.trim().is_empty() {
-            return Err(ipc::AppError::invalid_input(
-                "ai.config.sync requires a non-empty model",
-            ));
-        }
-        let defaults = AiRuntimeConfig::default();
-        let runtime_cfg = AiRuntimeConfig {
-            client_config: crate::ai::client::AiClientConfig {
-                base_url: parsed.base_url.trim().to_string(),
-                model: parsed.model.trim().to_string(),
-                system_prompt: parsed
-                    .system_prompt
-                    .unwrap_or(defaults.client_config.system_prompt),
-                connect_timeout_ms: parsed
-                    .connect_timeout_ms
-                    .unwrap_or(defaults.client_config.connect_timeout_ms),
-                idle_timeout_ms: parsed
-                    .idle_timeout_ms
-                    .unwrap_or(defaults.client_config.idle_timeout_ms),
-                keychain_account: FIXED_AI_KEYCHAIN_ACCOUNT.to_string(),
-                allow_insecure_remote_http: false,
-            },
-            char_budget: parsed.char_budget.unwrap_or(defaults.char_budget),
-            include_recent_titles: parsed
-                .include_recent_titles
-                .unwrap_or(defaults.include_recent_titles),
-            recent_title_limit: parsed
-                .recent_title_limit
-                .unwrap_or(defaults.recent_title_limit),
-        };
-        runtime_cfg.client_config.validate()?;
-        if runtime_cfg.char_budget == 0 {
-            return Err(ipc::AppError::invalid_input(
-                "AI context char_budget must be greater than 0",
-            ));
-        }
-        Ok(runtime_cfg)
+            )),
+            cur_watermark,
+            cur_active_version,
+        )
+    })?;
+
+    let Some(obj) = raw_value.as_object() else {
+        return Err(attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input(
+                "Invalid ai.config.sync JSON payload: expected JSON object",
+            ),
+            cur_watermark,
+            cur_active_version,
+        ));
     };
 
-    match validate_payload() {
-        Ok(runtime_cfg) => {
-            state.active = Some(runtime_cfg);
-            if let Some(ver) = incoming_version {
-                state.confirmed_config_version = ver;
+    let expected_base_version = parse_optional_expected_base_config_version(
+        obj,
+        "ai.config.sync",
+        cur_watermark,
+        cur_active_version,
+    )?;
+
+    let incoming_version: u64 = match obj.get("configVersion") {
+        None | Some(serde_json::Value::Null) => {
+            if cur_watermark > 0 {
+                let conflict_kind =
+                    if expected_base_version.is_some_and(|base| base != cur_watermark) {
+                        "base_version_mismatch"
+                    } else {
+                        "version_not_greater_than_watermark"
+                    };
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝缺少有效 configVersion 的 AI 配置同步：当前已确认版本为 {cur_watermark}"
+                    ),
+                    conflict_kind,
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::Value::Null,
+                    expected_base_version,
+                ));
             }
-            Ok(())
+            return Err(attach_confirmed_config_version_to_error(
+                ipc::AppError::invalid_input(
+                    "ai.config.sync requires a positive integer configVersion (>= 1)",
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "invalid_config_version",
+                })),
+                0,
+                cur_active_version,
+            ));
         }
-        Err(err) => {
-            // 新版本校验/解析失败立即使活跃配置失效，并推进水位阻止旧版本回滚复活
-            state.active = None;
-            if let Some(ver) = incoming_version {
-                state.confirmed_config_version = ver;
+        Some(ver_val) => {
+            let Some(ver) = ver_val.as_u64() else {
+                return Err(attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input(
+                        "ai.config.sync configVersion must be a positive integer (>= 1)",
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "invalid_config_version",
+                    })),
+                    cur_watermark,
+                    cur_active_version,
+                ));
+            };
+            if ver == 0 {
+                if cur_watermark > 0 {
+                    let conflict_kind =
+                        if expected_base_version.is_some_and(|base| base != cur_watermark) {
+                            "base_version_mismatch"
+                        } else {
+                            "version_not_greater_than_watermark"
+                        };
+                    return Err(build_stale_ai_config_error(
+                        format!(
+                            "拒绝过期 AI 配置同步：收到 configVersion=0，当前已确认版本为 {cur_watermark}"
+                        ),
+                        conflict_kind,
+                        cur_watermark,
+                        cur_active_version,
+                        serde_json::json!(0),
+                        expected_base_version,
+                    ));
+                }
+                return Err(attach_confirmed_config_version_to_error(
+                    ipc::AppError::invalid_input(
+                        "ai.config.sync configVersion must be a positive integer (>= 1)",
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "invalid_config_version",
+                    })),
+                    0,
+                    cur_active_version,
+                ));
             }
-            Err(err)
+            if let Some(expected_base) = expected_base_version.filter(|&b| b != cur_watermark) {
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝基线过期的 AI 配置同步：期望基线版本为 {expected_base}，当前已确认版本水位为 {cur_watermark}"
+                    ),
+                    "base_version_mismatch",
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::json!(ver),
+                    Some(expected_base),
+                ));
+            }
+            if ver <= cur_watermark {
+                return Err(build_stale_ai_config_error(
+                    format!(
+                        "拒绝过期 AI 配置同步：收到 configVersion={ver}，当前已确认版本为 {cur_watermark}"
+                    ),
+                    "version_not_greater_than_watermark",
+                    cur_watermark,
+                    cur_active_version,
+                    serde_json::json!(ver),
+                    expected_base_version,
+                ));
+            }
+            ver
         }
+    };
+
+    let parsed: AiConfigSyncPayload = serde_json::from_value(raw_value).map_err(|err| {
+        attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input(format!(
+                "Invalid ai.config.sync JSON payload: {}",
+                ipc::sanitize_diagnostic(&err.to_string())
+            )),
+            cur_watermark,
+            cur_active_version,
+        )
+    })?;
+    if parsed.base_url.trim().is_empty() {
+        return Err(attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input("ai.config.sync requires a non-empty baseUrl"),
+            cur_watermark,
+            cur_active_version,
+        ));
     }
+    if parsed.model.trim().is_empty() {
+        return Err(attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input("ai.config.sync requires a non-empty model"),
+            cur_watermark,
+            cur_active_version,
+        ));
+    }
+
+    let defaults = AiRuntimeConfig::default();
+    let runtime_cfg = AiRuntimeConfig {
+        client_config: crate::ai::client::AiClientConfig {
+            base_url: parsed.base_url.trim().to_string(),
+            model: parsed.model.trim().to_string(),
+            system_prompt: parsed
+                .system_prompt
+                .unwrap_or(defaults.client_config.system_prompt),
+            connect_timeout_ms: parsed
+                .connect_timeout_ms
+                .unwrap_or(defaults.client_config.connect_timeout_ms),
+            idle_timeout_ms: parsed
+                .idle_timeout_ms
+                .unwrap_or(defaults.client_config.idle_timeout_ms),
+            keychain_account: FIXED_AI_KEYCHAIN_ACCOUNT.to_string(),
+            allow_insecure_remote_http: false,
+        },
+        char_budget: parsed.char_budget.unwrap_or(defaults.char_budget),
+        include_recent_titles: parsed
+            .include_recent_titles
+            .unwrap_or(defaults.include_recent_titles),
+        recent_title_limit: parsed
+            .recent_title_limit
+            .unwrap_or(defaults.recent_title_limit),
+    };
+    runtime_cfg.client_config.validate().map_err(|err| {
+        attach_confirmed_config_version_to_error(err, cur_watermark, cur_active_version)
+    })?;
+    if runtime_cfg.char_budget == 0 {
+        return Err(attach_confirmed_config_version_to_error(
+            ipc::AppError::invalid_input("AI context char_budget must be greater than 0"),
+            cur_watermark,
+            cur_active_version,
+        ));
+    }
+
+    // 仅在全部 JSON 解析、版本/CAS 校验与 URL/模型/预算校验全部通过后原子更新活跃配置与单调水位
+    state.active = Some(runtime_cfg);
+    state.active_config_version = Some(incoming_version);
+    state.confirmed_config_version = incoming_version;
+    Ok(build_ai_config_watermark_response(
+        incoming_version,
+        Some(incoming_version),
+    ))
 }
 
-/// 严格解析并校验生产 AI 运行时配置与真实系统凭据状态（10E P0-04：绝不回退默认第三方端点，绝不相信调用方伪造标记）
+/// 按单调 `configVersion` 同步生产 AI 运行时配置（保留无返回值签名供既有调用方复用）
+pub fn sync_ai_runtime_config_json(raw_json: &str) -> Result<(), ipc::AppError> {
+    sync_ai_runtime_config_json_with_status(raw_json).map(|_| ())
+}
+
+/// 严格解析并校验生产 AI 运行时配置、请求配置版本/端点身份绑定与密钥端点绑定硬护栏（P0-07 / R2-NEW-P0-01 / R2-NEW-P1-01）：
+/// - 绝不回退默认第三方端点，绝不信任调用方伪造凭据标记；
+/// - 要求请求携带正整数 `config_version` 与当前进程级 `active` 确认版本完全一致，且可选 `expected_base_url`/`expected_model` 与 `active` 一致；
+/// - 通过非敏感元数据确认密钥已配置并强制校验端点绑定一致性（均 0 次调用底层 `get_secret()`），杜绝私有密钥外发默认端点。
 fn resolve_production_ai_runtime_config(
+    request: &ipc::AiGenerateCommitRequest,
     keychain: &crate::ai::keychain::KeychainManager,
-    operation_id: Option<&str>,
 ) -> Result<AiRuntimeConfig, ipc::AppError> {
-    let configured_opt = lock_mutex(shared_ai_runtime_config_lock()).active.clone();
+    let operation_id = Some(request.operation_id.as_str());
+    let (configured_opt, active_version, confirmed_version) = {
+        let state = lock_mutex(shared_ai_runtime_config_lock());
+        (
+            state.active.clone(),
+            state.active_config_version,
+            state.confirmed_config_version,
+        )
+    };
+
     let Some(mut config) = configured_opt else {
         let mut err = ipc::AppError::invalid_input(
             "AI commit message generation is not configured; configure provider baseUrl, model, and API key in Settings before generating",
         )
         .with_sanitized_details(serde_json::json!({
             "reason": "ai_not_configured",
+            "confirmedConfigVersion": confirmed_version,
         }));
         err.operation_id = operation_id.map(ToString::to_string);
         return Err(err);
     };
+
+    // P0-07：强校验请求绑定的 config_version 必须为正整数且与当前进程级 active 版本完全一致
+    let Some(req_config_version) = request.config_version.filter(|&v| v > 0) else {
+        let mut err = ipc::AppError::invalid_input(
+            "AI commit generation requires a positive configVersion matching the confirmed runtime configuration",
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "ai_config_version_required",
+            "confirmedConfigVersion": confirmed_version,
+            "activeConfigVersion": active_version,
+            "requestedConfigVersion": request.config_version,
+        }));
+        err.operation_id = operation_id.map(ToString::to_string);
+        return Err(err);
+    };
+
+    if active_version != Some(req_config_version) {
+        return Err(ipc::AppError::stale_state(
+            format!(
+                "Stale AI configuration version for generation: requested configVersion={req_config_version}, active configVersion={active_version:?} (confirmed watermark={confirmed_version})"
+            ),
+            operation_id.map(ToString::to_string),
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "ai_config_version_mismatch",
+            "requestedConfigVersion": req_config_version,
+            "activeConfigVersion": active_version,
+            "confirmedConfigVersion": confirmed_version,
+        })));
+    }
 
     config.client_config.keychain_account = FIXED_AI_KEYCHAIN_ACCOUNT.to_string();
     config.client_config.allow_insecure_remote_http = false;
@@ -1241,7 +1754,84 @@ fn resolve_production_ai_runtime_config(
         return Err(err);
     }
 
-    let credentials_ready = keychain.is_configured(FIXED_AI_KEYCHAIN_ACCOUNT)?;
+    // P0-07：若请求绑定了预期端点，规范化指纹必须与当前进程级 active 端点完全一致
+    if let Some(ref raw_expected_url) = request.expected_base_url {
+        let trimmed_expected = raw_expected_url.trim();
+        if trimmed_expected.is_empty() {
+            let mut err = ipc::AppError::invalid_input(
+                "AI commit generation expectedBaseUrl must not be empty when specified",
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "ai_config_endpoint_invalid",
+                "confirmedConfigVersion": confirmed_version,
+            }));
+            err.operation_id = operation_id.map(ToString::to_string);
+            return Err(err);
+        }
+        let expected_fp = crate::ai::client::normalize_endpoint_fingerprint(trimmed_expected)
+            .map_err(|mut err| {
+                err.operation_id = operation_id.map(ToString::to_string);
+                attach_confirmed_config_version_to_error(err, confirmed_version, active_version)
+            })?;
+        let active_fp =
+            crate::ai::client::normalize_endpoint_fingerprint(&config.client_config.base_url)
+                .map_err(|mut err| {
+                    err.operation_id = operation_id.map(ToString::to_string);
+                    attach_confirmed_config_version_to_error(err, confirmed_version, active_version)
+                })?;
+        if expected_fp != active_fp {
+            return Err(ipc::AppError::stale_state(
+                "AI generation target endpoint does not match the active runtime configuration",
+                operation_id.map(ToString::to_string),
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "ai_config_endpoint_mismatch",
+                "expectedEndpointFingerprint": expected_fp,
+                "activeEndpointFingerprint": active_fp,
+                "confirmedConfigVersion": confirmed_version,
+            })));
+        }
+    }
+
+    // P0-07：若请求绑定了预期模型，必须与当前进程级 active 模型完全一致
+    if let Some(ref raw_expected_model) = request.expected_model {
+        let trimmed_expected_model = raw_expected_model.trim();
+        if trimmed_expected_model.is_empty() {
+            let mut err = ipc::AppError::invalid_input(
+                "AI commit generation expectedModel must not be empty when specified",
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "ai_config_model_invalid",
+                "confirmedConfigVersion": confirmed_version,
+            }));
+            err.operation_id = operation_id.map(ToString::to_string);
+            return Err(err);
+        }
+        if trimmed_expected_model != config.client_config.model.trim() {
+            return Err(ipc::AppError::stale_state(
+                "AI generation target model does not match the active runtime configuration",
+                operation_id.map(ToString::to_string),
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "reason": "ai_config_model_mismatch",
+                "expectedModel": trimmed_expected_model,
+                "activeModel": config.client_config.model.trim(),
+                "confirmedConfigVersion": confirmed_version,
+            })));
+        }
+    }
+
+    // R2-NEW-P1-01：先经非敏感元数据核对密钥已配置（0 次调用底层系统钥匙串 get_secret）
+    let credentials_ready = keychain
+        .has_secret_configured(FIXED_AI_KEYCHAIN_ACCOUNT)
+        .map_err(|mut err| {
+            err.operation_id = operation_id.map(ToString::to_string);
+            attach_confirmed_config_version_to_error(err, confirmed_version, active_version)
+        })?;
     if !credentials_ready {
         let mut err = ipc::AppError::auth_failed(
             "AI API credentials are not configured; save a valid API key in Settings before generating",
@@ -1251,10 +1841,25 @@ fn resolve_production_ai_runtime_config(
             "reason": "ai_credentials_not_configured",
             "category": "NotFound",
             "account": FIXED_AI_KEYCHAIN_ACCOUNT,
+            "confirmedConfigVersion": confirmed_version,
+            "activeConfigVersion": active_version,
         }));
         err.operation_id = operation_id.map(ToString::to_string);
         return Err(err);
     }
+
+    // R2-NEW-P0-01：后端端点绑定硬护栏（0 次 get_secret）：
+    // 强制要求存在有效且与当前生成目标端点一致的绑定；未绑定凭据返回 ai_endpoint_binding_missing，端点不匹配返回 ai_endpoint_binding_mismatch
+    keychain
+        .verify_endpoint_binding(
+            FIXED_AI_KEYCHAIN_ACCOUNT,
+            &config.client_config.base_url,
+            false,
+        )
+        .map_err(|mut err| {
+            err.operation_id = operation_id.map(ToString::to_string);
+            attach_confirmed_config_version_to_error(err, confirmed_version, active_version)
+        })?;
 
     Ok(config)
 }
@@ -2187,7 +2792,7 @@ pub mod commands {
         .await
     }
 
-    /// 生产 AI 生成入口核心（P0-04 / P1-06：强制校验显式配置与凭据就绪，绑定来源窗口标签支持关窗自动回收）
+    /// 生产 AI 生成入口核心（P0-04 / P0-07 / P1-06 / R2-NEW-P0-01：强制校验显式配置、请求版本/端点绑定、凭据非敏感元数据就绪与端点绑定硬护栏，绑定来源窗口标签支持关窗自动回收）
     pub async fn ai_generate_commit_message_production_with_keychain_and_window<F>(
         request: AiGenerateCommitRequest,
         keychain: &ai::keychain::KeychainManager,
@@ -2200,8 +2805,7 @@ pub mod commands {
         validate_ai_request_basics(&request)?;
         // 先核对仓库已注册，保持未注册 repo_id 返回 InvalidInput 的既有契约
         let _handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
-        let runtime_cfg =
-            crate::resolve_production_ai_runtime_config(keychain, Some(&request.operation_id))?;
+        let runtime_cfg = crate::resolve_production_ai_runtime_config(&request, keychain)?;
         let context_options = ai::context::AiContextOptions {
             commit_mode: request.commit_mode,
             char_budget: runtime_cfg.char_budget,
@@ -2295,9 +2899,10 @@ pub mod commands {
         crate::layout_load_in_dir(&app_data_dir, repo_id, window_kind)
     }
 
-    /// 分发系统菜单、全局快捷键与 10E/10F/10I 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05）：
-    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.secret.set:<json>`、`ai.secret.clear`、`ai.secret.status`、`ai.config.sync:<json>`、`menu.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
-    /// - `ai.secret.status` 已配置时返回 `Ok(Some({ configured, confirmedConfigVersion, details: { account, confirmedConfigVersion } }))`，其余动作保持 `Ok(None)`（线格式 `null`）；
+    /// 分发系统菜单、全局快捷键与 10E/10F/10I 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05 / R2-NEW-P0-01 / R2-NEW-P1-01）：
+    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.secret.set:<json>`、`ai.secret.clear`、`ai.secret.status`、`ai.config.sync:<json>`、`ai.config.clear:<json>`、`menu.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
+    /// - `ai.secret.status` 走非敏感元数据零密钥读取，返回 `Ok(Some({ configured, confirmedConfigVersion, activeConfigVersion, boundEndpointFingerprint, hasBoundEndpoint, endpointBindingRequired, details: { account, confirmedConfigVersion, activeConfigVersion, boundEndpointFingerprint, hasBoundEndpoint, endpointBindingRequired } }))`；
+    /// - `ai.config.sync:<json>` / `ai.config.clear[:<json>]` 成功时返回 `Ok(Some({ confirmedConfigVersion, activeConfigVersion }))`，其余动作保持 `Ok(None)`（线格式 `null`）；
     /// - 未交付波次动作（如 `view.history` / `remote.fetch` / `branch.new`）与未知动作继续返回 `NotImplemented`。
     #[tauri::command]
     pub async fn action_dispatch(
@@ -2402,10 +3007,16 @@ pub mod commands {
             return Ok(None);
         }
 
-        // 4. AI 运行时配置同步路径：`ai.config.sync:<json>`（单调 configVersion + 强制固定安全策略 + 绝不回退默认端点）
+        // 4. AI 运行时配置同步路径：`ai.config.sync:<json>`（单调 configVersion + 可选 CAS + 强制固定安全策略，返回最新权威水位）
         if let Some(raw_json) = trimmed.strip_prefix("ai.config.sync:") {
-            crate::sync_ai_runtime_config_json(raw_json)?;
-            return Ok(None);
+            let status = crate::sync_ai_runtime_config_json_with_status(raw_json)?;
+            return Ok(Some(status));
+        }
+
+        // 4.5 AI 运行时配置版本化清除路径：`ai.config.clear:<json>`（P0-07：严格递增 + 可选 CAS，返回最新权威水位）
+        if let Some(raw_json) = trimmed.strip_prefix("ai.config.clear:") {
+            let status = crate::clear_ai_runtime_config_versioned_with_status(Some(raw_json))?;
+            return Ok(Some(status));
         }
 
         // 5. 原生菜单状态与窗口上下文同步路径：`menu.sync:<json>`
@@ -2432,8 +3043,8 @@ pub mod commands {
                 Ok(Some(status))
             }
             "ai.config.clear" => {
-                crate::clear_ai_runtime_config();
-                Ok(None)
+                let status = crate::clear_ai_runtime_config_versioned_with_status(None)?;
+                Ok(Some(status))
             }
             "ai.cancel_repo" => {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
@@ -4483,6 +5094,11 @@ pub fn attach_repo_version_bridge(
 }
 
 fn setup_tauri_app_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // 注入应用数据目录以持久化密钥非敏感元数据（加载过程严格 0 次读取系统钥匙串）
+    if let Ok(app_data_dir) = resolve_trusted_app_data_dir(app.handle()) {
+        let _ =
+            crate::ai::keychain::KeychainManager::shared().configure_metadata_dir(&app_data_dir);
+    }
     let menu = build_native_app_menu(app.handle())?;
     app.set_menu(menu)?;
     install_repo_version_bridge(app.handle().clone());
@@ -4815,6 +5431,9 @@ pub async fn execute_ipc_smoke_report(
         commit_mode: AiCommitMode::Normal,
         base_oid: None,
         draft_revision: 1,
+        config_version: None,
+        expected_base_url: None,
+        expected_model: None,
     };
     let ai_err = match dispatch_ipc_smoke(
         "ai_generate_commit_message",
@@ -5928,6 +6547,7 @@ mod tests {
         seq2.repo_id = Some("repo-seq".to_string());
         seq2.width = 1440;
         seq2.write_sequence = Some(2);
+        seq2.expected_base_sequence = Some(1);
         layout_save_in_dir(&app_data_dir, seq2).expect("write seq=2 must succeed");
 
         // 落后序号、重复序号、无序号旧调用一律返回 StaleState
@@ -6317,20 +6937,18 @@ mod tests {
             .expect("build runtime");
         rt.block_on(async {
             let _cfg_lock = shared_ai_config_unit_test_lock().lock().await;
-            clear_ai_runtime_config();
+            reset_ai_runtime_config_state_for_test();
             let _cleanup = AiConfigCleanupGuard;
 
-            let base_ver = get_confirmed_ai_config_version();
-            let v1 = base_ver + 1;
-            let v2 = base_ver + 2;
-            let v3 = base_ver + 3;
-            let v4 = base_ver + 4;
-            let v5 = base_ver + 5;
+            let tmp_meta = crate::platform::ExclusiveTempDir::new("turret-lib-ai-secret-meta")
+                .expect("create temp metadata dir");
+            let meta_dir = tmp_meta.path().join("app-data");
 
             let backend = Arc::new(MockSecretBackend::new());
-            let keychain = KeychainManager::with_backend(
+            let keychain = KeychainManager::with_backend_and_app_data_dir(
                 Arc::clone(&backend) as Arc<dyn KeychainBackend>,
                 DEFAULT_SECRET_CACHE_TTL,
+                &meta_dir,
             );
             assert_eq!(
                 backend.get_calls.load(Ordering::SeqCst),
@@ -6338,37 +6956,105 @@ mod tests {
                 "constructing KeychainManager must remain zero-read"
             );
 
-            // 1. P0-07 / P0-08：ai.secret.status 未命中内存缓存时探测底层，未配置返回 AuthFailed + reason=keychain_missing + confirmedConfigVersion
-            let missing_err = handle_ai_secret_status_with_keychain(&keychain)
-                .expect_err("unconfigured keychain must return AuthFailed");
-            assert_eq!(missing_err.code, ipc::AppErrorCode::AuthFailed);
+            // 0. P0-07 水位为 0 时：ai.config.sync 仍严格要求正整数 configVersion >= 1；裸 ai.config.clear 仅在水位 0 且无 active 时允许幂等
+            for invalid_zero_wm_sync in [
+                serde_json::json!({
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-4o-mini"
+                }),
+                serde_json::json!({
+                    "configVersion": serde_json::Value::Null,
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-4o-mini"
+                }),
+                serde_json::json!({
+                    "configVersion": 0,
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-4o-mini"
+                }),
+                serde_json::json!({
+                    "configVersion": "1",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-4o-mini"
+                }),
+            ] {
+                let err = commands::action_dispatch(
+                    format!("ai.config.sync:{invalid_zero_wm_sync}"),
+                    None,
+                )
+                .await
+                .expect_err("watermark=0 sync without positive integer configVersion must fail");
+                assert_eq!(err.code, ipc::AppErrorCode::InvalidInput);
+                assert!(!is_ai_runtime_configured());
+                assert_eq!(get_confirmed_ai_config_version(), 0);
+            }
+            let bare_clear_res = commands::action_dispatch("ai.config.clear".to_string(), None)
+                .await
+                .expect("bare ai.config.clear is idempotent when watermark == 0 and inactive");
             assert_eq!(
-                missing_err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("reason"))
-                    .and_then(serde_json::Value::as_str),
-                Some("keychain_missing")
+                bare_clear_res,
+                Some(serde_json::json!({
+                    "confirmedConfigVersion": 0,
+                    "activeConfigVersion": serde_json::Value::Null
+                }))
             );
             assert_eq!(
-                missing_err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("category"))
-                    .and_then(serde_json::Value::as_str),
-                Some("NotFound")
+                commands::action_dispatch(
+                    r#"ai.config.clear:{"configVersion":0}"#.to_string(),
+                    None,
+                )
+                .await
+                .expect_err("configVersion=0 clear at watermark 0 must fail")
+                .code,
+                ipc::AppErrorCode::InvalidInput
             );
-            assert_eq!(
-                missing_err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("confirmedConfigVersion"))
-                    .and_then(serde_json::Value::as_u64),
-                Some(base_ver)
-            );
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
 
-            // 2. ai.secret.set 拒绝空密钥、控制字符与坏 JSON，且错误消息零明文泄露
+            let v1 = 1_u64;
+            let v2 = 2_u64;
+            let v3 = 3_u64;
+            let v4 = 4_u64;
+            let v5 = 5_u64;
+
+            // 1. R2-NEW-P1-01：ai.secret.status 纯查非敏感元数据，未配置明确返回 configured: false，严格 0 次调用 get_secret()
+            let status_missing = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("unconfigured metadata status must return structured Ok with configured=false");
+            assert_eq!(status_missing["configured"], serde_json::json!(false));
+            assert_eq!(status_missing["hasBoundEndpoint"], serde_json::json!(false));
+            assert_eq!(
+                status_missing["endpointBindingRequired"],
+                serde_json::json!(false)
+            );
+            assert_eq!(
+                status_missing["boundEndpointFingerprint"],
+                serde_json::Value::Null
+            );
+            assert_eq!(
+                status_missing["confirmedConfigVersion"],
+                serde_json::json!(0)
+            );
+            assert_eq!(
+                status_missing["activeConfigVersion"],
+                serde_json::Value::Null
+            );
+            assert_eq!(
+                status_missing["details"]["confirmedConfigVersion"],
+                serde_json::json!(0)
+            );
+            assert_eq!(
+                status_missing["details"]["activeConfigVersion"],
+                serde_json::Value::Null
+            );
+            assert_eq!(
+                status_missing["details"]["endpointBindingRequired"],
+                serde_json::json!(false)
+            );
+            assert_eq!(
+                backend.get_calls.load(Ordering::SeqCst),
+                0,
+                "ai.secret.status must make 0 OS keychain get_secret calls"
+            );
+
+            // 2. ai.secret.set 拒绝空密钥、控制字符、非法 baseUrl 与坏 JSON，且错误消息零明文泄露
             assert_eq!(
                 handle_ai_secret_set_with_keychain(r#"{"apiKey":"   "}"#, &keychain)
                     .expect_err("blank key must fail")
@@ -6381,6 +7067,15 @@ mod tests {
                     .code,
                 ipc::AppErrorCode::InvalidInput
             );
+            assert_eq!(
+                handle_ai_secret_set_with_keychain(
+                    r#"{"apiKey":"sk-valid-key-999","baseUrl":"http://remote.insecure.example/v1"}"#,
+                    &keychain,
+                )
+                .expect_err("insecure remote baseUrl in ai.secret.set must fail")
+                .code,
+                ipc::AppErrorCode::InvalidInput
+            );
             let leaked_probe = "sk-never-echo-malformed-998877";
             let malformed_err = handle_ai_secret_set_with_keychain(
                 &format!("{{\"apiKey\": {leaked_probe}}}"),
@@ -6390,7 +7085,7 @@ mod tests {
             assert_eq!(malformed_err.code, ipc::AppErrorCode::InvalidInput);
             assert!(!malformed_err.message.contains(leaked_probe));
 
-            // 3. ai.secret.set 忽略调用方传入的自定义 account/service，强制写入固定 KEYCHAIN_SERVICE + "default"
+            // 3. 无已确认 active 配置且未传 baseUrl 时保存密钥：忽略 account/service 绕过，绝不盲目绑定默认端点
             handle_ai_secret_set_with_keychain(
                 r#"{"apiKey":"sk-valid-secret-123456","account":"attacker","service":"evil.svc"}"#,
                 &keychain,
@@ -6406,48 +7101,137 @@ mod tests {
                 );
                 assert!(!entries.contains_key(&("evil.svc".to_string(), "attacker".to_string())));
             }
-            let status_ok = handle_ai_secret_status_with_keychain(&keychain)
-                .expect("configured keychain must return Ok");
-            assert_eq!(status_ok["configured"], serde_json::json!(true));
+            let status_unbound = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("configured unbound status");
+            assert_eq!(status_unbound["configured"], serde_json::json!(true));
+            assert_eq!(status_unbound["hasBoundEndpoint"], serde_json::json!(false));
             assert_eq!(
-                status_ok["confirmedConfigVersion"],
-                serde_json::json!(base_ver)
+                status_unbound["endpointBindingRequired"],
+                serde_json::json!(true)
             );
             assert_eq!(
-                status_ok["details"]["confirmedConfigVersion"],
-                serde_json::json!(base_ver)
+                status_unbound["boundEndpointFingerprint"],
+                serde_json::Value::Null
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+            // R2-NEW-P0-01：已配置但未绑定端点的凭据必须被生产配置校验拒绝生成（0 次 get_secret()）
+            let sync_v1_unbound_check = serde_json::json!({
+                "configVersion": v1,
+                "baseUrl": "https://api.openai.com/v1",
+                "model": "gpt-4o-mini"
+            });
+            let sync_v1_res =
+                commands::action_dispatch(format!("ai.config.sync:{sync_v1_unbound_check}"), None)
+                    .await
+                    .expect("sync v1 for unbound credential rejection check");
+            assert_eq!(
+                sync_v1_res,
+                Some(serde_json::json!({
+                    "confirmedConfigVersion": v1,
+                    "activeConfigVersion": v1
+                }))
+            );
+            let unbound_gen_err = resolve_production_ai_runtime_config(
+                &ipc::AiGenerateCommitRequest {
+                    repo_id: "repo-unit-unbound".to_string(),
+                    request_id: "req-unit-unbound".to_string(),
+                    operation_id: "op-unit-unbound".to_string(),
+                    index_version: 1,
+                    commit_mode: ipc::AiCommitMode::Normal,
+                    base_oid: None,
+                    draft_revision: 1,
+                    config_version: Some(v1),
+                    expected_base_url: Some("https://api.openai.com/v1".to_string()),
+                    expected_model: Some("gpt-4o-mini".to_string()),
+                },
+                &keychain,
+            )
+            .expect_err("configured but unbound secret must reject production generation");
+            assert_eq!(unbound_gen_err.code, ipc::AppErrorCode::AuthFailed);
+            assert!(!unbound_gen_err.retryable);
+            assert_eq!(
+                unbound_gen_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ai_endpoint_binding_missing")
+            );
+            assert_eq!(
+                unbound_gen_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("configured"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                unbound_gen_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("hasBoundEndpoint"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                unbound_gen_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("confirmedConfigVersion"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(v1)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+            // 显式携带私有 baseUrl 保存密钥并持久化端点绑定元数据；重启新建 KeychainManager 通过非敏感元数据恢复且 0 次调用 get_secret()
+            handle_ai_secret_set_with_keychain(
+                r#"{"apiKey":"sk-private-bound-123456","baseUrl":"https://private.example.com/v1"}"#,
+                &keychain,
+            )
+            .expect("ai.secret.set with explicit baseUrl must persist binding");
+            let expected_private_fp =
+                crate::ai::client::normalize_endpoint_fingerprint("https://private.example.com/v1")
+                    .expect("normalize private fingerprint");
+
+            let restarted_keychain = KeychainManager::with_backend_and_app_data_dir(
+                Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+                DEFAULT_SECRET_CACHE_TTL,
+                &meta_dir,
+            );
+            let restarted_status = handle_ai_secret_status_with_keychain(&restarted_keychain)
+                .expect("restarted instance must recover non-sensitive metadata");
+            assert_eq!(restarted_status["configured"], serde_json::json!(true));
+            assert_eq!(restarted_status["hasBoundEndpoint"], serde_json::json!(true));
+            assert_eq!(
+                restarted_status["endpointBindingRequired"],
+                serde_json::json!(false)
+            );
+            assert_eq!(
+                restarted_status["boundEndpointFingerprint"],
+                serde_json::json!(expected_private_fp)
             );
             assert_eq!(
                 backend.get_calls.load(Ordering::SeqCst),
-                1,
-                "cached configured check must not re-read backend"
+                0,
+                "restart metadata recovery and status queries must perform 0 OS keychain get_secret calls"
             );
 
-            // P0-08：模拟应用重启新建 KeychainManager，首次 status 探测底层恢复凭据并回填缓存，后续查询零额外读取
-            let restarted_keychain = KeychainManager::with_backend(
-                Arc::clone(&backend) as Arc<dyn KeychainBackend>,
-                DEFAULT_SECRET_CACHE_TTL,
-            );
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
-            let restarted_status = handle_ai_secret_status_with_keychain(&restarted_keychain)
-                .expect("restarted instance must recover persisted credentials");
-            assert_eq!(restarted_status["configured"], serde_json::json!(true));
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 2);
-            let _ = handle_ai_secret_status_with_keychain(&restarted_keychain)
-                .expect("second check on restarted instance hits cache");
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 2);
-
-            // 4. ai.secret.clear 幂等清除凭据
+            // 4. ai.secret.clear 幂等清除凭据与元数据（同样 0 次 get_secret）
             handle_ai_secret_clear_with_keychain(&keychain).expect("first clear must succeed");
             handle_ai_secret_clear_with_keychain(&keychain)
                 .expect("second clear must be idempotent");
+            let status_after_secret_clear = handle_ai_secret_status_with_keychain(&keychain)
+                .expect("status after clear returns configured=false");
             assert_eq!(
-                handle_ai_secret_status_with_keychain(&keychain)
-                    .expect_err("status after clear must fail")
-                    .code,
-                ipc::AppErrorCode::AuthFailed
+                status_after_secret_clear["configured"],
+                serde_json::json!(false)
             );
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                status_after_secret_clear["hasBoundEndpoint"],
+                serde_json::json!(false)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
 
             // 5. ai.config.sync 强制固定安全策略、忽略 apiKeyConfigured 伪造并校验单调 configVersion
             let sync_v2 = serde_json::json!({
@@ -6465,46 +7249,121 @@ mod tests {
                 .await
                 .expect("ai.config.sync v2 must succeed");
             assert_eq!(get_confirmed_ai_config_version(), v2);
+            assert_eq!(get_active_ai_config_version(), Some(v2));
 
             let stored_cfg =
                 get_configured_ai_runtime_config().expect("active runtime config must exist");
             assert_eq!(stored_cfg.client_config.keychain_account, "default");
             assert!(!stored_cfg.client_config.allow_insecure_remote_http);
 
-            // 未配置密钥时 ai.secret.status 的错误 details 亦携带最新 confirmedConfigVersion == v2
+            let make_prod_req = |cfg_ver: Option<u64>, exp_url: Option<&str>, exp_model: Option<&str>| {
+                ipc::AiGenerateCommitRequest {
+                    repo_id: "repo-unit-cfg".to_string(),
+                    request_id: "req-unit-cfg".to_string(),
+                    operation_id: "op-unit-cfg".to_string(),
+                    index_version: 1,
+                    commit_mode: ipc::AiCommitMode::Normal,
+                    base_oid: None,
+                    draft_revision: 1,
+                    config_version: cfg_ver,
+                    expected_base_url: exp_url.map(ToString::to_string),
+                    expected_model: exp_model.map(ToString::to_string),
+                }
+            };
+
+            // 未配置密钥时 ai.secret.status 携带最新 confirmedConfigVersion == v2 且 0 次读钥匙串
             let status_missing_v2 = handle_ai_secret_status_with_keychain(&keychain)
-                .expect_err("still missing key at v2");
+                .expect("status at v2 with missing key");
+            assert_eq!(status_missing_v2["configured"], serde_json::json!(false));
             assert_eq!(
-                status_missing_v2
+                status_missing_v2["details"]["confirmedConfigVersion"],
+                serde_json::json!(v2)
+            );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+            // 即使前端伪造 apiKeyConfigured=true，缺少真实钥匙串凭据仍必拒绝生成（0 次读钥匙串）
+            let cred_err = resolve_production_ai_runtime_config(
+                &make_prod_req(Some(v2), Some("https://api.example.com/v1"), Some("gpt-4o-mini")),
+                &keychain,
+            )
+            .expect_err("must check real keychain metadata rather than apiKeyConfigured");
+            assert_eq!(cred_err.code, ipc::AppErrorCode::AuthFailed);
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+            // 保存绑定到另一私有端点的密钥 -> 后端硬护栏必须拒绝向 https://api.example.com/v1 生成（0 次读钥匙串）
+            handle_ai_secret_set_with_keychain(
+                r#"{"apiKey":"sk-private-only-key","baseUrl":"https://private-only.example.com/v1"}"#,
+                &keychain,
+            )
+            .expect("save key bound to private-only endpoint");
+            let mismatch_binding_err = resolve_production_ai_runtime_config(
+                &make_prod_req(Some(v2), Some("https://api.example.com/v1"), Some("gpt-4o-mini")),
+                &keychain,
+            )
+            .expect_err("endpoint binding mismatch must reject generation");
+            assert_eq!(mismatch_binding_err.code, ipc::AppErrorCode::AuthFailed);
+            assert_eq!(
+                mismatch_binding_err
                     .details
                     .as_ref()
-                    .and_then(|d| d.get("confirmedConfigVersion"))
-                    .and_then(serde_json::Value::as_u64),
-                Some(v2)
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ai_endpoint_binding_mismatch")
             );
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 4);
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
 
-            // 即使前端伪造 apiKeyConfigured=true，缺少真实钥匙串凭据仍必拒绝生成
-            let cred_err = resolve_production_ai_runtime_config(&keychain, Some("op-cfg-1"))
-                .expect_err("must check real keychain state rather than apiKeyConfigured");
-            assert_eq!(cred_err.code, ipc::AppErrorCode::AuthFailed);
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
-
-            // 写入真实钥匙串凭据后解析成功，且 ai.secret.status 成功载荷携带 confirmedConfigVersion == v2
+            // 重新保存密钥（未传 baseUrl 时自动绑定当前已确认的 active 端点 https://api.example.com/v1）-> 解析成功且仍 0 次读钥匙串
             handle_ai_secret_set_with_keychain(r#"{"apiKey":"sk-real-key-99999"}"#, &keychain)
-                .expect("set real key");
-            let resolved = resolve_production_ai_runtime_config(&keychain, Some("op-cfg-2"))
-                .expect("resolve with configured keychain must succeed");
+                .expect("set real key bound to active endpoint");
+            let resolved = resolve_production_ai_runtime_config(
+                &make_prod_req(Some(v2), Some("https://api.example.com/v1"), Some("gpt-4o-mini")),
+                &keychain,
+            )
+            .expect("resolve with matching configVersion & bound endpoint must succeed");
             assert_eq!(resolved.client_config.model, "gpt-4o-mini");
             assert_eq!(resolved.client_config.keychain_account, "default");
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+            // 校验请求缺失 config_version、旧 config_version、错误 expected_base_url、错误 expected_model 全部拒收
+            assert_eq!(
+                resolve_production_ai_runtime_config(&make_prod_req(None, None, None), &keychain)
+                    .expect_err("missing config_version must fail")
+                    .code,
+                ipc::AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                resolve_production_ai_runtime_config(&make_prod_req(Some(v1), None, None), &keychain)
+                    .expect_err("stale config_version must fail")
+                    .code,
+                ipc::AppErrorCode::StaleState
+            );
+            assert_eq!(
+                resolve_production_ai_runtime_config(
+                    &make_prod_req(Some(v2), Some("https://other.example.com/v1"), Some("gpt-4o-mini")),
+                    &keychain,
+                )
+                .expect_err("mismatched expected_base_url must fail")
+                .code,
+                ipc::AppErrorCode::StaleState
+            );
+            assert_eq!(
+                resolve_production_ai_runtime_config(
+                    &make_prod_req(Some(v2), Some("https://api.example.com/v1"), Some("other-model")),
+                    &keychain,
+                )
+                .expect_err("mismatched expected_model must fail")
+                .code,
+                ipc::AppErrorCode::StaleState
+            );
+
             let status_ok_v2 = handle_ai_secret_status_with_keychain(&keychain)
                 .expect("status ok with confirmedConfigVersion");
+            assert_eq!(status_ok_v2["configured"], serde_json::json!(true));
             assert_eq!(
                 status_ok_v2["details"]["confirmedConfigVersion"],
                 serde_json::json!(v2)
             );
-            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 5);
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
 
             // P0-07：一旦确认版本 > 0，缺少 configVersion、null、0 与 <= v2 一律返回 StaleState 且不覆盖当前配置
             let missing_ver_payload = serde_json::json!({
@@ -6576,64 +7435,111 @@ mod tests {
                     Some(v2)
                 );
             }
+
+            // P0-07：畸形载荷（空载荷、坏 JSON、非对象、非法 configVersion、非法远程明文 HTTP URL）绝不清空或篡改已有 active(v2)！
+            for malformed_sync in [
+                "ai.config.sync:".to_string(),
+                "ai.config.sync:{broken-json".to_string(),
+                "ai.config.sync:[1,2,3]".to_string(),
+                r#"ai.config.sync:{"configVersion":"bad","baseUrl":"https://api.example.com/v1","model":"gpt-4o-mini"}"#.to_string(),
+                format!(
+                    "ai.config.sync:{}",
+                    serde_json::json!({
+                        "configVersion": v3,
+                        "baseUrl": "http://remote.insecure.example/v1",
+                        "model": "gpt-4o-mini",
+                        "allowInsecureRemoteHttp": true
+                    })
+                ),
+            ] {
+                let err = commands::action_dispatch(malformed_sync, None)
+                    .await
+                    .expect_err("malformed/invalid ai.config.sync must fail");
+                assert_eq!(err.code, ipc::AppErrorCode::InvalidInput);
+                assert_eq!(get_confirmed_ai_config_version(), v2);
+                assert_eq!(get_active_ai_config_version(), Some(v2));
+                assert_eq!(
+                    get_configured_ai_runtime_config()
+                        .expect("malformed sync must never clear or mutate active v2")
+                        .client_config
+                        .model,
+                    "gpt-4o-mini"
+                );
+            }
+
+            // P0-07：无版本/旧版本/同版本/基线不匹配 ai.config.clear 必须拒绝且不得清除已有 active(v2)
+            for stale_clear in [
+                "ai.config.clear".to_string(),
+                r#"ai.config.clear:{"configVersion":null}"#.to_string(),
+                r#"ai.config.clear:{"configVersion":0}"#.to_string(),
+                format!("ai.config.clear:{}", serde_json::json!({ "configVersion": v1 })),
+                format!("ai.config.clear:{}", serde_json::json!({ "configVersion": v2 })),
+                format!(
+                    "ai.config.clear:{}",
+                    serde_json::json!({ "configVersion": v3, "expectedBaseConfigVersion": v1 })
+                ),
+            ] {
+                let err = commands::action_dispatch(stale_clear, None)
+                    .await
+                    .expect_err("missing, stale, same-version, or base-mismatch ai.config.clear must return StaleState");
+                assert_eq!(err.code, ipc::AppErrorCode::StaleState);
+                assert_eq!(
+                    err.details
+                        .as_ref()
+                        .and_then(|d| d.get("confirmedConfigVersion"))
+                        .and_then(serde_json::Value::as_u64),
+                    Some(v2)
+                );
+                assert_eq!(
+                    err.details
+                        .as_ref()
+                        .and_then(|d| d.get("activeConfigVersion"))
+                        .and_then(serde_json::Value::as_u64),
+                    Some(v2)
+                );
+                assert_eq!(get_confirmed_ai_config_version(), v2);
+                assert!(is_ai_runtime_configured());
+            }
+
+            let bad_base_err = commands::action_dispatch(
+                format!(
+                    "ai.config.clear:{}",
+                    serde_json::json!({ "configVersion": v3, "expectedBaseConfigVersion": "bad" })
+                ),
+                None,
+            )
+            .await
+            .expect_err("non-integer expectedBaseConfigVersion must fail with InvalidInput");
+            assert_eq!(bad_base_err.code, ipc::AppErrorCode::InvalidInput);
             assert_eq!(
-                get_configured_ai_runtime_config()
-                    .expect("v2 must remain active")
-                    .client_config
-                    .model,
-                "gpt-4o-mini"
+                bad_base_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_expected_base_config_version")
             );
+            assert!(is_ai_runtime_configured());
 
-            // 较新 configVersion=v3 校验失败（远程明文 HTTP 即使带 allowInsecureRemoteHttp:true 也必拒），立即失效旧配置！
-            let invalid_v3 = serde_json::json!({
-                "configVersion": v3,
-                "baseUrl": "http://remote.insecure.example/v1",
-                "model": "gpt-4o-mini",
-                "allowInsecureRemoteHttp": true
-            });
-            let v3_err = commands::action_dispatch(format!("ai.config.sync:{invalid_v3}"), None)
-                .await
-                .expect_err("insecure remote HTTP must fail validation");
-            assert_eq!(v3_err.code, ipc::AppErrorCode::InvalidInput);
-            assert!(!is_ai_runtime_configured());
-            assert_eq!(get_confirmed_ai_config_version(), v3);
+            // 合法版本化清除（严格大于水位 v4 > v2 且匹配基线 expectedBaseConfigVersion = v2）清除活跃配置并推进单调水位至 v4
+            let clear_ok_res = commands::action_dispatch(
+                format!(
+                    "ai.config.clear:{}",
+                    serde_json::json!({ "configVersion": v4, "expectedBaseConfigVersion": v2 })
+                ),
+                None,
+            )
+            .await
+            .expect("versioned ai.config.clear > watermark with matching baseline must succeed");
             assert_eq!(
-                resolve_production_ai_runtime_config(&keychain, Some("op-cfg-3"))
-                    .expect_err("invalidated config must block generation")
-                    .code,
-                ipc::AppErrorCode::InvalidInput
+                clear_ok_res,
+                Some(serde_json::json!({
+                    "confirmedConfigVersion": v4,
+                    "activeConfigVersion": serde_json::Value::Null
+                }))
             );
-
-            // 晚到的 v2 不能复活已失效配置
-            let late_v2_err = commands::action_dispatch(format!("ai.config.sync:{sync_v2}"), None)
-                .await
-                .expect_err("late v2 after failed v3 must return StaleState");
-            assert_eq!(late_v2_err.code, ipc::AppErrorCode::StaleState);
             assert!(!is_ai_runtime_configured());
-
-            // 新版本 v4 恢复有效配置
-            let valid_v4 = serde_json::json!({
-                "configVersion": v4,
-                "baseUrl": "https://api.example.com/v1",
-                "model": "gpt-4.1-mini"
-            });
-            commands::action_dispatch(format!("ai.config.sync:{valid_v4}"), None)
-                .await
-                .expect("valid v4 must restore config");
-            assert_eq!(get_confirmed_ai_config_version(), v4);
-            assert_eq!(
-                get_configured_ai_runtime_config()
-                    .expect("v4 active")
-                    .client_config
-                    .model,
-                "gpt-4.1-mini"
-            );
-
-            // P0-07：ai.config.clear 清除配置但必须保留单调水位 v4，阻止旧版本与缺省版本复活
-            commands::action_dispatch("ai.config.clear".to_string(), None)
-                .await
-                .expect("ai.config.clear must succeed");
-            assert!(!is_ai_runtime_configured());
+            assert_eq!(get_active_ai_config_version(), None);
             assert_eq!(get_confirmed_ai_config_version(), v4);
             let status_after_clear = handle_ai_secret_status_with_keychain(&keychain)
                 .expect("status after config clear still returns watermark");
@@ -6641,7 +7547,20 @@ mod tests {
                 status_after_clear["details"]["confirmedConfigVersion"],
                 serde_json::json!(v4)
             );
-            for blocked in [&sync_v2, &valid_v4, &missing_ver_payload, &null_ver_payload] {
+            assert_eq!(
+                status_after_clear["activeConfigVersion"],
+                serde_json::Value::Null
+            );
+            for blocked in [
+                &sync_v2,
+                &serde_json::json!({
+                    "configVersion": v4,
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-4.1-mini"
+                }),
+                &missing_ver_payload,
+                &null_ver_payload,
+            ] {
                 let err = commands::action_dispatch(format!("ai.config.sync:{blocked}"), None)
                     .await
                     .expect_err("old/unversioned sync must not resurrect config after clear");
@@ -6659,6 +7578,7 @@ mod tests {
                 .await
                 .expect("strictly newer v5 after clear must succeed");
             assert_eq!(get_confirmed_ai_config_version(), v5);
+            assert_eq!(get_active_ai_config_version(), Some(v5));
             assert_eq!(
                 get_configured_ai_runtime_config()
                     .expect("v5 active")
@@ -6666,6 +7586,7 @@ mod tests {
                     .model,
                 "gpt-4.1"
             );
+            assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
         });
     }
 
@@ -6795,8 +7716,12 @@ mod tests {
                 DEFAULT_SECRET_CACHE_TTL,
             );
             keychain
-                .set_api_key("default", SecretString::new("sk-p1-06-window-key"))
-                .expect("seed local keychain");
+                .set_api_key_for_endpoint(
+                    "default",
+                    SecretString::new("sk-p1-06-window-key"),
+                    &format!("http://127.0.0.1:{port}/v1"),
+                )
+                .expect("seed local keychain bound to local endpoint");
 
             let saw_delta = Arc::new(AtomicBool::new(false));
             let saw_delta_cb = Arc::clone(&saw_delta);
@@ -6808,6 +7733,9 @@ mod tests {
                 commit_mode: ipc::AiCommitMode::Normal,
                 base_oid: snap.head_oid.clone(),
                 draft_revision: 1,
+                config_version: Some(next_ver),
+                expected_base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                expected_model: Some("local-window-model".to_string()),
             };
 
             let gen_task = tokio::spawn(async move {
@@ -6951,6 +7879,9 @@ mod tests {
         win_a_2.writer_id = Some("win-a".to_string());
         win_a_2.write_epoch = Some(1);
         win_a_2.write_sequence = Some(2);
+        win_a_2.expected_base_writer_id = Some("win-a".to_string());
+        win_a_2.expected_base_epoch = Some(1);
+        win_a_2.expected_base_sequence = Some(1);
         layout_save_in_dir(&app_data_dir, win_a_2).expect("win-a seq=2 must succeed");
 
         let loaded_a = layout_load_in_dir(
@@ -7079,15 +8010,18 @@ mod tests {
         assert_eq!(untouched_a.write_epoch, Some(1));
         assert_eq!(untouched_a.write_sequence, Some(2));
 
-        // 4. 窗口 B 同时递增代次与序号 (epoch=2, seq=3) 成功接管；随后旧窗口 A 延迟写入被拒绝
+        // 4. 窗口 B 同时递增代次与序号 (epoch=2, seq=3) 且携带匹配基线 (win-a, 1, 2) 成功接管；随后旧窗口 A 延迟写入被拒绝
         let mut win_b_takeover = ipc::LayoutSnapshot::default_main();
         win_b_takeover.repo_id = Some("repo-conc".to_string());
         win_b_takeover.width = 1600;
         win_b_takeover.writer_id = Some("win-b".to_string());
         win_b_takeover.write_epoch = Some(2);
         win_b_takeover.write_sequence = Some(3);
+        win_b_takeover.expected_base_writer_id = Some("win-a".to_string());
+        win_b_takeover.expected_base_epoch = Some(1);
+        win_b_takeover.expected_base_sequence = Some(2);
         layout_save_in_dir(&app_data_dir, win_b_takeover)
-            .expect("win-b takeover with higher epoch & seq must succeed");
+            .expect("win-b takeover with higher epoch, seq & matching baseline must succeed");
 
         let mut stale_win_a = ipc::LayoutSnapshot::default_main();
         stale_win_a.repo_id = Some("repo-conc".to_string());
@@ -7117,6 +8051,200 @@ mod tests {
         assert_eq!(loaded_b.writer_id.as_deref(), Some("win-b"));
         assert_eq!(loaded_b.write_epoch, Some(2));
         assert_eq!(loaded_b.write_sequence, Some(3));
+        assert_eq!(loaded_b.expected_base_writer_id, None);
+        assert_eq!(loaded_b.expected_base_epoch, None);
+        assert_eq!(loaded_b.expected_base_sequence, None);
+    }
+
+    #[test]
+    fn layout_save_rejects_stale_baseline_after_io_failure_five_step_p0_10() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-p0-10-baseline-cas")
+            .expect("create temp dir");
+        let app_data_dir = tmp.path().join("app-data");
+        let repo_id = Some("repo-p0-10".to_string());
+
+        // 非法基线字段与空盘声明非空基线均应拒绝
+        let mut zero_base_ep = ipc::LayoutSnapshot::default_main();
+        zero_base_ep.repo_id = repo_id.clone();
+        zero_base_ep.expected_base_epoch = Some(0);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, zero_base_ep)
+                .expect_err("expectedBaseEpoch == 0 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut zero_base_seq = ipc::LayoutSnapshot::default_main();
+        zero_base_seq.repo_id = repo_id.clone();
+        zero_base_seq.expected_base_sequence = Some(0);
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, zero_base_seq)
+                .expect_err("expectedBaseSequence == 0 must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut blank_base_writer = ipc::LayoutSnapshot::default_main();
+        blank_base_writer.repo_id = repo_id.clone();
+        blank_base_writer.expected_base_writer_id = Some("   ".to_string());
+        assert_eq!(
+            layout_save_in_dir(&app_data_dir, blank_base_writer)
+                .expect_err("blank expectedBaseWriterId must fail")
+                .code,
+            ipc::AppErrorCode::InvalidInput
+        );
+
+        let mut ghost_base = ipc::LayoutSnapshot::default_main();
+        ghost_base.repo_id = repo_id.clone();
+        ghost_base.writer_id = Some("win-a".to_string());
+        ghost_base.write_epoch = Some(1);
+        ghost_base.write_sequence = Some(1);
+        ghost_base.expected_base_writer_id = Some("ghost".to_string());
+        ghost_base.expected_base_epoch = Some(1);
+        ghost_base.expected_base_sequence = Some(1);
+        let ghost_err = layout_save_in_dir(&app_data_dir, ghost_base)
+            .expect_err("non-empty baseline on empty disk must be rejected");
+        assert_eq!(ghost_err.code, ipc::AppErrorCode::StaleState);
+
+        // 步骤 1：窗口 A 首次成功写入 (A, 1, 1)
+        let mut a_v1 = ipc::LayoutSnapshot::default_main();
+        a_v1.repo_id = repo_id.clone();
+        a_v1.width = 1280;
+        a_v1.sidebar_ratio = 0.20;
+        a_v1.middle_ratio = 0.45;
+        a_v1.right_ratio = 0.35;
+        a_v1.writer_id = Some("win-a".to_string());
+        a_v1.write_epoch = Some(1);
+        a_v1.write_sequence = Some(1);
+        layout_save_in_dir(&app_data_dir, a_v1).expect("step 1: A saves (A,1,1)");
+
+        // 步骤 2：窗口 B 读取磁盘获得基线 (A, 1, 1)
+        let b_read = layout_load_in_dir(&app_data_dir, repo_id.clone(), ipc::WindowKind::Main)
+            .expect("step 2: B loads (A,1,1)");
+        assert_eq!(b_read.writer_id.as_deref(), Some("win-a"));
+        assert_eq!(b_read.write_epoch, Some(1));
+        assert_eq!(b_read.write_sequence, Some(1));
+
+        // 步骤 3：窗口 B 携带基线 (A, 1, 1) 尝试写 (B, 2, 2)，模拟底层磁盘普通 I/O 失败（磁盘保持 (A, 1, 1)）
+        let mut b_v2 = ipc::LayoutSnapshot::default_main();
+        b_v2.repo_id = repo_id.clone();
+        b_v2.width = 1120;
+        b_v2.sidebar_ratio = 0.18;
+        b_v2.middle_ratio = 0.47;
+        b_v2.right_ratio = 0.35;
+        b_v2.writer_id = Some("win-b".to_string());
+        b_v2.write_epoch = Some(2);
+        b_v2.write_sequence = Some(2);
+        b_v2.expected_base_writer_id = b_read.writer_id.clone();
+        b_v2.expected_base_epoch = b_read.write_epoch;
+        b_v2.expected_base_sequence = b_read.write_sequence;
+        let io_err = layout_save_in_dir_with_writer(&app_data_dir, b_v2, |_, _| {
+            Err(ipc::AppError::io_error(
+                "simulated transient disk I/O error",
+            ))
+        })
+        .expect_err("step 3: simulated ordinary I/O failure must return IoError");
+        assert_eq!(io_err.code, ipc::AppErrorCode::IoError);
+
+        // 步骤 4：窗口 A 基于 (A, 1, 1) 成功写入新布局 (A, 1, 2)
+        let mut a_v2 = ipc::LayoutSnapshot::default_main();
+        a_v2.repo_id = repo_id.clone();
+        a_v2.width = 1520;
+        a_v2.sidebar_ratio = 0.25;
+        a_v2.middle_ratio = 0.40;
+        a_v2.right_ratio = 0.35;
+        a_v2.writer_id = Some("win-a".to_string());
+        a_v2.write_epoch = Some(1);
+        a_v2.write_sequence = Some(2);
+        a_v2.expected_base_writer_id = Some("win-a".to_string());
+        a_v2.expected_base_epoch = Some(1);
+        a_v2.expected_base_sequence = Some(1);
+        layout_save_in_dir(&app_data_dir, a_v2).expect("step 4: A saves (A,1,2)");
+
+        let store_path = app_data_dir.join(LAYOUT_STORE_FILE_NAME);
+        let raw_bytes_after_a_v2 =
+            fs::read(&store_path).expect("read layout-store.json after A v2");
+
+        // 步骤 5：窗口 B 未重读调用 flush() 生成更高版本 (B, 2, 3) 携带旧基线 (A, 1, 1) -> 后端必须因基线不符拒绝覆盖！
+        let mut b_stale_flush = ipc::LayoutSnapshot::default_main();
+        b_stale_flush.repo_id = repo_id.clone();
+        b_stale_flush.width = 1040;
+        b_stale_flush.sidebar_ratio = 0.16;
+        b_stale_flush.middle_ratio = 0.49;
+        b_stale_flush.right_ratio = 0.35;
+        b_stale_flush.writer_id = Some("win-b".to_string());
+        b_stale_flush.write_epoch = Some(2);
+        b_stale_flush.write_sequence = Some(3);
+        b_stale_flush.expected_base_writer_id = b_read.writer_id.clone();
+        b_stale_flush.expected_base_epoch = b_read.write_epoch;
+        b_stale_flush.expected_base_sequence = b_read.write_sequence;
+        let conflict_err = layout_save_in_dir(&app_data_dir, b_stale_flush)
+            .expect_err("step 5: B flush with stale baseline (A,1,1) must be rejected");
+        assert_eq!(conflict_err.code, ipc::AppErrorCode::StaleState);
+        let details = conflict_err.details.as_ref().expect("conflict details");
+        assert_eq!(
+            details["reason"],
+            serde_json::json!("stale_layout_base_version")
+        );
+        assert_eq!(details["existingWriterId"], serde_json::json!("win-a"));
+        assert_eq!(details["existingWriteEpoch"], serde_json::json!(1));
+        assert_eq!(details["existingWriteSequence"], serde_json::json!(2));
+        assert_eq!(details["expectedBaseWriterId"], serde_json::json!("win-a"));
+        assert_eq!(details["expectedBaseEpoch"], serde_json::json!(1));
+        assert_eq!(details["expectedBaseSequence"], serde_json::json!(1));
+
+        // 同样验证缺失基线字段的更高版本写入 (B, 2, 3) 也必须被拒绝
+        let mut b_missing_base = ipc::LayoutSnapshot::default_main();
+        b_missing_base.repo_id = repo_id.clone();
+        b_missing_base.width = 1040;
+        b_missing_base.writer_id = Some("win-b".to_string());
+        b_missing_base.write_epoch = Some(2);
+        b_missing_base.write_sequence = Some(3);
+        let missing_base_err = layout_save_in_dir(&app_data_dir, b_missing_base)
+            .expect_err("higher (B,2,3) without baseline must also be rejected");
+        assert_eq!(missing_base_err.code, ipc::AppErrorCode::StaleState);
+        assert_eq!(
+            missing_base_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("stale_layout_base_version")
+        );
+
+        // 验证磁盘文件字节级完好无损，A 的 (A, 1, 2) 布局未被覆盖
+        assert_eq!(
+            fs::read(&store_path).expect("re-read layout-store.json"),
+            raw_bytes_after_a_v2,
+            "rejected stale baseline saves must leave layout-store.json byte-identical"
+        );
+        let intact_a = layout_load_in_dir(&app_data_dir, repo_id.clone(), ipc::WindowKind::Main)
+            .expect("reload intact A layout");
+        assert_eq!(intact_a.width, 1520);
+        assert!((intact_a.sidebar_ratio - 0.25).abs() < 1e-6);
+        assert_eq!(intact_a.writer_id.as_deref(), Some("win-a"));
+        assert_eq!(intact_a.write_epoch, Some(1));
+        assert_eq!(intact_a.write_sequence, Some(2));
+
+        // 补充验证：窗口 B 显式重读 (A, 1, 2) 更新基线后再提交 (B, 2, 3) 成功接管
+        let mut b_reloaded_takeover = ipc::LayoutSnapshot::default_main();
+        b_reloaded_takeover.repo_id = repo_id.clone();
+        b_reloaded_takeover.width = 1600;
+        b_reloaded_takeover.writer_id = Some("win-b".to_string());
+        b_reloaded_takeover.write_epoch = Some(2);
+        b_reloaded_takeover.write_sequence = Some(3);
+        b_reloaded_takeover.expected_base_writer_id = intact_a.writer_id.clone();
+        b_reloaded_takeover.expected_base_epoch = intact_a.write_epoch;
+        b_reloaded_takeover.expected_base_sequence = intact_a.write_sequence;
+        layout_save_in_dir(&app_data_dir, b_reloaded_takeover)
+            .expect("B takeover after re-reading (A,1,2) must succeed");
+
+        let final_b = layout_load_in_dir(&app_data_dir, repo_id, ipc::WindowKind::Main)
+            .expect("reload B layout after valid takeover");
+        assert_eq!(final_b.width, 1600);
+        assert_eq!(final_b.writer_id.as_deref(), Some("win-b"));
+        assert_eq!(final_b.write_epoch, Some(2));
+        assert_eq!(final_b.write_sequence, Some(3));
     }
 
     #[test]
