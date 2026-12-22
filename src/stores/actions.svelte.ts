@@ -2,6 +2,7 @@
 
 import {
   ACTION_CATALOG,
+  PRODUCTION_EXTRA_DELIVERED_ACTION_IDS,
   getActionById,
   normalizeShortcut,
   type ActionDefinition,
@@ -27,9 +28,10 @@ export const PRODUCTION_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '10F.1',
 ]);
 
-/** 动作 Store 创建选项（缺省保持 10P 基线以兼容契约单测，生产单例使用 PRODUCTION_DELIVERED_WAVES） */
+/** 动作 Store 创建选项（缺省保持 10P 基线以兼容契约单测，生产单例使用 PRODUCTION_DELIVERED_WAVES + 精准已交付动作白名单） */
 export interface CreateActionsStoreOptions {
   deliveredWaves?: ReadonlySet<string> | readonly string[];
+  deliveredActionIds?: ReadonlySet<string> | readonly string[];
 }
 
 /** 互斥主视图动作集合：重复点击已选视图不得取消选中 */
@@ -45,17 +47,31 @@ export const EXCLUSIVE_DIFF_MODE_IDS: ReadonlySet<string> = new Set([
   'view.diff_split',
 ]);
 
-/** 判断动作在指定已交付波次集合中是否已真实实现（缺省按 CURRENT_DELIVERED_WAVES 评估） */
+/** 判断动作在指定已交付波次集合（及精准动作白名单）中是否已真实实现（缺省按 CURRENT_DELIVERED_WAVES 评估） */
 export function isActionImplemented(
   action: ActionDefinition,
   deliveredWaves: ReadonlySet<string> = CURRENT_DELIVERED_WAVES,
+  deliveredActionIds?: ReadonlySet<string>,
 ): boolean {
-  return deliveredWaves.has(action.implementedInWave);
+  if (deliveredWaves.has(action.implementedInWave)) {
+    return true;
+  }
+  if (deliveredActionIds !== undefined) {
+    return deliveredActionIds.has(action.id);
+  }
+  return (
+    deliveredWaves === PRODUCTION_DELIVERED_WAVES &&
+    PRODUCTION_EXTRA_DELIVERED_ACTION_IDS.has(action.id)
+  );
 }
 
-/** 判断动作在 10E 生产应用已交付波次集合中是否已开放 */
+/** 判断动作在生产应用已交付波次及精准动作白名单中是否已开放 */
 export function isActionDeliveredInProduction(action: ActionDefinition): boolean {
-  return PRODUCTION_DELIVERED_WAVES.has(action.implementedInWave);
+  return isActionImplemented(
+    action,
+    PRODUCTION_DELIVERED_WAVES,
+    PRODUCTION_EXTRA_DELIVERED_ACTION_IDS,
+  );
 }
 
 /**
@@ -83,8 +99,9 @@ export function evaluateActionEnablement(
   action: ActionDefinition,
   ctx: ActionRuntimeContext,
   deliveredWaves: ReadonlySet<string> = CURRENT_DELIVERED_WAVES,
+  deliveredActionIds?: ReadonlySet<string>,
 ): boolean {
-  if (!isActionImplemented(action, deliveredWaves)) {
+  if (!isActionImplemented(action, deliveredWaves, deliveredActionIds)) {
     return false;
   }
 
@@ -180,6 +197,14 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
         ? options.deliveredWaves
         : new Set(options.deliveredWaves)
       : CURRENT_DELIVERED_WAVES;
+  const storeDeliveredActionIds: ReadonlySet<string> | undefined =
+    options?.deliveredActionIds !== undefined
+      ? options.deliveredActionIds instanceof Set
+        ? options.deliveredActionIds
+        : new Set(options.deliveredActionIds)
+      : options?.deliveredWaves === PRODUCTION_DELIVERED_WAVES
+        ? PRODUCTION_EXTRA_DELIVERED_ACTION_IDS
+        : undefined;
 
   let activeFocusScope = $state<FocusScope>('working_copy');
   let isTextInputFocused = $state<boolean>(false);
@@ -235,8 +260,12 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
       return false;
     }
     return (
-      evaluateActionEnablement(action, ctx, storeDeliveredWaves) &&
-      localHandlers.has(action.id)
+      evaluateActionEnablement(
+        action,
+        ctx,
+        storeDeliveredWaves,
+        storeDeliveredActionIds,
+      ) && localHandlers.has(action.id)
     );
   }
 
@@ -308,7 +337,7 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
       return missingResult;
     }
 
-    if (!isActionImplemented(action, storeDeliveredWaves)) {
+    if (!isActionImplemented(action, storeDeliveredWaves, storeDeliveredActionIds)) {
       const unimplementedResult: ActionDispatchResult = {
         actionId,
         executed: false,
@@ -327,7 +356,14 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
       return unimplementedResult;
     }
 
-    if (!evaluateActionEnablement(action, ctx, storeDeliveredWaves)) {
+    if (
+      !evaluateActionEnablement(
+        action,
+        ctx,
+        storeDeliveredWaves,
+        storeDeliveredActionIds,
+      )
+    ) {
       const disabledResult: ActionDispatchResult = {
         actionId,
         executed: false,
@@ -417,7 +453,14 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
         };
       }
 
-      if (!evaluateActionEnablement(action, ctx, storeDeliveredWaves)) {
+      if (
+        !evaluateActionEnablement(
+          action,
+          ctx,
+          storeDeliveredWaves,
+          storeDeliveredActionIds,
+        )
+      ) {
         continue;
       }
 
@@ -470,9 +513,10 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
 
 export type ActionsStore = ReturnType<typeof createActionsStore>;
 
-/** 全局动作管理 Store 单例（生产入口默认开放至 10F.1 全部已交付动作波次） */
+/** 全局动作管理 Store 单例（生产入口默认开放已交付动作波次及 11A 精准白名单动作） */
 export const actionsStore: ActionsStore = createActionsStore({
   deliveredWaves: PRODUCTION_DELIVERED_WAVES,
+  deliveredActionIds: PRODUCTION_EXTRA_DELIVERED_ACTION_IDS,
 });
 
 /** 生产主壳 Diff 展示模式 */
@@ -485,6 +529,7 @@ export interface ProductionShellUiStateSnapshot {
   ignoreWhitespace: boolean;
   sidebarVisible: boolean;
   settingsOpen: boolean;
+  openQuicklyOpen?: boolean;
   shellNotice: string | null;
 }
 
@@ -500,6 +545,8 @@ export interface ProductionShellActionState {
   setSidebarVisible(visible: boolean): void;
   getSettingsOpen(): boolean;
   setSettingsOpen(open: boolean): void;
+  getOpenQuicklyOpen?(): boolean;
+  setOpenQuicklyOpen?(open: boolean): void;
   getShellNotice(): string | null;
   setShellNotice(notice: string | null): void;
 }
@@ -514,6 +561,7 @@ export interface ProductionShellActionEffects {
   onOperationSkip: () => void | Promise<void>;
   onOperationAbort: () => void | Promise<void>;
   /** 以下回调在 App.svelte 由 Toolbar/AiControls 或原生窗口桥接绑定，也可于统一入口显式注入 */
+  onOpenQuickly?: () => void | Promise<void>;
   onOpenRepo?: () => void | Promise<void>;
   onRefreshRepo?: () => void | Promise<void>;
   onAiGenerate?: () => void | Promise<void>;
@@ -538,6 +586,7 @@ export function createStandaloneProductionShellState(
     ignoreWhitespace: initial?.ignoreWhitespace ?? false,
     sidebarVisible: initial?.sidebarVisible ?? true,
     settingsOpen: initial?.settingsOpen ?? false,
+    openQuicklyOpen: initial?.openQuicklyOpen ?? false,
     shellNotice: initial?.shellNotice ?? null,
   };
 
@@ -561,6 +610,10 @@ export function createStandaloneProductionShellState(
     getSettingsOpen: () => current.settingsOpen,
     setSettingsOpen: (open) => {
       current.settingsOpen = open;
+    },
+    getOpenQuicklyOpen: () => current.openQuicklyOpen === true,
+    setOpenQuicklyOpen: (open) => {
+      current.openQuicklyOpen = open;
     },
     getShellNotice: () => current.shellNotice,
     setShellNotice: (notice) => {
@@ -653,6 +706,24 @@ export function registerProductionShellActions(
   bind('repo.operation_abort', async () => {
     await effects.onOperationAbort();
   });
+
+  if (effects.onOpenQuickly !== undefined) {
+    const openQuickly = effects.onOpenQuickly;
+    bind('repo.open_quickly', async () => {
+      await openQuickly();
+    });
+  } else if (!store.hasHandler('repo.open_quickly')) {
+    bind('repo.open_quickly', () => {
+      if (
+        state.getOpenQuicklyOpen !== undefined &&
+        state.setOpenQuicklyOpen !== undefined
+      ) {
+        state.setOpenQuicklyOpen(!state.getOpenQuicklyOpen());
+        return;
+      }
+      state.setShellNotice('Open Quickly...');
+    });
+  }
 
   if (effects.onOpenRepo !== undefined) {
     const openRepo = effects.onOpenRepo;

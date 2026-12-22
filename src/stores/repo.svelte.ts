@@ -3,6 +3,8 @@
 import {
   appBootstrap,
   getIpcTransportAdapter,
+  getWindowBoundRepoSnapshot,
+  isCommandError,
   isTauriRuntime,
   normalizeCommandError,
   ping,
@@ -359,6 +361,44 @@ export function createRepoStore() {
     }
   }
 
+  /**
+   * 新窗口启动时按调用方窗口标签拉取后端已绑定的仓库初始快照（11A P1-04）：
+   * - 不修改 `bootstrapApp()` 契约，保证 10P 冷启动单测零回归；
+   * - 若期间用户已手动切仓或重置状态（`activeRepoId !== null` 或 `selectionGeneration` 变化），自动丢弃在途引导快照；
+   * - 若当前窗口无绑定仓库（返回 `null`），优雅保持空仓态不报错。
+   */
+  async function loadBoundRepoForWindow(
+    windowLabel?: string | null,
+  ): Promise<RepoSnapshot | null> {
+    if (!isTauriRuntime() && getIpcTransportAdapter() === null) {
+      return null;
+    }
+    if (activeRepoId !== null) {
+      return null;
+    }
+
+    const generationBeforeQuery = selectionGeneration;
+    try {
+      const bound = await getWindowBoundRepoSnapshot(windowLabel);
+      if (bound === null) {
+        return null;
+      }
+      if (activeRepoId !== null || selectionGeneration !== generationBeforeQuery) {
+        return null;
+      }
+
+      const nextGen = selectRepo(bound.repoId);
+      const applied = applySnapshot(bound.snapshot, { generation: nextGen });
+      return applied ? bound.snapshot : null;
+    } catch (err) {
+      const normalized = normalizeCommandError(err);
+      if (isCommandError(err) && normalized.code !== 'NotImplemented') {
+        lastError = normalized;
+      }
+      return null;
+    }
+  }
+
   /** 重置仓库状态与全部在途请求代数（不清理应用级 bootstrap 元数据） */
   function reset(): void {
     selectionGeneration += 1;
@@ -429,6 +469,7 @@ export function createRepoStore() {
     setBusy,
     setError,
     bootstrapApp,
+    loadBoundRepoForWindow,
     reset,
   };
 }

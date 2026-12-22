@@ -972,7 +972,12 @@ export function getActionById(id: string): ActionDefinition | undefined {
   return ACTION_BY_ID.get(id);
 }
 
-/** 10F 生产主壳必须绑定的全量应用级已交付动作 ID 清单（含 10F.1 view.toggle_sidebar 与操作出口） */
+/** 11A 提前接入生产可执行动作的精准白名单（放行 repo.open_quickly，不误开 11B.1 的 window.bookmarks 等未交付动作） */
+export const PRODUCTION_EXTRA_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
+  'repo.open_quickly',
+]);
+
+/** 10F / 11A 生产主壳必须绑定的全量应用级已交付动作 ID 清单（含 repo.open_quickly、10F.1 view.toggle_sidebar 与操作出口） */
 export const PRODUCTION_REQUIRED_ACTION_IDS = [
   'app.about',
   'app.settings',
@@ -980,6 +985,7 @@ export const PRODUCTION_REQUIRED_ACTION_IDS = [
   'view.diff_unified',
   'view.ignore_whitespace',
   'view.toggle_sidebar',
+  'repo.open_quickly',
   'file.open_repo',
   'repo.refresh',
   'repo.commit',
@@ -1191,11 +1197,14 @@ export function buildNativeMenuSyncItems(
   return items;
 }
 
-/** 返回指定已交付波次集合对应的全部冻结动作定义 */
+/** 返回指定已交付波次集合（及可选精准动作 ID 白名单）对应的全部冻结动作定义 */
 export function getDeliveredActionsForWaves(
   deliveredWaves: ReadonlySet<string>,
+  deliveredActionIds?: ReadonlySet<string>,
 ): ActionDefinition[] {
-  return ACTION_CATALOG.filter((action) =>
-    deliveredWaves.has(action.implementedInWave),
+  return ACTION_CATALOG.filter(
+    (action) =>
+      deliveredWaves.has(action.implementedInWave) ||
+      (deliveredActionIds !== undefined && deliveredActionIds.has(action.id)),
   );
 }

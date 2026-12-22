@@ -2267,5 +2267,134 @@ function createTauriNativeWindowBridge(): NativeWindowBridge {
   };
 }
 
+/** 查询当前窗口已绑定仓库初始快照的冻结 action_dispatch 动作前缀（11A P1-04） */
+export const WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX = 'window.bound_repo_snapshot';
+
+/** 新窗口启动查询调用方窗口已绑定仓库的初始快照响应（与后端 action_dispatch 契约 100% 对齐） */
+export interface WindowBoundRepoSnapshot {
+  windowLabel: string;
+  repoId: string;
+  snapshot: RepoSnapshot;
+}
+
+/** 构造查询调用方窗口绑定仓库初始快照的 action_dispatch actionId（无后缀或带当前窗口标签后缀） */
+export function buildWindowBoundRepoSnapshotActionId(
+  windowLabel?: string | null,
+): string {
+  if (windowLabel === undefined || windowLabel === null) {
+    return WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX;
+  }
+  const trimmed = windowLabel.trim();
+  if (trimmed.length === 0) {
+    return WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX;
+  }
+  if (hasOperationIdControlChar(trimmed)) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: 'windowLabel 不得包含控制字符。',
+      retryable: false,
+      details: { reason: 'invalid_window_label' },
+    };
+    throw err;
+  }
+  return `${WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX}:${trimmed}`;
+}
+
+/** 运行时校验对象是否符合 RepoSnapshot 基础字段结构 */
+function isRepoSnapshotLike(raw: unknown): raw is RepoSnapshot {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return false;
+  }
+  const repoId: unknown = Reflect.get(raw, 'repoId');
+  const worktreePath: unknown = Reflect.get(raw, 'worktreePath');
+  const gitDirPath: unknown = Reflect.get(raw, 'gitDirPath');
+  const stateVersion: unknown = Reflect.get(raw, 'stateVersion');
+  const indexVersion: unknown = Reflect.get(raw, 'indexVersion');
+  const headKind: unknown = Reflect.get(raw, 'headKind');
+  const operationKind: unknown = Reflect.get(raw, 'operationKind');
+  const conflictedPaths: unknown = Reflect.get(raw, 'conflictedPaths');
+  const files: unknown = Reflect.get(raw, 'files');
+  const allowedActions: unknown = Reflect.get(raw, 'allowedActions');
+  return (
+    typeof repoId === 'string' &&
+    repoId.trim().length > 0 &&
+    typeof worktreePath === 'string' &&
+    typeof gitDirPath === 'string' &&
+    typeof stateVersion === 'number' &&
+    Number.isSafeInteger(stateVersion) &&
+    typeof indexVersion === 'number' &&
+    Number.isSafeInteger(indexVersion) &&
+    typeof headKind === 'string' &&
+    typeof operationKind === 'string' &&
+    Array.isArray(conflictedPaths) &&
+    Array.isArray(files) &&
+    allowedActions !== null &&
+    typeof allowedActions === 'object' &&
+    !Array.isArray(allowedActions)
+  );
+}
+
+/**
+ * 解析并强校验后端返回的窗口绑定仓库初始快照响应：
+ * - `null` 或 `undefined` 表示当前窗口尚未绑定仓库（安全回退空仓态）；
+ * - 非空对象必须严格包含 `windowLabel`、`repoId` 与 `snapshot`，且 `snapshot.repoId === repoId`。
+ */
+export function parseWindowBoundRepoSnapshotResponse(
+  raw: unknown,
+): WindowBoundRepoSnapshot | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: '窗口绑定仓库初始快照响应结构非法。',
+      retryable: false,
+      details: { reason: 'invalid_bound_repo_snapshot_payload' },
+    };
+    throw err;
+  }
+  const rawWindowLabel: unknown = Reflect.get(raw, 'windowLabel');
+  const rawRepoId: unknown = Reflect.get(raw, 'repoId');
+  const rawSnapshot: unknown = Reflect.get(raw, 'snapshot');
+  if (
+    typeof rawWindowLabel !== 'string' ||
+    rawWindowLabel.trim().length === 0 ||
+    typeof rawRepoId !== 'string' ||
+    rawRepoId.trim().length === 0 ||
+    !isRepoSnapshotLike(rawSnapshot) ||
+    rawSnapshot.repoId !== rawRepoId
+  ) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: '窗口绑定仓库初始快照缺少有效 windowLabel/repoId 或快照归属不一致。',
+      retryable: false,
+      details: { reason: 'invalid_bound_repo_snapshot_fields' },
+    };
+    throw err;
+  }
+  return {
+    windowLabel: rawWindowLabel.trim(),
+    repoId: rawRepoId,
+    snapshot: rawSnapshot,
+  };
+}
+
+/**
+ * 按调用方窗口标签向后端查询当前窗口已绑定的仓库初始快照（11A P1-04）：
+ * - 复用冻结 `action_dispatch` 命令（不改动 35 命令表）；
+ * - 若当前窗口未绑定任何仓库，返回 `null`。
+ */
+export async function getWindowBoundRepoSnapshot(
+  windowLabel?: string | null,
+): Promise<WindowBoundRepoSnapshot | null> {
+  const actionId = buildWindowBoundRepoSnapshotActionId(windowLabel);
+  const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId,
+    repoId: null,
+  });
+  return parseWindowBoundRepoSnapshotResponse(raw);
+}
+
 // 统一重导出 M1.1 冻结契约、常量、运行时守卫与调用辅助
 export * from './ipc_m11';

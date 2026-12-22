@@ -15,8 +15,11 @@
     type DiffBasis,
     type FileStatusEntry,
     type NativeWindowBridge,
+    type NativeWindowCloseEvent,
     type PlatformTarget,
+    type RepoSnapshot,
   } from '$lib/ipc';
+  import type { RepoStore } from '$stores/repo.svelte';
   import {
     evaluateAiConfigurationReadiness,
     invokeClearAiRuntimeConfig,
@@ -1556,6 +1559,246 @@
     }
     return { selectedPath, diffBasis: currentBasis };
   }
+
+  /**
+   * 窗口冷启动引导：按当前窗口标签向后端拉取绑定仓库初始快照（11A P1-04）。
+   * - 若后端已为当前窗口绑定仓库，立即同步关联 Store 与单仓布局；
+   * - 若当前窗口尚未绑定仓库，保持空仓态并回退加载全局默认布局。
+   */
+  export async function bootstrapWindowRepositoryOnStartup(params: {
+    windowLabel: string;
+    isMounted: () => boolean;
+    repo: Pick<
+      RepoStore,
+      'activeRepoId' | 'selectionGeneration' | 'bootstrapApp' | 'loadBoundRepoForWindow'
+    >;
+    onBoundSnapshotLoaded: (snapshot: RepoSnapshot) => void;
+    onFallbackNoRepoLayout: (selectionGeneration: number) => void | Promise<void>;
+  }): Promise<RepoSnapshot | null> {
+    await params.repo.bootstrapApp().catch(() => null);
+    if (!params.isMounted() || params.repo.activeRepoId !== null) {
+      return null;
+    }
+
+    const boundSnapshot = await params.repo.loadBoundRepoForWindow(params.windowLabel);
+    if (!params.isMounted()) {
+      return null;
+    }
+
+    if (boundSnapshot !== null) {
+      params.onBoundSnapshotLoaded(boundSnapshot);
+      return boundSnapshot;
+    }
+
+    if (params.repo.activeRepoId === null) {
+      await params.onFallbackNoRepoLayout(params.repo.selectionGeneration);
+    }
+    return null;
+  }
+
+  /** 原生窗口关闭生命周期结果类型（11A P1-06） */
+  export type NativeWindowCloseOutcomeKind =
+    | 'destroyed'
+    | 'closed_fallback'
+    | 'passthrough'
+    | 'ignored_in_flight'
+    | 'failed';
+
+  /** 原生窗口关闭生命周期结构化执行结果 */
+  export interface NativeWindowCloseOutcome {
+    outcome: NativeWindowCloseOutcomeKind;
+    layoutFlushed: boolean;
+    error: CommandError | null;
+  }
+
+  /** 原生窗口关闭防重入与失败恢复控制器选项（11A P1-06） */
+  export interface NativeWindowCloseControllerOptions {
+    bridge: Pick<NativeWindowBridge, 'destroy' | 'close'>;
+    prepareAndFlushLayout: () => Promise<void>;
+    onBeforeClose?: () => void;
+    onCloseFailed?: (error: CommandError) => void;
+    /** 销毁失败时是否尝试调用 close() 回退（默认 true） */
+    allowCloseFallback?: boolean;
+  }
+
+  /** 原生窗口关闭控制器接口（供 App.svelte 生产运行与回归单测共用） */
+  export interface NativeWindowCloseController {
+    readonly isClosing: boolean;
+    handleCloseRequested(event: NativeWindowCloseEvent): Promise<NativeWindowCloseOutcome>;
+    requestProgrammaticClose(forceDestroy: boolean): Promise<NativeWindowCloseOutcome>;
+    reset(): void;
+  }
+
+  /**
+   * 创建原生窗口关闭生命周期控制器（11A P1-06）：
+   * - `onCloseRequested` 仅执行布局落盘与必要准备，绝不提前释放或清空 `repoStore` 及仓库广播监听；
+   * - 后端仓库资源仅在真正 `WindowEvent::Destroyed` 阶段回收；
+   * - 若 `destroy()` / `close()` 失败或关闭被平台中止，安全重置关闭中标志并防止 `close()` 回退造成重入死循环，保证存活窗口保持可用。
+   */
+  export function createNativeWindowCloseController(
+    options: NativeWindowCloseControllerOptions,
+  ): NativeWindowCloseController {
+    const allowCloseFallback = options.allowCloseFallback ?? true;
+    let isClosing = false;
+    let pendingFallbackClosePassthrough = false;
+
+    async function flushLayoutSafely(): Promise<boolean> {
+      try {
+        options.onBeforeClose?.();
+        await options.prepareAndFlushLayout();
+        return true;
+      } catch {
+        // 布局落盘异常不阻断关闭尝试，也绝不破坏存活窗口仓库状态
+        return false;
+      }
+    }
+
+    async function executeFallbackClose(
+      layoutFlushed: boolean,
+      destroyError: CommandError,
+    ): Promise<NativeWindowCloseOutcome> {
+      if (!allowCloseFallback) {
+        isClosing = false;
+        pendingFallbackClosePassthrough = false;
+        options.onCloseFailed?.(destroyError);
+        return {
+          outcome: 'failed',
+          layoutFlushed,
+          error: destroyError,
+        };
+      }
+
+      pendingFallbackClosePassthrough = true;
+      try {
+        await options.bridge.close();
+        return {
+          outcome: 'closed_fallback',
+          layoutFlushed,
+          error: null,
+        };
+      } catch (closeErr) {
+        const normalizedCloseErr = normalizeCommandError(closeErr);
+        options.onCloseFailed?.(normalizedCloseErr);
+        return {
+          outcome: 'failed',
+          layoutFlushed,
+          error: normalizedCloseErr,
+        };
+      } finally {
+        pendingFallbackClosePassthrough = false;
+        isClosing = false;
+      }
+    }
+
+    async function handleCloseRequested(
+      event: NativeWindowCloseEvent,
+    ): Promise<NativeWindowCloseOutcome> {
+      // 回退调用 close() 再次触发 onCloseRequested 时放行原生关闭，杜绝重入死循环
+      if (pendingFallbackClosePassthrough) {
+        pendingFallbackClosePassthrough = false;
+        return {
+          outcome: 'passthrough',
+          layoutFlushed: false,
+          error: null,
+        };
+      }
+
+      if (isClosing) {
+        event.preventDefault();
+        return {
+          outcome: 'ignored_in_flight',
+          layoutFlushed: false,
+          error: null,
+        };
+      }
+
+      event.preventDefault();
+      isClosing = true;
+      const layoutFlushed = await flushLayoutSafely();
+
+      try {
+        await options.bridge.destroy();
+        isClosing = false;
+        return {
+          outcome: 'destroyed',
+          layoutFlushed,
+          error: null,
+        };
+      } catch (destroyErr) {
+        return await executeFallbackClose(
+          layoutFlushed,
+          normalizeCommandError(destroyErr),
+        );
+      }
+    }
+
+    async function requestProgrammaticClose(
+      forceDestroy: boolean,
+    ): Promise<NativeWindowCloseOutcome> {
+      if (isClosing) {
+        return {
+          outcome: 'ignored_in_flight',
+          layoutFlushed: false,
+          error: null,
+        };
+      }
+
+      isClosing = true;
+      const layoutFlushed = await flushLayoutSafely();
+
+      if (forceDestroy) {
+        try {
+          await options.bridge.destroy();
+          isClosing = false;
+          return {
+            outcome: 'destroyed',
+            layoutFlushed,
+            error: null,
+          };
+        } catch (destroyErr) {
+          return await executeFallbackClose(
+            layoutFlushed,
+            normalizeCommandError(destroyErr),
+          );
+        }
+      }
+
+      pendingFallbackClosePassthrough = true;
+      try {
+        await options.bridge.close();
+        return {
+          outcome: 'closed_fallback',
+          layoutFlushed,
+          error: null,
+        };
+      } catch (closeErr) {
+        const normalizedCloseErr = normalizeCommandError(closeErr);
+        options.onCloseFailed?.(normalizedCloseErr);
+        return {
+          outcome: 'failed',
+          layoutFlushed,
+          error: normalizedCloseErr,
+        };
+      } finally {
+        pendingFallbackClosePassthrough = false;
+        isClosing = false;
+      }
+    }
+
+    function reset(): void {
+      isClosing = false;
+      pendingFallbackClosePassthrough = false;
+    }
+
+    return {
+      get isClosing() {
+        return isClosing;
+      },
+      handleCloseRequested,
+      requestProgrammaticClose,
+      reset,
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -1573,11 +1816,11 @@
     invokeCommand,
     invokeRepoOperationExit,
     listenIpcEvent,
+    windowFocusOrOpenRepo,
     type CommitRequest,
     type LayoutSnapshot,
     type NativeMonitorInfo,
     type RepoOperationExitActionKind,
-    type RepoSnapshot,
     type UnlistenFn,
   } from '$lib/ipc';
   import {
@@ -1609,6 +1852,7 @@
   import Sidebar from './components/sidebar/Sidebar.svelte';
   import Toolbar, {
     invokeRefreshRepoSnapshot,
+    sanitizeToolbarError,
     type ToolbarActivitySummary,
   } from './components/toolbar/Toolbar.svelte';
   import Activity, {
@@ -1687,6 +1931,11 @@
   let systemPrefersDark = $state<boolean>(false);
   let activeView = $state<'working_copy'>('working_copy');
   let activeShellNotice = $state<string | null>(null);
+  let openQuicklyOpen = $state<boolean>(false);
+  let openQuicklyQuery = $state<string>('');
+  let openQuicklySubmitting = $state<boolean>(false);
+  let openQuicklyError = $state<string | null>(null);
+  let openQuicklyInputEl = $state<HTMLInputElement | null>(null);
   let activityOpen = $state<boolean>(false);
   let settingsOpen = $state<boolean>(false);
   let settingsTab = $state<'ai' | 'general'>('ai');
@@ -1699,11 +1948,12 @@
   let workspaceColumnsEl = $state<HTMLDivElement | null>(null);
   let activeVerticalSplitter = $state<VerticalSplitterKind | null>(null);
   let writeOperationSeq = 0;
+  let openQuicklyRequestSeq = 0;
+  let openQuicklyPreviousFocusEl: { focus(): void } | null = null;
 
   // 原生桌面窗口几何同步内部状态（非 Tauri 环境自动保持静默降级）
   let isShellMounted = false;
   let isApplyingRestoredBounds = false;
-  let isClosingNativeWindow = false;
   let nativeBoundsCommitTimer: ReturnType<typeof setTimeout> | null = null;
 
   // AI 后端配置同步单调确认版本号、恢复阻断态与生成绑定协同状态（R2-NEW-P0-01 / 10E P0-04 / 10I P0-07）
@@ -2256,8 +2506,117 @@
     if (event.defaultPrevented) {
       return;
     }
+    if (openQuicklyOpen && event.key === 'Escape') {
+      event.preventDefault();
+      closeOpenQuicklyPanel(true);
+      return;
+    }
     const { scope, isTextInput } = syncFocusFromDom();
     void actionsStore.handleKeyDown(event, buildActionContext(scope, isTextInput));
+  }
+
+  /** 安全捕获当前拥有 focus() 方法的 DOM 元素，用于 Open Quickly 取消/关闭后恢复焦点 */
+  function captureFocusableElement(element: unknown): { focus(): void } | null {
+    if (element === null || typeof element !== 'object') {
+      return null;
+    }
+    const focusFn: unknown = Reflect.get(element, 'focus');
+    if (typeof focusFn !== 'function') {
+      return null;
+    }
+    return {
+      focus() {
+        Reflect.apply(focusFn, element, []);
+      },
+    };
+  }
+
+  /** 打开或聚焦轻量 Open Quickly 快速打开仓库面板（11A P1-24） */
+  function openOpenQuicklyPanel(): void {
+    if (!openQuicklyOpen && typeof document !== 'undefined') {
+      openQuicklyPreviousFocusEl = captureFocusableElement(document.activeElement);
+    }
+    openQuicklyError = null;
+    openQuicklyOpen = true;
+    if (openQuicklyInputEl !== null) {
+      openQuicklyInputEl.focus();
+      syncFocusFromDom();
+    }
+  }
+
+  /** 关闭 Open Quickly 面板并按需恢复先前焦点（11A P1-24） */
+  function closeOpenQuicklyPanel(restoreFocus = true): void {
+    openQuicklyOpen = false;
+    openQuicklyError = null;
+    const prevFocus = openQuicklyPreviousFocusEl;
+    openQuicklyPreviousFocusEl = null;
+    if (restoreFocus && prevFocus !== null) {
+      prevFocus.focus();
+      syncFocusFromDom();
+    }
+  }
+
+  /** 在 Open Quickly 面板内响应 Escape 关闭并恢复先前焦点 */
+  function handleOpenQuicklyKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeOpenQuicklyPanel(true);
+    }
+  }
+
+  /** 提交 Open Quickly 仓库路径：调用 windowFocusOrOpenRepo 聚焦已有窗口或开新窗（11A P1-24） */
+  async function handleOpenQuicklySubmit(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (openQuicklySubmitting) {
+      return;
+    }
+    const rawPath = openQuicklyQuery;
+    if (rawPath.trim().length === 0) {
+      openQuicklyError = '请输入本地 Git 仓库路径。';
+      return;
+    }
+
+    openQuicklySubmitting = true;
+    openQuicklyError = null;
+    openQuicklyRequestSeq += 1;
+    const requestId = `open-quickly-${Date.now()}-${openQuicklyRequestSeq}`;
+
+    try {
+      const response = await windowFocusOrOpenRepo({
+        path: rawPath,
+        preferredWindowLabel: null,
+        requestId,
+      });
+      if (!isShellMounted) {
+        return;
+      }
+
+      if (response.windowLabel === currentWindowLabel && response.snapshot !== null) {
+        handleIncomingSnapshot(response.snapshot);
+        openQuicklyQuery = '';
+        closeOpenQuicklyPanel(true);
+      } else if (response.outcome === 'OpenedNew') {
+        activeShellNotice = `已在窗口 ${response.windowLabel} 打开仓库：${response.canonicalWorktreePath}`;
+        openQuicklyQuery = '';
+        closeOpenQuicklyPanel(true);
+      } else if (response.outcome === 'FocusedExisting') {
+        activeShellNotice = `已聚焦已有仓库窗口 ${response.windowLabel}：${response.canonicalWorktreePath}`;
+        openQuicklyQuery = '';
+        closeOpenQuicklyPanel(true);
+      } else {
+        activeShellNotice = `仓库正在窗口 ${response.windowLabel} 打开中，请稍候。`;
+        closeOpenQuicklyPanel(true);
+      }
+    } catch (err) {
+      if (!isShellMounted) {
+        return;
+      }
+      const sanitized = sanitizeToolbarError(normalizeCommandError(err));
+      openQuicklyError = `[${sanitized.code}] ${sanitized.message}`;
+    } finally {
+      openQuicklySubmitting = false;
+    }
   }
 
   function setThemeMode(mode: ThemeMode): void {
@@ -2793,6 +3152,17 @@
     });
   });
 
+  // Open Quickly 面板打开且输入框挂载后立即聚焦并同步焦点上下文（11A P1-24）
+  $effect(() => {
+    const inputEl = openQuicklyInputEl;
+    if (openQuicklyOpen && inputEl !== null) {
+      untrack(() => {
+        inputEl.focus();
+        syncFocusFromDom();
+      });
+    }
+  });
+
   // 切仓或仓库选择代次变化时立即取消进行中的垂直分隔线拖动会话（P0-04）
   $effect(() => {
     void repoStore.activeRepoId;
@@ -2849,22 +3219,51 @@
       mediaQuery.addEventListener?.('change', handleColorSchemeChange);
     }
 
+    const activeBridge = resolveActiveWindowBridge();
+    const nativeCloseController =
+      activeBridge !== null
+        ? createNativeWindowCloseController({
+            bridge: activeBridge,
+            onBeforeClose: () => {
+              clearNativeBoundsCommitTimer();
+              verticalDragController.cancel('dispose');
+            },
+            prepareAndFlushLayout: async () => {
+              const liveGeom = await activeBridge.readGeometry().catch(() => null);
+              if (liveGeom !== null) {
+                const monitors = await activeBridge
+                  .listMonitors()
+                  .catch(() => [] as NativeMonitorInfo[]);
+                layoutStore.setWindowBounds(
+                  {
+                    displayId: liveGeom.displayId,
+                    x: liveGeom.x,
+                    y: liveGeom.y,
+                    width: liveGeom.width,
+                    height: liveGeom.height,
+                  },
+                  {
+                    displays: monitors.length > 0 ? monitors : undefined,
+                    commit: false,
+                  },
+                );
+              }
+              await layoutStore.flush();
+            },
+          })
+        : null;
+
     const flushAndCloseNativeWindow = async (forceDestroy: boolean): Promise<void> => {
-      const bridge = resolveActiveWindowBridge();
+      if (nativeCloseController !== null) {
+        await nativeCloseController.requestProgrammaticClose(forceDestroy);
+        return;
+      }
       clearNativeBoundsCommitTimer();
       verticalDragController.cancel('dispose');
       try {
         await layoutStore.flush();
       } catch {
         // 落盘异常时不阻断关闭流程
-      }
-      if (bridge === null) {
-        return;
-      }
-      if (forceDestroy) {
-        await bridge.destroy().catch(() => bridge.close().catch(() => {}));
-      } else {
-        await bridge.close().catch(() => {});
       }
     };
 
@@ -2891,6 +3290,14 @@
         getSettingsOpen: () => settingsOpen,
         setSettingsOpen: (open) => {
           settingsOpen = open;
+        },
+        getOpenQuicklyOpen: () => openQuicklyOpen,
+        setOpenQuicklyOpen: (open) => {
+          if (open) {
+            openOpenQuicklyPanel();
+          } else {
+            closeOpenQuicklyPanel(true);
+          }
         },
         getShellNotice: () => activeShellNotice,
         setShellNotice: (notice) => {
@@ -3004,8 +3411,7 @@
       nativeWindowUnlistens.push(unlisten);
     };
 
-    // P0-02 / P1-08：在 Tauri 原生桌面运行时接入窗口几何读取、resize/move/scale 监听与关闭前 flush 冲刷
-    const activeBridge = resolveActiveWindowBridge();
+    // P0-02 / P1-08 / 11A P1-06：在 Tauri 原生桌面运行时接入窗口几何读取、resize/move/scale 监听与防提前释放的关闭落盘流程
     if (activeBridge !== null) {
       void activeBridge
         .readGeometry()
@@ -3120,43 +3526,10 @@
 
       void activeBridge
         .onCloseRequested(async (event) => {
-          if (isClosingNativeWindow) {
+          if (nativeCloseController === null) {
             return;
           }
-          event.preventDefault();
-          isClosingNativeWindow = true;
-          clearNativeBoundsCommitTimer();
-          verticalDragController.cancel('dispose');
-          try {
-            const liveGeom = await activeBridge.readGeometry().catch(() => null);
-            if (liveGeom !== null) {
-              const monitors = await activeBridge
-                .listMonitors()
-                .catch(() => [] as NativeMonitorInfo[]);
-              layoutStore.setWindowBounds(
-                {
-                  displayId: liveGeom.displayId,
-                  x: liveGeom.x,
-                  y: liveGeom.y,
-                  width: liveGeom.width,
-                  height: liveGeom.height,
-                },
-                {
-                  displays: monitors.length > 0 ? monitors : undefined,
-                  commit: false,
-                },
-              );
-            }
-            await layoutStore.flush();
-          } catch {
-            // 落盘异常时不阻断关闭窗口
-          }
-          try {
-            await activeBridge.destroy();
-          } catch {
-            isClosingNativeWindow = false;
-            await activeBridge.close().catch(() => {});
-          }
+          await nativeCloseController.handleCloseRequested(event);
         })
         .then(registerNativeUnlisten)
         .catch(() => {});
@@ -3190,16 +3563,22 @@
         // 非 Tauri 预览或监听异常时安全兜底
       });
 
-    void repoStore.bootstrapApp().finally(() => {
-      if (mounted && repoStore.activeRepoId === null) {
-        void loadAndRestoreRepoLayout(null, repoStore.selectionGeneration);
-      }
+    void bootstrapWindowRepositoryOnStartup({
+      windowLabel: currentWindowLabel,
+      isMounted: () => mounted,
+      repo: repoStore,
+      onBoundSnapshotLoaded: (boundSnap) => {
+        syncStoresAfterSnapshotApplied(boundSnap, true);
+      },
+      onFallbackNoRepoLayout: (selectionEpoch) =>
+        loadAndRestoreRepoLayout(null, selectionEpoch),
     });
     void aiConfigController.bootstrap({ isMounted: () => mounted });
 
     return () => {
       mounted = false;
       isShellMounted = false;
+      nativeCloseController?.reset();
       clearNativeBoundsCommitTimer();
       verticalDragController.dispose();
       if (typeof window !== 'undefined') {
@@ -3273,6 +3652,7 @@
       {activityOpen}
       activitySummary={toolbarActivitySummary}
       nativeMenuActionIds={PRODUCTION_NATIVE_MENU_ACTION_IDS}
+      onOpenQuickly={openOpenQuicklyPanel}
       onRefreshRepo={handleRefreshRepo}
       onSnapshotUpdated={handleIncomingSnapshot}
       onToggleActivity={(nextOpen) => {
@@ -3280,6 +3660,65 @@
       }}
     />
   </div>
+
+  {#if openQuicklyOpen}
+    <section
+      class="open-quickly-panel"
+      data-testid="open-quickly-panel"
+      data-focus-scope="global"
+      aria-label="快速打开仓库"
+    >
+      <form
+        class="open-quickly-form"
+        data-testid="open-quickly-form"
+        onsubmit={handleOpenQuicklySubmit}
+      >
+        <span class="open-quickly-title">Open Quickly</span>
+        <input
+          type="text"
+          class="open-quickly-input"
+          data-testid="open-quickly-input"
+          aria-label="输入本地仓库路径以聚焦或新窗打开"
+          placeholder="输入本地 Git 仓库路径，按 Enter 聚焦或新窗打开，按 Esc 取消"
+          value={openQuicklyQuery}
+          disabled={openQuicklySubmitting}
+          {@attach (node) => { openQuicklyInputEl = node; return () => { openQuicklyInputEl = null; }; }}
+          onkeydown={handleOpenQuicklyKeyDown}
+          oninput={(event) => {
+            openQuicklyQuery = event.currentTarget.value;
+            if (openQuicklyError !== null) {
+              openQuicklyError = null;
+            }
+          }}
+        />
+        <button
+          type="submit"
+          class="open-quickly-btn open-quickly-btn-primary"
+          data-testid="open-quickly-submit"
+          disabled={openQuicklySubmitting || openQuicklyQuery.trim().length === 0}
+        >
+          {openQuicklySubmitting ? '打开中…' : '打开'}
+        </button>
+        <button
+          type="button"
+          class="open-quickly-btn"
+          data-testid="open-quickly-cancel"
+          onclick={() => closeOpenQuicklyPanel(true)}
+        >
+          取消
+        </button>
+      </form>
+      {#if openQuicklyError}
+        <div
+          class="open-quickly-error"
+          role="alert"
+          data-testid="open-quickly-error"
+        >
+          {openQuicklyError}
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   {#if activeShellNotice}
     <div class="shell-notice-bar" role="status">
@@ -3705,6 +4144,81 @@
 
   .turret-toolbar-slot {
     flex-shrink: 0;
+  }
+
+  .open-quickly-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    background: var(--bg-surface);
+    border-bottom: var(--space-hairline) solid var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .open-quickly-form {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .open-quickly-title {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .open-quickly-input {
+    flex: 1;
+    min-width: 0;
+    padding: var(--space-1) var(--space-2);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .open-quickly-input:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    box-shadow: var(--focus-ring);
+  }
+
+  .open-quickly-btn {
+    padding: var(--space-1) var(--space-2);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .open-quickly-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .open-quickly-btn-primary {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: var(--accent-contrast);
+  }
+
+  .open-quickly-error {
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--status-error-bg);
+    color: var(--status-error-text);
+    font-size: var(--font-size-xs);
   }
 
   .shell-notice-bar {

@@ -2,6 +2,7 @@
   // 顶部工具栏纯控制器、同源动作分发路由（工具栏按钮 / 快捷键 / 原生菜单统一入口）与防双触发模块
   import {
     ACTION_CATALOG,
+    PRODUCTION_EXTRA_DELIVERED_ACTION_IDS,
     TAURI_ACTION_EVENT_NAME,
     evaluateTextInputFocusGuard,
     getActionById,
@@ -43,6 +44,7 @@
 
   /** 工具栏动作 ID 常量（严格对齐 src/lib/actions.ts 的 ACTION_CATALOG） */
   export const TOOLBAR_ACTION_IDS = {
+    OPEN_QUICKLY: 'repo.open_quickly',
     OPEN_REPO: 'file.open_repo',
     REFRESH: 'repo.refresh',
     FETCH: 'remote.fetch',
@@ -219,6 +221,8 @@
     subscribeEvent?: typeof listenCurrentWindowIpcEvent;
     /** 允许执行的交付波次集合（默认包含 PRODUCTION_DELIVERED_WAVES 与 10E.3） */
     deliveredWaves?: DeliveredWavesOption;
+    /** 允许额外执行的单个动作 ID 白名单（未传时在默认/生产波次下自动包含 PRODUCTION_EXTRA_DELIVERED_ACTION_IDS） */
+    deliveredActionIds?: ReadonlySet<string> | readonly string[];
     /** 同源防双触发时间窗（毫秒，默认 80ms；传入 0 仅保留 in-flight 与 invocationId 幂等） */
     dedupWindowMs?: number;
     /** 可注入时钟函数，供单元测试确定性验证防双触发窗口 */
@@ -227,6 +231,8 @@
     platform?: KeyboardPlatform;
     /** 是否在构造时立即向 actionsStore 注册处理器（默认 true；组件内部可延迟至挂载 $effect 绑定以避免 SSR 污染全局单例） */
     bindStoreImmediately?: boolean;
+    /** 打开快速切换仓库入口处理器（绑定至 repo.open_quickly，11A P1-24） */
+    onOpenQuickly?: LocalActionHandler;
     /** 打开本地仓库处理器（绑定至 file.open_repo） */
     onOpenRepo?: LocalActionHandler;
     /** 手动刷新仓库处理器（绑定至 repo.refresh） */
@@ -467,6 +473,24 @@
     return new Set<string>(option);
   }
 
+  /** 解析与波次选项配套的精准已交付动作 ID 白名单（仅在默认或生产波次下自动放行 repo.open_quickly，绝不污染 10P 基线或误开 11B.1 其他动作） */
+  function resolveExtraDeliveredActionIds(
+    option: DeliveredWavesOption | undefined,
+    explicitIds?: ReadonlySet<string> | readonly string[],
+  ): ReadonlySet<string> | null {
+    if (explicitIds !== undefined) {
+      return explicitIds instanceof Set ? explicitIds : new Set<string>(explicitIds);
+    }
+    if (
+      option === undefined ||
+      option === PRODUCTION_DELIVERED_WAVES ||
+      option === TOOLBAR_DELIVERED_WAVES
+    ) {
+      return PRODUCTION_EXTRA_DELIVERED_ACTION_IDS;
+    }
+    return null;
+  }
+
   function matchesActionFocusScope(
     action: ActionDefinition,
     ctx: ActionRuntimeContext,
@@ -493,6 +517,7 @@
     ctx: ActionRuntimeContext,
     options?: {
       deliveredWaves?: DeliveredWavesOption;
+      deliveredActionIds?: ReadonlySet<string> | readonly string[];
       inFlightActionIds?: ReadonlySet<string>;
       hasHandler?: boolean;
       enforceFocusScope?: boolean;
@@ -506,8 +531,14 @@
     }
 
     const allowedWaves = resolveWaveSet(options?.deliveredWaves);
+    const extraActionIds = resolveExtraDeliveredActionIds(
+      options?.deliveredWaves,
+      options?.deliveredActionIds,
+    );
     const implemented =
-      allowedWaves === null || allowedWaves.has(action.implementedInWave);
+      allowedWaves === null ||
+      allowedWaves.has(action.implementedInWave) ||
+      (extraActionIds !== null && extraActionIds.has(action.id));
 
     const effectiveSource: ToolbarActionSource =
       options?.source ?? (options?.isShortcut ? 'keyboard' : 'toolbar_button');
@@ -765,6 +796,7 @@
   ): ToolbarController {
     let linkedActions: ActionsStore = options.actions ?? actionsStore;
     const deliveredWaves = options.deliveredWaves;
+    const deliveredActionIds = options.deliveredActionIds;
     const dedupWindowMs = Math.max(0, options.dedupWindowMs ?? DEFAULT_DEDUP_WINDOW_MS);
     const now = options.now ?? (() => Date.now());
     const defaultPlatform = options.platform;
@@ -989,6 +1021,9 @@
       };
     }
 
+    if (options.onOpenQuickly) {
+      registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY, options.onOpenQuickly);
+    }
     if (options.onOpenRepo) {
       registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_REPO, options.onOpenRepo);
     }
@@ -1012,6 +1047,7 @@
       const ctx = getContext(evalOpts?.contextOverride);
       return evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves,
+        deliveredActionIds,
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(actionId),
         enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
@@ -1166,6 +1202,7 @@
       const ctx = getContext(meta?.contextOverride);
       const enablement = evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves,
+        deliveredActionIds,
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(actionId),
         enforceFocusScope: true,
@@ -1356,6 +1393,7 @@
 
       const enablement = evaluateToolbarActionEnablement(action.id, ctx, {
         deliveredWaves,
+        deliveredActionIds,
         inFlightActionIds: inFlightActions,
         hasHandler: hasHandler(action.id),
         enforceFocusScope: true,
@@ -1527,6 +1565,7 @@
      */
     async function bindNativeMenuEvents(
       actionIds: readonly string[] = [
+        TOOLBAR_ACTION_IDS.OPEN_QUICKLY,
         TOOLBAR_ACTION_IDS.OPEN_REPO,
         TOOLBAR_ACTION_IDS.REFRESH,
       ],
@@ -1712,6 +1751,8 @@
     bindNativeMenu?: boolean;
     /** 绑定原生菜单监听的动作 ID 列表（缺省为 open_repo + refresh） */
     nativeMenuActionIds?: readonly string[];
+    /** 自定义快速打开仓库入口处理器（绑定至 repo.open_quickly，11A P1-24） */
+    onOpenQuickly?: () => void | Promise<void>;
     /** 自定义打开本地仓库处理器 */
     onOpenRepo?: (path?: string) => void | RepoSnapshot | Promise<void | RepoSnapshot>;
     /** 自定义手动刷新处理器 */
@@ -1743,6 +1784,7 @@
     defaultRepoPath = '',
     bindNativeMenu = true,
     nativeMenuActionIds = undefined,
+    onOpenQuickly,
     onOpenRepo,
     onRefreshRepo,
     onSnapshotUpdated,
@@ -1910,18 +1952,25 @@
 
   const activeController = $derived<ToolbarController>(controller ?? fallbackController);
 
-  // 订阅控制器状态并在挂载期间绑定 actionsStore 与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
+  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly 与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
   $effect(() => {
     const target = activeController;
     const targetActions = actions;
     const isOwnedFallback = controller === undefined;
     const menuActionIds = nativeMenuActionIds;
+    const openQuicklyHandler = onOpenQuickly;
 
     const unsubscribe = target.subscribe(() => {
       untrack(() => {
         stateTick += 1;
       });
     });
+    const unregOpenQuickly =
+      isOwnedFallback && openQuicklyHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY, async () => {
+            await openQuicklyHandler();
+          })
+        : null;
     const unbindStore = isOwnedFallback
       ? target.bindActionsStore(targetActions)
       : null;
@@ -1949,6 +1998,7 @@
       unbindMenu?.();
       unbindMenu = null;
       unbindStore?.();
+      unregOpenQuickly?.();
     };
   });
 
