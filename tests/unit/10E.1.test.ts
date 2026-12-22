@@ -146,6 +146,7 @@ interface DiffViewerState {
   highlightedLines: ReadonlyMap<string, readonly HighlightedToken[]>;
   highlightLanguage: string;
   highlightPending: boolean;
+  releasedPreviewHandles: string[];
 }
 
 interface DiffViewerSplitSlotContext {
@@ -178,6 +179,8 @@ interface DiffViewerController {
     expectedOverride?: Partial<ExpectedDiffResponseContext>,
   ): DiffResponseValidationResult;
   waitForHighlight(): Promise<void>;
+  markPreviewHandlesHandedOff(diff: DiffResponse): void;
+  releasePreviewHandle(previewHandle: string, ctx?: { repoId?: string }): Promise<void>;
   dispose(): void;
 }
 

@@ -170,8 +170,11 @@ function createTestActionsStoreWithWaves(extraWaves: readonly string[]): Actions
       };
     },
     hasHandler: base.hasHandler,
+    getHandler: base.getHandler,
+    getRegisteredActionIds: base.getRegisteredActionIds,
     canExecute: canExecuteWithWaves,
     isChecked: base.isChecked,
+    setChecked: base.setChecked,
     async dispatchAction(
       actionId: string,
       ctx: ActionRuntimeContext = fallbackContext(),

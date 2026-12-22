@@ -164,9 +164,14 @@ describe('10P UI Shell Smoke & Desktop Interaction Policy', () => {
     }
     expect(appSvelte).not.toContain("dispatchAction(\n            'file.close_window'");
     expect(appSvelte).not.toContain("dispatchAction('file.close_window'");
-    expect(appSvelte).toContain("registerHandler('view.working_copy'");
-    expect(appSvelte).toContain("registerHandler('app.about'");
-    expect(appSvelte).toContain("registerHandler('help.documentation'");
+    const actionsStoreTs = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/stores/actions.svelte.ts'),
+      'utf8',
+    );
+    expect(appSvelte).toContain('registerProductionShellActions(');
+    expect(actionsStoreTs).toContain("bind('view.working_copy'");
+    expect(actionsStoreTs).toContain("bind('app.about'");
+    expect(actionsStoreTs).toContain("bind('help.documentation'");
   });
 
   it('enforces desktop contextmenu policy via main.ts shouldAllowContextMenu', () => {

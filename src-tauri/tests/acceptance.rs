@@ -1,6 +1,11 @@
-//! 10P 跨平台边界、前后端共享契约金样与双向 IPC 冒烟验收测试
+//! 10P 跨平台边界、前后端共享契约金样、双向 IPC 冒烟与 M1.0 正式验收单一权威入口
 
-use std::collections::BTreeSet;
+#[path = "cases/a.rs"]
+mod a;
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{json, Value};
 use turret_lib::ipc::{
@@ -15,8 +20,8 @@ use turret_lib::platform::{
     apply_platform_process_flags, build_git_command_spec, build_std_command,
     configure_command_with_adapter, current_platform, default_git_program, format_display_path,
     normalize_git_path, normalize_os_path, normalize_text, restore_text, AuthMode,
-    CancellationPolicy, GitRawPath, LineEnding, PathResolutionMode, PlatformTarget,
-    RecordingCommandAdapter, CREATE_NO_WINDOW,
+    CancellationPolicy, ExclusiveTempDir, GitRawPath, LineEnding, PathResolutionMode,
+    PlatformTarget, RecordingCommandAdapter, CREATE_NO_WINDOW,
 };
 use turret_lib::thresholds::{
     count_line_chars, current_diff_thresholds, evaluate_chunk_limits, evaluate_diff_limits,
@@ -30,6 +35,8 @@ const IPC_GOLDEN_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/ip
 const THRESHOLDS_FIXTURE: &str = include_str!("../../tests/fixtures/contracts/thresholds.json");
 const ACTIONS_EXPECTED_FIXTURE: &str =
     include_str!("../../tests/fixtures/contracts/actions-expected.json");
+const CASES_A_SOURCE: &str = include_str!("cases/a.rs");
+const CASES_A_STUB_SOURCE: &str = include_str!("cases_a.rs");
 
 fn load_fixture(raw: &str) -> Value {
     serde_json::from_str(raw).expect("shared contract fixture must be valid JSON")
@@ -37,6 +44,163 @@ fn load_fixture(raw: &str) -> Value {
 
 fn has_env(envs: &[(String, String)], key: &str, value: &str) -> bool {
     envs.iter().any(|(k, v)| k == key && v == value)
+}
+
+/// 递归采集真实仓库工作区与 `.git/**` 完整文件清单及原始字节（P1-09 零污染字节级比对）
+fn capture_repo_files_and_git_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
+            .expect("read repo directory")
+            .map(|res| res.expect("read repo dir entry"))
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let file_type = entry.file_type().expect("read entry file_type");
+            if file_type.is_dir() {
+                walk(base, &path, out);
+            } else if file_type.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("strip repo root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&path).expect("read repo file bytes");
+                out.insert(rel, bytes);
+            }
+        }
+    }
+
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+/// 从 Rust 源码提取所有 `#[test]` 标注的函数名（用于验收入口清单完整性与防零匹配/漏测/重复自检）
+fn collect_rust_test_fn_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pending_test = false;
+
+    for raw_line in source.lines() {
+        let code_line = raw_line.split("//").next().unwrap_or("").trim();
+        if code_line.is_empty() {
+            continue;
+        }
+        if code_line == "#[test]" || code_line.starts_with("#[test]") {
+            pending_test = true;
+            continue;
+        }
+        if pending_test {
+            if code_line.starts_with("#[") {
+                continue;
+            }
+            if let Some(rest) = code_line
+                .strip_prefix("fn ")
+                .or_else(|| code_line.strip_prefix("pub fn "))
+                .or_else(|| code_line.strip_prefix("async fn "))
+            {
+                let fn_name = rest
+                    .split(|ch: char| ch == '(' || ch == '<' || ch.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !fn_name.is_empty() {
+                    names.push(fn_name.to_string());
+                }
+                pending_test = false;
+            }
+        }
+    }
+
+    names
+}
+
+#[test]
+fn contract_acceptance_manifest_integrity() {
+    // P0-08：校验 acceptance.rs 注册的 cases/a.rs 完整覆盖 a01–a16、3 项故障注入与 Q0/Q10，杜绝零匹配、漏测或重复 ID
+    let test_fns = collect_rust_test_fn_names(CASES_A_SOURCE);
+    assert!(
+        !test_fns.is_empty(),
+        "cases/a.rs must define executable #[test] functions"
+    );
+
+    let mut unique_names = BTreeSet::new();
+    for name in &test_fns {
+        assert!(
+            unique_names.insert(name.clone()),
+            "duplicate #[test] function name detected in cases/a.rs: {name}"
+        );
+    }
+
+    let required_a_ids: Vec<String> = (1..=16).map(|n| format!("a{n:02}")).collect();
+    for id in &required_a_ids {
+        let prefix = format!("{id}_");
+        let matched: Vec<&String> = test_fns
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "expected exactly 1 acceptance test for {id}, found {matched:?}"
+        );
+    }
+
+    let discovered_a_ids: BTreeSet<String> = test_fns
+        .iter()
+        .filter_map(|name| {
+            let bytes = name.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0] == b'a'
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()
+                && bytes[3] == b'_'
+            {
+                Some(name[..3].to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected_a_id_set: BTreeSet<String> = required_a_ids.into_iter().collect();
+    assert_eq!(
+        discovered_a_ids, expected_a_id_set,
+        "aXX test IDs in cases/a.rs must exactly match a01..=a16 without gaps or extra IDs"
+    );
+
+    let required_extra_prefixes = [
+        "fault_injection_wrong_image_basis",
+        "fault_injection_layout_cross_repo_leak",
+        "fault_injection_menu_action_envelope",
+        "q0_q10_pure_tool_audit",
+    ];
+    for prefix in required_extra_prefixes {
+        let matched: Vec<&String> = test_fns
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "expected exactly 1 fault-injection/audit test for prefix '{prefix}', found {matched:?}"
+        );
+    }
+
+    assert_eq!(
+        test_fns.len(),
+        16 + required_extra_prefixes.len(),
+        "cases/a.rs test manifest must contain exactly 20 tests (a01-a16 + 3 fault injections + Q0/Q10), found: {test_fns:?}"
+    );
+
+    // 校验 src-tauri/tests/cases_a.rs 为纯说明性存根，不重复注册 mod 或 #[test]，保持 acceptance.rs 为单一权威入口
+    for (idx, raw_line) in CASES_A_STUB_SOURCE.lines().enumerate() {
+        let code_line = raw_line.split("//").next().unwrap_or("").trim();
+        assert!(
+            code_line.is_empty(),
+            "src-tauri/tests/cases_a.rs must remain a comment-only stub to avoid duplicate compilation, found code at line {}: {code_line}",
+            idx + 1
+        );
+    }
 }
 
 #[test]
@@ -751,17 +915,182 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         .expect_err("repo.refresh on unregistered repoId must return InvalidInput");
         assert_eq!(missing_repo_refresh_err.code, AppErrorCode::InvalidInput);
 
-        let unimplemented_cases: Vec<(&str, Value)> = vec![
-            ("layout_save", json!({ "layout": golden["defaultLayout"] })),
-            (
-                "layout_load",
-                json!({ "repoId": null, "windowKind": "main" }),
-            ),
-            (
-                "action_dispatch",
-                json!({ "actionId": "view.history", "repoId": null }),
-            ),
-        ];
+        // 10F.1 / P1-09 已接通真实 layout_save / layout_load 持久化：
+        // 打开真实 Git 仓库并对其工作区与 `.git/**`（config/HEAD/refs/index）执行字节级前后全量比对
+        let layout_tmp = ExclusiveTempDir::new("turret-acceptance-layout-smoke")
+            .expect("create isolated temp dir for layout smoke");
+        let layout_data_dir = layout_tmp.path().join("app-data");
+        let active_repo = support::fixtures::FixtureRepo::normal_repo(2026_0010);
+        active_repo
+            .verify_isolated_local_config()
+            .expect("smoke fixture repo must isolate local git config");
+        let before_repo_snapshot = capture_repo_files_and_git_snapshot(active_repo.path());
+        assert!(
+            before_repo_snapshot.contains_key("README.md")
+                && before_repo_snapshot.contains_key(".git/config")
+                && before_repo_snapshot.contains_key(".git/HEAD")
+                && before_repo_snapshot.contains_key(".git/index")
+                && before_repo_snapshot
+                    .keys()
+                    .any(|key| key.starts_with(".git/refs/")),
+            "active smoke repo must be a real non-empty Git repository with config/HEAD/refs/index"
+        );
+
+        let opened_repo_val = dispatch_ipc_smoke(
+            "repo_open",
+            json!({ "path": active_repo.path().to_string_lossy() }),
+            None,
+        )
+        .await
+        .expect("repo_open on real smoke fixture repo must succeed");
+        let active_repo_id = opened_repo_val["repoId"]
+            .as_str()
+            .expect("opened smoke repoId")
+            .to_string();
+
+        let mut layout_a = golden["defaultLayout"].clone();
+        layout_a["repoId"] = json!(active_repo_id.clone());
+        layout_a["sidebarWidth"] = json!(220);
+        layout_a["rightPanelWidth"] = json!(440);
+        layout_a["sidebarRatio"] = json!(0.20);
+        layout_a["middleRatio"] = json!(0.45);
+        layout_a["rightRatio"] = json!(0.35);
+        layout_a["workingCopyComposerRatio"] = json!(0.32);
+
+        let mut layout_b = golden["defaultLayout"].clone();
+        layout_b["repoId"] = json!("repo-beta");
+        layout_b["sidebarWidth"] = json!(260);
+        layout_b["rightPanelWidth"] = json!(500);
+        layout_b["sidebarRatio"] = json!(0.22);
+        layout_b["middleRatio"] = json!(0.38);
+        layout_b["rightRatio"] = json!(0.40);
+        layout_b["workingCopyComposerRatio"] = json!(0.44);
+
+        let save_a = dispatch_ipc_smoke(
+            "layout_save",
+            json!({ "layout": layout_a }),
+            Some(layout_data_dir.clone()),
+        )
+        .await;
+        let save_b = dispatch_ipc_smoke(
+            "layout_save",
+            json!({ "layout": layout_b }),
+            Some(layout_data_dir.clone()),
+        )
+        .await;
+        let save_inside_repo = dispatch_ipc_smoke(
+            "layout_save",
+            json!({ "layout": layout_a }),
+            Some(active_repo.path().to_path_buf()),
+        )
+        .await;
+        let save_inside_git = dispatch_ipc_smoke(
+            "layout_save",
+            json!({ "layout": layout_a }),
+            Some(active_repo.path().join(".git")),
+        )
+        .await;
+        let loaded_a_res = dispatch_ipc_smoke(
+            "layout_load",
+            json!({ "repoId": active_repo_id.clone(), "windowKind": "main" }),
+            Some(layout_data_dir.clone()),
+        )
+        .await;
+        let loaded_b_res = dispatch_ipc_smoke(
+            "layout_load",
+            json!({ "repoId": "repo-beta", "windowKind": "main" }),
+            Some(layout_data_dir.clone()),
+        )
+        .await;
+        let loaded_unset_res = dispatch_ipc_smoke(
+            "layout_load",
+            json!({ "repoId": "repo-gamma", "windowKind": "main" }),
+            Some(layout_data_dir.clone()),
+        )
+        .await;
+
+        let close_res = turret_lib::commands::repo_close(active_repo_id.clone()).await;
+        assert!(
+            close_res.expect("repo_close on real smoke repo must succeed"),
+            "smoke repo must close cleanly"
+        );
+
+        assert_eq!(save_a.expect("layout_save for active repo must succeed"), json!(null));
+        assert_eq!(save_b.expect("layout_save for repo-beta must succeed"), json!(null));
+        assert_eq!(
+            save_inside_repo
+                .expect_err("layout_save into active Git worktree must be rejected")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+        assert_eq!(
+            save_inside_git
+                .expect_err("layout_save into active .git directory must be rejected")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        let loaded_a: LayoutSnapshot =
+            serde_json::from_value(loaded_a_res.expect("layout_load for active repo must succeed"))
+                .expect("decode active repo layout");
+        let expected_a: LayoutSnapshot =
+            serde_json::from_value(layout_a).expect("decode expected active repo layout");
+        assert_eq!(loaded_a, expected_a);
+
+        let loaded_b: LayoutSnapshot =
+            serde_json::from_value(loaded_b_res.expect("layout_load for repo-beta must succeed"))
+                .expect("decode repo-beta layout");
+        let expected_b: LayoutSnapshot =
+            serde_json::from_value(layout_b).expect("decode expected repo-beta layout");
+        assert_eq!(loaded_b, expected_b);
+        assert_ne!(
+            loaded_a.working_copy_composer_ratio,
+            loaded_b.working_copy_composer_ratio
+        );
+
+        let loaded_unset: LayoutSnapshot = serde_json::from_value(
+            loaded_unset_res.expect("layout_load for unset repo-gamma must fallback to default"),
+        )
+        .expect("decode fallback layout");
+        let mut expected_unset = LayoutSnapshot::default_main();
+        expected_unset.repo_id = Some("repo-gamma".to_string());
+        assert_eq!(loaded_unset, expected_unset);
+
+        assert!(layout_data_dir.join("layout-store.json").is_file());
+        let after_repo_snapshot = capture_repo_files_and_git_snapshot(active_repo.path());
+        assert_eq!(
+            after_repo_snapshot.keys().collect::<Vec<_>>(),
+            before_repo_snapshot.keys().collect::<Vec<_>>(),
+            "layout persistence must never add or remove files inside the opened Git repository"
+        );
+        assert_eq!(
+            after_repo_snapshot, before_repo_snapshot,
+            "layout persistence and read-only smoke must keep working tree and .git/config, HEAD, refs, index byte-for-byte identical"
+        );
+
+        // 10F.2 已接通 media.release:<previewHandle> 路由
+        let media_release_ok = dispatch_ipc_smoke(
+            "action_dispatch",
+            json!({ "actionId": "media.release:preview://smoke/v1-1/new/1", "repoId": null }),
+            None,
+        )
+        .await
+        .expect("action_dispatch media.release with handle must succeed");
+        assert_eq!(media_release_ok, json!(null));
+
+        let media_release_empty_err = dispatch_ipc_smoke(
+            "action_dispatch",
+            json!({ "actionId": "media.release:", "repoId": null }),
+            None,
+        )
+        .await
+        .expect_err("action_dispatch media.release with empty handle must return InvalidInput");
+        assert_eq!(media_release_empty_err.code, AppErrorCode::InvalidInput);
+
+        let unimplemented_cases: Vec<(&str, Value)> = vec![(
+            "action_dispatch",
+            json!({ "actionId": "view.history", "repoId": null }),
+        )];
 
         for (cmd, payload) in unimplemented_cases {
             let err = dispatch_ipc_smoke(cmd, payload, None)

@@ -648,6 +648,9 @@ function createTestActionsStoreWithWaves(extraWaves: readonly string[]): Actions
       };
     },
     hasHandler: base.hasHandler,
+    getHandler: base.getHandler,
+    getRegisteredActionIds: base.getRegisteredActionIds,
+    setChecked: base.setChecked,
     canExecute(actionId: string, ctx: ActionRuntimeContext = fallbackCtx()): boolean {
       const action = getActionById(actionId);
       if (!action) {

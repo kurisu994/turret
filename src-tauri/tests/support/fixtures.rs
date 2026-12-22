@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    path_buf_from_raw_bytes, set_executable_permissions, AuthMode, ExclusiveTempDir, OsCommandSpec,
-    PathResolutionMode,
+    normalize_os_path, path_buf_from_raw_bytes, set_executable_permissions, AuthMode,
+    ExclusiveTempDir, OsCommandSpec, PathResolutionMode,
 };
 
 const BASE_COMMIT_TIMESTAMP: u64 = 1_700_000_000;
@@ -99,6 +99,69 @@ impl FixtureRepo {
     /// 返回主仓库目录路径（非 linked worktree 时与 `path()` 相同）
     pub fn main_repo_path(&self) -> &Path {
         &self.main_repo_dir
+    }
+
+    /// 返回当前夹具仓库显式隔离的本地 Hooks 目录路径（位于夹具根目录内）
+    pub fn isolated_hooks_path(&self) -> PathBuf {
+        self.main_repo_dir.join(".git").join("hooks")
+    }
+
+    /// 返回当前夹具的确定性提交时间戳（秒）
+    pub fn current_commit_timestamp(&self) -> u64 {
+        BASE_COMMIT_TIMESTAMP + self.commit_step.load(Ordering::Relaxed)
+    }
+
+    /// 校验临时仓库本地 `.git/config` 已完整隔离签名、Hooks、身份与缓存选项，避免宿主全局配置泄漏
+    pub fn verify_isolated_local_config(&self) -> Result<(), String> {
+        let read_local = |key: &str| -> Result<String, String> {
+            let output = self
+                .git_command(&["config", "--local", "--get", key])
+                .output()
+                .map_err(|err| format!("failed reading local git config {key}: {err}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "missing required local git config key '{key}': {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+
+        let expected_pairs = [
+            ("user.name", "Turret Fixture"),
+            ("user.email", "fixture@turret.local"),
+            ("user.useConfigOnly", "false"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+            ("core.fsmonitor", "false"),
+            ("core.untrackedCache", "false"),
+        ];
+        for (key, expected) in expected_pairs {
+            let actual = read_local(key)?;
+            if actual != expected {
+                return Err(format!(
+                    "local git config '{key}' mismatch: expected '{expected}', got '{actual}'"
+                ));
+            }
+        }
+
+        let hooks_val = read_local("core.hooksPath")?;
+        let canonical_root = fs::canonicalize(&self.root_dir)
+            .map_err(|err| format!("canonicalize fixture root_dir failed: {err}"))?;
+        let canonical_hooks = fs::canonicalize(Path::new(&hooks_val))
+            .map_err(|err| format!("canonicalize core.hooksPath '{hooks_val}' failed: {err}"))?;
+        let expected_hooks = fs::canonicalize(self.isolated_hooks_path())
+            .map_err(|err| format!("canonicalize expected hooks dir failed: {err}"))?;
+        if !canonical_hooks.starts_with(&canonical_root) || canonical_hooks != expected_hooks {
+            return Err(format!(
+                "core.hooksPath '{}' does not match isolated fixture hooks dir '{}'",
+                canonical_hooks.display(),
+                expected_hooks.display()
+            ));
+        }
+
+        Ok(())
     }
 
     /// 构造受控隔离环境下的 Git 命令（注入空全局/系统配置与固定身份环境变量），校验失败时 panic
@@ -1092,12 +1155,32 @@ impl FixtureRepo {
 
     fn init_git_dir(&self, dir: &Path) {
         self.run_git_in_ok(dir, &["init", "--template=", "-b", "main"]);
+        let hooks_dir = dir.join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).expect("create isolated fixture hooks dir");
+        let canonical_hooks =
+            fs::canonicalize(&hooks_dir).expect("canonicalize isolated fixture hooks dir");
+        let raw_hooks_str = strip_windows_verbatim_prefix(&canonical_hooks)
+            .to_string_lossy()
+            .into_owned();
+        let hooks_git_path = normalize_os_path(&raw_hooks_str, current_platform()).git_path;
+
+        // 显式写入仓库局部隔离配置，确保生产 Git 提交路径（不继承 FixtureRepo 环境变量）
+        // 也不会受到宿主全局 GPG 签名、全局 core.hooksPath、身份或 fsmonitor 配置干扰
         self.run_git_in_ok(dir, &["config", "--local", "user.name", "Turret Fixture"]);
         self.run_git_in_ok(
             dir,
             &["config", "--local", "user.email", "fixture@turret.local"],
         );
+        self.run_git_in_ok(dir, &["config", "--local", "user.useConfigOnly", "false"]);
+        self.run_git_in_ok(dir, &["config", "--local", "commit.gpgsign", "false"]);
+        self.run_git_in_ok(dir, &["config", "--local", "tag.gpgsign", "false"]);
+        self.run_git_in_ok(
+            dir,
+            &["config", "--local", "core.hooksPath", &hooks_git_path],
+        );
         self.run_git_in_ok(dir, &["config", "--local", "core.autocrlf", "false"]);
+        self.run_git_in_ok(dir, &["config", "--local", "core.fsmonitor", "false"]);
+        self.run_git_in_ok(dir, &["config", "--local", "core.untrackedCache", "false"]);
     }
 
     fn write_repo_file(&self, rel_path: &str, bytes: &[u8]) {
@@ -3288,7 +3371,8 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
 }
 
-fn make_minimal_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+/// 生成合法可解码的最小 RGBA PNG 样本字节
+pub fn make_minimal_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -3388,7 +3472,8 @@ fn push_dht_two_symbol_table(out: &mut Vec<u8>, table_class_and_id: u8) {
     out.extend_from_slice(&[0x00, 0x01]);
 }
 
-fn make_valid_baseline_jpeg(width: u16, height: u16) -> Vec<u8> {
+/// 生成合法可解码的基线 JPEG 样本字节
+pub fn make_valid_baseline_jpeg(width: u16, height: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(200);
     // SOI
     out.extend_from_slice(&[0xff, 0xd8]);
@@ -3463,7 +3548,8 @@ impl LsbBitWriter {
     }
 }
 
-fn make_valid_vp8l_webp(width: u32, height: u32, g0: u8) -> Vec<u8> {
+/// 生成合法可解码的无损 VP8L WebP 样本字节
+pub fn make_valid_vp8l_webp(width: u32, height: u32, g0: u8) -> Vec<u8> {
     assert!(width > 0 && height > 0, "WebP dimensions must be positive");
     let w_minus_1 = width - 1;
     let h_minus_1 = height - 1;
@@ -3553,14 +3639,16 @@ fn make_valid_vp8l_webp(width: u32, height: u32, g0: u8) -> Vec<u8> {
     out
 }
 
-fn make_valid_svg(width: u32, height: u32, tag: &str, extra_elements: &str) -> String {
+/// 生成合法可解码且通过安全审计的 SVG 样本文本
+pub fn make_valid_svg(width: u32, height: u32, tag: &str, extra_elements: &str) -> String {
     let head = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" data-tag=\"{tag}\">"
     );
     format!("{head}{extra_elements}</svg>\n")
 }
 
-fn make_valid_gif(width: u16, height: u16, rgb0: [u8; 3], rgb1: [u8; 3]) -> Vec<u8> {
+/// 生成合法可解码的 GIF89a 样本字节
+pub fn make_valid_gif(width: u16, height: u16, rgb0: [u8; 3], rgb1: [u8; 3]) -> Vec<u8> {
     assert!(width > 0 && height > 0, "GIF dimensions must be positive");
     let mut out = Vec::with_capacity(64 + usize::from(width) * usize::from(height));
     out.extend_from_slice(b"GIF89a");
@@ -3607,7 +3695,8 @@ fn make_valid_gif(width: u16, height: u16, rgb0: [u8; 3], rgb1: [u8; 3]) -> Vec<
     out
 }
 
-fn make_valid_ico(entries: &[(u8, u8, [u8; 4])]) -> Vec<u8> {
+/// 生成合法可解码的 PNG-in-ICO 样本字节
+pub fn make_valid_ico(entries: &[(u8, u8, [u8; 4])]) -> Vec<u8> {
     assert!(!entries.is_empty(), "ICO must contain at least one entry");
     let count = u16::try_from(entries.len()).expect("ICO entry count fits u16");
     let header_and_dir_len = 6_u32 + 16_u32 * u32::from(count);

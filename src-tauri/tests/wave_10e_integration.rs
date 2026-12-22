@@ -1461,8 +1461,9 @@ fn wave_10e_metadata_mode_only_rename_only_and_mixed_changes() {
         )
         .await
         .expect("rename+mode diff");
-        assert_ne!(ren_and_mode.kind, DiffKind::RenameOnly);
-        assert_ne!(ren_and_mode.kind, DiffKind::ModeOnly);
+        // P1-07: 同 blob 复合纯元数据（rename + mode）归类为 RenameOnly 并同时保留双侧路径与权限
+        assert_eq!(ren_and_mode.kind, DiffKind::RenameOnly);
+        assert!(ren_and_mode.lines.is_empty());
         assert_eq!(
             ren_and_mode.old_path.as_deref(),
             Some("scripts/ren_mode_old.sh")
