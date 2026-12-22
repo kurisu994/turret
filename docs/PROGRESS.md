@@ -1,11 +1,11 @@
 # Turret 长任务进度
-运行 ID = turret-10d-run-001    序号 = 11    更新时间 = 2026-12-21T23:40:00Z
-工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / ed49f77 (基线 10C)    存量差异摘要 = 10D (10D.1-10D.4) 已完成 R2（2 轮封顶）全部 11 项本地门禁全绿（Rust 230 passed/0 failed/1 ignored，前端 92/92，platform-branches 18/18 含故障注入），Codex R1 FAIL（3 P0 / 23 P1 / 11 P2）经 agy /swarm R2 修复后，Codex R2 (gpt-6.3-astra ultra) 终验仍 FAIL（R1 37 项 17 CLOSED / 19 PARTIAL / 1 OPEN；残余 3 P0 / 21 P1 / 13 P2），按 2 轮上限不再开启 R3，残余项登记留待 10I 或后续硬化波次收敛，完成 10D 小步提交并推送 origin/main
+运行 ID = turret-10e-run-001    序号 = 12    更新时间 = 2026-12-22T01:50:00Z
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / 9169283 (基线 10D)    存量差异摘要 = 10E (10E.1-10E.4) 已完成 R2（2 轮封顶）全部 11 项本地门禁全绿（Rust 252 passed/0 failed/1 ignored，前端 172/172，platform-branches 18/18 含故障注入），Codex R1 FAIL（7 P0 / 20 P1 / 6 P2）经 agy /swarm R2 修复后，Codex R2 (gpt-6.3-astra ultra) 终验仍 FAIL（R1 33 项 13 CLOSED / 20 PARTIAL / 0 OPEN + R2 新增 7 P1 / 4 P2；残余 4 P0 / 21 P1 / 6 P2），按 2 轮上限不再开启 R3，残余项登记留待 10I 或后续硬化波次收敛，完成 10E 小步提交并推送 origin/main
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.0    当前波次 = 10D    子步骤 = R2（2 轮封顶）11/11 本地门禁全绿、Codex R2 终验落盘（FAIL，残余 3 P0 / 21 P1 / 13 P2 登记）并完成 10D 小步提交与 origin/main 推送
+当前活跃阶段 = M1.0    当前波次 = 10E    子步骤 = R2（2 轮封顶）11/11 本地门禁全绿、Codex R2 终验落盘（FAIL，残余 4 P0 / 21 P1 / 6 P2 登记）并完成 10E 小步提交与 origin/main 推送
 当前冻结契约版本 = v10P-3    冻结清单 SHA-256 = d4fd05b75b0744b0210c1e2d34b7e82b4393438bb4ba739415173b27f4b52e6d
-最近一次绿灯检查点本地 Git Commit SHA = ed49f776a9c2b1e98b91a1a81d451232b8e27a55（10C 完成点；10D 提交 SHA 见 TX-10D-001 与 Git 历史）
-检查点事务 = TX-10D-001 / 10D Wave Integration Gate / ed49f77 / 10D 小步提交 / CAPPED_R2_COMMITTED
+最近一次绿灯检查点本地 Git Commit SHA = 9169283c24d448adae028192c973e6d6a0c16ba1（10D 完成点；10E 提交 SHA 见 TX-10E-001 与 Git 历史）
+检查点事务 = TX-10E-001 / 10E Wave Integration Gate / 9169283 / 10E 小步提交 / CAPPED_R2_COMMITTED
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -82,11 +82,11 @@
 | [x] | M1.0 | 10D | 10D.2 | DONE_WITH_WAIVER | F / src/components/working-copy/Composer.svelte, src/stores/draft.svelte.ts, tests/unit/10D.2.test.ts | ed49f77 (main) | R2 闭环 P1-11（跨仓草稿隔离）、P1-12（切仓后旧结果拦截）、P1-22（Rust→TS 同源回放）；lib.rs 接入真实 repo_commit 与 Hook 实时输出；余 P1-13/P1-14 部分关闭、P2-03/P2-11 部分关闭与 R2-NEW-P0-01、R2-NEW-P1-04/05/06/08 | test:unit 76/76（10D.2 20 项）、test:contract 12/12、test:ui 4/4 PASS |
 | [x] | M1.0 | 10D | 10D.3 | DONE_WITH_WAIVER | A / src-tauri/src/ai/client.rs | ed49f77 (main) | R2 闭环 P0-02（成功 SSE 密钥跨块拦截）、P1-02（远程明文 HTTP 限制）、P1-03（请求正文零落盘）、P1-19（原子终态裁决）、P1-20（有界缓冲与队列）、P2-09；P0-03 部分关闭（-q/-g/协议限制/环境清理已落实，仍按宿主 PATH 查找 curl）；余 P1-15/16/17/18/21 部分关闭与 R2-NEW-P1-09 | wave_10d 9/9、lib 186/186 PASS |
 | [x] | M1.0 | 10D | 10D.4 | DONE_WITH_WAIVER | F / src/components/settings/GeneralSettings.svelte, src/components/settings/AiSettings.svelte, tests/unit/10D.4.test.ts | ed49f77 (main) | R2 闭环 P2-06（凭据状态查询竞态）、P2-07（凭据异常脱敏）；P0-01 部分关闭（Query/Fragment/用户凭据已拒绝，路径参数与编码形式仍可落盘）；P1-01 部分关闭（默认凭据适配器不再伪成功，生产凭据操作未接入）；余 P2-05/P2-08 部分关闭与 R2-NEW-P1-07、R2-NEW-P2-02/07 | test:unit 76/76（10D.4 9 项）、check/lint/build PASS |
-| [ ] | M1.0 | 10E | 10E | PENDING | C / 10E 波次派发与菜单路由、预览句柄及文本高亮收口 | NONE | NONE | NONE |
-| [ ] | M1.0 | 10E | 10E.1 | PENDING | F / src/components/diff-viewer/DiffViewer.svelte, src/components/diff-viewer/UnifiedDiff.svelte, src/components/diff-viewer/shiki.worker.ts, tests/unit/10E.1.test.ts | NONE | NONE | NONE |
-| [ ] | M1.0 | 10E | 10E.2 | PENDING | F / src/components/working-copy/AiControls.svelte, src/stores/draft.svelte.ts, tests/unit/10E.2.test.ts | NONE | NONE | NONE |
-| [ ] | M1.0 | 10E | 10E.3 | PENDING | F / src/components/toolbar/Toolbar.svelte, src/components/toolbar/Activity.svelte, tests/unit/10E.3.test.ts | NONE | NONE | NONE |
-| [ ] | M1.0 | 10E | 10E.4 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
+| [x] | M1.0 | 10E | 10E | DONE_WITH_WAIVER | C / 10E 波次派发与菜单路由、预览句柄及文本高亮收口 | 9169283 (main) | R1 FAIL (7 P0 / 20 P1 / 6 P2) -> R2 11/11 本地门禁 PASS；Codex R2 (rollout-2026-12-22T09-30-32-01a29b5f-2035-72d3-82a6-fafca5bfc5ad.jsonl) 终验 FAIL：R1 33 项 13 CLOSED / 20 PARTIAL / 0 OPEN + R2 新增 7 P1 / 4 P2，残余 4 P0 / 21 P1 / 6 P2 达 2 轮上限登记留待 10I 或后续硬化波次 | 11/11 本地门禁 PASS；R1 /tmp/turret-10e-r1-review.txt；R2 /tmp/turret-10e-r2-review.txt |
+| [x] | M1.0 | 10E | 10E.1 | DONE_WITH_WAIVER | F / src/components/diff-viewer/DiffViewer.svelte, src/components/diff-viewer/UnifiedDiff.svelte, src/components/diff-viewer/shiki.worker.ts, vite.config.ts, tests/unit/10E.1.test.ts | 9169283 (main) | R2 闭环 P0-01（客户端真实挂载防无限循环与 pending 去重）、P0-02（ES Module Worker 分片构建）、P2-03（摘要 Hunk 标题）、P2-04（Worker 失败降级）；余 P1-12/P1-13 部分关闭与 R2-NEW-P1-06 | test:unit 156/156（10E.1 23 项）、pnpm build/check/lint PASS |
+| [x] | M1.0 | 10E | 10E.2 | DONE_WITH_WAIVER | F / src/components/working-copy/AiControls.svelte, src/components/working-copy/Composer.svelte, src/stores/draft.svelte.ts, tests/unit/10E.2.test.ts | 9169283 (main) | R2 闭环 P0-07（手改任一字段保留完整草稿与取消竞态保护）、P1-14（流帧顺序校验）、P2-05；P0-05/P1-15/P1-16/P1-17 部分关闭，新增 R2-NEW-P1-02/04/07 | test:unit 156/156（10E.2 40 项）、test:contract 12/12、test:ui 4/4 PASS |
+| [x] | M1.0 | 10E | 10E.3 | DONE_WITH_WAIVER | F / src/components/toolbar/Toolbar.svelte, src/components/toolbar/Activity.svelte, src/App.svelte, src/stores/actions.svelte.ts, tests/unit/10E.3.test.ts | 9169283 (main) | R2 闭环 P2-01（显式 stream 字段优先）、P2-02（菜单监听失败回滚）；P0-03（生产原生菜单链路未完全贯通）/P0-06（AI Activity 取消终态）/P1-18/P1-19/P1-20 部分关闭，新增 R2-NEW-P1-05 | test:unit 156/156（10E.3 17 项）、pnpm check/lint/build PASS |
+| [x] | M1.0 | 10E | 10E.4 | DONE_WITH_WAIVER | R / src-tauri/src/git/reader.rs, src-tauri/src/lib.rs, src-tauri/src/ipc.rs, src-tauri/tests/wave_10e_integration.rs | 9169283 (main) | R2 闭环 P1-03/P1-08/P1-09/P1-10/P1-11（6 类图片魔数与三基准读取、纯 Mode/Rename 判定、纯读零改 Index）；P0-04（正式凭据配置与运行时确认）/P1-01/02/04/05/06/07 部分关闭，新增 R2-NEW-P1-01（预览缓存内存计费）/03（写操作提前取消表绑定仓库） | cargo test 252 passed/1 ignored（wave_10e_integration 21/21）、platform-branches 18/18 PASS |
 | [ ] | M1.0 | 10F | 10F | PENDING | C / 10F 波次派发与布局、分隔、媒体槽接线及清桩收口 | NONE | NONE | NONE |
 | [ ] | M1.0 | 10F | 10F.1 | PENDING | F / src/stores/layout.svelte.ts, src/components/working-copy/WorkingCopySplit.svelte, tests/unit/10F.1.test.ts | NONE | NONE | NONE |
 | [ ] | M1.0 | 10F | 10F.2 | PENDING | F / src/components/diff-viewer/ImageDiff.svelte, src/components/diff-viewer/MetadataDiff.svelte, tests/unit/10F.2.test.ts | NONE | NONE | NONE |
@@ -202,11 +202,11 @@
 | 10D | Exit Gate (10D.3) | cargo fmt/check/clippy/test + wave_10d | PASS (lib 186/186, wave_10d 9/9) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10d-r2-review.txt | 10D 小步提交 |
 | 10D | Exit Gate (10D.4) | pnpm check/lint/build/test:unit + pnpm check:platform-branches (含故障注入) | PASS (platform-branches 18/18, unit 76/76) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10d-r2-review.txt | 10D 小步提交 |
 | 10D | Wave Integration Gate (10D) | 全部 11 项本地门禁 + Codex R1/R2 (gpt-6.3-astra ultra) | 11/11 LOCAL PASS；Codex R2 FAIL: R1 17/37 CLOSED，残余 3 P0 / 21 P1 / 13 P2 | CAPPED_R2_COMMITTED | FAIL_CAPPED_R2 | R1: /Users/kurisu/.codex/sessions/2026/12/22/rollout-2026-12-22T06-17-34-01a29aae-74ea-7760-a3c6-9ae7e6b39024.jsonl; R2: /Users/kurisu/.codex/sessions/2026/12/22/rollout-2026-12-22T07-24-39-01a29aeb-e133-7f53-b3f7-6cdb33aeba8f.jsonl | 10D 小步提交 |
-| 10E | Exit Gate (10E.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10E | Exit Gate (10E.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10E | Exit Gate (10E.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10E | Exit Gate (10E.4) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
-| 10E | Wave Integration Gate (10E) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
+| 10E | Exit Gate (10E.1) | pnpm check/lint/build/test:unit | PASS (unit 156/156, 10E.1 23/23, ES Worker build PASS) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10e-r2-review.txt | 10E 小步提交 |
+| 10E | Exit Gate (10E.2) | pnpm check/lint/build/test:unit/test:contract/test:ui | PASS (unit 156/156, 10E.2 40/40, contract 12/12, ui 4/4) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10e-r2-review.txt | 10E 小步提交 |
+| 10E | Exit Gate (10E.3) | pnpm check/lint/build/test:unit + pnpm check:platform-branches (含故障注入) | PASS (platform-branches 18/18, unit 156/156, 10E.3 17/17) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10e-r2-review.txt | 10E 小步提交 |
+| 10E | Exit Gate (10E.4) | cargo fmt/check/clippy/test + wave_10e_integration | PASS (lib 187/187, acceptance 11/11, wave_10e_integration 21/21, total 252 passed/1 ignored) | DONE_WITH_WAIVER | PASS_LOCAL / CODEX_R2_CAPPED | /tmp/turret-10e-r2-review.txt | 10E 小步提交 |
+| 10E | Wave Integration Gate (10E) | 全部 11 项本地门禁 + Codex R1/R2 (gpt-6.3-astra ultra) | 11/11 LOCAL PASS；Codex R2 FAIL: R1 13/33 CLOSED，残余 4 P0 / 21 P1 / 6 P2 | CAPPED_R2_COMMITTED | FAIL_CAPPED_R2 | R1: /Users/kurisu/.codex/sessions/2026/12/22/rollout-2026-12-22T08-24-37-01a29b22-c5e9-71d2-b71f-7795ba1cacdc.jsonl; R2: /Users/kurisu/.codex/sessions/2026/12/22/rollout-2026-12-22T09-30-32-01a29b5f-2035-72d3-82a6-fafca5bfc5ad.jsonl | 10E 小步提交 |
 | 10F | Exit Gate (10F.1) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
 | 10F | Exit Gate (10F.2) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
 | 10F | Exit Gate (10F.3) | NONE | PENDING_EXECUTOR | PENDING | PENDING | NONE | NONE |
@@ -405,6 +405,7 @@
 | TX-10B-001 | 10B Wave Integration Gate (R1-R2 Capped) | d073d20 | v10B-R2 (be16308..0cab24b) | CAPPED_R2_COMMITTED（11/11 本地门禁 PASS；Codex R2 关闭 P0-01/P0-03/P0-04，R1 25/43 CLOSED；余 P0-02 2 个边界反例、20 P1、4 P2 登记待审阅） | be16308, 5c203f0, aab82f6, 9ff5267, 0cab24b | 已完成 10B 小步提交并推送 origin/main；可按需先补修 P0-02 或带豁免清单推进 M1.0 10C |
 | TX-10C-001 | 10C Wave Integration Gate (R1-R2 Capped) | 909679b | v10C-R2 | CAPPED_R2_COMMITTED（11/11 本地门禁 PASS；Codex R2 FAIL：R1 13/37 CLOSED，残余 1 P0 / 19 P1 / 19 P2 登记留待 10I 或后续硬化波次） | 10C 小步提交（见 Git 历史） | 已完成 10C 小步提交并推送 origin/main；不开启 R3，可按需在 10I 收敛残余项 |
 | TX-10D-001 | 10D Wave Integration Gate (R1-R2 Capped) | ed49f77 | v10D-R2 | CAPPED_R2_COMMITTED（11/11 本地门禁 PASS；Codex R2 FAIL：R1 17/37 CLOSED，残余 3 P0 / 21 P1 / 13 P2 登记留待 10I 或后续硬化波次） | 10D 小步提交（见 Git 历史） | 已完成 10D 小步提交并推送 origin/main；不开启 R3，可按需在 10I 收敛残余项 |
+| TX-10E-001 | 10E Wave Integration Gate (R1-R2 Capped) | 9169283 | v10E-R2 | CAPPED_R2_COMMITTED（11/11 本地门禁 PASS；Codex R2 FAIL：R1 13/33 CLOSED，残余 4 P0 / 21 P1 / 6 P2 登记留待 10I 或后续硬化波次） | 10E 小步提交（见 Git 历史） | 已完成 10E 小步提交并推送 origin/main；不开启 R3，可按需在 10I 收敛残余项 |
 
-未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = 未交回写权限: NONE / 待接线 ID: 10E (10E.1-10E.4) / 失败现场: 10D 达 2 轮上限（Codex R2 FAIL；残余 3 P0=P0-01 [Base URL 路径/编码形式凭据落盘]、P0-03 [curl 信任宿主 PATH]、R2-NEW-P0-01 [Hook 输出环境变量形式密钥广播 UI]、21 P1、13 P2；详见 /tmp/turret-10d-r2-review.txt） / 重试条件: 残余项留待 10I 或后续硬化波次收敛，或带 10D 残余豁免清单启动 M1.0 10E
-下一波次唯一启动指令 = READY FOR M1.0 10E (WITH 10C/10D RESIDUAL WAIVER LIST): 按 IMPLEMENTATION_PLAN.md 10E 子卡推进
+未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = 未交回写权限: NONE / 待接线 ID: 10F (10F.1-10F.3) / 失败现场: 10E 达 2 轮上限（Codex R2 FAIL；残余 4 P0=P0-03 [生产原生菜单链路未贯通与空执行]、P0-04 [正式 AI 凭据配置与运行时确认缺失]、P0-05 [AI 取消失败后重试可能指向另一请求]、P0-06 [AI Activity 虚假报告取消成功]、21 P1、6 P2；详见 /tmp/turret-10e-r2-review.txt） / 重试条件: 残余项留待 10I 或后续硬化波次收敛，或带 10C/10D/10E 残余豁免清单启动 M1.0 10F
+下一波次唯一启动指令 = READY FOR M1.0 10F (WITH 10C/10D/10E RESIDUAL WAIVER LIST): 按 IMPLEMENTATION_PLAN.md 10F 子卡推进
