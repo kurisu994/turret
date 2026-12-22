@@ -14,7 +14,7 @@ import { normalizeCommandError } from '$lib/ipc';
 /** 10P 冻结基线波次集合（保持向后兼容 10P/10B.3 既有契约与单测默认行为） */
 export const CURRENT_DELIVERED_WAVES: ReadonlySet<string> = new Set(['10P']);
 
-/** 10E 生产应用已交付开放波次集合（覆盖 10P 至 10E.3 全部生产已实现动作） */
+/** 10F 生产应用已交付开放波次集合（覆盖 10P 至 10F.1 全部生产已实现动作，含 view.toggle_sidebar） */
 export const PRODUCTION_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '10P',
   '10B.3',
@@ -24,6 +24,7 @@ export const PRODUCTION_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '10E.1',
   '10E.2',
   '10E.3',
+  '10F.1',
 ]);
 
 /** 动作 Store 创建选项（缺省保持 10P 基线以兼容契约单测，生产单例使用 PRODUCTION_DELIVERED_WAVES） */
@@ -217,6 +218,14 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
     return localHandlers.has(actionId);
   }
 
+  function getHandler(actionId: string): LocalActionHandler | undefined {
+    return localHandlers.get(actionId);
+  }
+
+  function getRegisteredActionIds(): readonly string[] {
+    return Array.from(localHandlers.keys());
+  }
+
   function canExecute(
     actionId: string,
     ctx: ActionRuntimeContext = defaultContext,
@@ -233,6 +242,25 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
 
   function isChecked(actionId: string): boolean {
     return checkedActionIds.has(actionId);
+  }
+
+  function setChecked(actionId: string, checked: boolean): void {
+    const nextChecked = new Set(checkedActionIds);
+    if (checked) {
+      if (EXCLUSIVE_MAIN_VIEW_IDS.has(actionId)) {
+        for (const viewId of EXCLUSIVE_MAIN_VIEW_IDS) {
+          nextChecked.delete(viewId);
+        }
+      } else if (EXCLUSIVE_DIFF_MODE_IDS.has(actionId)) {
+        for (const diffId of EXCLUSIVE_DIFF_MODE_IDS) {
+          nextChecked.delete(diffId);
+        }
+      }
+      nextChecked.add(actionId);
+    } else {
+      nextChecked.delete(actionId);
+    }
+    checkedActionIds = nextChecked;
   }
 
   function applyCheckedTransition(action: ActionDefinition): void {
@@ -430,8 +458,11 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
     setFocusState,
     registerHandler,
     hasHandler,
+    getHandler,
+    getRegisteredActionIds,
     canExecute,
     isChecked,
+    setChecked,
     dispatchAction,
     handleKeyDown,
   };
@@ -439,7 +470,238 @@ export function createActionsStore(options?: CreateActionsStoreOptions) {
 
 export type ActionsStore = ReturnType<typeof createActionsStore>;
 
-/** 全局动作管理 Store 单例（生产入口默认开放至 10E 全部已交付动作波次） */
+/** 全局动作管理 Store 单例（生产入口默认开放至 10F.1 全部已交付动作波次） */
 export const actionsStore: ActionsStore = createActionsStore({
   deliveredWaves: PRODUCTION_DELIVERED_WAVES,
 });
+
+/** 生产主壳 Diff 展示模式 */
+export type ProductionDiffViewMode = 'unified' | 'split';
+
+/** 生产主壳可观测 UI 状态快照（供真实生产动作与 a14 验收测试共用） */
+export interface ProductionShellUiStateSnapshot {
+  activeView: 'working_copy';
+  diffViewMode: ProductionDiffViewMode;
+  ignoreWhitespace: boolean;
+  sidebarVisible: boolean;
+  settingsOpen: boolean;
+  shellNotice: string | null;
+}
+
+/** 生产主壳状态读写适配器（App.svelte 使用响应式 $state 接入，测试可使用独立状态容器） */
+export interface ProductionShellActionState {
+  getActiveView(): 'working_copy';
+  setActiveView(view: 'working_copy'): void;
+  getDiffViewMode(): ProductionDiffViewMode;
+  setDiffViewMode(mode: ProductionDiffViewMode): void;
+  getIgnoreWhitespace(): boolean;
+  setIgnoreWhitespace(next: boolean): void;
+  getSidebarVisible(): boolean;
+  setSidebarVisible(visible: boolean): void;
+  getSettingsOpen(): boolean;
+  setSettingsOpen(open: boolean): void;
+  getShellNotice(): string | null;
+  setShellNotice(notice: string | null): void;
+}
+
+/** 生产主壳动作真实副作用回调契约（杜绝任何空处理器） */
+export interface ProductionShellActionEffects {
+  onStageAll: () => void | Promise<void>;
+  onUnstageAll: () => void | Promise<void>;
+  onToggleStageSelected: () => void | Promise<void>;
+  onCommit: () => void | Promise<void>;
+  onOperationContinue: () => void | Promise<void>;
+  onOperationSkip: () => void | Promise<void>;
+  onOperationAbort: () => void | Promise<void>;
+  /** 以下回调在 App.svelte 由 Toolbar/AiControls 或原生窗口桥接绑定，也可于统一入口显式注入 */
+  onOpenRepo?: () => void | Promise<void>;
+  onRefreshRepo?: () => void | Promise<void>;
+  onAiGenerate?: () => void | Promise<void>;
+  onMinimizeWindow?: () => void | Promise<void>;
+  onCloseWindow?: () => void | Promise<void>;
+  onQuitApp?: () => void | Promise<void>;
+}
+
+/** 生产主壳动作注册句柄 */
+export interface ProductionShellActionRegistration {
+  readonly registeredActionIds: readonly string[];
+  dispose(): void;
+}
+
+/** 创建独立可观测的生产主壳状态容器（供测试直接驱动真实生产动作注册链路） */
+export function createStandaloneProductionShellState(
+  initial?: Partial<ProductionShellUiStateSnapshot>,
+): ProductionShellActionState & { snapshot(): ProductionShellUiStateSnapshot } {
+  const current: ProductionShellUiStateSnapshot = {
+    activeView: initial?.activeView ?? 'working_copy',
+    diffViewMode: initial?.diffViewMode ?? 'unified',
+    ignoreWhitespace: initial?.ignoreWhitespace ?? false,
+    sidebarVisible: initial?.sidebarVisible ?? true,
+    settingsOpen: initial?.settingsOpen ?? false,
+    shellNotice: initial?.shellNotice ?? null,
+  };
+
+  return {
+    getActiveView: () => current.activeView,
+    setActiveView: (view) => {
+      current.activeView = view;
+    },
+    getDiffViewMode: () => current.diffViewMode,
+    setDiffViewMode: (mode) => {
+      current.diffViewMode = mode;
+    },
+    getIgnoreWhitespace: () => current.ignoreWhitespace,
+    setIgnoreWhitespace: (next) => {
+      current.ignoreWhitespace = next;
+    },
+    getSidebarVisible: () => current.sidebarVisible,
+    setSidebarVisible: (visible) => {
+      current.sidebarVisible = visible;
+    },
+    getSettingsOpen: () => current.settingsOpen,
+    setSettingsOpen: (open) => {
+      current.settingsOpen = open;
+    },
+    getShellNotice: () => current.shellNotice,
+    setShellNotice: (notice) => {
+      current.shellNotice = notice;
+    },
+    snapshot: () => ({ ...current }),
+  };
+}
+
+/**
+ * 生产主壳唯一权威动作注册函数（App.svelte 与 a14 验收测试共同调用，彻底杜绝空处理器与伪绑定）：
+ * - 统一接通视图切换、Unified Diff 模式切换、忽略空白、侧边栏显隐、设置面板、工作区暂存/提交与进行中操作 Continue/Skip/Abort；
+ * - 同步初始化各 checkable 动作的勾选态，保证菜单勾选态与真实 UI 状态完全一致。
+ */
+export function registerProductionShellActions(
+  store: ActionsStore,
+  state: ProductionShellActionState,
+  effects: ProductionShellActionEffects,
+): ProductionShellActionRegistration {
+  const registeredActionIds: string[] = [];
+  const unregisters: Array<() => void> = [];
+
+  const bind = (actionId: string, handler: LocalActionHandler): void => {
+    registeredActionIds.push(actionId);
+    unregisters.push(store.registerHandler(actionId, handler));
+  };
+
+  // 初始化所有可勾选动作的初始状态与当前 UI 对齐
+  store.setChecked('view.working_copy', state.getActiveView() === 'working_copy');
+  store.setChecked('view.diff_unified', state.getDiffViewMode() === 'unified');
+  store.setChecked('view.ignore_whitespace', state.getIgnoreWhitespace());
+  store.setChecked('view.toggle_sidebar', state.getSidebarVisible());
+
+  bind('view.working_copy', () => {
+    state.setActiveView('working_copy');
+    state.setShellNotice(null);
+  });
+
+  bind('app.about', () => {
+    state.setShellNotice(
+      'Turret v0.1.0 — Cross-platform Git Client (10F Production Shell)',
+    );
+  });
+
+  bind('help.documentation', () => {
+    state.setShellNotice('Turret Documentation: Refer to docs/PROJECT_SPEC.md');
+  });
+
+  bind('app.settings', () => {
+    state.setSettingsOpen(!state.getSettingsOpen());
+  });
+
+  bind('view.diff_unified', () => {
+    state.setDiffViewMode('unified');
+    state.setShellNotice(null);
+  });
+
+  bind('view.ignore_whitespace', () => {
+    state.setIgnoreWhitespace(!state.getIgnoreWhitespace());
+  });
+
+  bind('view.toggle_sidebar', () => {
+    state.setSidebarVisible(!state.getSidebarVisible());
+  });
+
+  bind('working_copy.stage_all', async () => {
+    await effects.onStageAll();
+  });
+
+  bind('working_copy.unstage_all', async () => {
+    await effects.onUnstageAll();
+  });
+
+  bind('working_copy.toggle_stage_selected', async () => {
+    await effects.onToggleStageSelected();
+  });
+
+  bind('repo.commit', async () => {
+    await effects.onCommit();
+  });
+
+  bind('repo.operation_continue', async () => {
+    await effects.onOperationContinue();
+  });
+
+  bind('repo.operation_skip', async () => {
+    await effects.onOperationSkip();
+  });
+
+  bind('repo.operation_abort', async () => {
+    await effects.onOperationAbort();
+  });
+
+  if (effects.onOpenRepo !== undefined) {
+    const openRepo = effects.onOpenRepo;
+    bind('file.open_repo', async () => {
+      await openRepo();
+    });
+  }
+
+  if (effects.onRefreshRepo !== undefined) {
+    const refreshRepo = effects.onRefreshRepo;
+    bind('repo.refresh', async () => {
+      await refreshRepo();
+    });
+  }
+
+  if (effects.onAiGenerate !== undefined) {
+    const aiGenerate = effects.onAiGenerate;
+    bind('composer.ai_generate', async () => {
+      await aiGenerate();
+    });
+  }
+
+  if (effects.onMinimizeWindow !== undefined) {
+    const minimizeWindow = effects.onMinimizeWindow;
+    bind('window.minimize', async () => {
+      await minimizeWindow();
+    });
+  }
+
+  if (effects.onCloseWindow !== undefined) {
+    const closeWindow = effects.onCloseWindow;
+    bind('file.close_window', async () => {
+      await closeWindow();
+    });
+  }
+
+  if (effects.onQuitApp !== undefined) {
+    const quitApp = effects.onQuitApp;
+    bind('app.quit', async () => {
+      await quitApp();
+    });
+  }
+
+  return {
+    registeredActionIds,
+    dispose(): void {
+      for (const unregister of unregisters) {
+        unregister();
+      }
+    },
+  };
+}

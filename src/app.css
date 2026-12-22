@@ -16,6 +16,8 @@
   --border-subtle: #d6dae2;
   --border-strong: #b6bdc9;
   --splitter-color: #cfd4dd;
+  --splitter-hover-color: #2563eb;
+  --splitter-active-color: #1d4ed8;
 
   --text-primary: #111827;
   --text-secondary: #4b5563;
@@ -54,6 +56,14 @@
   --composer-min-height: 130px;
   --meta-label-width: 96px;
   --splitter-size: 1px;
+  --splitter-hit-area: 6px;
+  --splitter-grip-length: 28px;
+  --splitter-grip-thickness: 2px;
+  --image-preview-min-height: 160px;
+  --image-preview-max-height: 360px;
+  --image-checker-a: #f3f4f6;
+  --image-checker-b: #e5e7eb;
+  --image-checker-size: 16px;
 
   --font-size-xs: 11px;
   --font-size-sm: 12px;
@@ -86,6 +96,10 @@
     --border-subtle: #2c313c;
     --border-strong: #3e4554;
     --splitter-color: #2c313c;
+    --splitter-hover-color: #3b82f6;
+    --splitter-active-color: #60a5fa;
+    --image-checker-a: #1f242d;
+    --image-checker-b: #2a303c;
 
     --text-primary: #f3f4f6;
     --text-secondary: #b4bcc8;
@@ -125,6 +139,10 @@
   --border-subtle: #2c313c;
   --border-strong: #3e4554;
   --splitter-color: #2c313c;
+  --splitter-hover-color: #3b82f6;
+  --splitter-active-color: #60a5fa;
+  --image-checker-a: #1f242d;
+  --image-checker-b: #2a303c;
 
   --text-primary: #f3f4f6;
   --text-secondary: #b4bcc8;

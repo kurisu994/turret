@@ -227,6 +227,8 @@ export interface LayoutSnapshot {
   middleRatio: number;
   rightRatio: number;
   workingCopyComposerRatio: number;
+  /** 可选单调递增写入序号，用于后端拒绝乱序旧保存覆盖新保存（默认布局不序列化以保持黄金契约兼容） */
+  writeSequence?: number;
 }
 
 /** 前后端同源冻结的主窗口默认布局常量 */
@@ -974,4 +976,457 @@ export function aiGenerateCommitMessage(
     request,
     onEvent: onEvent.rawChannel,
   });
+}
+
+/** 受限二进制图片预览协议查询参数（与 Rust turret-preview 协议 100% 对齐） */
+export interface TurretPreviewFetchParams {
+  handle: string;
+  repoId: string;
+  basis: DiffBasis;
+  stateVersion: number;
+  indexVersion: number;
+  side: 'old' | 'new';
+  fingerprint: string;
+}
+
+/** 受限图片预览协议拉取结果（原始字节与服务端 Content-Type） */
+export interface TurretPreviewFetchResult {
+  bytes: Uint8Array;
+  contentType: string | null;
+}
+
+/** 检测宿主是否为 Windows 平台（用于决定自定义协议在 WebView2 下的本地虚拟域名形态） */
+function isWindowsHostPlatform(platformOverride?: PlatformTarget): boolean {
+  if (platformOverride !== undefined) {
+    return platformOverride === 'windows';
+  }
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const source = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`;
+  return /Win/i.test(source);
+}
+
+/** 拼装受限 turret-preview 协议 URL（macOS/Linux 使用 turret-preview://localhost，Windows WebView2 使用 http://turret-preview.localhost） */
+export function buildTurretPreviewUrl(
+  params: TurretPreviewFetchParams,
+  options?: { platform?: PlatformTarget },
+): string {
+  const origin = isWindowsHostPlatform(options?.platform)
+    ? 'http://turret-preview.localhost'
+    : 'turret-preview://localhost';
+  const query = [
+    `handle=${encodeURIComponent(params.handle)}`,
+    `repoId=${encodeURIComponent(params.repoId)}`,
+    `basis=${encodeURIComponent(params.basis)}`,
+    `stateVersion=${encodeURIComponent(String(params.stateVersion))}`,
+    `indexVersion=${encodeURIComponent(String(params.indexVersion))}`,
+    `side=${encodeURIComponent(params.side)}`,
+    `fingerprint=${encodeURIComponent(params.fingerprint)}`,
+  ].join('&');
+  return `${origin}/image?${query}`;
+}
+
+/** 经受限 turret-preview 协议拉取单侧图片原始字节与 Content-Type（由消费端进一步执行安全审计与 Blob URL 创建） */
+export async function fetchTurretPreviewBytes(
+  params: TurretPreviewFetchParams,
+  options?: {
+    platform?: PlatformTarget;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<TurretPreviewFetchResult> {
+  const fetchFn = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : null);
+  if (fetchFn === null) {
+    const err: CommandError = {
+      code: 'NotImplemented',
+      message: 'Fetch API is unavailable for turret-preview protocol requests.',
+      retryable: false,
+      details: { handle: params.handle },
+    };
+    throw err;
+  }
+
+  const url = buildTurretPreviewUrl(params, { platform: options?.platform });
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+  } catch (err) {
+    throw normalizeCommandError(err);
+  }
+
+  if (!response.ok) {
+    const code: CommandErrorCode =
+      response.status === 404
+        ? 'StaleState'
+        : response.status === 400 || response.status === 403
+          ? 'InvalidInput'
+          : 'IoError';
+    const err: CommandError = {
+      code,
+      message: `Image preview request failed with status ${response.status}`,
+      retryable: response.status >= 500,
+      details: {
+        status: response.status,
+        handle: params.handle,
+        side: params.side,
+        basis: params.basis,
+      },
+    };
+    throw err;
+  }
+
+  const buffer = await response.arrayBuffer();
+  const rawContentType = response.headers.get('content-type');
+  const contentType =
+    rawContentType !== null && rawContentType.trim().length > 0
+      ? rawContentType.split(';')[0].trim().toLowerCase()
+      : null;
+
+  return {
+    bytes: new Uint8Array(buffer),
+    contentType,
+  };
+}
+
+/** 进行中仓库操作出口动作标识 */
+export type RepoOperationExitActionKind = 'continue' | 'skip' | 'abort';
+
+/** 通过冻结 action_dispatch 命令触发后端 git::cli_writer::execute_operation_exit */
+export function invokeRepoOperationExit(params: {
+  repoId: string;
+  action: RepoOperationExitActionKind;
+  operationId: string;
+  expectedStateVersion?: number;
+  expectedIndexVersion?: number;
+}): Promise<void> {
+  const trimmedRepoId = params.repoId.trim();
+  const trimmedOpId = params.operationId.trim();
+  if (trimmedRepoId.length === 0 || trimmedOpId.length === 0) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: 'invokeRepoOperationExit requires non-empty repoId and operationId.',
+      retryable: false,
+      details: { action: params.action },
+    };
+    return Promise.reject(err);
+  }
+
+  const hasExpectedVersions =
+    typeof params.expectedStateVersion === 'number' &&
+    Number.isSafeInteger(params.expectedStateVersion) &&
+    typeof params.expectedIndexVersion === 'number' &&
+    Number.isSafeInteger(params.expectedIndexVersion);
+
+  const actionId = hasExpectedVersions
+    ? `operation.exit:${params.action}:${trimmedOpId}:${params.expectedStateVersion}:${params.expectedIndexVersion}`
+    : `operation.exit:${params.action}:${trimmedOpId}`;
+
+  return invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+    actionId,
+    repoId: trimmedRepoId,
+  });
+}
+
+/** 原生显示器逻辑工作区描述（与 layout.svelte.ts 的 DisplayRect 严格对齐） */
+export interface NativeMonitorInfo {
+  displayId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+/** 原生桌面窗口实时逻辑几何快照 */
+export interface NativeWindowGeometry {
+  displayId: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+}
+
+/** 原生窗口关闭请求事件抽象 */
+export interface NativeWindowCloseEvent {
+  preventDefault(): void;
+}
+
+/** 原生桌面窗口几何与生命周期桥接接口（集中封装 @tauri-apps/api/window 与 @tauri-apps/api/dpi，非 Tauri 环境降级为 null） */
+export interface NativeWindowBridge {
+  readGeometry(): Promise<NativeWindowGeometry | null>;
+  listMonitors(): Promise<NativeMonitorInfo[]>;
+  applyGeometry(bounds: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }): Promise<void>;
+  minimize(): Promise<void>;
+  close(): Promise<void>;
+  destroy(): Promise<void>;
+  onResized(
+    handler: (size: { width: number; height: number; scaleFactor: number }) => void,
+  ): Promise<UnlistenFn>;
+  onMoved(
+    handler: (pos: { x: number; y: number; scaleFactor: number }) => void,
+  ): Promise<UnlistenFn>;
+  onScaleChanged(
+    handler: (payload: { scaleFactor: number; width: number; height: number }) => void,
+  ): Promise<UnlistenFn>;
+  onCloseRequested(
+    handler: (event: NativeWindowCloseEvent) => void | Promise<void>,
+  ): Promise<UnlistenFn>;
+}
+
+let customNativeWindowBridge: NativeWindowBridge | null = null;
+let cachedTauriWindowBridge: NativeWindowBridge | null = null;
+
+/** 注入自定义原生窗口桥接（用于单测或集成验证），传 null 恢复默认行为 */
+export function setNativeWindowBridge(bridge: NativeWindowBridge | null): void {
+  customNativeWindowBridge = bridge;
+}
+
+/** 读取当前生效的原生窗口桥接（非 Tauri 运行时且未注入自定义桥接时返回 null，优雅降级不报错） */
+export function getNativeWindowBridge(): NativeWindowBridge | null {
+  if (customNativeWindowBridge !== null) {
+    return customNativeWindowBridge;
+  }
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  if (cachedTauriWindowBridge === null) {
+    cachedTauriWindowBridge = createTauriNativeWindowBridge();
+  }
+  return cachedTauriWindowBridge;
+}
+
+interface PhysicalPointLike {
+  x: number;
+  y: number;
+  toLogical?: (scaleFactor: number) => { x: number; y: number };
+}
+
+interface PhysicalSizeLike {
+  width: number;
+  height: number;
+  toLogical?: (scaleFactor: number) => { width: number; height: number };
+}
+
+interface TauriMonitorLike {
+  name: string | null;
+  position: PhysicalPointLike;
+  size: PhysicalSizeLike;
+  workArea?: {
+    position: PhysicalPointLike;
+    size: PhysicalSizeLike;
+  };
+  scaleFactor: number;
+}
+
+function safeScaleFactor(value: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+function toLogicalPoint(
+  point: PhysicalPointLike,
+  scaleFactor: number,
+): { x: number; y: number } {
+  const scale = safeScaleFactor(scaleFactor);
+  if (typeof point.toLogical === 'function') {
+    const converted = point.toLogical(scale);
+    return { x: Math.round(converted.x), y: Math.round(converted.y) };
+  }
+  return { x: Math.round(point.x / scale), y: Math.round(point.y / scale) };
+}
+
+function toLogicalSize(
+  size: PhysicalSizeLike,
+  scaleFactor: number,
+): { width: number; height: number } {
+  const scale = safeScaleFactor(scaleFactor);
+  if (typeof size.toLogical === 'function') {
+    const converted = size.toLogical(scale);
+    return { width: Math.round(converted.width), height: Math.round(converted.height) };
+  }
+  return { width: Math.round(size.width / scale), height: Math.round(size.height / scale) };
+}
+
+function deriveMonitorDisplayId(monitor: TauriMonitorLike): string {
+  const trimmedName = monitor.name?.trim() ?? '';
+  if (trimmedName.length > 0) {
+    return trimmedName;
+  }
+  return `monitor:${monitor.position.x},${monitor.position.y},${monitor.size.width}x${monitor.size.height}`;
+}
+
+function isSameMonitor(
+  candidate: TauriMonitorLike,
+  reference: TauriMonitorLike | null,
+): boolean {
+  if (reference === null) {
+    return false;
+  }
+  return (
+    candidate.name === reference.name &&
+    candidate.position.x === reference.position.x &&
+    candidate.position.y === reference.position.y &&
+    candidate.size.width === reference.size.width &&
+    candidate.size.height === reference.size.height
+  );
+}
+
+function toNativeMonitorInfo(
+  monitor: TauriMonitorLike,
+  primary: TauriMonitorLike | null,
+): NativeMonitorInfo {
+  const scale = safeScaleFactor(monitor.scaleFactor);
+  const areaPos = monitor.workArea?.position ?? monitor.position;
+  const areaSize = monitor.workArea?.size ?? monitor.size;
+  const logicalPos = toLogicalPoint(areaPos, scale);
+  const logicalSize = toLogicalSize(areaSize, scale);
+
+  return {
+    displayId: deriveMonitorDisplayId(monitor),
+    x: logicalPos.x,
+    y: logicalPos.y,
+    width: Math.max(1, logicalSize.width),
+    height: Math.max(1, logicalSize.height),
+    scaleFactor: scale,
+    isPrimary: isSameMonitor(monitor, primary),
+  };
+}
+
+/** 构造基于 Tauri v2 Window/DPI API 的原生窗口桥接（所有 @tauri-apps/api 导入均收口于 src/lib/ipc.ts） */
+function createTauriNativeWindowBridge(): NativeWindowBridge {
+  let lastKnownScaleFactor = 1;
+
+  return {
+    async readGeometry(): Promise<NativeWindowGeometry | null> {
+      const { getCurrentWindow, currentMonitor } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      const [outerPos, innerSz, rawScale, curMon] = await Promise.all([
+        win.outerPosition(),
+        win.innerSize(),
+        win.scaleFactor(),
+        currentMonitor(),
+      ]);
+      const scale = safeScaleFactor(rawScale);
+      lastKnownScaleFactor = scale;
+      const logicalPos = toLogicalPoint(outerPos, scale);
+      const logicalSize = toLogicalSize(innerSz, scale);
+      return {
+        displayId: curMon !== null ? deriveMonitorDisplayId(curMon) : null,
+        x: logicalPos.x,
+        y: logicalPos.y,
+        width: logicalSize.width,
+        height: logicalSize.height,
+        scaleFactor: scale,
+      };
+    },
+
+    async listMonitors(): Promise<NativeMonitorInfo[]> {
+      const { availableMonitors, primaryMonitor } = await import('@tauri-apps/api/window');
+      const [monitors, primary] = await Promise.all([
+        availableMonitors(),
+        primaryMonitor(),
+      ]);
+      return monitors.map((mon) => toNativeMonitorInfo(mon, primary));
+    },
+
+    async applyGeometry(bounds: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }): Promise<void> {
+      const [{ getCurrentWindow }, { LogicalPosition, LogicalSize }] = await Promise.all([
+        import('@tauri-apps/api/window'),
+        import('@tauri-apps/api/dpi'),
+      ]);
+      const win = getCurrentWindow();
+      await win.setSize(new LogicalSize(Math.round(bounds.width), Math.round(bounds.height)));
+      await win.setPosition(new LogicalPosition(Math.round(bounds.x), Math.round(bounds.y)));
+    },
+
+    async minimize(): Promise<void> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().minimize();
+    },
+
+    async close(): Promise<void> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().close();
+    },
+
+    async destroy(): Promise<void> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().destroy();
+    },
+
+    async onResized(handler): Promise<UnlistenFn> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      return await win.onResized(({ payload }) => {
+        void win
+          .scaleFactor()
+          .then((raw) => safeScaleFactor(raw))
+          .catch(() => lastKnownScaleFactor)
+          .then((scale) => {
+            lastKnownScaleFactor = scale;
+            const logical = toLogicalSize(payload, scale);
+            handler({
+              width: logical.width,
+              height: logical.height,
+              scaleFactor: scale,
+            });
+          });
+      });
+    },
+
+    async onMoved(handler): Promise<UnlistenFn> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      return await win.onMoved(({ payload }) => {
+        void win
+          .scaleFactor()
+          .then((raw) => safeScaleFactor(raw))
+          .catch(() => lastKnownScaleFactor)
+          .then((scale) => {
+            lastKnownScaleFactor = scale;
+            const logical = toLogicalPoint(payload, scale);
+            handler({
+              x: logical.x,
+              y: logical.y,
+              scaleFactor: scale,
+            });
+          });
+      });
+    },
+
+    async onScaleChanged(handler): Promise<UnlistenFn> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      return await win.onScaleChanged(({ payload }) => {
+        const scale = safeScaleFactor(payload.scaleFactor);
+        lastKnownScaleFactor = scale;
+        const logical = toLogicalSize(payload.size, scale);
+        handler({
+          scaleFactor: scale,
+          width: logical.width,
+          height: logical.height,
+        });
+      });
+    },
+
+    async onCloseRequested(handler): Promise<UnlistenFn> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      return await win.onCloseRequested((event) => handler(event));
+    },
+  };
 }

@@ -971,3 +971,54 @@ const ACTION_BY_ID = new Map<string, ActionDefinition>(
 export function getActionById(id: string): ActionDefinition | undefined {
   return ACTION_BY_ID.get(id);
 }
+
+/** 10F 生产主壳必须绑定的全量应用级已交付动作 ID 清单（含 10F.1 view.toggle_sidebar 与操作出口） */
+export const PRODUCTION_REQUIRED_ACTION_IDS = [
+  'app.about',
+  'app.settings',
+  'view.working_copy',
+  'view.diff_unified',
+  'view.ignore_whitespace',
+  'view.toggle_sidebar',
+  'file.open_repo',
+  'repo.refresh',
+  'repo.commit',
+  'composer.ai_generate',
+  'working_copy.stage_all',
+  'working_copy.unstage_all',
+  'working_copy.toggle_stage_selected',
+  'repo.operation_continue',
+  'repo.operation_skip',
+  'repo.operation_abort',
+  'help.documentation',
+] as const;
+
+/** 交由桌面原生窗口生命周期处理的已交付动作 ID 清单 */
+export const WINDOW_LIFECYCLE_ACTION_IDS = [
+  'window.minimize',
+  'file.close_window',
+  'app.quit',
+] as const;
+
+/** 文本输入框聚焦期间交由系统/WebView 原生编辑栈处理的动作 ID 清单 */
+export const NATIVE_TEXT_EDIT_ACTION_IDS = [
+  'edit.cut',
+  'edit.copy',
+  'edit.paste',
+  'edit.select_all',
+] as const;
+
+/** 10F 原生菜单与生产主壳统一订阅的已交付动作全集（应用级动作 + 窗口生命周期动作） */
+export const PRODUCTION_NATIVE_MENU_ACTION_IDS: readonly string[] = [
+  ...PRODUCTION_REQUIRED_ACTION_IDS,
+  ...WINDOW_LIFECYCLE_ACTION_IDS,
+] as const;
+
+/** 返回指定已交付波次集合对应的全部冻结动作定义 */
+export function getDeliveredActionsForWaves(
+  deliveredWaves: ReadonlySet<string>,
+): ActionDefinition[] {
+  return ACTION_CATALOG.filter((action) =>
+    deliveredWaves.has(action.implementedInWave),
+  );
+}
