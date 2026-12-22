@@ -26,7 +26,9 @@ use crate::git::reader::{
 };
 use crate::ipc::{sanitize_diagnostic, AppError, AppErrorCode, RepoSnapshot};
 use crate::platform;
-use crate::repo_manager::{derive_repo_id, resolve_canonical_repo_paths, RepoHandle};
+use crate::repo_manager::{
+    derive_repo_id, resolve_canonical_repo_paths, RepoHandle, RepoSessionToken,
+};
 
 /// `git_dir` 下精确追踪的定向元数据文件清单
 pub const WATCHED_GIT_DIR_FILES: &[&str] = &[
@@ -2018,6 +2020,8 @@ enum PollDecision {
 #[derive(Clone)]
 struct WatcherShared {
     handle: Arc<RepoHandle>,
+    /// 启动监听器时绑定的不可变仓库会话令牌（用于会话关闭联动自停与防错代摘除）
+    session_token: Arc<RepoSessionToken>,
     config: WatchConfig,
     identity: WatcherIdentity,
     limits: ProbeLimits,
@@ -2036,13 +2040,22 @@ struct WatcherShared {
 }
 
 impl WatcherShared {
+    /// 查询监听器是否已停止或所属打开会话已被关闭
+    fn is_stopped_or_session_closed(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst) || self.session_token.is_closed()
+    }
+
     fn drift_error_message(&self) -> Option<String> {
         lock_mutex(&self.drift_error).clone()
     }
 
     fn ensure_running_for_action(&self) -> Result<(), AppError> {
-        if !self.stopped.load(Ordering::SeqCst) {
+        if !self.is_stopped_or_session_closed() {
             return Ok(());
+        }
+        if self.session_token.is_closed() && !self.stopped.swap(true, Ordering::SeqCst) {
+            self.cancel_token.cancel();
+            self.wakeup.notify_waiters();
         }
         let (state_ver, index_ver) = self.handle.current_versions();
         if let Some(reason) = self.drift_error_message() {
@@ -2058,7 +2071,11 @@ impl WatcherShared {
         }
         Err(AppError::cancelled(
             None,
-            format!("Repository watcher '{}' is stopped", self.handle.repo_id()),
+            format!(
+                "Repository watcher '{}' (session {}) is stopped",
+                self.handle.repo_id(),
+                self.session_token.session_generation()
+            ),
             Some(state_ver),
             Some(index_ver),
         ))
@@ -2129,7 +2146,7 @@ impl WatcherShared {
     }
 
     async fn probe_repo_state_async(&self) -> Result<ProbeState, ProbeError> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.is_stopped_or_session_closed() {
             return Err(ProbeError::Cancelled);
         }
         let identity = self.identity.clone();
@@ -2566,6 +2583,7 @@ impl std::fmt::Debug for RepoWatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RepoWatcher")
             .field("repo_id", &self.shared.handle.repo_id())
+            .field("session_generation", &self.session_generation())
             .field("config", &self.shared.config)
             .field("running", &self.is_running())
             .field("drift_error", &self.drift_error())
@@ -2619,8 +2637,10 @@ impl RepoWatcher {
         let (startup_settled_tx, startup_settled_rx) = watch::channel(false);
         let (loop_exited_tx, loop_exited_rx) = watch::channel(false);
 
+        let session_token = handle.session_token();
         let shared = WatcherShared {
             handle,
+            session_token,
             config,
             identity,
             limits,
@@ -2658,6 +2678,16 @@ impl RepoWatcher {
         self.shared.handle.repo_id()
     }
 
+    /// 返回当前监听器绑定的仓库打开会话代次（用于防错代停止校验）
+    pub fn session_generation(&self) -> u64 {
+        self.shared.session_token.session_generation()
+    }
+
+    /// 返回当前监听器绑定的打开会话令牌引用
+    pub fn session_token(&self) -> &Arc<RepoSessionToken> {
+        &self.shared.session_token
+    }
+
     /// 返回绑定的 `RepoHandle` 引用
     pub fn handle(&self) -> &Arc<RepoHandle> {
         &self.shared.handle
@@ -2670,7 +2700,7 @@ impl RepoWatcher {
 
     /// 查询后台监听任务当前是否仍在运行
     pub fn is_running(&self) -> bool {
-        !self.shared.stopped.load(Ordering::SeqCst) && !*self.loop_exited_rx.borrow()
+        !self.shared.is_stopped_or_session_closed() && !*self.loop_exited_rx.borrow()
     }
 
     /// 若监听器因工作树根目录或 `git_dir` 发生漂移而自停，返回脱敏后的漂移错误说明
@@ -2711,7 +2741,7 @@ impl RepoWatcher {
     /// - 跳过未追踪噪声目录并计入 `ignored_noise_dir_events`，但若路径属于当前 `FixedIndexSnapshot.entries` 中已追踪文件则不漏报；
     /// - 合法事件进入防抖合并队列，唤醒后台任务按防抖窗口统一调用 `RepoHandle::refresh_snapshot`。
     pub fn notify_raw_paths(&self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.shared.stopped.load(Ordering::SeqCst) {
+        if paths.is_empty() || self.shared.is_stopped_or_session_closed() {
             return;
         }
 
@@ -3097,7 +3127,7 @@ async fn run_watcher_loop(
     let mut next_poll_at = TokioInstant::now() + poll_interval;
 
     loop {
-        if shared.stopped.load(Ordering::SeqCst) {
+        if shared.is_stopped_or_session_closed() {
             break;
         }
 
@@ -3227,7 +3257,7 @@ async fn run_watcher_loop(
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
 
-            if shared.stopped.load(Ordering::SeqCst) {
+            if shared.is_stopped_or_session_closed() {
                 break;
             }
 
@@ -3300,7 +3330,7 @@ async fn drain_and_scan_if_ready(shared: &WatcherShared, allow_dirty_retry: bool
     }
 
     let _scan_guard = shared.scan_mutex.lock().await;
-    if shared.stopped.load(Ordering::SeqCst) {
+    if shared.is_stopped_or_session_closed() {
         return;
     }
 
@@ -3359,25 +3389,54 @@ impl WatcherManager {
         Arc::new(Self::new())
     }
 
-    /// 为指定仓库原子启动（或幂等复用同句柄活跃中的）定向防抖监听器：
-    /// 锁内执行二次检查与非阻塞任务派生，消除并发注册返回已停止旧实例的竞态（P2-05）。
+    /// 为指定仓库原子启动（或幂等复用同句柄同会话代次活跃中的）定向防抖监听器：
+    /// - 若句柄所属打开会话已关闭，立即拒绝启动并返回 `StaleState`；
+    /// - 锁内执行二次检查与非阻塞任务派生，消除并发注册返回已停止旧实例的竞态（P2-05 / P1-05）。
     pub fn watch_repo(
         &self,
         handle: Arc<RepoHandle>,
         config: WatchConfig,
     ) -> Result<Arc<RepoWatcher>, AppError> {
+        if handle.is_closed() {
+            let (state_ver, index_ver) = handle.current_versions();
+            return Err(AppError::stale_state(
+                format!(
+                    "Refusing to start watcher for closed repository session '{}' (gen={})",
+                    handle.repo_id(),
+                    handle.session_generation()
+                ),
+                None,
+                Some(state_ver),
+                Some(index_ver),
+            ));
+        }
+
         let rt_handle = tokio::runtime::Handle::try_current().map_err(|_| {
             AppError::internal_error(
                 "Active Tokio runtime is required to start RepoWatcher background task",
             )
         })?;
         let repo_id = handle.repo_id().to_string();
+        let target_generation = handle.session_generation();
         let identity = WatcherIdentity::capture(&handle);
 
         let (watcher, displaced) = {
             let mut guard = lock_mutex(&self.watchers);
+            if handle.is_closed() {
+                let (state_ver, index_ver) = handle.current_versions();
+                return Err(AppError::stale_state(
+                    format!(
+                        "Repository session '{}' (gen={target_generation}) closed before watcher registration",
+                        handle.repo_id()
+                    ),
+                    None,
+                    Some(state_ver),
+                    Some(index_ver),
+                ));
+            }
             if let Some(existing) = guard.get(&repo_id) {
                 if Arc::ptr_eq(existing.handle(), &handle)
+                    && existing.session_generation() == target_generation
                     && existing.is_running()
                     && existing.config() == &config
                 {
@@ -3407,6 +3466,54 @@ impl WatcherManager {
         let trimmed = repo_id.trim();
         let guard = lock_mutex(&self.watchers);
         guard.get(trimmed).cloned()
+    }
+
+    /// 仅当当前注册的监听器绑定的是指定 `session_generation` 时原子摘除并返回具体实例（不触发停止）；
+    /// 若注册表中已是关闭后立即重开产生的新代次监听器，绝不触碰并返回 `None`，彻底消除错代停机竞态（P1-05）。
+    pub fn take_watcher_for_session(
+        &self,
+        repo_id: &str,
+        session_generation: u64,
+    ) -> Option<Arc<RepoWatcher>> {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() || session_generation == 0 {
+            return None;
+        }
+        let mut guard = lock_mutex(&self.watchers);
+        let matches_generation = guard
+            .get(trimmed)
+            .is_some_and(|watcher| watcher.session_generation() == session_generation);
+        if matches_generation {
+            guard.remove(trimmed)
+        } else {
+            None
+        }
+    }
+
+    /// 仅当当前注册的监听器绑定的是指定 `session_generation` 时原子摘除并在锁外非阻塞触发 `stop()`，
+    /// 返回被摘除的具体实例供调用方在锁外执行 `stop_and_wait().await`。
+    pub fn unwatch_session(
+        &self,
+        repo_id: &str,
+        session_generation: u64,
+    ) -> Option<Arc<RepoWatcher>> {
+        let removed = self.take_watcher_for_session(repo_id, session_generation);
+        if let Some(ref watcher) = removed {
+            watcher.stop();
+        }
+        removed
+    }
+
+    /// 仅当当前注册的监听器绑定的是指定 `session_generation` 时原子摘除并在锁外等待该具体实例彻底退出，
+    /// 绝不误伤重开后的新代次监听器。
+    pub async fn unwatch_session_and_wait(&self, repo_id: &str, session_generation: u64) -> bool {
+        let removed = self.take_watcher_for_session(repo_id, session_generation);
+        if let Some(watcher) = removed {
+            watcher.stop_and_wait().await;
+            true
+        } else {
+            false
+        }
     }
 
     /// 停止并移除指定仓库的监听器（同步非阻塞入口，返回是否实际移除了条目）
@@ -5011,6 +5118,108 @@ mod tests {
             assert!(watch_mgr.unwatch_repo_and_wait(handle.repo_id()).await);
             assert!(!replacement.is_running());
             assert!(!watch_mgr.unwatch_repo_and_wait(handle.repo_id()).await);
+            assert!(watch_mgr.watched_repo_ids().is_empty());
+        });
+    }
+
+    /// P1-05：关仓一次性摘除对应会话代次的 watcher 实例，即使关仓后立即重开同仓，
+    /// 旧关闭流程等待旧实例退出或迟到按旧代次摘除绝不会错杀新代次 watcher。
+    #[test]
+    fn p1_05_session_generation_unwatch_prevents_stopping_reopened_watcher() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-05-generation-unwatch");
+            let data_dir = tmp.path().join("app-data");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let watch_mgr = WatcherManager::new_shared();
+            let repo_mgr = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir,
+                Arc::clone(&watch_mgr),
+            );
+
+            let config = WatchConfig {
+                poll_interval: Duration::from_secs(30),
+                debounce_window: Duration::from_millis(20),
+                max_debounce_wait: Duration::from_millis(80),
+                storm_coalesce_threshold: 8,
+            };
+
+            // 1. 首次打开并启动第 1 代 watcher
+            let (handle_v1, _) = repo_mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo v1");
+            let repo_id = handle_v1.repo_id().to_string();
+            let gen1 = handle_v1.session_generation();
+            let watcher_v1 = watch_mgr
+                .watch_repo(Arc::clone(&handle_v1), config.clone())
+                .expect("start watcher v1");
+            assert_eq!(watcher_v1.session_generation(), gen1);
+            assert!(watcher_v1.is_running());
+
+            // 2. 一次性原子关仓摘除旧会话与 watcher_v1（暂不等待其退出，模拟关闭与重开交错竞态）
+            let closed_v1 = repo_mgr
+                .close_repo_session(&repo_id)
+                .expect("close repo v1 session must return ClosedRepoSession");
+            assert_eq!(closed_v1.repo_id, repo_id);
+            assert_eq!(closed_v1.session_generation, gen1);
+            assert!(handle_v1.is_closed());
+            assert!(closed_v1
+                .watcher
+                .as_ref()
+                .is_some_and(|w| Arc::ptr_eq(w, &watcher_v1)));
+            assert!(watch_mgr.get_watcher(&repo_id).is_none());
+
+            // 对已关闭的旧会话句柄再次注册 watcher 必须被明确拒绝
+            let stale_watch_err = watch_mgr
+                .watch_repo(Arc::clone(&handle_v1), config.clone())
+                .expect_err("watch_repo on closed handle must return StaleState");
+            assert_eq!(stale_watch_err.code, AppErrorCode::StaleState);
+
+            // 3. 在旧关闭任务尚未 await 完成前，立即重开同一仓库并注册第 2 代 watcher
+            let (handle_v2, _) = repo_mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("reopen repo v2");
+            let gen2 = handle_v2.session_generation();
+            assert!(
+                gen2 > gen1,
+                "reopened session generation ({gen2}) must strictly exceed closed generation ({gen1})"
+            );
+            assert!(!handle_v2.is_closed());
+            let watcher_v2 = watch_mgr
+                .watch_repo(Arc::clone(&handle_v2), config)
+                .expect("start watcher v2");
+            assert_eq!(watcher_v2.session_generation(), gen2);
+            assert!(watcher_v2.is_running());
+
+            // 4. 旧关闭流程锁外等待被摘除的 watcher_v1 退出，并模拟迟到的旧代次 unwatch_session_and_wait
+            closed_v1.wait_for_watcher_stop().await;
+            assert!(!watcher_v1.is_running());
+            assert!(
+                !watch_mgr.unwatch_session_and_wait(&repo_id, gen1).await,
+                "stale generation unwatch must never touch reopened watcher"
+            );
+
+            // 新代次 watcher_v2 与 handle_v2 必须依然存活且仍注册在表内
+            assert!(!handle_v2.is_closed());
+            assert!(watcher_v2.is_running());
+            let active_in_table = watch_mgr
+                .get_watcher(&repo_id)
+                .expect("reopened watcher v2 must remain registered");
+            assert!(Arc::ptr_eq(&active_in_table, &watcher_v2));
+
+            // 5. 正常关闭第 2 代会话并等待 watcher_v2 彻底停机
+            let closed_v2 = repo_mgr
+                .close_repo_session(&repo_id)
+                .expect("close repo v2 session");
+            assert_eq!(closed_v2.session_generation, gen2);
+            assert!(handle_v2.is_closed());
+            closed_v2.wait_for_watcher_stop().await;
+            assert!(!watcher_v2.is_running());
             assert!(watch_mgr.watched_repo_ids().is_empty());
         });
     }

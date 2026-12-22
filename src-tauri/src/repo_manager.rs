@@ -1,29 +1,111 @@
-//! 仓库注册管理、规范 gitdir 别名收敛、每仓串行写队列与单调版本广播模块
+//! 仓库注册管理、规范 gitdir 别名收敛、多仓窗口聚焦、书签持久化、每仓串行写队列与单调版本广播模块
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OnceCell, Semaphore};
 
-use crate::env_fix::{CancellationToken, EnvFixState};
+use crate::env_fix::{CancellationToken, EnvFixState, ProcessRunner};
 use crate::git::reader::{
     compute_index_fingerprint, scan_repo_snapshot_with_expected_identity, FixedIndexSnapshot,
     FrozenRepoIdentity, IndexFingerprint, RepoScanResult,
 };
 use crate::git::state::resolve_git_paths;
-use crate::ipc::{sanitize_diagnostic, AppError, AppErrorCode, HeadKind, RepoSnapshot};
+use crate::ipc::{
+    sanitize_diagnostic, AppError, AppErrorCode, BookmarkEntry, BookmarkFolder,
+    BookmarkMutationRequest, BookmarkRepoSummary, BookmarkStoreSnapshot, HeadKind, RecentRepoEntry,
+    RepoSnapshot, WindowFocusOutcome, WindowFocusRequest, WindowFocusResponse, MAX_JS_SAFE_INT,
+};
+use crate::platform::{self, AuthMode, OsCommandSpec, PathResolutionMode, PlatformTarget};
 
 /// Tauri 仓库快照版本变更广播事件名（严格符合 Tauri v2 事件命名规范，不含 `.`）
 pub const REPO_SNAPSHOT_UPDATED_EVENT: &str = "turret:repo-snapshot-updated";
 
+/// 动态新建仓库窗口标签前缀（与 Tauri capabilities `repo-*` / `repo-window-*` 模式严格对齐）
+pub const REPO_WINDOW_LABEL_PREFIX: &str = "repo-window-";
+
 /// 符号引用最大解析深度（与 `git/state.rs` 保持一致）
 const MAX_SYMBOLIC_REF_DEPTH: usize = 8;
+
+/// 书签、分组与最近打开仓库持久化文件名与结构版本号
+const BOOKMARK_STORE_FILE_NAME: &str = "bookmarks.json";
+const BOOKMARK_STORE_SCHEMA_VERSION: u32 = 1;
+
+/// 最近打开仓库列表最大保留条数
+const MAX_RECENT_REPOS: usize = 32;
+
+/// 书签摘要受监管只读 Git 探测默认单命令超时（防止慢盘或卡死进程阻塞工作线程）
+const BOOKMARK_SUMMARY_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 异步书签摘要探测最大并发度（通过 Tokio Semaphore 限流，避免大量书签并发引发子进程风暴）
+const BOOKMARK_SUMMARY_MAX_CONCURRENCY: usize = 4;
+
+/// 书签存储原子替换临时文件单调序号
+static NEXT_BOOKMARK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 仓库打开会话全局单调递增代次发生器（从 1 开始，确保跨关闭重开与跨独立管理器实例永不碰撞）
+static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 单个已打开仓库会话的不可变身份与关闭状态令牌：
+/// - 每次打开仓库会话（含持写重开新建会话代次）分配全局单调递增的 `session_generation`（>= 1）；
+/// - 关仓时先原子将 `closed` 置为 `true` 再摘除句柄与清理租约，旧代次令牌永久失效且绝不复活；
+/// - 供 `git/reader.rs` 图片预览签发/解析与 `watcher.rs` 防错代停机共用，完全兼容独立非 `shared()` 管理器实例。
+#[derive(Debug)]
+pub struct RepoSessionToken {
+    repo_id: String,
+    session_generation: u64,
+    closed: Arc<AtomicBool>,
+}
+
+impl RepoSessionToken {
+    fn new(repo_id: String) -> Arc<Self> {
+        let session_generation = NEXT_SESSION_GENERATION
+            .fetch_add(1, Ordering::SeqCst)
+            .max(1);
+        Arc::new(Self {
+            repo_id,
+            session_generation,
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// 返回该会话所属仓库的唯一标识 `repo_id`
+    pub fn repo_id(&self) -> &str {
+        &self.repo_id
+    }
+
+    /// 返回本次打开会话的全局单调递增代次（>= 1）
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation
+    }
+
+    /// 查询该会话是否已被关闭（原子读取）
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// 查询该会话当前是否仍处于有效未关闭状态
+    pub fn is_active(&self) -> bool {
+        !self.is_closed()
+    }
+
+    /// 返回底层原子关闭标记句柄（供跨模块共享观测）
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closed)
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
 
 /// 获取短期内存互斥锁（遇毒化时平滑恢复内部状态，绝不跨 `.await` 持有）
 fn lock_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -277,6 +359,10 @@ impl RepoCoordinatorEntry {
         guard.live_handle.upgrade()
     }
 
+    fn has_active_writes(&self) -> bool {
+        self.active_write_count.load(Ordering::SeqCst) > 0
+    }
+
     fn next_open_version_hints(&self) -> (u64, u64) {
         let guard = lock_mutex(&self.watermarks);
         let next_state = guard.state_version.saturating_add(1).max(1);
@@ -482,6 +568,8 @@ pub struct RepoHandle {
     is_linked_worktree: bool,
     env_state: EnvFixState,
     coordinator: Arc<RepoCoordinatorEntry>,
+    /// 当前活动打开会话令牌（关仓时先将旧令牌标记 `closed = true`，持写重开复用句柄时签发新代次令牌）
+    session: StdMutex<Arc<RepoSessionToken>>,
     state: StdMutex<RepoRuntimeState>,
     /// 独立广播串行锁（记录已广播的最高 `state_version`）：
     /// 仅在释放 `state` 锁之后获取，按单调顺序调用 `watch::Sender::send_replace()`，彻底消除锁反转与乱序广播。
@@ -520,7 +608,12 @@ impl RepoHandle {
         let mut wm = lock_mutex(&coordinator.watermarks);
 
         if let Some(existing) = wm.live_handle.upgrade() {
-            if existing.matches_canonical(&canonical) {
+            if existing.matches_canonical(&canonical)
+                && (existing.is_session_active() || coordinator.has_active_writes())
+            {
+                if existing.is_closed() {
+                    let _ = existing.reopen_session();
+                }
                 return (existing, true);
             }
         }
@@ -568,6 +661,7 @@ impl RepoHandle {
         wm.next_read_seq = init_read_seq;
         wm.latest_index_fingerprint = Some(scan.index_fingerprint);
 
+        let session_token = RepoSessionToken::new(repo_id.clone());
         let handle = Arc::new(Self {
             repo_id,
             canonical_worktree_root: canonical.worktree_root,
@@ -576,6 +670,7 @@ impl RepoHandle {
             is_linked_worktree: canonical.is_linked_worktree,
             env_state,
             coordinator: Arc::clone(&coordinator),
+            session: StdMutex::new(session_token),
             state: StdMutex::new(runtime_state),
             broadcast_lock: StdMutex::new(init_state_version),
             snapshot_tx,
@@ -588,6 +683,52 @@ impl RepoHandle {
     /// 返回仓库稳定唯一标识 `repo_id`
     pub fn repo_id(&self) -> &str {
         &self.repo_id
+    }
+
+    /// 返回当前活动打开会话的全局单调递增代次（>= 1）
+    pub fn session_generation(&self) -> u64 {
+        lock_mutex(&self.session).session_generation()
+    }
+
+    /// 查询当前句柄关联的打开会话是否已关闭
+    pub fn is_closed(&self) -> bool {
+        lock_mutex(&self.session).is_closed()
+    }
+
+    /// 查询当前句柄关联的打开会话是否处于有效未关闭状态
+    pub fn is_session_active(&self) -> bool {
+        !self.is_closed()
+    }
+
+    /// 捕获当前打开会话的不可变令牌（含 `repo_id`、`session_generation` 与 `Arc<AtomicBool>` 关闭标记），
+    /// 供图片预览签发/解析与 watcher 绑定同一有效会话
+    pub fn session_token(&self) -> Arc<RepoSessionToken> {
+        Arc::clone(&lock_mutex(&self.session))
+    }
+
+    /// 校验给定令牌是否仍为当前句柄的有效活动会话（同一 `repo_id`、同一 `session_generation` 且未关闭）
+    pub fn is_session_token_current(&self, token: &RepoSessionToken) -> bool {
+        if token.is_closed() || token.repo_id() != self.repo_id {
+            return false;
+        }
+        let current = lock_mutex(&self.session);
+        current.is_active() && current.session_generation() == token.session_generation()
+    }
+
+    /// 原子标记当前会话为已关闭并返回被关闭的会话令牌（P1-07：关仓时先使会话失效再摘除句柄）
+    fn mark_session_closed(&self) -> Arc<RepoSessionToken> {
+        let token = Arc::clone(&lock_mutex(&self.session));
+        token.mark_closed();
+        token
+    }
+
+    /// 持写期间重开复用句柄时签发严格递增代次的新会话令牌（旧令牌保持永久关闭失效）
+    fn reopen_session(&self) -> Arc<RepoSessionToken> {
+        let mut guard = lock_mutex(&self.session);
+        guard.mark_closed();
+        let next = RepoSessionToken::new(self.repo_id.clone());
+        *guard = Arc::clone(&next);
+        next
     }
 
     /// 返回规范化后的工作区根目录路径
@@ -1629,7 +1770,454 @@ impl RepoHandle {
     }
 }
 
-/// 全局仓库注册与并发调度管理器（按规范 `canonical_git_dir` 原子收敛同一物理仓库句柄与持久写队列）
+/// 正在并发打开中的仓库保留位记录（按规范 `repo_id` 唯一占位，防止同仓多窗并发互搏）
+#[derive(Debug, Clone)]
+struct OpenReservation {
+    reservation_id: u64,
+    repo_id: String,
+    window_label: String,
+    canonical_worktree_path: String,
+    canonical_git_dir_path: String,
+}
+
+/// 窗口与仓库双向绑定表及并发打开保留位状态（仅在短期内存互斥锁内操作，绝不跨 `.await` 持有）
+#[derive(Debug)]
+struct WindowBindingState {
+    next_window_seq: u64,
+    next_reservation_id: u64,
+    /// `window_label -> repo_id`
+    window_to_repo: HashMap<String, String>,
+    /// `repo_id -> 已绑定窗口标签列表`（按绑定顺序保留，支持同仓多窗引用计数）
+    repo_to_windows: HashMap<String, Vec<String>>,
+    /// 正在并发打开中的仓库保留位：`repo_id -> OpenReservation`
+    opening_by_repo: HashMap<String, OpenReservation>,
+    /// 正在并发打开中已预留的窗口标签：`window_label -> repo_id`
+    reserved_windows: HashMap<String, String>,
+    /// 保留位提交或回滚时的状态变更通知（供新窗口启动瞬时等待对应标签完成提交）
+    commit_notify: Arc<Notify>,
+}
+
+impl Default for WindowBindingState {
+    fn default() -> Self {
+        Self {
+            next_window_seq: 0,
+            next_reservation_id: 0,
+            window_to_repo: HashMap::new(),
+            repo_to_windows: HashMap::new(),
+            opening_by_repo: HashMap::new(),
+            reserved_windows: HashMap::new(),
+            commit_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl WindowBindingState {
+    fn is_window_label_in_use(&self, label: &str) -> bool {
+        self.window_to_repo.contains_key(label) || self.reserved_windows.contains_key(label)
+    }
+
+    /// 分配不与已绑定窗口或并发占位窗口冲突的窗口标签（优先采用空闲的 `preferred`）
+    fn allocate_window_label(&mut self, preferred: Option<&str>) -> String {
+        if let Some(raw) = preferred {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.is_window_label_in_use(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+        loop {
+            self.next_window_seq = self.next_window_seq.saturating_add(1);
+            let candidate = format!("{REPO_WINDOW_LABEL_PREFIX}{}", self.next_window_seq);
+            if !self.is_window_label_in_use(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// 绑定窗口到目标仓库；若该窗口原绑定了另一旧仓且旧仓不再被任何窗口或并发保留位引用，返回 `Some(prev_repo_id)`
+    fn bind_locked(&mut self, window_label: &str, repo_id: &str) -> Option<String> {
+        if self
+            .window_to_repo
+            .get(window_label)
+            .is_some_and(|prev_repo| prev_repo == repo_id)
+        {
+            return None;
+        }
+        let mut unreferenced_prev = None;
+        if let Some(prev_repo) = self
+            .window_to_repo
+            .insert(window_label.to_string(), repo_id.to_string())
+        {
+            let became_empty = match self.repo_to_windows.get_mut(&prev_repo) {
+                Some(labels) => {
+                    labels.retain(|lbl| lbl != window_label);
+                    labels.is_empty()
+                }
+                None => true,
+            };
+            if became_empty {
+                self.repo_to_windows.remove(&prev_repo);
+                if !self.opening_by_repo.contains_key(&prev_repo) {
+                    unreferenced_prev = Some(prev_repo);
+                }
+            }
+        }
+        let labels = self.repo_to_windows.entry(repo_id.to_string()).or_default();
+        if !labels.iter().any(|lbl| lbl == window_label) {
+            labels.push(window_label.to_string());
+        }
+        unreferenced_prev
+    }
+
+    /// 解除窗口绑定并返回 `(repo_id, still_referenced)`（保留位亦计入引用，防止误关正并发打开中的仓库）
+    fn unbind_locked(&mut self, window_label: &str) -> Option<(String, bool)> {
+        let repo_id = self.window_to_repo.remove(window_label)?;
+        let has_other_windows = if let Some(labels) = self.repo_to_windows.get_mut(&repo_id) {
+            labels.retain(|lbl| lbl != window_label);
+            if labels.is_empty() {
+                self.repo_to_windows.remove(&repo_id);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let still_referenced = has_other_windows || self.opening_by_repo.contains_key(&repo_id);
+        Some((repo_id, still_referenced))
+    }
+
+    fn unbind_all_for_repo_locked(&mut self, repo_id: &str) {
+        if let Some(labels) = self.repo_to_windows.remove(repo_id) {
+            for label in labels {
+                if self
+                    .window_to_repo
+                    .get(&label)
+                    .is_some_and(|owner| owner == repo_id)
+                {
+                    self.window_to_repo.remove(&label);
+                }
+            }
+        }
+    }
+
+    fn window_label_for_repo_locked(&self, repo_id: &str) -> Option<String> {
+        self.repo_to_windows
+            .get(repo_id)
+            .and_then(|labels| labels.first())
+            .cloned()
+    }
+
+    fn repo_id_for_window_locked(&self, window_label: &str) -> Option<String> {
+        self.window_to_repo.get(window_label).cloned()
+    }
+}
+
+/// 并发打开保留位 RAII 守卫：打开失败、取消、panic 或 Future 提前 Drop 时自动回收占位，绝不留僵尸条目
+struct OpenReservationGuard<'a> {
+    window_bindings: &'a StdMutex<WindowBindingState>,
+    repo_id: String,
+    window_label: String,
+    reservation_id: u64,
+    disarmed: bool,
+}
+
+impl OpenReservationGuard<'_> {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for OpenReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let notify = {
+            let mut state = lock_mutex(self.window_bindings);
+            if state
+                .opening_by_repo
+                .get(&self.repo_id)
+                .is_some_and(|rec| rec.reservation_id == self.reservation_id)
+            {
+                state.opening_by_repo.remove(&self.repo_id);
+            }
+            if state
+                .reserved_windows
+                .get(&self.window_label)
+                .is_some_and(|owner| owner == &self.repo_id)
+            {
+                state.reserved_windows.remove(&self.window_label);
+            }
+            Arc::clone(&state.commit_notify)
+        };
+        notify.notify_waiters();
+    }
+}
+
+/// 一次关仓、窗口切仓或最后窗口引用解除后一次性原子摘除的会话资源：
+/// 对应会话令牌在摘除前已置为关闭，具体 `watcher` 实例已按精确 `session_generation` 摘除并触发非阻塞 `stop()`，
+/// 调用方可在锁外执行 `wait_for_watcher_stop().await`，严禁再按 `repo_id` 二次查找（P1-05）。
+#[derive(Debug)]
+pub struct ClosedRepoSession {
+    /// 被关闭的仓库唯一标识
+    pub repo_id: String,
+    /// 被关闭会话的精确全局单调代次
+    pub session_generation: u64,
+    /// 已原子标记为关闭失效的会话令牌
+    pub session_token: Option<Arc<RepoSessionToken>>,
+    /// 被摘除的仓库句柄（若仓库当时处于已初始化状态）
+    pub handle: Option<Arc<RepoHandle>>,
+    /// 对应本次会话代次被一次性摘除的具体 watcher 实例
+    pub watcher: Option<Arc<crate::watcher::RepoWatcher>>,
+}
+
+impl ClosedRepoSession {
+    /// 在锁外等待本次被摘除的具体 watcher 实例彻底退出，绝不再按 `repo_id` 二次查找（消除错代停机竞态）
+    pub async fn wait_for_watcher_stop(&self) {
+        if let Some(ref watcher) = self.watcher {
+            watcher.stop_and_wait().await;
+        }
+    }
+}
+
+/// 原子摘除阶段暂存的数据（在释放全部内部锁后转为 `ClosedRepoSession` 并执行锁外收尾）
+struct DetachRepoPlan {
+    repo_id: String,
+    session_generation: u64,
+    session_token: Option<Arc<RepoSessionToken>>,
+    handle: Option<Arc<RepoHandle>>,
+    watcher: Option<Arc<crate::watcher::RepoWatcher>>,
+}
+
+/// 两阶段窗口聚焦/开窗的预备结果（P1-01：使开窗保留位全程覆盖 watcher 启动与真实 Webview 建窗）
+#[derive(Debug)]
+pub enum WindowFocusPreparation {
+    /// 仓库已绑定既有窗口，可直接聚焦（附带最新句柄与快照）
+    FocusedExisting {
+        response: WindowFocusResponse,
+        handle: Arc<RepoHandle>,
+    },
+    /// 同仓正处于并发开窗保留期（含 watcher 启动或真实建窗尚未完成），直接返回 `ReservedConcurrent`
+    ReservedConcurrent { response: WindowFocusResponse },
+    /// 新窗口已打开句柄并持续持有保留位：
+    /// 调用方应在启动 watcher 与创建真实 Webview 窗口全部成功后调用 `commit().await` 一次性提交绑定与最近记录；
+    /// 任一步失败调用 `rollback()` / `rollback_and_wait().await` 或直接 Drop 均自动回滚保留位与未引用资源。
+    ReservedNew(PendingWindowOpen),
+}
+
+/// 持有开窗并发保留位的两阶段守卫（覆盖仓库打开、watcher 启动与真实 Webview 建窗全过程）
+#[derive(Debug)]
+pub struct PendingWindowOpen {
+    manager: Arc<RepoManager>,
+    reservation_id: u64,
+    repo_id: String,
+    window_label: String,
+    canonical: CanonicalRepoPaths,
+    canonical_worktree_path: String,
+    canonical_git_dir_path: String,
+    handle: Arc<RepoHandle>,
+    snapshot: RepoSnapshot,
+    /// 本次开窗前该仓库是否尚无已注册句柄（用于失败回滚时判定是否摘除未引用句柄）
+    opened_fresh_handle: bool,
+    settled: bool,
+}
+
+impl PendingWindowOpen {
+    /// 返回本次预备打开的仓库 `repo_id`
+    pub fn repo_id(&self) -> &str {
+        &self.repo_id
+    }
+
+    /// 返回为本次新窗口预留的 `window_label`
+    pub fn window_label(&self) -> &str {
+        &self.window_label
+    }
+
+    /// 返回冻结的规范工作区路径字符串
+    pub fn canonical_worktree_path(&self) -> &str {
+        &self.canonical_worktree_path
+    }
+
+    /// 返回冻结的规范 `.git` 目录路径字符串
+    pub fn canonical_git_dir_path(&self) -> &str {
+        &self.canonical_git_dir_path
+    }
+
+    /// 返回本次打开的共享仓库句柄引用（供调用方启动 watcher）
+    pub fn handle(&self) -> &Arc<RepoHandle> {
+        &self.handle
+    }
+
+    /// 返回本次打开捕获的仓库快照引用
+    pub fn snapshot(&self) -> &RepoSnapshot {
+        &self.snapshot
+    }
+
+    /// 在 watcher 启动与真实 Webview 建窗全部成功后一次性提交窗口绑定并记录最近打开仓库：
+    /// - 提交前强制复核实时仓库工作区、`git_dir`、`common_dir` 与 `repo_id` 精确一致（P1-02）；
+    /// - 若期间发生身份漂移或会话已被关闭，自动回滚保留位与未引用句柄并返回 `StaleState`。
+    pub async fn commit(mut self) -> Result<WindowFocusResponse, AppError> {
+        if self.handle.is_closed() {
+            let (state_ver, index_ver) = self.handle.current_versions();
+            if let Some(closed) = self.rollback_inner() {
+                closed.wait_for_watcher_stop().await;
+            }
+            return Err(AppError::stale_state(
+                format!(
+                    "Repository session '{}' closed before window '{}' could be committed",
+                    self.repo_id, self.window_label
+                ),
+                None,
+                Some(state_ver),
+                Some(index_ver),
+            ));
+        }
+
+        if let Err(err) = self.handle.verify_matches_canonical(&self.canonical, None) {
+            if let Some(closed) = self.rollback_inner() {
+                closed.wait_for_watcher_stop().await;
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = verify_live_canonical_identity_async(
+            self.canonical.clone(),
+            self.repo_id.clone(),
+            None,
+            Some(self.handle.current_versions()),
+        )
+        .await
+        {
+            if let Some(closed) = self.rollback_inner() {
+                closed.wait_for_watcher_stop().await;
+            }
+            return Err(err);
+        }
+
+        let (final_outcome, final_window_label, notify) = {
+            let mut state = lock_mutex(&self.manager.window_bindings);
+            if state
+                .opening_by_repo
+                .get(&self.repo_id)
+                .is_some_and(|rec| rec.reservation_id == self.reservation_id)
+            {
+                state.opening_by_repo.remove(&self.repo_id);
+            }
+            if state
+                .reserved_windows
+                .get(&self.window_label)
+                .is_some_and(|owner| owner == &self.repo_id)
+            {
+                state.reserved_windows.remove(&self.window_label);
+            }
+
+            let (outcome, label) =
+                if let Some(existing_label) = state.window_label_for_repo_locked(&self.repo_id) {
+                    (WindowFocusOutcome::FocusedExisting, existing_label)
+                } else {
+                    let effective_label = if state.window_to_repo.contains_key(&self.window_label) {
+                        state.allocate_window_label(None)
+                    } else {
+                        self.window_label.clone()
+                    };
+                    let _ = state.bind_locked(&effective_label, &self.repo_id);
+                    (WindowFocusOutcome::OpenedNew, effective_label)
+                };
+            self.settled = true;
+            (outcome, label, Arc::clone(&state.commit_notify))
+        };
+        notify.notify_waiters();
+
+        // 仅在窗口绑定成功提交后再持久化最近打开记录（且遵循 P0-05 绝不覆写损坏书签）
+        let _ = self.manager.record_recent_repo_async(&self.handle).await;
+
+        Ok(WindowFocusResponse {
+            outcome: final_outcome,
+            window_label: final_window_label,
+            repo_id: self.handle.repo_id().to_string(),
+            canonical_worktree_path: self.canonical_worktree_path.clone(),
+            canonical_git_dir_path: self.canonical_git_dir_path.clone(),
+            snapshot: Some(self.snapshot.clone()),
+        })
+    }
+
+    /// 同步回滚开窗保留位：原子摘除本次未被引用的新打开句柄与对应代次 watcher，绝不写最近记录
+    pub fn rollback(mut self) -> Option<ClosedRepoSession> {
+        self.rollback_inner()
+    }
+
+    /// 异步回滚开窗保留位并在锁外等待本次对应代次 watcher 彻底退出，绝不写最近记录
+    pub async fn rollback_and_wait(mut self) -> Option<ClosedRepoSession> {
+        let closed = self.rollback_inner();
+        if let Some(ref session) = closed {
+            session.wait_for_watcher_stop().await;
+        }
+        closed
+    }
+
+    fn rollback_inner(&mut self) -> Option<ClosedRepoSession> {
+        if self.settled {
+            return None;
+        }
+        self.settled = true;
+
+        let watcher_mgr = self.manager.effective_watcher_registry();
+        let target_gen = self.handle.session_generation();
+        let (plan, notify) = {
+            let mut state = lock_mutex(&self.manager.window_bindings);
+            if state
+                .opening_by_repo
+                .get(&self.repo_id)
+                .is_some_and(|rec| rec.reservation_id == self.reservation_id)
+            {
+                state.opening_by_repo.remove(&self.repo_id);
+            }
+            if state
+                .reserved_windows
+                .get(&self.window_label)
+                .is_some_and(|owner| owner == &self.repo_id)
+            {
+                state.reserved_windows.remove(&self.window_label);
+            }
+
+            let unreferenced = !state.repo_to_windows.contains_key(&self.repo_id)
+                && !state.opening_by_repo.contains_key(&self.repo_id);
+            let plan = if unreferenced && self.opened_fresh_handle {
+                self.manager.detach_repo_session_while_bindings_locked(
+                    &self.repo_id,
+                    Some(target_gen),
+                    &watcher_mgr,
+                )
+            } else if unreferenced {
+                watcher_mgr
+                    .take_watcher_for_session(&self.repo_id, target_gen)
+                    .map(|watcher| DetachRepoPlan {
+                        repo_id: self.repo_id.clone(),
+                        session_generation: target_gen,
+                        session_token: None,
+                        handle: None,
+                        watcher: Some(watcher),
+                    })
+            } else {
+                None
+            };
+            (plan, Arc::clone(&state.commit_notify))
+        };
+        notify.notify_waiters();
+
+        plan.map(RepoManager::finalize_detached_repo_session)
+    }
+}
+
+impl Drop for PendingWindowOpen {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.rollback_inner();
+        }
+    }
+}
+
+/// 全局仓库注册与并发调度管理器（按规范 `canonical_git_dir` 原子收敛同一物理仓库句柄、窗口映射、书签存储与持久写队列）
 #[derive(Debug)]
 pub struct RepoManager {
     env_state: EnvFixState,
@@ -1637,6 +2225,20 @@ pub struct RepoManager {
     /// 独立于 `close_repo()` 生命周期的持久协调表：保存每仓唯一写队列、活动写计数、单调版本水位与存活句柄弱引用
     coordinators: StdMutex<HashMap<String, Arc<RepoCoordinatorEntry>>>,
     version_listeners: Arc<VersionListenerHub>,
+    /// 显式配置的书签持久化目录（`None` 表示未显式配置；独立测试与 Tauri 生产入口通过构造或 `set_data_dir` 注入）
+    data_dir: StdMutex<Option<PathBuf>>,
+    /// 未显式配置时按需缓存的默认数据目录（与 `data_dir` 分离，确保 `has_configured_data_dir()` 语义精确）
+    fallback_data_dir: StdMutex<Option<PathBuf>>,
+    /// 可选绑定的专属 `WatcherManager`（独立 `AppState` 注入自身实例以彻底隔离，未绑定时按精确代次回退 `shared()`）
+    watcher_registry: StdMutex<Option<Arc<crate::watcher::WatcherManager>>>,
+    /// 书签文件读改写串行互斥锁（使用 `Arc` 包装以支持 `spawn_blocking` 安全持有，绝不跨 `.await` 或子进程探针持有）
+    bookmark_lock: Arc<StdMutex<()>>,
+    /// 最近一次书签存储读写错误记录（P0-05：损坏/未知版本保护期间向调用方保留明确诊断）
+    last_bookmark_error: Arc<StdMutex<Option<AppError>>>,
+    /// 书签摘要受监管只读 Git 探测单命令超时（生产默认 5 秒，测试可配置更短超时验证超时边界）
+    bookmark_summary_timeout: StdMutex<Duration>,
+    /// 多仓窗口绑定表与并发打开保留位表
+    window_bindings: StdMutex<WindowBindingState>,
 }
 
 impl Default for RepoManager {
@@ -1652,19 +2254,147 @@ impl RepoManager {
         SHARED.get_or_init(|| Arc::new(RepoManager::new(EnvFixState::shared().clone())))
     }
 
-    /// 使用指定 `EnvFixState` 构造独立的仓库管理器实例
+    /// 使用指定 `EnvFixState` 构造独立的仓库管理器实例（未显式配置书签数据目录，`record_recent_repo` 不写入宿主目录）
     pub fn new(env_state: EnvFixState) -> Self {
         Self {
             env_state,
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
+            data_dir: StdMutex::new(None),
+            fallback_data_dir: StdMutex::new(None),
+            watcher_registry: StdMutex::new(None),
+            bookmark_lock: Arc::new(StdMutex::new(())),
+            last_bookmark_error: Arc::new(StdMutex::new(None)),
+            bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
+            window_bindings: StdMutex::new(WindowBindingState::default()),
         }
+    }
+
+    /// 使用指定应用数据目录与独立 `EnvFixState` 构造隔离的仓库管理器实例（供集成测试与单元测试隔离 `bookmarks.json`）
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_env_and_data_dir(EnvFixState::new(), data_dir)
+    }
+
+    /// 使用指定应用数据目录构造 `Arc<RepoManager>` 隔离实例
+    pub fn with_data_dir_shared(data_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::new(Self::with_data_dir(data_dir))
+    }
+
+    /// 使用指定 `EnvFixState` 与独占应用数据目录构造隔离的仓库管理器实例（P0-06）
+    pub fn with_env_and_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            env_state,
+            registry: StdMutex::new(HashMap::new()),
+            coordinators: StdMutex::new(HashMap::new()),
+            version_listeners: Arc::new(VersionListenerHub::default()),
+            data_dir: StdMutex::new(Some(data_dir.into())),
+            fallback_data_dir: StdMutex::new(None),
+            watcher_registry: StdMutex::new(None),
+            bookmark_lock: Arc::new(StdMutex::new(())),
+            last_bookmark_error: Arc::new(StdMutex::new(None)),
+            bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
+            window_bindings: StdMutex::new(WindowBindingState::default()),
+        }
+    }
+
+    /// 使用指定 `EnvFixState` 与独占应用数据目录构造 `Arc<RepoManager>` 隔离实例
+    pub fn with_env_and_data_dir_shared(
+        env_state: EnvFixState,
+        data_dir: impl Into<PathBuf>,
+    ) -> Arc<Self> {
+        Arc::new(Self::with_env_and_data_dir(env_state, data_dir))
+    }
+
+    /// 使用指定 `EnvFixState`、独占应用数据目录与专属 `WatcherManager` 构造完全隔离的仓库管理器实例
+    pub fn with_env_data_dir_and_watcher(
+        env_state: EnvFixState,
+        data_dir: impl Into<PathBuf>,
+        watcher_registry: Arc<crate::watcher::WatcherManager>,
+    ) -> Self {
+        let manager = Self::with_env_and_data_dir(env_state, data_dir);
+        manager.set_watcher_registry(watcher_registry);
+        manager
+    }
+
+    /// 使用指定 `EnvFixState`、独占应用数据目录与专属 `WatcherManager` 构造完全隔离的 `Arc<RepoManager>` 实例
+    pub fn with_env_data_dir_and_watcher_shared(
+        env_state: EnvFixState,
+        data_dir: impl Into<PathBuf>,
+        watcher_registry: Arc<crate::watcher::WatcherManager>,
+    ) -> Arc<Self> {
+        Arc::new(Self::with_env_data_dir_and_watcher(
+            env_state,
+            data_dir,
+            watcher_registry,
+        ))
+    }
+
+    /// 兼容别名：使用指定 `EnvFixState` 与自定义书签数据目录构造独立的仓库管理器实例
+    pub fn new_with_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_env_and_data_dir(env_state, data_dir)
     }
 
     /// 构造 `Arc<RepoManager>` 实例
     pub fn new_shared(env_state: EnvFixState) -> Arc<Self> {
         Arc::new(Self::new(env_state))
+    }
+
+    /// 动态更新当前管理器显式配置的书签持久化应用数据目录
+    pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
+        let mut guard = lock_mutex(&self.data_dir);
+        *guard = Some(data_dir.into());
+    }
+
+    /// 绑定当前管理器关联的专属 `WatcherManager`（关仓摘除 watcher 时严格只操作该注册表，绝不触碰 `shared()`）
+    pub fn set_watcher_registry(&self, watcher_registry: Arc<crate::watcher::WatcherManager>) {
+        let mut guard = lock_mutex(&self.watcher_registry);
+        *guard = Some(watcher_registry);
+    }
+
+    /// 查询当前管理器是否已显式配置书签持久化目录
+    pub fn has_configured_data_dir(&self) -> bool {
+        lock_mutex(&self.data_dir).is_some()
+    }
+
+    /// 获取当前管理器显式配置的书签持久化目录（未显式配置时返回 `None`）
+    pub fn configured_data_dir(&self) -> Option<PathBuf> {
+        lock_mutex(&self.data_dir).clone()
+    }
+
+    /// 获取最近一次书签存储读写错误记录（P0-05：用于观测损坏/未知版本文件保护诊断）
+    pub fn last_bookmark_store_error(&self) -> Option<AppError> {
+        lock_mutex(&self.last_bookmark_error).clone()
+    }
+
+    #[cfg(test)]
+    fn set_bookmark_summary_timeout(&self, timeout: Duration) {
+        let mut guard = lock_mutex(&self.bookmark_summary_timeout);
+        *guard = timeout;
+    }
+
+    fn bookmark_summary_timeout(&self) -> Duration {
+        *lock_mutex(&self.bookmark_summary_timeout)
+    }
+
+    fn effective_watcher_registry(&self) -> Arc<crate::watcher::WatcherManager> {
+        lock_mutex(&self.watcher_registry)
+            .clone()
+            .unwrap_or_else(|| Arc::clone(crate::watcher::WatcherManager::shared()))
+    }
+
+    /// 获取当前生效的书签持久化应用数据目录（优先返回显式配置目录，未配置时按需解析并缓存默认数据目录）
+    pub fn data_dir(&self) -> PathBuf {
+        if let Some(configured) = lock_mutex(&self.data_dir).clone() {
+            return configured;
+        }
+        let mut fallback = lock_mutex(&self.fallback_data_dir);
+        if let Some(ref existing) = *fallback {
+            return existing.clone();
+        }
+        let resolved = default_bookmark_data_dir();
+        *fallback = Some(resolved.clone());
+        resolved
     }
 
     fn get_or_create_coordinator(&self, repo_id: &str) -> Arc<RepoCoordinatorEntry> {
@@ -1712,14 +2442,36 @@ impl RepoManager {
     }
 
     /// 打开本地 Git 仓库并返回共享句柄与最新快照：
-    /// 同一物理仓库的工作区根目录、子目录、相对路径或符号链接别名并发打开时原子收敛到同一 `Arc<RepoHandle>`；
-    /// 关闭后重开时若旧句柄仍存活/正在写则直接复用同一写队列与句柄，完全关闭后重开也复用同一写队列并保持版本单调递增。
+    /// 同一物理仓库的工作区根目录、子目录、相对路径、`.git` 别名或符号链接并发打开时原子收敛到同一 `Arc<RepoHandle>`；
+    /// 关闭后重开时若旧句柄正持有活动写任务则复用同一写队列并推进新会话代次，无写任务时签发全新句柄与新会话代次并保持版本单调递增。
     pub async fn open_repo_handle(
         &self,
         path: &Path,
         cancel: Option<&CancellationToken>,
     ) -> Result<(Arc<RepoHandle>, RepoSnapshot), AppError> {
         self.open_repo_handle_internal(path, cancel, None).await
+    }
+
+    /// 使用首次解析并冻结的规范仓库身份打开共享句柄（P1-02）：
+    /// 打开前后均强制复核实时 worktree、gitdir、common_dir 与 `repo_id` 精确一致，拒绝任何打开期身份漂移。
+    pub async fn open_repo_handle_with_expected_identity(
+        &self,
+        expected: CanonicalRepoPaths,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(Arc<RepoHandle>, RepoSnapshot), AppError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                "Repository open cancelled before identity verification",
+                None,
+                None,
+            ));
+        }
+        let expected_repo_id = derive_repo_id(&expected.git_dir);
+        verify_live_canonical_identity_async(expected.clone(), expected_repo_id, None, None)
+            .await?;
+        self.open_repo_handle_for_canonical(expected, cancel, None)
+            .await
     }
 
     async fn open_repo_handle_internal(
@@ -1747,113 +2499,153 @@ impl RepoManager {
                     ))
                 })??;
 
+        self.open_repo_handle_for_canonical(canonical, cancel, post_scan_hook)
+            .await
+    }
+
+    async fn open_repo_handle_for_canonical(
+        &self,
+        canonical: CanonicalRepoPaths,
+        cancel: Option<&CancellationToken>,
+        mut post_scan_hook: Option<PostScanHook>,
+    ) -> Result<(Arc<RepoHandle>, RepoSnapshot), AppError> {
         let repo_id = derive_repo_id(&canonical.git_dir);
         let coordinator = self.get_or_create_coordinator(&repo_id);
 
-        let cell = {
-            let mut map = lock_mutex(&self.registry);
-            let slot = map
-                .entry(repo_id.clone())
-                .or_insert_with(|| Arc::new(OnceCell::new()));
-            Arc::clone(slot)
-        };
-
-        // 已初始化的仓库直接复用共享句柄（校验身份未漂移，非写期间执行实时只读刷新以感知外部写入）
-        if let Some(existing) = cell.get() {
-            let handle = Arc::clone(existing);
-            handle.verify_matches_canonical(&canonical, None)?;
-            let snapshot = if handle.is_write_active() {
-                handle.verify_live_worktree_identity_async(None).await?;
-                handle.latest_snapshot()
-            } else {
-                handle.refresh_snapshot(cancel).await?
+        for _attempt in 0..4usize {
+            let cell = {
+                let mut map = lock_mutex(&self.registry);
+                let slot = map
+                    .entry(repo_id.clone())
+                    .or_insert_with(|| Arc::new(OnceCell::new()));
+                Arc::clone(slot)
             };
-            return Ok((handle, snapshot));
-        }
 
-        let env_state = self.env_state.clone();
-        let version_listeners = Arc::clone(&self.version_listeners);
-        let init_repo_id = repo_id.clone();
-        let init_canonical = canonical.clone();
-        let init_coordinator = Arc::clone(&coordinator);
-        let reused_live = Arc::new(AtomicBool::new(false));
-        let reused_flag = Arc::clone(&reused_live);
-
-        let init_result = cell
-            .get_or_try_init(|| async move {
-                if let Some(live) = init_coordinator.upgrade_live_handle() {
-                    if live.matches_canonical(&init_canonical) {
-                        reused_flag.store(true, Ordering::SeqCst);
-                        return Ok::<Arc<RepoHandle>, AppError>(live);
-                    }
+            // 已初始化且未关闭的仓库直接复用共享句柄（校验身份未漂移，非写期间执行实时只读刷新以感知外部写入）
+            if let Some(existing) = cell.get() {
+                if existing.is_closed() {
+                    continue;
                 }
-
-                let (hint_state, hint_index) = init_coordinator.next_open_version_hints();
-                let expected_identity = init_canonical.to_frozen_identity();
-                let scan = scan_repo_snapshot_with_expected_identity(
-                    &init_repo_id,
-                    &init_canonical.worktree_root,
-                    Some(&expected_identity),
-                    hint_state,
-                    hint_index,
-                    &env_state,
-                    cancel,
-                )
-                .await?;
-                verify_initial_scan_identity(&init_canonical, &init_repo_id, &scan)?;
-
-                if let Some(hook) = post_scan_hook {
-                    tokio::task::spawn_blocking(hook).await.map_err(|err| {
-                        AppError::internal_error(format!(
-                            "Failed joining initial open post-scan test hook: {err}"
-                        ))
-                    })?;
-                }
-
-                // P1-02：首次打开在发布句柄与初始快照前必须执行实时规范身份复核，杜绝打开期漂移建句柄
-                verify_live_canonical_identity_async(
-                    init_canonical.clone(),
-                    init_repo_id.clone(),
-                    None,
-                    None,
-                )
-                .await?;
-
-                let (handle, reused) = RepoHandle::create_or_reuse_with_coordinator(
-                    init_canonical,
-                    scan,
-                    env_state,
-                    init_coordinator,
-                    version_listeners,
-                );
-                if reused {
-                    reused_flag.store(true, Ordering::SeqCst);
-                }
-                Ok::<Arc<RepoHandle>, AppError>(handle)
-            })
-            .await;
-
-        match init_result {
-            Ok(handle_ref) => {
-                let handle = Arc::clone(handle_ref);
+                let handle = Arc::clone(existing);
                 handle.verify_matches_canonical(&canonical, None)?;
-                let snapshot = if reused_live.load(Ordering::SeqCst) {
-                    if handle.is_write_active() {
-                        handle.verify_live_worktree_identity_async(None).await?;
-                        handle.latest_snapshot()
-                    } else {
-                        handle.refresh_snapshot(cancel).await?
-                    }
-                } else {
+                let snapshot = if handle.is_write_active() {
+                    handle.verify_live_worktree_identity_async(None).await?;
                     handle.latest_snapshot()
+                } else {
+                    handle.refresh_snapshot(cancel).await?
                 };
-                Ok((handle, snapshot))
+                if handle.is_closed() {
+                    continue;
+                }
+                return Ok((handle, snapshot));
             }
-            Err(err) => {
-                self.cleanup_uninitialized_slot(&repo_id, &cell);
-                Err(err)
+
+            let env_state = self.env_state.clone();
+            let version_listeners = Arc::clone(&self.version_listeners);
+            let init_repo_id = repo_id.clone();
+            let init_canonical = canonical.clone();
+            let init_coordinator = Arc::clone(&coordinator);
+            let reused_live = Arc::new(AtomicBool::new(false));
+            let reused_flag = Arc::clone(&reused_live);
+            let hook_for_init = post_scan_hook.take();
+
+            let init_result = cell
+                .get_or_try_init(|| async move {
+                    if let Some(live) = init_coordinator.upgrade_live_handle() {
+                        if live.matches_canonical(&init_canonical)
+                            && (live.is_session_active() || init_coordinator.has_active_writes())
+                        {
+                            if live.is_closed() {
+                                let _ = live.reopen_session();
+                            }
+                            reused_flag.store(true, Ordering::SeqCst);
+                            return Ok::<Arc<RepoHandle>, AppError>(live);
+                        }
+                    }
+
+                    let (hint_state, hint_index) = init_coordinator.next_open_version_hints();
+                    let expected_identity = init_canonical.to_frozen_identity();
+                    let scan = scan_repo_snapshot_with_expected_identity(
+                        &init_repo_id,
+                        &init_canonical.worktree_root,
+                        Some(&expected_identity),
+                        hint_state,
+                        hint_index,
+                        &env_state,
+                        cancel,
+                    )
+                    .await?;
+                    verify_initial_scan_identity(&init_canonical, &init_repo_id, &scan)?;
+
+                    if let Some(hook) = hook_for_init {
+                        tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                            AppError::internal_error(format!(
+                                "Failed joining initial open post-scan test hook: {err}"
+                            ))
+                        })?;
+                    }
+
+                    // P1-02：首次打开在发布句柄与初始快照前必须执行实时规范身份复核，杜绝打开期漂移建句柄
+                    verify_live_canonical_identity_async(
+                        init_canonical.clone(),
+                        init_repo_id.clone(),
+                        None,
+                        None,
+                    )
+                    .await?;
+
+                    let (handle, reused) = RepoHandle::create_or_reuse_with_coordinator(
+                        init_canonical,
+                        scan,
+                        env_state,
+                        init_coordinator,
+                        version_listeners,
+                    );
+                    if reused {
+                        reused_flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok::<Arc<RepoHandle>, AppError>(handle)
+                })
+                .await;
+
+            match init_result {
+                Ok(handle_ref) => {
+                    let handle = Arc::clone(handle_ref);
+                    if handle.is_closed() {
+                        continue;
+                    }
+                    handle.verify_matches_canonical(&canonical, None)?;
+                    let snapshot = if reused_live.load(Ordering::SeqCst) {
+                        if handle.is_write_active() {
+                            handle.verify_live_worktree_identity_async(None).await?;
+                            handle.latest_snapshot()
+                        } else {
+                            handle.refresh_snapshot(cancel).await?
+                        }
+                    } else {
+                        handle.latest_snapshot()
+                    };
+                    if handle.is_closed() {
+                        continue;
+                    }
+                    return Ok((handle, snapshot));
+                }
+                Err(err) => {
+                    self.cleanup_uninitialized_slot(&repo_id, &cell);
+                    return Err(err);
+                }
             }
         }
+
+        Err(AppError::stale_state(
+            format!(
+                "Repository '{}' was closed concurrently during open; retry open",
+                canonical.worktree_root.display()
+            ),
+            None,
+            None,
+            None,
+        ))
     }
 
     /// 打开本地 Git 仓库并返回当前状态快照
@@ -1866,7 +2658,7 @@ impl RepoManager {
         Ok(snapshot)
     }
 
-    /// 根据 `repo_id` 查找已注册的共享仓库句柄
+    /// 根据 `repo_id` 查找已注册且未关闭的共享仓库句柄
     pub fn get_handle(&self, repo_id: &str) -> Result<Arc<RepoHandle>, AppError> {
         let trimmed = repo_id.trim();
         if trimmed.is_empty() {
@@ -1876,8 +2668,21 @@ impl RepoManager {
             let map = lock_mutex(&self.registry);
             map.get(trimmed).cloned()
         };
-        cell.and_then(|slot| slot.get().cloned()).ok_or_else(|| {
-            AppError::invalid_input(format!("Repository is not registered or open: {trimmed}"))
+        cell.and_then(|slot| slot.get().cloned())
+            .filter(|handle| handle.is_session_active())
+            .ok_or_else(|| {
+                AppError::invalid_input(format!("Repository is not registered or open: {trimmed}"))
+            })
+    }
+
+    /// 查询指定 `(repo_id, session_generation)` 是否为当前管理器中仍处于打开且未关闭的活动会话（P1-07）
+    pub fn is_session_active(&self, repo_id: &str, session_generation: u64) -> bool {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() || session_generation == 0 {
+            return false;
+        }
+        self.get_handle(trimmed).is_ok_and(|handle| {
+            handle.is_session_active() && handle.session_generation() == session_generation
         })
     }
 
@@ -1912,29 +2717,841 @@ impl RepoManager {
         let map = lock_mutex(&self.registry);
         let mut ids: Vec<String> = map
             .iter()
-            .filter_map(|(id, slot)| slot.get().map(|_| id.clone()))
+            .filter_map(|(id, slot)| {
+                slot.get()
+                    .filter(|h| h.is_session_active())
+                    .map(|_| id.clone())
+            })
             .collect();
         ids.sort();
         ids
     }
 
-    /// 从打开注册表中移除指定仓库句柄（返回是否实际移除了条目）：
-    /// 持久协调表中的同仓写队列 `write_mutex`、单调版本水位与存活句柄关联绝不丢弃，
-    /// 确保存在活动写任务或存活句柄时及完全关闭后重开均保持单写队列与版本单调不回退。
-    pub fn close_repo(&self, repo_id: &str) -> bool {
-        let trimmed = repo_id.trim();
-        let removed = {
-            let mut map = lock_mutex(&self.registry);
-            map.remove(trimmed)
-        };
-        if let Some(slot) = removed {
-            if let Some(handle) = slot.get() {
-                handle.sync_watermarks_to_coordinator();
+    /// 在已持有 `window_bindings` 锁的临界区内原子摘除句柄、先标记会话失效并按精确 `session_generation` 摘除对应 watcher：
+    /// 锁序严格为 `window_bindings -> registry -> watcher_mgr.watchers`，绝不在任何锁内执行 `stop()` 或清理回调。
+    fn detach_repo_session_while_bindings_locked(
+        &self,
+        repo_id: &str,
+        expected_generation: Option<u64>,
+        watcher_mgr: &crate::watcher::WatcherManager,
+    ) -> Option<DetachRepoPlan> {
+        let mut map = lock_mutex(&self.registry);
+        if let Some(expected_gen) = expected_generation {
+            let matches = map
+                .get(repo_id)
+                .and_then(|slot| slot.get())
+                .is_some_and(|handle| handle.session_generation() == expected_gen);
+            if !matches {
+                return None;
             }
-            true
-        } else {
-            false
         }
+        let removed_slot = map.remove(repo_id)?;
+        let handle = removed_slot.get().cloned();
+        let (session_generation, session_token) = match handle.as_ref() {
+            Some(h) => {
+                let token = h.mark_session_closed();
+                (token.session_generation(), Some(token))
+            }
+            None => (0, None),
+        };
+        let watcher = if session_generation > 0 {
+            watcher_mgr.take_watcher_for_session(repo_id, session_generation)
+        } else {
+            None
+        };
+        Some(DetachRepoPlan {
+            repo_id: repo_id.to_string(),
+            session_generation,
+            session_token,
+            handle,
+            watcher,
+        })
+    }
+
+    /// 锁外完成关仓收尾：同步协调器水位、清理该仓图片预览租约、非阻塞触发已摘除的具体 watcher 停止并返回 `ClosedRepoSession`
+    fn finalize_detached_repo_session(plan: DetachRepoPlan) -> ClosedRepoSession {
+        if let Some(ref handle) = plan.handle {
+            handle.sync_watermarks_to_coordinator();
+        }
+        let _ = crate::git::reader::release_image_previews_for_repo(&plan.repo_id);
+        if let Some(ref watcher) = plan.watcher {
+            watcher.stop();
+        }
+        ClosedRepoSession {
+            repo_id: plan.repo_id,
+            session_generation: plan.session_generation,
+            session_token: plan.session_token,
+            handle: plan.handle,
+            watcher: plan.watcher,
+        }
+    }
+
+    /// 一次性原子关闭指定仓库并返回 `ClosedRepoSession`（P1-05 / P1-07）：
+    /// 在单一临界区内解绑该仓全部窗口、先原子标记会话失效、摘除句柄并按精确 `session_generation` 摘除对应 watcher 实例；
+    /// 锁外同步水位、清理图片预览并触发具体 watcher 停止，调用方可在锁外 `wait_for_watcher_stop().await`，绝不误伤重开后的新 watcher。
+    pub fn close_repo_session(&self, repo_id: &str) -> Option<ClosedRepoSession> {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let watcher_mgr = self.effective_watcher_registry();
+        let plan = {
+            let mut bindings = lock_mutex(&self.window_bindings);
+            bindings.unbind_all_for_repo_locked(trimmed);
+            self.detach_repo_session_while_bindings_locked(trimmed, None, &watcher_mgr)
+        }?;
+        Some(Self::finalize_detached_repo_session(plan))
+    }
+
+    /// 从打开注册表中移除指定仓库句柄（返回是否实际移除了条目）：
+    /// 内部委托 `close_repo_session` 完成会话失效、窗口解绑、按精确代次摘除 watcher 与图片预览清理；
+    /// 持久协调表中的同仓写队列 `write_mutex` 与单调版本水位绝不丢弃。
+    pub fn close_repo(&self, repo_id: &str) -> bool {
+        self.close_repo_session(repo_id).is_some()
+    }
+
+    /// 将窗口标签绑定到指定仓库 `repo_id`；若该窗口此前绑定了另一旧仓且旧仓不再被任何窗口或并发保留位引用，
+    /// 在同一临界区内原子摘除旧仓句柄、使旧会话失效并按精确代次摘除旧仓 watcher，返回 `Some(ClosedRepoSession)`（P1-03 / P1-05）。
+    pub fn bind_window_repo_and_release_previous(
+        &self,
+        window_label: &str,
+        repo_id: &str,
+    ) -> Option<ClosedRepoSession> {
+        let label = window_label.trim();
+        let repo = repo_id.trim();
+        if label.is_empty() || repo.is_empty() {
+            return None;
+        }
+        let watcher_mgr = self.effective_watcher_registry();
+        let plan = {
+            let mut bindings = lock_mutex(&self.window_bindings);
+            let unreferenced_prev = bindings.bind_locked(label, repo)?;
+            self.detach_repo_session_while_bindings_locked(&unreferenced_prev, None, &watcher_mgr)
+        }?;
+        Some(Self::finalize_detached_repo_session(plan))
+    }
+
+    /// 将窗口标签绑定到指定仓库 `repo_id`（若原旧仓失去最后引用将同步原子释放旧仓句柄与旧代次 watcher）
+    pub fn bind_window_repo(&self, window_label: &str, repo_id: &str) {
+        let _ = self.bind_window_repo_and_release_previous(window_label, repo_id);
+    }
+
+    /// 解除指定窗口标签的仓库绑定，返回原绑定的 `repo_id`（不关闭对应仓库）
+    pub fn unbind_window(&self, window_label: &str) -> Option<String> {
+        let label = window_label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        let mut bindings = lock_mutex(&self.window_bindings);
+        bindings.unbind_locked(label).map(|(repo_id, _)| repo_id)
+    }
+
+    /// 查询当前绑定到指定 `repo_id` 的窗口标签（多窗绑定时按绑定顺序返回首个窗口）
+    pub fn window_label_for_repo(&self, repo_id: &str) -> Option<String> {
+        let repo = repo_id.trim();
+        if repo.is_empty() {
+            return None;
+        }
+        let bindings = lock_mutex(&self.window_bindings);
+        bindings.window_label_for_repo_locked(repo)
+    }
+
+    /// 按窗口标签同步查询当前已提交绑定的仓库 `repo_id`（P1-04）
+    pub fn repo_id_for_window(&self, window_label: &str) -> Option<String> {
+        let label = window_label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        let bindings = lock_mutex(&self.window_bindings);
+        bindings.repo_id_for_window_locked(label)
+    }
+
+    /// 按窗口标签异步查询绑定的仓库 `repo_id`（P1-04）：
+    /// 若该窗口正处于两阶段开窗 `ReservedNew` 提交瞬时窗口内，无轮询等待其提交或回滚落定后再返回最终权威结果。
+    pub async fn wait_repo_id_for_window(&self, window_label: &str) -> Option<String> {
+        let label = window_label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        loop {
+            let (notify, committed, is_reserved) = {
+                let state = lock_mutex(&self.window_bindings);
+                let committed = state.repo_id_for_window_locked(label);
+                let is_reserved = state.reserved_windows.contains_key(label);
+                (Arc::clone(&state.commit_notify), committed, is_reserved)
+            };
+            if committed.is_some() || !is_reserved {
+                return committed;
+            }
+            let notified = notify.notified();
+            let mut pinned = std::pin::pin!(notified);
+            pinned.as_mut().enable();
+            {
+                let state = lock_mutex(&self.window_bindings);
+                let committed = state.repo_id_for_window_locked(label);
+                let is_reserved = state.reserved_windows.contains_key(label);
+                if committed.is_some() || !is_reserved {
+                    return committed;
+                }
+            }
+            pinned.await;
+        }
+    }
+
+    /// 按窗口标签直接查询已绑定且仍活跃的共享仓库句柄（P1-04）
+    pub fn handle_for_window(&self, window_label: &str) -> Option<Arc<RepoHandle>> {
+        let repo_id = self.repo_id_for_window(window_label)?;
+        self.get_handle(&repo_id).ok()
+    }
+
+    /// 在同一原子临界区内完成窗口解绑、最后引用判定、会话失效、句柄与对应代次 watcher 一次性摘除（P1-05）；
+    /// 若原仓库仍被其他窗口或开窗保留位引用则返回 `None`，否则返回 `Some(ClosedRepoSession)` 供调用方锁外等待停机。
+    pub fn release_window_and_close_session(
+        &self,
+        window_label: &str,
+    ) -> Option<ClosedRepoSession> {
+        let label = window_label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        let watcher_mgr = self.effective_watcher_registry();
+        let plan = {
+            let mut bindings = lock_mutex(&self.window_bindings);
+            let (repo_id, still_referenced) = bindings.unbind_locked(label)?;
+            if still_referenced {
+                return None;
+            }
+            self.detach_repo_session_while_bindings_locked(&repo_id, None, &watcher_mgr)
+        }?;
+        Some(Self::finalize_detached_repo_session(plan))
+    }
+
+    /// 释放指定窗口绑定；仅当其原绑定的 `repo_id` 不再被任何其他窗口引用时原子关闭该仓库并返回 `Some(repo_id)`
+    pub fn release_window_and_close_if_unreferenced(&self, window_label: &str) -> Option<String> {
+        self.release_window_and_close_session(window_label)
+            .map(|session| session.repo_id)
+    }
+
+    /// 两阶段聚焦或开窗入口（P1-01 / P1-02 / P1-10 / P2-09）：
+    /// - 保留原始路径（不静默裁剪前后空格），首次规范解析并冻结仓库身份（含 linked worktree `.git` 指针文件别名）；
+    /// - 若仓库已绑定窗口则返回 `FocusedExisting`；若同仓正处于开窗保留期（含建窗未完成）则返回 `ReservedConcurrent`；
+    /// - 若为新窗打开，打开并验证句柄后返回持有保留位的 `PendingWindowOpen`，由调用方在启动 watcher 与真实 Webview 建窗全部完成后调用 `commit().await` 一次性提交，失败调用 `rollback_and_wait().await` 回滚。
+    pub async fn begin_focus_or_open_repo(
+        self: &Arc<Self>,
+        request: WindowFocusRequest,
+    ) -> Result<WindowFocusPreparation, AppError> {
+        let raw_path = validate_non_empty_path_field(&request.path, "path")?;
+        let _req_id = validate_non_empty_field(&request.request_id, "requestId")?;
+        if request
+            .preferred_window_label
+            .as_deref()
+            .is_some_and(|preferred| preferred.chars().any(char::is_control))
+        {
+            return Err(AppError::invalid_input(
+                "preferredWindowLabel must not contain control characters",
+            ));
+        }
+
+        let input_path = PathBuf::from(&raw_path);
+        let canonical =
+            tokio::task::spawn_blocking(move || resolve_canonical_repo_paths(&input_path))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining canonical repository path resolution task: {err}"
+                    ))
+                })??;
+
+        let repo_id = derive_repo_id(&canonical.git_dir);
+        let canonical_worktree_path = canonical_path_to_string(&canonical.worktree_root);
+        let canonical_git_dir_path = canonical_path_to_string(&canonical.git_dir);
+
+        enum FocusSlotDecision {
+            ExistingWindow(String),
+            ConcurrentReservation(OpenReservation),
+            ReservedNew {
+                window_label: String,
+                reservation_id: u64,
+            },
+        }
+
+        let decision = {
+            let mut state = lock_mutex(&self.window_bindings);
+            if let Some(existing_label) = state.window_label_for_repo_locked(&repo_id) {
+                FocusSlotDecision::ExistingWindow(existing_label)
+            } else if let Some(existing_res) = state.opening_by_repo.get(&repo_id).cloned() {
+                FocusSlotDecision::ConcurrentReservation(existing_res)
+            } else {
+                let window_label =
+                    state.allocate_window_label(request.preferred_window_label.as_deref());
+                state.next_reservation_id = state.next_reservation_id.saturating_add(1);
+                let reservation_id = state.next_reservation_id;
+                state.opening_by_repo.insert(
+                    repo_id.clone(),
+                    OpenReservation {
+                        reservation_id,
+                        repo_id: repo_id.clone(),
+                        window_label: window_label.clone(),
+                        canonical_worktree_path: canonical_worktree_path.clone(),
+                        canonical_git_dir_path: canonical_git_dir_path.clone(),
+                    },
+                );
+                state
+                    .reserved_windows
+                    .insert(window_label.clone(), repo_id.clone());
+                FocusSlotDecision::ReservedNew {
+                    window_label,
+                    reservation_id,
+                }
+            }
+        };
+
+        match decision {
+            FocusSlotDecision::ConcurrentReservation(res) => {
+                Ok(WindowFocusPreparation::ReservedConcurrent {
+                    response: WindowFocusResponse {
+                        outcome: WindowFocusOutcome::ReservedConcurrent,
+                        window_label: res.window_label,
+                        repo_id: res.repo_id,
+                        canonical_worktree_path: res.canonical_worktree_path,
+                        canonical_git_dir_path: res.canonical_git_dir_path,
+                        snapshot: None,
+                    },
+                })
+            }
+            FocusSlotDecision::ExistingWindow(existing_label) => {
+                let (handle, snapshot) = self
+                    .open_repo_handle_with_expected_identity(canonical, None)
+                    .await?;
+                Ok(WindowFocusPreparation::FocusedExisting {
+                    response: WindowFocusResponse {
+                        outcome: WindowFocusOutcome::FocusedExisting,
+                        window_label: existing_label,
+                        repo_id: handle.repo_id().to_string(),
+                        canonical_worktree_path,
+                        canonical_git_dir_path,
+                        snapshot: Some(snapshot),
+                    },
+                    handle,
+                })
+            }
+            FocusSlotDecision::ReservedNew {
+                window_label,
+                reservation_id,
+            } => {
+                let mut reservation_guard = OpenReservationGuard {
+                    window_bindings: &self.window_bindings,
+                    repo_id: repo_id.clone(),
+                    window_label: window_label.clone(),
+                    reservation_id,
+                    disarmed: false,
+                };
+
+                let had_existing_handle = self.get_handle(&repo_id).is_ok();
+                let (handle, snapshot) = self
+                    .open_repo_handle_with_expected_identity(canonical.clone(), None)
+                    .await?;
+
+                let pending = PendingWindowOpen {
+                    manager: Arc::clone(self),
+                    reservation_id,
+                    repo_id,
+                    window_label,
+                    canonical,
+                    canonical_worktree_path,
+                    canonical_git_dir_path,
+                    handle,
+                    snapshot,
+                    opened_fresh_handle: !had_existing_handle,
+                    settled: false,
+                };
+                reservation_guard.disarm();
+                Ok(WindowFocusPreparation::ReservedNew(pending))
+            }
+        }
+    }
+
+    /// 按仓库路径聚焦已有窗口或开启新仓库窗口（无真实 Webview 建窗步骤的同步收敛入口，兼容既有调用方）：
+    /// - 保留原始路径不裁剪（P1-10），首次解析冻结规范身份并在提交前复核（P1-02）；
+    /// - 同仓已绑定窗口时返回 `FocusedExisting`；并发打开中返回 `ReservedConcurrent`；
+    /// - 打开失败、身份漂移或任务取消时自动回收保留位与未引用句柄，绝不留僵尸条目或脏最近记录。
+    pub async fn focus_or_open_repo_async(
+        &self,
+        request: WindowFocusRequest,
+    ) -> Result<WindowFocusResponse, AppError> {
+        self.focus_or_open_repo_with_hook(request, None::<fn() -> std::future::Ready<()>>)
+            .await
+    }
+
+    async fn focus_or_open_repo_with_hook<F, Fut>(
+        &self,
+        request: WindowFocusRequest,
+        after_reserve_hook: Option<F>,
+    ) -> Result<WindowFocusResponse, AppError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let raw_path = validate_non_empty_path_field(&request.path, "path")?;
+        let _req_id = validate_non_empty_field(&request.request_id, "requestId")?;
+        if request
+            .preferred_window_label
+            .as_deref()
+            .is_some_and(|preferred| preferred.chars().any(char::is_control))
+        {
+            return Err(AppError::invalid_input(
+                "preferredWindowLabel must not contain control characters",
+            ));
+        }
+
+        let input_path = PathBuf::from(&raw_path);
+        let canonical =
+            tokio::task::spawn_blocking(move || resolve_canonical_repo_paths(&input_path))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining canonical repository path resolution task: {err}"
+                    ))
+                })??;
+
+        let repo_id = derive_repo_id(&canonical.git_dir);
+        let canonical_worktree_path = canonical_path_to_string(&canonical.worktree_root);
+        let canonical_git_dir_path = canonical_path_to_string(&canonical.git_dir);
+
+        enum FocusSlotDecision {
+            ExistingWindow(String),
+            ConcurrentReservation(OpenReservation),
+            ReservedNew {
+                window_label: String,
+                reservation_id: u64,
+            },
+        }
+
+        let decision = {
+            let mut state = lock_mutex(&self.window_bindings);
+            if let Some(existing_label) = state.window_label_for_repo_locked(&repo_id) {
+                FocusSlotDecision::ExistingWindow(existing_label)
+            } else if let Some(existing_res) = state.opening_by_repo.get(&repo_id).cloned() {
+                FocusSlotDecision::ConcurrentReservation(existing_res)
+            } else {
+                let window_label =
+                    state.allocate_window_label(request.preferred_window_label.as_deref());
+                state.next_reservation_id = state.next_reservation_id.saturating_add(1);
+                let reservation_id = state.next_reservation_id;
+                state.opening_by_repo.insert(
+                    repo_id.clone(),
+                    OpenReservation {
+                        reservation_id,
+                        repo_id: repo_id.clone(),
+                        window_label: window_label.clone(),
+                        canonical_worktree_path: canonical_worktree_path.clone(),
+                        canonical_git_dir_path: canonical_git_dir_path.clone(),
+                    },
+                );
+                state
+                    .reserved_windows
+                    .insert(window_label.clone(), repo_id.clone());
+                FocusSlotDecision::ReservedNew {
+                    window_label,
+                    reservation_id,
+                }
+            }
+        };
+
+        match decision {
+            FocusSlotDecision::ConcurrentReservation(res) => Ok(WindowFocusResponse {
+                outcome: WindowFocusOutcome::ReservedConcurrent,
+                window_label: res.window_label,
+                repo_id: res.repo_id,
+                canonical_worktree_path: res.canonical_worktree_path,
+                canonical_git_dir_path: res.canonical_git_dir_path,
+                snapshot: None,
+            }),
+            FocusSlotDecision::ExistingWindow(existing_label) => {
+                let (handle, snapshot) = self
+                    .open_repo_handle_with_expected_identity(canonical, None)
+                    .await?;
+                let _ = self.record_recent_repo_async(&handle).await;
+                Ok(WindowFocusResponse {
+                    outcome: WindowFocusOutcome::FocusedExisting,
+                    window_label: existing_label,
+                    repo_id: handle.repo_id().to_string(),
+                    canonical_worktree_path,
+                    canonical_git_dir_path,
+                    snapshot: Some(snapshot),
+                })
+            }
+            FocusSlotDecision::ReservedNew {
+                window_label,
+                reservation_id,
+            } => {
+                let mut reservation_guard = OpenReservationGuard {
+                    window_bindings: &self.window_bindings,
+                    repo_id: repo_id.clone(),
+                    window_label: window_label.clone(),
+                    reservation_id,
+                    disarmed: false,
+                };
+
+                if let Some(hook) = after_reserve_hook {
+                    hook().await;
+                }
+
+                let had_existing_handle = self.get_handle(&repo_id).is_ok();
+                let (handle, snapshot) = self
+                    .open_repo_handle_with_expected_identity(canonical.clone(), None)
+                    .await?;
+
+                // P1-02：提交绑定前再次复核冻结规范身份与实时磁盘身份完全一致，漂移则拒绝并回滚未引用句柄
+                if let Err(err) = verify_live_canonical_identity_async(
+                    canonical,
+                    repo_id.clone(),
+                    None,
+                    Some(handle.current_versions()),
+                )
+                .await
+                {
+                    let watcher_mgr = self.effective_watcher_registry();
+                    let target_gen = handle.session_generation();
+                    let (plan, notify) = {
+                        let mut state = lock_mutex(&self.window_bindings);
+                        if state
+                            .opening_by_repo
+                            .get(&repo_id)
+                            .is_some_and(|rec| rec.reservation_id == reservation_id)
+                        {
+                            state.opening_by_repo.remove(&repo_id);
+                        }
+                        if state
+                            .reserved_windows
+                            .get(&window_label)
+                            .is_some_and(|owner| owner == &repo_id)
+                        {
+                            state.reserved_windows.remove(&window_label);
+                        }
+                        reservation_guard.disarm();
+                        let unreferenced = !state.repo_to_windows.contains_key(&repo_id)
+                            && !state.opening_by_repo.contains_key(&repo_id);
+                        let plan = if unreferenced && !had_existing_handle {
+                            self.detach_repo_session_while_bindings_locked(
+                                &repo_id,
+                                Some(target_gen),
+                                &watcher_mgr,
+                            )
+                        } else {
+                            None
+                        };
+                        (plan, Arc::clone(&state.commit_notify))
+                    };
+                    notify.notify_waiters();
+                    if let Some(detached) = plan.map(Self::finalize_detached_repo_session) {
+                        detached.wait_for_watcher_stop().await;
+                    }
+                    return Err(err);
+                }
+
+                let (final_outcome, final_window_label, notify) = {
+                    let mut state = lock_mutex(&self.window_bindings);
+                    if state
+                        .opening_by_repo
+                        .get(&repo_id)
+                        .is_some_and(|rec| rec.reservation_id == reservation_id)
+                    {
+                        state.opening_by_repo.remove(&repo_id);
+                    }
+                    if state
+                        .reserved_windows
+                        .get(&window_label)
+                        .is_some_and(|owner| owner == &repo_id)
+                    {
+                        state.reserved_windows.remove(&window_label);
+                    }
+
+                    let (outcome, label) = if let Some(existing_label) =
+                        state.window_label_for_repo_locked(&repo_id)
+                    {
+                        (WindowFocusOutcome::FocusedExisting, existing_label)
+                    } else {
+                        let effective_label = if state.window_to_repo.contains_key(&window_label) {
+                            state.allocate_window_label(None)
+                        } else {
+                            window_label.clone()
+                        };
+                        let _ = state.bind_locked(&effective_label, &repo_id);
+                        (WindowFocusOutcome::OpenedNew, effective_label)
+                    };
+                    reservation_guard.disarm();
+                    (outcome, label, Arc::clone(&state.commit_notify))
+                };
+                notify.notify_waiters();
+
+                let _ = self.record_recent_repo_async(&handle).await;
+                Ok(WindowFocusResponse {
+                    outcome: final_outcome,
+                    window_label: final_window_label,
+                    repo_id: handle.repo_id().to_string(),
+                    canonical_worktree_path,
+                    canonical_git_dir_path,
+                    snapshot: Some(snapshot),
+                })
+            }
+        }
+    }
+
+    /// 同步记录指定仓库句柄到持久化最近打开列表，遇到损坏书签、未知 schema 或 I/O 错误时保留原文件并记录/返回错误（P0-05 / P0-06）：
+    /// 若管理器尚未显式配置 `data_dir`（如未注入临时目录的旧测试），跳过落盘直接返回 `Ok(())`，绝不污染宿主用户应用数据目录。
+    pub fn try_record_recent_repo(&self, handle: &RepoHandle) -> Result<(), AppError> {
+        let Some(raw_dir) = self.configured_data_dir() else {
+            return Ok(());
+        };
+        let open_handles = self.snapshot_open_handles();
+        let entry_info = RecentRepoWriteSpec::from_handle(handle);
+        record_recent_repo_on_disk(
+            &raw_dir,
+            &open_handles,
+            &self.bookmark_lock,
+            &self.last_bookmark_error,
+            entry_info,
+        )
+    }
+
+    /// 异步非阻塞记录指定仓库句柄到持久化最近打开列表（磁盘读写在 `spawn_blocking` 中执行，P0-05 / P0-06 / P2-07）
+    pub async fn record_recent_repo_async(&self, handle: &RepoHandle) -> Result<(), AppError> {
+        let Some(raw_dir) = self.configured_data_dir() else {
+            return Ok(());
+        };
+        let open_handles = self.snapshot_open_handles();
+        let bookmark_lock = Arc::clone(&self.bookmark_lock);
+        let last_err = Arc::clone(&self.last_bookmark_error);
+        let entry_info = RecentRepoWriteSpec::from_handle(handle);
+
+        tokio::task::spawn_blocking(move || {
+            record_recent_repo_on_disk(
+                &raw_dir,
+                &open_handles,
+                &bookmark_lock,
+                &last_err,
+                entry_info,
+            )
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!(
+                "Failed joining recent repository persistence task: {err}"
+            ))
+        })?
+    }
+
+    /// 记录指定仓库句柄到持久化最近打开列表（兼容入口；遇损坏书签文件绝不覆写，错误保留在 `last_bookmark_store_error()`）
+    pub fn record_recent_repo(&self, handle: &RepoHandle) {
+        if let Err(err) = self.try_record_recent_repo(handle) {
+            eprintln!(
+                "[turret:bookmarks] 跳过最近仓库落盘以保护书签文件: {}",
+                err.message
+            );
+        }
+    }
+
+    /// 同步读取持久化书签、分组文件夹与最近打开列表，并为有效仓库填充 `BookmarkRepoSummary`（兼容同步测试调用）
+    pub fn list_bookmarks(&self) -> Result<BookmarkStoreSnapshot, AppError> {
+        let open_handles = self.snapshot_open_handles();
+        let raw_dir = self.data_dir();
+        let store = load_bookmark_store_on_disk(
+            &raw_dir,
+            &open_handles,
+            &self.bookmark_lock,
+            &self.last_bookmark_error,
+        )?;
+        Ok(self.enrich_bookmark_store(store, &open_handles))
+    }
+
+    /// 异步非阻塞读取持久化书签、分组文件夹与最近打开列表（P2-07）：
+    /// 磁盘读取在 `spawn_blocking` 中执行，书签仓库摘要经受监管子进程、超时保护与有界并发计算，绝不阻塞 Tokio 工作线程。
+    pub async fn list_bookmarks_async(&self) -> Result<BookmarkStoreSnapshot, AppError> {
+        let open_handles = self.snapshot_open_handles();
+        let raw_dir = self.data_dir();
+        let bookmark_lock = Arc::clone(&self.bookmark_lock);
+        let last_err = Arc::clone(&self.last_bookmark_error);
+        let handles_for_load = open_handles.clone();
+
+        let store = tokio::task::spawn_blocking(move || {
+            load_bookmark_store_on_disk(&raw_dir, &handles_for_load, &bookmark_lock, &last_err)
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!("Failed joining bookmark store read task: {err}"))
+        })??;
+
+        Ok(self.enrich_bookmark_store_async(store, &open_handles).await)
+    }
+
+    /// 同步变更持久化书签、分组文件夹或排序（真实 Git 身份校验、保留原始路径、损坏文件保护、原子落盘）并返回最新快照
+    pub fn mutate_bookmarks(
+        &self,
+        request: BookmarkMutationRequest,
+    ) -> Result<BookmarkStoreSnapshot, AppError> {
+        let open_handles = self.snapshot_open_handles();
+        let raw_dir = self.data_dir();
+        let timeout = self.bookmark_summary_timeout();
+
+        // 若为新增书签，在持书签文件锁之前保留原始路径并执行真实 Git 仓库身份校验（P1-09 / P1-10）
+        let prepared_add = match &request {
+            BookmarkMutationRequest::AddBookmark {
+                name,
+                worktree_path,
+                ..
+            } => {
+                let valid_name = validate_non_empty_field(name, "name")?;
+                let valid_path = validate_non_empty_path_field(worktree_path, "worktreePath")?;
+                let canonical = resolve_canonical_repo_paths(Path::new(&valid_path))?;
+                verify_real_git_repo_identity_sync(&self.env_state, &canonical, timeout)?;
+                Some((valid_name, canonical))
+            }
+            _ => None,
+        };
+
+        let store = mutate_bookmark_store_on_disk(
+            &raw_dir,
+            &open_handles,
+            &self.bookmark_lock,
+            &self.last_bookmark_error,
+            request,
+            prepared_add,
+        )?;
+
+        Ok(self.enrich_bookmark_store(store, &open_handles))
+    }
+
+    /// 异步非阻塞变更持久化书签、分组文件夹或排序并返回异步填充摘要后的最新快照（P0-05 / P1-09 / P1-10 / P2-07）
+    pub async fn mutate_bookmarks_async(
+        &self,
+        request: BookmarkMutationRequest,
+    ) -> Result<BookmarkStoreSnapshot, AppError> {
+        let open_handles = self.snapshot_open_handles();
+        let raw_dir = self.data_dir();
+        let timeout = self.bookmark_summary_timeout();
+
+        let prepared_add = match &request {
+            BookmarkMutationRequest::AddBookmark {
+                name,
+                worktree_path,
+                ..
+            } => {
+                let valid_name = validate_non_empty_field(name, "name")?;
+                let valid_path = validate_non_empty_path_field(worktree_path, "worktreePath")?;
+                let path_buf = PathBuf::from(&valid_path);
+                let canonical =
+                    tokio::task::spawn_blocking(move || resolve_canonical_repo_paths(&path_buf))
+                        .await
+                        .map_err(|err| {
+                            AppError::internal_error(format!(
+                                "Failed joining bookmark repository path resolution task: {err}"
+                            ))
+                        })??;
+                verify_real_git_repo_identity_async(&self.env_state, &canonical, timeout).await?;
+                Some((valid_name, canonical))
+            }
+            _ => None,
+        };
+
+        let bookmark_lock = Arc::clone(&self.bookmark_lock);
+        let last_err = Arc::clone(&self.last_bookmark_error);
+        let handles_for_mutate = open_handles.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            mutate_bookmark_store_on_disk(
+                &raw_dir,
+                &handles_for_mutate,
+                &bookmark_lock,
+                &last_err,
+                request,
+                prepared_add,
+            )
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!("Failed joining bookmark mutation task: {err}"))
+        })??;
+
+        Ok(self.enrich_bookmark_store_async(store, &open_handles).await)
+    }
+
+    fn snapshot_open_handles(&self) -> Vec<Arc<RepoHandle>> {
+        let map = lock_mutex(&self.registry);
+        map.values()
+            .filter_map(|slot| slot.get().filter(|h| h.is_session_active()).cloned())
+            .collect()
+    }
+
+    fn enrich_bookmark_store(
+        &self,
+        mut store: BookmarkStoreSnapshot,
+        open_handles: &[Arc<RepoHandle>],
+    ) -> BookmarkStoreSnapshot {
+        let open_by_key: HashMap<String, Arc<RepoHandle>> = open_handles
+            .iter()
+            .filter(|handle| handle.is_session_active())
+            .map(|handle| {
+                let key = canonical_dedup_key(&canonical_path_to_string(handle.git_dir()));
+                (key, Arc::clone(handle))
+            })
+            .collect();
+        let timeout = self.bookmark_summary_timeout();
+
+        for bookmark in &mut store.bookmarks {
+            bookmark.summary = compute_bookmark_summary_sync(
+                &self.env_state,
+                bookmark,
+                open_by_key.get(&canonical_dedup_key(&bookmark.canonical_git_dir_path)),
+                timeout,
+            );
+        }
+        store
+    }
+
+    async fn enrich_bookmark_store_async(
+        &self,
+        mut store: BookmarkStoreSnapshot,
+        open_handles: &[Arc<RepoHandle>],
+    ) -> BookmarkStoreSnapshot {
+        if store.bookmarks.is_empty() {
+            return store;
+        }
+        let open_by_key: HashMap<String, Arc<RepoHandle>> = open_handles
+            .iter()
+            .filter(|handle| handle.is_session_active())
+            .map(|handle| {
+                let key = canonical_dedup_key(&canonical_path_to_string(handle.git_dir()));
+                (key, Arc::clone(handle))
+            })
+            .collect();
+        let timeout = self.bookmark_summary_timeout();
+        let semaphore = Arc::new(Semaphore::new(BOOKMARK_SUMMARY_MAX_CONCURRENCY));
+        let mut tasks = Vec::with_capacity(store.bookmarks.len());
+
+        for (idx, bookmark) in store.bookmarks.iter().cloned().enumerate() {
+            let sem = Arc::clone(&semaphore);
+            let env_state = self.env_state.clone();
+            let open_handle = open_by_key
+                .get(&canonical_dedup_key(&bookmark.canonical_git_dir_path))
+                .cloned();
+            tasks.push(tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (idx, None);
+                };
+                let summary =
+                    compute_bookmark_summary_async(env_state, bookmark, open_handle, timeout).await;
+                (idx, summary)
+            }));
+        }
+
+        for task in tasks {
+            if let Ok((idx, summary)) = task.await {
+                if let Some(slot) = store.bookmarks.get_mut(idx) {
+                    slot.summary = summary;
+                }
+            }
+        }
+        store
     }
 
     fn cleanup_uninitialized_slot(&self, repo_id: &str, cell: &Arc<OnceCell<Arc<RepoHandle>>>) {
@@ -2422,7 +4039,51 @@ fn probe_disk_head_fast(git_dir: &Path, common_dir: &Path) -> Result<DiskHeadPro
     Ok(DiskHeadProbe::NeedsFullScan)
 }
 
-/// 将任意用户输入路径（工作区根、子目录、相对路径、含 `..` 或符号链接别名）解析为规范的仓库路径集合
+/// 校验规范化的 `git_dir` 与 `common_dir` 是否具备真实 Git 元数据目录基本结构（拒绝空 `.git` 目录等伪仓库）
+fn has_valid_git_dir_layout(git_dir: &Path, common_dir: &Path) -> bool {
+    git_dir.join("HEAD").is_file()
+        && common_dir.join("objects").is_dir()
+        && (common_dir.join("refs").is_dir()
+            || common_dir.join("reftable").is_dir()
+            || git_dir.join("reftable").is_dir())
+}
+
+/// 验证指定文件是否为合法的 Git `.git` 指针文件（内容形如 `gitdir: <non-empty-path>`，保留尾随空格）
+fn is_valid_dot_git_pointer_file(dot_git_file: &Path) -> Result<bool, AppError> {
+    let raw = fs::read(dot_git_file).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to read .git pointer file '{}': {err}",
+            dot_git_file.display()
+        ))
+    })?;
+    let stripped_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let mut line = stripped_bom;
+    while let Some(&last) = line.last() {
+        if last == b'\n' || last == b'\r' {
+            line = &line[..line.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let Some(prefix) = line.get(..7) else {
+        return Ok(false);
+    };
+    if !prefix.eq_ignore_ascii_case(b"gitdir:") {
+        return Ok(false);
+    }
+    let mut target = &line[7..];
+    while let Some(&first) = target.first() {
+        if first == b' ' || first == b'\t' {
+            target = &target[1..];
+        } else {
+            break;
+        }
+    }
+    Ok(!target.is_empty() && !target.contains(&0))
+}
+
+/// 将任意用户输入路径（工作区根、子目录、相对路径、含 `..`、符号链接别名、普通 `.git` 目录或 linked worktree `.git` 指针文件）
+/// 解析为规范的仓库路径集合（P1-09 / P2-09）
 pub fn resolve_canonical_repo_paths(input_path: &Path) -> Result<CanonicalRepoPaths, AppError> {
     if input_path.as_os_str().is_empty() {
         return Err(AppError::invalid_input("Repository path must not be empty"));
@@ -2451,19 +4112,40 @@ pub fn resolve_canonical_repo_paths(input_path: &Path) -> Result<CanonicalRepoPa
         )),
     })?;
 
-    if !canonical_input.is_dir() {
+    let worktree_candidate = if canonical_input.is_dir() {
+        find_nearest_git_worktree_root(&canonical_input).ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "No Git repository (.git) found at or above: {}",
+                canonical_input.display()
+            ))
+        })?
+    } else if canonical_input.is_file() && canonical_input.file_name() == Some(OsStr::new(".git")) {
+        // P2-09：允许明确指向 linked worktree / separate-git-dir 的 `<worktree>/.git` 指针文件别名
+        if !is_valid_dot_git_pointer_file(&canonical_input)? {
+            return Err(AppError::invalid_input(format!(
+                "Invalid .git pointer file format: {}",
+                canonical_input.display()
+            )));
+        }
+        let parent = canonical_input.parent().ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "Cannot resolve parent worktree directory for .git pointer file: {}",
+                canonical_input.display()
+            ))
+        })?;
+        if !parent.is_dir() {
+            return Err(AppError::invalid_input(format!(
+                "Parent of .git pointer file is not a directory: {}",
+                parent.display()
+            )));
+        }
+        parent.to_path_buf()
+    } else {
         return Err(AppError::invalid_input(format!(
             "Repository path is not a directory: {}",
             canonical_input.display()
         )));
-    }
-
-    let worktree_candidate = find_nearest_git_worktree_root(&canonical_input).ok_or_else(|| {
-        AppError::invalid_input(format!(
-            "No Git repository (.git) found at or above: {}",
-            canonical_input.display()
-        ))
-    })?;
+    };
 
     let resolved = resolve_git_paths(&worktree_candidate)?;
     let worktree_root = fs::canonicalize(&resolved.worktree_root).map_err(|err| {
@@ -2484,6 +4166,13 @@ pub fn resolve_canonical_repo_paths(input_path: &Path) -> Result<CanonicalRepoPa
             resolved.common_dir.display()
         ))
     })?;
+
+    if !has_valid_git_dir_layout(&git_dir, &common_dir) {
+        return Err(AppError::invalid_input(format!(
+            "Invalid Git metadata directory (missing HEAD/objects/refs): {}",
+            git_dir.display()
+        )));
+    }
 
     Ok(CanonicalRepoPaths {
         worktree_root,
@@ -2675,15 +4364,1641 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+/// 探测候选应用数据目录是否安全且真实可创建可写（P1-08）：
+/// 必须先完成规范化与 Git 工作树 / `.git` / 裸仓库边界校验，校验通过后才允许 `create_dir_all` 或写入探针文件，
+/// 彻底杜绝目录指向仓库时先落盘再报错。
+fn is_app_data_dir_writable(candidate: &Path) -> bool {
+    let Ok(validated) = validate_bookmark_data_dir(candidate, &[]) else {
+        return false;
+    };
+    if fs::create_dir_all(&validated).is_err() {
+        return false;
+    }
+    let probe_path = validated.join(format!(
+        ".turret-dir-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe_path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 解析应用默认书签数据目录（零平台条件编译，统一经 `crate::platform::current_platform()` 分派；
+/// 若标准应用数据目录受限不可写则平滑回退至系统临时目录下的应用数据子目录）
+fn default_bookmark_data_dir() -> PathBuf {
+    let primary = match platform::current_platform() {
+        PlatformTarget::MacOs => std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("dev.turret.app")
+            }),
+        PlatformTarget::Windows => std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))
+            .map(|base| PathBuf::from(base).join("dev.turret.app"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| {
+                        PathBuf::from(home)
+                            .join("AppData")
+                            .join("Roaming")
+                            .join("dev.turret.app")
+                    })
+            }),
+        PlatformTarget::Linux => std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|base| PathBuf::from(base).join("dev.turret.app"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| {
+                        PathBuf::from(home)
+                            .join(".local")
+                            .join("share")
+                            .join("dev.turret.app")
+                    })
+            }),
+    };
+
+    if let Some(dir) = primary.filter(|dir| is_app_data_dir_writable(dir)) {
+        return dir;
+    }
+    std::env::temp_dir().join("dev.turret.app")
+}
+
+/// 将规范路径格式化为跨平台一致的字符串（剥离 Windows 扩展前缀并复用 `crate::platform::normalize_os_path`）
+fn canonical_path_to_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    platform::normalize_os_path(&stripped, platform::current_platform()).git_path
+}
+
+/// 生成跨平台路径去重键（P1-10：绝不静默裁剪路径前后空格；Windows 按 ASCII 大小写折叠，POSIX 严格区分大小写）
+fn canonical_dedup_key(canonical_path: &str) -> String {
+    if canonical_path.trim().is_empty() {
+        return String::new();
+    }
+    let normalized =
+        platform::normalize_os_path(canonical_path, platform::current_platform()).git_path;
+    if platform::current_platform() == PlatformTarget::Windows {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+/// 从工作区根目录提取人类可读的默认仓库展示名称
+fn default_repo_display_name(worktree_root: &Path) -> String {
+    worktree_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| canonical_path_to_string(worktree_root))
+}
+
+/// 获取当前 Unix 毫秒时间戳（钳制在 JS 安全整数上界内）
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0)
+        .min(MAX_JS_SAFE_INT)
+}
+
+/// 校验必填非空且不含控制字符的普通文本字段（如名称、ID，允许裁剪首尾空白）
+fn validate_non_empty_field(raw: &str, field_name: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验必填非空且不含控制字符的文件系统路径字段（P1-10：非空判定使用 `trim()`，返回值完整保留原始路径前后空格）
+fn validate_non_empty_path_field(raw: &str, field_name: &str) -> Result<String, AppError> {
+    if raw.trim().is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+/// 校验可选文件夹 ID（非空、无控制字符且存在于当前文件夹列表中）
+fn validate_optional_folder_id(
+    raw: Option<String>,
+    folders: &[BookmarkFolder],
+) -> Result<Option<String>, AppError> {
+    let Some(raw_id) = raw else {
+        return Ok(None);
+    };
+    let id = validate_non_empty_field(&raw_id, "folderId")?;
+    if !folders.iter().any(|folder| folder.id == id) {
+        return Err(AppError::invalid_input(format!(
+            "Bookmark folder not found: {id}"
+        )));
+    }
+    Ok(Some(id))
+}
+
+/// 检测将 `folder_id` 的父目录设置为 `candidate_parent_id` 是否会形成自环或祖先环路
+fn would_create_folder_cycle(
+    folders: &[BookmarkFolder],
+    folder_id: &str,
+    candidate_parent_id: Option<&str>,
+) -> bool {
+    let Some(start_parent) = candidate_parent_id else {
+        return false;
+    };
+    if start_parent == folder_id {
+        return true;
+    }
+    let parent_map: HashMap<&str, Option<&str>> = folders
+        .iter()
+        .map(|folder| (folder.id.as_str(), folder.parent_id.as_deref()))
+        .collect();
+    let mut visited = HashSet::with_capacity(folders.len().saturating_add(1));
+    visited.insert(folder_id);
+    let mut cursor = Some(start_parent);
+    while let Some(curr) = cursor {
+        if !visited.insert(curr) {
+            return true;
+        }
+        cursor = parent_map.get(curr).copied().flatten();
+    }
+    false
+}
+
+/// 紧凑重编文件夹与书签的 `sort_order`（从 0 起连续递增）
+fn normalize_sort_orders(store: &mut BookmarkStoreSnapshot) {
+    for (idx, folder) in store.folders.iter_mut().enumerate() {
+        folder.sort_order = u32::try_from(idx).unwrap_or(u32::MAX);
+    }
+    for (idx, bookmark) in store.bookmarks.iter_mut().enumerate() {
+        bookmark.sort_order = u32::try_from(idx).unwrap_or(u32::MAX);
+    }
+}
+
+/// 按请求顺序稳定重排切片元素（拒绝空 ID、重复 ID 或未知 ID；未列出的剩余项保持原相对顺序附于末尾）
+fn apply_reorder_ids<T, F>(
+    items: &mut [T],
+    ordered_ids: &[String],
+    get_id: F,
+    kind_label: &str,
+) -> Result<(), AppError>
+where
+    F: Fn(&T) -> &str,
+{
+    let mut requested_pos: HashMap<String, usize> = HashMap::with_capacity(ordered_ids.len());
+    for (idx, raw_id) in ordered_ids.iter().enumerate() {
+        let id = validate_non_empty_field(raw_id, kind_label)?;
+        if requested_pos.insert(id.clone(), idx).is_some() {
+            return Err(AppError::invalid_input(format!(
+                "Duplicate {kind_label} id in reorder request: {id}"
+            )));
+        }
+    }
+    for id in requested_pos.keys() {
+        if !items.iter().any(|item| get_id(item) == id.as_str()) {
+            return Err(AppError::invalid_input(format!(
+                "Unknown {kind_label} id in reorder request: {id}"
+            )));
+        }
+    }
+
+    // 切片 `sort_by_key` 为稳定排序：未在请求中出现的项保持原相对顺序附于末尾
+    items.sort_by_key(|item| {
+        requested_pos
+            .get(get_id(item))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    Ok(())
+}
+
+/// 清洗持久化书签存储快照（打断成环或悬空父文件夹、按规范路径去重书签与最近列表、清空落盘摘要；P0-05 严禁擅自改写已有 `schema_version`）
+fn sanitize_bookmark_store(store: &mut BookmarkStoreSnapshot) {
+    store.folders.sort_by_key(|folder| folder.sort_order);
+    let mut seen_folder_ids: HashSet<String> = HashSet::with_capacity(store.folders.len());
+    store.folders.retain(|folder| {
+        let trimmed = folder.id.trim();
+        !trimmed.is_empty() && seen_folder_ids.insert(trimmed.to_string())
+    });
+
+    let valid_folder_ids: HashSet<String> = store
+        .folders
+        .iter()
+        .map(|folder| folder.id.clone())
+        .collect();
+    for folder in &mut store.folders {
+        if folder
+            .parent_id
+            .as_deref()
+            .is_some_and(|pid| pid == folder.id || !valid_folder_ids.contains(pid))
+        {
+            folder.parent_id = None;
+        }
+    }
+
+    for idx in 0..store.folders.len() {
+        let folder_id = store.folders[idx].id.clone();
+        let candidate_parent = store.folders[idx].parent_id.clone();
+        if would_create_folder_cycle(&store.folders, &folder_id, candidate_parent.as_deref()) {
+            store.folders[idx].parent_id = None;
+        }
+    }
+
+    store.bookmarks.sort_by_key(|bm| bm.sort_order);
+    let mut seen_bm_ids: HashSet<String> = HashSet::with_capacity(store.bookmarks.len());
+    let mut seen_bm_keys: HashSet<String> = HashSet::with_capacity(store.bookmarks.len());
+    store.bookmarks.retain(|bm| {
+        let id_ok = !bm.id.trim().is_empty() && seen_bm_ids.insert(bm.id.clone());
+        let key = canonical_dedup_key(&bm.canonical_git_dir_path);
+        let key_ok = !key.is_empty() && seen_bm_keys.insert(key);
+        id_ok && key_ok
+    });
+    for bm in &mut store.bookmarks {
+        if bm
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| !valid_folder_ids.contains(fid))
+        {
+            bm.folder_id = None;
+        }
+        bm.summary = None;
+    }
+
+    store
+        .recents
+        .sort_by_key(|entry| std::cmp::Reverse(entry.last_opened_at_ms));
+    let mut seen_recent_keys: HashSet<String> = HashSet::with_capacity(store.recents.len());
+    store.recents.retain(|entry| {
+        let key = canonical_dedup_key(&entry.canonical_git_dir_path);
+        !key.is_empty() && seen_recent_keys.insert(key)
+    });
+    if store.recents.len() > MAX_RECENT_REPOS {
+        store.recents.truncate(MAX_RECENT_REPOS);
+    }
+
+    normalize_sort_orders(store);
+}
+
+fn empty_bookmark_store() -> BookmarkStoreSnapshot {
+    BookmarkStoreSnapshot {
+        schema_version: BOOKMARK_STORE_SCHEMA_VERSION,
+        folders: Vec::new(),
+        bookmarks: Vec::new(),
+        recents: Vec::new(),
+    }
+}
+
+fn is_bare_git_repo_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+fn path_is_within_or_equal(candidate: &Path, base: &Path) -> bool {
+    candidate == base || candidate.starts_with(base)
+}
+
+/// 校验书签持久化数据目录边界：绝不允许写入任何 Git 工作区、`.git` 管理目录或裸仓库内部（遵循 Q11 隔离约定）
+fn validate_bookmark_data_dir(
+    raw_dir: &Path,
+    open_handles: &[Arc<RepoHandle>],
+) -> Result<PathBuf, AppError> {
+    if raw_dir.as_os_str().is_empty() {
+        return Err(AppError::invalid_input(
+            "Bookmark data directory path must not be empty",
+        ));
+    }
+    for comp in raw_dir.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(AppError::invalid_input(format!(
+                "Bookmark data directory must not contain '..' traversal segments: '{}'",
+                raw_dir.display()
+            )));
+        }
+    }
+
+    let abs_dir = if raw_dir.is_absolute() {
+        raw_dir.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to resolve current working directory for bookmark data dir '{}': {err}",
+                raw_dir.display()
+            ))
+        })?;
+        cwd.join(raw_dir)
+    };
+
+    let mut existing = abs_dir.clone();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while fs::symlink_metadata(&existing).is_err() {
+        let Some(name) = existing.file_name() else {
+            return Err(AppError::io_error(format!(
+                "Bookmark data directory root is inaccessible: '{}'",
+                abs_dir.display()
+            )));
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(AppError::io_error(format!(
+                "Bookmark data directory lacks canonicalizable ancestor: '{}'",
+                abs_dir.display()
+            )));
+        };
+        existing = parent.to_path_buf();
+    }
+
+    let mut canonical = fs::canonicalize(&existing).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to canonicalize bookmark data directory '{}': {err}",
+            existing.display()
+        ))
+    })?;
+    for part in suffix.into_iter().rev() {
+        canonical.push(part);
+    }
+
+    let has_dot_git_component = canonical.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    });
+    if has_dot_git_component {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to read or write bookmarks inside .git directory: '{}'",
+            canonical.display()
+        )));
+    }
+
+    for ancestor in canonical.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let has_git_marker = match fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                dot_git.join("HEAD").is_file()
+                    || (dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir())
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if has_git_marker || is_bare_git_repo_dir(ancestor) {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to read or write bookmarks inside a Git repository: '{}'",
+                canonical.display()
+            )));
+        }
+    }
+
+    for handle in open_handles {
+        if path_is_within_or_equal(&canonical, handle.worktree_root())
+            || path_is_within_or_equal(&canonical, handle.git_dir())
+            || path_is_within_or_equal(&canonical, handle.common_dir())
+        {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to read or write bookmarks inside open repository '{}': '{}'",
+                handle.repo_id(),
+                canonical.display()
+            )));
+        }
+    }
+
+    Ok(canonical)
+}
+
+/// 书签临时文件独占清理守卫：仅在 `create_new` 成功后激活，替换前若失败自动清理临时文件
+struct OwnedBookmarkTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedBookmarkTempFileGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedBookmarkTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 从磁盘读取书签存储文件（P0-05）：
+/// - 仅文件不存在（`ErrorKind::NotFound`）时初始化空存储；
+/// - 真实 I/O 错误、JSON 损坏、结构不合法、未知 `schema_version` 均区分返回明确错误并完整保留磁盘原文件，绝不静默返回空存储。
+fn read_bookmark_store_file(store_path: &Path) -> Result<BookmarkStoreSnapshot, AppError> {
+    let bytes = match fs::read(store_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(empty_bookmark_store()),
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "Failed to read bookmark store '{}' (original file preserved): {err}",
+                store_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "bookmark_store_io_error",
+            })));
+        }
+    };
+
+    let raw_value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+        AppError::serialization_error(format!(
+            "Bookmark store '{}' contains corrupt or unreadable JSON (original file preserved): {err}",
+            store_path.display()
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "bookmark_store_corrupt_json",
+        }))
+    })?;
+
+    let Some(obj) = raw_value.as_object() else {
+        return Err(AppError::serialization_error(format!(
+            "Bookmark store '{}' root value must be a JSON object (original file preserved)",
+            store_path.display()
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "bookmark_store_corrupt_structure",
+        })));
+    };
+
+    match obj.get("schemaVersion") {
+        Some(ver_val) => {
+            let Some(found_ver) = ver_val.as_u64() else {
+                return Err(AppError::serialization_error(format!(
+                    "Bookmark store '{}' has non-integer schemaVersion (original file preserved)",
+                    store_path.display()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "bookmark_store_invalid_schema_version",
+                })));
+            };
+            if found_ver != u64::from(BOOKMARK_STORE_SCHEMA_VERSION) {
+                return Err(AppError::invalid_input(format!(
+                    "Unsupported bookmark store schema_version {found_ver} in '{}' (expected {}, original file preserved)",
+                    store_path.display(),
+                    BOOKMARK_STORE_SCHEMA_VERSION
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "bookmark_store_unsupported_schema_version",
+                    "foundSchemaVersion": found_ver,
+                    "expectedSchemaVersion": BOOKMARK_STORE_SCHEMA_VERSION,
+                })));
+            }
+        }
+        None => {
+            return Err(AppError::serialization_error(format!(
+                "Bookmark store '{}' is missing required schemaVersion field (original file preserved)",
+                store_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "bookmark_store_missing_schema_version",
+            })));
+        }
+    }
+
+    let mut parsed: BookmarkStoreSnapshot = serde_json::from_value(raw_value).map_err(|err| {
+        AppError::serialization_error(format!(
+            "Bookmark store '{}' has incompatible structure (original file preserved): {err}",
+            store_path.display()
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "bookmark_store_corrupt_structure",
+        }))
+    })?;
+
+    if parsed.schema_version != BOOKMARK_STORE_SCHEMA_VERSION {
+        return Err(AppError::invalid_input(format!(
+            "Unsupported bookmark store schema_version {} in '{}' (expected {}, original file preserved)",
+            parsed.schema_version,
+            store_path.display(),
+            BOOKMARK_STORE_SCHEMA_VERSION
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "bookmark_store_unsupported_schema_version",
+            "foundSchemaVersion": parsed.schema_version,
+            "expectedSchemaVersion": BOOKMARK_STORE_SCHEMA_VERSION,
+        })));
+    }
+
+    sanitize_bookmark_store(&mut parsed);
+    Ok(parsed)
+}
+
+/// 最近打开仓库待落盘记录信息（与 `RepoHandle` 解耦以便安全传入 `spawn_blocking`）
+struct RecentRepoWriteSpec {
+    worktree_path: String,
+    canonical_git_dir_path: String,
+    display_name: String,
+    dedup_key: String,
+}
+
+impl RecentRepoWriteSpec {
+    fn from_handle(handle: &RepoHandle) -> Self {
+        let worktree_path = canonical_path_to_string(handle.worktree_root());
+        let canonical_git_dir_path = canonical_path_to_string(handle.git_dir());
+        let display_name = default_repo_display_name(handle.worktree_root());
+        let dedup_key = canonical_dedup_key(&canonical_git_dir_path);
+        Self {
+            worktree_path,
+            canonical_git_dir_path,
+            display_name,
+            dedup_key,
+        }
+    }
+}
+
+fn store_bookmark_error(slot: &StdMutex<Option<AppError>>, err: &AppError) {
+    *lock_mutex(slot) = Some(err.clone());
+}
+
+fn clear_bookmark_error_slot(slot: &StdMutex<Option<AppError>>) {
+    *lock_mutex(slot) = None;
+}
+
+/// 磁盘侧读取书签存储文件并同步更新最近错误槽（遇损坏/未知版本/I/O 错误保留原文件）
+fn load_bookmark_store_on_disk(
+    raw_dir: &Path,
+    open_handles: &[Arc<RepoHandle>],
+    bookmark_lock: &StdMutex<()>,
+    last_error_slot: &StdMutex<Option<AppError>>,
+) -> Result<BookmarkStoreSnapshot, AppError> {
+    let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
+    let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let _lock = lock_mutex(bookmark_lock);
+    match read_bookmark_store_file(&store_path) {
+        Ok(store) => {
+            clear_bookmark_error_slot(last_error_slot);
+            Ok(store)
+        }
+        Err(err) => {
+            store_bookmark_error(last_error_slot, &err);
+            Err(err)
+        }
+    }
+}
+
+/// 磁盘侧更新最近打开记录（遇损坏/未知版本/I/O 错误直接拒绝并返回错误，绝不覆写磁盘原文件）
+fn record_recent_repo_on_disk(
+    raw_dir: &Path,
+    open_handles: &[Arc<RepoHandle>],
+    bookmark_lock: &StdMutex<()>,
+    last_error_slot: &StdMutex<Option<AppError>>,
+    spec: RecentRepoWriteSpec,
+) -> Result<(), AppError> {
+    let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
+    let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let _lock = lock_mutex(bookmark_lock);
+    let mut store = match read_bookmark_store_file(&store_path) {
+        Ok(store) => store,
+        Err(err) => {
+            store_bookmark_error(last_error_slot, &err);
+            return Err(err);
+        }
+    };
+
+    let max_existing = store
+        .recents
+        .iter()
+        .map(|r| r.last_opened_at_ms)
+        .max()
+        .unwrap_or(0);
+    let last_opened_at_ms = now_unix_ms()
+        .max(max_existing.saturating_add(1))
+        .min(MAX_JS_SAFE_INT);
+
+    store
+        .recents
+        .retain(|entry| canonical_dedup_key(&entry.canonical_git_dir_path) != spec.dedup_key);
+    store.recents.insert(
+        0,
+        RecentRepoEntry {
+            worktree_path: spec.worktree_path,
+            canonical_git_dir_path: spec.canonical_git_dir_path,
+            display_name: spec.display_name,
+            last_opened_at_ms,
+        },
+    );
+    store
+        .recents
+        .sort_by_key(|entry| std::cmp::Reverse(entry.last_opened_at_ms));
+    if store.recents.len() > MAX_RECENT_REPOS {
+        store.recents.truncate(MAX_RECENT_REPOS);
+    }
+
+    match write_bookmark_store_file(&store_path, &store) {
+        Ok(()) => {
+            clear_bookmark_error_slot(last_error_slot);
+            Ok(())
+        }
+        Err(err) => {
+            store_bookmark_error(last_error_slot, &err);
+            Err(err)
+        }
+    }
+}
+
+/// 将单次书签变更请求应用到已读取的 `BookmarkStoreSnapshot`（由同步与异步变更路径共用）
+fn apply_bookmark_mutation_to_store(
+    store: &mut BookmarkStoreSnapshot,
+    request: BookmarkMutationRequest,
+    prepared_add: Option<(String, CanonicalRepoPaths)>,
+) -> Result<(), AppError> {
+    match request {
+        BookmarkMutationRequest::AddBookmark { folder_id, .. } => {
+            let (valid_name, canonical) = prepared_add.expect("prepared AddBookmark data");
+            let target_folder_id = validate_optional_folder_id(folder_id, &store.folders)?;
+            let canonical_worktree = canonical_path_to_string(&canonical.worktree_root);
+            let canonical_git_dir = canonical_path_to_string(&canonical.git_dir);
+            let dedup_key = canonical_dedup_key(&canonical_git_dir);
+
+            if let Some(existing) = store
+                .bookmarks
+                .iter_mut()
+                .find(|bm| canonical_dedup_key(&bm.canonical_git_dir_path) == dedup_key)
+            {
+                existing.name = valid_name;
+                existing.worktree_path = canonical_worktree;
+                existing.canonical_git_dir_path = canonical_git_dir;
+                existing.folder_id = target_folder_id;
+            } else {
+                let next_order = u32::try_from(store.bookmarks.len()).unwrap_or(u32::MAX);
+                store.bookmarks.push(BookmarkEntry {
+                    id: format!("bm-{}", uuid::Uuid::new_v4().simple()),
+                    name: valid_name,
+                    worktree_path: canonical_worktree,
+                    canonical_git_dir_path: canonical_git_dir,
+                    folder_id: target_folder_id,
+                    sort_order: next_order,
+                    added_at_ms: now_unix_ms(),
+                    summary: None,
+                });
+            }
+        }
+        BookmarkMutationRequest::UpdateBookmark {
+            bookmark_id,
+            name,
+            folder_id,
+        } => {
+            let id = validate_non_empty_field(&bookmark_id, "bookmarkId")?;
+            let valid_name = validate_non_empty_field(&name, "name")?;
+            let target_folder_id = validate_optional_folder_id(folder_id, &store.folders)?;
+            let Some(existing) = store.bookmarks.iter_mut().find(|bm| bm.id == id) else {
+                return Err(AppError::invalid_input(format!("Bookmark not found: {id}")));
+            };
+            existing.name = valid_name;
+            existing.folder_id = target_folder_id;
+        }
+        BookmarkMutationRequest::RemoveBookmark { bookmark_id } => {
+            let id = validate_non_empty_field(&bookmark_id, "bookmarkId")?;
+            store.bookmarks.retain(|bm| bm.id != id);
+            normalize_sort_orders(store);
+        }
+        BookmarkMutationRequest::CreateFolder { name, parent_id } => {
+            let valid_name = validate_non_empty_field(&name, "name")?;
+            let target_parent_id = validate_optional_folder_id(parent_id, &store.folders)?;
+            let new_id = format!("folder-{}", uuid::Uuid::new_v4().simple());
+            if would_create_folder_cycle(&store.folders, &new_id, target_parent_id.as_deref()) {
+                return Err(AppError::invalid_input(
+                    "Creating folder would form a circular parent relationship",
+                ));
+            }
+            let next_order = u32::try_from(store.folders.len()).unwrap_or(u32::MAX);
+            store.folders.push(BookmarkFolder {
+                id: new_id,
+                name: valid_name,
+                parent_id: target_parent_id,
+                sort_order: next_order,
+            });
+        }
+        BookmarkMutationRequest::RenameFolder { folder_id, name } => {
+            let id = validate_non_empty_field(&folder_id, "folderId")?;
+            let valid_name = validate_non_empty_field(&name, "name")?;
+            let Some(folder) = store.folders.iter_mut().find(|f| f.id == id) else {
+                return Err(AppError::invalid_input(format!(
+                    "Bookmark folder not found: {id}"
+                )));
+            };
+            folder.name = valid_name;
+        }
+        BookmarkMutationRequest::RemoveFolder { folder_id } => {
+            let id = validate_non_empty_field(&folder_id, "folderId")?;
+            if let Some(pos) = store.folders.iter().position(|f| f.id == id) {
+                let removed = store.folders.remove(pos);
+                let promoted_parent = removed.parent_id;
+                for folder in &mut store.folders {
+                    if folder.parent_id.as_deref() == Some(id.as_str()) {
+                        folder.parent_id = promoted_parent.clone();
+                    }
+                }
+                for bookmark in &mut store.bookmarks {
+                    if bookmark.folder_id.as_deref() == Some(id.as_str()) {
+                        bookmark.folder_id = promoted_parent.clone();
+                    }
+                }
+                normalize_sort_orders(store);
+            }
+        }
+        BookmarkMutationRequest::Reorder {
+            folder_ids,
+            bookmark_ids,
+        } => {
+            if !folder_ids.is_empty() {
+                apply_reorder_ids(
+                    &mut store.folders,
+                    &folder_ids,
+                    |f: &BookmarkFolder| f.id.as_str(),
+                    "folder",
+                )?;
+            }
+            if !bookmark_ids.is_empty() {
+                apply_reorder_ids(
+                    &mut store.bookmarks,
+                    &bookmark_ids,
+                    |b: &BookmarkEntry| b.id.as_str(),
+                    "bookmark",
+                )?;
+            }
+            normalize_sort_orders(store);
+        }
+    }
+    Ok(())
+}
+
+/// 磁盘侧执行书签变更并原子落盘（遇损坏/未知版本/I/O 错误直接返回并保留原文件）
+fn mutate_bookmark_store_on_disk(
+    raw_dir: &Path,
+    open_handles: &[Arc<RepoHandle>],
+    bookmark_lock: &StdMutex<()>,
+    last_error_slot: &StdMutex<Option<AppError>>,
+    request: BookmarkMutationRequest,
+    prepared_add: Option<(String, CanonicalRepoPaths)>,
+) -> Result<BookmarkStoreSnapshot, AppError> {
+    let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
+    let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let _lock = lock_mutex(bookmark_lock);
+    let mut store = match read_bookmark_store_file(&store_path) {
+        Ok(store) => store,
+        Err(err) => {
+            store_bookmark_error(last_error_slot, &err);
+            return Err(err);
+        }
+    };
+    apply_bookmark_mutation_to_store(&mut store, request, prepared_add)?;
+    sanitize_bookmark_store(&mut store);
+    match write_bookmark_store_file(&store_path, &store) {
+        Ok(()) => {
+            clear_bookmark_error_slot(last_error_slot);
+            Ok(store)
+        }
+        Err(err) => {
+            store_bookmark_error(last_error_slot, &err);
+            Err(err)
+        }
+    }
+}
+
+/// 采用同目录独占临时文件 + `sync_all` + 平台原生原子替换写入 `bookmarks.json`
+fn write_bookmark_store_file(
+    store_path: &Path,
+    store: &BookmarkStoreSnapshot,
+) -> Result<(), AppError> {
+    let parent = store_path
+        .parent()
+        .ok_or_else(|| AppError::io_error("Bookmark store path has no parent directory"))?;
+    fs::create_dir_all(parent).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to create bookmark data directory '{}': {err}",
+            parent.display()
+        ))
+    })?;
+
+    let bytes = serde_json::to_vec_pretty(store).map_err(|err| {
+        AppError::serialization_error(format!("Failed to serialize bookmark store JSON: {err}"))
+    })?;
+
+    let seq = NEXT_BOOKMARK_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let nonce = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".bookmarks.{pid}.{seq}.{nonce}.tmp"));
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            AppError::io_error(format!(
+                "Failed to create temporary bookmark store file '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+    let mut guard = OwnedBookmarkTempFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    file.write_all(&bytes).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to write temporary bookmark store file '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.flush().map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to flush temporary bookmark store file '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to sync temporary bookmark store file '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(file);
+
+    platform::atomic_replace_file(&tmp_path, store_path).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to atomically replace bookmark store '{}': {err}",
+            store_path.display()
+        ))
+    })?;
+    guard.disarm();
+    Ok(())
+}
+
+/// 读取 `FETCH_HEAD` 最后修改时间戳（毫秒）；linked worktree 同时检查 `git_dir` 与 `common_dir` 取较新值
+fn read_last_fetch_timestamp_ms(git_dir: &Path, common_dir: &Path) -> Option<u64> {
+    let read_ts = |dir: &Path| -> Option<u64> {
+        let modified = fs::metadata(dir.join("FETCH_HEAD")).ok()?.modified().ok()?;
+        let millis = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();
+        u64::try_from(millis)
+            .ok()
+            .map(|val| val.min(MAX_JS_SAFE_INT))
+    };
+
+    let local_ts = read_ts(git_dir);
+    let common_ts = if common_dir != git_dir {
+        read_ts(common_dir)
+    } else {
+        None
+    };
+
+    match (local_ts, common_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// 构造轻量只读 Git 摘要探测命令（应用跨平台进程策略、背景非交互、严禁刷新 Index；可选是否显式绑定 `--git-dir`）
+fn build_readonly_git_summary_command(
+    env_state: &EnvFixState,
+    worktree_root: &Path,
+    explicit_git_dir: Option<&Path>,
+    args: &[&str],
+) -> std::process::Command {
+    let target = platform::current_platform();
+    let program = env_state.resolve_git_program_os(None);
+    let template_spec = platform::build_git_command_spec(
+        target,
+        None,
+        &[],
+        None,
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+
+    let mut os_args: Vec<OsString> = vec![
+        OsString::from("--no-optional-locks"),
+        OsString::from("--literal-pathspecs"),
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("-c"),
+        OsString::from("core.quotePath=false"),
+        OsString::from("-c"),
+        OsString::from("gc.auto=0"),
+        OsString::from("-c"),
+        OsString::from("diff.autoRefreshIndex=false"),
+        OsString::from("-c"),
+        OsString::from("color.ui=false"),
+    ];
+    if let Some(git_dir) = explicit_git_dir {
+        os_args.push(OsString::from("--git-dir"));
+        os_args.push(git_dir.as_os_str().to_os_string());
+        os_args.push(OsString::from("--work-tree"));
+        os_args.push(worktree_root.as_os_str().to_os_string());
+    } else {
+        os_args.push(OsString::from("-C"));
+        os_args.push(worktree_root.as_os_str().to_os_string());
+    }
+    for arg in args {
+        os_args.push(OsString::from(arg));
+    }
+
+    let os_spec = OsCommandSpec {
+        program,
+        args: os_args,
+        cwd: Some(worktree_root.to_path_buf()),
+        policy: template_spec.policy,
+    };
+    let mut cmd = platform::build_std_command_os(&os_spec);
+    cmd.env("PATH", env_state.merged_path_env());
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    cmd
+}
+
+#[derive(Default)]
+struct SyncPipeCollector {
+    buf: Vec<u8>,
+    done: bool,
+    failed: bool,
+}
+
+fn spawn_sync_summary_pipe_reader(
+    mut reader: fs::File,
+    pipe_monitor: platform::PipeEofMonitor,
+    is_stdout: bool,
+) -> Arc<(StdMutex<SyncPipeCollector>, Condvar)> {
+    let shared = Arc::new((StdMutex::new(SyncPipeCollector::default()), Condvar::new()));
+    let worker_shared = Arc::clone(&shared);
+    // 线程启动失败分支仍需使用 pipe_monitor，这里克隆一份移入读取线程
+    let thread_pipe_monitor = pipe_monitor.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name(if is_stdout {
+            "turret-bm-stdout".to_string()
+        } else {
+            "turret-bm-stderr".to_string()
+        })
+        .spawn(move || {
+            let mut chunk = [0u8; 4096];
+            let mut saw_eof = false;
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => {
+                        saw_eof = true;
+                        if is_stdout {
+                            thread_pipe_monitor.mark_stdout_eof();
+                        } else {
+                            thread_pipe_monitor.mark_stderr_eof();
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let mut guard = lock_mutex(&worker_shared.0);
+                        guard.buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if is_stdout {
+                            thread_pipe_monitor.mark_stdout_failed();
+                        } else {
+                            thread_pipe_monitor.mark_stderr_failed();
+                        }
+                        break;
+                    }
+                }
+            }
+            let mut guard = lock_mutex(&worker_shared.0);
+            guard.done = true;
+            guard.failed = !saw_eof;
+            worker_shared.1.notify_all();
+        });
+    if spawn_res.is_err() {
+        if is_stdout {
+            pipe_monitor.mark_stdout_failed();
+        } else {
+            pipe_monitor.mark_stderr_failed();
+        }
+        let mut guard = lock_mutex(&shared.0);
+        guard.done = true;
+        guard.failed = true;
+        shared.1.notify_all();
+    }
+    shared
+}
+
+fn wait_sync_pipe_until(
+    collector: &(StdMutex<SyncPipeCollector>, Condvar),
+    deadline: Instant,
+) -> (bool, bool, Vec<u8>) {
+    let mut guard = lock_mutex(&collector.0);
+    while !guard.done {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (next_guard, wait_res) = collector
+            .1
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+        if wait_res.timed_out() && !guard.done {
+            break;
+        }
+    }
+    (guard.done, guard.failed, guard.buf.clone())
+}
+
+/// 通过 `crate::platform::spawn_supervised_std` 受监管并带超时执行同步只读 Git 摘要命令（超时自动整树终止）
+fn run_supervised_std_summary_cmd(
+    cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let (mut child, mut tree) = platform::spawn_supervised_std(cmd).ok()?;
+    let stdout_file = child.take_stdout();
+    let stderr_file = child.take_stderr();
+    let pipe_monitor = platform::PipeEofMonitor::new(stdout_file.is_some(), stderr_file.is_some());
+    let stdout_collector =
+        stdout_file.map(|file| spawn_sync_summary_pipe_reader(file, pipe_monitor.clone(), true));
+    let stderr_collector =
+        stderr_file.map(|file| spawn_sync_summary_pipe_reader(file, pipe_monitor.clone(), false));
+    tree.set_pipe_eof_monitor(pipe_monitor);
+
+    let mut poll_sleep = Duration::from_millis(1);
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut timed_out = false;
+
+    loop {
+        let pre_reap = platform::ProcessTreeHandle::sample_pre_reap_bound();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                tree.record_root_exited_early_with_bound(pre_reap);
+                break;
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(10));
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    let mut stdout_bytes = Vec::new();
+    let mut pipe_failed = false;
+    if !timed_out {
+        if let Some(ref c) = stdout_collector {
+            let (done, failed, bytes) = wait_sync_pipe_until(c, deadline);
+            stdout_bytes = bytes;
+            if !done {
+                timed_out = true;
+            }
+            pipe_failed |= failed;
+        }
+        if !timed_out {
+            if let Some(ref c) = stderr_collector {
+                let (done, failed, _) = wait_sync_pipe_until(c, deadline);
+                if !done {
+                    timed_out = true;
+                }
+                pipe_failed |= failed;
+            }
+        }
+    }
+
+    if timed_out {
+        let root_exited_early = exit_status.is_some();
+        let _ = tree.terminate_tree_sync(
+            root_exited_early,
+            Duration::from_millis(150),
+            Duration::from_millis(300),
+            || {
+                if exit_status.is_none() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exit_status = Some(status);
+                    }
+                }
+            },
+        );
+        if exit_status.is_none() {
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+        return None;
+    }
+
+    if pipe_failed {
+        return None;
+    }
+    if exit_status.is_some_and(|status| status.success()) {
+        Some(stdout_bytes)
+    } else {
+        None
+    }
+}
+
+/// 通过 `ProcessRunner`（底层 `platform::spawn_supervised_async`）受监管并带超时异步执行只读 Git 摘要命令
+async fn run_supervised_async_summary_cmd(
+    env_state: &EnvFixState,
+    cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let runner = ProcessRunner::new(env_state.clone());
+    let output = runner.run_command(cmd, None, Some(timeout)).await.ok()?;
+    if output.success && !output.cancelled && !output.timed_out && !output.stream_drain_timed_out {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+/// 校验 `git rev-parse --show-toplevel --git-dir --git-common-dir --is-inside-work-tree` 原始输出是否与预期规范身份精确一致（P1-09 / P1-10）
+fn verify_rev_parse_identity_output(
+    expected: &CanonicalRepoPaths,
+    stdout: &[u8],
+) -> Result<(), AppError> {
+    let mut raw_lines: Vec<&[u8]> = stdout
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    if raw_lines.last().is_some_and(|line| line.is_empty()) {
+        raw_lines.pop();
+    }
+    if raw_lines.len() != 4 {
+        return Err(AppError::invalid_input(format!(
+            "Path is not a valid Git repository (unexpected rev-parse output): {}",
+            expected.worktree_root.display()
+        )));
+    }
+    if raw_lines[3] != b"true" {
+        return Err(AppError::invalid_input(format!(
+            "Path is not inside a valid Git worktree: {}",
+            expected.worktree_root.display()
+        )));
+    }
+
+    let parse_and_canon =
+        |raw: &[u8], base_for_relative: Option<&Path>| -> Result<PathBuf, AppError> {
+            let p = platform::path_buf_from_raw_bytes(raw).map_err(|err| {
+                AppError::invalid_input(format!("Invalid path returned by git rev-parse: {err}"))
+            })?;
+            let resolved = if p.is_absolute() {
+                p
+            } else if let Some(base) = base_for_relative {
+                base.join(p)
+            } else {
+                p
+            };
+            fs::canonicalize(&resolved).map_err(|err| {
+                AppError::invalid_input(format!(
+                    "Failed to canonicalize git rev-parse path '{}': {err}",
+                    resolved.display()
+                ))
+            })
+        };
+
+    let actual_wt = parse_and_canon(raw_lines[0], None)?;
+    let actual_git = parse_and_canon(raw_lines[1], Some(&expected.worktree_root))?;
+    let actual_common = parse_and_canon(raw_lines[2], Some(&expected.worktree_root))?;
+
+    if actual_wt == expected.worktree_root
+        && actual_git == expected.git_dir
+        && actual_common == expected.common_dir
+    {
+        Ok(())
+    } else {
+        Err(AppError::invalid_input(format!(
+            "Real Git identity mismatch at '{}': expected git_dir='{}', actual git_dir='{}'",
+            expected.worktree_root.display(),
+            expected.git_dir.display(),
+            actual_git.display()
+        )))
+    }
+}
+
+/// 同步通过真实 Git `rev-parse` 验证候选规范仓库的真实工作区、`git_dir` 与 `common_dir` 身份（拒绝空 `.git` 等伪仓库，P1-09）
+fn verify_real_git_repo_identity_sync(
+    env_state: &EnvFixState,
+    expected: &CanonicalRepoPaths,
+    timeout: Duration,
+) -> Result<(), AppError> {
+    let cmd = build_readonly_git_summary_command(
+        env_state,
+        &expected.worktree_root,
+        None,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-inside-work-tree",
+        ],
+    );
+    let stdout = run_supervised_std_summary_cmd(cmd, timeout).ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Path is not a valid Git repository: {}",
+            expected.worktree_root.display()
+        ))
+    })?;
+    verify_rev_parse_identity_output(expected, &stdout)
+}
+
+/// 异步通过受监管真实 Git `rev-parse` 验证候选规范仓库身份（P1-09 / P2-07）
+async fn verify_real_git_repo_identity_async(
+    env_state: &EnvFixState,
+    expected: &CanonicalRepoPaths,
+    timeout: Duration,
+) -> Result<(), AppError> {
+    let cmd = build_readonly_git_summary_command(
+        env_state,
+        &expected.worktree_root,
+        None,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-inside-work-tree",
+        ],
+    );
+    let stdout = run_supervised_async_summary_cmd(env_state, cmd, timeout)
+        .await
+        .ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "Path is not a valid Git repository: {}",
+                expected.worktree_root.display()
+            ))
+        })?;
+    let expected_owned = expected.clone();
+    tokio::task::spawn_blocking(move || verify_rev_parse_identity_output(&expected_owned, &stdout))
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!(
+                "Failed joining real git identity verification task: {err}"
+            ))
+        })?
+}
+
+fn parse_ahead_behind_stdout(stdout: &[u8]) -> (u32, u32) {
+    let text = String::from_utf8_lossy(stdout);
+    let mut parts = text.split_whitespace();
+    let ahead = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let behind = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (ahead, behind)
+}
+
+fn parse_symbolic_ref_line(stdout: &[u8]) -> Option<String> {
+    let line = stdout
+        .split(|&b| b == b'\n')
+        .next()
+        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))?;
+    let text = std::str::from_utf8(line).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// 同步纯只读计算当前 HEAD 相对上游追踪分支的 `(ahead, behind)` 计数（受监管带超时，无上游返回 `(0, 0)`）
+fn probe_head_ahead_behind_sync(
+    env_state: &EnvFixState,
+    worktree_root: &Path,
+    git_dir: &Path,
+    timeout: Duration,
+) -> (u32, u32) {
+    let cmd = build_readonly_git_summary_command(
+        env_state,
+        worktree_root,
+        Some(git_dir),
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    );
+    match run_supervised_std_summary_cmd(cmd, timeout) {
+        Some(stdout) => parse_ahead_behind_stdout(&stdout),
+        None => (0, 0),
+    }
+}
+
+/// 异步纯只读计算当前 HEAD 相对上游追踪分支的 `(ahead, behind)` 计数（受监管带超时，无上游返回 `(0, 0)`）
+async fn probe_head_ahead_behind_async(
+    env_state: &EnvFixState,
+    worktree_root: &Path,
+    git_dir: &Path,
+    timeout: Duration,
+) -> (u32, u32) {
+    let cmd = build_readonly_git_summary_command(
+        env_state,
+        worktree_root,
+        Some(git_dir),
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    );
+    match run_supervised_async_summary_cmd(env_state, cmd, timeout).await {
+        Some(stdout) => parse_ahead_behind_stdout(&stdout),
+        None => (0, 0),
+    }
+}
+
+/// 同步计算单个书签的 `BookmarkRepoSummary`（P1-09：严格匹配已保存规范 `git_dir`、真实 Git 校验、探测失败返回 `None` 绝不伪造 `dirty=false`）
+fn compute_bookmark_summary_sync(
+    env_state: &EnvFixState,
+    entry: &BookmarkEntry,
+    open_handle: Option<&Arc<RepoHandle>>,
+    timeout: Duration,
+) -> Option<BookmarkRepoSummary> {
+    let dedup_key = canonical_dedup_key(&entry.canonical_git_dir_path);
+
+    if let Some(handle) = open_handle {
+        if handle.is_session_active()
+            && verify_live_worktree_identity_sync(
+                &handle.canonical_paths(),
+                handle.repo_id(),
+                None,
+                None,
+            )
+            .is_ok()
+        {
+            let snap = handle.latest_snapshot();
+            let head_ref = snap
+                .head_branch
+                .as_ref()
+                .map(|branch| format!("refs/heads/{branch}"));
+            let dirty = !snap.files.is_empty() || snap.conflict_count > 0;
+            let last_fetch_timestamp_ms =
+                read_last_fetch_timestamp_ms(handle.git_dir(), handle.common_dir());
+            let (ahead, behind) =
+                if snap.head_kind == HeadKind::Normal && snap.head_branch.is_some() {
+                    probe_head_ahead_behind_sync(
+                        env_state,
+                        handle.worktree_root(),
+                        handle.git_dir(),
+                        timeout,
+                    )
+                } else {
+                    (0, 0)
+                };
+            return Some(BookmarkRepoSummary {
+                repo_id: Some(handle.repo_id().to_string()),
+                head_ref,
+                ahead,
+                behind,
+                diverged: ahead > 0 && behind > 0,
+                dirty,
+                last_fetch_timestamp_ms,
+            });
+        }
+    }
+
+    // 未打开但磁盘仍可达的仓库：核验规范 git_dir 精确匹配书签记录（杜绝子仓 `.git` 消失后向上发现父仓）
+    let canonical = resolve_canonical_repo_paths(Path::new(&entry.worktree_path)).ok()?;
+    if canonical_dedup_key(&canonical_path_to_string(&canonical.git_dir)) != dedup_key {
+        return None;
+    }
+    verify_real_git_repo_identity_sync(env_state, &canonical, timeout).ok()?;
+
+    // 脏状态探测失败或超时必须返回 None，绝不伪造 dirty=false
+    let status_cmd = build_readonly_git_summary_command(
+        env_state,
+        &canonical.worktree_root,
+        Some(&canonical.git_dir),
+        &["status", "--porcelain=v1", "-z", "-uall"],
+    );
+    let status_stdout = run_supervised_std_summary_cmd(status_cmd, timeout)?;
+    let dirty = !status_stdout.is_empty();
+
+    let (head_ref, is_normal_branch) =
+        match probe_disk_head_fast(&canonical.git_dir, &canonical.common_dir) {
+            Ok(DiskHeadProbe::Resolved(kind, branch, _)) => {
+                let full_ref = branch.map(|b| format!("refs/heads/{b}"));
+                let normal = kind == HeadKind::Normal && full_ref.is_some();
+                (full_ref, normal)
+            }
+            _ => {
+                let sym_cmd = build_readonly_git_summary_command(
+                    env_state,
+                    &canonical.worktree_root,
+                    Some(&canonical.git_dir),
+                    &["symbolic-ref", "-q", "HEAD"],
+                );
+                let parsed = run_supervised_std_summary_cmd(sym_cmd, timeout)
+                    .and_then(|bytes| parse_symbolic_ref_line(&bytes));
+                let has_branch = parsed.is_some();
+                (parsed, has_branch)
+            }
+        };
+
+    let last_fetch_timestamp_ms =
+        read_last_fetch_timestamp_ms(&canonical.git_dir, &canonical.common_dir);
+    let (ahead, behind) = if is_normal_branch {
+        probe_head_ahead_behind_sync(
+            env_state,
+            &canonical.worktree_root,
+            &canonical.git_dir,
+            timeout,
+        )
+    } else {
+        (0, 0)
+    };
+
+    Some(BookmarkRepoSummary {
+        repo_id: Some(derive_repo_id(&canonical.git_dir)),
+        head_ref,
+        ahead,
+        behind,
+        diverged: ahead > 0 && behind > 0,
+        dirty,
+        last_fetch_timestamp_ms,
+    })
+}
+
+/// 异步非阻塞计算单个书签的 `BookmarkRepoSummary`（P1-09 / P2-07）
+async fn compute_bookmark_summary_async(
+    env_state: EnvFixState,
+    entry: BookmarkEntry,
+    open_handle: Option<Arc<RepoHandle>>,
+    timeout: Duration,
+) -> Option<BookmarkRepoSummary> {
+    let dedup_key = canonical_dedup_key(&entry.canonical_git_dir_path);
+
+    if let Some(handle) = open_handle {
+        if handle.is_session_active() {
+            let paths = handle.canonical_paths();
+            let repo_id_for_check = handle.repo_id().to_string();
+            let live_ok = tokio::task::spawn_blocking(move || {
+                verify_live_worktree_identity_sync(&paths, &repo_id_for_check, None, None).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if live_ok {
+                let snap = handle.latest_snapshot();
+                let head_ref = snap
+                    .head_branch
+                    .as_ref()
+                    .map(|branch| format!("refs/heads/{branch}"));
+                let dirty = !snap.files.is_empty() || snap.conflict_count > 0;
+                let git_dir_for_fetch = handle.git_dir().to_path_buf();
+                let common_dir_for_fetch = handle.common_dir().to_path_buf();
+                let last_fetch_timestamp_ms = tokio::task::spawn_blocking(move || {
+                    read_last_fetch_timestamp_ms(&git_dir_for_fetch, &common_dir_for_fetch)
+                })
+                .await
+                .ok()
+                .flatten();
+                let (ahead, behind) =
+                    if snap.head_kind == HeadKind::Normal && snap.head_branch.is_some() {
+                        probe_head_ahead_behind_async(
+                            &env_state,
+                            handle.worktree_root(),
+                            handle.git_dir(),
+                            timeout,
+                        )
+                        .await
+                    } else {
+                        (0, 0)
+                    };
+                return Some(BookmarkRepoSummary {
+                    repo_id: Some(handle.repo_id().to_string()),
+                    head_ref,
+                    ahead,
+                    behind,
+                    diverged: ahead > 0 && behind > 0,
+                    dirty,
+                    last_fetch_timestamp_ms,
+                });
+            }
+        }
+    }
+
+    let wt_path = PathBuf::from(&entry.worktree_path);
+    let canonical = tokio::task::spawn_blocking(move || resolve_canonical_repo_paths(&wt_path))
+        .await
+        .ok()?
+        .ok()?;
+    if canonical_dedup_key(&canonical_path_to_string(&canonical.git_dir)) != dedup_key {
+        return None;
+    }
+
+    verify_real_git_repo_identity_async(&env_state, &canonical, timeout)
+        .await
+        .ok()?;
+
+    let status_cmd = build_readonly_git_summary_command(
+        &env_state,
+        &canonical.worktree_root,
+        Some(&canonical.git_dir),
+        &["status", "--porcelain=v1", "-z", "-uall"],
+    );
+    let status_stdout = run_supervised_async_summary_cmd(&env_state, status_cmd, timeout).await?;
+    let dirty = !status_stdout.is_empty();
+
+    let git_dir_for_disk = canonical.git_dir.clone();
+    let common_dir_for_disk = canonical.common_dir.clone();
+    let (disk_head, last_fetch_timestamp_ms) = tokio::task::spawn_blocking(move || {
+        let head = probe_disk_head_fast(&git_dir_for_disk, &common_dir_for_disk);
+        let fetch_ts = read_last_fetch_timestamp_ms(&git_dir_for_disk, &common_dir_for_disk);
+        (head, fetch_ts)
+    })
+    .await
+    .ok()?;
+
+    let (head_ref, is_normal_branch) = match disk_head {
+        Ok(DiskHeadProbe::Resolved(kind, branch, _)) => {
+            let full_ref = branch.map(|b| format!("refs/heads/{b}"));
+            let normal = kind == HeadKind::Normal && full_ref.is_some();
+            (full_ref, normal)
+        }
+        _ => {
+            let sym_cmd = build_readonly_git_summary_command(
+                &env_state,
+                &canonical.worktree_root,
+                Some(&canonical.git_dir),
+                &["symbolic-ref", "-q", "HEAD"],
+            );
+            let parsed = run_supervised_async_summary_cmd(&env_state, sym_cmd, timeout)
+                .await
+                .and_then(|bytes| parse_symbolic_ref_line(&bytes));
+            let has_branch = parsed.is_some();
+            (parsed, has_branch)
+        }
+    };
+
+    let (ahead, behind) = if is_normal_branch {
+        probe_head_ahead_behind_async(
+            &env_state,
+            &canonical.worktree_root,
+            &canonical.git_dir,
+            timeout,
+        )
+        .await
+    } else {
+        (0, 0)
+    };
+
+    Some(BookmarkRepoSummary {
+        repo_id: Some(derive_repo_id(&canonical.git_dir)),
+        head_ref,
+        ahead,
+        behind,
+        diverged: ahead > 0 && behind > 0,
+        dirty,
+        last_fetch_timestamp_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::path::Component;
     use std::process::Command;
-    use std::time::Duration;
 
-    use tokio::sync::{Barrier, Notify};
+    use tokio::sync::Barrier;
 
     use crate::ipc::{FileChangeStatus, FileStatusEntry};
     use crate::platform::strip_inherited_git_env;
@@ -3990,7 +7305,9 @@ mod tests {
                 )
                 .await
                 .expect_err("dual failure must return error");
-            assert_eq!(dual_err.code, AppErrorCode::HookFailed);
+            // 移走 HEAD 后重扫的实时身份复核判定仓库不可用并返回 StaleState；按既有双重失败约定，
+            // 重扫为 StaleState 时对外错误码取 StaleState，原始 HookFailed 保留在 details.primaryErrorCode
+            assert_eq!(dual_err.code, AppErrorCode::StaleState);
             assert_eq!(dual_err.operation_id.as_deref(), Some("op-dual-failure"));
             let details = dual_err.details.as_ref().expect("dual failure details");
             assert_eq!(details.get("needsRecovery"), Some(&serde_json::json!(true)));
@@ -4002,6 +7319,14 @@ mod tests {
                 .get("rescanError")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty()));
+            assert_eq!(
+                details.get("primaryErrorCode"),
+                Some(&serde_json::json!("HookFailed"))
+            );
+            assert_eq!(
+                details.get("rescanErrorCode"),
+                Some(&serde_json::json!("StaleState"))
+            );
 
             assert!(handle.needs_recovery());
             let rec_state = handle.recovery_state();
@@ -4641,6 +7966,1766 @@ mod tests {
             assert!(!handle.needs_recovery());
             assert!(recovered.state_version > versions_before_write.0);
             assert!(has_file_path(&recovered, "post_write.txt"));
+        });
+    }
+
+    /// 11A.1 b01：多仓隔离、符号链接/子目录别名聚焦去重、窗口标签防冲突与 linked worktree 独立身份
+    #[test]
+    fn b01_multi_repo_isolation_alias_dedup_and_linked_worktree_independence() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("b01-multi-repo-isolation");
+            let data_dir = tmp.path().join("app-data");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_b = tmp.path().join("repo-b");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+
+            let sub_a = repo_a.join("src").join("nested");
+            fs::create_dir_all(&sub_a).expect("create repo A subdir");
+
+            let symlink_a = tmp.path().join("repo-a-symlink");
+            let symlink_created = create_dir_symlink(&repo_a, &symlink_a).is_ok();
+            if platform::current_platform() != PlatformTarget::Windows {
+                assert!(symlink_created, "POSIX symlink alias must succeed");
+            }
+
+            let linked_wt = tmp.path().join("repo-a-linked-wt");
+            let linked_wt_str = linked_wt.to_string_lossy().into_owned();
+            run_git(
+                &repo_a,
+                &["worktree", "add", "-b", "feat/linked-b01", &linked_wt_str],
+            );
+
+            let manager = RepoManager::with_data_dir(&data_dir);
+
+            // 1. 首次打开仓 A -> OpenedNew 并采用空闲 preferred_window_label
+            let open_a = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-repo-a".to_string()),
+                    request_id: "req-b01-open-a".to_string(),
+                })
+                .await
+                .expect("open repo A must succeed");
+            assert_eq!(open_a.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(open_a.window_label, "win-repo-a");
+            assert!(open_a.snapshot.is_some());
+            assert_eq!(
+                manager.window_label_for_repo(&open_a.repo_id).as_deref(),
+                Some("win-repo-a")
+            );
+
+            // 2. 通过子目录与符号链接别名再次打开仓 A -> FocusedExisting 且聚焦同一窗口与 repo_id
+            let focus_sub = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: sub_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-should-not-open".to_string()),
+                    request_id: "req-b01-focus-sub".to_string(),
+                })
+                .await
+                .expect("focus repo A via subdir must succeed");
+            assert_eq!(focus_sub.outcome, WindowFocusOutcome::FocusedExisting);
+            assert_eq!(focus_sub.window_label, "win-repo-a");
+            assert_eq!(focus_sub.repo_id, open_a.repo_id);
+            assert_eq!(
+                focus_sub.canonical_worktree_path,
+                open_a.canonical_worktree_path
+            );
+            assert_eq!(
+                focus_sub.canonical_git_dir_path,
+                open_a.canonical_git_dir_path
+            );
+            assert!(focus_sub.snapshot.is_some());
+
+            if symlink_created {
+                let focus_link = manager
+                    .focus_or_open_repo_async(WindowFocusRequest {
+                        path: symlink_a.to_string_lossy().into_owned(),
+                        preferred_window_label: None,
+                        request_id: "req-b01-focus-link".to_string(),
+                    })
+                    .await
+                    .expect("focus repo A via symlink must succeed");
+                assert_eq!(focus_link.outcome, WindowFocusOutcome::FocusedExisting);
+                assert_eq!(focus_link.window_label, "win-repo-a");
+                assert_eq!(focus_link.repo_id, open_a.repo_id);
+                assert!(focus_link.snapshot.is_some());
+            }
+
+            // 3. 打开仓 B 时传入已被占用的 preferred_window_label -> 自动分配不冲突的新窗口标签
+            let open_b = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_b.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-repo-a".to_string()),
+                    request_id: "req-b01-open-b".to_string(),
+                })
+                .await
+                .expect("open repo B must succeed");
+            assert_eq!(open_b.outcome, WindowFocusOutcome::OpenedNew);
+            assert_ne!(open_b.repo_id, open_a.repo_id);
+            assert_ne!(open_b.window_label, open_a.window_label);
+            assert!(open_b.snapshot.is_some());
+
+            // 4. 打开 linked worktree -> 共享 common gitdir 但保持独立 repo_id 与独立窗口，互不覆盖
+            let open_wt = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: linked_wt.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-linked-wt".to_string()),
+                    request_id: "req-b01-open-wt".to_string(),
+                })
+                .await
+                .expect("open linked worktree must succeed");
+            assert_eq!(open_wt.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(open_wt.window_label, "win-linked-wt");
+            assert_ne!(open_wt.repo_id, open_a.repo_id);
+            assert_ne!(open_wt.repo_id, open_b.repo_id);
+            assert_ne!(
+                open_wt.canonical_worktree_path,
+                open_a.canonical_worktree_path
+            );
+            assert_ne!(
+                open_wt.canonical_git_dir_path,
+                open_a.canonical_git_dir_path
+            );
+            assert!(open_wt.snapshot.is_some());
+            assert!(manager
+                .get_handle(&open_wt.repo_id)
+                .expect("linked worktree handle")
+                .is_linked_worktree());
+
+            assert_eq!(manager.list_open_repo_ids().len(), 3);
+            assert_eq!(
+                manager.window_label_for_repo(&open_a.repo_id).as_deref(),
+                Some("win-repo-a")
+            );
+            assert_eq!(
+                manager.window_label_for_repo(&open_b.repo_id).as_deref(),
+                Some(open_b.window_label.as_str())
+            );
+            assert_eq!(
+                manager.window_label_for_repo(&open_wt.repo_id).as_deref(),
+                Some("win-linked-wt")
+            );
+        });
+    }
+
+    /// 11A.1 b01：并发打开保留位命中 `ReservedConcurrent` 与任务取消/失败后 RAII 守卫清理无僵尸条目
+    #[test]
+    fn b01_concurrent_open_reservation_and_failure_cleanup_leave_no_zombie() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("b01-concurrent-reservation");
+            let data_dir = tmp.path().join("app-data");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_b = tmp.path().join("repo-b");
+            let non_git = tmp.path().join("not-a-repo");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+            fs::create_dir_all(&non_git).expect("create plain dir");
+            let sub_a = repo_a.join("subdir");
+            fs::create_dir_all(&sub_a).expect("create subdir");
+
+            let manager = Arc::new(RepoManager::with_data_dir(&data_dir));
+
+            // 1. 确定性并发打开同一仓库（通过子目录别名）：第二个并发请求必须复用保留位返回 ReservedConcurrent
+            let reserved_entered = Arc::new(Notify::new());
+            let release_open = Arc::new(Notify::new());
+            let entered_clone = Arc::clone(&reserved_entered);
+            let release_clone = Arc::clone(&release_open);
+            let mgr_t1 = Arc::clone(&manager);
+            let repo_a_str = repo_a.to_string_lossy().into_owned();
+
+            let first_task = tokio::spawn(async move {
+                mgr_t1
+                    .focus_or_open_repo_with_hook(
+                        WindowFocusRequest {
+                            path: repo_a_str,
+                            preferred_window_label: Some("win-concurrent-a".to_string()),
+                            request_id: "req-conc-1".to_string(),
+                        },
+                        Some(move || async move {
+                            entered_clone.notify_one();
+                            release_clone.notified().await;
+                        }),
+                    )
+                    .await
+            });
+
+            reserved_entered.notified().await;
+
+            let concurrent_resp = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: sub_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-concurrent-other".to_string()),
+                    request_id: "req-conc-2".to_string(),
+                })
+                .await
+                .expect("concurrent request on reserved repo must succeed with ReservedConcurrent");
+            assert_eq!(
+                concurrent_resp.outcome,
+                WindowFocusOutcome::ReservedConcurrent
+            );
+            assert_eq!(concurrent_resp.window_label, "win-concurrent-a");
+            assert!(concurrent_resp.snapshot.is_none());
+
+            // 另一不同仓库请求同一预留窗口标签也不得抢占进行中的保留标签
+            release_open.notify_one();
+            let first_resp = first_task
+                .await
+                .expect("join first task")
+                .expect("first open must succeed");
+            assert_eq!(first_resp.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(first_resp.window_label, "win-concurrent-a");
+            assert_eq!(first_resp.repo_id, concurrent_resp.repo_id);
+            assert!(first_resp.snapshot.is_some());
+
+            // 打开完成后再次请求收敛为 FocusedExisting
+            let focused_resp = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: sub_a.to_string_lossy().into_owned(),
+                    preferred_window_label: None,
+                    request_id: "req-conc-3".to_string(),
+                })
+                .await
+                .expect("post-open focus must succeed");
+            assert_eq!(focused_resp.outcome, WindowFocusOutcome::FocusedExisting);
+            assert_eq!(focused_resp.window_label, "win-concurrent-a");
+            assert!(focused_resp.snapshot.is_some());
+
+            // 2. 在持保留位期间中止任务（Future Drop），RAII 守卫必须回收保留位与预留窗口标签
+            let abort_entered = Arc::new(Notify::new());
+            let abort_entered_clone = Arc::clone(&abort_entered);
+            let mgr_abort = Arc::clone(&manager);
+            let repo_b_str = repo_b.to_string_lossy().into_owned();
+            let aborted_task = tokio::spawn(async move {
+                mgr_abort
+                    .focus_or_open_repo_with_hook(
+                        WindowFocusRequest {
+                            path: repo_b_str,
+                            preferred_window_label: Some("win-reclaim-b".to_string()),
+                            request_id: "req-abort-b".to_string(),
+                        },
+                        Some(move || async move {
+                            abort_entered_clone.notify_one();
+                            std::future::pending::<()>().await;
+                        }),
+                    )
+                    .await
+            });
+
+            abort_entered.notified().await;
+            aborted_task.abort();
+            let join_err = aborted_task.await.expect_err("aborted task must fail join");
+            assert!(join_err.is_cancelled());
+
+            // 保留位与标签已彻底回收：重试同一仓与同一 preferred_window_label 应正常返回 OpenedNew
+            let retried_b = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_b.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-reclaim-b".to_string()),
+                    request_id: "req-retry-b".to_string(),
+                })
+                .await
+                .expect("retry after aborted reservation must succeed");
+            assert_eq!(retried_b.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(retried_b.window_label, "win-reclaim-b");
+            assert!(retried_b.snapshot.is_some());
+
+            // 3. 非法目录打开失败不登记窗口与最近记录
+            let bad_err = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: non_git.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-invalid".to_string()),
+                    request_id: "req-bad-path".to_string(),
+                })
+                .await
+                .expect_err("non-git path must fail");
+            assert_eq!(bad_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(manager.list_open_repo_ids().len(), 2);
+        });
+    }
+
+    /// 11A.1 b01：关闭窗口按引用计数释放 watcher 订阅、图片预览与仓库句柄，且绝不影响其他已打开兄弟仓
+    #[test]
+    fn b01_release_window_and_close_releases_watcher_without_affecting_sibling_repos() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("b01-release-sibling");
+            let data_dir = tmp.path().join("app-data");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_b = tmp.path().join("repo-b");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+
+            let manager = RepoManager::with_data_dir(&data_dir);
+            let resp_a = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-sib-a".to_string()),
+                    request_id: "req-sib-a".to_string(),
+                })
+                .await
+                .expect("open repo A");
+            let resp_b = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_b.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-sib-b".to_string()),
+                    request_id: "req-sib-b".to_string(),
+                })
+                .await
+                .expect("open repo B");
+
+            let handle_a = manager.get_handle(&resp_a.repo_id).expect("handle A");
+            let handle_b = manager.get_handle(&resp_b.repo_id).expect("handle B");
+
+            // 在共享 watcher 注册表为两仓分别启动定向监听
+            let watch_cfg = crate::watcher::WatchConfig {
+                poll_interval: Duration::from_secs(30),
+                debounce_window: Duration::from_millis(50),
+                max_debounce_wait: Duration::from_millis(200),
+                storm_coalesce_threshold: 8,
+            };
+            let watcher_registry = crate::watcher::RepoWatcherRegistry::shared();
+            let watcher_a = watcher_registry
+                .watch_repo(Arc::clone(&handle_a), watch_cfg.clone())
+                .expect("watch repo A");
+            let watcher_b = watcher_registry
+                .watch_repo(Arc::clone(&handle_b), watch_cfg)
+                .expect("watch repo B");
+            assert!(watcher_a.is_running());
+            assert!(watcher_b.is_running());
+
+            // 同一仓库绑定第二个窗口：释放第一个窗口时因仍被引用，绝不关闭仓库或停 watcher
+            manager.bind_window_repo("win-sib-a-2", &resp_a.repo_id);
+            assert_eq!(
+                manager.release_window_and_close_if_unreferenced("win-sib-a"),
+                None
+            );
+            assert!(manager.get_handle(&resp_a.repo_id).is_ok());
+            assert_eq!(
+                manager.window_label_for_repo(&resp_a.repo_id).as_deref(),
+                Some("win-sib-a-2")
+            );
+            assert!(watcher_a.is_running());
+
+            // 释放最后一个引用仓 A 的窗口：关闭仓 A、停 watcher A，并返回 Some(repo_a_id)
+            assert_eq!(
+                manager.release_window_and_close_if_unreferenced("win-sib-a-2"),
+                Some(resp_a.repo_id.clone())
+            );
+            assert!(manager.get_handle(&resp_a.repo_id).is_err());
+            assert_eq!(manager.window_label_for_repo(&resp_a.repo_id), None);
+            assert!(watcher_registry.get_watcher(&resp_a.repo_id).is_none());
+            assert!(!watcher_a.is_running());
+
+            // 兄弟仓 B 与其窗口绑定、watcher 订阅必须完全不受影响
+            assert!(manager.get_handle(&resp_b.repo_id).is_ok());
+            assert_eq!(
+                manager.window_label_for_repo(&resp_b.repo_id).as_deref(),
+                Some("win-sib-b")
+            );
+            assert!(watcher_registry.get_watcher(&resp_b.repo_id).is_some());
+            assert!(watcher_b.is_running());
+
+            // 测试 unbind_window 仅解绑不关仓
+            assert_eq!(
+                manager.unbind_window("win-sib-b").as_deref(),
+                Some(resp_b.repo_id.as_str())
+            );
+            assert_eq!(manager.unbind_window("win-sib-b"), None);
+            assert!(manager.get_handle(&resp_b.repo_id).is_ok());
+
+            // 重新绑定并最终释放仓 B 清理共享 watcher
+            manager.bind_window_repo("win-sib-b", &resp_b.repo_id);
+            assert_eq!(
+                manager.release_window_and_close_if_unreferenced("win-sib-b"),
+                Some(resp_b.repo_id.clone())
+            );
+            assert!(!watcher_b.is_running());
+            assert!(manager.list_open_repo_ids().is_empty());
+        });
+    }
+
+    /// 11A.1 b01：书签/分组/最近列表完整变更、规范路径去重、防循环、摘要填充（含分叉/脏状态/FETCH_HEAD）、Q11 隔离与重启重载
+    #[test]
+    fn b01_bookmarks_folders_recents_persistence_reload_and_summaries() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("b01-bookmarks-persistence");
+            let data_dir = tmp.path().join("app-data-dir");
+            let bare_remote = tmp.path().join("remote.git");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_peer = tmp.path().join("repo-peer");
+            let repo_b = tmp.path().join("repo-b");
+            let non_git = tmp.path().join("plain-folder");
+            fs::create_dir_all(&bare_remote).expect("create bare remote dir");
+            fs::create_dir_all(&non_git).expect("create plain dir");
+
+            // 构造带远端、1 ahead / 1 behind 分叉、FETCH_HEAD 与脏工作区的真实仓库 A
+            run_git(&bare_remote, &["init", "--bare", "-b", "main"]);
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+
+            let bare_str = bare_remote.to_string_lossy().into_owned();
+            run_git(&repo_a, &["remote", "add", "origin", &bare_str]);
+            run_git(&repo_a, &["push", "-u", "origin", "main"]);
+
+            let peer_str = repo_peer.to_string_lossy().into_owned();
+            run_git(tmp.path(), &["clone", &bare_str, &peer_str]);
+            run_git(&repo_peer, &["config", "user.name", "Peer Dev"]);
+            run_git(&repo_peer, &["config", "user.email", "peer@turret.local"]);
+            fs::write(repo_peer.join("peer.txt"), "from peer\n").expect("write peer file");
+            run_git(&repo_peer, &["add", "peer.txt"]);
+            run_git(&repo_peer, &["commit", "-m", "peer commit"]);
+            run_git(&repo_peer, &["push", "origin", "main"]);
+
+            fs::write(repo_a.join("local.txt"), "local ahead\n").expect("write local ahead file");
+            run_git(&repo_a, &["add", "local.txt"]);
+            run_git(&repo_a, &["commit", "-m", "local ahead commit"]);
+            run_git(&repo_a, &["fetch", "origin"]);
+            fs::write(repo_a.join("README.md"), "dirty edit\n").expect("dirty README.md");
+
+            let symlink_a = tmp.path().join("link-repo-a");
+            let symlink_created = create_dir_symlink(&repo_a, &symlink_a).is_ok();
+            let linked_wt = tmp.path().join("repo-a-wt");
+            let linked_wt_str = linked_wt.to_string_lossy().into_owned();
+            run_git(
+                &repo_a,
+                &["worktree", "add", "-b", "feat/bm-wt", &linked_wt_str],
+            );
+
+            let manager1 = RepoManager::with_data_dir(&data_dir);
+
+            // 1. 初始列表为空且不提前落盘
+            let initial = manager1.list_bookmarks().expect("list empty bookmarks");
+            assert_eq!(initial.schema_version, 1);
+            assert!(initial.folders.is_empty());
+            assert!(initial.bookmarks.is_empty());
+            assert!(initial.recents.is_empty());
+            assert!(!data_dir.join("bookmarks.json").exists());
+
+            // 2. 创建父子文件夹并校验不存在父目录报错
+            let after_f1 = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::CreateFolder {
+                    name: "Work".to_string(),
+                    parent_id: None,
+                })
+                .expect("create Work folder");
+            assert_eq!(after_f1.folders.len(), 1);
+            let folder_work_id = after_f1.folders[0].id.clone();
+
+            let after_f2 = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::CreateFolder {
+                    name: "Open Source".to_string(),
+                    parent_id: Some(folder_work_id.clone()),
+                })
+                .expect("create child folder");
+            assert_eq!(after_f2.folders.len(), 2);
+            let folder_oss_id = after_f2.folders[1].id.clone();
+            assert_eq!(
+                after_f2.folders[1].parent_id.as_deref(),
+                Some(folder_work_id.as_str())
+            );
+
+            let bad_parent_err = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::CreateFolder {
+                    name: "Broken".to_string(),
+                    parent_id: Some("folder-missing".to_string()),
+                })
+                .expect_err("missing parent folder must fail");
+            assert_eq!(bad_parent_err.code, AppErrorCode::InvalidInput);
+
+            // 3. 添加书签、规范路径去重（含符号链接/子目录）、linked worktree 独立保留、非法目录不留假书签
+            let after_bm_a = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                    name: "Repo A".to_string(),
+                    worktree_path: repo_a.to_string_lossy().into_owned(),
+                    folder_id: Some(folder_work_id.clone()),
+                })
+                .expect("add bookmark A");
+            assert_eq!(after_bm_a.bookmarks.len(), 1);
+            let bm_a_id = after_bm_a.bookmarks[0].id.clone();
+
+            let dedup_alias_path = if symlink_created {
+                symlink_a.clone()
+            } else {
+                repo_a.join(".")
+            };
+            let after_dedup = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                    name: "Repo A Updated".to_string(),
+                    worktree_path: dedup_alias_path.to_string_lossy().into_owned(),
+                    folder_id: Some(folder_oss_id.clone()),
+                })
+                .expect("duplicate canonical bookmark must upsert");
+            assert_eq!(
+                after_dedup.bookmarks.len(),
+                1,
+                "canonical alias must deduplicate onto existing bookmark"
+            );
+            assert_eq!(after_dedup.bookmarks[0].id, bm_a_id);
+            assert_eq!(after_dedup.bookmarks[0].name, "Repo A Updated");
+            assert_eq!(
+                after_dedup.bookmarks[0].folder_id.as_deref(),
+                Some(folder_oss_id.as_str())
+            );
+
+            let after_bm_wt = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                    name: "Repo A Linked WT".to_string(),
+                    worktree_path: linked_wt.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .expect("add linked worktree bookmark");
+            assert_eq!(after_bm_wt.bookmarks.len(), 2);
+            let bm_wt_id = after_bm_wt.bookmarks[1].id.clone();
+
+            let fake_err = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                    name: "Not Git".to_string(),
+                    worktree_path: non_git.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .expect_err("adding non-git directory must fail without fake bookmark");
+            assert_eq!(fake_err.code, AppErrorCode::InvalidInput);
+
+            let after_bm_b = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                    name: "Repo B".to_string(),
+                    worktree_path: repo_b.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .expect("add bookmark B");
+            assert_eq!(after_bm_b.bookmarks.len(), 3);
+            let bm_b_id = after_bm_b.bookmarks[2].id.clone();
+
+            // 4. 重命名文件夹、更新书签、批量重排
+            let after_rename = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::RenameFolder {
+                    folder_id: folder_work_id.clone(),
+                    name: "Workspaces".to_string(),
+                })
+                .expect("rename folder");
+            assert_eq!(after_rename.folders[0].name, "Workspaces");
+
+            let after_update = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::UpdateBookmark {
+                    bookmark_id: bm_b_id.clone(),
+                    name: "Repo B Main".to_string(),
+                    folder_id: Some(folder_oss_id.clone()),
+                })
+                .expect("update bookmark B");
+            let updated_b = after_update
+                .bookmarks
+                .iter()
+                .find(|b| b.id == bm_b_id)
+                .expect("find bookmark B");
+            assert_eq!(updated_b.name, "Repo B Main");
+            assert_eq!(updated_b.folder_id.as_deref(), Some(folder_oss_id.as_str()));
+
+            let after_reorder = manager1
+                .mutate_bookmarks(BookmarkMutationRequest::Reorder {
+                    folder_ids: vec![folder_oss_id.clone(), folder_work_id.clone()],
+                    bookmark_ids: vec![bm_b_id.clone(), bm_a_id.clone()],
+                })
+                .expect("reorder folders and bookmarks");
+            assert_eq!(after_reorder.folders[0].id, folder_oss_id);
+            assert_eq!(after_reorder.folders[0].sort_order, 0);
+            assert_eq!(after_reorder.folders[1].id, folder_work_id);
+            assert_eq!(after_reorder.folders[1].sort_order, 1);
+            assert_eq!(after_reorder.bookmarks[0].id, bm_b_id);
+            assert_eq!(after_reorder.bookmarks[1].id, bm_a_id);
+            assert_eq!(after_reorder.bookmarks[2].id, bm_wt_id);
+
+            // 5. 打开仓 A 与仓 B 记录最近列表并核对实时摘要（headRef / ahead / behind / diverged / dirty / lastFetchTimestampMs）
+            let open_a = manager1
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-bm-a".to_string()),
+                    request_id: "req-bm-open-a".to_string(),
+                })
+                .await
+                .expect("open repo A");
+            let open_b = manager1
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_b.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-bm-b".to_string()),
+                    request_id: "req-bm-open-b".to_string(),
+                })
+                .await
+                .expect("open repo B");
+
+            let live_store = manager1.list_bookmarks().expect("list enriched bookmarks");
+            assert_eq!(live_store.recents.len(), 2);
+            assert_eq!(
+                live_store.recents[0].canonical_git_dir_path,
+                open_b.canonical_git_dir_path
+            );
+            assert_eq!(
+                live_store.recents[1].canonical_git_dir_path,
+                open_a.canonical_git_dir_path
+            );
+            assert!(
+                live_store.recents[0].last_opened_at_ms > live_store.recents[1].last_opened_at_ms
+            );
+
+            let bm_a_summary = live_store
+                .bookmarks
+                .iter()
+                .find(|b| b.id == bm_a_id)
+                .and_then(|b| b.summary.as_ref())
+                .expect("repo A bookmark must carry BookmarkRepoSummary");
+            assert_eq!(
+                bm_a_summary.repo_id.as_deref(),
+                Some(open_a.repo_id.as_str())
+            );
+            assert_eq!(bm_a_summary.head_ref.as_deref(), Some("refs/heads/main"));
+            assert_eq!(bm_a_summary.ahead, 1);
+            assert_eq!(bm_a_summary.behind, 1);
+            assert!(bm_a_summary.diverged);
+            assert!(bm_a_summary.dirty);
+            assert!(bm_a_summary.last_fetch_timestamp_ms.is_some());
+
+            // Q11：书签文件仅存在于应用数据目录，绝不写入任何用户仓库工作区
+            assert!(data_dir.join("bookmarks.json").is_file());
+            assert!(!repo_a.join("bookmarks.json").exists());
+            assert!(!repo_b.join("bookmarks.json").exists());
+            let inside_repo_mgr = RepoManager::with_data_dir(&repo_a);
+            assert_eq!(
+                inside_repo_mgr
+                    .list_bookmarks()
+                    .expect_err("data_dir inside git repo must be rejected")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+
+            // 6. 模拟重启：全新 RepoManager 实例从同一 data_dir 完整重载文件夹、书签、顺序、最近列表与离线摘要
+            drop(manager1);
+            let manager2 = RepoManager::with_data_dir(&data_dir);
+            let reloaded = manager2
+                .list_bookmarks()
+                .expect("reloaded bookmarks must match persisted state");
+            assert_eq!(reloaded.folders.len(), 2);
+            assert_eq!(reloaded.folders[0].id, folder_oss_id);
+            assert_eq!(reloaded.folders[1].id, folder_work_id);
+            assert_eq!(reloaded.folders[1].name, "Workspaces");
+            assert_eq!(reloaded.bookmarks.len(), 3);
+            assert_eq!(reloaded.bookmarks[0].id, bm_b_id);
+            assert_eq!(reloaded.bookmarks[1].id, bm_a_id);
+            assert_eq!(reloaded.bookmarks[2].id, bm_wt_id);
+            assert_eq!(reloaded.recents.len(), 2);
+            let reloaded_a_summary = reloaded.bookmarks[1]
+                .summary
+                .as_ref()
+                .expect("closed reachable repo A must still compute summary");
+            assert_eq!(
+                reloaded_a_summary.head_ref.as_deref(),
+                Some("refs/heads/main")
+            );
+            assert_eq!(reloaded_a_summary.ahead, 1);
+            assert_eq!(reloaded_a_summary.behind, 1);
+            assert!(reloaded_a_summary.diverged);
+            assert!(reloaded_a_summary.dirty);
+
+            // 7. 删除子文件夹时将其下书签提升到父文件夹；删除书签幂等
+            let after_rm_folder = manager2
+                .mutate_bookmarks(BookmarkMutationRequest::RemoveFolder {
+                    folder_id: folder_oss_id.clone(),
+                })
+                .expect("remove OSS folder");
+            assert_eq!(after_rm_folder.folders.len(), 1);
+            assert!(after_rm_folder
+                .bookmarks
+                .iter()
+                .filter(|b| b.id == bm_a_id || b.id == bm_b_id)
+                .all(|b| b.folder_id.as_deref() == Some(folder_work_id.as_str())));
+
+            let after_rm_bm = manager2
+                .mutate_bookmarks(BookmarkMutationRequest::RemoveBookmark {
+                    bookmark_id: bm_wt_id.clone(),
+                })
+                .expect("remove linked wt bookmark");
+            assert_eq!(after_rm_bm.bookmarks.len(), 2);
+            let after_rm_bm_again = manager2
+                .mutate_bookmarks(BookmarkMutationRequest::RemoveBookmark {
+                    bookmark_id: bm_wt_id,
+                })
+                .expect("idempotent remove bookmark");
+            assert_eq!(after_rm_bm_again.bookmarks.len(), 2);
+
+            // 8. 验证防循环父文件夹判定与磁盘损坏环路自愈清洗
+            let cyclic_folders = vec![
+                BookmarkFolder {
+                    id: "f-a".to_string(),
+                    name: "A".to_string(),
+                    parent_id: Some("f-b".to_string()),
+                    sort_order: 0,
+                },
+                BookmarkFolder {
+                    id: "f-b".to_string(),
+                    name: "B".to_string(),
+                    parent_id: Some("f-a".to_string()),
+                    sort_order: 1,
+                },
+            ];
+            assert!(would_create_folder_cycle(
+                &cyclic_folders,
+                "f-a",
+                Some("f-a")
+            ));
+            assert!(would_create_folder_cycle(
+                &cyclic_folders,
+                "f-a",
+                Some("f-b")
+            ));
+
+            let mut cyclic_store = BookmarkStoreSnapshot {
+                schema_version: 1,
+                folders: cyclic_folders,
+                bookmarks: Vec::new(),
+                recents: Vec::new(),
+            };
+            sanitize_bookmark_store(&mut cyclic_store);
+            assert!(
+                !would_create_folder_cycle(
+                    &cyclic_store.folders,
+                    &cyclic_store.folders[0].id,
+                    cyclic_store.folders[0].parent_id.as_deref()
+                ) && !would_create_folder_cycle(
+                    &cyclic_store.folders,
+                    &cyclic_store.folders[1].id,
+                    cyclic_store.folders[1].parent_id.as_deref()
+                ),
+                "sanitize_bookmark_store must break folder parent cycles"
+            );
+        });
+    }
+
+    /// P0-05：书签文件损坏或未知 schema_version 时必须报错并完整保留磁盘原文件，绝不被后续最近记录或清洗逻辑覆写
+    #[test]
+    fn p0_05_corrupt_or_unknown_schema_bookmarks_are_preserved_and_never_overwritten() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p0-05-bookmark-corruption");
+            let data_dir = tmp.path().join("app-data");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::with_data_dir(&data_dir);
+            let (handle, _) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo");
+
+            // 1. 仅文件不存在（NotFound）时安全返回空存储，且不提前落盘
+            let initial = manager.list_bookmarks().expect("NotFound returns empty");
+            assert_eq!(initial.schema_version, BOOKMARK_STORE_SCHEMA_VERSION);
+            assert!(initial.bookmarks.is_empty());
+            assert!(!data_dir.join(BOOKMARK_STORE_FILE_NAME).exists());
+
+            // 2. 损坏/截断 JSON：同步/异步读取、变更与 record_recent_repo 均不得覆写原文件，并记录明确错误
+            fs::create_dir_all(&data_dir).expect("create app-data dir");
+            let store_path = data_dir.join(BOOKMARK_STORE_FILE_NAME);
+            let corrupt_payload = br#"{"schemaVersion":1,"bookmarks":[{"id":"bm-keep""#.to_vec();
+            fs::write(&store_path, &corrupt_payload).expect("write corrupt bookmarks.json");
+
+            let list_err = manager
+                .list_bookmarks()
+                .expect_err("corrupt JSON must return error");
+            assert_eq!(list_err.code, AppErrorCode::SerializationError);
+            assert_eq!(
+                manager
+                    .list_bookmarks_async()
+                    .await
+                    .expect_err("async list on corrupt JSON must fail")
+                    .code,
+                AppErrorCode::SerializationError
+            );
+            assert_eq!(
+                manager
+                    .mutate_bookmarks(BookmarkMutationRequest::CreateFolder {
+                        name: "ShouldNotOverwrite".to_string(),
+                        parent_id: None,
+                    })
+                    .expect_err("mutate on corrupt JSON must fail")
+                    .code,
+                AppErrorCode::SerializationError
+            );
+
+            let recent_err = manager
+                .try_record_recent_repo(&handle)
+                .expect_err("try_record_recent_repo must refuse overwriting corrupt file");
+            assert_eq!(recent_err.code, AppErrorCode::SerializationError);
+            manager.record_recent_repo(&handle);
+            assert!(manager.last_bookmark_store_error().is_some());
+            assert_eq!(
+                fs::read(&store_path).expect("read preserved corrupt file"),
+                corrupt_payload,
+                "corrupt bookmarks.json must remain byte-for-byte intact"
+            );
+
+            // 3. 未知 schemaVersion（例如未来版本 99）：返回明确错误且完整保留原文件
+            let unknown_schema_payload = serde_json::to_vec_pretty(&serde_json::json!({
+                "schemaVersion": 99,
+                "folders": [],
+                "bookmarks": [],
+                "recents": []
+            }))
+            .expect("serialize future schema JSON");
+            fs::write(&store_path, &unknown_schema_payload)
+                .expect("write future schema bookmarks.json");
+
+            let schema_err = manager
+                .list_bookmarks_async()
+                .await
+                .expect_err("unknown schemaVersion must be rejected");
+            assert_eq!(schema_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                schema_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("bookmark_store_unsupported_schema_version")
+            );
+            assert!(manager.record_recent_repo_async(&handle).await.is_err());
+            assert_eq!(
+                fs::read(&store_path).expect("read preserved future schema file"),
+                unknown_schema_payload,
+                "unknown schema_version bookmarks.json must remain byte-for-byte intact"
+            );
+
+            // 4. sanitize_bookmark_store 绝不得擅自改写已有 schema_version
+            let mut foreign_store = BookmarkStoreSnapshot {
+                schema_version: 7,
+                folders: Vec::new(),
+                bookmarks: Vec::new(),
+                recents: Vec::new(),
+            };
+            sanitize_bookmark_store(&mut foreign_store);
+            assert_eq!(
+                foreign_store.schema_version, 7,
+                "sanitize_bookmark_store must never silently rewrite schema_version"
+            );
+        });
+    }
+
+    /// P0-06：独立 `RepoManager` 构造入口（`with_env_and_data_dir` / `with_env_data_dir_and_watcher_shared`）严格隔离，绝不回落或污染 `shared()` 与宿主目录
+    #[test]
+    fn p0_06_isolated_repo_manager_instances_do_not_leak_to_shared_or_host_data_dir() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p0-06-isolation");
+            let data_dir_a = tmp.path().join("data-a");
+            let data_dir_b = tmp.path().join("data-b");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_b = tmp.path().join("repo-b");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+
+            let watcher_a = crate::watcher::WatcherManager::new_shared();
+            let watcher_b = crate::watcher::WatcherManager::new_shared();
+            let mgr_a = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir_a,
+                Arc::clone(&watcher_a),
+            );
+            let mgr_b = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir_b,
+                Arc::clone(&watcher_b),
+            );
+
+            assert!(mgr_a.has_configured_data_dir());
+            assert!(mgr_b.has_configured_data_dir());
+
+            let open_a = mgr_a
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("iso-win-a".to_string()),
+                    request_id: "req-iso-a".to_string(),
+                })
+                .await
+                .expect("open repo A in isolated manager A");
+            let open_b = mgr_b
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_b.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("iso-win-b".to_string()),
+                    request_id: "req-iso-b".to_string(),
+                })
+                .await
+                .expect("open repo B in isolated manager B");
+
+            // 两隔离实例互相独立，且全局 RepoManager::shared() 与共享 watcher 注册表中均未注册这两座测试仓
+            assert!(mgr_a.get_handle(&open_b.repo_id).is_err());
+            assert!(mgr_b.get_handle(&open_a.repo_id).is_err());
+            assert!(RepoManager::shared().get_handle(&open_a.repo_id).is_err());
+            assert!(RepoManager::shared().get_handle(&open_b.repo_id).is_err());
+            assert!(watcher_a.watched_repo_ids().is_empty());
+            assert!(watcher_b.watched_repo_ids().is_empty());
+            assert!(crate::watcher::RepoWatcherRegistry::shared()
+                .get_watcher(&open_a.repo_id)
+                .is_none());
+            assert!(crate::watcher::RepoWatcherRegistry::shared()
+                .get_watcher(&open_b.repo_id)
+                .is_none());
+
+            assert!(data_dir_a.join(BOOKMARK_STORE_FILE_NAME).is_file());
+            assert!(data_dir_b.join(BOOKMARK_STORE_FILE_NAME).is_file());
+
+            // 未显式配置 data_dir 的 RepoManager::new 绝不向宿主目录自动写入最近记录
+            let unconfigured = RepoManager::new(EnvFixState::new());
+            assert!(!unconfigured.has_configured_data_dir());
+            assert!(unconfigured.configured_data_dir().is_none());
+            let (unconf_handle, _) = unconfigured
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open in unconfigured manager");
+            unconfigured
+                .try_record_recent_repo(&unconf_handle)
+                .expect("unconfigured manager safely skips host persistence");
+            assert!(!unconfigured.has_configured_data_dir());
+        });
+    }
+
+    /// P1-01：两阶段开窗保留位全程覆盖 watcher 启动与建窗；建窗前并发请求返回 `ReservedConcurrent`，建窗失败彻底回滚且无脏最近记录
+    #[test]
+    fn p1_01_two_phase_open_reservation_covers_window_build_and_rolls_back_on_failure() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-01-two-phase");
+            let data_dir = tmp.path().join("app-data");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+            let sub_dir = repo_dir.join("nested");
+            fs::create_dir_all(&sub_dir).expect("create nested dir");
+
+            let watch_mgr = crate::watcher::WatcherManager::new_shared();
+            let manager = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir,
+                Arc::clone(&watch_mgr),
+            );
+
+            // 1. 第一阶段：取得保留位并打开句柄，模拟正在启动 watcher 与构建真实 Webview 窗口
+            let prep1 = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("repo-window-build-1".to_string()),
+                    request_id: "req-p1-01-a".to_string(),
+                })
+                .await
+                .expect("begin_focus_or_open_repo must succeed");
+
+            let pending = match prep1 {
+                WindowFocusPreparation::ReservedNew(pending) => pending,
+                other => panic!("expected ReservedNew, got {other:?}"),
+            };
+            let repo_id = pending.repo_id().to_string();
+            let label = pending.window_label().to_string();
+            assert_eq!(label, "repo-window-build-1");
+
+            // 启动 watcher，但尚未 commit（模拟 WebviewWindowBuilder::build() 尚未完成）
+            let watch_cfg = crate::watcher::WatchConfig {
+                poll_interval: Duration::from_secs(30),
+                debounce_window: Duration::from_millis(20),
+                max_debounce_wait: Duration::from_millis(80),
+                storm_coalesce_threshold: 8,
+            };
+            let watcher1 = watch_mgr
+                .watch_repo(Arc::clone(pending.handle()), watch_cfg)
+                .expect("start watcher during reserved open");
+            assert!(watcher1.is_running());
+
+            // 建窗提交前：尚未提交窗口绑定、尚未写入最近记录，且并发第二次请求必须拿到 ReservedConcurrent 而非 FocusedExisting
+            assert_eq!(manager.repo_id_for_window(&label), None);
+            assert!(manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks before commit")
+                .recents
+                .is_empty());
+
+            let concurrent_prep = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: sub_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("ignored-second".to_string()),
+                    request_id: "req-p1-01-concurrent".to_string(),
+                })
+                .await
+                .expect("concurrent request during open must return ReservedConcurrent");
+            match concurrent_prep {
+                WindowFocusPreparation::ReservedConcurrent { response } => {
+                    assert_eq!(response.outcome, WindowFocusOutcome::ReservedConcurrent);
+                    assert_eq!(response.window_label, label);
+                    assert_eq!(response.repo_id, repo_id);
+                    assert!(response.snapshot.is_none());
+                }
+                other => panic!("expected ReservedConcurrent while window building, got {other:?}"),
+            }
+
+            // 2. 模拟真实 Webview 建窗失败：执行回滚，保留位、未引用句柄与已启 watcher 全部回收且绝不残留最近记录
+            let rolled_back = pending
+                .rollback_and_wait()
+                .await
+                .expect("rollback must close freshly opened unreferenced handle");
+            assert_eq!(rolled_back.repo_id, repo_id);
+            assert!(!watcher1.is_running());
+            assert!(watch_mgr.get_watcher(&repo_id).is_none());
+            assert!(manager.get_handle(&repo_id).is_err());
+            assert_eq!(manager.repo_id_for_window(&label), None);
+            assert!(manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks after rollback")
+                .recents
+                .is_empty());
+
+            // 3. 重新发起开窗并完整提交：验证 wait_repo_id_for_window 在 commit 后被唤醒并拿到精确绑定，之后请求收敛为 FocusedExisting
+            let prep2 = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: Some(label.clone()),
+                    request_id: "req-p1-01-retry".to_string(),
+                })
+                .await
+                .expect("retry after rollback must succeed");
+            let pending2 = match prep2 {
+                WindowFocusPreparation::ReservedNew(p) => p,
+                other => panic!("expected ReservedNew on retry, got {other:?}"),
+            };
+
+            let mgr_waiter = Arc::clone(&manager);
+            let label_for_waiter = label.clone();
+            let waiter_task =
+                tokio::spawn(
+                    async move { mgr_waiter.wait_repo_id_for_window(&label_for_waiter).await },
+                );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let committed = pending2
+                .commit()
+                .await
+                .expect("commit after window build must succeed");
+            assert_eq!(committed.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(committed.window_label, label);
+            assert_eq!(committed.repo_id, repo_id);
+            assert!(committed.snapshot.is_some());
+
+            let waited_repo = tokio::time::timeout(Duration::from_secs(3), waiter_task)
+                .await
+                .expect("wait_repo_id_for_window must wake on commit")
+                .expect("join waiter task");
+            assert_eq!(waited_repo.as_deref(), Some(repo_id.as_str()));
+            assert_eq!(
+                manager.repo_id_for_window(&label).as_deref(),
+                Some(repo_id.as_str())
+            );
+            assert_eq!(
+                manager
+                    .list_bookmarks_async()
+                    .await
+                    .expect("list bookmarks after commit")
+                    .recents
+                    .len(),
+                1
+            );
+
+            let prep3 = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: sub_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: None,
+                    request_id: "req-p1-01-focus".to_string(),
+                })
+                .await
+                .expect("subsequent open must focus existing");
+            match prep3 {
+                WindowFocusPreparation::FocusedExisting { response, .. } => {
+                    assert_eq!(response.outcome, WindowFocusOutcome::FocusedExisting);
+                    assert_eq!(response.window_label, label);
+                    assert_eq!(response.repo_id, repo_id);
+                }
+                other => panic!("expected FocusedExisting after commit, got {other:?}"),
+            }
+        });
+    }
+
+    /// P1-02：首次解析冻结仓库身份传入打开与提交复核；期间 `.git` 指针漂移指向另一仓库时必须拒绝并回滚，绝不混配快照与绑定键
+    #[test]
+    fn p1_02_focus_or_open_rejects_identity_drift_between_resolve_and_open_or_commit() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-02-open-drift");
+            let data_dir = tmp.path().join("app-data");
+            let repo_a = tmp.path().join("repo-a-wt");
+            let gitdir_a = tmp.path().join("repo-a-gitdir");
+            let repo_b = tmp.path().join("repo-b");
+            init_separate_git_dir_repo(&repo_a, &gitdir_a);
+            init_test_repo(&repo_b);
+
+            let pointer_a = format!(
+                "gitdir: {}\n",
+                fs::canonicalize(&gitdir_a)
+                    .expect("canonical gitdir A")
+                    .display()
+            );
+            let pointer_b = format!(
+                "gitdir: {}\n",
+                fs::canonicalize(repo_b.join(".git"))
+                    .expect("canonical gitdir B")
+                    .display()
+            );
+
+            let watch_mgr = crate::watcher::WatcherManager::new_shared();
+            let manager = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir,
+                Arc::clone(&watch_mgr),
+            );
+
+            // 场景 1：在保留位获取后、open_repo_handle 前 `.git` 指针漂移到仓 B -> 拒绝 StaleState，不留窗口绑定与最近记录
+            let dot_git_a = repo_a.join(".git");
+            let ptr_b_1 = pointer_b.clone();
+            let drift_err_1 = manager
+                .focus_or_open_repo_with_hook(
+                    WindowFocusRequest {
+                        path: repo_a.to_string_lossy().into_owned(),
+                        preferred_window_label: Some("win-drift-1".to_string()),
+                        request_id: "req-drift-1".to_string(),
+                    },
+                    Some(move || async move {
+                        fs::write(&dot_git_a, &ptr_b_1)
+                            .expect("swap .git pointer to repo B after reserve");
+                    }),
+                )
+                .await
+                .expect_err("identity drift between resolve and open must fail with StaleState");
+            assert_eq!(drift_err_1.code, AppErrorCode::StaleState);
+            assert!(manager.list_open_repo_ids().is_empty());
+            assert_eq!(manager.repo_id_for_window("win-drift-1"), None);
+            assert!(manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks after drift 1")
+                .recents
+                .is_empty());
+
+            // 场景 2：恢复仓 A，两阶段打开取得 ReservedNew 后、commit() 前发生漂移 -> commit() 拒绝 StaleState 并自动回滚
+            fs::write(repo_a.join(".git"), &pointer_a).expect("restore repo A pointer");
+            let prep = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-drift-2".to_string()),
+                    request_id: "req-drift-2".to_string(),
+                })
+                .await
+                .expect("begin open repo A");
+            let pending = match prep {
+                WindowFocusPreparation::ReservedNew(p) => p,
+                other => panic!("expected ReservedNew, got {other:?}"),
+            };
+            fs::write(repo_a.join(".git"), &pointer_b)
+                .expect("swap .git pointer to repo B before commit");
+            let drift_err_2 = pending
+                .commit()
+                .await
+                .expect_err("commit must reject identity drift with StaleState");
+            assert_eq!(drift_err_2.code, AppErrorCode::StaleState);
+            assert!(manager.list_open_repo_ids().is_empty());
+            assert!(watch_mgr.watched_repo_ids().is_empty());
+            assert_eq!(manager.repo_id_for_window("win-drift-2"), None);
+            assert!(manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks after drift 2")
+                .recents
+                .is_empty());
+        });
+    }
+
+    /// P1-03 & P1-05：同窗从仓 A 切换到仓 B 时原子释放无引用旧仓 A 的句柄、会话与 watcher，且有其他窗口引用时不误关
+    #[test]
+    fn p1_03_window_switch_and_atomic_release_free_unreferenced_repo_and_watcher() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-03-window-switch");
+            let data_dir = tmp.path().join("app-data");
+            let repo_a = tmp.path().join("repo-a");
+            let repo_b = tmp.path().join("repo-b");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b);
+
+            let watch_mgr = crate::watcher::WatcherManager::new_shared();
+            let manager = RepoManager::with_env_data_dir_and_watcher_shared(
+                EnvFixState::new(),
+                &data_dir,
+                Arc::clone(&watch_mgr),
+            );
+
+            let (handle_a, _) = manager
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open repo A");
+            let (handle_b, _) = manager
+                .open_repo_handle(&repo_b, None)
+                .await
+                .expect("open repo B");
+            let id_a = handle_a.repo_id().to_string();
+            let id_b = handle_b.repo_id().to_string();
+
+            let cfg = crate::watcher::WatchConfig {
+                poll_interval: Duration::from_secs(30),
+                debounce_window: Duration::from_millis(20),
+                max_debounce_wait: Duration::from_millis(80),
+                storm_coalesce_threshold: 8,
+            };
+            let watcher_a = watch_mgr
+                .watch_repo(Arc::clone(&handle_a), cfg.clone())
+                .expect("watch A");
+            let watcher_b = watch_mgr
+                .watch_repo(Arc::clone(&handle_b), cfg)
+                .expect("watch B");
+
+            // 绑定 win-main -> 仓 A
+            assert!(manager
+                .bind_window_repo_and_release_previous("win-main", &id_a)
+                .is_none());
+            assert_eq!(
+                manager.repo_id_for_window("win-main").as_deref(),
+                Some(id_a.as_str())
+            );
+
+            // 同窗切到仓 B：仓 A 失去最后引用，同一临界区原子摘除仓 A 会话、句柄与 watcher_a
+            let closed_a = manager
+                .bind_window_repo_and_release_previous("win-main", &id_b)
+                .expect("switching window away from unreferenced repo A must close repo A");
+            assert_eq!(closed_a.repo_id, id_a);
+            assert!(handle_a.is_closed());
+            assert!(manager.get_handle(&id_a).is_err());
+            assert!(watch_mgr.get_watcher(&id_a).is_none());
+            closed_a.wait_for_watcher_stop().await;
+            assert!(!watcher_a.is_running());
+
+            // 仓 B 与 watcher_b 保持存活并绑定在 win-main
+            assert!(handle_b.is_session_active());
+            assert_eq!(
+                manager.repo_id_for_window("win-main").as_deref(),
+                Some(id_b.as_str())
+            );
+            assert!(watcher_b.is_running());
+
+            // 仓 B 再增加第二个窗口引用 win-extra：释放 win-main 时因仍被引用不关闭仓 B，释放 win-extra 后原子关闭
+            assert!(manager
+                .bind_window_repo_and_release_previous("win-extra", &id_b)
+                .is_none());
+            assert!(manager
+                .release_window_and_close_session("win-main")
+                .is_none());
+            assert!(watcher_b.is_running());
+
+            let closed_b = manager
+                .release_window_and_close_session("win-extra")
+                .expect("releasing last window for repo B must close repo B");
+            assert_eq!(closed_b.repo_id, id_b);
+            assert!(handle_b.is_closed());
+            closed_b.wait_for_watcher_stop().await;
+            assert!(!watcher_b.is_running());
+            assert!(manager.list_open_repo_ids().is_empty());
+        });
+    }
+
+    /// P1-07：打开会话引入全局单调代次与原子关闭标记；关仓先使会话失效，重开分配严格递增新代次且旧令牌永久失效
+    #[test]
+    fn p1_07_closed_session_token_invalidates_generation_and_isolates_reopen() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-07-session-token");
+            let data_dir = tmp.path().join("app-data");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::with_data_dir(&data_dir);
+            let (h1, _) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo session 1");
+            let repo_id = h1.repo_id().to_string();
+            let gen1 = h1.session_generation();
+            let tok1 = h1.session_token();
+            let closed_flag1 = tok1.closed_flag();
+
+            assert!(gen1 >= 1);
+            assert_eq!(tok1.repo_id(), repo_id);
+            assert_eq!(tok1.session_generation(), gen1);
+            assert!(tok1.is_active());
+            assert!(!tok1.is_closed());
+            assert!(!closed_flag1.load(Ordering::Acquire));
+            assert!(h1.is_session_active());
+            assert!(h1.is_session_token_current(&tok1));
+            assert!(manager.is_session_active(&repo_id, gen1));
+
+            // 模拟在途只读 Commit Diff 仍持有旧 Arc<RepoHandle> 克隆时关闭仓库
+            let inflight_handle = Arc::clone(&h1);
+            let closed = manager
+                .close_repo_session(&repo_id)
+                .expect("close session 1");
+            assert_eq!(closed.session_generation, gen1);
+            assert!(tok1.is_closed());
+            assert!(!tok1.is_active());
+            assert!(closed_flag1.load(Ordering::Acquire));
+            assert!(h1.is_closed());
+            assert!(inflight_handle.is_closed());
+            assert!(!inflight_handle.is_session_token_current(&tok1));
+            assert!(!manager.is_session_active(&repo_id, gen1));
+
+            // 立即重开同一仓库（此时无在途写任务，仅有旧只读句柄存活）：必须签发全新句柄与严格递增新代次，旧令牌永久保持关闭
+            let (h2, _) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("reopen repo session 2");
+            let gen2 = h2.session_generation();
+            let tok2 = h2.session_token();
+            assert!(!Arc::ptr_eq(&inflight_handle, &h2));
+            assert!(gen2 > gen1);
+            assert!(tok1.is_closed());
+            assert!(inflight_handle.is_closed());
+            assert!(!h2.is_session_token_current(&tok1));
+            assert!(!manager.is_session_active(&repo_id, gen1));
+            assert!(tok2.is_active());
+            assert!(h2.is_session_active());
+            assert!(h2.is_session_token_current(&tok2));
+            assert!(manager.is_session_active(&repo_id, gen2));
+        });
+    }
+
+    /// P1-08：应用数据目录先规范化并完成 Git 仓库边界校验，再允许创建目录或写探针；指向仓库时零目录创建与零文件写入
+    #[test]
+    fn p1_08_data_dir_validation_precedes_directory_creation_and_probe_writes() {
+        let tmp = TestTempDir::new("p1-08-validate-before-write");
+        let repo_dir = tmp.path().join("repo");
+        init_test_repo(&repo_dir);
+
+        let inside_new_nested = repo_dir.join("never-created-sub").join("app-data");
+
+        assert!(
+            !is_app_data_dir_writable(&repo_dir),
+            "git repo root must be rejected before creating any probe file"
+        );
+        assert!(
+            !is_app_data_dir_writable(&inside_new_nested),
+            "nested nonexistent dir inside git repo must be rejected before create_dir_all"
+        );
+        assert!(
+            !repo_dir.join("never-created-sub").exists(),
+            "create_dir_all must not run before repo boundary validation"
+        );
+
+        let probe_leftover = fs::read_dir(&repo_dir)
+            .expect("list repo dir")
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".turret-dir-probe-")
+            });
+        assert!(
+            !probe_leftover,
+            "no probe file may ever be written inside a git repository"
+        );
+
+        let mgr = RepoManager::with_data_dir(&inside_new_nested);
+        let err = mgr
+            .list_bookmarks()
+            .expect_err("bookmark listing with data_dir inside repo must fail");
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        assert!(!repo_dir.join("never-created-sub").exists());
+    }
+
+    /// P1-09：添加书签必须经真实 Git 身份校验拒绝伪仓库；书签摘要严格匹配保存的规范 gitdir，探测失败返回 `None` 绝不向上发现父仓或伪造 `dirty=false`
+    #[test]
+    fn p1_09_bookmarks_require_real_git_repo_and_summary_blocks_parent_escalation_or_fake_clean() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-09-real-git-bookmarks");
+            let data_dir = tmp.path().join("app-data");
+            let manager = RepoManager::with_data_dir(&data_dir);
+
+            // 1. 仅含空 `.git` 目录的伪仓库必须被拒绝（同步与异步均拒绝）
+            let empty_dot_git_repo = tmp.path().join("fake-empty-git");
+            fs::create_dir_all(empty_dot_git_repo.join(".git")).expect("create empty .git dir");
+            assert_eq!(
+                manager
+                    .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                        name: "Fake Empty".to_string(),
+                        worktree_path: empty_dot_git_repo.to_string_lossy().into_owned(),
+                        folder_id: None,
+                    })
+                    .expect_err("empty .git dir must be rejected")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                manager
+                    .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                        name: "Fake Empty Async".to_string(),
+                        worktree_path: empty_dot_git_repo.to_string_lossy().into_owned(),
+                        folder_id: None,
+                    })
+                    .await
+                    .expect_err("async add on empty .git dir must be rejected")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+
+            // 即使伪造了完整目录结构（HEAD/objects/refs）但 HEAD 内容非法，也必须被真实 Git rev-parse 校验拒绝
+            let partial_fake = tmp.path().join("fake-partial-git");
+            fs::create_dir_all(partial_fake.join(".git").join("objects"))
+                .expect("create partial .git/objects");
+            fs::create_dir_all(partial_fake.join(".git").join("refs"))
+                .expect("create partial .git/refs");
+            fs::write(partial_fake.join(".git").join("HEAD"), "not-a-valid-head\n")
+                .expect("write fake HEAD");
+            assert_eq!(
+                manager
+                    .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                        name: "Fake Partial".to_string(),
+                        worktree_path: partial_fake.to_string_lossy().into_owned(),
+                        folder_id: None,
+                    })
+                    .await
+                    .expect_err("corrupt fake .git dir must be rejected")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+
+            // 2. 父仓内嵌套子仓：加入子仓书签后删除子仓 `.git`，摘要必须返回 None，绝不向上发现父仓
+            let parent_repo = tmp.path().join("parent-repo");
+            init_test_repo(&parent_repo);
+            let child_repo = parent_repo.join("child-repo");
+            init_test_repo(&child_repo);
+
+            let added = manager
+                .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                    name: "Child Repo".to_string(),
+                    worktree_path: child_repo.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .await
+                .expect("valid nested child repo bookmark must succeed");
+            assert_eq!(added.bookmarks.len(), 1);
+            assert!(
+                added.bookmarks[0].summary.is_some(),
+                "valid child repo must initially produce summary"
+            );
+
+            fs::remove_dir_all(child_repo.join(".git")).expect("remove child .git");
+            let after_remove_child_git = manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks after child .git removed");
+            assert_eq!(
+                after_remove_child_git.bookmarks[0].summary, None,
+                "bookmark summary must return None instead of escalating to parent repo"
+            );
+
+            // 3. 书签仓库元数据损坏导致 Git 状态探测失败时，summary 必须为 None，绝不伪造 dirty=false
+            let broken_repo = tmp.path().join("broken-repo");
+            init_test_repo(&broken_repo);
+            let after_add_broken = manager
+                .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                    name: "Broken Repo".to_string(),
+                    worktree_path: broken_repo.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .await
+                .expect("add broken_repo initially");
+            let broken_id = after_add_broken
+                .bookmarks
+                .iter()
+                .find(|b| b.name == "Broken Repo")
+                .map(|b| b.id.clone())
+                .expect("find broken bookmark");
+
+            // 破坏 HEAD 使真实 Git 校验与 status 探测失败
+            fs::write(broken_repo.join(".git").join("HEAD"), "corrupted-head\n")
+                .expect("corrupt HEAD");
+            let after_corrupt = manager
+                .list_bookmarks_async()
+                .await
+                .expect("list bookmarks with corrupted repo");
+            let broken_entry = after_corrupt
+                .bookmarks
+                .iter()
+                .find(|b| b.id == broken_id)
+                .expect("broken bookmark remains in store");
+            assert_eq!(
+                broken_entry.summary, None,
+                "failed git probe must return None instead of fabricating dirty=false"
+            );
+        });
+    }
+
+    /// P1-10：非空校验使用 `trim()`，真正的路径解析、开窗、书签收藏与去重必须完整保留原始路径前后空格
+    #[test]
+    fn p1_10_original_paths_with_trailing_spaces_are_preserved_and_deduplicated_distinctly() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p1-10-preserve-spaces");
+            let data_dir = tmp.path().join("app-data");
+            let manager = RepoManager::with_data_dir(&data_dir);
+
+            // 纯空白路径在所有平台均应返回 InvalidInput
+            assert_eq!(
+                manager
+                    .focus_or_open_repo_async(WindowFocusRequest {
+                        path: "   \t ".to_string(),
+                        preferred_window_label: None,
+                        request_id: "req-blank".to_string(),
+                    })
+                    .await
+                    .expect_err("whitespace-only path must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                manager
+                    .mutate_bookmarks(BookmarkMutationRequest::AddBookmark {
+                        name: "Blank".to_string(),
+                        worktree_path: "   ".to_string(),
+                        folder_id: None,
+                    })
+                    .expect_err("whitespace-only bookmark path must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+
+            if platform::current_platform() == PlatformTarget::Windows {
+                return;
+            }
+
+            // POSIX 上 `repo` 与 `repo `（尾随空格）是两个截然不同的真实仓库目录
+            let repo_plain = tmp.path().join("repo");
+            let repo_spaced = tmp.path().join("repo ");
+            init_test_repo(&repo_plain);
+            init_test_repo(&repo_spaced);
+
+            assert_ne!(
+                canonical_dedup_key(&repo_plain.to_string_lossy()),
+                canonical_dedup_key(&repo_spaced.to_string_lossy()),
+                "canonical_dedup_key must not trim significant trailing spaces"
+            );
+
+            let open_plain = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_plain.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-plain".to_string()),
+                    request_id: "req-plain".to_string(),
+                })
+                .await
+                .expect("open plain repo");
+            let open_spaced = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: repo_spaced.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-spaced".to_string()),
+                    request_id: "req-spaced".to_string(),
+                })
+                .await
+                .expect("open trailing-space repo");
+
+            assert_ne!(open_plain.repo_id, open_spaced.repo_id);
+            assert_ne!(open_plain.window_label, open_spaced.window_label);
+            assert!(open_spaced.canonical_worktree_path.ends_with("repo "));
+
+            let _ = manager
+                .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                    name: "Plain".to_string(),
+                    worktree_path: repo_plain.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .await
+                .expect("add plain bookmark");
+            let store = manager
+                .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                    name: "Spaced".to_string(),
+                    worktree_path: repo_spaced.to_string_lossy().into_owned(),
+                    folder_id: None,
+                })
+                .await
+                .expect("add trailing-space bookmark");
+
+            assert_eq!(
+                store.bookmarks.len(),
+                2,
+                "plain and trailing-space repos must not collide in bookmark deduplication"
+            );
+            assert_eq!(
+                store.recents.len(),
+                2,
+                "plain and trailing-space repos must both be recorded in recents"
+            );
+            assert!(store
+                .bookmarks
+                .iter()
+                .any(|bm| bm.worktree_path.ends_with("repo ") && bm.summary.is_some()));
+        });
+    }
+
+    /// P2-07：异步书签读写与并发受监管摘要探测不阻塞 Tokio 工作线程，且受超时保护绝不伪造干净摘要
+    #[test]
+    fn p2_07_async_bookmarks_and_summary_are_nonblocking_with_bounded_timeout() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p2-07-async-bookmarks");
+            let data_dir = tmp.path().join("app-data");
+            let manager = RepoManager::with_data_dir(&data_dir);
+
+            // 创建 5 个仓库（超过最大并发上限 4，验证 Semaphore 有界并发调度）
+            let mut repo_paths = Vec::new();
+            for idx in 0..5usize {
+                let dir = tmp.path().join(format!("repo-{idx}"));
+                init_test_repo(&dir);
+                if idx % 2 == 1 {
+                    fs::write(dir.join("dirty.txt"), "uncommitted\n").expect("write dirty file");
+                }
+                repo_paths.push(dir);
+            }
+
+            for (idx, path) in repo_paths.iter().enumerate() {
+                let _ = manager
+                    .mutate_bookmarks_async(BookmarkMutationRequest::AddBookmark {
+                        name: format!("Repo {idx}"),
+                        worktree_path: path.to_string_lossy().into_owned(),
+                        folder_id: None,
+                    })
+                    .await
+                    .expect("async add bookmark");
+            }
+
+            let listed = manager
+                .list_bookmarks_async()
+                .await
+                .expect("async list bookmarks");
+            assert_eq!(listed.bookmarks.len(), 5);
+            for (idx, bm) in listed.bookmarks.iter().enumerate() {
+                let summary = bm
+                    .summary
+                    .as_ref()
+                    .expect("each reachable repo must compute summary");
+                assert_eq!(summary.head_ref.as_deref(), Some("refs/heads/main"));
+                assert_eq!(summary.dirty, idx % 2 == 1);
+            }
+
+            // 极短超时边界：即使探测超时导致无法获取状态，脏仓库也绝不能被伪造为 Some(dirty=false)
+            manager.set_bookmark_summary_timeout(Duration::from_nanos(1));
+            let timed = manager
+                .list_bookmarks_async()
+                .await
+                .expect("list_bookmarks_async must not hang or panic on tight timeout");
+            assert_eq!(timed.bookmarks.len(), 5);
+            for (idx, bm) in timed.bookmarks.iter().enumerate() {
+                if idx % 2 == 1 {
+                    if let Some(ref summary) = bm.summary {
+                        assert!(
+                            summary.dirty,
+                            "dirty repo must never be fabricated as clean when timeout is tight"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// P2-09：linked worktree 的 `<worktree>/.git` 普通指针文件别名可正确解析、复核身份并与 worktree 根目录去重
+    #[test]
+    fn p2_09_linked_worktree_dot_git_file_alias_resolves_and_deduplicates() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("p2-09-linked-wt-dot-git");
+            let data_dir = tmp.path().join("app-data");
+            let main_repo = tmp.path().join("main-repo");
+            init_test_repo(&main_repo);
+
+            let linked_wt = tmp.path().join("linked-wt");
+            let linked_wt_str = linked_wt.to_string_lossy().into_owned();
+            run_git(
+                &main_repo,
+                &["worktree", "add", "-b", "feat/p2-09", &linked_wt_str],
+            );
+
+            let dot_git_file = linked_wt.join(".git");
+            assert!(
+                dot_git_file.is_file(),
+                "linked worktree .git entry must be a regular pointer file"
+            );
+
+            let from_root =
+                resolve_canonical_repo_paths(&linked_wt).expect("resolve linked worktree root");
+            let from_dot_git_file = resolve_canonical_repo_paths(&dot_git_file)
+                .expect("resolve linked worktree .git pointer file alias");
+            assert_eq!(from_root, from_dot_git_file);
+            assert!(from_dot_git_file.is_linked_worktree);
+
+            let manager = RepoManager::with_data_dir(&data_dir);
+            let open_main = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: main_repo.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-p2-09-main".to_string()),
+                    request_id: "req-p2-09-main".to_string(),
+                })
+                .await
+                .expect("open main repo");
+            let open_wt = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: linked_wt.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-p2-09-wt".to_string()),
+                    request_id: "req-p2-09-wt".to_string(),
+                })
+                .await
+                .expect("open linked worktree root");
+            assert_ne!(open_wt.repo_id, open_main.repo_id);
+
+            // 使用 linked worktree 的 `.git` 指针文件别名再次打开 -> 聚焦同一窗口并复用同一 repo_id
+            let focus_via_dot_git = manager
+                .focus_or_open_repo_async(WindowFocusRequest {
+                    path: dot_git_file.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-p2-09-should-not-open".to_string()),
+                    request_id: "req-p2-09-dot-git".to_string(),
+                })
+                .await
+                .expect("focus via linked worktree .git file alias must succeed");
+            assert_eq!(
+                focus_via_dot_git.outcome,
+                WindowFocusOutcome::FocusedExisting
+            );
+            assert_eq!(focus_via_dot_git.window_label, open_wt.window_label);
+            assert_eq!(focus_via_dot_git.repo_id, open_wt.repo_id);
+            assert_eq!(
+                focus_via_dot_git.canonical_worktree_path,
+                open_wt.canonical_worktree_path
+            );
+            assert_eq!(
+                focus_via_dot_git.canonical_git_dir_path,
+                open_wt.canonical_git_dir_path
+            );
+
+            // 非法内容的 `.git` 文件与普通非 `.git` 文件均必须返回 InvalidInput
+            let bad_dir = tmp.path().join("bad-dot-git");
+            fs::create_dir_all(&bad_dir).expect("create bad dir");
+            let bad_dot_git = bad_dir.join(".git");
+            fs::write(&bad_dot_git, "not a gitdir pointer\n").expect("write invalid .git file");
+            assert_eq!(
+                resolve_canonical_repo_paths(&bad_dot_git)
+                    .expect_err("invalid .git file must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                resolve_canonical_repo_paths(&linked_wt.join("README.md"))
+                    .expect_err("regular non-.git file must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
         });
     }
 }

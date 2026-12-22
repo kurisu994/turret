@@ -1682,6 +1682,83 @@ fn parse_proc_environ_has_tree_tokens(buf: &[u8], tree_id: &str, nonce: &str) ->
     false
 }
 
+/// 跨平台底层文件系统节点身份标识（POSIX 使用 `(dev, ino)`，Windows 使用卷序列号与 64 位文件索引）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub volume_id: u64,
+    pub file_id_high: u64,
+    pub file_id_low: u64,
+}
+
+/// 翻转文件名中首个 ASCII 字母的大小写（用于只读探测目录所在卷的大小写敏感性）
+#[allow(dead_code)]
+fn flip_first_ascii_alpha_case(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let text = name.to_str()?;
+    let mut flipped = String::with_capacity(text.len());
+    let mut changed = false;
+    for ch in text.chars() {
+        if !changed && ch.is_ascii_alphabetic() {
+            let next = if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            flipped.push(next);
+            changed = true;
+        } else {
+            flipped.push(ch);
+        }
+    }
+    changed.then(|| std::ffi::OsString::from(flipped))
+}
+
+/// 通过只读比对目录内已有条目及同卷目录自身的大小写别名节点身份，探测目录所在文件系统的大小写敏感性（零磁盘写入）
+#[allow(dead_code)]
+fn probe_dir_case_sensitivity_readonly(
+    dir: &std::path::Path,
+    default_case_sensitive: bool,
+) -> bool {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.take(64).flatten() {
+            let orig_name = entry.file_name();
+            let Some(flipped_name) = flip_first_ascii_alpha_case(&orig_name) else {
+                continue;
+            };
+            let orig_path = entry.path();
+            let Ok(orig_id) = symlink_file_identity(&orig_path) else {
+                continue;
+            };
+            let flipped_path = dir.join(flipped_name);
+            match symlink_file_identity(&flipped_path) {
+                Ok(flipped_id) if flipped_id == orig_id => return false,
+                Ok(_) => return true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => continue,
+            }
+        }
+    }
+
+    if let (Some(leaf_name), Some(parent)) = (dir.file_name(), dir.parent()) {
+        if let (Some(flipped_leaf), Ok(dir_id), Ok(parent_id)) = (
+            flip_first_ascii_alpha_case(leaf_name),
+            symlink_file_identity(dir),
+            symlink_file_identity(parent),
+        ) {
+            if dir_id.volume_id == parent_id.volume_id {
+                let sibling_path = parent.join(flipped_leaf);
+                match symlink_file_identity(&sibling_path) {
+                    Ok(sib_id) if sib_id == dir_id => return false,
+                    Ok(_) => return true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    default_case_sensitive
+}
+
 #[cfg(not(platform_branch_harness))]
 #[allow(dead_code)]
 fn read_tokio_stream_into<R: tokio::io::AsyncRead + Unpin>(
@@ -1742,6 +1819,82 @@ fn read_tokio_stream_into<R: tokio::io::AsyncRead + Unpin>(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sink_guard.extend_from_slice(&buf[..count]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    guard
+                        .failed_flag
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+        drop(guard);
+        Ok(())
+    }
+}
+
+/// 增量流式消费异步子进程管道字节块（消费后立即释放读取缓冲，避免长克隆无限累积内存）
+#[cfg(not(platform_branch_harness))]
+#[allow(dead_code)]
+fn read_tokio_stream_with_consumer<R, F>(
+    mut reader: R,
+    mut on_chunk: F,
+    eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> impl std::future::Future<Output = std::io::Result<()>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&[u8]) + Send + 'static,
+{
+    struct StreamAbortGuard {
+        failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saw_eof: bool,
+    }
+
+    impl StreamAbortGuard {
+        fn mark_eof(&mut self) {
+            self.saw_eof = true;
+        }
+    }
+
+    impl Drop for StreamAbortGuard {
+        fn drop(&mut self) {
+            if !self.saw_eof {
+                self.failed_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    let mut guard = StreamAbortGuard {
+        failed_flag,
+        saw_eof: false,
+    };
+
+    async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = std::future::poll_fn(|cx| {
+                let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+                match std::pin::Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                    }
+                    std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+
+            match n {
+                Ok(0) => {
+                    guard.mark_eof();
+                    eof_flag.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                Ok(count) => {
+                    on_chunk(&buf[..count]);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) => {
@@ -2335,11 +2488,34 @@ pub mod os_adapter {
             lp_new_file_name: *const u16,
             dw_flags: u32,
         ) -> i32;
+        fn GetFileInformationByHandle(
+            h_file: WinHandle,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
         fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: WinFileTime,
+        ft_last_access_time: WinFileTime,
+        ft_last_write_time: WinFileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
 
     struct OwnedWinHandle(WinHandle);
 
@@ -3090,6 +3266,99 @@ pub mod os_adapter {
 
     #[cfg(not(platform_branch_harness))]
     #[allow(dead_code)]
+    fn spawn_dedicated_file_reader_with_consumer<F>(
+        thread_name: &'static str,
+        mut file: std::fs::File,
+        mut on_chunk: F,
+        eof_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+        let thread_eof = std::sync::Arc::clone(&eof_flag);
+        let thread_failed = std::sync::Arc::clone(&failed_flag);
+        let spawn_res = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                use std::io::Read;
+
+                struct ThreadFailGuard {
+                    failed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    saw_eof: bool,
+                }
+
+                impl Drop for ThreadFailGuard {
+                    fn drop(&mut self) {
+                        if !self.saw_eof {
+                            self.failed_flag
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+
+                let mut guard = ThreadFailGuard {
+                    failed_flag: thread_failed,
+                    saw_eof: false,
+                };
+                let mut buf = [0u8; 8192];
+                let outcome = loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => {
+                            guard.saw_eof = true;
+                            thread_eof.store(true, std::sync::atomic::Ordering::Release);
+                            break Ok(());
+                        }
+                        Ok(n) => {
+                            on_chunk(&buf[..n]);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            guard
+                                .failed_flag
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            break Err(err);
+                        }
+                    }
+                };
+                let _ = tx.send(outcome);
+            });
+
+        match spawn_res {
+            Ok(_join_handle) => {
+                let abort_guard =
+                    super::TaskAbortGuard::new(eof_flag, std::sync::Arc::clone(&failed_flag));
+                tokio::spawn(async move {
+                    let result = match rx.await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            failed_flag.store(true, std::sync::atomic::Ordering::Release);
+                            Err(std::io::Error::other(
+                                "Windows streaming pipe reader thread exited without reporting EOF",
+                            ))
+                        }
+                    };
+                    abort_guard.mark_completed();
+                    result
+                })
+            }
+            Err(err) => {
+                failed_flag.store(true, std::sync::atomic::Ordering::Release);
+                tokio::spawn(async move {
+                    Err(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "Failed to spawn dedicated Windows streaming reader thread '{thread_name}': {err}"
+                        ),
+                    ))
+                })
+            }
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[allow(dead_code)]
     impl OsSupervisedAsyncChild {
         pub(crate) fn id(&self) -> Option<u32> {
             Some(self.pid)
@@ -3120,6 +3389,42 @@ pub mod os_adapter {
                 "turret-win-stderr",
                 file,
                 sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ))
+        }
+
+        pub(crate) fn spawn_stdout_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let file = self.stdout_file.take()?;
+            Some(spawn_dedicated_file_reader_with_consumer(
+                "turret-win-stdout-stream",
+                file,
+                on_chunk,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            ))
+        }
+
+        pub(crate) fn spawn_stderr_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let file = self.stderr_file.take()?;
+            Some(spawn_dedicated_file_reader_with_consumer(
+                "turret-win-stderr-stream",
+                file,
+                on_chunk,
                 monitor.stderr_flag(),
                 monitor.stderr_failed_flag(),
             ))
@@ -3688,6 +3993,75 @@ pub mod os_adapter {
                 }
                 let remaining = confirm_timeout.saturating_sub(elapsed);
                 tokio::time::sleep(policy.poll_interval.min(remaining)).await;
+            }
+        }
+
+        #[cfg(not(platform_branch_harness))]
+        pub(crate) async fn confirm_tree_exited_async(
+            &mut self,
+            _root_exited_early: bool,
+            confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
+            mut try_reap: impl FnMut(),
+        ) -> super::TerminationOutcome {
+            try_reap();
+            let Some(pid) = self.root_pid.filter(|&p| p > 0) else {
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "Windows",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
+            };
+            if !self.job_assigned {
+                return super::TerminationOutcome::ExitUnconfirmed(format!(
+                    "Windows process pid {pid} has no Job Object supervision; descendant exit unconfirmed"
+                ));
+            }
+            let Some(job) = self.job.as_ref() else {
+                return super::TerminationOutcome::ExitUnconfirmed(format!(
+                    "Missing Windows Job Object handle for pid {pid}; descendant exit unconfirmed"
+                ));
+            };
+            let poll_interval = std::time::Duration::from_millis(15);
+            let start = tokio::time::Instant::now();
+            let mut last_probe_err: Option<String> = None;
+            loop {
+                try_reap();
+                if pipe_monitor.has_read_failure() {
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("Windows", pid),
+                    );
+                }
+                match job.active_processes() {
+                    Ok(0) => {
+                        if pipe_monitor.all_pipes_eof() {
+                            return super::TerminationOutcome::ConfirmedExited;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        last_probe_err = Some(err.to_string());
+                    }
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= confirm_timeout {
+                    return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
+                        Some(detail) => format!(
+                            "Windows process tree pid {pid} exit unconfirmed after {}ms: {detail}",
+                            confirm_timeout.as_millis()
+                        ),
+                        None if !pipe_monitor.all_pipes_eof() => pipe_monitor
+                            .eof_timeout_diagnostic("Windows", pid, confirm_timeout.as_millis()),
+                        None => format!(
+                            "Windows Job Object for pid {pid} still has active descendant process(es) after {}ms",
+                            confirm_timeout.as_millis()
+                        ),
+                    });
+                }
+                let remaining = confirm_timeout.saturating_sub(elapsed);
+                tokio::time::sleep(poll_interval.min(remaining)).await;
             }
         }
 
@@ -4271,6 +4645,89 @@ pub mod os_adapter {
             Err(last_win32_cred_error())
         }
     }
+
+    /// 读取路径自身底层文件/目录身份（不跟随重解析点与符号链接）
+    pub(crate) fn symlink_file_identity(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path must not be empty when querying file identity",
+            ));
+        }
+        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+        // SAFETY: path_wide 为不含嵌入 NUL 且以 NUL 结尾的有效 UTF-16 路径缓冲
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedWinHandle(raw_handle);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle 为有效内核文件/目录句柄，info 具备精确 Win32 ABI 布局
+        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file_id_low =
+            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        Ok(super::FileIdentity {
+            volume_id: u64::from(info.dw_volume_serial_number),
+            file_id_high: 0,
+            file_id_low,
+        })
+    }
+
+    /// 通过 Win32 `MoveFileExW(flags = 0)` 执行原子无覆盖目录交付（不带 `MOVEFILE_REPLACE_EXISTING`）
+    pub(crate) fn rename_dir_no_replace(
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> std::io::Result<()> {
+        if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子无覆盖目录重命名的源路径与目标路径不能为空",
+            ));
+        }
+        let src_wide = os_str_to_wide_nul(from.as_os_str())?;
+        let dst_wide = os_str_to_wide_nul(to.as_os_str())?;
+        // SAFETY: src_wide 与 dst_wide 均为以 NUL 结尾的有效 UTF-16 路径，flags=0 严禁覆盖已有目标
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            // Windows NTFS 对已存在目标目录执行 MoveFileExW(flags=0) 时可能返回 ERROR_ACCESS_DENIED (5)，
+            // 仅在原子调用失败后核验目标已存在时归类为 AlreadyExists，绝不弱化原子性
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                && std::fs::symlink_metadata(to).is_ok()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "目标路径 '{}' 已存在，原子无覆盖目录交付被拒绝",
+                        to.display()
+                    ),
+                ));
+            }
+            Err(err)
+        }
+    }
+
+    /// 只读探测指定已存在目录所在 Windows 卷/目录是否区分大小写（默认不区分大小写，支持每目录大小写敏感属性）
+    pub(crate) fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
+        super::probe_dir_case_sensitivity_readonly(dir, false)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -4292,6 +4749,8 @@ pub mod os_adapter {
     const CTL_KERN: std::ffi::c_int = 1;
     const KERN_PROCARGS2: std::ffi::c_int = 49;
     const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+    const RENAME_EXCL: std::ffi::c_uint = 0x0000_0004;
+    const PC_CASE_SENSITIVE: std::ffi::c_int = 11;
 
     /// macOS `<sys/proc_info.h>` 中 `struct proc_bsdinfo` 的精确 ABI 布局（固定 136 字节，aarch64/x86_64 零偏差）
     #[repr(C)]
@@ -4353,6 +4812,12 @@ pub mod os_adapter {
             buffer: *mut std::ffi::c_void,
             buffersize: std::ffi::c_int,
         ) -> std::ffi::c_int;
+        fn renamex_np(
+            from: *const std::ffi::c_char,
+            to: *const std::ffi::c_char,
+            flags: std::ffi::c_uint,
+        ) -> std::ffi::c_int;
+        fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
     }
 
     fn read_proc_bsd_info(pid: u32) -> Option<ProcBsdInfo> {
@@ -4912,6 +5377,40 @@ pub mod os_adapter {
             Some(tokio::spawn(super::read_tokio_stream_into(
                 stream,
                 sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stdout_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let stream = self.child.stdout.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_with_consumer(
+                stream,
+                on_chunk,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stderr_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let stream = self.child.stderr.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_with_consumer(
+                stream,
+                on_chunk,
                 monitor.stderr_flag(),
                 monitor.stderr_failed_flag(),
             )))
@@ -6006,6 +6505,107 @@ pub mod os_adapter {
             }
             let _ = self.signal_tree(pid, SIGKILL, true, &mut allow_capture);
         }
+
+        #[cfg(not(platform_branch_harness))]
+        pub(crate) async fn confirm_tree_exited_async(
+            &mut self,
+            root_exited_early: bool,
+            confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
+            mut try_reap: impl FnMut(),
+        ) -> super::TerminationOutcome {
+            let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
+            };
+            let scan_timeout = std::time::Duration::from_millis(200);
+            let poll_interval = std::time::Duration::from_millis(15);
+            let start = tokio::time::Instant::now();
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
+            let mut last_probe_err: Option<String> = None;
+
+            loop {
+                let root_identity = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                match snapshot_descendants_with_identity(
+                    pid,
+                    root_identity,
+                    self.effective_root_start_bound(),
+                    self.root_start_time,
+                    self.current_reap_bound(),
+                    &self.token,
+                    scan_timeout,
+                ) {
+                    Ok(more) => {
+                        for (d, ts) in more {
+                            self.tracked_pids.entry(d).or_insert(ts);
+                        }
+                        let mut iter_probe_err = None;
+                        let targets_exited = self.check_all_targets_exited(
+                            pid,
+                            root_exited_early,
+                            &mut root_observed_matched,
+                            &mut iter_probe_err,
+                        );
+                        if targets_exited && iter_probe_err.is_none() {
+                            last_probe_err = None;
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
+                                try_reap();
+                                return outcome;
+                            }
+                        } else if iter_probe_err.is_some() {
+                            last_probe_err = iter_probe_err;
+                        }
+                    }
+                    Err(err) => {
+                        last_probe_err = Some(err.to_string());
+                    }
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= confirm_timeout {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
+                        Some(detail) => format!(
+                            "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
+                            confirm_timeout.as_millis()
+                        ),
+                        None if !pipe_monitor.all_pipes_eof() => pipe_monitor
+                            .eof_timeout_diagnostic("POSIX", pid, confirm_timeout.as_millis()),
+                        None if pipe_tracker.unknown_holder_observed() => {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        }
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live descendant process(es) after {}ms (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
+                    });
+                }
+                tokio::time::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)))
+                    .await;
+            }
+        }
     }
 
     /// macOS 平台系统调用适配器
@@ -6549,6 +7149,70 @@ pub mod os_adapter {
             Err(map_macos_sec_status(del_status))
         }
     }
+
+    /// 读取路径自身底层 `(dev, ino)` 文件系统节点身份（使用 `symlink_metadata`，绝不跟随符号链接）
+    pub(crate) fn symlink_file_identity(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(super::FileIdentity {
+            volume_id: meta.dev(),
+            file_id_high: 0,
+            file_id_low: meta.ino(),
+        })
+    }
+
+    /// 通过 macOS 原生 `renamex_np(..., RENAME_EXCL)` 执行原子无覆盖目录交付（目标存在哪怕为空目录亦原子失败，绝不回退 `fs::rename`）
+    pub(crate) fn rename_dir_no_replace(
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子无覆盖目录重命名的源路径与目标路径不能为空",
+            ));
+        }
+        let c_from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "源路径包含非法 NUL 字节")
+        })?;
+        let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "目标路径包含非法 NUL 字节",
+            )
+        })?;
+        // SAFETY: c_from 与 c_to 均为 NUL 结尾的有效 C 字符串，RENAME_EXCL 保证内核级原子无覆盖语义
+        let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            if let Some(parent) = to.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// 通过 macOS `pathconf(_PC_CASE_SENSITIVE)` 探测目标目录所在卷的实际大小写敏感性（异常时降级只读节点比对）
+    pub(crate) fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: c_path 为有效 NUL 结尾路径，PC_CASE_SENSITIVE (=11) 为 Darwin 标准常量
+            let rc = unsafe { pathconf(c_path.as_ptr(), PC_CASE_SENSITIVE) };
+            if rc == 1 {
+                return true;
+            }
+            if rc == 0 {
+                return false;
+            }
+        }
+        super::probe_dir_case_sensitivity_readonly(dir, false)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -6567,6 +7231,11 @@ pub mod os_adapter {
     const ESRCH: i32 = 3;
     const EPERM: i32 = 1;
     const SC_CLK_TCK: std::ffi::c_int = 2;
+    const AT_FDCWD: std::ffi::c_int = -100;
+    const RENAME_NOREPLACE: std::ffi::c_uint = 1;
+    const ENOSYS: i32 = 38;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
 
     extern "C" {
         fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
@@ -6575,6 +7244,13 @@ pub mod os_adapter {
         fn getpgid(pid: std::ffi::c_int) -> std::ffi::c_int;
         fn geteuid() -> u32;
         fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        fn renameat2(
+            olddirfd: std::ffi::c_int,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: std::ffi::c_int,
+            newpath: *const std::ffi::c_char,
+            flags: std::ffi::c_uint,
+        ) -> std::ffi::c_int;
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -6989,6 +7665,40 @@ pub mod os_adapter {
             Some(tokio::spawn(super::read_tokio_stream_into(
                 stream,
                 sink,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stdout_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let stream = self.child.stdout.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_with_consumer(
+                stream,
+                on_chunk,
+                monitor.stdout_flag(),
+                monitor.stdout_failed_flag(),
+            )))
+        }
+
+        pub(crate) fn spawn_stderr_consumer<F>(
+            &mut self,
+            on_chunk: F,
+            monitor: super::PipeEofMonitor,
+        ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+        where
+            F: FnMut(&[u8]) + Send + 'static,
+        {
+            let stream = self.child.stderr.take()?;
+            Some(tokio::spawn(super::read_tokio_stream_with_consumer(
+                stream,
+                on_chunk,
                 monitor.stderr_flag(),
                 monitor.stderr_failed_flag(),
             )))
@@ -8059,6 +8769,105 @@ pub mod os_adapter {
             }
             let _ = self.signal_tree(pid, SIGKILL, true, &mut allow_capture);
         }
+
+        #[cfg(not(platform_branch_harness))]
+        pub(crate) async fn confirm_tree_exited_async(
+            &mut self,
+            root_exited_early: bool,
+            confirm_timeout: std::time::Duration,
+            pipe_monitor: &super::PipeEofMonitor,
+            mut try_reap: impl FnMut(),
+        ) -> super::TerminationOutcome {
+            let Some(pid) = self.root_pid.filter(|&p| p > 1) else {
+                try_reap();
+                return super::finalize_termination_with_pipes(
+                    super::TerminationOutcome::ConfirmedExited,
+                    "POSIX",
+                    0,
+                    pipe_monitor,
+                    0,
+                );
+            };
+            let scan_timeout = std::time::Duration::from_millis(200);
+            let poll_interval = std::time::Duration::from_millis(15);
+            let start = tokio::time::Instant::now();
+            let mut pipe_tracker = super::PosixPipeConfirmationTracker::default();
+            let mut root_observed_matched = false;
+            let mut last_probe_err: Option<String> = None;
+
+            loop {
+                let root_identity = self.reap_and_query_root_identity(
+                    pid,
+                    root_exited_early,
+                    &mut root_observed_matched,
+                    &mut try_reap,
+                );
+                if pipe_monitor.has_read_failure() {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(
+                        pipe_monitor.read_failure_diagnostic("POSIX", pid),
+                    );
+                }
+                match snapshot_descendants_with_identity(
+                    pid,
+                    root_identity,
+                    self.effective_root_start_bound(),
+                    &self.token,
+                    scan_timeout,
+                ) {
+                    Ok(more) => {
+                        for (d, ts) in more {
+                            self.tracked_pids.entry(d).or_insert(ts);
+                        }
+                        let mut iter_probe_err = None;
+                        let targets_exited = self.check_all_targets_exited(
+                            pid,
+                            root_exited_early,
+                            &mut root_observed_matched,
+                            &mut iter_probe_err,
+                        );
+                        if targets_exited && iter_probe_err.is_none() {
+                            last_probe_err = None;
+                            if let Some(outcome) =
+                                pipe_tracker.evaluate_when_tracked_empty("POSIX", pid, pipe_monitor)
+                            {
+                                try_reap();
+                                return outcome;
+                            }
+                        } else if iter_probe_err.is_some() {
+                            last_probe_err = iter_probe_err;
+                        }
+                    }
+                    Err(err) => {
+                        last_probe_err = Some(err.to_string());
+                    }
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= confirm_timeout {
+                    try_reap();
+                    return super::TerminationOutcome::ExitUnconfirmed(match last_probe_err {
+                        Some(detail) => format!(
+                            "POSIX process tree pid {pid} exit unconfirmed after {}ms: {detail}",
+                            confirm_timeout.as_millis()
+                        ),
+                        None if !pipe_monitor.all_pipes_eof() => pipe_monitor
+                            .eof_timeout_diagnostic("POSIX", pid, confirm_timeout.as_millis()),
+                        None if pipe_tracker.unknown_holder_observed() => {
+                            super::unknown_pipe_holder_diagnostic("POSIX", pid)
+                        }
+                        None => {
+                            let remaining: Vec<u32> = self.tracked_pids.keys().copied().collect();
+                            format!(
+                                "POSIX process tree pid {pid} still has live descendant process(es) after {}ms (remaining={remaining:?})",
+                                confirm_timeout.as_millis()
+                            )
+                        }
+                    });
+                }
+                tokio::time::sleep(poll_interval.min(confirm_timeout.saturating_sub(elapsed)))
+                    .await;
+            }
+        }
     }
 
     /// Linux 平台系统调用适配器
@@ -8345,6 +9154,80 @@ pub mod os_adapter {
         _account: &str,
     ) -> Result<(), super::NativeKeychainError> {
         Err(super::NativeKeychainError::Unavailable(-1))
+    }
+
+    /// 读取路径自身底层 `(dev, ino)` 文件系统节点身份（使用 `symlink_metadata`，绝不跟随符号链接）
+    pub(crate) fn symlink_file_identity(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(super::FileIdentity {
+            volume_id: meta.dev(),
+            file_id_high: 0,
+            file_id_low: meta.ino(),
+        })
+    }
+
+    /// 通过 Linux 原生 `renameat2(AT_FDCWD, ..., RENAME_NOREPLACE)` 执行原子无覆盖目录交付；
+    /// 若内核或底层文件系统不支持原生无覆盖语义，明确返回 `Unsupported` 安全失败（绝不回退 `fs::rename`）
+    pub(crate) fn rename_dir_no_replace(
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "原子无覆盖目录重命名的源路径与目标路径不能为空",
+            ));
+        }
+        let c_from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "源路径包含非法 NUL 字节")
+        })?;
+        let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "目标路径包含非法 NUL 字节",
+            )
+        })?;
+        // SAFETY: c_from 与 c_to 均为 NUL 结尾的有效 C 字符串，RENAME_NOREPLACE 保证原子无覆盖语义
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                c_from.as_ptr(),
+                AT_FDCWD,
+                c_to.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            if let Some(parent) = to.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(ENOSYS) | Some(EINVAL) | Some(EOPNOTSUPP)
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "renameat2(RENAME_NOREPLACE) unsupported by kernel or filesystem: {err}"
+                    ),
+                ));
+            }
+            Err(err)
+        }
+    }
+
+    /// 只读探测指定已存在目录所在 Linux 卷/目录是否区分大小写（默认区分大小写，兼容挂载的不区分大小写卷或 casefold 目录）
+    pub(crate) fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
+        super::probe_dir_case_sensitivity_readonly(dir, true)
     }
 }
 
@@ -8639,6 +9522,24 @@ impl ProcessTreeHandle {
             .await
     }
 
+    /// 非破坏性确认整棵进程树与全部输出管道已完全退出（用于正常退出后复核是否存在关闭管道但仍存活的后代进程）
+    #[cfg(not(platform_branch_harness))]
+    pub async fn confirm_tree_exited_async(
+        &mut self,
+        root_exited_early: bool,
+        confirm_timeout: std::time::Duration,
+        try_reap: impl FnMut(),
+    ) -> TerminationOutcome {
+        self.inner
+            .confirm_tree_exited_async(
+                root_exited_early,
+                confirm_timeout,
+                &self.pipe_monitor,
+                try_reap,
+            )
+            .await
+    }
+
     /// Drop 阶段的同步 OS 级强杀兜底（零异步运行时依赖）
     pub fn drop_kill_sync(&mut self) {
         self.inner.drop_kill_sync();
@@ -8739,6 +9640,28 @@ impl SupervisedAsyncChild {
         self.inner.spawn_stderr_reader(sink, monitor)
     }
 
+    pub(crate) fn spawn_stdout_consumer<F>(
+        &mut self,
+        on_chunk: F,
+        monitor: PipeEofMonitor,
+    ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
+        self.inner.spawn_stdout_consumer(on_chunk, monitor)
+    }
+
+    pub(crate) fn spawn_stderr_consumer<F>(
+        &mut self,
+        on_chunk: F,
+        monitor: PipeEofMonitor,
+    ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
+        self.inner.spawn_stderr_consumer(on_chunk, monitor)
+    }
+
     pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.inner.wait().await
     }
@@ -8823,6 +9746,21 @@ pub fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
 /// 通过平台原生语义将临时文件原子替换至目标路径（POSIX 使用 `rename(2)`，Windows 使用 `MoveFileExW`，绝不先删除旧目标文件）
 pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     os_adapter::atomic_replace_file(src, dst)
+}
+
+/// 读取文件或目录自身底层文件系统节点身份（不跟随符号链接与重解析点）
+pub fn symlink_file_identity(path: &std::path::Path) -> std::io::Result<FileIdentity> {
+    os_adapter::symlink_file_identity(path)
+}
+
+/// 通过平台原生语义执行原子无覆盖目录交付（macOS `renamex_np(RENAME_EXCL)`、Windows `MoveFileExW(0)`、Linux `renameat2(RENAME_NOREPLACE)`，绝不回退非原子检查再 `fs::rename`）
+pub fn rename_dir_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    os_adapter::rename_dir_no_replace(from, to)
+}
+
+/// 探测指定已存在目录所在实际卷/目录的大小写敏感性（返回 `true` 表示区分大小写，`false` 表示不区分大小写）
+pub fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
+    os_adapter::is_dir_case_sensitive(dir)
 }
 
 /// 解析平台受信任系统绝对路径下的 `curl` 可执行文件（校验存在、规范路径、常规文件与权限安全性，绝不盲信完整宿主 `PATH`）
@@ -12464,6 +13402,226 @@ mod platform_args {
                 );
             }
             assert_eq!(sup_outcome, TerminationOutcome::ConfirmedExited);
+        });
+    }
+
+    #[test]
+    fn rename_dir_no_replace_refuses_existing_empty_directory_atomically() {
+        let tmp = ExclusiveTempDir::new_or_panic("turret-platform-rename-noreplace");
+        let src_dir = tmp.path().join("src-dir");
+        let dst_empty_dir = tmp.path().join("dst-empty-dir");
+        std::fs::create_dir(&src_dir).expect("create src dir");
+        std::fs::write(src_dir.join("payload.txt"), b"payload\n").expect("write payload");
+        std::fs::create_dir(&dst_empty_dir).expect("create existing empty dst dir");
+
+        let dst_identity_before =
+            symlink_file_identity(&dst_empty_dir).expect("query existing empty dir identity");
+
+        let err = rename_dir_no_replace(&src_dir, &dst_empty_dir).expect_err(
+            "rename_dir_no_replace must atomically refuse replacing an empty directory",
+        );
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Unsupported
+            ),
+            "expected AlreadyExists or Unsupported, got: {err:?}"
+        );
+        // 源目录完好、目标空目录身份未变且仍为空
+        assert_eq!(
+            std::fs::read(src_dir.join("payload.txt")).expect("src payload preserved"),
+            b"payload\n"
+        );
+        assert_eq!(
+            symlink_file_identity(&dst_empty_dir).expect("dst identity unchanged"),
+            dst_identity_before
+        );
+        assert!(
+            std::fs::read_dir(&dst_empty_dir)
+                .expect("read dst empty dir")
+                .next()
+                .is_none(),
+            "existing empty directory must stay empty"
+        );
+
+        let fresh_dst = tmp.path().join("fresh-dst-dir");
+        if err.kind() != std::io::ErrorKind::Unsupported {
+            rename_dir_no_replace(&src_dir, &fresh_dst)
+                .expect("rename_dir_no_replace into nonexistent target must succeed");
+            assert!(!src_dir.exists());
+            assert_eq!(
+                std::fs::read(fresh_dst.join("payload.txt")).expect("moved payload"),
+                b"payload\n"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_file_identity_distinguishes_replaced_directories_and_files() {
+        let tmp = ExclusiveTempDir::new_or_panic("turret-platform-file-id");
+        let dir_a = tmp.path().join("target-dir");
+        let dir_aside = tmp.path().join("target-dir-aside");
+        std::fs::create_dir(&dir_a).expect("create original dir");
+        let id_original = symlink_file_identity(&dir_a).expect("original dir identity");
+
+        // 将原目录移走（保持原 inode/file_id 存活不被复用），再在同路径创建同名新目录
+        std::fs::rename(&dir_a, &dir_aside).expect("move original dir aside");
+        std::fs::create_dir(&dir_a).expect("create replacement dir at same path");
+        let id_replaced = symlink_file_identity(&dir_a).expect("replacement dir identity");
+        let id_moved = symlink_file_identity(&dir_aside).expect("moved original dir identity");
+
+        assert_eq!(id_moved, id_original);
+        assert_ne!(
+            id_replaced, id_original,
+            "replaced directory at same path must have a distinct FileIdentity"
+        );
+    }
+
+    #[test]
+    fn is_dir_case_sensitive_matches_actual_temp_filesystem_semantics() {
+        let tmp = ExclusiveTempDir::new_or_panic("turret-platform-case-probe");
+        let mixed = tmp.path().join("CaseProbeDir");
+        let lower = tmp.path().join("caseprobedir");
+        std::fs::create_dir(&mixed).expect("create mixed-case probe dir");
+        let mixed_id = symlink_file_identity(&mixed).expect("mixed dir identity");
+
+        let reported_case_sensitive = is_dir_case_sensitive(tmp.path());
+        match symlink_file_identity(&lower) {
+            Ok(lower_id) if lower_id == mixed_id => {
+                assert!(
+                    !reported_case_sensitive,
+                    "volume treats CaseProbeDir and caseprobedir as identical, so is_dir_case_sensitive must be false"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                assert!(
+                    reported_case_sensitive,
+                    "volume distinguishes CaseProbeDir and caseprobedir, so is_dir_case_sensitive must be true"
+                );
+            }
+            other => panic!("unexpected lowercase probe result: {other:?}"),
+        }
+    }
+
+    #[cfg(not(platform_branch_harness))]
+    #[test]
+    fn supervised_async_consumer_and_confirm_tree_exited_detect_detached_pipe_descendant() {
+        if !matches!(
+            current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio current-thread runtime");
+        rt.block_on(async {
+            let tmp = ExclusiveTempDir::new_or_panic("turret-platform-confirm-exit");
+            let pid_file = tmp.path().join("detached.pid");
+            let pid_file_str = pid_file.to_string_lossy().into_owned();
+
+            // 子进程将增量 stderr 输出后立即派生关闭全部 stdio 的后台后代并正常退出 0
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "printf 'chunk-1\\nchunk-2\\n' >&2; \
+                 sleep 15 </dev/null >/dev/null 2>&1 & dpid=$!; \
+                 printf '%s\\n' \"$dpid\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+                 sleep 0.04; exit 0",
+                "_",
+                &pid_file_str,
+            ]);
+
+            let (mut child, mut tree) =
+                spawn_supervised_async(cmd).expect("spawn supervised async child");
+            let monitor = PipeEofMonitor::new(true, true);
+            let received_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let received_chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let rb_cb = std::sync::Arc::clone(&received_bytes);
+            let rc_cb = std::sync::Arc::clone(&received_chunks);
+
+            let stdout_task = child.spawn_stdout_consumer(|_| {}, monitor.clone());
+            let stderr_task = child.spawn_stderr_consumer(
+                move |chunk| {
+                    rb_cb.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+                    rc_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(chunk);
+                },
+                monitor.clone(),
+            );
+            tree.set_pipe_eof_monitor(monitor.clone());
+
+            let status = child.wait().await.expect("root child wait succeeds");
+            assert!(status.success());
+            if let Some(t) = stdout_task {
+                t.await
+                    .expect("join stdout consumer")
+                    .expect("stdout consumer ok");
+            }
+            if let Some(t) = stderr_task {
+                t.await
+                    .expect("join stderr consumer")
+                    .expect("stderr consumer ok");
+            }
+            assert!(monitor.all_pipes_eof());
+            assert_eq!(
+                received_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                b"chunk-1\nchunk-2\n".len()
+            );
+            assert_eq!(
+                *received_chunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                b"chunk-1\nchunk-2\n"
+            );
+
+            let detached_pid: u32 = std::fs::read_to_string(&pid_file)
+                .expect("read detached pid")
+                .trim()
+                .parse()
+                .expect("parse detached pid");
+            assert!(is_process_alive(detached_pid));
+
+            // 即使根正常退出且全部管道 EOF，非破坏性 confirm_tree_exited_async 必须检出存活后代并返回 ExitUnconfirmed
+            let unconfirmed = tree
+                .confirm_tree_exited_async(true, std::time::Duration::from_millis(80), || {
+                    let _ = child.try_wait();
+                })
+                .await;
+            assert!(
+                matches!(unconfirmed, TerminationOutcome::ExitUnconfirmed(_)),
+                "expected ExitUnconfirmed for living pipe-closed descendant, got: {unconfirmed:?}"
+            );
+
+            // 显式终止整树后再复核：后代退出且 confirm_tree_exited_async 返回 ConfirmedExited
+            let terminated = tree
+                .terminate_tree_async(
+                    true,
+                    std::time::Duration::from_millis(120),
+                    std::time::Duration::from_millis(400),
+                    || {
+                        let _ = child.try_wait();
+                    },
+                )
+                .await;
+            if is_process_alive(detached_pid) {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-9", &detached_pid.to_string()])
+                    .output();
+            }
+            assert_eq!(terminated, TerminationOutcome::ConfirmedExited);
+            assert!(!is_process_alive(detached_pid));
+
+            let confirmed = tree
+                .confirm_tree_exited_async(true, std::time::Duration::from_millis(80), || {
+                    let _ = child.try_wait();
+                })
+                .await;
+            assert_eq!(confirmed, TerminationOutcome::ConfirmedExited);
         });
     }
 }

@@ -19,12 +19,17 @@ use tokio::sync::watch;
 use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunner};
 use crate::git::state;
 use crate::ipc::{
-    sanitize_diagnostic, AppError, DiffBasis, DiffChunkSlice, DiffKind, DiffLine, DiffLineKind,
-    DiffRequest, DiffResponse, DiffTruncatedReason, FileChangeStatus, FileStatusEntry, HeadKind,
-    ImageDiffMetadata, ImageSideMetadata, RepoOperationKind, RepoSnapshot,
+    sanitize_diagnostic, validate_commit_diff_request, validate_history_request,
+    AmendBaselineRequest, AmendBaselineResponse, AppError, CommitDetailRequest,
+    CommitDetailResponse, CommitFileEntry, CommitHistoryCursor, CommitHistoryPage,
+    CommitHistoryRequest, CommitParentSummary, CommitSummaryEntry, DiffBasis, DiffChunkSlice,
+    DiffKind, DiffLine, DiffLineKind, DiffRequest, DiffResponse, DiffTruncatedReason,
+    FileChangeStatus, FileStatusEntry, HeadKind, ImageDiffMetadata, ImageSideMetadata,
+    ListRefsRequest, RefAheadBehind, RefEntry, RefKind, RefTreeSnapshot, RepoOperationKind,
+    RepoSnapshot, MAX_JS_SAFE_INT,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, GitRawPath, PathResolutionMode};
-use crate::repo_manager::RepoHandle;
+use crate::repo_manager::{RepoHandle, RepoSessionToken};
 use crate::thresholds::{
     count_line_chars, evaluate_chunk_limits, evaluate_diff_limits, DIFF_CHUNK_MAX_BYTES,
 };
@@ -364,12 +369,19 @@ pub fn compute_index_fingerprint(git_dir: &Path) -> Result<IndexFingerprint, App
 
 /// 将 Git 原始字节路径无损无碰撞编码为 `repo_path`：
 /// - 普通合法 UTF-8 路径原样保留；
-/// - 字面以 `gitraw:` 开头的合法 UTF-8 路径转义为 `gitraw:lit:<原串>`；
-/// - 非 UTF-8 原始字节序列编码为 `gitraw:<hex>`（由于 `l` 非十六进制字符，二者 100% 永不碰撞）。
+/// - 包含任意控制字符（如 `\t`、`\n`、`\r`）或修剪后为空（如纯空格文件名 `" "`）的合法 UTF-8 路径，
+///   以及非 UTF-8 原始字节序列统一编码为 `gitraw:<hex>`，确保通过冻结 IPC 的 `validate_required_token` 校验并 100% 无损往返；
+/// - 其余字面以 `gitraw:` 开头的合法 UTF-8 路径转义为 `gitraw:lit:<原串>`（由于 `l` 非十六进制字符，二者 100% 永不碰撞）。
 pub fn encode_repo_path_bytes(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
     match std::str::from_utf8(raw) {
         Ok(utf8) => {
-            if utf8.starts_with(RAW_PATH_HEX_PREFIX) {
+            if utf8.trim().is_empty() || utf8.chars().any(char::is_control) {
+                let raw_path = GitRawPath::from_bytes(raw);
+                format!("{RAW_PATH_HEX_PREFIX}{}", raw_path.raw_bytes_hex)
+            } else if utf8.starts_with(RAW_PATH_HEX_PREFIX) {
                 format!("{RAW_PATH_LIT_PREFIX}{utf8}")
             } else {
                 utf8.to_string()
@@ -6442,41 +6454,14 @@ pub async fn read_file_diff_with_env(
     read_file_diff_with_env_internal(handle, request, env_state, None).await
 }
 
-async fn read_file_diff_with_env_internal(
+/// 统一校验 Diff 请求携带的 `(state_version, index_version)` 是否与当前权威快照一致（Staged / Unstaged / Commit 共用）
+fn validate_diff_request_versions(
     handle: &RepoHandle,
-    request: DiffRequest,
-    env_state: &EnvFixState,
-    mut after_last_async_read_hook: Option<PostReadHook>,
-) -> Result<DiffResponse, AppError> {
-    let snapshot = handle.latest_snapshot();
-    let fixed = handle.latest_fixed_index_snapshot();
-    let (cur_state, cur_index) = handle.current_versions();
-
-    if request.repo_id.trim().is_empty() || request.repo_id != snapshot.repo_id {
-        return Err(AppError::invalid_input(format!(
-            "Repository id mismatch: requested '{}', handle has '{}'",
-            request.repo_id, snapshot.repo_id
-        )));
-    }
-
-    // 先做纯内存词法安全校验与 `.git` 管理目录阻断，提前拦截空路径、绝对路径、盘符前缀、`..` 穿越与 `.git/`
-    let (raw_syntax_bytes, _) = validate_repo_path_syntax(&request.repo_path)?;
-    ensure_not_git_admin_path(&raw_syntax_bytes)?;
-
-    let raw_basis = match request.basis {
-        DiffBasis::Staged => RawDiffBasis::Staged,
-        DiffBasis::Unstaged => RawDiffBasis::Unstaged,
-        DiffBasis::Commit => {
-            return Err(AppError::not_implemented("read_file_diff(Commit)", "11B"));
-        }
-    };
-
-    if request.hunk_index.is_none() && request.chunk_index.is_some_and(|ci| ci > 0) {
-        return Err(AppError::invalid_input(
-            "chunk_index requires hunk_index to be specified when non-zero",
-        ));
-    }
-
+    snapshot: &RepoSnapshot,
+    cur_state: u64,
+    cur_index: u64,
+    request: &DiffRequest,
+) -> Result<(), AppError> {
     if request.state_version != snapshot.state_version
         || request.index_version != snapshot.index_version
         || cur_state != snapshot.state_version
@@ -6494,6 +6479,86 @@ async fn read_file_diff_with_env_internal(
             ),
         ));
     }
+    Ok(())
+}
+
+/// 统一校验 `RepoHandle` 当前打开会话令牌仍有效且未被关闭或被新会话代次取代（P1-07）
+fn verify_active_repo_session(
+    handle: &RepoHandle,
+    session_token: &RepoSessionToken,
+    context_label: &str,
+) -> Result<(), AppError> {
+    if !session_token.is_active() || !handle.is_session_token_current(session_token) {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository session '{}' (generation={}) has been closed or superseded during {context_label}",
+                handle.repo_id(),
+                session_token.session_generation(),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn read_file_diff_with_env_internal(
+    handle: &RepoHandle,
+    request: DiffRequest,
+    env_state: &EnvFixState,
+    mut after_last_async_read_hook: Option<PostReadHook>,
+) -> Result<DiffResponse, AppError> {
+    let session_token = handle.session_token();
+    verify_active_repo_session(handle, &session_token, "diff read")?;
+
+    let snapshot = handle.latest_snapshot();
+    let fixed = handle.latest_fixed_index_snapshot();
+    let (cur_state, cur_index) = handle.current_versions();
+
+    if request.repo_id.trim().is_empty() || request.repo_id != snapshot.repo_id {
+        return Err(AppError::invalid_input(format!(
+            "Repository id mismatch: requested '{}', handle has '{}'",
+            request.repo_id, snapshot.repo_id
+        )));
+    }
+
+    // Commit 基准先执行冻结参数契约校验（缺失 commitOid 等参数错误返回 InvalidInput）
+    if request.basis == DiffBasis::Commit {
+        validate_commit_diff_request(&request)?;
+    }
+
+    // 先做纯内存词法安全校验与 `.git` 管理目录阻断，提前拦截空路径、绝对路径、盘符前缀、`..` 穿越与 `.git/`
+    let (raw_syntax_bytes, rel_path) = validate_repo_path_syntax(&request.repo_path)?;
+    ensure_not_git_admin_path(&raw_syntax_bytes)?;
+
+    if request.hunk_index.is_none() && request.chunk_index.is_some_and(|ci| ci > 0) {
+        return Err(AppError::invalid_input(
+            "chunk_index requires hunk_index to be specified when non-zero",
+        ));
+    }
+
+    // P1-13：Staged / Unstaged / Commit 统一复用版本一致性校验，严禁在版本校验前分流
+    validate_diff_request_versions(handle, &snapshot, cur_state, cur_index, &request)?;
+
+    if request.basis == DiffBasis::Commit {
+        return read_commit_file_diff_with_env_internal(
+            handle,
+            &session_token,
+            &snapshot,
+            &fixed,
+            request,
+            raw_syntax_bytes,
+            rel_path,
+            env_state,
+            after_last_async_read_hook,
+        )
+        .await;
+    }
+
+    let raw_basis = match request.basis {
+        DiffBasis::Staged => RawDiffBasis::Staged,
+        DiffBasis::Unstaged => RawDiffBasis::Unstaged,
+        DiffBasis::Commit => unreachable!("Commit basis handled above"),
+    };
 
     // 校验目标路径不穿过符号链接父目录且不逃出工作区（同时校验实时仓库规范身份）
     let expected_wt = handle.worktree_root().to_path_buf();
@@ -6651,8 +6716,16 @@ async fn read_file_diff_with_env_internal(
                 ),
             ));
         }
-        // 所有来源与版本复核全部通过后，为本次消费方签发独立图片预览租约（P1-07 / P1-08）
-        attach_fresh_image_preview_leases(&cached, handle, &snapshot, &mut response);
+        verify_active_repo_session(handle, &session_token, "cached diff read")?;
+        // 所有来源、版本与活跃会话复核全部通过后，为本次消费方签发独立图片预览租约（P1-07 / P1-08）
+        attach_fresh_image_preview_leases(
+            &cached,
+            handle,
+            &session_token,
+            &snapshot,
+            &mut response,
+        );
+        verify_active_repo_session(handle, &session_token, "cached diff read")?;
         return Ok(response);
     }
 
@@ -7056,11 +7129,19 @@ async fn read_file_diff_with_env_internal(
             ),
         ));
     }
+    verify_active_repo_session(handle, &session_token, "diff read")?;
 
-    // 读前读后来源与版本均复核通过后，再绑定会话锚点、写入缓存并签发图片预览租约句柄（P1-07 / P1-08）
+    // 读前读后来源、版本与活跃会话均复核通过后，再绑定会话锚点、写入缓存并签发图片预览租约句柄（P1-07 / P1-08）
     bind_source_anchor(anchor_key, before_anchor);
     insert_cached_file_diff(cache_key, Arc::clone(&cached_arc));
-    attach_fresh_image_preview_leases(&cached_arc, handle, &snapshot, &mut response);
+    attach_fresh_image_preview_leases(
+        &cached_arc,
+        handle,
+        &session_token,
+        &snapshot,
+        &mut response,
+    );
+    verify_active_repo_session(handle, &session_token, "diff read")?;
 
     Ok(response)
 }
@@ -8783,6 +8864,12 @@ fn diff_git_header_targets_path(header_line: &str, target_path: &str) -> bool {
     if header_line.ends_with(&suffix) {
         return true;
     }
+    if let Some(b_quote_start) = header_line.rfind(" \"b/") {
+        let candidate = unquote_git_diff_path(&header_line[b_quote_start + 1..]);
+        if candidate.strip_prefix("b/") == Some(target_path) {
+            return true;
+        }
+    }
     if let Some(last_quote_start) = header_line.rfind(" \"") {
         let candidate = unquote_git_diff_path(&header_line[last_quote_start + 1..]);
         if candidate.strip_prefix("b/") == Some(target_path) {
@@ -8815,12 +8902,15 @@ fn parse_hunk_range(part: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// 解析 `--- ` / `+++ ` 路径（`/dev/null` 返回 `None`，其余剥离 `a/` / `b/` 前缀并反解 C 转义）
+/// 解析 `--- ` / `+++ ` 路径（剥离 Unified Diff 尾随原始 `\t` 分隔符与可选时间戳，`/dev/null` 返回 `None`，其余剥离 `a/` / `b/` 前缀并反解 C 转义）
 fn parse_minus_plus_path(raw: &str, expected_prefix: &str) -> Option<String> {
-    if raw == "/dev/null" {
+    // Git 对含真实制表符的路径必做 C 风格引号转义（`\t` 文本两字节），
+    // 因此行内裸原始 `\t`（0x09）必为 Unified Diff 路径/时间戳定界符（含纯空格文件名末尾的 `\t`）
+    let path_token = raw.split('\t').next().unwrap_or(raw);
+    if path_token == "/dev/null" {
         return None;
     }
-    let unquoted = unquote_git_diff_path(raw);
+    let unquoted = unquote_git_diff_path(path_token);
     if unquoted == "/dev/null" {
         return None;
     }
@@ -9076,6 +9166,19 @@ fn compute_diff_source_fingerprint(
     };
     hasher.update(basis_tag);
     hasher.update(b"\0");
+    if request.basis == DiffBasis::Commit {
+        for opt in [request.commit_oid.as_deref(), request.parent_oid.as_deref()] {
+            match opt {
+                Some(val) => {
+                    hasher.update(b"1");
+                    hasher.update(&(val.len() as u64).to_be_bytes());
+                    hasher.update(val.as_bytes());
+                }
+                None => hasher.update(b"0"),
+            }
+            hasher.update(b"\0");
+        }
+    }
     hasher.update(if request.ignore_whitespace {
         b"1\0"
     } else {
@@ -9945,6 +10048,7 @@ impl ImagePreviewPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ImagePreviewBlobKey {
     repo_id: String,
+    session_generation: u64,
     basis: DiffBasis,
     state_version: u64,
     index_version: u64,
@@ -9960,6 +10064,8 @@ struct ImagePreviewBlobSlot {
 struct ImagePreviewLease {
     blob_key: ImagePreviewBlobKey,
     repo_id: String,
+    session_generation: u64,
+    session_token: Arc<RepoSessionToken>,
     basis: DiffBasis,
     side: String,
     state_version: u64,
@@ -10086,12 +10192,22 @@ fn image_preview_store() -> &'static StdMutex<ImagePreviewStore> {
     IMAGE_PREVIEW_STORE.get_or_init(|| StdMutex::new(ImagePreviewStore::default()))
 }
 
-/// 为已通过全部来源与版本复核的单侧图片签发独立租约句柄（共享底层 `Arc<ImagePreviewBlob>` 并绑定实时仓库生命周期）
+/// 为已通过全部来源、版本与活跃会话复核的单侧图片签发独立租约句柄（共享底层 `Arc<ImagePreviewBlob>` 并严格绑定实时打开会话代次）
 fn issue_image_preview_lease(
+    handle: &RepoHandle,
+    session_token: Arc<RepoSessionToken>,
     side_label: &str,
     blob: Arc<ImagePreviewBlob>,
     live_snapshot_rx: watch::Receiver<RepoSnapshot>,
 ) -> Option<String> {
+    // P1-07：签发前必须验证会话仍处于活跃未关闭且未被新代次取代状态
+    if !session_token.is_active()
+        || !handle.is_session_token_current(&session_token)
+        || session_token.repo_id() != blob.repo_id
+    {
+        return None;
+    }
+
     let payload_len = blob.bytes.len();
     let exceeds_single = (payload_len as u64) > MAX_IMAGE_PREVIEW_BYTES;
     let exceeds_cache = payload_len > MAX_IMAGE_PREVIEW_CACHE_BYTES;
@@ -10099,8 +10215,10 @@ fn issue_image_preview_lease(
         return None;
     }
 
+    let session_generation = session_token.session_generation();
     let blob_key = ImagePreviewBlobKey {
         repo_id: blob.repo_id.clone(),
+        session_generation,
         basis: blob.basis,
         state_version: blob.state_version,
         index_version: blob.index_version,
@@ -10110,11 +10228,25 @@ fn issue_image_preview_lease(
     let store_lock = image_preview_store();
     let mut store = lock_std_mutex(store_lock);
 
-    // 清理同仓库旧状态/旧 Index 版本的租约，确保历史版本及时失效释放
+    // 持锁期间二次复核会话未关闭、未被新代次取代且实时版本仍匹配，杜绝与 close_repo 竞态
+    if !session_token.is_active() || !handle.is_session_token_current(&session_token) {
+        return None;
+    }
+    let live_ver_matches = {
+        let snap = live_snapshot_rx.borrow();
+        snap.state_version == blob.state_version && snap.index_version == blob.index_version
+    };
+    if !live_ver_matches {
+        return None;
+    }
+
+    // 清理同仓库已失效会话或同一会话旧状态/旧 Index 版本的租约，确保历史版本及时失效释放
     let target_state = blob.state_version;
     let target_index = blob.index_version;
     let _ = store.remove_repo_leases_matching(&blob.repo_id, |lease| {
-        lease.state_version < target_state || lease.index_version < target_index
+        !lease.session_token.is_active()
+            || (lease.session_generation == session_generation
+                && (lease.state_version < target_state || lease.index_version < target_index))
     });
 
     let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -10148,7 +10280,7 @@ fn issue_image_preview_lease(
     }
 
     let handle_seq = NEXT_IMAGE_PREVIEW_SEQ.fetch_add(1, Ordering::SeqCst);
-    let handle = format!(
+    let preview_handle = format!(
         "preview://{}/v{}-{}/{}/{}",
         sanitize_preview_handle_segment(&blob.repo_id),
         blob.state_version,
@@ -10158,10 +10290,12 @@ fn issue_image_preview_lease(
     );
 
     store.leases.insert(
-        handle.clone(),
+        preview_handle.clone(),
         ImagePreviewLease {
             blob_key,
             repo_id: blob.repo_id.clone(),
+            session_generation,
+            session_token,
             basis: blob.basis,
             side: side_label.to_string(),
             state_version: blob.state_version,
@@ -10171,16 +10305,20 @@ fn issue_image_preview_lease(
             access_seq,
         },
     );
-    Some(handle)
+    Some(preview_handle)
 }
 
-/// 在读前/读后来源与版本复核全部通过后，为图片 Diff 响应签发本次消费专属的独立预览租约句柄（P1-07 / P1-08）
+/// 在读前/读后来源、版本与活跃会话复核全部通过后，为图片 Diff 响应签发本次消费专属的独立预览租约句柄（P1-07 / P1-08）
 fn attach_fresh_image_preview_leases(
     cached: &CachedFileDiff,
     handle: &RepoHandle,
+    session_token: &Arc<RepoSessionToken>,
     snapshot: &RepoSnapshot,
     response: &mut DiffResponse,
 ) {
+    if !session_token.is_active() || !handle.is_session_token_current(session_token) {
+        return;
+    }
     let CachedFileDiffPayload::Image {
         old_side, new_side, ..
     } = &cached.payload
@@ -10198,8 +10336,17 @@ fn attach_fresh_image_preview_leases(
             let version_ok = live_ver.state_version == snapshot.state_version
                 && live_ver.index_version == snapshot.index_version;
             drop(live_ver);
-            if version_ok {
-                resp_old.preview_handle = issue_image_preview_lease("old", Arc::clone(blob), rx);
+            if version_ok
+                && session_token.is_active()
+                && handle.is_session_token_current(session_token)
+            {
+                resp_old.preview_handle = issue_image_preview_lease(
+                    handle,
+                    Arc::clone(session_token),
+                    "old",
+                    Arc::clone(blob),
+                    rx,
+                );
             }
         }
     }
@@ -10211,15 +10358,40 @@ fn attach_fresh_image_preview_leases(
             let version_ok = live_ver.state_version == snapshot.state_version
                 && live_ver.index_version == snapshot.index_version;
             drop(live_ver);
-            if version_ok {
-                resp_new.preview_handle = issue_image_preview_lease("new", Arc::clone(blob), rx);
+            if version_ok
+                && session_token.is_active()
+                && handle.is_session_token_current(session_token)
+            {
+                resp_new.preview_handle = issue_image_preview_lease(
+                    handle,
+                    Arc::clone(session_token),
+                    "new",
+                    Arc::clone(blob),
+                    rx,
+                );
             }
         }
     }
 }
 
-/// 按仓库实时会话、当前版本与预期版本校验并解析已签发的 `preview_handle`
-/// （畸形句柄返回 `InvalidInput`，已过期/仓库已升版或关闭/已释放/版本错配返回 `StaleState` 并撤销旧条目）
+/// 锁外核验指定图片预览租约绑定会话是否与全局共享管理器中同代次句柄保持一致（不嵌套持有预览锁）
+fn inspect_shared_session_for_lease(
+    bound_repo_id: &str,
+    bound_gen: u64,
+    bound_token: &RepoSessionToken,
+) -> (bool, Option<(u64, u64)>) {
+    match crate::repo_manager::RepoManager::shared().get_handle(bound_repo_id) {
+        Ok(shared_handle) if shared_handle.session_generation() == bound_gen => {
+            let still_current = shared_handle.is_session_active()
+                && shared_handle.is_session_token_current(bound_token);
+            (still_current, Some(shared_handle.current_versions()))
+        }
+        _ => (bound_token.is_active(), None),
+    }
+}
+
+/// 按仓库实时打开会话代次、关闭标记、当前版本与预期版本校验并解析已签发的 `preview_handle`
+/// （畸形句柄返回 `InvalidInput`，已过期/仓库已关闭或会话代次失配/仓库已升版/已释放/版本错配返回 `StaleState` 并撤销旧条目）
 pub fn resolve_image_preview_handle(
     preview_handle: &str,
     expected_repo_id: &str,
@@ -10250,15 +10422,28 @@ pub fn resolve_image_preview_handle(
         ));
     };
 
-    // 先检查全局共享 RepoManager 中若存在该仓实时句柄，提前读取当前权威版本
-    let shared_live_versions = crate::repo_manager::RepoManager::shared()
-        .get_handle(expected_repo_id)
-        .ok()
-        .map(|h| h.current_versions());
+    // 先以短锁取出租约绑定的会话令牌，释放锁后再检查共享管理器，严防任何锁嵌套
+    let bound_meta = {
+        let store = lock_std_mutex(store_lock);
+        store.leases.get(preview_handle).map(|lease| {
+            (
+                lease.repo_id.clone(),
+                lease.session_generation,
+                Arc::clone(&lease.session_token),
+            )
+        })
+    };
+    let (shared_session_ok, shared_live_versions) = match bound_meta.as_ref() {
+        Some((bound_id, bound_gen, bound_token)) => {
+            inspect_shared_session_for_lease(bound_id, *bound_gen, bound_token)
+        }
+        None => (false, None),
+    };
 
     let mut store = lock_std_mutex(store_lock);
     let Some((
         lease_repo_id,
+        lease_session_gen,
         lease_state,
         lease_index,
         blob_key,
@@ -10270,9 +10455,15 @@ pub fn resolve_image_preview_handle(
         let ls = snap.state_version;
         let li = snap.index_version;
         drop(snap);
-        let alive = lease.live_snapshot_rx.has_changed().is_ok();
+        let token_active = lease.session_token.is_active();
+        let watch_alive = lease.live_snapshot_rx.has_changed().is_ok();
+        let same_gen = bound_meta.as_ref().is_some_and(|(id, session_gen, _)| {
+            id == &lease.repo_id && *session_gen == lease.session_generation
+        });
+        let alive = token_active && watch_alive && (!same_gen || shared_session_ok);
         (
             lease.repo_id.clone(),
+            lease.session_generation,
             lease.state_version,
             lease.index_version,
             lease.blob_key.clone(),
@@ -10290,11 +10481,15 @@ pub fn resolve_image_preview_handle(
         ));
     };
 
-    // P1-07：核对真实仓库会话存活状态与当前权威版本（不仅信任调用方传入的 expected 版本）
+    // P1-07：严格核对打开会话代次与关闭标记，绝不在关闭或会话失配时退回旧 watch 版本
     if !session_alive {
-        let _ = store.remove_repo_leases_matching(&lease_repo_id, |_| true);
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
+            !l.session_token.is_active() || l.session_generation == lease_session_gen
+        });
         return Err(AppError::stale_state(
-            format!("Repository session '{lease_repo_id}' has been closed; preview handle revoked"),
+            format!(
+                "Repository session '{lease_repo_id}' (generation={lease_session_gen}) has been closed or superseded; preview handle revoked"
+            ),
             None,
             Some(live_state),
             Some(live_index),
@@ -10302,13 +10497,22 @@ pub fn resolve_image_preview_handle(
     }
 
     let (authoritative_state, authoritative_index) = match shared_live_versions {
-        Some((ss, si)) => (live_state.max(ss), live_index.max(si)),
-        None => (live_state, live_index),
+        Some((ss, si))
+            if bound_meta.as_ref().is_some_and(|(id, session_gen, _)| {
+                id == &lease_repo_id && *session_gen == lease_session_gen
+            }) =>
+        {
+            (live_state.max(ss), live_index.max(si))
+        }
+        _ => (live_state, live_index),
     };
 
     if authoritative_state != lease_state || authoritative_index != lease_index {
         let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
-            l.state_version != authoritative_state || l.index_version != authoritative_index
+            !l.session_token.is_active()
+                || (l.session_generation == lease_session_gen
+                    && (l.state_version != authoritative_state
+                        || l.index_version != authoritative_index))
         });
         return Err(AppError::stale_state(
             format!(
@@ -10346,9 +10550,9 @@ pub fn resolve_image_preview_handle(
     Ok(ImagePreviewPayload::from_blob(&lease.blob))
 }
 
-/// 按仓库实时会话、当前版本、Diff 基准、侧别与指纹严格校验并解析已签发的 `preview_handle`（供 `turret-preview` 协议与验收测试共用）：
+/// 按仓库实时打开会话代次、关闭标记、当前版本、Diff 基准、侧别与指纹严格校验并解析已签发的 `preview_handle`（供 `turret-preview` 协议与验收测试共用）：
 /// - 畸形参数返回 `InvalidInput`（`details.reason = "invalid_preview_params"`）；
-/// - 句柄缺失、已释放、仓库已关闭或仓库已升版返回 `StaleState`（`details.reason = "preview_not_found_or_expired"`）；
+/// - 句柄缺失、已释放、仓库已关闭/会话代次失效或仓库已升版返回 `StaleState`（`details.reason = "preview_not_found_or_expired"`）；
 /// - 请求版本与句柄版本不匹配返回 `StaleState`（`details.reason = "preview_version_mismatch"`）；
 /// - 跨仓、跨基准、跨侧或指纹错配返回 `InvalidInput`（`details.reason = "preview_forbidden_mismatch"`）；
 /// - 单图字节超过上限返回 `InvalidInput`（`details.reason = "preview_size_exceeded"`）。
@@ -10398,24 +10602,28 @@ pub fn resolve_image_preview_handle_strict(
         .with_sanitized_details(serde_json::json!({ "reason": "preview_not_found_or_expired" })));
     };
 
-    // 先以短锁查询句柄归属的 repo_id，随即释放锁并在锁外读取 RepoManager 权威版本，严防任何锁嵌套
-    let bound_repo_id_opt = {
+    // 先以短锁查询句柄归属的 (repo_id, session_generation, session_token)，随即释放锁并在锁外核验共享管理器，严防任何锁嵌套
+    let bound_meta = {
         let store = lock_std_mutex(store_lock);
-        store
-            .leases
-            .get(preview_handle)
-            .map(|lease| lease.repo_id.clone())
+        store.leases.get(preview_handle).map(|lease| {
+            (
+                lease.repo_id.clone(),
+                lease.session_generation,
+                Arc::clone(&lease.session_token),
+            )
+        })
     };
-    let shared_live_versions = bound_repo_id_opt.as_deref().and_then(|bound_id| {
-        crate::repo_manager::RepoManager::shared()
-            .get_handle(bound_id)
-            .ok()
-            .map(|h| h.current_versions())
-    });
+    let (shared_session_ok, shared_live_versions) = match bound_meta.as_ref() {
+        Some((bound_id, bound_gen, bound_token)) => {
+            inspect_shared_session_for_lease(bound_id, *bound_gen, bound_token)
+        }
+        None => (false, None),
+    };
 
     let mut store = lock_std_mutex(store_lock);
     let Some((
         lease_repo_id,
+        lease_session_gen,
         lease_basis,
         lease_side,
         lease_fingerprint,
@@ -10431,9 +10639,15 @@ pub fn resolve_image_preview_handle_strict(
         let ls = snap.state_version;
         let li = snap.index_version;
         drop(snap);
-        let alive = lease.live_snapshot_rx.has_changed().is_ok();
+        let token_active = lease.session_token.is_active();
+        let watch_alive = lease.live_snapshot_rx.has_changed().is_ok();
+        let same_gen = bound_meta.as_ref().is_some_and(|(id, session_gen, _)| {
+            id == &lease.repo_id && *session_gen == lease.session_generation
+        });
+        let alive = token_active && watch_alive && (!same_gen || shared_session_ok);
         (
             lease.repo_id.clone(),
+            lease.session_generation,
             lease.basis,
             lease.side.clone(),
             lease.blob.fingerprint.clone(),
@@ -10457,9 +10671,13 @@ pub fn resolve_image_preview_handle_strict(
     };
 
     if !session_alive {
-        let _ = store.remove_repo_leases_matching(&lease_repo_id, |_| true);
+        let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
+            !l.session_token.is_active() || l.session_generation == lease_session_gen
+        });
         return Err(AppError::stale_state(
-            format!("仓库会话 '{lease_repo_id}' 已关闭，图片预览句柄已吊销"),
+            format!(
+                "仓库会话 '{lease_repo_id}'（generation={lease_session_gen}）已关闭或被取代，图片预览句柄已吊销"
+            ),
             None,
             Some(live_state),
             Some(live_index),
@@ -10468,7 +10686,11 @@ pub fn resolve_image_preview_handle_strict(
     }
 
     let (authoritative_state, authoritative_index) = match shared_live_versions {
-        Some((ss, si)) if bound_repo_id_opt.as_deref() == Some(lease_repo_id.as_str()) => {
+        Some((ss, si))
+            if bound_meta.as_ref().is_some_and(|(id, session_gen, _)| {
+                id == &lease_repo_id && *session_gen == lease_session_gen
+            }) =>
+        {
             (live_state.max(ss), live_index.max(si))
         }
         _ => (live_state, live_index),
@@ -10476,7 +10698,10 @@ pub fn resolve_image_preview_handle_strict(
 
     if authoritative_state != lease_state || authoritative_index != lease_index {
         let _ = store.remove_repo_leases_matching(&lease_repo_id, |l| {
-            l.state_version != authoritative_state || l.index_version != authoritative_index
+            !l.session_token.is_active()
+                || (l.session_generation == lease_session_gen
+                    && (l.state_version != authoritative_state
+                        || l.index_version != authoritative_index))
         });
         return Err(AppError::stale_state(
             format!(
@@ -10544,8 +10769,9 @@ pub fn release_image_preview_handle(preview_handle: &str) -> bool {
     store.remove_lease(preview_handle)
 }
 
-/// 释放指定仓库下所有已缓存的图片预览租约句柄（用于切仓/关仓清理），返回释放条目数
+/// 释放指定仓库下所有已缓存的图片预览租约句柄（用于切仓/关仓清理），同时清理该仓库关联的历史游标提交图锚点，返回释放预览条目数
 pub fn release_image_previews_for_repo(repo_id: &str) -> usize {
+    evict_history_cursor_anchors_for_repo(repo_id);
     let Some(store_lock) = IMAGE_PREVIEW_STORE.get() else {
         return 0;
     };
@@ -13605,6 +13831,3129 @@ async fn read_tracked_image_sides(
     }
 }
 
+// ============================================================================
+// 11A.2：只读引用树、稳定游标提交历史、提交详情、Commit Diff 与 Amend 基线
+// ============================================================================
+
+/// 强制 `LC_ALL=C` / `LANG=C` 运行绑定仓库规范身份的只读 Git 子进程（保证 `%(upstream:track)` 等格式输出不受宿主语言影响）
+async fn run_readonly_git_c_locale(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let mut cmd = build_readonly_git_command(
+        runner,
+        &binding.worktree_root,
+        Some(binding),
+        extra_global_args,
+        subcommand_args,
+    );
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    runner.run_command(cmd, cancel, Some(timeout)).await
+}
+
+/// 校验请求 `repo_id` 非空、无控制字符且与目标 `RepoHandle` 完全一致
+fn validate_handle_repo_id(handle: &RepoHandle, repo_id: &str) -> Result<(), AppError> {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() || repo_id.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(
+            "repoId must be non-empty and contain no control characters",
+        ));
+    }
+    if repo_id != handle.repo_id() {
+        return Err(AppError::invalid_input(format!(
+            "Repository id mismatch: requested '{repo_id}', handle has '{}'",
+            handle.repo_id()
+        )));
+    }
+    Ok(())
+}
+
+/// 校验必填非空且不含控制字符的文本字段
+fn validate_non_empty_token(field_name: &str, raw: &str) -> Result<(), AppError> {
+    if raw.trim().is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 Git 引用或提交对象参数（非空、无空白或控制字符且不得以 `'-'` 开头，防止选项注入）
+fn validate_git_rev_arg(field_name: &str, raw: &str) -> Result<(), AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain whitespace or control characters"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// 异步复核实时仓库规范身份与 `RepoHandle` 一致并返回实时 `RepoGitPaths` 与 `GitRepoBinding`
+async fn verify_live_handle_paths_and_binding(
+    handle: &RepoHandle,
+) -> Result<(state::RepoGitPaths, GitRepoBinding), AppError> {
+    let expected_wt = handle.worktree_root().to_path_buf();
+    let expected_git = handle.git_dir().to_path_buf();
+    let expected_common = handle.common_dir().to_path_buf();
+    let expected_linked = handle.is_linked_worktree();
+    let repo_id_owned = handle.repo_id().to_string();
+    let versions = handle.current_versions();
+
+    tokio::task::spawn_blocking(move || {
+        let (paths, canon_wt, canon_git, canon_common) = verify_live_repo_paths_match_handle_sync(
+            &expected_wt,
+            &expected_git,
+            &expected_common,
+            expected_linked,
+            &repo_id_owned,
+            versions,
+        )?;
+        let binding = GitRepoBinding {
+            worktree_root: canon_wt,
+            git_dir: canon_git,
+            common_dir: canon_common,
+            is_linked_worktree: paths.is_linked_worktree,
+        };
+        Ok::<_, AppError>((paths, binding))
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining live repository identity verification: {err}"
+        ))
+    })?
+}
+
+/// 纯只读将任意引用名、标签或短/完整 OID 解析为规范小写提交 OID（非提交对象或无效引用返回 `InvalidInput`）
+async fn resolve_commit_oid_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    rev: &str,
+    label: &str,
+) -> Result<String, AppError> {
+    let commit_spec = format!("{rev}^{{commit}}");
+    let args = [
+        OsString::from("rev-parse"),
+        OsString::from("--verify"),
+        OsString::from("-q"),
+        OsString::from(commit_spec),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            format!("Resolving {label} cancelled"),
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(AppError::invalid_input(format!(
+            "Unable to resolve {label} '{rev}' to a valid commit"
+        )));
+    }
+    let raw_oid = trim_ascii_bytes(&output.stdout);
+    if !is_valid_oid_bytes(raw_oid) {
+        return Err(AppError::git_error(
+            format!("git rev-parse returned malformed commit OID for {label} '{rev}'"),
+            output.status_code,
+            Some(output.sanitized_stderr()),
+            None,
+            None,
+            None,
+        ));
+    }
+    Ok(std::str::from_utf8(raw_oid)
+        .expect("ASCII hex OID is valid UTF-8")
+        .to_ascii_lowercase())
+}
+
+/// 纯只读读取指定提交的全部父提交 OID 列表（保持提交对象内原始 parent 顺序）
+async fn read_commit_parent_oids_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    commit_oid: &str,
+) -> Result<Vec<String>, AppError> {
+    let args = [
+        OsString::from("log"),
+        OsString::from("--no-show-signature"),
+        OsString::from("-n"),
+        OsString::from("1"),
+        OsString::from("--format=%P"),
+        OsString::from(commit_oid),
+        OsString::from("--"),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit parent lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git log parent lookup failed for commit '{commit_oid}'"),
+            None,
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let parents: Vec<String> = text
+        .split_ascii_whitespace()
+        .filter(|tok| is_valid_oid_bytes(tok.as_bytes()))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    Ok(parents)
+}
+
+/// 为指定提交选择对比基准父节点，返回 `(selected_parent_oid, diff_base_oid)`：
+/// - 根提交：`requested_parent_oid` 必须为 `None`，返回 `(None, EMPTY_TREE_OID)`；
+/// - 普通/合并提交：`requested_parent_oid` 为 `None` 时默认选第 0 个 parent；指定时校验其确实属于 `parent_oids`。
+async fn select_commit_parent_base(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    paths: &state::RepoGitPaths,
+    commit_oid: &str,
+    parent_oids: &[String],
+    requested_parent_oid: Option<&str>,
+) -> Result<(Option<String>, String), AppError> {
+    if parent_oids.is_empty() {
+        if let Some(req_parent) = requested_parent_oid {
+            return Err(AppError::invalid_input(format!(
+                "Root commit '{commit_oid}' has no parents; parentOid '{req_parent}' is invalid"
+            )));
+        }
+        let empty_tree = select_empty_tree_oid(&paths.git_dir, &paths.common_dir);
+        return Ok((None, empty_tree.to_string()));
+    }
+
+    let Some(raw_req) = requested_parent_oid else {
+        let first = parent_oids[0].clone();
+        return Ok((Some(first.clone()), first));
+    };
+
+    let req_lower = raw_req.trim().to_ascii_lowercase();
+    if let Some(exact) = parent_oids.iter().find(|p| **p == req_lower) {
+        return Ok((Some(exact.clone()), exact.clone()));
+    }
+
+    if req_lower.len() >= 4 && req_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let prefix_matches: Vec<&String> = parent_oids
+            .iter()
+            .filter(|p| p.starts_with(&req_lower))
+            .collect();
+        if prefix_matches.len() == 1 {
+            let matched = prefix_matches[0].clone();
+            return Ok((Some(matched.clone()), matched));
+        }
+    }
+
+    if let Ok(resolved_parent) =
+        resolve_commit_oid_readonly(runner, binding, raw_req, "parentOid").await
+    {
+        if let Some(matched) = parent_oids.iter().find(|p| **p == resolved_parent) {
+            return Ok((Some(matched.clone()), matched.clone()));
+        }
+    }
+
+    Err(AppError::invalid_input(format!(
+        "Requested parentOid '{raw_req}' is not a parent of commit '{commit_oid}'"
+    )))
+}
+
+/// 纯只读采集仓库内真实存在的远端符号引用全名集合（如 `refs/remotes/origin/HEAD`），
+/// 用于在历史/详情引用徽标中仅过滤真实远端符号引用，保留合法本地分支 `refs/heads/staging/HEAD` 与标签 `refs/tags/releases/HEAD`（P2-06）
+async fn read_remote_symref_names_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+) -> Result<BTreeSet<String>, AppError> {
+    let args = [
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(refname)%00%(symref)"),
+        OsString::from("refs/remotes"),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Remote symref lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!(
+                "git for-each-ref refs/remotes failed in {}",
+                binding.worktree_root.display()
+            ),
+            None,
+        ));
+    }
+
+    let mut symrefs = BTreeSet::new();
+    for raw_line in output.stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(2, |&b| b == 0);
+        let (Some(ref_bytes), Some(sym_bytes)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !trim_ascii_bytes(sym_bytes).is_empty() {
+            let full_name = String::from_utf8_lossy(ref_bytes).into_owned();
+            if !full_name.is_empty() {
+                symrefs.insert(full_name);
+            }
+        }
+    }
+    Ok(symrefs)
+}
+
+/// 解析 `git log --decorate=full` 的 `%D` 引用徽标串（P2-06）：
+/// - 仅过滤真实远端符号引用（如 `refs/remotes/<remote>/HEAD` 或 `refs/remotes/<remote>/HEAD -> ...`）；
+/// - 完整保留合法本地分支（如 `refs/heads/staging/HEAD` -> `staging/HEAD`）、合法标签（如 `refs/tags/releases/HEAD` -> `tag: releases/HEAD`）、
+///   `HEAD` / `HEAD -> <branch>` 与普通远端追踪分支短名。
+fn parse_decorate_badges(raw: &str, remote_symrefs: &BTreeSet<String>) -> Vec<String> {
+    let mut badges = Vec::new();
+    for token in raw.split(", ").map(str::trim).filter(|s| !s.is_empty()) {
+        if token == "HEAD" {
+            badges.push("HEAD".to_string());
+            continue;
+        }
+        if let Some(target) = token.strip_prefix("HEAD -> ") {
+            let short = target.strip_prefix("refs/heads/").unwrap_or(target);
+            badges.push(format!("HEAD -> {short}"));
+            continue;
+        }
+        if let Some(tag_ref) = token.strip_prefix("tag: ") {
+            let short = tag_ref.strip_prefix("refs/tags/").unwrap_or(tag_ref);
+            badges.push(format!("tag: {short}"));
+            continue;
+        }
+        if let Some((lhs, _rhs)) = token.split_once(" -> ") {
+            // 任何远端命名空间下的 `->` 符号引用指向（如 `refs/remotes/origin/HEAD -> refs/remotes/origin/main`）一律过滤
+            if lhs.starts_with("refs/remotes/") || remote_symrefs.contains(lhs) {
+                continue;
+            }
+            badges.push(token.to_string());
+            continue;
+        }
+        if let Some(branch_short) = token.strip_prefix("refs/heads/") {
+            badges.push(branch_short.to_string());
+            continue;
+        }
+        if let Some(remote_short) = token.strip_prefix("refs/remotes/") {
+            if remote_symrefs.contains(token) {
+                continue;
+            }
+            badges.push(remote_short.to_string());
+            continue;
+        }
+        if let Some(tag_short) = token.strip_prefix("refs/tags/") {
+            badges.push(format!("tag: {tag_short}"));
+            continue;
+        }
+        if remote_symrefs.contains(token) {
+            continue;
+        }
+        badges.push(token.to_string());
+    }
+    badges
+}
+
+/// 将 Git 完整原始提交说明 `%B` 按实际首行（兼容 `\r\n` 与 `\n`）无损拆分为 `(subject, body)`（P1-16）：
+/// - 绝不使用 `%s` / `%b`（`%s` 会折叠多行首段，`%b` 会丢弃首段第二行）；
+/// - 标准 `标题\n\n正文` 仅剥离标题后的单个空行分隔符，多行首段 `标题\n第二行\n\n正文` 完整保留 `第二行\n\n正文` 于 `body`。
+fn split_commit_message_raw(raw: &str) -> (String, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed_end = normalized.trim_end_matches(['\r', '\n']);
+    match trimmed_end.split_once('\n') {
+        Some((first_line, rest)) => {
+            let subject = first_line.trim_end_matches('\r').to_string();
+            let body = rest.strip_prefix('\n').unwrap_or(rest).to_string();
+            (subject, body)
+        }
+        None => (trimmed_end.to_string(), String::new()),
+    }
+}
+
+/// 解析 `--format=tformat:<F1>%x00<F2>%x00...%x00<Fk>%x00`（无 `-z`）的无歧义 NUL 分隔日志流（P1-16）：
+/// - 每条记录严格包含 `fields_per_record` 个以 `\0` 终止的字段；
+/// - `tformat:` 附加的换行仅落在下条记录字段 0（纯十六进制 `%H`）前导及流末尾，绝不污染 `%B` 或其他字段；
+/// - 提交说明含 `0x1f`、多行首段或为空串均无损保真。
+fn parse_nul_delimited_log_records<'a>(
+    stdout: &'a [u8],
+    fields_per_record: usize,
+    label: &str,
+) -> Result<Vec<Vec<&'a [u8]>>, AppError> {
+    if trim_ascii_bytes(stdout).is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts: Vec<&'a [u8]> = stdout.split(|&b| b == 0).collect();
+    let Some(tail) = parts.pop() else {
+        return Ok(Vec::new());
+    };
+    if !trim_ascii_bytes(tail).is_empty() || !parts.len().is_multiple_of(fields_per_record) {
+        return Err(AppError::git_error(
+            format!("Malformed NUL-delimited {label} record stream"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    let mut records = Vec::with_capacity(parts.len() / fields_per_record);
+    for chunk in parts.chunks_exact(fields_per_record) {
+        records.push(chunk.to_vec());
+    }
+    Ok(records)
+}
+
+/// 纯只读检测 `ancestor_oid` 是否为 `descendant_oid` 的祖先提交（`git merge-base --is-ancestor`）
+async fn is_commit_ancestor_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    ancestor_oid: &str,
+    descendant_oid: &str,
+    cancel_label: &str,
+) -> Result<bool, AppError> {
+    let args = [
+        OsString::from("merge-base"),
+        OsString::from("--is-ancestor"),
+        OsString::from(ancestor_oid),
+        OsString::from(descendant_oid),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(None, cancel_label, None, None));
+    }
+    if output.success {
+        Ok(true)
+    } else if output.status_code == Some(1) {
+        Ok(false)
+    } else {
+        Err(output.to_git_error(
+            &format!(
+                "git merge-base --is-ancestor failed for '{ancestor_oid}' and '{descendant_oid}'"
+            ),
+            None,
+        ))
+    }
+}
+
+/// 读取 `FETCH_HEAD` 最后修改时间戳（毫秒，兼容 linked worktree 与主 `.git` 目录）
+fn read_fetch_head_timestamp_ms(git_dir: &Path, common_dir: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let candidates: Vec<PathBuf> = if common_dir != git_dir {
+        vec![git_dir.join("FETCH_HEAD"), common_dir.join("FETCH_HEAD")]
+    } else {
+        vec![git_dir.join("FETCH_HEAD")]
+    };
+
+    for path in candidates {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(ms) = meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| {
+                u64::try_from(dur.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(MAX_JS_SAFE_INT)
+            })
+        else {
+            continue;
+        };
+        best = Some(best.map_or(ms, |cur| cur.max(ms)));
+    }
+    best
+}
+
+/// 纯只读读取当前仓库已配置的全部远端名（按名称长度降序排列以支持含 `/` 远端名的最长前缀匹配）
+async fn read_configured_remotes_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+) -> Result<Vec<String>, AppError> {
+    let args = [OsString::from("remote")];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Remote list lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git remote failed in {}", binding.worktree_root.display()),
+            None,
+        ));
+    }
+    let mut remotes: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    remotes.dedup();
+    Ok(remotes)
+}
+
+/// 从 `refs/remotes/` 去除前缀后的短名（如 `origin/feature/diverged`）提取所属远端名
+fn resolve_remote_name_for_tracking_ref(
+    short_name: &str,
+    configured_remotes: &[String],
+) -> Option<String> {
+    for remote in configured_remotes {
+        if short_name
+            .strip_prefix(remote.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(remote.clone());
+        }
+    }
+    short_name
+        .split_once('/')
+        .map(|(prefix, _)| prefix.to_string())
+}
+
+/// `git for-each-ref %(upstream:track)` 在 C locale 下的解析结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamTrackParse {
+    Empty,
+    Gone,
+    Counts { ahead: u32, behind: u32 },
+    Unrecognized,
+}
+
+/// 解析 C locale 下的 `%(upstream:track)` 文本（如 `[ahead 2, behind 1]`、`[ahead 1]`、`[behind 3]`、`[gone]`）
+fn parse_upstream_track_c_locale(raw: &str) -> UpstreamTrackParse {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return UpstreamTrackParse::Empty;
+    }
+    let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+    else {
+        return UpstreamTrackParse::Unrecognized;
+    };
+    if inner.eq_ignore_ascii_case("gone") {
+        return UpstreamTrackParse::Gone;
+    }
+
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut matched_any = false;
+
+    for part in inner.split(',') {
+        let seg = part.trim();
+        if let Some(num_str) = seg.strip_prefix("ahead ") {
+            let Ok(val) = num_str.trim().parse::<u32>() else {
+                return UpstreamTrackParse::Unrecognized;
+            };
+            ahead = val;
+            matched_any = true;
+        } else if let Some(num_str) = seg.strip_prefix("behind ") {
+            let Ok(val) = num_str.trim().parse::<u32>() else {
+                return UpstreamTrackParse::Unrecognized;
+            };
+            behind = val;
+            matched_any = true;
+        } else {
+            return UpstreamTrackParse::Unrecognized;
+        }
+    }
+
+    if matched_any {
+        UpstreamTrackParse::Counts { ahead, behind }
+    } else {
+        UpstreamTrackParse::Unrecognized
+    }
+}
+
+/// 回退使用 `git rev-list --left-right --count <local>...<upstream>` 精确计算领先/落后计数
+async fn compute_rev_list_ahead_behind(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    local_oid: &str,
+    upstream_ref: &str,
+) -> Result<Option<RefAheadBehind>, AppError> {
+    let range = format!("{local_oid}...{upstream_ref}");
+    let args = [
+        OsString::from("rev-list"),
+        OsString::from("--left-right"),
+        OsString::from("--count"),
+        OsString::from(range),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Ahead/behind rev-list check cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut nums = text.split_ascii_whitespace();
+    let (Some(ahead_str), Some(behind_str), None) = (nums.next(), nums.next(), nums.next()) else {
+        return Ok(None);
+    };
+    let (Ok(ahead), Ok(behind)) = (ahead_str.parse::<u32>(), behind_str.parse::<u32>()) else {
+        return Ok(None);
+    };
+    Ok(Some(RefAheadBehind {
+        ahead,
+        behind,
+        diverged: ahead > 0 && behind > 0,
+    }))
+}
+
+/// 单条 `git for-each-ref` 原始解析记录
+struct RawForEachRefRecord {
+    full_name: String,
+    object_oid: String,
+    peeled_oid: String,
+    symref: String,
+    upstream: String,
+    upstream_track: String,
+}
+
+/// 解析 `git for-each-ref` 的 `%00` 分隔字段记录列表
+fn parse_for_each_ref_records(stdout: &[u8]) -> Result<Vec<RawForEachRefRecord>, AppError> {
+    let mut records = Vec::new();
+    for raw_line in stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|&b| b == 0);
+        let (
+            Some(f_refname),
+            Some(f_oid),
+            Some(f_peeled),
+            Some(f_symref),
+            Some(_f_head),
+            Some(f_upstream),
+            Some(f_track),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            return Err(AppError::git_error(
+                "Malformed git for-each-ref record",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+        };
+
+        let full_name = String::from_utf8_lossy(f_refname).into_owned();
+        let object_oid = String::from_utf8_lossy(trim_ascii_bytes(f_oid)).to_ascii_lowercase();
+        let peeled_oid = String::from_utf8_lossy(trim_ascii_bytes(f_peeled)).to_ascii_lowercase();
+        let symref = String::from_utf8_lossy(f_symref).into_owned();
+        let upstream = String::from_utf8_lossy(f_upstream).into_owned();
+        let upstream_track = String::from_utf8_lossy(f_track).into_owned();
+
+        records.push(RawForEachRefRecord {
+            full_name,
+            object_oid,
+            peeled_oid,
+            symref,
+            upstream,
+            upstream_track,
+        });
+    }
+    Ok(records)
+}
+
+/// 列出指定仓库的完整引用树快照（本地分支及相对上游 ahead/behind/diverged、远端分支、标签、HEAD、`FETCH_HEAD` 时间与工作区脏态）
+pub async fn list_refs(
+    handle: &RepoHandle,
+    request: ListRefsRequest,
+) -> Result<RefTreeSnapshot, AppError> {
+    list_refs_with_env(handle, request, EnvFixState::shared()).await
+}
+
+/// 测试钩子类型：允许在 11A.2 读操作读取完成与后置一致性复核之间按重试轮次注入确定性外部漂移
+type MidReadAttemptHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// 使用指定 `EnvFixState` 纯只读列出指定仓库的完整引用树快照（P1-12：读取前后复核版本与实时 HEAD/脏态一致，杜绝旧版本配新 HEAD）
+pub async fn list_refs_with_env(
+    handle: &RepoHandle,
+    request: ListRefsRequest,
+    env_state: &EnvFixState,
+) -> Result<RefTreeSnapshot, AppError> {
+    list_refs_with_env_internal(handle, request, env_state, None).await
+}
+
+async fn list_refs_with_env_internal(
+    handle: &RepoHandle,
+    request: ListRefsRequest,
+    env_state: &EnvFixState,
+    mid_read_hook: Option<MidReadAttemptHook>,
+) -> Result<RefTreeSnapshot, AppError> {
+    validate_handle_repo_id(handle, &request.repo_id)?;
+    let session_token = handle.session_token();
+    verify_active_repo_session(handle, &session_token, "list_refs")?;
+
+    let runner = ProcessRunner::new(env_state.clone());
+
+    for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
+        verify_active_repo_session(handle, &session_token, "list_refs")?;
+
+        // 0. 读取前同步权威快照，避免将旧 state_version 与外部已推进的新 HEAD/脏态混装
+        let snapshot = handle.refresh_snapshot(None).await?;
+        let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+
+        // 1. 探测实时 HEAD 与句柄版本号并核对与当前权威快照一致（兼容 Normal / Unborn / Detached）
+        let before_head = probe_head_state_readonly(&runner, &live_paths, &binding, None).await?;
+        let before_versions = handle.current_versions();
+        if before_versions != (snapshot.state_version, snapshot.index_version)
+            || before_head.0 != snapshot.head_kind
+            || before_head.1 != snapshot.head_branch
+            || before_head.2 != snapshot.head_oid
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository HEAD or version drifted before listing refs for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        let (head_kind, head_branch, head_oid) = before_head.clone();
+        let head_ref = head_branch.as_deref().map(|b| format!("refs/heads/{b}"));
+
+        // 2. 纯只读检测实时工作区/暂存区脏态（含 Filter 故障精准降级兜底，严禁修改 Index）
+        let status_args = [
+            OsString::from("status"),
+            OsString::from("--porcelain=v1"),
+            OsString::from("-z"),
+            OsString::from("-uall"),
+        ];
+        let status_recovered = run_readonly_git_with_filter_recovery(
+            &runner,
+            &live_paths,
+            &binding,
+            &status_args,
+            &[],
+            None,
+            RawDiffBasis::Unstaged,
+            None,
+            READONLY_GIT_TIMEOUT,
+            "git status",
+        )
+        .await?;
+        let dirty = !parse_porcelain_v1_z_entries(&status_recovered.output.stdout)?
+            .files
+            .is_empty();
+        if dirty != !snapshot.files.is_empty() {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Worktree dirty state drifted while listing refs for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        // 3. 读取 `FETCH_HEAD` 修改时间作为 `last_fetch_timestamp_ms`
+        let git_dir_for_fetch = binding.git_dir.clone();
+        let common_dir_for_fetch = binding.common_dir.clone();
+        let last_fetch_timestamp_ms = tokio::task::spawn_blocking(move || {
+            read_fetch_head_timestamp_ms(&git_dir_for_fetch, &common_dir_for_fetch)
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!("Failed joining FETCH_HEAD mtime read: {err}"))
+        })?;
+
+        // 4. 读取已配置远端名并执行 `git for-each-ref`（C locale）枚举全部本地分支、远端分支与标签
+        let configured_remotes = read_configured_remotes_readonly(&runner, &binding).await?;
+        let ref_args = [
+            OsString::from("for-each-ref"),
+            OsString::from("--sort=refname"),
+            OsString::from(
+                "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00%(upstream)%00%(upstream:track)",
+            ),
+            OsString::from("refs/heads"),
+            OsString::from("refs/remotes"),
+            OsString::from("refs/tags"),
+        ];
+        let ref_output = run_readonly_git_c_locale(
+            &runner,
+            &binding,
+            &[],
+            &ref_args,
+            None,
+            READONLY_GIT_TIMEOUT,
+        )
+        .await?;
+        if ref_output.cancelled {
+            return Err(AppError::cancelled(
+                None,
+                "Ref listing cancelled",
+                None,
+                None,
+            ));
+        }
+        if !ref_output.success {
+            return Err(ref_output.to_git_error(
+                &format!(
+                    "git for-each-ref failed in {}",
+                    binding.worktree_root.display()
+                ),
+                None,
+            ));
+        }
+
+        let raw_records = parse_for_each_ref_records(&ref_output.stdout)?;
+        let existing_refs: BTreeSet<String> = raw_records
+            .iter()
+            .filter(|rec| rec.symref.is_empty())
+            .map(|rec| rec.full_name.clone())
+            .collect();
+
+        let mut local_branches = Vec::new();
+        let mut remote_branches = Vec::new();
+        let mut tags = Vec::new();
+        let mut head_branch_ref_matched = head_kind != HeadKind::Normal;
+
+        for rec in raw_records {
+            // 对附注标签使用解引用后的目标提交 OID（`%(*objectname)`），确保与提交历史 OID 一致
+            let target_oid =
+                if !rec.peeled_oid.is_empty() && is_valid_oid_bytes(rec.peeled_oid.as_bytes()) {
+                    rec.peeled_oid.clone()
+                } else {
+                    rec.object_oid.clone()
+                };
+
+            if let Some(short) = rec.full_name.strip_prefix("refs/heads/") {
+                let short_name = short.to_string();
+                let is_head = head_kind == HeadKind::Normal
+                    && head_ref.as_deref() == Some(rec.full_name.as_str());
+                if is_head {
+                    head_branch_ref_matched = head_oid.as_deref() == Some(target_oid.as_str());
+                }
+                let upstream_full_name = (!rec.upstream.is_empty()).then(|| rec.upstream.clone());
+                let ahead_behind = match upstream_full_name.as_deref() {
+                    Some(upstream) => match parse_upstream_track_c_locale(&rec.upstream_track) {
+                        UpstreamTrackParse::Gone => None,
+                        UpstreamTrackParse::Counts { ahead, behind } => Some(RefAheadBehind {
+                            ahead,
+                            behind,
+                            diverged: ahead > 0 && behind > 0,
+                        }),
+                        UpstreamTrackParse::Empty => {
+                            if existing_refs.contains(upstream) {
+                                Some(RefAheadBehind {
+                                    ahead: 0,
+                                    behind: 0,
+                                    diverged: false,
+                                })
+                            } else {
+                                compute_rev_list_ahead_behind(
+                                    &runner,
+                                    &binding,
+                                    &target_oid,
+                                    upstream,
+                                )
+                                .await?
+                            }
+                        }
+                        UpstreamTrackParse::Unrecognized => {
+                            compute_rev_list_ahead_behind(&runner, &binding, &target_oid, upstream)
+                                .await?
+                        }
+                    },
+                    None => None,
+                };
+
+                local_branches.push(RefEntry {
+                    full_name: rec.full_name,
+                    short_name,
+                    kind: RefKind::LocalBranch,
+                    target_oid,
+                    is_head,
+                    upstream_full_name,
+                    ahead_behind,
+                    remote_name: None,
+                });
+            } else if let Some(short) = rec.full_name.strip_prefix("refs/remotes/") {
+                // 跳过远端符号引用（例如 `refs/remotes/origin/HEAD`）
+                if !rec.symref.is_empty() {
+                    continue;
+                }
+                let short_name = short.to_string();
+                let remote_name =
+                    resolve_remote_name_for_tracking_ref(&short_name, &configured_remotes);
+                remote_branches.push(RefEntry {
+                    full_name: rec.full_name,
+                    short_name,
+                    kind: RefKind::RemoteBranch,
+                    target_oid,
+                    is_head: false,
+                    upstream_full_name: None,
+                    ahead_behind: None,
+                    remote_name,
+                });
+            } else if let Some(short) = rec.full_name.strip_prefix("refs/tags/") {
+                let short_name = short.to_string();
+                tags.push(RefEntry {
+                    full_name: rec.full_name,
+                    short_name,
+                    kind: RefKind::Tag,
+                    target_oid,
+                    is_head: false,
+                    upstream_full_name: None,
+                    ahead_behind: None,
+                    remote_name: None,
+                });
+            }
+        }
+
+        if let Some(hook) = mid_read_hook.as_ref() {
+            let hook_clone = Arc::clone(hook);
+            tokio::task::spawn_blocking(move || hook_clone(attempt))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining list_refs mid-read test hook: {err}"
+                    ))
+                })?;
+        }
+
+        // 5. 返回前复核会话存活、实时路径身份、HEAD 指向、分支目标 OID 与版本号全程一致，漂移时安全重读或返回 StaleState
+        verify_active_repo_session(handle, &session_token, "list_refs")?;
+        let (after_paths, after_binding) = verify_live_handle_paths_and_binding(handle).await?;
+        let after_head =
+            probe_head_state_readonly(&runner, &after_paths, &after_binding, None).await?;
+        let after_versions = handle.current_versions();
+
+        if !head_branch_ref_matched
+            || after_binding != binding
+            || after_head != before_head
+            || after_versions != (snapshot.state_version, snapshot.index_version)
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository HEAD or refs changed concurrently while listing refs for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        return Ok(RefTreeSnapshot {
+            repo_id: handle.repo_id().to_string(),
+            state_version: snapshot.state_version,
+            head_ref,
+            head_oid,
+            dirty,
+            last_fetch_timestamp_ms,
+            local_branches,
+            remote_branches,
+            tags,
+        });
+    }
+
+    Err(make_stale_state_error(
+        handle,
+        format!(
+            "Repository state remained unstable while listing refs for '{}'",
+            handle.repo_id()
+        ),
+    ))
+}
+
+/// 历史分页服务端游标提交图锚点缓存上限（防止无界增长）
+const MAX_HISTORY_CURSOR_ANCHORS: usize = 512;
+
+/// 历史分页服务端游标提交图锚点键（不修改冻结 `CommitHistoryCursor` DTO，按仓库、会话代次、目标引用与游标唯一索引）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryCursorAnchorKey {
+    repo_id: String,
+    session_generation: u64,
+    ref_name: Option<String>,
+    cursor: CommitHistoryCursor,
+}
+
+// 冻结的 CommitHistoryCursor DTO 未派生 Hash，这里为内部锚点键手写 Hash（不改动 ipc_m11.rs）
+impl std::hash::Hash for HistoryCursorAnchorKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.repo_id.hash(state);
+        self.session_generation.hash(state);
+        self.ref_name.hash(state);
+        self.cursor.last_oid.hash(state);
+        self.cursor.last_committer_timestamp_sec.hash(state);
+        self.cursor.offset.hash(state);
+    }
+}
+
+/// 历史分页服务端游标提交图锚点值（固定首次查询解析出的提交图顶点 OID 与初始 HEAD 绑定状态）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryCursorAnchor {
+    pinned_tip_oid: String,
+    initial_head_kind: HeadKind,
+    initial_head_branch: Option<String>,
+    access_seq: u64,
+}
+
+static HISTORY_CURSOR_ANCHOR_CACHE: OnceLock<
+    StdMutex<HashMap<HistoryCursorAnchorKey, HistoryCursorAnchor>>,
+> = OnceLock::new();
+
+fn record_history_cursor_anchor(
+    key: HistoryCursorAnchorKey,
+    pinned_tip_oid: String,
+    initial_head_kind: HeadKind,
+    initial_head_branch: Option<String>,
+) {
+    let cache = HISTORY_CURSOR_ANCHOR_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = lock_std_mutex(cache);
+    if !map.contains_key(&key) && map.len() >= MAX_HISTORY_CURSOR_ANCHORS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, val)| val.access_seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    let access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    map.insert(
+        key,
+        HistoryCursorAnchor {
+            pinned_tip_oid,
+            initial_head_kind,
+            initial_head_branch,
+            access_seq,
+        },
+    );
+}
+
+fn lookup_history_cursor_anchor(key: &HistoryCursorAnchorKey) -> Option<HistoryCursorAnchor> {
+    let cache = HISTORY_CURSOR_ANCHOR_CACHE.get()?;
+    let mut map = lock_std_mutex(cache);
+    if let Some(anchor) = map.get_mut(key) {
+        anchor.access_seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        return Some(anchor.clone());
+    }
+    None
+}
+
+fn evict_history_cursor_anchors_for_repo(repo_id: &str) {
+    let Some(cache) = HISTORY_CURSOR_ANCHOR_CACHE.get() else {
+        return;
+    };
+    let mut map = lock_std_mutex(cache);
+    map.retain(|k, _| k.repo_id != repo_id);
+}
+
+/// 解析 `git log --decorate=full --format=tformat:...%x00` 输出的提交摘要列表（P1-16 + P2-06）
+fn parse_history_log_nul(
+    stdout: &[u8],
+    head_oid: Option<&str>,
+    remote_symrefs: &BTreeSet<String>,
+) -> Result<Vec<CommitSummaryEntry>, AppError> {
+    let records = parse_nul_delimited_log_records(stdout, 8, "git log history")?;
+    let mut entries = Vec::with_capacity(records.len());
+
+    for fields in records {
+        let oid = String::from_utf8_lossy(trim_ascii_bytes(fields[0])).to_ascii_lowercase();
+        if !is_valid_oid_bytes(oid.as_bytes()) {
+            return Err(AppError::git_error(
+                format!("Malformed commit OID in git log output: '{oid}'"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+        }
+
+        let raw_parents = String::from_utf8_lossy(fields[1]);
+        let parent_oids: Vec<String> = raw_parents
+            .split_ascii_whitespace()
+            .filter(|tok| is_valid_oid_bytes(tok.as_bytes()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let author_name = String::from_utf8_lossy(fields[2]).into_owned();
+        let author_email = String::from_utf8_lossy(fields[3]).into_owned();
+        let author_ts_str = String::from_utf8_lossy(fields[4]);
+        let committer_ts_str = String::from_utf8_lossy(fields[5]);
+        let raw_decorate = String::from_utf8_lossy(fields[6]);
+        let raw_message = String::from_utf8_lossy(fields[7]);
+
+        let author_timestamp_sec = author_ts_str.trim().parse::<i64>().map_err(|_| {
+            AppError::git_error(
+                format!("Invalid author timestamp in git log output: '{author_ts_str}'"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        })?;
+        let committer_timestamp_sec = committer_ts_str.trim().parse::<i64>().map_err(|_| {
+            AppError::git_error(
+                format!("Invalid committer timestamp in git log output: '{committer_ts_str}'"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        })?;
+        let ref_badges = parse_decorate_badges(&raw_decorate, remote_symrefs);
+        let (subject, _body) = split_commit_message_raw(&raw_message);
+        let is_head = head_oid.is_some_and(|h| h.eq_ignore_ascii_case(&oid));
+        let is_merge = parent_oids.len() >= 2;
+        let is_root = parent_oids.is_empty();
+
+        let short_oid_str = short_oid(&oid).to_string();
+        entries.push(CommitSummaryEntry {
+            oid,
+            short_oid: short_oid_str,
+            subject,
+            author_name,
+            author_email,
+            author_timestamp_sec,
+            committer_timestamp_sec,
+            parent_oids,
+            ref_badges,
+            is_head,
+            is_merge,
+            is_root,
+        });
+    }
+    Ok(entries)
+}
+
+/// 纯只读按 `(skip, max_count)` 拉取指定提交起点的有序历史窗口（使用 `%B` 与无歧义 NUL 分隔）
+async fn fetch_history_log_slice(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    tip_oid: &str,
+    skip: u64,
+    max_count: u32,
+    head_oid: Option<&str>,
+    remote_symrefs: &BTreeSet<String>,
+) -> Result<Vec<CommitSummaryEntry>, AppError> {
+    let extra_global = [
+        OsString::from("-c"),
+        OsString::from("i18n.logOutputEncoding=utf-8"),
+    ];
+    let args = [
+        OsString::from("log"),
+        OsString::from("--no-show-signature"),
+        OsString::from("--decorate=full"),
+        OsString::from(format!("--skip={skip}")),
+        OsString::from("-n"),
+        OsString::from(max_count.to_string()),
+        OsString::from("--format=tformat:%H%x00%P%x00%an%x00%ae%x00%at%x00%ct%x00%D%x00%B%x00"),
+        OsString::from(tip_oid),
+        OsString::from("--"),
+    ];
+    let output = run_readonly_git(
+        runner,
+        binding,
+        &extra_global,
+        &args,
+        None,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit history log read cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(&format!("git log failed for revision '{tip_oid}'"), None));
+    }
+    parse_history_log_nul(&output.stdout, head_oid, remote_symrefs)
+}
+
+/// 当游标偏移需要重定位时，在固定提交图 `git rev-list` 序中定位 `target_oid` 的精确下标
+async fn find_commit_index_in_rev_list(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    tip_oid: &str,
+    target_oid: &str,
+) -> Result<Option<u64>, AppError> {
+    let args = [
+        OsString::from("rev-list"),
+        OsString::from(tip_oid),
+        OsString::from("--"),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit history cursor lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git rev-list failed for revision '{tip_oid}'"),
+            None,
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().eq_ignore_ascii_case(target_oid) {
+            return Ok(Some(idx as u64));
+        }
+    }
+    Ok(None)
+}
+
+/// 分页列出指定仓库或指定引用的提交历史（支持稳定游标绑定提交图无重复无遗漏翻页、同时间戳提交、根提交、合并提交与 Unborn HEAD 安全空页）
+pub async fn list_history(
+    handle: &RepoHandle,
+    request: CommitHistoryRequest,
+) -> Result<CommitHistoryPage, AppError> {
+    list_history_with_env(handle, request, EnvFixState::shared()).await
+}
+
+/// 使用指定 `EnvFixState` 纯只读分页列出提交历史（P1-11 游标绑定首次提交图 + P1-12 版本与 HEAD 一致性）
+pub async fn list_history_with_env(
+    handle: &RepoHandle,
+    request: CommitHistoryRequest,
+    env_state: &EnvFixState,
+) -> Result<CommitHistoryPage, AppError> {
+    validate_history_request(&request)?;
+    validate_handle_repo_id(handle, &request.repo_id)?;
+    let session_token = handle.session_token();
+    verify_active_repo_session(handle, &session_token, "list_history")?;
+
+    let runner = ProcessRunner::new(env_state.clone());
+    let session_gen = session_token.session_generation();
+
+    for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
+        verify_active_repo_session(handle, &session_token, "list_history")?;
+
+        let snapshot = handle.refresh_snapshot(None).await?;
+        let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+
+        let before_head = probe_head_state_readonly(&runner, &live_paths, &binding, None).await?;
+        let before_versions = handle.current_versions();
+        if before_versions != (snapshot.state_version, snapshot.index_version)
+            || before_head.0 != snapshot.head_kind
+            || before_head.1 != snapshot.head_branch
+            || before_head.2 != snapshot.head_oid
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository HEAD or version drifted before listing history for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        let (head_kind, head_branch, head_oid) = before_head.clone();
+
+        // Unborn 空仓库浏览 HEAD 或当前未出生分支时返回空页而不崩溃
+        let target_is_unborn = match request.ref_name.as_deref() {
+            None => head_kind == HeadKind::Unborn || head_oid.is_none(),
+            Some(ref_name) if head_kind == HeadKind::Unborn => {
+                ref_name == "HEAD"
+                    || head_branch.as_deref() == Some(ref_name)
+                    || head_branch
+                        .as_deref()
+                        .is_some_and(|branch| ref_name == format!("refs/heads/{branch}"))
+            }
+            Some(_) => false,
+        };
+
+        if target_is_unborn {
+            if request.cursor.is_some() {
+                return Err(make_stale_state_error(
+                    handle,
+                    "History cursor is no longer valid on an unborn HEAD",
+                ));
+            }
+            verify_active_repo_session(handle, &session_token, "list_history")?;
+            verify_live_repo_paths_match_handle_async(handle, handle.repo_id()).await?;
+            return Ok(CommitHistoryPage {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: request.ref_name,
+                request_id: request.request_id,
+                state_version: snapshot.state_version,
+                entries: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let current_tip_oid = match request.ref_name.as_deref() {
+            Some(ref_name) => {
+                resolve_commit_oid_readonly(&runner, &binding, ref_name, "refName").await?
+            }
+            None => head_oid.clone().ok_or_else(|| {
+                AppError::invalid_input("HEAD does not point to any commit in this repository")
+            })?,
+        };
+
+        let remote_symrefs = read_remote_symref_names_readonly(&runner, &binding).await?;
+        let limit = request.limit as usize;
+
+        // P1-11：通过服务端锚点将游标严格绑定到首次查询的提交图顶点 `pinned_tip_oid`；
+        // 翻页期间若切分支、非快进改写或无法证明游标与当前提交图的连续性，必须返回 `StaleState`
+        let (pinned_tip_oid, anchor_head_kind, anchor_head_branch, remaining, start_offset) =
+            if let Some(cursor) = request.cursor.as_ref() {
+                let lookup_key = HistoryCursorAnchorKey {
+                    repo_id: handle.repo_id().to_string(),
+                    session_generation: session_gen,
+                    ref_name: request.ref_name.clone(),
+                    cursor: cursor.clone(),
+                };
+                let Some(anchor) = lookup_history_cursor_anchor(&lookup_key) else {
+                    return Err(make_stale_state_error(
+                        handle,
+                        format!(
+                            "History cursor '{}' is expired or not bound to an active commit graph traversal; restart pagination",
+                            cursor.last_oid
+                        ),
+                    ));
+                };
+
+                // 当按 HEAD（`refName` 为 `None` 或 `HEAD`/`@`）分页时，若期间发生切分支或切换分离头，直接判定提交图漂移
+                let targets_head = request.ref_name.is_none()
+                    || matches!(request.ref_name.as_deref(), Some("HEAD" | "@"));
+                if targets_head
+                    && (head_kind != anchor.initial_head_kind
+                        || head_branch != anchor.initial_head_branch)
+                {
+                    return Err(make_stale_state_error(
+                        handle,
+                        format!(
+                            "HEAD branch drifted during history pagination (initial={:?}/{:?}, current={:?}/{:?}); restart pagination",
+                            anchor.initial_head_kind,
+                            anchor.initial_head_branch,
+                            head_kind,
+                            head_branch,
+                        ),
+                    ));
+                }
+
+                // 核验首次固定的提交图顶点 `pinned_tip_oid` 仍与当前引用保持快进祖先连续性；
+                // 若发生回退、切到仅含游标提交的侧枝、rebase 或替换合并父提交，则无法证明连续，直接返回 `StaleState`
+                if current_tip_oid != anchor.pinned_tip_oid {
+                    let is_continuous = is_commit_ancestor_readonly(
+                        &runner,
+                        &binding,
+                        &anchor.pinned_tip_oid,
+                        &current_tip_oid,
+                        "History pagination continuity check cancelled",
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !is_continuous {
+                        return Err(make_stale_state_error(
+                            handle,
+                            format!(
+                                "Target ref tip drifted non-continuously during history pagination: pinned tip '{}' is not an ancestor of current tip '{}'",
+                                anchor.pinned_tip_oid, current_tip_oid
+                            ),
+                        ));
+                    }
+                }
+
+                let cursor_oid = if cursor.last_oid.len() < 40 {
+                    resolve_commit_oid_readonly(
+                        &runner,
+                        &binding,
+                        &cursor.last_oid,
+                        "cursor.lastOid",
+                    )
+                    .await?
+                } else {
+                    cursor.last_oid.trim().to_ascii_lowercase()
+                };
+
+                // 始终沿首次查询固定的不可变提交图 `anchor.pinned_tip_oid` 续读，杜绝合并侧枝静默丢失或同时间戳乱序
+                let fast_match = if cursor.offset > 0 {
+                    let anchor_skip = cursor.offset - 1;
+                    let batch = fetch_history_log_slice(
+                        &runner,
+                        &binding,
+                        &anchor.pinned_tip_oid,
+                        anchor_skip,
+                        request.limit.saturating_add(2),
+                        head_oid.as_deref(),
+                        &remote_symrefs,
+                    )
+                    .await?;
+                    if batch
+                        .first()
+                        .is_some_and(|entry| entry.oid.eq_ignore_ascii_case(&cursor_oid))
+                    {
+                        let rest: Vec<CommitSummaryEntry> = batch.into_iter().skip(1).collect();
+                        Some((rest, cursor.offset))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let (rest, next_start_offset) = match fast_match {
+                    Some(hit) => hit,
+                    None => {
+                        let Some(found_idx) = find_commit_index_in_rev_list(
+                            &runner,
+                            &binding,
+                            &anchor.pinned_tip_oid,
+                            &cursor_oid,
+                        )
+                        .await?
+                        else {
+                            return Err(make_stale_state_error(
+                                handle,
+                                format!(
+                                    "History cursor commit '{cursor_oid}' is no longer reachable from pinned commit graph '{}'",
+                                    anchor.pinned_tip_oid
+                                ),
+                            ));
+                        };
+                        let next_skip = found_idx.saturating_add(1);
+                        let rest = fetch_history_log_slice(
+                            &runner,
+                            &binding,
+                            &anchor.pinned_tip_oid,
+                            next_skip,
+                            request.limit.saturating_add(1),
+                            head_oid.as_deref(),
+                            &remote_symrefs,
+                        )
+                        .await?;
+                        (rest, next_skip)
+                    }
+                };
+
+                (
+                    anchor.pinned_tip_oid,
+                    anchor.initial_head_kind,
+                    anchor.initial_head_branch,
+                    rest,
+                    next_start_offset,
+                )
+            } else {
+                let rest = fetch_history_log_slice(
+                    &runner,
+                    &binding,
+                    &current_tip_oid,
+                    0,
+                    request.limit.saturating_add(1),
+                    head_oid.as_deref(),
+                    &remote_symrefs,
+                )
+                .await?;
+                (
+                    current_tip_oid.clone(),
+                    head_kind,
+                    head_branch.clone(),
+                    rest,
+                    0u64,
+                )
+            };
+
+        let has_more = remaining.len() > limit;
+        let mut entries = remaining;
+        entries.truncate(limit);
+
+        let next_cursor = if has_more {
+            entries.last().map(|last| CommitHistoryCursor {
+                last_oid: last.oid.clone(),
+                last_committer_timestamp_sec: last.committer_timestamp_sec,
+                offset: start_offset.saturating_add(entries.len() as u64),
+            })
+        } else {
+            None
+        };
+
+        // 读后复核会话存活、路径身份、HEAD 与版本号一致（若按显式 refName 查询，一并复核该引用未漂移）
+        verify_active_repo_session(handle, &session_token, "list_history")?;
+        let (after_paths, after_binding) = verify_live_handle_paths_and_binding(handle).await?;
+        let after_head =
+            probe_head_state_readonly(&runner, &after_paths, &after_binding, None).await?;
+        let after_versions = handle.current_versions();
+        let after_tip_matches = match request.ref_name.as_deref() {
+            Some(ref_name) => {
+                resolve_commit_oid_readonly(&runner, &after_binding, ref_name, "refName")
+                    .await
+                    .ok()
+                    .as_deref()
+                    == Some(current_tip_oid.as_str())
+            }
+            None => after_head.2.as_deref() == Some(current_tip_oid.as_str()),
+        };
+
+        if after_binding != binding
+            || after_head != before_head
+            || !after_tip_matches
+            || after_versions != (snapshot.state_version, snapshot.index_version)
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository state changed concurrently while reading commit history for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        // 所有一致性校验通过后，将下一页游标继续绑定到同一 `pinned_tip_oid` 与初始 HEAD 语义
+        if let Some(ref next_cur) = next_cursor {
+            record_history_cursor_anchor(
+                HistoryCursorAnchorKey {
+                    repo_id: handle.repo_id().to_string(),
+                    session_generation: session_gen,
+                    ref_name: request.ref_name.clone(),
+                    cursor: next_cur.clone(),
+                },
+                pinned_tip_oid,
+                anchor_head_kind,
+                anchor_head_branch,
+            );
+        }
+
+        return Ok(CommitHistoryPage {
+            repo_id: handle.repo_id().to_string(),
+            ref_name: request.ref_name,
+            request_id: request.request_id,
+            state_version: snapshot.state_version,
+            entries,
+            next_cursor,
+            has_more,
+        });
+    }
+
+    Err(make_stale_state_error(
+        handle,
+        format!(
+            "Repository state remained unstable while listing history for '{}'",
+            handle.repo_id()
+        ),
+    ))
+}
+
+/// 单个提交的完整头信息与提交说明解析结果
+struct ParsedCommitDetailMeta {
+    oid: String,
+    parent_oids: Vec<String>,
+    author_name: String,
+    author_email: String,
+    author_timestamp_sec: i64,
+    committer_name: String,
+    committer_email: String,
+    committer_timestamp_sec: i64,
+    ref_badges: Vec<String>,
+    subject: String,
+    body: String,
+}
+
+/// 纯只读读取单个提交的完整元数据（含作者、提交者、全部父节点 OID、引用徽标与基于完整原始 `%B` 拆分的 `subject` + `body`）
+async fn read_commit_detail_meta_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    commit_oid: &str,
+    remote_symrefs: &BTreeSet<String>,
+) -> Result<ParsedCommitDetailMeta, AppError> {
+    let extra_global = [
+        OsString::from("-c"),
+        OsString::from("i18n.logOutputEncoding=utf-8"),
+    ];
+    let args = [
+        OsString::from("log"),
+        OsString::from("--no-show-signature"),
+        OsString::from("-n"),
+        OsString::from("1"),
+        OsString::from("--decorate=full"),
+        OsString::from(
+            "--format=tformat:%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%D%x00%B%x00",
+        ),
+        OsString::from(commit_oid),
+        OsString::from("--"),
+    ];
+    let output = run_readonly_git(
+        runner,
+        binding,
+        &extra_global,
+        &args,
+        None,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit metadata lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git log metadata lookup failed for commit '{commit_oid}'"),
+            None,
+        ));
+    }
+
+    let mut records =
+        parse_nul_delimited_log_records(&output.stdout, 10, "git log commit metadata")?;
+    let Some(fields) = records.pop() else {
+        return Err(AppError::git_error(
+            format!("Empty commit metadata output for commit '{commit_oid}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    };
+
+    let oid = String::from_utf8_lossy(trim_ascii_bytes(fields[0])).to_ascii_lowercase();
+    if !is_valid_oid_bytes(oid.as_bytes()) {
+        return Err(AppError::git_error(
+            format!("Malformed commit OID '{oid}' in metadata output"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    let raw_parents = String::from_utf8_lossy(fields[1]);
+    let parent_oids: Vec<String> = raw_parents
+        .split_ascii_whitespace()
+        .filter(|tok| is_valid_oid_bytes(tok.as_bytes()))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let author_name = String::from_utf8_lossy(fields[2]).into_owned();
+    let author_email = String::from_utf8_lossy(fields[3]).into_owned();
+    let author_ts_str = String::from_utf8_lossy(fields[4]);
+    let committer_name = String::from_utf8_lossy(fields[5]).into_owned();
+    let committer_email = String::from_utf8_lossy(fields[6]).into_owned();
+    let committer_ts_str = String::from_utf8_lossy(fields[7]);
+    let raw_decorate = String::from_utf8_lossy(fields[8]);
+    let raw_message = String::from_utf8_lossy(fields[9]);
+
+    let author_timestamp_sec = author_ts_str.trim().parse::<i64>().map_err(|_| {
+        AppError::git_error(
+            format!("Invalid author timestamp '{author_ts_str}' for commit '{oid}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+    let committer_timestamp_sec = committer_ts_str.trim().parse::<i64>().map_err(|_| {
+        AppError::git_error(
+            format!("Invalid committer timestamp '{committer_ts_str}' for commit '{oid}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+
+    let (subject, body) = split_commit_message_raw(&raw_message);
+
+    Ok(ParsedCommitDetailMeta {
+        oid,
+        parent_oids,
+        author_name,
+        author_email,
+        author_timestamp_sec,
+        committer_name,
+        committer_email,
+        committer_timestamp_sec,
+        ref_badges: parse_decorate_badges(&raw_decorate, remote_symrefs),
+        subject,
+        body,
+    })
+}
+
+/// 纯只读批量读取所有父提交的 `(oid, short_oid, subject)` 摘要（严格保持原 `parent_oids` 顺序，基于 `%B` 与 NUL 分隔）
+async fn read_commit_parent_summaries_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    parent_oids: &[String],
+) -> Result<Vec<CommitParentSummary>, AppError> {
+    if parent_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let extra_global = [
+        OsString::from("-c"),
+        OsString::from("i18n.logOutputEncoding=utf-8"),
+    ];
+    let mut args = vec![
+        OsString::from("log"),
+        OsString::from("--no-show-signature"),
+        OsString::from("--no-walk"),
+        OsString::from("--format=tformat:%H%x00%B%x00"),
+    ];
+    for p_oid in parent_oids {
+        args.push(OsString::from(p_oid));
+    }
+    args.push(OsString::from("--"));
+
+    let output = run_readonly_git(
+        runner,
+        binding,
+        &extra_global,
+        &args,
+        None,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit parent summaries lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error("git log --no-walk failed for parent summaries", None));
+    }
+
+    let records = parse_nul_delimited_log_records(&output.stdout, 2, "git log parent summaries")?;
+    let mut subject_by_oid: HashMap<String, String> = HashMap::with_capacity(records.len());
+    for fields in records {
+        let oid = String::from_utf8_lossy(trim_ascii_bytes(fields[0])).to_ascii_lowercase();
+        let raw_message = String::from_utf8_lossy(fields[1]);
+        let (subject, _body) = split_commit_message_raw(&raw_message);
+        subject_by_oid.insert(oid, subject);
+    }
+
+    Ok(parent_oids
+        .iter()
+        .map(|p_oid| CommitParentSummary {
+            oid: p_oid.clone(),
+            short_oid: short_oid(p_oid).to_string(),
+            subject: subject_by_oid.get(p_oid).cloned().unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// 纯只读执行 `git diff-tree -r -M -z --no-commit-id --raw --no-abbrev <base_oid> <commit_oid>`
+async fn fetch_commit_tree_raw_entries(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    base_oid: &str,
+    commit_oid: &str,
+) -> Result<Vec<TrackedRawDiffEntry>, AppError> {
+    let args = [
+        OsString::from("diff-tree"),
+        OsString::from("-r"),
+        OsString::from("-M"),
+        OsString::from("-z"),
+        OsString::from("--no-commit-id"),
+        OsString::from("--raw"),
+        OsString::from("--no-abbrev"),
+        OsString::from("--no-color"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from(base_oid),
+        OsString::from(commit_oid),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit tree diff raw lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git diff-tree --raw failed for '{base_oid}'..'{commit_oid}'"),
+            None,
+        ));
+    }
+    Ok(parse_git_diff_raw_z(&output.stdout))
+}
+
+/// 纯只读执行 `git diff-tree -r -M -z --no-commit-id --numstat <base_oid> <commit_oid>` 采集每文件增删行统计
+async fn fetch_commit_tree_numstat(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    base_oid: &str,
+    commit_oid: &str,
+) -> Result<HashMap<String, (Option<u32>, Option<u32>)>, AppError> {
+    let args = [
+        OsString::from("diff-tree"),
+        OsString::from("-r"),
+        OsString::from("-M"),
+        OsString::from("-z"),
+        OsString::from("--no-commit-id"),
+        OsString::from("--numstat"),
+        OsString::from("--no-color"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from(base_oid),
+        OsString::from(commit_oid),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Commit tree diff numstat lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!("git diff-tree --numstat failed for '{base_oid}'..'{commit_oid}'"),
+            None,
+        ));
+    }
+
+    let mut stats: HashMap<String, (Option<u32>, Option<u32>)> = HashMap::new();
+    let parts: Vec<&[u8]> = output.stdout.split(|&b| b == 0).collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        let rec = parts[idx];
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let mut tabs = rec.splitn(3, |&b| b == b'\t');
+        let (Some(adds_raw), Some(dels_raw), Some(path_part)) =
+            (tabs.next(), tabs.next(), tabs.next())
+        else {
+            continue;
+        };
+        let encoded_path = if path_part.is_empty() {
+            if idx + 1 >= parts.len() {
+                break;
+            }
+            let new_p = parts[idx + 1];
+            idx += 2;
+            encode_repo_path_bytes(new_p)
+        } else {
+            encode_repo_path_bytes(path_part)
+        };
+
+        let parsed_pair = if adds_raw == b"-" || dels_raw == b"-" {
+            (None, None)
+        } else {
+            let adds = std::str::from_utf8(adds_raw)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+            let dels = std::str::from_utf8(dels_raw)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+            (adds, dels)
+        };
+
+        stats
+            .entry(encoded_path)
+            .and_modify(|existing| match (*existing, parsed_pair) {
+                ((Some(a1), Some(d1)), (Some(a2), Some(d2))) => {
+                    *existing = (Some(a1.saturating_add(a2)), Some(d1.saturating_add(d2)));
+                }
+                _ => {
+                    *existing = (None, None);
+                }
+            })
+            .or_insert(parsed_pair);
+    }
+
+    Ok(stats)
+}
+
+/// 将 `git diff-tree --raw` 状态码映射为 `FileChangeStatus`
+fn map_raw_diff_status_code(code: u8) -> FileChangeStatus {
+    match code {
+        b'A' => FileChangeStatus::Added,
+        b'M' => FileChangeStatus::Modified,
+        b'D' => FileChangeStatus::Deleted,
+        b'R' => FileChangeStatus::Renamed,
+        b'C' => FileChangeStatus::Copied,
+        b'T' => FileChangeStatus::TypeChanged,
+        b'U' => FileChangeStatus::Conflicted,
+        _ => FileChangeStatus::Modified,
+    }
+}
+
+/// 获取指定提交的完整元数据、全部 Parent 摘要与按所选 Parent（根提交对比空树）计算的变更文件列表及行统计
+pub async fn get_commit_detail(
+    handle: &RepoHandle,
+    request: CommitDetailRequest,
+) -> Result<CommitDetailResponse, AppError> {
+    get_commit_detail_with_env(handle, request, EnvFixState::shared()).await
+}
+
+/// 使用指定 `EnvFixState` 纯只读获取提交详情与变更文件清单
+pub async fn get_commit_detail_with_env(
+    handle: &RepoHandle,
+    request: CommitDetailRequest,
+    env_state: &EnvFixState,
+) -> Result<CommitDetailResponse, AppError> {
+    validate_handle_repo_id(handle, &request.repo_id)?;
+    validate_non_empty_token("requestId", &request.request_id)?;
+    validate_git_rev_arg("commitOid", &request.commit_oid)?;
+    if let Some(parent_oid) = request.parent_oid.as_deref() {
+        validate_git_rev_arg("parentOid", parent_oid)?;
+    }
+
+    let session_token = handle.session_token();
+    verify_active_repo_session(handle, &session_token, "get_commit_detail")?;
+
+    let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+    let runner = ProcessRunner::new(env_state.clone());
+
+    let resolved_commit_oid =
+        resolve_commit_oid_readonly(&runner, &binding, &request.commit_oid, "commitOid").await?;
+    let remote_symrefs = read_remote_symref_names_readonly(&runner, &binding).await?;
+    let meta =
+        read_commit_detail_meta_readonly(&runner, &binding, &resolved_commit_oid, &remote_symrefs)
+            .await?;
+    let (selected_parent_oid, base_oid) = select_commit_parent_base(
+        &runner,
+        &binding,
+        &live_paths,
+        &meta.oid,
+        &meta.parent_oids,
+        request.parent_oid.as_deref(),
+    )
+    .await?;
+
+    let parents =
+        read_commit_parent_summaries_readonly(&runner, &binding, &meta.parent_oids).await?;
+    let raw_entries =
+        fetch_commit_tree_raw_entries(&runner, &binding, &base_oid, &meta.oid).await?;
+    let numstat_map = fetch_commit_tree_numstat(&runner, &binding, &base_oid, &meta.oid).await?;
+
+    let mut files = Vec::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        let (repo_path, display_path) = format_repo_and_display_path(&entry.new_path_bytes);
+        let old_path = if matches!(entry.status_code, b'R' | b'C') {
+            Some(entry.old_encoded_path)
+        } else {
+            None
+        };
+        let status = map_raw_diff_status_code(entry.status_code);
+        let (additions, deletions) = numstat_map.get(&repo_path).copied().unwrap_or((None, None));
+        files.push(CommitFileEntry {
+            repo_path,
+            display_path,
+            old_path,
+            status,
+            additions,
+            deletions,
+        });
+    }
+
+    verify_active_repo_session(handle, &session_token, "get_commit_detail")?;
+    verify_live_repo_paths_match_handle_async(handle, handle.repo_id()).await?;
+
+    Ok(CommitDetailResponse {
+        repo_id: handle.repo_id().to_string(),
+        request_id: request.request_id,
+        commit_oid: meta.oid,
+        selected_parent_oid,
+        parent_oids: meta.parent_oids,
+        parents,
+        subject: meta.subject,
+        body: meta.body,
+        author_name: meta.author_name,
+        author_email: meta.author_email,
+        author_timestamp_sec: meta.author_timestamp_sec,
+        committer_name: meta.committer_name,
+        committer_email: meta.committer_email,
+        committer_timestamp_sec: meta.committer_timestamp_sec,
+        ref_badges: meta.ref_badges,
+        files,
+    })
+}
+
+/// 纯只读读取指定历史提交与所选父提交（根提交对比空树）之间的单文件结构化 Diff（支持文本、图片、ModeOnly、RenameOnly、Binary、忽略空白与分块切片）
+/// - P1-13：复用统一版本校验并在读前/读后复核实时 HEAD、Index 指纹、符号引用解析结果与句柄版本未漂移；
+/// - P1-15：保留 `120000` 符号链接单条原始记录用于新旧双路径与 `RenameOnly` 判定，仅在图片与纯权限分支限制普通文件模式；
+/// - P1-07：绑定并校验同一活跃未关闭会话令牌，关闭后绝不签发图片预览租约。
+#[allow(clippy::too_many_arguments)]
+async fn read_commit_file_diff_with_env_internal(
+    handle: &RepoHandle,
+    session_token: &Arc<RepoSessionToken>,
+    snapshot: &RepoSnapshot,
+    fixed: &FixedIndexSnapshot,
+    request: DiffRequest,
+    raw_syntax_bytes: Vec<u8>,
+    rel_path: PathBuf,
+    env_state: &EnvFixState,
+    mut after_last_async_read_hook: Option<PostReadHook>,
+) -> Result<DiffResponse, AppError> {
+    verify_active_repo_session(handle, session_token, "commit diff read")?;
+
+    let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+    let runner = ProcessRunner::new(env_state.clone());
+
+    // P1-13：读前复核实时 `.git/index` 指纹与实时 HEAD 与当前版本快照一致，
+    // 防止外部推进 HEAD 后旧版本请求以 `commitOid=HEAD` 读到另一提交内容
+    let git_dir_before = binding.git_dir.clone();
+    let before_index_fp =
+        tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_before))
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining commit diff pre-read index fingerprint check: {err}"
+                ))
+            })??;
+    if !before_index_fp.content_equals(&fixed.index_fingerprint) {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Git index changed externally before reading commit diff for '{}'; refresh repository snapshot before retrying",
+                request.repo_path
+            ),
+        ));
+    }
+
+    let (before_head_kind, before_head_branch, before_head_oid) =
+        probe_head_state_readonly(&runner, &live_paths, &binding, None).await?;
+    if before_head_kind != snapshot.head_kind
+        || before_head_branch != snapshot.head_branch
+        || before_head_oid != snapshot.head_oid
+    {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository HEAD changed externally before reading commit diff for '{}'; refresh repository snapshot before retrying",
+                request.repo_path
+            ),
+        ));
+    }
+
+    let raw_commit_oid = request
+        .commit_oid
+        .as_deref()
+        .ok_or_else(|| AppError::invalid_input("Commit basis DiffRequest requires commitOid"))?;
+    let is_symbolic_commit_ref = !is_valid_oid_bytes(raw_commit_oid.as_bytes());
+
+    // 若请求使用 `HEAD` / `@` 符号引用，严格按已核验的版本一致快照解析出具体提交 OID
+    let resolved_commit_oid = if matches!(raw_commit_oid, "HEAD" | "@") {
+        if snapshot.head_kind == HeadKind::Unborn {
+            return Err(AppError::invalid_input(format!(
+                "Unable to resolve commitOid '{raw_commit_oid}' on an unborn HEAD"
+            )));
+        }
+        snapshot.head_oid.clone().ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "Unable to resolve commitOid '{raw_commit_oid}' to a valid commit"
+            ))
+        })?
+    } else {
+        resolve_commit_oid_readonly(&runner, &binding, raw_commit_oid, "commitOid").await?
+    };
+
+    let parent_oids =
+        read_commit_parent_oids_readonly(&runner, &binding, &resolved_commit_oid).await?;
+    let (selected_parent_oid, base_oid) = select_commit_parent_base(
+        &runner,
+        &binding,
+        &live_paths,
+        &resolved_commit_oid,
+        &parent_oids,
+        request.parent_oid.as_deref(),
+    )
+    .await?;
+
+    let (canonical_repo_path, display_path) = format_repo_and_display_path(&raw_syntax_bytes);
+    let target_git_path = format_git_diff_path(&raw_syntax_bytes);
+
+    let mut normalized_request = request.clone();
+    normalized_request.commit_oid = Some(resolved_commit_oid.clone());
+    normalized_request.parent_oid = selected_parent_oid.clone();
+
+    let commit_anchor = LiveDiffSourceAnchor {
+        canonical_worktree_root: binding.worktree_root.clone(),
+        canonical_git_dir: binding.git_dir.clone(),
+        canonical_common_dir: binding.common_dir.clone(),
+        is_linked_worktree: binding.is_linked_worktree,
+        head_kind: snapshot.head_kind,
+        head_branch: snapshot.head_branch.clone(),
+        head_oid: snapshot.head_oid.clone(),
+        index_exists: fixed.index_fingerprint.exists,
+        index_byte_len: fixed.index_fingerprint.byte_len,
+        index_content_hash: fixed.index_fingerprint.content_hash.clone(),
+        target: LiveDiffTargetAnchor::Staged(Vec::new()),
+    };
+
+    let raw_entries =
+        fetch_commit_tree_raw_entries(&runner, &binding, &base_oid, &resolved_commit_oid).await?;
+    let mut matching_raw_entries: Vec<&TrackedRawDiffEntry> = raw_entries
+        .iter()
+        .filter(|entry| entry.new_encoded_path == canonical_repo_path)
+        .collect();
+    if matching_raw_entries.is_empty() {
+        matching_raw_entries = raw_entries
+            .iter()
+            .filter(|entry| entry.old_encoded_path == canonical_repo_path)
+            .collect();
+    }
+
+    let built_cached = if matching_raw_entries.is_empty() {
+        let empty_parsed = ParsedUnifiedDiff {
+            kind: DiffKind::Text,
+            old_mode: None,
+            new_mode: None,
+            old_path: None,
+            new_path: None,
+            hunks: Vec::new(),
+            binary_notice: None,
+        };
+        build_cached_from_parsed(
+            snapshot,
+            &normalized_request,
+            canonical_repo_path.clone(),
+            display_path,
+            commit_anchor,
+            empty_parsed,
+            None,
+            DiffFingerprintPayload::RawDiffBytes(Vec::new()),
+        )
+    } else {
+        // P1-15：保留 `120000` 符号链接（及非 TypeChange 单条目）用于选择新旧双路径与判定 RenameOnly，
+        // 仅在图片与纯权限 ModeOnly 分支限制普通文件模式
+        let single_raw_entry = if matching_raw_entries.len() == 1 {
+            let entry = matching_raw_entries[0];
+            if entry.status_code != b'T' {
+                Some(entry)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut pre_resolved_cached: Option<CachedFileDiff> = None;
+        let mut entry_content_changed = true;
+
+        if let Some(raw_entry) = single_raw_entry {
+            let is_non_regular = is_non_regular_mode_pair(
+                raw_entry.old_mode.as_deref(),
+                raw_entry.new_mode.as_deref(),
+            );
+            let mode_changed = raw_entry.old_mode.is_some()
+                && raw_entry.new_mode.is_some()
+                && raw_entry.old_mode != raw_entry.new_mode;
+            let path_changed = raw_entry.status_code == b'R'
+                && raw_entry.old_path_bytes != raw_entry.new_path_bytes;
+            let content_changed = matches!(raw_entry.status_code, b'A' | b'D')
+                || raw_entry.old_oid != raw_entry.new_oid;
+            entry_content_changed = content_changed;
+
+            let candidate_img_fmt = if !is_non_regular {
+                detect_image_format_by_extension_bytes(&raw_entry.new_path_bytes)
+                    .or_else(|| detect_image_format_by_extension_bytes(&raw_entry.old_path_bytes))
+            } else {
+                None
+            };
+
+            if !content_changed && path_changed {
+                let rename_or_compound = ParsedUnifiedDiff {
+                    kind: DiffKind::RenameOnly,
+                    old_mode: raw_entry.old_mode.clone(),
+                    new_mode: raw_entry.new_mode.clone(),
+                    old_path: Some(format_git_diff_path(&raw_entry.old_path_bytes)),
+                    new_path: Some(format_git_diff_path(&raw_entry.new_path_bytes)),
+                    hunks: Vec::new(),
+                    binary_notice: None,
+                };
+                pre_resolved_cached = Some(build_cached_from_parsed(
+                    snapshot,
+                    &normalized_request,
+                    canonical_repo_path.clone(),
+                    display_path.clone(),
+                    commit_anchor.clone(),
+                    rename_or_compound,
+                    None,
+                    DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
+                ));
+            } else if !content_changed && mode_changed && !is_non_regular {
+                let meta_path = Some(format_git_diff_path(&raw_entry.new_path_bytes));
+                let mode_only = ParsedUnifiedDiff {
+                    kind: DiffKind::ModeOnly,
+                    old_mode: raw_entry.old_mode.clone(),
+                    new_mode: raw_entry.new_mode.clone(),
+                    old_path: meta_path.clone(),
+                    new_path: meta_path,
+                    hunks: Vec::new(),
+                    binary_notice: None,
+                };
+                pre_resolved_cached = Some(build_cached_from_parsed(
+                    snapshot,
+                    &normalized_request,
+                    canonical_repo_path.clone(),
+                    display_path.clone(),
+                    commit_anchor.clone(),
+                    mode_only,
+                    None,
+                    DiffFingerprintPayload::RawDiffBytes(raw_entry.fingerprint_seed()),
+                ));
+            } else if content_changed && !is_non_regular {
+                if let Some(expected_fmt) = candidate_img_fmt {
+                    let old_source = if raw_entry.status_code != b'A'
+                        && is_regular_git_mode_str(raw_entry.old_mode.as_deref())
+                    {
+                        if let Some(old_oid) = raw_entry.old_oid.as_deref() {
+                            Some(
+                                read_git_blob_image_source_required(
+                                    &runner, &binding, old_oid, "old", None,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let new_source = if raw_entry.status_code != b'D'
+                        && is_regular_git_mode_str(raw_entry.new_mode.as_deref())
+                    {
+                        if let Some(new_oid) = raw_entry.new_oid.as_deref() {
+                            Some(
+                                read_git_blob_image_source_required(
+                                    &runner, &binding, new_oid, "new", None,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let old_path_meta = if raw_entry.status_code == b'A' {
+                        None
+                    } else {
+                        Some(format_git_diff_path(&raw_entry.old_path_bytes))
+                    };
+                    let new_path_meta = if raw_entry.status_code == b'D' {
+                        None
+                    } else {
+                        Some(format_git_diff_path(&raw_entry.new_path_bytes))
+                    };
+
+                    let snapshot_cloned = snapshot.clone();
+                    let request_cloned = normalized_request.clone();
+                    let canonical_repo_path_cloned = canonical_repo_path.clone();
+                    let display_path_cloned = display_path.clone();
+                    let anchor_cloned = commit_anchor.clone();
+                    let old_mode_cloned = raw_entry.old_mode.clone();
+                    let new_mode_cloned = raw_entry.new_mode.clone();
+
+                    pre_resolved_cached = tokio::task::spawn_blocking(move || {
+                        try_build_cached_image_diff(ImageDiffBuildInput {
+                            snapshot: &snapshot_cloned,
+                            request: &request_cloned,
+                            canonical_repo_path: canonical_repo_path_cloned,
+                            display_path: display_path_cloned,
+                            source_anchor: anchor_cloned,
+                            expected_format: expected_fmt,
+                            old_source,
+                            new_source,
+                            old_mode: old_mode_cloned,
+                            new_mode: new_mode_cloned,
+                            old_path: old_path_meta,
+                            new_path: new_path_meta,
+                        })
+                    })
+                    .await
+                    .map_err(|err| {
+                        AppError::internal_error(format!(
+                            "Failed joining commit image diff audit task: {err}"
+                        ))
+                    })?;
+                }
+            }
+        }
+
+        if let Some(resolved) = pre_resolved_cached {
+            resolved
+        } else {
+            let mut path_specs: Vec<OsString> = Vec::with_capacity(2);
+            let mut detect_copies = false;
+            if let Some(raw_entry) = single_raw_entry {
+                if matches!(raw_entry.status_code, b'R' | b'C') {
+                    detect_copies = raw_entry.status_code == b'C';
+                    if let Ok(old_p) = platform::path_buf_from_raw_bytes(&raw_entry.old_path_bytes)
+                    {
+                        path_specs.push(old_p.into_os_string());
+                    }
+                }
+                if let Ok(new_p) = platform::path_buf_from_raw_bytes(&raw_entry.new_path_bytes) {
+                    path_specs.push(new_p.into_os_string());
+                }
+            }
+            if path_specs.is_empty() {
+                path_specs.push(rel_path.into_os_string());
+            }
+
+            let mut diff_args = vec![
+                OsString::from("diff"),
+                OsString::from("--no-color"),
+                OsString::from("--no-ext-diff"),
+                OsString::from("--no-textconv"),
+                OsString::from("--src-prefix=a/"),
+                OsString::from("--dst-prefix=b/"),
+                OsString::from(if detect_copies { "-C" } else { "-M" }),
+            ];
+            if normalized_request.ignore_whitespace {
+                diff_args.push(OsString::from("-w"));
+            }
+            diff_args.push(OsString::from(&base_oid));
+            diff_args.push(OsString::from(&resolved_commit_oid));
+            diff_args.push(OsString::from("--"));
+            diff_args.extend(path_specs);
+
+            let diff_out = run_readonly_git(
+                &runner,
+                &binding,
+                &[],
+                &diff_args,
+                None,
+                READONLY_GIT_TIMEOUT,
+            )
+            .await?;
+            if diff_out.cancelled {
+                return Err(AppError::cancelled(
+                    None,
+                    "Commit file diff cancelled",
+                    None,
+                    None,
+                ));
+            }
+            if !diff_out.success {
+                return Err(diff_out.to_git_error(
+                    &format!("git diff failed for commit '{resolved_commit_oid}' vs '{base_oid}'"),
+                    None,
+                ));
+            }
+
+            let mut parsed =
+                parse_single_file_unified_diff(&diff_out.stdout, &target_git_path, false);
+
+            if normalized_request.ignore_whitespace
+                && matches!(parsed.kind, DiffKind::ModeOnly | DiffKind::RenameOnly)
+                && entry_content_changed
+            {
+                parsed.kind = DiffKind::Text;
+            }
+
+            if parsed.kind == DiffKind::RenameOnly
+                && parsed.old_mode.is_none()
+                && parsed.new_mode.is_none()
+            {
+                if let Some(raw_entry) = single_raw_entry {
+                    parsed.old_mode = raw_entry.old_mode.clone();
+                    parsed.new_mode = raw_entry.new_mode.clone();
+                }
+            }
+
+            let known_binary_bytes = if parsed.kind == DiffKind::Binary {
+                let probe_oid = single_raw_entry.and_then(|e| {
+                    if is_non_regular_mode_pair(e.old_mode.as_deref(), e.new_mode.as_deref()) {
+                        None
+                    } else {
+                        e.new_oid.as_deref().or(e.old_oid.as_deref())
+                    }
+                });
+                match probe_oid {
+                    Some(oid) => read_git_object_size(&runner, &binding, oid, None)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|sz| usize::try_from(sz).unwrap_or(usize::MAX)),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            build_cached_from_parsed(
+                snapshot,
+                &normalized_request,
+                canonical_repo_path,
+                display_path,
+                commit_anchor,
+                parsed,
+                known_binary_bytes,
+                DiffFingerprintPayload::RawDiffBytes(diff_out.stdout),
+            )
+        }
+    };
+
+    let cached_arc = Arc::new(built_cached);
+    let mut response =
+        build_response_from_cached(&cached_arc, snapshot, &normalized_request, handle).await?;
+    response.commit_oid = Some(resolved_commit_oid.clone());
+    response.parent_oid = selected_parent_oid;
+
+    if let Some(hook) = after_last_async_read_hook.take() {
+        tokio::task::spawn_blocking(hook).await.map_err(|err| {
+            AppError::internal_error(format!(
+                "Failed joining commit diff post-read test hook: {err}"
+            ))
+        })?;
+    }
+
+    // P1-07 / P1-13：返回前复核会话仍活跃、路径身份未漂移、HEAD/Index 未漂移、符号引用未漂移且版本号未推进
+    verify_active_repo_session(handle, session_token, "commit diff read")?;
+    let (after_paths, after_binding) = verify_live_handle_paths_and_binding(handle).await?;
+    if after_binding != binding {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository identity drifted while reading commit diff for '{}'",
+                request.repo_path
+            ),
+        ));
+    }
+
+    let git_dir_after = after_binding.git_dir.clone();
+    let after_index_fp =
+        tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_after))
+            .await
+            .map_err(|err| {
+                AppError::internal_error(format!(
+                    "Failed joining commit diff post-read index fingerprint check: {err}"
+                ))
+            })??;
+    if !after_index_fp.content_equals(&fixed.index_fingerprint) {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Git index changed while reading commit diff for '{}'; refresh repository snapshot before retrying",
+                request.repo_path
+            ),
+        ));
+    }
+
+    let (after_head_kind, after_head_branch, after_head_oid) =
+        probe_head_state_readonly(&runner, &after_paths, &after_binding, None).await?;
+    if after_head_kind != snapshot.head_kind
+        || after_head_branch != snapshot.head_branch
+        || after_head_oid != snapshot.head_oid
+    {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository HEAD changed while reading commit diff for '{}'; refresh repository snapshot before retrying",
+                request.repo_path
+            ),
+        ));
+    }
+
+    if is_symbolic_commit_ref && !matches!(raw_commit_oid, "HEAD" | "@") {
+        let re_resolved =
+            resolve_commit_oid_readonly(&runner, &after_binding, raw_commit_oid, "commitOid")
+                .await
+                .ok();
+        if re_resolved.as_deref() != Some(resolved_commit_oid.as_str()) {
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Symbolic commitOid '{raw_commit_oid}' drifted while reading commit diff for '{}'",
+                    request.repo_path
+                ),
+            ));
+        }
+    }
+
+    let (after_state, after_index) = handle.current_versions();
+    if after_state != snapshot.state_version || after_index != snapshot.index_version {
+        return Err(make_stale_state_error(
+            handle,
+            format!(
+                "Repository state changed while reading commit diff for '{}': requested (state={}, index={}), current (state={}, index={})",
+                request.repo_path,
+                request.state_version,
+                request.index_version,
+                after_state,
+                after_index,
+            ),
+        ));
+    }
+    verify_active_repo_session(handle, session_token, "commit diff read")?;
+
+    attach_fresh_image_preview_leases(&cached_arc, handle, session_token, snapshot, &mut response);
+    verify_active_repo_session(handle, session_token, "commit diff read")?;
+
+    Ok(response)
+}
+
+/// 禁止执行 `git commit --amend` 的仓库状态阻塞原因（P1-17：供 `reader.rs` 与 `cli_writer.rs` 共用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmendBlockReason {
+    /// 空仓 Unborn HEAD（尚无提交可修订）
+    UnbornHead,
+    /// 正在进行合并操作（`MERGE_HEAD`）
+    MergeInProgress,
+    /// 正在进行 Cherry-pick 操作（`CHERRY_PICK_HEAD` 或 `sequencer/todo`）
+    CherryPickInProgress,
+    /// 正在进行 Revert 操作（`REVERT_HEAD` 或 `sequencer/todo`）
+    RevertInProgress,
+    /// 正在进行 Rebase 或 `git am` 操作（`rebase-merge/`、`rebase-apply/`）
+    RebaseInProgress,
+    /// 正在进行 Bisect 二分排查（`BISECT_LOG` / `BISECT_START`）
+    BisectInProgress,
+    /// 工作区/Index 存在未解决的合并冲突
+    UnresolvedConflicts,
+}
+
+impl AmendBlockReason {
+    /// 将阻塞原因转换为统一的结构化 `AppError`（未解决冲突返回 `RepoConflict`，其余状态返回 `InvalidInput`）
+    pub(crate) fn into_app_error(self) -> AppError {
+        match self {
+            Self::UnbornHead => AppError::invalid_input(
+                "Cannot amend commit on an unborn HEAD with no existing commits",
+            ),
+            Self::MergeInProgress => {
+                AppError::invalid_input("Cannot amend commit while a merge is in progress")
+            }
+            Self::CherryPickInProgress => {
+                AppError::invalid_input("Cannot amend commit while a cherry-pick is in progress")
+            }
+            Self::RevertInProgress => {
+                AppError::invalid_input("Cannot amend commit while a revert is in progress")
+            }
+            Self::RebaseInProgress => {
+                AppError::invalid_input("Cannot amend commit while a rebase or am is in progress")
+            }
+            Self::BisectInProgress => {
+                AppError::invalid_input("Cannot amend commit while a git bisect is in progress")
+            }
+            Self::UnresolvedConflicts => AppError::repo_conflict(
+                "Cannot commit while unresolved conflicts exist in the working copy",
+                None,
+                None,
+                None,
+            ),
+        }
+    }
+}
+
+/// 统一判定当前仓库状态是否允许执行 `git commit --amend`（P1-17：供 `reader.rs` 与 `cli_writer.rs` 共用）：
+/// - 覆盖 Unborn HEAD、未解决冲突及所有实际禁止 Amend 的进行中操作标记
+///   （`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`rebase-merge/`、`rebase-apply/`、`BISECT_LOG`、`BISECT_START`、`sequencer/todo`）；
+/// - 特别覆盖 cherry-pick 冲突已解决并暂存（`has_unmerged_conflicts == false`）但 `CHERRY_PICK_HEAD` 仍存在的场景，一律拒绝。
+pub(crate) fn check_amend_allowed(
+    git_dir: &Path,
+    head_kind: HeadKind,
+    head_oid: Option<&str>,
+    operation_kind: RepoOperationKind,
+    has_unmerged_conflicts: bool,
+) -> Result<(), AmendBlockReason> {
+    if head_kind == HeadKind::Unborn || head_oid.is_none() {
+        return Err(AmendBlockReason::UnbornHead);
+    }
+
+    if git_dir.join("MERGE_HEAD").is_file() || operation_kind == RepoOperationKind::Merging {
+        return Err(AmendBlockReason::MergeInProgress);
+    }
+
+    if git_dir.join("CHERRY_PICK_HEAD").is_file()
+        || operation_kind == RepoOperationKind::CherryPicking
+    {
+        return Err(AmendBlockReason::CherryPickInProgress);
+    }
+
+    if git_dir.join("REVERT_HEAD").is_file() || operation_kind == RepoOperationKind::Reverting {
+        return Err(AmendBlockReason::RevertInProgress);
+    }
+
+    if git_dir.join("rebase-merge").is_dir()
+        || git_dir.join("rebase-apply").is_dir()
+        || operation_kind == RepoOperationKind::Rebasing
+    {
+        return Err(AmendBlockReason::RebaseInProgress);
+    }
+
+    if git_dir.join("BISECT_LOG").is_file() || git_dir.join("BISECT_START").is_file() {
+        return Err(AmendBlockReason::BisectInProgress);
+    }
+
+    if let Some(seq_op) = probe_sequencer_todo_operation(git_dir) {
+        return Err(match seq_op {
+            RepoOperationKind::CherryPicking => AmendBlockReason::CherryPickInProgress,
+            RepoOperationKind::Reverting => AmendBlockReason::RevertInProgress,
+            RepoOperationKind::Merging => AmendBlockReason::MergeInProgress,
+            RepoOperationKind::Rebasing => AmendBlockReason::RebaseInProgress,
+            RepoOperationKind::None => unreachable!(),
+        });
+    }
+
+    if has_unmerged_conflicts {
+        return Err(AmendBlockReason::UnresolvedConflicts);
+    }
+
+    Ok(())
+}
+
+/// 统一判定当前仓库是否允许执行仅改提交说明的 Amend（P1-17：直接复用 `check_amend_allowed`）
+pub(crate) fn can_amend_message_only(
+    git_dir: &Path,
+    head_kind: HeadKind,
+    head_oid: Option<&str>,
+    operation_kind: RepoOperationKind,
+    has_unmerged_conflicts: bool,
+) -> bool {
+    check_amend_allowed(
+        git_dir,
+        head_kind,
+        head_oid,
+        operation_kind,
+        has_unmerged_conflicts,
+    )
+    .is_ok()
+}
+
+/// 实时探测指定本地分支真实远端上游的结果（P2-05 + P1-12）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteUpstreamProbe {
+    /// 对应本地分支指向已偏离预期 `expected_head_oid`（探测期间发生外部提交或重置）
+    BranchDrifted,
+    /// 未配置上游，或仅配置了本地分支跟踪关系（`branch.<name>.remote = .` / 非 `refs/remotes/...`）
+    NoRemoteUpstream,
+    /// 已绑定真实远端跟踪分支并解析出远端跟踪提交 OID
+    RemoteUpstream {
+        upstream_ref: String,
+        upstream_oid: String,
+    },
+}
+
+/// 纯只读探测指定本地分支的真实远端上游引用与提交 OID（P2-05：严格排除 `remote=.` 本地跟踪分支，仅认真实 `refs/remotes/...` 上游）
+async fn probe_remote_upstream_for_branch(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    branch_name: &str,
+    expected_head_oid: &str,
+) -> Result<RemoteUpstreamProbe, AppError> {
+    // 1. 先检查 `branch.<name>.remote` 配置，明确排除 `remote = .` 本地跟踪关系
+    let remote_key = format!("branch.{branch_name}.remote");
+    let cfg_args = [
+        OsString::from("config"),
+        OsString::from("--get"),
+        OsString::from(remote_key),
+    ];
+    let cfg_out =
+        run_readonly_git(runner, binding, &[], &cfg_args, None, READONLY_GIT_TIMEOUT).await?;
+    if cfg_out.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Amend baseline remote config lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !cfg_out.success {
+        return Ok(RemoteUpstreamProbe::NoRemoteUpstream);
+    }
+    let remote_val = String::from_utf8_lossy(trim_ascii_bytes(&cfg_out.stdout)).into_owned();
+    if remote_val.is_empty() || remote_val == "." {
+        return Ok(RemoteUpstreamProbe::NoRemoteUpstream);
+    }
+
+    // 2. 按精确分支全名 `refs/heads/<branch>` 查询其当前提交 OID 与 `%(upstream)`，避免裸 `@{upstream}` 在切分支竞态下串枝
+    let full_branch_ref = format!("refs/heads/{branch_name}");
+    let ref_args = [
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(refname)%00%(objectname)%00%(upstream)"),
+        OsString::from(&full_branch_ref),
+    ];
+    let ref_out =
+        run_readonly_git_c_locale(runner, binding, &[], &ref_args, None, READONLY_GIT_TIMEOUT)
+            .await?;
+    if ref_out.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Amend baseline upstream ref lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !ref_out.success {
+        return Err(ref_out.to_git_error(
+            &format!("git for-each-ref failed for '{full_branch_ref}'"),
+            None,
+        ));
+    }
+
+    let mut matched_branch: Option<(String, String)> = None;
+    for raw_line in ref_out.stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|&b| b == 0);
+        let (Some(ref_b), Some(oid_b), Some(up_b)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let ref_str = String::from_utf8_lossy(ref_b);
+        if ref_str == full_branch_ref {
+            let oid_str = String::from_utf8_lossy(trim_ascii_bytes(oid_b)).to_ascii_lowercase();
+            let up_str = String::from_utf8_lossy(trim_ascii_bytes(up_b)).into_owned();
+            matched_branch = Some((oid_str, up_str));
+            break;
+        }
+    }
+
+    let Some((branch_oid, upstream_ref)) = matched_branch else {
+        return Ok(RemoteUpstreamProbe::BranchDrifted);
+    };
+    if !branch_oid.eq_ignore_ascii_case(expected_head_oid) {
+        return Ok(RemoteUpstreamProbe::BranchDrifted);
+    }
+
+    // 仅承认 `refs/remotes/...` 下的真实远端跟踪引用（双重拦截本地跟踪分支）
+    if upstream_ref.is_empty() || !upstream_ref.starts_with("refs/remotes/") {
+        return Ok(RemoteUpstreamProbe::NoRemoteUpstream);
+    }
+
+    // 3. 解析该远端跟踪引用对应的具体提交 OID（若上游分支已被删除 `[gone]` 则返回 NoRemoteUpstream）
+    let verify_spec = format!("{upstream_ref}^{{commit}}");
+    let up_oid_args = [
+        OsString::from("rev-parse"),
+        OsString::from("--verify"),
+        OsString::from("-q"),
+        OsString::from(verify_spec),
+    ];
+    let up_oid_out = run_readonly_git(
+        runner,
+        binding,
+        &[],
+        &up_oid_args,
+        None,
+        READONLY_GIT_TIMEOUT,
+    )
+    .await?;
+    if up_oid_out.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Amend baseline upstream OID lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !up_oid_out.success {
+        return Ok(RemoteUpstreamProbe::NoRemoteUpstream);
+    }
+    let raw_up_oid = trim_ascii_bytes(&up_oid_out.stdout);
+    if !is_valid_oid_bytes(raw_up_oid) {
+        return Ok(RemoteUpstreamProbe::NoRemoteUpstream);
+    }
+    let upstream_oid = std::str::from_utf8(raw_up_oid)
+        .expect("ASCII hex OID is valid UTF-8")
+        .to_ascii_lowercase();
+
+    Ok(RemoteUpstreamProbe::RemoteUpstream {
+        upstream_ref,
+        upstream_oid,
+    })
+}
+
+/// 纯只读探测当前仓库是否允许仅修改提交说明的 Amend（结合实时操作状态、未解决冲突与统一 `can_amend_message_only` 判定）
+async fn probe_can_amend_message_only_live(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    head_kind: HeadKind,
+    head_oid: Option<&str>,
+) -> Result<bool, AppError> {
+    let git_dir_for_op = binding.git_dir.clone();
+    let live_op_kind = tokio::task::spawn_blocking(move || {
+        match probe_operation_state_readonly(&git_dir_for_op) {
+            Ok((op, _, _)) => Ok(op),
+            Err(_) if git_dir_for_op.join("rebase-apply").is_dir() => {
+                Ok(RepoOperationKind::Rebasing)
+            }
+            Err(err) => Err(err),
+        }
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining operation state probe for amend baseline: {err}"
+        ))
+    })??;
+
+    let ls_u_args = [
+        OsString::from("ls-files"),
+        OsString::from("-u"),
+        OsString::from("-z"),
+    ];
+    let ls_u_out =
+        run_readonly_git(runner, binding, &[], &ls_u_args, None, READONLY_GIT_TIMEOUT).await?;
+    if ls_u_out.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Amend baseline conflict check cancelled",
+            None,
+            None,
+        ));
+    }
+    if !ls_u_out.success {
+        return Err(ls_u_out.to_git_error(
+            &format!(
+                "git ls-files -u failed in {}",
+                binding.worktree_root.display()
+            ),
+            None,
+        ));
+    }
+    let has_unmerged_conflicts = !ls_u_out.stdout.is_empty();
+
+    let git_dir_for_check = binding.git_dir.clone();
+    let head_oid_owned = head_oid.map(ToString::to_string);
+    tokio::task::spawn_blocking(move || {
+        can_amend_message_only(
+            &git_dir_for_check,
+            head_kind,
+            head_oid_owned.as_deref(),
+            live_op_kind,
+            has_unmerged_conflicts,
+        )
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!("Failed joining amend eligibility check: {err}"))
+    })
+}
+
+/// 读取 Amend 提交基线元数据（HEAD OID、父节点、提交说明、根/合并标记、上游已推送判定与是否允许仅改说明；Unborn HEAD 返回明确错误）
+pub async fn get_amend_baseline(
+    handle: &RepoHandle,
+    request: AmendBaselineRequest,
+) -> Result<AmendBaselineResponse, AppError> {
+    get_amend_baseline_with_env(handle, request, EnvFixState::shared()).await
+}
+
+/// 使用指定 `EnvFixState` 纯只读获取 Amend 提交基线元数据（P1-12 + P1-16 + P1-17 + P2-05）
+pub async fn get_amend_baseline_with_env(
+    handle: &RepoHandle,
+    request: AmendBaselineRequest,
+    env_state: &EnvFixState,
+) -> Result<AmendBaselineResponse, AppError> {
+    get_amend_baseline_with_env_internal(handle, request, env_state, None).await
+}
+
+async fn get_amend_baseline_with_env_internal(
+    handle: &RepoHandle,
+    request: AmendBaselineRequest,
+    env_state: &EnvFixState,
+    mid_read_hook: Option<MidReadAttemptHook>,
+) -> Result<AmendBaselineResponse, AppError> {
+    validate_handle_repo_id(handle, &request.repo_id)?;
+    let session_token = handle.session_token();
+    verify_active_repo_session(handle, &session_token, "get_amend_baseline")?;
+
+    let runner = ProcessRunner::new(env_state.clone());
+
+    for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
+        verify_active_repo_session(handle, &session_token, "get_amend_baseline")?;
+
+        // 0. 同步句柄权威快照，保证返回的 (state_version, index_version) 与实时 HEAD/Index 一致
+        let (snapshot, fixed, rebase_apply_non_rebasing) = match handle.refresh_snapshot(None).await
+        {
+            Ok(snap) => (snap, handle.latest_fixed_index_snapshot(), false),
+            Err(err) => {
+                // `git am` 或不完整 `rebase-apply/` 时 `probe_operation_state_readonly` 会拒扫，
+                // 在 Amend 基线查询中安全降级为基于现有快照返回 `can_amend_message_only = false`
+                let git_dir_probe = handle.git_dir().to_path_buf();
+                let is_non_rebasing_apply = tokio::task::spawn_blocking(move || {
+                    let dir = git_dir_probe.join("rebase-apply");
+                    dir.is_dir() && !dir.join("rebasing").is_file()
+                })
+                .await
+                .unwrap_or(false);
+                if is_non_rebasing_apply {
+                    (
+                        handle.latest_snapshot(),
+                        handle.latest_fixed_index_snapshot(),
+                        true,
+                    )
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+        let git_dir_before = binding.git_dir.clone();
+        let before_index_fp =
+            tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_before))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining amend baseline pre-read index fingerprint: {err}"
+                    ))
+                })??;
+        let before_head = probe_head_state_readonly(&runner, &live_paths, &binding, None).await?;
+        let before_versions = handle.current_versions();
+
+        if before_versions != (snapshot.state_version, snapshot.index_version)
+            || before_head.0 != snapshot.head_kind
+            || before_head.1 != snapshot.head_branch
+            || before_head.2 != snapshot.head_oid
+            || (!rebase_apply_non_rebasing
+                && !before_index_fp.content_equals(&fixed.index_fingerprint))
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository HEAD, index, or version drifted before reading amend baseline for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        let (head_kind, head_branch, head_oid_opt) = before_head.clone();
+        if head_kind == HeadKind::Unborn || head_oid_opt.is_none() {
+            return Err(AppError::invalid_input(
+                "Cannot get amend baseline on an unborn HEAD with no commits",
+            ));
+        }
+        let head_oid = head_oid_opt.expect("checked non-none above");
+
+        let empty_symrefs = BTreeSet::new();
+        let meta =
+            read_commit_detail_meta_readonly(&runner, &binding, &head_oid, &empty_symrefs).await?;
+
+        // P1-17：复用与 `cli_writer.rs` 一致的 Amend 允许判定（覆盖 CHERRY_PICK_HEAD / REVERT_HEAD / MERGE_HEAD / BISECT_LOG / rebase-* 等）
+        let can_amend =
+            probe_can_amend_message_only_live(&runner, &binding, head_kind, Some(&head_oid))
+                .await?;
+
+        // P2-05：按已绑定的当前分支名探测真实远端上游（排除 remote=. 本地跟踪关系），并检测期间是否漂移
+        let before_upstream = if head_kind == HeadKind::Normal {
+            match head_branch.as_deref() {
+                Some(branch_name) => {
+                    probe_remote_upstream_for_branch(&runner, &binding, branch_name, &meta.oid)
+                        .await?
+                }
+                None => RemoteUpstreamProbe::NoRemoteUpstream,
+            }
+        } else {
+            RemoteUpstreamProbe::NoRemoteUpstream
+        };
+
+        let (upstream_ref, is_pushed_to_upstream) = match &before_upstream {
+            RemoteUpstreamProbe::BranchDrifted => {
+                if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                return Err(make_stale_state_error(
+                    handle,
+                    format!(
+                        "Branch ref drifted while reading amend baseline for '{}'",
+                        handle.repo_id()
+                    ),
+                ));
+            }
+            RemoteUpstreamProbe::NoRemoteUpstream => (None, false),
+            RemoteUpstreamProbe::RemoteUpstream {
+                upstream_ref,
+                upstream_oid,
+            } => {
+                let is_pushed = is_commit_ancestor_readonly(
+                    &runner,
+                    &binding,
+                    &meta.oid,
+                    upstream_oid,
+                    "Amend baseline ancestor check cancelled",
+                )
+                .await?;
+                (Some(upstream_ref.clone()), is_pushed)
+            }
+        };
+
+        if let Some(hook) = mid_read_hook.as_ref() {
+            let hook_clone = Arc::clone(hook);
+            tokio::task::spawn_blocking(move || hook_clone(attempt))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining amend baseline mid-read test hook: {err}"
+                    ))
+                })?;
+        }
+
+        // P1-12：返回前复核会话、路径身份、HEAD、Index 指纹、Amend 允许态、上游状态与句柄版本均未漂移，
+        // 严禁返回旧 HEAD 配新上游或旧版本配新 HEAD
+        verify_active_repo_session(handle, &session_token, "get_amend_baseline")?;
+        let (after_paths, after_binding) = verify_live_handle_paths_and_binding(handle).await?;
+        let git_dir_after = after_binding.git_dir.clone();
+        let after_index_fp =
+            tokio::task::spawn_blocking(move || compute_index_fingerprint(&git_dir_after))
+                .await
+                .map_err(|err| {
+                    AppError::internal_error(format!(
+                        "Failed joining amend baseline post-read index fingerprint: {err}"
+                    ))
+                })??;
+        let after_head =
+            probe_head_state_readonly(&runner, &after_paths, &after_binding, None).await?;
+        let after_versions = handle.current_versions();
+        let after_can_amend = probe_can_amend_message_only_live(
+            &runner,
+            &after_binding,
+            after_head.0,
+            after_head.2.as_deref(),
+        )
+        .await?;
+        let after_upstream = if after_head.0 == HeadKind::Normal {
+            match (after_head.1.as_deref(), after_head.2.as_deref()) {
+                (Some(branch_name), Some(oid_str)) => {
+                    probe_remote_upstream_for_branch(&runner, &after_binding, branch_name, oid_str)
+                        .await?
+                }
+                _ => RemoteUpstreamProbe::NoRemoteUpstream,
+            }
+        } else {
+            RemoteUpstreamProbe::NoRemoteUpstream
+        };
+
+        if after_binding != binding
+            || after_head != before_head
+            || !after_index_fp.content_equals(&before_index_fp)
+            || after_versions != (snapshot.state_version, snapshot.index_version)
+            || after_can_amend != can_amend
+            || after_upstream != before_upstream
+        {
+            if attempt < MAX_SCAN_CONSISTENCY_RETRIES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Repository HEAD, upstream, or state drifted concurrently while reading amend baseline for '{}'",
+                    handle.repo_id()
+                ),
+            ));
+        }
+
+        let is_root_commit = meta.parent_oids.is_empty();
+        let is_merge_commit = meta.parent_oids.len() >= 2;
+
+        return Ok(AmendBaselineResponse {
+            repo_id: handle.repo_id().to_string(),
+            state_version: snapshot.state_version,
+            index_version: snapshot.index_version,
+            head_oid: meta.oid,
+            parent_oids: meta.parent_oids,
+            subject: meta.subject,
+            body: meta.body,
+            is_root_commit,
+            is_merge_commit,
+            is_pushed_to_upstream,
+            upstream_ref,
+            can_amend_message_only: can_amend,
+        });
+    }
+
+    Err(make_stale_state_error(
+        handle,
+        format!(
+            "Repository state remained unstable while reading amend baseline for '{}'",
+            handle.repo_id()
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -15331,15 +18680,14 @@ mod tests {
         let (handle, snap1) =
             block_on(manager.open_repo_handle(root, None)).expect("open guard repo");
 
-        // Commit 基准明确返回 NotImplemented("11B")
+        // Commit 基准已于 11A.2 实装：缺少 commit_oid 时必须返回 InvalidInput
         let commit_err = block_on(read_file_diff_with_env(
             &handle,
             make_diff_request(&snap1, "doc.txt", DiffBasis::Commit, false),
             &env_state,
         ))
-        .expect_err("Commit basis must return NotImplemented");
-        assert_eq!(commit_err.code, AppErrorCode::NotImplemented);
-        assert!(commit_err.message.contains("11B"));
+        .expect_err("Commit basis without commit_oid must return InvalidInput");
+        assert_eq!(commit_err.code, AppErrorCode::InvalidInput);
 
         // repo_id 不一致返回 InvalidInput
         let mut wrong_repo_req = make_diff_request(&snap1, "doc.txt", DiffBasis::Unstaged, false);
@@ -17483,5 +20831,2655 @@ mod tests {
         ))
         .expect_err("drift before cached return check must fail with StaleState");
         assert_eq!(cached_err.code, AppErrorCode::StaleState);
+    }
+
+    /// 辅助：将测试仓库初始化为显式 `refs/heads/main` 默认分支，避免受宿主 `init.defaultBranch` 影响
+    fn init_main_branch_fixture_repo(prefix: &str) -> ExclusiveTempDir {
+        let dir = init_fixture_repo(prefix);
+        assert_git_ok(dir.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        dir
+    }
+
+    #[test]
+    fn list_refs_reads_hierarchy_ahead_behind_diverged_fetch_head_unborn_and_detached() {
+        use crate::repo_manager::RepoManager;
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+
+        // 1. Unborn 空仓库：返回 unborn head_ref、head_oid=None、空分支/标签表、无 FETCH_HEAD，并准确反映工作区脏态
+        let unborn_repo = init_main_branch_fixture_repo("turret-reader-11a2-refs-unborn");
+        let (unborn_handle, _) =
+            block_on(manager.open_repo_handle(unborn_repo.path(), None)).expect("open unborn repo");
+        let unborn_refs = block_on(list_refs_with_env(
+            &unborn_handle,
+            ListRefsRequest {
+                repo_id: unborn_handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("list_refs on unborn repo");
+        assert_eq!(unborn_refs.head_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(unborn_refs.head_oid, None);
+        assert!(!unborn_refs.dirty);
+        assert_eq!(unborn_refs.last_fetch_timestamp_ms, None);
+        assert!(unborn_refs.local_branches.is_empty());
+        assert!(unborn_refs.remote_branches.is_empty());
+        assert!(unborn_refs.tags.is_empty());
+
+        write_file_rel(unborn_repo.path(), "draft.txt", b"dirty worktree\n");
+        let unborn_dirty_refs = block_on(list_refs_with_env(
+            &unborn_handle,
+            ListRefsRequest {
+                repo_id: unborn_handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("list_refs on dirty unborn repo");
+        assert!(unborn_dirty_refs.dirty);
+
+        // 2. 带裸远端的多层级分支（synced / ahead / diverged / 无上游）、轻量与附注标签、FETCH_HEAD 时间与 Detached HEAD
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-11a2-refs-full");
+        let bare_dir = sandbox.path().join("remote.git");
+        let local_a = sandbox.path().join("local-a");
+        let local_b = sandbox.path().join("local-b");
+        fs::create_dir_all(&bare_dir).expect("create bare remote dir");
+        fs::create_dir_all(&local_a).expect("create local-a dir");
+        fs::create_dir_all(&local_b).expect("create local-b dir");
+
+        assert_git_ok(&bare_dir, &["init", "--bare"]);
+        assert_git_ok(&bare_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+
+        assert_git_ok(&local_a, &["init"]);
+        assert_git_ok(&local_a, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_git_ok(&local_a, &["config", "--local", "user.name", "Turret Test"]);
+        assert_git_ok(
+            &local_a,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&local_a, &["config", "--local", "core.autocrlf", "false"]);
+        assert_git_ok(&local_a, &["remote", "add", "origin", &bare_str]);
+
+        write_file_rel(&local_a, "README.md", b"# Turret Refs\n");
+        assert_git_ok(&local_a, &["add", "README.md"]);
+        assert_git_ok(&local_a, &["commit", "-m", "root commit"]);
+        let root_oid = assert_git_ok(&local_a, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        assert_git_ok(&local_a, &["push", "-u", "origin", "main"]);
+
+        // 轻量标签与附注标签均指向 root_oid
+        assert_git_ok(&local_a, &["tag", "v1.0.0"]);
+        assert_git_ok(
+            &local_a,
+            &["tag", "-a", "v1.1.0", "-m", "annotated release tag"],
+        );
+
+        // 领先分支 `feat/ui/ahead`（领先上游 2 个提交）
+        assert_git_ok(&local_a, &["checkout", "-b", "feat/ui/ahead"]);
+        assert_git_ok(&local_a, &["push", "-u", "origin", "feat/ui/ahead"]);
+        write_file_rel(&local_a, "ahead1.txt", b"ahead 1\n");
+        assert_git_ok(&local_a, &["add", "ahead1.txt"]);
+        assert_git_ok(&local_a, &["commit", "-m", "ahead commit 1"]);
+        write_file_rel(&local_a, "ahead2.txt", b"ahead 2\n");
+        assert_git_ok(&local_a, &["add", "ahead2.txt"]);
+        assert_git_ok(&local_a, &["commit", "-m", "ahead commit 2"]);
+
+        // 分叉分支 `feat/sync/diverged`（本地领先 2、远端领先 1 -> diverged=true）
+        assert_git_ok(&local_a, &["checkout", "-b", "feat/sync/diverged", "main"]);
+        assert_git_ok(&local_a, &["push", "-u", "origin", "feat/sync/diverged"]);
+
+        // 另一本地副本向远端推送 1 个提交制造 behind=1
+        assert_git_ok(&local_b, &["init"]);
+        assert_git_ok(&local_b, &["config", "--local", "user.name", "Remote Peer"]);
+        assert_git_ok(
+            &local_b,
+            &["config", "--local", "user.email", "peer@turret.local"],
+        );
+        assert_git_ok(&local_b, &["remote", "add", "origin", &bare_str]);
+        assert_git_ok(&local_b, &["fetch", "origin"]);
+        assert_git_ok(
+            &local_b,
+            &[
+                "checkout",
+                "-b",
+                "feat/sync/diverged",
+                "origin/feat/sync/diverged",
+            ],
+        );
+        write_file_rel(&local_b, "peer.txt", b"remote peer commit\n");
+        assert_git_ok(&local_b, &["add", "peer.txt"]);
+        assert_git_ok(&local_b, &["commit", "-m", "remote peer commit"]);
+        assert_git_ok(&local_b, &["push", "origin", "feat/sync/diverged"]);
+
+        // local_a 在 `feat/sync/diverged` 本地推进 2 个提交，再执行 fetch 生成 FETCH_HEAD
+        write_file_rel(&local_a, "div1.txt", b"div 1\n");
+        assert_git_ok(&local_a, &["add", "div1.txt"]);
+        assert_git_ok(&local_a, &["commit", "-m", "diverged local 1"]);
+        write_file_rel(&local_a, "div2.txt", b"div 2\n");
+        assert_git_ok(&local_a, &["add", "div2.txt"]);
+        assert_git_ok(&local_a, &["commit", "-m", "diverged local 2"]);
+
+        // 无上游本地分支 `local/no-upstream`
+        assert_git_ok(&local_a, &["checkout", "-b", "local/no-upstream", "main"]);
+        assert_git_ok(&local_a, &["checkout", "main"]);
+        assert_git_ok(&local_a, &["fetch", "origin"]);
+
+        let (handle_a, _) =
+            block_on(manager.open_repo_handle(&local_a, None)).expect("open local-a");
+        let refs = block_on(list_refs_with_env(
+            &handle_a,
+            ListRefsRequest {
+                repo_id: handle_a.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("list_refs on full repo");
+
+        assert_eq!(refs.head_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(refs.head_oid.as_deref(), Some(root_oid.as_str()));
+        assert!(!refs.dirty);
+        assert!(
+            refs.last_fetch_timestamp_ms.is_some_and(|ms| ms > 0),
+            "FETCH_HEAD timestamp must be populated after fetch"
+        );
+
+        let find_local = |short: &str| {
+            refs.local_branches
+                .iter()
+                .find(|b| b.short_name == short)
+                .unwrap_or_else(|| panic!("missing local branch '{short}'"))
+        };
+
+        let main_ref = find_local("main");
+        assert_eq!(main_ref.full_name, "refs/heads/main");
+        assert_eq!(main_ref.kind, RefKind::LocalBranch);
+        assert!(main_ref.is_head);
+        assert_eq!(
+            main_ref.upstream_full_name.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(
+            main_ref.ahead_behind,
+            Some(RefAheadBehind {
+                ahead: 0,
+                behind: 0,
+                diverged: false,
+            })
+        );
+
+        let ahead_ref = find_local("feat/ui/ahead");
+        assert!(!ahead_ref.is_head);
+        assert_eq!(
+            ahead_ref.ahead_behind,
+            Some(RefAheadBehind {
+                ahead: 2,
+                behind: 0,
+                diverged: false,
+            })
+        );
+
+        let diverged_ref = find_local("feat/sync/diverged");
+        assert!(!diverged_ref.is_head);
+        assert_eq!(
+            diverged_ref.ahead_behind,
+            Some(RefAheadBehind {
+                ahead: 2,
+                behind: 1,
+                diverged: true,
+            })
+        );
+
+        let no_up_ref = find_local("local/no-upstream");
+        assert_eq!(no_up_ref.upstream_full_name, None);
+        assert_eq!(no_up_ref.ahead_behind, None);
+
+        // 远端分支校验（层级路径与 remote_name，且不含 origin/HEAD）
+        assert!(
+            !refs
+                .remote_branches
+                .iter()
+                .any(|r| r.short_name.ends_with("/HEAD")),
+            "remote symbolic HEAD ref must be excluded"
+        );
+        let remote_div = refs
+            .remote_branches
+            .iter()
+            .find(|r| r.short_name == "origin/feat/sync/diverged")
+            .expect("origin/feat/sync/diverged must exist");
+        assert_eq!(remote_div.kind, RefKind::RemoteBranch);
+        assert_eq!(remote_div.remote_name.as_deref(), Some("origin"));
+
+        // 轻量与附注标签的 target_oid 均解析为对应 commit OID
+        let light_tag = refs
+            .tags
+            .iter()
+            .find(|t| t.short_name == "v1.0.0")
+            .expect("lightweight tag v1.0.0");
+        assert_eq!(light_tag.kind, RefKind::Tag);
+        assert_eq!(light_tag.target_oid, root_oid);
+        let annotated_tag = refs
+            .tags
+            .iter()
+            .find(|t| t.short_name == "v1.1.0")
+            .expect("annotated tag v1.1.0");
+        assert_eq!(annotated_tag.target_oid, root_oid);
+
+        // 3. Detached HEAD：head_ref 为 None，head_oid 非空，所有本地分支 is_head == false
+        assert_git_ok(&local_a, &["checkout", "--detach", &root_oid]);
+        let detached_refs = block_on(list_refs_with_env(
+            &handle_a,
+            ListRefsRequest {
+                repo_id: handle_a.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("list_refs on detached HEAD");
+        assert_eq!(detached_refs.head_ref, None);
+        assert_eq!(detached_refs.head_oid.as_deref(), Some(root_oid.as_str()));
+        assert!(detached_refs.local_branches.iter().all(|b| !b.is_head));
+    }
+
+    #[test]
+    fn list_history_paginates_continuously_with_equal_timestamps_refs_merges_root_and_unborn() {
+        use crate::ipc::MAX_HISTORY_PAGE_LIMIT;
+        use crate::repo_manager::RepoManager;
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+
+        // 1. Unborn 空仓库返回空页而非崩坏
+        let unborn_repo = init_main_branch_fixture_repo("turret-reader-11a2-hist-unborn");
+        let (unborn_handle, _) =
+            block_on(manager.open_repo_handle(unborn_repo.path(), None)).expect("open unborn repo");
+        for ref_name in [
+            None,
+            Some("HEAD".to_string()),
+            Some("refs/heads/main".to_string()),
+        ] {
+            let page = block_on(list_history_with_env(
+                &unborn_handle,
+                CommitHistoryRequest {
+                    repo_id: unborn_handle.repo_id().to_string(),
+                    ref_name: ref_name.clone(),
+                    cursor: None,
+                    limit: 20,
+                    request_id: "hist-unborn".to_string(),
+                },
+                &env_state,
+            ))
+            .expect("unborn history must return empty page");
+            assert!(page.entries.is_empty());
+            assert_eq!(page.next_cursor, None);
+            assert!(!page.has_more);
+            assert_eq!(page.ref_name, ref_name);
+        }
+
+        // 2. 构造含同时间戳、根提交、侧枝提交与合并提交的历史图
+        let repo = init_main_branch_fixture_repo("turret-reader-11a2-hist-pages");
+        let root = repo.path();
+
+        write_file_rel(root, "base.txt", b"root\n");
+        assert_git_ok(root, &["add", "base.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c0: root commit"]);
+        assert_git_ok(root, &["tag", "v0.1.0"]);
+
+        write_file_rel(root, "main1.txt", b"m1\n");
+        assert_git_ok(root, &["add", "main1.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c1: main commit 1"]);
+
+        assert_git_ok(root, &["checkout", "-b", "feat/m11"]);
+        write_file_rel(root, "feat1.txt", b"f1\n");
+        assert_git_ok(root, &["add", "feat1.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c2: feat commit 1"]);
+        write_file_rel(root, "feat2.txt", b"f2\n");
+        assert_git_ok(root, &["add", "feat2.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c3: feat commit 2"]);
+
+        assert_git_ok(root, &["checkout", "main"]);
+        write_file_rel(root, "main2.txt", b"m2\n");
+        assert_git_ok(root, &["add", "main2.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c4: main commit 2"]);
+        assert_git_ok(
+            root,
+            &["merge", "--no-ff", "feat/m11", "-m", "c5: merge feat/m11"],
+        );
+        write_file_rel(root, "main3.txt", b"m3\n");
+        assert_git_ok(root, &["add", "main3.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c6: tip commit"]);
+
+        let expected_oids: Vec<String> = assert_git_ok(root, &["rev-list", "HEAD"])
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(expected_oids.len(), 7);
+
+        let (handle, _) = block_on(manager.open_repo_handle(root, None)).expect("open hist repo");
+
+        // 边界参数校验
+        for bad_limit in [0, MAX_HISTORY_PAGE_LIMIT + 1] {
+            let err = block_on(list_history_with_env(
+                &handle,
+                CommitHistoryRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    ref_name: None,
+                    cursor: None,
+                    limit: bad_limit,
+                    request_id: "hist-bad-limit".to_string(),
+                },
+                &env_state,
+            ))
+            .expect_err("out-of-range limit must be rejected");
+            assert_eq!(err.code, AppErrorCode::InvalidInput);
+        }
+
+        let bad_ref_err = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/nonexistent-branch".to_string()),
+                cursor: None,
+                limit: 10,
+                request_id: "hist-bad-ref".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("unknown refName must fail with InvalidInput");
+        assert_eq!(bad_ref_err.code, AppErrorCode::InvalidInput);
+
+        // 3. 以 limit=2 跨页连续遍历全部 7 条同时间戳提交（无重复、无遗漏、顺序精确一致）
+        let mut collected: Vec<CommitSummaryEntry> = Vec::new();
+        let mut cursor: Option<CommitHistoryCursor> = None;
+        let mut page_count = 0usize;
+        loop {
+            page_count += 1;
+            let page = block_on(list_history_with_env(
+                &handle,
+                CommitHistoryRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    ref_name: None,
+                    cursor: cursor.clone(),
+                    limit: 2,
+                    request_id: format!("hist-p-{page_count}"),
+                },
+                &env_state,
+            ))
+            .expect("paginated history request must succeed");
+            assert!(page.entries.len() <= 2);
+            collected.extend(page.entries);
+            if page.has_more {
+                assert!(page.next_cursor.is_some());
+                cursor = page.next_cursor;
+            } else {
+                assert_eq!(page.next_cursor, None);
+                break;
+            }
+        }
+        assert_eq!(page_count, 4);
+        let collected_oids: Vec<String> = collected.iter().map(|e| e.oid.clone()).collect();
+        assert_eq!(collected_oids, expected_oids);
+
+        // 验证首条 HEAD 徽标、合并提交标记与根提交标记/标签徽标
+        assert!(collected[0].is_head);
+        assert!(!collected[0].is_root);
+        assert!(!collected[0].is_merge);
+        assert!(collected[0].ref_badges.iter().any(|b| b == "HEAD -> main"));
+
+        let merge_entry = collected
+            .iter()
+            .find(|e| e.subject == "c5: merge feat/m11")
+            .expect("merge commit must exist");
+        assert!(merge_entry.is_merge);
+        assert!(!merge_entry.is_root);
+        assert_eq!(merge_entry.parent_oids.len(), 2);
+
+        let root_entry = collected.last().expect("root entry must be last");
+        assert!(root_entry.is_root);
+        assert!(!root_entry.is_merge);
+        assert!(root_entry.parent_oids.is_empty());
+        assert!(root_entry.ref_badges.iter().any(|b| b == "tag: v0.1.0"));
+
+        // 4. 按非 HEAD 引用 `refs/heads/feat/m11` 浏览历史（不改变 HEAD）
+        let feat_page = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/feat/m11".to_string()),
+                cursor: None,
+                limit: 20,
+                request_id: "hist-feat".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("feat/m11 history must succeed");
+        assert_eq!(feat_page.entries.len(), 4);
+        assert!(!feat_page.has_more);
+        assert!(feat_page.entries.iter().all(|e| !e.is_head));
+
+        // 5. 翻页期间顶部新增 1 条提交：游标重定位仍保持无重复无遗漏续接后续提交
+        let p1 = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: None,
+                limit: 2,
+                request_id: "hist-shift-1".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("shift page 1");
+        assert!(p1.has_more);
+        let p1_cursor = p1.next_cursor.expect("shift page 1 cursor");
+
+        write_file_rel(root, "new_top.txt", b"new tip\n");
+        assert_git_ok(root, &["add", "new_top.txt"]);
+        assert_git_ok(root, &["commit", "-m", "c7: concurrent new tip"]);
+
+        let p2 = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: Some(p1_cursor),
+                limit: 10,
+                request_id: "hist-shift-2".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("shift page 2 must relocate cursor cleanly");
+        assert!(!p2.has_more);
+        assert_eq!(p2.entries.len(), 5);
+        let resumed_oids: Vec<String> = p2.entries.iter().map(|e| e.oid.clone()).collect();
+        assert_eq!(resumed_oids.as_slice(), &expected_oids[2..]);
+    }
+
+    #[test]
+    fn commit_detail_and_commit_diff_handle_root_normal_and_merge_parent_switching() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-11a2-commit-detail-diff");
+        let root = repo.path();
+
+        // 1. 根提交：含文本、有效 PNG 图片、二进制文件与待重命名文件
+        let ihdr_buf = make_ihdr_payload(2, 2);
+        let ihdr_slice: &[u8] = &ihdr_buf;
+        let idat_slice: &[u8] = &[0x08, 0xD7, 0x63, 0xF8, 0x0F, 0x00, 0x01, 0x01];
+        let empty_slice: &[u8] = &[];
+        let png_bytes = build_png_with_chunks(&[
+            (b"IHDR", ihdr_slice),
+            (b"IDAT", idat_slice),
+            (b"IEND", empty_slice),
+        ]);
+        write_file_rel(root, "README.md", b"# Turret\nInitial line\n");
+        write_file_rel(root, "shared.txt", b"base shared\n");
+        write_file_rel(root, "old_name.txt", b"rename payload\n");
+        write_file_rel(root, "icon.png", &png_bytes);
+        write_file_rel(root, "blob.bin", &[0x00, 0x01, 0x02, 0x03, 0x00, 0xff]);
+        assert_git_ok(root, &["add", "."]);
+        assert_git_ok(
+            root,
+            &["commit", "-m", "root: init repo", "-m", "Root commit body."],
+        );
+        let root_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        // 2. main 侧提交 C_p1：修改 README.md / shared.txt，并执行纯重命名 old_name.txt -> new_name.txt
+        write_file_rel(root, "README.md", b"# Turret\nMain branch update\n");
+        write_file_rel(root, "shared.txt", b"main version\n");
+        assert_git_ok(root, &["mv", "old_name.txt", "new_name.txt"]);
+        assert_git_ok(root, &["add", "."]);
+        assert_git_ok(root, &["commit", "-m", "main: update docs and rename"]);
+        let p1_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        // 3. 侧枝 feat/side 提交 C_p2：新增 side_only.txt 并修改 shared.txt
+        assert_git_ok(root, &["checkout", "-b", "feat/side", &root_oid]);
+        write_file_rel(root, "side_only.txt", b"only on side branch\n");
+        write_file_rel(root, "shared.txt", b"side version\n");
+        assert_git_ok(root, &["add", "."]);
+        assert_git_ok(root, &["commit", "-m", "side: add feature file"]);
+        let p2_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        // 4. 合并提交 C_merge（手动解决 shared.txt 冲突为第三版本，确保相对 p1 与 p2 均有清晰不同 diff）
+        assert_git_ok(root, &["checkout", "main"]);
+        let merge_out = run_git_fixture(root, &["merge", "--no-ff", "--no-commit", "feat/side"]);
+        assert!(
+            !merge_out.status.success(),
+            "conflicting shared.txt should pause for manual resolution"
+        );
+        write_file_rel(root, "shared.txt", b"merged main+side resolution\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert_git_ok(
+            root,
+            &[
+                "commit",
+                "-m",
+                "merge: integrate feat/side",
+                "-m",
+                "Line 1 of merge body.\nLine 2 of merge body.",
+            ],
+        );
+        let merge_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) = block_on(manager.open_repo_handle(root, None)).expect("open repo");
+
+        // A. 根提交详情（对比 EMPTY_TREE）
+        let root_detail = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: root_oid.clone(),
+                parent_oid: None,
+                request_id: "detail-root".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("root commit detail");
+        assert_eq!(root_detail.commit_oid, root_oid);
+        assert_eq!(root_detail.selected_parent_oid, None);
+        assert!(root_detail.parent_oids.is_empty());
+        assert!(root_detail.parents.is_empty());
+        assert_eq!(root_detail.subject, "root: init repo");
+        assert_eq!(root_detail.body, "Root commit body.");
+        assert_eq!(root_detail.author_name, "Turret Test");
+        assert_eq!(root_detail.committer_name, "Turret Test");
+        let readme_entry = root_detail
+            .files
+            .iter()
+            .find(|f| f.repo_path == "README.md")
+            .expect("README.md in root commit");
+        assert_eq!(readme_entry.status, FileChangeStatus::Added);
+        assert_eq!(readme_entry.additions, Some(2));
+        assert_eq!(readme_entry.deletions, Some(0));
+        let bin_entry = root_detail
+            .files
+            .iter()
+            .find(|f| f.repo_path == "blob.bin")
+            .expect("blob.bin in root commit");
+        assert_eq!(bin_entry.status, FileChangeStatus::Added);
+        assert_eq!(bin_entry.additions, None);
+        assert_eq!(bin_entry.deletions, None);
+
+        // 根提交显式传 parent_oid 必须拒绝
+        let root_bad_parent = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: root_oid.clone(),
+                parent_oid: Some(p1_oid.clone()),
+                request_id: "detail-root-bad".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("root commit must reject parent_oid");
+        assert_eq!(root_bad_parent.code, AppErrorCode::InvalidInput);
+
+        // B. 合并提交默认详情（对比 Parent 0 = p1_oid）
+        let merge_detail_p1 = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: merge_oid.clone(),
+                parent_oid: None,
+                request_id: "detail-merge-p1".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("merge commit detail default p1");
+        assert_eq!(
+            merge_detail_p1.selected_parent_oid.as_deref(),
+            Some(p1_oid.as_str())
+        );
+        assert_eq!(
+            merge_detail_p1.parent_oids,
+            vec![p1_oid.clone(), p2_oid.clone()]
+        );
+        assert_eq!(merge_detail_p1.parents.len(), 2);
+        assert_eq!(merge_detail_p1.parents[0].oid, p1_oid);
+        assert_eq!(
+            merge_detail_p1.parents[0].subject,
+            "main: update docs and rename"
+        );
+        assert_eq!(merge_detail_p1.parents[1].oid, p2_oid);
+        assert_eq!(merge_detail_p1.parents[1].subject, "side: add feature file");
+        assert_eq!(
+            merge_detail_p1.body,
+            "Line 1 of merge body.\nLine 2 of merge body."
+        );
+        assert!(merge_detail_p1
+            .files
+            .iter()
+            .any(|f| f.repo_path == "side_only.txt" && f.status == FileChangeStatus::Added));
+
+        // C. 合并提交切换基准为 Parent 1 = p2_oid
+        let merge_detail_p2 = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: merge_oid.clone(),
+                parent_oid: Some(p2_oid.clone()),
+                request_id: "detail-merge-p2".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("merge commit detail p2");
+        assert_eq!(
+            merge_detail_p2.selected_parent_oid.as_deref(),
+            Some(p2_oid.as_str())
+        );
+        assert!(merge_detail_p2
+            .files
+            .iter()
+            .any(|f| f.repo_path == "README.md" && f.status == FileChangeStatus::Modified));
+        assert!(merge_detail_p2
+            .files
+            .iter()
+            .any(|f| f.repo_path == "new_name.txt"
+                && f.status == FileChangeStatus::Renamed
+                && f.old_path.as_deref() == Some("old_name.txt")));
+
+        // D. 非法 parent_oid 返回 InvalidInput
+        let bad_parent_err = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: merge_oid.clone(),
+                parent_oid: Some(root_oid.clone()),
+                request_id: "detail-merge-bad-parent".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("non-parent oid must be rejected");
+        assert_eq!(bad_parent_err.code, AppErrorCode::InvalidInput);
+
+        // E. Commit Diff（read_file_diff_with_env）：根提交文本、图片、二进制，普通提交纯重命名，合并提交双 Parent 切换
+        let make_commit_diff_req = |path: &str, commit: &str, parent: Option<&str>| DiffRequest {
+            repo_id: handle.repo_id().to_string(),
+            repo_path: path.to_string(),
+            basis: DiffBasis::Commit,
+            ignore_whitespace: false,
+            state_version: snap.state_version,
+            index_version: snap.index_version,
+            request_id: Some(format!("cdiff-{path}")),
+            hunk_index: None,
+            chunk_index: None,
+            commit_oid: Some(commit.to_string()),
+            parent_oid: parent.map(ToString::to_string),
+        };
+
+        let root_readme_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("README.md", &root_oid, None),
+            &env_state,
+        ))
+        .expect("root commit README.md diff");
+        assert_eq!(root_readme_diff.basis, DiffBasis::Commit);
+        assert_eq!(root_readme_diff.kind, DiffKind::Text);
+        assert_eq!(
+            root_readme_diff.commit_oid.as_deref(),
+            Some(root_oid.as_str())
+        );
+        assert_eq!(root_readme_diff.parent_oid, None);
+        assert_eq!(root_readme_diff.old_mode, None);
+        assert_eq!(root_readme_diff.new_mode.as_deref(), Some("100644"));
+        assert_eq!(root_readme_diff.lines.len(), 2);
+        assert!(root_readme_diff
+            .lines
+            .iter()
+            .all(|l| l.kind == DiffLineKind::Addition));
+
+        let root_img_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("icon.png", &root_oid, None),
+            &env_state,
+        ))
+        .expect("root commit image diff");
+        assert_eq!(root_img_diff.kind, DiffKind::Image);
+        let img_meta = root_img_diff.image_diff.expect("image diff metadata");
+        assert!(img_meta.old_side.is_none());
+        let new_img = img_meta.new_side.expect("new image side");
+        assert_eq!(new_img.width, 2);
+        assert_eq!(new_img.height, 2);
+        assert!(new_img.preview_handle.is_some());
+
+        let root_bin_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("blob.bin", &root_oid, None),
+            &env_state,
+        ))
+        .expect("root commit binary diff");
+        assert_eq!(root_bin_diff.kind, DiffKind::Binary);
+        assert!(root_bin_diff.summary_only);
+
+        let rename_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("new_name.txt", &p1_oid, None),
+            &env_state,
+        ))
+        .expect("pure rename commit diff");
+        assert_eq!(rename_diff.kind, DiffKind::RenameOnly);
+        assert_eq!(rename_diff.old_path.as_deref(), Some("old_name.txt"));
+        assert_eq!(rename_diff.new_path.as_deref(), Some("new_name.txt"));
+        assert_eq!(rename_diff.parent_oid.as_deref(), Some(root_oid.as_str()));
+
+        let merge_diff_vs_p1 = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("shared.txt", &merge_oid, Some(&p1_oid)),
+            &env_state,
+        ))
+        .expect("merge commit diff vs p1");
+        let merge_diff_vs_p2 = block_on(read_file_diff_with_env(
+            &handle,
+            make_commit_diff_req("shared.txt", &merge_oid, Some(&p2_oid)),
+            &env_state,
+        ))
+        .expect("merge commit diff vs p2");
+
+        assert_eq!(
+            merge_diff_vs_p1.parent_oid.as_deref(),
+            Some(p1_oid.as_str())
+        );
+        assert_eq!(
+            merge_diff_vs_p2.parent_oid.as_deref(),
+            Some(p2_oid.as_str())
+        );
+        assert_ne!(
+            merge_diff_vs_p1.source_fingerprint,
+            merge_diff_vs_p2.source_fingerprint
+        );
+        assert!(merge_diff_vs_p1
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content == "main version"));
+        assert!(merge_diff_vs_p2
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content == "side version"));
+        assert!(merge_diff_vs_p1.lines.iter().any(
+            |l| l.kind == DiffLineKind::Addition && l.content == "merged main+side resolution"
+        ));
+
+        // F. P2-02：以独立原生 `git diff-tree` 结果为真值，精确核对根提交与合并提交两个 Parent 的完整文件集合、
+        //    状态、新旧路径（杜绝并集误绿），并逐项回放对应 Commit Diff 验证全部成功一致
+        let normalize_detail_files = |files: &[CommitFileEntry]| {
+            let mut v: Vec<(String, FileChangeStatus, Option<String>)> = files
+                .iter()
+                .map(|f| (f.repo_path.clone(), f.status, f.old_path.clone()))
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+            v
+        };
+
+        let expected_root_files =
+            collect_independent_diff_tree_truth(root, EMPTY_TREE_OID, &root_oid);
+        assert_eq!(
+            normalize_detail_files(&root_detail.files),
+            expected_root_files,
+            "root commit detail files must exactly match independent git diff-tree"
+        );
+
+        let expected_merge_p1_files =
+            collect_independent_diff_tree_truth(root, &p1_oid, &merge_oid);
+        assert_eq!(
+            normalize_detail_files(&merge_detail_p1.files),
+            expected_merge_p1_files,
+            "merge commit detail vs parent 1 must exactly match independent git diff-tree"
+        );
+        assert!(
+            !merge_detail_p1
+                .files
+                .iter()
+                .any(|f| f.repo_path == "new_name.txt"),
+            "parent 1 file list must not leak parent 2-only changes"
+        );
+
+        let expected_merge_p2_files =
+            collect_independent_diff_tree_truth(root, &p2_oid, &merge_oid);
+        assert_eq!(
+            normalize_detail_files(&merge_detail_p2.files),
+            expected_merge_p2_files,
+            "merge commit detail vs parent 2 must exactly match independent git diff-tree"
+        );
+        assert!(
+            !merge_detail_p2
+                .files
+                .iter()
+                .any(|f| f.repo_path == "side_only.txt"),
+            "parent 2 file list must not leak parent 1-only changes"
+        );
+
+        for detail in [&root_detail, &merge_detail_p1, &merge_detail_p2] {
+            for file in &detail.files {
+                let replayed = block_on(read_file_diff_with_env(
+                    &handle,
+                    make_commit_diff_req(
+                        &file.repo_path,
+                        &detail.commit_oid,
+                        detail.selected_parent_oid.as_deref(),
+                    ),
+                    &env_state,
+                ))
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "replaying commit diff failed for '{}' (commit={}, parent={:?}): {:?}",
+                        file.repo_path, detail.commit_oid, detail.selected_parent_oid, err
+                    )
+                });
+                assert_eq!(replayed.basis, DiffBasis::Commit);
+                assert_eq!(
+                    replayed.commit_oid.as_deref(),
+                    Some(detail.commit_oid.as_str())
+                );
+                assert_eq!(replayed.parent_oid, detail.selected_parent_oid);
+                assert_eq!(replayed.repo_path, file.repo_path);
+                if file.status == FileChangeStatus::Renamed {
+                    assert_eq!(replayed.old_path, file.old_path);
+                    assert_eq!(replayed.new_path.as_deref(), Some(file.repo_path.as_str()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amend_baseline_covers_unborn_root_normal_merge_pushed_unpushed_and_detached() {
+        use crate::repo_manager::RepoManager;
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+
+        // 1. Unborn HEAD 必须返回明确 InvalidInput 错误
+        let unborn_repo = init_main_branch_fixture_repo("turret-reader-11a2-amend-unborn");
+        let (unborn_handle, _) =
+            block_on(manager.open_repo_handle(unborn_repo.path(), None)).expect("open unborn repo");
+        let unborn_err = block_on(get_amend_baseline_with_env(
+            &unborn_handle,
+            AmendBaselineRequest {
+                repo_id: unborn_handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("unborn HEAD amend baseline must fail");
+        assert_eq!(unborn_err.code, AppErrorCode::InvalidInput);
+
+        // 2. 根提交、普通提交（已推送 / 未推送）、合并提交、Detached HEAD 与进行中冲突态
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-11a2-amend-full");
+        let bare_dir = sandbox.path().join("origin.git");
+        let work_dir = sandbox.path().join("work");
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        assert_git_ok(&bare_dir, &["init", "--bare"]);
+        assert_git_ok(&bare_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+
+        assert_git_ok(&work_dir, &["init"]);
+        assert_git_ok(&work_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&work_dir, &["config", "--local", "core.autocrlf", "false"]);
+        assert_git_ok(&work_dir, &["remote", "add", "origin", &bare_str]);
+
+        // 根提交（尚未推送，无上游）
+        write_file_rel(&work_dir, "a.txt", b"root\n");
+        assert_git_ok(&work_dir, &["add", "a.txt"]);
+        assert_git_ok(
+            &work_dir,
+            &["commit", "-m", "root subject", "-m", "root body line"],
+        );
+        let root_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let (handle, _) =
+            block_on(manager.open_repo_handle(&work_dir, None)).expect("open work repo");
+        let root_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("root amend baseline");
+        assert_eq!(root_base.head_oid, root_oid);
+        assert!(root_base.parent_oids.is_empty());
+        assert_eq!(root_base.subject, "root subject");
+        assert_eq!(root_base.body, "root body line");
+        assert!(root_base.is_root_commit);
+        assert!(!root_base.is_merge_commit);
+        assert!(!root_base.is_pushed_to_upstream);
+        assert_eq!(root_base.upstream_ref, None);
+        assert!(root_base.can_amend_message_only);
+
+        // 推送根提交并建立上游跟踪，再新增 1 条普通提交（先未推送、再推送）
+        assert_git_ok(&work_dir, &["push", "-u", "origin", "main"]);
+        write_file_rel(&work_dir, "b.txt", b"second\n");
+        assert_git_ok(&work_dir, &["add", "b.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "second commit"]);
+        let second_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let unpushed_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("unpushed normal amend baseline");
+        assert_eq!(unpushed_base.head_oid, second_oid);
+        assert_eq!(unpushed_base.parent_oids, vec![root_oid.clone()]);
+        assert!(!unpushed_base.is_root_commit);
+        assert!(!unpushed_base.is_merge_commit);
+        assert!(!unpushed_base.is_pushed_to_upstream);
+        assert_eq!(
+            unpushed_base.upstream_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert!(unpushed_base.can_amend_message_only);
+
+        assert_git_ok(&work_dir, &["push", "origin", "main"]);
+        let pushed_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("pushed normal amend baseline");
+        assert!(pushed_base.is_pushed_to_upstream);
+        assert_eq!(
+            pushed_base.upstream_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+
+        // 合并提交（未推送）
+        assert_git_ok(&work_dir, &["checkout", "-b", "feat/merge-test", &root_oid]);
+        write_file_rel(&work_dir, "c.txt", b"branch c\n");
+        assert_git_ok(&work_dir, &["add", "c.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "branch c"]);
+        assert_git_ok(&work_dir, &["checkout", "main"]);
+        assert_git_ok(
+            &work_dir,
+            &[
+                "merge",
+                "--no-ff",
+                "feat/merge-test",
+                "-m",
+                "merge feat/merge-test",
+                "-m",
+                "Merge details.",
+            ],
+        );
+
+        let merge_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("merge amend baseline");
+        assert!(!merge_base.is_root_commit);
+        assert!(merge_base.is_merge_commit);
+        assert_eq!(merge_base.parent_oids.len(), 2);
+        assert!(!merge_base.is_pushed_to_upstream);
+        assert_eq!(merge_base.subject, "merge feat/merge-test");
+        assert_eq!(merge_base.body, "Merge details.");
+        assert!(merge_base.can_amend_message_only);
+
+        // Detached HEAD：无上游，is_pushed_to_upstream=false，可 amend
+        assert_git_ok(&work_dir, &["checkout", "--detach", "HEAD"]);
+        let detached_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("detached amend baseline");
+        assert_eq!(detached_base.upstream_ref, None);
+        assert!(!detached_base.is_pushed_to_upstream);
+        assert!(detached_base.can_amend_message_only);
+
+        // 进行中合并冲突：can_amend_message_only 必须为 false
+        assert_git_ok(&work_dir, &["checkout", "main"]);
+        write_file_rel(&work_dir, "conflict.txt", b"main side\n");
+        assert_git_ok(&work_dir, &["add", "conflict.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "main conflict side"]);
+
+        assert_git_ok(&work_dir, &["checkout", "-b", "feat/conflict", &root_oid]);
+        write_file_rel(&work_dir, "conflict.txt", b"feat side\n");
+        assert_git_ok(&work_dir, &["add", "conflict.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "feat conflict side"]);
+
+        assert_git_ok(&work_dir, &["checkout", "main"]);
+        let conflict_merge = run_git_fixture(&work_dir, &["merge", "feat/conflict"]);
+        assert!(!conflict_merge.status.success());
+
+        let conflict_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during merge conflict");
+        assert!(!conflict_base.can_amend_message_only);
+    }
+
+    // ========================================================================
+    // 11A.2 R2 回归测试：P1-07 / P1-11 / P1-12 / P1-13 / P1-14 / P1-15 / P1-16 / P1-17 / P2-02 / P2-05 / P2-06
+    // ========================================================================
+
+    /// 辅助：携带标准输入字节执行隔离 Git 测试命令（用于跨平台 `git mktree -z` / `git commit-tree` 等）
+    fn run_git_fixture_with_stdin(
+        dir: &Path,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> std::process::Output {
+        use std::io::Write;
+        let mut cmd = Command::new(platform::default_git_program(platform::current_platform()));
+        cmd.args(args)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        platform::strip_inherited_git_env(&mut cmd);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", isolated_global_config_path())
+            .env("GIT_AUTHOR_NAME", "Turret Test")
+            .env("GIT_AUTHOR_EMAIL", "test@turret.local")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_NAME", "Turret Test")
+            .env("GIT_COMMITTER_EMAIL", "test@turret.local")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let mut child = cmd.spawn().expect("spawn fixture git command with stdin");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_bytes)
+                .expect("write fixture git stdin bytes");
+        }
+        child
+            .wait_with_output()
+            .expect("wait fixture git command with stdin")
+    }
+
+    /// 辅助：直接运行独立原始 `git diff-tree -r -M -z --no-commit-id --raw --no-abbrev` 作为 P2-02 真值
+    fn collect_independent_diff_tree_truth(
+        repo_root: &Path,
+        base_oid: &str,
+        commit_oid: &str,
+    ) -> Vec<(String, FileChangeStatus, Option<String>)> {
+        let out = run_git_fixture(
+            repo_root,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff-tree",
+                "-r",
+                "-M",
+                "-z",
+                "--no-commit-id",
+                "--raw",
+                "--no-abbrev",
+                base_oid,
+                commit_oid,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "independent git diff-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parts: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+        let mut truth = Vec::new();
+        let mut idx = 0usize;
+        while idx < parts.len() {
+            let meta = parts[idx];
+            idx += 1;
+            if meta.is_empty() || !meta.starts_with(b":") {
+                continue;
+            }
+            let meta_str = std::str::from_utf8(&meta[1..]).expect("diff-tree meta utf-8");
+            let mut cols = meta_str.split_ascii_whitespace();
+            let _old_mode = cols.next().expect("old mode");
+            let _new_mode = cols.next().expect("new mode");
+            let _old_oid = cols.next().expect("old oid");
+            let _new_oid = cols.next().expect("new oid");
+            let status_tok = cols.next().expect("status");
+            let status_code = status_tok.as_bytes()[0];
+            let status = match status_code {
+                b'A' => FileChangeStatus::Added,
+                b'M' => FileChangeStatus::Modified,
+                b'D' => FileChangeStatus::Deleted,
+                b'R' => FileChangeStatus::Renamed,
+                b'C' => FileChangeStatus::Copied,
+                b'T' => FileChangeStatus::TypeChanged,
+                b'U' => FileChangeStatus::Conflicted,
+                other => panic!("unexpected diff-tree status byte: 0x{other:02x}"),
+            };
+            if matches!(status_code, b'R' | b'C') {
+                let old_p = encode_repo_path_bytes(parts[idx]);
+                let new_p = encode_repo_path_bytes(parts[idx + 1]);
+                idx += 2;
+                truth.push((new_p, status, Some(old_p)));
+            } else {
+                let path = encode_repo_path_bytes(parts[idx]);
+                idx += 1;
+                truth.push((path, status, None));
+            }
+        }
+        truth.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        truth
+    }
+
+    #[test]
+    fn p1_07_image_preview_binds_session_generation_and_rejects_after_close_or_reopen() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p107-session-preview");
+        let root = repo.path();
+
+        let ihdr_buf = make_ihdr_payload(3, 3);
+        let ihdr_slice: &[u8] = &ihdr_buf;
+        let idat_slice: &[u8] = &[0x08, 0xD7, 0x63, 0xF8, 0x0F, 0x00, 0x01, 0x01];
+        let empty_slice: &[u8] = &[];
+        let png_bytes = build_png_with_chunks(&[
+            (b"IHDR", ihdr_slice),
+            (b"IDAT", idat_slice),
+            (b"IEND", empty_slice),
+        ]);
+        write_file_rel(root, "logo.png", &png_bytes);
+        assert_git_ok(root, &["add", "logo.png"]);
+        assert_git_ok(root, &["commit", "-m", "add png"]);
+        let head_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = Arc::new(RepoManager::new(env_state.clone()));
+        let (handle1, snap1) =
+            block_on(manager.open_repo_handle(root, None)).expect("open repo session 1");
+        let gen1 = handle1.session_generation();
+        assert!(handle1.is_session_active());
+        assert!(!handle1.is_closed());
+
+        let make_commit_img_req = |snap: &RepoSnapshot| DiffRequest {
+            repo_id: snap.repo_id.clone(),
+            repo_path: "logo.png".to_string(),
+            basis: DiffBasis::Commit,
+            ignore_whitespace: false,
+            state_version: snap.state_version,
+            index_version: snap.index_version,
+            request_id: Some("p107-commit-img".to_string()),
+            hunk_index: None,
+            chunk_index: None,
+            commit_oid: Some(head_oid.clone()),
+            parent_oid: None,
+        };
+
+        // 1. 在途 Commit 图片 Diff 期间关仓（Arc<RepoHandle> 仍被当前读取持有）：
+        //    必须拒绝签发新预览句柄并返回 StaleState
+        let mgr_for_close = Arc::clone(&manager);
+        let id_for_close = handle1.repo_id().to_string();
+        let mid_close_err = block_on(read_file_diff_with_env_internal(
+            &handle1,
+            make_commit_img_req(&snap1),
+            &env_state,
+            Some(Box::new(move || {
+                let _ = mgr_for_close.close_repo(&id_for_close);
+            })),
+        ))
+        .expect_err("in-flight commit image diff closed mid-flight must return StaleState");
+        assert_eq!(mid_close_err.code, AppErrorCode::StaleState);
+        assert!(handle1.is_closed());
+        assert!(!handle1.is_session_active());
+
+        // 对已关闭的句柄继续调用 read_file_diff 同样必须被拒绝
+        let after_close_err = block_on(read_file_diff_with_env(
+            &handle1,
+            make_commit_img_req(&snap1),
+            &env_state,
+        ))
+        .expect_err("closed handle must not serve commit image diff");
+        assert_eq!(after_close_err.code, AppErrorCode::StaleState);
+
+        // 2. 重开同仓进入新会话代次 gen2，签发预览句柄后再关仓（同时保持 handle2 存活以模拟旧 watch 仍未 Drop）：
+        //    解析端不得退回旧 watch 版本，必须立即拒绝旧会话句柄
+        let (handle2, snap2) =
+            block_on(manager.open_repo_handle(root, None)).expect("reopen repo session 2");
+        let gen2 = handle2.session_generation();
+        assert!(gen2 > gen1, "reopened session must advance generation");
+
+        let diff2 = block_on(read_file_diff_with_env(
+            &handle2,
+            make_commit_img_req(&snap2),
+            &env_state,
+        ))
+        .expect("active session 2 commit image diff must succeed");
+        let side2 = diff2
+            .image_diff
+            .as_ref()
+            .and_then(|m| m.new_side.as_ref())
+            .expect("new_side metadata");
+        let preview_h2 = side2
+            .preview_handle
+            .as_deref()
+            .expect("active session 2 must issue preview_handle");
+
+        assert!(resolve_image_preview_handle(
+            preview_h2,
+            &snap2.repo_id,
+            snap2.state_version,
+            snap2.index_version,
+        )
+        .is_ok());
+
+        // 关仓但刻意保持 `handle2` 不 Drop（watch 通道仍然活着），检验会话关闭标记立即生效
+        assert!(manager.close_repo(handle2.repo_id()));
+        assert!(handle2.is_closed());
+        assert!(!handle2.is_session_active());
+
+        let resolve_closed = resolve_image_preview_handle(
+            preview_h2,
+            &snap2.repo_id,
+            snap2.state_version,
+            snap2.index_version,
+        )
+        .expect_err("closed session preview handle must fail even while RepoHandle Arc is alive");
+        assert_eq!(resolve_closed.code, AppErrorCode::StaleState);
+
+        let strict_closed = resolve_image_preview_handle_strict(
+            preview_h2,
+            &snap2.repo_id,
+            DiffBasis::Commit,
+            snap2.state_version,
+            snap2.index_version,
+            "new",
+            &side2.fingerprint,
+        )
+        .expect_err("strict resolve on closed session must return StaleState");
+        assert_eq!(strict_closed.code, AppErrorCode::StaleState);
+        assert_eq!(
+            strict_closed
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("preview_not_found_or_expired")
+        );
+
+        // 3. 再次重开进入 gen3：gen2 的旧句柄继续失效，gen3 新签发句柄正常可用
+        let (handle3, snap3) =
+            block_on(manager.open_repo_handle(root, None)).expect("reopen repo session 3");
+        assert!(handle3.session_generation() > gen2);
+        assert_eq!(
+            resolve_image_preview_handle(
+                preview_h2,
+                &snap2.repo_id,
+                snap2.state_version,
+                snap2.index_version,
+            )
+            .expect_err("superseded generation handle must stay revoked")
+            .code,
+            AppErrorCode::StaleState
+        );
+
+        let diff3 = block_on(read_file_diff_with_env(
+            &handle3,
+            make_commit_img_req(&snap3),
+            &env_state,
+        ))
+        .expect("active session 3 commit image diff must succeed");
+        let side3 = diff3
+            .image_diff
+            .as_ref()
+            .and_then(|m| m.new_side.as_ref())
+            .expect("session 3 new_side");
+        let preview_h3 = side3
+            .preview_handle
+            .as_deref()
+            .expect("session 3 preview handle");
+        let payload3 = resolve_image_preview_handle_strict(
+            preview_h3,
+            &snap3.repo_id,
+            DiffBasis::Commit,
+            snap3.state_version,
+            snap3.index_version,
+            "new",
+            &side3.fingerprint,
+        )
+        .expect("active session 3 preview handle must resolve");
+        assert_eq!(payload3.bytes, png_bytes);
+
+        let _ = manager.close_repo(handle3.repo_id());
+    }
+
+    #[test]
+    fn p1_11_history_cursor_binds_commit_graph_and_rejects_branch_switch_or_merge_drift() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p111-cursor-graph");
+        let root = repo.path();
+
+        // 构造同时间戳合并图：base -> (m1 -> m2) + (s1 -> s2) -> M（共 6 个提交）
+        write_file_rel(root, "base.txt", b"base\n");
+        assert_git_ok(root, &["add", "base.txt"]);
+        assert_git_ok(root, &["commit", "-m", "base"]);
+        let base_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        write_file_rel(root, "m1.txt", b"m1\n");
+        assert_git_ok(root, &["add", "m1.txt"]);
+        assert_git_ok(root, &["commit", "-m", "m1"]);
+        write_file_rel(root, "m2.txt", b"m2\n");
+        assert_git_ok(root, &["add", "m2.txt"]);
+        assert_git_ok(root, &["commit", "-m", "m2"]);
+
+        assert_git_ok(root, &["checkout", "-b", "side", &base_oid]);
+        write_file_rel(root, "s1.txt", b"s1\n");
+        assert_git_ok(root, &["add", "s1.txt"]);
+        assert_git_ok(root, &["commit", "-m", "s1"]);
+        write_file_rel(root, "s2.txt", b"s2\n");
+        assert_git_ok(root, &["add", "s2.txt"]);
+        assert_git_ok(root, &["commit", "-m", "s2"]);
+
+        assert_git_ok(root, &["checkout", "main"]);
+        assert_git_ok(root, &["merge", "--no-ff", "side", "-m", "M: merge side"]);
+        let merge_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+        assert_git_ok(root, &["branch", "full-merge-backup", &merge_oid]);
+
+        let expected_full: Vec<String> = assert_git_ok(root, &["rev-list", "HEAD"])
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(expected_full.len(), 6);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _) = block_on(manager.open_repo_handle(root, None)).expect("open p111 repo");
+
+        // 1. 翻页期间切到仍包含游标提交但缺失合并另一侧的分支 -> 必须返回 StaleState，不得静默丢侧枝提交
+        let p1_head = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: None,
+                cursor: None,
+                limit: 3,
+                request_id: "p111-head-p1".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("head page 1");
+        assert!(p1_head.has_more);
+        let p1_head_cursor = p1_head.next_cursor.expect("head page 1 cursor");
+        // 在游标末条提交上创建并切到新分支：该分支仍包含 cursor.last_oid，但原合并图未读侧枝已不可达
+        assert_git_ok(
+            root,
+            &["checkout", "-b", "switch-target", &p1_head_cursor.last_oid],
+        );
+        let branch_switch_err = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: None,
+                cursor: Some(p1_head_cursor),
+                limit: 3,
+                request_id: "p111-head-p2-switched".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("branch switch during HEAD pagination must return StaleState");
+        assert_eq!(branch_switch_err.code, AppErrorCode::StaleState);
+
+        // 2. 按显式 refName 分页期间，该引用非快进回退至游标提交（丢弃合并另一侧分支）-> 必须返回 StaleState
+        assert_git_ok(root, &["checkout", "main"]);
+        let p1_named = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: None,
+                limit: 3,
+                request_id: "p111-named-p1".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("named ref page 1");
+        let p1_named_cursor = p1_named.next_cursor.expect("named ref page 1 cursor");
+        assert_git_ok(root, &["reset", "--hard", &p1_named_cursor.last_oid]);
+
+        let merge_drift_err = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/main".to_string()),
+                cursor: Some(p1_named_cursor),
+                limit: 3,
+                request_id: "p111-named-p2-drifted".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("non-fast-forward merge side-branch drift must return StaleState");
+        assert_eq!(merge_drift_err.code, AppErrorCode::StaleState);
+
+        // 3. 未经首次查询锚定的伪造/过期游标 -> 无法证明提交图连续，必须返回 StaleState
+        let forged_err = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: Some("refs/heads/full-merge-backup".to_string()),
+                cursor: Some(CommitHistoryCursor {
+                    last_oid: base_oid,
+                    last_committer_timestamp_sec: 1_700_000_000,
+                    offset: 1,
+                }),
+                limit: 3,
+                request_id: "p111-forged".to_string(),
+            },
+            &env_state,
+        ))
+        .expect_err("unanchored cursor must return StaleState");
+        assert_eq!(forged_err.code, AppErrorCode::StaleState);
+
+        // 4. 固定提交图下同时间戳全量分页仍 100% 无重复无遗漏
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = block_on(list_history_with_env(
+                &handle,
+                CommitHistoryRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    ref_name: Some("refs/heads/full-merge-backup".to_string()),
+                    cursor: cursor.clone(),
+                    limit: 2,
+                    request_id: "p111-stable".to_string(),
+                },
+                &env_state,
+            ))
+            .expect("fixed graph pagination must succeed");
+            seen.extend(page.entries.into_iter().map(|e| e.oid));
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(seen, expected_full);
+    }
+
+    #[test]
+    fn p1_12_list_refs_and_amend_baseline_keep_versions_consistent_and_handle_mid_read_drift() {
+        use crate::repo_manager::RepoManager;
+        use std::sync::atomic::AtomicBool;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-p112-consistency");
+        let bare_dir = sandbox.path().join("origin.git");
+        let work_dir = sandbox.path().join("work");
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        assert_git_ok(&bare_dir, &["init", "--bare"]);
+        assert_git_ok(&bare_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+
+        assert_git_ok(&work_dir, &["init"]);
+        assert_git_ok(&work_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&work_dir, &["config", "--local", "core.autocrlf", "false"]);
+        assert_git_ok(&work_dir, &["remote", "add", "origin", &bare_str]);
+
+        write_file_rel(&work_dir, "a.txt", b"c1\n");
+        assert_git_ok(&work_dir, &["add", "a.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "c1"]);
+        assert_git_ok(&work_dir, &["push", "-u", "origin", "main"]);
+
+        // 构造无远端上游的分支 `local-only`
+        assert_git_ok(&work_dir, &["checkout", "-b", "local-only"]);
+        write_file_rel(&work_dir, "local.txt", b"local branch\n");
+        assert_git_ok(&work_dir, &["add", "local.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "local only commit"]);
+        let local_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+        assert_git_ok(&work_dir, &["checkout", "main"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap1) =
+            block_on(manager.open_repo_handle(&work_dir, None)).expect("open work repo");
+
+        // 1. 外部新增提交后不手动刷新，list_refs 与 get_amend_baseline 必须推进版本号而非返回旧版本配新 HEAD
+        write_file_rel(&work_dir, "a.txt", b"c1\nc2\n");
+        assert_git_ok(&work_dir, &["add", "a.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "c2"]);
+        let c2_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let refs_c2 = block_on(list_refs_with_env(
+            &handle,
+            ListRefsRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("list_refs after external commit");
+        assert_eq!(refs_c2.head_oid.as_deref(), Some(c2_oid.as_str()));
+        assert!(
+            refs_c2.state_version > snap1.state_version,
+            "list_refs must advance state_version instead of returning stale version with new HEAD"
+        );
+        assert_eq!(
+            refs_c2.state_version,
+            handle.latest_snapshot().state_version
+        );
+
+        write_file_rel(&work_dir, "a.txt", b"c1\nc2\nc3\n");
+        assert_git_ok(&work_dir, &["add", "a.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "c3"]);
+        assert_git_ok(&work_dir, &["push", "origin", "main"]);
+        let c3_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let base_c3 = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline after external commit");
+        assert_eq!(base_c3.head_oid, c3_oid);
+        assert!(base_c3.state_version > refs_c2.state_version);
+        assert!(base_c3.index_version > snap1.index_version);
+        assert_eq!(
+            (base_c3.state_version, base_c3.index_version),
+            handle.current_versions()
+        );
+        assert!(base_c3.is_pushed_to_upstream);
+
+        // 2. 读中单次 checkout 漂移：安全重读并返回新分支一致状态，绝不返回旧 HEAD 配新分支上游
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        let dir_for_once = work_dir.clone();
+        let once_hook: MidReadAttemptHook = Arc::new(move |attempt| {
+            if attempt == 0 && !fired_clone.swap(true, Ordering::SeqCst) {
+                assert_git_ok(&dir_for_once, &["checkout", "local-only"]);
+            }
+        });
+        let retried_base = block_on(get_amend_baseline_with_env_internal(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+            Some(once_hook),
+        ))
+        .expect("single mid-read checkout should safely re-read consistent state");
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(retried_base.head_oid, local_oid);
+        assert_eq!(retried_base.upstream_ref, None);
+        assert!(!retried_base.is_pushed_to_upstream);
+        assert!(retried_base.state_version > base_c3.state_version);
+        assert_eq!(
+            (retried_base.state_version, retried_base.index_version),
+            handle.current_versions()
+        );
+
+        // 3. 持续读中 checkout 漂移超过重试上限 -> 明确返回 StaleState
+        let dir_for_loop_refs = work_dir.clone();
+        let loop_hook_refs: MidReadAttemptHook = Arc::new(move |attempt| {
+            let target = if attempt % 2 == 0 {
+                "main"
+            } else {
+                "local-only"
+            };
+            assert_git_ok(&dir_for_loop_refs, &["checkout", target]);
+        });
+        let refs_stale_err = block_on(list_refs_with_env_internal(
+            &handle,
+            ListRefsRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+            Some(loop_hook_refs),
+        ))
+        .expect_err("persistent mid-read checkout during list_refs must return StaleState");
+        assert_eq!(refs_stale_err.code, AppErrorCode::StaleState);
+
+        assert_git_ok(&work_dir, &["checkout", "local-only"]);
+        let dir_for_loop_amend = work_dir.clone();
+        let loop_hook_amend: MidReadAttemptHook = Arc::new(move |attempt| {
+            let target = if attempt % 2 == 0 {
+                "main"
+            } else {
+                "local-only"
+            };
+            assert_git_ok(&dir_for_loop_amend, &["checkout", target]);
+        });
+        let amend_stale_err = block_on(get_amend_baseline_with_env_internal(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+            Some(loop_hook_amend),
+        ))
+        .expect_err(
+            "persistent mid-read checkout during get_amend_baseline must return StaleState",
+        );
+        assert_eq!(amend_stale_err.code, AppErrorCode::StaleState);
+    }
+
+    #[test]
+    fn p1_13_commit_diff_enforces_unified_version_and_head_consistency() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p113-commit-diff-ver");
+        let root = repo.path();
+
+        write_file_rel(root, "app.txt", b"v1\n");
+        assert_git_ok(root, &["add", "app.txt"]);
+        assert_git_ok(root, &["commit", "-m", "commit v1"]);
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap1) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p113 repo");
+
+        // 外部推进 HEAD 至 v2（先不刷新 handle）
+        write_file_rel(root, "app.txt", b"v1\nv2\n");
+        assert_git_ok(root, &["add", "app.txt"]);
+        assert_git_ok(root, &["commit", "-m", "commit v2"]);
+        let c2_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let make_head_diff_req = |state_ver: u64, index_ver: u64| DiffRequest {
+            repo_id: handle.repo_id().to_string(),
+            repo_path: "app.txt".to_string(),
+            basis: DiffBasis::Commit,
+            ignore_whitespace: false,
+            state_version: state_ver,
+            index_version: index_ver,
+            request_id: Some("p113-head".to_string()),
+            hunk_index: None,
+            chunk_index: None,
+            commit_oid: Some("HEAD".to_string()),
+            parent_oid: None,
+        };
+
+        // 1. 句柄未刷新但磁盘 HEAD 已推进：旧快照版本请求 commitOid=HEAD 必须返回 StaleState，不得偷读 v2
+        let unrefreshed_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_head_diff_req(snap1.state_version, snap1.index_version),
+            &env_state,
+        ))
+        .expect_err(
+            "external HEAD advance before refresh must reject commitOid=HEAD with StaleState",
+        );
+        assert_eq!(unrefreshed_err.code, AppErrorCode::StaleState);
+
+        // 2. 句柄刷新至 snap2 后，携带旧 state_version 或旧 index_version 的 Commit Diff 均须返回 StaleState
+        let snap2 = block_on(handle.refresh_snapshot(None)).expect("refresh to snap2");
+        assert!(snap2.state_version > snap1.state_version);
+        assert!(snap2.index_version > snap1.index_version);
+
+        let stale_state_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_head_diff_req(snap1.state_version, snap2.index_version),
+            &env_state,
+        ))
+        .expect_err("stale state_version must be rejected on Commit Diff");
+        assert_eq!(stale_state_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            stale_state_err.latest_state_version,
+            Some(snap2.state_version)
+        );
+
+        let stale_index_err = block_on(read_file_diff_with_env(
+            &handle,
+            make_head_diff_req(snap2.state_version, snap1.index_version),
+            &env_state,
+        ))
+        .expect_err("stale index_version must be rejected on Commit Diff");
+        assert_eq!(stale_index_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            stale_index_err.latest_index_version,
+            Some(snap2.index_version)
+        );
+
+        // 3. 版本一致时 commitOid=HEAD 严格绑定解析到 c2_oid 并返回正确差异
+        let head_ok = block_on(read_file_diff_with_env(
+            &handle,
+            make_head_diff_req(snap2.state_version, snap2.index_version),
+            &env_state,
+        ))
+        .expect("matching version commitOid=HEAD must succeed");
+        assert_eq!(head_ok.commit_oid.as_deref(), Some(c2_oid.as_str()));
+        assert!(head_ok
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition && l.content == "v2"));
+
+        // 4. 读中外部推进 HEAD 至 v3（返回前复核拦截）-> 必须返回 StaleState
+        let root_for_hook = root.to_path_buf();
+        let mid_drift_err = block_on(read_file_diff_with_env_internal(
+            &handle,
+            make_head_diff_req(snap2.state_version, snap2.index_version),
+            &env_state,
+            Some(Box::new(move || {
+                write_file_rel(&root_for_hook, "app.txt", b"v1\nv2\nv3\n");
+                assert_git_ok(&root_for_hook, &["add", "app.txt"]);
+                assert_git_ok(&root_for_hook, &["commit", "-m", "commit v3"]);
+            })),
+        ))
+        .expect_err("mid-read HEAD advance during Commit Diff must return StaleState");
+        assert_eq!(mid_drift_err.code, AppErrorCode::StaleState);
+    }
+
+    #[test]
+    fn p1_14_special_paths_with_tab_newline_and_pure_spaces_roundtrip_commit_detail_and_diff() {
+        use crate::repo_manager::RepoManager;
+
+        // 1. 编码/解码无损与碰撞免疫校验
+        let special_cases: &[(&[u8], &str)] = &[
+            (b"tab\tname.txt", "tab line\n"),
+            (b"line1\nline2.txt", "newline path line\n"),
+            (b" ", "single space path line\n"),
+            (b"dir/   ", "nested pure spaces path line\n"),
+            (b"gitraw:literal.txt", "literal prefix line\n"),
+        ];
+        for (raw_path, _) in special_cases {
+            let encoded = encode_repo_path_bytes(raw_path);
+            assert!(
+                !encoded.trim().is_empty() && !encoded.chars().any(char::is_control),
+                "encoded repo_path '{encoded}' must satisfy validate_required_token"
+            );
+            assert_eq!(
+                decode_repo_path_bytes(&encoded).expect("decode encoded special path"),
+                *raw_path
+            );
+        }
+        assert!(encode_repo_path_bytes(b"tab\tname.txt").starts_with(RAW_PATH_HEX_PREFIX));
+        assert!(encode_repo_path_bytes(b"line1\nline2.txt").starts_with(RAW_PATH_HEX_PREFIX));
+        assert!(encode_repo_path_bytes(b" ").starts_with(RAW_PATH_HEX_PREFIX));
+        assert_eq!(
+            encode_repo_path_bytes(b"gitraw:literal.txt"),
+            "gitraw:lit:gitraw:literal.txt"
+        );
+
+        // 2. 通过跨平台 Git 对象树（`hash-object` + `mktree -z` + `commit-tree`）构造包含 `\t`、`\n`、纯空格路径的真实提交，
+        //    无需受宿主工作区文件系统文件名字符限制
+        let repo = init_main_branch_fixture_repo("turret-reader-p114-special-paths");
+        let root = repo.path();
+        write_file_rel(root, "seed.txt", b"seed\n");
+        assert_git_ok(root, &["add", "seed.txt"]);
+        assert_git_ok(root, &["commit", "-m", "seed"]);
+
+        let hash_blob = |content: &[u8]| -> String {
+            let out = run_git_fixture_with_stdin(root, &["hash-object", "-w", "--stdin"], content);
+            assert!(
+                out.status.success(),
+                "hash-object failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let tab_oid = hash_blob(b"tab line\n");
+        let nl_oid = hash_blob(b"newline path line\n");
+        let space_oid = hash_blob(b"single space path line\n");
+        let dir_spaces_oid = hash_blob(b"nested pure spaces path line\n");
+        let lit_oid = hash_blob(b"literal prefix line\n");
+
+        // 先建子目录 `dir` 的子树（含纯三空格文件 `"   "`）
+        let mut sub_tree_input = Vec::new();
+        sub_tree_input.extend_from_slice(format!("100644 blob {dir_spaces_oid}\t   ").as_bytes());
+        sub_tree_input.push(0);
+        let sub_tree_out = run_git_fixture_with_stdin(root, &["mktree", "-z"], &sub_tree_input);
+        assert!(
+            sub_tree_out.status.success(),
+            "mktree sub failed: {}",
+            String::from_utf8_lossy(&sub_tree_out.stderr)
+        );
+        let dir_tree_oid = String::from_utf8_lossy(&sub_tree_out.stdout)
+            .trim()
+            .to_string();
+
+        let mut root_tree_input = Vec::new();
+        for (mode_type_oid, name_bytes) in [
+            (
+                format!("100644 blob {tab_oid}"),
+                b"tab\tname.txt".as_slice(),
+            ),
+            (
+                format!("100644 blob {nl_oid}"),
+                b"line1\nline2.txt".as_slice(),
+            ),
+            (format!("100644 blob {space_oid}"), b" ".as_slice()),
+            (format!("040000 tree {dir_tree_oid}"), b"dir".as_slice()),
+            (
+                format!("100644 blob {lit_oid}"),
+                b"gitraw:literal.txt".as_slice(),
+            ),
+        ] {
+            root_tree_input.extend_from_slice(mode_type_oid.as_bytes());
+            root_tree_input.push(b'\t');
+            root_tree_input.extend_from_slice(name_bytes);
+            root_tree_input.push(0);
+        }
+        let root_tree_out = run_git_fixture_with_stdin(root, &["mktree", "-z"], &root_tree_input);
+        assert!(
+            root_tree_out.status.success(),
+            "mktree root failed: {}",
+            String::from_utf8_lossy(&root_tree_out.stderr)
+        );
+        let tree_oid = String::from_utf8_lossy(&root_tree_out.stdout)
+            .trim()
+            .to_string();
+
+        let commit_out = run_git_fixture_with_stdin(
+            root,
+            &["commit-tree", &tree_oid],
+            b"feat: special paths commit\n",
+        );
+        assert!(
+            commit_out.status.success(),
+            "commit-tree failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        );
+        let special_commit_oid = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        assert_git_ok(
+            root,
+            &[
+                "update-ref",
+                "refs/heads/special-paths",
+                &special_commit_oid,
+            ],
+        );
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p114 repo");
+
+        let detail = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: special_commit_oid.clone(),
+                parent_oid: None,
+                request_id: "p114-detail".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("get_commit_detail on special paths commit");
+        assert_eq!(detail.files.len(), special_cases.len());
+
+        // 逐项回放详情返回的 repo_path 到冻结契约校验与 Commit Diff
+        for file in &detail.files {
+            let decoded =
+                decode_repo_path_bytes(&file.repo_path).expect("lossless decode of detail path");
+            let expected_line = special_cases
+                .iter()
+                .find(|(raw, _)| *raw == decoded.as_slice())
+                .map(|(_, content)| content.trim_end_matches('\n'))
+                .unwrap_or_else(|| panic!("unexpected decoded path: {decoded:?}"));
+
+            let diff_req = DiffRequest {
+                repo_id: handle.repo_id().to_string(),
+                repo_path: file.repo_path.clone(),
+                basis: DiffBasis::Commit,
+                ignore_whitespace: false,
+                state_version: snap.state_version,
+                index_version: snap.index_version,
+                request_id: Some("p114-diff".to_string()),
+                hunk_index: None,
+                chunk_index: None,
+                commit_oid: Some(special_commit_oid.clone()),
+                parent_oid: None,
+            };
+            validate_commit_diff_request(&diff_req)
+                .expect("detail repo_path must pass frozen validate_commit_diff_request");
+
+            let diff = block_on(read_file_diff_with_env(&handle, diff_req, &env_state))
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "Commit Diff failed for special path '{}' (decoded {:?}): {:?}",
+                        file.repo_path, decoded, err
+                    )
+                });
+            assert_eq!(diff.kind, DiffKind::Text);
+            assert_eq!(diff.repo_path, file.repo_path);
+            assert!(
+                diff.lines
+                    .iter()
+                    .any(|l| l.kind == DiffLineKind::Addition && l.content == expected_line),
+                "diff for {:?} missing expected line '{}': {:?}",
+                decoded,
+                expected_line,
+                diff.lines
+            );
+            assert_eq!(
+                diff.new_path.as_deref(),
+                Some(String::from_utf8_lossy(&decoded).as_ref())
+            );
+        }
+
+        // NUL 字节与 `.git` 管理目录即使经 `gitraw:` 十六进制编码依然必须被拒绝
+        for forbidden in ["gitraw:610062", "gitraw:2e6769742f48454144"] {
+            let err = block_on(read_file_diff_with_env(
+                &handle,
+                DiffRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    repo_path: forbidden.to_string(),
+                    basis: DiffBasis::Commit,
+                    ignore_whitespace: false,
+                    state_version: snap.state_version,
+                    index_version: snap.index_version,
+                    request_id: Some("p114-bad".to_string()),
+                    hunk_index: None,
+                    chunk_index: None,
+                    commit_oid: Some(special_commit_oid.clone()),
+                    parent_oid: None,
+                },
+                &env_state,
+            ))
+            .expect_err("forbidden hex-encoded path must be rejected");
+            assert_eq!(err.code, AppErrorCode::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn p1_15_symlink_rename_commit_diff_matches_commit_detail() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p115-symlink-rename");
+        let root = repo.path();
+
+        let hash_blob = |content: &[u8]| -> String {
+            let out = run_git_fixture_with_stdin(root, &["hash-object", "-w", "--stdin"], content);
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let link_target_oid = hash_blob(b"targets/real_file.txt");
+        let long_shared_prefix =
+            "targets/shared_prefix_block_0123456789_0123456789_0123456789/second_block_0123456789_0123456789_0123456789/";
+        let mod_target_v1_oid = hash_blob(format!("{long_shared_prefix}v1.txt").as_bytes());
+        let mod_target_v2_oid = hash_blob(format!("{long_shared_prefix}v2.txt").as_bytes());
+        let png_link_v1_oid = hash_blob(b"assets/logo_v1.png");
+        let png_link_v2_oid = hash_blob(b"assets/logo_v2.png");
+
+        // 跨平台通过 `git update-index --cacheinfo 120000,...` 写入符号链接条目，无需特权
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_target_oid},old_link"),
+            ],
+        );
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{mod_target_v1_oid},mod_old_link"),
+            ],
+        );
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{png_link_v1_oid},logo_link.png"),
+            ],
+        );
+        assert_git_ok(root, &["commit", "-m", "c1: add symlinks"]);
+
+        // 提交 2：
+        // - old_link -> new_link（R100 纯重命名符号链接）
+        // - mod_old_link -> mod_new_link（高相似度改名 + 目标微调）
+        // - logo_link.png（符号链接目标变化，绝不可被当作 PNG 图片解析）
+        assert_git_ok(root, &["rm", "--cached", "old_link", "mod_old_link"]);
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_target_oid},new_link"),
+            ],
+        );
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{mod_target_v2_oid},mod_new_link"),
+            ],
+        );
+        assert_git_ok(
+            root,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{png_link_v2_oid},logo_link.png"),
+            ],
+        );
+        assert_git_ok(root, &["commit", "-m", "c2: rename and update symlinks"]);
+        let c2_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, snap) =
+            block_on(manager.open_repo_handle(root, None)).expect("open p115 repo");
+
+        let detail = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: c2_oid.clone(),
+                parent_oid: None,
+                request_id: "p115-detail".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p115 commit detail");
+
+        let pure_link_entry = detail
+            .files
+            .iter()
+            .find(|f| f.repo_path == "new_link")
+            .expect("new_link must be present in commit detail");
+        assert_eq!(pure_link_entry.status, FileChangeStatus::Renamed);
+        assert_eq!(pure_link_entry.old_path.as_deref(), Some("old_link"));
+
+        let make_req = |path: &str| DiffRequest {
+            repo_id: handle.repo_id().to_string(),
+            repo_path: path.to_string(),
+            basis: DiffBasis::Commit,
+            ignore_whitespace: false,
+            state_version: snap.state_version,
+            index_version: snap.index_version,
+            request_id: Some(format!("p115-{path}")),
+            hunk_index: None,
+            chunk_index: None,
+            commit_oid: Some(c2_oid.clone()),
+            parent_oid: None,
+        };
+
+        // 1. R100 符号链接纯重命名必须返回 RenameOnly 且完整保留 120000 模式与新旧双路径，绝不误判为新增
+        let pure_rename_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_req("new_link"),
+            &env_state,
+        ))
+        .expect("R100 symlink pure rename diff");
+        assert_eq!(pure_rename_diff.kind, DiffKind::RenameOnly);
+        assert_eq!(pure_rename_diff.old_mode.as_deref(), Some("120000"));
+        assert_eq!(pure_rename_diff.new_mode.as_deref(), Some("120000"));
+        assert_eq!(pure_rename_diff.old_path.as_deref(), Some("old_link"));
+        assert_eq!(pure_rename_diff.new_path.as_deref(), Some("new_link"));
+        assert!(pure_rename_diff.lines.is_empty());
+
+        // 2. 改名 + 目标变化的符号链接：Git 对符号链接只做完全相同（R100）的重命名检测，
+        //    内容有变化时如实呈现为「删除旧链接 + 新增新链接」，详情与单文件 Diff 必须保持一致，且不得误入图片分支
+        let mod_link_entry = detail
+            .files
+            .iter()
+            .find(|f| f.repo_path == "mod_new_link")
+            .expect("mod_new_link in detail");
+        assert_eq!(mod_link_entry.status, FileChangeStatus::Added);
+        assert_eq!(mod_link_entry.old_path, None);
+        let mod_old_link_entry = detail
+            .files
+            .iter()
+            .find(|f| f.repo_path == "mod_old_link")
+            .expect("mod_old_link in detail");
+        assert_eq!(mod_old_link_entry.status, FileChangeStatus::Deleted);
+        let mod_new_link_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_req("mod_new_link"),
+            &env_state,
+        ))
+        .expect("modified symlink new path diff");
+        assert_eq!(mod_new_link_diff.kind, DiffKind::Text);
+        assert!(mod_new_link_diff.image_diff.is_none());
+        assert_eq!(mod_new_link_diff.new_path.as_deref(), Some("mod_new_link"));
+        assert!(mod_new_link_diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition && l.content.ends_with("v2.txt")));
+        assert!(!mod_new_link_diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion));
+        let mod_old_link_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_req("mod_old_link"),
+            &env_state,
+        ))
+        .expect("modified symlink old path diff");
+        assert_eq!(mod_old_link_diff.kind, DiffKind::Text);
+        assert!(mod_old_link_diff.image_diff.is_none());
+        assert!(mod_old_link_diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content.ends_with("v1.txt")));
+        assert!(!mod_old_link_diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition));
+
+        // 3. `.png` 后缀符号链接修改目标文本不得误入图片分支
+        let png_link_diff = block_on(read_file_diff_with_env(
+            &handle,
+            make_req("logo_link.png"),
+            &env_state,
+        ))
+        .expect("symlink named .png diff");
+        assert_eq!(png_link_diff.kind, DiffKind::Text);
+        assert!(png_link_diff.image_diff.is_none());
+    }
+
+    #[test]
+    fn p1_16_full_commit_message_and_nul_framing_consistent_across_history_detail_and_amend() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p116-full-message");
+        let root = repo.path();
+        let msg_tmp = ExclusiveTempDir::new_or_panic("turret-reader-p116-msgs");
+
+        // 父提交：多行首段 + 0x1f 控制分隔符
+        let parent_msg_path = msg_tmp.path().join("parent.msg");
+        fs::write(
+            &parent_msg_path,
+            "父标题\n父首段第二行\n\n父正文含\x1f分隔符\n",
+        )
+        .expect("write parent msg");
+        write_file_rel(root, "a.txt", b"v1\n");
+        assert_git_ok(root, &["add", "a.txt"]);
+        assert_git_ok(
+            root,
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "-F",
+                parent_msg_path.to_str().expect("parent msg path"),
+            ],
+        );
+
+        // 子提交：CRLF + 多行首段 `标题\r\n第二行\r\n\r\n正文` + 标题与正文均含 0x1f
+        let child_msg_path = msg_tmp.path().join("child.msg");
+        fs::write(
+            &child_msg_path,
+            "标题\x1f首行\r\n第二行\r\n\r\n正文\x1f保留\r\n",
+        )
+        .expect("write child msg");
+        write_file_rel(root, "a.txt", b"v2\n");
+        assert_git_ok(root, &["add", "a.txt"]);
+        assert_git_ok(
+            root,
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "-F",
+                child_msg_path.to_str().expect("child msg path"),
+            ],
+        );
+        let head_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _) = block_on(manager.open_repo_handle(root, None)).expect("open p116 repo");
+
+        let history = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: None,
+                cursor: None,
+                limit: 10,
+                request_id: "p116-hist".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p116 history");
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].subject, "标题\x1f首行");
+        assert_eq!(history.entries[1].subject, "父标题");
+
+        let detail = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: head_oid.clone(),
+                parent_oid: None,
+                request_id: "p116-detail".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p116 detail");
+        assert_eq!(detail.subject, "标题\x1f首行");
+        assert_eq!(detail.body, "第二行\n\n正文\x1f保留");
+        assert_eq!(detail.parents.len(), 1);
+        assert_eq!(detail.parents[0].subject, "父标题");
+
+        let amend = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p116 amend baseline");
+        assert_eq!(amend.subject, "标题\x1f首行");
+        assert_eq!(amend.body, "第二行\n\n正文\x1f保留");
+        // 三处完全一致
+        assert_eq!(history.entries[0].subject, detail.subject);
+        assert_eq!(detail.subject, amend.subject);
+        assert_eq!(detail.body, amend.body);
+    }
+
+    #[test]
+    fn p1_17_amend_eligibility_blocks_cherry_pick_resolved_and_all_in_progress_states() {
+        use crate::repo_manager::RepoManager;
+
+        let repo = init_main_branch_fixture_repo("turret-reader-p117-amend-states");
+        let root = repo.path();
+        let git_dir = root.join(".git");
+
+        // 基础提交 + 分支冲突样本
+        write_file_rel(root, "shared.txt", b"base\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert_git_ok(root, &["commit", "-m", "base"]);
+        let base_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        assert_git_ok(root, &["checkout", "-b", "topic"]);
+        write_file_rel(root, "shared.txt", b"topic conflict\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert_git_ok(root, &["commit", "-m", "topic change"]);
+        let topic_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        assert_git_ok(root, &["checkout", "main"]);
+        write_file_rel(root, "shared.txt", b"main v2\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert_git_ok(root, &["commit", "-m", "main v2"]);
+        let main_v2_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _) = block_on(manager.open_repo_handle(root, None)).expect("open p117 repo");
+
+        // 1. 核心场景：cherry-pick 冲突已全部解决并暂存（冲突数为 0），但 CHERRY_PICK_HEAD 仍存在 -> 必须禁止 Amend
+        let cp_out = run_git_fixture(root, &["cherry-pick", &topic_oid]);
+        assert!(!cp_out.status.success(), "cherry-pick must conflict");
+        write_file_rel(root, "shared.txt", b"resolved cherry-pick\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert!(
+            assert_git_ok(root, &["ls-files", "-u"]).trim().is_empty(),
+            "conflicts must be fully resolved and staged (conflict_count == 0)"
+        );
+        assert!(git_dir.join("CHERRY_PICK_HEAD").is_file());
+
+        assert_eq!(
+            check_amend_allowed(
+                &git_dir,
+                HeadKind::Normal,
+                Some(&main_v2_oid),
+                RepoOperationKind::CherryPicking,
+                false,
+            ),
+            Err(AmendBlockReason::CherryPickInProgress)
+        );
+        let cp_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during resolved cherry-pick");
+        assert!(
+            !cp_base.can_amend_message_only,
+            "cherry-pick with resolved conflicts while CHERRY_PICK_HEAD exists must disallow amend"
+        );
+        assert_git_ok(root, &["cherry-pick", "--abort"]);
+
+        // 2. REVERT_HEAD（冲突已解决并暂存，冲突数为 0）-> 必须禁止 Amend
+        write_file_rel(root, "shared.txt", b"main v3\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert_git_ok(root, &["commit", "-m", "main v3"]);
+        let rv_out = run_git_fixture(root, &["revert", "--no-edit", &main_v2_oid]);
+        assert!(!rv_out.status.success(), "revert must conflict");
+        write_file_rel(root, "shared.txt", b"resolved revert\n");
+        assert_git_ok(root, &["add", "shared.txt"]);
+        assert!(assert_git_ok(root, &["ls-files", "-u"]).trim().is_empty());
+        assert!(git_dir.join("REVERT_HEAD").is_file());
+
+        let rv_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during resolved revert");
+        assert!(!rv_base.can_amend_message_only);
+        assert_git_ok(root, &["revert", "--abort"]);
+
+        // 3. BISECT_LOG（真实 git bisect 进行中）-> 必须禁止 Amend
+        assert_git_ok(root, &["bisect", "start", "HEAD", &base_oid]);
+        assert!(git_dir.join("BISECT_LOG").is_file());
+        let bisect_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during bisect");
+        assert!(!bisect_base.can_amend_message_only);
+        assert_git_ok(root, &["bisect", "reset"]);
+
+        // 4. rebase-merge 与 rebase-apply（含 applying / rebasing）及 MERGE_HEAD -> 均禁止 Amend
+        let head_oid = assert_git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+        let rebase_merge_dir = git_dir.join("rebase-merge");
+        fs::create_dir_all(&rebase_merge_dir).expect("create rebase-merge");
+        let rm_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during rebase-merge");
+        assert!(!rm_base.can_amend_message_only);
+        fs::remove_dir_all(&rebase_merge_dir).expect("cleanup rebase-merge");
+
+        let rebase_apply_dir = git_dir.join("rebase-apply");
+        fs::create_dir_all(&rebase_apply_dir).expect("create rebase-apply");
+        fs::write(rebase_apply_dir.join("applying"), b"\n").expect("write applying marker");
+        let ra_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline during rebase-apply/applying");
+        assert!(!ra_base.can_amend_message_only);
+        assert_eq!(
+            check_amend_allowed(
+                &git_dir,
+                HeadKind::Normal,
+                Some(&head_oid),
+                RepoOperationKind::None,
+                false,
+            ),
+            Err(AmendBlockReason::RebaseInProgress)
+        );
+        fs::remove_dir_all(&rebase_apply_dir).expect("cleanup rebase-apply");
+
+        // 清理全部进行中标记后恢复允许 Amend
+        let clean_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("clean amend baseline");
+        assert!(clean_base.can_amend_message_only);
+    }
+
+    #[test]
+    fn p2_05_amend_baseline_distinguishes_local_tracking_branch_from_real_remote_upstream() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-p205-local-tracking");
+        let work_dir = sandbox.path().join("work");
+        let bare_dir = sandbox.path().join("origin.git");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+
+        assert_git_ok(&work_dir, &["init"]);
+        assert_git_ok(&work_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&work_dir, &["config", "--local", "core.autocrlf", "false"]);
+
+        write_file_rel(&work_dir, "a.txt", b"v1\n");
+        assert_git_ok(&work_dir, &["add", "a.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "main commit"]);
+
+        // 创建本地跟踪分支 `feat/local-track` 跟踪本地 `main`（branch.feat/local-track.remote = .）
+        assert_git_ok(&work_dir, &["checkout", "-b", "feat/local-track", "main"]);
+        assert_git_ok(&work_dir, &["branch", "--set-upstream-to=main"]);
+        assert_eq!(
+            assert_git_ok(
+                &work_dir,
+                &["config", "--get", "branch.feat/local-track.remote"]
+            )
+            .trim(),
+            "."
+        );
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _) =
+            block_on(manager.open_repo_handle(&work_dir, None)).expect("open p205 repo");
+
+        // 本地跟踪分支绝不可误判为已推送远端
+        let local_track_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline on local tracking branch");
+        assert!(
+            !local_track_base.is_pushed_to_upstream,
+            "local tracking branch (remote=.) must NOT be reported as pushed to remote upstream"
+        );
+        assert_eq!(local_track_base.upstream_ref, None);
+
+        // 绑定真实 bare 远端并 push -u 后，才应报告 is_pushed_to_upstream = true
+        assert_git_ok(&bare_dir, &["init", "--bare"]);
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+        assert_git_ok(&work_dir, &["remote", "add", "origin", &bare_str]);
+        assert_git_ok(&work_dir, &["push", "-u", "origin", "feat/local-track"]);
+
+        let remote_track_base = block_on(get_amend_baseline_with_env(
+            &handle,
+            AmendBaselineRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            &env_state,
+        ))
+        .expect("amend baseline after real remote push");
+        assert!(remote_track_base.is_pushed_to_upstream);
+        assert_eq!(
+            remote_track_base.upstream_ref.as_deref(),
+            Some("refs/remotes/origin/feat/local-track")
+        );
+    }
+
+    #[test]
+    fn p2_06_history_and_detail_badges_preserve_valid_slash_head_refs_and_filter_remote_symref() {
+        use crate::repo_manager::RepoManager;
+
+        let sandbox = ExclusiveTempDir::new_or_panic("turret-reader-p206-badges");
+        let bare_dir = sandbox.path().join("origin.git");
+        let work_dir = sandbox.path().join("work");
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        assert_git_ok(&bare_dir, &["init", "--bare"]);
+        assert_git_ok(&bare_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+
+        assert_git_ok(&work_dir, &["init"]);
+        assert_git_ok(&work_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        assert_git_ok(
+            &work_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        assert_git_ok(&work_dir, &["config", "--local", "core.autocrlf", "false"]);
+        assert_git_ok(&work_dir, &["remote", "add", "origin", &bare_str]);
+
+        write_file_rel(&work_dir, "readme.txt", b"hello\n");
+        assert_git_ok(&work_dir, &["add", "readme.txt"]);
+        assert_git_ok(&work_dir, &["commit", "-m", "initial commit"]);
+        assert_git_ok(&work_dir, &["push", "-u", "origin", "main"]);
+        assert_git_ok(&work_dir, &["remote", "set-head", "origin", "main"]);
+
+        // 创建合法的 `refs/heads/staging/HEAD` 本地分支与 `refs/tags/releases/HEAD` 标签
+        assert_git_ok(&work_dir, &["branch", "staging/HEAD"]);
+        assert_git_ok(&work_dir, &["tag", "releases/HEAD"]);
+        let head_oid = assert_git_ok(&work_dir, &["rev-parse", "HEAD"])
+            .trim()
+            .to_ascii_lowercase();
+
+        let env_state = EnvFixState::new();
+        let manager = RepoManager::new(env_state.clone());
+        let (handle, _) =
+            block_on(manager.open_repo_handle(&work_dir, None)).expect("open p206 repo");
+
+        let history = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: None,
+                cursor: None,
+                limit: 10,
+                request_id: "p206-hist".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p206 history");
+        let hist_badges = &history.entries[0].ref_badges;
+        assert!(
+            hist_badges.iter().any(|b| b == "staging/HEAD"),
+            "valid local branch refs/heads/staging/HEAD must be preserved, got: {hist_badges:?}"
+        );
+        assert!(
+            hist_badges.iter().any(|b| b == "tag: releases/HEAD"),
+            "valid tag refs/tags/releases/HEAD must be preserved, got: {hist_badges:?}"
+        );
+        assert!(
+            hist_badges.iter().any(|b| b == "origin/main"),
+            "remote tracking branch origin/main must be preserved, got: {hist_badges:?}"
+        );
+        assert!(
+            !hist_badges
+                .iter()
+                .any(|b| b == "origin/HEAD" || b.starts_with("origin/HEAD -> ")),
+            "real remote symref origin/HEAD must be filtered out, got: {hist_badges:?}"
+        );
+
+        let detail = block_on(get_commit_detail_with_env(
+            &handle,
+            CommitDetailRequest {
+                repo_id: handle.repo_id().to_string(),
+                commit_oid: head_oid.clone(),
+                parent_oid: None,
+                request_id: "p206-detail".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p206 detail");
+        assert!(detail.ref_badges.iter().any(|b| b == "staging/HEAD"));
+        assert!(detail.ref_badges.iter().any(|b| b == "tag: releases/HEAD"));
+        assert!(!detail
+            .ref_badges
+            .iter()
+            .any(|b| b == "origin/HEAD" || b.starts_with("origin/HEAD -> ")));
+
+        // 检出到 `staging/HEAD` 时，`HEAD -> staging/HEAD` 也必须完整保留
+        assert_git_ok(&work_dir, &["checkout", "staging/HEAD"]);
+        let checked_out_hist = block_on(list_history_with_env(
+            &handle,
+            CommitHistoryRequest {
+                repo_id: handle.repo_id().to_string(),
+                ref_name: None,
+                cursor: None,
+                limit: 10,
+                request_id: "p206-hist-co".to_string(),
+            },
+            &env_state,
+        ))
+        .expect("p206 checked out staging/HEAD history");
+        assert!(
+            checked_out_hist.entries[0]
+                .ref_badges
+                .iter()
+                .any(|b| b == "HEAD -> staging/HEAD"),
+            "HEAD -> staging/HEAD must be preserved, got: {:?}",
+            checked_out_hist.entries[0].ref_badges
+        );
     }
 }

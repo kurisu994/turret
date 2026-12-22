@@ -34,10 +34,13 @@ pub struct AppState {
 impl AppState {
     /// 获取进程级全局共享 `AppState`（与各子模块 `shared()` 单例同源，兼容无 Tauri 运行时的单测与冒烟入口）
     pub fn shared() -> Self {
+        let repo_manager = Arc::clone(crate::repo_manager::RepoManager::shared());
+        let watcher_registry = Arc::clone(crate::watcher::RepoWatcherRegistry::shared());
+        repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
         Self {
             env_fix: crate::env_fix::EnvFixState::shared().clone(),
-            repo_manager: Arc::clone(crate::repo_manager::RepoManager::shared()),
-            watcher_registry: Arc::clone(crate::watcher::RepoWatcherRegistry::shared()),
+            repo_manager,
+            watcher_registry,
         }
     }
 
@@ -45,6 +48,7 @@ impl AppState {
     pub fn new(env_fix: crate::env_fix::EnvFixState) -> Self {
         let repo_manager = crate::repo_manager::RepoManager::new_shared(env_fix.clone());
         let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
+        repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
         Self {
             env_fix,
             repo_manager,
@@ -52,21 +56,129 @@ impl AppState {
         }
     }
 
-    /// 打开本地仓库并在活跃 Tokio runtime 内自动注册并启动对应 `RepoWatcher`
+    /// 构造绑定指定应用数据目录的独立隔离 `AppState` 实例（供书签持久化与多仓窗口生命周期集成测试使用）
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_env_and_data_dir(crate::env_fix::EnvFixState::new(), data_dir)
+    }
+
+    /// 构造绑定指定环境状态与独立应用数据目录的隔离 `AppState` 实例（统一挂载独立 `RepoWatcherRegistry`）
+    pub fn with_env_and_data_dir(
+        env_fix: crate::env_fix::EnvFixState,
+        data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
+        let repo_manager = crate::repo_manager::RepoManager::with_env_data_dir_and_watcher_shared(
+            env_fix.clone(),
+            data_dir,
+            Arc::clone(&watcher_registry),
+        );
+        Self {
+            env_fix,
+            repo_manager,
+            watcher_registry,
+        }
+    }
+
+    /// 打开本地仓库并在活跃 Tokio runtime 内自动注册并启动对应 `RepoWatcher`，
+    /// 同时异步记录最近仓库与窗口绑定；若启动监听失败则回收未引用资源。
     pub async fn open_repo(
         &self,
         path: &std::path::Path,
     ) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+        self.open_repo_for_window(path, None).await
+    }
+
+    /// 在指定窗口标签下打开本地仓库（P1-03：支持同仓聚焦已有窗口与窗口切仓释放旧仓资源）
+    pub async fn open_repo_for_window(
+        &self,
+        path: &std::path::Path,
+        window_label: Option<&str>,
+    ) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+        self.open_repo_for_window_with_app(path, window_label, None)
+            .await
+    }
+
+    /// 在调用方真实窗口标签与可选 Tauri `AppHandle` 上下文中打开本地仓库（P1-03 / P1-05 / P2-07）：
+    /// - 存在调用方窗口标签或 Tauri 运行时：先在 `.await` 前同步确定调用方窗口标签；
+    ///   若目标仓已被其他窗口打开则聚焦该已有窗口且不破坏调用方既有绑定；
+    ///   否则绑定到调用方窗口、原子摘除并释放调用方旧仓的未引用 watcher/句柄/预览/在途任务；
+    /// - 无窗口标签且无 Tauri 运行时（兼容历史无头 M1.0 并发测试）：复用两阶段 `focus_or_open_repo_in_state`
+    ///   优先绑定 `"main"` 并在已占用时自动分配不冲突窗口标签，避免并发测试互相关闭彼此仓库。
+    pub async fn open_repo_for_window_with_app(
+        &self,
+        path: &std::path::Path,
+        window_label: Option<&str>,
+        app: Option<&tauri::AppHandle>,
+    ) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+        let explicit_window = window_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(ToString::to_string);
+
+        // 在首次 .await 前同步捕获调用方窗口标签，避免异步等待期间焦点漂移
+        let caller_window = match explicit_window {
+            Some(label) => Some(label),
+            None => app.map(resolve_active_window_label_from_app),
+        };
+
+        let Some(caller_label) = caller_window else {
+            let response = focus_or_open_repo_in_state(
+                self,
+                ipc::WindowFocusRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    preferred_window_label: Some(DEFAULT_MAIN_WINDOW_LABEL.to_string()),
+                    request_id: format!("repo-open-{}", uuid::Uuid::new_v4()),
+                },
+                None,
+            )
+            .await?;
+            if let Some(snapshot) = response.snapshot {
+                return Ok(snapshot);
+            }
+            let (_handle, snapshot) = self.repo_manager.open_repo_handle(path, None).await?;
+            return Ok(snapshot);
+        };
+
         let (handle, snapshot) = self.repo_manager.open_repo_handle(path, None).await?;
-        // 仅在活跃 Tokio runtime 下自动启动后台监听，避免无 Tokio runtime 的纯同步路径受阻
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.watcher_registry
-                .watch_repo(handle, crate::watcher::WatchConfig::default())?;
+        let repo_id = handle.repo_id().to_string();
+
+        // 同仓已被其他窗口打开时，统一执行聚焦已有窗口并保留调用方窗口自身绑定
+        if let Some(existing_label) = self.repo_manager.window_label_for_repo(&repo_id) {
+            if existing_label != caller_label {
+                ensure_watcher_started_for_handle(self, &handle)?;
+                let _ = self.repo_manager.record_recent_repo_async(&handle).await;
+                if let Some(app_handle) = app {
+                    focus_existing_tauri_window(app_handle, &existing_label);
+                }
+                return Ok(snapshot);
+            }
         }
+
+        // 仅在活跃 Tokio runtime 下自动启动后台监听；若监听启动失败且无既有窗口引用则原子回收会话
+        if let Err(err) = ensure_watcher_started_for_handle(self, &handle) {
+            if self.repo_manager.window_label_for_repo(&repo_id).is_none() {
+                if let Some(closed) = self.repo_manager.close_repo_session(&repo_id) {
+                    finalize_closed_repo_session(&closed).await;
+                }
+            }
+            return Err(err);
+        }
+
+        // 原子切换调用方窗口绑定，并在旧仓无其他窗口引用时摘除其会话/句柄/watcher 并在锁外释放
+        if let Some(prev_closed) = self
+            .repo_manager
+            .bind_window_repo_and_release_previous(&caller_label, &repo_id)
+        {
+            finalize_closed_repo_session(&prev_closed).await;
+        }
+
+        // P2-07：异步非阻塞写入最近打开记录，避免阻塞 Tokio 工作线程
+        let _ = self.repo_manager.record_recent_repo_async(&handle).await;
         Ok(snapshot)
     }
 
-    /// 关闭指定已打开仓库：先取消该仓所有在途 AI 请求与写操作，再停止并移除监听器、清理图片预览并注销仓库句柄
+    /// 关闭指定已打开仓库（P1-05）：原子一次性摘除当前代次会话、句柄、窗口映射与对应 `RepoWatcher` 实例，
+    /// 随后取消该仓所有在途 AI 与写操作、清理图片预览，并在锁外等待被摘除的具体 watcher 实例彻底停机。
     pub async fn close_repo(&self, repo_id: &str) -> Result<bool, ipc::AppError> {
         let trimmed = repo_id.trim();
         if trimmed.is_empty() {
@@ -74,12 +186,288 @@ impl AppState {
                 "Repository id must not be empty",
             ));
         }
+        if let Some(closed_session) = self.repo_manager.close_repo_session(trimmed) {
+            let had_handle = closed_session.handle.is_some();
+            finalize_closed_repo_session(&closed_session).await;
+            return Ok(had_handle);
+        }
         let _ = cancel_ai_generations_for_repo(trimmed);
         let _ = cancel_operations_for_repo(trimmed);
-        let _ = self.watcher_registry.unwatch_repo_and_wait(trimmed).await;
         let _ = crate::git::reader::release_image_previews_for_repo(trimmed);
-        Ok(self.repo_manager.close_repo(trimmed))
+        Ok(false)
     }
+}
+
+/// 若处于活跃 Tokio runtime 且尚未注册对应监听器，则为仓库句柄启动 `RepoWatcher`
+fn ensure_watcher_started_for_handle(
+    state: &AppState,
+    handle: &Arc<crate::repo_manager::RepoHandle>,
+) -> Result<(), ipc::AppError> {
+    if tokio::runtime::Handle::try_current().is_ok()
+        && state
+            .watcher_registry
+            .get_watcher(handle.repo_id())
+            .is_none()
+    {
+        state
+            .watcher_registry
+            .watch_repo(Arc::clone(handle), crate::watcher::WatchConfig::default())?;
+    }
+    Ok(())
+}
+
+/// 从 Tauri `AppHandle` 同步解析当前活动窗口标签（优先聚焦窗口 -> 主窗口 `main` -> 首个窗口 -> `"main"`）
+fn resolve_active_window_label_from_app(app: &tauri::AppHandle) -> String {
+    let targets = collect_sorted_action_targets(app);
+    if let Some(focused) = targets.iter().find(|win| win.focused) {
+        return focused.label.clone();
+    }
+    if let Some(main_win) = targets
+        .iter()
+        .find(|win| win.label == DEFAULT_MAIN_WINDOW_LABEL)
+    {
+        return main_win.label.clone();
+    }
+    if let Some(first) = targets.first() {
+        return first.label.clone();
+    }
+    DEFAULT_MAIN_WINDOW_LABEL.to_string()
+}
+
+/// 在 Tauri 运行时中恢复并聚焦指定标签的已有窗口
+fn focus_existing_tauri_window(app: &tauri::AppHandle, window_label: &str) {
+    if let Some(existing_window) = app.get_webview_window(window_label) {
+        let _ = existing_window.unminimize();
+        let _ = existing_window.show();
+        let _ = existing_window.set_focus();
+    }
+}
+
+/// 根据仓库规范工作区路径构造多仓窗口标题
+fn derive_window_title_for_repo(worktree_path: &str) -> String {
+    let trimmed = worktree_path.trim();
+    if trimmed.is_empty() {
+        return "Turret".to_string();
+    }
+    let dir_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match dir_name {
+        Some(name) => format!("Turret — {name}"),
+        None => "Turret".to_string(),
+    }
+}
+
+/// 窗口关闭生命周期阶段（P1-06：严格区分可取消的 `CloseRequested` 与不可撤销的 `Destroyed`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseLifecyclePhase {
+    /// 窗口收到关闭请求（前端仍可能调用 `preventDefault()` 取消关闭，此时绝不释放仓库资源）
+    CloseRequested,
+    /// 窗口已进入不可撤销销毁阶段，执行窗口及无引用仓库资源的原子摘除与异步停机
+    Destroyed,
+}
+
+/// 同步取消已摘除仓库会话关联的在途 AI、写操作与图片预览句柄
+fn cancel_detached_repo_session_resources(closed: &crate::repo_manager::ClosedRepoSession) {
+    let _ = cancel_ai_generations_for_repo(&closed.repo_id);
+    let _ = cancel_operations_for_repo(&closed.repo_id);
+    let _ = crate::git::reader::release_image_previews_for_repo(&closed.repo_id);
+}
+
+/// 异步完成已摘除仓库会话的完整回收：取消在途任务/预览并在锁外等待被摘除的具体 `RepoWatcher` 实例彻底停机（P1-05）
+async fn finalize_closed_repo_session(closed: &crate::repo_manager::ClosedRepoSession) {
+    cancel_detached_repo_session_resources(closed);
+    closed.wait_for_watcher_stop().await;
+}
+
+/// 同步摘除窗口关联的在途 AI、菜单上下文缓存与无引用仓库会话/句柄/watcher 实例（P1-05 / P1-06）
+fn begin_release_window_resources_session(
+    state: &AppState,
+    window_label: &str,
+) -> Option<crate::repo_manager::ClosedRepoSession> {
+    let trimmed = window_label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let _ = cancel_ai_generations_for_window(trimmed);
+    clear_window_menu_context(Some(trimmed));
+    let closed_session = state.repo_manager.release_window_and_close_session(trimmed);
+    if let Some(ref session) = closed_session {
+        cancel_detached_repo_session_resources(session);
+    }
+    closed_session
+}
+
+/// 完整释放窗口资源并等待被摘除的具体 `RepoWatcher` 实例彻底停机（供窗口销毁事件、打开失败回滚与集成测试复用）
+pub async fn release_window_resources(state: &AppState, window_label: &str) -> Option<String> {
+    let closed_session = begin_release_window_resources_session(state, window_label)?;
+    closed_session.wait_for_watcher_stop().await;
+    Some(closed_session.repo_id)
+}
+
+/// 按窗口关闭生命周期阶段协调资源释放（P1-06）：
+/// - `CloseRequested`：不释放仓库句柄、watcher 或图片预览，保障前端取消关闭后存活窗口状态完好；
+/// - `Destroyed`：原子摘除窗口与无引用仓库会话并等待该具体代次 `RepoWatcher` 退出。
+pub async fn handle_window_close_lifecycle(
+    state: &AppState,
+    window_label: &str,
+    phase: WindowCloseLifecyclePhase,
+) -> Option<String> {
+    match phase {
+        WindowCloseLifecyclePhase::CloseRequested => None,
+        WindowCloseLifecyclePhase::Destroyed => release_window_resources(state, window_label).await,
+    }
+}
+
+/// 两阶段开窗核心状态机（P1-01 / P2-07）：
+/// 保留位覆盖 watcher 启动与窗口创建全流程；仅在全部完成后一次性提交窗口绑定与最近记录，
+/// 任一步失败时回滚保留位与未引用资源且不留下脏最近记录或假 `FocusedExisting`。
+async fn focus_or_open_repo_core<W, OnFocused, CreateWindow, CreateFut, OnCommitted, OnCommitErr>(
+    state: &AppState,
+    request: ipc::WindowFocusRequest,
+    on_focused_existing: OnFocused,
+    create_window: CreateWindow,
+    on_committed: OnCommitted,
+    on_commit_err: OnCommitErr,
+) -> Result<ipc::WindowFocusResponse, ipc::AppError>
+where
+    OnFocused: FnOnce(&str),
+    CreateWindow: FnOnce(String, String) -> CreateFut,
+    CreateFut: std::future::Future<Output = Result<W, ipc::AppError>>,
+    OnCommitted: FnOnce(W),
+    OnCommitErr: FnOnce(W),
+{
+    match state.repo_manager.begin_focus_or_open_repo(request).await? {
+        crate::repo_manager::WindowFocusPreparation::ReservedConcurrent { response } => {
+            Ok(response)
+        }
+        crate::repo_manager::WindowFocusPreparation::FocusedExisting { response, handle } => {
+            ensure_watcher_started_for_handle(state, &handle)?;
+            let _ = state.repo_manager.record_recent_repo_async(&handle).await;
+            on_focused_existing(&response.window_label);
+            Ok(response)
+        }
+        crate::repo_manager::WindowFocusPreparation::ReservedNew(pending) => {
+            if let Err(err) = ensure_watcher_started_for_handle(state, pending.handle()) {
+                if let Some(closed) = pending.rollback() {
+                    finalize_closed_repo_session(&closed).await;
+                }
+                return Err(err);
+            }
+
+            let window_label = pending.window_label().to_string();
+            let title = derive_window_title_for_repo(pending.canonical_worktree_path());
+            let created_window = match create_window(window_label, title).await {
+                Ok(win) => win,
+                Err(err) => {
+                    if let Some(closed) = pending.rollback() {
+                        finalize_closed_repo_session(&closed).await;
+                    }
+                    return Err(err);
+                }
+            };
+
+            match pending.commit().await {
+                Ok(response) => {
+                    on_committed(created_window);
+                    Ok(response)
+                }
+                Err(err) => {
+                    on_commit_err(created_window);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// 带可注入异步窗口创建器的两阶段开窗入口（供 P1-01 并发占位与失败回滚集成测试直接复现生产状态机）
+pub async fn focus_or_open_repo_in_state_with_window_creator<F, Fut>(
+    state: &AppState,
+    request: ipc::WindowFocusRequest,
+    create_window: F,
+) -> Result<ipc::WindowFocusResponse, ipc::AppError>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ipc::AppError>>,
+{
+    focus_or_open_repo_core(state, request, |_| {}, create_window, |()| {}, |()| {}).await
+}
+
+/// 按规范路径聚焦已有仓库窗口或创建新窗口的核心协调逻辑（P1-01 / P2-07）：
+/// - 保留位全程覆盖 `RepoWatcher` 启动与 `WebviewWindowBuilder::build()`，完成后才一次性提交绑定与最近记录；
+/// - 存在 Tauri `AppHandle` 时先聚焦已有 `WebviewWindow`，不存在时按默认布局尺寸创建新窗口（初始隐藏并在 commit 后显示聚焦）；
+/// - 任一步失败时立即回滚保留位与未引用句柄/watcher，并在 commit 失败时销毁已创建的窗口。
+pub async fn focus_or_open_repo_in_state(
+    state: &AppState,
+    request: ipc::WindowFocusRequest,
+    app: Option<&tauri::AppHandle>,
+) -> Result<ipc::WindowFocusResponse, ipc::AppError> {
+    enum TauriOpenWindowHandle {
+        None,
+        Reused(tauri::WebviewWindow),
+        Created(tauri::WebviewWindow),
+    }
+
+    let app_for_focus = app.cloned();
+    let app_for_create = app.cloned();
+    focus_or_open_repo_core(
+        state,
+        request,
+        move |label| {
+            if let Some(ref app_handle) = app_for_focus {
+                focus_existing_tauri_window(app_handle, label);
+            }
+        },
+        move |window_label, title| async move {
+            let Some(app_handle) = app_for_create else {
+                return Ok(TauriOpenWindowHandle::None);
+            };
+            if let Some(existing) = app_handle.get_webview_window(&window_label) {
+                return Ok(TauriOpenWindowHandle::Reused(existing));
+            }
+            let new_window = tauri::WebviewWindowBuilder::new(
+                &app_handle,
+                window_label.as_str(),
+                tauri::WebviewUrl::App(PathBuf::from("index.html")),
+            )
+            .title(title)
+            .visible(false)
+            .inner_size(
+                f64::from(ipc::DEFAULT_LAYOUT_WIDTH),
+                f64::from(ipc::DEFAULT_LAYOUT_HEIGHT),
+            )
+            .min_inner_size(f64::from(ipc::MIN_WINDOW_WIDTH), 600.0)
+            .resizable(true)
+            .build()
+            .map_err(|err| {
+                ipc::AppError::internal_error(format!(
+                    "Failed to create repository window '{window_label}': {err}"
+                ))
+            })?;
+            Ok(TauriOpenWindowHandle::Created(new_window))
+        },
+        |win_handle| match win_handle {
+            TauriOpenWindowHandle::None => {}
+            TauriOpenWindowHandle::Reused(win) => {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            TauriOpenWindowHandle::Created(win) => {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        },
+        |win_handle| {
+            if let TauriOpenWindowHandle::Created(win) = win_handle {
+                let _ = win.destroy();
+            }
+        },
+    )
+    .await
 }
 
 /// 布局持久化文件名称、结构版本与 Working Copy 上下分割比例安全范围（与前端共享契约一致）
@@ -2475,35 +2863,62 @@ pub mod commands {
         crate::ipc::app_bootstrap(app).await
     }
 
-    /// 打开本地 Git 仓库、自动注册并启动对应仓库的 `RepoWatcher` 监听器，返回初始快照
-    ///
-    /// 注：原生 `notify` crate 因 `src-tauri/Cargo.toml` 冻结暂不新增，留待冻结变更审批；
-    /// 此入口同时由 Tauri async command 与无 Tauri 运行时的测试/冒烟路径复用 `AppState::shared()`。
-    #[tauri::command]
-    pub async fn repo_open(path: String) -> Result<RepoSnapshot, AppError> {
-        crate::AppState::shared()
-            .open_repo(std::path::Path::new(&path))
+    /// 在指定 `AppState` 与调用方窗口上下文中打开本地 Git 仓库（P0-06 / P1-03 / P2-07）
+    pub async fn repo_open_in_state(
+        state: &crate::AppState,
+        path: String,
+        caller_window_label: Option<&str>,
+        app: Option<&tauri::AppHandle>,
+    ) -> Result<RepoSnapshot, AppError> {
+        state
+            .open_repo_for_window_with_app(std::path::Path::new(&path), caller_window_label, app)
             .await
     }
 
-    /// 关闭指定已打开仓库：取消在途 AI 与写操作、停止并移除对应 `RepoWatcher`，再清理图片预览并注销句柄
+    /// 打开本地 Git 仓库、自动注册并启动对应仓库的 `RepoWatcher` 监听器，返回初始快照
+    ///
+    /// 注：Tauri 生产调用由 `tauri_commands::repo_open` 注入调用方 `WebviewWindow` 标签；
+    /// 此处保持单参数 Rust 签名以兼容无 Tauri 运行时的既有测试与冒烟调用方。
+    pub async fn repo_open(path: String) -> Result<RepoSnapshot, AppError> {
+        let state = crate::AppState::shared();
+        let app_opt = crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone();
+        repo_open_in_state(&state, path, None, app_opt.as_ref()).await
+    }
+
+    /// 在指定 `AppState` 中关闭已打开仓库（P0-06 / P1-05）
+    pub async fn repo_close_in_state(
+        state: &crate::AppState,
+        repo_id: String,
+    ) -> Result<bool, AppError> {
+        state.close_repo(&repo_id).await
+    }
+
+    /// 关闭指定已打开仓库：取消在途 AI 与写操作、原子摘除并等待具体代次 `RepoWatcher` 停机，再清理图片预览并注销句柄
     #[tauri::command]
     pub async fn repo_close(repo_id: String) -> Result<bool, AppError> {
-        crate::AppState::shared().close_repo(&repo_id).await
+        repo_close_in_state(&crate::AppState::shared(), repo_id).await
+    }
+
+    /// 在指定 `AppState` 中获取仓库最新只读状态快照（P0-06）
+    pub async fn repo_get_snapshot_in_state(
+        state: &crate::AppState,
+        repo_id: String,
+    ) -> Result<RepoSnapshot, AppError> {
+        state.repo_manager.get_snapshot(&repo_id, None).await
     }
 
     /// 获取指定仓库的最新只读状态快照（实时只读刷新以感知外部变更）
     #[tauri::command]
     pub async fn repo_get_snapshot(repo_id: String) -> Result<RepoSnapshot, AppError> {
-        crate::repo_manager::RepoManager::shared()
-            .get_snapshot(&repo_id, None)
-            .await
+        repo_get_snapshot_in_state(&crate::AppState::shared(), repo_id).await
     }
 
-    /// 暂存指定相对路径列表并返回最新仓库快照（注册真实 `CancellationToken` 支持按 `operation_id` 取消）
-    #[tauri::command]
-    pub async fn repo_stage_paths(request: StagePathsRequest) -> Result<RepoSnapshot, AppError> {
-        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+    /// 在指定 `AppState` 中暂存指定相对路径列表并返回最新快照（P0-06）
+    pub async fn repo_stage_paths_in_state(
+        state: &crate::AppState,
+        request: StagePathsRequest,
+    ) -> Result<RepoSnapshot, AppError> {
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
         let (cancel_token, registered) =
             crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
         let _op_guard = ActiveOperationGuard {
@@ -2513,12 +2928,18 @@ pub mod commands {
         git::cli_writer::stage_paths(&handle, request, Some(&cancel_token)).await
     }
 
-    /// 取消暂存指定相对路径列表并返回最新仓库快照（注册真实 `CancellationToken` 支持按 `operation_id` 取消）
+    /// 暂存指定相对路径列表并返回最新仓库快照（注册真实 `CancellationToken` 支持按 `operation_id` 取消）
     #[tauri::command]
-    pub async fn repo_unstage_paths(
+    pub async fn repo_stage_paths(request: StagePathsRequest) -> Result<RepoSnapshot, AppError> {
+        repo_stage_paths_in_state(&crate::AppState::shared(), request).await
+    }
+
+    /// 在指定 `AppState` 中取消暂存指定相对路径列表并返回最新快照（P0-06）
+    pub async fn repo_unstage_paths_in_state(
+        state: &crate::AppState,
         request: UnstagePathsRequest,
     ) -> Result<RepoSnapshot, AppError> {
-        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
         let (cancel_token, registered) =
             crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
         let _op_guard = ActiveOperationGuard {
@@ -2528,18 +2949,35 @@ pub mod commands {
         git::cli_writer::unstage_paths(&handle, request, Some(&cancel_token)).await
     }
 
+    /// 取消暂存指定相对路径列表并返回最新仓库快照（注册真实 `CancellationToken` 支持按 `operation_id` 取消）
+    #[tauri::command]
+    pub async fn repo_unstage_paths(
+        request: UnstagePathsRequest,
+    ) -> Result<RepoSnapshot, AppError> {
+        repo_unstage_paths_in_state(&crate::AppState::shared(), request).await
+    }
+
+    /// 在指定 `AppState` 中执行 Git 提交操作（P0-06）
+    pub async fn repo_commit_in_state(
+        state: &crate::AppState,
+        request: CommitRequest,
+    ) -> Result<RepoSnapshot, AppError> {
+        repo_commit_with_hook_sink_in_state(state, request, None).await
+    }
+
     /// 在单仓串行写队列内执行 Git 提交操作，实时通过共享 Hook 输出桥接转发脱敏日志并支持按 `operation_id` 真实取消
     #[tauri::command]
     pub async fn repo_commit(request: CommitRequest) -> Result<RepoSnapshot, AppError> {
         repo_commit_with_hook_sink(request, None).await
     }
 
-    /// 执行 `repo_commit` 并允许额外注入局部 `HookOutputSink`（P0-06：按 `operation_id` 注册真实 `CancellationToken`）
-    pub async fn repo_commit_with_hook_sink(
+    /// 在指定 `AppState` 中执行 `repo_commit` 并允许额外注入局部 `HookOutputSink`
+    pub async fn repo_commit_with_hook_sink_in_state(
+        state: &crate::AppState,
         request: CommitRequest,
         extra_sink: Option<git::cli_writer::HookOutputSink>,
     ) -> Result<RepoSnapshot, AppError> {
-        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
         let (cancel_token, registered) =
             crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
         let _op_guard = ActiveOperationGuard {
@@ -2556,12 +2994,28 @@ pub mod commands {
             .map(|outcome| outcome.snapshot)
     }
 
+    /// 执行 `repo_commit` 并允许额外注入局部 `HookOutputSink`（P0-06：按 `operation_id` 注册真实 `CancellationToken`）
+    pub async fn repo_commit_with_hook_sink(
+        request: CommitRequest,
+        extra_sink: Option<git::cli_writer::HookOutputSink>,
+    ) -> Result<RepoSnapshot, AppError> {
+        repo_commit_with_hook_sink_in_state(&crate::AppState::shared(), request, extra_sink).await
+    }
+
+    /// 在指定 `AppState` 中获取文件或提交结构化 Diff（P0-06）
+    pub async fn repo_get_diff_in_state(
+        state: &crate::AppState,
+        request: DiffRequest,
+    ) -> Result<DiffResponse, AppError> {
+        ipc::validate_commit_diff_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::reader::read_file_diff(&handle, request).await
+    }
+
     /// 获取指定文件或 Hunk 的结构化 Diff（支持 Text / Image / ModeOnly / RenameOnly / Binary）
     #[tauri::command]
     pub async fn repo_get_diff(request: DiffRequest) -> Result<DiffResponse, AppError> {
-        ipc::validate_commit_diff_request(&request)?;
-        let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
-        git::reader::read_file_diff(&handle, request).await
+        repo_get_diff_in_state(&crate::AppState::shared(), request).await
     }
 
     /// 执行 AI 流式生成 Commit Message（支持可失败帧回调、首帧前提前取消、上下文取消令牌穿透与发 HTTP 前 HEAD 二次校验）
@@ -2900,15 +3354,16 @@ pub mod commands {
         crate::layout_load_in_dir(&app_data_dir, repo_id, window_kind)
     }
 
-    /// 分发系统菜单、全局快捷键与 10E/10F/10I 生产动作指令（P0-03 / P0-04 / P0-06 / P0-07 / P1-05 / R2-NEW-P0-01 / R2-NEW-P1-01）：
-    /// - 真实路由已交付动作、`operation.cancel:<operationId>`、`operation.exit:<continue|skip|abort>:<operationId>[:<stateVer>:<indexVer>]`、`ai.secret.set:<json>`、`ai.secret.clear`、`ai.secret.status`、`ai.config.sync:<json>`、`ai.config.clear:<json>`、`menu.sync:<json>`、`media.release:<previewHandle>`、`ai.config.clear`、`ai.cancel_repo`、`repo.close`；
-    /// - `ai.secret.status` 走非敏感元数据零密钥读取，返回 `Ok(Some({ configured, confirmedConfigVersion, activeConfigVersion, boundEndpointFingerprint, hasBoundEndpoint, endpointBindingRequired, details: { account, confirmedConfigVersion, activeConfigVersion, boundEndpointFingerprint, hasBoundEndpoint, endpointBindingRequired } }))`；
-    /// - `ai.config.sync:<json>` / `ai.config.clear[:<json>]` 成功时返回 `Ok(Some({ confirmedConfigVersion, activeConfigVersion }))`，其余动作保持 `Ok(None)`（线格式 `null`）；
-    /// - 未交付波次动作（如 `view.history` / `remote.fetch` / `branch.new`）与未知动作继续返回 `NotImplemented`。
-    #[tauri::command]
-    pub async fn action_dispatch(
+    /// 在指定 `AppState` 与调用方窗口上下文中分发系统菜单、全局快捷键与生产动作指令（P0-06 / P1-03 / P1-04）：
+    /// - 新增 `window.bound_repo_snapshot` / `window.bound_repo_snapshot:<windowLabel>` 按调用方窗口标签返回绑定仓库初始快照（未绑定返回 `Ok(None)`）；
+    /// - `file.open_repo` 携带路径时统一走调用方窗口的同仓聚焦与切仓释放路径；
+    /// - 全部仓库状态查询与关闭均路由至传入的 `state`，支持完全隔离测试与冒烟调度。
+    pub async fn action_dispatch_in_state(
+        state: &crate::AppState,
         action_id: String,
         repo_id: Option<String>,
+        caller_window_label: Option<&str>,
+        app: Option<&tauri::AppHandle>,
     ) -> Result<Option<serde_json::Value>, AppError> {
         let trimmed = action_id.trim();
         if trimmed.is_empty() {
@@ -2919,6 +3374,54 @@ pub mod commands {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let normalized_caller_label = caller_window_label
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+
+        // 0. P1-04：新窗口冷启动按自身窗口标签拉取已绑定仓库初始快照（不新增 IPC 命令，复用冻结 action_dispatch）
+        if trimmed == "window.bound_repo_snapshot"
+            || trimmed.starts_with("window.bound_repo_snapshot:")
+        {
+            let target_label = if let Some(raw_suffix) =
+                trimmed.strip_prefix("window.bound_repo_snapshot:")
+            {
+                let suffix = raw_suffix.trim();
+                if suffix.is_empty() || suffix.chars().any(char::is_control) {
+                    return Err(AppError::invalid_input(
+                        "window.bound_repo_snapshot window label must be non-empty without control characters",
+                    ));
+                }
+                if let Some(caller) = normalized_caller_label {
+                    if suffix != caller {
+                        return Err(AppError::invalid_input(format!(
+                            "Window '{caller}' is not permitted to query bound repository snapshot for window '{suffix}'"
+                        )));
+                    }
+                }
+                suffix.to_string()
+            } else {
+                normalized_caller_label
+                    .unwrap_or(crate::DEFAULT_MAIN_WINDOW_LABEL)
+                    .to_string()
+            };
+
+            let Some(bound_repo_id) = state
+                .repo_manager
+                .wait_repo_id_for_window(&target_label)
+                .await
+            else {
+                return Ok(None);
+            };
+            return match state.repo_manager.get_snapshot(&bound_repo_id, None).await {
+                Ok(snapshot) => Ok(Some(serde_json::json!({
+                    "windowLabel": target_label,
+                    "repoId": bound_repo_id,
+                    "snapshot": snapshot,
+                }))),
+                Err(err) if err.code == ipc::AppErrorCode::InvalidInput => Ok(None),
+                Err(err) => Err(err),
+            };
+        }
 
         // 1. 真实操作取消路径：`operation.cancel:<operationId>`
         if let Some(raw_op_id) = trimmed.strip_prefix("operation.cancel:") {
@@ -2973,7 +3476,7 @@ pub mod commands {
             };
             let target_repo = normalized_repo_id
                 .ok_or_else(|| AppError::invalid_input("operation.exit 需要非空的活跃 repoId"))?;
-            let handle = crate::repo_manager::RepoManager::shared().get_handle(&target_repo)?;
+            let handle = state.repo_manager.get_handle(&target_repo)?;
             let (cancel_token, registered) =
                 crate::register_active_operation_token(op_id, &target_repo)?;
             let _op_guard = ActiveOperationGuard {
@@ -3024,8 +3527,11 @@ pub mod commands {
         if let Some(raw_json) = trimmed.strip_prefix("menu.sync:") {
             let (window_label, ctx) =
                 crate::sync_window_menu_context_json(raw_json, normalized_repo_id.as_deref())?;
-            if let Some(app) = crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone() {
-                crate::apply_window_menu_state_to_app(&app, &window_label, &ctx);
+            let resolved_app = app
+                .cloned()
+                .or_else(|| crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone());
+            if let Some(app_handle) = resolved_app {
+                crate::apply_window_menu_state_to_app(&app_handle, &window_label, &ctx);
             }
             return Ok(None);
         }
@@ -3058,29 +3564,32 @@ pub mod commands {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
                     AppError::invalid_input("repo.close requires a non-empty repoId")
                 })?;
-                let _ = crate::AppState::shared().close_repo(&target_repo).await?;
+                let _ = state.close_repo(&target_repo).await?;
                 Ok(None)
             }
             "repo.refresh" => {
                 let target_repo = normalized_repo_id.ok_or_else(|| {
                     AppError::invalid_input("repo.refresh requires a non-empty repoId")
                 })?;
-                let _ = crate::repo_manager::RepoManager::shared()
-                    .get_snapshot(&target_repo, None)
-                    .await?;
+                let _ = state.repo_manager.get_snapshot(&target_repo, None).await?;
                 Ok(None)
             }
             "file.open_repo" => {
                 if let Some(repo_path) = normalized_repo_id {
-                    let _ = crate::AppState::shared()
-                        .open_repo(std::path::Path::new(&repo_path))
+                    let _ = state
+                        .open_repo_for_window_with_app(
+                            std::path::Path::new(&repo_path),
+                            normalized_caller_label,
+                            app,
+                        )
                         .await?;
                 } else {
                     crate::emit_action_dispatch_event("file.open_repo", None)?;
                 }
                 Ok(None)
             }
-            "view.working_copy"
+            "repo.open_quickly"
+            | "view.working_copy"
             | "view.toggle_sidebar"
             | "app.about"
             | "app.settings"
@@ -3103,7 +3612,7 @@ pub mod commands {
                         "Action '{trimmed}' requires a non-empty active repoId"
                     ))
                 })?;
-                let _ = crate::repo_manager::RepoManager::shared().get_handle(&target_repo)?;
+                let _ = state.repo_manager.get_handle(&target_repo)?;
                 crate::emit_action_dispatch_event(trimmed, Some(target_repo))?;
                 Ok(None)
             }
@@ -3111,103 +3620,236 @@ pub mod commands {
         }
     }
 
-    // ========================================================================
-    // M1.1（波次 11P）冻结 IPC 命令桩（按目标波次返回显式 NotImplemented）
-    // ========================================================================
-
-    /// 查询书签与最近打开仓库列表（11P 冻结桩，计划波次 11A.1 实现）
-    #[tauri::command]
-    pub async fn bookmarks_list() -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
-        Err(AppError::not_implemented("bookmarks_list", "11A.1"))
+    /// 分发系统菜单、全局快捷键与 10E/10F/10I/11A 生产动作指令
+    ///
+    /// 注：Tauri 生产调用由 `tauri_commands::action_dispatch` 注入调用方 `WebviewWindow` 标签；
+    /// 此处保持两参数 Rust 签名以兼容既有无头测试与冒烟调用方。
+    pub async fn action_dispatch(
+        action_id: String,
+        repo_id: Option<String>,
+    ) -> Result<Option<serde_json::Value>, AppError> {
+        let state = crate::AppState::shared();
+        let app_opt = crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone();
+        action_dispatch_in_state(&state, action_id, repo_id, None, app_opt.as_ref()).await
     }
 
-    /// 变更书签、分组文件夹与排序（11P 冻结桩，计划波次 11A.1 实现）
+    // ========================================================================
+    // M1.1（波次 11A）已接线真实 IPC 命令（其余 11 个 11B.4/11C.1/11D.3 保持 NotImplemented 桩）
+    // ========================================================================
+
+    /// 在指定 `AppState` 中异步非阻塞查询书签、分组文件夹与最近打开仓库列表（P0-06 / P2-07）
+    pub async fn bookmarks_list_in_state(
+        state: &crate::AppState,
+    ) -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
+        state.repo_manager.list_bookmarks_async().await
+    }
+
+    /// 查询书签、分组文件夹与最近打开仓库列表（11A.1 真实异步实现，避免阻塞 Tokio 工作线程）
+    #[tauri::command]
+    pub async fn bookmarks_list() -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
+        bookmarks_list_in_state(&crate::AppState::shared()).await
+    }
+
+    /// 在指定 `AppState` 中异步非阻塞变更书签、分组文件夹与排序并原子持久化（P0-06 / P2-07）
+    pub async fn bookmarks_mutate_in_state(
+        state: &crate::AppState,
+        request: ipc::BookmarkMutationRequest,
+    ) -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
+        state.repo_manager.mutate_bookmarks_async(request).await
+    }
+
+    /// 变更书签、分组文件夹与排序并原子持久化（11A.1 真实异步实现，避免阻塞 Tokio 工作线程）
     #[tauri::command]
     pub async fn bookmarks_mutate(
         request: ipc::BookmarkMutationRequest,
     ) -> Result<ipc::BookmarkStoreSnapshot, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("bookmarks_mutate", "11A.1"))
+        bookmarks_mutate_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 按仓库路径聚焦已有窗口或开启新窗口（11P 冻结桩，计划波次 11A.1 实现）
-    #[tauri::command]
+    /// 在指定 `AppState` 中按仓库路径聚焦已有窗口或开启新窗口（P0-06 / P1-01）
+    pub async fn window_focus_or_open_repo_in_state(
+        state: &crate::AppState,
+        request: ipc::WindowFocusRequest,
+        app: Option<&tauri::AppHandle>,
+    ) -> Result<ipc::WindowFocusResponse, ipc::AppError> {
+        crate::focus_or_open_repo_in_state(state, request, app).await
+    }
+
+    /// 按仓库路径聚焦已有窗口或开启新窗口（11A.1 真实实现；Tauri 生产路径由 `tauri_commands::window_focus_or_open_repo` 注入 `AppHandle`）
     pub async fn window_focus_or_open_repo(
         request: ipc::WindowFocusRequest,
     ) -> Result<ipc::WindowFocusResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented(
-            "window_focus_or_open_repo",
-            "11A.1",
-        ))
+        let state = crate::AppState::shared();
+        let app_opt = crate::lock_mutex(crate::shared_tauri_app_handle_lock()).clone();
+        window_focus_or_open_repo_in_state(&state, request, app_opt.as_ref()).await
     }
 
-    /// 列出指定仓库的本地分支、远端分支与标签引用树（11P 冻结桩，计划波次 11A.2 实现）
+    /// 在指定 `AppState` 中列出仓库引用树（P0-06）
+    pub async fn repo_list_refs_in_state(
+        state: &crate::AppState,
+        request: ipc::ListRefsRequest,
+    ) -> Result<ipc::RefTreeSnapshot, ipc::AppError> {
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::reader::list_refs(&handle, request).await
+    }
+
+    /// 列出指定仓库的本地分支、远端分支与标签引用树（11A.2 真实实现）
     #[tauri::command]
     pub async fn repo_list_refs(
         request: ipc::ListRefsRequest,
     ) -> Result<ipc::RefTreeSnapshot, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_list_refs", "11A.2"))
+        repo_list_refs_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 分页列出指定仓库或引用的提交历史（11P 冻结桩，计划波次 11A.2 实现）
+    /// 在指定 `AppState` 中分页列出仓库提交历史（P0-06）
+    pub async fn repo_list_history_in_state(
+        state: &crate::AppState,
+        request: ipc::CommitHistoryRequest,
+    ) -> Result<ipc::CommitHistoryPage, ipc::AppError> {
+        ipc::validate_history_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::reader::list_history(&handle, request).await
+    }
+
+    /// 分页列出指定仓库或引用的提交历史（11A.2 真实实现）
     #[tauri::command]
     pub async fn repo_list_history(
         request: ipc::CommitHistoryRequest,
     ) -> Result<ipc::CommitHistoryPage, ipc::AppError> {
-        ipc::validate_history_request(&request)?;
-        Err(AppError::not_implemented("repo_list_history", "11A.2"))
+        repo_list_history_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 获取指定提交的完整元数据与变更文件详情（11P 冻结桩，计划波次 11A.2 实现）
+    /// 在指定 `AppState` 中获取提交详情（P0-06）
+    pub async fn repo_get_commit_detail_in_state(
+        state: &crate::AppState,
+        request: ipc::CommitDetailRequest,
+    ) -> Result<ipc::CommitDetailResponse, ipc::AppError> {
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::reader::get_commit_detail(&handle, request).await
+    }
+
+    /// 获取指定提交的完整元数据与变更文件详情（11A.2 真实实现）
     #[tauri::command]
     pub async fn repo_get_commit_detail(
         request: ipc::CommitDetailRequest,
     ) -> Result<ipc::CommitDetailResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_get_commit_detail", "11A.2"))
+        repo_get_commit_detail_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 获取 Amend 提交所需的 HEAD 基线元数据（11P 冻结桩，计划波次 11A.2 实现）
+    /// 在指定 `AppState` 中获取 Amend 提交基线（P0-06）
+    pub async fn repo_get_amend_baseline_in_state(
+        state: &crate::AppState,
+        request: ipc::AmendBaselineRequest,
+    ) -> Result<ipc::AmendBaselineResponse, ipc::AppError> {
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::reader::get_amend_baseline(&handle, request).await
+    }
+
+    /// 获取 Amend 提交所需的 HEAD 基线元数据（11A.2 真实实现）
     #[tauri::command]
     pub async fn repo_get_amend_baseline(
         request: ipc::AmendBaselineRequest,
     ) -> Result<ipc::AmendBaselineResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented(
-            "repo_get_amend_baseline",
-            "11A.2",
-        ))
+        repo_get_amend_baseline_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 初始化本地新 Git 仓库（11P 冻结桩，计划波次 11A.3 实现）
+    /// 在指定 `AppState` 中初始化本地新 Git 仓库并异步记录最近打开与挂载监听（P0-06 / P2-07）
+    pub async fn repo_init_in_state(
+        state: &crate::AppState,
+        request: ipc::InitRepoRequest,
+    ) -> Result<ipc::InitRepoResponse, ipc::AppError> {
+        let response = git::cli_writer::init_repo(state.repo_manager.as_ref(), request).await?;
+        if let Ok(handle) = state.repo_manager.get_handle(&response.repo_id) {
+            let _ = state.repo_manager.record_recent_repo_async(&handle).await;
+            if tokio::runtime::Handle::try_current().is_ok()
+                && state
+                    .watcher_registry
+                    .get_watcher(&response.repo_id)
+                    .is_none()
+            {
+                let _ = state
+                    .watcher_registry
+                    .watch_repo(handle, crate::watcher::WatchConfig::default());
+            }
+        }
+        Ok(response)
+    }
+
+    /// 初始化本地新 Git 仓库并自动挂载监听与最近仓库记录（11A.3 真实实现）
     #[tauri::command]
     pub async fn repo_init(
         request: ipc::InitRepoRequest,
     ) -> Result<ipc::InitRepoResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_init", "11A.3"))
+        repo_init_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 克隆远端 Git 仓库并通过 Channel 推送流式进度与终态帧（11P 冻结桩，计划波次 11A.3 实现）
+    /// 在指定 `AppState` 中克隆远端 Git 仓库核心入口（接受自定义流式帧回调，P0-06 / P2-07）
+    pub async fn repo_clone_with_sink_in_state<F>(
+        state: &crate::AppState,
+        request: ipc::CloneRepoRequest,
+        on_frame: F,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
+    where
+        F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
+    {
+        ipc::validate_clone_request(&request)?;
+        let response =
+            git::cli_writer::clone_repo(state.repo_manager.as_ref(), request, on_frame).await?;
+        if response.terminal_kind == ipc::CloneTerminalKind::Completed {
+            if let Some(ref repo_id) = response.repo_id {
+                if let Ok(handle) = state.repo_manager.get_handle(repo_id) {
+                    let _ = state.repo_manager.record_recent_repo_async(&handle).await;
+                    if tokio::runtime::Handle::try_current().is_ok()
+                        && state.watcher_registry.get_watcher(repo_id).is_none()
+                    {
+                        let _ = state
+                            .watcher_registry
+                            .watch_repo(handle, crate::watcher::WatchConfig::default());
+                    }
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    /// 克隆远端 Git 仓库核心入口（接受自定义流式帧回调，供 `repo_clone` 命令与既有调用方共用）
+    pub async fn repo_clone_with_sink<F>(
+        request: ipc::CloneRepoRequest,
+        on_frame: F,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
+    where
+        F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
+    {
+        repo_clone_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
+    }
+
+    /// 在指定 `AppState` 中通过 Tauri Channel 执行克隆（P0-06）
+    pub async fn repo_clone_in_state(
+        state: &crate::AppState,
+        request: ipc::CloneRepoRequest,
+        on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
+        repo_clone_with_sink_in_state(state, request, move |frame| {
+            let _ = on_event.send(frame);
+        })
+        .await
+    }
+
+    /// 克隆远端 Git 仓库并通过 Tauri Channel 实时转发进度与终态帧（11A.3 真实实现）
     #[tauri::command]
     pub async fn repo_clone(
         request: ipc::CloneRepoRequest,
         on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
     ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
-        ipc::validate_clone_request(&request)?;
-        let _ = on_event;
-        Err(AppError::not_implemented("repo_clone", "11A.3"))
+        repo_clone_in_state(&crate::AppState::shared(), request, on_event).await
     }
 
-    /// 取消进行中的克隆操作并汇报临时目录清理结果（11P 冻结桩，计划波次 11A.3 实现）
+    /// 取消进行中的克隆操作并汇报临时目录清理结果（11A.3 真实实现）
     #[tauri::command]
     pub async fn repo_clone_cancel(
         request: ipc::CloneCancelRequest,
     ) -> Result<ipc::CloneCancelResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_clone_cancel", "11A.3"))
+        git::cli_writer::cancel_clone(request).await
     }
 
     /// 执行远端 Fetch 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
@@ -3316,59 +3958,109 @@ pub mod commands {
     }
 }
 
+/// 需要注入 Tauri 运行时 `WebviewWindow` / `AppHandle` 上下文的命令包装子模块（保持 `commands::*` 无头 Rust 签名向后兼容）
+mod tauri_commands {
+    use tauri::Manager;
+
+    use crate::ipc;
+
+    /// Tauri 生产入口：同步捕获调用方窗口标签并在共享 `AppState` 中执行同仓聚焦与窗口切仓（P1-03）
+    #[tauri::command]
+    pub async fn repo_open(
+        window: tauri::WebviewWindow,
+        path: String,
+    ) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+        let caller_label = window.label().to_string();
+        let app_handle = window.app_handle().clone();
+        let state = crate::AppState::shared();
+        crate::commands::repo_open_in_state(&state, path, Some(&caller_label), Some(&app_handle))
+            .await
+    }
+
+    /// Tauri 生产入口：同步捕获调用方窗口标签并分发动作指令（覆盖 P1-03 `file.open_repo` 与 P1-04 `window.bound_repo_snapshot`）
+    #[tauri::command]
+    pub async fn action_dispatch(
+        window: tauri::WebviewWindow,
+        action_id: String,
+        repo_id: Option<String>,
+    ) -> Result<Option<serde_json::Value>, ipc::AppError> {
+        let caller_label = window.label().to_string();
+        let app_handle = window.app_handle().clone();
+        let state = crate::AppState::shared();
+        crate::commands::action_dispatch_in_state(
+            &state,
+            action_id,
+            repo_id,
+            Some(&caller_label),
+            Some(&app_handle),
+        )
+        .await
+    }
+
+    /// Tauri 生产入口：注入可信 `AppHandle` 执行两阶段聚焦或新建仓库窗口（P1-01）
+    #[tauri::command]
+    pub async fn window_focus_or_open_repo(
+        app: tauri::AppHandle,
+        request: ipc::WindowFocusRequest,
+    ) -> Result<ipc::WindowFocusResponse, ipc::AppError> {
+        let state = crate::AppState::shared();
+        crate::commands::window_focus_or_open_repo_in_state(&state, request, Some(&app)).await
+    }
+}
+
 /// 单一权威 IPC 命令表宏：由唯一列表同时生成 `REGISTERED_IPC_COMMANDS` 与 `tauri::generate_handler!`
 macro_rules! with_ipc_commands {
     ($callback:ident) => {
         $callback! {
-            ping,
-            app_bootstrap,
-            repo_open,
-            repo_get_snapshot,
-            repo_stage_paths,
-            repo_unstage_paths,
-            repo_commit,
-            repo_get_diff,
-            ai_generate_commit_message,
-            ai_cancel_generation,
-            layout_save,
-            layout_load,
-            action_dispatch,
-            repo_close,
-            bookmarks_list,
-            bookmarks_mutate,
-            window_focus_or_open_repo,
-            repo_list_refs,
-            repo_list_history,
-            repo_get_commit_detail,
-            repo_get_amend_baseline,
-            repo_init,
-            repo_clone,
-            repo_clone_cancel,
-            repo_fetch,
-            repo_pull,
-            repo_push,
-            repo_branch_create,
-            repo_branch_rename,
-            repo_branch_delete,
-            repo_checkout_ref,
-            repo_merge_branch,
-            repo_rebase_branch,
-            repo_get_identity,
-            repo_set_identity
+            commands::ping => ping,
+            commands::app_bootstrap => app_bootstrap,
+            tauri_commands::repo_open => repo_open,
+            commands::repo_get_snapshot => repo_get_snapshot,
+            commands::repo_stage_paths => repo_stage_paths,
+            commands::repo_unstage_paths => repo_unstage_paths,
+            commands::repo_commit => repo_commit,
+            commands::repo_get_diff => repo_get_diff,
+            commands::ai_generate_commit_message => ai_generate_commit_message,
+            commands::ai_cancel_generation => ai_cancel_generation,
+            commands::layout_save => layout_save,
+            commands::layout_load => layout_load,
+            tauri_commands::action_dispatch => action_dispatch,
+            commands::repo_close => repo_close,
+            commands::bookmarks_list => bookmarks_list,
+            commands::bookmarks_mutate => bookmarks_mutate,
+            tauri_commands::window_focus_or_open_repo => window_focus_or_open_repo,
+            commands::repo_list_refs => repo_list_refs,
+            commands::repo_list_history => repo_list_history,
+            commands::repo_get_commit_detail => repo_get_commit_detail,
+            commands::repo_get_amend_baseline => repo_get_amend_baseline,
+            commands::repo_init => repo_init,
+            commands::repo_clone => repo_clone,
+            commands::repo_clone_cancel => repo_clone_cancel,
+            commands::repo_fetch => repo_fetch,
+            commands::repo_pull => repo_pull,
+            commands::repo_push => repo_push,
+            commands::repo_branch_create => repo_branch_create,
+            commands::repo_branch_rename => repo_branch_rename,
+            commands::repo_branch_delete => repo_branch_delete,
+            commands::repo_checkout_ref => repo_checkout_ref,
+            commands::repo_merge_branch => repo_merge_branch,
+            commands::repo_rebase_branch => repo_rebase_branch,
+            commands::repo_get_identity => repo_get_identity,
+            commands::repo_set_identity => repo_set_identity
         }
     };
 }
 
 macro_rules! define_registered_ipc_commands {
-    ($($cmd:ident),* $(,)?) => {
+    ($($module:ident :: $cmd:ident => $name:ident),* $(,)?) => {
         /// 与 `tauri::generate_handler!` 及 `tests/fixtures/contracts/ipc-commands.json` 严格对齐的单一权威命令全集
-        pub const REGISTERED_IPC_COMMANDS: &[&str] = &[$(stringify!($cmd)),*];
+        pub const REGISTERED_IPC_COMMANDS: &[&str] = &[$(stringify!($name)),*];
     };
 }
 
 macro_rules! build_tauri_invoke_handler {
-    ($($cmd:ident),* $(,)?) => {
-        tauri::generate_handler![$(commands::$cmd),*]
+    ($($module:ident :: $cmd:ident => $name:ident),* $(,)?) => {
+        tauri::generate_handler![$($module::$cmd),*]
     };
 }
 
@@ -3382,8 +4074,8 @@ pub use commands::{
     ai_generate_commit_message_with_fallible_sink, ai_generate_commit_message_with_sink,
     app_bootstrap, bookmarks_list, bookmarks_mutate, layout_load, layout_save, ping,
     repo_branch_create, repo_branch_delete, repo_branch_rename, repo_checkout_ref, repo_clone,
-    repo_clone_cancel, repo_close, repo_commit, repo_commit_with_hook_sink, repo_fetch,
-    repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff, repo_get_identity,
+    repo_clone_cancel, repo_clone_with_sink, repo_close, repo_commit, repo_commit_with_hook_sink,
+    repo_fetch, repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff, repo_get_identity,
     repo_get_snapshot, repo_init, repo_list_history, repo_list_refs, repo_merge_branch, repo_open,
     repo_pull, repo_push, repo_rebase_branch, repo_set_identity, repo_stage_paths,
     repo_unstage_paths, window_focus_or_open_repo,
@@ -3914,7 +4606,7 @@ pub fn build_native_menu_spec(target: crate::platform::PlatformTarget) -> Native
         menu_action_item(
             "repo.open_quickly",
             "Open Quickly...",
-            false,
+            true,
             Some(if is_mac { "Cmd+Shift+O" } else { "Ctrl+O" }),
         ),
         menu_action_item(
@@ -5082,6 +5774,7 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
         action_id,
         "app.about"
             | "app.settings"
+            | "repo.open_quickly"
             | "file.open_repo"
             | "view.working_copy"
             | "view.diff_unified"
@@ -5326,8 +6019,13 @@ pub fn attach_repo_version_bridge(
 }
 
 fn setup_tauri_app_core(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    // 注入应用数据目录以持久化密钥非敏感元数据（加载过程严格 0 次读取系统钥匙串）
+    // 注入应用数据目录以持久化书签/最近记录与密钥非敏感元数据（加载过程严格 0 次读取系统钥匙串；
+    // 未注入 data_dir 的无 Tauri 进程默认跳过真实宿主目录落盘，避免测试污染用户数据）
+    let shared_repo_manager = crate::repo_manager::RepoManager::shared();
+    shared_repo_manager
+        .set_watcher_registry(Arc::clone(crate::watcher::RepoWatcherRegistry::shared()));
     if let Ok(app_data_dir) = resolve_trusted_app_data_dir(app.handle()) {
+        shared_repo_manager.set_data_dir(&app_data_dir);
         let _ =
             crate::ai::keychain::KeychainManager::shared().configure_metadata_dir(&app_data_dir);
     }
@@ -5373,11 +6071,18 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
                 });
             }
             tauri::WindowEvent::CloseRequested { .. } => {
-                let _ = cancel_ai_generations_for_window(window.label());
+                // P1-06：关闭请求仍可能被前端 preventDefault() 取消或销毁失败，严禁提前释放仓库句柄、watcher 或预览资源
             }
             tauri::WindowEvent::Destroyed => {
-                let _ = cancel_ai_generations_for_window(window.label());
-                clear_window_menu_context(Some(window.label()));
+                // P1-05 / P1-06：仅在不可撤销销毁阶段原子摘除会话+句柄+具体 watcher 实例，并在锁外等待该实例退出
+                let state = AppState::shared();
+                if let Some(closed_session) =
+                    begin_release_window_resources_session(&state, window.label())
+                {
+                    tauri::async_runtime::spawn(async move {
+                        closed_session.wait_for_watcher_stop().await;
+                    });
+                }
             }
             _ => {}
         })
@@ -5385,8 +6090,62 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
         .invoke_handler(with_ipc_commands!(build_tauri_invoke_handler))
 }
 
-/// 非 GUI 双向 IPC 冒烟分发入口：按 Tauri 线格式反序列化参数并调用同一批命令实现
+/// 按隔离 `app_data_dir` 缓存并复用的冒烟测试 `AppState` 注册表（有界 FIFO 上限）
+const MAX_ISOLATED_SMOKE_STATES: usize = 64;
+
+#[derive(Default)]
+struct IsolatedSmokeStateCache {
+    order: VecDeque<PathBuf>,
+    states: HashMap<PathBuf, AppState>,
+}
+
+fn shared_isolated_smoke_states() -> &'static StdMutex<IsolatedSmokeStateCache> {
+    static CACHE: OnceLock<StdMutex<IsolatedSmokeStateCache>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(IsolatedSmokeStateCache::default()))
+}
+
+fn smoke_state_cache_key(dir: &std::path::Path) -> PathBuf {
+    normalize_path_lexical_and_canonical(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// 获取或创建绑定指定隔离 `app_data_dir` 的 `AppState`（P0-06：保证同一目录内全部冒烟命令复用同一隔离实例）
+fn resolve_or_create_smoke_app_state(app_data_dir: &std::path::Path) -> AppState {
+    let key = smoke_state_cache_key(app_data_dir);
+    let mut guard = lock_mutex(shared_isolated_smoke_states());
+    if let Some(existing) = guard.states.get(&key) {
+        return existing.clone();
+    }
+    while guard.order.len() >= MAX_ISOLATED_SMOKE_STATES {
+        if let Some(oldest) = guard.order.pop_front() {
+            if let Some(evicted) = guard.states.remove(&oldest) {
+                evicted.watcher_registry.stop_all();
+            }
+        } else {
+            break;
+        }
+    }
+    let state = AppState::with_data_dir(app_data_dir);
+    guard.order.push_back(key.clone());
+    guard.states.insert(key, state.clone());
+    state
+}
+
+/// 非 GUI 双向 IPC 冒烟分发入口（P0-06）：提供 `app_data_dir` 时构造并复用同一隔离 `AppState`，绝不混用 `AppState::shared()`
 pub async fn dispatch_ipc_smoke(
+    command: &str,
+    payload: serde_json::Value,
+    app_data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value, ipc::AppError> {
+    let state = match app_data_dir.as_deref() {
+        Some(dir) => resolve_or_create_smoke_app_state(dir),
+        None => AppState::shared(),
+    };
+    dispatch_ipc_smoke_in_state(&state, command, payload, app_data_dir).await
+}
+
+/// 在显式注入的 `AppState` 上执行非 GUI 双向 IPC 冒烟分发（所有命令与书签均走同一状态实例与异步入口）
+pub async fn dispatch_ipc_smoke_in_state(
+    state: &AppState,
     command: &str,
     payload: serde_json::Value,
     app_data_dir: Option<PathBuf>,
@@ -5396,6 +6155,8 @@ pub async fn dispatch_ipc_smoke(
         DiffRequest, LayoutSnapshot, PingRequest, StagePathsRequest, UnstagePathsRequest,
         WindowKind,
     };
+
+    let effective_data_dir = app_data_dir.or_else(|| state.repo_manager.configured_data_dir());
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -5547,7 +6308,7 @@ pub async fn dispatch_ipc_smoke(
             to_json(ping(args.request)?)
         }
         "app_bootstrap" => {
-            let dir_result = app_data_dir.ok_or_else(|| {
+            let dir_result = effective_data_dir.ok_or_else(|| {
                 "Application data directory is unavailable in smoke context".to_string()
             });
             let response = app_bootstrap_with_data_dir(dir_result).await?;
@@ -5555,33 +6316,34 @@ pub async fn dispatch_ipc_smoke(
         }
         "repo_open" => {
             let args: RepoOpenArgs = parse_args(payload)?;
-            to_json(commands::repo_open(args.path).await?)
+            to_json(Box::pin(commands::repo_open_in_state(state, args.path, None, None)).await?)
         }
         "repo_get_snapshot" => {
             let args: RepoGetSnapshotArgs = parse_args(payload)?;
-            to_json(commands::repo_get_snapshot(args.repo_id).await?)
+            to_json(Box::pin(commands::repo_get_snapshot_in_state(state, args.repo_id)).await?)
         }
         "repo_stage_paths" => {
             let args: StagePathsArgs = parse_args(payload)?;
-            to_json(commands::repo_stage_paths(args.request).await?)
+            to_json(Box::pin(commands::repo_stage_paths_in_state(state, args.request)).await?)
         }
         "repo_unstage_paths" => {
             let args: UnstagePathsArgs = parse_args(payload)?;
-            to_json(commands::repo_unstage_paths(args.request).await?)
+            to_json(Box::pin(commands::repo_unstage_paths_in_state(state, args.request)).await?)
         }
         "repo_commit" => {
             let args: CommitArgs = parse_args(payload)?;
-            to_json(commands::repo_commit(args.request).await?)
+            to_json(Box::pin(commands::repo_commit_in_state(state, args.request)).await?)
         }
         "repo_get_diff" => {
             let args: DiffArgs = parse_args(payload)?;
             ipc::validate_commit_diff_request(&args.request)?;
-            to_json(commands::repo_get_diff(args.request).await?)
+            to_json(Box::pin(commands::repo_get_diff_in_state(state, args.request)).await?)
         }
         "ai_generate_commit_message" => {
             let args: AiGenerateArgs = parse_args(payload)?;
             let _ = args.on_event;
-            commands::ai_generate_commit_message_impl(args.request).await?;
+            let _ = state.repo_manager.get_handle(&args.request.repo_id)?;
+            Box::pin(commands::ai_generate_commit_message_impl(args.request)).await?;
             Ok(serde_json::Value::Null)
         }
         "ai_cancel_generation" => {
@@ -5591,7 +6353,7 @@ pub async fn dispatch_ipc_smoke(
         }
         "layout_save" => {
             let args: LayoutSaveArgs = parse_args(payload)?;
-            let dir = app_data_dir.ok_or_else(|| {
+            let dir = effective_data_dir.ok_or_else(|| {
                 AppError::io_error("Application data directory is unavailable in smoke context")
             })?;
             layout_save_in_dir(&dir, args.layout)?;
@@ -5599,7 +6361,7 @@ pub async fn dispatch_ipc_smoke(
         }
         "layout_load" => {
             let args: LayoutLoadArgs = parse_args(payload)?;
-            let dir = app_data_dir.ok_or_else(|| {
+            let dir = effective_data_dir.ok_or_else(|| {
                 AppError::io_error("Application data directory is unavailable in smoke context")
             })?;
             let loaded = layout_load_in_dir(&dir, args.repo_id, args.window_kind)?;
@@ -5607,14 +6369,21 @@ pub async fn dispatch_ipc_smoke(
         }
         "action_dispatch" => {
             let args: ActionDispatchArgs = parse_args(payload)?;
-            let result = commands::action_dispatch(args.action_id, args.repo_id).await?;
+            let result = Box::pin(commands::action_dispatch_in_state(
+                state,
+                args.action_id,
+                args.repo_id,
+                None,
+                None,
+            ))
+            .await?;
             Ok(result.unwrap_or(serde_json::Value::Null))
         }
         "repo_close" => {
             let args: RepoGetSnapshotArgs = parse_args(payload)?;
-            to_json(commands::repo_close(args.repo_id).await?)
+            to_json(Box::pin(commands::repo_close_in_state(state, args.repo_id)).await?)
         }
-        "bookmarks_list" => to_json(commands::bookmarks_list().await?),
+        "bookmarks_list" => to_json(Box::pin(commands::bookmarks_list_in_state(state)).await?),
         "bookmarks_mutate" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -5622,7 +6391,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::BookmarkMutationRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::bookmarks_mutate(args.request).await?)
+            to_json(Box::pin(commands::bookmarks_mutate_in_state(state, args.request)).await?)
         }
         "window_focus_or_open_repo" => {
             #[derive(Deserialize)]
@@ -5631,7 +6400,14 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::WindowFocusRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::window_focus_or_open_repo(args.request).await?)
+            to_json(
+                Box::pin(commands::window_focus_or_open_repo_in_state(
+                    state,
+                    args.request,
+                    None,
+                ))
+                .await?,
+            )
         }
         "repo_list_refs" => {
             #[derive(Deserialize)]
@@ -5640,7 +6416,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::ListRefsRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_list_refs(args.request).await?)
+            to_json(Box::pin(commands::repo_list_refs_in_state(state, args.request)).await?)
         }
         "repo_list_history" => {
             #[derive(Deserialize)]
@@ -5650,7 +6426,7 @@ pub async fn dispatch_ipc_smoke(
             }
             let args: Args = parse_args(payload)?;
             ipc::validate_history_request(&args.request)?;
-            to_json(commands::repo_list_history(args.request).await?)
+            to_json(Box::pin(commands::repo_list_history_in_state(state, args.request)).await?)
         }
         "repo_get_commit_detail" => {
             #[derive(Deserialize)]
@@ -5659,7 +6435,13 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::CommitDetailRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_get_commit_detail(args.request).await?)
+            to_json(
+                Box::pin(commands::repo_get_commit_detail_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
         }
         "repo_get_amend_baseline" => {
             #[derive(Deserialize)]
@@ -5668,7 +6450,13 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::AmendBaselineRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_get_amend_baseline(args.request).await?)
+            to_json(
+                Box::pin(commands::repo_get_amend_baseline_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
         }
         "repo_init" => {
             #[derive(Deserialize)]
@@ -5677,7 +6465,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::InitRepoRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_init(args.request).await?)
+            to_json(Box::pin(commands::repo_init_in_state(state, args.request)).await?)
         }
         "repo_clone" => {
             validate_smoke_on_event_payload("repo_clone", &payload)?;
@@ -5691,7 +6479,7 @@ pub async fn dispatch_ipc_smoke(
             let _ = args.on_event;
             ipc::validate_clone_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(commands::repo_clone(args.request, channel).await?)
+            to_json(Box::pin(commands::repo_clone_in_state(state, args.request, channel)).await?)
         }
         "repo_clone_cancel" => {
             #[derive(Deserialize)]
@@ -5700,7 +6488,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::CloneCancelRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_clone_cancel(args.request).await?)
+            to_json(Box::pin(commands::repo_clone_cancel(args.request)).await?)
         }
         "repo_fetch" => {
             validate_smoke_on_event_payload("repo_fetch", &payload)?;
@@ -5714,7 +6502,7 @@ pub async fn dispatch_ipc_smoke(
             let _ = args.on_event;
             ipc::validate_fetch_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(commands::repo_fetch(args.request, channel).await?)
+            to_json(Box::pin(commands::repo_fetch(args.request, channel)).await?)
         }
         "repo_pull" => {
             validate_smoke_on_event_payload("repo_pull", &payload)?;
@@ -5728,7 +6516,7 @@ pub async fn dispatch_ipc_smoke(
             let _ = args.on_event;
             ipc::validate_pull_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(commands::repo_pull(args.request, channel).await?)
+            to_json(Box::pin(commands::repo_pull(args.request, channel)).await?)
         }
         "repo_push" => {
             validate_smoke_on_event_payload("repo_push", &payload)?;
@@ -5742,7 +6530,7 @@ pub async fn dispatch_ipc_smoke(
             let _ = args.on_event;
             ipc::validate_push_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(commands::repo_push(args.request, channel).await?)
+            to_json(Box::pin(commands::repo_push(args.request, channel)).await?)
         }
         "repo_branch_create" => {
             #[derive(Deserialize)]
@@ -5751,7 +6539,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::BranchCreateRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_branch_create(args.request).await?)
+            to_json(Box::pin(commands::repo_branch_create(args.request)).await?)
         }
         "repo_branch_rename" => {
             #[derive(Deserialize)]
@@ -5760,7 +6548,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::BranchRenameRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_branch_rename(args.request).await?)
+            to_json(Box::pin(commands::repo_branch_rename(args.request)).await?)
         }
         "repo_branch_delete" => {
             #[derive(Deserialize)]
@@ -5769,7 +6557,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::BranchDeleteRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_branch_delete(args.request).await?)
+            to_json(Box::pin(commands::repo_branch_delete(args.request)).await?)
         }
         "repo_checkout_ref" => {
             #[derive(Deserialize)]
@@ -5779,7 +6567,7 @@ pub async fn dispatch_ipc_smoke(
             }
             let args: Args = parse_args(payload)?;
             ipc::validate_checkout_ref_request(&args.request)?;
-            to_json(commands::repo_checkout_ref(args.request).await?)
+            to_json(Box::pin(commands::repo_checkout_ref(args.request)).await?)
         }
         "repo_merge_branch" => {
             #[derive(Deserialize)]
@@ -5788,7 +6576,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::MergeBranchRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_merge_branch(args.request).await?)
+            to_json(Box::pin(commands::repo_merge_branch(args.request)).await?)
         }
         "repo_rebase_branch" => {
             #[derive(Deserialize)]
@@ -5797,7 +6585,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::RebaseBranchRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_rebase_branch(args.request).await?)
+            to_json(Box::pin(commands::repo_rebase_branch(args.request)).await?)
         }
         "repo_get_identity" => {
             #[derive(Deserialize)]
@@ -5806,7 +6594,7 @@ pub async fn dispatch_ipc_smoke(
                 request: ipc::RepoIdentityRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(commands::repo_get_identity(args.request).await?)
+            to_json(Box::pin(commands::repo_get_identity(args.request)).await?)
         }
         "repo_set_identity" => {
             #[derive(Deserialize)]
@@ -5816,7 +6604,7 @@ pub async fn dispatch_ipc_smoke(
             }
             let args: Args = parse_args(payload)?;
             ipc::validate_repo_identity_update_request(&args.request)?;
-            to_json(commands::repo_set_identity(args.request).await?)
+            to_json(Box::pin(commands::repo_set_identity(args.request)).await?)
         }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
@@ -9211,24 +9999,93 @@ mod tests {
                     );
                 }
 
-                // 合法字符串通道标识与合法对象通道标识通过通道校验并进入命令桩返回 NotImplemented
-                for ok_on_event in [
-                    serde_json::json!("__CHANNEL__:1"),
-                    serde_json::json!({ "id": 1, "channelId": "ch-smoke" }),
-                ] {
-                    let err = dispatch_ipc_smoke(
-                        cmd,
-                        serde_json::json!({ "request": req, "onEvent": ok_on_event }),
-                        None,
-                    )
-                    .await
-                    .expect_err("valid stub command must return NotImplemented");
-                    assert_eq!(
-                        err.code,
-                        ipc::AppErrorCode::NotImplemented,
-                        "{cmd} with valid onEvent={ok_on_event:?} should reach stub"
-                    );
+                // 仍为 11B.4 桩的 sync 流式命令携带合法 onEvent 时通过通道校验并落入 NotImplemented 桩
+                if cmd != "repo_clone" {
+                    for ok_on_event in [
+                        serde_json::json!("__CHANNEL__:1"),
+                        serde_json::json!({ "id": 1, "channelId": "ch-smoke" }),
+                    ] {
+                        let err = dispatch_ipc_smoke(
+                            cmd,
+                            serde_json::json!({ "request": req, "onEvent": ok_on_event }),
+                            None,
+                        )
+                        .await
+                        .expect_err("valid stub command must return NotImplemented");
+                        assert_eq!(
+                            err.code,
+                            ipc::AppErrorCode::NotImplemented,
+                            "{cmd} with valid onEvent={ok_on_event:?} should reach stub"
+                        );
+                    }
                 }
+            }
+
+            // 1.5 已接入 11A.3 的 repo_clone 在合法 onEvent 与隔离本地裸远端下成功完成并交付
+            let clone_tmp = crate::platform::ExclusiveTempDir::new("turret-lib-smoke-clone")
+                .expect("create smoke clone temp dir");
+            let seed_dir = clone_tmp.path().join("seed");
+            let bare_dir = clone_tmp.path().join("origin.git");
+            fs::create_dir_all(&seed_dir).expect("create seed dir");
+            fs::create_dir_all(&bare_dir).expect("create bare dir");
+            run_test_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+            run_test_git(&seed_dir, &["init", "-b", "main"]);
+            run_test_git(&seed_dir, &["config", "user.name", "Turret Test"]);
+            run_test_git(&seed_dir, &["config", "user.email", "test@turret.local"]);
+            fs::write(seed_dir.join("README.md"), "smoke clone\n").expect("write README.md");
+            run_test_git(&seed_dir, &["add", "README.md"]);
+            run_test_git(&seed_dir, &["commit", "-m", "init"]);
+            let bare_canonical = fs::canonicalize(&bare_dir).unwrap_or_else(|_| bare_dir.clone());
+            let bare_git_path = crate::platform::normalize_os_path(
+                &bare_canonical.to_string_lossy(),
+                crate::platform::current_platform(),
+            )
+            .git_path;
+            let bare_file_url = if bare_git_path.starts_with('/') {
+                format!("file://{bare_git_path}")
+            } else {
+                format!("file:///{bare_git_path}")
+            };
+            run_test_git(&seed_dir, &["remote", "add", "origin", &bare_file_url]);
+            run_test_git(&seed_dir, &["push", "-u", "origin", "main"]);
+
+            let smoke_data_dir = clone_tmp.path().join("smoke-app-data");
+            for (idx, ok_on_event) in [
+                serde_json::json!("__CHANNEL__:1"),
+                serde_json::json!({ "id": 1, "channelId": "ch-smoke" }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let target_dir = clone_tmp.path().join(format!("cloned-{idx}"));
+                let ok_res = dispatch_ipc_smoke(
+                    "repo_clone",
+                    serde_json::json!({
+                        "request": {
+                            "remoteUrl": bare_file_url,
+                            "targetPath": target_dir.to_string_lossy(),
+                            "branch": "main",
+                            "authMode": "nonInteractive",
+                            "operationId": format!("op-clone-smoke-ok-{idx}")
+                        },
+                        "onEvent": ok_on_event
+                    }),
+                    Some(smoke_data_dir.clone()),
+                )
+                .await
+                .expect("repo_clone with valid onEvent and local bare remote must succeed");
+                assert_eq!(ok_res["terminalKind"], serde_json::json!("completed"));
+                let repo_id = ok_res["repoId"]
+                    .as_str()
+                    .expect("completed repo_clone must return repoId");
+                let closed = dispatch_ipc_smoke(
+                    "repo_close",
+                    serde_json::json!({ "repoId": repo_id }),
+                    Some(smoke_data_dir.clone()),
+                )
+                .await
+                .expect("close cloned repo in isolated smoke state");
+                assert_eq!(closed, serde_json::json!(true));
             }
 
             // 2. publish=true + nonInteractive 通过 dispatch_ipc_smoke 返回 InvalidInput
