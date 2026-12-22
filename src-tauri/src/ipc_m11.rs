@@ -637,6 +637,9 @@ pub struct BranchDeleteRequest {
     pub force: bool,
     pub operation_id: String,
     pub expected_state_version: u64,
+    /// 可选的确认目标提交 OID（40/64 位十六进制）；提供时后端在写锁内以原子比较更新保护该引用，目标变化时拒绝并要求重新确认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_oid: Option<String>,
 }
 
 /// 检出目标引用请求
@@ -1049,6 +1052,20 @@ fn validate_optional_git_arg_name(field_name: &str, raw: Option<&str>) -> Result
     if trimmed.starts_with('-') {
         return Err(AppError::invalid_input(format!(
             "{field_name} must not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验可选的完整提交 OID（仅允许 40 位 SHA-1 或 64 位 SHA-256 十六进制字符串，拒绝空白、控制字符与非法前缀）
+pub fn validate_optional_commit_oid(field_name: &str, raw: Option<&str>) -> Result<(), AppError> {
+    let Some(value) = raw else {
+        return Ok(());
+    };
+    validate_optional_git_arg_name(field_name, Some(value))?;
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 必须为 40 位或 64 位十六进制完整提交 OID（收到 '{value}'）"
         )));
     }
     Ok(())

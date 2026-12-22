@@ -19,15 +19,18 @@ use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunne
 use crate::git::reader::{self, IndexFingerprint};
 use crate::git::state::{self, OperationExitAction, RepoStateProbe, StateAction};
 use crate::ipc::{
-    sanitize_diagnostic, validate_clone_request, validate_clone_stream_frame,
-    validate_fetch_request, validate_plain_branch_name, validate_pull_request,
-    validate_push_request, validate_sync_stream_frame, AppError, CloneCancelRequest,
-    CloneCancelResponse, CloneCleanupStatus, ClonePhase, CloneProgressStreamAccumulator,
-    CloneRepoRequest, CloneRepoResponse, CloneStreamFrame, CloneTerminalKind, CommitRequest,
-    FetchRequest, FileChangeStatus, HeadKind, InitRepoRequest, InitRepoResponse, ListRefsRequest,
-    PullRequest, PullStrategy, PushRequest, RefTreeSnapshot, RepoOperationKind, RepoSnapshot,
+    sanitize_diagnostic, sanitize_json_value, validate_checkout_ref_request,
+    validate_clone_request, validate_clone_stream_frame, validate_fetch_request,
+    validate_optional_commit_oid, validate_plain_branch_name, validate_pull_request,
+    validate_push_request, validate_sync_stream_frame, AppError, BranchCreateRequest,
+    BranchDeleteRequest, BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest,
+    CloneCancelRequest, CloneCancelResponse, CloneCleanupStatus, ClonePhase,
+    CloneProgressStreamAccumulator, CloneRepoRequest, CloneRepoResponse, CloneStreamFrame,
+    CloneTerminalKind, CommitRequest, FetchRequest, FileChangeStatus, HeadKind, InitRepoRequest,
+    InitRepoResponse, ListRefsRequest, MergeBranchRequest, PullRequest, PullStrategy, PushRequest,
+    RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoOperationKind, RepoSnapshot,
     StagePathsRequest, SyncAuthMode, SyncOperationResponse, SyncStreamFrame, UnstagePathsRequest,
-    MAX_JS_SAFE_INT,
+    MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget};
 use crate::repo_manager::{
@@ -191,6 +194,7 @@ pub async fn stage_paths(
         Some(request.expected_state_version),
         Some(request.expected_index_version),
     );
+    let extra_envs = handle.git_env_overrides();
 
     let outcome = handle
         .execute_write(write_req, cancel, move |ctx| async move {
@@ -206,11 +210,12 @@ pub async fn stage_paths(
             // 在写队列内按当前权威 Index、HEAD 树与工作区状态复核每个请求路径：
             // - 拒绝普通目录与未选中的双向文件-目录祖先冲突，杜绝 `git add` 递归暂存或隐式删掉未选暂存项；
             // - 已追踪删除文件（含被同名目录取代的场景）改走精确 `update-index --force-remove -z --stdin`
-            let index_state = read_authoritative_index_state(&runner, &ctx).await?;
+            let index_state = read_authoritative_index_state(&runner, &ctx, &extra_envs).await?;
             let head_state = match probe.head_oid.as_deref() {
-                Some(head_oid) if !is_unborn => {
-                    Some(read_authoritative_head_tree_state(&runner, &ctx, head_oid).await?)
-                }
+                Some(head_oid) if !is_unborn => Some(
+                    read_authoritative_head_tree_state(&runner, &ctx, head_oid, &extra_envs)
+                        .await?,
+                ),
                 _ => None,
             };
             let conflict_ctx = StageConflictContext {
@@ -235,6 +240,7 @@ pub async fn stage_paths(
                     &ctx,
                     plan.force_remove_paths,
                     "git update-index --force-remove",
+                    &extra_envs,
                 )
                 .await?;
             }
@@ -260,7 +266,14 @@ pub async fn stage_paths(
                     OsString::from("--pathspec-file-nul"),
                 ];
 
-                let cmd = build_write_git_command(&runner, &ctx, &args, false);
+                let cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    false,
+                    AuthMode::BackgroundNonInteractive,
+                    &extra_envs,
+                );
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                     .await?;
@@ -321,6 +334,7 @@ pub async fn unstage_paths(
         Some(request.expected_state_version),
         Some(request.expected_index_version),
     );
+    let extra_envs = handle.git_env_overrides();
 
     let outcome = handle
         .execute_write(write_req, cancel, move |ctx| async move {
@@ -340,11 +354,12 @@ pub async fn unstage_paths(
 
             // 在写队列内按当前权威 Index、HEAD 树与工作区复核全部待撤销路径：
             // 接受重命名新旧双路径（旧路径仅存于 HEAD、新路径存于 Index/工作区），同时禁止目录递归展开
-            let index_state = read_authoritative_index_state(&runner, &ctx).await?;
+            let index_state = read_authoritative_index_state(&runner, &ctx, &extra_envs).await?;
             let head_state = match probe.head_oid.as_deref() {
-                Some(head_oid) if !is_unborn => {
-                    Some(read_authoritative_head_tree_state(&runner, &ctx, head_oid).await?)
-                }
+                Some(head_oid) if !is_unborn => Some(
+                    read_authoritative_head_tree_state(&runner, &ctx, head_oid, &extra_envs)
+                        .await?,
+                ),
                 _ => None,
             };
             // 识别当前仍在 Index 中保持配对删除/新增状态的已暂存重命名对，单侧传入时自动补全 `[old_path, new_path]`
@@ -353,7 +368,8 @@ pub async fn unstage_paths(
                 head_state.as_ref(),
             ) {
                 let live_rename_pairs =
-                    read_authoritative_staged_rename_pairs(&runner, &ctx, head_oid).await?;
+                    read_authoritative_staged_rename_pairs(&runner, &ctx, head_oid, &extra_envs)
+                        .await?;
                 collect_verified_staged_rename_pairs(
                     live_rename_pairs,
                     &snapshot_rename_hints,
@@ -383,8 +399,13 @@ pub async fn unstage_paths(
                 )?;
                 verify_write_context_identity_async(&ctx).await?;
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
-                run_update_index_force_remove(&ctx, raw_paths, "git update-index --force-remove")
-                    .await?;
+                run_update_index_force_remove(
+                    &ctx,
+                    raw_paths,
+                    "git update-index --force-remove",
+                    &extra_envs,
+                )
+                .await?;
             } else {
                 // 有 HEAD 时使用 `git reset -q --pathspec-from-file=<tmp> --pathspec-file-nul HEAD`：
                 // 原子重置重命名新旧双路径与大批量路径，仅恢复 Index 至 HEAD、不改工作区
@@ -414,7 +435,14 @@ pub async fn unstage_paths(
                     OsString::from("HEAD"),
                 ];
 
-                let cmd = build_write_git_command(&runner, &ctx, &args, false);
+                let cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    false,
+                    AuthMode::BackgroundNonInteractive,
+                    &extra_envs,
+                );
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                     .await?;
@@ -515,6 +543,7 @@ async fn commit_internal(
         Some(request.expected_state_version),
         Some(request.expected_index_version),
     );
+    let extra_envs = handle.git_env_overrides();
 
     let outcome = handle
         .execute_write(write_req, cancel, move |ctx| async move {
@@ -552,7 +581,9 @@ async fn commit_internal(
             let runner = ProcessRunner::new(ctx.env_state.clone());
             let pre_head_parents = if amend {
                 match baseline.head_oid.as_deref() {
-                    Some(head_oid) => read_commit_object_parents(&runner, &ctx, head_oid).await?,
+                    Some(head_oid) => {
+                        read_commit_object_parents(&runner, &ctx, head_oid, &extra_envs).await?
+                    }
                     None => Vec::new(),
                 }
             } else {
@@ -638,12 +669,13 @@ async fn commit_internal(
 
             // 提交（含 --amend）属于用户主动前台写操作，使用 ForegroundInteractive 完整继承仓库 GPG/SSH 签名与系统 Askpass，
             // 同时通过 `-F` 与 `core.editor=true` 禁止拉起交互式编辑器挂起
-            let mut cmd = build_write_git_command_with_auth(
+            let mut cmd = build_write_git_command_with_auth_and_envs(
                 &runner,
                 &ctx,
                 &args,
                 true,
                 AuthMode::ForegroundInteractive,
+                &extra_envs,
             );
             cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_file_path));
 
@@ -704,6 +736,7 @@ async fn commit_internal(
                 baseline.head_oid.as_deref(),
                 &pre_head_parents,
                 amend,
+                &extra_envs,
             )
             .await?;
 
@@ -788,6 +821,7 @@ pub async fn create_branch_at_head(
         request.expected_state_version,
         request.expected_index_version,
     );
+    let extra_envs = handle.git_env_overrides();
 
     let outcome = handle
         .execute_write(write_req, cancel, move |ctx| async move {
@@ -815,7 +849,7 @@ pub async fn create_branch_at_head(
                 OsString::from("--branch"),
                 OsString::from(&branch_name),
             ];
-            let check_cmd = build_write_git_command(&runner, &ctx, &check_args, false);
+            let check_cmd = build_readonly_aux_git_command(&runner, &ctx, &check_args, &extra_envs);
             let check_out = runner
                 .run_command(check_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
                 .await?;
@@ -851,7 +885,14 @@ pub async fn create_branch_at_head(
                 OsString::from(&branch_name),
                 OsString::from(&head_oid),
             ];
-            let branch_cmd = build_write_git_command(&runner, &ctx, &branch_args, false);
+            let branch_cmd = build_write_git_command_with_auth_and_envs(
+                &runner,
+                &ctx,
+                &branch_args,
+                false,
+                AuthMode::BackgroundNonInteractive,
+                &extra_envs,
+            );
             let branch_out = runner
                 .run_command(branch_cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                 .await?;
@@ -901,6 +942,7 @@ pub async fn execute_operation_exit(
         request.expected_state_version,
         request.expected_index_version,
     );
+    let extra_envs = handle.git_env_overrides();
 
     let outcome = handle
         .execute_write(write_req, cancel, move |ctx| async move {
@@ -935,7 +977,14 @@ pub async fn execute_operation_exit(
             args.push(OsString::from(flag));
 
             let runner = ProcessRunner::new(ctx.env_state.clone());
-            let cmd = build_write_git_command(&runner, &ctx, &args, non_interactive_editor);
+            let cmd = build_write_git_command_with_auth_and_envs(
+                &runner,
+                &ctx,
+                &args,
+                non_interactive_editor,
+                AuthMode::ForegroundInteractive,
+                &extra_envs,
+            );
             let output = runner
                 .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                 .await?;
@@ -1242,6 +1291,7 @@ fn parse_ls_files_stage_z(stdout: &[u8]) -> Result<AuthoritativeIndexState, AppE
 async fn read_authoritative_index_state(
     runner: &ProcessRunner,
     ctx: &WriteContext,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<AuthoritativeIndexState, AppError> {
     let args = [
         OsString::from("--no-optional-locks"),
@@ -1253,7 +1303,7 @@ async fn read_authoritative_index_state(
         OsString::from("-s"),
         OsString::from("-z"),
     ];
-    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -1280,6 +1330,7 @@ async fn read_authoritative_head_tree_state(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     head_oid: &str,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<AuthoritativeHeadTreeState, AppError> {
     let args = [
         OsString::from("--no-optional-locks"),
@@ -1293,7 +1344,7 @@ async fn read_authoritative_head_tree_state(
         OsString::from("-z"),
         OsString::from(head_oid),
     ];
-    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -1365,6 +1416,7 @@ async fn read_authoritative_staged_rename_pairs(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     head_oid: &str,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, AppError> {
     let args = [
         OsString::from("--no-optional-locks"),
@@ -1386,7 +1438,7 @@ async fn read_authoritative_staged_rename_pairs(
         OsString::from("--no-color"),
         OsString::from(head_oid),
     ];
-    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -1799,6 +1851,7 @@ async fn run_update_index_force_remove(
     ctx: &WriteContext,
     paths: Vec<Vec<u8>>,
     op_label: &str,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<(), AppError> {
     let nul_guard = write_nul_paths_temp_file_async("turret-update-index", paths).await?;
     let open_path = nul_guard.file_path().to_path_buf();
@@ -1825,7 +1878,14 @@ async fn run_update_index_force_remove(
         OsString::from("-z"),
         OsString::from("--stdin"),
     ];
-    let cmd = build_write_git_command(&runner, ctx, &args, false);
+    let cmd = build_write_git_command_with_auth_and_envs(
+        &runner,
+        ctx,
+        &args,
+        false,
+        AuthMode::BackgroundNonInteractive,
+        extra_envs,
+    );
     let output = run_command_with_stdin_file(
         &ctx.env_state,
         cmd,
@@ -2153,29 +2213,89 @@ fn path_for_git_env(path: &Path) -> OsString {
     path.as_os_str().to_os_string()
 }
 
-/// 构造绑定已验证仓库规范身份（`GIT_DIR`、`GIT_WORK_TREE` 与适用时的 `GIT_COMMON_DIR`）的写引擎 Git 命令（后台非交互默认策略）
+/// 判定环境变量名是否属于写引擎强制锁定的仓库规范身份键（禁止被外部或测试覆盖）
+fn is_protected_repo_identity_env_key(key: &OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    bytes.eq_ignore_ascii_case(b"GIT_DIR")
+        || bytes.eq_ignore_ascii_case(b"GIT_WORK_TREE")
+        || bytes.eq_ignore_ascii_case(b"GIT_COMMON_DIR")
+}
+
+/// 合并句柄级隔离环境变量与单次调用显式 `extra_envs`（显式覆盖优先，保持原有顺序）
+fn merge_git_env_overrides(
+    base: Vec<(OsString, OsString)>,
+    overlay: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)> {
+    if overlay.is_empty() {
+        return base;
+    }
+    if base.is_empty() {
+        return overlay.to_vec();
+    }
+    let is_windows = platform::current_platform() == PlatformTarget::Windows;
+    let mut merged = Vec::with_capacity(base.len() + overlay.len());
+    for (k, v) in base {
+        let overridden = overlay.iter().any(|(ok, _)| {
+            if is_windows {
+                ok.as_encoded_bytes()
+                    .eq_ignore_ascii_case(k.as_encoded_bytes())
+            } else {
+                ok.as_encoded_bytes() == k.as_encoded_bytes()
+            }
+        });
+        if !overridden {
+            merged.push((k, v));
+        }
+    }
+    merged.extend(overlay.iter().cloned());
+    merged
+}
+
+/// 构造绑定已验证仓库规范身份（`GIT_DIR`、`GIT_WORK_TREE` 与适用时的 `GIT_COMMON_DIR`）的写引擎 Git 命令（后台非交互默认策略，供测试快捷调用）
+#[cfg(test)]
 fn build_write_git_command(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],
     non_interactive_editor: bool,
 ) -> std::process::Command {
-    build_write_git_command_with_auth(
+    build_write_git_command_with_auth_and_envs(
         runner,
         ctx,
         args,
         non_interactive_editor,
         AuthMode::BackgroundNonInteractive,
+        &[],
     )
 }
 
-/// 构造绑定已验证仓库规范身份且可显式指定前后台认证/签名策略的写引擎 Git 命令
+/// 构造绑定已验证仓库规范身份且可显式指定前后台认证/签名策略的写引擎 Git 命令（供测试快捷调用）
+#[cfg(test)]
 fn build_write_git_command_with_auth(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],
     non_interactive_editor: bool,
     auth_mode: AuthMode,
+) -> std::process::Command {
+    build_write_git_command_with_auth_and_envs(
+        runner,
+        ctx,
+        args,
+        non_interactive_editor,
+        auth_mode,
+        &[],
+    )
+}
+
+/// 构造绑定已验证仓库规范身份、可选隔离环境变量且可显式指定前后台认证/签名策略的写引擎 Git 命令（C-R1-P1-05 / P1-10）
+fn build_write_git_command_with_auth_and_envs(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    args: &[OsString],
+    non_interactive_editor: bool,
+    auth_mode: AuthMode,
+    extra_envs: &[(OsString, OsString)],
 ) -> std::process::Command {
     let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let mut cmd = runner.build_git_std_command(
@@ -2185,6 +2305,34 @@ fn build_write_git_command_with_auth(
         auth_mode,
         PathResolutionMode::BuiltinFastPaths,
     );
+
+    match auth_mode {
+        AuthMode::ForegroundInteractive => {
+            // `build_std_command_os` 先剥离了所有继承 `GIT_*`；用户主动前台操作显式恢复安全凭据/SSH 助手白名单
+            for &key in FOREGROUND_AUTH_PRESERVED_GIT_ENVS {
+                if let Some(val) = std::env::var_os(key) {
+                    if !val.is_empty() {
+                        cmd.env(key, val);
+                    }
+                }
+            }
+            for (k, v) in extra_envs {
+                if !is_protected_repo_identity_env_key(k) {
+                    cmd.env(k, v);
+                }
+            }
+        }
+        AuthMode::BackgroundNonInteractive => {
+            for (k, v) in extra_envs {
+                if !is_protected_repo_identity_env_key(k)
+                    && !is_non_interactive_blocked_auth_env_key(k)
+                {
+                    cmd.env(k, v);
+                }
+            }
+        }
+    }
+
     cmd.env("GIT_DIR", path_for_git_env(&ctx.git_dir));
     cmd.env("GIT_WORK_TREE", path_for_git_env(&ctx.worktree_root));
     if ctx.common_dir != ctx.git_dir {
@@ -2194,6 +2342,30 @@ fn build_write_git_command_with_auth(
         cmd.env("GIT_EDITOR", "true");
         cmd.env("EDITOR", "true");
     }
+    cmd
+}
+
+/// 构造只读辅助 Git 子进程命令：强制带 `--no-optional-locks` 与 `GIT_OPTIONAL_LOCKS=0`，并透传隔离环境变量（P1-10）
+fn build_readonly_aux_git_command(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    args: &[OsString],
+    extra_envs: &[(OsString, OsString)],
+) -> std::process::Command {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    if args.first().map(OsString::as_os_str) != Some(OsStr::new("--no-optional-locks")) {
+        full_args.push(OsString::from("--no-optional-locks"));
+    }
+    full_args.extend(args.iter().cloned());
+    let mut cmd = build_write_git_command_with_auth_and_envs(
+        runner,
+        ctx,
+        &full_args,
+        false,
+        AuthMode::BackgroundNonInteractive,
+        extra_envs,
+    );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }
 
@@ -2376,6 +2548,7 @@ async fn read_commit_object_parents(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     commit_oid: &str,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<Vec<String>, AppError> {
     let args = [
         OsString::from("--no-optional-locks"),
@@ -2386,7 +2559,7 @@ async fn read_commit_object_parents(
         OsString::from("commit"),
         OsString::from(commit_oid),
     ];
-    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
     if !output.success {
         return Err(output.to_git_error("git cat-file commit", Some(ctx.operation_id.clone())));
@@ -2398,6 +2571,7 @@ async fn resolve_commit_oid_verified(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     rev: &str,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<Option<String>, AppError> {
     let spec = format!("{rev}^{{commit}}");
     let args = [
@@ -2409,7 +2583,7 @@ async fn resolve_commit_oid_verified(
         OsString::from("--verify"),
         OsString::from(spec),
     ];
-    let cmd = build_write_git_command(runner, ctx, &args, false);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
     if !output.success {
         return Ok(None);
@@ -2471,12 +2645,17 @@ async fn resolve_created_commit_oid(
     pre_head_oid: Option<&str>,
     pre_head_parents: &[String],
     amend: bool,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<(Option<String>, Option<String>), AppError> {
     // 1. 优先解析 `git commit` 摘要行输出的新建提交短 OID（即使 post-commit Hook 随后移动了 HEAD，
     //    `print_commit_summary` 输出的仍是本次实际创建的提交对象 OID），并用父提交链二次校验
     for short_oid in extract_commit_summary_oid_candidates(raw_stdout) {
-        if let Some(full_oid) = resolve_commit_oid_verified(runner, ctx, &short_oid).await? {
-            if let Ok(parents) = read_commit_object_parents(runner, ctx, &full_oid).await {
+        if let Some(full_oid) =
+            resolve_commit_oid_verified(runner, ctx, &short_oid, extra_envs).await?
+        {
+            if let Ok(parents) =
+                read_commit_object_parents(runner, ctx, &full_oid, extra_envs).await
+            {
                 if matches_expected_commit_parents(&parents, pre_head_oid, pre_head_parents, amend)
                 {
                     return Ok((Some(full_oid), None));
@@ -2486,10 +2665,12 @@ async fn resolve_created_commit_oid(
     }
 
     // 2. 若摘要行未能解析，则检查命令结束瞬间的 HEAD 是否匹配预期父提交链，并在重扫后复核无漂移
-    if let Some(head_oid) = resolve_commit_oid_verified(runner, ctx, "HEAD").await? {
+    if let Some(head_oid) = resolve_commit_oid_verified(runner, ctx, "HEAD", extra_envs).await? {
         let progressed = amend || pre_head_oid != Some(head_oid.as_str());
         if progressed {
-            if let Ok(parents) = read_commit_object_parents(runner, ctx, &head_oid).await {
+            if let Ok(parents) =
+                read_commit_object_parents(runner, ctx, &head_oid, extra_envs).await
+            {
                 if matches_expected_commit_parents(&parents, pre_head_oid, pre_head_parents, amend)
                 {
                     return Ok((None, Some(head_oid)));
@@ -9094,6 +9275,14 @@ struct SyncActiveEntry {
     terminal_tx: watch::Sender<Option<SyncTerminalOutcome>>,
 }
 
+/// 同步注册表提前取消记录复合键（绑定仓库与会话代次，防止跨仓/跨会话误消费提前取消，C-R1-P1-08）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SyncEarlyCancelKey {
+    operation_id: String,
+    repo_id: Option<String>,
+    session_generation: Option<u64>,
+}
+
 /// 进程级同步操作取消与终态注册表（全部记忆表严格有界，防止长时运行内存泄漏）
 #[derive(Default)]
 struct SyncRegistryState {
@@ -9101,61 +9290,132 @@ struct SyncRegistryState {
     active: HashMap<String, SyncActiveEntry>,
     terminal_records: HashMap<String, (u64, SyncTerminalOutcome)>,
     terminal_order: VecDeque<(String, u64)>,
-    early_cancels: HashMap<String, Instant>,
-    early_cancel_order: VecDeque<(String, Instant)>,
+    early_cancels: HashMap<SyncEarlyCancelKey, Instant>,
+    early_cancel_order: VecDeque<(SyncEarlyCancelKey, Instant)>,
 }
 
 impl SyncRegistryState {
     fn purge_expired_early_cancels(&mut self, now: Instant) {
-        while let Some((op_id, recorded_at)) = self.early_cancel_order.front() {
+        while let Some((key, recorded_at)) = self.early_cancel_order.front() {
             let expired = now.saturating_duration_since(*recorded_at) >= EARLY_SYNC_CANCEL_TTL;
-            let stale_entry = self.early_cancels.get(op_id) != Some(recorded_at);
+            let stale_entry = self.early_cancels.get(key) != Some(recorded_at);
             if expired || stale_entry {
-                let (popped_id, popped_at) = self
+                let (popped_key, popped_at) = self
                     .early_cancel_order
                     .pop_front()
                     .expect("front checked above");
-                if self.early_cancels.get(&popped_id) == Some(&popped_at) {
-                    self.early_cancels.remove(&popped_id);
+                if self.early_cancels.get(&popped_key) == Some(&popped_at) {
+                    self.early_cancels.remove(&popped_key);
                 }
             } else {
                 break;
             }
         }
+    }
+
+    fn record_early_cancel_scoped(
+        &mut self,
+        operation_id: &str,
+        repo_id: Option<&str>,
+        session_generation: Option<u64>,
+    ) {
+        let now = Instant::now();
+        self.purge_expired_early_cancels(now);
+        let key = SyncEarlyCancelKey {
+            operation_id: operation_id.to_string(),
+            repo_id: repo_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            session_generation: session_generation.filter(|&g| g > 0),
+        };
+        while self.early_cancels.len() >= MAX_BOUNDED_EARLY_SYNC_CANCELS
+            && !self.early_cancels.contains_key(&key)
+        {
+            if let Some((oldest_key, oldest_at)) = self.early_cancel_order.pop_front() {
+                if self.early_cancels.get(&oldest_key) == Some(&oldest_at) {
+                    self.early_cancels.remove(&oldest_key);
+                }
+            } else {
+                break;
+            }
+        }
+        self.early_cancels.insert(key.clone(), now);
+        self.early_cancel_order.push_back((key, now));
     }
 
     fn record_early_cancel(&mut self, operation_id: &str) {
-        let now = Instant::now();
-        self.purge_expired_early_cancels(now);
-        while self.early_cancels.len() >= MAX_BOUNDED_EARLY_SYNC_CANCELS
-            && !self.early_cancels.contains_key(operation_id)
-        {
-            if let Some((oldest_id, oldest_at)) = self.early_cancel_order.pop_front() {
-                if self.early_cancels.get(&oldest_id) == Some(&oldest_at) {
-                    self.early_cancels.remove(&oldest_id);
-                }
-            } else {
-                break;
-            }
-        }
-        self.early_cancels.insert(operation_id.to_string(), now);
-        self.early_cancel_order
-            .push_back((operation_id.to_string(), now));
+        self.record_early_cancel_scoped(operation_id, None, None);
     }
 
-    fn take_early_cancel(&mut self, operation_id: &str) -> bool {
+    fn take_early_cancel_scoped(
+        &mut self,
+        operation_id: &str,
+        repo_id: &str,
+        session_generation: u64,
+    ) -> bool {
         let now = Instant::now();
         self.purge_expired_early_cancels(now);
-        if let Some(recorded_at) = self.early_cancels.remove(operation_id) {
-            self.early_cancel_order.retain(|(id, _)| id != operation_id);
-            return now.saturating_duration_since(recorded_at) < EARLY_SYNC_CANCEL_TTL;
+        // 优先精确匹配 (repo_id, session_generation)，再匹配仅绑定 repo_id，最后匹配通配（兼容直接 cancel_sync(op_id)）
+        let candidates = [
+            SyncEarlyCancelKey {
+                operation_id: operation_id.to_string(),
+                repo_id: Some(repo_id.to_string()),
+                session_generation: Some(session_generation),
+            },
+            SyncEarlyCancelKey {
+                operation_id: operation_id.to_string(),
+                repo_id: Some(repo_id.to_string()),
+                session_generation: None,
+            },
+            SyncEarlyCancelKey {
+                operation_id: operation_id.to_string(),
+                repo_id: None,
+                session_generation: None,
+            },
+        ];
+        for candidate in candidates {
+            if let Some(recorded_at) = self.early_cancels.remove(&candidate) {
+                self.early_cancel_order.retain(|(k, _)| k != &candidate);
+                return now.saturating_duration_since(recorded_at) < EARLY_SYNC_CANCEL_TTL;
+            }
         }
         false
     }
 
     fn clear_early_cancel(&mut self, operation_id: &str) {
-        self.early_cancels.remove(operation_id);
-        self.early_cancel_order.retain(|(id, _)| id != operation_id);
+        self.early_cancels
+            .retain(|k, _| k.operation_id != operation_id);
+        self.early_cancel_order
+            .retain(|(k, _)| k.operation_id != operation_id);
+    }
+
+    fn clear_early_cancel_scoped(
+        &mut self,
+        operation_id: &str,
+        repo_id: Option<&str>,
+        session_generation: Option<u64>,
+    ) {
+        let norm_repo = repo_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_gen = session_generation.filter(|&g| g > 0);
+        let matches_target = |k: &SyncEarlyCancelKey| -> bool {
+            if k.operation_id != operation_id {
+                return false;
+            }
+            let repo_ok = match (k.repo_id.as_deref(), norm_repo) {
+                (Some(kr), Some(nr)) => kr == nr,
+                (None, _) => true,
+                (Some(_), None) => true,
+            };
+            let gen_ok = match (k.session_generation, norm_gen) {
+                (Some(kg), Some(ng)) => kg == ng,
+                (None, _) => true,
+                (Some(_), None) => true,
+            };
+            repo_ok && gen_ok
+        };
+        self.early_cancels.retain(|k, _| !matches_target(k));
+        self.early_cancel_order.retain(|(k, _)| !matches_target(k));
     }
 
     fn record_terminal(
@@ -9250,7 +9510,7 @@ impl SyncSessionRegistrationGuard {
 
         reg.next_generation = reg.next_generation.saturating_add(1);
         let generation = reg.next_generation;
-        let pre_cancelled = reg.take_early_cancel(operation_id)
+        let pre_cancelled = reg.take_early_cancel_scoped(operation_id, repo_id, session_generation)
             || external_cancel.is_some_and(CancellationToken::is_cancelled);
         let cancel_token = CancellationToken::new();
         let phase = if pre_cancelled {
@@ -9489,11 +9749,12 @@ pub async fn cancel_sync(operation_id: &str) -> Result<bool, AppError> {
     }
 }
 
-/// 原子非阻塞触发指定 `operation_id` 的同步操作取消（区分 `Finalizing` / `AlreadyTerminal` / `NotFound`，
-/// 可选在未命中时于同一临界区内登记提前取消；供 `lib.rs` 按固定锁序原子协调）。
-pub fn signal_cancel_sync_atomic(
+/// 原子非阻塞触发指定 `operation_id` 的同步操作取消（绑定仓库与会话代次，区分 `Finalizing` / `AlreadyTerminal` / `NotFound`，
+/// 可选在未命中时于同一临界区内登记绑定仓库与会话的提前取消；供 `lib.rs` 按固定锁序原子协调，C-R1-P1-08）。
+pub fn signal_cancel_sync_atomic_for_session(
     operation_id: &str,
     expected_repo_id: Option<&str>,
+    expected_session_generation: Option<u64>,
     record_early_if_missing: bool,
 ) -> Result<SyncCancelSignalOutcome, AppError> {
     let key = operation_id.trim();
@@ -9501,6 +9762,7 @@ pub fn signal_cancel_sync_atomic(
         return Ok(SyncCancelSignalOutcome::NotFound);
     }
     let expected_repo = expected_repo_id.map(str::trim).filter(|s| !s.is_empty());
+    let expected_gen = expected_session_generation.filter(|&g| g > 0);
 
     let (outcome, token_to_cancel) = {
         let mut reg = lock_std_mutex(shared_sync_registry());
@@ -9509,6 +9771,13 @@ pub fn signal_cancel_sync_atomic(
                 if entry.repo_id != req_repo {
                     return Err(AppError::invalid_input(format!(
                         "Sync operation '{key}' does not belong to repository '{req_repo}'"
+                    )));
+                }
+            }
+            if let Some(req_gen) = expected_gen {
+                if entry.session_generation != req_gen {
+                    return Err(AppError::invalid_input(format!(
+                        "Sync operation '{key}' does not belong to repository session generation {req_gen}"
                     )));
                 }
             }
@@ -9526,7 +9795,7 @@ pub fn signal_cancel_sync_atomic(
             (SyncCancelSignalOutcome::AlreadyTerminal, None)
         } else {
             if record_early_if_missing {
-                reg.record_early_cancel(key);
+                reg.record_early_cancel_scoped(key, expected_repo, expected_gen);
             }
             (SyncCancelSignalOutcome::NotFound, None)
         }
@@ -9538,6 +9807,20 @@ pub fn signal_cancel_sync_atomic(
     Ok(outcome)
 }
 
+/// 原子非阻塞触发指定 `operation_id` 的同步操作取消（兼容无会话代次签名）
+pub fn signal_cancel_sync_atomic(
+    operation_id: &str,
+    expected_repo_id: Option<&str>,
+    record_early_if_missing: bool,
+) -> Result<SyncCancelSignalOutcome, AppError> {
+    signal_cancel_sync_atomic_for_session(
+        operation_id,
+        expected_repo_id,
+        None,
+        record_early_if_missing,
+    )
+}
+
 /// 清除同步注册表有界提前取消表中指定 `operation_id` 的残留记录（供 `lib.rs` 消费提前取消后防残留调用）
 pub fn clear_early_sync_cancel(operation_id: &str) {
     let key = operation_id.trim();
@@ -9545,6 +9828,23 @@ pub fn clear_early_sync_cancel(operation_id: &str) {
         return;
     }
     lock_std_mutex(shared_sync_registry()).clear_early_cancel(key);
+}
+
+/// 仅清除同步注册表提前取消表中匹配 `(operation_id, repo_id, session_generation)` 的条目（避免误清跨仓同名记录，C-R1-P1-08）
+pub fn clear_early_sync_cancel_for_session(
+    operation_id: &str,
+    repo_id: Option<&str>,
+    session_generation: Option<u64>,
+) {
+    let key = operation_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    lock_std_mutex(shared_sync_registry()).clear_early_cancel_scoped(
+        key,
+        repo_id,
+        session_generation,
+    );
 }
 
 /// 非阻塞触发指定 `operation_id` 活跃同步操作的取消信号（可选校验 `repo_id` 归属，供既有同步桥接调用）
@@ -10169,12 +10469,17 @@ fn build_sync_git_command(
                 }
             }
             for (k, v) in extra_envs {
-                cmd.env(k, v);
+                if !is_protected_repo_identity_env_key(k) {
+                    cmd.env(k, v);
+                }
             }
         }
         SyncAuthMode::NonInteractive => {
             let mut custom_ssh_cmd: Option<OsString> = None;
             for (k, v) in extra_envs {
+                if is_protected_repo_identity_env_key(k) {
+                    continue;
+                }
                 if k.as_encoded_bytes()
                     .eq_ignore_ascii_case(b"GIT_SSH_COMMAND")
                 {
@@ -10764,7 +11069,74 @@ fn parse_push_porcelain_non_fast_forward(raw_stdout: &str, expected_dst_ref: &st
     matched_target_nff
 }
 
-/// 根据同步 Git 子进程受监管执行结果区分退出未确认、取消、超时、外部锁、认证失败、Hook 拒收与通用 Git 错误（强制脱敏）
+/// 通过 Git trace2 事件严格判定本次 `git push` 的本地 `pre-push` Hook 是否非零退出（C-R1-P2-01）：
+/// - 严格要求 `child_class == "hook"` 且（`hook_name == "pre-push"` 或 `argv[0]` basename 为 `pre-push`），绝不匹配非 Hook 子进程任意参数；
+/// - `child_exit` 严格要求存在明确整数 `code` 且 `code != 0`（缺失 `code` 字段绝不视为失败）。
+fn trace2_pre_push_hook_failed(raw: &[u8]) -> bool {
+    let mut hook_children: HashSet<i64> = HashSet::new();
+    for line in raw.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(&b"\r"[..]).unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event) = val.get("event").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(sid) = val.get("sid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        // 仅统计顶层 `git push` 直接启动的 Hook 子进程
+        if sid.contains('/') {
+            continue;
+        }
+        let Some(child_id) = val.get("child_id").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        match event {
+            "child_start" => {
+                let is_hook =
+                    val.get("child_class").and_then(serde_json::Value::as_str) == Some("hook");
+                if !is_hook {
+                    continue;
+                }
+                let hook_name = val.get("hook_name").and_then(serde_json::Value::as_str);
+                let named_pre_push = hook_name == Some("pre-push");
+                let argv: Vec<&str> = val
+                    .get("argv")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let argv_targets_pre_push = argv.first().is_some_and(|first| {
+                    let first_base = extract_path_basename(first);
+                    first_base == "pre-push"
+                        || (hook_name.is_none()
+                            && is_shell_program_basename(first_base)
+                            && argv
+                                .get(1)
+                                .is_some_and(|sec| extract_path_basename(sec) == "pre-push"))
+                });
+                if named_pre_push || argv_targets_pre_push {
+                    hook_children.insert(child_id);
+                }
+            }
+            "child_exit"
+                if hook_children.contains(&child_id)
+                    && val
+                        .get("code")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some_and(|code| code != 0) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn classify_sync_error(
     exec: &SyncGitExecOutcome,
     git_dir: &Path,
@@ -10909,7 +11281,8 @@ fn classify_sync_error(
     output.to_git_error(context, Some(operation_id.to_string()))
 }
 
-/// 纯只读查询单个 Git 配置值（键不存在时返回 `Ok(None)`，支持受控测试环境覆盖）
+/// 纯只读查询单个 Git 配置值（仅当退出码为 1 且无错误输出时视作键不存在返回 `Ok(None)`；
+/// 任何配置语法错误、权限异常或超时均显式返回 `Err`，绝不静默降级为 `origin`，C-R1-P0-03 / R1-P1-05）
 async fn read_git_config_value_for_sync(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -10922,7 +11295,7 @@ async fn read_git_config_value_for_sync(
         OsString::from("--get"),
         OsString::from(key),
     ];
-    let cmd = build_sync_git_command(
+    let mut cmd = build_sync_git_command(
         runner,
         ctx,
         &args,
@@ -10930,6 +11303,7 @@ async fn read_git_config_value_for_sync(
         true,
         extra_envs,
     );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -10941,8 +11315,23 @@ async fn read_git_config_value_for_sync(
             None,
         ));
     }
+    if output.timed_out {
+        return Err(output.to_git_error(
+            &format!("git config --get {key}"),
+            Some(ctx.operation_id.clone()),
+        ));
+    }
     if !output.success {
-        return Ok(None);
+        // Git `config --get` 在键不存在时稳定返回退出码 1 且 stderr 为空；其余非零退出（如坏 config 128、非法键 2）必须显式报错
+        if output.status_code == Some(1) && output.stderr_lossy().trim().is_empty() {
+            return Ok(None);
+        }
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            &format!("git config --get {key}"),
+        ));
     }
     let val = output.stdout_lossy().trim().to_string();
     if val.is_empty() {
@@ -10962,7 +11351,7 @@ async fn list_configured_remotes_for_sync(
         OsString::from("--no-optional-locks"),
         OsString::from("remote"),
     ];
-    let cmd = build_sync_git_command(
+    let mut cmd = build_sync_git_command(
         runner,
         ctx,
         &args,
@@ -10970,6 +11359,7 @@ async fn list_configured_remotes_for_sync(
         true,
         extra_envs,
     );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -11007,25 +11397,45 @@ struct PushRemoteResolutionInputs {
     configured_remotes: Vec<String>,
 }
 
-/// 纯函数解析 Push / Publish 目标远端（R1-P1-05）：
+/// 纯函数解析 Push / Publish 目标远端（C-R1-P0-03 / R1-P1-05）：
 /// 严格按 `branch.<name>.pushRemote` → `remote.pushDefault` → `branch.<name>.remote` → `origin` 解析；
-/// 仅当以上均未命中且仓库恰好只有一个远端时才采用唯一远端；存在多远端且目标有歧义时明确报错要求显式选择远端。
+/// 命中本地自引用远端 `.`（如跟踪本地分支）时严禁静默降级为 `origin`，直接返回明确错误要求显式选择目标远端；
+/// 仅当以上配置均未设置且仓库恰好只有一个远端时才采用唯一远端；存在多远端且目标有歧义时明确报错。
 fn select_push_remote(inputs: &PushRemoteResolutionInputs) -> Result<String, AppError> {
     let normalize = |opt: Option<&String>| -> Option<String> {
         opt.map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != ".")
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     };
 
-    if let Some(r) = normalize(inputs.branch_push_remote.as_ref()) {
-        return Ok(r);
+    for (source_label, candidate) in [
+        (
+            "branch.<name>.pushRemote",
+            normalize(inputs.branch_push_remote.as_ref()),
+        ),
+        (
+            "remote.pushDefault",
+            normalize(inputs.remote_push_default.as_ref()),
+        ),
+        (
+            "branch.<name>.remote",
+            normalize(inputs.branch_remote.as_ref()),
+        ),
+    ] {
+        if let Some(remote) = candidate {
+            if remote == "." {
+                return Err(AppError::invalid_input(format!(
+                    "推送远端配置 {source_label} 指向本地仓库 '.'（非远端仓库），拒绝静默降级为 origin；请显式指定推送目标远端或配置 pushRemote"
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "local_dot_push_remote",
+                    "configSource": source_label,
+                })));
+            }
+            return Ok(remote);
+        }
     }
-    if let Some(r) = normalize(inputs.remote_push_default.as_ref()) {
-        return Ok(r);
-    }
-    if let Some(r) = normalize(inputs.branch_remote.as_ref()) {
-        return Ok(r);
-    }
+
     if inputs.configured_remotes.iter().any(|r| r == "origin") {
         return Ok("origin".to_string());
     }
@@ -11045,7 +11455,7 @@ fn select_push_remote(inputs: &PushRemoteResolutionInputs) -> Result<String, App
     }
 }
 
-/// 异步解析 Push / Publish 默认目标远端（R1-P1-05）
+/// 异步解析 Push / Publish 默认目标远端（C-R1-P0-03 / R1-P1-05）
 async fn resolve_push_remote_for_sync(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -11088,7 +11498,7 @@ async fn resolve_push_remote_for_sync(
     })
 }
 
-/// 异步解析 Pull 默认来源远端（优先 `branch.<name>.remote` → `origin` → 唯一远端，多远端有歧义时报错要求显式选择）
+/// 异步解析 Pull 默认来源远端（优先 `branch.<name>.remote` → `origin` → 唯一远端，命中本地 `.` 或多远端有歧义时报错要求显式选择）
 async fn resolve_pull_remote_for_sync(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -11104,9 +11514,16 @@ async fn resolve_pull_remote_for_sync(
         )
         .await?
         {
-            if configured != "." {
-                return Ok(configured);
+            if configured == "." {
+                return Err(AppError::invalid_input(
+                    "当前分支的上游远端配置为本地仓库 '.'（跟踪本地分支），拒绝静默降级拉取 origin；请显式指定拉取远端",
+                )
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "local_dot_pull_remote",
+                    "configSource": "branch.<name>.remote",
+                })));
             }
+            return Ok(configured);
         }
     }
 
@@ -11162,7 +11579,7 @@ async fn verify_sync_branch_name_with_git(
         OsString::from("--branch"),
         OsString::from(branch_name),
     ];
-    let cmd = build_sync_git_command(
+    let mut cmd = build_sync_git_command(
         runner,
         ctx,
         &args,
@@ -11170,6 +11587,7 @@ async fn verify_sync_branch_name_with_git(
         true,
         extra_envs,
     );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -11204,7 +11622,7 @@ async fn verify_local_branch_exists_for_push(
         OsString::from("--quiet"),
         OsString::from(&full_ref),
     ];
-    let cmd = build_sync_git_command(
+    let mut cmd = build_sync_git_command(
         runner,
         ctx,
         &args,
@@ -11212,6 +11630,7 @@ async fn verify_local_branch_exists_for_push(
         true,
         extra_envs,
     );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -11382,12 +11801,9 @@ async fn assemble_sync_response_in_write_lock(
     if let Some(rescan_err) = snapshot_rescan_error {
         let clean_err = sanitize_diagnostic(&rescan_err.message);
         let fallback_refs = build_fallback_ref_tree_for_snapshot(&initial_snapshot);
-        let has_conflicts = exec_has_conflicts
-            || initial_snapshot.conflict_count > 0
-            || matches!(
-                initial_snapshot.operation_kind,
-                RepoOperationKind::Merging | RepoOperationKind::Rebasing
-            );
+        // C-R1-P1-15：has_conflicts 仅反映本次同步执行产生的冲突（exec_has_conflicts），
+        // 绝不把仓库既有 Merging/Rebasing 状态混算为本次 Fetch/Push 冲突
+        let has_conflicts = exec_has_conflicts;
         emitter.emit_completed(initial_snapshot.state_version);
         let resp = SyncOperationResponse {
             operation_id,
@@ -11457,12 +11873,8 @@ async fn assemble_sync_response_in_write_lock(
         ),
     };
 
-    let has_conflicts = exec_has_conflicts
-        || aligned_snapshot.conflict_count > 0
-        || matches!(
-            aligned_snapshot.operation_kind,
-            RepoOperationKind::Merging | RepoOperationKind::Rebasing
-        );
+    // C-R1-P1-15：has_conflicts 仅反映本次同步执行产生的冲突，绝不混算仓库既有冲突状态
+    let has_conflicts = exec_has_conflicts;
 
     emitter.emit_completed(aligned_snapshot.state_version);
 
@@ -11525,7 +11937,7 @@ where
     let prune = request.prune;
     let auth_mode = request.auth_mode;
     let expected_state_version = request.expected_state_version;
-    let extra_envs_owned = extra_envs.to_vec();
+    let extra_envs_owned = merge_git_env_overrides(handle.git_env_overrides(), extra_envs);
 
     let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
         &operation_id,
@@ -11713,7 +12125,7 @@ where
     let strategy = request.strategy;
     let auth_mode = request.auth_mode;
     let expected_state_version = request.expected_state_version;
-    let extra_envs_owned = extra_envs.to_vec();
+    let extra_envs_owned = merge_git_env_overrides(handle.git_env_overrides(), extra_envs);
 
     let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
         &operation_id,
@@ -11960,7 +12372,7 @@ where
     let publish = request.publish;
     let auth_mode = request.auth_mode;
     let expected_state_version = request.expected_state_version;
-    let extra_envs_owned = extra_envs.to_vec();
+    let extra_envs_owned = merge_git_env_overrides(handle.git_env_overrides(), extra_envs);
 
     let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
         &operation_id,
@@ -12144,7 +12556,7 @@ where
                     need_upstream,
                 )?;
 
-                let cmd = build_sync_git_command(
+                let mut cmd = build_sync_git_command(
                     &runner,
                     &ctx,
                     &args,
@@ -12152,6 +12564,19 @@ where
                     false,
                     &extra_envs_owned,
                 );
+                // 11C b06：记录 trace2 事件，用于可验证地识别本地 pre-push Hook 拒绝
+                let push_trace2_guard = tokio::task::spawn_blocking(|| {
+                    ExclusiveTempDir::new("turret-push-trace2").ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                let push_trace2_path = push_trace2_guard
+                    .as_ref()
+                    .map(|dir| dir.path().join("trace2.jsonl"));
+                if let Some(trace2_path) = push_trace2_path.as_ref() {
+                    cmd.env("GIT_TRACE2_EVENT", path_for_git_env(trace2_path));
+                }
                 let exec = run_sync_git_command(
                     &ctx.env_state,
                     cmd,
@@ -12186,6 +12611,26 @@ where
                             rejected_non_fast_forward: true,
                             diagnostic_output,
                         });
+                    }
+                    // 11C b06：trace2 证实本地 pre-push Hook 非零退出时归类为 HookFailed，并脱敏诊断
+                    if let Some(trace2_path) = push_trace2_path.as_ref() {
+                        let raw_trace2 = tokio::fs::read(trace2_path).await.unwrap_or_default();
+                        if trace2_pre_push_hook_failed(&raw_trace2) {
+                            let detail =
+                                assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout);
+                            let msg = match &detail {
+                                Some(d) => format!("Git hook rejected git push: {d}"),
+                                None => "Git hook rejected git push".to_string(),
+                            };
+                            return Err(AppError::hook_failed(
+                                msg,
+                                exec.output.status_code,
+                                detail,
+                                Some(ctx.operation_id.clone()),
+                                None,
+                                None,
+                            ));
+                        }
                     }
                     return Err(classify_sync_error(
                         &exec,
@@ -12227,6 +12672,2101 @@ where
         }
         Err(err) => Err(finalize_sync_error(err, &emitter, &mut session_guard)),
     }
+}
+
+// ============================================================================
+// M1.1（11C.1）本地分支写操作：新建、重命名、删除、检出、显式合并、显式变基
+// ============================================================================
+
+/// 校验分支写请求必填标识字段非空且不含控制字符
+fn validate_branch_required_token(field_name: &str, raw: &str) -> Result<(), AppError> {
+    if raw.trim().is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验分支写请求的乐观并发版本号位于安全整数区间内
+fn validate_branch_expected_state_version(value: u64) -> Result<(), AppError> {
+    if !(MIN_EXPECTED_STATE_VERSION..=MAX_JS_SAFE_INT).contains(&value) {
+        return Err(AppError::invalid_input(format!(
+            "expectedStateVersion 必须位于 {MIN_EXPECTED_STATE_VERSION}..={MAX_JS_SAFE_INT} 安全整数区间内（收到 {value}）"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验分支写请求中的 Git 引用或提交参数（非空、无空白或控制字符、拒绝以 `'-'` 开头防选项注入）
+fn validate_branch_ref_arg(field_name: &str, raw: &str) -> Result<(), AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain whitespace or control characters"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// 将本地分支短名或完整本地引用 `refs/heads/<short>` 归一为合法短名；
+/// 明确拒绝 `refs/tags/`、`refs/remotes/` 及其他非本地分支完整引用，防止跨命名空间误操作
+fn normalize_local_branch_name(field_name: &str, raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not contain whitespace or control characters"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} must not start with '-'"
+        )));
+    }
+    if let Some(short) = raw.strip_prefix("refs/heads/") {
+        validate_plain_branch_name(field_name, short, true)?;
+        return Ok(short.to_string());
+    }
+    if raw.starts_with("refs/tags/") || raw.starts_with("refs/remotes/") || raw.starts_with("refs/")
+    {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 仅允许本地分支短名或 refs/heads/<name>，拒绝非本地分支引用 '{raw}'"
+        )));
+    }
+    validate_plain_branch_name(field_name, raw, true)?;
+    Ok(raw.to_string())
+}
+
+/// 校验创建本地分支请求参数（防空值、控制字符、非法分支名、版本号越界与 `'-'` 选项注入）
+pub(crate) fn validate_branch_create_request(req: &BranchCreateRequest) -> Result<(), AppError> {
+    validate_branch_required_token("repoId", &req.repo_id)?;
+    validate_branch_required_token("operationId", &req.operation_id)?;
+    validate_branch_expected_state_version(req.expected_state_version)?;
+    validate_plain_branch_name("name", &req.name, true)?;
+    if let Some(ref start_point) = req.start_point {
+        validate_branch_ref_arg("startPoint", start_point)?;
+    }
+    Ok(())
+}
+
+/// 校验重命名本地分支请求参数（支持 `oldName` 传短名或 `refs/heads/<short>`；防空值、非法分支名、同名重命名与 `'-'` 选项注入）
+pub(crate) fn validate_branch_rename_request(req: &BranchRenameRequest) -> Result<(), AppError> {
+    validate_branch_required_token("repoId", &req.repo_id)?;
+    validate_branch_required_token("operationId", &req.operation_id)?;
+    validate_branch_expected_state_version(req.expected_state_version)?;
+    let normalized_old = normalize_local_branch_name("oldName", &req.old_name)?;
+    validate_plain_branch_name("newName", &req.new_name, true)?;
+    if normalized_old == req.new_name {
+        return Err(AppError::invalid_input(
+            "新分支名称与旧分支名称相同，无需重命名",
+        ));
+    }
+    Ok(())
+}
+
+/// 校验删除本地分支请求参数（支持 `name` 传短名或 `refs/heads/<short>`，拒绝 `refs/tags/` 与 `refs/remotes/`，并校验可选 `expectedOid`）
+pub(crate) fn validate_branch_delete_request(req: &BranchDeleteRequest) -> Result<(), AppError> {
+    validate_branch_required_token("repoId", &req.repo_id)?;
+    validate_branch_required_token("operationId", &req.operation_id)?;
+    validate_branch_expected_state_version(req.expected_state_version)?;
+    normalize_local_branch_name("name", &req.name)?;
+    validate_optional_commit_oid("expectedOid", req.expected_oid.as_deref())?;
+    Ok(())
+}
+
+/// 校验显式合并分支请求参数（防空值、版本号越界与 `'-'` 选项注入）
+pub(crate) fn validate_merge_branch_request(req: &MergeBranchRequest) -> Result<(), AppError> {
+    validate_branch_required_token("repoId", &req.repo_id)?;
+    validate_branch_required_token("operationId", &req.operation_id)?;
+    validate_branch_expected_state_version(req.expected_state_version)?;
+    validate_branch_ref_arg("sourceRef", &req.source_ref)?;
+    Ok(())
+}
+
+/// 校验显式变基分支请求参数（防空值、版本号越界与 `'-'` 选项注入）
+pub(crate) fn validate_rebase_branch_request(req: &RebaseBranchRequest) -> Result<(), AppError> {
+    validate_branch_required_token("repoId", &req.repo_id)?;
+    validate_branch_required_token("operationId", &req.operation_id)?;
+    validate_branch_expected_state_version(req.expected_state_version)?;
+    validate_branch_ref_arg("ontoRef", &req.onto_ref)?;
+    Ok(())
+}
+
+/// 捕获并校验当前活跃仓库会话令牌，防止已关闭或过期会话进入写队列
+fn capture_active_branch_session(
+    handle: &RepoHandle,
+    repo_id: &str,
+    operation_id: &str,
+    op_label: &str,
+) -> Result<Arc<RepoSessionToken>, AppError> {
+    let session_token = handle.session_token();
+    if !handle.is_session_token_current(&session_token) {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!("仓库 '{repo_id}' 的会话已关闭或过期，拒绝执行{op_label}"),
+            Some(operation_id.to_string()),
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+    Ok(session_token)
+}
+
+/// 使用原生 `git check-ref-format --branch` 二次校验本地分支短名合法性
+async fn verify_branch_name_with_git(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    field_name: &str,
+    branch_name: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<(), AppError> {
+    validate_plain_branch_name(field_name, branch_name, true)?;
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("check-ref-format"),
+        OsString::from("--branch"),
+        OsString::from(branch_name),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git check-ref-format cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        let detail = output.sanitized_stderr();
+        let msg = if detail.trim().is_empty() {
+            format!("非法分支名称 '{branch_name}'")
+        } else {
+            format!("非法分支名称 '{branch_name}': {}", detail.trim())
+        };
+        return Err(AppError::invalid_input(msg));
+    }
+    Ok(())
+}
+
+/// 纯只读枚举仓库全部本地分支完整引用名（精确大小写匹配，兼容松散引用、packed-refs 与 reftable）
+async fn list_local_branch_ref_names(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<HashSet<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("show-ref"),
+        OsString::from("--heads"),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git show-ref cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        if output.status_code == Some(1) && output.stdout.is_empty() {
+            return Ok(HashSet::new());
+        }
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git show-ref",
+        ));
+    }
+    let refs = output
+        .stdout_lossy()
+        .lines()
+        .filter_map(|line| {
+            line.trim_end_matches('\r')
+                .split_once(' ')
+                .map(|(_, refname)| refname.trim().to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    Ok(refs)
+}
+
+/// 检查指定完整引用（如 `refs/remotes/...`、`refs/tags/...`）是否存在
+async fn exact_ref_exists(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<bool, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("show-ref"),
+        OsString::from("--verify"),
+        OsString::from("--quiet"),
+        OsString::from(full_ref),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git show-ref cancelled",
+            None,
+            None,
+        ));
+    }
+    if output.success {
+        return Ok(true);
+    }
+    if output.status_code == Some(1) {
+        return Ok(false);
+    }
+    Err(classify_git_write_error(
+        &output,
+        &ctx.git_dir,
+        &ctx.operation_id,
+        "git show-ref",
+    ))
+}
+
+/// 纯只读精确读取指定完整引用（如 `refs/heads/<short>`）当前指向的对象 OID（不存在返回 `Ok(None)`）
+async fn read_exact_ref_oid(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("show-ref"),
+        OsString::from("--verify"),
+        OsString::from(full_ref),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git show-ref cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        if output.status_code == Some(1) {
+            return Ok(None);
+        }
+        // 新版 Git（如 2.54）对不存在的引用执行 show-ref --verify（未加 --quiet）时
+        // 以 128 退出并提示 "not a valid ref"；此处按"引用不存在"处理，交由调用方继续解析标签/提交。
+        if output.status_code == Some(128) && output.stderr_lossy().contains("not a valid ref") {
+            return Ok(None);
+        }
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git show-ref",
+        ));
+    }
+    let stdout = output.stdout_lossy();
+    let Some(first_line) = stdout.lines().next() else {
+        return Ok(None);
+    };
+    let Some((oid_str, _)) = first_line.trim_end_matches('\r').split_once(' ') else {
+        return Ok(None);
+    };
+    let oid = oid_str.trim();
+    if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(oid.to_ascii_lowercase()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 从 `git worktree list --porcelain` 输出中检测指定本地引用（`refs/heads/<short>`）是否被任一工作树占用
+fn parse_worktree_porcelain_branch_owner(stdout: &str, full_ref: &str) -> Option<String> {
+    let mut current_worktree: Option<String> = None;
+    let mut current_branch: Option<&str> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if current_branch == Some(full_ref) {
+                return current_worktree;
+            }
+            current_worktree = None;
+            current_branch = None;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_worktree = Some(path.to_string());
+        } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+            current_branch = Some(branch_ref.trim());
+        }
+    }
+    if current_branch == Some(full_ref) {
+        return current_worktree;
+    }
+    None
+}
+
+/// 只读检查目标本地分支是否正被主工作树或 linked worktree 检出占用（防止 `update-ref -d` 绕过 worktree 保护）
+async fn find_worktree_using_branch(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("worktree"),
+        OsString::from("list"),
+        OsString::from("--porcelain"),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git worktree list cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git worktree list",
+        ));
+    }
+    Ok(parse_worktree_porcelain_branch_owner(
+        &output.stdout_lossy(),
+        full_ref,
+    ))
+}
+
+/// 只读读取指定本地分支（`refs/heads/<short>`）配置的上游跟踪完整引用名（避免短名 `@{upstream}` 与标签冲突）
+async fn read_branch_upstream_ref(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(upstream)"),
+        OsString::from(full_ref),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git for-each-ref cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git for-each-ref",
+        ));
+    }
+    let trimmed = output.stdout_lossy().trim().to_string();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
+/// 只读检查 `ancestor_oid` 是否为 `descendant_rev` 的祖先提交（等价于 `git branch -d` 合并安全判定）
+async fn is_commit_ancestor(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    ancestor_oid: &str,
+    descendant_rev: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<bool, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("merge-base"),
+        OsString::from("--is-ancestor"),
+        OsString::from(ancestor_oid),
+        OsString::from(descendant_rev),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git merge-base cancelled",
+            None,
+            None,
+        ));
+    }
+    if output.success {
+        return Ok(true);
+    }
+    if output.status_code == Some(1) {
+        return Ok(false);
+    }
+    Err(classify_git_write_error(
+        &output,
+        &ctx.git_dir,
+        &ctx.operation_id,
+        "git merge-base --is-ancestor",
+    ))
+}
+
+/// 可取消地将任意分支、标签、远端引用或提交 OID 解析为完整提交 OID（自动剥离附注标签，拒绝范围表达式与非提交对象）
+async fn resolve_commit_oid_cancellable(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    rev: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    let spec = format!("{rev}^{{commit}}");
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("--no-replace-objects"),
+        OsString::from("-c"),
+        OsString::from("color.ui=false"),
+        OsString::from("rev-parse"),
+        OsString::from("--verify"),
+        OsString::from("--quiet"),
+        OsString::from(spec),
+    ];
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git rev-parse cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Ok(None);
+    }
+    let text = output.stdout_lossy();
+    let trimmed = text.trim();
+    if matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(trimmed.to_ascii_lowercase()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 为分支检出类命令分配独立排他临时目录与 `trace2.jsonl` 路径（用于可靠检测 `post-checkout` Hook 失败）
+async fn create_branch_trace2_path(prefix: &str) -> Result<(ExclusiveTempDir, PathBuf), AppError> {
+    let prefix_owned = prefix.to_string();
+    tokio::task::spawn_blocking(move || -> Result<(ExclusiveTempDir, PathBuf), AppError> {
+        let dir = ExclusiveTempDir::new(&prefix_owned).map_err(|err| {
+            AppError::io_error(format!(
+                "Failed creating temporary trace2 directory for branch operation: {err}"
+            ))
+        })?;
+        let trace2_path = dir.path().join("trace2.jsonl");
+        Ok((dir, trace2_path))
+    })
+    .await
+    .map_err(|err| AppError::internal_error(format!("Failed joining branch trace2 setup: {err}")))?
+}
+
+/// 解析 Git trace2 JSONL 事件流，严格判定顶层检出命令的 `post-checkout` Hook 是否以非零退出码失败
+fn trace2_post_checkout_hook_failure(raw: &[u8]) -> Option<Option<i32>> {
+    let mut root_sid: Option<String> = None;
+    let mut post_checkout_ids: HashSet<i64> = HashSet::new();
+    let mut failed_exit: Option<Option<i32>> = None;
+
+    for line in raw.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event) = val.get("event").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(sid) = val.get("sid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if root_sid.is_none() && !sid.contains('/') {
+            root_sid = Some(sid.to_string());
+        }
+        if root_sid.as_deref() != Some(sid) {
+            continue;
+        }
+
+        match event {
+            "child_start" => {
+                let Some(child_id) = val.get("child_id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                let child_class = val.get("child_class").and_then(serde_json::Value::as_str);
+                let hook_name = val.get("hook_name").and_then(serde_json::Value::as_str);
+                let argv: Vec<&str> = val
+                    .get("argv")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+
+                let argv_targets_post_checkout = argv.first().is_some_and(|first| {
+                    let first_base = extract_path_basename(first);
+                    first_base == "post-checkout"
+                        || (is_shell_program_basename(first_base)
+                            && argv
+                                .get(1)
+                                .is_some_and(|sec| extract_path_basename(sec) == "post-checkout"))
+                });
+                let is_post_checkout_hook = match child_class {
+                    Some("hook") => {
+                        hook_name == Some("post-checkout") || argv_targets_post_checkout
+                    }
+                    None => argv_targets_post_checkout,
+                    Some(_) => false,
+                };
+                if is_post_checkout_hook {
+                    post_checkout_ids.insert(child_id);
+                }
+            }
+            "child_exit" => {
+                let Some(child_id) = val.get("child_id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                if post_checkout_ids.contains(&child_id) {
+                    if let Some(code_i64) = val.get("code").and_then(serde_json::Value::as_i64) {
+                        if code_i64 != 0 {
+                            failed_exit = Some(i32::try_from(code_i64).ok());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    failed_exit
+}
+
+/// 当检出命令返回非零但 `post_probe` 证实 HEAD 已切换到目标（且 trace2 或 HEAD 变化证实 `post-checkout` 失败）时，
+/// 构造携带 `writeSucceeded: true`、`hookFailed: true`、`hookName: "post-checkout"` 的 `HookFailed` 错误
+#[allow(clippy::too_many_arguments)]
+async fn classify_post_checkout_hook_failure_if_applicable(
+    ctx: &WriteContext,
+    output: &CommandOutput,
+    trace2_path: &Path,
+    op_label: &str,
+    pre_head_kind: HeadKind,
+    pre_head_branch: Option<&str>,
+    pre_head_oid: Option<&str>,
+    expected_head_branch: Option<&str>,
+    expected_head_oid: &str,
+) -> Option<AppError> {
+    if output.cancelled || output.timed_out {
+        return None;
+    }
+    let raw_stderr = output.stderr_lossy();
+    if detect_external_lock_from_stderr(&raw_stderr, &ctx.git_dir).is_some() {
+        return None;
+    }
+
+    let trace2_path_owned = trace2_path.to_path_buf();
+    let trace2_hook_exit =
+        tokio::task::spawn_blocking(move || match fs::read(&trace2_path_owned) {
+            Ok(raw) => trace2_post_checkout_hook_failure(&raw),
+            Err(_) => None,
+        })
+        .await
+        .unwrap_or(None);
+
+    let Ok(post_probe) = probe_state_async(&ctx.worktree_root, &ctx.env_state).await else {
+        return None;
+    };
+    let head_matches_target = match expected_head_branch {
+        Some(exp_branch) => {
+            post_probe.head_kind == HeadKind::Normal
+                && post_probe.head_branch.as_deref() == Some(exp_branch)
+                && post_probe.head_oid.as_deref() == Some(expected_head_oid)
+        }
+        None => {
+            post_probe.head_kind == HeadKind::Detached
+                && post_probe.head_oid.as_deref() == Some(expected_head_oid)
+        }
+    };
+    if !head_matches_target {
+        return None;
+    }
+
+    let head_changed = post_probe.head_kind != pre_head_kind
+        || post_probe.head_branch.as_deref() != pre_head_branch
+        || post_probe.head_oid.as_deref() != pre_head_oid;
+    if trace2_hook_exit.is_none() && !head_changed {
+        return None;
+    }
+
+    let raw_stdout = output.stdout_lossy();
+    let clean_detail = assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout);
+    let exit_code = trace2_hook_exit.flatten().or(output.status_code);
+    let msg = match &clean_detail {
+        Some(detail) => {
+            format!("{op_label} 已生效（HEAD 已切换），但 post-checkout Hook 执行失败：{detail}")
+        }
+        None => format!("{op_label} 已生效（HEAD 已切换），但 post-checkout Hook 返回非零退出码"),
+    };
+    Some(
+        AppError::hook_failed(
+            msg,
+            exit_code,
+            clean_detail.clone(),
+            Some(ctx.operation_id.clone()),
+            None,
+            None,
+        )
+        .with_sanitized_details(serde_json::json!({
+            "exitCode": exit_code,
+            "stderr": clean_detail,
+            "writeSucceeded": true,
+            "hookFailed": true,
+            "hookName": "post-checkout",
+            "headChanged": head_changed,
+            "headBranch": post_probe.head_branch,
+            "headOid": post_probe.head_oid,
+        })),
+    )
+}
+
+/// 判定诊断输出是否属于本地脏工作区、未跟踪文件或忽略文件将被覆盖而触发的 Git 安全拒绝
+fn is_dirty_worktree_overwrite_diagnostic(lower_text: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "would be overwritten by checkout",
+        "would be overwritten by switch",
+        "would be overwritten by merge",
+        "would be overwritten by rebase",
+        "your local changes to the following files would be overwritten",
+        "untracked working tree files would be overwritten",
+        "ignored working tree files would be overwritten",
+        "updating the following directories would lose untracked files",
+        "please move or remove them before you switch",
+        "please move or remove them before you merge",
+        "please commit your changes or stash them",
+        "cannot rebase: you have unstaged changes",
+        "cannot rebase: your index contains uncommitted changes",
+        "you need to resolve your current index first",
+        "cannot switch branches while",
+    ];
+    PATTERNS.iter().any(|p| lower_text.contains(p))
+}
+
+/// 将增量键值安全合并到 `AppError.details`（保留既有字段并统一脱敏）
+fn merge_error_details(
+    existing: Option<serde_json::Value>,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut map = match existing {
+        Some(serde_json::Value::Object(obj)) => obj,
+        Some(other) => {
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert("previousDetails".to_string(), other);
+            wrapper
+        }
+        None => serde_json::Map::new(),
+    };
+    for (k, v) in extra {
+        map.insert(k, v);
+    }
+    sanitize_json_value(serde_json::Value::Object(map))
+}
+
+/// 统一分类分支写操作（create/rename/delete/checkout/merge/rebase）的失败结果：
+/// 优先识别取消、超时、外部锁、Merge/Rebase 冲突态与本地脏改动/忽略文件防覆盖拒绝，所有诊断严格脱敏
+fn classify_branch_write_error(
+    output: &CommandOutput,
+    git_dir: &Path,
+    operation_id: &str,
+    context: &str,
+    post_conflict_probe: Option<&RepoStateProbe>,
+) -> AppError {
+    if output.cancelled {
+        return AppError::cancelled(
+            Some(operation_id.to_string()),
+            format!("{context}: operation cancelled"),
+            None,
+            None,
+        );
+    }
+    if output.timed_out {
+        return output.to_git_error(context, Some(operation_id.to_string()));
+    }
+
+    let raw_stderr = output.stderr_lossy();
+    let raw_stdout = output.stdout_lossy();
+
+    if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
+        let detail = sanitize_hook_diagnostic(raw_stderr.trim());
+        let msg = if detail.is_empty() {
+            format!("{context}: blocked by external Git lock")
+        } else {
+            format!("{context}: {detail}")
+        };
+        let mut err = AppError::external_lock(msg, lock_path);
+        err.operation_id = Some(operation_id.to_string());
+        return err;
+    }
+
+    let clean_detail = assemble_sanitized_hook_failure_detail(&raw_stderr, &raw_stdout);
+
+    if let Some(post_probe) = post_conflict_probe.filter(|p| {
+        p.conflict_count > 0
+            || matches!(
+                p.operation_kind,
+                RepoOperationKind::Merging | RepoOperationKind::Rebasing
+            )
+    }) {
+        let reason = match post_probe.operation_kind {
+            RepoOperationKind::Rebasing => "rebase_conflict",
+            RepoOperationKind::Merging => "merge_conflict",
+            _ => "conflict",
+        };
+        let msg = match &clean_detail {
+            Some(detail) => format!("{context} 进入冲突状态：{detail}"),
+            None => format!("{context} 进入冲突状态，请解决冲突或中止操作"),
+        };
+        return AppError::repo_conflict(msg, Some(operation_id.to_string()), None, None)
+            .with_sanitized_details(serde_json::json!({
+                "reason": reason,
+                "operationKind": post_probe.operation_kind,
+                "conflictCount": post_probe.conflict_count,
+                "conflictedPaths": post_probe.conflicted_paths,
+                "diagnostic": clean_detail,
+            }));
+    }
+
+    let lower_stderr = raw_stderr.to_ascii_lowercase();
+    let lower_stdout = raw_stdout.to_ascii_lowercase();
+
+    if is_conflict_diagnostic(&lower_stderr) || is_conflict_diagnostic(&lower_stdout) {
+        let msg = match &clean_detail {
+            Some(detail) => format!("{context} 发生冲突：{detail}"),
+            None => format!("{context} 发生冲突"),
+        };
+        return AppError::repo_conflict(msg, Some(operation_id.to_string()), None, None)
+            .with_sanitized_details(serde_json::json!({
+                "reason": "conflict",
+                "diagnostic": clean_detail,
+            }));
+    }
+
+    if is_dirty_worktree_overwrite_diagnostic(&lower_stderr)
+        || is_dirty_worktree_overwrite_diagnostic(&lower_stdout)
+    {
+        let msg = match &clean_detail {
+            Some(detail) => {
+                format!("{context} 因工作区或暂存区存在会被覆盖的本地改动而拒绝执行：{detail}")
+            }
+            None => {
+                format!("{context} 因工作区或暂存区存在会被覆盖的本地改动而拒绝执行，原改动已保留")
+            }
+        };
+        return AppError::repo_conflict(msg, Some(operation_id.to_string()), None, None)
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_changes_would_be_overwritten",
+                "diagnostic": clean_detail,
+            }));
+    }
+
+    output.to_git_error(context, Some(operation_id.to_string()))
+}
+
+/// 在单仓写锁仍持有的区间内，将写后发布的 `RepoSnapshot` 与只读 `reader::list_refs_with_env` 组装为同版本 `BranchOperationResponse`；
+/// 若写后重扫或 refs 刷新失败，严格保留 `writeSucceeded: true` 与 `needsRecovery: true` 并置位恢复阻塞，防止重复提交
+async fn assemble_branch_response_in_write_lock(
+    handle: &RepoHandle,
+    operation_id: String,
+    initial_snapshot: RepoSnapshot,
+    snapshot_rescan_error: Option<AppError>,
+) -> Result<(BranchOperationResponse, RepoSnapshot), AppError> {
+    if let Some(mut rescan_err) = snapshot_rescan_error {
+        if rescan_err.operation_id.is_none() {
+            rescan_err.operation_id = Some(operation_id);
+        }
+        let mut extra = serde_json::Map::new();
+        extra.insert("writeSucceeded".to_string(), serde_json::Value::Bool(true));
+        extra.insert("needsRecovery".to_string(), serde_json::Value::Bool(true));
+        extra.insert("refreshFailed".to_string(), serde_json::Value::Bool(true));
+        extra.insert(
+            "reason".to_string(),
+            serde_json::Value::String("post_write_rescan_failed".to_string()),
+        );
+        extra.insert(
+            "snapshotStateVersion".to_string(),
+            serde_json::json!(initial_snapshot.state_version),
+        );
+        rescan_err.details = Some(merge_error_details(rescan_err.details.take(), extra));
+        return Err(rescan_err.with_latest_versions(
+            Some(initial_snapshot.state_version),
+            Some(initial_snapshot.index_version),
+        ));
+    }
+
+    let mut aligned_snapshot = initial_snapshot;
+    let mut last_err: Option<AppError> = None;
+
+    for _attempt in 0..2 {
+        match reader::list_refs_with_env(
+            handle,
+            ListRefsRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            handle.env_state(),
+        )
+        .await
+        {
+            Ok(refs) => {
+                if refs.state_version == aligned_snapshot.state_version {
+                    let resp = BranchOperationResponse {
+                        operation_id,
+                        snapshot: aligned_snapshot.clone(),
+                        refs,
+                    };
+                    return Ok((resp, aligned_snapshot));
+                }
+                let latest = handle.latest_snapshot();
+                if latest.state_version == refs.state_version {
+                    let resp = BranchOperationResponse {
+                        operation_id,
+                        snapshot: latest.clone(),
+                        refs,
+                    };
+                    return Ok((resp, latest));
+                }
+                aligned_snapshot = latest;
+                last_err = Some(AppError::stale_state(
+                    format!(
+                        "分支写入已生效，但写后引用树版本（{}）与仓库快照版本（{}）未能在写锁内对齐",
+                        refs.state_version, aligned_snapshot.state_version
+                    ),
+                    Some(operation_id.clone()),
+                    Some(aligned_snapshot.state_version),
+                    Some(aligned_snapshot.index_version),
+                ));
+            }
+            Err(mut err) => {
+                if err.operation_id.is_none() {
+                    err.operation_id = Some(operation_id.clone());
+                }
+                last_err = Some(err.with_latest_versions(
+                    Some(aligned_snapshot.state_version),
+                    Some(aligned_snapshot.index_version),
+                ));
+                break;
+            }
+        }
+    }
+
+    let mut refresh_err = last_err.unwrap_or_else(|| {
+        AppError::internal_error("分支写入已生效，但写锁内组装 BranchOperationResponse 失败")
+    });
+    if refresh_err.operation_id.is_none() {
+        refresh_err.operation_id = Some(operation_id.clone());
+    }
+    let (fb_state, fb_index) = handle.mark_post_write_refresh_failure(&operation_id, &refresh_err);
+    let mut extra = serde_json::Map::new();
+    extra.insert("writeSucceeded".to_string(), serde_json::Value::Bool(true));
+    extra.insert("needsRecovery".to_string(), serde_json::Value::Bool(true));
+    extra.insert("refreshFailed".to_string(), serde_json::Value::Bool(true));
+    extra.insert(
+        "reason".to_string(),
+        serde_json::Value::String("post_write_refs_failed".to_string()),
+    );
+    extra.insert(
+        "snapshotStateVersion".to_string(),
+        serde_json::json!(aligned_snapshot.state_version),
+    );
+    refresh_err.details = Some(merge_error_details(refresh_err.details.take(), extra));
+    Err(refresh_err.with_latest_versions(Some(fb_state), Some(fb_index)))
+}
+
+/// 在单仓串行写队列内创建本地分支（支持可选完整/短 `start_point` 与 `checkout_after_create`；
+/// 冻结解析后的起点提交 OID、启用 `--no-overwrite-ignore` 防覆盖忽略文件，主动检出保留前台认证交互并准确分类 `post-checkout` Hook 失败）
+pub async fn branch_create(
+    handle: &RepoHandle,
+    request: BranchCreateRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_branch_create_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "创建分支")?;
+
+    let branch_name = request.name;
+    let start_point = request.start_point;
+    let checkout_after_create = request.checkout_after_create;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git branch create cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if checkout_after_create
+                    && (probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0)
+                {
+                    return Err(AppError::repo_conflict(
+                        format!(
+                            "仓库当前处于 {:?} 状态（{} 个未解决冲突），请先完成或中止当前操作后再创建并检出分支",
+                            probe.operation_kind, probe.conflict_count
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                verify_branch_name_with_git(&runner, &ctx, "name", &branch_name, &extra_envs)
+                    .await?;
+
+                let full_new_ref = state::full_local_branch_ref(&branch_name)?;
+                let existing_heads =
+                    list_local_branch_ref_names(&runner, &ctx, &extra_envs).await?;
+                if existing_heads.contains(&full_new_ref) {
+                    return Err(AppError::invalid_input(format!(
+                        "本地分支 '{branch_name}' 已存在，拒绝覆盖"
+                    )));
+                }
+
+                // 当起点为完整引用（refs/...）时先精确核验引用存在性，随后冻结目标提交 OID 传给写命令，消除同名标签歧义与确认后漂移
+                let resolved_start_oid = match start_point {
+                    Some(sp) => {
+                        if sp.starts_with("refs/")
+                            && !exact_ref_exists(&runner, &ctx, &sp, &extra_envs).await?
+                        {
+                            return Err(AppError::invalid_input(format!(
+                                "起点引用 '{sp}' 不存在"
+                            )));
+                        }
+                        resolve_commit_oid_cancellable(&runner, &ctx, &sp, &extra_envs)
+                            .await?
+                            .ok_or_else(|| {
+                                AppError::invalid_input(format!(
+                                    "起点引用 '{sp}' 不存在或无法解析为有效提交"
+                                ))
+                            })?
+                    }
+                    None => probe.head_oid.clone().ok_or_else(|| {
+                        AppError::invalid_input(
+                            "当前仓库处于未出生（Unborn）状态且尚无提交，无法基于 HEAD 创建分支",
+                        )
+                    })?,
+                };
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                if checkout_after_create {
+                    // 使用 `--no-overwrite-ignore` 禁止覆盖被忽略文件；使用 ForegroundInteractive 保留主动检出的 LFS/filter/Askpass 交互，仅禁用编辑器
+                    let args = [
+                        OsString::from("-c"),
+                        OsString::from("color.ui=false"),
+                        OsString::from("-c"),
+                        OsString::from("core.quotePath=false"),
+                        OsString::from("-c"),
+                        OsString::from("core.editor=true"),
+                        OsString::from("checkout"),
+                        OsString::from("--no-overwrite-ignore"),
+                        OsString::from("-b"),
+                        OsString::from(&branch_name),
+                        OsString::from(&resolved_start_oid),
+                        OsString::from("--"),
+                    ];
+                    let (_trace2_guard, trace2_path) =
+                        create_branch_trace2_path("turret-branch-create-trace2").await?;
+                    let mut cmd = build_write_git_command_with_auth_and_envs(
+                        &runner,
+                        &ctx,
+                        &args,
+                        true,
+                        AuthMode::ForegroundInteractive,
+                        &extra_envs,
+                    );
+                    cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_path));
+
+                    let output = runner
+                        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                        .await?;
+                    if output.cancelled {
+                        return Err(AppError::cancelled(
+                            Some(ctx.operation_id),
+                            "git checkout -b cancelled",
+                            None,
+                            None,
+                        ));
+                    }
+                    if !output.success {
+                        if let Some(hook_err) = classify_post_checkout_hook_failure_if_applicable(
+                            &ctx,
+                            &output,
+                            &trace2_path,
+                            "git checkout -b",
+                            probe.head_kind,
+                            probe.head_branch.as_deref(),
+                            probe.head_oid.as_deref(),
+                            Some(branch_name.as_str()),
+                            &resolved_start_oid,
+                        )
+                        .await
+                        {
+                            return Err(hook_err);
+                        }
+                        return Err(classify_branch_write_error(
+                            &output,
+                            &ctx.git_dir,
+                            &ctx.operation_id,
+                            "git checkout -b",
+                            None,
+                        ));
+                    }
+                } else {
+                    let args = [
+                        OsString::from("-c"),
+                        OsString::from("color.ui=false"),
+                        OsString::from("-c"),
+                        OsString::from("core.quotePath=false"),
+                        OsString::from("branch"),
+                        OsString::from("--"),
+                        OsString::from(&branch_name),
+                        OsString::from(&resolved_start_oid),
+                    ];
+                    let cmd = build_write_git_command_with_auth_and_envs(
+                        &runner,
+                        &ctx,
+                        &args,
+                        false,
+                        AuthMode::BackgroundNonInteractive,
+                        &extra_envs,
+                    );
+                    let output = runner
+                        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                        .await?;
+                    if output.cancelled {
+                        return Err(AppError::cancelled(
+                            Some(ctx.operation_id),
+                            "git branch cancelled",
+                            None,
+                            None,
+                        ));
+                    }
+                    if !output.success {
+                        return Err(classify_branch_write_error(
+                            &output,
+                            &ctx.git_dir,
+                            &ctx.operation_id,
+                            "git branch",
+                            None,
+                        ));
+                    }
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                )
+                .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+/// 在单仓串行写队列内安全重命名本地分支（支持 `old_name` 传入短名或 `refs/heads/<short>`；仅使用 `git branch -m --`，绝不使用 `-M` 覆盖已有分支）
+pub async fn branch_rename(
+    handle: &RepoHandle,
+    request: BranchRenameRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_branch_rename_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "重命名分支")?;
+
+    let old_name = normalize_local_branch_name("oldName", &request.old_name)?;
+    let new_name = request.new_name;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git branch rename cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                verify_branch_name_with_git(&runner, &ctx, "oldName", &old_name, &extra_envs)
+                    .await?;
+                verify_branch_name_with_git(&runner, &ctx, "newName", &new_name, &extra_envs)
+                    .await?;
+
+                let full_old_ref = state::full_local_branch_ref(&old_name)?;
+                let full_new_ref = state::full_local_branch_ref(&new_name)?;
+                let existing_heads =
+                    list_local_branch_ref_names(&runner, &ctx, &extra_envs).await?;
+                if !existing_heads.contains(&full_old_ref) {
+                    return Err(AppError::invalid_input(format!(
+                        "待重命名的本地分支 '{old_name}' 不存在"
+                    )));
+                }
+                if existing_heads.contains(&full_new_ref) {
+                    return Err(AppError::invalid_input(format!(
+                        "目标分支 '{new_name}' 已存在，禁止覆盖重命名"
+                    )));
+                }
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                let args = [
+                    OsString::from("-c"),
+                    OsString::from("color.ui=false"),
+                    OsString::from("-c"),
+                    OsString::from("core.quotePath=false"),
+                    OsString::from("branch"),
+                    OsString::from("-m"),
+                    OsString::from("--"),
+                    OsString::from(&old_name),
+                    OsString::from(&new_name),
+                ];
+                let cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    false,
+                    AuthMode::BackgroundNonInteractive,
+                    &extra_envs,
+                );
+                let output = runner
+                    .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                    .await?;
+                if output.cancelled {
+                    return Err(AppError::cancelled(
+                        Some(ctx.operation_id),
+                        "git branch -m cancelled",
+                        None,
+                        None,
+                    ));
+                }
+                if !output.success {
+                    return Err(classify_branch_write_error(
+                        &output,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git branch -m",
+                        None,
+                    ));
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(handle, op_id_for_post, snapshot, rescan_err)
+                    .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+/// 在单仓串行写队列内删除本地分支：
+/// - 支持短名或完整本地引用 `refs/heads/<short>`，禁止删除当前 HEAD 及任何 linked worktree 占用的分支；
+/// - 传入 `expected_oid` 时按目标提交 OID 原子校验并执行 `git update-ref -d <full_ref> <exp>`（`force=false` 先验合并安全性），
+///   目标 OID 发生并发变更时返回 `StaleState` + `branch_target_oid_changed` + `requiresReconfirmation: true`；
+/// - `expected_oid == None` 时保留 `git branch -d/-D -- <short>` 向后兼容行为
+pub async fn branch_delete(
+    handle: &RepoHandle,
+    request: BranchDeleteRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_branch_delete_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "删除分支")?;
+
+    let branch_name = normalize_local_branch_name("name", &request.name)?;
+    let force = request.force;
+    let expected_oid = request
+        .expected_oid
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git branch delete cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if probe.head_branch.as_deref() == Some(branch_name.as_str()) {
+                    return Err(AppError::invalid_input(format!(
+                        "禁止删除当前 HEAD 所在分支 '{branch_name}'，请先切换到其他分支"
+                    )));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                verify_branch_name_with_git(&runner, &ctx, "name", &branch_name, &extra_envs)
+                    .await?;
+
+                let full_ref = state::full_local_branch_ref(&branch_name)?;
+                if let Some(worktree_path) =
+                    find_worktree_using_branch(&runner, &ctx, &full_ref, &extra_envs).await?
+                {
+                    return Err(AppError::invalid_input(format!(
+                        "本地分支 '{branch_name}' 当前正被工作树占用，请先在对应工作树切换其他分支后再删除"
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "branch_checked_out_in_worktree",
+                        "refName": full_ref,
+                        "worktreePath": worktree_path,
+                    })));
+                }
+
+                let current_oid =
+                    read_exact_ref_oid(&runner, &ctx, &full_ref, &extra_envs).await?;
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                if let Some(exp_oid) = expected_oid {
+                    if current_oid.as_deref() != Some(exp_oid.as_str()) {
+                        return Err(AppError::stale_state(
+                            format!(
+                                "待删除分支 '{branch_name}' 的目标提交已发生变化，请刷新后重新确认再执行删除"
+                            ),
+                            Some(ctx.operation_id.clone()),
+                            Some(ctx.base_state_version),
+                            Some(ctx.base_index_version),
+                        )
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "branch_target_oid_changed",
+                            "refName": full_ref,
+                            "expectedOid": exp_oid,
+                            "actualOid": current_oid,
+                            "requiresReconfirmation": true,
+                        })));
+                    }
+
+                    if !force {
+                        let merged_into_head = if probe.head_oid.is_some() {
+                            is_commit_ancestor(&runner, &ctx, &exp_oid, "HEAD", &extra_envs).await?
+                        } else {
+                            false
+                        };
+                        let merged_into_upstream = if merged_into_head {
+                            true
+                        } else if let Some(upstream_ref) =
+                            read_branch_upstream_ref(&runner, &ctx, &full_ref, &extra_envs).await?
+                        {
+                            if let Some(upstream_oid) = resolve_commit_oid_cancellable(
+                                &runner,
+                                &ctx,
+                                &upstream_ref,
+                                &extra_envs,
+                            )
+                            .await?
+                            {
+                                is_commit_ancestor(
+                                    &runner,
+                                    &ctx,
+                                    &exp_oid,
+                                    &upstream_oid,
+                                    &extra_envs,
+                                )
+                                .await?
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !merged_into_upstream {
+                            let stderr_hint = format!(
+                                "error: The branch '{branch_name}' is not fully merged."
+                            );
+                            return Err(AppError::git_error(
+                                format!(
+                                    "本地分支 '{branch_name}' 尚未完全合并，已拒绝普通删除（如需强制删除请重新确认）"
+                                ),
+                                Some(1),
+                                Some(stderr_hint.clone()),
+                                Some(ctx.operation_id.clone()),
+                                None,
+                                None,
+                            )
+                            .with_sanitized_details(serde_json::json!({
+                                "exitCode": 1,
+                                "stderr": stderr_hint,
+                                "reason": "branch_not_fully_merged",
+                                "refName": full_ref,
+                                "expectedOid": exp_oid,
+                            })));
+                        }
+                    }
+
+                    // 使用原子 compare-and-delete：`git update-ref -d <full_ref> <exp_oid>`（不加 `--`，`<full_ref>` 已严格固定为 `refs/heads/...`）
+                    let args = [
+                        OsString::from("-c"),
+                        OsString::from("color.ui=false"),
+                        OsString::from("-c"),
+                        OsString::from("core.quotePath=false"),
+                        OsString::from("update-ref"),
+                        OsString::from("-d"),
+                        OsString::from(&full_ref),
+                        OsString::from(&exp_oid),
+                    ];
+                    let cmd = build_write_git_command_with_auth_and_envs(
+                        &runner,
+                        &ctx,
+                        &args,
+                        false,
+                        AuthMode::BackgroundNonInteractive,
+                        &extra_envs,
+                    );
+                    let output = runner
+                        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                        .await?;
+                    if output.cancelled {
+                        return Err(AppError::cancelled(
+                            Some(ctx.operation_id),
+                            "git update-ref -d cancelled",
+                            None,
+                            None,
+                        ));
+                    }
+                    if !output.success {
+                        let raw_stderr = output.stderr_lossy();
+                        if !output.timed_out
+                            && detect_external_lock_from_stderr(&raw_stderr, &ctx.git_dir).is_none()
+                        {
+                            let latest_oid =
+                                read_exact_ref_oid(&runner, &ctx, &full_ref, &extra_envs)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                            let lower_stderr = raw_stderr.to_ascii_lowercase();
+                            if latest_oid.as_deref() != Some(exp_oid.as_str())
+                                || lower_stderr.contains("but expected")
+                                || lower_stderr.contains("is at ")
+                                || lower_stderr.contains("cannot lock ref")
+                            {
+                                return Err(AppError::stale_state(
+                                    format!(
+                                        "待删除分支 '{branch_name}' 的目标提交在执行期间发生并发变更，已中止删除，请刷新后重新确认"
+                                    ),
+                                    Some(ctx.operation_id.clone()),
+                                    None,
+                                    None,
+                                )
+                                .with_sanitized_details(serde_json::json!({
+                                    "reason": "branch_target_oid_changed",
+                                    "refName": full_ref,
+                                    "expectedOid": exp_oid,
+                                    "actualOid": latest_oid,
+                                    "requiresReconfirmation": true,
+                                })));
+                            }
+                        }
+                        return Err(classify_branch_write_error(
+                            &output,
+                            &ctx.git_dir,
+                            &ctx.operation_id,
+                            "git update-ref -d",
+                            None,
+                        ));
+                    }
+
+                    // 引用删除成功后 best-effort 清理该分支关联的本地配置段 `branch.<short>`（忽略不存在时的退出码）
+                    let cleanup_args = [
+                        OsString::from("-c"),
+                        OsString::from("color.ui=false"),
+                        OsString::from("config"),
+                        OsString::from("--local"),
+                        OsString::from("--remove-section"),
+                        OsString::from(format!("branch.{branch_name}")),
+                    ];
+                    let cleanup_cmd = build_write_git_command_with_auth_and_envs(
+                        &runner,
+                        &ctx,
+                        &cleanup_args,
+                        false,
+                        AuthMode::BackgroundNonInteractive,
+                        &extra_envs,
+                    );
+                    let _ = runner
+                        .run_command(cleanup_cmd, None, Some(AUX_GIT_TIMEOUT))
+                        .await;
+                } else {
+                    if current_oid.is_none() {
+                        return Err(AppError::invalid_input(format!(
+                            "本地分支 '{branch_name}' 不存在，无法删除"
+                        )));
+                    }
+
+                    let delete_flag = if force { "-D" } else { "-d" };
+                    let op_label = if force {
+                        "git branch -D"
+                    } else {
+                        "git branch -d"
+                    };
+                    let args = [
+                        OsString::from("-c"),
+                        OsString::from("color.ui=false"),
+                        OsString::from("-c"),
+                        OsString::from("core.quotePath=false"),
+                        OsString::from("branch"),
+                        OsString::from(delete_flag),
+                        OsString::from("--"),
+                        OsString::from(&branch_name),
+                    ];
+                    let cmd = build_write_git_command_with_auth_and_envs(
+                        &runner,
+                        &ctx,
+                        &args,
+                        false,
+                        AuthMode::BackgroundNonInteractive,
+                        &extra_envs,
+                    );
+                    let output = runner
+                        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                        .await?;
+                    if output.cancelled {
+                        return Err(AppError::cancelled(
+                            Some(ctx.operation_id),
+                            format!("{op_label} cancelled"),
+                            None,
+                            None,
+                        ));
+                    }
+                    if !output.success {
+                        return Err(classify_branch_write_error(
+                            &output,
+                            &ctx.git_dir,
+                            &ctx.operation_id,
+                            op_label,
+                            None,
+                        ));
+                    }
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(handle, op_id_for_post, snapshot, rescan_err)
+                    .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+/// 检出目标解析结果（区分附着本地分支与分离头检出远端分支/标签/提交）
+enum ResolvedCheckoutTarget {
+    LocalBranch {
+        short_name: String,
+        target_oid: String,
+    },
+    DetachedCommit(String),
+}
+
+/// 在单仓串行写队列内显式检出目标引用（仅允许 `RefSelectionIntent::Checkout`，拒绝 `BrowseHistory`；
+/// 本地分支使用 `git switch --no-overwrite-ignore -- <short>` 彻底消歧同名标签，远端/标签/提交冻结 OID 并使用 `git checkout --no-overwrite-ignore --detach <oid> --`；
+/// 主动检出保留前台认证交互并准确分类 `post-checkout` Hook 失败，绝不使用 `--force`）
+pub async fn checkout_ref(
+    handle: &RepoHandle,
+    request: CheckoutRefRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_checkout_ref_request(&request)?;
+    if request.intent != RefSelectionIntent::Checkout {
+        return Err(AppError::invalid_input(
+            "检出写命令 intent 仅允许 Checkout，禁止传入只读浏览意图 BrowseHistory",
+        ));
+    }
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "检出引用")?;
+
+    let target_ref = request.target_ref;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git checkout cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
+                    return Err(AppError::repo_conflict(
+                        format!(
+                            "仓库当前处于 {:?} 状态（{} 个未解决冲突），请先完成或中止当前操作后再检出引用",
+                            probe.operation_kind, probe.conflict_count
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let resolved_target =
+                    if let Some(short_branch) = target_ref.strip_prefix("refs/heads/") {
+                        validate_plain_branch_name("targetRef", short_branch, true)?;
+                        let target_oid =
+                            read_exact_ref_oid(&runner, &ctx, &target_ref, &extra_envs)
+                                .await?
+                                .ok_or_else(|| {
+                                    AppError::invalid_input(format!(
+                                        "本地分支 '{short_branch}' 不存在"
+                                    ))
+                                })?;
+                        ResolvedCheckoutTarget::LocalBranch {
+                            short_name: short_branch.to_string(),
+                            target_oid,
+                        }
+                    } else if target_ref.starts_with("refs/") {
+                        if !exact_ref_exists(&runner, &ctx, &target_ref, &extra_envs).await? {
+                            return Err(AppError::invalid_input(format!(
+                                "目标引用 '{target_ref}' 不存在"
+                            )));
+                        }
+                        let oid =
+                            resolve_commit_oid_cancellable(&runner, &ctx, &target_ref, &extra_envs)
+                                .await?
+                                .ok_or_else(|| {
+                                    AppError::invalid_input(format!(
+                                        "目标引用 '{target_ref}' 未指向有效提交"
+                                    ))
+                                })?;
+                        ResolvedCheckoutTarget::DetachedCommit(oid)
+                    } else {
+                        let local_branch_oid =
+                            if validate_plain_branch_name("targetRef", &target_ref, true).is_ok() {
+                                let full_ref = state::full_local_branch_ref(&target_ref)?;
+                                read_exact_ref_oid(&runner, &ctx, &full_ref, &extra_envs).await?
+                            } else {
+                                None
+                            };
+                        if let Some(target_oid) = local_branch_oid {
+                            ResolvedCheckoutTarget::LocalBranch {
+                                short_name: target_ref,
+                                target_oid,
+                            }
+                        } else {
+                            let oid = resolve_commit_oid_cancellable(
+                                &runner,
+                                &ctx,
+                                &target_ref,
+                                &extra_envs,
+                            )
+                            .await?
+                            .ok_or_else(|| {
+                                AppError::invalid_input(format!(
+                                    "目标引用 '{target_ref}' 不存在或无法解析为有效提交"
+                                ))
+                            })?;
+                            ResolvedCheckoutTarget::DetachedCommit(oid)
+                        }
+                    };
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                // 本地分支用 `git switch --no-overwrite-ignore -- <short>` 彻底消歧同名标签；
+                // 非本地分支用 `git checkout --no-overwrite-ignore --detach <oid> --` 冻结目标提交；
+                // 严禁使用 `--force` / `-f` / `--merge`
+                let (args, op_label, expected_head_branch, expected_head_oid) = match &resolved_target
+                {
+                    ResolvedCheckoutTarget::LocalBranch {
+                        short_name,
+                        target_oid,
+                    } => (
+                        vec![
+                            OsString::from("-c"),
+                            OsString::from("color.ui=false"),
+                            OsString::from("-c"),
+                            OsString::from("core.quotePath=false"),
+                            OsString::from("-c"),
+                            OsString::from("core.editor=true"),
+                            OsString::from("switch"),
+                            OsString::from("--no-overwrite-ignore"),
+                            OsString::from("--"),
+                            OsString::from(short_name),
+                        ],
+                        "git switch",
+                        Some(short_name.as_str()),
+                        target_oid.as_str(),
+                    ),
+                    ResolvedCheckoutTarget::DetachedCommit(oid) => (
+                        vec![
+                            OsString::from("-c"),
+                            OsString::from("color.ui=false"),
+                            OsString::from("-c"),
+                            OsString::from("core.quotePath=false"),
+                            OsString::from("-c"),
+                            OsString::from("core.editor=true"),
+                            OsString::from("checkout"),
+                            OsString::from("--no-overwrite-ignore"),
+                            OsString::from("--detach"),
+                            OsString::from(oid),
+                            OsString::from("--"),
+                        ],
+                        "git checkout",
+                        None,
+                        oid.as_str(),
+                    ),
+                };
+
+                let (_trace2_guard, trace2_path) =
+                    create_branch_trace2_path("turret-checkout-trace2").await?;
+                let mut cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    true,
+                    AuthMode::ForegroundInteractive,
+                    &extra_envs,
+                );
+                cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_path));
+
+                let output = runner
+                    .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+                    .await?;
+                if output.cancelled {
+                    return Err(AppError::cancelled(
+                        Some(ctx.operation_id),
+                        format!("{op_label} cancelled"),
+                        None,
+                        None,
+                    ));
+                }
+                if !output.success {
+                    if let Some(hook_err) = classify_post_checkout_hook_failure_if_applicable(
+                        &ctx,
+                        &output,
+                        &trace2_path,
+                        op_label,
+                        probe.head_kind,
+                        probe.head_branch.as_deref(),
+                        probe.head_oid.as_deref(),
+                        expected_head_branch,
+                        expected_head_oid,
+                    )
+                    .await
+                    {
+                        return Err(hook_err);
+                    }
+                    return Err(classify_branch_write_error(
+                        &output,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        op_label,
+                        None,
+                    ));
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                )
+                .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+/// 在单仓串行写队列内显式合并目标引用至当前分支（支持 `--no-overwrite-ignore`、`--no-ff` 与默认尊重仓库 `merge.ff` 配置；
+/// 冻结目标提交 OID 防同名标签歧义与确认后漂移；冲突时保留 Merging 现场、写后重扫快照并返回 `Err(AppErrorCode::RepoConflict)`）
+pub async fn merge_branch(
+    handle: &RepoHandle,
+    request: MergeBranchRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_merge_branch_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "合并分支")?;
+
+    let source_ref = request.source_ref;
+    let no_fast_forward = request.no_fast_forward;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git merge cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
+                    return Err(AppError::repo_conflict(
+                        format!(
+                            "仓库当前处于 {:?} 状态（{} 个未解决冲突），请先完成或中止当前操作后再执行合并",
+                            probe.operation_kind, probe.conflict_count
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    ));
+                }
+                if probe.head_kind == HeadKind::Unborn || probe.head_oid.is_none() {
+                    return Err(AppError::invalid_input(
+                        "当前仓库处于未出生（Unborn）状态且尚无提交，无法执行合并操作",
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                if source_ref.starts_with("refs/")
+                    && !exact_ref_exists(&runner, &ctx, &source_ref, &extra_envs).await?
+                {
+                    return Err(AppError::invalid_input(format!(
+                        "待合并源引用 '{source_ref}' 不存在"
+                    )));
+                }
+                let resolved_source_oid =
+                    resolve_commit_oid_cancellable(&runner, &ctx, &source_ref, &extra_envs)
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::invalid_input(format!(
+                                "待合并源引用 '{source_ref}' 不存在或无法解析为有效提交"
+                            ))
+                        })?;
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                // 当 `no_fast_forward == false` 时不传 `--ff`，完整尊重仓库 `merge.ff`（`only`/`false`）配置；
+                // 传冻结后的提交 OID 彻底避免同名标签歧义与确认后漂移，并启用 `--no-overwrite-ignore` 保护忽略文件
+                let mut args = vec![
+                    OsString::from("-c"),
+                    OsString::from("color.ui=false"),
+                    OsString::from("-c"),
+                    OsString::from("core.quotePath=false"),
+                    OsString::from("-c"),
+                    OsString::from("core.editor=true"),
+                    OsString::from("merge"),
+                    OsString::from("--no-overwrite-ignore"),
+                    OsString::from("--no-edit"),
+                ];
+                if no_fast_forward {
+                    args.push(OsString::from("--no-ff"));
+                }
+                args.push(OsString::from("--"));
+                args.push(OsString::from(&resolved_source_oid));
+
+                let cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    true,
+                    AuthMode::ForegroundInteractive,
+                    &extra_envs,
+                );
+                let output = runner
+                    .run_command(cmd, ctx.cancel.as_ref(), Some(COMMIT_GIT_TIMEOUT))
+                    .await?;
+                if output.cancelled {
+                    return Err(AppError::cancelled(
+                        Some(ctx.operation_id),
+                        "git merge cancelled",
+                        None,
+                        None,
+                    ));
+                }
+                if !output.success {
+                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state)
+                        .await
+                        .ok();
+                    return Err(classify_branch_write_error(
+                        &output,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git merge",
+                        post_probe.as_ref(),
+                    ));
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                )
+                .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+/// 在单仓串行写队列内显式将当前分支变基至 `onto_ref`（完整引用先验存在性并冻结目标提交 OID；
+/// 冲突时保留 Rebasing 现场、写后重扫快照并返回 `Err(AppErrorCode::RepoConflict)`，严禁将冲突报为成功）
+pub async fn rebase_branch(
+    handle: &RepoHandle,
+    request: RebaseBranchRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    validate_rebase_branch_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token =
+        capture_active_branch_session(handle, &request.repo_id, &operation_id, "变基分支")?;
+
+    let onto_ref = request.onto_ref;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(request.expected_state_version), None);
+    let op_id_for_post = operation_id;
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            cancel,
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git rebase cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
+                    return Err(AppError::repo_conflict(
+                        format!(
+                            "仓库当前处于 {:?} 状态（{} 个未解决冲突），请先完成或中止当前操作后再执行变基",
+                            probe.operation_kind, probe.conflict_count
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    ));
+                }
+                if probe.head_kind == HeadKind::Unborn || probe.head_oid.is_none() {
+                    return Err(AppError::invalid_input(
+                        "当前仓库处于未出生（Unborn）状态且尚无提交，无法执行变基操作",
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                if onto_ref.starts_with("refs/")
+                    && !exact_ref_exists(&runner, &ctx, &onto_ref, &extra_envs).await?
+                {
+                    return Err(AppError::invalid_input(format!(
+                        "变基目标引用 '{onto_ref}' 不存在"
+                    )));
+                }
+                let resolved_onto_oid =
+                    resolve_commit_oid_cancellable(&runner, &ctx, &onto_ref, &extra_envs)
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::invalid_input(format!(
+                                "变基目标引用 '{onto_ref}' 不存在或无法解析为有效提交"
+                            ))
+                        })?;
+
+                verify_write_context_identity_async(&ctx).await?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+
+                let args = [
+                    OsString::from("-c"),
+                    OsString::from("color.ui=false"),
+                    OsString::from("-c"),
+                    OsString::from("core.quotePath=false"),
+                    OsString::from("-c"),
+                    OsString::from("core.editor=true"),
+                    OsString::from("rebase"),
+                    OsString::from("--no-autostash"),
+                    OsString::from("--"),
+                    OsString::from(&resolved_onto_oid),
+                ];
+
+                let cmd = build_write_git_command_with_auth_and_envs(
+                    &runner,
+                    &ctx,
+                    &args,
+                    true,
+                    AuthMode::ForegroundInteractive,
+                    &extra_envs,
+                );
+                let output = runner
+                    .run_command(cmd, ctx.cancel.as_ref(), Some(COMMIT_GIT_TIMEOUT))
+                    .await?;
+                if output.cancelled {
+                    return Err(AppError::cancelled(
+                        Some(ctx.operation_id),
+                        "git rebase cancelled",
+                        None,
+                        None,
+                    ));
+                }
+                if !output.success {
+                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state)
+                        .await
+                        .ok();
+                    return Err(classify_branch_write_error(
+                        &output,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git rebase",
+                        post_probe.as_ref(),
+                    ));
+                }
+                Ok::<(), AppError>(())
+            },
+            move |(), snapshot, rescan_err| async move {
+                assemble_branch_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                )
+                .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
 }
 
 #[cfg(test)]
@@ -18319,15 +20859,33 @@ mod tests {
             .expect("branch.remote beats origin fallback"),
             "upstream"
         );
+        let dot_err = select_push_remote(&PushRemoteResolutionInputs {
+            branch_push_remote: None,
+            remote_push_default: None,
+            branch_remote: Some(".".to_string()),
+            configured_remotes: vec!["upstream".to_string(), "origin".to_string()],
+        })
+        .expect_err(
+            "dot branch.remote must be explicitly rejected rather than falling back to origin",
+        );
+        assert_eq!(dot_err.code, AppErrorCode::InvalidInput);
+        assert_eq!(
+            dot_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str),
+            Some("local_dot_push_remote")
+        );
         assert_eq!(
             select_push_remote(&PushRemoteResolutionInputs {
-                branch_push_remote: None,
+                branch_push_remote: Some("fork".to_string()),
                 remote_push_default: None,
                 branch_remote: Some(".".to_string()),
-                configured_remotes: vec!["upstream".to_string(), "origin".to_string()],
+                configured_remotes: vec!["origin".to_string(), "fork".to_string()],
             })
-            .expect("dot branch.remote falls back to origin"),
-            "origin"
+            .expect("explicit branch.pushRemote still overrides dot branch.remote"),
+            "fork"
         );
         assert_eq!(
             select_push_remote(&PushRemoteResolutionInputs {
@@ -18986,5 +21544,2655 @@ mod tests {
                 "misleading hook failure must emit Failed terminal frame, never Completed: {captured:?}"
             );
         });
+    }
+
+    // ========================================================================
+    // M1.1（11C.1）分支写操作内联单测：新建、重命名、删除、检出、合并、变基与安全护栏
+    // ========================================================================
+
+    /// 带 `GIT_OPTIONAL_LOCKS=0` 的隔离只读 Git 探针（绝不触发外部锁文件副作用）
+    fn git_readonly_probe_stdout(repo: &TempGitRepo, args: &[&str]) -> String {
+        let iso_home = repo._guard.path().join("readonly-home");
+        let iso_xdg = repo._guard.path().join("readonly-xdg");
+        let _ = fs::create_dir_all(&iso_home);
+        let _ = fs::create_dir_all(&iso_xdg);
+        let git_bin = repo.env_state.resolve_git_program(None);
+        let mut cmd = std::process::Command::new(git_bin);
+        platform::strip_inherited_git_env(&mut cmd);
+        cmd.current_dir(repo.path())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("HOME", &iso_home)
+            .env("USERPROFILE", &iso_home)
+            .env("XDG_CONFIG_HOME", &iso_xdg)
+            .env("GIT_CONFIG_GLOBAL", &repo.empty_gitconfig)
+            .env("GIT_CONFIG_SYSTEM", &repo.empty_gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args);
+        let out = cmd.output().expect("run isolated readonly git probe");
+        assert!(
+            out.status.success(),
+            "readonly git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// 带 `GIT_OPTIONAL_LOCKS=0` 的隔离只读 Git 探针（指定任意工作目录与隔离配置根）
+    fn git_readonly_probe_in_dir(
+        env_state: &EnvFixState,
+        config_root: &Path,
+        repo_dir: &Path,
+        args: &[&str],
+    ) -> String {
+        let iso_home = config_root.join("readonly-home");
+        let iso_xdg = config_root.join("readonly-xdg");
+        let _ = fs::create_dir_all(&iso_home);
+        let _ = fs::create_dir_all(&iso_xdg);
+        let empty_cfg = config_root.join("readonly-empty.gitconfig");
+        if !empty_cfg.exists() {
+            fs::write(&empty_cfg, b"").expect("write isolated readonly gitconfig");
+        }
+        let git_bin = env_state.resolve_git_program(None);
+        let mut cmd = std::process::Command::new(git_bin);
+        platform::strip_inherited_git_env(&mut cmd);
+        cmd.current_dir(repo_dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("HOME", &iso_home)
+            .env("USERPROFILE", &iso_home)
+            .env("XDG_CONFIG_HOME", &iso_xdg)
+            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
+            .env("GIT_CONFIG_SYSTEM", &empty_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args);
+        let out = cmd
+            .output()
+            .expect("run isolated readonly git probe in dir");
+        assert!(
+            out.status.success(),
+            "readonly git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
+            repo_dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-11c1-branch-crud", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-11c1-crud-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+
+            let c1_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.write_file("second.txt", b"second commit\n");
+            repo.git_ok(&["add", "second.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: second commit on main"]);
+            let c2_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open repo for 11C.1 branch CRUD test");
+
+            // 1. 基于默认 HEAD 建分支且不切走 HEAD（checkout_after_create = false）
+            let create_stay = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/alpha".to_string(),
+                    start_point: None,
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-create-stay".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_create without checkout must succeed");
+            assert_eq!(create_stay.operation_id, "op-11c1-create-stay");
+            assert_eq!(
+                create_stay.snapshot.state_version,
+                create_stay.refs.state_version
+            );
+            assert_eq!(create_stay.snapshot.head_kind, HeadKind::Normal);
+            assert_eq!(create_stay.snapshot.head_branch.as_deref(), Some("main"));
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/alpha"]).trim(),
+                c2_oid
+            );
+            assert!(create_stay
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/alpha" && b.target_oid == c2_oid));
+
+            // 2. 基于显式 start_point 建分支并立即检出（checkout_after_create = true）
+            let create_checkout = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/from-c1".to_string(),
+                    start_point: Some(c1_oid.clone()),
+                    checkout_after_create: true,
+                    operation_id: "op-11c1-create-co".to_string(),
+                    expected_state_version: create_stay.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_create with start_point and checkout must succeed");
+            assert_eq!(
+                create_checkout.snapshot.state_version,
+                create_checkout.refs.state_version
+            );
+            assert_eq!(create_checkout.snapshot.head_kind, HeadKind::Normal);
+            assert_eq!(
+                create_checkout.snapshot.head_branch.as_deref(),
+                Some("feat/from-c1")
+            );
+            assert_eq!(
+                create_checkout.snapshot.head_oid.as_deref(),
+                Some(c1_oid.as_str())
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["symbolic-ref", "HEAD"]).trim(),
+                "refs/heads/feat/from-c1"
+            );
+
+            // 3. 拒绝覆盖已有同名分支
+            let dup_err = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/alpha".to_string(),
+                    start_point: Some(c1_oid.clone()),
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-create-dup".to_string(),
+                    expected_state_version: create_checkout.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("overwriting existing branch must fail");
+            assert_eq!(dup_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/alpha"]).trim(),
+                c2_oid
+            );
+
+            // 4. 重命名非当前分支（-m）与当前 HEAD 分支，拒绝覆盖已有目标分支与缺失源分支
+            let ver_after_dup = handle.latest_snapshot().state_version;
+            let rename_other = branch_rename(
+                &handle,
+                BranchRenameRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    old_name: "feat/alpha".to_string(),
+                    new_name: "feat/beta".to_string(),
+                    operation_id: "op-11c1-rename-other".to_string(),
+                    expected_state_version: ver_after_dup,
+                },
+                None,
+            )
+            .await
+            .expect("rename non-HEAD branch must succeed");
+            assert_eq!(
+                rename_other.snapshot.state_version,
+                rename_other.refs.state_version
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/beta"]).trim(),
+                c2_oid
+            );
+            assert!(!rename_other
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/alpha"));
+
+            let rename_current = branch_rename(
+                &handle,
+                BranchRenameRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    old_name: "feat/from-c1".to_string(),
+                    new_name: "feat/current-renamed".to_string(),
+                    operation_id: "op-11c1-rename-current".to_string(),
+                    expected_state_version: rename_other.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("rename current HEAD branch must succeed");
+            assert_eq!(
+                rename_current.snapshot.head_branch.as_deref(),
+                Some("feat/current-renamed")
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["symbolic-ref", "HEAD"]).trim(),
+                "refs/heads/feat/current-renamed"
+            );
+
+            let rename_overwrite_err = branch_rename(
+                &handle,
+                BranchRenameRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    old_name: "feat/beta".to_string(),
+                    new_name: "main".to_string(),
+                    operation_id: "op-11c1-rename-overwrite".to_string(),
+                    expected_state_version: rename_current.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("rename onto existing branch must be rejected (never -M)");
+            assert_eq!(rename_overwrite_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/beta"]).trim(),
+                c2_oid
+            );
+
+            let rename_missing_err = branch_rename(
+                &handle,
+                BranchRenameRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    old_name: "feat/nonexistent".to_string(),
+                    new_name: "feat/gamma".to_string(),
+                    operation_id: "op-11c1-rename-missing".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("rename nonexistent branch must fail");
+            assert_eq!(rename_missing_err.code, AppErrorCode::InvalidInput);
+
+            // 5. 在当前分支新增未合并提交，切回 main 后测试：拒删当前 HEAD、-d 拒未合并、-D 强删、-d 删已合并
+            repo.write_file("unmerged_only.txt", b"unmerged work\n");
+            repo.git_ok(&["add", "unmerged_only.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: unmerged commit"]);
+            let snap_unmerged = handle.refresh_snapshot(None).await.expect("refresh");
+
+            let back_main = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-back-main".to_string(),
+                    expected_state_version: snap_unmerged.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout main must succeed");
+            assert_eq!(back_main.snapshot.head_branch.as_deref(), Some("main"));
+
+            // 无论 force=false 还是 force=true，均禁止删除当前 HEAD 分支
+            for (idx, force) in [false, true].into_iter().enumerate() {
+                let del_head_err = branch_delete(
+                    &handle,
+                    BranchDeleteRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "main".to_string(),
+                        force,
+                        expected_oid: None,
+                        operation_id: format!("op-11c1-del-head-{idx}"),
+                        expected_state_version: handle.latest_snapshot().state_version,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("deleting current HEAD branch must be rejected");
+                assert_eq!(del_head_err.code, AppErrorCode::InvalidInput);
+                assert_eq!(
+                    git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/main"]).trim(),
+                    c2_oid
+                );
+            }
+
+            // force=false（-d）拒绝删除未合并分支
+            let del_unmerged_err = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/current-renamed".to_string(),
+                    force: false,
+                    expected_oid: None,
+                    operation_id: "op-11c1-del-unmerged-d".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("branch_delete -d on unmerged branch must fail");
+            assert_eq!(del_unmerged_err.code, AppErrorCode::GitCliFailed);
+            assert_eq!(
+                handle.latest_snapshot().head_branch.as_deref(),
+                Some("main")
+            );
+
+            // force=true（-D）强删未合并分支成功
+            let del_forced = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/current-renamed".to_string(),
+                    force: true,
+                    expected_oid: None,
+                    operation_id: "op-11c1-del-unmerged-force".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_delete -D on unmerged branch must succeed");
+            assert_eq!(
+                del_forced.snapshot.state_version,
+                del_forced.refs.state_version
+            );
+            assert!(!del_forced
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/current-renamed"));
+
+            // force=false（-d）删除已合并分支 feat/beta 成功
+            let del_merged = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/beta".to_string(),
+                    force: false,
+                    expected_oid: None,
+                    operation_id: "op-11c1-del-merged".to_string(),
+                    expected_state_version: del_forced.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_delete -d on merged branch must succeed");
+            assert!(!del_merged
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/beta"));
+
+            // 6. Unborn 空仓不带 start_point 建分支必须返回 InvalidInput
+            let unborn = TempGitRepo::new("turret-11c1-unborn", false);
+            let (u_handle, u_snap) = manager
+                .open_repo_handle(unborn.path(), None)
+                .await
+                .expect("open unborn repo");
+            let unborn_err = branch_create(
+                &u_handle,
+                BranchCreateRequest {
+                    repo_id: u_handle.repo_id().to_string(),
+                    name: "feat/impossible".to_string(),
+                    start_point: None,
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-unborn-create".to_string(),
+                    expected_state_version: u_snap.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("branch_create at unborn HEAD must fail");
+            assert_eq!(unborn_err.code, AppErrorCode::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let remote = TempBareRemote::new("turret-11c1-checkout-bare");
+            let work = ExclusiveTempDir::new_or_panic("turret-11c1-checkout-work");
+            let local_dir = work.path().join("local");
+            let local_dir_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote.file_url(), &local_dir_arg],
+            );
+            for cfg in [
+                ["config", "--local", "user.name", "Turret Checkout Test"],
+                ["config", "--local", "user.email", "checkout@turret.local"],
+                ["config", "--local", "core.autocrlf", "false"],
+                ["config", "--local", "commit.gpgsign", "false"],
+                ["config", "--local", "tag.gpgsign", "false"],
+                ["config", "--local", "core.hooksPath", ".git/hooks"],
+            ] {
+                run_unit_isolated_git(&remote.env_state, work.path(), &local_dir, &cfg);
+            }
+
+            let origin_main_oid = git_readonly_probe_in_dir(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "refs/remotes/origin/main"],
+            )
+            .trim()
+            .to_string();
+
+            // 在本地创建带分歧文件的分支、轻量标签与附注标签
+            fs::write(local_dir.join("tracked.txt"), b"main base content\n")
+                .expect("write tracked.txt");
+            fs::write(local_dir.join("disjoint.txt"), b"disjoint base\n")
+                .expect("write disjoint.txt");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "tracked.txt", "disjoint.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: base on main"],
+            );
+            let main_oid = git_readonly_probe_in_dir(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "HEAD"],
+            )
+            .trim()
+            .to_string();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["tag", "v1.0-light", &main_oid],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["tag", "-a", "v1.0-annot", "-m", "release v1.0", &main_oid],
+            );
+
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "-b", "feat/topic"],
+            );
+            fs::write(local_dir.join("tracked.txt"), b"topic modified content\n")
+                .expect("write topic tracked.txt");
+            fs::write(local_dir.join("only_topic.txt"), b"topic tracked file\n")
+                .expect("write only_topic.txt");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "tracked.txt", "only_topic.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: topic commit"],
+            );
+            let topic_oid = git_readonly_probe_in_dir(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "HEAD"],
+            )
+            .trim()
+            .to_string();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "main"],
+            );
+
+            let manager = RepoManager::new_with_data_dir(
+                remote.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap0) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open checkout test repo");
+            assert_eq!(snap0.head_branch.as_deref(), Some("main"));
+
+            // 1. BrowseHistory 意图必须被严格拒绝且不改 HEAD
+            let browse_err = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/feat/topic".to_string(),
+                    intent: RefSelectionIntent::BrowseHistory,
+                    operation_id: "op-11c1-co-browse".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("BrowseHistory must be rejected by checkout_ref");
+            assert_eq!(browse_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                git_readonly_probe_in_dir(
+                    &remote.env_state,
+                    work.path(),
+                    &local_dir,
+                    &["symbolic-ref", "HEAD"],
+                )
+                .trim(),
+                "refs/heads/main"
+            );
+
+            // 2. 检出本地分支（完整 refs/heads/... 必须附着分支而非 Detached）
+            let co_local = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/feat/topic".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-local".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout local branch via full ref must succeed");
+            assert_eq!(co_local.snapshot.state_version, co_local.refs.state_version);
+            assert_eq!(co_local.snapshot.head_kind, HeadKind::Normal);
+            assert_eq!(co_local.snapshot.head_branch.as_deref(), Some("feat/topic"));
+            assert_eq!(
+                co_local.snapshot.head_oid.as_deref(),
+                Some(topic_oid.as_str())
+            );
+
+            // 3. 检出远端分支（Detached HEAD 指向 origin/main）
+            let co_remote = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/remotes/origin/main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-remote".to_string(),
+                    expected_state_version: co_local.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout remote branch must detach at remote commit");
+            assert_eq!(co_remote.snapshot.head_kind, HeadKind::Detached);
+            assert_eq!(co_remote.snapshot.head_branch, None);
+            assert_eq!(
+                co_remote.snapshot.head_oid.as_deref(),
+                Some(origin_main_oid.as_str())
+            );
+
+            // 4. 检出附注标签与轻量标签（自动剥离至提交对象，Detached HEAD）
+            let co_annot_tag = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/tags/v1.0-annot".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-annot-tag".to_string(),
+                    expected_state_version: co_remote.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout annotated tag must peel and detach at commit");
+            assert_eq!(co_annot_tag.snapshot.head_kind, HeadKind::Detached);
+            assert_eq!(
+                co_annot_tag.snapshot.head_oid.as_deref(),
+                Some(main_oid.as_str())
+            );
+
+            let co_light_tag = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "v1.0-light".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-light-tag".to_string(),
+                    expected_state_version: co_annot_tag.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout lightweight tag must detach at commit");
+            assert_eq!(co_light_tag.snapshot.head_kind, HeadKind::Detached);
+            assert_eq!(
+                co_light_tag.snapshot.head_oid.as_deref(),
+                Some(main_oid.as_str())
+            );
+
+            // 5. 检出提交 OID（Detached HEAD）
+            let co_commit = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: topic_oid.clone(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-oid".to_string(),
+                    expected_state_version: co_light_tag.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout commit OID must detach at target commit");
+            assert_eq!(co_commit.snapshot.head_kind, HeadKind::Detached);
+            assert_eq!(
+                co_commit.snapshot.head_oid.as_deref(),
+                Some(topic_oid.as_str())
+            );
+
+            // 6. 切回 main（短名检出附着本地分支），然后测试脏工作区：不冲突文件可安全携带，会覆盖文件拒绝且原改动完整保留
+            let co_main = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-main-short".to_string(),
+                    expected_state_version: co_commit.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout local branch by short name must attach HEAD");
+            assert_eq!(co_main.snapshot.head_kind, HeadKind::Normal);
+            assert_eq!(co_main.snapshot.head_branch.as_deref(), Some("main"));
+
+            // 6a. 不冲突的脏改动可安全携带到 feat/topic
+            let carried_bytes = b"unsaved disjoint edit carried across checkout\n";
+            fs::write(local_dir.join("disjoint.txt"), carried_bytes)
+                .expect("write disjoint dirty edit");
+            let snap_disjoint = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh disjoint dirty");
+            let co_carried = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/feat/topic".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-carry".to_string(),
+                    expected_state_version: snap_disjoint.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("disjoint dirty worktree edit must be carried safely");
+            assert_eq!(
+                co_carried.snapshot.head_branch.as_deref(),
+                Some("feat/topic")
+            );
+            assert_eq!(
+                fs::read(local_dir.join("disjoint.txt")).expect("read disjoint.txt"),
+                carried_bytes
+            );
+
+            // 6b. 会被覆盖的已跟踪脏改动必须失败（RepoConflict）且原字节与原 HEAD 零损伤
+            let precious_dirty = b"PRECIOUS UNCOMMITTED EDIT DO NOT OVERWRITE\n";
+            fs::write(local_dir.join("tracked.txt"), precious_dirty)
+                .expect("write conflicting dirty edit");
+            let snap_dirty_conflict = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh dirty conflict");
+            let dirty_err = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-dirty-block".to_string(),
+                    expected_state_version: snap_dirty_conflict.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("checkout that would overwrite dirty tracked file must fail");
+            assert_eq!(dirty_err.code, AppErrorCode::RepoConflict);
+            assert_eq!(
+                fs::read(local_dir.join("tracked.txt")).expect("read preserved tracked.txt"),
+                precious_dirty
+            );
+            assert_eq!(
+                handle.latest_snapshot().head_branch.as_deref(),
+                Some("feat/topic")
+            );
+
+            // 6c. 会被覆盖的未跟踪文件同样必须失败（RepoConflict）且原字节保留
+            fs::write(local_dir.join("tracked.txt"), b"topic modified content\n")
+                .expect("restore tracked.txt");
+            let snap_restored = handle.refresh_snapshot(None).await.expect("refresh");
+            let back_main_2 = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-back-main-2".to_string(),
+                    expected_state_version: snap_restored.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout back to main");
+
+            let untracked_sentinel = b"UNTRACKED SENTINEL DO NOT CLOBBER\n";
+            fs::write(local_dir.join("only_topic.txt"), untracked_sentinel)
+                .expect("write untracked colliding file");
+            let snap_untracked = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh untracked");
+            assert!(snap_untracked.state_version >= back_main_2.snapshot.state_version);
+            let untracked_err = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "feat/topic".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-untracked-block".to_string(),
+                    expected_state_version: snap_untracked.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("checkout that would overwrite untracked file must fail");
+            assert_eq!(untracked_err.code, AppErrorCode::RepoConflict);
+            assert_eq!(
+                fs::read(local_dir.join("only_topic.txt")).expect("read preserved untracked file"),
+                untracked_sentinel
+            );
+            assert_eq!(
+                handle.latest_snapshot().head_branch.as_deref(),
+                Some("main")
+            );
+        });
+    }
+
+    #[test]
+    fn wave_11c1_merge_handles_ff_no_ff_conflict_rescan_and_abort_recovery() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-11c1-merge", true);
+            repo.git_ok(&["config", "--local", "rerere.enabled", "false"]);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-11c1-merge-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+
+            // 准备快进分支 feat/ff
+            repo.git_ok(&["checkout", "-b", "feat/ff"]);
+            repo.write_file("ff.txt", b"fast-forward commit\n");
+            repo.git_ok(&["add", "ff.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: ff commit"]);
+            let ff_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&["checkout", "main"]);
+
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open merge test repo");
+
+            // 1. 快进合并（no_fast_forward = false）
+            let ff_res = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/heads/feat/ff".to_string(),
+                    no_fast_forward: false,
+                    operation_id: "op-11c1-merge-ff".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("fast-forward merge must succeed");
+            assert_eq!(ff_res.snapshot.state_version, ff_res.refs.state_version);
+            assert_eq!(ff_res.snapshot.head_oid.as_deref(), Some(ff_oid.as_str()));
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"]).trim(),
+                ff_oid
+            );
+
+            // 2. 显式 --no-ff 合并（可快进但强制生成双父提交）
+            repo.git_ok(&["checkout", "-b", "feat/noff"]);
+            repo.write_file("noff.txt", b"no-ff commit\n");
+            repo.git_ok(&["add", "noff.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: no-ff commit"]);
+            let noff_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&["checkout", "main"]);
+            let snap_before_noff = handle.refresh_snapshot(None).await.expect("refresh");
+
+            let noff_res = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/heads/feat/noff".to_string(),
+                    no_fast_forward: true,
+                    operation_id: "op-11c1-merge-noff".to_string(),
+                    expected_state_version: snap_before_noff.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("--no-ff merge must succeed");
+            assert_ne!(
+                noff_res.snapshot.head_oid.as_deref(),
+                Some(noff_oid.as_str())
+            );
+            let parents_line =
+                git_readonly_probe_stdout(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+            let parent_tokens: Vec<&str> = parents_line.split_whitespace().collect();
+            assert_eq!(parent_tokens.len(), 3, "expected merge commit + 2 parents");
+            assert_eq!(parent_tokens[1], ff_oid);
+            assert_eq!(parent_tokens[2], noff_oid);
+
+            // 3. 冲突合并：严禁报为成功，返回 RepoConflict、写后重扫进入 Merging 状态，Abort 后引用与工作区恢复
+            repo.git_ok(&["checkout", "-b", "feat/conflict"]);
+            repo.write_file("tracked.txt", b"from conflict branch\n");
+            repo.git_ok(&["add", "tracked.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: conflict branch edit"]);
+            repo.git_ok(&["checkout", "main"]);
+            let pre_merge_bytes = b"from main branch before conflict\n";
+            repo.write_file("tracked.txt", pre_merge_bytes);
+            repo.git_ok(&["add", "tracked.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: main branch edit"]);
+            let pre_merge_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            let snap_before_conflict = handle.refresh_snapshot(None).await.expect("refresh");
+
+            let conflict_err = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/heads/feat/conflict".to_string(),
+                    no_fast_forward: false,
+                    operation_id: "op-11c1-merge-conflict".to_string(),
+                    expected_state_version: snap_before_conflict.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("conflicting merge must return RepoConflict, never Ok");
+            assert_eq!(conflict_err.code, AppErrorCode::RepoConflict);
+            assert!(
+                conflict_err.latest_state_version.unwrap_or(0) > snap_before_conflict.state_version
+            );
+            assert_eq!(
+                conflict_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("merge_conflict")
+            );
+
+            // 写后重扫快照必须已进入 Merging 且暴露冲突路径与 Abort 能力
+            let conflict_snap = handle.latest_snapshot();
+            assert_eq!(conflict_snap.operation_kind, RepoOperationKind::Merging);
+            assert_eq!(conflict_snap.conflict_count, 1);
+            assert_eq!(
+                conflict_snap.conflicted_paths,
+                vec!["tracked.txt".to_string()]
+            );
+            assert!(conflict_snap.allowed_actions.can_abort_operation);
+            assert!(!conflict_snap.allowed_actions.can_skip_operation);
+
+            // 调用既有 execute_operation_exit(Abort) 恢复至合并前引用与工作区字节
+            let aborted_snap = execute_operation_exit(
+                &handle,
+                OperationExitRequest::new(OperationExitAction::Abort, "op-11c1-merge-abort"),
+                None,
+            )
+            .await
+            .expect("merge abort recovery must succeed");
+            assert_eq!(aborted_snap.operation_kind, RepoOperationKind::None);
+            assert_eq!(aborted_snap.conflict_count, 0);
+            assert_eq!(
+                aborted_snap.head_oid.as_deref(),
+                Some(pre_merge_oid.as_str())
+            );
+            assert_eq!(repo.read_file("tracked.txt"), pre_merge_bytes);
+        });
+    }
+
+    #[test]
+    fn wave_11c1_rebase_handles_normal_conflict_rescan_and_abort_recovery() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-11c1-rebase", true);
+            repo.git_ok(&["config", "--local", "rerere.enabled", "false"]);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-11c1-rebase-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+
+            // 准备无冲突线性变基分支 feat/linear 与冲突变基分支 feat/conflict-rb
+            repo.git_ok(&["checkout", "-b", "feat/linear"]);
+            repo.write_file("linear.txt", b"linear feature\n");
+            repo.git_ok(&["add", "linear.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: linear change"]);
+
+            repo.git_ok(&["checkout", "main"]);
+            repo.git_ok(&["checkout", "-b", "feat/conflict-rb"]);
+            let pre_conflict_rb_bytes = b"conflict branch tracked content\n";
+            repo.write_file("tracked.txt", pre_conflict_rb_bytes);
+            repo.git_ok(&["add", "tracked.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: conflict rebase branch"]);
+            let pre_conflict_rb_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+
+            repo.git_ok(&["checkout", "main"]);
+            repo.write_file("main_only.txt", b"main advance\n");
+            repo.write_file("tracked.txt", b"main tracked updated\n");
+            repo.git_ok(&["add", "main_only.txt", "tracked.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: advance main"]);
+            let main_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+
+            repo.git_ok(&["checkout", "feat/linear"]);
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open rebase test repo");
+
+            // 1. 正常变基：feat/linear 重放至 refs/heads/main 之上形成线性历史
+            let rb_ok = rebase_branch(
+                &handle,
+                RebaseBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    onto_ref: "refs/heads/main".to_string(),
+                    operation_id: "op-11c1-rebase-ok".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("normal rebase must succeed");
+            assert_eq!(rb_ok.snapshot.state_version, rb_ok.refs.state_version);
+            assert_eq!(rb_ok.snapshot.operation_kind, RepoOperationKind::None);
+            assert_eq!(rb_ok.snapshot.head_branch.as_deref(), Some("feat/linear"));
+            let linear_parents =
+                git_readonly_probe_stdout(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+            let linear_tokens: Vec<&str> = linear_parents.split_whitespace().collect();
+            assert_eq!(linear_tokens.len(), 2, "rebased commit must have 1 parent");
+            assert_eq!(linear_tokens[1], main_oid);
+            assert_eq!(repo.read_file("linear.txt"), b"linear feature\n");
+            assert_eq!(repo.read_file("main_only.txt"), b"main advance\n");
+
+            // 2. 冲突变基：切至 feat/conflict-rb 变基到 main，必须返回 RepoConflict、重扫为 Rebasing 并可 Abort 恢复
+            let co_conflict = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/feat/conflict-rb".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-11c1-co-conflict-rb".to_string(),
+                    expected_state_version: rb_ok.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout feat/conflict-rb");
+
+            let rb_err = rebase_branch(
+                &handle,
+                RebaseBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    onto_ref: "refs/heads/main".to_string(),
+                    operation_id: "op-11c1-rebase-conflict".to_string(),
+                    expected_state_version: co_conflict.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("conflicting rebase must return RepoConflict, never Ok");
+            assert_eq!(rb_err.code, AppErrorCode::RepoConflict);
+            assert!(rb_err.latest_state_version.unwrap_or(0) > co_conflict.snapshot.state_version);
+            assert_eq!(
+                rb_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("rebase_conflict")
+            );
+
+            let rb_conflict_snap = handle.latest_snapshot();
+            assert_eq!(rb_conflict_snap.operation_kind, RepoOperationKind::Rebasing);
+            assert_eq!(rb_conflict_snap.conflict_count, 1);
+            assert_eq!(
+                rb_conflict_snap.conflicted_paths,
+                vec!["tracked.txt".to_string()]
+            );
+            assert!(rb_conflict_snap.allowed_actions.can_abort_operation);
+            assert!(rb_conflict_snap.allowed_actions.can_skip_operation);
+
+            // Abort 后引用与工作区均回到变基前状态
+            let aborted_rb = execute_operation_exit(
+                &handle,
+                OperationExitRequest::new(OperationExitAction::Abort, "op-11c1-rebase-abort"),
+                None,
+            )
+            .await
+            .expect("rebase abort recovery must succeed");
+            assert_eq!(aborted_rb.operation_kind, RepoOperationKind::None);
+            assert_eq!(aborted_rb.conflict_count, 0);
+            assert_eq!(aborted_rb.head_branch.as_deref(), Some("feat/conflict-rb"));
+            assert_eq!(
+                aborted_rb.head_oid.as_deref(),
+                Some(pre_conflict_rb_oid.as_str())
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/conflict-rb"])
+                    .trim(),
+                pre_conflict_rb_oid
+            );
+            assert_eq!(repo.read_file("tracked.txt"), pre_conflict_rb_bytes);
+        });
+    }
+
+    #[test]
+    fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-11c1-guards", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-11c1-guards-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open guards test repo");
+
+            // 创建辅助分支以便推进 state_version 并测试过期版本
+            let created = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/helper".to_string(),
+                    start_point: None,
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-guard-seed".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("seed helper branch");
+            let stale_ver = snap0.state_version;
+            let live_ver = created.snapshot.state_version;
+            assert!(live_ver > stale_ver);
+
+            // 1. 过期 expected_state_version 全部 6 项操作一律返回 StaleState
+            assert_eq!(
+                branch_create(
+                    &handle,
+                    BranchCreateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "feat/stale".to_string(),
+                        start_point: None,
+                        checkout_after_create: false,
+                        operation_id: "op-11c1-stale-create".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale branch_create must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+            assert_eq!(
+                branch_rename(
+                    &handle,
+                    BranchRenameRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        old_name: "feat/helper".to_string(),
+                        new_name: "feat/helper-v2".to_string(),
+                        operation_id: "op-11c1-stale-rename".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale branch_rename must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+            assert_eq!(
+                branch_delete(
+                    &handle,
+                    BranchDeleteRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "feat/helper".to_string(),
+                        force: false,
+                        expected_oid: None,
+                        operation_id: "op-11c1-stale-delete".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale branch_delete must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+            assert_eq!(
+                checkout_ref(
+                    &handle,
+                    CheckoutRefRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        target_ref: "refs/heads/feat/helper".to_string(),
+                        intent: RefSelectionIntent::Checkout,
+                        operation_id: "op-11c1-stale-checkout".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale checkout_ref must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+            assert_eq!(
+                merge_branch(
+                    &handle,
+                    MergeBranchRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        source_ref: "refs/heads/feat/helper".to_string(),
+                        no_fast_forward: false,
+                        operation_id: "op-11c1-stale-merge".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale merge_branch must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+            assert_eq!(
+                rebase_branch(
+                    &handle,
+                    RebaseBranchRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        onto_ref: "refs/heads/feat/helper".to_string(),
+                        operation_id: "op-11c1-stale-rebase".to_string(),
+                        expected_state_version: stale_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("stale rebase_branch must fail")
+                .code,
+                AppErrorCode::StaleState
+            );
+
+            // 2. '-' 前缀参数注入在全部 6 项操作中一律拒绝并返回 InvalidInput
+            assert_eq!(
+                branch_create(
+                    &handle,
+                    BranchCreateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "--force".to_string(),
+                        start_point: None,
+                        checkout_after_create: false,
+                        operation_id: "op-11c1-dash-create-name".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash branch name must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                branch_create(
+                    &handle,
+                    BranchCreateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "feat/ok-name".to_string(),
+                        start_point: Some("--track=direct".to_string()),
+                        checkout_after_create: true,
+                        operation_id: "op-11c1-dash-create-sp".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash start_point must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                branch_rename(
+                    &handle,
+                    BranchRenameRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        old_name: "-M".to_string(),
+                        new_name: "feat/other".to_string(),
+                        operation_id: "op-11c1-dash-rename-old".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash old_name must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                branch_rename(
+                    &handle,
+                    BranchRenameRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        old_name: "feat/helper".to_string(),
+                        new_name: "--force".to_string(),
+                        operation_id: "op-11c1-dash-rename-new".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash new_name must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                branch_delete(
+                    &handle,
+                    BranchDeleteRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "-D".to_string(),
+                        force: false,
+                        expected_oid: None,
+                        operation_id: "op-11c1-dash-delete".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash delete name must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                checkout_ref(
+                    &handle,
+                    CheckoutRefRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        target_ref: "--force".to_string(),
+                        intent: RefSelectionIntent::Checkout,
+                        operation_id: "op-11c1-dash-checkout".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash checkout target_ref must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                merge_branch(
+                    &handle,
+                    MergeBranchRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        source_ref: "--allow-unrelated-histories".to_string(),
+                        no_fast_forward: false,
+                        operation_id: "op-11c1-dash-merge".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash merge source_ref must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                rebase_branch(
+                    &handle,
+                    RebaseBranchRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        onto_ref: "--exec=false".to_string(),
+                        operation_id: "op-11c1-dash-rebase".to_string(),
+                        expected_state_version: live_ver,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("leading dash rebase onto_ref must fail")
+                .code,
+                AppErrorCode::InvalidInput
+            );
+
+            // 3. 外部 index.lock 存在时返回 ExternalLock 且绝不删除锁文件
+            let lock_path = handle.git_dir().join("index.lock");
+            fs::write(&lock_path, b"branch-lock-sentinel").expect("write external index.lock");
+            let lock_err = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/locked".to_string(),
+                    start_point: None,
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-ext-lock".to_string(),
+                    expected_state_version: live_ver,
+                },
+                None,
+            )
+            .await
+            .expect_err("external index.lock must block branch_create");
+            assert_eq!(lock_err.code, AppErrorCode::ExternalLock);
+            assert_eq!(
+                fs::read(&lock_path).expect("external index.lock must remain intact"),
+                b"branch-lock-sentinel"
+            );
+            fs::remove_file(&lock_path).expect("cleanup test index.lock");
+
+            // 4. 提前触发取消令牌时返回 Cancelled 且不创建目标分支
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let cancel_err = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/cancelled".to_string(),
+                    start_point: None,
+                    checkout_after_create: false,
+                    operation_id: "op-11c1-pre-cancel".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                Some(&cancelled),
+            )
+            .await
+            .expect_err("pre-cancelled branch_create must return Cancelled");
+            assert_eq!(cancel_err.code, AppErrorCode::Cancelled);
+        });
+    }
+
+    #[test]
+    fn c_r1_p0_01_checkout_create_and_merge_protect_ignored_files_with_no_overwrite_ignore() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-cr1-p001-ignore", true);
+            repo.write_file(".gitignore", b".env\nignored_dir/\n");
+            repo.git_ok(&["add", ".gitignore"]);
+            repo.git_ok(&["commit", "-m", "chore: add gitignore"]);
+            let main_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+
+            // 创建分支 feat/adds-ignored，其中把原本在 main 被忽略的 `.env` 与 `ignored_dir/local.cfg` 强制跟踪提交
+            repo.git_ok(&["checkout", "-b", "feat/adds-ignored"]);
+            repo.write_file(".env", b"REMOTE_TEMPLATE_ENV=1\n");
+            repo.write_file("ignored_dir/local.cfg", b"REMOTE_CFG=1\n");
+            repo.git_ok(&["add", "-f", ".env", "ignored_dir/local.cfg"]);
+            repo.git_ok(&["commit", "-m", "feat: track .env and ignored_dir/local.cfg"]);
+            repo.git_ok(&["checkout", "main"]);
+
+            // 在 main 工作区放置用户本地被忽略的敏感配置文件
+            let secret_env = b"LOCAL_SECRET_TOKEN=keep_me_intact\n";
+            let secret_cfg = b"LOCAL_NESTED_SECRET=do_not_clobber\n";
+            repo.write_file(".env", secret_env);
+            repo.write_file("ignored_dir/local.cfg", secret_cfg);
+
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p001-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open ignore test repo");
+            let pre_index_fp = reader::compute_index_fingerprint(handle.git_dir())
+                .expect("index fingerprint before");
+
+            // 1. checkout_ref 切换到包含 .env 的分支必须被 --no-overwrite-ignore 拒绝
+            let co_err = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/feat/adds-ignored".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-cr1-p001-co".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("checkout_ref must refuse to overwrite ignored files");
+            assert_eq!(co_err.code, AppErrorCode::RepoConflict);
+            assert_eq!(repo.read_file(".env"), secret_env);
+            assert_eq!(repo.read_file("ignored_dir/local.cfg"), secret_cfg);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"]).trim(),
+                main_oid
+            );
+            assert!(reader::compute_index_fingerprint(handle.git_dir())
+                .expect("index fingerprint after checkout")
+                .content_equals(&pre_index_fp));
+
+            // 2. branch_create(checkout_after_create=true) 以 feat/adds-ignored 为起点同样必须拒绝覆盖忽略文件
+            let cur_ver = handle.latest_snapshot().state_version;
+            let create_err = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/from-ignored-branch".to_string(),
+                    start_point: Some("refs/heads/feat/adds-ignored".to_string()),
+                    checkout_after_create: true,
+                    operation_id: "op-cr1-p001-create-co".to_string(),
+                    expected_state_version: cur_ver,
+                },
+                None,
+            )
+            .await
+            .expect_err("branch_create(checkout=true) must refuse to overwrite ignored files");
+            assert_eq!(create_err.code, AppErrorCode::RepoConflict);
+            assert_eq!(repo.read_file(".env"), secret_env);
+            assert_eq!(repo.read_file("ignored_dir/local.cfg"), secret_cfg);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"]).trim(),
+                main_oid
+            );
+            assert!(!repo
+                .git_stdout(&["show-ref", "--heads"])
+                .contains("refs/heads/feat/from-ignored-branch"));
+
+            // 3. merge_branch 合入 feat/adds-ignored 同样必须拒绝覆盖忽略文件
+            let cur_ver2 = handle.latest_snapshot().state_version;
+            let merge_err = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/heads/feat/adds-ignored".to_string(),
+                    no_fast_forward: false,
+                    operation_id: "op-cr1-p001-merge".to_string(),
+                    expected_state_version: cur_ver2,
+                },
+                None,
+            )
+            .await
+            .expect_err("merge_branch must refuse to overwrite ignored files");
+            assert_eq!(merge_err.code, AppErrorCode::RepoConflict);
+            assert_eq!(repo.read_file(".env"), secret_env);
+            assert_eq!(repo.read_file("ignored_dir/local.cfg"), secret_cfg);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"]).trim(),
+                main_oid
+            );
+            assert!(reader::compute_index_fingerprint(handle.git_dir())
+                .expect("index fingerprint after merge")
+                .content_equals(&pre_index_fp));
+        });
+    }
+
+    #[test]
+    fn c_r1_p0_02_branch_delete_atomic_expected_oid_worktree_guard_and_full_ref_validation() {
+        // 1. 纯解析器验证 porcelain worktree 分支占用检测
+        let porcelain = "\
+worktree /tmp/main-wt\n\
+HEAD 1111111111111111111111111111111111111111\n\
+branch refs/heads/main\n\
+\n\
+worktree /tmp/linked-wt\n\
+HEAD 2222222222222222222222222222222222222222\n\
+branch refs/heads/feat/in-use\n";
+        assert_eq!(
+            parse_worktree_porcelain_branch_owner(porcelain, "refs/heads/feat/in-use").as_deref(),
+            Some("/tmp/linked-wt")
+        );
+        assert_eq!(
+            parse_worktree_porcelain_branch_owner(porcelain, "refs/heads/feat/free"),
+            None
+        );
+
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-cr1-p002-del", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p002-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, _) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open delete test repo");
+
+            // 拒绝 refs/tags/ 与 refs/remotes/ 及非法 expected_oid
+            for bad_name in ["refs/tags/v1.0", "refs/remotes/origin/main", "refs/stash"] {
+                let err = branch_delete(
+                    &handle,
+                    BranchDeleteRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: bad_name.to_string(),
+                        force: true,
+                        expected_oid: None,
+                        operation_id: "op-cr1-p002-bad-ns".to_string(),
+                        expected_state_version: handle.latest_snapshot().state_version,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("non-local ref namespace must be rejected");
+                assert_eq!(err.code, AppErrorCode::InvalidInput);
+            }
+            let bad_oid_err = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/main".to_string(),
+                    force: true,
+                    expected_oid: Some("not-a-valid-oid".to_string()),
+                    operation_id: "op-cr1-p002-bad-oid".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("invalid expectedOid must fail validation");
+            assert_eq!(bad_oid_err.code, AppErrorCode::InvalidInput);
+
+            // 创建未合并分支 feat/drift 并附加本地配置段，模拟确认时的 OID X 与推进后的 OID Y
+            repo.git_ok(&["checkout", "-b", "feat/drift"]);
+            repo.write_file("drift.txt", b"commit X\n");
+            repo.git_ok(&["add", "drift.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: commit X"]);
+            let oid_x = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&[
+                "config",
+                "--local",
+                "branch.feat/drift.description",
+                "temp-note",
+            ]);
+            repo.write_file("drift.txt", b"commit Y\n");
+            repo.git_ok(&["add", "drift.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: commit Y"]);
+            let oid_y = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            assert_ne!(oid_x, oid_y);
+            repo.git_ok(&["checkout", "main"]);
+
+            // 1. 携带旧 OID X 发起强删必须返回 StaleState + branch_target_oid_changed + requiresReconfirmation=true，分支保留
+            let snap_drift = handle.refresh_snapshot(None).await.expect("refresh drift");
+            let stale_oid_err = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/feat/drift".to_string(),
+                    force: true,
+                    expected_oid: Some(oid_x.clone()),
+                    operation_id: "op-cr1-p002-stale-oid".to_string(),
+                    expected_state_version: snap_drift.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("mismatched expectedOid must return StaleState");
+            assert_eq!(stale_oid_err.code, AppErrorCode::StaleState);
+            let details = stale_oid_err.details.as_ref().expect("stale details");
+            assert_eq!(
+                details.get("reason").and_then(serde_json::Value::as_str),
+                Some("branch_target_oid_changed")
+            );
+            assert_eq!(
+                details
+                    .get("expectedOid")
+                    .and_then(serde_json::Value::as_str),
+                Some(oid_x.as_str())
+            );
+            assert_eq!(
+                details.get("actualOid").and_then(serde_json::Value::as_str),
+                Some(oid_y.as_str())
+            );
+            assert_eq!(
+                details
+                    .get("requiresReconfirmation")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/drift"]).trim(),
+                oid_y
+            );
+
+            // 2. 携带当前 OID Y 但 force=false 删除未合并分支必须被拒绝且保留分支
+            let unmerged_err = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/feat/drift".to_string(),
+                    force: false,
+                    expected_oid: Some(oid_y.clone()),
+                    operation_id: "op-cr1-p002-unmerged".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("non-force expectedOid delete on unmerged branch must fail");
+            assert_eq!(unmerged_err.code, AppErrorCode::GitCliFailed);
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/drift"]).trim(),
+                oid_y
+            );
+
+            // 3. 携带最新 OID Y 与 force=true 通过原子 update-ref -d 删除成功，并清理 branch.<short> 配置段
+            let deleted = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/feat/drift".to_string(),
+                    force: true,
+                    expected_oid: Some(oid_y.to_ascii_uppercase()),
+                    operation_id: "op-cr1-p002-force-ok".to_string(),
+                    expected_state_version: handle.latest_snapshot().state_version,
+                },
+                None,
+            )
+            .await
+            .expect("matching expectedOid atomic force delete must succeed");
+            assert!(!deleted
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/drift"));
+            let cfg_out = repo.git_raw(&[
+                "config",
+                "--local",
+                "--get",
+                "branch.feat/drift.description",
+            ]);
+            assert!(
+                !cfg_out.status.success(),
+                "branch.<short> config section must be cleaned after atomic delete"
+            );
+
+            // 4. 已合并分支携带 expected_oid 且 force=false 必须删除成功
+            let main_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&["branch", "feat/merged-ok", &main_oid]);
+            let snap_m = handle.refresh_snapshot(None).await.expect("refresh merged");
+            let del_m = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/feat/merged-ok".to_string(),
+                    force: false,
+                    expected_oid: Some(main_oid.clone()),
+                    operation_id: "op-cr1-p002-merged-ok".to_string(),
+                    expected_state_version: snap_m.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("merged branch with matching expectedOid and force=false must delete");
+            assert!(!del_m
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/merged-ok"));
+
+            // 5. 被 linked worktree 占用的分支即使提供匹配 expected_oid + force=true 也必须被拒绝删除
+            let wt_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p002-linked-wt");
+            let wt_path = wt_dir.path().join("wt-busy");
+            let wt_path_arg = path_for_git_env(&wt_path).to_string_lossy().into_owned();
+            repo.git_ok(&["worktree", "add", "-b", "feat/wt-occupied", &wt_path_arg]);
+            let wt_oid =
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/wt-occupied"])
+                    .trim()
+                    .to_string();
+            let snap_wt = handle.refresh_snapshot(None).await.expect("refresh wt");
+            let wt_err = branch_delete(
+                &handle,
+                BranchDeleteRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "refs/heads/feat/wt-occupied".to_string(),
+                    force: true,
+                    expected_oid: Some(wt_oid.clone()),
+                    operation_id: "op-cr1-p002-wt-block".to_string(),
+                    expected_state_version: snap_wt.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("deleting branch checked out in linked worktree must be rejected");
+            assert_eq!(wt_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                wt_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("branch_checked_out_in_worktree")
+            );
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/wt-occupied"])
+                    .trim(),
+                wt_oid
+            );
+            let _ = repo.git_raw(&["worktree", "remove", "--force", &wt_path_arg]);
+        });
+    }
+
+    #[test]
+    fn c_r1_p0_03_push_remote_resolution_dual_bare_remotes_dot_rejection_and_config_error() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let upstream = TempBareRemote::new("turret-cr1-p003-upstream");
+            let fork = TempBareRemote::new("turret-cr1-p003-fork");
+            let work = ExclusiveTempDir::new_or_panic("turret-cr1-p003-work");
+            let local_dir = work.path().join("local");
+            let local_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                work.path(),
+                &[
+                    "clone",
+                    "--origin",
+                    "upstream",
+                    &upstream.file_url(),
+                    &local_arg,
+                ],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["remote", "add", "fork", &fork.file_url()],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "branch.main.remote", "upstream"],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "branch.main.pushRemote", "fork"],
+            );
+
+            let upstream_before = git_readonly_probe_in_dir(
+                &upstream.env_state,
+                work.path(),
+                &upstream.bare_dir,
+                &["rev-parse", "refs/heads/main"],
+            )
+            .trim()
+            .to_string();
+
+            fs::write(local_dir.join("push_fork.txt"), b"pushed to fork only\n")
+                .expect("write push_fork.txt");
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "push_fork.txt"],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: commit for fork pushRemote"],
+            );
+            let local_main_oid = git_readonly_probe_in_dir(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "HEAD"],
+            )
+            .trim()
+            .to_string();
+            assert_ne!(local_main_oid, upstream_before);
+
+            let empty_cfg = work.path().join("empty.gitconfig");
+            fs::write(&empty_cfg, b"").expect("write empty gitconfig");
+            let envs = vec![
+                (OsString::from("HOME"), path_for_git_env(work.path())),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    path_for_git_env(&empty_cfg),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    path_for_git_env(&empty_cfg),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            ];
+
+            let manager = RepoManager::new_with_data_dir(
+                upstream.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap0) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open dual bare repo");
+
+            // 1. 普通 Push（remote_name: None）必须按 branch.main.pushRemote=fork 推送到 fork，且 upstream 原 OID 零变动
+            let push_resp = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-cr1-p003-push-fork".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect("normal push with branch.main.pushRemote=fork must succeed");
+            assert!(!push_resp.rejected_non_fast_forward);
+            assert_eq!(
+                git_readonly_probe_in_dir(
+                    &fork.env_state,
+                    work.path(),
+                    &fork.bare_dir,
+                    &["rev-parse", "refs/heads/main"],
+                )
+                .trim(),
+                local_main_oid
+            );
+            assert_eq!(
+                git_readonly_probe_in_dir(
+                    &upstream.env_state,
+                    work.path(),
+                    &upstream.bare_dir,
+                    &["rev-parse", "refs/heads/main"],
+                )
+                .trim(),
+                upstream_before,
+                "upstream bare remote MUST remain untouched when branch.main.pushRemote=fork"
+            );
+
+            // 2. 配置 branch.main.remote = "." 且清除 pushRemote 时，即使存在 origin 远端也必须显式拒绝而非误推 origin
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "--unset", "branch.main.pushRemote"],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["remote", "add", "origin", &upstream.file_url()],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "branch.main.remote", "."],
+            );
+            let snap_dot = handle.refresh_snapshot(None).await.expect("refresh dot");
+            let dot_push_err = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-cr1-p003-dot-reject".to_string(),
+                    expected_state_version: snap_dot.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect_err("branch.main.remote=. must be rejected without touching origin");
+            assert_eq!(dot_push_err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                git_readonly_probe_in_dir(
+                    &upstream.env_state,
+                    work.path(),
+                    &upstream.bare_dir,
+                    &["rev-parse", "refs/heads/main"],
+                )
+                .trim(),
+                upstream_before
+            );
+
+            // 3. 损坏 .git/config 时，配置读取错误必须显式透传而绝不静默降级为 origin
+            let config_path = handle.git_dir().join("config");
+            let original_cfg = fs::read(&config_path).expect("read original git config");
+            fs::write(&config_path, b"[broken_section\n\tinvalid = \n")
+                .expect("write corrupted git config");
+            let runner = ProcessRunner::new(upstream.env_state.clone());
+            let probe_ctx = WriteContext {
+                repo_id: handle.repo_id().to_string(),
+                operation_id: "op-cr1-p003-corrupt-cfg".to_string(),
+                worktree_root: handle.worktree_root().to_path_buf(),
+                git_dir: handle.git_dir().to_path_buf(),
+                common_dir: handle.common_dir().to_path_buf(),
+                is_linked_worktree: false,
+                env_state: upstream.env_state.clone(),
+                cancel: None,
+                base_state_version: snap_dot.state_version,
+                base_index_version: snap_dot.index_version,
+            };
+            let cfg_err = read_git_config_value_for_sync(
+                &runner,
+                &probe_ctx,
+                "branch.main.pushRemote",
+                &envs,
+            )
+            .await
+            .expect_err("corrupted git config must fail loudly rather than returning Ok(None)");
+            assert_eq!(cfg_err.code, AppErrorCode::GitCliFailed);
+            fs::write(&config_path, &original_cfg).expect("restore git config");
+        });
+    }
+
+    #[test]
+    fn c_r1_p1_02_and_p1_03_ambiguous_branch_tag_frozen_oid_rename_full_ref_and_merge_ff_config() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-cr1-p102-p103", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p102-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+
+            // 构造同名分支 `refs/heads/dup-ref` 与指向不同提交的标签 `refs/tags/dup-ref`
+            let base_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&["checkout", "-b", "tag-side"]);
+            repo.write_file("tag_only.txt", b"tag commit\n");
+            repo.git_ok(&["add", "tag_only.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: commit for tag dup-ref"]);
+            let tag_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            repo.git_ok(&["tag", "dup-ref", &tag_oid]);
+
+            repo.git_ok(&["checkout", "main"]);
+            repo.git_ok(&["checkout", "-b", "dup-ref"]);
+            repo.write_file("branch_only.txt", b"branch commit\n");
+            repo.git_ok(&["add", "branch_only.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: commit for branch dup-ref"]);
+            let branch_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string();
+            assert_ne!(branch_oid, tag_oid);
+            repo.git_ok(&["checkout", "main"]);
+
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open ambiguous ref repo");
+
+            // 1. branch_create 使用 refs/heads/dup-ref 必须精确落点于分支提交而非同名标签
+            let created_from_branch = branch_create(
+                &handle,
+                BranchCreateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    name: "feat/from-branch-ref".to_string(),
+                    start_point: Some("refs/heads/dup-ref".to_string()),
+                    checkout_after_create: false,
+                    operation_id: "op-cr1-p102-create-branch".to_string(),
+                    expected_state_version: snap0.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_create from refs/heads/dup-ref must succeed");
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/from-branch-ref"])
+                    .trim(),
+                branch_oid
+            );
+
+            // 2. checkout_ref 传入 refs/heads/dup-ref（git switch）必须附着本地分支而非标签；传入 refs/tags/dup-ref 必须分离头到标签提交
+            let co_branch = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/dup-ref".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-cr1-p102-co-branch".to_string(),
+                    expected_state_version: created_from_branch.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout refs/heads/dup-ref must attach local branch");
+            assert_eq!(co_branch.snapshot.head_kind, HeadKind::Normal);
+            assert_eq!(co_branch.snapshot.head_branch.as_deref(), Some("dup-ref"));
+            assert_eq!(
+                co_branch.snapshot.head_oid.as_deref(),
+                Some(branch_oid.as_str())
+            );
+
+            let co_tag = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/tags/dup-ref".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-cr1-p102-co-tag".to_string(),
+                    expected_state_version: co_branch.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("checkout refs/tags/dup-ref must detach at tag commit");
+            assert_eq!(co_tag.snapshot.head_kind, HeadKind::Detached);
+            assert_eq!(co_tag.snapshot.head_oid.as_deref(), Some(tag_oid.as_str()));
+
+            // 3. branch_rename 支持 old_name 传入完整引用 refs/heads/<short>
+            let renamed = branch_rename(
+                &handle,
+                BranchRenameRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    old_name: "refs/heads/feat/from-branch-ref".to_string(),
+                    new_name: "feat/from-branch-renamed".to_string(),
+                    operation_id: "op-cr1-p102-rename-full".to_string(),
+                    expected_state_version: co_tag.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("branch_rename with refs/heads/ prefix must succeed");
+            assert!(renamed
+                .refs
+                .local_branches
+                .iter()
+                .any(|b| b.short_name == "feat/from-branch-renamed"));
+
+            // 4. C-R1-P1-03：仓库配置 merge.ff=false 时，no_fast_forward=false 必须生成双父合并提交；同时消歧 refs/heads/dup-ref
+            let back_main = checkout_ref(
+                &handle,
+                CheckoutRefRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    target_ref: "refs/heads/main".to_string(),
+                    intent: RefSelectionIntent::Checkout,
+                    operation_id: "op-cr1-p103-back-main".to_string(),
+                    expected_state_version: renamed.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("back to main");
+            repo.git_ok(&["config", "--local", "merge.ff", "false"]);
+            let merged_cfg_noff = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/heads/dup-ref".to_string(),
+                    no_fast_forward: false,
+                    operation_id: "op-cr1-p103-merge-ff-false".to_string(),
+                    expected_state_version: back_main.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("merge with merge.ff=false must succeed and create merge commit");
+            let parents_line =
+                git_readonly_probe_stdout(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+            let parents: Vec<&str> = parents_line.split_whitespace().collect();
+            assert_eq!(
+                parents.len(),
+                3,
+                "merge.ff=false must create 2-parent merge commit even when no_fast_forward=false"
+            );
+            assert_eq!(parents[1], base_oid);
+            assert_eq!(parents[2], branch_oid);
+
+            // 5. C-R1-P1-03：仓库配置 merge.ff=only 时，分叉分支合并且 no_fast_forward=false 必须遵循配置被拒绝
+            repo.git_ok(&["config", "--local", "merge.ff", "only"]);
+            let ff_only_err = merge_branch(
+                &handle,
+                MergeBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    source_ref: "refs/tags/dup-ref".to_string(),
+                    no_fast_forward: false,
+                    operation_id: "op-cr1-p103-merge-ff-only".to_string(),
+                    expected_state_version: merged_cfg_noff.snapshot.state_version,
+                },
+                None,
+            )
+            .await
+            .expect_err("diverged merge with merge.ff=only and no_fast_forward=false must fail");
+            assert_eq!(ff_only_err.code, AppErrorCode::GitCliFailed);
+
+            // 6. rebase_branch 传入 refs/heads/dup-ref 精确变基到分支提交而非标签提交
+            repo.git_ok(&["checkout", "-b", "feat/to-rebase", &base_oid]);
+            repo.write_file("rb_unique.txt", b"rb content\n");
+            repo.git_ok(&["add", "rb_unique.txt"]);
+            repo.git_ok(&["commit", "-m", "feat: rb unique commit"]);
+            let snap_rb = handle.refresh_snapshot(None).await.expect("refresh rb");
+            let rb_res = rebase_branch(
+                &handle,
+                RebaseBranchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    onto_ref: "refs/heads/dup-ref".to_string(),
+                    operation_id: "op-cr1-p102-rebase-branch".to_string(),
+                    expected_state_version: snap_rb.state_version,
+                },
+                None,
+            )
+            .await
+            .expect("rebase onto refs/heads/dup-ref must succeed");
+            assert_eq!(
+                git_readonly_probe_stdout(&repo, &["rev-parse", "HEAD^"]).trim(),
+                branch_oid
+            );
+            assert_eq!(
+                rb_res.snapshot.head_branch.as_deref(),
+                Some("feat/to-rebase")
+            );
+        });
+    }
+
+    #[test]
+    fn c_r1_p1_04_post_write_rescan_failure_and_post_checkout_hook_failure_preserve_write_succeeded(
+    ) {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-cr1-p104", true);
+            repo.git_ok(&["branch", "feat/target"]);
+            let target_oid = git_readonly_probe_stdout(&repo, &["rev-parse", "refs/heads/feat/target"])
+                .trim()
+                .to_string();
+
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p104-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open p104 test repo");
+
+            // 1. assemble_branch_response_in_write_lock 在 snapshot_rescan_error=Some 时必须保留 writeSucceeded/needsRecovery/refreshFailed
+            let rescan_err = assemble_branch_response_in_write_lock(
+                &handle,
+                "op-cr1-p104-rescan".to_string(),
+                snap0.clone(),
+                Some(AppError::io_error("simulated post-write rescan failure")),
+            )
+            .await
+            .expect_err("rescan failure must return Err with writeSucceeded=true");
+            let rescan_details = rescan_err.details.as_ref().expect("rescan failure details");
+            assert_eq!(
+                rescan_details
+                    .get("writeSucceeded")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                rescan_details
+                    .get("needsRecovery")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                rescan_details
+                    .get("refreshFailed")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                rescan_details
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("post_write_rescan_failed")
+            );
+
+            // 2. 在 POSIX 平台安装返回非零退出码的 post-checkout Hook，验证 checkout_ref 与 branch_create(checkout=true)
+            //    准确返回 HookFailed + writeSucceeded=true + hookFailed=true + hookName="post-checkout" + headChanged=true
+            if matches!(
+                platform::current_platform(),
+                PlatformTarget::MacOs | PlatformTarget::Linux
+            ) {
+                let hook_path = handle.common_dir().join("hooks").join("post-checkout");
+                fs::create_dir_all(hook_path.parent().expect("hooks dir"))
+                    .expect("create hooks dir");
+                fs::write(&hook_path, "#!/bin/sh\necho 'post-checkout failed' >&2\nexit 1\n")
+                    .expect("write failing post-checkout hook");
+                platform::set_executable_permissions(&hook_path)
+                    .expect("chmod post-checkout hook");
+
+                let co_hook_err = checkout_ref(
+                    &handle,
+                    CheckoutRefRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        target_ref: "refs/heads/feat/target".to_string(),
+                        intent: RefSelectionIntent::Checkout,
+                        operation_id: "op-cr1-p104-co-hook".to_string(),
+                        expected_state_version: snap0.state_version,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("failing post-checkout hook must return HookFailed");
+                assert_eq!(co_hook_err.code, AppErrorCode::HookFailed);
+                let co_details = co_hook_err.details.as_ref().expect("hook error details");
+                assert_eq!(
+                    co_details
+                        .get("writeSucceeded")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(true)
+                );
+                assert_eq!(
+                    co_details
+                        .get("hookFailed")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(true)
+                );
+                assert_eq!(
+                    co_details
+                        .get("hookName")
+                        .and_then(serde_json::Value::as_str),
+                    Some("post-checkout")
+                );
+                assert_eq!(
+                    co_details
+                        .get("headChanged")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(true)
+                );
+                assert_eq!(
+                    co_details
+                        .get("headBranch")
+                        .and_then(serde_json::Value::as_str),
+                    Some("feat/target")
+                );
+                assert_eq!(
+                    co_details
+                        .get("headOid")
+                        .and_then(serde_json::Value::as_str),
+                    Some(target_oid.as_str())
+                );
+                assert_eq!(
+                    handle.latest_snapshot().head_branch.as_deref(),
+                    Some("feat/target")
+                );
+
+                // branch_create(checkout_after_create=true) 同样分类为 HookFailed 且保留 writeSucceeded=true
+                let snap_after_co = handle.latest_snapshot();
+                let create_hook_err = branch_create(
+                    &handle,
+                    BranchCreateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        name: "feat/created-with-hook".to_string(),
+                        start_point: None,
+                        checkout_after_create: true,
+                        operation_id: "op-cr1-p104-create-hook".to_string(),
+                        expected_state_version: snap_after_co.state_version,
+                    },
+                    None,
+                )
+                .await
+                .expect_err("branch_create(checkout=true) with failing post-checkout must return HookFailed");
+                assert_eq!(create_hook_err.code, AppErrorCode::HookFailed);
+                let create_details = create_hook_err
+                    .details
+                    .as_ref()
+                    .expect("create hook details");
+                assert_eq!(
+                    create_details
+                        .get("writeSucceeded")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(true)
+                );
+                assert_eq!(
+                    create_details
+                        .get("hookName")
+                        .and_then(serde_json::Value::as_str),
+                    Some("post-checkout")
+                );
+                assert_eq!(
+                    handle.latest_snapshot().head_branch.as_deref(),
+                    Some("feat/created-with-hook")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn c_r1_p1_05_and_p1_10_foreground_auth_preservation_extra_envs_and_readonly_optional_locks() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-cr1-p105-p110", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-cr1-p105-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, snap0) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open env builder repo");
+
+            let runner = ProcessRunner::new(repo.env_state.clone());
+            let ctx = WriteContext {
+                repo_id: handle.repo_id().to_string(),
+                operation_id: "op-cr1-p105-env".to_string(),
+                worktree_root: handle.worktree_root().to_path_buf(),
+                git_dir: handle.git_dir().to_path_buf(),
+                common_dir: handle.common_dir().to_path_buf(),
+                is_linked_worktree: false,
+                env_state: repo.env_state.clone(),
+                cancel: None,
+                base_state_version: snap0.state_version,
+                base_index_version: snap0.index_version,
+            };
+
+            let extra = vec![
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    path_for_git_env(&repo.empty_gitconfig),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+                // 试图覆写 GIT_DIR 必须被忽略
+                (OsString::from("GIT_DIR"), OsString::from("/tmp/hijack-git")),
+            ];
+
+            // 1. ForegroundInteractive：不禁用 Askpass/GCM/SSH，禁用编辑器，透传隔离环境变量且保护 GIT_DIR
+            let fg_cmd = build_write_git_command_with_auth_and_envs(
+                &runner,
+                &ctx,
+                &[OsString::from("switch"), OsString::from("main")],
+                true,
+                AuthMode::ForegroundInteractive,
+                &extra,
+            );
+            let fg_envs: HashMap<OsString, Option<OsString>> = fg_cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+                .collect();
+            assert_eq!(
+                fg_envs.get(OsStr::new("GIT_EDITOR")),
+                Some(&Some(OsString::from("true")))
+            );
+            assert_eq!(
+                fg_envs.get(OsStr::new("EDITOR")),
+                Some(&Some(OsString::from("true")))
+            );
+            assert_ne!(
+                fg_envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+                Some(&Some(OsString::from("0")))
+            );
+            assert_ne!(
+                fg_envs.get(OsStr::new("GCM_INTERACTIVE")),
+                Some(&Some(OsString::from("never")))
+            );
+            assert_ne!(
+                fg_envs.get(OsStr::new("GIT_ASKPASS")),
+                Some(&Some(OsString::from("")))
+            );
+            assert_ne!(
+                fg_envs.get(OsStr::new("SSH_ASKPASS")),
+                Some(&Some(OsString::from("")))
+            );
+            assert_eq!(
+                fg_envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+                Some(&Some(OsString::from("1")))
+            );
+            assert_eq!(
+                fg_envs.get(OsStr::new("GIT_DIR")),
+                Some(&Some(path_for_git_env(&ctx.git_dir)))
+            );
+
+            // 验证测试辅助包装 build_write_git_command_with_auth 与前台策略一致
+            let fg_wrapper = build_write_git_command_with_auth(
+                &runner,
+                &ctx,
+                &[OsString::from("status")],
+                true,
+                AuthMode::ForegroundInteractive,
+            );
+            assert!(fg_wrapper
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("GIT_EDITOR") && v == Some(OsStr::new("true"))));
+
+            // 2. 只读辅助命令：强制带 `--no-optional-locks` 与 `GIT_OPTIONAL_LOCKS=0`
+            let ro_cmd = build_readonly_aux_git_command(
+                &runner,
+                &ctx,
+                &[OsString::from("show-ref"), OsString::from("--heads")],
+                &extra,
+            );
+            let ro_args: Vec<&OsStr> = ro_cmd.get_args().collect();
+            assert_eq!(
+                ro_args.first().copied(),
+                Some(OsStr::new("--no-optional-locks"))
+            );
+            assert!(ro_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("GIT_OPTIONAL_LOCKS") && v == Some(OsStr::new("0"))));
+            assert!(
+                ro_cmd
+                    .get_envs()
+                    .any(|(k, v)| k == OsStr::new("GIT_CONFIG_NOSYSTEM")
+                        && v == Some(OsStr::new("1")))
+            );
+        });
+    }
+
+    #[test]
+    fn c_r1_p1_15_fetch_succeeding_during_existing_merge_conflict_reports_no_sync_conflicts() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let remote = TempBareRemote::new("turret-cr1-p115-bare");
+            let work = ExclusiveTempDir::new_or_panic("turret-cr1-p115-work");
+            let local_dir = work.path().join("local");
+            let local_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote.file_url(), &local_arg],
+            );
+
+            // 在本地制造一个未解决的 Merge 冲突现场
+            fs::write(local_dir.join("conflict.txt"), b"base\n").expect("write base");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "conflict.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "base"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "-b", "side"],
+            );
+            fs::write(local_dir.join("conflict.txt"), b"side\n").expect("write side");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "conflict.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "side"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "main"],
+            );
+            fs::write(local_dir.join("conflict.txt"), b"main\n").expect("write main");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "conflict.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "main"],
+            );
+            let envs = build_unit_sync_isolated_envs(work.path());
+            let git_bin = remote.env_state.resolve_git_program(None);
+            let mut merge_cmd = std::process::Command::new(git_bin);
+            platform::strip_inherited_git_env(&mut merge_cmd);
+            merge_cmd
+                .current_dir(&local_dir)
+                .env("GIT_AUTHOR_NAME", "Turret Sync Test")
+                .env("GIT_AUTHOR_EMAIL", "sync@turret.local")
+                .env("GIT_AUTHOR_DATE", "1700000100 +0000")
+                .env("GIT_COMMITTER_NAME", "Turret Sync Test")
+                .env("GIT_COMMITTER_EMAIL", "sync@turret.local")
+                .env("GIT_COMMITTER_DATE", "1700000100 +0000")
+                .env("LC_ALL", "C")
+                .env("LANG", "C");
+            for (k, v) in &envs {
+                merge_cmd.env(k, v);
+            }
+            let merge_out = merge_cmd
+                .args(["-c", "rerere.enabled=false", "merge", "side"])
+                .output()
+                .expect("run conflicting merge");
+            assert!(!merge_out.status.success());
+
+            let manager = RepoManager::new_with_data_dir(
+                remote.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap_merging) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open merging repo");
+            assert_eq!(snap_merging.operation_kind, RepoOperationKind::Merging);
+            assert!(snap_merging.conflict_count > 0);
+
+            let fetch_resp = fetch_remote_with_env(
+                &handle,
+                FetchRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: Some("origin".to_string()),
+                    prune: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-cr1-p115-fetch".to_string(),
+                    expected_state_version: snap_merging.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect("fetch during existing merge conflict must succeed");
+            assert!(
+                !fetch_resp.has_conflicts,
+                "successful fetch MUST NOT report pre-existing merge conflicts as sync conflicts"
+            );
+            assert_eq!(
+                fetch_resp.snapshot.operation_kind,
+                RepoOperationKind::Merging
+            );
+        });
+    }
+
+    #[test]
+    fn c_r1_p2_01_trace2_pre_push_hook_strict_matching_and_negative_cases() {
+        // 正例 1：child_class=="hook" 且 hook_name=="pre-push" 且明确整数 code != 0
+        let pos_hook_name = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-1\",\"child_id\":0,\"child_class\":\"hook\",\"hook_name\":\"pre-push\",\"argv\":[\"/repo/.git/hooks/pre-push\",\"origin\",\"https://example.com\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-1\",\"child_id\":0,\"code\":1}\n"
+        );
+        assert!(trace2_pre_push_hook_failed(pos_hook_name.as_bytes()));
+
+        // 正例 2：child_class=="hook" 且 argv[0] basename 为 pre-push 且 code != 0
+        let pos_argv0 = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-2\",\"child_id\":3,\"child_class\":\"hook\",\"argv\":[\".git/hooks/pre-push\",\"origin\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-2\",\"child_id\":3,\"code\":2}\n"
+        );
+        assert!(trace2_pre_push_hook_failed(pos_argv0.as_bytes()));
+
+        // 反例 1：非 hook 子进程（如 git-remote-https / ssh）参数里碰巧含 "pre-push" 且非零退出，绝不误判
+        let neg_non_hook_child = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-3\",\"child_id\":0,\"child_class\":\"transport/https\",\"argv\":[\"git-remote-https\",\"origin\",\"https://example.com/pre-push.git\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-3\",\"child_id\":0,\"code\":128}\n"
+        );
+        assert!(!trace2_pre_push_hook_failed(neg_non_hook_child.as_bytes()));
+
+        // 反例 2：child_class=="hook" 但不是 pre-push Hook（只是其他参数含 "pre-push"）
+        let neg_other_hook = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-4\",\"child_id\":0,\"child_class\":\"hook\",\"hook_name\":\"post-rewrite\",\"argv\":[\".git/hooks/post-rewrite\",\"pre-push\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-4\",\"child_id\":0,\"code\":1}\n"
+        );
+        assert!(!trace2_pre_push_hook_failed(neg_other_hook.as_bytes()));
+
+        // 反例 3：child_exit 缺失 code 字段或 code==0，绝不视为失败
+        let neg_missing_code = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-5\",\"child_id\":0,\"child_class\":\"hook\",\"hook_name\":\"pre-push\",\"argv\":[\".git/hooks/pre-push\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-5\",\"child_id\":0}\n"
+        );
+        assert!(!trace2_pre_push_hook_failed(neg_missing_code.as_bytes()));
+
+        let neg_zero_code = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"root-6\",\"child_id\":0,\"child_class\":\"hook\",\"hook_name\":\"pre-push\",\"argv\":[\".git/hooks/pre-push\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-6\",\"child_id\":0,\"code\":0}\n"
+        );
+        assert!(!trace2_pre_push_hook_failed(neg_zero_code.as_bytes()));
+
+        // 反例 4：嵌套 sid（含 `/`）不应被误当成顶层 hook
+        let neg_nested_sid = concat!(
+            "{\"event\":\"version\",\"sid\":\"root-7\"}\n",
+            "{\"event\":\"child_start\",\"sid\":\"root-7/sub\",\"child_id\":0,\"child_class\":\"hook\",\"hook_name\":\"pre-push\",\"argv\":[\".git/hooks/pre-push\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"root-7/sub\",\"child_id\":0,\"code\":1}\n"
+        );
+        assert!(!trace2_pre_push_hook_failed(neg_nested_sid.as_bytes()));
+
+        // 同步验证 post-checkout trace2 解析器对正反例与缺失 code 的严格判定
+        let pos_post_co = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"co-1\",\"child_id\":1,\"child_class\":\"hook\",\"hook_name\":\"post-checkout\",\"argv\":[\".git/hooks/post-checkout\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"co-1\",\"child_id\":1,\"code\":1}\n"
+        );
+        assert_eq!(
+            trace2_post_checkout_hook_failure(pos_post_co.as_bytes()),
+            Some(Some(1))
+        );
+        let neg_post_co_non_hook = concat!(
+            "{\"event\":\"child_start\",\"sid\":\"co-2\",\"child_id\":1,\"child_class\":\"subprocess\",\"argv\":[\"echo\",\"post-checkout\"]}\n",
+            "{\"event\":\"child_exit\",\"sid\":\"co-2\",\"child_id\":1,\"code\":1}\n"
+        );
+        assert_eq!(
+            trace2_post_checkout_hook_failure(neg_post_co_non_hook.as_bytes()),
+            None
+        );
     }
 }

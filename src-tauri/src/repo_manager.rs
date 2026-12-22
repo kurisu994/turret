@@ -587,6 +587,8 @@ pub struct RepoHandle {
     canonical_common_dir: PathBuf,
     is_linked_worktree: bool,
     env_state: EnvFixState,
+    /// 可选受控 Git 子进程环境变量覆盖（生产默认为空；供隔离测试贯通 HOME / GIT_CONFIG_GLOBAL / 固定时间与身份，P1-10）
+    git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
     coordinator: Arc<RepoCoordinatorEntry>,
     /// 当前活动打开会话令牌（关仓时先将旧令牌标记 `closed = true`，持写重开复用句柄时签发新代次令牌）
     session: StdMutex<Arc<RepoSessionToken>>,
@@ -621,6 +623,7 @@ impl RepoHandle {
         canonical: CanonicalRepoPaths,
         mut scan: RepoScanResult,
         env_state: EnvFixState,
+        git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
         coordinator: Arc<RepoCoordinatorEntry>,
         version_listeners: Arc<VersionListenerHub>,
     ) -> (Arc<Self>, bool) {
@@ -689,6 +692,7 @@ impl RepoHandle {
             canonical_common_dir: canonical.common_dir,
             is_linked_worktree: canonical.is_linked_worktree,
             env_state,
+            git_env_overrides,
             coordinator: Arc::clone(&coordinator),
             session: StdMutex::new(session_token),
             state: StdMutex::new(runtime_state),
@@ -774,6 +778,17 @@ impl RepoHandle {
     /// 返回当前仓库句柄绑定的 `EnvFixState` 只读引用（供同写锁区间内复用同源环境状态执行只读刷新）
     pub fn env_state(&self) -> &EnvFixState {
         &self.env_state
+    }
+
+    /// 返回当前仓库句柄生效的受控 Git 子进程环境变量覆盖副本（生产默认为空列表，P1-10）
+    pub fn git_env_overrides(&self) -> Vec<(OsString, OsString)> {
+        lock_mutex(&self.git_env_overrides).clone()
+    }
+
+    /// 配置当前仓库句柄（及同源管理器）的受控 Git 子进程环境变量覆盖（供隔离测试贯通子进程环境，P1-10）
+    pub fn set_git_env_overrides(&self, envs: Vec<(OsString, OsString)>) {
+        let mut guard = lock_mutex(&self.git_env_overrides);
+        *guard = envs;
     }
 
     /// 返回当前已发布的 `(state_version, index_version)` 版本号对（不占写锁）
@@ -2145,6 +2160,34 @@ impl RepoHandle {
             .sync_watermarks(fb_state, fb_index, next_epoch, next_read_seq, None);
         (fb_state, fb_index)
     }
+
+    /// 在写操作本身已成功但写后刷新（例如分支操作后的 `list_refs` 或版本对齐）失败时，
+    /// 原子置位 `recovery.needs_recovery = true` 以在恢复完成前阻止后续写操作重复执行，
+    /// 并返回当前最新 `(state_version, index_version)`（C-R1-P1-04）。
+    pub fn mark_post_write_refresh_failure(
+        &self,
+        operation_id: &str,
+        refresh_err: &AppError,
+    ) -> (u64, u64) {
+        let (fb_state, fb_index, next_epoch, next_read_seq) = {
+            let mut guard = lock_mutex(&self.state);
+            guard.active_write_epoch = None;
+            guard.publish_epoch = guard.publish_epoch.saturating_add(1);
+            guard.recovery.needs_recovery = true;
+            guard.recovery.last_failed_op_id = Some(operation_id.to_string());
+            guard.recovery.primary_error = None;
+            guard.recovery.rescan_error = Some(sanitize_diagnostic(&refresh_err.message));
+            (
+                guard.state_version,
+                guard.index_version,
+                guard.publish_epoch,
+                guard.next_read_seq,
+            )
+        };
+        self.coordinator
+            .sync_watermarks(fb_state, fb_index, next_epoch, next_read_seq, None);
+        (fb_state, fb_index)
+    }
 }
 
 /// 正在并发打开中的仓库保留位记录（按规范 `repo_id` 唯一占位，防止同仓多窗并发互搏）
@@ -2598,6 +2641,8 @@ impl Drop for PendingWindowOpen {
 #[derive(Debug)]
 pub struct RepoManager {
     env_state: EnvFixState,
+    /// 可选受控 Git 子进程环境变量覆盖（生产默认为空；由本管理器打开的全部句柄共享，P1-10）
+    git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
     registry: StdMutex<HashMap<String, Arc<OnceCell<Arc<RepoHandle>>>>>,
     /// 独立于 `close_repo()` 生命周期的持久协调表：保存每仓唯一写队列、活动写计数、单调版本水位与存活句柄弱引用
     coordinators: StdMutex<HashMap<String, Arc<RepoCoordinatorEntry>>>,
@@ -2635,6 +2680,7 @@ impl RepoManager {
     pub fn new(env_state: EnvFixState) -> Self {
         Self {
             env_state,
+            git_env_overrides: Arc::new(StdMutex::new(Vec::new())),
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
@@ -2662,6 +2708,7 @@ impl RepoManager {
     pub fn with_env_and_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
         Self {
             env_state,
+            git_env_overrides: Arc::new(StdMutex::new(Vec::new())),
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
@@ -2721,6 +2768,17 @@ impl RepoManager {
     pub fn set_data_dir(&self, data_dir: impl Into<PathBuf>) {
         let mut guard = lock_mutex(&self.data_dir);
         *guard = Some(data_dir.into());
+    }
+
+    /// 配置当前管理器及所属句柄的受控 Git 子进程环境变量覆盖（生产默认为空；供隔离测试注入 HOME / GIT_CONFIG_GLOBAL 等，P1-10）
+    pub fn set_git_env_overrides(&self, envs: Vec<(OsString, OsString)>) {
+        let mut guard = lock_mutex(&self.git_env_overrides);
+        *guard = envs;
+    }
+
+    /// 读取当前管理器生效的受控 Git 子进程环境变量覆盖副本（P1-10）
+    pub fn git_env_overrides(&self) -> Vec<(OsString, OsString)> {
+        lock_mutex(&self.git_env_overrides).clone()
     }
 
     /// 绑定当前管理器关联的专属 `WatcherManager`（关仓摘除 watcher 时严格只操作该注册表，绝不触碰 `shared()`）
@@ -2918,6 +2976,7 @@ impl RepoManager {
             }
 
             let env_state = self.env_state.clone();
+            let git_env_overrides = Arc::clone(&self.git_env_overrides);
             let version_listeners = Arc::clone(&self.version_listeners);
             let init_repo_id = repo_id.clone();
             let init_canonical = canonical.clone();
@@ -2975,6 +3034,7 @@ impl RepoManager {
                         init_canonical,
                         scan,
                         env_state,
+                        git_env_overrides,
                         init_coordinator,
                         version_listeners,
                     );
@@ -4042,9 +4102,16 @@ fn build_rescan_failure_error(
                 primary.code
             };
             let retryable = primary.retryable || rescan_err.retryable;
+            // C-R1-P1-04：若主错误（如 post-checkout Hook 失败）已证实写入成功，双重错误不得将其覆写为 false
+            let write_succeeded = primary
+                .details
+                .as_ref()
+                .and_then(|d| d.get("writeSucceeded"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let details = serde_json::json!({
                 "needsRecovery": true,
-                "writeSucceeded": false,
+                "writeSucceeded": write_succeeded,
                 "operationId": effective_op_id,
                 "primaryError": primary.message,
                 "primaryErrorCode": primary_code_str,
@@ -10444,6 +10511,130 @@ mod tests {
                 .await
                 .expect("new session write must succeed");
             assert_eq!(new_out.value, "s2-ok");
+        });
+    }
+
+    /// C-R1-P1-04 & P1-10：验证 `mark_post_write_refresh_failure` 置位 `needs_recovery` 并阻断恢复前后续写入，
+    /// `build_rescan_failure_error` 保留主错误的 `writeSucceeded: true`，以及 `git_env_overrides` 在管理器与句柄间共享透传
+    #[test]
+    fn c_r1_p1_04_and_p1_10_post_write_refresh_failure_blocks_subsequent_writes_and_preserves_flags(
+    ) {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("c-r1-p1-04-refresh-failure");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::new_shared(EnvFixState::new());
+            manager.set_git_env_overrides(vec![(
+                OsString::from("GIT_CONFIG_NOSYSTEM"),
+                OsString::from("1"),
+            )]);
+            let (handle, init_snap) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo");
+            assert_eq!(
+                handle.git_env_overrides(),
+                vec![(OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))]
+            );
+            assert!(!handle.needs_recovery());
+
+            // 1. 标记写后刷新失败后，必须置位 needs_recovery 并阻止后续写操作重复执行
+            let refresh_err = AppError::io_error("simulated list_refs failure after branch write");
+            let (fb_state, fb_index) =
+                handle.mark_post_write_refresh_failure("op-branch-refs-fail", &refresh_err);
+            assert_eq!(fb_state, init_snap.state_version);
+            assert_eq!(fb_index, init_snap.index_version);
+            assert!(handle.needs_recovery());
+            let rec = handle.recovery_state();
+            assert!(rec.needs_recovery);
+            assert_eq!(
+                rec.last_failed_op_id.as_deref(),
+                Some("op-branch-refs-fail")
+            );
+            assert!(rec
+                .rescan_error
+                .as_deref()
+                .is_some_and(|m| m.contains("simulated list_refs failure")));
+
+            let blocked_ran = Arc::new(AtomicBool::new(false));
+            let blocked_ran_cb = Arc::clone(&blocked_ran);
+            let blocked_err = handle
+                .execute_write(
+                    WriteOpRequest::new("op-subsequent-write-must-block")
+                        .with_expected_versions(Some(fb_state), None),
+                    None,
+                    move |_ctx| async move {
+                        blocked_ran_cb.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .expect_err("subsequent write must be blocked until recovery succeeds");
+            assert_eq!(blocked_err.code, AppErrorCode::StaleState);
+            assert!(!blocked_ran.load(Ordering::SeqCst));
+            assert_eq!(
+                blocked_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("needsRecovery"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+
+            // 2. recover_snapshot 成功后清除 needs_recovery 并允许新写入
+            let recovered = handle
+                .recover_snapshot(None)
+                .await
+                .expect("recover_snapshot must clear needs_recovery");
+            assert!(!handle.needs_recovery());
+            assert!(recovered.state_version > fb_state);
+
+            let resumed = handle
+                .execute_write(
+                    WriteOpRequest::new("op-after-recovery")
+                        .with_expected_versions(Some(recovered.state_version), None),
+                    None,
+                    |_ctx| async move { Ok("resumed-ok") },
+                )
+                .await
+                .expect("write after recovery must succeed");
+            assert_eq!(resumed.value, "resumed-ok");
+
+            // 3. build_rescan_failure_error 在主错误（如 post-checkout Hook 失败）已标明 writeSucceeded: true 时绝不覆写为 false
+            let post_checkout_err = AppError::hook_failed(
+                "checkout switched HEAD but post-checkout hook failed",
+                Some(1),
+                Some("hook fail".to_string()),
+                Some("op-post-checkout-double-fail".to_string()),
+                None,
+                None,
+            )
+            .with_sanitized_details(serde_json::json!({
+                "writeSucceeded": true,
+                "hookFailed": true,
+                "hookName": "post-checkout",
+                "headChanged": true,
+            }));
+            let combined = build_rescan_failure_error(
+                "op-post-checkout-double-fail".to_string(),
+                Some(post_checkout_err),
+                AppError::io_error("disk rescan failed"),
+                resumed.snapshot.state_version,
+                resumed.snapshot.index_version,
+            );
+            let combined_details = combined.details.as_ref().expect("combined details");
+            assert_eq!(
+                combined_details["writeSucceeded"],
+                serde_json::json!(true),
+                "writeSucceeded: true from primary error must not be clobbered"
+            );
+            assert_eq!(combined_details["needsRecovery"], serde_json::json!(true));
+            assert_eq!(
+                combined_details["primaryDetails"]["hookName"],
+                serde_json::json!("post-checkout")
+            );
         });
     }
 }

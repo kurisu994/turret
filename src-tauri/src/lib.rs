@@ -79,6 +79,11 @@ impl AppState {
         }
     }
 
+    /// 注入隔离 Git 子进程环境变量覆盖（如独立 `HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_NOSYSTEM=1`，P1-10）
+    pub fn set_git_env_overrides(&self, envs: Vec<(std::ffi::OsString, std::ffi::OsString)>) {
+        self.repo_manager.set_git_env_overrides(envs);
+    }
+
     /// 打开本地仓库并在活跃 Tokio runtime 内自动注册并启动对应 `RepoWatcher`，
     /// 同时异步记录最近仓库与窗口绑定；若启动监听失败则回收未引用资源。
     pub async fn open_repo(
@@ -1343,14 +1348,152 @@ struct ActiveOperationEntry {
     token: crate::env_fix::CancellationToken,
 }
 
-/// 进程级真实写操作取消注册表（绑定 `operation_id -> (repo_id, session_generation, CancellationToken)` 及有界提前取消表）
+/// 有界提前取消记录键（C-R1-P1-08：绑定 `operation_id`、`repo_id` 与 `session_generation`，防止跨仓/跨会话/跨窗误消费）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreCancelledOperationKey {
+    operation_id: String,
+    repo_id: Option<String>,
+    session_generation: Option<u64>,
+}
+
+/// 有界终态操作记录键（绑定 `operation_id`、`repo_id` 与可选 `session_generation`）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FinishedOperationKey {
+    operation_id: String,
+    repo_id: String,
+    session_generation: Option<u64>,
+}
+
+/// 进程级真实写操作取消注册表（绑定 `operation_id -> (repo_id, session_generation, CancellationToken)` 及仓/会话作用域提前取消表）
 #[derive(Default)]
 struct ActiveOperationRegistryState {
     active: HashMap<String, ActiveOperationEntry>,
-    pre_cancelled_order: VecDeque<String>,
-    pre_cancelled_set: HashSet<String>,
-    finished_order: VecDeque<String>,
-    finished_set: HashSet<String>,
+    pre_cancelled_order: VecDeque<PreCancelledOperationKey>,
+    pre_cancelled_set: HashSet<PreCancelledOperationKey>,
+    finished_order: VecDeque<FinishedOperationKey>,
+    finished_set: HashSet<FinishedOperationKey>,
+}
+
+impl ActiveOperationRegistryState {
+    fn insert_pre_cancel(&mut self, key: PreCancelledOperationKey) {
+        if self.pre_cancelled_set.contains(&key) {
+            return;
+        }
+        while self.pre_cancelled_order.len() >= MAX_BOUNDED_CANCEL_RECORD_IDS {
+            if let Some(oldest) = self.pre_cancelled_order.pop_front() {
+                self.pre_cancelled_set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.pre_cancelled_set.insert(key.clone());
+        self.pre_cancelled_order.push_back(key);
+    }
+
+    /// 严格按归属消费提前取消记录：优先 `(op, Some(repo), session_gen)`，其次 `(op, Some(repo), None)`，最后 `(op, None, None)`；
+    /// 绝不消费归属其他仓库或其他会话代次的提前取消记录
+    fn take_matching_pre_cancel(
+        &mut self,
+        operation_id: &str,
+        repo_id: &str,
+        session_generation: Option<u64>,
+    ) -> bool {
+        let mut candidates = Vec::with_capacity(3);
+        if session_generation.is_some() {
+            candidates.push(PreCancelledOperationKey {
+                operation_id: operation_id.to_string(),
+                repo_id: Some(repo_id.to_string()),
+                session_generation,
+            });
+        }
+        candidates.push(PreCancelledOperationKey {
+            operation_id: operation_id.to_string(),
+            repo_id: Some(repo_id.to_string()),
+            session_generation: None,
+        });
+        candidates.push(PreCancelledOperationKey {
+            operation_id: operation_id.to_string(),
+            repo_id: None,
+            session_generation: None,
+        });
+        for candidate in candidates {
+            if self.pre_cancelled_set.remove(&candidate) {
+                self.pre_cancelled_order.retain(|item| item != &candidate);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 清理指定仓库（及可选会话代次）遗留的提前取消记录，避免关仓后滞留
+    fn remove_pre_cancels_for_repo_session(
+        &mut self,
+        repo_id: &str,
+        session_generation: Option<u64>,
+    ) {
+        self.pre_cancelled_set.retain(|item| {
+            let repo_matches = item.repo_id.as_deref() == Some(repo_id);
+            let gen_matches = match session_generation {
+                Some(gen_id) => item.session_generation == Some(gen_id),
+                None => true,
+            };
+            !(repo_matches && gen_matches)
+        });
+        self.pre_cancelled_order
+            .retain(|item| self.pre_cancelled_set.contains(item));
+    }
+
+    #[cfg(test)]
+    fn has_pre_cancel_for_op(&self, operation_id: &str) -> bool {
+        self.pre_cancelled_set
+            .iter()
+            .any(|item| item.operation_id == operation_id)
+    }
+
+    fn insert_finished(&mut self, key: FinishedOperationKey) {
+        if self.finished_set.contains(&key) {
+            return;
+        }
+        while self.finished_order.len() >= MAX_BOUNDED_CANCEL_RECORD_IDS {
+            if let Some(oldest) = self.finished_order.pop_front() {
+                self.finished_set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.finished_set.insert(key.clone());
+        self.finished_order.push_back(key);
+    }
+
+    fn is_finished_for(
+        &self,
+        operation_id: &str,
+        repo_id: Option<&str>,
+        session_generation: Option<u64>,
+    ) -> bool {
+        self.finished_set.iter().any(|rec| {
+            rec.operation_id == operation_id
+                && repo_id.is_none_or(|r| rec.repo_id == r)
+                && session_generation.is_none_or(|g| {
+                    rec.session_generation.is_none() || rec.session_generation == Some(g)
+                })
+        })
+    }
+
+    fn remove_finished_for(
+        &mut self,
+        operation_id: &str,
+        repo_id: &str,
+        session_generation: Option<u64>,
+    ) {
+        self.finished_set.retain(|rec| {
+            !(rec.operation_id == operation_id
+                && rec.repo_id == repo_id
+                && rec.session_generation == session_generation)
+        });
+        self.finished_order
+            .retain(|rec| self.finished_set.contains(rec));
+    }
 }
 
 /// 获取进程级全局共享 AI 流式会话取消注册表
@@ -2596,7 +2739,7 @@ pub fn pre_cancelled_ai_request_count() -> usize {
         .len()
 }
 
-/// 原子注册真实写/同步操作的 `CancellationToken` 并绑定仓库会话代次与操作类别（若已命中提前取消表则返回已取消令牌）
+/// 原子注册真实写/同步操作的 `CancellationToken` 并绑定仓库会话代次与操作类别（仅消费归属同仓/同会话的提前取消记录）
 fn register_active_operation_token_for_session_with_kind(
     operation_id: &str,
     repo_id: &str,
@@ -2609,18 +2752,22 @@ fn register_active_operation_token_for_session_with_kind(
             "Write operation_id must not be empty",
         ));
     }
+    let normalized_repo = repo_id.trim();
 
     let mut guard = lock_mutex(shared_active_operation_registry());
     let state = &mut *guard;
-    if state.pre_cancelled_set.remove(key) {
-        state.pre_cancelled_order.retain(|item| item != key);
+    if state.take_matching_pre_cancel(key, normalized_repo, session_generation) {
         // 同步清理 cli_writer 联动提前取消条目，防止消费后在同步注册表残留（单向锁序）
-        crate::git::cli_writer::clear_early_sync_cancel(key);
-        insert_bounded_id(
-            &mut state.finished_order,
-            &mut state.finished_set,
-            key.to_string(),
+        crate::git::cli_writer::clear_early_sync_cancel_for_session(
+            key,
+            Some(normalized_repo),
+            session_generation,
         );
+        state.insert_finished(FinishedOperationKey {
+            operation_id: key.to_string(),
+            repo_id: normalized_repo.to_string(),
+            session_generation,
+        });
         let pre_cancelled = crate::env_fix::CancellationToken::new();
         pre_cancelled.cancel();
         return Ok((pre_cancelled, false));
@@ -2630,15 +2777,13 @@ fn register_active_operation_token_for_session_with_kind(
             "Repository operation '{key}' is already active"
         )));
     }
-    if state.finished_set.remove(key) {
-        state.finished_order.retain(|item| item != key);
-    }
+    state.remove_finished_for(key, normalized_repo, session_generation);
 
     let token = crate::env_fix::CancellationToken::new();
     state.active.insert(
         key.to_string(),
         ActiveOperationEntry {
-            repo_id: repo_id.to_string(),
+            repo_id: normalized_repo.to_string(),
             session_generation,
             is_sync,
             token: token.clone(),
@@ -2688,24 +2833,25 @@ fn finish_active_operation(operation_id: &str) {
     let key = operation_id.trim();
     let mut guard = lock_mutex(shared_active_operation_registry());
     let state = &mut *guard;
-    state.active.remove(key);
-    if !key.is_empty() {
-        insert_bounded_id(
-            &mut state.finished_order,
-            &mut state.finished_set,
-            key.to_string(),
-        );
+    if let Some(entry) = state.active.remove(key) {
+        if !key.is_empty() {
+            state.insert_finished(FinishedOperationKey {
+                operation_id: key.to_string(),
+                repo_id: entry.repo_id,
+                session_generation: entry.session_generation,
+            });
+        }
     }
 }
 
-/// 按 `operation_id` 取消真实在途仓库操作：
-/// - 单一临界区 + 严格单向锁序（`shared_active_operation_registry` -> `cli_writer::shared_sync_registry`），
-///   彻底消除“先查未命中 -> 并发注册活跃操作 -> 误写入 pre_cancelled”的竞态窗口（R1-P1-07）；
-/// - 命中已进入 `Finalizing` 或终态的同步操作时，绝不触发取消且返回 `AlreadyFinished`（R1-P1-08）；
-/// - 校验跨仓归属，未启动时原子同步记入有界提前取消表（P0-06）。
-pub fn cancel_repo_operation(
+/// 按 `(operation_id, repo_id, session_generation)` 精确取消真实在途仓库操作（C-R1-P1-08）：
+/// - 单一临界区 + 严格单向锁序（`shared_active_operation_registry` -> `cli_writer::shared_sync_registry`）；
+/// - 活跃条目与提前取消记录均绑定 `(repo_id, session_generation)`，彻底防止跨仓/跨会话误取消或误消费；
+/// - 命中已进入 `Finalizing` 或终态的同步操作时，绝不触发取消且返回 `AlreadyFinished`（R1-P1-08）。
+pub fn cancel_repo_operation_for_session(
     operation_id: &str,
     repo_id: Option<&str>,
+    session_generation: Option<u64>,
 ) -> Result<OperationCancelStatus, ipc::AppError> {
     let key = operation_id.trim();
     if key.is_empty() {
@@ -2714,6 +2860,7 @@ pub fn cancel_repo_operation(
         ));
     }
     let expected_repo = repo_id.map(str::trim).filter(|s| !s.is_empty());
+    let expected_gen = session_generation.filter(|&g| g > 0);
 
     let mut guard = lock_mutex(shared_active_operation_registry());
     let state = &mut *guard;
@@ -2726,13 +2873,24 @@ pub fn cancel_repo_operation(
                 )));
             }
         }
+        if let (Some(req_gen), Some(entry_gen)) = (expected_gen, entry.session_generation) {
+            if entry_gen != req_gen {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "Operation '{key}' belongs to a different repository session generation"
+                )));
+            }
+        }
         if !entry.is_sync {
             entry.token.cancel();
             return Ok(OperationCancelStatus::CancelledActive);
         }
         // 在同一锁区间内裁定同步操作是否已进入 Finalizing 或终态，避免公共取消入口与 Completed 终态帧矛盾
-        let sync_outcome =
-            crate::git::cli_writer::signal_cancel_sync_atomic(key, expected_repo, false)?;
+        let sync_outcome = crate::git::cli_writer::signal_cancel_sync_atomic_for_session(
+            key,
+            expected_repo,
+            expected_gen.or(entry.session_generation),
+            false,
+        )?;
         return match sync_outcome {
             crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing
             | crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyTerminal => {
@@ -2747,10 +2905,11 @@ pub fn cancel_repo_operation(
     }
 
     // 未在 lib.rs 活跃表命中：在持有外层锁的情况下原子裁定同步注册表（兼容绕过 lib.rs 直调 cli_writer 的路径）
-    let already_finished_in_lib = state.finished_set.contains(key);
-    let sync_outcome = crate::git::cli_writer::signal_cancel_sync_atomic(
+    let already_finished_in_lib = state.is_finished_for(key, expected_repo, expected_gen);
+    let sync_outcome = crate::git::cli_writer::signal_cancel_sync_atomic_for_session(
         key,
         expected_repo,
+        expected_gen,
         !already_finished_in_lib,
     )?;
     match sync_outcome {
@@ -2765,17 +2924,25 @@ pub fn cancel_repo_operation(
             if already_finished_in_lib {
                 return Ok(OperationCancelStatus::AlreadyFinished);
             }
-            insert_bounded_id(
-                &mut state.pre_cancelled_order,
-                &mut state.pre_cancelled_set,
-                key.to_string(),
-            );
+            state.insert_pre_cancel(PreCancelledOperationKey {
+                operation_id: key.to_string(),
+                repo_id: expected_repo.map(ToString::to_string),
+                session_generation: expected_gen,
+            });
             Ok(OperationCancelStatus::RecordedPreCancel)
         }
     }
 }
 
-/// 仅取消指定 `(repo_id, session_generation)` 绑定的活跃写操作与远程同步操作（R1-P1-11：关仓延迟回收绝不误杀同仓新会话）
+/// 按 `operation_id` 与可选 `repo_id` 取消真实在途仓库操作（兼容旧签名，委托至 `cancel_repo_operation_for_session`）
+pub fn cancel_repo_operation(
+    operation_id: &str,
+    repo_id: Option<&str>,
+) -> Result<OperationCancelStatus, ipc::AppError> {
+    cancel_repo_operation_for_session(operation_id, repo_id, None)
+}
+
+/// 仅取消指定 `(repo_id, session_generation)` 绑定的活跃写操作与远程同步操作，并清理该会话遗留的提前取消记录（R1-P1-11 / C-R1-P1-08）
 pub fn cancel_operations_for_repo_session(repo_id: &str, session_generation: u64) -> usize {
     let trimmed = repo_id.trim();
     if trimmed.is_empty() || session_generation == 0 {
@@ -2783,14 +2950,16 @@ pub fn cancel_operations_for_repo_session(repo_id: &str, session_generation: u64
     }
     let mut cancelled_in_lib = 0usize;
     let sync_count = {
-        let state = lock_mutex(shared_active_operation_registry());
+        let mut state = lock_mutex(shared_active_operation_registry());
+        state.remove_pre_cancels_for_repo_session(trimmed, Some(session_generation));
         for (op_id, entry) in &state.active {
             if entry.repo_id == trimmed && entry.session_generation == Some(session_generation) {
                 let is_finalizing = entry.is_sync
                     && matches!(
-                        crate::git::cli_writer::signal_cancel_sync_atomic(
+                        crate::git::cli_writer::signal_cancel_sync_atomic_for_session(
                             op_id,
                             Some(trimmed),
+                            Some(session_generation),
                             false,
                         ),
                         Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing)
@@ -2807,7 +2976,7 @@ pub fn cancel_operations_for_repo_session(repo_id: &str, session_generation: u64
     cancelled_in_lib.max(sync_count)
 }
 
-/// 取消指定仓库下所有活跃在途写操作与远程同步操作（无会话令牌时的兜底按 repo_id 回收）
+/// 取消指定仓库下所有活跃在途写操作与远程同步操作并清理其提前取消记录（无会话令牌时的兜底按 repo_id 回收）
 pub fn cancel_operations_for_repo(repo_id: &str) -> usize {
     let trimmed = repo_id.trim();
     if trimmed.is_empty() {
@@ -2815,14 +2984,16 @@ pub fn cancel_operations_for_repo(repo_id: &str) -> usize {
     }
     let mut count = 0usize;
     let sync_count = {
-        let state = lock_mutex(shared_active_operation_registry());
+        let mut state = lock_mutex(shared_active_operation_registry());
+        state.remove_pre_cancels_for_repo_session(trimmed, None);
         for (op_id, entry) in &state.active {
             if entry.repo_id == trimmed {
                 let is_finalizing = entry.is_sync
                     && matches!(
-                        crate::git::cli_writer::signal_cancel_sync_atomic(
+                        crate::git::cli_writer::signal_cancel_sync_atomic_for_session(
                             op_id,
                             Some(trimmed),
+                            entry.session_generation,
                             false,
                         ),
                         Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing)
@@ -3625,7 +3796,7 @@ pub mod commands {
             };
         }
 
-        // 1. 真实操作取消路径：`operation.cancel:<operationId>`
+        // 1. 真实操作取消路径：`operation.cancel:<operationId>`（绑定当前活跃仓库与会话代次，防跨仓/跨会话误消费）
         if let Some(raw_op_id) = trimmed.strip_prefix("operation.cancel:") {
             let op_id = raw_op_id.trim();
             if op_id.is_empty() {
@@ -3633,7 +3804,15 @@ pub mod commands {
                     "operation.cancel requires a non-empty operationId suffix",
                 ));
             }
-            crate::cancel_repo_operation(op_id, normalized_repo_id.as_deref())?;
+            let session_gen = normalized_repo_id
+                .as_deref()
+                .and_then(|rid| state.repo_manager.get_handle(rid).ok())
+                .map(|h| h.session_generation());
+            crate::cancel_repo_operation_for_session(
+                op_id,
+                normalized_repo_id.as_deref(),
+                session_gen,
+            )?;
             return Ok(None);
         }
 
@@ -4087,11 +4266,12 @@ pub mod commands {
             operation_id: request.operation_id.clone(),
             registered,
         };
+        let extra_envs = handle.git_env_overrides();
         let result = git::cli_writer::fetch_remote_with_env(
             &handle,
             request,
             on_frame,
-            &[],
+            &extra_envs,
             Some(&cancel_token),
         )
         .await;
@@ -4152,11 +4332,12 @@ pub mod commands {
             operation_id: request.operation_id.clone(),
             registered,
         };
+        let extra_envs = handle.git_env_overrides();
         let result = git::cli_writer::pull_remote_with_env(
             &handle,
             request,
             on_frame,
-            &[],
+            &extra_envs,
             Some(&cancel_token),
         )
         .await;
@@ -4217,11 +4398,12 @@ pub mod commands {
             operation_id: request.operation_id.clone(),
             registered,
         };
+        let extra_envs = handle.git_env_overrides();
         let result = git::cli_writer::push_remote_with_env(
             &handle,
             request,
             on_frame,
-            &[],
+            &extra_envs,
             Some(&cancel_token),
         )
         .await;
@@ -4261,58 +4443,184 @@ pub mod commands {
         repo_push_in_state(&crate::AppState::shared(), request, on_event).await
     }
 
-    /// 创建本地分支并可选立即检出（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中创建本地分支并可选立即检出（11C.1 真实实现，经单仓串行写队列执行，支持取消与写后监听通知）
+    pub async fn repo_branch_create_in_state(
+        state: &crate::AppState,
+        request: ipc::BranchCreateRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        git::cli_writer::validate_branch_create_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::branch_create(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 创建本地分支并可选立即检出（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_branch_create(
         request: ipc::BranchCreateRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_branch_create", "11C.1"))
+        repo_branch_create_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 重命名本地分支（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中安全重命名本地分支（11C.1 真实实现，仅 `-m` 不覆盖，支持取消与写后监听通知）
+    pub async fn repo_branch_rename_in_state(
+        state: &crate::AppState,
+        request: ipc::BranchRenameRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        git::cli_writer::validate_branch_rename_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::branch_rename(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 重命名本地分支（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_branch_rename(
         request: ipc::BranchRenameRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_branch_rename", "11C.1"))
+        repo_branch_rename_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 删除本地分支（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中删除本地分支（11C.1 真实实现，支持 `-d`/`-D` 与当前 HEAD 保护，支持取消与写后监听通知）
+    pub async fn repo_branch_delete_in_state(
+        state: &crate::AppState,
+        request: ipc::BranchDeleteRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        git::cli_writer::validate_branch_delete_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::branch_delete(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 删除本地分支（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_branch_delete(
         request: ipc::BranchDeleteRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_branch_delete", "11C.1"))
+        repo_branch_delete_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 检出目标引用（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中检出目标引用（11C.1 真实实现，仅允许 `Checkout` 意图，拒绝覆盖本地脏改动，支持取消与写后监听通知）
+    pub async fn repo_checkout_ref_in_state(
+        state: &crate::AppState,
+        request: ipc::CheckoutRefRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        ipc::validate_checkout_ref_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::checkout_ref(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 检出目标引用（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_checkout_ref(
         request: ipc::CheckoutRefRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        ipc::validate_checkout_ref_request(&request)?;
-        Err(AppError::not_implemented("repo_checkout_ref", "11C.1"))
+        repo_checkout_ref_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 合并指定源分支到当前分支（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中显式合并指定源分支到当前分支（11C.1 真实实现，冲突进入 Merging 并返回 `RepoConflict`，支持取消与写后监听通知）
+    pub async fn repo_merge_branch_in_state(
+        state: &crate::AppState,
+        request: ipc::MergeBranchRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        git::cli_writer::validate_merge_branch_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::merge_branch(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 合并指定源分支到当前分支（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_merge_branch(
         request: ipc::MergeBranchRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_merge_branch", "11C.1"))
+        repo_merge_branch_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 将当前分支变基至目标引用（11P 冻结桩，计划波次 11C.1 实现）
+    /// 在指定 `AppState` 中显式将当前分支变基至目标引用（11C.1 真实实现，冲突进入 Rebasing 并返回 `RepoConflict`，支持取消与写后监听通知）
+    pub async fn repo_rebase_branch_in_state(
+        state: &crate::AppState,
+        request: ipc::RebaseBranchRequest,
+    ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
+        git::cli_writer::validate_rebase_branch_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::rebase_branch(&handle, request, Some(&cancel_token)).await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 将当前分支变基至目标引用（11C.1 真实实现）
     #[tauri::command]
     pub async fn repo_rebase_branch(
         request: ipc::RebaseBranchRequest,
     ) -> Result<ipc::BranchOperationResponse, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_rebase_branch", "11C.1"))
+        repo_rebase_branch_in_state(&crate::AppState::shared(), request).await
     }
 
     /// 读取单仓身份配置快照（11P 冻结桩，计划波次 11D.3 实现）
@@ -6168,6 +6476,8 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
             | "repo.operation_continue"
             | "repo.operation_skip"
             | "repo.operation_abort"
+            | "branch.new"
+            | "branch.checkout"
             | "remote.fetch"
             | "remote.pull"
             | "remote.push"
@@ -6937,7 +7247,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::BranchCreateRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_branch_create(args.request)).await?)
+            to_json(Box::pin(commands::repo_branch_create_in_state(state, args.request)).await?)
         }
         "repo_branch_rename" => {
             #[derive(Deserialize)]
@@ -6946,7 +7256,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::BranchRenameRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_branch_rename(args.request)).await?)
+            to_json(Box::pin(commands::repo_branch_rename_in_state(state, args.request)).await?)
         }
         "repo_branch_delete" => {
             #[derive(Deserialize)]
@@ -6955,7 +7265,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::BranchDeleteRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_branch_delete(args.request)).await?)
+            to_json(Box::pin(commands::repo_branch_delete_in_state(state, args.request)).await?)
         }
         "repo_checkout_ref" => {
             #[derive(Deserialize)]
@@ -6965,7 +7275,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             }
             let args: Args = parse_args(payload)?;
             ipc::validate_checkout_ref_request(&args.request)?;
-            to_json(Box::pin(commands::repo_checkout_ref(args.request)).await?)
+            to_json(Box::pin(commands::repo_checkout_ref_in_state(state, args.request)).await?)
         }
         "repo_merge_branch" => {
             #[derive(Deserialize)]
@@ -6974,7 +7284,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::MergeBranchRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_merge_branch(args.request)).await?)
+            to_json(Box::pin(commands::repo_merge_branch_in_state(state, args.request)).await?)
         }
         "repo_rebase_branch" => {
             #[derive(Deserialize)]
@@ -6983,7 +7293,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::RebaseBranchRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_rebase_branch(args.request)).await?)
+            to_json(Box::pin(commands::repo_rebase_branch_in_state(state, args.request)).await?)
         }
         "repo_get_identity" => {
             #[derive(Deserialize)]
@@ -10755,6 +11065,8 @@ mod tests {
                 { "id": "view.history", "enabled": true, "checked": false },
                 { "id": "window.bookmarks", "enabled": true },
                 { "id": "repo.amend_toggle", "enabled": true, "checked": false },
+                { "id": "branch.new", "enabled": true },
+                { "id": "branch.checkout", "enabled": true },
                 { "id": "remote.fetch", "enabled": true },
                 { "id": "remote.pull", "enabled": true },
                 { "id": "remote.push", "enabled": true }
@@ -10800,6 +11112,8 @@ mod tests {
             "view.history",
             "window.bookmarks",
             "repo.amend_toggle",
+            "branch.new",
+            "branch.checkout",
             "remote.fetch",
             "remote.pull",
             "remote.push",
@@ -10830,13 +11144,8 @@ mod tests {
             assert_eq!(emitted[0].1.payload.selection_epoch, Some(11));
         }
 
-        // 未交付波次动作仍必须被白名单拦下，不发出任何事件
-        for blocked_action in [
-            "branch.new",
-            "branch.checkout",
-            "view.stashes",
-            "remote.manage",
-        ] {
+        // 未交付波次动作仍必须被白名单拦下，不发出任何事件（11C 已交付 branch.new / branch.checkout，保留 view.stashes / remote.manage 拦截）
+        for blocked_action in ["view.stashes", "remote.manage"] {
             assert!(!is_dispatchable_native_menu_action(blocked_action));
             let mut emitted = Vec::new();
             let skipped =
@@ -10919,9 +11228,8 @@ mod tests {
                 other => panic!("round {round}: unexpected cancel status {other:?}"),
             }
 
-            let still_pre_cancelled = lock_mutex(shared_active_operation_registry())
-                .pre_cancelled_set
-                .contains(&op_id);
+            let still_pre_cancelled =
+                lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&op_id);
             assert!(
                 !still_pre_cancelled,
                 "round {round}: op_id '{op_id}' must not leak in pre_cancelled_set"
@@ -11142,8 +11450,7 @@ mod tests {
                 .expect("post-terminal cancel must succeed idempotently");
             assert_eq!(post_status, OperationCancelStatus::AlreadyFinished);
             assert!(!lock_mutex(shared_active_operation_registry())
-                .pre_cancelled_set
-                .contains(&op_id));
+                .has_pre_cancel_for_op(&op_id));
 
             // 2. 模拟 cli_writer 已达终态/收尾而 lib.rs 外层守卫尚未退出临界区的窗口：
             //    同步条目（is_sync=true）在 lib.rs 仍活跃时，cancel_repo_operation 必须返回 AlreadyFinished 且不触发 token.cancel()
@@ -11173,5 +11480,142 @@ mod tests {
 
             assert!(state.close_repo(&repo_id).await.expect("close repo"));
         });
+    }
+
+    /// C-R1-P1-06：验证原生菜单放行 `branch.new` 与 `branch.checkout`，并严格服从 `menu.sync` 启用/禁用态
+    #[test]
+    fn c_r1_p1_06_native_menu_branch_actions_respect_menu_sync_enable_and_disable() {
+        let win_label = "win-c-r1-p1-06";
+        clear_window_menu_context(Some(win_label));
+
+        let targets = [ActionTargetWindow {
+            label: win_label.to_string(),
+            focused: true,
+        }];
+
+        // 1. 当 menu.sync 将 branch.new / branch.checkout 标记为禁用（例如忙碌或无仓）时，绝不派发事件
+        let disabled_payload = serde_json::json!({
+            "windowLabel": win_label,
+            "repoId": "repo-c-r1-p1-06",
+            "selectionEpoch": 1,
+            "items": [
+                { "id": "branch.new", "enabled": false },
+                { "id": "branch.checkout", "enabled": false }
+            ]
+        });
+        sync_window_menu_context_json(&disabled_payload.to_string(), Some("repo-c-r1-p1-06"))
+            .expect("sync disabled branch menu items");
+
+        for action_id in ["branch.new", "branch.checkout"] {
+            assert!(is_dispatchable_native_menu_action(action_id));
+            let mut emitted = Vec::new();
+            let skipped = handle_native_menu_event_to_targets(action_id, &targets, |label, env| {
+                emitted.push((label.to_string(), env.clone()));
+                Ok(())
+            })
+            .expect("disabled menu item must cleanly skip");
+            assert!(skipped.is_none());
+            assert!(emitted.is_empty());
+        }
+
+        // 2. 当 menu.sync 将二者同步为启用后，原生菜单准确向聚焦窗口派发对应动作与代次
+        let enabled_payload = serde_json::json!({
+            "windowLabel": win_label,
+            "repoId": "repo-c-r1-p1-06",
+            "selectionEpoch": 2,
+            "items": [
+                { "id": "branch.new", "enabled": true },
+                { "id": "branch.checkout", "enabled": true }
+            ]
+        });
+        sync_window_menu_context_json(&enabled_payload.to_string(), Some("repo-c-r1-p1-06"))
+            .expect("sync enabled branch menu items");
+
+        for action_id in ["branch.new", "branch.checkout"] {
+            let mut emitted = Vec::new();
+            let delivery =
+                handle_native_menu_event_to_targets(action_id, &targets, |label, env| {
+                    emitted.push((label.to_string(), env.clone()));
+                    Ok(())
+                })
+                .expect("enabled menu item dispatch must succeed")
+                .expect("enabled branch menu action must produce delivery");
+            assert_eq!(delivery.target_window_label.as_deref(), Some(win_label));
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].1.payload.action_id, action_id);
+            assert_eq!(emitted[0].1.payload.selection_epoch, Some(2));
+        }
+
+        clear_window_menu_context(Some(win_label));
+    }
+
+    /// C-R1-P1-08：提前取消记录绑定 `(repo_id, session_generation)`，跨仓或跨会话绝不误消费、不误取消活跃操作
+    #[test]
+    fn c_r1_p1_08_pre_cancel_records_isolate_by_repo_and_session_generation() {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let shared_op_id = format!("op-cr1-p108-{nonce}");
+        let repo_a = format!("repo-a-{nonce}");
+        let repo_b = format!("repo-b-{nonce}");
+
+        // 1. 对 (repo_a, gen=1) 记录提前取消
+        let status_a = cancel_repo_operation_for_session(&shared_op_id, Some(&repo_a), Some(1))
+            .expect("record pre-cancel for repo_a gen 1");
+        assert_eq!(status_a, OperationCancelStatus::RecordedPreCancel);
+
+        // 2. repo_b 以相同 operation_id 注册活跃操作：绝不可误消费 repo_a 的提前取消记录
+        let (tok_b, reg_b) =
+            register_active_operation_token_for_session(&shared_op_id, &repo_b, Some(1))
+                .expect("repo_b must register cleanly");
+        assert!(reg_b);
+        assert!(
+            !tok_b.is_cancelled(),
+            "repo_b MUST NOT consume repo_a's pre-cancel record"
+        );
+
+        // 对 repo_a 发起取消绝不能误取消 repo_b 的活跃操作
+        let cross_err = cancel_repo_operation_for_session(&shared_op_id, Some(&repo_a), Some(1))
+            .expect_err("cross-repo cancel against active repo_b op must fail");
+        assert_eq!(cross_err.code, ipc::AppErrorCode::InvalidInput);
+        assert!(!tok_b.is_cancelled());
+
+        // 对同仓 repo_b 但不同会话代次 gen=2 发起取消同样必须拒绝
+        let cross_gen_err =
+            cancel_repo_operation_for_session(&shared_op_id, Some(&repo_b), Some(2))
+                .expect_err("mismatched session generation cancel must fail");
+        assert_eq!(cross_gen_err.code, ipc::AppErrorCode::InvalidInput);
+        assert!(!tok_b.is_cancelled());
+        finish_active_operation(&shared_op_id);
+
+        // 3. repo_a 的新会话代次 gen=2 注册相同 operation_id：绝不可误消费 gen=1 的提前取消记录
+        let (tok_a2, reg_a2) =
+            register_active_operation_token_for_session(&shared_op_id, &repo_a, Some(2))
+                .expect("repo_a gen 2 must register cleanly");
+        assert!(reg_a2);
+        assert!(
+            !tok_a2.is_cancelled(),
+            "repo_a gen 2 MUST NOT consume repo_a gen 1's pre-cancel record"
+        );
+        finish_active_operation(&shared_op_id);
+
+        // 4. repo_a 的原会话代次 gen=1 最终注册时，准确消费其自身提前取消记录并立即取消
+        let (tok_a1, reg_a1) =
+            register_active_operation_token_for_session(&shared_op_id, &repo_a, Some(1))
+                .expect("repo_a gen 1 must consume its own pre-cancel");
+        assert!(!reg_a1);
+        assert!(tok_a1.is_cancelled());
+        assert!(
+            !lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&shared_op_id)
+        );
+
+        // 5. 会话关闭时 `cancel_operations_for_repo_session` 会自动清理该会话遗留的提前取消记录
+        let cleanup_op = format!("op-cr1-p108-cleanup-{nonce}");
+        assert_eq!(
+            cancel_repo_operation_for_session(&cleanup_op, Some(&repo_a), Some(7))
+                .expect("record pre-cancel for cleanup test"),
+            OperationCancelStatus::RecordedPreCancel
+        );
+        assert!(lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&cleanup_op));
+        let _ = cancel_operations_for_repo_session(&repo_a, 7);
+        assert!(!lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&cleanup_op));
     }
 }
