@@ -19,17 +19,20 @@ use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunne
 use crate::git::reader::{self, IndexFingerprint};
 use crate::git::state::{self, OperationExitAction, RepoStateProbe, StateAction};
 use crate::ipc::{
-    sanitize_diagnostic, validate_clone_request, validate_clone_stream_frame, AppError,
-    CloneCancelRequest, CloneCancelResponse, CloneCleanupStatus, ClonePhase,
-    CloneProgressStreamAccumulator, CloneRepoRequest, CloneRepoResponse, CloneStreamFrame,
-    CloneTerminalKind, CommitRequest, FileChangeStatus, HeadKind, InitRepoRequest,
-    InitRepoResponse, RepoOperationKind, RepoSnapshot, StagePathsRequest, SyncAuthMode,
-    UnstagePathsRequest, MAX_JS_SAFE_INT,
+    sanitize_diagnostic, validate_clone_request, validate_clone_stream_frame,
+    validate_fetch_request, validate_plain_branch_name, validate_pull_request,
+    validate_push_request, validate_sync_stream_frame, AppError, CloneCancelRequest,
+    CloneCancelResponse, CloneCleanupStatus, ClonePhase, CloneProgressStreamAccumulator,
+    CloneRepoRequest, CloneRepoResponse, CloneStreamFrame, CloneTerminalKind, CommitRequest,
+    FetchRequest, FileChangeStatus, HeadKind, InitRepoRequest, InitRepoResponse, ListRefsRequest,
+    PullRequest, PullStrategy, PushRequest, RefTreeSnapshot, RepoOperationKind, RepoSnapshot,
+    StagePathsRequest, SyncAuthMode, SyncOperationResponse, SyncStreamFrame, UnstagePathsRequest,
+    MAX_JS_SAFE_INT,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget};
 use crate::repo_manager::{
-    derive_repo_id, resolve_canonical_repo_paths, RepoHandle, RepoManager, WriteContext,
-    WriteOpRequest,
+    derive_repo_id, resolve_canonical_repo_paths, RepoHandle, RepoManager, RepoSessionToken,
+    WriteContext, WriteOpRequest,
 };
 
 /// 常规本地 Git 写命令超时上限（30 秒）
@@ -67,6 +70,14 @@ const CLONE_OWNER_MARKER_FILE: &str = ".turret-clone-owner";
 const MAX_BOUNDED_CLONE_TERMINAL_RECORDS: usize = 512;
 const MAX_BOUNDED_EARLY_CLONE_CANCELS: usize = 512;
 const EARLY_CLONE_CANCEL_TTL: Duration = Duration::from_secs(60);
+
+/// 远端同步（Fetch / Pull / Push）传输超时上限、有界诊断尾部与取消注册表容量上限
+const SYNC_GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_SYNC_DIAGNOSTIC_TAIL_BYTES: usize = 64 * 1024;
+const MAX_SYNC_UNBROKEN_LINE_BYTES: usize = 16 * 1024;
+const MAX_BOUNDED_SYNC_TERMINAL_RECORDS: usize = 512;
+const MAX_BOUNDED_EARLY_SYNC_CANCELS: usize = 512;
+const EARLY_SYNC_CANCEL_TTL: Duration = Duration::from_secs(60);
 
 /// `git commit --no-verify` 跳过范围的如实说明
 const NO_VERIFY_SKIPPED_NOTE: &str = "git commit --no-verify skips only pre-commit and commit-msg hooks; prepare-commit-msg, commit signing, author identity checks, and repository locks remain enforced.";
@@ -9040,6 +9051,3184 @@ pub async fn cancel_clone(request: CloneCancelRequest) -> Result<CloneCancelResp
     }
 }
 
+// ============================================================================
+// M1.1 卡片 11B.4：远程同步（Fetch / Pull / Push）前台策略、流式帧与取消注册表
+// ============================================================================
+
+/// 同步会话阶段（在注册表锁内原子推进，确保取消受理与终态结算互斥）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncSessionPhase {
+    Cancellable,
+    Cancelling,
+    Finalizing,
+}
+
+/// 同步会话最终实际结算的终态类别（通知 `cancel_sync` 等待方，保证取消回执、命令返回值与终态帧三方严格一致）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTerminalOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// 跨模块非阻塞同步取消裁定结果（供 `lib.rs` 在单一锁临界区内与普通写操作注册表原子协调）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCancelSignalOutcome {
+    /// 命中处于 `Cancellable` / `Cancelling` 阶段的活跃同步操作并已触发取消信号
+    SignalledActive,
+    /// 目标同步操作已进入不可逆的 `Finalizing` 收尾阶段，不可再受理取消
+    AlreadyFinalizing,
+    /// 目标同步操作已达终态并记录于终态缓存
+    AlreadyTerminal,
+    /// 同步注册表中未找到该 `operation_id`
+    NotFound,
+}
+
+/// 注册表内单个活跃同步操作条目（绑定 `RepoHandle` 打开会话代次，杜绝旧会话回收误杀新会话同步）
+struct SyncActiveEntry {
+    generation: u64,
+    repo_id: String,
+    session_generation: u64,
+    phase: SyncSessionPhase,
+    cancel_token: CancellationToken,
+    terminal_tx: watch::Sender<Option<SyncTerminalOutcome>>,
+}
+
+/// 进程级同步操作取消与终态注册表（全部记忆表严格有界，防止长时运行内存泄漏）
+#[derive(Default)]
+struct SyncRegistryState {
+    next_generation: u64,
+    active: HashMap<String, SyncActiveEntry>,
+    terminal_records: HashMap<String, (u64, SyncTerminalOutcome)>,
+    terminal_order: VecDeque<(String, u64)>,
+    early_cancels: HashMap<String, Instant>,
+    early_cancel_order: VecDeque<(String, Instant)>,
+}
+
+impl SyncRegistryState {
+    fn purge_expired_early_cancels(&mut self, now: Instant) {
+        while let Some((op_id, recorded_at)) = self.early_cancel_order.front() {
+            let expired = now.saturating_duration_since(*recorded_at) >= EARLY_SYNC_CANCEL_TTL;
+            let stale_entry = self.early_cancels.get(op_id) != Some(recorded_at);
+            if expired || stale_entry {
+                let (popped_id, popped_at) = self
+                    .early_cancel_order
+                    .pop_front()
+                    .expect("front checked above");
+                if self.early_cancels.get(&popped_id) == Some(&popped_at) {
+                    self.early_cancels.remove(&popped_id);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_early_cancel(&mut self, operation_id: &str) {
+        let now = Instant::now();
+        self.purge_expired_early_cancels(now);
+        while self.early_cancels.len() >= MAX_BOUNDED_EARLY_SYNC_CANCELS
+            && !self.early_cancels.contains_key(operation_id)
+        {
+            if let Some((oldest_id, oldest_at)) = self.early_cancel_order.pop_front() {
+                if self.early_cancels.get(&oldest_id) == Some(&oldest_at) {
+                    self.early_cancels.remove(&oldest_id);
+                }
+            } else {
+                break;
+            }
+        }
+        self.early_cancels.insert(operation_id.to_string(), now);
+        self.early_cancel_order
+            .push_back((operation_id.to_string(), now));
+    }
+
+    fn take_early_cancel(&mut self, operation_id: &str) -> bool {
+        let now = Instant::now();
+        self.purge_expired_early_cancels(now);
+        if let Some(recorded_at) = self.early_cancels.remove(operation_id) {
+            self.early_cancel_order.retain(|(id, _)| id != operation_id);
+            return now.saturating_duration_since(recorded_at) < EARLY_SYNC_CANCEL_TTL;
+        }
+        false
+    }
+
+    fn clear_early_cancel(&mut self, operation_id: &str) {
+        self.early_cancels.remove(operation_id);
+        self.early_cancel_order.retain(|(id, _)| id != operation_id);
+    }
+
+    fn record_terminal(
+        &mut self,
+        operation_id: &str,
+        generation: u64,
+        outcome: SyncTerminalOutcome,
+    ) {
+        if let Some(entry) = self.active.get(operation_id) {
+            if entry.generation == generation {
+                if let Some(removed) = self.active.remove(operation_id) {
+                    let _ = removed.terminal_tx.send_replace(Some(outcome));
+                }
+            }
+        }
+        if self.terminal_records.contains_key(operation_id) {
+            self.terminal_order.retain(|(id, _)| id != operation_id);
+        }
+        while self.terminal_records.len() >= MAX_BOUNDED_SYNC_TERMINAL_RECORDS
+            && !self.terminal_records.contains_key(operation_id)
+        {
+            if let Some((oldest_id, oldest_gen)) = self.terminal_order.pop_front() {
+                if self
+                    .terminal_records
+                    .get(&oldest_id)
+                    .is_some_and(|(gen_val, _)| *gen_val == oldest_gen)
+                {
+                    self.terminal_records.remove(&oldest_id);
+                }
+            } else {
+                break;
+            }
+        }
+        self.terminal_order
+            .push_back((operation_id.to_string(), generation));
+        self.terminal_records
+            .insert(operation_id.to_string(), (generation, outcome));
+    }
+}
+
+fn shared_sync_registry() -> &'static StdMutex<SyncRegistryState> {
+    static REGISTRY: OnceLock<StdMutex<SyncRegistryState>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(SyncRegistryState::default()))
+}
+
+/// 可克隆的同步会话 `Finalizing` 切换柄：允许写闭包在确认写操作成功后同步切入不可逆收尾阶段，
+/// 并同步停用外部取消转发桥，杜绝进入 Finalizing 后仍被取消入口误报已接受取消。
+#[derive(Clone)]
+struct SyncSessionFinalizer {
+    operation_id: String,
+    generation: u64,
+    bridge_disarmed: Arc<AtomicBool>,
+}
+
+impl SyncSessionFinalizer {
+    /// 原子切入 `Finalizing` 阶段并停用外部取消转发桥（锁内单向推进，永不再回退为取消态）
+    fn mark_finalizing(&self) {
+        self.bridge_disarmed.store(true, Ordering::Release);
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        if let Some(entry) = reg.active.get_mut(&self.operation_id) {
+            if entry.generation == self.generation {
+                entry.phase = SyncSessionPhase::Finalizing;
+            }
+        }
+    }
+}
+
+/// 同步会话注册守卫（确保完成、失败、取消或提前 Drop 时必定通知取消等待者并释放活跃条目）
+struct SyncSessionRegistrationGuard {
+    operation_id: String,
+    generation: u64,
+    bridge_disarmed: Arc<AtomicBool>,
+    finalized: bool,
+}
+
+impl SyncSessionRegistrationGuard {
+    /// 在首次异步等待前同步登记同步操作（绑定精确 `session_generation`），并消费提前到达的取消请求或已取消的外部令牌
+    fn register(
+        operation_id: &str,
+        repo_id: &str,
+        session_generation: u64,
+        external_cancel: Option<&CancellationToken>,
+    ) -> Result<(Self, CancellationToken, bool), AppError> {
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        if reg.active.contains_key(operation_id) {
+            return Err(AppError::invalid_input(format!(
+                "Sync operation_id '{operation_id}' is already active"
+            )));
+        }
+        reg.terminal_records.remove(operation_id);
+        reg.terminal_order.retain(|(id, _)| id != operation_id);
+
+        reg.next_generation = reg.next_generation.saturating_add(1);
+        let generation = reg.next_generation;
+        let pre_cancelled = reg.take_early_cancel(operation_id)
+            || external_cancel.is_some_and(CancellationToken::is_cancelled);
+        let cancel_token = CancellationToken::new();
+        let phase = if pre_cancelled {
+            cancel_token.cancel();
+            SyncSessionPhase::Cancelling
+        } else {
+            SyncSessionPhase::Cancellable
+        };
+        let (terminal_tx, _rx) = watch::channel(None);
+        reg.active.insert(
+            operation_id.to_string(),
+            SyncActiveEntry {
+                generation,
+                repo_id: repo_id.to_string(),
+                session_generation,
+                phase,
+                cancel_token: cancel_token.clone(),
+                terminal_tx,
+            },
+        );
+        Ok((
+            Self {
+                operation_id: operation_id.to_string(),
+                generation,
+                bridge_disarmed: Arc::new(AtomicBool::new(false)),
+                finalized: false,
+            },
+            cancel_token,
+            pre_cancelled,
+        ))
+    }
+
+    /// 返回与当前会话绑定的 `Finalizing` 原子切换柄
+    fn finalizer(&self) -> SyncSessionFinalizer {
+        SyncSessionFinalizer {
+            operation_id: self.operation_id.clone(),
+            generation: self.generation,
+            bridge_disarmed: Arc::clone(&self.bridge_disarmed),
+        }
+    }
+
+    /// 返回共享桥接停用标记（供 `CancelBridgeGuard` 在进入 `Finalizing` 后拒绝对 `reg_cancel` 转发取消）
+    fn bridge_disarmed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.bridge_disarmed)
+    }
+
+    /// 结算同步会话并以真实终态唤醒所有等待退出的 `cancel_sync` 调用方
+    fn finish(&mut self, outcome: SyncTerminalOutcome) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        self.bridge_disarmed.store(true, Ordering::Release);
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        reg.record_terminal(&self.operation_id, self.generation, outcome);
+    }
+}
+
+impl Drop for SyncSessionRegistrationGuard {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            self.bridge_disarmed.store(true, Ordering::Release);
+            let mut reg = lock_std_mutex(shared_sync_registry());
+            reg.record_terminal(
+                &self.operation_id,
+                self.generation,
+                SyncTerminalOutcome::Failed,
+            );
+        }
+    }
+}
+
+/// 轻量取消转发守卫：将外部 `CancellationToken` 与所属 `RepoSessionToken` 的关闭事件桥接到同步注册表令牌，
+/// 一旦进入 `Finalizing` 或离开作用域立即停止转发（零 `tokio::select!`）。
+struct CancelBridgeGuard {
+    disarmed: Arc<AtomicBool>,
+    external_abort: Option<tokio::task::AbortHandle>,
+    session_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl CancelBridgeGuard {
+    fn link(
+        external: Option<&CancellationToken>,
+        session_token: Option<&Arc<RepoSessionToken>>,
+        target: &CancellationToken,
+        disarmed: Arc<AtomicBool>,
+    ) -> Self {
+        let external_abort = match external {
+            None => None,
+            Some(ext) if ext.is_cancelled() => {
+                if !disarmed.load(Ordering::Acquire) {
+                    target.cancel();
+                }
+                None
+            }
+            Some(ext) => {
+                let ext_clone = ext.clone();
+                let target_clone = target.clone();
+                let disarmed_clone = Arc::clone(&disarmed);
+                tokio::runtime::Handle::try_current().ok().map(|rt| {
+                    rt.spawn(async move {
+                        ext_clone.cancelled().await;
+                        if !disarmed_clone.load(Ordering::Acquire) {
+                            target_clone.cancel();
+                        }
+                    })
+                    .abort_handle()
+                })
+            }
+        };
+
+        let session_abort = match session_token {
+            None => None,
+            Some(tok) if tok.is_closed() => {
+                if !disarmed.load(Ordering::Acquire) {
+                    target.cancel();
+                }
+                None
+            }
+            Some(tok) => {
+                let tok_clone = Arc::clone(tok);
+                let target_clone = target.clone();
+                let disarmed_clone = Arc::clone(&disarmed);
+                tokio::runtime::Handle::try_current().ok().map(|rt| {
+                    rt.spawn(async move {
+                        tok_clone.closed().await;
+                        if !disarmed_clone.load(Ordering::Acquire) {
+                            target_clone.cancel();
+                        }
+                    })
+                    .abort_handle()
+                })
+            }
+        };
+
+        Self {
+            disarmed,
+            external_abort,
+            session_abort,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed.store(true, Ordering::Release);
+        if let Some(handle) = self.external_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.session_abort.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+async fn wait_sync_terminal_outcome(
+    terminal_rx: &mut watch::Receiver<Option<SyncTerminalOutcome>>,
+) -> SyncTerminalOutcome {
+    loop {
+        if let Some(outcome) = *terminal_rx.borrow_and_update() {
+            return outcome;
+        }
+        if terminal_rx.changed().await.is_err() {
+            return SyncTerminalOutcome::Failed;
+        }
+    }
+}
+
+/// 取消指定 `operation_id` 对应的活跃远程同步操作（Fetch / Pull / Push）：
+/// 触发受监管进程树终止信号并异步等待整个进程组及子孙进程确认退出与终态裁定后返回；
+/// - 仅当目标活跃操作最终确实以 `Cancelled` 终态结算时返回 `Ok(true)`（确保取消回执与终态帧 100% 一致）；
+/// - 已处于取消中、`Finalizing` 收尾阶段、终态或尚未注册（同时记入有界提前取消表）时幂等返回 `Ok(false)`。
+pub async fn cancel_sync(operation_id: &str) -> Result<bool, AppError> {
+    let trimmed = operation_id.trim();
+    if trimmed.is_empty() || operation_id.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(
+            "Sync cancel operation_id must be non-empty without control characters",
+        ));
+    }
+    let op_id = trimmed.to_string();
+
+    enum SyncCancelDecision {
+        AcceptAndWait {
+            cancel_token: CancellationToken,
+            terminal_rx: watch::Receiver<Option<SyncTerminalOutcome>>,
+        },
+        DuplicateWait {
+            terminal_rx: watch::Receiver<Option<SyncTerminalOutcome>>,
+        },
+        AlreadyDone,
+    }
+
+    let decision = {
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        if let Some(entry) = reg.active.get_mut(&op_id) {
+            match entry.phase {
+                SyncSessionPhase::Cancellable => {
+                    entry.phase = SyncSessionPhase::Cancelling;
+                    SyncCancelDecision::AcceptAndWait {
+                        cancel_token: entry.cancel_token.clone(),
+                        terminal_rx: entry.terminal_tx.subscribe(),
+                    }
+                }
+                SyncSessionPhase::Cancelling => SyncCancelDecision::DuplicateWait {
+                    terminal_rx: entry.terminal_tx.subscribe(),
+                },
+                SyncSessionPhase::Finalizing => SyncCancelDecision::AlreadyDone,
+            }
+        } else if reg.terminal_records.contains_key(&op_id) {
+            SyncCancelDecision::AlreadyDone
+        } else {
+            reg.record_early_cancel(&op_id);
+            SyncCancelDecision::AlreadyDone
+        }
+    };
+
+    match decision {
+        SyncCancelDecision::AcceptAndWait {
+            cancel_token,
+            mut terminal_rx,
+        } => {
+            cancel_token.cancel();
+            let outcome = wait_sync_terminal_outcome(&mut terminal_rx).await;
+            Ok(outcome == SyncTerminalOutcome::Cancelled)
+        }
+        SyncCancelDecision::DuplicateWait { mut terminal_rx } => {
+            let _ = wait_sync_terminal_outcome(&mut terminal_rx).await;
+            Ok(false)
+        }
+        SyncCancelDecision::AlreadyDone => Ok(false),
+    }
+}
+
+/// 原子非阻塞触发指定 `operation_id` 的同步操作取消（区分 `Finalizing` / `AlreadyTerminal` / `NotFound`，
+/// 可选在未命中时于同一临界区内登记提前取消；供 `lib.rs` 按固定锁序原子协调）。
+pub fn signal_cancel_sync_atomic(
+    operation_id: &str,
+    expected_repo_id: Option<&str>,
+    record_early_if_missing: bool,
+) -> Result<SyncCancelSignalOutcome, AppError> {
+    let key = operation_id.trim();
+    if key.is_empty() {
+        return Ok(SyncCancelSignalOutcome::NotFound);
+    }
+    let expected_repo = expected_repo_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let (outcome, token_to_cancel) = {
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        if let Some(entry) = reg.active.get_mut(key) {
+            if let Some(req_repo) = expected_repo {
+                if entry.repo_id != req_repo {
+                    return Err(AppError::invalid_input(format!(
+                        "Sync operation '{key}' does not belong to repository '{req_repo}'"
+                    )));
+                }
+            }
+            match entry.phase {
+                SyncSessionPhase::Cancellable | SyncSessionPhase::Cancelling => {
+                    entry.phase = SyncSessionPhase::Cancelling;
+                    (
+                        SyncCancelSignalOutcome::SignalledActive,
+                        Some(entry.cancel_token.clone()),
+                    )
+                }
+                SyncSessionPhase::Finalizing => (SyncCancelSignalOutcome::AlreadyFinalizing, None),
+            }
+        } else if reg.terminal_records.contains_key(key) {
+            (SyncCancelSignalOutcome::AlreadyTerminal, None)
+        } else {
+            if record_early_if_missing {
+                reg.record_early_cancel(key);
+            }
+            (SyncCancelSignalOutcome::NotFound, None)
+        }
+    };
+
+    if let Some(token) = token_to_cancel {
+        token.cancel();
+    }
+    Ok(outcome)
+}
+
+/// 清除同步注册表有界提前取消表中指定 `operation_id` 的残留记录（供 `lib.rs` 消费提前取消后防残留调用）
+pub fn clear_early_sync_cancel(operation_id: &str) {
+    let key = operation_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    lock_std_mutex(shared_sync_registry()).clear_early_cancel(key);
+}
+
+/// 非阻塞触发指定 `operation_id` 活跃同步操作的取消信号（可选校验 `repo_id` 归属，供既有同步桥接调用）
+pub fn signal_cancel_sync(
+    operation_id: &str,
+    expected_repo_id: Option<&str>,
+) -> Result<bool, AppError> {
+    Ok(matches!(
+        signal_cancel_sync_atomic(operation_id, expected_repo_id, false)?,
+        SyncCancelSignalOutcome::SignalledActive
+    ))
+}
+
+/// 非阻塞取消指定 `(repo_id, session_generation)` 精确会话下的全部未进入 `Finalizing` 的活跃远程同步操作：
+/// 仅匹配同一打开代次，彻底杜绝旧仓会话延迟回收取消同路径新会话的同步任务（R1-P1-11）。
+pub fn signal_cancel_syncs_for_repo_session(repo_id: &str, session_generation: u64) -> usize {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() || session_generation == 0 {
+        return 0;
+    }
+    let tokens: Vec<CancellationToken> = {
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        reg.active
+            .values_mut()
+            .filter(|entry| {
+                entry.repo_id == trimmed && entry.session_generation == session_generation
+            })
+            .filter_map(|entry| {
+                if matches!(
+                    entry.phase,
+                    SyncSessionPhase::Cancellable | SyncSessionPhase::Cancelling
+                ) {
+                    entry.phase = SyncSessionPhase::Cancelling;
+                    Some(entry.cancel_token.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let count = tokens.len();
+    for token in tokens {
+        token.cancel();
+    }
+    count
+}
+
+/// 非阻塞取消指定 `repo_id` 下的全部未进入 `Finalizing` 的活跃远程同步操作（保持既有公开签名向后兼容）
+pub fn signal_cancel_syncs_for_repo(repo_id: &str) -> usize {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let tokens: Vec<CancellationToken> = {
+        let mut reg = lock_std_mutex(shared_sync_registry());
+        reg.active
+            .values_mut()
+            .filter(|entry| entry.repo_id == trimmed)
+            .filter_map(|entry| {
+                if matches!(
+                    entry.phase,
+                    SyncSessionPhase::Cancellable | SyncSessionPhase::Cancelling
+                ) {
+                    entry.phase = SyncSessionPhase::Cancelling;
+                    Some(entry.cancel_token.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let count = tokens.len();
+    for token in tokens {
+        token.cancel();
+    }
+    count
+}
+
+/// 返回当前同步注册表中仍处于活跃态的远程同步操作数量（用于诊断与零泄漏验证）
+pub fn active_sync_operation_count() -> usize {
+    lock_std_mutex(shared_sync_registry()).active.len()
+}
+
+/// 同步流式帧有序发射器（保证 `seq` 单调递增、每帧通过契约校验、脱敏且终态互斥）
+struct SyncFrameEmitterState {
+    next_seq: u64,
+    terminal_emitted: bool,
+    last_auth_hint: Option<Option<String>>,
+}
+
+struct SyncFrameEmitter {
+    operation_id: String,
+    on_frame: Arc<dyn Fn(SyncStreamFrame) + Send + Sync + 'static>,
+    state: StdMutex<SyncFrameEmitterState>,
+}
+
+impl SyncFrameEmitter {
+    fn new<F>(operation_id: String, on_frame: F) -> Self
+    where
+        F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+    {
+        Self {
+            operation_id,
+            on_frame: Arc::new(on_frame),
+            state: StdMutex::new(SyncFrameEmitterState {
+                next_seq: 1,
+                terminal_emitted: false,
+                last_auth_hint: None,
+            }),
+        }
+    }
+
+    fn emit_progress(&self, phase: &str, percent: Option<u8>, message: Option<String>) {
+        let clean_phase: String = phase.trim().chars().filter(|ch| !ch.is_control()).collect();
+        if clean_phase.is_empty() {
+            return;
+        }
+        let clean_percent = percent.filter(|&p| p <= 100);
+        let clean_message = message.map(|m| sanitize_diagnostic(&m));
+
+        let mut guard = lock_std_mutex(&self.state);
+        if guard.terminal_emitted || guard.next_seq >= MAX_JS_SAFE_INT {
+            return;
+        }
+        let seq = guard.next_seq;
+        let frame = SyncStreamFrame::Progress {
+            operation_id: self.operation_id.clone(),
+            seq,
+            phase: clean_phase,
+            percent: clean_percent,
+            message: clean_message,
+        };
+        if validate_sync_stream_frame(&frame).is_ok() {
+            guard.next_seq = seq.saturating_add(1);
+            (self.on_frame)(frame);
+        }
+    }
+
+    fn emit_auth_waiting(&self, prompt_hint: Option<String>) {
+        let clean_hint = prompt_hint
+            .map(|raw| {
+                sanitize_diagnostic(&raw)
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut guard = lock_std_mutex(&self.state);
+        if guard.terminal_emitted || guard.next_seq >= MAX_JS_SAFE_INT {
+            return;
+        }
+        if guard.last_auth_hint.as_ref() == Some(&clean_hint) {
+            return;
+        }
+        let seq = guard.next_seq;
+        let frame = SyncStreamFrame::AuthWaiting {
+            operation_id: self.operation_id.clone(),
+            seq,
+            prompt_hint: clean_hint.clone(),
+        };
+        if validate_sync_stream_frame(&frame).is_ok() {
+            guard.next_seq = seq.saturating_add(1);
+            guard.last_auth_hint = Some(clean_hint);
+            (self.on_frame)(frame);
+        }
+    }
+
+    fn emit_completed(&self, state_version: u64) {
+        let mut guard = lock_std_mutex(&self.state);
+        if guard.terminal_emitted {
+            return;
+        }
+        let seq = guard.next_seq.min(MAX_JS_SAFE_INT);
+        let frame = SyncStreamFrame::Completed {
+            operation_id: self.operation_id.clone(),
+            seq,
+            state_version: state_version.max(1),
+        };
+        if validate_sync_stream_frame(&frame).is_ok() {
+            guard.next_seq = seq.saturating_add(1);
+            guard.terminal_emitted = true;
+            (self.on_frame)(frame);
+        }
+    }
+
+    fn emit_failed(&self, error: AppError) {
+        let mut guard = lock_std_mutex(&self.state);
+        if guard.terminal_emitted {
+            return;
+        }
+        let seq = guard.next_seq.min(MAX_JS_SAFE_INT);
+        let mut clean_error = error.sanitize();
+        if clean_error.message.trim().is_empty() {
+            clean_error.message = "Remote sync operation failed".to_string();
+        }
+        let frame = SyncStreamFrame::Failed {
+            operation_id: self.operation_id.clone(),
+            seq,
+            error: clean_error,
+        };
+        if validate_sync_stream_frame(&frame).is_ok() {
+            guard.next_seq = seq.saturating_add(1);
+            guard.terminal_emitted = true;
+            (self.on_frame)(frame);
+        }
+    }
+
+    fn emit_cancelled(&self) {
+        let mut guard = lock_std_mutex(&self.state);
+        if guard.terminal_emitted {
+            return;
+        }
+        let seq = guard.next_seq.min(MAX_JS_SAFE_INT);
+        let frame = SyncStreamFrame::Cancelled {
+            operation_id: self.operation_id.clone(),
+            seq,
+        };
+        if validate_sync_stream_frame(&frame).is_ok() {
+            guard.next_seq = seq.saturating_add(1);
+            guard.terminal_emitted = true;
+            (self.on_frame)(frame);
+        }
+    }
+}
+
+/// 剥离终端行内 ANSI CSI 转义序列（如 `\x1b[K`），避免干扰同步进度与认证提示匹配
+fn strip_sync_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next_ch in chars.by_ref() {
+                if ('@'..='~').contains(&next_ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 大小写不敏感剥离 ASCII 前缀并返回剩余切片
+fn strip_sync_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() < prefix.len() || !input.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = input.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+/// 从同步进度内容区解析合法的 `(0..=100)%`（仅在存在有效 `(r/t)` 计数对时返回百分比，绝不伪造）
+fn parse_sync_progress_percent(rest: &str) -> Option<u8> {
+    let trimmed = rest.trim_start();
+    let open_idx = trimmed.find('(')?;
+    let rel_close = trimmed[open_idx + 1..].find(')')?;
+    let inside = &trimmed[open_idx + 1..open_idx + 1 + rel_close];
+    let (raw_r, raw_t) = inside.split_once('/')?;
+    let r = raw_r.trim().parse::<u64>().ok()?;
+    let t = raw_t.trim().parse::<u64>().ok()?;
+    if t == 0 || r > t {
+        return None;
+    }
+
+    let before_paren = trimmed[..open_idx].trim();
+    if let Some(pct_str) = before_paren.strip_suffix('%') {
+        let token = pct_str.trim();
+        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(val) = token.parse::<u8>() {
+                if val <= 100 {
+                    return Some(val);
+                }
+            }
+        }
+        return None;
+    }
+
+    if before_paren.is_empty() {
+        let computed = r.saturating_mul(100) / t;
+        u8::try_from(computed.min(100)).ok()
+    } else {
+        None
+    }
+}
+
+/// 判断单行输出是否属于前台交互认证提示或等待确认特征（仅 `ForegroundInteractive` 启用）
+fn detect_auth_waiting_prompt(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 排除明确的失败/拒绝/取消终态行，避免认证失败或拒绝时误发 AuthWaiting
+    const EXCLUDE_PATTERNS: &[&str] = &[
+        "authentication failed",
+        "authorization failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "permission denied",
+        "host key verification failed",
+        "access denied",
+        "invalid username",
+        "denied",
+        "rejected",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "failed",
+        "fatal:",
+        "error:",
+    ];
+    if EXCLUDE_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return None;
+    }
+
+    const PROMPT_PATTERNS: &[&str] = &[
+        "username for",
+        "password for",
+        "enter passphrase",
+        "passphrase for",
+        "confirm user presence",
+        "waiting for auth",
+        "waiting for credentials",
+        "authentication required",
+        "please authenticate",
+        "touch your",
+        "security key",
+        "yubikey",
+        "fido",
+        "device code",
+        "two-factor",
+        "2fa",
+        "one-time",
+        "askpass",
+        "sign in",
+    ];
+    if PROMPT_PATTERNS.iter().any(|p| lower.contains(p)) {
+        let clean: String = sanitize_diagnostic(trimmed)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let clean_trimmed = clean.trim();
+        if !clean_trimmed.is_empty() {
+            return Some(clean_trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// 解析单条同步 stderr 行，返回 `(phase, percent, message)`
+fn parse_sync_progress_line(line: &str) -> Option<(&'static str, Option<u8>, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = strip_sync_ascii_prefix_ignore_case(trimmed, "remote:")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if body.is_empty() {
+        return None;
+    }
+
+    let sanitized_msg = sanitize_diagnostic(trimmed);
+
+    let known_phases: &[(&str, &str)] = &[
+        ("enumerating objects:", "Enumerating"),
+        ("counting objects:", "Counting"),
+        ("compressing objects:", "Compressing"),
+        ("receiving objects:", "Receiving"),
+        ("resolving deltas:", "Resolving"),
+        ("writing objects:", "Writing"),
+        ("unpacking objects:", "Unpacking"),
+        ("updating files:", "UpdatingFiles"),
+        ("checking out files:", "UpdatingFiles"),
+        ("checking connectivity:", "Verifying"),
+        ("delta compression", "Compressing"),
+    ];
+    for &(prefix, phase) in known_phases {
+        if let Some(rest) = strip_sync_ascii_prefix_ignore_case(body, prefix) {
+            let percent = parse_sync_progress_percent(rest);
+            return Some((phase, percent, sanitized_msg));
+        }
+    }
+
+    if let Some(rest) = strip_sync_ascii_prefix_ignore_case(body, "rebasing ") {
+        let percent = parse_sync_progress_percent(rest);
+        return Some(("Rebasing", percent, sanitized_msg));
+    }
+    if strip_sync_ascii_prefix_ignore_case(body, "auto-merging ").is_some()
+        || strip_sync_ascii_prefix_ignore_case(body, "merging ").is_some()
+    {
+        return Some(("Merging", None, sanitized_msg));
+    }
+    if strip_sync_ascii_prefix_ignore_case(body, "from ").is_some() {
+        return Some(("Fetching", None, sanitized_msg));
+    }
+    if strip_sync_ascii_prefix_ignore_case(body, "to ").is_some() {
+        return Some(("Pushing", None, sanitized_msg));
+    }
+
+    None
+}
+
+/// 同步 stderr 增量消费者：按 `\r`/`\n` 分帧解析实时 `Progress` 与前台 `AuthWaiting` 帧，
+/// 同时以固定 64 KiB 尾部缓存保留诊断输出（支持检测不带换行的交互式认证提示）。
+struct SyncStderrIncrementalConsumer {
+    pending_bytes: Vec<u8>,
+    discarding_oversized_line: bool,
+    diagnostic_tail: BoundedByteTail,
+    emitter: Arc<SyncFrameEmitter>,
+    auth_mode: SyncAuthMode,
+    closed: Arc<AtomicBool>,
+}
+
+impl SyncStderrIncrementalConsumer {
+    fn new(
+        emitter: Arc<SyncFrameEmitter>,
+        auth_mode: SyncAuthMode,
+        closed: Arc<AtomicBool>,
+        tail_cap: usize,
+    ) -> Self {
+        Self {
+            pending_bytes: Vec::new(),
+            discarding_oversized_line: false,
+            diagnostic_tail: BoundedByteTail::new(tail_cap),
+            emitter,
+            auth_mode,
+            closed,
+        }
+    }
+
+    fn process_segment(&self, raw_segment: &[u8]) {
+        if raw_segment.is_empty() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let text = String::from_utf8_lossy(raw_segment);
+        let cleaned = strip_sync_ansi_csi(&text);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.auth_mode == SyncAuthMode::ForegroundInteractive {
+            if let Some(hint) = detect_auth_waiting_prompt(trimmed) {
+                self.emitter.emit_auth_waiting(Some(hint));
+                return;
+            }
+        }
+        if let Some((phase, percent, message)) = parse_sync_progress_line(trimmed) {
+            self.emitter.emit_progress(phase, percent, Some(message));
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.diagnostic_tail.push_bytes(bytes);
+
+        if self.closed.load(Ordering::Acquire) {
+            self.pending_bytes.clear();
+            self.discarding_oversized_line = false;
+            return;
+        }
+
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            if self.discarding_oversized_line {
+                if let Some(rel_sep) = bytes[offset..]
+                    .iter()
+                    .position(|&b| b == b'\r' || b == b'\n')
+                {
+                    offset += rel_sep + 1;
+                    self.discarding_oversized_line = false;
+                    self.pending_bytes.clear();
+                    continue;
+                } else {
+                    return;
+                }
+            }
+
+            let slice = &bytes[offset..];
+            if let Some(rel_sep) = slice.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let seg_part = &slice[..rel_sep];
+                if self.pending_bytes.len().saturating_add(seg_part.len())
+                    <= MAX_SYNC_UNBROKEN_LINE_BYTES
+                {
+                    self.pending_bytes.extend_from_slice(seg_part);
+                    let ready = std::mem::take(&mut self.pending_bytes);
+                    self.process_segment(&ready);
+                } else {
+                    self.pending_bytes.clear();
+                }
+                offset += rel_sep + 1;
+            } else {
+                if self.pending_bytes.len().saturating_add(slice.len())
+                    > MAX_SYNC_UNBROKEN_LINE_BYTES
+                {
+                    self.pending_bytes.clear();
+                    self.discarding_oversized_line = true;
+                    return;
+                }
+                self.pending_bytes.extend_from_slice(slice);
+                // 前台交互认证提示常不带尾随换行（例如停在 `:` 后等待输入），即时探测并推送 AuthWaiting
+                if self.auth_mode == SyncAuthMode::ForegroundInteractive {
+                    let preview = String::from_utf8_lossy(&self.pending_bytes);
+                    let cleaned = strip_sync_ansi_csi(&preview);
+                    if let Some(hint) = detect_auth_waiting_prompt(&cleaned) {
+                        self.emitter.emit_auth_waiting(Some(hint));
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    fn finish_and_take_tail(&mut self) -> Vec<u8> {
+        if !self.closed.load(Ordering::Acquire)
+            && !self.discarding_oversized_line
+            && !self.pending_bytes.is_empty()
+        {
+            let tail = std::mem::take(&mut self.pending_bytes);
+            self.process_segment(&tail);
+        }
+        self.pending_bytes.clear();
+        self.discarding_oversized_line = false;
+        self.diagnostic_tail.take_bytes()
+    }
+}
+
+/// 前台交互认证模式下允许从宿主环境继承的安全凭据/SSH 助手 `GIT_*` 白名单变量
+/// （其余系统级变量如 `SSH_AUTH_SOCK`、`SSH_ASKPASS`、`GCM_*`、`GPG_TTY`、`DISPLAY` 未被剥离，天然保留）
+const FOREGROUND_AUTH_PRESERVED_GIT_ENVS: &[&str] = &[
+    "GIT_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_CREDENTIAL_HELPER",
+    "GIT_ALLOW_PROTOCOL",
+];
+
+/// 非交互模式下强制接管、绝不允许外部环境变量绕过的认证拦截键名集合（大小写不敏感匹配）
+fn is_non_interactive_blocked_auth_env_key(key: &OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    bytes.eq_ignore_ascii_case(b"GIT_TERMINAL_PROMPT")
+        || bytes.eq_ignore_ascii_case(b"GCM_INTERACTIVE")
+        || bytes.eq_ignore_ascii_case(b"GIT_ASKPASS")
+        || bytes.eq_ignore_ascii_case(b"SSH_ASKPASS")
+        || bytes.eq_ignore_ascii_case(b"SSH_ASKPASS_REQUIRE")
+        || bytes.eq_ignore_ascii_case(b"GIT_SSH_COMMAND")
+}
+
+/// 构造远程同步（Fetch / Pull / Push）Git 子进程命令：
+/// - 绑定经校验的仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 可选 `GIT_COMMON_DIR`）与 `LC_ALL=C`；
+/// - `ForegroundInteractive`：保留系统 `SSH_AUTH_SOCK`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GCM_*` 等凭据助手，严禁强塞 `GIT_TERMINAL_PROMPT=0`；
+/// - `NonInteractive`：强制注入 `-c core.askPass=`、`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GIT_ASKPASS=""`、`SSH_ASKPASS=""` 与 SSH `BatchMode=yes`（仅作用于本次子进程，绝不污染用户 gitconfig）。
+fn build_sync_git_command(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    args: &[OsString],
+    auth_mode: SyncAuthMode,
+    non_interactive_editor: bool,
+    extra_envs: &[(OsString, OsString)],
+) -> std::process::Command {
+    let platform_auth = match auth_mode {
+        SyncAuthMode::ForegroundInteractive => AuthMode::ForegroundInteractive,
+        SyncAuthMode::NonInteractive => AuthMode::BackgroundNonInteractive,
+    };
+
+    let mut full_args: Vec<OsString> = Vec::with_capacity(args.len() + 6);
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("color.ui=false"));
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("core.quotePath=false"));
+    if non_interactive_editor {
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.editor=true"));
+    }
+    if auth_mode == SyncAuthMode::NonInteractive {
+        // 仅作用于本次子进程，阻断仓库/全局 core.askPass 弹出交互提示，绝不修改任何 gitconfig 文件
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.askPass="));
+    }
+    full_args.extend(args.iter().cloned());
+
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(&ctx.worktree_root),
+        platform_auth,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    cmd.env("GIT_DIR", path_for_git_env(&ctx.git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(&ctx.worktree_root));
+    if ctx.common_dir != ctx.git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(&ctx.common_dir));
+    }
+    cmd.env("LC_ALL", "C").env("LANG", "C");
+    if non_interactive_editor {
+        cmd.env("GIT_EDITOR", "true");
+        cmd.env("EDITOR", "true");
+    }
+
+    match auth_mode {
+        SyncAuthMode::ForegroundInteractive => {
+            // `build_std_command_os` 先统一剥离了所有继承 `GIT_*` 变量；前台模式显式恢复安全凭据/SSH 助手白名单
+            for &key in FOREGROUND_AUTH_PRESERVED_GIT_ENVS {
+                if let Some(val) = std::env::var_os(key) {
+                    if !val.is_empty() {
+                        cmd.env(key, val);
+                    }
+                }
+            }
+            for (k, v) in extra_envs {
+                cmd.env(k, v);
+            }
+        }
+        SyncAuthMode::NonInteractive => {
+            let mut custom_ssh_cmd: Option<OsString> = None;
+            for (k, v) in extra_envs {
+                if k.as_encoded_bytes()
+                    .eq_ignore_ascii_case(b"GIT_SSH_COMMAND")
+                {
+                    custom_ssh_cmd = Some(v.clone());
+                    continue;
+                }
+                if is_non_interactive_blocked_auth_env_key(k) {
+                    continue;
+                }
+                cmd.env(k, v);
+            }
+            // 无论宿主环境或测试注入了何种凭据助手，NonInteractive 均强制阻断交互认证
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            cmd.env("GCM_INTERACTIVE", "never");
+            cmd.env("GIT_ASKPASS", "");
+            cmd.env("SSH_ASKPASS", "");
+            cmd.env("SSH_ASKPASS_REQUIRE", "never");
+            let effective_ssh = match custom_ssh_cmd {
+                Some(raw) if !raw.is_empty() => {
+                    let text = raw.to_string_lossy();
+                    if text.to_ascii_lowercase().contains("batchmode=yes") {
+                        raw
+                    } else {
+                        let mut merged = raw;
+                        merged.push(" -o BatchMode=yes");
+                        merged
+                    }
+                }
+                _ => OsString::from("ssh -o BatchMode=yes"),
+            };
+            cmd.env("GIT_SSH_COMMAND", effective_ssh);
+        }
+    }
+
+    cmd
+}
+
+/// 同步子进程树的退出确认与终止清理状态（R1-P1-09：严禁静默丢弃或提前结算未确认进程树）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncProcessCleanupOutcome {
+    /// 子进程未启动或已严格确认整棵进程树（含全部后代进程与输出管道 EOF）完全退出
+    ConfirmedExited,
+    /// 平台进程树终止明确失败，已保留后台监管责任，绝不可提前结算
+    TerminationFailed(String),
+    /// 未能在确认窗口内证实整棵进程树退出（含管道未 EOF 或正常退出后二次清理未确认），绝不可提前结算
+    ExitUnconfirmed(String),
+}
+
+impl SyncProcessCleanupOutcome {
+    fn is_unconfirmed(&self) -> bool {
+        !matches!(self, Self::ConfirmedExited)
+    }
+
+    fn state_label(&self) -> &'static str {
+        match self {
+            Self::ConfirmedExited => "ConfirmedExited",
+            Self::TerminationFailed(_) => "TerminationFailed",
+            Self::ExitUnconfirmed(_) => "ExitUnconfirmed",
+        }
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::ConfirmedExited => None,
+            Self::TerminationFailed(d) | Self::ExitUnconfirmed(d) => Some(d.as_str()),
+        }
+    }
+}
+
+/// 同步子进程受监管执行结果（显式区分根进程退出状态与整树退出确认/清理状态）
+struct SyncGitExecOutcome {
+    output: CommandOutput,
+    root_succeeded: bool,
+    cleanup_outcome: SyncProcessCleanupOutcome,
+}
+
+/// 当前仍处于后台持续监管重试清理的未确认同步进程树计数（供诊断与单元测试验证监管责任保留）
+static UNCONFIRMED_SYNC_PROCESS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// 返回当前仍由后台持续监管的未确认同步进程树数量
+pub fn unconfirmed_sync_process_tree_count() -> usize {
+    UNCONFIRMED_SYNC_PROCESS_COUNT.load(Ordering::Acquire)
+}
+
+/// 保留未能确认退出的 `ProcessTreeHandle` 监管责任：
+/// 严禁设置 `completed_cleanly = true` 提前丢弃监管句柄；交由后台有界退避重试终结，
+/// 仍未确认时在作用域退出前触发 `drop_kill_sync()` 兜底（无活跃 Tokio 运行时则立即同步兜底）。
+fn retain_unconfirmed_sync_process_tree(
+    mut tree: platform::ProcessTreeHandle,
+    root_exited_early: bool,
+) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        UNCONFIRMED_SYNC_PROCESS_COUNT.fetch_add(1, Ordering::AcqRel);
+        rt.spawn(async move {
+            struct RetainedCountGuard;
+            impl Drop for RetainedCountGuard {
+                fn drop(&mut self) {
+                    UNCONFIRMED_SYNC_PROCESS_COUNT.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _count_guard = RetainedCountGuard;
+            for attempt in 0..3u32 {
+                let delay_ms = 100u64.saturating_mul(1u64 << attempt);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let outcome = tree
+                    .terminate_tree_async(
+                        root_exited_early,
+                        PROCESS_TERM_GRACE,
+                        POST_KILL_CONFIRM_TIMEOUT,
+                        || {},
+                    )
+                    .await;
+                if outcome == platform::TerminationOutcome::ConfirmedExited {
+                    return;
+                }
+            }
+            tree.drop_kill_sync();
+        });
+    } else {
+        tree.drop_kill_sync();
+    }
+}
+
+/// 在全平台受监管进程树边界内执行远程同步 Git 子进程：
+/// - 实时消费 stderr 推送进度与 `AuthWaiting` 帧；
+/// - 取消/超时/失败以及正常退出后均严格核验整棵进程树退出状态，绝不静默丢弃二次终止结果；
+/// - 一旦出现 `TerminationFailed` 或 `ExitUnconfirmed`，绝不设置 `completed_cleanly = true` 提前结算，
+///   保留进程树监管责任并明确向上汇报退出未确认状态；
+/// - 全程使用 `std::pin::pin!` + `std::future::poll_fn`（零 `tokio::select!`）。
+async fn run_sync_git_command(
+    env_state: &EnvFixState,
+    mut cmd: std::process::Command,
+    emitter: Arc<SyncFrameEmitter>,
+    auth_mode: SyncAuthMode,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<SyncGitExecOutcome, AppError> {
+    if cancel.is_cancelled() {
+        return Ok(SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: true,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            },
+            root_succeeded: false,
+            cleanup_outcome: SyncProcessCleanupOutcome::ConfirmedExited,
+        });
+    }
+
+    let program_label = cmd.get_program().to_string_lossy().into_owned();
+    platform::strip_unconfigured_inherited_git_env(&mut cmd);
+    let is_windows = platform::current_platform() == PlatformTarget::Windows;
+    let has_explicit_path = cmd.get_envs().any(|(k, _)| {
+        if is_windows {
+            k.as_encoded_bytes().eq_ignore_ascii_case(b"PATH")
+        } else {
+            k == OsStr::new("PATH")
+        }
+    });
+    if !has_explicit_path {
+        cmd.env("PATH", env_state.merged_path_env());
+    }
+
+    let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
+        AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
+    })?;
+
+    let stdout_tail = Arc::new(StdMutex::new(BoundedByteTail::new(
+        MAX_SYNC_DIAGNOSTIC_TAIL_BYTES,
+    )));
+    let extract_closed = Arc::new(AtomicBool::new(false));
+    let stderr_consumer = Arc::new(StdMutex::new(SyncStderrIncrementalConsumer::new(
+        Arc::clone(&emitter),
+        auth_mode,
+        Arc::clone(&extract_closed),
+        MAX_SYNC_DIAGNOSTIC_TAIL_BYTES,
+    )));
+    let pipe_monitor = platform::PipeEofMonitor::new(true, true);
+
+    let out_tail_ref = Arc::clone(&stdout_tail);
+    let mut stdout_task = child.spawn_stdout_consumer(
+        move |chunk| {
+            lock_std_mutex(&out_tail_ref).push_bytes(chunk);
+        },
+        pipe_monitor.clone(),
+    );
+    if stdout_task.is_none() {
+        pipe_monitor.mark_stdout_eof();
+    }
+
+    let err_consumer_ref = Arc::clone(&stderr_consumer);
+    let mut stderr_task = child.spawn_stderr_consumer(
+        move |chunk| {
+            lock_std_mutex(&err_consumer_ref).push_bytes(chunk);
+        },
+        pipe_monitor.clone(),
+    );
+    if stderr_task.is_none() {
+        pipe_monitor.mark_stderr_eof();
+    }
+    tree.set_pipe_eof_monitor(pipe_monitor.clone());
+
+    let mut guard = WriteProcessTreeGuard {
+        tree: Some(tree),
+        stdout_abort: stdout_task
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle),
+        stderr_abort: stderr_task
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle),
+        extract_abort: None,
+        forward_abort: None,
+        sink_closed: Some(Arc::clone(&extract_closed)),
+        completed_cleanly: false,
+    };
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let mut stream_drain_timed_out = false;
+    let mut status_opt: Option<std::process::ExitStatus> = None;
+    let mut wait_err_detail: Option<String> = None;
+
+    let wait_outcome = {
+        let mut cancel_fut = std::pin::pin!(cancel.cancelled());
+        let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
+        let mut wait_fut = std::pin::pin!(child.wait());
+
+        std::future::poll_fn(|cx| {
+            if cancel_fut.as_mut().poll(cx).is_ready() {
+                cancelled = true;
+                return std::task::Poll::Ready(None);
+            }
+            if timeout_fut.as_mut().poll(cx).is_ready() {
+                timed_out = true;
+                return std::task::Poll::Ready(None);
+            }
+            if let std::task::Poll::Ready(res) = wait_fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(res));
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    };
+
+    if let Some(res) = wait_outcome {
+        match res {
+            Ok(status) => {
+                status_opt = Some(status);
+                let drain_res = {
+                    let mut cancel_fut = std::pin::pin!(cancel.cancelled());
+                    let mut timeout_fut = std::pin::pin!(tokio::time::sleep_until(deadline));
+                    let mut drain_fut = std::pin::pin!(drain_streams_bounded(
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        &pipe_monitor,
+                        PIPE_DRAIN_TIMEOUT,
+                        false,
+                    ));
+
+                    std::future::poll_fn(|cx| {
+                        if cancel_fut.as_mut().poll(cx).is_ready() {
+                            cancelled = true;
+                            return std::task::Poll::Ready(Ok(StreamDrainOutcome {
+                                timed_out: false,
+                            }));
+                        }
+                        if timeout_fut.as_mut().poll(cx).is_ready() {
+                            timed_out = true;
+                            return std::task::Poll::Ready(Ok(StreamDrainOutcome {
+                                timed_out: false,
+                            }));
+                        }
+                        drain_fut.as_mut().poll(cx)
+                    })
+                    .await
+                };
+                match drain_res {
+                    Ok(drain_outcome) => {
+                        if drain_outcome.timed_out {
+                            stream_drain_timed_out = true;
+                            timed_out = true;
+                        }
+                    }
+                    Err(err) => {
+                        stream_drain_timed_out = true;
+                        wait_err_detail = Some(err.message);
+                    }
+                }
+            }
+            Err(err) => {
+                wait_err_detail = Some(format!(
+                    "Failed waiting for process '{program_label}': {err}"
+                ));
+            }
+        }
+    }
+
+    let needs_explicit_termination = cancelled
+        || timed_out
+        || stream_drain_timed_out
+        || wait_err_detail.is_some()
+        || !status_opt.is_some_and(|s| s.success());
+
+    let mut cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(
+        "Missing supervised process tree handle".to_string(),
+    );
+
+    if needs_explicit_termination {
+        extract_closed.store(true, Ordering::SeqCst);
+        let root_exited_early = status_opt.is_some();
+        if let Some(tree) = guard.tree.as_mut() {
+            let term_outcome = tree
+                .terminate_tree_async(
+                    root_exited_early,
+                    PROCESS_TERM_GRACE,
+                    POST_KILL_CONFIRM_TIMEOUT,
+                    || {
+                        if status_opt.is_none() {
+                            if let Ok(Some(exit_status)) = child.try_wait() {
+                                status_opt = Some(exit_status);
+                            }
+                        }
+                    },
+                )
+                .await;
+            match term_outcome {
+                platform::TerminationOutcome::ConfirmedExited => {
+                    if status_opt.is_none() {
+                        if let Ok(Ok(status)) =
+                            tokio::time::timeout(POST_KILL_CONFIRM_TIMEOUT, child.wait()).await
+                        {
+                            status_opt = Some(status);
+                        }
+                    }
+                    let post_drain = drain_streams_bounded(
+                        &mut stdout_task,
+                        &mut stderr_task,
+                        &pipe_monitor,
+                        PIPE_DRAIN_TIMEOUT,
+                        true,
+                    )
+                    .await;
+                    match post_drain {
+                        Ok(out)
+                            if !out.timed_out
+                                && !pipe_monitor.has_read_failure()
+                                && pipe_monitor.all_pipes_eof() =>
+                        {
+                            cleanup_outcome = SyncProcessCleanupOutcome::ConfirmedExited;
+                            guard.completed_cleanly = true;
+                        }
+                        Ok(_) => {
+                            cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(
+                                "Post-termination stdout/stderr drain did not confirm EOF"
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(format!(
+                                "Post-termination stream drain failed: {}",
+                                err.message
+                            ));
+                        }
+                    }
+                }
+                platform::TerminationOutcome::TerminationFailed(detail) => {
+                    let _ = child.start_kill();
+                    if status_opt.is_none() {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+                    }
+                    if let Some(h) = stdout_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = stderr_task.take() {
+                        h.abort();
+                    }
+                    cleanup_outcome = SyncProcessCleanupOutcome::TerminationFailed(detail);
+                }
+                platform::TerminationOutcome::ExitUnconfirmed(detail) => {
+                    let _ = child.start_kill();
+                    if status_opt.is_none() {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+                    }
+                    if let Some(h) = stdout_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = stderr_task.take() {
+                        h.abort();
+                    }
+                    cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(detail);
+                }
+            }
+        }
+        // R1-P1-09：退出未确认或终止失败时绝不设置 `completed_cleanly = true`，将进程树句柄移交后台持续监管
+        if cleanup_outcome.is_unconfirmed() {
+            if let Some(retained_tree) = guard.tree.take() {
+                retain_unconfirmed_sync_process_tree(retained_tree, status_opt.is_some());
+            }
+        }
+    } else {
+        // 即使根进程正常 0 退出，也必须严格核验整棵进程树退出及二次终止结果，绝不静默丢弃
+        if let Some(tree) = guard.tree.as_mut() {
+            let confirm_outcome = tree
+                .confirm_tree_exited_async(true, Duration::from_millis(80), || {
+                    if status_opt.is_none() {
+                        if let Ok(Some(exit_status)) = child.try_wait() {
+                            status_opt = Some(exit_status);
+                        }
+                    }
+                })
+                .await;
+            if confirm_outcome == platform::TerminationOutcome::ConfirmedExited
+                && !pipe_monitor.has_read_failure()
+                && pipe_monitor.all_pipes_eof()
+            {
+                cleanup_outcome = SyncProcessCleanupOutcome::ConfirmedExited;
+                guard.completed_cleanly = true;
+            } else {
+                // 正常退出后发现残留后代或管道异常：必须执行二次整树终止并严格消费结果，绝不 `let _ = ...` 静默丢弃
+                let second_term = tree
+                    .terminate_tree_async(
+                        true,
+                        PROCESS_TERM_GRACE,
+                        POST_KILL_CONFIRM_TIMEOUT,
+                        || {},
+                    )
+                    .await;
+                match second_term {
+                    platform::TerminationOutcome::ConfirmedExited => {
+                        let post_drain = drain_streams_bounded(
+                            &mut stdout_task,
+                            &mut stderr_task,
+                            &pipe_monitor,
+                            PIPE_DRAIN_TIMEOUT,
+                            true,
+                        )
+                        .await;
+                        match post_drain {
+                            Ok(out)
+                                if !out.timed_out
+                                    && !pipe_monitor.has_read_failure()
+                                    && pipe_monitor.all_pipes_eof() =>
+                            {
+                                cleanup_outcome = SyncProcessCleanupOutcome::ConfirmedExited;
+                                guard.completed_cleanly = true;
+                            }
+                            Ok(_) => {
+                                cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(
+                                    "Secondary cleanup after root exit did not confirm pipe EOF"
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                cleanup_outcome =
+                                    SyncProcessCleanupOutcome::ExitUnconfirmed(format!(
+                                        "Secondary cleanup stream drain after root exit failed: {}",
+                                        err.message
+                                    ));
+                            }
+                        }
+                    }
+                    platform::TerminationOutcome::TerminationFailed(detail) => {
+                        if let Some(h) = stdout_task.take() {
+                            h.abort();
+                        }
+                        if let Some(h) = stderr_task.take() {
+                            h.abort();
+                        }
+                        cleanup_outcome = SyncProcessCleanupOutcome::TerminationFailed(detail);
+                    }
+                    platform::TerminationOutcome::ExitUnconfirmed(detail) => {
+                        if let Some(h) = stdout_task.take() {
+                            h.abort();
+                        }
+                        if let Some(h) = stderr_task.take() {
+                            h.abort();
+                        }
+                        cleanup_outcome = SyncProcessCleanupOutcome::ExitUnconfirmed(detail);
+                    }
+                }
+            }
+        }
+        if cleanup_outcome.is_unconfirmed() {
+            if let Some(retained_tree) = guard.tree.take() {
+                retain_unconfirmed_sync_process_tree(retained_tree, true);
+            }
+        }
+    }
+
+    if let Some(wait_detail) = wait_err_detail {
+        cleanup_outcome = match cleanup_outcome {
+            SyncProcessCleanupOutcome::ConfirmedExited => {
+                SyncProcessCleanupOutcome::ExitUnconfirmed(wait_detail)
+            }
+            SyncProcessCleanupOutcome::TerminationFailed(existing) => {
+                SyncProcessCleanupOutcome::TerminationFailed(format!("{wait_detail} ({existing})"))
+            }
+            SyncProcessCleanupOutcome::ExitUnconfirmed(existing) => {
+                SyncProcessCleanupOutcome::ExitUnconfirmed(format!("{wait_detail} ({existing})"))
+            }
+        };
+    }
+
+    let stdout_bytes = lock_std_mutex(&stdout_tail).take_bytes();
+    let stderr_bytes = lock_std_mutex(&stderr_consumer).finish_and_take_tail();
+    extract_closed.store(true, Ordering::SeqCst);
+
+    let root_succeeded = !needs_explicit_termination && status_opt.is_some_and(|s| s.success());
+    let success = root_succeeded && !cleanup_outcome.is_unconfirmed();
+    Ok(SyncGitExecOutcome {
+        output: CommandOutput {
+            status_code: status_opt.and_then(|s| s.code()),
+            success,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            cancelled,
+            timed_out,
+            stream_drain_timed_out,
+        },
+        root_succeeded,
+        cleanup_outcome,
+    })
+}
+
+/// 组装并脱敏同步操作诊断输出（合并非空 stderr 与 stdout，过滤所有凭据与敏感信息）
+fn assemble_sync_diagnostic_output(raw_stderr: &str, raw_stdout: &str) -> String {
+    let clean_stderr = sanitize_diagnostic(raw_stderr);
+    let clean_stdout = sanitize_diagnostic(raw_stdout);
+    let err_trim = clean_stderr.trim();
+    let out_trim = clean_stdout.trim();
+    match (err_trim.is_empty(), out_trim.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => err_trim.to_string(),
+        (true, false) => out_trim.to_string(),
+        (false, false) => format!("{err_trim}\n{out_trim}"),
+    }
+}
+
+/// 严格解析 `git push --porcelain` 结构化 stdout 判断是否为目标引用的非快进拒推（R1-P2-06）：
+/// - 仅信任 porcelain 的 `<flag>\t<from>:<to>\t<summary>` 三列结构，完全不依赖任意 stderr/hook 自由文本；
+/// - 要求 `<flag> == "!"`、目标引用 `<to>` 精确等于 `expected_dst_ref`；
+/// - 要求 `<summary>` 以 `[rejected]` 开头（排除 `[remote rejected]` 等远端 Hook/权限拒收），
+///   且括号内原因为 Git 非快进拒推（`(non-fast-forward)` / `(fetch first)`）；
+/// - 若本次推送存在任何非目标或非 NFF 的 `!` 拒绝行，一律返回 `false`，绝不错发 `Completed`。
+fn parse_push_porcelain_non_fast_forward(raw_stdout: &str, expected_dst_ref: &str) -> bool {
+    let mut matched_target_nff = false;
+
+    for raw_line in raw_stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut cols = line.split('\t');
+        let (Some(flag), Some(ref_pair), Some(summary)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if flag != "!" {
+            continue;
+        }
+        let Some((_src, dst)) = ref_pair.split_once(':') else {
+            return false;
+        };
+        let summary_trimmed = summary.trim();
+        let Some(after_tag) = summary_trimmed.strip_prefix("[rejected]") else {
+            return false;
+        };
+        let reason_lower = after_tag.trim().to_ascii_lowercase();
+        let is_nff_reason = reason_lower == "(non-fast-forward)"
+            || reason_lower == "(fetch first)"
+            || reason_lower.starts_with("(non-fast-forward,")
+            || reason_lower.starts_with("(fetch first,");
+        if !is_nff_reason {
+            return false;
+        }
+        if dst.trim() == expected_dst_ref {
+            matched_target_nff = true;
+        } else {
+            return false;
+        }
+    }
+
+    matched_target_nff
+}
+
+/// 根据同步 Git 子进程受监管执行结果区分退出未确认、取消、超时、外部锁、认证失败、Hook 拒收与通用 Git 错误（强制脱敏）
+fn classify_sync_error(
+    exec: &SyncGitExecOutcome,
+    git_dir: &Path,
+    operation_id: &str,
+    context: &str,
+) -> AppError {
+    // R1-P1-09 最高优先级：进程树终止失败或退出未确认绝不可被取消/超时/正常退出掩盖
+    if exec.cleanup_outcome.is_unconfirmed() {
+        let detail = sanitize_diagnostic(
+            exec.cleanup_outcome
+                .detail()
+                .unwrap_or("process tree exit could not be confirmed"),
+        );
+        let state_label = exec.cleanup_outcome.state_label();
+        let trigger = if exec.output.cancelled {
+            "取消后"
+        } else if exec.output.timed_out {
+            "超时后"
+        } else if exec.root_succeeded {
+            "主进程退出后"
+        } else {
+            "执行失败后"
+        };
+        let mut err = AppError::io_error(format!(
+            "{context}: {trigger}进程树退出未确认（{state_label}），已保留后台监管并拒绝提前结算: {detail}"
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "process_exit_unconfirmed",
+            "terminationState": state_label,
+            "detail": detail,
+            "cancelled": exec.output.cancelled,
+            "timedOut": exec.output.timed_out,
+            "rootSucceeded": exec.root_succeeded,
+        }));
+        err.operation_id = Some(operation_id.to_string());
+        return err;
+    }
+
+    let output = &exec.output;
+    if output.cancelled {
+        return AppError::cancelled(
+            Some(operation_id.to_string()),
+            format!("{context}: operation cancelled"),
+            None,
+            None,
+        );
+    }
+    if output.timed_out {
+        return output.to_git_error(context, Some(operation_id.to_string()));
+    }
+
+    let raw_stderr = output.stderr_lossy();
+    let raw_stdout = output.stdout_lossy();
+
+    if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
+        let detail = sanitize_diagnostic(raw_stderr.trim());
+        let msg = if detail.is_empty() {
+            format!("{context}: blocked by external Git lock")
+        } else {
+            format!("{context}: {detail}")
+        };
+        let mut err = AppError::external_lock(msg, lock_path);
+        err.operation_id = Some(operation_id.to_string());
+        return err;
+    }
+
+    let lower_stderr = raw_stderr.to_ascii_lowercase();
+    let lower_stdout = raw_stdout.to_ascii_lowercase();
+    let combined_lower = format!("{lower_stderr}\n{lower_stdout}");
+
+    const AUTH_FAILURE_PATTERNS: &[&str] = &[
+        "authentication failed",
+        "authorization failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "permission denied (publickey",
+        "permission denied (keyboard-interactive",
+        "permission denied (password",
+        "host key verification failed",
+        "http basic: access denied",
+        "invalid username or password",
+        "invalid username or token",
+        "the requested url returned error: 401",
+        "the requested url returned error: 403",
+        "unable to get password",
+        "askpass",
+    ];
+    if AUTH_FAILURE_PATTERNS
+        .iter()
+        .any(|p| combined_lower.contains(p))
+    {
+        let clean_diag = assemble_sync_diagnostic_output(&raw_stderr, &raw_stdout);
+        let msg = if clean_diag.is_empty() {
+            format!("Remote authentication failed during {context}")
+        } else {
+            format!("Remote authentication failed during {context}: {clean_diag}")
+        };
+        let mut err = AppError::auth_failed(
+            msg,
+            if clean_diag.is_empty() {
+                None
+            } else {
+                Some(clean_diag)
+            },
+        );
+        err.operation_id = Some(operation_id.to_string());
+        return err;
+    }
+
+    const HOOK_FAILURE_PATTERNS: &[&str] = &[
+        "pre-push hook",
+        "pre-receive hook",
+        "hook declined",
+        "[remote rejected]",
+    ];
+    if combined_lower.contains("remote rejected")
+        || HOOK_FAILURE_PATTERNS
+            .iter()
+            .any(|p| combined_lower.contains(p))
+    {
+        let clean_diag = assemble_sync_diagnostic_output(&raw_stderr, &raw_stdout);
+        let msg = if clean_diag.is_empty() {
+            format!("Git hook rejected {context}")
+        } else {
+            format!("Git hook rejected {context}: {clean_diag}")
+        };
+        return AppError::hook_failed(
+            msg,
+            output.status_code,
+            if clean_diag.is_empty() {
+                None
+            } else {
+                Some(clean_diag)
+            },
+            Some(operation_id.to_string()),
+            None,
+            None,
+        );
+    }
+
+    output.to_git_error(context, Some(operation_id.to_string()))
+}
+
+/// 纯只读查询单个 Git 配置值（键不存在时返回 `Ok(None)`，支持受控测试环境覆盖）
+async fn read_git_config_value_for_sync(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    key: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("config"),
+        OsString::from("--get"),
+        OsString::from(key),
+    ];
+    let cmd = build_sync_git_command(
+        runner,
+        ctx,
+        &args,
+        SyncAuthMode::NonInteractive,
+        true,
+        extra_envs,
+    );
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git config lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Ok(None);
+    }
+    let val = output.stdout_lossy().trim().to_string();
+    if val.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    }
+}
+
+/// 纯只读查询仓库已配置的全部远端列表
+async fn list_configured_remotes_for_sync(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Vec<String>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("remote"),
+    ];
+    let cmd = build_sync_git_command(
+        runner,
+        ctx,
+        &args,
+        SyncAuthMode::NonInteractive,
+        true,
+        extra_envs,
+    );
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git remote lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git remote",
+        ));
+    }
+    Ok(output
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+/// Push / Publish 目标远端解析输入（按 Git 推送优先级顺序裁定）
+#[derive(Debug, Clone, Default)]
+struct PushRemoteResolutionInputs {
+    branch_push_remote: Option<String>,
+    remote_push_default: Option<String>,
+    branch_remote: Option<String>,
+    configured_remotes: Vec<String>,
+}
+
+/// 纯函数解析 Push / Publish 目标远端（R1-P1-05）：
+/// 严格按 `branch.<name>.pushRemote` → `remote.pushDefault` → `branch.<name>.remote` → `origin` 解析；
+/// 仅当以上均未命中且仓库恰好只有一个远端时才采用唯一远端；存在多远端且目标有歧义时明确报错要求显式选择远端。
+fn select_push_remote(inputs: &PushRemoteResolutionInputs) -> Result<String, AppError> {
+    let normalize = |opt: Option<&String>| -> Option<String> {
+        opt.map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(ToString::to_string)
+    };
+
+    if let Some(r) = normalize(inputs.branch_push_remote.as_ref()) {
+        return Ok(r);
+    }
+    if let Some(r) = normalize(inputs.remote_push_default.as_ref()) {
+        return Ok(r);
+    }
+    if let Some(r) = normalize(inputs.branch_remote.as_ref()) {
+        return Ok(r);
+    }
+    if inputs.configured_remotes.iter().any(|r| r == "origin") {
+        return Ok("origin".to_string());
+    }
+    match inputs.configured_remotes.len() {
+        0 => Err(AppError::invalid_input(
+            "当前仓库未配置任何 Git 远端，请先添加远端或显式指定 remoteName",
+        )),
+        1 => Ok(inputs.configured_remotes[0].clone()),
+        _ => {
+            let mut sorted = inputs.configured_remotes.clone();
+            sorted.sort();
+            Err(AppError::invalid_input(format!(
+                "当前仓库存在多个远端（{}），且未配置 branch.<name>.pushRemote、remote.pushDefault、branch.<name>.remote 或 origin；请显式选择推送目标远端",
+                sorted.join(", ")
+            )))
+        }
+    }
+}
+
+/// 异步解析 Push / Publish 默认目标远端（R1-P1-05）
+async fn resolve_push_remote_for_sync(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    branch_name: Option<&str>,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<String, AppError> {
+    let branch_push_remote = match branch_name {
+        Some(branch) => {
+            read_git_config_value_for_sync(
+                runner,
+                ctx,
+                &format!("branch.{branch}.pushRemote"),
+                extra_envs,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let remote_push_default =
+        read_git_config_value_for_sync(runner, ctx, "remote.pushDefault", extra_envs).await?;
+    let branch_remote = match branch_name {
+        Some(branch) => {
+            read_git_config_value_for_sync(
+                runner,
+                ctx,
+                &format!("branch.{branch}.remote"),
+                extra_envs,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let configured_remotes = list_configured_remotes_for_sync(runner, ctx, extra_envs).await?;
+
+    select_push_remote(&PushRemoteResolutionInputs {
+        branch_push_remote,
+        remote_push_default,
+        branch_remote,
+        configured_remotes,
+    })
+}
+
+/// 异步解析 Pull 默认来源远端（优先 `branch.<name>.remote` → `origin` → 唯一远端，多远端有歧义时报错要求显式选择）
+async fn resolve_pull_remote_for_sync(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    branch_name: Option<&str>,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<String, AppError> {
+    if let Some(branch) = branch_name {
+        if let Some(configured) = read_git_config_value_for_sync(
+            runner,
+            ctx,
+            &format!("branch.{branch}.remote"),
+            extra_envs,
+        )
+        .await?
+        {
+            if configured != "." {
+                return Ok(configured);
+            }
+        }
+    }
+
+    let remotes = list_configured_remotes_for_sync(runner, ctx, extra_envs).await?;
+    if remotes.iter().any(|r| r == "origin") {
+        return Ok("origin".to_string());
+    }
+    match remotes.len() {
+        0 => Err(AppError::invalid_input(
+            "当前仓库未配置任何 Git 远端，请先添加远端或显式指定 remoteName",
+        )),
+        1 => Ok(remotes[0].clone()),
+        _ => {
+            let mut sorted = remotes;
+            sorted.sort();
+            Err(AppError::invalid_input(format!(
+                "当前仓库存在多个远端（{}），且未配置 branch.<name>.remote 或 origin；请显式选择拉取远端",
+                sorted.join(", ")
+            )))
+        }
+    }
+}
+
+/// 校验同步远端名合法性（非空、无空白/控制字符、不以 `-` 开头）
+fn validate_sync_remote_name_final(remote: &str) -> Result<String, AppError> {
+    let trimmed = remote.trim();
+    if trimmed.is_empty()
+        || remote
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || trimmed.starts_with('-')
+    {
+        return Err(AppError::invalid_input(format!(
+            "非法的同步远端名称：'{remote}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 使用系统 `git check-ref-format --branch` 复核同步分支短名合法性（在最终参数构造处双重校验）
+async fn verify_sync_branch_name_with_git(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    branch_name: &str,
+    allow_leading_plus: bool,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<(), AppError> {
+    validate_plain_branch_name("branchName", branch_name, allow_leading_plus)?;
+
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("check-ref-format"),
+        OsString::from("--branch"),
+        OsString::from(branch_name),
+    ];
+    let cmd = build_sync_git_command(
+        runner,
+        ctx,
+        &args,
+        SyncAuthMode::NonInteractive,
+        true,
+        extra_envs,
+    );
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git check-ref-format cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(AppError::invalid_input(format!(
+            "分支名称 '{branch_name}' 未通过 git check-ref-format 校验"
+        )));
+    }
+    Ok(())
+}
+
+/// 核验本地仓库中确实存在 `refs/heads/<branch_name>`（阻断仓库仅存 `main` 时以 `+main` 冒充强推 refspec）
+async fn verify_local_branch_exists_for_push(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    branch_name: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<(), AppError> {
+    let full_ref = state::full_local_branch_ref(branch_name)?;
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("show-ref"),
+        OsString::from("--verify"),
+        OsString::from("--quiet"),
+        OsString::from(&full_ref),
+    ];
+    let cmd = build_sync_git_command(
+        runner,
+        ctx,
+        &args,
+        SyncAuthMode::NonInteractive,
+        true,
+        extra_envs,
+    );
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "git show-ref cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(AppError::invalid_input(format!(
+            "本地分支 '{branch_name}'（{full_ref}）不存在，拒绝推送"
+        )));
+    }
+    Ok(())
+}
+
+/// 在最终确定源分支与目标分支后统一校验并构造完整非强推显式 refspec（`refs/heads/<src>:refs/heads/<dst>`），
+/// 彻底消除 `+main` 等合法特殊分支名被 Git 解释为强推 refspec 的语义缺口（R1-P0-01）。
+fn build_safe_push_refspec(
+    src_branch: &str,
+    dst_branch: &str,
+) -> Result<(String, String), AppError> {
+    let src_ref = state::full_local_branch_ref(src_branch)?;
+    let dst_ref = state::full_local_branch_ref(dst_branch)?;
+    let refspec = format!("{src_ref}:{dst_ref}");
+    if !refspec.starts_with("refs/heads/")
+        || refspec.starts_with('+')
+        || refspec.starts_with('-')
+        || refspec.matches(':').count() != 1
+        || !dst_ref.starts_with("refs/heads/")
+    {
+        return Err(AppError::invalid_input(format!(
+            "构造推送 refspec 违反非强推安全边界：'{refspec}'"
+        )));
+    }
+    Ok((refspec, dst_ref))
+}
+
+/// 在最终确定远端、源分支与目标分支后构造安全 `git push` 参数（R1-P0-01 & R1-P2-06）：
+/// - 显式禁用 `remote.<name>.mirror` 镜像配置，通过显式完整单分支 `refs/heads/<src>:refs/heads/<dst>` 避免继承 `remote.<name>.push` 强推映射；
+/// - 始终开启 `--porcelain` 以获取结构化目标引用与拒绝类型输出；
+/// - 严禁拼接 `--force` / `-f` / `--force-with-lease` / `--mirror` / `--all` / `--no-verify`。
+fn build_safe_push_git_args(
+    effective_remote: &str,
+    src_branch: &str,
+    dst_branch: &str,
+    set_upstream: bool,
+) -> Result<(Vec<OsString>, String), AppError> {
+    let remote = validate_sync_remote_name_final(effective_remote)?;
+    let (refspec, dst_ref) = build_safe_push_refspec(src_branch, dst_branch)?;
+
+    let mut args = Vec::with_capacity(9);
+    if !remote.contains('=') {
+        args.push(OsString::from("-c"));
+        args.push(OsString::from(format!("remote.{remote}.mirror=false")));
+    }
+    args.push(OsString::from("push"));
+    args.push(OsString::from("--porcelain"));
+    args.push(OsString::from("--progress"));
+    if set_upstream {
+        args.push(OsString::from("--set-upstream"));
+    }
+    args.push(OsString::from("--"));
+    args.push(OsString::from(remote));
+    args.push(OsString::from(refspec));
+    Ok((args, dst_ref))
+}
+
+/// 在最终确定远端与来源分支后构造安全 `git pull` 参数（R1-P1-06）：
+/// 仅接受单一来源分支短名（拒绝 `:` 写入映射与 `+` 前缀），并向 Git 传递完整来源引用 `refs/heads/<branch>`，
+/// 确保不会在 fetch 阶段顺带更新任何其他本地分支。
+fn build_safe_pull_git_args(
+    effective_remote: Option<&str>,
+    branch_name: Option<&str>,
+    strategy: PullStrategy,
+) -> Result<Vec<OsString>, AppError> {
+    let mut args = vec![OsString::from("pull")];
+    match strategy {
+        PullStrategy::Merge => {
+            args.push(OsString::from("--no-rebase"));
+            args.push(OsString::from("--no-edit"));
+        }
+        PullStrategy::Rebase => {
+            args.push(OsString::from("--rebase"));
+        }
+    }
+    args.push(OsString::from("--progress"));
+
+    if let Some(remote_raw) = effective_remote {
+        let remote = validate_sync_remote_name_final(remote_raw)?;
+        args.push(OsString::from("--"));
+        args.push(OsString::from(remote));
+        if let Some(branch) = branch_name {
+            validate_plain_branch_name("branchName", branch, false)?;
+            let full_source_ref = format!("refs/heads/{branch}");
+            if !full_source_ref.starts_with("refs/heads/")
+                || full_source_ref.starts_with('+')
+                || full_source_ref.contains(':')
+            {
+                return Err(AppError::invalid_input(format!(
+                    "拉取来源引用违反只读来源边界：'{full_source_ref}'"
+                )));
+            }
+            args.push(OsString::from(full_source_ref));
+        }
+    } else if branch_name.is_some() {
+        return Err(AppError::invalid_input(
+            "指定拉取来源分支时必须先解析到合法远端名称",
+        ));
+    }
+
+    Ok(args)
+}
+
+/// 统一发送同步操作失败/取消唯一终态帧并结算注册表（R1-P1-08 & R1-P1-09）：
+/// 仅当最终裁定错误码确为 `AppErrorCode::Cancelled` 时才发射 `Cancelled` 终态帧，
+/// 其余错误（含 `StaleState` 与进程退出未确认 `IoError`）一律发射 `Failed` 终态帧，保证返回值、终态帧与取消回执三方一致。
+fn finalize_sync_error(
+    err: AppError,
+    emitter: &SyncFrameEmitter,
+    session_guard: &mut SyncSessionRegistrationGuard,
+) -> AppError {
+    if err.code == crate::ipc::AppErrorCode::Cancelled {
+        emitter.emit_cancelled();
+        session_guard.finish(SyncTerminalOutcome::Cancelled);
+    } else {
+        emitter.emit_failed(err.clone());
+        session_guard.finish(SyncTerminalOutcome::Failed);
+    }
+    err
+}
+
+/// 构造与指定 `snapshot` 严格同版本的兜底 `RefTreeSnapshot`（用于写入已成功但写后刷新失败时保持版本号一致）
+fn build_fallback_ref_tree_for_snapshot(snapshot: &RepoSnapshot) -> RefTreeSnapshot {
+    RefTreeSnapshot {
+        repo_id: snapshot.repo_id.clone(),
+        state_version: snapshot.state_version,
+        head_ref: snapshot
+            .head_branch
+            .as_deref()
+            .map(|branch| format!("refs/heads/{branch}")),
+        head_oid: snapshot.head_oid.clone(),
+        dirty: !snapshot.files.is_empty(),
+        last_fetch_timestamp_ms: None,
+        local_branches: Vec::new(),
+        remote_branches: Vec::new(),
+        tags: Vec::new(),
+    }
+}
+
+/// 在单仓写锁仍持有的区间内，将写后发布的 `snapshot` 与只读 `list_refs` 组装到严格同一 `state_version`，
+/// 并发射该版本的 `Completed` 终态帧（R1-P1-10）；
+/// 若写后盘面重扫或引用刷新失败，返回写入成功并附带 `refresh_failed = true` 与 `refresh_error`，绝不伪装成写入失败。
+#[allow(clippy::too_many_arguments)]
+async fn assemble_sync_response_in_write_lock(
+    handle: &RepoHandle,
+    operation_id: String,
+    initial_snapshot: RepoSnapshot,
+    snapshot_rescan_error: Option<AppError>,
+    rejected_non_fast_forward: bool,
+    exec_has_conflicts: bool,
+    diagnostic_output: String,
+    emitter: &SyncFrameEmitter,
+) -> (SyncOperationResponse, RepoSnapshot) {
+    if let Some(rescan_err) = snapshot_rescan_error {
+        let clean_err = sanitize_diagnostic(&rescan_err.message);
+        let fallback_refs = build_fallback_ref_tree_for_snapshot(&initial_snapshot);
+        let has_conflicts = exec_has_conflicts
+            || initial_snapshot.conflict_count > 0
+            || matches!(
+                initial_snapshot.operation_kind,
+                RepoOperationKind::Merging | RepoOperationKind::Rebasing
+            );
+        emitter.emit_completed(initial_snapshot.state_version);
+        let resp = SyncOperationResponse {
+            operation_id,
+            snapshot: initial_snapshot.clone(),
+            refs: fallback_refs,
+            rejected_non_fast_forward,
+            has_conflicts,
+            diagnostic_output,
+            refresh_failed: true,
+            refresh_error: Some(if clean_err.trim().is_empty() {
+                "同步写入已成功，但写后仓库快照刷新失败".to_string()
+            } else {
+                clean_err
+            }),
+        };
+        return (resp, initial_snapshot);
+    }
+
+    let mut aligned_snapshot = initial_snapshot;
+    let mut refresh_result: Result<RefTreeSnapshot, String> = Err(String::new());
+
+    for _attempt in 0..2 {
+        match reader::list_refs_with_env(
+            handle,
+            ListRefsRequest {
+                repo_id: handle.repo_id().to_string(),
+            },
+            handle.env_state(),
+        )
+        .await
+        {
+            Ok(refs) => {
+                if refs.state_version == aligned_snapshot.state_version {
+                    refresh_result = Ok(refs);
+                    break;
+                }
+                let latest = handle.latest_snapshot();
+                if latest.state_version == refs.state_version {
+                    aligned_snapshot = latest;
+                    refresh_result = Ok(refs);
+                    break;
+                }
+                aligned_snapshot = latest;
+                refresh_result = Err(format!(
+                    "同步引用树版本（{}）与仓库快照版本（{}）未能在写锁内对齐",
+                    refs.state_version, aligned_snapshot.state_version
+                ));
+            }
+            Err(err) => {
+                let clean = sanitize_diagnostic(&err.message);
+                refresh_result = Err(if clean.trim().is_empty() {
+                    "同步写入已成功，但后续引用树刷新失败".to_string()
+                } else {
+                    clean
+                });
+                break;
+            }
+        }
+    }
+
+    let (refs, refresh_failed, refresh_error) = match refresh_result {
+        Ok(refs) => (refs, false, None),
+        Err(err_msg) => (
+            build_fallback_ref_tree_for_snapshot(&aligned_snapshot),
+            true,
+            Some(err_msg),
+        ),
+    };
+
+    let has_conflicts = exec_has_conflicts
+        || aligned_snapshot.conflict_count > 0
+        || matches!(
+            aligned_snapshot.operation_kind,
+            RepoOperationKind::Merging | RepoOperationKind::Rebasing
+        );
+
+    emitter.emit_completed(aligned_snapshot.state_version);
+
+    let resp = SyncOperationResponse {
+        operation_id,
+        snapshot: aligned_snapshot.clone(),
+        refs,
+        rejected_non_fast_forward,
+        has_conflicts,
+        diagnostic_output,
+        refresh_failed,
+        refresh_error,
+    };
+    (resp, aligned_snapshot)
+}
+
+/// 在单仓串行写队列内执行远端 Fetch（不修改工作区与 HEAD，流式解析 stderr 推送进度与前台认证等待帧，同写锁内组装快照与引用）
+pub async fn fetch_remote<F>(
+    handle: &RepoHandle,
+    request: FetchRequest,
+    on_frame: F,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    fetch_remote_with_env(handle, request, on_frame, &[], None).await
+}
+
+/// 支持注入受控测试环境变量与外部取消令牌的远端 Fetch 入口（与生产 `fetch_remote` 共用全部策略与写队列）
+pub async fn fetch_remote_with_env<F>(
+    handle: &RepoHandle,
+    request: FetchRequest,
+    on_frame: F,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    validate_fetch_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let session_token = handle.session_token();
+    if !handle.is_session_token_current(&session_token) {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!(
+                "仓库 '{}' 的会话已关闭或过期，拒绝执行远程 Fetch",
+                request.repo_id
+            ),
+            Some(request.operation_id),
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+
+    let operation_id = request.operation_id.trim().to_string();
+    let repo_id = request.repo_id.clone();
+    let remote_name = request.remote_name.clone();
+    let prune = request.prune;
+    let auth_mode = request.auth_mode;
+    let expected_state_version = request.expected_state_version;
+    let extra_envs_owned = extra_envs.to_vec();
+
+    let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
+        &operation_id,
+        &repo_id,
+        session_token.session_generation(),
+        cancel,
+    )?;
+    let mut bridge_guard = CancelBridgeGuard::link(
+        cancel,
+        Some(&session_token),
+        &reg_cancel,
+        session_guard.bridge_disarmed_flag(),
+    );
+    let emitter = Arc::new(SyncFrameEmitter::new(operation_id.clone(), on_frame));
+
+    if pre_cancelled || reg_cancel.is_cancelled() {
+        let (cur_state, cur_index) = handle.current_versions();
+        let err = AppError::cancelled(
+            Some(operation_id),
+            "git fetch cancelled before execution",
+            Some(cur_state),
+            Some(cur_index),
+        );
+        bridge_guard.disarm();
+        return Err(finalize_sync_error(err, &emitter, &mut session_guard));
+    }
+
+    emitter.emit_progress(
+        "Fetching",
+        None,
+        Some("Fetching remote references".to_string()),
+    );
+
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(expected_state_version), None);
+    let emitter_for_write = Arc::clone(&emitter);
+    let emitter_for_post = Arc::clone(&emitter);
+    let reg_cancel_for_write = reg_cancel.clone();
+    let finalizer_for_write = session_guard.finalizer();
+    let finalizer_for_post = session_guard.finalizer();
+    let op_id_for_post = operation_id.clone();
+
+    let write_res = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            Some(&reg_cancel),
+            move |ctx| async move {
+                check_cancelled(
+                    ctx.cancel.as_ref(),
+                    &ctx.operation_id,
+                    "git fetch cancelled",
+                )?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let mut args = vec![OsString::from("fetch"), OsString::from("--progress")];
+                if prune {
+                    args.push(OsString::from("--prune"));
+                }
+                if let Some(ref remote) = remote_name {
+                    let clean_remote = validate_sync_remote_name_final(remote)?;
+                    args.push(OsString::from("--"));
+                    args.push(OsString::from(clean_remote));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let cmd = build_sync_git_command(
+                    &runner,
+                    &ctx,
+                    &args,
+                    auth_mode,
+                    false,
+                    &extra_envs_owned,
+                );
+                let exec = run_sync_git_command(
+                    &ctx.env_state,
+                    cmd,
+                    emitter_for_write,
+                    auth_mode,
+                    &reg_cancel_for_write,
+                    SYNC_GIT_TIMEOUT,
+                )
+                .await?;
+
+                if exec.cleanup_outcome.is_unconfirmed()
+                    || exec.output.cancelled
+                    || !exec.output.success
+                {
+                    return Err(classify_sync_error(
+                        &exec,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git fetch",
+                    ));
+                }
+
+                let diagnostic_output = assemble_sync_diagnostic_output(
+                    &exec.output.stderr_lossy(),
+                    &exec.output.stdout_lossy(),
+                );
+                // 写入已成功完成，立即原子切入不可逆 Finalizing 阶段
+                finalizer_for_write.mark_finalizing();
+                Ok(diagnostic_output)
+            },
+            move |diagnostic_output, snapshot, rescan_err| async move {
+                finalizer_for_post.mark_finalizing();
+                let assembled = assemble_sync_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                    false,
+                    false,
+                    diagnostic_output,
+                    &emitter_for_post,
+                )
+                .await;
+                Ok(assembled)
+            },
+        )
+        .await;
+
+    bridge_guard.disarm();
+    match write_res {
+        Ok(outcome) => {
+            session_guard.finish(SyncTerminalOutcome::Completed);
+            Ok(outcome.value)
+        }
+        Err(err) => Err(finalize_sync_error(err, &emitter, &mut session_guard)),
+    }
+}
+
+/// Pull 写队列内部执行结果（保留冲突态与诊断信息，交由上层重扫与 StatusBanner 接管）
+struct PullExecOutcome {
+    has_conflicts: bool,
+    diagnostic_output: String,
+}
+
+/// 在单仓串行写队列内执行远端 Pull（支持 `PullStrategy::Merge` 与 `PullStrategy::Rebase`；
+/// 遇到冲突时绝不暗中清理用户改动，同写锁内重扫快照与引用并返回 `has_conflicts: true` 交由 StatusBanner 接管）
+pub async fn pull_remote<F>(
+    handle: &RepoHandle,
+    request: PullRequest,
+    on_frame: F,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    pull_remote_with_env(handle, request, on_frame, &[], None).await
+}
+
+/// 支持注入受控测试环境变量与外部取消令牌的远端 Pull 入口
+pub async fn pull_remote_with_env<F>(
+    handle: &RepoHandle,
+    request: PullRequest,
+    on_frame: F,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    validate_pull_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let session_token = handle.session_token();
+    if !handle.is_session_token_current(&session_token) {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!(
+                "仓库 '{}' 的会话已关闭或过期，拒绝执行远程 Pull",
+                request.repo_id
+            ),
+            Some(request.operation_id),
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+
+    let operation_id = request.operation_id.trim().to_string();
+    let repo_id = request.repo_id.clone();
+    let remote_name = request.remote_name.clone();
+    let branch_name = request.branch_name.clone();
+    let strategy = request.strategy;
+    let auth_mode = request.auth_mode;
+    let expected_state_version = request.expected_state_version;
+    let extra_envs_owned = extra_envs.to_vec();
+
+    let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
+        &operation_id,
+        &repo_id,
+        session_token.session_generation(),
+        cancel,
+    )?;
+    let mut bridge_guard = CancelBridgeGuard::link(
+        cancel,
+        Some(&session_token),
+        &reg_cancel,
+        session_guard.bridge_disarmed_flag(),
+    );
+    let emitter = Arc::new(SyncFrameEmitter::new(operation_id.clone(), on_frame));
+
+    if pre_cancelled || reg_cancel.is_cancelled() {
+        let (cur_state, cur_index) = handle.current_versions();
+        let err = AppError::cancelled(
+            Some(operation_id),
+            "git pull cancelled before execution",
+            Some(cur_state),
+            Some(cur_index),
+        );
+        bridge_guard.disarm();
+        return Err(finalize_sync_error(err, &emitter, &mut session_guard));
+    }
+
+    let initial_msg = match strategy {
+        PullStrategy::Merge => "Pulling remote changes (merge)",
+        PullStrategy::Rebase => "Pulling remote changes (rebase)",
+    };
+    emitter.emit_progress("Pulling", None, Some(initial_msg.to_string()));
+
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(expected_state_version), None);
+    let emitter_for_write = Arc::clone(&emitter);
+    let emitter_for_post = Arc::clone(&emitter);
+    let reg_cancel_for_write = reg_cancel.clone();
+    let finalizer_for_write = session_guard.finalizer();
+    let finalizer_for_post = session_guard.finalizer();
+    let op_id_for_post = operation_id.clone();
+
+    let write_res = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            Some(&reg_cancel),
+            move |ctx| async move {
+                check_cancelled(ctx.cancel.as_ref(), &ctx.operation_id, "git pull cancelled")?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let pre_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if pre_probe.operation_kind != RepoOperationKind::None || pre_probe.conflict_count > 0 {
+                    return Err(AppError::repo_conflict(
+                        format!(
+                            "Cannot pull while repository is in {:?} state ({} conflicts); resolve or abort the active operation first",
+                            pre_probe.operation_kind, pre_probe.conflict_count
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                // R1-P1-06：若指定了来源分支名，在最终参数构造前再次以词法与 git check-ref-format 双重校验
+                if let Some(ref branch) = branch_name {
+                    verify_sync_branch_name_with_git(
+                        &runner,
+                        &ctx,
+                        branch,
+                        false,
+                        &extra_envs_owned,
+                    )
+                    .await?;
+                }
+
+                // Git `pull <branch>` 无远端时会把参数当成仓库路径；仅传 branch_name 时先解析默认拉取远端
+                let effective_remote = match (&remote_name, &branch_name) {
+                    (Some(r), _) => Some(validate_sync_remote_name_final(r)?),
+                    (None, Some(_)) => Some(
+                        resolve_pull_remote_for_sync(
+                            &runner,
+                            &ctx,
+                            pre_probe.head_branch.as_deref(),
+                            &extra_envs_owned,
+                        )
+                        .await?,
+                    ),
+                    (None, None) => None,
+                };
+
+                let args = build_safe_pull_git_args(
+                    effective_remote.as_deref(),
+                    branch_name.as_deref(),
+                    strategy,
+                )?;
+
+                let cmd = build_sync_git_command(
+                    &runner,
+                    &ctx,
+                    &args,
+                    auth_mode,
+                    true,
+                    &extra_envs_owned,
+                );
+                let exec = run_sync_git_command(
+                    &ctx.env_state,
+                    cmd,
+                    emitter_for_write,
+                    auth_mode,
+                    &reg_cancel_for_write,
+                    SYNC_GIT_TIMEOUT,
+                )
+                .await?;
+
+                let raw_stderr = exec.output.stderr_lossy();
+                let raw_stdout = exec.output.stdout_lossy();
+                let diagnostic_output = assemble_sync_diagnostic_output(&raw_stderr, &raw_stdout);
+
+                if exec.cleanup_outcome.is_unconfirmed()
+                    || exec.output.cancelled
+                    || exec.output.timed_out
+                {
+                    return Err(classify_sync_error(
+                        &exec,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git pull",
+                    ));
+                }
+
+                if !exec.output.success {
+                    // 冲突场景绝不暗中清理用户改动：通过权威状态探针确认 Merge/Rebase 冲突态后交由 StatusBanner 接管
+                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                    let entered_conflict_state = post_probe.conflict_count > 0
+                        || matches!(
+                            post_probe.operation_kind,
+                            RepoOperationKind::Merging | RepoOperationKind::Rebasing
+                        );
+                    if entered_conflict_state {
+                        finalizer_for_write.mark_finalizing();
+                        return Ok(PullExecOutcome {
+                            has_conflicts: true,
+                            diagnostic_output,
+                        });
+                    }
+                    return Err(classify_sync_error(
+                        &exec,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git pull",
+                    ));
+                }
+
+                finalizer_for_write.mark_finalizing();
+                Ok(PullExecOutcome {
+                    has_conflicts: false,
+                    diagnostic_output,
+                })
+            },
+            move |pull_exec, snapshot, rescan_err| async move {
+                finalizer_for_post.mark_finalizing();
+                let assembled = assemble_sync_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                    false,
+                    pull_exec.has_conflicts,
+                    pull_exec.diagnostic_output,
+                    &emitter_for_post,
+                )
+                .await;
+                Ok(assembled)
+            },
+        )
+        .await;
+
+    bridge_guard.disarm();
+    match write_res {
+        Ok(outcome) => {
+            session_guard.finish(SyncTerminalOutcome::Completed);
+            Ok(outcome.value)
+        }
+        Err(err) => Err(finalize_sync_error(err, &emitter, &mut session_guard)),
+    }
+}
+
+/// Push 写队列内部执行结果（区分普通推送成功与结构化非快进拒推，绝不自动升级为强推）
+struct PushExecOutcome {
+    rejected_non_fast_forward: bool,
+    diagnostic_output: String,
+}
+
+/// 在单仓串行写队列内执行远端 Push（支持普通 Push、`set_upstream`、无上游 `publish`；
+/// 统一使用完整 `refs/heads/<src>:refs/heads/<dst>` 映射与 `--porcelain` 结构化状态解析，
+/// 禁用镜像/强推继承配置，严禁在非快进拒推时自动升级为强推，完整遵循本地/全局 Hooks 与签名配置）
+pub async fn push_remote<F>(
+    handle: &RepoHandle,
+    request: PushRequest,
+    on_frame: F,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    push_remote_with_env(handle, request, on_frame, &[], None).await
+}
+
+/// 支持注入受控测试环境变量与外部取消令牌的远端 Push 入口
+pub async fn push_remote_with_env<F>(
+    handle: &RepoHandle,
+    request: PushRequest,
+    on_frame: F,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+) -> Result<SyncOperationResponse, AppError>
+where
+    F: Fn(SyncStreamFrame) + Send + Sync + 'static,
+{
+    validate_push_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let session_token = handle.session_token();
+    if !handle.is_session_token_current(&session_token) {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!(
+                "仓库 '{}' 的会话已关闭或过期，拒绝执行远程 Push",
+                request.repo_id
+            ),
+            Some(request.operation_id),
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+
+    let operation_id = request.operation_id.trim().to_string();
+    let repo_id = request.repo_id.clone();
+    let remote_name = request.remote_name.clone();
+    let branch_name = request.branch_name.clone();
+    let set_upstream = request.set_upstream;
+    let publish = request.publish;
+    let auth_mode = request.auth_mode;
+    let expected_state_version = request.expected_state_version;
+    let extra_envs_owned = extra_envs.to_vec();
+
+    let (mut session_guard, reg_cancel, pre_cancelled) = SyncSessionRegistrationGuard::register(
+        &operation_id,
+        &repo_id,
+        session_token.session_generation(),
+        cancel,
+    )?;
+    let mut bridge_guard = CancelBridgeGuard::link(
+        cancel,
+        Some(&session_token),
+        &reg_cancel,
+        session_guard.bridge_disarmed_flag(),
+    );
+    let emitter = Arc::new(SyncFrameEmitter::new(operation_id.clone(), on_frame));
+
+    if pre_cancelled || reg_cancel.is_cancelled() {
+        let (cur_state, cur_index) = handle.current_versions();
+        let err = AppError::cancelled(
+            Some(operation_id),
+            "git push cancelled before execution",
+            Some(cur_state),
+            Some(cur_index),
+        );
+        bridge_guard.disarm();
+        return Err(finalize_sync_error(err, &emitter, &mut session_guard));
+    }
+
+    let initial_msg = if publish {
+        "Publishing branch to remote"
+    } else {
+        "Pushing commits to remote"
+    };
+    emitter.emit_progress("Pushing", None, Some(initial_msg.to_string()));
+
+    let write_req = WriteOpRequest::new(operation_id.clone())
+        .with_expected_versions(Some(expected_state_version), None);
+    let emitter_for_write = Arc::clone(&emitter);
+    let emitter_for_post = Arc::clone(&emitter);
+    let reg_cancel_for_write = reg_cancel.clone();
+    let finalizer_for_write = session_guard.finalizer();
+    let finalizer_for_post = session_guard.finalizer();
+    let op_id_for_post = operation_id.clone();
+
+    let write_res = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            Some(&reg_cancel),
+            move |ctx| async move {
+                check_cancelled(ctx.cancel.as_ref(), &ctx.operation_id, "git push cancelled")?;
+                ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                verify_write_context_identity_async(&ctx).await?;
+
+                let pre_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                if pre_probe.head_kind == HeadKind::Unborn || pre_probe.head_oid.is_none() {
+                    return Err(AppError::invalid_input(
+                        "Cannot push an unborn repository with no commits",
+                    ));
+                }
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let need_upstream = set_upstream || publish;
+
+                // 1. 确定最终本地源分支短名（普通 Push 与 Publish 均显式锁定单分支，绝不退回隐式全局/镜像推送）
+                let src_branch = if let Some(ref b) = branch_name {
+                    b.clone()
+                } else if let Some(current_branch) = pre_probe.head_branch.clone() {
+                    current_branch
+                } else {
+                    return Err(AppError::invalid_input(
+                        "Cannot push or publish from a detached HEAD without explicit branch_name",
+                    ));
+                };
+
+                // 2. R1-P1-05：按 `branch.<name>.pushRemote` -> `remote.pushDefault` -> `branch.<name>.remote` -> `origin` 独立解析推送远端
+                let effective_remote = if let Some(ref r) = remote_name {
+                    validate_sync_remote_name_final(r)?
+                } else {
+                    resolve_push_remote_for_sync(
+                        &runner,
+                        &ctx,
+                        Some(src_branch.as_str()),
+                        &extra_envs_owned,
+                    )
+                    .await?
+                };
+
+                // 3. 确定最终远端目标分支短名（Publish / set_upstream / 显式 branch_name 固定同名；
+                //    普通无参 Push 在 `push.default=upstream/tracking` 且推送远端等于上游远端时遵循 `branch.<src>.merge`）
+                let dst_branch = if need_upstream || branch_name.is_some() {
+                    src_branch.clone()
+                } else {
+                    let configured_branch_remote = read_git_config_value_for_sync(
+                        &runner,
+                        &ctx,
+                        &format!("branch.{src_branch}.remote"),
+                        &extra_envs_owned,
+                    )
+                    .await?;
+                    if configured_branch_remote.as_deref() == Some(effective_remote.as_str()) {
+                        let push_default = read_git_config_value_for_sync(
+                            &runner,
+                            &ctx,
+                            "push.default",
+                            &extra_envs_owned,
+                        )
+                        .await?;
+                        let follow_upstream_merge = push_default.as_deref().is_some_and(|v| {
+                            v.eq_ignore_ascii_case("upstream") || v.eq_ignore_ascii_case("tracking")
+                        });
+                        if follow_upstream_merge {
+                            let merge_ref = read_git_config_value_for_sync(
+                                &runner,
+                                &ctx,
+                                &format!("branch.{src_branch}.merge"),
+                                &extra_envs_owned,
+                            )
+                            .await?;
+                            merge_ref
+                                .as_deref()
+                                .and_then(|r| r.strip_prefix("refs/heads/"))
+                                .filter(|short| {
+                                    validate_plain_branch_name("branchName", short, true).is_ok()
+                                })
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| src_branch.clone())
+                        } else {
+                            src_branch.clone()
+                        }
+                    } else {
+                        src_branch.clone()
+                    }
+                };
+
+                // 4. R1-P0-01：在最终确定源分支、目标分支与远端后统一校验（含 git check-ref-format 与本地源分支存在性）
+                verify_sync_branch_name_with_git(
+                    &runner,
+                    &ctx,
+                    &src_branch,
+                    true,
+                    &extra_envs_owned,
+                )
+                .await?;
+                if dst_branch != src_branch {
+                    verify_sync_branch_name_with_git(
+                        &runner,
+                        &ctx,
+                        &dst_branch,
+                        true,
+                        &extra_envs_owned,
+                    )
+                    .await?;
+                }
+                verify_local_branch_exists_for_push(&runner, &ctx, &src_branch, &extra_envs_owned)
+                    .await?;
+
+                // 对含 '=' 的极端远端名无法用 `-c remote.<name>.mirror=false` 覆盖，先只读检查 mirror 配置
+                if effective_remote.contains('=') {
+                    let mirror_val = read_git_config_value_for_sync(
+                        &runner,
+                        &ctx,
+                        &format!("remote.{effective_remote}.mirror"),
+                        &extra_envs_owned,
+                    )
+                    .await?;
+                    if mirror_val
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                    {
+                        return Err(AppError::invalid_input(format!(
+                            "远端 '{effective_remote}' 配置了 mirror=true，普通推送路径禁止镜像覆盖推送"
+                        )));
+                    }
+                }
+
+                // 5. 构造完整非强推显式映射 `refs/heads/<src>:refs/heads/<dst>` 与 `--porcelain` 参数
+                let (args, expected_dst_ref) = build_safe_push_git_args(
+                    &effective_remote,
+                    &src_branch,
+                    &dst_branch,
+                    need_upstream,
+                )?;
+
+                let cmd = build_sync_git_command(
+                    &runner,
+                    &ctx,
+                    &args,
+                    auth_mode,
+                    false,
+                    &extra_envs_owned,
+                );
+                let exec = run_sync_git_command(
+                    &ctx.env_state,
+                    cmd,
+                    emitter_for_write,
+                    auth_mode,
+                    &reg_cancel_for_write,
+                    SYNC_GIT_TIMEOUT,
+                )
+                .await?;
+
+                let raw_stderr = exec.output.stderr_lossy();
+                let raw_stdout = exec.output.stdout_lossy();
+                let diagnostic_output = assemble_sync_diagnostic_output(&raw_stderr, &raw_stdout);
+
+                if exec.cleanup_outcome.is_unconfirmed()
+                    || exec.output.cancelled
+                    || exec.output.timed_out
+                {
+                    return Err(classify_sync_error(
+                        &exec,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git push",
+                    ));
+                }
+
+                if !exec.output.success {
+                    // R1-P2-06：严格依据 `git push --porcelain` 结构化 stdout 核对目标引用与 `[rejected] (non-fast-forward|fetch first)`
+                    if parse_push_porcelain_non_fast_forward(&raw_stdout, &expected_dst_ref) {
+                        finalizer_for_write.mark_finalizing();
+                        return Ok(PushExecOutcome {
+                            rejected_non_fast_forward: true,
+                            diagnostic_output,
+                        });
+                    }
+                    return Err(classify_sync_error(
+                        &exec,
+                        &ctx.git_dir,
+                        &ctx.operation_id,
+                        "git push",
+                    ));
+                }
+
+                finalizer_for_write.mark_finalizing();
+                Ok(PushExecOutcome {
+                    rejected_non_fast_forward: false,
+                    diagnostic_output,
+                })
+            },
+            move |push_exec, snapshot, rescan_err| async move {
+                finalizer_for_post.mark_finalizing();
+                let assembled = assemble_sync_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                    push_exec.rejected_non_fast_forward,
+                    false,
+                    push_exec.diagnostic_output,
+                    &emitter_for_post,
+                )
+                .await;
+                Ok(assembled)
+            },
+        )
+        .await;
+
+    bridge_guard.disarm();
+    match write_res {
+        Ok(outcome) => {
+            session_guard.finish(SyncTerminalOutcome::Completed);
+            Ok(outcome.value)
+        }
+        Err(err) => Err(finalize_sync_error(err, &emitter, &mut session_guard)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14717,5 +17906,1085 @@ mod tests {
             )),
             "expected Resolving 100% progress frame after oversized unbroken line recovery"
         );
+    }
+
+    // ========================================================================
+    // M1.1 波次 11B R2 同步回归单元测试（R1-P0-01 / P1-05 / P1-06 / P1-08 / P1-09 / P1-10 / P1-11 / P2-06）
+    // ========================================================================
+
+    /// 构造完全隔离宿主 gitconfig 的环境变量，用于单元测试内 `*_with_env` 同步调用
+    fn build_unit_sync_isolated_envs(root: &Path) -> Vec<(OsString, OsString)> {
+        let home_dir = root.join("unit-sync-home");
+        let xdg_dir = root.join("unit-sync-xdg");
+        let global_cfg = root.join("unit-sync-global.gitconfig");
+        let system_cfg = root.join("unit-sync-system.gitconfig");
+        fs::create_dir_all(&home_dir).expect("create unit sync home");
+        fs::create_dir_all(&xdg_dir).expect("create unit sync xdg");
+        if !global_cfg.exists() {
+            fs::write(&global_cfg, b"").expect("create unit sync global gitconfig");
+        }
+        if !system_cfg.exists() {
+            fs::write(&system_cfg, b"").expect("create unit sync system gitconfig");
+        }
+        vec![
+            (OsString::from("HOME"), home_dir.clone().into_os_string()),
+            (OsString::from("USERPROFILE"), home_dir.into_os_string()),
+            (OsString::from("XDG_CONFIG_HOME"), xdg_dir.into_os_string()),
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                global_cfg.into_os_string(),
+            ),
+            (
+                OsString::from("GIT_CONFIG_SYSTEM"),
+                system_cfg.into_os_string(),
+            ),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        ]
+    }
+
+    /// 在指定目录执行完全隔离的测试 Git CLI 命令并返回去空白 stdout
+    fn run_unit_isolated_git(
+        env_state: &EnvFixState,
+        isolation_root: &Path,
+        cwd: &Path,
+        args: &[&str],
+    ) -> String {
+        let git_bin = env_state.resolve_git_program(None);
+        let mut cmd = std::process::Command::new(git_bin);
+        platform::strip_inherited_git_env(&mut cmd);
+        cmd.current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Turret Sync Test")
+            .env("GIT_AUTHOR_EMAIL", "sync@turret.local")
+            .env("GIT_AUTHOR_DATE", "1700000100 +0000")
+            .env("GIT_COMMITTER_NAME", "Turret Sync Test")
+            .env("GIT_COMMITTER_EMAIL", "sync@turret.local")
+            .env("GIT_COMMITTER_DATE", "1700000100 +0000")
+            .env("LC_ALL", "C")
+            .env("LANG", "C");
+        for (k, v) in build_unit_sync_isolated_envs(isolation_root) {
+            cmd.env(k, v);
+        }
+        let out = cmd.args(args).output().expect("run isolated unit git");
+        assert!(
+            out.status.success(),
+            "isolated unit git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn r1_p0_01_push_refspec_and_args_use_full_refs_and_disable_mirror_without_force() {
+        let (refspec, dst_ref) = build_safe_push_refspec("+main", "+main")
+            .expect("+main branch must build full refspec");
+        assert_eq!(refspec, "refs/heads/+main:refs/heads/+main");
+        assert_eq!(dst_ref, "refs/heads/+main");
+        assert!(!refspec.starts_with('+'));
+        assert_eq!(refspec.matches(':').count(), 1);
+
+        let (args, expected_dst) = build_safe_push_git_args("origin", "+main", "+main", true)
+            .expect("build safe push args for +main");
+        let arg_strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(expected_dst, "refs/heads/+main");
+        assert_eq!(
+            arg_strs,
+            vec![
+                "-c",
+                "remote.origin.mirror=false",
+                "push",
+                "--porcelain",
+                "--progress",
+                "--set-upstream",
+                "--",
+                "origin",
+                "refs/heads/+main:refs/heads/+main",
+            ]
+        );
+        for forbidden in [
+            "--force",
+            "-f",
+            "--force-with-lease",
+            "--mirror",
+            "--all",
+            "--no-verify",
+        ] {
+            assert!(
+                !arg_strs.iter().any(|a| a == forbidden),
+                "safe push args must never include {forbidden}"
+            );
+        }
+
+        // 非法源/目标分支或含 ':' 映射一律拒绝
+        for bad in [
+            "main:other",
+            ":main",
+            "refs/heads/main",
+            "-evil",
+            "HEAD",
+            "@",
+            "feat..bad",
+        ] {
+            assert_eq!(
+                build_safe_push_refspec(bad, "main")
+                    .expect_err("invalid src branch must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+            assert_eq!(
+                build_safe_push_refspec("main", bad)
+                    .expect_err("invalid dst branch must fail")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn r1_p0_01_publish_and_push_with_plus_branch_and_mirror_config_never_overwrite_main() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let remote = TempBareRemote::new("turret-r1-p001-bare");
+            let work = ExclusiveTempDir::new_or_panic("turret-r1-p001-work");
+            let peer_dir = work.path().join("peer");
+            let local_dir = work.path().join("local");
+            let remote_url = remote.file_url();
+
+            let local_dir_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+            let peer_dir_arg = path_for_git_env(&peer_dir).to_string_lossy().into_owned();
+
+            // 1. 克隆 local 与 peer，两方各自推进 main 制造远端 main 分叉
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote_url, &local_dir_arg],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote_url, &peer_dir_arg],
+            );
+
+            fs::write(peer_dir.join("remote_main.txt"), b"remote diverged\n")
+                .expect("write peer file");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &peer_dir,
+                &["add", "remote_main.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &peer_dir,
+                &["commit", "-m", "feat: peer advance main"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &peer_dir,
+                &["push", "origin", "main"],
+            );
+            let remote_main_oid = run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &remote.bare_dir,
+                &["rev-parse", "refs/heads/main"],
+            );
+
+            // 本地 main 也产生分叉提交
+            fs::write(local_dir.join("local_main.txt"), b"local diverged main\n")
+                .expect("write local main file");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "local_main.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: local diverged main"],
+            );
+
+            // 在本地新建并检出合法分支 `+main`，并额外注入危险的 force push/mirror 配置
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "-b", "+main"],
+            );
+            fs::write(local_dir.join("plus_main.txt"), b"commit on +main\n")
+                .expect("write plus_main file");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "plus_main.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: commit on +main"],
+            );
+            let plus_main_oid = run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "HEAD"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &[
+                    "config",
+                    "--local",
+                    "remote.origin.push",
+                    "+refs/heads/*:refs/heads/*",
+                ],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "remote.origin.mirror", "true"],
+            );
+
+            let manager = RepoManager::new_with_data_dir(
+                remote.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap_0) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open local repo on +main");
+            let envs = build_unit_sync_isolated_envs(work.path());
+
+            // 2. 默认 Publish（publish=true, branch_name=None）必须推到 refs/heads/+main 且绝不覆盖远端 refs/heads/main
+            let pub_resp = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: true,
+                    publish: true,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p001-publish-plus".to_string(),
+                    expected_state_version: snap_0.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect("publish from +main with full refspec must succeed");
+
+            assert!(!pub_resp.rejected_non_fast_forward);
+            assert!(!pub_resp.refresh_failed);
+            assert_eq!(
+                run_unit_isolated_git(
+                    &remote.env_state,
+                    work.path(),
+                    &remote.bare_dir,
+                    &["rev-parse", "refs/heads/+main"],
+                ),
+                plus_main_oid,
+                "remote refs/heads/+main must point to local +main commit"
+            );
+            assert_eq!(
+                run_unit_isolated_git(
+                    &remote.env_state,
+                    work.path(),
+                    &remote.bare_dir,
+                    &["rev-parse", "refs/heads/main"],
+                ),
+                remote_main_oid,
+                "remote refs/heads/main MUST NOT be force-overwritten by publishing +main"
+            );
+
+            // 3. 切回分叉的本地 main，在仍配置 remote.origin.push=+refs/heads/* 与 mirror=true 下普通 Push：
+            //    绝不强推或镜像覆盖，必须结构化识别为非快进拒推并保持远端 main 与 +main 不变
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "main"],
+            );
+            let snap_main = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh after checkout main");
+            let push_main_resp = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p001-push-main-mirror-blocked".to_string(),
+                    expected_state_version: snap_main.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect("diverged normal push must return structured NFF response");
+
+            assert!(push_main_resp.rejected_non_fast_forward);
+            assert_eq!(
+                run_unit_isolated_git(
+                    &remote.env_state,
+                    work.path(),
+                    &remote.bare_dir,
+                    &["rev-parse", "refs/heads/main"],
+                ),
+                remote_main_oid
+            );
+            assert_eq!(
+                run_unit_isolated_git(
+                    &remote.env_state,
+                    work.path(),
+                    &remote.bare_dir,
+                    &["rev-parse", "refs/heads/+main"],
+                ),
+                plus_main_oid
+            );
+
+            // 4. 传入不存在的 `+nonexistent` 本地分支时必须立即返回 InvalidInput
+            let missing_err = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: Some("origin".to_string()),
+                    branch_name: Some("+nonexistent".to_string()),
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p001-missing-plus-branch".to_string(),
+                    expected_state_version: push_main_resp.snapshot.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect_err("nonexistent +branch must be rejected");
+            assert_eq!(missing_err.code, AppErrorCode::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn r1_p1_05_push_remote_resolution_respects_priority_and_rejects_ambiguous_multi_remotes() {
+        // 1. 纯决策优先级：branch.<name>.pushRemote > remote.pushDefault > branch.<name>.remote > origin > 唯一远端 > 多远端报错
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs {
+                branch_push_remote: Some("personal-fork".to_string()),
+                remote_push_default: Some("team-fork".to_string()),
+                branch_remote: Some("upstream".to_string()),
+                configured_remotes: vec!["origin".to_string(), "upstream".to_string()],
+            })
+            .expect("branch.pushRemote takes highest priority"),
+            "personal-fork"
+        );
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs {
+                branch_push_remote: None,
+                remote_push_default: Some("fork".to_string()),
+                branch_remote: Some("upstream".to_string()),
+                configured_remotes: vec!["upstream".to_string(), "fork".to_string()],
+            })
+            .expect("remote.pushDefault beats branch.remote in fork workflow"),
+            "fork"
+        );
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs {
+                branch_push_remote: None,
+                remote_push_default: None,
+                branch_remote: Some("upstream".to_string()),
+                configured_remotes: vec!["origin".to_string(), "upstream".to_string()],
+            })
+            .expect("branch.remote beats origin fallback"),
+            "upstream"
+        );
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs {
+                branch_push_remote: None,
+                remote_push_default: None,
+                branch_remote: Some(".".to_string()),
+                configured_remotes: vec!["upstream".to_string(), "origin".to_string()],
+            })
+            .expect("dot branch.remote falls back to origin"),
+            "origin"
+        );
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs {
+                branch_push_remote: None,
+                remote_push_default: None,
+                branch_remote: None,
+                configured_remotes: vec!["sole-remote".to_string()],
+            })
+            .expect("single configured remote is unambiguous"),
+            "sole-remote"
+        );
+        let ambiguous_err = select_push_remote(&PushRemoteResolutionInputs {
+            branch_push_remote: None,
+            remote_push_default: None,
+            branch_remote: None,
+            configured_remotes: vec!["alpha-upstream".to_string(), "my-fork".to_string()],
+        })
+        .expect_err(
+            "ambiguous multi-remote without pushRemote/pushDefault/branch.remote/origin must fail",
+        );
+        assert_eq!(ambiguous_err.code, AppErrorCode::InvalidInput);
+        assert_eq!(
+            select_push_remote(&PushRemoteResolutionInputs::default())
+                .expect_err("zero remotes must fail")
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // 2. 真实 fork 工作流：upstream + fork 双远端且 remote.pushDefault=fork，Publish 必须推往 fork 而非 upstream
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let upstream = TempBareRemote::new("turret-r1-p105-upstream");
+            let fork = TempBareRemote::new("turret-r1-p105-fork");
+            let work = ExclusiveTempDir::new_or_panic("turret-r1-p105-work");
+            let local_dir = work.path().join("local");
+            let upstream_url = upstream.file_url();
+            let fork_url = fork.file_url();
+
+            let local_dir_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                work.path(),
+                &[
+                    "clone",
+                    "--origin",
+                    "upstream",
+                    &upstream_url,
+                    &local_dir_arg,
+                ],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["remote", "add", "fork", &fork_url],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["checkout", "-b", "feat/fork-publish"],
+            );
+            fs::write(local_dir.join("fork_change.txt"), b"fork payload\n")
+                .expect("write fork change");
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "fork_change.txt"],
+            );
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: fork branch commit"],
+            );
+
+            let manager = RepoManager::new_with_data_dir(
+                upstream.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap_0) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open fork workflow repo");
+            let envs = build_unit_sync_isolated_envs(work.path());
+
+            // 未配置 pushDefault 且无 origin、多远端（upstream/fork）时，未指定 remote_name 必须报错要求显式选择
+            let ambig_resp_err = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: true,
+                    publish: true,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p105-ambiguous".to_string(),
+                    expected_state_version: snap_0.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect_err("ambiguous fork+upstream without pushDefault must require explicit remote");
+            assert_eq!(ambig_resp_err.code, AppErrorCode::InvalidInput);
+
+            // 设置 remote.pushDefault = fork 后再次 Publish：必须推到 fork 而绝不污染 upstream
+            run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &local_dir,
+                &["config", "--local", "remote.pushDefault", "fork"],
+            );
+            let snap_1 = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh snapshot after setting pushDefault");
+            let pub_fork = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: None,
+                    branch_name: None,
+                    set_upstream: true,
+                    publish: true,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p105-pushdefault".to_string(),
+                    expected_state_version: snap_1.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect("publish with remote.pushDefault=fork must succeed");
+            assert!(!pub_fork.rejected_non_fast_forward);
+
+            // 验证 fork 已创建分支而 upstream 未被推送
+            let fork_head = run_unit_isolated_git(
+                &upstream.env_state,
+                work.path(),
+                &fork.bare_dir,
+                &["rev-parse", "refs/heads/feat/fork-publish"],
+            );
+            assert_eq!(
+                Some(fork_head.as_str()),
+                pub_fork.snapshot.head_oid.as_deref()
+            );
+            let mut upstream_cmd =
+                std::process::Command::new(upstream.env_state.resolve_git_program(None));
+            platform::strip_inherited_git_env(&mut upstream_cmd);
+            for (k, v) in build_unit_sync_isolated_envs(work.path()) {
+                upstream_cmd.env(k, v);
+            }
+            let upstream_check = upstream_cmd
+                .current_dir(&upstream.bare_dir)
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/feat/fork-publish",
+                ])
+                .status()
+                .expect("check upstream bare ref");
+            assert!(
+                !upstream_check.success(),
+                "upstream remote must NOT receive branch when remote.pushDefault=fork"
+            );
+        });
+    }
+
+    #[test]
+    fn r1_p1_06_pull_rejects_refspec_write_syntax_and_passes_full_source_ref() {
+        let valid_args =
+            build_safe_pull_git_args(Some("origin"), Some("main"), PullStrategy::Merge)
+                .expect("valid pull args");
+        let valid_strs: Vec<String> = valid_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            valid_strs,
+            vec![
+                "pull",
+                "--no-rebase",
+                "--no-edit",
+                "--progress",
+                "--",
+                "origin",
+                "refs/heads/main",
+            ]
+        );
+
+        for bad_refspec in [
+            "main:refs/heads/victim",
+            "main:victim",
+            ":victim",
+            "+main",
+            "+main:refs/heads/main",
+            "refs/heads/main",
+            "-evil",
+        ] {
+            assert_eq!(
+                build_safe_pull_git_args(Some("origin"), Some(bad_refspec), PullStrategy::Rebase)
+                    .expect_err("pull refspec write syntax must be rejected")
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+        }
+
+        // 端到端校验：调用 pull_remote_with_env 传入 `main:refs/heads/victim` 必须被拒绝且 victim 分支不被改写
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let remote = TempBareRemote::new("turret-r1-p106-bare");
+            let work = ExclusiveTempDir::new_or_panic("turret-r1-p106-work");
+            let local_dir = work.path().join("local");
+            let local_dir_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote.file_url(), &local_dir_arg],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["branch", "victim", "HEAD~1"],
+            );
+            let victim_before = run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["rev-parse", "refs/heads/victim"],
+            );
+
+            let manager = RepoManager::new_with_data_dir(
+                remote.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open pull boundary repo");
+            let envs = build_unit_sync_isolated_envs(work.path());
+
+            let err = pull_remote_with_env(
+                &handle,
+                PullRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: Some("origin".to_string()),
+                    branch_name: Some("main:refs/heads/victim".to_string()),
+                    strategy: PullStrategy::Merge,
+                    auth_mode: SyncAuthMode::NonInteractive,
+                    operation_id: "op-unit-r1-p106-refspec".to_string(),
+                    expected_state_version: snap.state_version,
+                },
+                |_| {},
+                &envs,
+                None,
+            )
+            .await
+            .expect_err("pull with src:dst refspec must fail");
+            assert_eq!(err.code, AppErrorCode::InvalidInput);
+            assert_eq!(
+                run_unit_isolated_git(
+                    &remote.env_state,
+                    work.path(),
+                    &local_dir,
+                    &["rev-parse", "refs/heads/victim"],
+                ),
+                victim_before,
+                "victim branch must remain untouched"
+            );
+        });
+    }
+
+    #[test]
+    fn r1_p1_08_and_p1_11_sync_registry_enforces_finalizing_session_isolation_and_terminal_consistency(
+    ) {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            // 1. R1-P1-11：同一 repo_id 下两个不同 session_generation，仅旧会话代次被取消，新会话毫发无伤
+            let op_old = "op-unit-r1-p111-old-session";
+            let op_new = "op-unit-r1-p111-new-session";
+            let (mut guard_old, token_old, pre_old) =
+                SyncSessionRegistrationGuard::register(op_old, "repo-shared-id", 101, None)
+                    .expect("register old session sync");
+            let (mut guard_new, token_new, pre_new) =
+                SyncSessionRegistrationGuard::register(op_new, "repo-shared-id", 102, None)
+                    .expect("register new session sync");
+            assert!(!pre_old && !pre_new);
+
+            let cancelled_count = signal_cancel_syncs_for_repo_session("repo-shared-id", 101);
+            assert_eq!(cancelled_count, 1);
+            assert!(token_old.is_cancelled());
+            assert!(
+                !token_new.is_cancelled(),
+                "closing old session generation 101 must NOT cancel new session generation 102"
+            );
+
+            // 2. R1-P1-08：进入 Finalizing 后，原子取消入口返回 AlreadyFinalizing 且不触发取消，cancel_sync 返回 Ok(false)
+            let finalizer_new = guard_new.finalizer();
+            finalizer_new.mark_finalizing();
+            assert_eq!(
+                signal_cancel_sync_atomic(op_new, Some("repo-shared-id"), false)
+                    .expect("atomic cancel check in Finalizing"),
+                SyncCancelSignalOutcome::AlreadyFinalizing
+            );
+            assert!(!token_new.is_cancelled());
+            assert_eq!(
+                signal_cancel_syncs_for_repo_session("repo-shared-id", 102),
+                0,
+                "Finalizing sync must not be cancelled by session teardown"
+            );
+            assert!(
+                !cancel_sync(op_new).await.expect("cancel_sync in Finalizing"),
+                "cancel_sync must return false once session entered Finalizing"
+            );
+
+            // 3. R1-P1-08：返回值与终态帧一致——即使 token 已取消，若最终裁定错误是 StaleState 也必须发射 Failed 而非 Cancelled
+            let frames = Arc::new(StdMutex::new(Vec::<SyncStreamFrame>::new()));
+            let frames_cb = Arc::clone(&frames);
+            let emitter = SyncFrameEmitter::new(op_old.to_string(), move |frame| {
+                lock_std_mutex(&frames_cb).push(frame);
+            });
+            let stale_err = finalize_sync_error(
+                AppError::stale_state("stale version", Some(op_old.to_string()), Some(3), Some(1)),
+                &emitter,
+                &mut guard_old,
+            );
+            assert_eq!(stale_err.code, AppErrorCode::StaleState);
+            let captured = lock_std_mutex(&frames).clone();
+            assert!(
+                matches!(
+                    captured.last(),
+                    Some(SyncStreamFrame::Failed { error, .. }) if error.code == AppErrorCode::StaleState
+                ),
+                "StaleState error must emit Failed terminal frame, never Cancelled: {captured:?}"
+            );
+
+            guard_new.finish(SyncTerminalOutcome::Completed);
+
+            // 4. 提前取消登记与清除
+            let early_op = "op-unit-r1-p108-early-clear";
+            assert_eq!(
+                signal_cancel_sync_atomic(early_op, None, true).expect("record early cancel"),
+                SyncCancelSignalOutcome::NotFound
+            );
+            clear_early_sync_cancel(early_op);
+            let (mut guard_after_clear, token_after_clear, pre_after_clear) =
+                SyncSessionRegistrationGuard::register(early_op, "repo-shared-id", 103, None)
+                    .expect("register after clear_early_sync_cancel");
+            assert!(!pre_after_clear && !token_after_clear.is_cancelled());
+            guard_after_clear.finish(SyncTerminalOutcome::Completed);
+        });
+    }
+
+    #[test]
+    fn r1_p1_09_sync_error_classification_never_masks_unconfirmed_process_tree_exit() {
+        let dummy_git_dir = Path::new("/tmp/dummy-git-dir");
+
+        // 1. 取消期间发生 TerminationFailed：绝不可被 Cancelled 掩盖
+        let cancelled_term_failed = SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: true,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            },
+            root_succeeded: false,
+            cleanup_outcome: SyncProcessCleanupOutcome::TerminationFailed(
+                "killpg EPERM".to_string(),
+            ),
+        };
+        let err_1 = classify_sync_error(
+            &cancelled_term_failed,
+            dummy_git_dir,
+            "op-p109-1",
+            "git fetch",
+        );
+        assert_eq!(err_1.code, AppErrorCode::IoError);
+        let details_1 = err_1
+            .details
+            .as_ref()
+            .expect("unconfirmed error must include details");
+        assert_eq!(
+            details_1["reason"],
+            serde_json::json!("process_exit_unconfirmed")
+        );
+        assert_eq!(
+            details_1["terminationState"],
+            serde_json::json!("TerminationFailed")
+        );
+        assert_eq!(details_1["cancelled"], serde_json::json!(true));
+
+        // 2. 超时期间发生 ExitUnconfirmed：绝不可被超时 GitCliFailed 掩盖
+        let timed_out_unconfirmed = SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: false,
+                timed_out: true,
+                stream_drain_timed_out: false,
+            },
+            root_succeeded: false,
+            cleanup_outcome: SyncProcessCleanupOutcome::ExitUnconfirmed(
+                "descendant pid 9999 remained alive".to_string(),
+            ),
+        };
+        let err_2 = classify_sync_error(
+            &timed_out_unconfirmed,
+            dummy_git_dir,
+            "op-p109-2",
+            "git push",
+        );
+        assert_eq!(err_2.code, AppErrorCode::IoError);
+        let details_2 = err_2.details.as_ref().expect("details present");
+        assert_eq!(
+            details_2["terminationState"],
+            serde_json::json!("ExitUnconfirmed")
+        );
+        assert_eq!(details_2["timedOut"], serde_json::json!(true));
+
+        // 3. 根进程正常退出但二次清理失败：绝不可静默丢弃并按成功结算
+        let normal_exit_unconfirmed = SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: Some(0),
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: false,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            },
+            root_succeeded: true,
+            cleanup_outcome: SyncProcessCleanupOutcome::ExitUnconfirmed(
+                "detached helper still alive after root exit".to_string(),
+            ),
+        };
+        let err_3 = classify_sync_error(
+            &normal_exit_unconfirmed,
+            dummy_git_dir,
+            "op-p109-3",
+            "git pull",
+        );
+        assert_eq!(err_3.code, AppErrorCode::IoError);
+        assert_eq!(
+            err_3.details.as_ref().expect("details")["rootSucceeded"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn r1_p1_10_sync_response_assembly_aligns_versions_and_reports_refresh_failure_without_faking_write_error(
+    ) {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let repo = TempGitRepo::new("turret-r1-p110-assembly", true);
+            let data_dir = ExclusiveTempDir::new_or_panic("turret-r1-p110-data");
+            let manager = RepoManager::new_with_data_dir(repo.env_state.clone(), data_dir.path());
+            let (handle, snap) = manager
+                .open_repo_handle(repo.path(), None)
+                .await
+                .expect("open repo for assembly test");
+
+            // 1. 写入成功但写后重扫失败 -> 返回成功响应 + refresh_failed=true + 同版本 Completed 帧
+            let frames_err = Arc::new(StdMutex::new(Vec::<SyncStreamFrame>::new()));
+            let frames_err_cb = Arc::clone(&frames_err);
+            let emitter_err = SyncFrameEmitter::new("op-p110-refresh-fail".to_string(), move |f| {
+                lock_std_mutex(&frames_err_cb).push(f);
+            });
+            let (resp_err, aligned_err_snap) = assemble_sync_response_in_write_lock(
+                &handle,
+                "op-p110-refresh-fail".to_string(),
+                snap.clone(),
+                Some(AppError::io_error("post-write disk rescan failed")),
+                false,
+                false,
+                "push ok".to_string(),
+                &emitter_err,
+            )
+            .await;
+            assert!(resp_err.refresh_failed);
+            assert!(resp_err
+                .refresh_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("post-write disk rescan failed"));
+            assert_eq!(
+                resp_err.snapshot.state_version,
+                aligned_err_snap.state_version
+            );
+            assert_eq!(resp_err.refs.state_version, resp_err.snapshot.state_version);
+            let cap_err = lock_std_mutex(&frames_err).clone();
+            assert!(matches!(
+                cap_err.last(),
+                Some(SyncStreamFrame::Completed { state_version, .. })
+                    if *state_version == resp_err.snapshot.state_version
+            ));
+
+            // 2. 正常路径 -> snapshot / refs / Completed 三者版本号严格一致且 refresh_failed=false
+            let frames_ok = Arc::new(StdMutex::new(Vec::<SyncStreamFrame>::new()));
+            let frames_ok_cb = Arc::clone(&frames_ok);
+            let emitter_ok = SyncFrameEmitter::new("op-p110-refresh-ok".to_string(), move |f| {
+                lock_std_mutex(&frames_ok_cb).push(f);
+            });
+            let (resp_ok, aligned_ok_snap) = assemble_sync_response_in_write_lock(
+                &handle,
+                "op-p110-refresh-ok".to_string(),
+                snap,
+                None,
+                false,
+                false,
+                String::new(),
+                &emitter_ok,
+            )
+            .await;
+            assert!(!resp_ok.refresh_failed);
+            assert!(resp_ok.refresh_error.is_none());
+            assert_eq!(
+                resp_ok.snapshot.state_version,
+                aligned_ok_snap.state_version
+            );
+            assert_eq!(resp_ok.refs.state_version, resp_ok.snapshot.state_version);
+            let cap_ok = lock_std_mutex(&frames_ok).clone();
+            assert!(matches!(
+                cap_ok.last(),
+                Some(SyncStreamFrame::Completed { state_version, .. })
+                    if *state_version == resp_ok.snapshot.state_version
+            ));
+        });
+    }
+
+    #[test]
+    fn r1_p2_06_push_porcelain_parser_strictly_distinguishes_nff_from_hooks_and_other_rejections() {
+        // 1. 正例：目标引用匹配且为 [rejected] (non-fast-forward) 或 (fetch first)
+        let nff_out = "To file:///tmp/origin.git\n!\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)\nDone\n";
+        assert!(parse_push_porcelain_non_fast_forward(
+            nff_out,
+            "refs/heads/main"
+        ));
+        let fetch_first_out = "To file:///tmp/origin.git\n!\trefs/heads/feat/x:refs/heads/feat/x\t[rejected] (fetch first)\nDone\n";
+        assert!(parse_push_porcelain_non_fast_forward(
+            fetch_first_out,
+            "refs/heads/feat/x"
+        ));
+
+        // 2. 反例：目标引用不匹配、远端 Hook [remote rejected]、自由文本 stderr 或其他拒绝原因一律返回 false
+        assert!(!parse_push_porcelain_non_fast_forward(
+            nff_out,
+            "refs/heads/other"
+        ));
+        let remote_hook_nff_text = "To file:///tmp/origin.git\n!\trefs/heads/main:refs/heads/main\t[remote rejected] (non-fast-forward)\nDone\n";
+        assert!(!parse_push_porcelain_non_fast_forward(
+            remote_hook_nff_text,
+            "refs/heads/main"
+        ));
+        let free_text_hook = "error: failed to push some refs: non-fast-forward (fetch first)\n";
+        assert!(!parse_push_porcelain_non_fast_forward(
+            free_text_hook,
+            "refs/heads/main"
+        ));
+        let stale_info_out = "To file:///tmp/origin.git\n!\trefs/heads/main:refs/heads/main\t[rejected] (stale info)\nDone\n";
+        assert!(!parse_push_porcelain_non_fast_forward(
+            stale_info_out,
+            "refs/heads/main"
+        ));
+
+        // 3. 真实隔离裸仓：本地 pre-push hook 故意输出 "non-fast-forward / fetch first" 并 exit 1，
+        //    必须被识别为 HookFailed + Failed 终态帧，绝不误判为 rejected_non_fast_forward=true 并错发 Completed
+        if !matches!(
+            platform::current_platform(),
+            PlatformTarget::MacOs | PlatformTarget::Linux
+        ) {
+            return;
+        }
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let remote = TempBareRemote::new("turret-r1-p206-bare");
+            let work = ExclusiveTempDir::new_or_panic("turret-r1-p206-work");
+            let local_dir = work.path().join("local");
+            let local_dir_arg = path_for_git_env(&local_dir).to_string_lossy().into_owned();
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                work.path(),
+                &["clone", &remote.file_url(), &local_dir_arg],
+            );
+            fs::write(local_dir.join("hook_nff.txt"), b"trigger hook\n")
+                .expect("write trigger file");
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["add", "hook_nff.txt"],
+            );
+            run_unit_isolated_git(
+                &remote.env_state,
+                work.path(),
+                &local_dir,
+                &["commit", "-m", "feat: commit blocked by pre-push hook"],
+            );
+
+            let hook_path = local_dir.join(".git").join("hooks").join("pre-push");
+            fs::write(
+                &hook_path,
+                b"#!/bin/sh\necho \"pre-push hook policy error: non-fast-forward (fetch first)\" >&2\nexit 1\n",
+            )
+            .expect("write misleading pre-push hook");
+            platform::set_executable_permissions(&hook_path).expect("chmod pre-push hook");
+
+            let manager = RepoManager::new_with_data_dir(
+                remote.env_state.clone(),
+                work.path().join("app-data"),
+            );
+            let (handle, snap) = manager
+                .open_repo_handle(&local_dir, None)
+                .await
+                .expect("open hook repo");
+            let envs = build_unit_sync_isolated_envs(work.path());
+            let frames = Arc::new(StdMutex::new(Vec::<SyncStreamFrame>::new()));
+            let frames_cb = Arc::clone(&frames);
+
+            let err = push_remote_with_env(
+                &handle,
+                PushRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    remote_name: Some("origin".to_string()),
+                    branch_name: Some("main".to_string()),
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-unit-r1-p206-misleading-hook".to_string(),
+                    expected_state_version: snap.state_version,
+                },
+                move |frame| lock_std_mutex(&frames_cb).push(frame),
+                &envs,
+                None,
+            )
+            .await
+            .expect_err("pre-push hook printing non-fast-forward text must still fail push");
+            assert_eq!(err.code, AppErrorCode::HookFailed);
+            let captured = lock_std_mutex(&frames).clone();
+            assert!(
+                matches!(captured.last(), Some(SyncStreamFrame::Failed { .. })),
+                "misleading hook failure must emit Failed terminal frame, never Completed: {captured:?}"
+            );
+        });
     }
 }

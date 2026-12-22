@@ -63,6 +63,24 @@ pub struct RepoStateProbe {
     pub allowed_actions: AllowedActions,
 }
 
+impl RepoStateProbe {
+    /// 返回当前 HEAD 指向的完整本地分支引用名（严格形如 `refs/heads/<name>`）。
+    ///
+    /// 用于将 `head_branch` 安全传递给 Git 同步/写命令，防止 `+main` 等合法特殊分支短名
+    /// 在 Git CLI 中被误解释为带强制更新前缀的 refspec。
+    pub fn head_full_branch_ref(&self) -> Option<String> {
+        let branch = self.head_branch.as_deref()?;
+        full_local_branch_ref(branch).ok()
+    }
+}
+
+/// 将本地分支短名规范化为完整 `refs/heads/<name>` 引用并执行严格词法校验，
+/// 防止 `+main` 等合法分支短名直接进入 Git CLI 被解释为强制 refspec，或混入 `:` 映射语法。
+pub fn full_local_branch_ref(branch_name: &str) -> Result<String, AppError> {
+    crate::ipc::validate_plain_branch_name("branchName", branch_name, true)?;
+    Ok(format!("refs/heads/{branch_name}"))
+}
+
 /// 进行中仓库操作（Merge / Rebase / CherryPick / Revert）的推进或退出动作
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationExitAction {
@@ -6589,5 +6607,32 @@ mod tests {
         let valid_init_db_str = valid_init_db.to_string_lossy().into_owned();
         repo.git_ok(&["init-db", "--template=", &valid_init_db_str]);
         assert!(valid_init_db.join(".git").is_dir());
+    }
+
+    #[test]
+    fn test_head_full_branch_ref_preserves_special_plus_branch_name_without_force_ambiguity() {
+        let repo = init_real_repo("r1_p001_plus_branch_state");
+        repo.write_file("a.txt", "base\n");
+        repo.git_ok(&["add", "a.txt"]);
+        repo.git_ok(&["commit", "-m", "initial"]);
+
+        // 检出合法但以 '+' 开头的本地分支 `+main`
+        repo.git_ok(&["checkout", "-b", "+main"]);
+        let probe = probe_repo_state(&repo.path).expect("probe state on +main branch");
+        assert_eq!(probe.head_kind, HeadKind::Normal);
+        assert_eq!(probe.head_branch.as_deref(), Some("+main"));
+        assert_eq!(
+            probe.head_full_branch_ref().as_deref(),
+            Some("refs/heads/+main")
+        );
+
+        // `full_local_branch_ref` 接受合法短名并拒绝含 ':' 或完整 refs/ 前缀的非法输入
+        assert_eq!(
+            full_local_branch_ref("+main").expect("valid +main ref"),
+            "refs/heads/+main"
+        );
+        assert!(full_local_branch_ref("main:other").is_err());
+        assert!(full_local_branch_ref("refs/heads/main").is_err());
+        assert!(full_local_branch_ref("-leading-dash").is_err());
     }
 }

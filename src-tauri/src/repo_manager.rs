@@ -63,6 +63,7 @@ pub struct RepoSessionToken {
     repo_id: String,
     session_generation: u64,
     closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
 }
 
 impl RepoSessionToken {
@@ -74,6 +75,7 @@ impl RepoSessionToken {
             repo_id,
             session_generation,
             closed: Arc::new(AtomicBool::new(false)),
+            closed_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -102,8 +104,26 @@ impl RepoSessionToken {
         Arc::clone(&self.closed)
     }
 
+    /// 异步等待该打开会话被关闭（先注册 Notify 监听节点再读取原子标记，杜绝并发唤醒丢失，零 `tokio::select!`）
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.closed_notify.notified();
+            let mut pinned = std::pin::pin!(notified);
+            pinned.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            pinned.await;
+            if self.is_closed() {
+                return;
+            }
+        }
+    }
+
     fn mark_closed(&self) {
-        self.closed.store(true, Ordering::Release);
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.closed_notify.notify_waiters();
+        }
     }
 }
 
@@ -751,6 +771,11 @@ impl RepoHandle {
         self.is_linked_worktree
     }
 
+    /// 返回当前仓库句柄绑定的 `EnvFixState` 只读引用（供同写锁区间内复用同源环境状态执行只读刷新）
+    pub fn env_state(&self) -> &EnvFixState {
+        &self.env_state
+    }
+
     /// 返回当前已发布的 `(state_version, index_version)` 版本号对（不占写锁）
     pub fn current_versions(&self) -> (u64, u64) {
         let guard = lock_mutex(&self.state);
@@ -1384,8 +1409,153 @@ impl RepoHandle {
         Ok(())
     }
 
+    /// 校验写前/排队阶段的取消信号与会话归属（取消优先于会话过期，确保回执与终态帧一致）
+    fn check_pre_write_cancel_or_session(
+        &self,
+        operation_id: &str,
+        session_token: Option<&RepoSessionToken>,
+        cancel: Option<&CancellationToken>,
+        cancel_message: &str,
+    ) -> Result<(), AppError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::cancelled(
+                Some(operation_id.to_string()),
+                cancel_message,
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+        if let Some(tok) = session_token {
+            if !self.is_session_token_current(tok) {
+                let (cur_state, cur_index) = self.current_versions();
+                return Err(AppError::stale_state(
+                    format!(
+                        "仓库会话 '{}'（代次 {}）已关闭或已被新会话替代，拒绝执行旧会话写操作 '{}'",
+                        self.repo_id,
+                        tok.session_generation(),
+                        operation_id
+                    ),
+                    Some(operation_id.to_string()),
+                    Some(cur_state),
+                    Some(cur_index),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 无宏（零 `tokio::select!`）获取本仓库串行写锁，并在排队等待期间实时响应 `cancel` 与 `session_token` 关闭信号。
+    ///
+    /// 返回 `(guard, waited_in_queue)`：
+    /// - 队列空闲时经 `try_lock()` 立刻获取（`waited_in_queue = false`），保持既有空队列 `execute_write` 预取消强制重扫契约；
+    /// - 队列繁忙时在 `std::future::poll_fn` 中同时轮询 `write_mutex.lock()`、`cancel.cancelled()` 与 `session_token.closed()`，
+    ///   一旦取消或旧会话关闭则立刻中断排队返回错误，绝不阻塞等待前序写操作或在前序写推进版本后误报 `StaleState`（R1-P1-08 / R1-P1-11）。
+    async fn acquire_write_mutex_cancellable<'a>(
+        &'a self,
+        operation_id: &str,
+        session_token: Option<&RepoSessionToken>,
+        cancel: Option<&CancellationToken>,
+        short_circuit_if_already_cancelled: bool,
+    ) -> Result<(tokio::sync::MutexGuard<'a, ()>, bool), AppError> {
+        if let Some(tok) = session_token {
+            if !self.is_session_token_current(tok) {
+                self.check_pre_write_cancel_or_session(
+                    operation_id,
+                    Some(tok),
+                    cancel,
+                    &format!("写操作 '{operation_id}' 在进入写队列前已取消"),
+                )?;
+            }
+        }
+        if short_circuit_if_already_cancelled && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::cancelled(
+                Some(operation_id.to_string()),
+                format!("写操作 '{operation_id}' 在进入写队列前已取消"),
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+
+        if let Ok(guard) = self.coordinator.write_mutex.try_lock() {
+            return Ok((guard, false));
+        }
+
+        self.check_pre_write_cancel_or_session(
+            operation_id,
+            session_token,
+            cancel,
+            &format!("写操作 '{operation_id}' 在排队等待写锁前已取消"),
+        )?;
+
+        let mut lock_fut = std::pin::pin!(self.coordinator.write_mutex.lock());
+        let mut cancel_fut = std::pin::pin!(async {
+            if let Some(tok) = cancel {
+                tok.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        });
+        let mut session_closed_fut = std::pin::pin!(async {
+            if let Some(tok) = session_token {
+                tok.closed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let guard = std::future::poll_fn(|cx| {
+            if let Err(err) = self.check_pre_write_cancel_or_session(
+                operation_id,
+                session_token,
+                cancel,
+                &format!("写操作 '{operation_id}' 在排队等待写锁期间已取消"),
+            ) {
+                return std::task::Poll::Ready(Err(err));
+            }
+            if let std::task::Poll::Ready(guard) = lock_fut.as_mut().poll(cx) {
+                if let Err(err) = self.check_pre_write_cancel_or_session(
+                    operation_id,
+                    session_token,
+                    cancel,
+                    &format!("写操作 '{operation_id}' 在获取写锁瞬间已取消"),
+                ) {
+                    drop(guard);
+                    return std::task::Poll::Ready(Err(err));
+                }
+                return std::task::Poll::Ready(Ok(guard));
+            }
+            if cancel.is_some() && cancel_fut.as_mut().poll(cx).is_ready() {
+                if let Err(err) = self.check_pre_write_cancel_or_session(
+                    operation_id,
+                    session_token,
+                    cancel,
+                    &format!("写操作 '{operation_id}' 在排队等待写锁期间已取消"),
+                ) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+            }
+            if session_token.is_some() && session_closed_fut.as_mut().poll(cx).is_ready() {
+                if let Err(err) = self.check_pre_write_cancel_or_session(
+                    operation_id,
+                    session_token,
+                    cancel,
+                    &format!("写操作 '{operation_id}' 在排队等待写锁期间会话已关闭"),
+                ) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await?;
+
+        Ok((guard, true))
+    }
+
     /// 在本仓库独立串行写队列中执行写操作：
-    /// 1. 持队列锁后实时重验仓库规范身份、恢复状态、实际 HEAD 与 Index 内容指纹，若外部已修改则先推进内部状态再校验预期版本；
+    /// 1. 排队等待写锁期间实时响应 `cancel` 立即中断返回 `Cancelled`，拿锁后实时重验仓库规范身份、恢复状态、实际 HEAD 与 Index 内容指纹；
     /// 2. 检测外部 `<canonical_git_dir>/index.lock`（存在时返回 `ExternalLock` 且原样保留锁文件）；
     /// 3. 在同一 `state` 互斥锁临界区内原子完成 `needs_recovery` 校验、预期版本校验与进入写代际（杜绝并发读插入）；
     /// 4. 无论成功、失败还是取消，均在释放写锁前校验身份并强制重读真实 HEAD / Index、单调推进版本并在释放状态锁后有序广播；
@@ -1404,6 +1574,40 @@ impl RepoHandle {
             .await
     }
 
+    /// 在本仓库独立串行写队列中执行会话绑定写操作，并在写后强制重扫后、释放写锁前执行 `post_publish` 异步收尾回调（R1-P1-08 / R1-P1-10 / R1-P1-11）：
+    /// - 入队前、排队等锁期间与拿锁后全程核对不可变 `session_token` 与 `cancel`（零 `tokio::select!`），旧会话关闭或取消触发时立即退出；
+    /// - `write_op` 成功且写后重扫成功发布新快照后，**在仍持有 `write_mutex` 未释锁时**调用 `post_publish(val, latest_snapshot, None)`；
+    /// - `write_op` 成功但写后重扫失败时，先标记 `needs_recovery` 再**在仍持有 `write_mutex` 时**调用 `post_publish(val, self.latest_snapshot(), Some(rescan_err))`，
+    ///   确保已成功的远端同步不会因后续刷新失败被伪装为写入失败；
+    /// - `write_op` 返回 `Err(_)` 时不调用 `post_publish`，沿用既有错误与双重错误返回路径。
+    pub async fn execute_write_for_session_with_post_publish<T, R, F, Fut, P, PFut>(
+        &self,
+        request: WriteOpRequest,
+        session_token: &RepoSessionToken,
+        cancel: Option<&CancellationToken>,
+        write_op: F,
+        post_publish: P,
+    ) -> Result<WriteOpOutcome<R>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+        P: FnOnce(T, RepoSnapshot, Option<AppError>) -> PFut,
+        PFut: Future<Output = Result<(R, RepoSnapshot), AppError>>,
+    {
+        self.execute_write_core(
+            request,
+            Some(session_token),
+            cancel,
+            true,
+            true,
+            write_op,
+            post_publish,
+            None,
+            None,
+        )
+        .await
+    }
+
     async fn execute_write_internal<T, F, Fut>(
         &self,
         request: WriteOpRequest,
@@ -1416,15 +1620,100 @@ impl RepoHandle {
         F: FnOnce(WriteContext) -> Fut,
         Fut: Future<Output = Result<T, AppError>>,
     {
+        self.execute_write_core(
+            request,
+            None,
+            cancel,
+            false,
+            false,
+            write_op,
+            |value, snapshot, _rescan_err| async move { Ok((value, snapshot)) },
+            post_sync_scan_hook,
+            post_rescan_hook,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_write_core<T, R, F, Fut, P, PFut>(
+        &self,
+        request: WriteOpRequest,
+        session_token: Option<&RepoSessionToken>,
+        cancel: Option<&CancellationToken>,
+        short_circuit_if_already_cancelled: bool,
+        allow_rescan_error_in_post_publish: bool,
+        write_op: F,
+        post_publish: P,
+        post_sync_scan_hook: Option<PostScanHook>,
+        post_rescan_hook: Option<PostScanHook>,
+    ) -> Result<WriteOpOutcome<R>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+        P: FnOnce(T, RepoSnapshot, Option<AppError>) -> PFut,
+        PFut: Future<Output = Result<(R, RepoSnapshot), AppError>>,
+    {
         if request.operation_id.trim().is_empty() {
             return Err(AppError::invalid_input(
                 "Write operation_id must not be empty",
             ));
         }
 
+        // 入队计数前先拦截已关闭旧会话或需要短路的提前取消，避免无效旧会话拉高 active_write_count
+        if let Some(tok) = session_token {
+            if !self.is_session_token_current(tok) {
+                self.check_pre_write_cancel_or_session(
+                    &request.operation_id,
+                    Some(tok),
+                    cancel,
+                    &format!("写操作 '{}' 在入队前已取消", request.operation_id),
+                )?;
+            }
+        }
+        if short_circuit_if_already_cancelled && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::cancelled(
+                Some(request.operation_id),
+                "写操作在进入写队列前已取消",
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+
         let _active_counter =
             ActiveWriteCounterGuard::enter(Arc::clone(&self.coordinator.active_write_count));
-        let _write_guard = self.coordinator.write_mutex.lock().await;
+        let (_write_guard, waited_in_queue) = self
+            .acquire_write_mutex_cancellable(
+                &request.operation_id,
+                session_token,
+                cancel,
+                short_circuit_if_already_cancelled,
+            )
+            .await?;
+
+        // 拿锁后优先复核会话归属与取消态，避免排队期间被取消或关仓的操作继续执行或误报 StaleState
+        if let Some(tok) = session_token {
+            if !self.is_session_token_current(tok) {
+                self.check_pre_write_cancel_or_session(
+                    &request.operation_id,
+                    Some(tok),
+                    cancel,
+                    &format!("写操作 '{}' 在获取写锁后已取消", request.operation_id),
+                )?;
+            }
+        }
+        if (waited_in_queue || short_circuit_if_already_cancelled)
+            && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::cancelled(
+                Some(request.operation_id),
+                "写操作在获取写锁后、执行前已取消",
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
 
         // 1. 写前队列内重验：先检查是否需要恢复，并采集缓存中的 HEAD 与 Index 指纹
         let (
@@ -1490,7 +1779,32 @@ impl RepoHandle {
                 .await?;
         }
 
-        // 2. 快速校验乐观预期版本（在外部锁检测前提前拦截明显过期版本）
+        // 盘面预同步完成后再次优先核对会话归属与取消态，杜绝取消与 StaleState 竞争矛盾
+        if let Some(tok) = session_token {
+            if !self.is_session_token_current(tok) {
+                self.check_pre_write_cancel_or_session(
+                    &request.operation_id,
+                    Some(tok),
+                    cancel,
+                    &format!("写操作 '{}' 在写前状态校验期间已取消", request.operation_id),
+                )?;
+            }
+        }
+        if (waited_in_queue || short_circuit_if_already_cancelled)
+            && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::cancelled(
+                Some(request.operation_id),
+                "写操作在写前状态校验期间已取消",
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+
+        let cancelled_before_entry = cancel.is_some_and(CancellationToken::is_cancelled);
+
+        // 2. 快速校验乐观预期版本（取消态优先于 StaleState；非取消态在外部锁检测前提前拦截明显过期版本）
         let (pre_lock_state, pre_lock_index) = {
             let guard = lock_mutex(&self.state);
             if guard.recovery.needs_recovery {
@@ -1501,21 +1815,25 @@ impl RepoHandle {
                     guard.index_version,
                 ));
             }
-            validate_expected_versions(&request, guard.state_version, guard.index_version)?;
+            if !cancelled_before_entry {
+                validate_expected_versions(&request, guard.state_version, guard.index_version)?;
+            }
             (guard.state_version, guard.index_version)
         };
 
         // 3. 外部 index.lock 检测：存在时原样保留绝不删除，返回可重试的 ExternalLock 错误
-        let index_lock_path = self.canonical_git_dir.join("index.lock");
-        if fs::symlink_metadata(&index_lock_path).is_ok() {
-            let lock_path_str = index_lock_path.to_string_lossy().into_owned();
-            let msg = format!(
-                "External Git index lock at '{lock_path_str}'; refusing to write or remove it"
-            );
-            let mut err = AppError::external_lock(msg, Some(lock_path_str))
-                .with_latest_versions(Some(pre_lock_state), Some(pre_lock_index));
-            err.operation_id = Some(request.operation_id);
-            return Err(err);
+        if !cancelled_before_entry {
+            let index_lock_path = self.canonical_git_dir.join("index.lock");
+            if fs::symlink_metadata(&index_lock_path).is_ok() {
+                let lock_path_str = index_lock_path.to_string_lossy().into_owned();
+                let msg = format!(
+                    "External Git index lock at '{lock_path_str}'; refusing to write or remove it"
+                );
+                let mut err = AppError::external_lock(msg, Some(lock_path_str))
+                    .with_latest_versions(Some(pre_lock_state), Some(pre_lock_index));
+                err.operation_id = Some(request.operation_id);
+                return Err(err);
+            }
         }
 
         // 4. 在同一 state 互斥锁临界区内原子完成 needs_recovery 复核、预期版本校验与进入写代际
@@ -1529,7 +1847,34 @@ impl RepoHandle {
                     guard.index_version,
                 ));
             }
-            validate_expected_versions(&request, guard.state_version, guard.index_version)?;
+            if let Some(tok) = session_token {
+                if !self.is_session_token_current(tok) {
+                    let cur_state = guard.state_version;
+                    let cur_index = guard.index_version;
+                    drop(guard);
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(AppError::cancelled(
+                            Some(request.operation_id),
+                            "写操作在进入写临界区前已取消",
+                            Some(cur_state),
+                            Some(cur_index),
+                        ));
+                    }
+                    return Err(AppError::stale_state(
+                        format!(
+                            "仓库会话 '{}'（代次 {}）在进入写临界区前已关闭",
+                            self.repo_id,
+                            tok.session_generation()
+                        ),
+                        Some(request.operation_id),
+                        Some(cur_state),
+                        Some(cur_index),
+                    ));
+                }
+            }
+            if !cancel.is_some_and(CancellationToken::is_cancelled) {
+                validate_expected_versions(&request, guard.state_version, guard.index_version)?;
+            }
 
             guard.publish_epoch = guard.publish_epoch.saturating_add(1);
             let entered_epoch = guard.publish_epoch;
@@ -1570,6 +1915,16 @@ impl RepoHandle {
                 Err(AppError::cancelled(
                     Some(request.operation_id.clone()),
                     msg,
+                    None,
+                    None,
+                ))
+            } else if session_token.is_some_and(|tok| !self.is_session_token_current(tok)) {
+                Err(AppError::stale_state(
+                    format!(
+                        "仓库会话 '{}' 在写操作 '{}' 启动前已关闭",
+                        self.repo_id, request.operation_id
+                    ),
+                    Some(request.operation_id.clone()),
                     None,
                     None,
                 ))
@@ -1647,10 +2002,14 @@ impl RepoHandle {
                 let latest_state = latest_snapshot.state_version;
                 let latest_index = latest_snapshot.index_version;
                 match write_result {
-                    Ok(value) => Ok(WriteOpOutcome {
-                        value,
-                        snapshot: latest_snapshot,
-                    }),
+                    Ok(value) => {
+                        let (final_value, final_snapshot) =
+                            post_publish(value, latest_snapshot, None).await?;
+                        Ok(WriteOpOutcome {
+                            value: final_value,
+                            snapshot: final_snapshot,
+                        })
+                    }
                     Err(mut err) => {
                         if err.operation_id.is_none() {
                             err.operation_id = Some(request.operation_id);
@@ -1660,20 +2019,38 @@ impl RepoHandle {
                 }
             }
             Err(rescan_err) => {
-                let primary_err = write_result.err();
+                let primary_err = write_result.as_ref().err();
                 let (fb_state, fb_index) = self.mark_rescan_failure(
                     &request.operation_id,
-                    primary_err.as_ref(),
+                    primary_err,
                     &rescan_err,
                     &mut epoch_guard,
                 );
-                Err(build_rescan_failure_error(
-                    request.operation_id,
-                    primary_err,
-                    rescan_err,
-                    fb_state,
-                    fb_index,
-                ))
+                match write_result {
+                    Ok(value) if allow_rescan_error_in_post_publish => {
+                        let fallback_snapshot = self.latest_snapshot();
+                        let (final_value, final_snapshot) =
+                            post_publish(value, fallback_snapshot, Some(rescan_err)).await?;
+                        Ok(WriteOpOutcome {
+                            value: final_value,
+                            snapshot: final_snapshot,
+                        })
+                    }
+                    Ok(_) => Err(build_rescan_failure_error(
+                        request.operation_id,
+                        None,
+                        rescan_err,
+                        fb_state,
+                        fb_index,
+                    )),
+                    Err(primary_err) => Err(build_rescan_failure_error(
+                        request.operation_id,
+                        Some(primary_err),
+                        rescan_err,
+                        fb_state,
+                        fb_index,
+                    )),
+                }
             }
         }
     }
@@ -9726,6 +10103,347 @@ mod tests {
                     .code,
                 AppErrorCode::InvalidInput
             );
+        });
+    }
+
+    /// R1-P1-08：排队等待写锁期间收到取消信号时必须立即中断排队并返回 `Cancelled`，
+    /// 绝不死等前序写操作完成，也绝不在前序写操作推进版本后误报 `StaleState`
+    #[test]
+    fn r1_p1_08_queued_write_cancels_immediately_without_waiting_or_stale_state() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("r1-p1-08-queued-cancel");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::new_shared(EnvFixState::new());
+            let (handle, init_snap) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo");
+            assert_eq!(init_snap.state_version, 1);
+
+            let w1_entered = Arc::new(Notify::new());
+            let w1_release = Arc::new(Notify::new());
+            let w1_entered_cb = Arc::clone(&w1_entered);
+            let w1_release_cb = Arc::clone(&w1_release);
+            let h1 = Arc::clone(&handle);
+
+            let w1_task = tokio::spawn(async move {
+                h1.execute_write(
+                    WriteOpRequest::new("op-w1-hold-lock").with_expected_versions(Some(1), None),
+                    None,
+                    move |ctx| async move {
+                        w1_entered_cb.notify_one();
+                        w1_release_cb.notified().await;
+                        fs::write(ctx.worktree_root.join("w1-held.txt"), "held\n")
+                            .map_err(|e| AppError::io_error(e.to_string()))?;
+                        Ok("w1-done")
+                    },
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), w1_entered.notified())
+                .await
+                .expect("w1 must acquire write lock");
+
+            let cancel_w2 = CancellationToken::new();
+            let cancel_w2_task = cancel_w2.clone();
+            let w2_ran = Arc::new(AtomicBool::new(false));
+            let w2_ran_cb = Arc::clone(&w2_ran);
+            let h2 = Arc::clone(&handle);
+
+            let w2_task = tokio::spawn(async move {
+                h2.execute_write(
+                    WriteOpRequest::new("op-w2-queued").with_expected_versions(Some(1), None),
+                    Some(&cancel_w2_task),
+                    move |_ctx| async move {
+                        w2_ran_cb.store(true, Ordering::SeqCst);
+                        Ok("w2-should-not-run")
+                    },
+                )
+                .await
+            });
+
+            // 确认 w2 已进入写队列等待（active_write_count == 2）
+            let queue_deadline = Instant::now() + Duration::from_secs(2);
+            while handle.coordinator.active_write_count.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < queue_deadline,
+                    "w2 must enter write queue behind w1"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // 在 w1 尚未释放写锁时取消 w2：w2 必须立刻退出排队返回 Cancelled，绝不等待 w1 或误报 StaleState
+            cancel_w2.cancel();
+            let w2_err = tokio::time::timeout(Duration::from_secs(2), w2_task)
+                .await
+                .expect("queued write must abort immediately on cancel without waiting for w1")
+                .expect("join w2 task")
+                .expect_err("cancelled queued write must return Err(Cancelled)");
+            assert_eq!(w2_err.code, AppErrorCode::Cancelled);
+            assert_eq!(w2_err.operation_id.as_deref(), Some("op-w2-queued"));
+            assert!(!w2_ran.load(Ordering::SeqCst));
+
+            // 放行 w1，验证 w1 正常完成推进版本
+            w1_release.notify_one();
+            let w1_out = tokio::time::timeout(Duration::from_secs(3), w1_task)
+                .await
+                .expect("w1 must finish")
+                .expect("join w1")
+                .expect("w1 must succeed");
+            assert_eq!(w1_out.value, "w1-done");
+            assert_eq!(w1_out.snapshot.state_version, 2);
+        });
+    }
+
+    /// R1-P1-10：验证 `execute_write_for_session_with_post_publish` 在 `post_publish` 期间持续持有写锁（阻挡并发写插队），
+    /// 且写入已成功但写后重扫失败时将重扫错误透传给 `post_publish`（同时置 `needs_recovery = true`）
+    #[test]
+    fn r1_p1_10_execute_write_for_session_with_post_publish_holds_lock_and_surfaces_rescan_error() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("r1-p1-10-post-publish-lock");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::new_shared(EnvFixState::new());
+            let (handle, init_snap) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo");
+            let tok = handle.session_token();
+            let _ = handle.env_state();
+
+            // 1. 正常重扫路径：post_publish 期间写锁不释放，并发写 W2 被严格挡在锁外
+            let in_post_publish = Arc::new(Notify::new());
+            let release_post_publish = Arc::new(Notify::new());
+            let in_pp_cb = Arc::clone(&in_post_publish);
+            let rel_pp_cb = Arc::clone(&release_post_publish);
+            let h1 = Arc::clone(&handle);
+            let tok1 = Arc::clone(&tok);
+
+            let w1_task = tokio::spawn(async move {
+                h1.execute_write_for_session_with_post_publish(
+                    WriteOpRequest::new("op-p1-10-w1")
+                        .with_expected_versions(Some(init_snap.state_version), None),
+                    &tok1,
+                    None,
+                    |ctx| async move {
+                        fs::write(ctx.worktree_root.join("p1_10.txt"), "synced\n")
+                            .map_err(|e| AppError::io_error(e.to_string()))?;
+                        Ok("sync-ok")
+                    },
+                    move |val, published_snap, rescan_err| async move {
+                        assert!(rescan_err.is_none());
+                        in_pp_cb.notify_one();
+                        rel_pp_cb.notified().await;
+                        // 在释锁前复核最新快照版本与传入 published_snap 完全一致，绝未被其他写操作插队推进
+                        Ok(((val, published_snap.state_version), published_snap))
+                    },
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), in_post_publish.notified())
+                .await
+                .expect("w1 must enter post_publish");
+
+            let w2_entered = Arc::new(AtomicBool::new(false));
+            let w2_entered_cb = Arc::clone(&w2_entered);
+            let h2 = Arc::clone(&handle);
+            let w2_task = tokio::spawn(async move {
+                h2.execute_write(
+                    WriteOpRequest::new("op-p1-10-w2"),
+                    None,
+                    move |_ctx| async move {
+                        w2_entered_cb.store(true, Ordering::SeqCst);
+                        Ok("w2-after-pp")
+                    },
+                )
+                .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            assert!(
+                !w2_entered.load(Ordering::SeqCst),
+                "second write must remain blocked until post_publish completes and releases write lock"
+            );
+
+            release_post_publish.notify_one();
+            let w1_out = w1_task
+                .await
+                .expect("join w1")
+                .expect("w1 with post_publish must succeed");
+            assert_eq!(w1_out.value.0, "sync-ok");
+            assert_eq!(w1_out.value.1, w1_out.snapshot.state_version);
+            assert_eq!(w1_out.snapshot.state_version, 2);
+
+            let w2_out = w2_task
+                .await
+                .expect("join w2")
+                .expect("w2 must run after w1 releases lock");
+            assert!(w2_entered.load(Ordering::SeqCst));
+            assert_eq!(w2_out.snapshot.state_version, 3);
+
+            // 2. 写成功但写后重扫失败路径：post_publish 收到 Some(rescan_err) 并可返回刷新失败标记的成功结果，同时置 needs_recovery
+            let head_path = handle.git_dir().join("HEAD");
+            let head_bak = handle.git_dir().join("HEAD.bak");
+            let head_path_restore = head_path.clone();
+            let head_bak_restore = head_bak.clone();
+            let refresh_failed_outcome = handle
+                .execute_write_for_session_with_post_publish(
+                    WriteOpRequest::new("op-p1-10-rescan-fail")
+                        .with_expected_versions(Some(w2_out.snapshot.state_version), None),
+                    &tok,
+                    None,
+                    |ctx| async move {
+                        fs::rename(ctx.git_dir.join("HEAD"), ctx.git_dir.join("HEAD.bak"))
+                            .map_err(|e| AppError::io_error(e.to_string()))?;
+                        Ok("remote-push-already-succeeded")
+                    },
+                    move |val, fallback_snap, rescan_err| async move {
+                        let had_rescan_err = rescan_err.is_some();
+                        fs::rename(&head_bak_restore, &head_path_restore)
+                            .expect("restore HEAD after observing rescan failure");
+                        Ok(((val, had_rescan_err), fallback_snap))
+                    },
+                )
+                .await
+                .expect("post_publish must allow successful write to surface refresh failure");
+            assert_eq!(refresh_failed_outcome.value.0, "remote-push-already-succeeded");
+            assert!(
+                refresh_failed_outcome.value.1,
+                "post_publish must receive Some(rescan_err) when post-write rescan fails"
+            );
+            assert!(
+                handle.needs_recovery(),
+                "needs_recovery must still be set when post-write rescan fails"
+            );
+
+            let _ = handle
+                .recover_snapshot(None)
+                .await
+                .expect("recover_snapshot after restoring HEAD");
+            assert!(!handle.needs_recovery());
+        });
+    }
+
+    /// R1-P1-11：旧会话写操作排队期间若所属会话关闭并重开新会话，旧会话排队操作立即唤醒中止且绝不执行，新会话操作正常成功
+    #[test]
+    fn r1_p1_11_session_token_close_aborts_queued_old_session_write_without_affecting_reopened() {
+        let rt = build_multi_thread_rt();
+        rt.block_on(async {
+            let tmp = TestTempDir::new("r1-p1-11-session-queue");
+            let repo_dir = tmp.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::new_shared(EnvFixState::new());
+            let (h1, _) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open session 1");
+            let repo_id = h1.repo_id().to_string();
+            let tok1 = h1.session_token();
+
+            let w1_entered = Arc::new(Notify::new());
+            let w1_release = Arc::new(Notify::new());
+            let w1_entered_cb = Arc::clone(&w1_entered);
+            let w1_release_cb = Arc::clone(&w1_release);
+            let h1_active = Arc::clone(&h1);
+            let w1_task = tokio::spawn(async move {
+                h1_active
+                    .execute_write(
+                        WriteOpRequest::new("op-s1-active"),
+                        None,
+                        move |_ctx| async move {
+                            w1_entered_cb.notify_one();
+                            w1_release_cb.notified().await;
+                            Ok("s1-active-done")
+                        },
+                    )
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), w1_entered.notified())
+                .await
+                .expect("w1 must hold write lock");
+
+            // 在旧会话 tok1 上入队一个等待写锁的写操作
+            let old_queued_ran = Arc::new(AtomicBool::new(false));
+            let old_queued_ran_cb = Arc::clone(&old_queued_ran);
+            let h1_queued = Arc::clone(&h1);
+            let tok1_queued = Arc::clone(&tok1);
+            let old_queued_task = tokio::spawn(async move {
+                h1_queued
+                    .execute_write_for_session_with_post_publish(
+                        WriteOpRequest::new("op-s1-queued"),
+                        &tok1_queued,
+                        None,
+                        move |_ctx| async move {
+                            old_queued_ran_cb.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        |val, snap, _| async move { Ok((val, snap)) },
+                    )
+                    .await
+            });
+
+            let queue_deadline = Instant::now() + Duration::from_secs(2);
+            while h1.coordinator.active_write_count.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < queue_deadline,
+                    "old queued write must enqueue"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // 关闭旧会话并立即重开同仓库，获得新会话 tok2
+            let closed = manager
+                .close_repo_session(&repo_id)
+                .expect("close session 1");
+            assert_eq!(closed.session_generation, tok1.session_generation());
+            assert!(tok1.is_closed());
+
+            // 旧会话排队写操作必须在 w1 尚未释放锁时就立刻唤醒退出，绝不执行闭包
+            let old_err = tokio::time::timeout(Duration::from_secs(2), old_queued_task)
+                .await
+                .expect("queued old-session write must abort immediately when session closes")
+                .expect("join old queued task")
+                .expect_err("old-session queued write must fail");
+            assert_eq!(old_err.code, AppErrorCode::StaleState);
+            assert!(!old_queued_ran.load(Ordering::SeqCst));
+
+            // 重开新会话并提交新会话写操作，放行 w1 后新会话操作正常成功
+            let (h2, _) = manager
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("reopen session 2");
+            let tok2 = h2.session_token();
+            assert!(tok2.session_generation() > tok1.session_generation());
+
+            w1_release.notify_one();
+            let _ = w1_task
+                .await
+                .expect("join w1")
+                .expect("w1 active write finishes cleanly");
+
+            let new_out = h2
+                .execute_write_for_session_with_post_publish(
+                    WriteOpRequest::new("op-s2-new"),
+                    &tok2,
+                    None,
+                    |_ctx| async move { Ok("s2-ok") },
+                    |val, snap, rescan_err| async move {
+                        assert!(rescan_err.is_none());
+                        Ok((val, snap))
+                    },
+                )
+                .await
+                .expect("new session write must succeed");
+            assert_eq!(new_out.value, "s2-ok");
         });
     }
 }

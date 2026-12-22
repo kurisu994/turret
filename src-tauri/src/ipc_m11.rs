@@ -911,6 +911,10 @@ pub enum SyncStreamFrame {
     Cancelled { operation_id: String, seq: u64 },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// 远程同步（Fetch / Pull / Push）操作统一响应
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -921,6 +925,12 @@ pub struct SyncOperationResponse {
     pub rejected_non_fast_forward: bool,
     pub has_conflicts: bool,
     pub diagnostic_output: String,
+    /// 写入已成功但后续状态或引用刷新失败标记（为 false 时省略序列化，保持既有金样无损往返）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh_failed: bool,
+    /// 写后刷新失败时的脱敏诊断说明（无失败时为 None 且省略序列化）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
 }
 
 // ============================================================================
@@ -1044,6 +1054,72 @@ fn validate_optional_git_arg_name(field_name: &str, raw: Option<&str>) -> Result
     Ok(())
 }
 
+/// 严格校验 Git 本地/来源分支短名（对齐 `git check-ref-format --branch` 词法规则）：
+/// - 拒绝空值、空白、控制字符、以 `'-'` 开头（防选项注入）；
+/// - 拒绝包含 `':'`（杜绝 `src:dst` refspec 写入语义）及 `refs/` 完整前缀（必须传纯分支短名）；
+/// - 拒绝 Git 保留名 `HEAD` / `@` 及 `..`、`@{`、`//`、首尾 `/`、末尾 `.`、段首 `.`、`.lock` 结尾、`~ ^ ? * [ \` 等非法引用格式；
+/// - `allow_leading_plus == false` 时额外拒绝 `'+'` 前缀（用于 Pull 来源分支名防强制 refspec 语法）。
+pub fn validate_plain_branch_name(
+    field_name: &str,
+    raw: &str,
+    allow_leading_plus: bool,
+) -> Result<(), AppError> {
+    validate_optional_git_arg_name(field_name, Some(raw))?;
+
+    if raw.contains(':') {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 不允许包含 ':' refspec 映射语义（收到 '{raw}'）"
+        )));
+    }
+    if !allow_leading_plus && raw.starts_with('+') {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 不允许以 '+' 强制更新前缀开头（收到 '{raw}'）"
+        )));
+    }
+    if raw.starts_with("refs/") {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 必须为单一分支短名，禁止传入完整 'refs/...' 引用路径（收到 '{raw}'）"
+        )));
+    }
+    if raw == "HEAD" || raw == "@" {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 不允许使用 Git 保留引用名 '{raw}'"
+        )));
+    }
+    if raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.ends_with('.')
+        || raw.contains("//")
+        || raw.contains("..")
+        || raw.contains("@{")
+    {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 包含非法 Git 分支引用格式（收到 '{raw}'）"
+        )));
+    }
+    if raw
+        .chars()
+        .any(|ch| matches!(ch, '~' | '^' | '?' | '*' | '[' | '\\' | '\x7f'))
+    {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} 包含 Git 分支名禁止字符（收到 '{raw}'）"
+        )));
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.starts_with('.')
+            || segment.ends_with(".lock")
+        {
+            return Err(AppError::invalid_input(format!(
+                "{field_name} 包含非法 Git 分支路径段 '{segment}'（收到 '{raw}'）"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 判定给定 Git 配置键名是否属于严格白名单（仅允许 `user.name`、`user.email`、`commit.gpgSign`）
 pub fn is_allowed_repo_identity_git_key(key: &str) -> bool {
     ALLOWED_REPO_IDENTITY_GIT_KEYS.contains(&key)
@@ -1139,7 +1215,7 @@ pub fn validate_fetch_request(req: &FetchRequest) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 校验 Pull 请求参数（含 `expectedStateVersion` 安全边界）
+/// 校验 Pull 请求参数（含 `expectedStateVersion` 安全边界，并严格限制 `branchName` 为单一来源分支短名，拒绝 `:` 与 `+` 前缀）
 pub fn validate_pull_request(req: &PullRequest) -> Result<(), AppError> {
     validate_sync_request(
         &req.repo_id,
@@ -1147,11 +1223,14 @@ pub fn validate_pull_request(req: &PullRequest) -> Result<(), AppError> {
         req.remote_name.as_deref(),
         req.branch_name.as_deref(),
     )?;
+    if let Some(ref branch) = req.branch_name {
+        validate_plain_branch_name("branchName", branch, false)?;
+    }
     validate_expected_state_version("expectedStateVersion", req.expected_state_version)?;
     Ok(())
 }
 
-/// 校验 Push 请求参数（含 `expectedStateVersion` 安全边界，并禁止前台 `publish=true` 使用 `NonInteractive` 模式）
+/// 校验 Push 请求参数（含 `expectedStateVersion` 安全边界、分支短名校验，并禁止前台 `publish=true` 使用 `NonInteractive` 模式）
 pub fn validate_push_request(req: &PushRequest) -> Result<(), AppError> {
     validate_sync_request(
         &req.repo_id,
@@ -1159,6 +1238,9 @@ pub fn validate_push_request(req: &PushRequest) -> Result<(), AppError> {
         req.remote_name.as_deref(),
         req.branch_name.as_deref(),
     )?;
+    if let Some(ref branch) = req.branch_name {
+        validate_plain_branch_name("branchName", branch, true)?;
+    }
     validate_expected_state_version("expectedStateVersion", req.expected_state_version)?;
     if req.publish && req.auth_mode == SyncAuthMode::NonInteractive {
         return Err(AppError::invalid_input(
@@ -2196,5 +2278,181 @@ mod tests {
         assert_eq!(collected[2].total, Some(100));
         assert_eq!(collected[3].phase, ClonePhase::CheckingOut);
         assert_eq!(collected[3].percent, Some(100));
+    }
+
+    #[test]
+    fn pull_and_push_validators_enforce_refspec_and_plain_branch_boundaries() {
+        // R1-P1-06：Pull 拒绝任何带 ':' 的写入映射、'+' 强制前缀、refs/ 完整路径及非法引用格式
+        let invalid_pull_branches = [
+            "main:refs/heads/other",
+            "main:other",
+            ":other",
+            "+main",
+            "+main:refs/heads/main",
+            "refs/heads/main",
+            "HEAD",
+            "@",
+            "feat..bar",
+            "feat@{0}",
+            "feat//bar",
+            "/main",
+            "main/",
+            "main.",
+            ".hidden",
+            "feat/.hidden",
+            "main.lock",
+            "feat~1",
+            "feat^2",
+            "feat*wild",
+            "feat?mark",
+            "feat[0]",
+            "feat\\slash",
+        ];
+        for bad in invalid_pull_branches {
+            let req = PullRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some(bad.to_string()),
+                strategy: PullStrategy::Merge,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-pull-bad-ref".to_string(),
+                expected_state_version: 1,
+            };
+            assert_eq!(
+                validate_pull_request(&req)
+                    .expect_err(&format!("pull branch '{bad}' must be rejected"))
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+        }
+
+        for good in ["main", "feat/sync-r2", "release-1.2.3", "hotfix/v2.0"] {
+            let req = PullRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some(good.to_string()),
+                strategy: PullStrategy::Rebase,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-pull-good-ref".to_string(),
+                expected_state_version: 1,
+            };
+            validate_pull_request(&req)
+                .unwrap_or_else(|err| panic!("valid pull branch '{good}' should pass: {err:?}"));
+        }
+
+        // R1-P0-01：Push 拒绝 ':' refspec、refs/ 完整路径与非法引用格式，允许合法本地分支短名（含 '+main'）
+        for bad in [
+            "main:refs/heads/other",
+            "+main:main",
+            ":main",
+            "refs/heads/main",
+            "HEAD",
+            "@",
+            "feat..bar",
+            "main.lock",
+        ] {
+            let req = PushRequest {
+                repo_id: "repo-1".to_string(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some(bad.to_string()),
+                set_upstream: false,
+                publish: false,
+                auth_mode: SyncAuthMode::ForegroundInteractive,
+                operation_id: "op-push-bad-ref".to_string(),
+                expected_state_version: 1,
+            };
+            assert_eq!(
+                validate_push_request(&req)
+                    .expect_err(&format!("push branch '{bad}' must be rejected"))
+                    .code,
+                AppErrorCode::InvalidInput
+            );
+        }
+
+        let plus_branch_push = PushRequest {
+            repo_id: "repo-1".to_string(),
+            remote_name: Some("origin".to_string()),
+            branch_name: Some("+main".to_string()),
+            set_upstream: false,
+            publish: false,
+            auth_mode: SyncAuthMode::ForegroundInteractive,
+            operation_id: "op-push-plus-branch".to_string(),
+            expected_state_version: 1,
+        };
+        validate_push_request(&plus_branch_push)
+            .expect("valid local branch short name '+main' must pass lexical push validation");
+    }
+
+    #[test]
+    fn sync_operation_response_refresh_failed_fields_preserve_golden_compatibility() {
+        let base_json = serde_json::json!({
+            "operationId": "op-sync-1",
+            "snapshot": {
+                "repoId": "repo-1",
+                "worktreePath": "/tmp/repo",
+                "gitDirPath": "/tmp/repo/.git",
+                "stateVersion": 2,
+                "indexVersion": 1,
+                "headKind": "Normal",
+                "headBranch": "main",
+                "headOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "operationKind": "None",
+                "operationStep": null,
+                "operationTotal": null,
+                "conflictCount": 0,
+                "conflictedPaths": [],
+                "files": [],
+                "allowedActions": {
+                    "hasStagedChanges": false,
+                    "canCommit": false,
+                    "canStage": false,
+                    "canUnstage": false,
+                    "canContinueOperation": false,
+                    "canSkipOperation": false,
+                    "canAbortOperation": false,
+                    "canCreateBranchAtHead": true
+                }
+            },
+            "refs": {
+                "repoId": "repo-1",
+                "stateVersion": 2,
+                "headRef": "refs/heads/main",
+                "headOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dirty": false,
+                "lastFetchTimestampMs": null,
+                "localBranches": [],
+                "remoteBranches": [],
+                "tags": []
+            },
+            "rejectedNonFastForward": false,
+            "hasConflicts": false,
+            "diagnosticOutput": ""
+        });
+
+        let decoded: SyncOperationResponse =
+            serde_json::from_value(base_json.clone()).expect("deserialize legacy golden response");
+        assert!(!decoded.refresh_failed);
+        assert!(decoded.refresh_error.is_none());
+
+        // 默认 refresh_failed=false / refresh_error=None 时省略序列化，保证既有金样无损往返
+        let roundtrip = serde_json::to_value(&decoded).expect("re-serialize golden response");
+        assert_eq!(roundtrip, base_json);
+        assert!(roundtrip.get("refreshFailed").is_none());
+        assert!(roundtrip.get("refreshError").is_none());
+
+        // 刷新失败时序列化为 camelCase refreshFailed + refreshError
+        let mut with_refresh_err = decoded;
+        with_refresh_err.refresh_failed = true;
+        with_refresh_err.refresh_error = Some("refs refresh failed".to_string());
+        let encoded_err =
+            serde_json::to_value(&with_refresh_err).expect("serialize refresh failed response");
+        assert_eq!(encoded_err["refreshFailed"], serde_json::json!(true));
+        assert_eq!(
+            encoded_err["refreshError"],
+            serde_json::json!("refs refresh failed")
+        );
+        let decoded_err: SyncOperationResponse =
+            serde_json::from_value(encoded_err).expect("roundtrip refresh failed response");
+        assert_eq!(decoded_err, with_refresh_err);
     }
 }

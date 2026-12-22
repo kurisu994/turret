@@ -198,20 +198,24 @@ impl AppState {
     }
 }
 
-/// 若处于活跃 Tokio runtime 且尚未注册对应监听器，则为仓库句柄启动 `RepoWatcher`
+/// 若处于活跃 Tokio runtime 且尚未注册当前代次的活跃监听器，则为仓库句柄启动 `RepoWatcher`
 fn ensure_watcher_started_for_handle(
     state: &AppState,
     handle: &Arc<crate::repo_manager::RepoHandle>,
 ) -> Result<(), ipc::AppError> {
-    if tokio::runtime::Handle::try_current().is_ok()
-        && state
-            .watcher_registry
-            .get_watcher(handle.repo_id())
-            .is_none()
-    {
-        state
-            .watcher_registry
-            .watch_repo(Arc::clone(handle), crate::watcher::WatchConfig::default())?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let needs_start = match state.watcher_registry.get_watcher(handle.repo_id()) {
+            Some(existing) => {
+                existing.session_generation() != handle.session_generation()
+                    || !existing.is_running()
+            }
+            None => true,
+        };
+        if needs_start {
+            state
+                .watcher_registry
+                .watch_repo(Arc::clone(handle), crate::watcher::WatchConfig::default())?;
+        }
     }
     Ok(())
 }
@@ -269,11 +273,20 @@ pub enum WindowCloseLifecyclePhase {
     Destroyed,
 }
 
-/// 同步取消已摘除仓库会话关联的在途 AI、写操作与图片预览句柄
+/// 同步取消已摘除仓库会话关联的在途 AI、写操作与图片预览句柄（R1-P1-11：按会话代次精准隔离，绝不误杀同仓重开后的新会话）
 fn cancel_detached_repo_session_resources(closed: &crate::repo_manager::ClosedRepoSession) {
-    let _ = cancel_ai_generations_for_repo(&closed.repo_id);
-    let _ = cancel_operations_for_repo(&closed.repo_id);
-    let _ = crate::git::reader::release_image_previews_for_repo(&closed.repo_id);
+    if closed.session_generation > 0 {
+        let _ = cancel_ai_generations_for_repo_session(&closed.repo_id, closed.session_generation);
+        let _ = cancel_operations_for_repo_session(&closed.repo_id, closed.session_generation);
+    } else {
+        let _ = cancel_ai_generations_for_repo(&closed.repo_id);
+        let _ = cancel_operations_for_repo(&closed.repo_id);
+    }
+    // 当关闭会话无不可变令牌时兜底按 repo_id 释放图片预览；带令牌的会话在 mark_session_closed 时已使旧预览永久失效，
+    // 避免旧会话延迟回收误清同仓库新会话签发的图片预览句柄
+    if closed.session_token.is_none() {
+        let _ = crate::git::reader::release_image_previews_for_repo(&closed.repo_id);
+    }
 }
 
 /// 异步完成已摘除仓库会话的完整回收：取消在途任务/预览并在锁外等待被摘除的具体 `RepoWatcher` 实例彻底停机（P1-05）
@@ -1307,12 +1320,13 @@ pub enum OperationCancelStatus {
 
 struct ActiveAiSession {
     repo_id: String,
+    session_generation: Option<u64>,
     window_label: Option<String>,
     cancel_handle: crate::ai::client::AiCancelHandle,
     context_cancel: crate::env_fix::CancellationToken,
 }
 
-/// 进程级 AI 流式生成会话协调器（单把互斥锁原子维护活跃会话、有界提前取消表、有界终态表与仓/窗口归属）
+/// 进程级 AI 流式生成会话协调器（单把互斥锁原子维护活跃会话、有界提前取消表、有界终态表与仓/会话/窗口归属）
 #[derive(Default)]
 struct AiSessionCoordinatorState {
     active: HashMap<String, ActiveAiSession>,
@@ -1324,10 +1338,12 @@ struct AiSessionCoordinatorState {
 
 struct ActiveOperationEntry {
     repo_id: String,
+    session_generation: Option<u64>,
+    is_sync: bool,
     token: crate::env_fix::CancellationToken,
 }
 
-/// 进程级真实写操作取消注册表（绑定 `operation_id -> (repo_id, CancellationToken)` 及有界提前取消表）
+/// 进程级真实写操作取消注册表（绑定 `operation_id -> (repo_id, session_generation, CancellationToken)` 及有界提前取消表）
 #[derive(Default)]
 struct ActiveOperationRegistryState {
     active: HashMap<String, ActiveOperationEntry>,
@@ -2253,10 +2269,11 @@ fn resolve_production_ai_runtime_config(
     Ok(config)
 }
 
-/// 原子注册 AI 生成会话或消费已先到达的提前取消标记（P0-05 & P1-16）
-fn register_ai_session_or_consume_pre_cancel(
+/// 原子注册 AI 生成会话（可选绑定仓库打开会话代次）或消费已先到达的提前取消标记（P0-05 & P1-16 & R1-P1-11）
+fn register_ai_session_or_consume_pre_cancel_for_session(
     request_id: &str,
     repo_id: &str,
+    session_generation: Option<u64>,
     window_label: Option<String>,
 ) -> Result<
     Option<(
@@ -2300,12 +2317,29 @@ fn register_ai_session_or_consume_pre_cancel(
         key.to_string(),
         ActiveAiSession {
             repo_id: repo_id.to_string(),
+            session_generation,
             window_label,
             cancel_handle: cancel_handle.clone(),
             context_cancel: context_cancel.clone(),
         },
     );
     Ok(Some((cancel_handle, context_cancel)))
+}
+
+/// 原子注册 AI 生成会话或消费已先到达的提前取消标记（兼容无会话代次调用）
+#[allow(dead_code)]
+fn register_ai_session_or_consume_pre_cancel(
+    request_id: &str,
+    repo_id: &str,
+    window_label: Option<String>,
+) -> Result<
+    Option<(
+        crate::ai::client::AiCancelHandle,
+        crate::env_fix::CancellationToken,
+    )>,
+    ipc::AppError,
+> {
+    register_ai_session_or_consume_pre_cancel_for_session(request_id, repo_id, None, window_label)
 }
 
 fn finish_ai_session(request_id: &str) {
@@ -2446,6 +2480,42 @@ pub fn cancel_active_ai_generation_confirmed(request_id: &str) -> Result<(), ipc
     })))
 }
 
+/// 仅取消指定 `(repo_id, session_generation)` 绑定的在途 AI 生成请求（R1-P1-11：防旧会话延迟回收误杀新会话）
+pub fn cancel_ai_generations_for_repo_session(repo_id: &str, session_generation: u64) -> usize {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() || session_generation == 0 {
+        return 0;
+    }
+    let targets: Vec<(
+        String,
+        crate::ai::client::AiCancelHandle,
+        crate::env_fix::CancellationToken,
+    )> = {
+        let state = lock_mutex(shared_ai_session_coordinator());
+        state
+            .active
+            .iter()
+            .filter(|(_, session)| {
+                session.repo_id == trimmed && session.session_generation == Some(session_generation)
+            })
+            .map(|(req_id, session)| {
+                (
+                    req_id.clone(),
+                    session.cancel_handle.clone(),
+                    session.context_cancel.clone(),
+                )
+            })
+            .collect()
+    };
+    let count = targets.len();
+    for (req_id, cancel_handle, context_cancel) in targets {
+        context_cancel.cancel();
+        cancel_handle.cancel();
+        let _ = shared_ai_session_registry().cancel(&req_id);
+    }
+    count
+}
+
 /// 取消并清理指定仓库下所有在途 AI 生成请求（P1-16：关仓与跨仓切换防泄露）
 pub fn cancel_ai_generations_for_repo(repo_id: &str) -> usize {
     let trimmed = repo_id.trim();
@@ -2526,10 +2596,12 @@ pub fn pre_cancelled_ai_request_count() -> usize {
         .len()
 }
 
-/// 原子注册真实写操作的 `CancellationToken`（若已命中提前取消表则返回已取消令牌）
-fn register_active_operation_token(
+/// 原子注册真实写/同步操作的 `CancellationToken` 并绑定仓库会话代次与操作类别（若已命中提前取消表则返回已取消令牌）
+fn register_active_operation_token_for_session_with_kind(
     operation_id: &str,
     repo_id: &str,
+    session_generation: Option<u64>,
+    is_sync: bool,
 ) -> Result<(crate::env_fix::CancellationToken, bool), ipc::AppError> {
     let key = operation_id.trim();
     if key.is_empty() {
@@ -2542,6 +2614,8 @@ fn register_active_operation_token(
     let state = &mut *guard;
     if state.pre_cancelled_set.remove(key) {
         state.pre_cancelled_order.retain(|item| item != key);
+        // 同步清理 cli_writer 联动提前取消条目，防止消费后在同步注册表残留（单向锁序）
+        crate::git::cli_writer::clear_early_sync_cancel(key);
         insert_bounded_id(
             &mut state.finished_order,
             &mut state.finished_set,
@@ -2565,10 +2639,49 @@ fn register_active_operation_token(
         key.to_string(),
         ActiveOperationEntry {
             repo_id: repo_id.to_string(),
+            session_generation,
+            is_sync,
             token: token.clone(),
         },
     );
     Ok((token, true))
+}
+
+/// 原子注册本地写操作的 `CancellationToken` 并绑定仓库会话代次（若已命中提前取消表则返回已取消令牌）
+fn register_active_operation_token_for_session(
+    operation_id: &str,
+    repo_id: &str,
+    session_generation: Option<u64>,
+) -> Result<(crate::env_fix::CancellationToken, bool), ipc::AppError> {
+    register_active_operation_token_for_session_with_kind(
+        operation_id,
+        repo_id,
+        session_generation,
+        false,
+    )
+}
+
+/// 原子注册远端同步操作（Fetch / Pull / Push）的 `CancellationToken` 并绑定仓库会话代次
+fn register_active_sync_operation_token_for_session(
+    operation_id: &str,
+    repo_id: &str,
+    session_generation: Option<u64>,
+) -> Result<(crate::env_fix::CancellationToken, bool), ipc::AppError> {
+    register_active_operation_token_for_session_with_kind(
+        operation_id,
+        repo_id,
+        session_generation,
+        true,
+    )
+}
+
+/// 原子注册真实写操作的 `CancellationToken`（兼容无会话代次调用）
+#[allow(dead_code)]
+fn register_active_operation_token(
+    operation_id: &str,
+    repo_id: &str,
+) -> Result<(crate::env_fix::CancellationToken, bool), ipc::AppError> {
+    register_active_operation_token_for_session(operation_id, repo_id, None)
 }
 
 fn finish_active_operation(operation_id: &str) {
@@ -2585,7 +2698,11 @@ fn finish_active_operation(operation_id: &str) {
     }
 }
 
-/// 按 `operation_id` 取消真实在途仓库操作（P0-06：校验跨仓归属，未启动时记入有界提前取消表）
+/// 按 `operation_id` 取消真实在途仓库操作：
+/// - 单一临界区 + 严格单向锁序（`shared_active_operation_registry` -> `cli_writer::shared_sync_registry`），
+///   彻底消除“先查未命中 -> 并发注册活跃操作 -> 误写入 pre_cancelled”的竞态窗口（R1-P1-07）；
+/// - 命中已进入 `Finalizing` 或终态的同步操作时，绝不触发取消且返回 `AlreadyFinished`（R1-P1-08）；
+/// - 校验跨仓归属，未启动时原子同步记入有界提前取消表（P0-06）。
 pub fn cancel_repo_operation(
     operation_id: &str,
     repo_id: Option<&str>,
@@ -2598,57 +2715,128 @@ pub fn cancel_repo_operation(
     }
     let expected_repo = repo_id.map(str::trim).filter(|s| !s.is_empty());
 
-    let token_to_cancel = {
-        let mut guard = lock_mutex(shared_active_operation_registry());
-        let state = &mut *guard;
-        if let Some(entry) = state.active.get(key) {
-            if let Some(req_repo) = expected_repo {
-                if entry.repo_id != req_repo {
-                    return Err(ipc::AppError::invalid_input(format!(
-                        "Operation '{key}' does not belong to repository '{req_repo}'"
-                    )));
-                }
+    let mut guard = lock_mutex(shared_active_operation_registry());
+    let state = &mut *guard;
+
+    if let Some(entry) = state.active.get(key) {
+        if let Some(req_repo) = expected_repo {
+            if entry.repo_id != req_repo {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "Operation '{key}' does not belong to repository '{req_repo}'"
+                )));
             }
-            Some(entry.token.clone())
-        } else if state.finished_set.contains(key) {
-            return Ok(OperationCancelStatus::AlreadyFinished);
-        } else {
+        }
+        if !entry.is_sync {
+            entry.token.cancel();
+            return Ok(OperationCancelStatus::CancelledActive);
+        }
+        // 在同一锁区间内裁定同步操作是否已进入 Finalizing 或终态，避免公共取消入口与 Completed 终态帧矛盾
+        let sync_outcome =
+            crate::git::cli_writer::signal_cancel_sync_atomic(key, expected_repo, false)?;
+        return match sync_outcome {
+            crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing
+            | crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyTerminal => {
+                Ok(OperationCancelStatus::AlreadyFinished)
+            }
+            crate::git::cli_writer::SyncCancelSignalOutcome::SignalledActive
+            | crate::git::cli_writer::SyncCancelSignalOutcome::NotFound => {
+                entry.token.cancel();
+                Ok(OperationCancelStatus::CancelledActive)
+            }
+        };
+    }
+
+    // 未在 lib.rs 活跃表命中：在持有外层锁的情况下原子裁定同步注册表（兼容绕过 lib.rs 直调 cli_writer 的路径）
+    let already_finished_in_lib = state.finished_set.contains(key);
+    let sync_outcome = crate::git::cli_writer::signal_cancel_sync_atomic(
+        key,
+        expected_repo,
+        !already_finished_in_lib,
+    )?;
+    match sync_outcome {
+        crate::git::cli_writer::SyncCancelSignalOutcome::SignalledActive => {
+            Ok(OperationCancelStatus::CancelledActive)
+        }
+        crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing
+        | crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyTerminal => {
+            Ok(OperationCancelStatus::AlreadyFinished)
+        }
+        crate::git::cli_writer::SyncCancelSignalOutcome::NotFound => {
+            if already_finished_in_lib {
+                return Ok(OperationCancelStatus::AlreadyFinished);
+            }
             insert_bounded_id(
                 &mut state.pre_cancelled_order,
                 &mut state.pre_cancelled_set,
                 key.to_string(),
             );
-            return Ok(OperationCancelStatus::RecordedPreCancel);
+            Ok(OperationCancelStatus::RecordedPreCancel)
         }
-    };
-
-    if let Some(token) = token_to_cancel {
-        token.cancel();
-        return Ok(OperationCancelStatus::CancelledActive);
     }
-    Ok(OperationCancelStatus::AlreadyFinished)
 }
 
-/// 取消指定仓库下所有活跃在途写操作（用于关仓回收）
+/// 仅取消指定 `(repo_id, session_generation)` 绑定的活跃写操作与远程同步操作（R1-P1-11：关仓延迟回收绝不误杀同仓新会话）
+pub fn cancel_operations_for_repo_session(repo_id: &str, session_generation: u64) -> usize {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() || session_generation == 0 {
+        return 0;
+    }
+    let mut cancelled_in_lib = 0usize;
+    let sync_count = {
+        let state = lock_mutex(shared_active_operation_registry());
+        for (op_id, entry) in &state.active {
+            if entry.repo_id == trimmed && entry.session_generation == Some(session_generation) {
+                let is_finalizing = entry.is_sync
+                    && matches!(
+                        crate::git::cli_writer::signal_cancel_sync_atomic(
+                            op_id,
+                            Some(trimmed),
+                            false,
+                        ),
+                        Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing)
+                            | Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyTerminal)
+                    );
+                if !is_finalizing {
+                    entry.token.cancel();
+                    cancelled_in_lib = cancelled_in_lib.saturating_add(1);
+                }
+            }
+        }
+        crate::git::cli_writer::signal_cancel_syncs_for_repo_session(trimmed, session_generation)
+    };
+    cancelled_in_lib.max(sync_count)
+}
+
+/// 取消指定仓库下所有活跃在途写操作与远程同步操作（无会话令牌时的兜底按 repo_id 回收）
 pub fn cancel_operations_for_repo(repo_id: &str) -> usize {
     let trimmed = repo_id.trim();
     if trimmed.is_empty() {
         return 0;
     }
-    let tokens: Vec<crate::env_fix::CancellationToken> = {
+    let mut count = 0usize;
+    let sync_count = {
         let state = lock_mutex(shared_active_operation_registry());
-        state
-            .active
-            .values()
-            .filter(|entry| entry.repo_id == trimmed)
-            .map(|entry| entry.token.clone())
-            .collect()
+        for (op_id, entry) in &state.active {
+            if entry.repo_id == trimmed {
+                let is_finalizing = entry.is_sync
+                    && matches!(
+                        crate::git::cli_writer::signal_cancel_sync_atomic(
+                            op_id,
+                            Some(trimmed),
+                            false,
+                        ),
+                        Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyFinalizing)
+                            | Ok(crate::git::cli_writer::SyncCancelSignalOutcome::AlreadyTerminal)
+                    );
+                if !is_finalizing {
+                    entry.token.cancel();
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        crate::git::cli_writer::signal_cancel_syncs_for_repo(trimmed)
     };
-    let count = tokens.len();
-    for token in tokens {
-        token.cancel();
-    }
-    count
+    count.max(sync_count)
 }
 
 /// 返回当前注册表内仍处于活跃态的仓库写操作数量（用于验证终态零泄漏）
@@ -2919,8 +3107,12 @@ pub mod commands {
         request: StagePathsRequest,
     ) -> Result<RepoSnapshot, AppError> {
         let handle = state.repo_manager.get_handle(&request.repo_id)?;
-        let (cancel_token, registered) =
-            crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
+        let session_gen = handle.session_generation();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_gen),
+        )?;
         let _op_guard = ActiveOperationGuard {
             operation_id: request.operation_id.clone(),
             registered,
@@ -2940,8 +3132,12 @@ pub mod commands {
         request: UnstagePathsRequest,
     ) -> Result<RepoSnapshot, AppError> {
         let handle = state.repo_manager.get_handle(&request.repo_id)?;
-        let (cancel_token, registered) =
-            crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
+        let session_gen = handle.session_generation();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_gen),
+        )?;
         let _op_guard = ActiveOperationGuard {
             operation_id: request.operation_id.clone(),
             registered,
@@ -2978,8 +3174,12 @@ pub mod commands {
         extra_sink: Option<git::cli_writer::HookOutputSink>,
     ) -> Result<RepoSnapshot, AppError> {
         let handle = state.repo_manager.get_handle(&request.repo_id)?;
-        let (cancel_token, registered) =
-            crate::register_active_operation_token(&request.operation_id, &request.repo_id)?;
+        let session_gen = handle.session_generation();
+        let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_gen),
+        )?;
         let _op_guard = ActiveOperationGuard {
             operation_id: request.operation_id.clone(),
             registered,
@@ -3033,14 +3233,16 @@ pub mod commands {
         validate_ai_request_basics(&request)?;
 
         let handle = crate::repo_manager::RepoManager::shared().get_handle(&request.repo_id)?;
+        let session_gen = handle.session_generation();
         let snapshot = handle.latest_snapshot();
         let fixed = handle.latest_fixed_index_snapshot();
 
         // 1. P0-05：先在注册生成句柄前原子检查提前取消表；命中立即发唯一 Cancelled 帧并零上下文/零 HTTP 返回
         let Some((cancel_handle, context_cancel)) =
-            crate::register_ai_session_or_consume_pre_cancel(
+            crate::register_ai_session_or_consume_pre_cancel_for_session(
                 &request.request_id,
                 &request.repo_id,
+                Some(session_gen),
                 window_label,
             )?
         else {
@@ -3477,8 +3679,12 @@ pub mod commands {
             let target_repo = normalized_repo_id
                 .ok_or_else(|| AppError::invalid_input("operation.exit 需要非空的活跃 repoId"))?;
             let handle = state.repo_manager.get_handle(&target_repo)?;
-            let (cancel_token, registered) =
-                crate::register_active_operation_token(op_id, &target_repo)?;
+            let session_gen = handle.session_generation();
+            let (cancel_token, registered) = crate::register_active_operation_token_for_session(
+                op_id,
+                &target_repo,
+                Some(session_gen),
+            )?;
             let _op_guard = ActiveOperationGuard {
                 operation_id: op_id.to_string(),
                 registered,
@@ -3761,16 +3967,7 @@ pub mod commands {
         let response = git::cli_writer::init_repo(state.repo_manager.as_ref(), request).await?;
         if let Ok(handle) = state.repo_manager.get_handle(&response.repo_id) {
             let _ = state.repo_manager.record_recent_repo_async(&handle).await;
-            if tokio::runtime::Handle::try_current().is_ok()
-                && state
-                    .watcher_registry
-                    .get_watcher(&response.repo_id)
-                    .is_none()
-            {
-                let _ = state
-                    .watcher_registry
-                    .watch_repo(handle, crate::watcher::WatchConfig::default());
-            }
+            let _ = crate::ensure_watcher_started_for_handle(state, &handle);
         }
         Ok(response)
     }
@@ -3799,13 +3996,7 @@ pub mod commands {
             if let Some(ref repo_id) = response.repo_id {
                 if let Ok(handle) = state.repo_manager.get_handle(repo_id) {
                     let _ = state.repo_manager.record_recent_repo_async(&handle).await;
-                    if tokio::runtime::Handle::try_current().is_ok()
-                        && state.watcher_registry.get_watcher(repo_id).is_none()
-                    {
-                        let _ = state
-                            .watcher_registry
-                            .watch_repo(handle, crate::watcher::WatchConfig::default());
-                    }
+                    let _ = crate::ensure_watcher_started_for_handle(state, &handle);
                 }
             }
         }
@@ -3852,37 +4043,222 @@ pub mod commands {
         git::cli_writer::cancel_clone(request).await
     }
 
-    /// 执行远端 Fetch 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    /// 远程同步操作结束后仅当会话令牌仍为当前活跃会话且与目标 Watcher 代次一致时，通知对应仓库监听器同步定向 Git 元数据基线（R1-P1-11）
+    pub(crate) fn notify_watcher_after_sync(
+        state: &crate::AppState,
+        handle: &crate::repo_manager::RepoHandle,
+        session_token: &crate::repo_manager::RepoSessionToken,
+    ) {
+        if session_token.is_closed() || !handle.is_session_token_current(session_token) {
+            return;
+        }
+        if let Some(watcher) = state.watcher_registry.get_watcher(handle.repo_id()) {
+            if watcher.session_generation() == session_token.session_generation()
+                && !watcher.session_token().is_closed()
+            {
+                watcher.notify_raw_paths(vec![
+                    handle.git_dir().join("HEAD"),
+                    handle.git_dir().join("index"),
+                    handle.common_dir().join("packed-refs"),
+                    handle.common_dir().join("refs"),
+                ]);
+            }
+        }
+    }
+
+    /// 在指定 `AppState` 中执行远端 Fetch 核心入口（支持自定义流式帧回调，经单仓写队列与版本门禁串行执行，结束后按会话代次通知监听器）
+    pub async fn repo_fetch_with_sink_in_state<F>(
+        state: &crate::AppState,
+        request: ipc::FetchRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        ipc::validate_fetch_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_sync_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::fetch_remote_with_env(
+            &handle,
+            request,
+            on_frame,
+            &[],
+            Some(&cancel_token),
+        )
+        .await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 执行远端 Fetch 核心入口（在共享 `AppState` 中运行并向自定义回调推送 `SyncStreamFrame`）
+    pub async fn repo_fetch_with_sink<F>(
+        request: ipc::FetchRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        repo_fetch_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
+    }
+
+    /// 在指定 `AppState` 中通过 Tauri Channel 执行远端 Fetch
+    pub async fn repo_fetch_in_state(
+        state: &crate::AppState,
+        request: ipc::FetchRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        repo_fetch_with_sink_in_state(state, request, move |frame| {
+            let _ = on_event.send(frame);
+        })
+        .await
+    }
+
+    /// 执行远端 Fetch 并通过 Tauri Channel 实时推送进度与前台认证等待帧（11B.4 真实实现）
     #[tauri::command]
     pub async fn repo_fetch(
         request: ipc::FetchRequest,
         on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
     ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
-        ipc::validate_fetch_request(&request)?;
-        let _ = on_event;
-        Err(AppError::not_implemented("repo_fetch", "11B.4"))
+        repo_fetch_in_state(&crate::AppState::shared(), request, on_event).await
     }
 
-    /// 执行远端 Pull 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    /// 在指定 `AppState` 中执行远端 Pull 核心入口（支持 Merge / Rebase 策略、冲突接管与流式进度回调，结束后按会话代次通知监听器）
+    pub async fn repo_pull_with_sink_in_state<F>(
+        state: &crate::AppState,
+        request: ipc::PullRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        ipc::validate_pull_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_sync_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::pull_remote_with_env(
+            &handle,
+            request,
+            on_frame,
+            &[],
+            Some(&cancel_token),
+        )
+        .await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 执行远端 Pull 核心入口（在共享 `AppState` 中运行并向自定义回调推送 `SyncStreamFrame`）
+    pub async fn repo_pull_with_sink<F>(
+        request: ipc::PullRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        repo_pull_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
+    }
+
+    /// 在指定 `AppState` 中通过 Tauri Channel 执行远端 Pull
+    pub async fn repo_pull_in_state(
+        state: &crate::AppState,
+        request: ipc::PullRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        repo_pull_with_sink_in_state(state, request, move |frame| {
+            let _ = on_event.send(frame);
+        })
+        .await
+    }
+
+    /// 执行远端 Pull 并通过 Tauri Channel 实时推送进度与前台认证等待帧（11B.4 真实实现）
     #[tauri::command]
     pub async fn repo_pull(
         request: ipc::PullRequest,
         on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
     ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
-        ipc::validate_pull_request(&request)?;
-        let _ = on_event;
-        Err(AppError::not_implemented("repo_pull", "11B.4"))
+        repo_pull_in_state(&crate::AppState::shared(), request, on_event).await
     }
 
-    /// 执行远端 Push 并通过 Channel 推送进度与认证等待帧（11P 冻结桩，计划波次 11B.4 实现）
+    /// 在指定 `AppState` 中执行远端 Push 核心入口（支持普通 Push / `setUpstream` / 无上游 `publish` 与非快进拒推识别，结束后按会话代次通知监听器）
+    pub async fn repo_push_with_sink_in_state<F>(
+        state: &crate::AppState,
+        request: ipc::PushRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        ipc::validate_push_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        let session_token = handle.session_token();
+        let (cancel_token, registered) = crate::register_active_sync_operation_token_for_session(
+            &request.operation_id,
+            &request.repo_id,
+            Some(session_token.session_generation()),
+        )?;
+        let _op_guard = ActiveOperationGuard {
+            operation_id: request.operation_id.clone(),
+            registered,
+        };
+        let result = git::cli_writer::push_remote_with_env(
+            &handle,
+            request,
+            on_frame,
+            &[],
+            Some(&cancel_token),
+        )
+        .await;
+        notify_watcher_after_sync(state, &handle, &session_token);
+        result
+    }
+
+    /// 执行远端 Push 核心入口（在共享 `AppState` 中运行并向自定义回调推送 `SyncStreamFrame`）
+    pub async fn repo_push_with_sink<F>(
+        request: ipc::PushRequest,
+        on_frame: F,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError>
+    where
+        F: Fn(ipc::SyncStreamFrame) + Send + Sync + 'static,
+    {
+        repo_push_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
+    }
+
+    /// 在指定 `AppState` 中通过 Tauri Channel 执行远端 Push
+    pub async fn repo_push_in_state(
+        state: &crate::AppState,
+        request: ipc::PushRequest,
+        on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+    ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+        repo_push_with_sink_in_state(state, request, move |frame| {
+            let _ = on_event.send(frame);
+        })
+        .await
+    }
+
+    /// 执行远端 Push 并通过 Tauri Channel 实时推送进度与前台认证等待帧（11B.4 真实实现）
     #[tauri::command]
     pub async fn repo_push(
         request: ipc::PushRequest,
         on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
     ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
-        ipc::validate_push_request(&request)?;
-        let _ = on_event;
-        Err(AppError::not_implemented("repo_push", "11B.4"))
+        repo_push_in_state(&crate::AppState::shared(), request, on_event).await
     }
 
     /// 创建本地分支并可选立即检出（11P 冻结桩，计划波次 11C.1 实现）
@@ -4075,9 +4451,10 @@ pub use commands::{
     app_bootstrap, bookmarks_list, bookmarks_mutate, layout_load, layout_save, ping,
     repo_branch_create, repo_branch_delete, repo_branch_rename, repo_checkout_ref, repo_clone,
     repo_clone_cancel, repo_clone_with_sink, repo_close, repo_commit, repo_commit_with_hook_sink,
-    repo_fetch, repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff, repo_get_identity,
-    repo_get_snapshot, repo_init, repo_list_history, repo_list_refs, repo_merge_branch, repo_open,
-    repo_pull, repo_push, repo_rebase_branch, repo_set_identity, repo_stage_paths,
+    repo_fetch, repo_fetch_with_sink, repo_get_amend_baseline, repo_get_commit_detail,
+    repo_get_diff, repo_get_identity, repo_get_snapshot, repo_init, repo_list_history,
+    repo_list_refs, repo_merge_branch, repo_open, repo_pull, repo_pull_with_sink, repo_push,
+    repo_push_with_sink, repo_rebase_branch, repo_set_identity, repo_stage_paths,
     repo_unstage_paths, window_focus_or_open_repo,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
@@ -4937,7 +5314,7 @@ pub fn build_native_menu_spec(target: crate::platform::PlatformTarget) -> Native
             menu_action_item(
                 "window.bookmarks",
                 "Bookmarks",
-                false,
+                true,
                 Some(if is_mac { "Cmd+0" } else { "Ctrl+0" }),
             ),
         ],
@@ -5777,6 +6154,7 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
             | "repo.open_quickly"
             | "file.open_repo"
             | "view.working_copy"
+            | "view.history"
             | "view.diff_unified"
             | "view.ignore_whitespace"
             | "view.toggle_sidebar"
@@ -5786,11 +6164,31 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
             | "repo.refresh"
             | "repo.commit"
             | "composer.ai_generate"
+            | "repo.amend_toggle"
             | "repo.operation_continue"
             | "repo.operation_skip"
             | "repo.operation_abort"
+            | "remote.fetch"
+            | "remote.pull"
+            | "remote.push"
+            | "window.bookmarks"
             | "help.documentation"
     )
+}
+
+/// 按原生菜单分发白名单过滤并定向投递到目标窗口（供 Tauri `.on_menu_event` 与回归测试同源共用）
+pub fn handle_native_menu_event_to_targets<F>(
+    action_id: &str,
+    windows: &[ActionTargetWindow],
+    emit_to_window: F,
+) -> Result<Option<ActionDispatchDelivery>, ipc::AppError>
+where
+    F: FnMut(&str, &ipc::IpcEventEnvelope<ActionDispatchEventPayload>) -> Result<(), String>,
+{
+    if !is_dispatchable_native_menu_action(action_id) {
+        return Ok(None);
+    }
+    dispatch_native_menu_action_to_targets(action_id, None, windows, emit_to_window)
 }
 
 /// Tauri 提交 Hook 实时脱敏输出事件名（严格符合 Tauri v2 事件命名规范，不含 `.`）
@@ -6502,7 +6900,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             let _ = args.on_event;
             ipc::validate_fetch_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(Box::pin(commands::repo_fetch(args.request, channel)).await?)
+            to_json(Box::pin(commands::repo_fetch_in_state(state, args.request, channel)).await?)
         }
         "repo_pull" => {
             validate_smoke_on_event_payload("repo_pull", &payload)?;
@@ -6516,7 +6914,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             let _ = args.on_event;
             ipc::validate_pull_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(Box::pin(commands::repo_pull(args.request, channel)).await?)
+            to_json(Box::pin(commands::repo_pull_in_state(state, args.request, channel)).await?)
         }
         "repo_push" => {
             validate_smoke_on_event_payload("repo_push", &payload)?;
@@ -6530,7 +6928,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             let _ = args.on_event;
             ipc::validate_push_request(&args.request)?;
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
-            to_json(Box::pin(commands::repo_push(args.request, channel)).await?)
+            to_json(Box::pin(commands::repo_push_in_state(state, args.request, channel)).await?)
         }
         "repo_branch_create" => {
             #[derive(Deserialize)]
@@ -9961,7 +10359,7 @@ mod tests {
                 "expectedStateVersion": 1
             });
 
-            // 1. 缺失、null、空/空白字符串、空对象与非字符串非对象 onEvent 均必须返回 InvalidInput
+            // 1. 缺失、null、空/空白字符串、空对象与非字符串非对象 onEvent 均必须返回 InvalidInput 且错误信息明确归因于 onEvent 通道校验
             for (cmd, req) in [
                 ("repo_clone", &clone_req),
                 ("repo_fetch", &fetch_req),
@@ -9973,6 +10371,11 @@ mod tests {
                         .await
                         .expect_err("missing onEvent must fail");
                 assert_eq!(missing_err.code, ipc::AppErrorCode::InvalidInput);
+                assert!(
+                    missing_err.message.contains("onEvent"),
+                    "{cmd} missing onEvent error must attribute failure to onEvent, got: {}",
+                    missing_err.message
+                );
 
                 for bad_on_event in [
                     serde_json::Value::Null,
@@ -9997,9 +10400,14 @@ mod tests {
                         ipc::AppErrorCode::InvalidInput,
                         "{cmd} must reject invalid onEvent={bad_on_event:?}"
                     );
+                    assert!(
+                        err.message.contains("onEvent"),
+                        "{cmd} invalid onEvent={bad_on_event:?} must attribute failure to onEvent, got: {}",
+                        err.message
+                    );
                 }
 
-                // 仍为 11B.4 桩的 sync 流式命令携带合法 onEvent 时通过通道校验并落入 NotImplemented 桩
+                // 合法 onEvent 必须通过通道校验进入仓库解析层（对未注册 repo-1 返回未注册错误，绝非 onEvent 通道错误）
                 if cmd != "repo_clone" {
                     for ok_on_event in [
                         serde_json::json!("__CHANNEL__:1"),
@@ -10011,27 +10419,45 @@ mod tests {
                             None,
                         )
                         .await
-                        .expect_err("valid stub command must return NotImplemented");
+                        .expect_err("sync command on unregistered repo must fail");
                         assert_eq!(
                             err.code,
-                            ipc::AppErrorCode::NotImplemented,
-                            "{cmd} with valid onEvent={ok_on_event:?} should reach stub"
+                            ipc::AppErrorCode::InvalidInput,
+                            "{cmd} with valid onEvent={ok_on_event:?} on unregistered repo should fail with InvalidInput"
+                        );
+                        assert!(
+                            !err.message.contains("onEvent")
+                                && err.message.contains("not registered or open"),
+                            "{cmd} with valid onEvent={ok_on_event:?} must pass onEvent validation and reach repo lookup, got: {}",
+                            err.message
                         );
                     }
                 }
             }
 
-            // 1.5 已接入 11A.3 的 repo_clone 在合法 onEvent 与隔离本地裸远端下成功完成并交付
+            // 1.5 已接入 11A.3 的 repo_clone 与 11B.4 的 repo_fetch / repo_pull / repo_push 在合法 onEvent 与隔离本地裸远端下真实成功完成（R1-P2-07）
             let clone_tmp = crate::platform::ExclusiveTempDir::new("turret-lib-smoke-clone")
                 .expect("create smoke clone temp dir");
             let seed_dir = clone_tmp.path().join("seed");
             let bare_dir = clone_tmp.path().join("origin.git");
+            let empty_hooks_dir = clone_tmp.path().join("empty-hooks");
             fs::create_dir_all(&seed_dir).expect("create seed dir");
             fs::create_dir_all(&bare_dir).expect("create bare dir");
+            fs::create_dir_all(&empty_hooks_dir).expect("create empty hooks dir");
+            let empty_hooks_str = empty_hooks_dir.to_string_lossy().into_owned();
             run_test_git(&bare_dir, &["init", "--bare", "-b", "main"]);
             run_test_git(&seed_dir, &["init", "-b", "main"]);
-            run_test_git(&seed_dir, &["config", "user.name", "Turret Test"]);
-            run_test_git(&seed_dir, &["config", "user.email", "test@turret.local"]);
+            run_test_git(&seed_dir, &["config", "--local", "user.name", "Turret Test"]);
+            run_test_git(
+                &seed_dir,
+                &["config", "--local", "user.email", "test@turret.local"],
+            );
+            run_test_git(&seed_dir, &["config", "--local", "commit.gpgsign", "false"]);
+            run_test_git(&seed_dir, &["config", "--local", "tag.gpgsign", "false"]);
+            run_test_git(
+                &seed_dir,
+                &["config", "--local", "core.hooksPath", &empty_hooks_str],
+            );
             fs::write(seed_dir.join("README.md"), "smoke clone\n").expect("write README.md");
             run_test_git(&seed_dir, &["add", "README.md"]);
             run_test_git(&seed_dir, &["commit", "-m", "init"]);
@@ -10077,7 +10503,166 @@ mod tests {
                 assert_eq!(ok_res["terminalKind"], serde_json::json!("completed"));
                 let repo_id = ok_res["repoId"]
                     .as_str()
-                    .expect("completed repo_clone must return repoId");
+                    .expect("completed repo_clone must return repoId")
+                    .to_string();
+
+                // 在首轮克隆出的隔离仓库上端到端验证 repo_fetch / repo_pull / repo_push 合法 onEvent 真实进入同步并成功返回
+                if idx == 0 {
+                    run_test_git(&target_dir, &["config", "--local", "user.name", "Turret Test"]);
+                    run_test_git(
+                        &target_dir,
+                        &["config", "--local", "user.email", "test@turret.local"],
+                    );
+                    run_test_git(
+                        &target_dir,
+                        &["config", "--local", "commit.gpgsign", "false"],
+                    );
+                    run_test_git(&target_dir, &["config", "--local", "tag.gpgsign", "false"]);
+                    run_test_git(
+                        &target_dir,
+                        &["config", "--local", "core.hooksPath", &empty_hooks_str],
+                    );
+
+                    let snap0 = dispatch_ipc_smoke(
+                        "repo_get_snapshot",
+                        serde_json::json!({ "repoId": repo_id }),
+                        Some(smoke_data_dir.clone()),
+                    )
+                    .await
+                    .expect("get snapshot for cloned smoke repo");
+                    let sv0 = snap0["stateVersion"]
+                        .as_u64()
+                        .expect("snapshot stateVersion");
+
+                    // (a) repo_fetch 携带合法字符串 onEvent 成功执行
+                    let fetch_ok = dispatch_ipc_smoke(
+                        "repo_fetch",
+                        serde_json::json!({
+                            "request": {
+                                "repoId": repo_id,
+                                "remoteName": "origin",
+                                "prune": false,
+                                "authMode": "nonInteractive",
+                                "operationId": "op-fetch-smoke-ok",
+                                "expectedStateVersion": sv0
+                            },
+                            "onEvent": "__CHANNEL__:10"
+                        }),
+                        Some(smoke_data_dir.clone()),
+                    )
+                    .await
+                    .expect("repo_fetch with valid string onEvent on registered repo must succeed");
+                    let sv1 = fetch_ok["snapshot"]["stateVersion"]
+                        .as_u64()
+                        .expect("fetch snapshot stateVersion");
+                    assert_eq!(fetch_ok["operationId"], serde_json::json!("op-fetch-smoke-ok"));
+                    assert_eq!(fetch_ok["refs"]["stateVersion"], serde_json::json!(sv1));
+
+                    // (b) 远端新增提交后，repo_pull 携带合法对象 onEvent 成功拉取
+                    fs::write(seed_dir.join("remote-update.txt"), "from seed\n")
+                        .expect("write remote-update.txt");
+                    run_test_git(&seed_dir, &["add", "remote-update.txt"]);
+                    run_test_git(&seed_dir, &["commit", "-m", "remote update"]);
+                    run_test_git(&seed_dir, &["push", "origin", "main"]);
+
+                    let pull_ok = dispatch_ipc_smoke(
+                        "repo_pull",
+                        serde_json::json!({
+                            "request": {
+                                "repoId": repo_id,
+                                "remoteName": "origin",
+                                "branchName": "main",
+                                "strategy": "merge",
+                                "authMode": "nonInteractive",
+                                "operationId": "op-pull-smoke-ok",
+                                "expectedStateVersion": sv1
+                            },
+                            "onEvent": { "id": 11, "channelId": "ch-pull-smoke" }
+                        }),
+                        Some(smoke_data_dir.clone()),
+                    )
+                    .await
+                    .expect("repo_pull with valid object onEvent on registered repo must succeed");
+                    let sv2 = pull_ok["snapshot"]["stateVersion"]
+                        .as_u64()
+                        .expect("pull snapshot stateVersion");
+                    assert!(sv2 > sv1);
+                    assert_eq!(pull_ok["hasConflicts"], serde_json::json!(false));
+                    assert_eq!(pull_ok["refs"]["stateVersion"], serde_json::json!(sv2));
+                    assert!(target_dir.join("remote-update.txt").is_file());
+
+                    // (c) 本地新增提交并刷新版本后，repo_push 携带合法字符串 onEvent 成功推送
+                    fs::write(target_dir.join("local-push.txt"), "from clone\n")
+                        .expect("write local-push.txt");
+                    run_test_git(&target_dir, &["add", "local-push.txt"]);
+                    run_test_git(&target_dir, &["commit", "-m", "local push"]);
+                    let snap_before_push = dispatch_ipc_smoke(
+                        "repo_get_snapshot",
+                        serde_json::json!({ "repoId": repo_id }),
+                        Some(smoke_data_dir.clone()),
+                    )
+                    .await
+                    .expect("refresh snapshot before smoke push");
+                    let sv3 = snap_before_push["stateVersion"]
+                        .as_u64()
+                        .expect("pre-push stateVersion");
+
+                    let push_ok = dispatch_ipc_smoke(
+                        "repo_push",
+                        serde_json::json!({
+                            "request": {
+                                "repoId": repo_id,
+                                "remoteName": "origin",
+                                "branchName": "main",
+                                "setUpstream": false,
+                                "publish": false,
+                                "authMode": "nonInteractive",
+                                "operationId": "op-push-smoke-ok",
+                                "expectedStateVersion": sv3
+                            },
+                            "onEvent": "__CHANNEL__:12"
+                        }),
+                        Some(smoke_data_dir.clone()),
+                    )
+                    .await
+                    .expect("repo_push with valid string onEvent on registered repo must succeed");
+                    let sv4 = push_ok["snapshot"]["stateVersion"]
+                        .as_u64()
+                        .expect("push snapshot stateVersion");
+                    assert_eq!(push_ok["rejectedNonFastForward"], serde_json::json!(false));
+                    assert_eq!(push_ok["refs"]["stateVersion"], serde_json::json!(sv4));
+
+                    // (d) 确认流式通道实际收到唯一 Completed 终态帧且版本与响应一致
+                    let isolated_state = resolve_or_create_smoke_app_state(&smoke_data_dir);
+                    let streamed_frames = Arc::new(StdMutex::new(Vec::<ipc::SyncStreamFrame>::new()));
+                    let streamed_cb = Arc::clone(&streamed_frames);
+                    let fetch_stream_resp = commands::repo_fetch_with_sink_in_state(
+                        &isolated_state,
+                        ipc::FetchRequest {
+                            repo_id: repo_id.clone(),
+                            remote_name: Some("origin".to_string()),
+                            prune: false,
+                            auth_mode: ipc::SyncAuthMode::NonInteractive,
+                            operation_id: "op-fetch-smoke-stream-frames".to_string(),
+                            expected_state_version: sv4,
+                        },
+                        move |frame| {
+                            lock_mutex(&streamed_cb).push(frame);
+                        },
+                    )
+                    .await
+                    .expect("repo_fetch_with_sink_in_state must succeed and emit stream frames");
+                    let captured_frames = lock_mutex(&streamed_frames).clone();
+                    assert!(
+                        matches!(
+                            captured_frames.last(),
+                            Some(ipc::SyncStreamFrame::Completed { state_version, .. })
+                                if *state_version == fetch_stream_resp.snapshot.state_version
+                        ),
+                        "valid sync stream must terminate with Completed matching snapshot state_version: {captured_frames:?}"
+                    );
+                }
+
                 let closed = dispatch_ipc_smoke(
                     "repo_close",
                     serde_json::json!({ "repoId": repo_id }),
@@ -10146,6 +10731,447 @@ mod tests {
             .await
             .expect_err("Commit diff without commitOid must fail");
             assert_eq!(bad_diff_err.code, ipc::AppErrorCode::InvalidInput);
+        });
+    }
+
+    /// R1-P1-04：原生菜单分发白名单必须放行 11B 交付动作（`view.history`、`window.bookmarks`、`repo.amend_toggle`
+    /// 以及 `remote.fetch`/`remote.pull`/`remote.push`），将完整信封定向投递到聚焦窗口，同时继续阻断未交付动作
+    #[test]
+    fn r1_p1_04_native_menu_whitelist_dispatches_11b_actions_to_focused_window() {
+        struct MenuContextCleanup(&'static str);
+        impl Drop for MenuContextCleanup {
+            fn drop(&mut self) {
+                clear_window_menu_context(Some(self.0));
+            }
+        }
+        let win_label = "win-r1-p1-04-focus";
+        let _cleanup = MenuContextCleanup(win_label);
+
+        let sync_payload = serde_json::json!({
+            "windowLabel": win_label,
+            "repoId": "repo-r1-p1-04",
+            "selectionEpoch": 11,
+            "items": [
+                { "id": "view.history", "enabled": true, "checked": false },
+                { "id": "window.bookmarks", "enabled": true },
+                { "id": "repo.amend_toggle", "enabled": true, "checked": false },
+                { "id": "remote.fetch", "enabled": true },
+                { "id": "remote.pull", "enabled": true },
+                { "id": "remote.push", "enabled": true }
+            ]
+        });
+        sync_window_menu_context_json(&sync_payload.to_string(), Some("repo-r1-p1-04"))
+            .expect("sync menu context for r1-p1-04");
+
+        // 双端原生菜单中 window.bookmarks 默认启用（无需打开仓库即可点击）
+        for target in [
+            crate::platform::PlatformTarget::MacOs,
+            crate::platform::PlatformTarget::Windows,
+        ] {
+            let spec = build_native_menu_spec(target);
+            let window_group = spec
+                .groups
+                .iter()
+                .find(|g| g.title == "Window")
+                .expect("Window menu group");
+            let bookmarks_entry = window_group
+                .entries
+                .iter()
+                .find(|e| e.id.as_deref() == Some("window.bookmarks"))
+                .expect("window.bookmarks menu entry");
+            assert!(
+                bookmarks_entry.enabled,
+                "window.bookmarks must be enabled by default for {target:?}"
+            );
+        }
+
+        let targets = [
+            ActionTargetWindow {
+                label: "main".to_string(),
+                focused: false,
+            },
+            ActionTargetWindow {
+                label: win_label.to_string(),
+                focused: true,
+            },
+        ];
+
+        for action_id in [
+            "view.history",
+            "window.bookmarks",
+            "repo.amend_toggle",
+            "remote.fetch",
+            "remote.pull",
+            "remote.push",
+        ] {
+            assert!(
+                is_dispatchable_native_menu_action(action_id),
+                "native menu whitelist must allow '{action_id}'"
+            );
+            let mut emitted = Vec::new();
+            let delivery =
+                handle_native_menu_event_to_targets(action_id, &targets, |label, env| {
+                    emitted.push((label.to_string(), env.clone()));
+                    Ok(())
+                })
+                .expect("native menu event dispatch must not error")
+                .unwrap_or_else(|| {
+                    panic!("whitelisted action '{action_id}' must produce delivery")
+                });
+            assert_eq!(delivery.target_window_label.as_deref(), Some(win_label));
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].0, win_label);
+            assert_eq!(emitted[0].1.event_name, ACTION_DISPATCH_EVENT);
+            assert_eq!(emitted[0].1.payload.action_id, action_id);
+            assert_eq!(
+                emitted[0].1.payload.repo_id.as_deref(),
+                Some("repo-r1-p1-04")
+            );
+            assert_eq!(emitted[0].1.payload.selection_epoch, Some(11));
+        }
+
+        // 未交付波次动作仍必须被白名单拦下，不发出任何事件
+        for blocked_action in [
+            "branch.new",
+            "branch.checkout",
+            "view.stashes",
+            "remote.manage",
+        ] {
+            assert!(!is_dispatchable_native_menu_action(blocked_action));
+            let mut emitted = Vec::new();
+            let skipped =
+                handle_native_menu_event_to_targets(blocked_action, &targets, |label, env| {
+                    emitted.push((label.to_string(), env.clone()));
+                    Ok(())
+                })
+                .expect("blocked action must cleanly skip");
+            assert!(skipped.is_none());
+            assert!(emitted.is_empty());
+        }
+    }
+
+    /// R1-P1-07：在多线程同步屏障精确交错下，活跃操作注册与取消裁定必须完全原子，
+    /// 绝不允许出现“取消返回 RecordedPreCancel 的同时活跃操作仍以未取消令牌注册成功”的竞态窗口
+    #[test]
+    fn r1_p1_07_cancel_and_register_atomic_arbitration_under_barrier_contention() {
+        let base_nonce = uuid::Uuid::new_v4().simple().to_string();
+        for round in 0..64usize {
+            let op_id = format!("op-r1-p1-07-barrier-{base_nonce}-{round}");
+            let repo_id = format!("repo-r1-p1-07-{round}");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let b_reg = Arc::clone(&barrier);
+            let op_reg = op_id.clone();
+            let repo_reg = repo_id.clone();
+            let is_sync_round = round % 2 == 1;
+            let reg_thread = std::thread::spawn(move || {
+                b_reg.wait();
+                if is_sync_round {
+                    register_active_sync_operation_token_for_session(&op_reg, &repo_reg, Some(1))
+                } else {
+                    register_active_operation_token_for_session(&op_reg, &repo_reg, Some(1))
+                }
+            });
+
+            let b_cancel = Arc::clone(&barrier);
+            let op_cancel = op_id.clone();
+            let repo_cancel = repo_id.clone();
+            let cancel_thread = std::thread::spawn(move || {
+                b_cancel.wait();
+                cancel_repo_operation(&op_cancel, Some(&repo_cancel))
+            });
+
+            let (token, registered) = reg_thread
+                .join()
+                .expect("join register thread")
+                .expect("register_active_operation_token_for_session must succeed");
+            let cancel_status = cancel_thread
+                .join()
+                .expect("join cancel thread")
+                .expect("cancel_repo_operation must succeed");
+
+            if registered {
+                finish_active_operation(&op_id);
+            }
+
+            // 无论哪条线程先抢到临界区锁，两个合法交错结果都必须保证：
+            // 1) token.is_cancelled() == true（绝不遗漏取消正在执行的写操作）；
+            // 2) 当 cancel 返回 RecordedPreCancel 时，register 必定消费了该提前取消（registered == false）；
+            // 3) 当 register 抢先登记（registered == true）时，cancel 必定命中活跃操作返回 CancelledActive；
+            // 4) 结束时该 op_id 绝不残留在 pre_cancelled 表中污染未来同 ID 操作。
+            assert!(
+                token.is_cancelled(),
+                "round {round}: concurrent register/cancel must always cancel token (registered={registered}, status={cancel_status:?})"
+            );
+            match cancel_status {
+                OperationCancelStatus::RecordedPreCancel => {
+                    assert!(
+                        !registered,
+                        "round {round}: RecordedPreCancel must NEVER coexist with active registration (R1-P1-07 race)"
+                    );
+                }
+                OperationCancelStatus::CancelledActive => {
+                    assert!(
+                        registered,
+                        "round {round}: CancelledActive must correspond to active registration"
+                    );
+                }
+                other => panic!("round {round}: unexpected cancel status {other:?}"),
+            }
+
+            let still_pre_cancelled = lock_mutex(shared_active_operation_registry())
+                .pre_cancelled_set
+                .contains(&op_id);
+            assert!(
+                !still_pre_cancelled,
+                "round {round}: op_id '{op_id}' must not leak in pre_cancelled_set"
+            );
+        }
+    }
+
+    /// R1-P1-11：快速关闭并重开同一仓库时，旧会话的延迟回收绝不可取消新会话的活跃操作/AI 会话，
+    /// 旧会话结束后的 Watcher 通知也绝不可污染新会话的 Watcher
+    #[test]
+    fn r1_p1_11_delayed_old_session_cleanup_never_cancels_reopened_session_or_pollutes_watcher() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-r1-p1-11-session-isolation")
+            .expect("create temp dir");
+        let repo_dir = tmp.path().join("repo");
+        let app_data_dir = tmp.path().join("app-data");
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        run_test_git(&repo_dir, &["init", "-b", "main"]);
+        run_test_git(
+            &repo_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        run_test_git(
+            &repo_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        fs::write(repo_dir.join("README.md"), "session isolation\n").expect("write README.md");
+        run_test_git(&repo_dir, &["add", "README.md"]);
+        run_test_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime");
+
+        rt.block_on(async {
+            let state = AppState::with_data_dir(&app_data_dir);
+
+            // 1. 打开会话 1 并捕获不可变会话令牌与句柄
+            let snap_1 = state
+                .open_repo(&repo_dir)
+                .await
+                .expect("open session 1");
+            let repo_id = snap_1.repo_id.clone();
+            let handle_1 = state
+                .repo_manager
+                .get_handle(&repo_id)
+                .expect("get handle 1");
+            let token_1 = handle_1.session_token();
+            let gen_1 = token_1.session_generation();
+
+            let op_old_id = format!("op-r1-p1-11-old-{}", uuid::Uuid::new_v4().simple());
+            let (op_old_token, op_old_reg) =
+                register_active_operation_token_for_session(&op_old_id, &repo_id, Some(gen_1))
+                    .expect("register old session operation");
+            assert!(op_old_reg);
+
+            // 2. 原子摘除会话 1，但故意延后执行 finalize_closed_repo_session(&closed_1) 模拟延迟回收
+            let closed_1 = state
+                .repo_manager
+                .close_repo_session(&repo_id)
+                .expect("detach session 1");
+            assert_eq!(closed_1.session_generation, gen_1);
+            assert!(token_1.is_closed());
+
+            // 3. 立即重开同一路径仓库得到会话 2（同 repo_id，更高 session_generation）与新 Watcher
+            let snap_2 = state
+                .open_repo(&repo_dir)
+                .await
+                .expect("reopen session 2");
+            assert_eq!(snap_2.repo_id, repo_id);
+            let handle_2 = state
+                .repo_manager
+                .get_handle(&repo_id)
+                .expect("get handle 2");
+            let token_2 = handle_2.session_token();
+            let gen_2 = token_2.session_generation();
+            assert!(gen_2 > gen_1);
+            assert!(token_2.is_active());
+
+            let watcher_2 = state
+                .watcher_registry
+                .get_watcher(&repo_id)
+                .expect("watcher for reopened session 2");
+            assert_eq!(watcher_2.session_generation(), gen_2);
+            assert!(watcher_2.is_running());
+
+            // 在新会话 2 注册活跃写操作与活跃 AI 生成（绑定 gen_2）
+            let op_new_id = format!("op-r1-p1-11-new-{}", uuid::Uuid::new_v4().simple());
+            let (op_new_token, op_new_reg) =
+                register_active_operation_token_for_session(&op_new_id, &repo_id, Some(gen_2))
+                    .expect("register new session operation");
+            assert!(op_new_reg);
+
+            let ai_new_id = format!("ai-r1-p1-11-new-{}", uuid::Uuid::new_v4().simple());
+            let (ai_new_handle, ai_new_ctx_cancel) =
+                register_ai_session_or_consume_pre_cancel_for_session(
+                    &ai_new_id,
+                    &repo_id,
+                    Some(gen_2),
+                    None,
+                )
+                .expect("register new session AI")
+                .expect("new session AI must be active");
+
+            // 4. 延迟执行旧会话 1 的回收，以及旧会话 1 同步完成后的 Watcher 通知
+            let raw_events_before = watcher_2.metrics().raw_events_received;
+            finalize_closed_repo_session(&closed_1).await;
+            commands::notify_watcher_after_sync(&state, &handle_1, &token_1);
+
+            // 断言：旧会话操作被准确取消；新会话操作、AI 与新 Watcher 均完好且未被污染
+            assert!(
+                op_old_token.is_cancelled(),
+                "old session delayed cleanup must cancel old session operation"
+            );
+            assert!(
+                !op_new_token.is_cancelled(),
+                "old session delayed cleanup must NEVER cancel reopened session operation"
+            );
+            assert!(
+                !ai_new_handle.is_cancelled() && !ai_new_ctx_cancel.is_cancelled(),
+                "old session delayed cleanup must NEVER cancel reopened session AI generation"
+            );
+            assert!(
+                watcher_2.is_running(),
+                "old session delayed cleanup must NEVER stop reopened session watcher"
+            );
+            assert_eq!(
+                watcher_2.metrics().raw_events_received,
+                raw_events_before,
+                "stale session notify_watcher_after_sync must NEVER pollute reopened session watcher"
+            );
+
+            // 清理测试注册项与会话 2
+            finish_active_operation(&op_old_id);
+            finish_active_operation(&op_new_id);
+            finish_ai_session(&ai_new_id);
+            assert!(state.close_repo(&repo_id).await.expect("close session 2"));
+        });
+    }
+
+    /// R1-P1-08：同步操作在 `cli_writer` 进入终态或收尾阶段后，即使 `lib.rs` 活跃表守卫尚未摘除，
+    /// 公共 `cancel_repo_operation` 也绝不可再误报 `CancelledActive` 或触发令牌取消（必须返回 `AlreadyFinished`）；
+    /// 同时普通本地写操作不被历史同步终态记录误伤
+    #[test]
+    fn r1_p1_08_cancel_repo_operation_rejects_sync_terminal_without_affecting_local_writes() {
+        let tmp = crate::platform::ExclusiveTempDir::new("turret-lib-r1-p1-08-sync-cancel")
+            .expect("create temp dir");
+        let seed_dir = tmp.path().join("seed");
+        let bare_dir = tmp.path().join("origin.git");
+        let work_dir = tmp.path().join("work");
+        let app_data_dir = tmp.path().join("app-data");
+        fs::create_dir_all(&seed_dir).expect("create seed dir");
+        fs::create_dir_all(&bare_dir).expect("create bare dir");
+
+        run_test_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+        run_test_git(&seed_dir, &["init", "-b", "main"]);
+        run_test_git(
+            &seed_dir,
+            &["config", "--local", "user.name", "Turret Test"],
+        );
+        run_test_git(
+            &seed_dir,
+            &["config", "--local", "user.email", "test@turret.local"],
+        );
+        fs::write(seed_dir.join("README.md"), "r1-p1-08\n").expect("write README.md");
+        run_test_git(&seed_dir, &["add", "README.md"]);
+        run_test_git(&seed_dir, &["commit", "-m", "init"]);
+
+        let bare_canonical = fs::canonicalize(&bare_dir).unwrap_or_else(|_| bare_dir.clone());
+        let bare_git_path = crate::platform::normalize_os_path(
+            &bare_canonical.to_string_lossy(),
+            crate::platform::current_platform(),
+        )
+        .git_path;
+        let bare_file_url = if bare_git_path.starts_with('/') {
+            format!("file://{bare_git_path}")
+        } else {
+            format!("file:///{bare_git_path}")
+        };
+        run_test_git(&seed_dir, &["remote", "add", "origin", &bare_file_url]);
+        run_test_git(&seed_dir, &["push", "-u", "origin", "main"]);
+        run_test_git(
+            tmp.path(),
+            &["clone", &bare_file_url, &work_dir.to_string_lossy()],
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime");
+
+        rt.block_on(async {
+            let state = AppState::with_data_dir(&app_data_dir);
+            let snap = state.open_repo(&work_dir).await.expect("open work repo");
+            let repo_id = snap.repo_id.clone();
+            let op_id = format!("op-r1-p1-08-sync-{}", uuid::Uuid::new_v4().simple());
+
+            let resp = commands::repo_fetch_with_sink_in_state(
+                &state,
+                ipc::FetchRequest {
+                    repo_id: repo_id.clone(),
+                    remote_name: Some("origin".to_string()),
+                    prune: false,
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: op_id.clone(),
+                    expected_state_version: snap.state_version,
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("real fetch must succeed");
+            assert!(resp.snapshot.state_version > snap.state_version);
+
+            // 1. 同步已结束后调用公共取消入口必须返回 AlreadyFinished 且不污染 pre_cancelled_set
+            let post_status = cancel_repo_operation(&op_id, Some(&repo_id))
+                .expect("post-terminal cancel must succeed idempotently");
+            assert_eq!(post_status, OperationCancelStatus::AlreadyFinished);
+            assert!(!lock_mutex(shared_active_operation_registry())
+                .pre_cancelled_set
+                .contains(&op_id));
+
+            // 2. 模拟 cli_writer 已达终态/收尾而 lib.rs 外层守卫尚未退出临界区的窗口：
+            //    同步条目（is_sync=true）在 lib.rs 仍活跃时，cancel_repo_operation 必须返回 AlreadyFinished 且不触发 token.cancel()
+            let (sync_tok, sync_reg) =
+                register_active_sync_operation_token_for_session(&op_id, &repo_id, Some(1))
+                    .expect("register sync entry");
+            assert!(sync_reg);
+            let racing_status = cancel_repo_operation(&op_id, Some(&repo_id))
+                .expect("cancel during finalizing/post-terminal window must succeed");
+            assert_eq!(racing_status, OperationCancelStatus::AlreadyFinished);
+            assert!(
+                !sync_tok.is_cancelled(),
+                "cancel_repo_operation must not cancel sync token once cli_writer entered finalizing/terminal"
+            );
+            finish_active_operation(&op_id);
+
+            // 3. 普通本地写操作（is_sync=false）不被 cli_writer 历史终态记录误伤
+            let (local_tok, local_reg) =
+                register_active_operation_token_for_session(&op_id, &repo_id, Some(1))
+                    .expect("register local write entry");
+            assert!(local_reg);
+            let local_status = cancel_repo_operation(&op_id, Some(&repo_id))
+                .expect("cancel active local write must succeed");
+            assert_eq!(local_status, OperationCancelStatus::CancelledActive);
+            assert!(local_tok.is_cancelled());
+            finish_active_operation(&op_id);
+
+            assert!(state.close_repo(&repo_id).await.expect("close repo"));
         });
     }
 }
