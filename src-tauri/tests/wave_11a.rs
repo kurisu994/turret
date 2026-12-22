@@ -2,7 +2,7 @@
 //! 覆盖 11A.1（多仓注册、别名与 linked worktree `.git` 指针去重、两阶段开窗保留位与回滚、窗口聚焦/切仓/关闭释放、异步书签/分组/最近记录持久化）、
 //! 11A.2（引用树与 ahead/behind、历史游标分页、独立 `git diff-tree` 真值比对双 Parent 合并与重命名提交详情 + Commit Diff、Amend 基线）、
 //! 11A.3（`repo_init`、`repo_clone` 流式进度与目录保护、传输期与 `Delivering` 期双确定性取消测试、Amend 仅改说明提交）
-//! 及 `lib.rs` 接线收敛（P0-06 宿主 `bookmarks.json` 零污染哨兵、P1-01/P1-03/P1-04/P1-05/P1-06/P1-24/P2-01/P2-02/P2-03/P2-07/P2-09）。
+//! 及 `lib.rs` 接线收敛（R1-P0-02 / 11A-P0-06 全隔离应用数据与诱饵 `bookmarks.json` 守卫、P1-01/P1-03/P1-04/P1-05/P1-06/P1-24/P2-01/P2-02/P2-03/P2-07/P2-09）。
 
 mod support;
 
@@ -67,79 +67,275 @@ impl Drop for ActionListenerGuard {
     }
 }
 
-/// 解析宿主真实应用数据目录的 `bookmarks.json` 路径（纯运行时 `current_platform()` 判断，零平台 `#[cfg]`）
-fn resolve_host_real_bookmarks_path() -> PathBuf {
-    const APP_ID: &str = "dev.turret.app";
-    let opt = match current_platform() {
-        PlatformTarget::MacOs => std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join(APP_ID)
-                .join("bookmarks.json")
-        }),
-        PlatformTarget::Windows => std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-            })
-            .map(|base| base.join(APP_ID).join("bookmarks.json")),
-        PlatformTarget::Linux => std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".local").join("share"))
-            })
-            .map(|base| base.join(APP_ID).join("bookmarks.json")),
-    };
-    opt.expect("must resolve host application data directory path for bookmarks.json sentinel")
+/// 纯标准库 SHA-256 十六进制摘要（用于隔离诱饵 `bookmarks.json` 零变动校验，绝不存储或打印完整书签原文）
+fn compute_sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
-fn read_bookmarks_sentinel_state(path: &Path) -> (bool, Option<Vec<u8>>) {
+/// 隔离诱饵书签文件只读摘要（仅保留存在性、字节长度与 SHA-256 哈希，断言失败时严禁输出原始书签字节）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecoyBookmarksDigest {
+    exists: bool,
+    byte_len: usize,
+    sha256_hex: Option<String>,
+}
+
+fn digest_bookmarks_file(path: &Path) -> DecoyBookmarksDigest {
     match fs::read(path) {
-        Ok(bytes) => (true, Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Ok(bytes) => {
+            let byte_len = bytes.len();
+            let sha256_hex = Some(compute_sha256_hex(&bytes));
+            drop(bytes);
+            DecoyBookmarksDigest {
+                exists: true,
+                byte_len,
+                sha256_hex,
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DecoyBookmarksDigest {
+            exists: false,
+            byte_len: 0,
+            sha256_hex: None,
+        },
         Err(err) => panic!(
-            "failed reading host real bookmarks.json sentinel at '{}': {err}",
+            "failed reading isolated decoy bookmarks digest at '{}': {err}",
             path.display()
         ),
     }
 }
 
-/// P0-06 宿主真实 `bookmarks.json` 存在性与字节内容哨兵（每个测试前后精确比对，杜绝污染宿主真实目录）
-struct HostBookmarksSentinel {
-    path: PathBuf,
-    existed_before: bool,
-    bytes_before: Option<Vec<u8>>,
+/// 将任意绝对路径规范化以供夹具边界归属校验（允许末端尚未创建）
+fn canonicalize_path_within_fixture(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
-impl HostBookmarksSentinel {
-    fn capture() -> Self {
-        let path = resolve_host_real_bookmarks_path();
-        let (existed_before, bytes_before) = read_bookmarks_sentinel_state(&path);
+/// R1-P0-02 / 11A-P0-06 全隔离应用数据与诱饵书签夹具（零真实宿主目录访问、零平台 `#[cfg]`）：
+/// 在独立临时夹具根内设置互不相交的 `active-app-data` 与 `decoy-app-data/bookmarks.json`，
+/// 仅按长度与 SHA-256 哈希校验诱饵文件未被改动，并断言测试 `AppState` 实际数据路径始终严格落在夹具根内。
+struct IsolatedAppDataFixture {
+    _root_guard: ExclusiveTempDir,
+    fixture_root: PathBuf,
+    active_data_dir: PathBuf,
+    decoy_data_dir: PathBuf,
+    decoy_bookmarks_path: PathBuf,
+    decoy_digest_before: DecoyBookmarksDigest,
+}
+
+impl IsolatedAppDataFixture {
+    fn new(label: &str) -> Self {
+        let root_guard = ExclusiveTempDir::new_or_panic(&format!("turret-11a-iso-{label}"));
+        let fixture_root =
+            fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
+        let active_data_dir = fixture_root.join("active-app-data");
+        let decoy_data_dir = fixture_root.join("decoy-app-data");
+        fs::create_dir_all(&active_data_dir).expect("create isolated active app-data dir");
+        fs::create_dir_all(&decoy_data_dir).expect("create isolated decoy app-data dir");
+
+        let decoy_bookmarks_path = decoy_data_dir.join("bookmarks.json");
+        let decoy_payload = json!({
+            "schemaVersion": 1,
+            "folders": [{
+                "id": "decoy-folder-1",
+                "name": format!("Decoy Folder ({label})"),
+                "parentId": null,
+                "sortOrder": 0
+            }],
+            "bookmarks": [{
+                "id": "decoy-bookmark-1",
+                "name": "Decoy Protected Repo",
+                "worktreePath": "/decoy/nonexistent/repo",
+                "canonicalGitDirPath": "/decoy/nonexistent/repo/.git",
+                "folderId": "decoy-folder-1",
+                "sortOrder": 0,
+                "addedAtMs": 1_700_000_000_000_u64,
+                "summary": null
+            }],
+            "recents": []
+        });
+        let decoy_bytes =
+            serde_json::to_vec_pretty(&decoy_payload).expect("serialize decoy bookmarks.json");
+        fs::write(&decoy_bookmarks_path, &decoy_bytes)
+            .expect("write isolated decoy bookmarks.json");
+        let decoy_digest_before = digest_bookmarks_file(&decoy_bookmarks_path);
+        assert!(decoy_digest_before.exists && decoy_digest_before.byte_len > 0);
+        assert_ne!(
+            canonicalize_path_within_fixture(&active_data_dir),
+            canonicalize_path_within_fixture(&decoy_data_dir),
+            "active and decoy app-data directories must remain strictly disjoint"
+        );
+
         Self {
-            path,
-            existed_before,
-            bytes_before,
+            _root_guard: root_guard,
+            fixture_root,
+            active_data_dir,
+            decoy_data_dir,
+            decoy_bookmarks_path,
+            decoy_digest_before,
         }
     }
 
-    fn assert_unchanged(&self) {
-        let (existed_after, bytes_after) = read_bookmarks_sentinel_state(&self.path);
+    fn active_data_dir(&self) -> &Path {
+        &self.active_data_dir
+    }
+
+    fn assert_state_confined(&self, state: &AppState) {
+        let configured = state
+            .repo_manager
+            .configured_data_dir()
+            .expect("test AppState must explicitly configure an isolated data_dir");
+        let effective = state.repo_manager.data_dir();
+        let configured_canon = canonicalize_path_within_fixture(&configured);
+        let effective_canon = canonicalize_path_within_fixture(&effective);
+        assert!(
+            configured_canon.starts_with(&self.fixture_root)
+                && effective_canon.starts_with(&self.fixture_root),
+            "AppState data_dir escaped isolated fixture root '{}'",
+            self.fixture_root.display()
+        );
+        assert!(
+            configured_canon.starts_with(&self.active_data_dir)
+                && effective_canon.starts_with(&self.active_data_dir),
+            "AppState data_dir must remain inside active_data_dir '{}'",
+            self.active_data_dir.display()
+        );
+        assert!(
+            !effective_canon.starts_with(&self.decoy_data_dir),
+            "AppState data_dir must never touch decoy_data_dir '{}'",
+            self.decoy_data_dir.display()
+        );
+    }
+
+    fn assert_isolated_unchanged(&self) {
+        let digest_after = digest_bookmarks_file(&self.decoy_bookmarks_path);
         assert_eq!(
-            existed_after,
-            self.existed_before,
-            "P0-06 violation: host real bookmarks.json existence changed at '{}'",
-            self.path.display()
+            digest_after.exists, self.decoy_digest_before.exists,
+            "isolated decoy bookmarks.json existence changed (before_len={}, after_len={})",
+            self.decoy_digest_before.byte_len, digest_after.byte_len
         );
         assert_eq!(
-            bytes_after,
-            self.bytes_before,
-            "P0-06 violation: host real bookmarks.json byte contents changed at '{}'",
-            self.path.display()
+            digest_after.byte_len, self.decoy_digest_before.byte_len,
+            "isolated decoy bookmarks.json byte length changed (before={}, after={})",
+            self.decoy_digest_before.byte_len, digest_after.byte_len
         );
+        assert_eq!(
+            digest_after.sha256_hex, self.decoy_digest_before.sha256_hex,
+            "isolated decoy bookmarks.json SHA-256 digest changed (before={:?}, after={:?})",
+            self.decoy_digest_before.sha256_hex, digest_after.sha256_hex
+        );
+
+        let active_bookmarks = self.active_data_dir.join("bookmarks.json");
+        if let Ok(meta) = fs::symlink_metadata(&active_bookmarks) {
+            assert!(
+                !meta.file_type().is_symlink(),
+                "active bookmarks.json must not be a symlink"
+            );
+            let canon = canonicalize_path_within_fixture(&active_bookmarks);
+            assert!(
+                canon.starts_with(&self.active_data_dir) && canon.starts_with(&self.fixture_root),
+                "active bookmarks.json '{}' escaped isolated fixture root '{}'",
+                canon.display(),
+                self.fixture_root.display()
+            );
+        }
     }
 }
 
@@ -480,10 +676,9 @@ sys.exit(exit_code)
 /// - 非法路径打开失败不产生残留绑定或假书签。
 #[test]
 fn wave_11a_b01_bookmarks_persistence_and_multi_repo_window_focus_lifecycle() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("b01");
     let dual = DualCloneFixture::new("11a-b01");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-b01-appdata");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     // 构造隶属于 clone_a 的真实 linked worktree，验证与主仓按各自 canonical_git_dir 独立管理
     let linked_wt_dir = dual.work_root().join("clone-a-linked-wt");
@@ -514,6 +709,7 @@ fn wave_11a_b01_bookmarks_persistence_and_multi_repo_window_focus_lifecycle() {
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         // 1. 书签与文件夹异步非阻塞变更（P2-07）+ 模拟进程重启后使用新 AppState::with_data_dir 验证持久化恢复
         let initial_store = commands::bookmarks_list_in_state(&state)
@@ -602,6 +798,7 @@ fn wave_11a_b01_bookmarks_persistence_and_multi_repo_window_focus_lifecycle() {
 
         // 使用独立新建的 AppState::with_data_dir 模拟重启恢复，校验磁盘持久化一致
         let restarted_state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&restarted_state);
         let reloaded = commands::bookmarks_list_in_state(&restarted_state)
             .await
             .expect("reload bookmarks after restart");
@@ -818,26 +1015,26 @@ fn wave_11a_b01_bookmarks_persistence_and_multi_repo_window_focus_lifecycle() {
         )
         .await
         .expect("remove folder");
-        let reloaded_final =
-            commands::bookmarks_list_in_state(&AppState::with_data_dir(&app_data_dir))
-                .await
-                .expect("reload after deletions");
+        let reloaded_final_state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&reloaded_final_state);
+        let reloaded_final = commands::bookmarks_list_in_state(&reloaded_final_state)
+            .await
+            .expect("reload after deletions");
         assert!(reloaded_final.folders.is_empty());
         assert_eq!(reloaded_final.bookmarks.len(), 1);
         assert_eq!(reloaded_final.bookmarks[0].id, bm_b_id);
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
-/// 测试 b02（11A.2 `repo_list_refs` + P0-06）：
+/// 测试 b02（11A.2 `repo_list_refs` + R1-P0-02）：
 /// 校验多层分支名、远端分支、轻量/附注标签、ahead/behind 分叉计数、工作区脏状态与纯只读零 HEAD 变更。
 #[test]
 fn wave_11a_b02_refs_tree_ahead_behind_tags_and_dirty_state() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("b02");
     let dual = DualCloneFixture::new("11a-b02");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-b02-appdata");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     // 构造多层本地分支名与轻量/附注标签
     for args in [
@@ -869,6 +1066,7 @@ fn wave_11a_b02_refs_tree_ahead_behind_tags_and_dirty_state() {
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
         let snap = commands::repo_open_in_state(
             &state,
             dual.clone_a_path().to_string_lossy().into_owned(),
@@ -956,7 +1154,7 @@ fn wave_11a_b02_refs_tree_ahead_behind_tags_and_dirty_state() {
             .expect("close clone_a"));
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 /// 测试 b03（11A.2 `repo_list_history` + `repo_get_commit_detail` + P2-02 + P2-03）：
@@ -965,10 +1163,9 @@ fn wave_11a_b02_refs_tree_ahead_behind_tags_and_dirty_state() {
 /// 并逐项调用 `DiffBasis::Commit` Diff 验证与 smoke 往返。
 #[test]
 fn wave_11a_b03_history_pagination_same_timestamp_merge_parents_and_commit_detail() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("b03");
     let dual = DualCloneFixture::new("11a-b03");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-b03-appdata");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
     let root_oid = dual.head_oid(CloneSide::CloneA);
 
     // 连续创建 3 个完全相同时间戳的提交，验证游标翻页不丢不重
@@ -1064,6 +1261,7 @@ fn wave_11a_b03_history_pagination_same_timestamp_merge_parents_and_commit_detai
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
         let snap = commands::repo_open_in_state(
             &state,
             dual.clone_a_path().to_string_lossy().into_owned(),
@@ -1314,22 +1512,23 @@ fn wave_11a_b03_history_pagination_same_timestamp_merge_parents_and_commit_detai
             .expect("close clone_a"));
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
-/// 测试 b04（11A.2 `repo_get_amend_baseline` + 11A.3 `repo_commit(amend: true)` + P0-06）：
+/// 测试 b04（11A.2 `repo_get_amend_baseline` + 11A.3 `repo_commit(amend: true)` + R1-P0-02）：
 /// 校验根提交、已推送上游提交、未推送本地提交与合并提交的 Amend 基线标记与仅改说明 Amend 闭环。
 #[test]
 fn wave_11a_b04_amend_baseline_root_pushed_merge_and_message_only_amend() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("b04");
     let tmp = ExclusiveTempDir::new_or_panic("turret-11a-b04-root");
-    let app_data_dir = tmp.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
     let root_repo_dir = tmp.path().join("root-amend-repo");
     let dual = DualCloneFixture::new("11a-b04-dual");
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         // 1. 根提交仓：通过 repo_init_in_state -> 首提 -> repo_get_amend_baseline_in_state -> 仅改说明 Amend
         let init_resp = commands::repo_init_in_state(
@@ -1537,21 +1736,22 @@ fn wave_11a_b04_amend_baseline_root_pushed_merge_and_message_only_amend() {
             .expect("close dual clone_a"));
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 /// 测试 11A.3 `repo_init` 端到端接线（含默认分支、自定义分支、watcher 挂载、隔离 smoke 调度与非法参数拒收）
 #[test]
 fn wave_11a_repo_init_command_watcher_and_smoke_wiring() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("init");
     let tmp = ExclusiveTempDir::new_or_panic("turret-11a-init");
-    let app_data_dir = tmp.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
     let main_target = tmp.path().join("init-main");
     let trunk_target = tmp.path().join("init-trunk");
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
         let resp = commands::repo_init_in_state(
             &state,
             InitRepoRequest {
@@ -1621,10 +1821,10 @@ fn wave_11a_repo_init_command_watcher_and_smoke_wiring() {
         assert_eq!(bad_branch_err.code, AppErrorCode::InvalidInput);
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
-/// 测试 b08（11A.3 `repo_clone` + `repo_clone_cancel` + P0-06 + P2-01 + P2-03）：
+/// 测试 b08（11A.3 `repo_clone` + `repo_clone_cancel` + R1-P0-02 + P2-01 + P2-03）：
 /// - 本地真实多提交裸远端克隆通过 `repo_clone_with_sink_in_state` 收集并校验有序 `CloneStreamFrame` 与唯一终态帧；
 /// - 已有非空目标目录哨兵文件绝不被删除或覆盖，且严格返回 `InvalidInput`；
 /// - P2-01 拆分为两个严格确定性取消场景：
@@ -1632,14 +1832,15 @@ fn wave_11a_repo_init_command_watcher_and_smoke_wiring() {
 ///   2. 确认进入 `Delivering` 后取消：必须 `accepted == false`、`already_terminal == true`，并最终完成交付（恰好 1 个 `Completed` 终态）。
 #[test]
 fn wave_11a_b08_repo_clone_streaming_frames_existing_dir_guard_and_cancel() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("b08");
     let slow = SlowTransportFixture::new("11a-b08");
     let work_tmp = ExclusiveTempDir::new_or_panic("turret-11a-b08-targets");
-    let app_data_dir = work_tmp.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         // 1. 正常克隆并采集全部流式帧：严格校验帧合法性、seq 递增与唯一 Completed 终态帧
         let ok_target = work_tmp.path().join("cloned-ok");
@@ -2079,14 +2280,14 @@ fn wave_11a_b08_repo_clone_streaming_frames_existing_dir_guard_and_cancel() {
             .expect("close delivered repo"));
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
-/// 测试 11A 中间收口（P1-24 + P0-06 + P2-07）：`repo.open_quickly` 双端原生菜单启用态、快捷键（macOS Cmd+Shift+O / Windows Ctrl+O）、
+/// 测试 11A 中间收口（P1-24 + R1-P0-02 + P2-07）：`repo.open_quickly` 双端原生菜单启用态、快捷键（macOS Cmd+Shift+O / Windows Ctrl+O）、
 /// 动作事件定向分发以及 `AppState::open_repo` 异步记录最近仓库与窗口绑定。
 #[test]
 fn wave_11a_open_quickly_dual_platform_shortcuts_action_dispatch_and_repo_open_wiring() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("open-quickly");
 
     // 1. 双端原生菜单规范校验（纯运行时 PlatformTarget，零 #[cfg(target_os)]）
     for (target, expected_shortcut) in [
@@ -2165,12 +2366,12 @@ fn wave_11a_open_quickly_dual_platform_shortcuts_action_dispatch_and_repo_open_w
     }));
 
     let dual = DualCloneFixture::new("11a-open-quickly");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-repo-open-wiring");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     let rt = build_current_thread_rt();
     rt.block_on(async {
         let isolated_state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&isolated_state);
 
         let direct_res = commands::action_dispatch_in_state(
             &isolated_state,
@@ -2233,7 +2434,7 @@ fn wave_11a_open_quickly_dual_platform_shortcuts_action_dispatch_and_repo_open_w
             .is_none());
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 /// R2 回归测试（P1-01）：两阶段开窗保留位全程覆盖 watcher 启动与窗口创建；
@@ -2241,14 +2442,14 @@ fn wave_11a_open_quickly_dual_platform_shortcuts_action_dispatch_and_repo_open_w
 /// 窗口创建失败必须完整回滚保留位、句柄与 watcher 且零脏最近记录，重试可正常成功。
 #[test]
 fn wave_11a_r2_p1_01_two_phase_open_reservation_concurrent_and_rollback() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("r2-p1-01");
     let dual = DualCloneFixture::new("11a-r2-p1-01");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-r2-p1-01");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
         let entered_notify = Arc::new(tokio::sync::Notify::new());
         let entered_flag = Arc::new(AtomicBool::new(false));
         let release_notify = Arc::new(tokio::sync::Notify::new());
@@ -2386,7 +2587,7 @@ fn wave_11a_r2_p1_01_two_phase_open_reservation_concurrent_and_rollback() {
         );
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 /// R2 回归测试（P1-03 + P1-04）：
@@ -2394,15 +2595,16 @@ fn wave_11a_r2_p1_01_two_phase_open_reservation_concurrent_and_rollback() {
 /// - `action_dispatch_in_state("window.bound_repo_snapshot[:<label>]")` 按调用方窗口标签返回绑定仓库初始快照，未绑定返回 `None`，跨窗口越权查询返回 `InvalidInput`。
 #[test]
 fn wave_11a_r2_p1_03_p1_04_window_switch_focus_existing_and_bound_repo_snapshot() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("r2-p1-03-04");
     let dual = DualCloneFixture::new("11a-r2-p1-03-04");
     let third_tmp = ExclusiveTempDir::new_or_panic("turret-11a-r2-p1-03-third");
-    let app_data_dir = third_tmp.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
     let repo_c_dir = third_tmp.path().join("repo-c");
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         // 先初始化独立第三仓 repo-c 并立即关闭，用于后续 win-1 切仓验证
         let init_c = commands::repo_init_in_state(
@@ -2580,7 +2782,7 @@ fn wave_11a_r2_p1_03_p1_04_window_switch_focus_existing_and_bound_repo_snapshot(
         assert!(state.repo_manager.list_open_repo_ids().is_empty());
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 /// R2 回归测试（P1-05 + P1-06）：
@@ -2589,14 +2791,14 @@ fn wave_11a_r2_p1_03_p1_04_window_switch_focus_existing_and_bound_repo_snapshot(
 /// - 立即同路径重开获得新代次 watcher，旧窗口二次清理绝不误停新代次 watcher。
 #[test]
 fn wave_11a_r2_p1_05_p1_06_close_requested_preserves_resources_and_destroyed_atomic_detach() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("r2-p1-05-06");
     let dual = DualCloneFixture::new("11a-r2-p1-05-06");
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11a-r2-p1-05-06");
-    let app_data_dir = app_data_guard.path().join("app-data");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     let rt = build_multi_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         let open_gen1 = focus_or_open_repo_in_state(
             &state,
@@ -2711,5 +2913,5 @@ fn wave_11a_r2_p1_05_p1_06_close_requested_preserves_resources_and_destroyed_ato
         assert!(!watcher_gen2.is_running());
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }

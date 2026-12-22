@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -41,82 +42,368 @@ use turret_lib::ipc::{
     ALLOWED_REPO_IDENTITY_GIT_KEYS, MAX_COMMIT_HISTORY_LIMIT, MAX_HISTORY_PAGE_LIMIT,
     MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION,
 };
-use turret_lib::platform::{current_platform, ExclusiveTempDir, PlatformTarget};
+use turret_lib::platform::ExclusiveTempDir;
 use turret_lib::{commands, dispatch_ipc_smoke, AppState, REGISTERED_IPC_COMMANDS};
 
-/// 解析宿主真实应用数据目录中的 `bookmarks.json` 路径（纯运行时 `current_platform()` 解析，零平台 `#[cfg]`）
-fn resolve_host_real_bookmarks_path() -> PathBuf {
-    const APP_ID: &str = "dev.turret.app";
-    let opt = match current_platform() {
-        PlatformTarget::MacOs => std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join(APP_ID)
-                .join("bookmarks.json")
-        }),
-        PlatformTarget::Windows => std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-            })
-            .map(|base| base.join(APP_ID).join("bookmarks.json")),
-        PlatformTarget::Linux => std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".local").join("share"))
-            })
-            .map(|base| base.join(APP_ID).join("bookmarks.json")),
-    };
-    opt.expect("must resolve host application data directory path for bookmarks.json sentinel")
+/// 纯标准库 SHA-256 十六进制摘要（用于隔离诱饵 `bookmarks.json` 零变动校验，绝不存储或打印完整书签原文）
+fn compute_sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for byte in word.to_be_bytes() {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
-fn read_bookmarks_sentinel_state(path: &Path) -> (bool, Option<Vec<u8>>) {
+/// 隔离诱饵书签文件只读摘要（仅记录存在性、字节长度与 SHA-256 哈希，断言失败时绝不输出原始书签字节）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecoyBookmarksDigest {
+    exists: bool,
+    byte_len: usize,
+    sha256_hex: Option<String>,
+}
+
+fn digest_bookmarks_file(path: &Path) -> DecoyBookmarksDigest {
     match fs::read(path) {
-        Ok(bytes) => (true, Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Ok(bytes) => {
+            let byte_len = bytes.len();
+            let sha256_hex = Some(compute_sha256_hex(&bytes));
+            drop(bytes);
+            DecoyBookmarksDigest {
+                exists: true,
+                byte_len,
+                sha256_hex,
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DecoyBookmarksDigest {
+            exists: false,
+            byte_len: 0,
+            sha256_hex: None,
+        },
         Err(err) => panic!(
-            "failed reading host real bookmarks.json sentinel at '{}': {err}",
+            "failed reading isolated decoy bookmarks digest at '{}': {err}",
             path.display()
         ),
     }
 }
 
-/// P0-06 宿主真实 `bookmarks.json` 存在性与字节内容哨兵（测试前后精确比对，杜绝污染用户目录）
-struct HostBookmarksSentinel {
-    path: PathBuf,
-    existed_before: bool,
-    bytes_before: Option<Vec<u8>>,
+/// 将路径规范化以校验其是否严格落在测试夹具根目录内（允许末端目录尚未创建）
+fn canonicalize_path_within_fixture(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
-impl HostBookmarksSentinel {
-    fn capture() -> Self {
-        let path = resolve_host_real_bookmarks_path();
-        let (existed_before, bytes_before) = read_bookmarks_sentinel_state(&path);
+/// R1-P0-02 / 11A-P0-06 全隔离应用数据与诱饵书签夹具（零真实宿主目录访问、零平台 `#[cfg]`）：
+/// 在独立临时夹具根下创建互不相交的 `active-app-data` 与 `decoy-app-data/bookmarks.json`，
+/// 仅以长度和 SHA-256 摘要验证诱饵书签未受影响，并断言实际数据目录始终落在夹具根内。
+struct IsolatedAppDataFixture {
+    _root_guard: ExclusiveTempDir,
+    fixture_root: PathBuf,
+    active_data_dir: PathBuf,
+    decoy_data_dir: PathBuf,
+    decoy_bookmarks_path: PathBuf,
+    decoy_digest_before: DecoyBookmarksDigest,
+}
+
+impl IsolatedAppDataFixture {
+    fn new(label: &str) -> Self {
+        let root_guard = ExclusiveTempDir::new_or_panic(&format!("turret-11p-iso-{label}"));
+        let fixture_root =
+            fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
+        let active_data_dir = fixture_root.join("active-app-data");
+        let decoy_data_dir = fixture_root.join("decoy-app-data");
+        fs::create_dir_all(&active_data_dir).expect("create isolated active app-data dir");
+        fs::create_dir_all(&decoy_data_dir).expect("create isolated decoy app-data dir");
+
+        let decoy_bookmarks_path = decoy_data_dir.join("bookmarks.json");
+        let decoy_payload = json!({
+            "schemaVersion": 1,
+            "folders": [{
+                "id": "decoy-folder-11p",
+                "name": format!("Decoy Folder ({label})"),
+                "parentId": null,
+                "sortOrder": 0
+            }],
+            "bookmarks": [{
+                "id": "decoy-bookmark-11p",
+                "name": "Decoy Protected Repo",
+                "worktreePath": "/decoy/nonexistent/repo",
+                "canonicalGitDirPath": "/decoy/nonexistent/repo/.git",
+                "folderId": "decoy-folder-11p",
+                "sortOrder": 0,
+                "addedAtMs": 1_700_000_000_000_u64,
+                "summary": null
+            }],
+            "recents": []
+        });
+        let decoy_bytes =
+            serde_json::to_vec_pretty(&decoy_payload).expect("serialize decoy bookmarks.json");
+        fs::write(&decoy_bookmarks_path, &decoy_bytes)
+            .expect("write isolated decoy bookmarks.json");
+        let decoy_digest_before = digest_bookmarks_file(&decoy_bookmarks_path);
+        assert!(decoy_digest_before.exists && decoy_digest_before.byte_len > 0);
+        assert_ne!(
+            canonicalize_path_within_fixture(&active_data_dir),
+            canonicalize_path_within_fixture(&decoy_data_dir),
+            "active and decoy app-data directories must remain strictly disjoint"
+        );
+
         Self {
-            path,
-            existed_before,
-            bytes_before,
+            _root_guard: root_guard,
+            fixture_root,
+            active_data_dir,
+            decoy_data_dir,
+            decoy_bookmarks_path,
+            decoy_digest_before,
         }
     }
 
-    fn assert_unchanged(&self) {
-        let (existed_after, bytes_after) = read_bookmarks_sentinel_state(&self.path);
+    fn active_data_dir(&self) -> &Path {
+        &self.active_data_dir
+    }
+
+    fn active_subdir(&self, name: &str) -> PathBuf {
+        let dir = self.active_data_dir.join(name);
+        fs::create_dir_all(&dir).expect("create isolated active app-data subdir");
+        let canon = canonicalize_path_within_fixture(&dir);
+        assert!(
+            canon.starts_with(&self.active_data_dir)
+                && canon.starts_with(&self.fixture_root)
+                && !canon.starts_with(&self.decoy_data_dir),
+            "isolated active subdir '{}' must stay within active_data_dir",
+            canon.display()
+        );
+        dir
+    }
+
+    fn assert_state_confined(&self, state: &AppState) {
+        let configured = state
+            .repo_manager
+            .configured_data_dir()
+            .expect("test AppState must explicitly configure an isolated data_dir");
+        let effective = state.repo_manager.data_dir();
+        let configured_canon = canonicalize_path_within_fixture(&configured);
+        let effective_canon = canonicalize_path_within_fixture(&effective);
+        assert!(
+            configured_canon.starts_with(&self.fixture_root)
+                && effective_canon.starts_with(&self.fixture_root),
+            "AppState data_dir escaped isolated fixture root '{}'",
+            self.fixture_root.display()
+        );
+        assert!(
+            configured_canon.starts_with(&self.active_data_dir)
+                && effective_canon.starts_with(&self.active_data_dir),
+            "AppState data_dir must remain under active_data_dir '{}'",
+            self.active_data_dir.display()
+        );
+        assert!(
+            !effective_canon.starts_with(&self.decoy_data_dir),
+            "AppState data_dir must never touch decoy_data_dir '{}'",
+            self.decoy_data_dir.display()
+        );
+    }
+
+    fn assert_isolated_unchanged(&self) {
+        let digest_after = digest_bookmarks_file(&self.decoy_bookmarks_path);
         assert_eq!(
-            existed_after,
-            self.existed_before,
-            "P0-06 violation: host real bookmarks.json existence changed at '{}'",
-            self.path.display()
+            digest_after.exists, self.decoy_digest_before.exists,
+            "isolated decoy bookmarks.json existence changed (before_len={}, after_len={})",
+            self.decoy_digest_before.byte_len, digest_after.byte_len
         );
         assert_eq!(
-            bytes_after,
-            self.bytes_before,
-            "P0-06 violation: host real bookmarks.json byte contents changed at '{}'",
-            self.path.display()
+            digest_after.byte_len, self.decoy_digest_before.byte_len,
+            "isolated decoy bookmarks.json byte length changed (before={}, after={})",
+            self.decoy_digest_before.byte_len, digest_after.byte_len
         );
+        assert_eq!(
+            digest_after.sha256_hex, self.decoy_digest_before.sha256_hex,
+            "isolated decoy bookmarks.json SHA-256 digest changed (before={:?}, after={:?})",
+            self.decoy_digest_before.sha256_hex, digest_after.sha256_hex
+        );
+
+        let active_bookmarks = self.active_data_dir.join("bookmarks.json");
+        if let Ok(meta) = fs::symlink_metadata(&active_bookmarks) {
+            assert!(
+                !meta.file_type().is_symlink(),
+                "active bookmarks.json must not be a symlink"
+            );
+            let canon = canonicalize_path_within_fixture(&active_bookmarks);
+            assert!(
+                canon.starts_with(&self.active_data_dir) && canon.starts_with(&self.fixture_root),
+                "active bookmarks.json '{}' escaped isolated fixture root '{}'",
+                canon.display(),
+                self.fixture_root.display()
+            );
+        }
+    }
+}
+
+/// 构造多线程 Tokio 运行时（供需要执行真实同步命令的测试使用，零 `tokio::select!` / `tokio::join!`）
+fn build_multi_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build multi-thread tokio runtime")
+}
+
+/// 校验同步流式帧满足契约、序列号严格递增且末尾恰有唯一 `Completed` 终态帧（匹配响应版本）
+fn assert_completed_sync_frames(
+    frames: &[SyncStreamFrame],
+    expected_op_id: &str,
+    expected_state_version: u64,
+) {
+    assert!(
+        !frames.is_empty(),
+        "sync stream for '{expected_op_id}' must emit at least one frame"
+    );
+    let mut prev_seq = 0u64;
+    let mut terminal_count = 0usize;
+    for (idx, frame) in frames.iter().enumerate() {
+        validate_sync_stream_frame(frame)
+            .unwrap_or_else(|err| panic!("invalid SyncStreamFrame at index {idx}: {err:?}"));
+        let (op_id, seq, is_terminal) = match frame {
+            SyncStreamFrame::Progress {
+                operation_id, seq, ..
+            }
+            | SyncStreamFrame::AuthWaiting {
+                operation_id, seq, ..
+            } => (operation_id.as_str(), *seq, false),
+            SyncStreamFrame::Completed {
+                operation_id, seq, ..
+            }
+            | SyncStreamFrame::Failed {
+                operation_id, seq, ..
+            }
+            | SyncStreamFrame::Cancelled { operation_id, seq } => {
+                (operation_id.as_str(), *seq, true)
+            }
+        };
+        assert_eq!(op_id, expected_op_id, "sync frame operationId mismatch");
+        assert!(
+            seq > prev_seq,
+            "SyncStreamFrame seq must strictly increase: prev={prev_seq}, cur={seq}"
+        );
+        prev_seq = seq;
+        if is_terminal {
+            terminal_count += 1;
+            assert_eq!(
+                idx,
+                frames.len() - 1,
+                "terminal frame must be the final frame in stream"
+            );
+        }
+    }
+    assert_eq!(
+        terminal_count, 1,
+        "sync stream must emit strictly one terminal frame"
+    );
+    match frames.last().expect("final frame") {
+        SyncStreamFrame::Completed {
+            operation_id,
+            state_version,
+            ..
+        } => {
+            assert_eq!(operation_id, expected_op_id);
+            assert_eq!(
+                *state_version, expected_state_version,
+                "Completed terminal frame stateVersion must match SyncOperationResponse snapshot.stateVersion"
+            );
+        }
+        other => panic!("expected Completed terminal frame for '{expected_op_id}', got {other:?}"),
     }
 }
 
@@ -661,13 +948,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
 
 #[test]
 fn wave_11p_stub_commands_and_repo_close_contract() {
-    let host_sentinel = HostBookmarksSentinel::capture();
-    let app_data_guard = ExclusiveTempDir::new_or_panic("turret-11p-stub-appdata");
-    let isolated_data_dir = app_data_guard.path().join("app-data");
+    let app_data_fixture = IsolatedAppDataFixture::new("stub-cmds");
+    let isolated_data_dir = app_data_fixture.active_data_dir().to_path_buf();
 
     let rt = build_current_thread_rt();
     rt.block_on(async {
         let state = AppState::with_data_dir(&isolated_data_dir);
+        app_data_fixture.assert_state_confined(&state);
 
         // 1. `repo_close`：空 ID 返回 InvalidInput，未打开仓库 ID 幂等返回 Ok(false)
         let empty_err = commands::repo_close_in_state(&state, String::new())
@@ -984,7 +1271,7 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
         assert_eq!(unknown_cancel.cleanup_status, CloneCleanupStatus::NotNeeded);
         assert!(unknown_cancel.retained_temp_path.is_none());
 
-        // 3. 其余 11 个 11B.4 / 11C.1 / 11D.3 桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
+        // 3a. 已在 11B.4 实现的 repo_fetch / repo_pull / repo_push 对未注册 repo_id 返回 InvalidInput（不再是 NotImplemented 桩）
 
         let err_repo_fetch = commands::repo_fetch(
             FetchRequest {
@@ -998,8 +1285,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             tauri::ipc::Channel::new(|_| Ok(())),
         )
         .await
-        .expect_err("repo_fetch stub must return NotImplemented");
-        assert_eq!(err_repo_fetch.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_fetch with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_repo_fetch.code, AppErrorCode::InvalidInput);
 
         let err_repo_pull = commands::repo_pull(
             PullRequest {
@@ -1014,8 +1301,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             tauri::ipc::Channel::new(|_| Ok(())),
         )
         .await
-        .expect_err("repo_pull stub must return NotImplemented");
-        assert_eq!(err_repo_pull.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_pull with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_repo_pull.code, AppErrorCode::InvalidInput);
 
         let err_repo_push = commands::repo_push(
             PushRequest {
@@ -1031,8 +1318,10 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             tauri::ipc::Channel::new(|_| Ok(())),
         )
         .await
-        .expect_err("repo_push stub must return NotImplemented");
-        assert_eq!(err_repo_push.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_push with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_repo_push.code, AppErrorCode::InvalidInput);
+
+        // 3b. 其余 8 个 11C.1 / 11D.3 桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
 
         let err_branch_create = commands::repo_branch_create(BranchCreateRequest {
             repo_id: "repo-11p".to_string(),
@@ -1121,12 +1410,12 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
         assert_eq!(err_set_identity.code, AppErrorCode::NotImplemented);
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 #[test]
 fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
-    let host_sentinel = HostBookmarksSentinel::capture();
+    let app_data_fixture = IsolatedAppDataFixture::new("r2-hardening");
     let golden_raw = fs::read_to_string(contracts_fixture_path("m11-golden.json"))
         .expect("read m11-golden.json");
     let golden: Value = serde_json::from_str(&golden_raw).expect("parse m11-golden.json");
@@ -1485,8 +1774,10 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
     );
 
     // 5. 异步命令与 `dispatch_ipc_smoke` 端到端校验回归
-    let rt = build_current_thread_rt();
+    let rt = build_multi_thread_rt();
     rt.block_on(async {
+        let smoke_neg_data_dir = app_data_fixture.active_subdir("smoke-neg");
+
         // 5a. `commands::repo_checkout_ref` 与 `dispatch_ipc_smoke("repo_checkout_ref")` 拒收 BrowseHistory
         assert_eq!(
             commands::repo_checkout_ref(bad_browse_checkout.clone())
@@ -1499,7 +1790,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
             dispatch_ipc_smoke(
                 "repo_checkout_ref",
                 json!({ "request": bad_browse_checkout }),
-                None,
+                Some(smoke_neg_data_dir.clone()),
             )
             .await
             .expect_err("dispatch_ipc_smoke repo_checkout_ref must reject BrowseHistory")
@@ -1522,7 +1813,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
             dispatch_ipc_smoke(
                 "repo_push",
                 json!({ "request": bad_publish_push, "onEvent": "ch-valid-1" }),
-                None,
+                Some(smoke_neg_data_dir.clone()),
             )
             .await
             .expect_err("dispatch_ipc_smoke repo_push must reject publish=true + NonInteractive")
@@ -1530,7 +1821,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
             AppErrorCode::InvalidInput
         );
 
-        // 5c. P1-02：`dispatch_ipc_smoke` 对 repo_clone / repo_fetch / repo_pull / repo_push 拒收缺失/null/空/空白/{}/非法 onEvent
+        // 5c. P1-02 & R1-P2-07：`dispatch_ipc_smoke` 对流式命令的 `onEvent` 合法性严格区分正反例
         let stream_cases = [
             ("repo_clone", golden["cloneRequest"].clone()),
             ("repo_fetch", golden["fetchRequest"].clone()),
@@ -1554,7 +1845,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
                     None => json!({ "request": req_val }),
                     Some(val) => json!({ "request": req_val, "onEvent": val }),
                 };
-                let err = dispatch_ipc_smoke(cmd_name, payload, None)
+                let err = dispatch_ipc_smoke(cmd_name, payload, Some(smoke_neg_data_dir.clone()))
                     .await
                     .expect_err("invalid onEvent must fail");
                 assert_eq!(
@@ -1562,34 +1853,498 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
                     AppErrorCode::InvalidInput,
                     "{cmd_name} with invalid onEvent={bad_ev:?} must return InvalidInput"
                 );
+                assert!(
+                    err.message.contains("onEvent"),
+                    "{cmd_name} invalid onEvent={bad_ev:?} must attribute error to onEvent channel validation, got: {}",
+                    err.message
+                );
             }
 
-            // 仍为 11B.4 桩的 sync 命令携带有效字符串或非空对象通道标识时通过 onEvent 校验并落入 NotImplemented 桩
+            // 未注册 repoId + 合法 onEvent 必须穿过通道校验，报错归因不再指向 onEvent
             if *cmd_name != "repo_clone" {
-                let ok_str_err = dispatch_ipc_smoke(
-                    cmd_name,
-                    json!({ "request": req_val, "onEvent": "ch-smoke-valid" }),
-                    None,
-                )
-                .await
-                .expect_err("valid onEvent string should reach stub NotImplemented");
-                assert_eq!(ok_str_err.code, AppErrorCode::NotImplemented);
-
-                let ok_obj_err = dispatch_ipc_smoke(
-                    cmd_name,
-                    json!({ "request": req_val, "onEvent": { "channelId": "ch-smoke-obj" } }),
-                    None,
-                )
-                .await
-                .expect_err("valid onEvent object should reach stub NotImplemented");
-                assert_eq!(ok_obj_err.code, AppErrorCode::NotImplemented);
+                for valid_on_event in [
+                    json!("ch-smoke-valid"),
+                    json!({ "channelId": "ch-smoke-obj" }),
+                ] {
+                    let unregistered_err = dispatch_ipc_smoke(
+                        cmd_name,
+                        json!({ "request": req_val, "onEvent": valid_on_event }),
+                        Some(smoke_neg_data_dir.clone()),
+                    )
+                    .await
+                    .expect_err("valid onEvent with unregistered repoId must fail on repo lookup");
+                    assert_eq!(unregistered_err.code, AppErrorCode::InvalidInput);
+                    assert!(
+                        !unregistered_err.message.contains("onEvent"),
+                        "{cmd_name} with valid onEvent must pass channel check and fail on unregistered repo, got: {}",
+                        unregistered_err.message
+                    );
+                }
             }
         }
+
+        // 5c-1. R1-P2-07 正反例端到端区分：在已注册的隔离临时仓库上验证：
+        // - 缺失/非法 onEvent 返回 InvalidInput 且错误归因明确指向 onEvent 通道校验；
+        // - 合法字符串/对象 onEvent 成功通过通道校验并进入真实 repo_fetch / repo_pull / repo_push 返回有效结果；
+        // - 真实事件接收回调收到有序 SyncStreamFrame 且以唯一 Completed 终态帧结束。
+        let sync_smoke_dual = DualCloneFixture::new("11p-smoke-sync-channel");
+        let smoke_sync_data_dir = app_data_fixture.active_subdir("smoke-sync-channel");
+        let sync_open_val = dispatch_ipc_smoke(
+            "repo_open",
+            json!({ "path": sync_smoke_dual.clone_a_path().to_string_lossy() }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("open isolated repo for R1-P2-07 sync channel test");
+        let sync_repo_id = sync_open_val["repoId"]
+            .as_str()
+            .expect("opened sync smoke repoId")
+            .to_string();
+        let mut sync_state_ver = sync_open_val["stateVersion"]
+            .as_u64()
+            .expect("opened sync smoke stateVersion");
+
+        // 反例：即使目标仓库已合法注册、请求体完全有效，缺失或非法 onEvent 仍必须因 onEvent 通道校验返回 InvalidInput
+        let registered_sync_cases = [
+            (
+                "repo_fetch",
+                json!({
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "prune": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-registered-bad-fetch-ch",
+                    "expectedStateVersion": sync_state_ver
+                }),
+            ),
+            (
+                "repo_pull",
+                json!({
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "strategy": "merge",
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-registered-bad-pull-ch",
+                    "expectedStateVersion": sync_state_ver
+                }),
+            ),
+            (
+                "repo_push",
+                json!({
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "setUpstream": false,
+                    "publish": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-registered-bad-push-ch",
+                    "expectedStateVersion": sync_state_ver
+                }),
+            ),
+        ];
+        for (cmd_name, valid_req) in &registered_sync_cases {
+            for bad_ev in &bad_on_events {
+                let payload = match bad_ev {
+                    None => json!({ "request": valid_req }),
+                    Some(val) => json!({ "request": valid_req, "onEvent": val }),
+                };
+                let err = dispatch_ipc_smoke(cmd_name, payload, Some(smoke_sync_data_dir.clone()))
+                    .await
+                    .expect_err("invalid onEvent on registered repo must fail");
+                assert_eq!(
+                    err.code,
+                    AppErrorCode::InvalidInput,
+                    "{cmd_name} on registered repo with invalid onEvent={bad_ev:?} must return InvalidInput"
+                );
+                assert!(
+                    err.message.contains("onEvent"),
+                    "{cmd_name} on registered repo with invalid onEvent={bad_ev:?} must point to onEvent check, got: {}",
+                    err.message
+                );
+            }
+        }
+
+        // 正例 1：repo_fetch 携带合法字符串与合法对象 onEvent 真实进入同步命令并拉取远端新提交
+        let sync_remote_oid_1 = sync_smoke_dual.commit_in_b(
+            "smoke_sync_fetch_1.txt",
+            b"remote payload 1\n",
+            "feat(b): sync channel smoke commit 1",
+        );
+        sync_smoke_dual
+            .push_b()
+            .expect("push sync_remote_oid_1 to bare remote");
+
+        let fetch_str_val = dispatch_ipc_smoke(
+            "repo_fetch",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "prune": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-fetch-str",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": "ch-smoke-valid"
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_fetch with valid string onEvent on registered repo must succeed");
+        assert_eq!(
+            fetch_str_val["operationId"],
+            json!("op-11p-smoke-fetch-str")
+        );
+        assert_eq!(fetch_str_val["snapshot"]["repoId"], json!(sync_repo_id));
+        assert_eq!(fetch_str_val["refs"]["repoId"], json!(sync_repo_id));
+        assert_eq!(fetch_str_val["hasConflicts"], json!(false));
+        assert_eq!(fetch_str_val["rejectedNonFastForward"], json!(false));
+        assert!(
+            fetch_str_val["refs"]["remoteBranches"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|r| {
+                    r["shortName"] == json!("origin/main")
+                        && r["targetOid"] == json!(sync_remote_oid_1)
+                })),
+            "repo_fetch via dispatch_ipc_smoke must update origin/main to remote commit"
+        );
+        sync_state_ver = fetch_str_val["snapshot"]["stateVersion"]
+            .as_u64()
+            .expect("stateVersion after fetch str");
+
+        let fetch_obj_val = dispatch_ipc_smoke(
+            "repo_fetch",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "prune": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-fetch-obj",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": { "channelId": "ch-smoke-obj" }
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_fetch with valid object onEvent on registered repo must succeed");
+        assert_eq!(
+            fetch_obj_val["operationId"],
+            json!("op-11p-smoke-fetch-obj")
+        );
+        sync_state_ver = fetch_obj_val["snapshot"]["stateVersion"]
+            .as_u64()
+            .expect("stateVersion after fetch obj");
+
+        // 正例 2：repo_pull 携带合法字符串与合法对象 onEvent 真实合入远端提交
+        let pull_str_val = dispatch_ipc_smoke(
+            "repo_pull",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "strategy": "merge",
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-pull-str",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": "ch-smoke-valid"
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_pull with valid string onEvent on registered repo must succeed");
+        assert_eq!(pull_str_val["hasConflicts"], json!(false));
+        assert_eq!(
+            pull_str_val["snapshot"]["headOid"],
+            json!(sync_remote_oid_1)
+        );
+        sync_state_ver = pull_str_val["snapshot"]["stateVersion"]
+            .as_u64()
+            .expect("stateVersion after pull str");
+
+        let sync_remote_oid_2 = sync_smoke_dual.commit_in_b(
+            "smoke_sync_pull_2.txt",
+            b"remote payload 2\n",
+            "feat(b): sync channel smoke commit 2",
+        );
+        sync_smoke_dual
+            .push_b()
+            .expect("push sync_remote_oid_2 to bare remote");
+
+        let pull_obj_val = dispatch_ipc_smoke(
+            "repo_pull",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "strategy": "rebase",
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-pull-obj",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": { "channelId": "ch-smoke-obj" }
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_pull with valid object onEvent on registered repo must succeed");
+        assert_eq!(pull_obj_val["hasConflicts"], json!(false));
+        assert_eq!(
+            pull_obj_val["snapshot"]["headOid"],
+            json!(sync_remote_oid_2)
+        );
+
+        // 正例 3：repo_push 携带合法字符串与合法对象 onEvent 真实推进裸远端 refs/heads/main
+        let sync_local_oid_1 = sync_smoke_dual.commit_in_a(
+            "smoke_sync_push_1.txt",
+            b"local push payload 1\n",
+            "feat(a): sync channel smoke push 1",
+        );
+        let snap_before_push_1 = dispatch_ipc_smoke(
+            "repo_get_snapshot",
+            json!({ "repoId": sync_repo_id }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("refresh snapshot before smoke push 1");
+        sync_state_ver = snap_before_push_1["stateVersion"]
+            .as_u64()
+            .expect("stateVersion before smoke push 1");
+
+        let push_str_val = dispatch_ipc_smoke(
+            "repo_push",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "setUpstream": false,
+                    "publish": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-push-str",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": "ch-smoke-valid"
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_push with valid string onEvent on registered repo must succeed");
+        assert_eq!(push_str_val["rejectedNonFastForward"], json!(false));
+        assert_eq!(
+            sync_smoke_dual
+                .remote()
+                .ref_oid("refs/heads/main")
+                .as_deref(),
+            Some(sync_local_oid_1.as_str())
+        );
+
+        let sync_local_oid_2 = sync_smoke_dual.commit_in_a(
+            "smoke_sync_push_2.txt",
+            b"local push payload 2\n",
+            "feat(a): sync channel smoke push 2",
+        );
+        let snap_before_push_2 = dispatch_ipc_smoke(
+            "repo_get_snapshot",
+            json!({ "repoId": sync_repo_id }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("refresh snapshot before smoke push 2");
+        sync_state_ver = snap_before_push_2["stateVersion"]
+            .as_u64()
+            .expect("stateVersion before smoke push 2");
+
+        let push_obj_val = dispatch_ipc_smoke(
+            "repo_push",
+            json!({
+                "request": {
+                    "repoId": sync_repo_id,
+                    "remoteName": "origin",
+                    "branchName": "main",
+                    "setUpstream": false,
+                    "publish": false,
+                    "authMode": "nonInteractive",
+                    "operationId": "op-11p-smoke-push-obj",
+                    "expectedStateVersion": sync_state_ver
+                },
+                "onEvent": { "channelId": "ch-smoke-obj" }
+            }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("repo_push with valid object onEvent on registered repo must succeed");
+        assert_eq!(push_obj_val["rejectedNonFastForward"], json!(false));
+        assert_eq!(
+            sync_smoke_dual
+                .remote()
+                .ref_oid("refs/heads/main")
+                .as_deref(),
+            Some(sync_local_oid_2.as_str())
+        );
+
+        let closed_sync_smoke = dispatch_ipc_smoke(
+            "repo_close",
+            json!({ "repoId": sync_repo_id }),
+            Some(smoke_sync_data_dir.clone()),
+        )
+        .await
+        .expect("close sync channel smoke repo");
+        assert_eq!(closed_sync_smoke, json!(true));
+
+        // 正例 4：通过隔离 AppState 的 `*_with_sink_in_state` 验证 fetch / pull / push 真实发出有序帧与唯一 Completed 终态帧
+        let sink_dual = DualCloneFixture::new("11p-smoke-sync-sink");
+        let sink_data_dir = app_data_fixture.active_subdir("smoke-sync-sink");
+        let sink_state = AppState::with_data_dir(&sink_data_dir);
+        app_data_fixture.assert_state_confined(&sink_state);
+
+        let sink_snap_0 = commands::repo_open_in_state(
+            &sink_state,
+            sink_dual.clone_a_path().to_string_lossy().into_owned(),
+            None,
+            None,
+        )
+        .await
+        .expect("open sink_dual clone_a");
+        let sink_repo_id = sink_snap_0.repo_id.clone();
+
+        let sink_remote_oid = sink_dual.commit_in_b(
+            "sink_remote.txt",
+            b"sink remote payload\n",
+            "feat(b): sink frame verification",
+        );
+        sink_dual
+            .push_b()
+            .expect("push sink_remote_oid to bare remote");
+
+        let fetch_frames = Arc::new(Mutex::new(Vec::<SyncStreamFrame>::new()));
+        let fetch_frames_cb = Arc::clone(&fetch_frames);
+        let sink_fetch_resp = commands::repo_fetch_with_sink_in_state(
+            &sink_state,
+            FetchRequest {
+                repo_id: sink_repo_id.clone(),
+                remote_name: Some("origin".to_string()),
+                prune: false,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-11p-sink-fetch".to_string(),
+                expected_state_version: sink_snap_0.state_version,
+            },
+            move |frame| {
+                fetch_frames_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(frame);
+            },
+        )
+        .await
+        .expect("sink repo_fetch_with_sink_in_state must succeed");
+        let captured_fetch = fetch_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_completed_sync_frames(
+            &captured_fetch,
+            "op-11p-sink-fetch",
+            sink_fetch_resp.snapshot.state_version,
+        );
+
+        let pull_frames = Arc::new(Mutex::new(Vec::<SyncStreamFrame>::new()));
+        let pull_frames_cb = Arc::clone(&pull_frames);
+        let sink_pull_resp = commands::repo_pull_with_sink_in_state(
+            &sink_state,
+            PullRequest {
+                repo_id: sink_repo_id.clone(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                strategy: PullStrategy::Merge,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-11p-sink-pull".to_string(),
+                expected_state_version: sink_fetch_resp.snapshot.state_version,
+            },
+            move |frame| {
+                pull_frames_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(frame);
+            },
+        )
+        .await
+        .expect("sink repo_pull_with_sink_in_state must succeed");
+        assert_eq!(
+            sink_pull_resp.snapshot.head_oid.as_deref(),
+            Some(sink_remote_oid.as_str())
+        );
+        let captured_pull = pull_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_completed_sync_frames(
+            &captured_pull,
+            "op-11p-sink-pull",
+            sink_pull_resp.snapshot.state_version,
+        );
+
+        let sink_local_oid = sink_dual.commit_in_a(
+            "sink_local.txt",
+            b"sink local payload\n",
+            "feat(a): sink push verification",
+        );
+        let sink_snap_before_push =
+            commands::repo_get_snapshot_in_state(&sink_state, sink_repo_id.clone())
+                .await
+                .expect("refresh sink snapshot before push");
+
+        let push_frames = Arc::new(Mutex::new(Vec::<SyncStreamFrame>::new()));
+        let push_frames_cb = Arc::clone(&push_frames);
+        let sink_push_resp = commands::repo_push_with_sink_in_state(
+            &sink_state,
+            PushRequest {
+                repo_id: sink_repo_id.clone(),
+                remote_name: Some("origin".to_string()),
+                branch_name: Some("main".to_string()),
+                set_upstream: false,
+                publish: false,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-11p-sink-push".to_string(),
+                expected_state_version: sink_snap_before_push.state_version,
+            },
+            move |frame| {
+                push_frames_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(frame);
+            },
+        )
+        .await
+        .expect("sink repo_push_with_sink_in_state must succeed");
+        assert!(!sink_push_resp.rejected_non_fast_forward);
+        assert_eq!(
+            sink_dual.remote().ref_oid("refs/heads/main").as_deref(),
+            Some(sink_local_oid.as_str())
+        );
+        let captured_push = push_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_completed_sync_frames(
+            &captured_push,
+            "op-11p-sink-push",
+            sink_push_resp.snapshot.state_version,
+        );
+
+        assert!(commands::repo_close_in_state(&sink_state, sink_repo_id)
+            .await
+            .expect("close sink sync repo"));
 
         // 5c-2. 已实现 11A.3 的 repo_clone 在合法字符串/对象 onEvent 与本地裸远端下经隔离 dispatch_ipc_smoke 成功交付并严格验证必填字段与关仓回收
         let smoke_clone_dual = DualCloneFixture::new("11p-smoke-clone");
         let smoke_clone_tmp = ExclusiveTempDir::new_or_panic("turret-11p-smoke-clone-out");
-        let smoke_data_dir = smoke_clone_tmp.path().join("smoke-app-data");
+        let smoke_data_dir = app_data_fixture.active_subdir("smoke-clone-app-data");
         for (idx, ok_on_event) in [
             json!("ch-smoke-valid"),
             json!({ "channelId": "ch-smoke-obj" }),
@@ -1674,8 +2429,8 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         .expect_err("repo_set_identity with userSigningKey must fail deserialization");
         assert_eq!(id_err.code, AppErrorCode::SerializationError);
 
-        // 5f. P0-06 + P2-03：同一隔离 app_data_dir 复用的 10 个 11A 命令全量正反向 smoke 校验
-        let smoke_11a_dir = smoke_clone_tmp.path().join("smoke-11a-all-10");
+        // 5f. R1-P0-02 + P2-03：同一隔离 app_data_dir 复用的 10 个 11A 命令全量正反向 smoke 校验
+        let smoke_11a_dir = app_data_fixture.active_subdir("smoke-11a-all-10");
 
         // (1) bookmarks_list + (2) bookmarks_mutate 正反向
         let bm_init = dispatch_ipc_smoke("bookmarks_list", json!({}), Some(smoke_11a_dir.clone()))
@@ -1986,7 +2741,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         );
     });
 
-    host_sentinel.assert_unchanged();
+    app_data_fixture.assert_isolated_unchanged();
 }
 
 #[test]

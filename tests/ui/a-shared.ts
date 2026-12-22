@@ -19,6 +19,11 @@ import {
   type ActionRuntimeContext,
 } from '$lib/actions';
 import * as ipcLibModule from '$lib/ipc';
+import * as ipcM11LibModule from '$lib/ipc_m11';
+import * as BookmarksModule from '../../src/components/bookmarks/Bookmarks.svelte';
+import * as OpenQuicklyModule from '../../src/components/bookmarks/OpenQuickly.svelte';
+import * as CommitListModule from '../../src/components/commit-list/CommitList.svelte';
+import * as CommitDetailsModule from '../../src/components/commit-list/CommitDetails.svelte';
 import type {
   AllowedActions,
   DiffBasis,
@@ -4217,6 +4222,10 @@ const STATIC_SVELTE_MODULE_MAP: Readonly<Record<string, object>> = {
   'src/components/diff-viewer/MetadataDiff.svelte': MetadataDiffModule,
   'src/components/settings/AiSettings.svelte': AiSettingsModule,
   'src/components/settings/GeneralSettings.svelte': GeneralSettingsModule,
+  'src/components/bookmarks/Bookmarks.svelte': BookmarksModule,
+  'src/components/bookmarks/OpenQuickly.svelte': OpenQuicklyModule,
+  'src/components/commit-list/CommitList.svelte': CommitListModule,
+  'src/components/commit-list/CommitDetails.svelte': CommitDetailsModule,
 };
 
 /**
@@ -4240,6 +4249,7 @@ export async function compileClientSvelteComponent<
     svelte: svelteClientRuntime,
     '$lib/actions': actionsLibModule,
     '$lib/ipc': ipcLibModule,
+    '$lib/ipc_m11': ipcM11LibModule,
     '$stores/actions.svelte': actionsStoreModule,
     '$stores/draft.svelte': draftStoreModule,
     '$stores/focus.svelte': focusStoreModule,
