@@ -14,7 +14,7 @@ paths:
 1. `lib.rs` 由 `with_ipc_commands!` 同时生成 `REGISTERED_IPC_COMMANDS` 和 `tauri::generate_handler!`。核对实际处理器及窗口上下文，已注册入口也可能返回标有计划波次的 `NotImplemented`。
 2. `ipc.rs` 定义基础 DTO、错误与脱敏，重导出 `ipc_m11.rs`。按 Serde 属性核对 JSON，`AppError` 字段是 camelCase，`AppErrorCode` 是 PascalCase。区分字段缺失、`null`、空串和 `false`。
 3. 仅 `src/lib/ipc.ts` 直接访问 `@tauri-apps/api`。检查 `IPC_COMMANDS`、参数与响应映射、`invokeCommand` 和通道封装。`ipc_m11.ts` 通过基础层调用，避免顶层访问循环导入的运行时值。禁止另建影子 DTO 或用双重断言掩盖错误。
-4. 修改契约先列受影响消费者、兼容方式与补测项，再协调两端、注册表和 `tests/fixtures/contracts/`。历史单页上限 1,000，写入预期状态版本下限 1。JS 边界检查安全整数并兼顾 Rust 具体类型范围。路径、OID、可选父节点与分片偏移都要做往返验证。
+4. 修改契约先列受影响消费者、兼容方式与补测项，再协调两端、注册表和 `tests/fixtures/contracts/`。历史单页上限 1,000，写入预期状态版本下限 1。JS 边界检查安全整数并兼顾 Rust 具体类型范围。路径、OID、可选父节点与分片偏移都要做往返验证。新增或调整字段（如 `BranchDeleteRequest.expectedOid`）须同步更新 `m11-golden.json` 与双端正反向测试。
 
 ## 流式调用与错误
 

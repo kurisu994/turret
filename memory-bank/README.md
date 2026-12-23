@@ -2,7 +2,7 @@
 
 先读 [项目共识](00-project.md)，再按当前分支读 `active/<branch>.md`。接手 `main` 时看 [主线目标与验收](active/main.md)，实际门禁和历史检查点以 [进度账本](../docs/PROGRESS.md) 为准。需要开发命令看 [根 README](../README.md)，协作与提交规则看 [AGENTS.md](../AGENTS.md)。
 
-本文缺失相关条款或与项目入口冲突时，回查 /Users/kurisu/develop/Agent/rules/memory-bank.md。
+本文缺失相关条款或与项目入口冲突时，回查 `/Users/kurisu/develop/Agent/rules/memory-bank.md` 或 `memory-bank-generation` 技能内置的 `references/methodology.md`。
 
 ## 路径映射表
 
@@ -14,10 +14,10 @@
 | `11-desktop-platform.md` | Tauri 启动、窗口权限、系统环境与进程监管 | `src-tauri/src/main.rs` `src-tauri/src/platform.rs` `src-tauri/src/env_fix.rs` `src-tauri/Cargo.toml` `src-tauri/build.rs` `src-tauri/tauri.conf.json` `src-tauri/capabilities/*.json` |
 | `12-ipc-contracts.md` | Rust 与 TypeScript 的命令注册、DTO、流式事件和契约校验 | `src-tauri/src/lib.rs` `src-tauri/src/ipc*.rs` `src/lib/ipc*.ts` |
 | `13-ai-commit.md` | AI 提交范围、端点与凭据绑定、SSE 解析和取消 | `src-tauri/src/ai/**` |
-| `14-svelte-frontend.md` | Svelte 应用壳、三栏交互、版本化状态与虚拟列表 | `src/*.ts` `src/*.svelte` `src/app.css` `src/components/**` `src/stores/**` `src/lib/actions.ts` `index.html` `svelte.config.js` `vite.config.ts` `tsconfig.json` `package.json` |
+| `14-svelte-frontend.md` | Svelte 应用壳、三栏交互、版本化状态与虚拟列表 | `src/*.ts` `src/*.svelte` `src/app.css` `src/components/**` `src/stores/**` `src/lib/actions.ts` `index.html` `svelte.config.js` `vite.config.ts` `tsconfig.json` `package.json` `pnpm-workspace.yaml` |
 | `15-testing-gates.md` | 隔离 Git 夹具、契约金样、UI 测试和门禁证据 | `src-tauri/tests/**` `tests/**` `scripts/*.mjs` |
 
-`*` 和 `?` 不跨目录，`**` 可跨目录。`00-project.md` 不配 `paths`，需主动阅读。Claude Code 在操作后注入，Codex 和 OpenCode 在操作前命中时可能先拦截一次，读完规范后可重试原操作。同会话同一份规范按内容去重，内容变化后重注。没有 hook 或未触发时按上表手动查阅。
+`*` 和 `?` 不跨目录，`**` 可跨目录。`00-project.md` 不配 `paths`，需主动阅读。Claude Code 在操作后注入，Antigravity 在操作后暂存并于下次调用前无打断注入，Codex 和 OpenCode 在操作前命中时可能先拦截一次，读完规范后可重试原操作。同会话同一份规范按内容去重，内容变化后重注。没有 hook 或未触发时按上表手动查阅。
 
 单份规范用 `wc -m` 检查，保持少于 9,000 字符，建议少于 8,000。单次注入预算为 9,500 字符，包含包裹文本。超限时按路径拆分，遇到只显示索引的规范要打开全文。
 
