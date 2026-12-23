@@ -15,4 +15,4 @@
 
 2026-12-23 核对 [进度账本](../../docs/PROGRESS.md) 的 `TX-11C-001` 与 Git 历史。11C 基线为 `05017ec`（此前合入 `5c9c8ef` MITNC-1.0 许可证与 `05017ec` `.node-version` 切至 `lts-krypton`、`pnpm-workspace.yaml` 放行 esbuild），实现、测试与账本依次为 `f4388e0`、`9a6763c`、`b31794b`、`2c51eda`。本地 11/11 全绿，Rust 504 通过、1 忽略，前端 379 通过；Codex R2 终验 FAIL，余 3 P0 / 12 P1 / 5 P2（11B 残余 21 项关闭 5 项、1 项与 11C 重叠，余 0 P0 / 10 P1 / 4 P2；11A `P0-02` 仍 OPEN），按两轮上限记 `CAPPED_R2_COMMITTED`，不开 R3。
 
-当前工作区（相对 `2c51eda` 未提交、未完成验收）已启动 11D 实现：`CloneDialog.svelte`、`CloneProgress.svelte`、`RepoIdentity.svelte`、`11D.1`/`11D.2` 单测、`lib.rs` 接入 `repo_get_identity`/`repo_set_identity`，以及 `cli_writer.rs`、`App.svelte`、`cases/b.rs`、`tests/ui/b.test.ts` 的 b08–b09 扩展；账本中 11D 仍为 `PENDING`，待跑完门禁与独立终验后再结算。
+2026-12-23 完成 11D（Clone 弹窗与进度、单仓身份面板、后端 `git config --local` 读写与测试隔离接线、b08–b09 验收）小步提交（`2d7adaf`、`8639195`、`9b703a7`、`9857e6f`）与账本结算（`TX-11D-001`）。本地 11/11 全绿，Rust 519 通过 / 0 失败 / 1 忽略，前端 405 通过（unit 337 + contract 21 + ui 47）；Codex R2 终验 FAIL，R1 19 项 7 FIXED / 12 PARTIAL，余 1 P0（D-R2-P0-01）/ 11 P1（7 高优）/ 6 P2，11C 残余 3 P0 与 11A `P0-02` 仍 OPEN，按两轮上限记 `CAPPED_R2_COMMITTED`，不开 R3，下一步进入 11I 与 G-M1.1。
