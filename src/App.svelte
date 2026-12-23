@@ -2158,6 +2158,25 @@
     if (snapOid.length > 0 && refsOid.length > 0 && snapOid !== refsOid) {
       return false;
     }
+    if (snapshot.headKind === 'Normal' && snapOid.length > 0) {
+      if (refsOid.length === 0 || refsOid !== snapOid) {
+        return false;
+      }
+      const expectedBranch = snapshot.headBranch?.trim() ?? '';
+      const expectedFullRef = expectedBranch.startsWith('refs/heads/')
+        ? expectedBranch
+        : `refs/heads/${expectedBranch}`;
+      const currentBranchRef = refs.localBranches.find(
+        (branch) =>
+          branch.fullName.trim() === expectedFullRef || branch.isHead,
+      );
+      if (
+        currentBranchRef === undefined ||
+        currentBranchRef.targetOid.trim().toLowerCase() !== snapOid
+      ) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -4584,7 +4603,13 @@
         activeShellNotice = `克隆已完成（预期仓库 ${result.repoId}），但目标路径打开时返回了不同仓库（${response.repoId}），已中止自动打开与书签分组登记以防误操作。`;
         return;
       }
-      openedResponse = response;
+      // RES-R1-P1-02：仅在实际打开或聚焦提交成功时登记书签分组；ReservedConcurrent 不得提前写入书签分组
+      if (
+        response.outcome === 'OpenedNew' ||
+        response.outcome === 'FocusedExisting'
+      ) {
+        openedResponse = response;
+      }
       applyWindowFocusRepoResult(response, {
         focusedExistingWindow: response.outcome === 'FocusedExisting',
         openedNewWindow: response.outcome === 'OpenedNew',
@@ -4603,12 +4628,19 @@
         detailRecord !== null ? Reflect.get(detailRecord, 'reason') : null;
       const actualRepoId =
         detailRecord !== null ? Reflect.get(detailRecord, 'actualRepoId') : null;
+      const physicalIdentityDrifted =
+        detailRecord !== null
+          ? Reflect.get(detailRecord, 'physicalIdentityDrifted') === true
+          : false;
       if (driftReason === 'clone_delivery_repo_id_mismatch') {
         const actualLabel =
           typeof actualRepoId === 'string' && actualRepoId.length > 0
             ? actualRepoId
             : '未知仓库';
-        activeShellNotice = `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径已漂移为不同仓库（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`;
+        activeShellNotice =
+          physicalIdentityDrifted && actualLabel === result.repoId
+            ? `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径底层物理目录已发生替换漂移（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`
+            : `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径已漂移为不同仓库（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`;
         return;
       }
       activeShellNotice = `克隆已完成，但打开仓库失败 [${normalized.code}]：${normalized.message}`;
@@ -4647,6 +4679,17 @@
     if (folderSaveErrorMessage !== null) {
       activeShellNotice = folderSaveErrorMessage;
     }
+  }
+
+  /** 单仓身份设置触发仓库恢复重扫：经由冻结 `repo_get_snapshot` 触发后端 `recover_snapshot` 并同步最新快照（RES-R1-P1-01） */
+  async function handleRepoIdentityRecover(targetRepoId: string): Promise<void> {
+    const recovered = await invokeCommand(IPC_COMMANDS.REPO_GET_SNAPSHOT, {
+      repoId: targetRepoId,
+    });
+    if (!isShellMounted || repoStore.activeRepoId !== targetRepoId) {
+      return;
+    }
+    handleIncomingSnapshot(recovered, { verifiedCurrentWindowOwner: true });
   }
 
   /** 单仓身份配置保存回调：仅展示轻量状态提示，绝不修改书签、布局或干扰 Working Copy 状态 */
@@ -8715,6 +8758,7 @@
               }
             }}
             onSaved={handleRepoIdentitySaved}
+            recoverRepo={handleRepoIdentityRecover}
             onSavingChange={(saving) => {
               repoIdentitySaving = saving;
             }}

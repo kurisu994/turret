@@ -1,7 +1,12 @@
 <script module lang="ts">
   // 单仓身份设置纯辅助函数与 Props 契约（11D.2 / b09 / Q11）
   // 严格限定仅读写/清除 user.name、user.email、commit.gpgSign 三项标准 Git 本地配置
-  import { normalizeCommandError, type CommandError } from '$lib/ipc';
+  import {
+    IPC_COMMANDS,
+    invokeCommand,
+    normalizeCommandError,
+    type CommandError,
+  } from '$lib/ipc';
   import {
     repoGetIdentity,
     repoSetIdentity,
@@ -41,6 +46,8 @@
     ) => Promise<RepoIdentityUpdateResponse>;
     /** 可选依赖注入：生成操作唯一 ID（默认走 crypto.randomUUID()） */
     generateOperationId?: () => string;
+    /** 可选依赖注入：在需要恢复重扫（`needsRecovery` / 不确定写入）时触发真实仓库恢复扫描（默认走 `repo_get_snapshot`） */
+    recoverRepo?: (repoId: string) => Promise<void>;
   }
 
   /** 写后回读或重扫异常时，从 AppError.details 提取的逐项落盘与恢复信息 */
@@ -48,6 +55,10 @@
     results: RepoIdentityFieldWriteResult[];
     succeededFields: string[];
     failedFields: string[];
+    mutatedFields: string[];
+    uncertainFields: string[];
+    needsRecovery: boolean;
+    writeOutcomeUncertain: boolean;
     recoveryHint: string | null;
     snapshot: RepoIdentitySnapshot | null;
   }
@@ -176,7 +187,15 @@
     }
 
     for (const candidate of candidates) {
-      if (Reflect.get(candidate, 'reason') !== 'identity_post_write_failure') {
+      const reason = Reflect.get(candidate, 'reason');
+      const rawNeedsRecovery = Reflect.get(candidate, 'needsRecovery') === true;
+      const rawWriteOutcomeUncertain =
+        Reflect.get(candidate, 'writeOutcomeUncertain') === true;
+      if (
+        reason !== 'identity_post_write_failure' &&
+        !rawNeedsRecovery &&
+        !rawWriteOutcomeUncertain
+      ) {
         continue;
       }
       const rawResults = Reflect.get(candidate, 'fieldResults');
@@ -191,6 +210,14 @@
       const failedFields = Array.isArray(rawFailed)
         ? rawFailed.filter((item): item is string => typeof item === 'string')
         : [];
+      const rawMutated = Reflect.get(candidate, 'mutatedFields');
+      const mutatedFields = Array.isArray(rawMutated)
+        ? rawMutated.filter((item): item is string => typeof item === 'string')
+        : [];
+      const rawUncertain = Reflect.get(candidate, 'uncertainFields');
+      const uncertainFields = Array.isArray(rawUncertain)
+        ? rawUncertain.filter((item): item is string => typeof item === 'string')
+        : [];
       const rawHint = Reflect.get(candidate, 'recoveryHint');
       const recoveryHint =
         typeof rawHint === 'string' && rawHint.trim().length > 0
@@ -198,16 +225,37 @@
           : null;
       const rawSnapshot = Reflect.get(candidate, 'snapshot');
       const snapshot = isValidIdentitySnapshot(rawSnapshot) ? rawSnapshot : null;
+      const anyFieldUncertain = results.some(
+        (item) =>
+          isRecordObject(item.error?.details) &&
+          (Reflect.get(item.error.details, 'writeOutcomeUncertain') === true ||
+            Reflect.get(item.error.details, 'needsRecovery') === true),
+      );
+      const writeOutcomeUncertain =
+        rawWriteOutcomeUncertain ||
+        uncertainFields.length > 0 ||
+        anyFieldUncertain;
+      const needsRecovery =
+        rawNeedsRecovery ||
+        reason === 'identity_post_write_failure' ||
+        writeOutcomeUncertain;
       if (
         results.length > 0 ||
         succeededFields.length > 0 ||
         failedFields.length > 0 ||
-        recoveryHint !== null
+        mutatedFields.length > 0 ||
+        uncertainFields.length > 0 ||
+        recoveryHint !== null ||
+        needsRecovery
       ) {
         return {
           results,
           succeededFields,
           failedFields,
+          mutatedFields,
+          uncertainFields,
+          needsRecovery,
+          writeOutcomeUncertain,
           recoveryHint,
           snapshot,
         };
@@ -370,6 +418,7 @@
     getIdentity = repoGetIdentity,
     setIdentity = repoSetIdentity,
     generateOperationId = defaultGenerateRepoIdentityOperationId,
+    recoverRepo = undefined,
   }: RepoIdentityProps = $props();
 
   const idPrefix = nextRepoIdentityInstancePrefix();
@@ -392,6 +441,8 @@
   let lastResponse = $state<RepoIdentityUpdateResponse | null>(null);
   let errorFieldResults = $state<RepoIdentityFieldWriteResult[]>([]);
   let postWriteRecoveryHint = $state<string | null>(null);
+  let needsRecovery = $state<boolean>(false);
+  let uncertainFieldKeys = $state<string[]>([]);
 
   let userNameMode = $state<RepoIdentityPatchOp>('keep');
   let userNameInput = $state<string>('');
@@ -432,6 +483,7 @@
       !isLoading &&
       !isSaving &&
       !isStale &&
+      !needsRecovery &&
       hasPendingChanges,
   );
 
@@ -482,8 +534,13 @@
       const extracted = extractPostWriteErrorPayload(saveError);
       if (extracted !== null) {
         const parts: string[] = [`[${saveError.code}] ${saveError.message}`];
-        if (extracted.succeededFields.length > 0) {
+        if (extracted.mutatedFields.length > 0) {
+          parts.push(`已确认修改字段：${extracted.mutatedFields.join('、')}`);
+        } else if (extracted.succeededFields.length > 0) {
           parts.push(`已落盘字段：${extracted.succeededFields.join('、')}`);
+        }
+        if (extracted.uncertainFields.length > 0) {
+          parts.push(`写入结果不确定字段：${extracted.uncertainFields.join('、')}`);
         }
         if (extracted.failedFields.length > 0) {
           parts.push(`失败字段：${extracted.failedFields.join('、')}`);
@@ -590,6 +647,8 @@
       validationError = null;
       isStale = false;
       staleMessage = null;
+      needsRecovery = false;
+      uncertainFieldKeys = [];
       errorFieldResults = [];
       postWriteRecoveryHint = null;
       resetDraftToSnapshot(result);
@@ -635,6 +694,8 @@
       validationError = null;
       isStale = false;
       staleMessage = null;
+      needsRecovery = false;
+      uncertainFieldKeys = [];
       lastResponse = null;
       errorFieldResults = [];
       postWriteRecoveryHint = null;
@@ -714,20 +775,51 @@
     clearTransientErrors();
   }
 
-  function handleReload(): void {
+  /** 显式重新加载（当处于 `needsRecovery` 或写后异常状态时，先调用后端仓库恢复重扫再重新拉取身份配置，RES-R1-P1-01） */
+  async function handleReload(): Promise<void> {
     const currentRepoId = normalizedRepoId;
-    if (currentRepoId === null || isSaving) {
+    if (currentRepoId === null || isSaving || isLoading) {
       return;
     }
-    // 显式重载推进保存序号，但仅在 fetchIdentity 成功取得新快照后才解除 isStale，防止重载失败时放行旧快照保存
+    const myGeneration = sessionGeneration;
+    const mustRunRepoRecovery =
+      needsRecovery || postWriteRecoveryHint !== null || saveError !== null;
+
+    // 显式重载推进保存序号，但仅在恢复重扫与 fetchIdentity 全部成功后才解除 isStale / needsRecovery
     saveSeq += 1;
     loadError = null;
-    saveError = null;
     validationError = null;
+
+    if (mustRunRepoRecovery) {
+      const myLoadSeq = ++loadSeq;
+      isLoading = true;
+      try {
+        if (recoverRepo) {
+          await recoverRepo(currentRepoId);
+        } else {
+          await invokeCommand(IPC_COMMANDS.REPO_GET_SNAPSHOT, {
+            repoId: currentRepoId,
+          });
+        }
+      } catch (err) {
+        if (!isCurrentLoadActive(currentRepoId, myGeneration, myLoadSeq)) {
+          return;
+        }
+        isLoading = false;
+        loadError = normalizeCommandError(err);
+        // 恢复重扫失败时保持 needsRecovery = true，绝不放行后续写入
+        return;
+      }
+      if (!isCurrentLoadActive(currentRepoId, myGeneration, myLoadSeq)) {
+        return;
+      }
+    }
+
+    saveError = null;
     lastResponse = null;
     errorFieldResults = [];
     postWriteRecoveryHint = null;
-    void fetchIdentity(currentRepoId, sessionGeneration);
+    await fetchIdentity(currentRepoId, myGeneration);
   }
 
   function handleCancel(): void {
@@ -757,7 +849,7 @@
       return;
     }
     if (activeSnapshot.repoId !== currentRepoId) {
-      handleReload();
+      void handleReload();
       return;
     }
 
@@ -806,6 +898,26 @@
       snapshot = response.snapshot;
       lastResponse = response;
 
+      // RES-R1-P1-01：若响应明细中存在不确定写入结果字段，保持待恢复态并禁用直接重复保存
+      const responseUncertain = response.results
+        .filter(
+          (item) =>
+            !item.succeeded &&
+            isRecordObject(item.error?.details) &&
+            (Reflect.get(item.error.details, 'writeOutcomeUncertain') === true ||
+              Reflect.get(item.error.details, 'needsRecovery') === true),
+        )
+        .map((item) => item.gitConfigKey);
+      if (responseUncertain.length > 0) {
+        needsRecovery = true;
+        uncertainFieldKeys = responseUncertain;
+        postWriteRecoveryHint =
+          '部分身份配置字段写入结果不确定，请先点击“恢复并重新加载”执行仓库恢复重扫，再核对实际盘面值。';
+      } else {
+        needsRecovery = false;
+        uncertainFieldKeys = [];
+      }
+
       // 无论全成功或部分失败，始终以 response.snapshot 权威回读刷新界面；
       // 未失败字段重置回 keep 与回读真实值，失败字段保留输入方便用户核查与修正
       const failedFields = new Set<RepoIdentityField>(
@@ -839,6 +951,8 @@
         if (extracted !== null) {
           errorFieldResults = extracted.results;
           postWriteRecoveryHint = extracted.recoveryHint;
+          needsRecovery = extracted.needsRecovery || extracted.writeOutcomeUncertain;
+          uncertainFieldKeys = extracted.uncertainFields;
           if (extracted.snapshot !== null && extracted.snapshot.repoId === currentRepoId) {
             snapshot = extracted.snapshot;
           }
@@ -858,6 +972,8 @@
         if (extracted !== null) {
           errorFieldResults = extracted.results;
           postWriteRecoveryHint = extracted.recoveryHint;
+          needsRecovery = extracted.needsRecovery || extracted.writeOutcomeUncertain;
+          uncertainFieldKeys = extracted.uncertainFields;
           if (extracted.snapshot !== null && extracted.snapshot.repoId === currentRepoId) {
             snapshot = extracted.snapshot;
           }
@@ -881,6 +997,7 @@
   data-loading={isLoading ? 'true' : 'false'}
   data-saving={isSaving ? 'true' : 'false'}
   data-stale={isStale ? 'true' : 'false'}
+  data-needs-recovery={needsRecovery ? 'true' : 'false'}
   aria-label="单仓 Git 身份设置"
 >
   <header class="panel-header">
@@ -894,13 +1011,13 @@
         {/if}
       </div>
 
-      {#if normalizedRepoId !== null && !isStale}
+      {#if normalizedRepoId !== null && !isStale && !needsRecovery}
         <button
           type="button"
           class="btn btn-secondary btn-compact"
           data-testid="repo-identity-reload-btn"
           disabled={isLoading || isSaving}
-          onclick={handleReload}
+          onclick={() => void handleReload()}
         >
           {isLoading ? '加载中...' : '重新加载'}
         </button>
@@ -942,7 +1059,33 @@
       </div>
     {/if}
 
-    {#if postWriteRecoveryHint !== null && saveError === null}
+    {#if needsRecovery}
+      <div
+        class="banner banner-warning stale-banner"
+        role="alert"
+        data-testid="repo-identity-recovery-banner"
+      >
+        <div class="stale-banner-body">
+          <strong class="banner-title">仓库需要恢复重扫（写后状态不确定）</strong>
+          <p class="banner-text">
+            {postWriteRecoveryHint ??
+              '写后回读或仓库重扫未完成，继续保存已被阻断；请先执行仓库恢复重扫并重新读取身份配置。'}
+            {#if uncertainFieldKeys.length > 0}
+              （不确定字段：{uncertainFieldKeys.join('、')}）
+            {/if}
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-primary btn-compact"
+          data-testid="repo-identity-recover-btn"
+          disabled={isLoading || isSaving}
+          onclick={() => void handleReload()}
+        >
+          {isLoading ? '恢复中...' : '恢复并重新加载'}
+        </button>
+      </div>
+    {:else if postWriteRecoveryHint !== null && saveError === null}
       <p class="banner banner-warning" role="status" data-testid="repo-identity-recovery-hint">
         {postWriteRecoveryHint}
       </p>
@@ -966,7 +1109,7 @@
           class="btn btn-primary btn-compact"
           data-testid="repo-identity-reload-btn"
           disabled={isLoading || isSaving}
-          onclick={handleReload}
+          onclick={() => void handleReload()}
         >
           重新加载
         </button>
