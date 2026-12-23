@@ -1599,12 +1599,13 @@
     return null;
   }
 
-  /** 原生窗口关闭生命周期结果类型（11A P1-06） */
+  /** 原生窗口关闭生命周期结果类型（11A P1-06 / 11D P1-07） */
   export type NativeWindowCloseOutcomeKind =
     | 'destroyed'
     | 'closed_fallback'
     | 'passthrough'
     | 'ignored_in_flight'
+    | 'aborted'
     | 'failed';
 
   /** 原生窗口关闭生命周期结构化执行结果 */
@@ -1614,10 +1615,12 @@
     error: CommandError | null;
   }
 
-  /** 原生窗口关闭防重入与失败恢复控制器选项（11A P1-06） */
+  /** 原生窗口关闭防重入与失败恢复控制器选项（11A P1-06 / 11D P1-07） */
   export interface NativeWindowCloseControllerOptions {
     bridge: Pick<NativeWindowBridge, 'destroy' | 'close'>;
     prepareAndFlushLayout: () => Promise<void>;
+    /** 落盘与销毁前异步协调钩子（如等待在途 Clone 取消并确认清理终态）；返回 false 时中止关闭并保持窗口打开 */
+    beforeClose?: () => Promise<boolean>;
     onBeforeClose?: () => void;
     onCloseFailed?: (error: CommandError) => void;
     /** 销毁失败时是否尝试调用 close() 回退（默认 true） */
@@ -1717,6 +1720,24 @@
 
       event.preventDefault();
       isClosing = true;
+
+      if (options.beforeClose !== undefined) {
+        let shouldProceed = true;
+        try {
+          shouldProceed = await options.beforeClose();
+        } catch {
+          shouldProceed = false;
+        }
+        if (!shouldProceed) {
+          isClosing = false;
+          return {
+            outcome: 'aborted',
+            layoutFlushed: false,
+            error: null,
+          };
+        }
+      }
+
       const layoutFlushed = await flushLayoutSafely();
 
       try {
@@ -1747,6 +1768,24 @@
       }
 
       isClosing = true;
+
+      if (options.beforeClose !== undefined) {
+        let shouldProceed = true;
+        try {
+          shouldProceed = await options.beforeClose();
+        } catch {
+          shouldProceed = false;
+        }
+        if (!shouldProceed) {
+          isClosing = false;
+          return {
+            outcome: 'aborted',
+            layoutFlushed: false,
+            error: null,
+          };
+        }
+      }
+
       const layoutFlushed = await flushLayoutSafely();
 
       if (forceDestroy) {
@@ -2612,7 +2651,7 @@
 </script>
 
 <script lang="ts">
-  // Turret 生产主应用壳：Tower 经典三栏可调布局、M1.0/M1.1 全组件生产接线（Toolbar/Activity/Sidebar/OpenQuickly/Bookmarks/CommitList/CommitDetails/WorkingCopySplit/StatusBanner/AiControls/Composer/FileList/DiffViewer/ImageDiff/MetadataDiff/Settings）、双端动作路由、原生窗口几何同步与后端事件订阅
+  // Turret 生产主应用壳：Tower 经典三栏可调布局、M1.0/M1.1 全组件生产接线（Toolbar/Activity/Sidebar/OpenQuickly/Bookmarks/CloneDialog/CommitList/CommitDetails/WorkingCopySplit/StatusBanner/AiControls/Composer/FileList/DiffViewer/ImageDiff/MetadataDiff/Settings/RepoIdentity）、双端动作路由、原生窗口几何同步与后端事件订阅
   import { onDestroy, onMount, untrack } from 'svelte';
   import {
     M11B_NATIVE_MENU_ACTION_IDS,
@@ -2653,6 +2692,12 @@
     type UnlistenFn,
   } from '$lib/ipc';
   import {
+    bookmarksList,
+    bookmarksMutate,
+    windowFocusOrOpenRepo,
+    type RepoIdentityUpdateResponse,
+  } from '$lib/ipc_m11';
+  import {
     PRODUCTION_DELIVERED_WAVES,
     actionsStore,
     registerProductionShellActions,
@@ -2682,9 +2727,13 @@
     settingsStore,
   } from '$stores/settings.svelte';
   import Bookmarks, {
+    deriveDefaultBookmarkName,
     type BookmarksCloneRequest,
     type BookmarksOpenRepoResult,
   } from './components/bookmarks/Bookmarks.svelte';
+  import CloneDialog, {
+    type CloneDialogCloseCoordinator,
+  } from './components/bookmarks/CloneDialog.svelte';
   import OpenQuickly, {
     type OpenQuicklyOpenResult,
   } from './components/bookmarks/OpenQuickly.svelte';
@@ -2734,6 +2783,7 @@
   import MetadataDiff from './components/diff-viewer/MetadataDiff.svelte';
   import AiSettings from './components/settings/AiSettings.svelte';
   import GeneralSettings from './components/settings/GeneralSettings.svelte';
+  import RepoIdentity from './components/settings/RepoIdentity.svelte';
 
   let {
     resolvePreview,
@@ -2754,7 +2804,7 @@
     'SUBMODULES',
   ] as const;
 
-  /** 主应用壳当前已交付波次集合（在 10F/11B 基线上开放 11C.1 分支写、11C.2 侧栏分支树与 11C.3 同步/分支/推送工具栏） */
+  /** 主应用壳当前已交付波次集合（在 10F/11B/11C 基线上正式纳入 11D.1 Clone 原生菜单与快捷键） */
   const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
     ...PRODUCTION_DELIVERED_WAVES,
     '11B.1',
@@ -2763,20 +2813,23 @@
     '11C.1',
     '11C.2',
     '11C.3',
+    '11D.1',
   ]);
 
-  /** 11C 主壳额外放行动作白名单（统一包含 11B 动作与 11C branch.new / branch.checkout） */
+  /** 主壳放行动作白名单（统一包含 11B 动作、11C branch.new / branch.checkout 与 11D file.clone_repo） */
   const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
     ...M11B_SHELL_DELIVERED_ACTION_IDS,
     'branch.new',
     'branch.checkout',
+    'file.clone_repo',
   ]);
 
-  /** 原生菜单状态同步与唯一监听清单（在 11B 清单基础上纳入 branch.new / branch.checkout，与工具栏能力判断完全一致） */
+  /** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout，与工具栏及按钮能力判断完全一致） */
   const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
     ...M11B_NATIVE_MENU_ACTION_IDS,
     'branch.new',
     'branch.checkout',
+    'file.clone_repo',
   ];
 
   /** 分支右键菜单与 Checkout... 轻量操作对话框联合态（严格绑定 repoId + generation，切仓自动清空） */
@@ -2870,11 +2923,16 @@
   let openQuicklyOpen = $state<boolean>(false);
   let openQuicklyGeneration = $state<number>(0);
   let bookmarksSnapshot = $state<BookmarkStoreSnapshot | null>(null);
+  /** 由主壳外部变更（如 Clone 完成后）单向推送给 Bookmarks 的最新快照，避免回流触发多余重置 */
+  let externalBookmarksSnapshot = $state<BookmarkStoreSnapshot | null>(null);
   let externalOpenWindowRegistry = $state<ExternalOpenWindowRegistry>({
     windowsByRepoId: {},
     pathsByRepoId: {},
   });
   let pendingCloneRequest = $state<BookmarksCloneRequest | null>(null);
+  let activeCloneCloseCoordinator: CloneDialogCloseCoordinator | null = null;
+  let cloneBookmarksRefreshSeq = 0;
+  let repoIdentitySaving = $state<boolean>(false);
   /** 按仓库、分支与 HEAD OID 绑定的非快进拒推状态（P2-03：Pull 成功、切分支或切仓时失效） */
   interface RepoNonFastForwardNotice {
     repoId: string;
@@ -2906,7 +2964,7 @@
   let branchOpDialogInputEl = $state<HTMLInputElement | null>(null);
   let activityOpen = $state<boolean>(false);
   let settingsOpen = $state<boolean>(false);
-  let settingsTab = $state<'ai' | 'general'>('ai');
+  let settingsTab = $state<'ai' | 'general' | 'identity'>('ai');
   let selectedFilePath = $state<string | null>(null);
   let diffBasis = $state<DiffBasis>('Unstaged');
   let diffViewMode = $state<DiffViewMode>('unified');
@@ -3097,6 +3155,19 @@
       ? repoRefs
       : null,
   );
+
+  /** 当前活跃仓库展示名称（供设置抽屉「仓库身份」页签显示，无活跃仓库时为 null） */
+  const activeRepoLabel = $derived.by<string | null>(() => {
+    const activeId = repoStore.activeRepoId;
+    if (activeId === null) {
+      return null;
+    }
+    const worktreePath = repoStore.snapshot?.worktreePath ?? '';
+    if (worktreePath.trim().length > 0) {
+      return deriveDefaultBookmarkName(worktreePath);
+    }
+    return activeId;
+  });
 
   /** 按明确三态（'unknown' | 'configured' | 'none'）推导当前分支上游状态（修复 R2-P1-01） */
   const upstreamStatus = $derived<RepoUpstreamStatus>(
@@ -4045,6 +4116,13 @@
       return false;
     }
 
+    // Cmd/Ctrl+Shift+N：打开 Clone Repository 对话框（app_handles，未打开仓库与文本输入态亦可直达）
+    if (event.shiftKey && (lowerKey === 'n' || event.code === 'KeyN')) {
+      event.preventDefault();
+      openCloneDialogFromAction();
+      return true;
+    }
+
     // Cmd/Ctrl+0：切换书签管理视图（app_handles，输入态亦可直达）
     if (!event.shiftKey && (lowerKey === '0' || event.code === 'Digit0')) {
       event.preventDefault();
@@ -4156,8 +4234,13 @@
     if (event.defaultPrevented) {
       return;
     }
-    // 模态面板或分支操作对话框打开期间由其内部接管输入、Enter 确认与 Escape 关闭
-    if (openQuicklyOpen || branchCreateDialogOpen || branchOpDialog !== null) {
+    // 模态面板、Clone 对话框或分支操作对话框打开期间由其内部接管输入、Enter 确认与 Escape 关闭
+    if (
+      openQuicklyOpen ||
+      pendingCloneRequest !== null ||
+      branchCreateDialogOpen ||
+      branchOpDialog !== null
+    ) {
       return;
     }
     const { scope, isTextInput } = syncFocusFromDom();
@@ -4406,10 +4489,167 @@
     activeShellNotice = `已初始化本地仓库：${response.worktreePath}（默认分支 ${response.defaultBranch}）`;
   }
 
-  /** Bookmarks 面板点击 Clone 仓库入口时的接点回调（为 11D.1 CloneDialog 预留挂载槽与上下文） */
+  /** Bookmarks 面板或原生菜单 / 快捷键触发 Clone 仓库入口时的统一回调（进行中不重复覆盖重置） */
   function handleBookmarksRequestClone(request: BookmarksCloneRequest): void {
+    if (activeCloneCloseCoordinator?.isActive()) {
+      return;
+    }
+    if (pendingCloneRequest !== null) {
+      return;
+    }
     pendingCloneRequest = request;
     activeShellNotice = null;
+  }
+
+  /** 原生菜单 File → Clone Repository 与双端快捷键（Cmd+Shift+N / Ctrl+Shift+N）统一入口 */
+  function openCloneDialogFromAction(): void {
+    handleBookmarksRequestClone({
+      folderId: null,
+      suggestedTargetPath: null,
+    });
+  }
+
+  /** 原生窗口关闭前协调在途 Clone：自动发起取消并等待终态；若产生需人工核查的保留路径则中止关窗 */
+  async function coordinateInFlightCloneBeforeWindowClose(): Promise<boolean> {
+    const coordinator = activeCloneCloseCoordinator;
+    if (coordinator === null || !coordinator.isActive()) {
+      return true;
+    }
+    const waitResult = await coordinator.cancelAndWaitForTerminal();
+    if (
+      waitResult.cleanupStatus === 'RetainedUncertain' ||
+      waitResult.cleanupStatus === 'CleanupFailed'
+    ) {
+      activeShellNotice =
+        waitResult.retainedTempPath !== null
+          ? `克隆已取消，但临时目录保留在 ${waitResult.retainedTempPath}，已暂缓关闭窗口以便核查。`
+          : '克隆已取消，但临时目录清理状态需人工核查，已暂缓关闭窗口。';
+      return false;
+    }
+    return true;
+  }
+
+  /** 关闭 CloneDialog（取消或关闭时仅清理请求状态，保留当前 Bookmarks 视图与焦点，绝不打开仓库） */
+  function handleCloneDialogClose(): void {
+    pendingCloneRequest = null;
+  }
+
+  /**
+   * CloneDialog 克隆成功回调：
+   * - 关闭对话框；
+   * - 优先复核打开目标路径返回的规范 repoId 与交付 repoId 严格一致，拒绝身份漂移的错位仓库；
+   * - 仅在身份匹配后应用窗口结果，按需登记分组书签（失败明确提示而非静默吞错）并按单调序号刷新权威书签列表。
+   */
+  async function handleCloneDialogCloned(result: {
+    repoId: string;
+    worktreePath: string;
+    folderId: string | null;
+  }): Promise<void> {
+    pendingCloneRequest = null;
+
+    const worktreePath = result.worktreePath;
+    if (worktreePath.trim().length === 0) {
+      return;
+    }
+
+    const canDispatchIpc =
+      isTauriRuntime() || getIpcTransportAdapter() !== null;
+    if (!canDispatchIpc) {
+      activeShellNotice = `已完成仓库克隆：${worktreePath}`;
+      return;
+    }
+
+    const targetFolderId =
+      typeof result.folderId === 'string' && result.folderId.trim().length > 0
+        ? result.folderId.trim()
+        : null;
+    const myRefreshSeq = ++cloneBookmarksRefreshSeq;
+
+    // 1. 先按交付路径执行打开/聚焦并严格核对规范 repoId 一致，杜绝克隆完成到开窗之间目标路径被替换为另一仓库
+    let openedResponse: WindowFocusResponse | null = null;
+    try {
+      const response = await windowFocusOrOpenRepo({
+        path: worktreePath,
+        preferredWindowLabel:
+          repoStore.snapshot === null ? currentWindowLabel : null,
+        requestId: nextOperationId('clone-open'),
+      });
+      if (!isShellMounted) {
+        return;
+      }
+      if (response.repoId !== result.repoId) {
+        activeShellNotice = `克隆已完成（预期仓库 ${result.repoId}），但目标路径打开时返回了不同仓库（${response.repoId}），已中止自动打开与书签分组登记以防误操作。`;
+        return;
+      }
+      openedResponse = response;
+      applyWindowFocusRepoResult(response, {
+        focusedExistingWindow: response.outcome === 'FocusedExisting',
+        openedNewWindow: response.outcome === 'OpenedNew',
+        reservedConcurrent: response.outcome === 'ReservedConcurrent',
+      });
+    } catch (err) {
+      if (!isShellMounted) {
+        return;
+      }
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      activeShellNotice = `克隆已完成，但打开仓库失败 [${normalized.code}]：${normalized.message}`;
+    }
+
+    // 2. 后端 Completed 帧发出前已完成最近仓库登记；此处仅在身份确认未漂移时按需保存书签分组并刷新权威书签快照
+    let updatedBookmarks: BookmarkStoreSnapshot | null = null;
+    let folderSaveErrorMessage: string | null = null;
+    if (openedResponse !== null && targetFolderId !== null) {
+      try {
+        updatedBookmarks = await bookmarksMutate({
+          kind: 'addBookmark',
+          name: deriveDefaultBookmarkName(worktreePath),
+          worktreePath,
+          folderId: targetFolderId,
+        });
+      } catch (err) {
+        const normalized = sanitizeToolbarError(normalizeCommandError(err));
+        folderSaveErrorMessage = `克隆已完成，但保存到指定书签分组失败 [${normalized.code}]：${normalized.message}`;
+      }
+    }
+    if (updatedBookmarks === null) {
+      try {
+        updatedBookmarks = await bookmarksList();
+      } catch {
+        // 列表刷新失败时不覆盖已有打开状态
+      }
+    }
+    if (!isShellMounted) {
+      return;
+    }
+    if (updatedBookmarks !== null && myRefreshSeq === cloneBookmarksRefreshSeq) {
+      handleBookmarksSnapshotUpdated(updatedBookmarks);
+      externalBookmarksSnapshot = updatedBookmarks;
+    }
+    if (folderSaveErrorMessage !== null) {
+      activeShellNotice = folderSaveErrorMessage;
+    }
+  }
+
+  /** 单仓身份配置保存回调：仅展示轻量状态提示，绝不修改书签、布局或干扰 Working Copy 状态 */
+  function handleRepoIdentitySaved(response: RepoIdentityUpdateResponse): void {
+    if (
+      repoStore.activeRepoId === null ||
+      response.repoId !== repoStore.activeRepoId
+    ) {
+      return;
+    }
+    if (response.allSucceeded) {
+      const label = activeRepoLabel ?? response.repoId;
+      activeShellNotice = `已保存仓库「${label}」的本地 Git 身份配置。`;
+      return;
+    }
+    const failedKeys = response.results
+      .filter((item) => !item.succeeded)
+      .map((item) => item.gitConfigKey);
+    activeShellNotice =
+      failedKeys.length > 0
+        ? `仓库本地身份配置部分保存失败（${failedKeys.join('、')}），请查看设置面板逐项结果。`
+        : '仓库本地身份配置存在部分失败项，请查看设置面板逐项结果。';
   }
 
   /** 切换至 Working Copy 视图并同步动作勾选态 */
@@ -6624,6 +6864,7 @@
       branchOpDialog = null;
       if (activeView !== 'bookmarks') {
         bookmarksSnapshot = null;
+        externalBookmarksSnapshot = null;
       }
       externalOpenWindowRegistry = removeRepoFromExternalWindowRegistry(
         externalOpenWindowRegistry,
@@ -7362,6 +7603,7 @@
       activeBridge !== null
         ? createNativeWindowCloseController({
             bridge: activeBridge,
+            beforeClose: coordinateInFlightCloneBeforeWindowClose,
             onBeforeClose: () => {
               clearNativeBoundsCommitTimer();
               verticalDragController.cancel('dispose');
@@ -7396,6 +7638,10 @@
         await nativeCloseController.requestProgrammaticClose(forceDestroy);
         return;
       }
+      const canClose = await coordinateInFlightCloneBeforeWindowClose();
+      if (!canClose) {
+        return;
+      }
       clearNativeBoundsCommitTimer();
       verticalDragController.cancel('dispose');
       try {
@@ -7427,6 +7673,10 @@
         },
         getSettingsOpen: () => settingsOpen,
         setSettingsOpen: (open) => {
+          if (!open && repoIdentitySaving) {
+            activeShellNotice = '正在保存单仓身份配置，请等待保存完成后再关闭设置面板。';
+            return;
+          }
           settingsOpen = open;
         },
         getOpenQuicklyOpen: () => openQuicklyOpen,
@@ -7544,6 +7794,11 @@
     const unregBranchCheckoutAction = !actionsStore.hasHandler('branch.checkout')
       ? actionsStore.registerHandler('branch.checkout', () => {
           openCheckoutBranchDialog();
+        })
+      : () => {};
+    const unregCloneRepoAction = !actionsStore.hasHandler('file.clone_repo')
+      ? actionsStore.registerHandler('file.clone_repo', () => {
+          openCloneDialogFromAction();
         })
       : () => {};
 
@@ -7823,6 +8078,7 @@
       unregPushAction();
       unregBranchNewAction();
       unregBranchCheckoutAction();
+      unregCloneRepoAction();
       actionRegistration.dispose();
     };
   });
@@ -8256,32 +8512,20 @@
     </div>
   {/if}
 
-  {#if pendingCloneRequest !== null}
-    <div
-      class="clone-slot-bar"
-      data-testid="clone-dialog-slot"
-      role="status"
-      aria-live="polite"
-    >
-      <span>
-        Clone Repository 对话框（CloneDialog）已预留于 11D.1 交付{pendingCloneRequest.folderId
-          ? `（目标分组：${pendingCloneRequest.folderId}）`
-          : ''}{pendingCloneRequest.suggestedTargetPath
-          ? ` · 建议路径：${pendingCloneRequest.suggestedTargetPath}`
-          : ''}。
-      </span>
-      <button
-        type="button"
-        class="notice-close-btn"
-        data-testid="clone-dialog-slot-dismiss"
-        onclick={() => {
-          pendingCloneRequest = null;
-        }}
-      >
-        关闭提示
-      </button>
-    </div>
-  {/if}
+  <!-- 11D.1 正式接入 CloneDialog（独立分组选择、原生窗口关闭协调在途 Clone 取消等待、成功校验交付身份并按单调序号刷新书签） -->
+  <CloneDialog
+    open={pendingCloneRequest !== null}
+    folderId={pendingCloneRequest?.folderId ?? null}
+    suggestedTargetPath={pendingCloneRequest?.suggestedTargetPath ?? null}
+    folders={bookmarksSnapshot?.folders ?? []}
+    onClose={handleCloneDialogClose}
+    onCloseCoordinatorReady={(coordinator) => {
+      activeCloneCloseCoordinator = coordinator;
+    }}
+    onCloned={(result) => {
+      void handleCloneDialogCloned(result);
+    }}
+  />
 
   {#if activeRepoNeedsRecovery && repoStore.activeRepoId !== null}
     <div
@@ -8336,7 +8580,12 @@
             role="tab"
             class={['settings-tab-btn', settingsTab === 'ai' && 'settings-tab-btn-active']}
             aria-selected={settingsTab === 'ai'}
+            disabled={repoIdentitySaving}
             onclick={() => {
+              if (repoIdentitySaving) {
+                activeShellNotice = '正在保存单仓身份配置，请等待保存完成后再切换设置页签。';
+                return;
+              }
               settingsTab = 'ai';
             }}
           >
@@ -8350,21 +8599,47 @@
               settingsTab === 'general' && 'settings-tab-btn-active',
             ]}
             aria-selected={settingsTab === 'general'}
+            disabled={repoIdentitySaving}
             onclick={() => {
+              if (repoIdentitySaving) {
+                activeShellNotice = '正在保存单仓身份配置，请等待保存完成后再切换设置页签。';
+                return;
+              }
               settingsTab = 'general';
             }}
           >
             General Settings
           </button>
+          <button
+            type="button"
+            role="tab"
+            class={[
+              'settings-tab-btn',
+              settingsTab === 'identity' && 'settings-tab-btn-active',
+            ]}
+            data-testid="settings-tab-identity"
+            aria-selected={settingsTab === 'identity'}
+            onclick={() => {
+              settingsTab = 'identity';
+            }}
+          >
+            仓库身份
+          </button>
         </div>
         <button
           type="button"
           class="notice-close-btn"
+          data-testid="settings-close-btn"
+          disabled={repoIdentitySaving}
           onclick={() => {
+            if (repoIdentitySaving) {
+              activeShellNotice = '正在保存单仓身份配置，请等待保存完成后再关闭设置面板。';
+              return;
+            }
             settingsOpen = false;
           }}
         >
-          关闭设置
+          {repoIdentitySaving ? '保存中…' : '关闭设置'}
         </button>
       </div>
       <div class="settings-drawer-body">
@@ -8409,8 +8684,22 @@
               void aiConfigController.handleUserApiKeyChange();
             }}
           />
-        {:else}
+        {:else if settingsTab === 'general'}
           <GeneralSettings store={settingsStore} autoLoad={false} />
+        {:else}
+          <RepoIdentity
+            repoId={repoStore.activeRepoId}
+            repoLabel={activeRepoLabel}
+            onClose={() => {
+              if (!repoIdentitySaving) {
+                settingsOpen = false;
+              }
+            }}
+            onSaved={handleRepoIdentitySaved}
+            onSavingChange={(saving) => {
+              repoIdentitySaving = saving;
+            }}
+          />
         {/if}
       </div>
     </section>
@@ -8484,7 +8773,7 @@
     {/if}
 
     {#if activeView === 'bookmarks'}
-      <!-- 书签与最近仓库管理视图：支持分组、差值摘要刷新、同仓聚焦、Init 新仓与 11D.1 Clone 接点 -->
+      <!-- 书签与最近仓库管理视图：支持分组、差值摘要刷新、同仓聚焦、Init 新仓与 CloneDialog 入口 -->
       <main
         class="bookmarks-column"
         data-testid="bookmarks-slot"
@@ -8494,6 +8783,7 @@
         <Bookmarks
           active={activeView === 'bookmarks'}
           autoLoad={true}
+          snapshot={externalBookmarksSnapshot}
           activeRepoId={repoStore.activeRepoId}
           activeWorktreePath={repoStore.snapshot?.worktreePath ?? null}
           {openRepoIds}
