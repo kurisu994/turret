@@ -22,6 +22,8 @@ import {
   type DiffResponse,
   type IpcTransportAdapter,
   type LayoutSnapshot,
+  type PingRequest,
+  type PingResponse,
   type RepoSnapshot,
   type WindowKind,
 } from '$lib/ipc';
@@ -356,11 +358,17 @@ function create11ITransport(
         return asIpcResult<T>(makeBootstrap());
       }
       if (command === IPC_COMMANDS.PING) {
-        const nonce = readArgString(args, 'nonce') ?? 'ping-11i';
-        return asIpcResult<T>({
-          nonce,
+        const req = readRequestArg<PingRequest>(args);
+        if (typeof req?.nonce !== 'string' || req.nonce.length === 0) {
+          throw new Error('PING command in tests/ui/11i.test.ts must receive { request: { nonce } }');
+        }
+        const pingResp: PingResponse = {
+          pong: 'pong',
+          nonce: req.nonce,
           serverTimeMs: logicalDateNowMs,
-        });
+          platform: 'macos',
+        };
+        return asIpcResult<T>(pingResp);
       }
       if (command === IPC_COMMANDS.LAYOUT_LOAD) {
         const reqRepoId = readArgString(args, 'repoId');
@@ -556,10 +564,22 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
     const focusRequests: WindowFocusRequest[] = [];
     const identityUpdates: RepoIdentityUpdateRequest[] = [];
     const commitRequests: RecordedCommitRequest[] = [];
-    let simulatePhysicalDriftOnNextFocus = false;
+    const recordedCommits: Array<{
+      repoId: string;
+      subject: string;
+      authorName: string;
+      authorEmail: string;
+      gpgSignEnabled: boolean;
+    }> = [];
+    let bootstrapCalls = 0;
+    const pendingFocusDriftErrors: CommandError[] = [];
     let repoBWindowOpened = false;
 
     const transport = create11ITransport({
+      [IPC_COMMANDS.APP_BOOTSTRAP]: () => {
+        bootstrapCalls += 1;
+        return makeBootstrap();
+      },
       [IPC_COMMANDS.BOOKMARKS_LIST]: () => structuredClone(bookmarkStore),
       [IPC_COMMANDS.BOOKMARKS_MUTATE]: (args) => {
         const req = readRequestArg<BookmarkMutationRequest>(args);
@@ -605,19 +625,8 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (args): WindowFocusResponse => {
         const req = readRequestArg<WindowFocusRequest>(args);
         focusRequests.push(req);
-        if (simulatePhysicalDriftOnNextFocus) {
-          simulatePhysicalDriftOnNextFocus = false;
-          const driftErr: CommandError = {
-            code: 'StaleState',
-            message: `Clone 交付目录 '${repoAPath}' 的底层物理仓库身份已变更，已中止自动开窗。`,
-            retryable: true,
-            details: {
-              reason: 'clone_delivery_repo_id_mismatch',
-              physicalIdentityDrifted: true,
-              expectedRepoId: repoAId,
-              actualRepoId: repoAId,
-            },
-          };
+        if (pendingFocusDriftErrors.length > 0) {
+          const driftErr = pendingFocusDriftErrors.shift()!;
           throw driftErr;
         }
         if (req.path === repoBPath) {
@@ -750,6 +759,13 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         snapMap.set(req.repoId, nextSnap);
         const authorName = curId.userName.effectiveValue ?? 'Unknown';
         const authorEmail = curId.userEmail.effectiveValue ?? 'unknown@local';
+        recordedCommits.push({
+          repoId: req.repoId,
+          subject: req.subject,
+          authorName,
+          authorEmail,
+          gpgSignEnabled: curId.gpgSign.effectiveEnabled === true,
+        });
         const prevList = historyMap.get(req.repoId) ?? [];
         historyMap.set(req.repoId, [
           makeCommitEntry(
@@ -801,6 +817,12 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         props: { windowLabel: 'main' },
       });
       await flushAsyncTicks(12);
+      // I-R2-P1-14：严格校验冻结 PING 协议握手成功并完成了 APP_BOOTSTRAP 引导，无握手错误
+      expect(repoStore.pingResponse?.pong).toBe('pong');
+      expect(repoStore.pingResponse?.platform).toBe('macos');
+      expect(repoStore.bootstrap).not.toBeNull();
+      expect(repoStore.lastError).toBeNull();
+      expect(bootstrapCalls).toBe(1);
 
       // 1a. Bookmarks 慢速 Clone -> 接收未完成进度 -> 取消并等待清理终态 -> 迟到帧忽略、无假书签、未开窗
       host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-bookmarks')!, 'click');
@@ -880,19 +902,41 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
       await flushAsyncTicks(6);
 
-      // 1b. I-R1-P1-04 / P1-05：纯净 requestId（禁止 :expected-repo= 隐式协议）+ 同路径物理替换拒绝拦截
-      simulatePhysicalDriftOnNextFocus = true;
+      // 1b-1. I-R2-P1-09（断言恢复）：符号链接解析至另一 repoId（异 ID：repo-impostor）的漂移拒绝拦截（纯净 requestId）
+      pendingFocusDriftErrors.push(
+        {
+          code: 'StaleState',
+          message: `Clone 交付目录 '${repoAPath}' 已被解析为另一仓库 'repo-impostor'，已中止自动开窗。`,
+          retryable: true,
+          details: {
+            reason: 'clone_delivery_repo_id_mismatch',
+            expectedRepoId: repoAId,
+            actualRepoId: 'repo-impostor',
+          },
+        },
+        {
+          code: 'StaleState',
+          message: `Clone 交付目录 '${repoAPath}' 的底层物理仓库身份已变更，已中止自动开窗。`,
+          retryable: true,
+          details: {
+            reason: 'clone_delivery_repo_id_mismatch',
+            physicalIdentityDrifted: true,
+            expectedRepoId: repoAId,
+            actualRepoId: repoAId,
+          },
+        },
+      );
       host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
       await flushAsyncTicks(6);
-      const urlInDrift = host.findByTestId(root, 'clone-remote-url-input')!;
-      const targetInDrift = host.findByTestId(root, 'clone-target-path-input')!;
-      const folderDrift = host.findByTestId(root, 'clone-folder-select')!;
-      urlInDrift.value = 'file:///tmp/turret-11i/origin-a.git';
-      host.dispatchEvent(urlInDrift, 'input');
-      targetInDrift.value = repoAPath;
-      host.dispatchEvent(targetInDrift, 'input');
-      folderDrift.value = 'folder-11i';
-      host.dispatchEvent(folderDrift, 'change');
+      const urlInDriftId = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInDriftId = host.findByTestId(root, 'clone-target-path-input')!;
+      const folderDriftId = host.findByTestId(root, 'clone-folder-select')!;
+      urlInDriftId.value = 'file:///tmp/turret-11i/origin-a.git';
+      host.dispatchEvent(urlInDriftId, 'input');
+      targetInDriftId.value = repoAPath;
+      host.dispatchEvent(targetInDriftId, 'input');
+      folderDriftId.value = 'folder-11i';
+      host.dispatchEvent(folderDriftId, 'change');
       host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
       await flushAsyncTicks(8);
 
@@ -918,6 +962,47 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       expect(focusRequests[0].requestId).not.toContain(':expected-repo=');
       expect(repoStore.activeRepoId).toBeNull();
       expect(bookmarkStore.bookmarks).toHaveLength(0);
+      expect(host.getTextContent(root)).toContain('repo-impostor');
+      expect(host.getTextContent(root)).toContain('已中止原生开窗与书签分组登记');
+
+      // 1b-2. I-R1-P1-04 / I-R2-P1-09：同 repoId 物理目录替换漂移拒绝拦截（同样使用纯净 requestId）
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      const urlInDrift = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInDrift = host.findByTestId(root, 'clone-target-path-input')!;
+      const folderDrift = host.findByTestId(root, 'clone-folder-select')!;
+      urlInDrift.value = 'file:///tmp/turret-11i/origin-a.git';
+      host.dispatchEvent(urlInDrift, 'input');
+      targetInDrift.value = repoAPath;
+      host.dispatchEvent(targetInDrift, 'input');
+      folderDrift.value = 'folder-11i';
+      host.dispatchEvent(folderDrift, 'change');
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+
+      clones[2].emit({
+        kind: 'completed',
+        operationId: clones[2].request.operationId,
+        seq: 1,
+        repoId: repoAId,
+        worktreePath: repoAPath,
+        canonicalGitDirPath: `${repoAPath}/.git`,
+        stateVersion: 2,
+      });
+      clones[2].deferred.resolve({
+        operationId: clones[2].request.operationId,
+        terminalKind: 'completed',
+        repoId: repoAId,
+        worktreePath: repoAPath,
+        cleanupStatus: 'NotNeeded',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(12);
+      expect(focusRequests).toHaveLength(2);
+      expect(focusRequests[1].requestId).not.toContain(':expected-repo=');
+      expect(repoStore.activeRepoId).toBeNull();
+      expect(bookmarkStore.bookmarks).toHaveLength(0);
+      expect(host.getTextContent(root)).toContain('底层物理目录已发生替换漂移');
       expect(host.getTextContent(root)).toContain('已中止原生开窗与书签分组登记');
 
       // 1c. 同源完整重克 -> 后端落盘唯一 recent -> 终态后迟到帧忽略 -> 纯净 requestId 打开 repo A 并登记进 Wave 11I 分组
@@ -946,9 +1031,9 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
           },
         ],
       };
-      clones[2].emit({
+      clones[3].emit({
         kind: 'progress',
-        operationId: clones[2].request.operationId,
+        operationId: clones[3].request.operationId,
         seq: 1,
         phase: 'Receiving',
         percent: 55,
@@ -956,9 +1041,9 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         total: 100,
         message: 'Receiving objects: 55% (55/100)',
       });
-      clones[2].emit({
+      clones[3].emit({
         kind: 'completed',
-        operationId: clones[2].request.operationId,
+        operationId: clones[3].request.operationId,
         seq: 2,
         repoId: repoAId,
         worktreePath: repoAPath,
@@ -966,9 +1051,9 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         stateVersion: 2,
       });
       // 终态后迟到帧必须被忽略
-      clones[2].emit({
+      clones[3].emit({
         kind: 'progress',
-        operationId: clones[2].request.operationId,
+        operationId: clones[3].request.operationId,
         seq: 3,
         phase: 'CheckingOut',
         percent: 10,
@@ -976,8 +1061,8 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         total: 10,
         message: 'late post-complete frame',
       });
-      clones[2].deferred.resolve({
-        operationId: clones[2].request.operationId,
+      clones[3].deferred.resolve({
+        operationId: clones[3].request.operationId,
         terminalKind: 'completed',
         repoId: repoAId,
         worktreePath: repoAPath,
@@ -986,8 +1071,8 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       });
       await flushAsyncTicks(14);
 
-      expect(focusRequests).toHaveLength(2);
-      expect(focusRequests[1].requestId).not.toContain(':expected-repo=');
+      expect(focusRequests).toHaveLength(3);
+      expect(focusRequests[2].requestId).not.toContain(':expected-repo=');
       expect(repoStore.activeRepoId).toBe(repoAId);
       expect(bookmarkStore.bookmarks).toHaveLength(1);
       expect(bookmarkStore.bookmarks[0].folderId).toBe('folder-11i');
@@ -1028,6 +1113,14 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       const formA = host.findByTestId(root, 'composer-slot')!.querySelector('form')!;
       host.dispatchEvent(formA, 'submit');
       await flushAsyncTicks(12);
+
+      // 切换至 History 核对主窗口渲染出的最新提交作者确为 Hyacine RepoA，再切回工作区保留后续草稿验证
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-history')!, 'click');
+      await flushAsyncTicks(10);
+      expect(host.getTextContent(root)).toContain('Hyacine RepoA');
+      expect(host.getTextContent(root)).toContain('feat(a): signed commit 11I');
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-working-copy')!, 'click');
+      await flushAsyncTicks(8);
 
       // 在 'main' 输入未提交草稿后请求打开 repo B：后端为 repo B 分配独立窗口 'repo-win-b'，
       // 'main' 必须保持 repo A 与本地草稿完全不被覆盖（OpenedNew 与 FocusedExisting 两种场景均验证）
@@ -1096,24 +1189,57 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       host.dispatchEvent(formB, 'submit');
       await flushAsyncTicks(12);
 
-      // 严格核验两仓出站 REPO_SET_IDENTITY 与 REPO_COMMIT 请求参数真实且完整
+      // 切换至 History 核对独立窗口 repo-win-b 渲染出的最新提交作者确为 Aglaea RepoB
+      host.dispatchEvent(host.findByTestId(rootB, 'shell-view-tab-history')!, 'click');
+      await flushAsyncTicks(10);
+      expect(host.getTextContent(rootB)).toContain('Aglaea RepoB');
+      expect(host.getTextContent(rootB)).toContain('feat(b): unsigned commit 11I');
+      expect(repoStore.pingResponse?.pong).toBe('pong');
+      expect(repoStore.bootstrap).not.toBeNull();
+      expect(repoStore.lastError).toBeNull();
+      expect(bootstrapCalls).toBe(2);
+
+      // 严格核验两仓出站 REPO_SET_IDENTITY 与 REPO_COMMIT 请求参数真实且完整，并完整恢复 I-R2-P1-07 既有断言
       expect(identityUpdates).toHaveLength(2);
+      expect(identityUpdates[0].repoId).toBe(repoAId);
+      expect(identityUpdates[0].gpgSign).toEqual({ op: 'set', value: 'Enabled' });
       expect(identityUpdates[0]).toMatchObject({
         repoId: repoAId,
         expectedConfigVersion: 'cfg-v1-sha256:11i-a-1',
         expectedCommonGitDirPath: `${repoAPath}/.git`,
         userName: { op: 'set', value: 'Hyacine RepoA' },
         userEmail: { op: 'set', value: 'hyacine-a@turret.local' },
-        gpgSign: { op: 'set', value: 'Enabled' },
       });
+      expect(identityUpdates[1].repoId).toBe(repoBId);
+      expect(identityUpdates[1].gpgSign).toEqual({ op: 'set', value: 'Disabled' });
       expect(identityUpdates[1]).toMatchObject({
         repoId: repoBId,
         expectedConfigVersion: 'cfg-v1-sha256:11i-b-1',
         expectedCommonGitDirPath: `${repoBPath}/.git`,
         userName: { op: 'set', value: 'Aglaea RepoB' },
         userEmail: { op: 'set', value: 'aglaea-b@turret.local' },
-        gpgSign: { op: 'set', value: 'Disabled' },
       });
+
+      expect(recordedCommits).toEqual([
+        {
+          repoId: repoAId,
+          subject: 'feat(a): signed commit 11I',
+          authorName: 'Hyacine RepoA',
+          authorEmail: 'hyacine-a@turret.local',
+          gpgSignEnabled: true,
+        },
+        {
+          repoId: repoBId,
+          subject: 'feat(b): unsigned commit 11I',
+          authorName: 'Aglaea RepoB',
+          authorEmail: 'aglaea-b@turret.local',
+          gpgSignEnabled: false,
+        },
+      ]);
+      expect(historyMap.get(repoAId)![0].authorName).toBe('Hyacine RepoA');
+      expect(historyMap.get(repoAId)![0].authorEmail).toBe('hyacine-a@turret.local');
+      expect(historyMap.get(repoBId)![0].authorName).toBe('Aglaea RepoB');
+      expect(historyMap.get(repoBId)![0].authorEmail).toBe('aglaea-b@turret.local');
 
       expect(commitRequests).toEqual([
         {
@@ -1199,12 +1325,17 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
     const stageCalls: RecordedStageRequest[] = [];
     const exitDispatches: RecordedActionDispatch[] = [];
     let listRefsCount = 0;
+    let bootstrapCalls = 0;
 
     let pendingPullDeferred: Deferred<SyncOperationResponse> | null = null;
     let pendingPullEmit: ((f: SyncStreamFrame) => void) | null = null;
     let pendingPullReq: PullRequest | null = null;
 
     const transport = create11ITransport({
+      [IPC_COMMANDS.APP_BOOTSTRAP]: () => {
+        bootstrapCalls += 1;
+        return makeBootstrap();
+      },
       [IPC_COMMANDS.BOOKMARKS_LIST]: (): BookmarkStoreSnapshot => ({
         schemaVersion: 1,
         folders: [],
@@ -1226,10 +1357,17 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       [IPC_COMMANDS.REPO_GET_SNAPSHOT]: () => structuredClone(currentSnap),
       [IPC_COMMANDS.REPO_LIST_HISTORY]: (args): CommitHistoryPage => {
         const req = readRequestArg<CommitHistoryRequest>(args);
-        const oid = req.refName?.includes('preview') ? makeOid(402) : currentSnap.headOid!;
+        const matchedBranch = req.refName
+          ? currentRefs.localBranches.find(
+              (b) => b.fullName === req.refName || b.shortName === req.refName,
+            )
+          : undefined;
+        const oid = req.refName?.includes('preview')
+          ? makeOid(402)
+          : (matchedBranch?.targetOid ?? currentSnap.headOid!);
         const subj = req.refName?.includes('preview')
           ? 'feat(preview): non-HEAD history entry'
-          : 'feat(work): current head commit';
+          : `feat(work): commit ${oid.slice(0, 7)}`;
         return {
           repoId,
           refName: req.refName,
@@ -1388,6 +1526,7 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
           stateVersion: nextVer,
           indexVersion: nextIdx,
           worktreePath: repoPath,
+          headKind: currentSnap.headKind,
           headBranch: currentSnap.headBranch,
           headOid: currentSnap.headOid,
           operationKind: currentSnap.operationKind,
@@ -1395,11 +1534,11 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
           conflictedPaths: [],
           allowedActions: {
             hasStagedChanges: true,
-            canCommit: false,
+            canCommit: true,
             canStage: false,
             canUnstage: true,
             canContinueOperation: true,
-            canSkipOperation: false,
+            canSkipOperation: currentSnap.operationKind === 'Rebasing',
             canAbortOperation: true,
             canCreateBranchAtHead: true,
           },
@@ -1414,7 +1553,7 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
             },
           ],
         });
-        currentRefs = { ...currentRefs, stateVersion: nextVer };
+        currentRefs = { ...currentRefs, stateVersion: nextVer, dirty: true };
         return structuredClone(currentSnap);
       },
       [IPC_COMMANDS.ACTION_DISPATCH]: (args): unknown => {
@@ -1439,6 +1578,7 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
             stateVersion: nextVer,
             indexVersion: currentSnap.indexVersion + 1,
             worktreePath: repoPath,
+            headKind: 'Normal',
             headBranch: 'feat/11i-work',
             headOid: newHeadOid,
             operationKind: 'None',
@@ -1446,12 +1586,13 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
             conflictedPaths: [],
             files: [],
           });
-          // 同步更新 currentRefs 的 headOid 与当前本地分支 targetOid，确保三者严格一致
+          // 同步更新后端返回的 refs 样本：恢复 Branch 态、清除 dirty、同步新 HEAD 与分支 targetOid
           currentRefs = {
             ...currentRefs,
             stateVersion: nextVer,
             headRef: 'refs/heads/feat/11i-work',
             headOid: newHeadOid,
+            dirty: false,
             localBranches: currentRefs.localBranches.map((b) =>
               b.shortName === 'feat/11i-work'
                 ? { ...b, isHead: true, targetOid: newHeadOid }
@@ -1481,6 +1622,12 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         props: { windowLabel: 'main' },
       });
       await flushAsyncTicks(12);
+      // I-R2-P1-14：严格校验冻结 PING 协议握手成功并完成了 APP_BOOTSTRAP 引导，无握手错误
+      expect(repoStore.pingResponse?.pong).toBe('pong');
+      expect(repoStore.pingResponse?.platform).toBe('macos');
+      expect(repoStore.bootstrap).not.toBeNull();
+      expect(repoStore.lastError).toBeNull();
+      expect(bootstrapCalls).toBe(1);
       await openRepoInToolbar(host, root, repoPath);
 
       // 1. 先在已跟踪且已推送的 main 分支验证 Amend 已推送风险提示（isPushedToUpstream=true）与原稿可逆恢复
@@ -1707,7 +1854,7 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
           },
         ],
       });
-      currentRefs = { ...currentRefs, stateVersion: mergeConfVer };
+      currentRefs = { ...currentRefs, stateVersion: mergeConfVer, dirty: true };
       pendingPullEmit!({
         kind: 'completed',
         operationId: pendingPullReq!.operationId,
@@ -1726,6 +1873,11 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
 
       expect(host.findByTestId(root, 'status-banner-operation')).not.toBeNull();
       expect(host.findByTestId(root, 'status-banner-action-continue')!.disabled).toBe(true);
+      expect(host.findByTestId(root, 'branches-tree')!.getAttribute('data-dirty')).toBe('true');
+      expect(host.findByTestId(root, 'toolbar-branch-root')!.getAttribute('data-dirty')).toBe(
+        'true',
+      );
+      expect(host.findByTestId(root, 'toolbar-branch-dirty-indicator')).not.toBeNull();
       const abortBtn = host.findByTestId(root, 'status-banner-action-abort')!;
       expect(abortBtn.disabled).toBe(false);
       host.dispatchEvent(abortBtn, 'click');
@@ -1736,9 +1888,15 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         new RegExp(`^operation\\.exit:abort:[^:]+:${mergeConfVer}:${mergeConfIdx}$`),
       );
       expect(host.findByTestId(root, 'status-banner-operation')).toBeNull();
+      expect(host.findByTestId(root, 'branches-tree')!.getAttribute('data-dirty')).toBe('false');
+      expect(host.findByTestId(root, 'toolbar-branch-root')!.getAttribute('data-dirty')).toBe(
+        'false',
+      );
+      expect(host.findByTestId(root, 'toolbar-branch-dirty-indicator')).toBeNull();
 
-      // 8. Pull --rebase 完整闭环（I-R1-P1-12）：未解决冲突（Continue 禁用）-> 点击 Stage All 触发 REPO_STAGE_PATHS 解决
-      //    -> Continue 自动解禁 -> 点击触发正式 ACTION_DISPATCH -> 快照 HEAD、currentRefs.headOid 与本地分支 targetOid 三方一致
+      // 8. Pull --rebase 完整闭环（I-R2-P1-12）：严格对齐真实后端 Rebase Detached 中间态样本
+      //    （headKind='Detached', headBranch=null, headRef=null, dirty=true, canSkipOperation=true, 原分支 targetOid 保持 404 不提前改写）
+      //    -> Stage All 解决冲突 -> Continue 正式 ACTION_DISPATCH -> 核验生产组件 DOM 与 repoStore 实际消费的分支目标、HEAD 与脏状态
       host.dispatchEvent(host.findByTestId(root, 'sync-pull-strategy-toggle')!, 'click');
       await flushAsyncTicks(4);
       host.dispatchEvent(host.findByTestId(root, 'sync-pull-strategy-rebase')!, 'click');
@@ -1753,14 +1911,15 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       expect(pullCalls).toHaveLength(2);
       expect(pullCalls[1].strategy).toBe('rebase');
 
-      // 8a. 先进入真实的未解决 Rebase 冲突态（conflictCount=1, canContinueOperation=false）
+      // 8a. 进入与真实后端快照一致的未解决 Rebase 冲突中间态（Detached HEAD + dirty=true + 分支引用尚未推进）
       const rbConfVer = currentSnap.stateVersion + 1;
       const rbConfIdx = currentSnap.indexVersion + 1;
       currentSnap = makeRepoSnap(repoId, {
         stateVersion: rbConfVer,
         indexVersion: rbConfIdx,
         worktreePath: repoPath,
-        headBranch: 'feat/11i-work',
+        headKind: 'Detached',
+        headBranch: null,
         headOid: makeOid(408),
         operationKind: 'Rebasing',
         conflictCount: 1,
@@ -1771,7 +1930,7 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
           canStage: true,
           canUnstage: false,
           canContinueOperation: false,
-          canSkipOperation: false,
+          canSkipOperation: true,
           canAbortOperation: true,
           canCreateBranchAtHead: true,
         },
@@ -1789,10 +1948,14 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       currentRefs = {
         ...currentRefs,
         stateVersion: rbConfVer,
+        headRef: null,
         headOid: makeOid(408),
-        localBranches: currentRefs.localBranches.map((b) =>
-          b.shortName === 'feat/11i-work' ? { ...b, targetOid: makeOid(408) } : b,
-        ),
+        dirty: true,
+        localBranches: currentRefs.localBranches.map((b) => ({
+          ...b,
+          isHead: false,
+          targetOid: b.shortName === 'feat/11i-work' ? makeOid(404) : b.targetOid,
+        })),
       };
       pendingPullEmit!({
         kind: 'completed',
@@ -1812,8 +1975,30 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
 
       expect(host.findByTestId(root, 'status-banner-operation')).not.toBeNull();
       expect(host.findByTestId(root, 'status-banner-action-continue')!.disabled).toBe(true);
+      expect(host.findByTestId(root, 'status-banner-action-skip')).not.toBeNull();
+      expect(host.findByTestId(root, 'status-banner-action-skip')!.disabled).toBe(false);
+      expect(repoStore.snapshot?.headKind).toBe('Detached');
+      expect(repoStore.snapshot?.headBranch).toBeNull();
+      expect(repoStore.snapshot?.headOid).toBe(makeOid(408));
+      expect(host.findByTestId(root, 'branches-tree')!.getAttribute('data-dirty')).toBe('true');
+      expect(host.findByTestId(root, 'toolbar-branch-root')!.getAttribute('data-dirty')).toBe(
+        'true',
+      );
+      expect(host.findByTestId(root, 'toolbar-branch-dirty-indicator')).not.toBeNull();
+      expect(
+        host.getTextContent(host.findByTestId(root, 'toolbar-branch-current-label')!),
+      ).toContain(makeOid(408).slice(0, 7));
+      expect(
+        host.findByTestId(root, 'branches-tree-branch-feat/11i-work')!.getAttribute('data-head'),
+      ).toBeNull();
+      // 点击侧栏分支预览其在 Rebase 中间态尚未推进的目标提交（404），再切回工作区执行 Stage All
+      host.dispatchEvent(host.findByTestId(root, 'branches-tree-branch-feat/11i-work')!, 'click');
+      await flushAsyncTicks(10);
+      expect(host.getTextContent(root)).toContain(makeOid(404).slice(0, 7));
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-working-copy')!, 'click');
+      await flushAsyncTicks(8);
 
-      // 8b. 通过工作区 Stage All 触发 REPO_STAGE_PATHS 标记冲突已解决，确认 Continue 按钮解禁
+      // 8b. 通过工作区 Stage All 触发 REPO_STAGE_PATHS 标记冲突已解决，确认 Continue 按钮解禁且仍保持 Rebase 中间脏态
       const stageAllBtn = host.findByTestId(root, 'file-list-stage-all')!;
       expect(stageAllBtn.disabled).toBe(false);
       host.dispatchEvent(stageAllBtn, 'click');
@@ -1831,8 +2016,9 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
       const resolvedIdx = currentSnap.indexVersion;
       const continueBtn = host.findByTestId(root, 'status-banner-action-continue')!;
       expect(continueBtn.disabled).toBe(false);
+      expect(host.findByTestId(root, 'branches-tree')!.getAttribute('data-dirty')).toBe('true');
 
-      // 8c. 点击 Continue 触发正式 ACTION_DISPATCH，核验完整版本参数、refs 刷新与三方 OID 一致性
+      // 8c. 点击 Continue 触发正式 ACTION_DISPATCH，核验真实组件 DOM 与 repoStore 消费到的分支目标、HEAD 和脏状态
       const refsCountBeforeContinue = listRefsCount;
       host.dispatchEvent(continueBtn, 'click');
       await flushAsyncTicks(14);
@@ -1843,12 +2029,607 @@ describe('M1.1 Wave 11I · Full End-to-End UI Integration Acceptance', () => {
         new RegExp(`^operation\\.exit:continue:[^:]+:${resolvedVer}:${resolvedIdx}$`),
       );
       expect(host.findByTestId(root, 'status-banner-operation')).toBeNull();
+      expect(repoStore.snapshot?.headKind).toBe('Normal');
+      expect(repoStore.snapshot?.headBranch).toBe('feat/11i-work');
       expect(repoStore.snapshot?.headOid).toBe(makeOid(409));
       expect(currentRefs.headOid).toBe(makeOid(409));
       expect(
         currentRefs.localBranches.find((b) => b.shortName === 'feat/11i-work')?.targetOid,
       ).toBe(makeOid(409));
       expect(listRefsCount).toBeGreaterThan(refsCountBeforeContinue);
+      expect(host.findByTestId(root, 'branches-tree')!.getAttribute('data-dirty')).toBe('false');
+      expect(host.findByTestId(root, 'toolbar-branch-root')!.getAttribute('data-dirty')).toBe(
+        'false',
+      );
+      expect(host.findByTestId(root, 'toolbar-branch-dirty-indicator')).toBeNull();
+      expect(
+        host.getTextContent(host.findByTestId(root, 'toolbar-branch-current-label')!),
+      ).toContain('feat/11i-work');
+      const featBranchRowAfterContinue = host.findByTestId(
+        root,
+        'branches-tree-branch-feat/11i-work',
+      )!;
+      expect(featBranchRowAfterContinue.getAttribute('data-head')).toBe('true');
+      host.dispatchEvent(featBranchRowAfterContinue, 'click');
+      await flushAsyncTicks(10);
+      expect(host.getTextContent(root)).toContain(makeOid(409).slice(0, 7));
+      expect(getActiveIpcChannelCount()).toBe(0);
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // I-R2-P1-14: 独立握手失败路径验收（PING 返回不匹配 nonce 时拒绝执行 APP_BOOTSTRAP 并暴露 InvalidInput 错误）
+  // --------------------------------------------------------------------------
+  it('11I Handshake Guard (I-R2-P1-14): rejects mismatched PING nonce and aborts APP_BOOTSTRAP hydration', async () => {
+    let bootstrapCalls = 0;
+    const seenNonces: string[] = [];
+    const transport = create11ITransport({
+      [IPC_COMMANDS.PING]: (args): PingResponse => {
+        const req = readRequestArg<PingRequest>(args);
+        seenNonces.push(req.nonce);
+        return {
+          pong: 'pong',
+          nonce: `${req.nonce}-tampered`,
+          serverTimeMs: logicalDateNowMs,
+          platform: 'macos',
+        };
+      },
+      [IPC_COMMANDS.APP_BOOTSTRAP]: () => {
+        bootstrapCalls += 1;
+        return makeBootstrap();
+      },
+      [IPC_COMMANDS.BOOKMARKS_LIST]: (): BookmarkStoreSnapshot => ({
+        schemaVersion: 1,
+        folders: [],
+        bookmarks: [],
+        recents: [],
+      }),
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main' },
+      });
+      await flushAsyncTicks(12);
+
+      expect(seenNonces.length).toBeGreaterThanOrEqual(1);
+      expect(bootstrapCalls).toBe(0);
+      expect(repoStore.pingResponse).toBeNull();
+      expect(repoStore.bootstrap).toBeNull();
+      expect(repoStore.lastError?.code).toBe('InvalidInput');
+      expect(repoStore.lastError?.message).toContain('handshake');
+      expect(getActiveIpcChannelCount()).toBe(0);
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // RES-R1-P1-07: 使用前缀明确可区分的 40 位 OID 验证生产 App.svelte 对 refs 完整 OID 的消费与脏分支目标拦截
+  // --------------------------------------------------------------------------
+  it('RES-R1-P1-07: verifies distinct-prefix 40-char OID consumption and rejects mismatched localBranch targetOid', async () => {
+    const repoId = 'repo-res-p1-07-distinct-oid';
+    const repoPath = '/tmp/turret-ui-11i/distinct-oid-repo';
+    const oidBefore = 'a110404000000000000000000000000000000404';
+    const oidDetached = 'b220408000000000000000000000000000000408';
+    const oidAfter = 'c330409000000000000000000000000000000409';
+
+    let currentSnap = makeRepoSnap(repoId, {
+      stateVersion: 1,
+      indexVersion: 1,
+      worktreePath: repoPath,
+      headKind: 'Detached',
+      headBranch: null,
+      headOid: oidDetached,
+      operationKind: 'Rebasing',
+      conflictCount: 0,
+      conflictedPaths: [],
+      allowedActions: {
+        hasStagedChanges: true,
+        canCommit: true,
+        canStage: false,
+        canUnstage: true,
+        canContinueOperation: true,
+        canSkipOperation: true,
+        canAbortOperation: true,
+        canCreateBranchAtHead: true,
+      },
+      files: [
+        {
+          repoPath: 'shared.txt',
+          displayPath: 'shared.txt',
+          indexStatus: 'Modified',
+          worktreeStatus: 'Unmodified',
+          oldPath: null,
+          isConflicted: false,
+        },
+      ],
+    });
+
+    let currentRefs: RefTreeSnapshot = {
+      repoId,
+      stateVersion: 1,
+      headRef: null,
+      headOid: oidDetached,
+      dirty: true,
+      localBranches: [
+        makeRefEntry('feat/11i-work', oidBefore, {
+          isHead: false,
+          upstreamFullName: null,
+          aheadBehind: null,
+        }),
+      ],
+      remoteBranches: [],
+      tags: [],
+      lastFetchTimestampMs: null,
+    };
+
+    const transport = create11ITransport({
+      [IPC_COMMANDS.APP_BOOTSTRAP]: () => makeBootstrap(),
+      [IPC_COMMANDS.BOOKMARKS_LIST]: (): BookmarkStoreSnapshot => ({
+        schemaVersion: 1,
+        folders: [],
+        bookmarks: [],
+        recents: [],
+      }),
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (): WindowFocusResponse => ({
+        outcome: 'OpenedNew',
+        windowLabel: 'main',
+        repoId,
+        canonicalWorktreePath: repoPath,
+        canonicalGitDirPath: `${repoPath}/.git`,
+        snapshot: structuredClone(currentSnap),
+      }),
+      [IPC_COMMANDS.REPO_LIST_REFS]: () => structuredClone(currentRefs),
+      [IPC_COMMANDS.REPO_GET_SNAPSHOT]: () => structuredClone(currentSnap),
+      [IPC_COMMANDS.REPO_LIST_HISTORY]: (args): CommitHistoryPage => {
+        const req = readRequestArg<CommitHistoryRequest>(args);
+        const matchedBranch = req.refName
+          ? currentRefs.localBranches.find(
+              (b) => b.fullName === req.refName || b.shortName === req.refName,
+            )
+          : undefined;
+        const oid = matchedBranch?.targetOid ?? currentSnap.headOid!;
+        return {
+          repoId,
+          refName: req.refName,
+          requestId: req.requestId,
+          stateVersion: currentSnap.stateVersion,
+          entries: [
+            makeCommitEntry(
+              oid,
+              `distinct-commit-${oid.slice(0, 7)}`,
+              'Hyacine',
+              'hyacine@turret.local',
+              true,
+            ),
+          ],
+          nextCursor: null,
+          hasMore: false,
+        };
+      },
+      [IPC_COMMANDS.REPO_GET_COMMIT_DETAIL]: (args): CommitDetailResponse => {
+        const req = readRequestArg<CommitDetailRequest>(args);
+        return makeCommitDetail(
+          repoId,
+          req.requestId,
+          makeCommitEntry(
+            req.commitOid,
+            `distinct-commit-${req.commitOid.slice(0, 7)}`,
+            'Hyacine',
+            'hyacine@turret.local',
+            false,
+          ),
+        );
+      },
+      [IPC_COMMANDS.ACTION_DISPATCH]: (args): unknown => {
+        const actionId = readArgString(args, 'actionId') ?? '';
+        if (actionId.startsWith('operation.exit:continue:')) {
+          const nextVer = currentSnap.stateVersion + 1;
+          currentSnap = makeRepoSnap(repoId, {
+            stateVersion: nextVer,
+            indexVersion: currentSnap.indexVersion + 1,
+            worktreePath: repoPath,
+            headKind: 'Normal',
+            headBranch: 'feat/11i-work',
+            headOid: oidAfter,
+            operationKind: 'None',
+            conflictCount: 0,
+            conflictedPaths: [],
+            files: [],
+          });
+          currentRefs = {
+            ...currentRefs,
+            stateVersion: nextVer,
+            headRef: 'refs/heads/feat/11i-work',
+            headOid: oidAfter,
+            dirty: false,
+            localBranches: [
+              makeRefEntry('feat/11i-work', oidAfter, {
+                isHead: true,
+                upstreamFullName: null,
+                aheadBehind: null,
+              }),
+            ],
+          };
+          return null;
+        }
+        return null;
+      },
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main' },
+      });
+      await flushAsyncTicks(12);
+
+      // 打开仓库进入 Rebase Detached 中间态，验证明确不同前缀的 7 位短 OID 可精准区分
+      await openRepoInToolbar(host, root, repoPath);
+      await flushAsyncTicks(14);
+
+      const toolbarBranchText = host.getTextContent(
+        host.findByTestId(root, 'toolbar-branch-current-label')!,
+      );
+      expect(toolbarBranchText).toContain('b220408');
+      expect(toolbarBranchText).not.toContain('a110404');
+      expect(toolbarBranchText).not.toContain('c330409');
+
+      // 点击侧栏 feat/11i-work 确认中间态引用目标仍是 a110404（区别于 b220408 / c330409）
+      host.dispatchEvent(host.findByTestId(root, 'branches-tree-branch-feat/11i-work')!, 'click');
+      await flushAsyncTicks(10);
+      expect(host.getTextContent(root)).toContain('distinct-commit-a110404');
+      expect(host.getTextContent(root)).not.toContain('distinct-commit-c330409');
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-working-copy')!, 'click');
+      await flushAsyncTicks(8);
+
+      // 触发 Continue 后，验证后端推送的 40 位 OID（c330409...）被生产组件真正消费
+      const continueBtn = host.findByTestId(root, 'status-banner-action-continue')!;
+      expect(continueBtn.disabled).toBe(false);
+      host.dispatchEvent(continueBtn, 'click');
+      await flushAsyncTicks(14);
+
+      expect(repoStore.snapshot?.headOid).toBe(oidAfter);
+      expect(currentRefs.headOid).toBe(oidAfter);
+      expect(
+        currentRefs.localBranches.find((b) => b.shortName === 'feat/11i-work')?.targetOid,
+      ).toBe(oidAfter);
+
+      const branchRowAfter = host.findByTestId(root, 'branches-tree-branch-feat/11i-work')!;
+      expect(branchRowAfter.getAttribute('data-head')).toBe('true');
+      host.dispatchEvent(branchRowAfter, 'click');
+      await flushAsyncTicks(10);
+      const commitListEl = host.findByTestId(root, 'commit-list-root')!;
+      expect(host.getTextContent(commitListEl)).toContain('distinct-commit-c330409');
+      expect(host.getTextContent(commitListEl)).not.toContain('distinct-commit-a110404');
+
+      // 反向核验：生产 `shouldAcceptTransactionalRefs` 必须拒绝 `localBranch.targetOid` 与 `snapshot.headOid` 不一致的脏引用树
+      const appMod: object = await import('../../src/App.svelte');
+      const rawAcceptFn: unknown = Reflect.get(appMod, 'shouldAcceptTransactionalRefs');
+      expect(typeof rawAcceptFn).toBe('function');
+      const shouldAccept = rawAcceptFn as (params: {
+        snapshotApplied: boolean;
+        expectedRepoId: string;
+        incomingSnapshot: RepoSnapshot;
+        incomingRefs: RefTreeSnapshot;
+        currentRefs: RefTreeSnapshot | null;
+        refreshFailed?: boolean;
+      }) => boolean;
+      const mismatchedRefs: RefTreeSnapshot = {
+        ...structuredClone(currentRefs),
+        stateVersion: currentSnap.stateVersion + 1,
+        headOid: oidAfter,
+        localBranches: [
+          makeRefEntry('feat/11i-work', oidBefore, {
+            isHead: true,
+            upstreamFullName: null,
+            aheadBehind: null,
+          }),
+        ],
+      };
+      const snapForCheck = { ...structuredClone(currentSnap), stateVersion: currentSnap.stateVersion + 1 };
+      expect(
+        shouldAccept({
+          snapshotApplied: true,
+          expectedRepoId: repoId,
+          incomingSnapshot: snapForCheck,
+          incomingRefs: mismatchedRefs,
+          currentRefs,
+          refreshFailed: false,
+        }),
+      ).toBe(false);
+      expect(
+        shouldAccept({
+          snapshotApplied: true,
+          expectedRepoId: repoId,
+          incomingSnapshot: snapForCheck,
+          incomingRefs: {
+            ...mismatchedRefs,
+            localBranches: [
+              makeRefEntry('feat/11i-work', oidAfter, {
+                isHead: true,
+                upstreamFullName: null,
+                aheadBehind: null,
+              }),
+            ],
+          },
+          currentRefs,
+          refreshFailed: false,
+        }),
+      ).toBe(true);
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // RES-R1-P1-01: RepoIdentity 在不确定写入/需要恢复重扫时禁用保存，且点击恢复先真正执行仓库恢复重扫再重读身份
+  // --------------------------------------------------------------------------
+  it('RES-R1-P1-01: RepoIdentity blocks saves when needsRecovery is active and runs real repo recovery before reloading identity', async () => {
+    const repoId = 'repo-res-p1-01-recovery-ui';
+    const callOrder: string[] = [];
+    let recoverShouldFail = true;
+
+    const initialIdentity: RepoIdentitySnapshot = {
+      repoId,
+      gitDirPath: '/tmp/turret-ui-11i/recovery-repo/.git',
+      commonGitDirPath: '/tmp/turret-ui-11i/recovery-repo/.git',
+      sharesGitDir: false,
+      configVersion: 'cfg-ver-1',
+      userName: { localValue: 'Before', effectiveValue: 'Before', origin: 'Local' },
+      userEmail: { localValue: 'before@turret.local', effectiveValue: 'before@turret.local', origin: 'Local' },
+      gpgSign: { localSetting: 'Inherit', effectiveEnabled: false, origin: 'Unset' },
+    };
+    const recoveredIdentity: RepoIdentitySnapshot = {
+      ...initialIdentity,
+      configVersion: 'cfg-ver-2',
+      userName: { localValue: 'Recovered', effectiveValue: 'Recovered', origin: 'Local' },
+    };
+
+    let identityLoads = 0;
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const RepoIdentityComp = await compileClientSvelteComponent<Record<string, unknown>>(
+        'src/components/settings/RepoIdentity.svelte',
+        host.renderer,
+      );
+      mounted = mount(RepoIdentityComp, {
+        target: root,
+        renderer: host.renderer,
+        props: {
+          repoId,
+          repoLabel: 'recovery-repo',
+          getIdentity: async () => {
+            identityLoads += 1;
+            callOrder.push(`getIdentity#${identityLoads}`);
+            return identityLoads === 1 ? structuredClone(initialIdentity) : structuredClone(recoveredIdentity);
+          },
+          setIdentity: async () => {
+            callOrder.push('setIdentity');
+            const err: CommandError = {
+              code: 'IoError',
+              message: 'post-write rescan failed with uncertain outcome',
+              retryable: false,
+              details: {
+                reason: 'identity_post_write_failure',
+                needsRecovery: true,
+                writeOutcomeUncertain: true,
+                mutatedFields: ['user.name'],
+                uncertainFields: ['user.email'],
+                failedFields: ['user.email'],
+                recoveryHint: '请先执行仓库恢复重扫',
+              },
+              operationId: 'op-ui-recover',
+              latestStateVersion: 1,
+              latestIndexVersion: 1,
+            };
+            throw err;
+          },
+          recoverRepo: async (targetId: string) => {
+            callOrder.push(`recoverRepo:${targetId}`);
+            if (recoverShouldFail) {
+              throw {
+                code: 'IoError',
+                message: 'HEAD still broken during first recovery attempt',
+                retryable: false,
+              };
+            }
+          },
+        },
+      });
+      await flushAsyncTicks(12);
+
+      // 发起保存，触发后端不确定结果 + needsRecovery
+      const nameInput = host.findByTestId(root, 'repo-identity-userName-input')!;
+      nameInput.value = 'After';
+      host.dispatchEvent(nameInput, 'input');
+      await flushAsyncTicks(4);
+
+      const saveBtn = host.findByTestId(root, 'repo-identity-save-btn')!;
+      expect(saveBtn.disabled).toBe(false);
+      host.dispatchEvent(saveBtn, 'click');
+      await flushAsyncTicks(12);
+
+      const panel = host.findByTestId(root, 'repo-identity-panel')!;
+      expect(panel.getAttribute('data-needs-recovery')).toBe('true');
+      expect(host.findByTestId(root, 'repo-identity-recovery-banner')).not.toBeNull();
+      expect(host.findByTestId(root, 'repo-identity-save-btn')!.disabled).toBe(true);
+
+      // 首次恢复失败：必须保持 needsRecovery = true，绝不放行保存
+      const recoverBtn = host.findByTestId(root, 'repo-identity-recover-btn')!;
+      host.dispatchEvent(recoverBtn, 'click');
+      await flushAsyncTicks(12);
+      expect(panel.getAttribute('data-needs-recovery')).toBe('true');
+      expect(host.findByTestId(root, 'repo-identity-save-btn')!.disabled).toBe(true);
+      expect(identityLoads).toBe(1);
+
+      // 修复磁盘后再次点击恢复：必须先执行 recoverRepo 再执行 getIdentity，随后解除 needsRecovery
+      recoverShouldFail = false;
+      host.dispatchEvent(host.findByTestId(root, 'repo-identity-recover-btn')!, 'click');
+      await flushAsyncTicks(12);
+
+      expect(panel.getAttribute('data-needs-recovery')).toBe('false');
+      expect(host.findByTestId(root, 'repo-identity-recovery-banner')).toBeNull();
+      expect(callOrder).toEqual([
+        'getIdentity#1',
+        'setIdentity',
+        `recoverRepo:${repoId}`,
+        `recoverRepo:${repoId}`,
+        'getIdentity#2',
+      ]);
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // RES-R1-P1-02: Clone 交付开窗返回 ReservedConcurrent 时，绝不提前调用 bookmarksMutate 登记书签分组
+  // --------------------------------------------------------------------------
+  it('RES-R1-P1-02: App does not mutate bookmark folder when clone delivery window open returns ReservedConcurrent', async () => {
+    const repoId = 'repo-res-p1-02-concurrent-clone';
+    const worktreePath = '/tmp/turret-ui-11i/clone-reserved-concurrent';
+    const folderId = 'folder-res-p1-02';
+    const bookmarkMutations: BookmarkMutationRequest[] = [];
+    let pendingCloneEmit: ((frame: CloneStreamFrame) => void) | null = null;
+    let pendingCloneDeferred: Deferred<CloneRepoResponse> | null = null;
+
+    const transport = create11ITransport({
+      [IPC_COMMANDS.APP_BOOTSTRAP]: () => makeBootstrap(),
+      [IPC_COMMANDS.BOOKMARKS_LIST]: (): BookmarkStoreSnapshot => ({
+        schemaVersion: 1,
+        folders: [{ id: folderId, name: 'Workspaces', parentId: null, sortOrder: 0 }],
+        bookmarks: [],
+        recents: [],
+      }),
+      [IPC_COMMANDS.BOOKMARKS_MUTATE]: (args): BookmarkStoreSnapshot => {
+        const req = readRequestArg<BookmarkMutationRequest>(args);
+        bookmarkMutations.push(req);
+        return {
+          schemaVersion: 1,
+          folders: [{ id: folderId, name: 'Workspaces', parentId: null, sortOrder: 0 }],
+          bookmarks: [],
+          recents: [],
+        };
+      },
+      [IPC_COMMANDS.REPO_CLONE]: (args): Promise<CloneRepoResponse> => {
+        pendingCloneEmit = readCloneChannelEmit(args);
+        pendingCloneDeferred = createDeferred<CloneRepoResponse>();
+        return pendingCloneDeferred.promise;
+      },
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (): WindowFocusResponse => ({
+        outcome: 'ReservedConcurrent',
+        windowLabel: 'repo-win-other',
+        repoId,
+        canonicalWorktreePath: worktreePath,
+        canonicalGitDirPath: `${worktreePath}/.git`,
+        snapshot: null,
+      }),
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main' },
+      });
+      await flushAsyncTicks(12);
+
+      // 切换到书签页，打开克隆弹窗并选择分组执行克隆
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-bookmarks')!, 'click');
+      await flushAsyncTicks(8);
+      const openCloneBtn = host.findByTestId(root, 'bookmarks-clone-btn')!;
+      host.dispatchEvent(openCloneBtn, 'click');
+      await flushAsyncTicks(8);
+
+      const urlInput = host.findByTestId(root, 'clone-remote-url-input')!;
+      urlInput.value = 'https://example.invalid/turret/demo.git';
+      host.dispatchEvent(urlInput, 'input');
+
+      const targetInput = host.findByTestId(root, 'clone-target-path-input')!;
+      targetInput.value = worktreePath;
+      host.dispatchEvent(targetInput, 'input');
+
+      const folderSelect = host.findByTestId(root, 'clone-folder-select')!;
+      folderSelect.value = folderId;
+      host.dispatchEvent(folderSelect, 'change');
+      await flushAsyncTicks(4);
+
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+      expect(pendingCloneDeferred).not.toBeNull();
+
+      pendingCloneEmit!({
+        kind: 'completed',
+        operationId: 'op-clone-reserved-concurrent',
+        seq: 1,
+        repoId,
+        worktreePath,
+        canonicalGitDirPath: `${worktreePath}/.git`,
+        stateVersion: 1,
+      });
+      pendingCloneDeferred!.resolve({
+        operationId: 'op-clone-reserved-concurrent',
+        terminalKind: 'completed',
+        repoId,
+        worktreePath,
+        cleanupStatus: 'NotNeeded',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(14);
+
+      expect(bookmarkMutations).toEqual([]);
       expect(getActiveIpcChannelCount()).toBe(0);
     } finally {
       if (mounted !== null) {

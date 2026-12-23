@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::support::m11_fixtures::{
-    audit_gitconfig_file_readonly, audit_host_gitconfig_readonly, BareRemoteFixture, CloneSide,
-    DualCloneFixture, HostGitConfigAuditSnapshot, IsolatedGitConfigFixture, SlowTransportFixture,
+    audit_gitconfig_file_readonly, BareRemoteFixture, CloneSide, DualCloneFixture,
+    HostGitConfigAuditSnapshot, IsolatedGitConfigFixture, SlowTransportFixture,
 };
 
 use turret_lib::env_fix::EnvFixState;
@@ -50,10 +50,11 @@ use turret_lib::ipc::{
     SyncStreamFrame, WindowFocusOutcome, WindowFocusRequest, WindowKind,
 };
 use turret_lib::platform::{
-    build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    is_executable_file, is_process_alive, is_symlink_or_reparse_point, normalize_os_path,
-    set_executable_permissions, strip_inherited_git_env, symlink_file_identity, AuthMode,
-    ExclusiveTempDir, FileIdentity, OsCommandSpec, PathResolutionMode, PlatformTarget,
+    build_git_command_spec, build_std_command_os, create_dir_reparse_or_symlink_for_test,
+    create_file_symlink_for_test, current_platform, default_git_program, is_executable_file,
+    is_process_alive, is_symlink_or_reparse_point, normalize_os_path, set_executable_permissions,
+    symlink_file_identity, AuthMode, ExclusiveTempDir, FileIdentity, OsCommandSpec,
+    PathResolutionMode, PlatformTarget,
 };
 use turret_lib::{
     cancel_repo_operation, commands, dispatch_action_envelope_to_targets,
@@ -213,7 +214,7 @@ fn canonicalize_path_within_fixture(path: &Path) -> PathBuf {
     resolved
 }
 
-/// 全隔离应用数据夹具 + 独立诱饵 `bookmarks.json` 守卫 + 宿主 `~/.gitconfig` 只读哈希审计
+/// 全隔离应用数据夹具 + 独立诱饵 `bookmarks.json` 守卫 + 独立 `decoy-home/.gitconfig` 哈希审计（I-R2-P1-06：零访问真实宿主 `~/.gitconfig`）
 struct IsolatedBAppDataFixture {
     _root_guard: ExclusiveTempDir,
     fixture_root: PathBuf,
@@ -221,7 +222,8 @@ struct IsolatedBAppDataFixture {
     decoy_data_dir: PathBuf,
     decoy_bookmarks_path: PathBuf,
     decoy_digest_before: DecoyBookmarksDigest,
-    gitconfig_before: HostGitConfigAuditSnapshot,
+    decoy_gitconfig_path: PathBuf,
+    decoy_gitconfig_before: HostGitConfigAuditSnapshot,
     git_iso_root: PathBuf,
 }
 
@@ -232,9 +234,11 @@ impl IsolatedBAppDataFixture {
             fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
         let active_data_dir = fixture_root.join("active-app-data");
         let decoy_data_dir = fixture_root.join("decoy-app-data");
+        let decoy_home_dir = fixture_root.join("decoy-home");
         let git_iso_root = fixture_root.join("default-git-iso");
         fs::create_dir_all(&active_data_dir).expect("create isolated active app-data dir");
         fs::create_dir_all(&decoy_data_dir).expect("create isolated decoy app-data dir");
+        fs::create_dir_all(&decoy_home_dir).expect("create isolated decoy home dir");
         fs::create_dir_all(&git_iso_root).expect("create isolated default git env dir");
         let _ = build_isolated_extra_envs(&git_iso_root, None);
 
@@ -271,8 +275,14 @@ impl IsolatedBAppDataFixture {
             "active and decoy app-data directories must remain disjoint"
         );
 
-        let gitconfig_before =
-            audit_host_gitconfig_readonly().expect("audit host ~/.gitconfig before test");
+        let decoy_gitconfig_path = decoy_home_dir.join(".gitconfig");
+        fs::write(
+            &decoy_gitconfig_path,
+            b"[user]\n\tname = Decoy B-Track Sentinel\n\temail = decoy-b@invalid.local\n",
+        )
+        .expect("write isolated decoy .gitconfig");
+        let decoy_gitconfig_before = audit_gitconfig_file_readonly(&decoy_gitconfig_path)
+            .expect("audit isolated decoy .gitconfig before test");
 
         Self {
             _root_guard: root_guard,
@@ -281,7 +291,8 @@ impl IsolatedBAppDataFixture {
             decoy_data_dir,
             decoy_bookmarks_path,
             decoy_digest_before,
-            gitconfig_before,
+            decoy_gitconfig_path,
+            decoy_gitconfig_before,
             git_iso_root,
         }
     }
@@ -315,11 +326,9 @@ impl IsolatedBAppDataFixture {
             "AppState data_dir must never touch decoy_data_dir '{}'",
             self.decoy_data_dir.display()
         );
-        // 统一在首次 Git 操作前为测试 AppState 注入隔离 HOME / XDG / GIT_CONFIG_GLOBAL / NOSYSTEM（I-R1-P1-01），
+        // 统一在首次 Git 操作前为测试 AppState 注入夹具专属隔离 HOME / XDG / GIT_CONFIG_GLOBAL / NOSYSTEM 与固定提交时间（I-R1-P1-01 / RES-R1-P1-04 / RES-R1-P2-01），
         // 若用例后续显式调用 `set_git_env_overrides` 则会覆盖此默认隔离配置
-        if state.repo_manager.git_env_overrides().is_empty() {
-            state.set_git_env_overrides(build_isolated_extra_envs(&self.git_iso_root, None));
-        }
+        state.set_git_env_overrides(build_isolated_extra_envs(&self.git_iso_root, None));
     }
 
     fn assert_isolated_unchanged(&self) {
@@ -344,11 +353,11 @@ impl IsolatedBAppDataFixture {
             );
         }
 
-        let gitconfig_after =
-            audit_host_gitconfig_readonly().expect("audit host ~/.gitconfig after test");
+        let decoy_gitconfig_after = audit_gitconfig_file_readonly(&self.decoy_gitconfig_path)
+            .expect("audit isolated decoy .gitconfig after test");
         assert_eq!(
-            gitconfig_after, self.gitconfig_before,
-            "host ~/.gitconfig must remain unchanged across b-track acceptance tests"
+            decoy_gitconfig_after, self.decoy_gitconfig_before,
+            "isolated decoy .gitconfig must remain unchanged across b-track acceptance tests"
         );
     }
 }
@@ -398,6 +407,15 @@ fn build_isolated_extra_envs(
             system_cfg.into_os_string(),
         ),
         (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        (OsString::from("GIT_ATTR_NOSYSTEM"), OsString::from("1")),
+        (
+            OsString::from("GIT_AUTHOR_DATE"),
+            OsString::from("1720000000 +0000"),
+        ),
+        (
+            OsString::from("GIT_COMMITTER_DATE"),
+            OsString::from("1720000000 +0000"),
+        ),
     ]
 }
 
@@ -430,12 +448,12 @@ fn build_isolated_git_cmd(
         policy: template_spec.policy,
     };
     let mut cmd = build_std_command_os(&os_spec);
-    strip_inherited_git_env(&mut cmd);
     cmd.env("PATH", env_state.merged_path_env());
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GCM_INTERACTIVE", "never");
     if readonly_probe {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     } else {
@@ -1032,11 +1050,12 @@ fn handle_git_http_connection(
                 policy: template_spec.policy,
             };
             let mut cmd = build_std_command_os(&os_spec);
-            strip_inherited_git_env(&mut cmd);
             cmd.env("PATH", env_state.merged_path_env());
             for (k, v) in extra_envs {
                 cmd.env(k, v);
             }
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            cmd.env("GCM_INTERACTIVE", "never");
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1405,6 +1424,33 @@ if cfg["mode"] == "deny":
     sys.stderr.write("gpg: signing failed: Operation cancelled by isolated test double\n")
     sys.stderr.flush()
     sys.exit(1)
+
+# I-R2-P1-15：严格校验 Git 传入的实际签名选键参数（-u / --local-user / -bsau <key>）与测试身份配置的 keyId 完全匹配
+requested_key = None
+j = 0
+while j < len(argv):
+    tok = argv[j]
+    if tok in ("-u", "--local-user") and j + 1 < len(argv):
+        requested_key = argv[j + 1]
+        j += 2
+        continue
+    if tok.startswith("--local-user="):
+        requested_key = tok.split("=", 1)[1]
+    elif tok.startswith("-u") and len(tok) > 2:
+        requested_key = tok[2:]
+    elif tok.startswith("-") and not tok.startswith("--") and tok.endswith("u") and j + 1 < len(argv):
+        requested_key = argv[j + 1]
+        j += 2
+        continue
+    j += 1
+
+if requested_key != key_id:
+    write_status(f"[GNUPG:] INV_SGNR 0 {requested_key or ''}\n[GNUPG:] FAILURE sign 1\n")
+    sys.stderr.write(
+        f"gpg: skipped \"{requested_key}\": requested signing key does not match isolated keyId \"{key_id}\"\n"
+    )
+    sys.stderr.flush()
+    sys.exit(2)
 
 sig_block = (
     "-----BEGIN PGP SIGNATURE-----\n"
@@ -2630,6 +2676,13 @@ fn b04_amend_message_only_with_staged_root_and_merge_boundaries() {
         )
         .await
         .expect("create root commit");
+
+        let root_commit_raw =
+            run_readonly_git_probe(&root_repo_dir, probe_iso.path(), &["cat-file", "-p", "HEAD"]);
+        assert!(
+            root_commit_raw.contains("1720000000 +0000"),
+            "RES-R1-P2-01: real app root commit must use deterministic fixed timestamp: {root_commit_raw}"
+        );
 
         let root_tree_before = run_readonly_git_probe(
             &root_repo_dir,
@@ -4144,7 +4197,1261 @@ fn b06_auth_askpass_allow_deny_cancel_local_hooks_and_zero_config_pollution() {
                 after_deny.allowed_actions.has_staged_changes,
                 "failed signing must preserve staged changes"
             );
+
+            // 6b-2（I-R2-P1-15）：切回 allow 但将 user.signingkey 改为不匹配测试键 -> 替身选键核对必须拒绝并保留暂存区
+            gpg_double.set_mode("allow");
+            assert!(build_isolated_git_cmd(
+                &sign_repo_dir,
+                sign_work.path(),
+                &["config", "--local", "user.signingkey", "WRONG_UNMATCHED_KEY"],
+                false,
+            )
+            .status()
+            .expect("set wrong signingkey")
+            .success());
+            let wrong_key_err = commands::repo_commit_in_state(
+                &state,
+                CommitRequest {
+                    repo_id: sign_repo_id.clone(),
+                    subject: "feat: mismatched signing key must be rejected".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-11c-b06-sign-wrong-key".to_string(),
+                    expected_state_version: after_deny.state_version,
+                    expected_index_version: after_deny.index_version,
+                },
+            )
+            .await
+            .expect_err("commit with mismatched user.signingkey must fail strict key-selection check");
+            assert_eq!(wrong_key_err.code, AppErrorCode::GitCliFailed);
+            assert_eq!(
+                run_readonly_git_probe(&sign_repo_dir, sign_work.path(), &["rev-parse", "HEAD"]),
+                signed_head_oid
+            );
             let _ = commands::repo_close_in_state(&state, sign_repo_id).await;
+        }
+
+        // --- 7（I-R2-P1-15）. 受控 SSH Agent（SSH_AUTH_SOCK）前后台分离、拒绝与等待期取消进程树回收 ---
+        {
+            let agent_work = ExclusiveTempDir::new_or_panic("turret-11c-b06-ssh-agent");
+            let agent_bare = BareRemoteFixture::new("11c-b06-ssh-agent-bare");
+            let agent_client = agent_work.path().join("client");
+            let agent_seed = agent_work.path().join("seed");
+            let agent_iso_envs = build_isolated_extra_envs(agent_work.path(), None);
+
+            let run_agent_git = |cwd: &Path, args: &[&str]| {
+                let mut cmd = build_isolated_git_cmd(cwd, agent_work.path(), args, false);
+                cmd.env("GIT_AUTHOR_DATE", "1720000300 +0000")
+                    .env("GIT_COMMITTER_DATE", "1720000300 +0000");
+                let out = cmd.output().expect("spawn ssh-agent fixture git");
+                assert!(
+                    out.status.success(),
+                    "ssh-agent fixture git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_agent_git(
+                agent_work.path(),
+                &[
+                    "clone",
+                    &agent_bare.file_url(),
+                    &strip_windows_verbatim_prefix(&agent_client).to_string_lossy(),
+                ],
+            );
+            run_agent_git(
+                agent_work.path(),
+                &[
+                    "clone",
+                    &agent_bare.file_url(),
+                    &strip_windows_verbatim_prefix(&agent_seed).to_string_lossy(),
+                ],
+            );
+            fs::write(agent_seed.join("agent_sync.txt"), b"ssh-agent-v2\n")
+                .expect("write agent_sync.txt");
+            run_agent_git(&agent_seed, &["add", "agent_sync.txt"]);
+            run_agent_git(&agent_seed, &["commit", "-m", "feat: ssh agent remote v2"]);
+            run_agent_git(&agent_seed, &["push", "origin", "main"]);
+            let expected_agent_oid = agent_bare
+                .ref_oid("refs/heads/main")
+                .expect("agent bare head oid");
+
+            let fake_sock = strip_windows_verbatim_prefix(
+                &agent_work.path().join("isolated-ssh-agent.sock"),
+            )
+            .to_string_lossy()
+            .into_owned();
+            let agent_daemon_py = agent_work.path().join("ssh_agent_daemon.py");
+            let agent_proto_log = agent_work.path().join("agent_protocol_calls.jsonl");
+            let agent_ready_marker = agent_work.path().join("ssh_agent_ready.json");
+            let agent_py = agent_work.path().join("ssh_agent_probe.py");
+            let agent_cfg = agent_work.path().join("ssh_agent_cfg.json");
+            let agent_log = agent_work.path().join("ssh_agent_calls.jsonl");
+            let agent_pid_marker = agent_work.path().join("ssh_agent_hang.pid");
+            let py_bin = resolve_python3_for_test(&EnvFixState::new());
+            let real_git_bin = strip_windows_verbatim_prefix(Path::new(
+                &EnvFixState::new().resolve_git_program(None),
+            ))
+            .to_string_lossy()
+            .into_owned();
+
+            // RES-R1-P1-13：启动真实受控 OpenSSH Agent 二进制协议守护进程（处理 REQUEST_IDENTITIES=11 -> 12 与 SIGN_REQUEST=13 -> 14）
+            let ssh_agent_daemon_src = r#"import hashlib, json, os, socket, struct, sys
+
+sock_path = sys.argv[1]
+proto_log = sys.argv[2]
+ready_path = sys.argv[3]
+
+SSH_AGENTC_REQUEST_IDENTITIES = 11
+SSH_AGENT_IDENTITIES_ANSWER = 12
+SSH_AGENTC_SIGN_REQUEST = 13
+SSH_AGENT_SIGN_RESPONSE = 14
+SSH_AGENT_FAILURE = 5
+
+def pack_ssh_str(b: bytes) -> bytes:
+    return struct.pack(">I", len(b)) + b
+
+def unpack_ssh_str(buf: bytes, off: int):
+    (n,) = struct.unpack_from(">I", buf, off)
+    off += 4
+    return buf[off:off+n], off + n
+
+def recv_exact(conn, n: int) -> bytes:
+    chunks = []
+    rem = n
+    while rem > 0:
+        d = conn.recv(rem)
+        if not d:
+            return b""
+        chunks.append(d)
+        rem -= len(d)
+    return b"".join(chunks)
+
+KEY_BLOB = pack_ssh_str(b"ssh-ed25519") + pack_ssh_str(b"TURRET_ISOLATED_AGENT_PUBKEY_32B")
+KEY_COMMENT = b"turret-isolated-agent-key"
+
+use_unix = hasattr(socket, "AF_UNIX") and os.name != "nt"
+if use_unix:
+    sock_abs = os.path.abspath(sock_path)
+    sock_dir = os.path.dirname(sock_abs)
+    sock_name = os.path.basename(sock_abs)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(sock_dir)
+        if os.path.exists(sock_name):
+            os.unlink(sock_name)
+        srv.bind(sock_name)
+    finally:
+        os.chdir(orig_cwd)
+    srv.listen(8)
+    endpoint = {"kind": "unix", "sockPath": sock_path}
+else:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    with open(sock_path, "w", encoding="utf-8") as sf:
+        json.dump({"host": "127.0.0.1", "port": port}, sf)
+    endpoint = {"kind": "tcp", "sockPath": sock_path, "port": port}
+
+with open(ready_path + ".tmp", "w", encoding="utf-8") as rf:
+    json.dump(endpoint, rf)
+os.replace(ready_path + ".tmp", ready_path)
+
+def log_proto(entry):
+    with open(proto_log, "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(entry) + "\n")
+        lf.flush()
+
+while True:
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        break
+    with conn:
+        while True:
+            hdr = recv_exact(conn, 4)
+            if len(hdr) < 4:
+                break
+            (msg_len,) = struct.unpack(">I", hdr)
+            if msg_len == 0 or msg_len > 65536:
+                break
+            body = recv_exact(conn, msg_len)
+            if len(body) < msg_len:
+                break
+            msg_type = body[0]
+            if msg_type == SSH_AGENTC_REQUEST_IDENTITIES:
+                payload = bytes([SSH_AGENT_IDENTITIES_ANSWER]) + struct.pack(">I", 1) + pack_ssh_str(KEY_BLOB) + pack_ssh_str(KEY_COMMENT)
+                conn.sendall(struct.pack(">I", len(payload)) + payload)
+                log_proto({"requestType": msg_type, "responseType": SSH_AGENT_IDENTITIES_ANSWER, "keyComment": KEY_COMMENT.decode("ascii")})
+            elif msg_type == SSH_AGENTC_SIGN_REQUEST:
+                req_blob, off = unpack_ssh_str(body, 1)
+                req_data, off = unpack_ssh_str(body, off)
+                if req_blob == KEY_BLOB:
+                    digest = hashlib.sha256(KEY_BLOB + req_data).digest()
+                    sig_blob = pack_ssh_str(b"ssh-ed25519") + pack_ssh_str(digest)
+                    payload = bytes([SSH_AGENT_SIGN_RESPONSE]) + pack_ssh_str(sig_blob)
+                    conn.sendall(struct.pack(">I", len(payload)) + payload)
+                    log_proto({"requestType": msg_type, "responseType": SSH_AGENT_SIGN_RESPONSE, "signedBytes": len(req_data), "sigDigestHex": digest.hex()})
+                else:
+                    payload = bytes([SSH_AGENT_FAILURE])
+                    conn.sendall(struct.pack(">I", len(payload)) + payload)
+                    log_proto({"requestType": msg_type, "responseType": SSH_AGENT_FAILURE})
+            else:
+                payload = bytes([SSH_AGENT_FAILURE])
+                conn.sendall(struct.pack(">I", len(payload)) + payload)
+                log_proto({"requestType": msg_type, "responseType": SSH_AGENT_FAILURE})
+"#;
+            fs::write(&agent_daemon_py, ssh_agent_daemon_src.as_bytes())
+                .expect("write ssh_agent_daemon.py");
+
+            let daemon_template = build_git_command_spec(
+                current_platform(),
+                None,
+                &[],
+                None,
+                AuthMode::BackgroundNonInteractive,
+                PathResolutionMode::BuiltinFastPaths,
+            );
+            let daemon_spec = OsCommandSpec {
+                program: py_bin.clone().into_os_string(),
+                args: vec![
+                    OsString::from("-u"),
+                    strip_windows_verbatim_prefix(&agent_daemon_py).into_os_string(),
+                    OsString::from(&fake_sock),
+                    strip_windows_verbatim_prefix(&agent_proto_log).into_os_string(),
+                    strip_windows_verbatim_prefix(&agent_ready_marker).into_os_string(),
+                ],
+                cwd: Some(agent_work.path().to_path_buf()),
+                policy: daemon_template.policy,
+            };
+            let agent_daemon_stderr = agent_work.path().join("ssh_agent_daemon.stderr.log");
+            let stderr_file = fs::File::create(&agent_daemon_stderr)
+                .expect("create ssh_agent_daemon.stderr.log");
+            let agent_daemon_child = build_std_command_os(&daemon_spec)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .expect("spawn controlled OpenSSH agent daemon");
+            let ready_deadline = Instant::now() + Duration::from_secs(5);
+            while !agent_ready_marker.exists() && Instant::now() < ready_deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                agent_ready_marker.exists(),
+                "controlled OpenSSH agent daemon must become ready; stderr={}",
+                fs::read_to_string(&agent_daemon_stderr).unwrap_or_default()
+            );
+
+            struct ChildKillGuard(std::process::Child);
+            impl Drop for ChildKillGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+            let _agent_daemon_guard = ChildKillGuard(agent_daemon_child);
+
+            let ssh_agent_py_src = r#"import json, os, signal, socket, struct, subprocess, sys, time
+try:
+    import msvcrt
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+except (ImportError, AttributeError, OSError):
+    pass
+cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ssh_agent_cfg.json"), "r", encoding="utf-8"))
+argv = sys.argv[1:]
+if "-G" in argv:
+    sys.exit(0)
+auth_sock = os.environ.get("SSH_AUTH_SOCK", "")
+has_batch = any("batchmode=yes" in a.lower() for a in argv)
+
+def pack_ssh_str(b: bytes) -> bytes:
+    return struct.pack(">I", len(b)) + b
+
+def unpack_ssh_str(buf: bytes, off: int):
+    (n,) = struct.unpack_from(">I", buf, off)
+    off += 4
+    return buf[off:off+n], off + n
+
+def recv_exact(conn, n: int) -> bytes:
+    chunks = []
+    rem = n
+    while rem > 0:
+        d = conn.recv(rem)
+        if not d:
+            return b""
+        chunks.append(d)
+        rem -= len(d)
+    return b"".join(chunks)
+
+def roundtrip_agent(sock_path: str):
+    if not sock_path or not os.path.exists(sock_path):
+        return False, "missing_sock", ""
+    use_unix = hasattr(socket, "AF_UNIX") and os.name != "nt"
+    if use_unix:
+        sock_abs = os.path.abspath(sock_path)
+        sock_dir = os.path.dirname(sock_abs)
+        sock_name = os.path.basename(sock_abs)
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(3.0)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(sock_dir)
+            c.connect(sock_name)
+        finally:
+            os.chdir(orig_cwd)
+    else:
+        info = json.load(open(sock_path, "r", encoding="utf-8"))
+        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        c.settimeout(3.0)
+        c.connect((info["host"], info["port"]))
+    with c:
+        # 1. SSH_AGENTC_REQUEST_IDENTITIES (11)
+        req1 = bytes([11])
+        c.sendall(struct.pack(">I", len(req1)) + req1)
+        hdr1 = recv_exact(c, 4)
+        body1 = recv_exact(c, struct.unpack(">I", hdr1)[0])
+        if body1[0] != 12:
+            return False, "bad_identities_answer", ""
+        (count,) = struct.unpack_from(">I", body1, 1)
+        if count < 1:
+            return False, "no_identities", ""
+        key_blob, off = unpack_ssh_str(body1, 5)
+        comment, _ = unpack_ssh_str(body1, off)
+        # 2. SSH_AGENTC_SIGN_REQUEST (13)
+        challenge = b"turret-ssh-agent-challenge-v1"
+        req2 = bytes([13]) + pack_ssh_str(key_blob) + pack_ssh_str(challenge) + struct.pack(">I", 0)
+        c.sendall(struct.pack(">I", len(req2)) + req2)
+        hdr2 = recv_exact(c, 4)
+        body2 = recv_exact(c, struct.unpack(">I", hdr2)[0])
+        if body2[0] != 14:
+            return False, "bad_sign_response", ""
+        sig_blob, _ = unpack_ssh_str(body2, 1)
+        return len(sig_blob) > 16, "ok", comment.decode("utf-8", errors="replace")
+
+mode = cfg["mode"]
+if mode == "hang_for_cancel":
+    with open(cfg["callsLogPath"], "a", encoding="utf-8") as lf:
+        lf.write(json.dumps({"argv": argv, "sshAuthSock": auth_sock, "hasBatchMode": has_batch, "agentVerified": False, "keyComment": "", "pid": os.getpid()}) + "\n")
+        lf.flush()
+    with open(cfg["pidMarkerPath"] + ".tmp", "w", encoding="utf-8") as pf:
+        pf.write(str(os.getpid()))
+    os.replace(cfg["pidMarkerPath"] + ".tmp", cfg["pidMarkerPath"])
+    sys.stderr.write("Enter passphrase for key '/isolated/agent_key': \n")
+    sys.stderr.flush()
+    for s in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, s, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda _a, _b: os._exit(143))
+            except (OSError, ValueError):
+                pass
+    while True:
+        time.sleep(0.05)
+
+if has_batch:
+    with open(cfg["callsLogPath"], "a", encoding="utf-8") as lf:
+        lf.write(json.dumps({"argv": argv, "sshAuthSock": auth_sock, "hasBatchMode": has_batch, "agentVerified": False, "keyComment": "", "pid": os.getpid()}) + "\n")
+        lf.flush()
+    sys.stderr.write("Permission denied (publickey,agent).\n")
+    sys.stderr.flush()
+    sys.exit(255)
+
+ok_agent, agent_status, key_comment = roundtrip_agent(auth_sock)
+with open(cfg["callsLogPath"], "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({"argv": argv, "sshAuthSock": auth_sock, "hasBatchMode": has_batch, "agentVerified": ok_agent, "agentStatus": agent_status, "keyComment": key_comment, "pid": os.getpid()}) + "\n")
+    lf.flush()
+if not ok_agent or key_comment != "turret-isolated-agent-key":
+    sys.stderr.write(f"Permission denied (publickey,agent:{agent_status}).\n")
+    sys.stderr.flush()
+    sys.exit(255)
+child_env = os.environ.copy()
+child_env.update(cfg["env"])
+kw = {"cwd": cfg["cwd"], "env": child_env}
+cnw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+if cnw:
+    kw["creationflags"] = cnw
+proc = subprocess.run([cfg["gitBin"], "upload-pack", cfg["bareRepoPath"]], **kw)
+sys.exit(proc.returncode)
+"#;
+            fs::write(&agent_py, ssh_agent_py_src.as_bytes()).expect("write ssh_agent_probe.py");
+            let agent_env_map: BTreeMap<String, String> = agent_iso_envs
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            let write_agent_cfg = |mode: &str| {
+                fs::write(
+                    &agent_cfg,
+                    serde_json::to_vec_pretty(&json!({
+                        "mode": mode,
+                        "expectedSock": fake_sock,
+                        "callsLogPath": strip_windows_verbatim_prefix(&agent_log).to_string_lossy(),
+                        "pidMarkerPath": strip_windows_verbatim_prefix(&agent_pid_marker).to_string_lossy(),
+                        "gitBin": real_git_bin,
+                        "bareRepoPath": strip_windows_verbatim_prefix(agent_bare.path()).to_string_lossy(),
+                        "cwd": strip_windows_verbatim_prefix(agent_work.path()).to_string_lossy(),
+                        "env": agent_env_map,
+                    }))
+                    .expect("serialize ssh_agent_cfg"),
+                )
+                .expect("write ssh_agent_cfg");
+            };
+            write_agent_cfg("allow");
+
+            let ssh_cmd_str = format!(
+                "{} -u {}",
+                b08_sh_single_quote(&strip_windows_verbatim_prefix(&py_bin).to_string_lossy().replace('\\', "/")),
+                b08_sh_single_quote(&strip_windows_verbatim_prefix(&agent_py).to_string_lossy().replace('\\', "/")),
+            );
+            run_agent_git(
+                &agent_client,
+                &["remote", "set-url", "origin", "ssh://turret-agent@example.invalid/repo.git"],
+            );
+            run_agent_git(
+                &agent_client,
+                &["config", "--local", "core.sshCommand", &ssh_cmd_str],
+            );
+
+            let agent_open = commands::repo_open_in_state(
+                &state,
+                agent_client.to_string_lossy().into_owned(),
+                Some("win-11c-b06-ssh-agent"),
+                None,
+            )
+            .await
+            .expect("open ssh-agent repo");
+            let agent_repo_id = agent_open.repo_id.clone();
+            let mut agent_envs_with_sock = agent_iso_envs.clone();
+            agent_envs_with_sock.push((OsString::from("SSH_AUTH_SOCK"), OsString::from(&fake_sock)));
+            agent_envs_with_sock.push((
+                OsString::from("GIT_SSH_COMMAND"),
+                OsString::from(&ssh_cmd_str),
+            ));
+            let agent_handle = state
+                .repo_manager
+                .get_handle(&agent_repo_id)
+                .expect("ssh-agent handle");
+            agent_handle.set_git_env_overrides(agent_envs_with_sock);
+
+            // 7a. 后台 NonInteractive 模式强制注入 BatchMode=yes，受控 SSH Agent 拒绝交互认证
+            let ni_agent_err = commands::repo_fetch_with_sink_in_state(
+                &state,
+                FetchRequest {
+                    repo_id: agent_repo_id.clone(),
+                    remote_name: Some("origin".to_string()),
+                    prune: false,
+                    auth_mode: SyncAuthMode::NonInteractive,
+                    operation_id: "op-11c-b06-ssh-agent-ni".to_string(),
+                    expected_state_version: agent_handle.latest_snapshot().state_version,
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("NonInteractive fetch must reject SSH agent auth via BatchMode=yes");
+            assert_eq!(ni_agent_err.code, AppErrorCode::AuthFailed);
+
+            // 7b. 前台 ForegroundInteractive 完整透传受控 SSH_AUTH_SOCK 并成功完成拉取
+            let fg_agent_resp = commands::repo_fetch_with_sink_in_state(
+                &state,
+                FetchRequest {
+                    repo_id: agent_repo_id.clone(),
+                    remote_name: Some("origin".to_string()),
+                    prune: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-11c-b06-ssh-agent-fg".to_string(),
+                    expected_state_version: agent_handle.latest_snapshot().state_version,
+                },
+                |_| {},
+            )
+            .await
+            .expect("ForegroundInteractive fetch with isolated SSH_AUTH_SOCK must succeed");
+            assert_eq!(
+                fg_agent_resp
+                    .refs
+                    .remote_branches
+                    .iter()
+                    .find(|b| b.full_name == "refs/remotes/origin/main")
+                    .map(|b| b.target_oid.as_str()),
+                Some(expected_agent_oid.as_str())
+            );
+            // RES-R1-P1-13：结构化解析 SSH Agent 调用日志与二进制协议往返日志，严禁子串匹配
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SshAgentCallRecord {
+                ssh_auth_sock: String,
+                has_batch_mode: bool,
+                agent_verified: bool,
+                key_comment: String,
+            }
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SshAgentProtoRecord {
+                request_type: u8,
+                response_type: u8,
+            }
+            let agent_calls_raw =
+                fs::read_to_string(&agent_log).expect("read ssh_agent_calls.jsonl");
+            let agent_calls: Vec<SshAgentCallRecord> = agent_calls_raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("parse SshAgentCallRecord"))
+                .collect();
+            let expected_sock_norm = normalize_os_path(&fake_sock, current_platform());
+            assert!(
+                agent_calls.iter().any(|rec| {
+                    !rec.has_batch_mode
+                        && rec.agent_verified
+                        && rec.key_comment == "turret-isolated-agent-key"
+                        && normalize_os_path(&rec.ssh_auth_sock, current_platform())
+                            == expected_sock_norm
+                }),
+                "RES-R1-P1-13: foreground SSH fetch must complete verified agent handshake over isolated SSH_AUTH_SOCK: {agent_calls:?}"
+            );
+            let proto_raw =
+                fs::read_to_string(&agent_proto_log).expect("read agent_protocol_calls.jsonl");
+            let proto_calls: Vec<SshAgentProtoRecord> = proto_raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("parse SshAgentProtoRecord"))
+                .collect();
+            assert!(
+                proto_calls
+                    .iter()
+                    .any(|p| p.request_type == 11 && p.response_type == 12),
+                "RES-R1-P1-13: controlled SSH agent must handle REQUEST_IDENTITIES (11 -> 12): {proto_calls:?}"
+            );
+            assert!(
+                proto_calls
+                    .iter()
+                    .any(|p| p.request_type == 13 && p.response_type == 14),
+                "RES-R1-P1-13: controlled SSH agent must handle SIGN_REQUEST (13 -> 14): {proto_calls:?}"
+            );
+
+            // 7c. 认证等待期取消 SSH Agent 同步：必须返回 Cancelled 且受控 SSH 子进程彻底退出
+            write_agent_cfg("hang_for_cancel");
+            let state_cancel_agent = state.clone();
+            let rid_cancel_agent = agent_repo_id.clone();
+            let ver_cancel_agent = agent_handle.latest_snapshot().state_version;
+            let hang_task = tokio::spawn(async move {
+                commands::repo_fetch_with_sink_in_state(
+                    &state_cancel_agent,
+                    FetchRequest {
+                        repo_id: rid_cancel_agent,
+                        remote_name: Some("origin".to_string()),
+                        prune: false,
+                        auth_mode: SyncAuthMode::ForegroundInteractive,
+                        operation_id: "op-11c-b06-ssh-agent-cancel".to_string(),
+                        expected_state_version: ver_cancel_agent,
+                    },
+                    |_| {},
+                )
+                .await
+            });
+            let wait_pid_deadline = Instant::now() + Duration::from_secs(10);
+            while !agent_pid_marker.exists() && Instant::now() < wait_pid_deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(agent_pid_marker.exists(), "hanging SSH agent probe must write PID");
+            let hang_pid: u32 = fs::read_to_string(&agent_pid_marker)
+                .expect("read ssh agent hang pid")
+                .trim()
+                .parse()
+                .expect("parse ssh agent hang pid");
+            let cancel_accepted = cancel_sync("op-11c-b06-ssh-agent-cancel")
+                .await
+                .expect("cancel hanging SSH agent fetch");
+            assert!(cancel_accepted);
+            let cancel_res = hang_task
+                .await
+                .expect("join hanging SSH agent fetch")
+                .expect_err("cancelled SSH agent fetch must fail with Cancelled");
+            assert_eq!(cancel_res.code, AppErrorCode::Cancelled);
+            let pid_dead_deadline = Instant::now() + Duration::from_secs(5);
+            while is_process_alive(hang_pid) && Instant::now() < pid_dead_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                !is_process_alive(hang_pid),
+                "cancelled SSH agent child PID {hang_pid} must exit cleanly"
+            );
+            let _ = commands::repo_close_in_state(&state, agent_repo_id).await;
+        }
+
+        // --- 8（I-R2-P1-15）. 真实隔离 SSH 签名（gpg.format=ssh + ssh-keygen ed25519 + 原生 git verify-commit）---
+        {
+            let ssh_sign_work = ExclusiveTempDir::new_or_panic("turret-11c-b06-ssh-sign");
+            let ssh_sign_repo = ssh_sign_work.path().join("repo-ssh-sign");
+            fs::create_dir_all(&ssh_sign_repo).expect("create repo-ssh-sign");
+            let key_path = ssh_sign_work.path().join("turret_test_ed25519");
+            let pub_key_path = ssh_sign_work.path().join("turret_test_ed25519.pub");
+            let allowed_signers_path = ssh_sign_work.path().join("allowed_signers");
+
+            let ssh_keygen_bin = {
+                let candidates: Vec<PathBuf> = if current_platform() == PlatformTarget::Windows {
+                    vec![
+                        PathBuf::from("ssh-keygen.exe"),
+                        PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh-keygen.exe"),
+                    ]
+                } else {
+                    vec![
+                        PathBuf::from("/usr/bin/ssh-keygen"),
+                        PathBuf::from("ssh-keygen"),
+                    ]
+                };
+                candidates
+                    .into_iter()
+                    .find(|p| p.is_file() || !p.is_absolute())
+                    .unwrap_or_else(|| PathBuf::from("ssh-keygen"))
+            };
+            let keygen_out = Command::new(&ssh_keygen_bin)
+                .args(["-t", "ed25519", "-N", "", "-C", "ssh-sign@turret.local", "-f"])
+                .arg(&key_path)
+                .output()
+                .expect("invoke ssh-keygen to create isolated ed25519 keypair");
+            assert!(
+                keygen_out.status.success(),
+                "ssh-keygen failed: {}",
+                String::from_utf8_lossy(&keygen_out.stderr)
+            );
+            let pub_key_line = fs::read_to_string(&pub_key_path)
+                .expect("read generated ed25519 public key")
+                .trim()
+                .to_string();
+            fs::write(
+                &allowed_signers_path,
+                format!("ssh-sign@turret.local {pub_key_line}\n"),
+            )
+            .expect("write isolated allowed_signers");
+
+            let run_ssh_sign_git = |args: &[&str]| {
+                let mut cmd = build_isolated_git_cmd(&ssh_sign_repo, ssh_sign_work.path(), args, false);
+                cmd.env("GIT_AUTHOR_DATE", "1720000400 +0000")
+                    .env("GIT_COMMITTER_DATE", "1720000400 +0000");
+                let out = cmd.output().expect("spawn ssh-sign git");
+                assert!(
+                    out.status.success(),
+                    "ssh-sign git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_ssh_sign_git(&["init", "--template=", "-b", "main"]);
+            run_ssh_sign_git(&["config", "--local", "user.name", "Turret SSH Signer"]);
+            run_ssh_sign_git(&["config", "--local", "user.email", "ssh-sign@turret.local"]);
+            run_ssh_sign_git(&["config", "--local", "gpg.format", "ssh"]);
+            run_ssh_sign_git(&[
+                "config",
+                "--local",
+                "user.signingkey",
+                &strip_windows_verbatim_prefix(&key_path)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ]);
+            run_ssh_sign_git(&[
+                "config",
+                "--local",
+                "gpg.ssh.allowedSignersFile",
+                &strip_windows_verbatim_prefix(&allowed_signers_path)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ]);
+            run_ssh_sign_git(&["config", "--local", "commit.gpgsign", "true"]);
+            fs::write(ssh_sign_repo.join("base.txt"), b"ssh-sign-base\n").expect("write base");
+            run_ssh_sign_git(&["add", "base.txt"]);
+            run_ssh_sign_git(&["-c", "commit.gpgsign=false", "commit", "-m", "chore: base"]);
+
+            let ssh_sign_open = commands::repo_open_in_state(
+                &state,
+                ssh_sign_repo.to_string_lossy().into_owned(),
+                Some("win-11c-b06-ssh-sign"),
+                None,
+            )
+            .await
+            .expect("open ssh-sign repo");
+            let ssh_sign_repo_id = ssh_sign_open.repo_id.clone();
+            let ssh_sign_handle = state
+                .repo_manager
+                .get_handle(&ssh_sign_repo_id)
+                .expect("ssh-sign handle");
+            let mut ssh_sign_envs = build_isolated_extra_envs(ssh_sign_work.path(), None);
+            ssh_sign_envs.push((
+                OsString::from("GIT_AUTHOR_DATE"),
+                OsString::from("1720000400 +0000"),
+            ));
+            ssh_sign_envs.push((
+                OsString::from("GIT_COMMITTER_DATE"),
+                OsString::from("1720000400 +0000"),
+            ));
+            ssh_sign_handle.set_git_env_overrides(ssh_sign_envs);
+
+            fs::write(ssh_sign_repo.join("signed_ssh.txt"), b"verified by ed25519\n")
+                .expect("write signed_ssh.txt");
+            let snap_ss0 = commands::repo_get_snapshot_in_state(&state, ssh_sign_repo_id.clone())
+                .await
+                .expect("refresh before ssh-sign stage");
+            let staged_ss = commands::repo_stage_paths_in_state(
+                &state,
+                StagePathsRequest {
+                    repo_id: ssh_sign_repo_id.clone(),
+                    paths: vec!["signed_ssh.txt".to_string()],
+                    operation_id: "op-11c-b06-ssh-sign-stage".to_string(),
+                    expected_state_version: snap_ss0.state_version,
+                    expected_index_version: snap_ss0.index_version,
+                },
+            )
+            .await
+            .expect("stage signed_ssh.txt");
+            let committed_ss = commands::repo_commit_in_state(
+                &state,
+                CommitRequest {
+                    repo_id: ssh_sign_repo_id.clone(),
+                    subject: "feat: real isolated ssh signed commit".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-11c-b06-ssh-sign-commit".to_string(),
+                    expected_state_version: staged_ss.state_version,
+                    expected_index_version: staged_ss.index_version,
+                },
+            )
+            .await
+            .expect("real isolated gpg.format=ssh commit must succeed");
+            let ssh_signed_oid = committed_ss.head_oid.clone().expect("ssh signed head oid");
+            let raw_ssh_commit =
+                run_readonly_git_probe(&ssh_sign_repo, ssh_sign_work.path(), &["cat-file", "-p", "HEAD"]);
+            assert!(
+                raw_ssh_commit.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+                "real SSH signed commit must embed real SSH SIGNATURE block:\n{raw_ssh_commit}"
+            );
+            let verify_ssh_out = build_isolated_git_cmd(
+                &ssh_sign_repo,
+                ssh_sign_work.path(),
+                &["verify-commit", "HEAD"],
+                true,
+            )
+            .output()
+            .expect("run native git verify-commit HEAD for SSH signature");
+            assert!(
+                verify_ssh_out.status.success(),
+                "native git verify-commit HEAD must verify real ed25519 SSH signature:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&verify_ssh_out.stdout),
+                String::from_utf8_lossy(&verify_ssh_out.stderr)
+            );
+
+            // 8b. 破坏 user.signingkey 指向不存在密钥 -> 提交失败且保留暂存区改动
+            run_ssh_sign_git(&[
+                "config",
+                "--local",
+                "user.signingkey",
+                &strip_windows_verbatim_prefix(&ssh_sign_work.path().join("missing_key"))
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ]);
+            fs::write(ssh_sign_repo.join("bad_ssh_key.txt"), b"must stay staged\n")
+                .expect("write bad_ssh_key.txt");
+            let snap_ss1 = commands::repo_get_snapshot_in_state(&state, ssh_sign_repo_id.clone())
+                .await
+                .expect("refresh before bad ssh key");
+            let staged_ss1 = commands::repo_stage_paths_in_state(
+                &state,
+                StagePathsRequest {
+                    repo_id: ssh_sign_repo_id.clone(),
+                    paths: vec!["bad_ssh_key.txt".to_string()],
+                    operation_id: "op-11c-b06-ssh-sign-stage-bad".to_string(),
+                    expected_state_version: snap_ss1.state_version,
+                    expected_index_version: snap_ss1.index_version,
+                },
+            )
+            .await
+            .expect("stage bad_ssh_key.txt");
+            let bad_ssh_err = commands::repo_commit_in_state(
+                &state,
+                CommitRequest {
+                    repo_id: ssh_sign_repo_id.clone(),
+                    subject: "feat: bad ssh key must fail".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-11c-b06-ssh-sign-commit-bad".to_string(),
+                    expected_state_version: staged_ss1.state_version,
+                    expected_index_version: staged_ss1.index_version,
+                },
+            )
+            .await
+            .expect_err("commit with missing SSH signing key must fail");
+            assert_eq!(bad_ssh_err.code, AppErrorCode::GitCliFailed);
+            assert_eq!(
+                run_readonly_git_probe(&ssh_sign_repo, ssh_sign_work.path(), &["rev-parse", "HEAD"]),
+                ssh_signed_oid
+            );
+            let after_bad_ssh =
+                commands::repo_get_snapshot_in_state(&state, ssh_sign_repo_id.clone())
+                    .await
+                    .expect("refresh after bad ssh key");
+            assert!(after_bad_ssh.allowed_actions.has_staged_changes);
+            let _ = commands::repo_close_in_state(&state, ssh_sign_repo_id).await;
+        }
+
+        // --- 9（I-R2-P1-15）. 受控 Git LFS 同步（allow 传输校验 / auth 拒绝 / 慢传取消整树退出）---
+        {
+            let lfs_work = ExclusiveTempDir::new_or_panic("turret-11c-b06-git-lfs");
+            let lfs_bare = BareRemoteFixture::new("11c-b06-lfs-bare");
+            let lfs_client = lfs_work.path().join("lfs-client");
+            let lfs_bin_dir = lfs_work.path().join("bin");
+            let lfs_local_store = lfs_work.path().join("lfs-local-objects");
+            let lfs_remote_store = lfs_work.path().join("lfs-remote-objects");
+            for d in [&lfs_bin_dir, &lfs_local_store, &lfs_remote_store] {
+                fs::create_dir_all(d).expect("create lfs isolated dir");
+            }
+            let lfs_cfg_path = lfs_work.path().join("lfs_cfg.json");
+            let lfs_log_path = lfs_work.path().join("lfs_calls.jsonl");
+            let lfs_pid_path = lfs_work.path().join("lfs_hang.pid");
+            let lfs_py_path = lfs_work.path().join("fake_git_lfs.py");
+            let py_bin = resolve_python3_for_test(&EnvFixState::new());
+
+            let fake_lfs_py = r#"import hashlib, json, os, shutil, signal, subprocess, sys, time
+cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lfs_cfg.json"), "r", encoding="utf-8"))
+argv = sys.argv[1:]
+sub = argv[0] if argv else ""
+
+def log_call(extra):
+    rec = {"sub": sub, "argv": argv, "pid": os.getpid()}
+    rec.update(extra)
+    with open(cfg["callsLogPath"], "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(rec) + "\n")
+        lf.flush()
+
+if sub == "clean":
+    data = sys.stdin.buffer.read()
+    oid = hashlib.sha256(data).hexdigest()
+    obj_path = os.path.join(cfg["localStore"], oid)
+    with open(obj_path, "wb") as of:
+        of.write(data)
+    ptr = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(data)}\n"
+    log_call({"cleanedOid": oid, "size": len(data)})
+    sys.stdout.write(ptr)
+    sys.stdout.flush()
+    sys.exit(0)
+if sub == "smudge":
+    ptr_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    oid = None
+    for line in ptr_text.splitlines():
+        if line.startswith("oid sha256:"):
+            oid = line.split("oid sha256:", 1)[1].strip()
+    log_call({"smudgedOid": oid})
+    if oid:
+        p = os.path.join(cfg["localStore"], oid)
+        if os.path.isfile(p):
+            sys.stdout.buffer.write(open(p, "rb").read())
+            sys.stdout.flush()
+            sys.exit(0)
+    sys.stdout.write(ptr_text)
+    sys.exit(0)
+if sub == "pre-push":
+    stdin_text = sys.stdin.read()
+    ref_lines = [ln.strip() for ln in stdin_text.splitlines() if ln.strip()]
+    mode = cfg["mode"]
+    # RES-R1-P1-13：严格按 stdin 推送引用范围发现被引用 LFS 指针对象集合，绝不盲目复制 localStore 全部文件
+    referenced_oids = set()
+    zero_oid = "0" * 40
+    git_bin = cfg["gitBin"]
+    kw = {"capture_output": True}
+    cnw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if cnw:
+        kw["creationflags"] = cnw
+    for ln in ref_lines:
+        parts = ln.split()
+        if len(parts) < 4:
+            continue
+        _lref, loid, _rref, roid = parts[:4]
+        if loid == zero_oid:
+            continue
+        rev_args = [git_bin, "--no-optional-locks", "rev-list", loid]
+        if roid != zero_oid:
+            rev_args.append("^" + roid)
+        rev_out = subprocess.run(rev_args, **kw)
+        if rev_out.returncode != 0:
+            continue
+        for commit_oid in rev_out.stdout.decode("utf-8", errors="replace").splitlines():
+            commit_oid = commit_oid.strip()
+            if not commit_oid:
+                continue
+            tree_out = subprocess.run([git_bin, "--no-optional-locks", "ls-tree", "-r", commit_oid], **kw)
+            if tree_out.returncode != 0:
+                continue
+            for tline in tree_out.stdout.decode("utf-8", errors="replace").splitlines():
+                if "\t" not in tline:
+                    continue
+                meta_part, _path = tline.split("\t", 1)
+                mparts = meta_part.split()
+                if len(mparts) >= 3 and mparts[1] == "blob":
+                    blob_out = subprocess.run([git_bin, "--no-optional-locks", "cat-file", "blob", mparts[2]], **kw)
+                    if blob_out.returncode == 0 and blob_out.stdout.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+                        for pline in blob_out.stdout.decode("utf-8", errors="replace").splitlines():
+                            if pline.startswith("oid sha256:"):
+                                referenced_oids.add(pline.split("oid sha256:", 1)[1].strip())
+    log_call({"mode": mode, "refLines": ref_lines, "referencedOids": sorted(referenced_oids)})
+    if mode == "deny":
+        sys.stderr.write("batch response: Authentication required: LFS authorization denied\n")
+        sys.stderr.flush()
+        sys.exit(2)
+    if mode == "hang_for_cancel":
+        with open(cfg["pidMarkerPath"] + ".tmp", "w", encoding="utf-8") as pf:
+            pf.write(str(os.getpid()))
+        os.replace(cfg["pidMarkerPath"] + ".tmp", cfg["pidMarkerPath"])
+        sys.stderr.write("Uploading LFS objects:   0% (0/1), 0 B | 0 B/s\n")
+        sys.stderr.flush()
+        for s in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, s, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, lambda _a, _b: os._exit(143))
+                except (OSError, ValueError):
+                    pass
+        while True:
+            time.sleep(0.05)
+    for oid in sorted(referenced_oids):
+        src = os.path.join(cfg["localStore"], oid)
+        dst = os.path.join(cfg["remoteStore"], oid)
+        if os.path.isfile(src):
+            shutil.copy2(src, dst)
+    sys.stderr.write(f"Uploading LFS objects: 100% ({len(referenced_oids)}/{len(referenced_oids)}), done.\n")
+    sys.stderr.flush()
+    sys.exit(0)
+log_call({})
+sys.exit(0)
+"#;
+            fs::write(&lfs_py_path, fake_lfs_py.as_bytes()).expect("write fake_git_lfs.py");
+            let real_git_for_lfs = strip_windows_verbatim_prefix(Path::new(
+                &EnvFixState::new().resolve_git_program(None),
+            ))
+            .to_string_lossy()
+            .into_owned();
+            let write_lfs_cfg = |mode: &str| {
+                fs::write(
+                    &lfs_cfg_path,
+                    serde_json::to_vec_pretty(&json!({
+                        "mode": mode,
+                        "gitBin": real_git_for_lfs,
+                        "localStore": strip_windows_verbatim_prefix(&lfs_local_store).to_string_lossy(),
+                        "remoteStore": strip_windows_verbatim_prefix(&lfs_remote_store).to_string_lossy(),
+                        "callsLogPath": strip_windows_verbatim_prefix(&lfs_log_path).to_string_lossy(),
+                        "pidMarkerPath": strip_windows_verbatim_prefix(&lfs_pid_path).to_string_lossy(),
+                    }))
+                    .expect("serialize lfs_cfg"),
+                )
+                .expect("write lfs_cfg");
+            };
+            write_lfs_cfg("allow");
+
+            let lfs_exe_path = match current_platform() {
+                PlatformTarget::Windows => {
+                    let p = lfs_bin_dir.join("git-lfs.cmd");
+                    fs::write(
+                        &p,
+                        format!(
+                            "@echo off\r\n\"{}\" -u \"{}\" %*\r\n",
+                            strip_windows_verbatim_prefix(&py_bin).display(),
+                            strip_windows_verbatim_prefix(&lfs_py_path).display()
+                        ),
+                    )
+                    .expect("write git-lfs.cmd");
+                    p
+                }
+                PlatformTarget::MacOs | PlatformTarget::Linux => {
+                    let p = lfs_bin_dir.join("git-lfs");
+                    fs::write(
+                        &p,
+                        format!(
+                            "#!/bin/sh\nexec {} -u {} \"$@\"\n",
+                            b08_sh_single_quote(&py_bin.to_string_lossy()),
+                            b08_sh_single_quote(&lfs_py_path.to_string_lossy())
+                        ),
+                    )
+                    .expect("write git-lfs");
+                    set_executable_permissions(&p).expect("chmod git-lfs");
+                    p
+                }
+            };
+            let _ = &lfs_exe_path;
+
+            let orig_path = std::env::var_os("PATH").unwrap_or_default();
+            let path_sep = if current_platform() == PlatformTarget::Windows {
+                ";"
+            } else {
+                ":"
+            };
+            let lfs_path_env = format!(
+                "{}{path_sep}{}",
+                strip_windows_verbatim_prefix(&lfs_bin_dir).display(),
+                orig_path.to_string_lossy()
+            );
+            let mut lfs_envs = build_isolated_extra_envs(lfs_work.path(), None);
+            lfs_envs.push((OsString::from("PATH"), OsString::from(&lfs_path_env)));
+            lfs_envs.push((
+                OsString::from("GIT_AUTHOR_DATE"),
+                OsString::from("1720000500 +0000"),
+            ));
+            lfs_envs.push((
+                OsString::from("GIT_COMMITTER_DATE"),
+                OsString::from("1720000500 +0000"),
+            ));
+
+            let run_lfs_git = |cwd: &Path, args: &[&str]| {
+                let mut cmd = build_isolated_git_cmd(cwd, lfs_work.path(), args, false);
+                for (k, v) in &lfs_envs {
+                    cmd.env(k, v);
+                }
+                let out = cmd.output().expect("spawn lfs fixture git");
+                assert!(
+                    out.status.success(),
+                    "lfs fixture git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run_lfs_git(
+                lfs_work.path(),
+                &[
+                    "clone",
+                    &lfs_bare.file_url(),
+                    &strip_windows_verbatim_prefix(&lfs_client).to_string_lossy(),
+                ],
+            );
+            run_lfs_git(&lfs_client, &["checkout", "-B", "main"]);
+            run_lfs_git(&lfs_client, &["config", "--local", "user.name", "LFS Seed"]);
+            run_lfs_git(
+                &lfs_client,
+                &["config", "--local", "user.email", "lfs-seed@turret.local"],
+            );
+            run_lfs_git(&lfs_client, &["config", "--local", "commit.gpgsign", "false"]);
+            fs::write(lfs_client.join("README.md"), b"# LFS Seed Repo\n").expect("write lfs README");
+            run_lfs_git(&lfs_client, &["add", "README.md"]);
+            run_lfs_git(&lfs_client, &["commit", "-m", "chore: seed lfs base commit"]);
+            run_lfs_git(&lfs_client, &["push", "-u", "origin", "main"]);
+
+            run_lfs_git(&lfs_client, &["config", "--local", "filter.lfs.clean", "git-lfs clean -- %f"]);
+            run_lfs_git(&lfs_client, &["config", "--local", "filter.lfs.smudge", "git-lfs smudge -- %f"]);
+            run_lfs_git(&lfs_client, &["config", "--local", "filter.lfs.required", "true"]);
+            let hooks_dir = lfs_client.join(".git").join("hooks");
+            fs::create_dir_all(&hooks_dir).expect("create hooks dir for lfs");
+            let pre_push_hook = hooks_dir.join("pre-push");
+            fs::write(
+                &pre_push_hook,
+                b"#!/bin/sh\nexec git-lfs pre-push \"$@\"\n",
+            )
+            .expect("write lfs pre-push hook");
+            set_executable_permissions(&pre_push_hook).expect("chmod lfs pre-push hook");
+            fs::write(
+                lfs_client.join(".gitattributes"),
+                b"*.lfsbin filter=lfs diff=lfs merge=lfs -text\n",
+            )
+            .expect("write .gitattributes");
+            let lfs_payload = b"TURRET_LFS_BINARY_PAYLOAD_0123456789\n";
+            let expected_lfs_sha = compute_sha256_hex(lfs_payload);
+            // RES-R1-P1-13：植入未被任何提交引用的孤儿本地 LFS 对象，验证 pre-push 仅上传被推送引用可达的对象
+            let orphan_lfs_payload = b"TURRET_UNREFERENCED_ORPHAN_LFS_OBJECT\n";
+            let orphan_lfs_sha = compute_sha256_hex(orphan_lfs_payload);
+            fs::write(lfs_local_store.join(&orphan_lfs_sha), orphan_lfs_payload)
+                .expect("plant unreferenced orphan LFS object");
+            fs::write(lfs_client.join("asset.lfsbin"), lfs_payload).expect("write asset.lfsbin");
+            run_lfs_git(&lfs_client, &["add", ".gitattributes", "asset.lfsbin"]);
+            run_lfs_git(&lfs_client, &["commit", "-m", "feat: add lfs asset"]);
+            let local_lfs_oid = run_readonly_git_probe(&lfs_client, lfs_work.path(), &["rev-parse", "HEAD"]);
+            let bare_before_lfs = lfs_bare.ref_oid("refs/heads/main").expect("bare oid before lfs");
+
+            let lfs_open = commands::repo_open_in_state(
+                &state,
+                lfs_client.to_string_lossy().into_owned(),
+                Some("win-11c-b06-lfs"),
+                None,
+            )
+            .await
+            .expect("open lfs repo");
+            let lfs_repo_id = lfs_open.repo_id.clone();
+            let lfs_handle = state
+                .repo_manager
+                .get_handle(&lfs_repo_id)
+                .expect("lfs handle");
+            lfs_handle.set_git_env_overrides(lfs_envs.clone());
+
+            let list_remote_lfs_objects = || -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(&lfs_remote_store)
+                    .expect("read lfs_remote_store")
+                    .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+
+            // 9a（裁定四 + RES-R1-P1-13）. LFS 认证拒绝由本地 pre-push hook 触发且 trace2 证实，必须精确分类为唯一错误码 HookFailed，保留脱敏认证拒绝原因且远端 0 对象
+            write_lfs_cfg("deny");
+            let lfs_deny_err = commands::repo_push_with_sink_in_state(
+                &state,
+                PushRequest {
+                    repo_id: lfs_repo_id.clone(),
+                    remote_name: Some("origin".to_string()),
+                    branch_name: Some("main".to_string()),
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-11c-b06-lfs-deny".to_string(),
+                    expected_state_version: lfs_handle.latest_snapshot().state_version,
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("LFS auth deny must fail push");
+            assert_eq!(
+                lfs_deny_err.code,
+                AppErrorCode::HookFailed,
+                "RES-R1-P1-13 (Ruling 4): trace2-confirmed local pre-push LFS auth rejection must classify uniquely as HookFailed, got: {lfs_deny_err:?}"
+            );
+            assert!(
+                lfs_deny_err.message.contains("Authentication required")
+                    || lfs_deny_err.message.contains("LFS authorization denied"),
+                "LFS auth deny message must preserve sanitized auth rejection reason: {lfs_deny_err:?}"
+            );
+            assert_eq!(
+                lfs_bare.ref_oid("refs/heads/main").as_deref(),
+                Some(bare_before_lfs.as_str()),
+                "denied LFS push must not advance bare remote ref"
+            );
+            assert!(
+                list_remote_lfs_objects().is_empty(),
+                "denied LFS push must upload zero objects to remote store"
+            );
+
+            // 9b. 慢速 LFS 传输中途取消：返回 Cancelled、LFS 进程退出、远端引用未前进且远端 0 对象
+            write_lfs_cfg("hang_for_cancel");
+            let st_lfs_cancel = state.clone();
+            let rid_lfs_cancel = lfs_repo_id.clone();
+            let ver_lfs_cancel = lfs_handle.latest_snapshot().state_version;
+            let lfs_hang_task = tokio::spawn(async move {
+                commands::repo_push_with_sink_in_state(
+                    &st_lfs_cancel,
+                    PushRequest {
+                        repo_id: rid_lfs_cancel,
+                        remote_name: Some("origin".to_string()),
+                        branch_name: Some("main".to_string()),
+                        set_upstream: false,
+                        publish: false,
+                        auth_mode: SyncAuthMode::ForegroundInteractive,
+                        operation_id: "op-11c-b06-lfs-cancel".to_string(),
+                        expected_state_version: ver_lfs_cancel,
+                    },
+                    |_| {},
+                )
+                .await
+            });
+            let wait_lfs_deadline = Instant::now() + Duration::from_secs(10);
+            while !lfs_pid_path.exists() && Instant::now() < wait_lfs_deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(lfs_pid_path.exists(), "hanging git-lfs pre-push must write PID");
+            let lfs_hang_pid: u32 = fs::read_to_string(&lfs_pid_path)
+                .expect("read lfs hang pid")
+                .trim()
+                .parse()
+                .expect("parse lfs hang pid");
+            let lfs_cancel_accepted = cancel_sync("op-11c-b06-lfs-cancel")
+                .await
+                .expect("cancel hanging LFS push");
+            assert!(lfs_cancel_accepted);
+            let lfs_cancel_err = lfs_hang_task
+                .await
+                .expect("join hanging LFS push")
+                .expect_err("cancelled LFS push must return Cancelled");
+            assert_eq!(lfs_cancel_err.code, AppErrorCode::Cancelled);
+            let lfs_dead_deadline = Instant::now() + Duration::from_secs(5);
+            while is_process_alive(lfs_hang_pid) && Instant::now() < lfs_dead_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                !is_process_alive(lfs_hang_pid),
+                "cancelled git-lfs process PID {lfs_hang_pid} must exit cleanly"
+            );
+            assert_eq!(
+                lfs_bare.ref_oid("refs/heads/main").as_deref(),
+                Some(bare_before_lfs.as_str())
+            );
+            assert!(
+                list_remote_lfs_objects().is_empty(),
+                "cancelled LFS push must upload zero objects to remote store"
+            );
+
+            // 9c. LFS allow 正常传输：Push 成功、远端引用前进、受控远端仅收到被引用对象且绝不上传孤儿对象
+            write_lfs_cfg("allow");
+            let lfs_ok = commands::repo_push_with_sink_in_state(
+                &state,
+                PushRequest {
+                    repo_id: lfs_repo_id.clone(),
+                    remote_name: Some("origin".to_string()),
+                    branch_name: Some("main".to_string()),
+                    set_upstream: false,
+                    publish: false,
+                    auth_mode: SyncAuthMode::ForegroundInteractive,
+                    operation_id: "op-11c-b06-lfs-allow".to_string(),
+                    expected_state_version: lfs_handle.latest_snapshot().state_version,
+                },
+                |_| {},
+            )
+            .await
+            .expect("LFS allow push must succeed");
+            assert!(!lfs_ok.rejected_non_fast_forward);
+            assert_eq!(
+                lfs_bare.ref_oid("refs/heads/main").as_deref(),
+                Some(local_lfs_oid.as_str())
+            );
+            assert_eq!(
+                list_remote_lfs_objects(),
+                vec![expected_lfs_sha.clone()],
+                "RES-R1-P1-13: remote LFS store must contain ONLY the pushed referenced object and NEVER the unreferenced orphan"
+            );
+            assert_eq!(
+                fs::read(lfs_remote_store.join(&expected_lfs_sha))
+                    .expect("remote LFS store must contain uploaded payload"),
+                lfs_payload
+            );
+            assert!(
+                !lfs_remote_store.join(&orphan_lfs_sha).exists(),
+                "unreferenced orphan LFS object must never be uploaded"
+            );
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LfsCallRecord {
+                sub: String,
+                #[serde(default)]
+                mode: Option<String>,
+                #[serde(default)]
+                ref_lines: Vec<String>,
+                #[serde(default)]
+                referenced_oids: Vec<String>,
+            }
+            let lfs_calls_raw = fs::read_to_string(&lfs_log_path).expect("read lfs_calls.jsonl");
+            let lfs_calls: Vec<LfsCallRecord> = lfs_calls_raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).expect("parse LfsCallRecord"))
+                .collect();
+            assert!(
+                lfs_calls.iter().any(|c| {
+                    c.sub == "pre-push"
+                        && c.mode.as_deref() == Some("allow")
+                        && c.ref_lines
+                            .iter()
+                            .any(|rl| rl.contains("refs/heads/main") && rl.contains(&local_lfs_oid))
+                        && c.referenced_oids == vec![expected_lfs_sha.clone()]
+                }),
+                "RES-R1-P1-13: LFS pre-push must parse stdin ref line and resolve exact referenced OID set: {lfs_calls:?}"
+            );
+            let _ = commands::repo_close_in_state(&state, lfs_repo_id).await;
         }
 
         // 核验隔离 global gitconfig 未被污染
@@ -4168,1029 +5475,1068 @@ fn b06_auth_askpass_allow_deny_cancel_local_hooks_and_zero_config_pollution() {
 
 #[test]
 fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
-    let app_data_fixture = IsolatedBAppDataFixture::new("b07");
-    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
-    let probe_iso = ExclusiveTempDir::new_or_panic("turret-11c-b07-probe");
-    let rt = build_multi_thread_rt();
+    std::thread::Builder::new()
+        .name("b07-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let app_data_fixture = IsolatedBAppDataFixture::new("b07");
+            let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
+            let probe_iso = ExclusiveTempDir::new_or_panic("turret-11c-b07-probe");
+            let rt = build_multi_thread_rt();
 
-    rt.block_on(async {
-        let state = AppState::with_data_dir(&app_data_dir);
-        app_data_fixture.assert_state_confined(&state);
+            rt.block_on(Box::pin(async {
+                let state = AppState::with_data_dir(&app_data_dir);
+                app_data_fixture.assert_state_confined(&state);
 
-        // --- 1. 分支新建、重命名、删除（-d 拒未合并 / -D 强删 / 拒删当前 HEAD）与 Checkout + 标签分离头 ---
-        {
-            let dual = DualCloneFixture::new("11c-b07-crud");
-            let base_oid = dual.head_oid(CloneSide::CloneA);
-            assert!(dual
-                .git_command(CloneSide::CloneA, &["tag", "v0.7.0-tag"])
-                .status()
-                .expect("create tag v0.7.0-tag")
-                .success());
+                // --- 1. 分支新建、重命名、删除（-d 拒未合并 / -D 强删 / 拒删当前 HEAD）与 Checkout + 标签分离头 ---
+                {
+                    let dual = DualCloneFixture::new("11c-b07-crud");
+                    let base_oid = dual.head_oid(CloneSide::CloneA);
+                    assert!(dual
+                        .git_command(CloneSide::CloneA, &["tag", "v0.7.0-tag"])
+                        .status()
+                        .expect("create tag v0.7.0-tag")
+                        .success());
 
-            let snap_0 = commands::repo_open_in_state(
-                &state,
-                dual.clone_a_path().to_string_lossy().into_owned(),
-                Some("win-11c-b07-crud"),
-                None,
-            )
-            .await
-            .expect("open crud repo");
-            let repo_id = snap_0.repo_id.clone();
-
-            // 1a. 新建分支（不检出）：HEAD 保持 main，新分支指向 start_point
-            let created_stay = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07/base".to_string(),
-                    start_point: Some(base_oid.clone()),
-                    checkout_after_create: false,
-                    operation_id: "op-11c-b07-create-stay".to_string(),
-                    expected_state_version: snap_0.state_version,
-                },
-            )
-            .await
-            .expect("branch create without checkout must succeed");
-            assert_eq!(created_stay.snapshot.head_branch.as_deref(), Some("main"));
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "refs/heads/feat/b07/base"]
-                ),
-                base_oid
-            );
-
-            // 1b. 新建分支并立即检出
-            let created_co = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07/active".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-create-co".to_string(),
-                    expected_state_version: created_stay.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("branch create with checkout_after_create=true must succeed");
-            assert_eq!(
-                created_co.snapshot.head_branch.as_deref(),
-                Some("feat/b07/active")
-            );
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["symbolic-ref", "HEAD"]
-                ),
-                "refs/heads/feat/b07/active"
-            );
-
-            // 在新分支提交一笔未合并提交，用于后续 -d / -D 校验
-            let unmerged_oid = dual.commit_in_a(
-                "unmerged_b07.txt",
-                b"unmerged branch work\n",
-                "feat(b07): unmerged commit",
-            );
-            let snap_after_commit = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh after unmerged commit");
-
-            // 1c. 重命名当前分支 feat/b07/active -> feat/b07/renamed
-            let renamed = commands::repo_branch_rename_in_state(
-                &state,
-                BranchRenameRequest {
-                    repo_id: repo_id.clone(),
-                    old_name: "feat/b07/active".to_string(),
-                    new_name: "feat/b07/renamed".to_string(),
-                    operation_id: "op-11c-b07-rename".to_string(),
-                    expected_state_version: snap_after_commit.state_version,
-                },
-            )
-            .await
-            .expect("branch rename must succeed");
-            assert_eq!(
-                renamed.snapshot.head_branch.as_deref(),
-                Some("feat/b07/renamed")
-            );
-            assert!(!readonly_git_ref_exists(
-                dual.clone_a_path(),
-                probe_iso.path(),
-                "refs/heads/feat/b07/active"
-            ));
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "refs/heads/feat/b07/renamed"]
-                ),
-                unmerged_oid
-            );
-
-            // 1d. 拒删当前 HEAD 分支（force=false 与 force=true 均必须拒绝且引用完好）
-            for (idx, force_flag) in [false, true].into_iter().enumerate() {
-                let latest = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                    let snap_0 = commands::repo_open_in_state(
+                        &state,
+                        dual.clone_a_path().to_string_lossy().into_owned(),
+                        Some("win-11c-b07-crud"),
+                        None,
+                    )
                     .await
-                    .expect("refresh before delete current HEAD");
-                let del_head_err = commands::repo_branch_delete_in_state(
-                    &state,
-                    BranchDeleteRequest {
-                        repo_id: repo_id.clone(),
-                        name: "feat/b07/renamed".to_string(),
-                        force: force_flag,
-                        operation_id: format!("op-11c-b07-del-head-{idx}"),
-                        expected_state_version: latest.state_version,
-                        expected_oid: Some(unmerged_oid.clone()),
-                    },
-                )
-                .await
-                .expect_err("deleting current HEAD branch must fail");
-                assert!(
-                    matches!(
-                        del_head_err.code,
-                        AppErrorCode::InvalidInput | AppErrorCode::GitCliFailed
-                    ),
-                    "unexpected error code for deleting HEAD: {del_head_err:?}"
-                );
-                assert!(readonly_git_ref_exists(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    "refs/heads/feat/b07/renamed"
-                ));
-            }
+                    .expect("open crud repo");
+                    let repo_id = snap_0.repo_id.clone();
 
-            // 切回 main
-            let latest_before_main = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before checkout main");
-            let back_main = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-co-main".to_string(),
-                    expected_state_version: latest_before_main.state_version,
-                },
-            )
-            .await
-            .expect("checkout back to main");
-            assert_eq!(back_main.snapshot.head_branch.as_deref(), Some("main"));
-
-            // 1e. -d (force=false) 拒删未合并分支，分支 OID 纹丝不动
-            let del_unmerged_err = commands::repo_branch_delete_in_state(
-                &state,
-                BranchDeleteRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07/renamed".to_string(),
-                    force: false,
-                    operation_id: "op-11c-b07-del-safe-reject".to_string(),
-                    expected_state_version: back_main.snapshot.state_version,
-                    expected_oid: Some(unmerged_oid.clone()),
-                },
-            )
-            .await
-            .expect_err("-d must reject deleting unmerged branch");
-            assert!(
-                matches!(
-                    del_unmerged_err.code,
-                    AppErrorCode::GitCliFailed | AppErrorCode::InvalidInput
-                ),
-                "unexpected error code for -d unmerged reject: {del_unmerged_err:?}"
-            );
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "refs/heads/feat/b07/renamed"]
-                ),
-                unmerged_oid
-            );
-
-            // 1f. -D (force=true) 强删未合并分支成功，且 -d 删除已合并分支 feat/b07/base 成功
-            let snap_before_force_del =
-                commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                    // 1a. 新建分支（不检出）：HEAD 保持 main，新分支指向 start_point
+                    let created_stay = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07/base".to_string(),
+                            start_point: Some(base_oid.clone()),
+                            checkout_after_create: false,
+                            operation_id: "op-11c-b07-create-stay".to_string(),
+                            expected_state_version: snap_0.state_version,
+                        },
+                    )
                     .await
-                    .expect("refresh before -D");
-            let force_deleted = commands::repo_branch_delete_in_state(
-                &state,
-                BranchDeleteRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07/renamed".to_string(),
-                    force: true,
-                    operation_id: "op-11c-b07-del-force".to_string(),
-                    expected_state_version: snap_before_force_del.state_version,
-                    expected_oid: Some(unmerged_oid.clone()),
-                },
-            )
-            .await
-            .expect("-D must delete unmerged branch");
-            assert!(!readonly_git_ref_exists(
-                dual.clone_a_path(),
-                probe_iso.path(),
-                "refs/heads/feat/b07/renamed"
-            ));
+                    .expect("branch create without checkout must succeed");
+                    assert_eq!(created_stay.snapshot.head_branch.as_deref(), Some("main"));
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "refs/heads/feat/b07/base"]
+                        ),
+                        base_oid
+                    );
 
-            let safe_deleted = commands::repo_branch_delete_in_state(
-                &state,
-                BranchDeleteRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07/base".to_string(),
-                    force: false,
-                    operation_id: "op-11c-b07-del-merged".to_string(),
-                    expected_state_version: force_deleted.snapshot.state_version,
-                    expected_oid: Some(base_oid.clone()),
-                },
-            )
-            .await
-            .expect("-d must delete merged branch");
-            assert!(!readonly_git_ref_exists(
-                dual.clone_a_path(),
-                probe_iso.path(),
-                "refs/heads/feat/b07/base"
-            ));
+                    // 1b. 新建分支并立即检出
+                    let created_co = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07/active".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-create-co".to_string(),
+                            expected_state_version: created_stay.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("branch create with checkout_after_create=true must succeed");
+                    assert_eq!(
+                        created_co.snapshot.head_branch.as_deref(),
+                        Some("feat/b07/active")
+                    );
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["symbolic-ref", "HEAD"]
+                        ),
+                        "refs/heads/feat/b07/active"
+                    );
 
-            // 1g. Checkout 标签进入 Detached HEAD，再切回 main
-            let co_tag = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "v0.7.0-tag".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-co-tag".to_string(),
-                    expected_state_version: safe_deleted.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("checkout tag must enter Detached HEAD");
-            assert_eq!(co_tag.snapshot.head_kind, HeadKind::Detached);
-            assert_eq!(co_tag.snapshot.head_oid.as_deref(), Some(base_oid.as_str()));
+                    // 在新分支提交一笔未合并提交，用于后续 -d / -D 校验
+                    let unmerged_oid = dual.commit_in_a(
+                        "unmerged_b07.txt",
+                        b"unmerged branch work\n",
+                        "feat(b07): unmerged commit",
+                    );
+                    let snap_after_commit =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh after unmerged commit");
 
-            let _ = commands::repo_close_in_state(&state, repo_id).await;
-        }
+                    // 1c. 重命名当前分支 feat/b07/active -> feat/b07/renamed
+                    let renamed = commands::repo_branch_rename_in_state(
+                        &state,
+                        BranchRenameRequest {
+                            repo_id: repo_id.clone(),
+                            old_name: "feat/b07/active".to_string(),
+                            new_name: "feat/b07/renamed".to_string(),
+                            operation_id: "op-11c-b07-rename".to_string(),
+                            expected_state_version: snap_after_commit.state_version,
+                        },
+                    )
+                    .await
+                    .expect("branch rename must succeed");
+                    assert_eq!(
+                        renamed.snapshot.head_branch.as_deref(),
+                        Some("feat/b07/renamed")
+                    );
+                    assert!(!readonly_git_ref_exists(
+                        dual.clone_a_path(),
+                        probe_iso.path(),
+                        "refs/heads/feat/b07/active"
+                    ));
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "refs/heads/feat/b07/renamed"]
+                        ),
+                        unmerged_oid
+                    );
 
-        // --- 2. 脏工作区会被覆盖时 Checkout / Merge 失败且原改动字节级保留（无暗中清理） ---
-        {
-            let dual = DualCloneFixture::new("11c-b07-dirty-guard");
-            let snap_0 = commands::repo_open_in_state(
-                &state,
-                dual.clone_a_path().to_string_lossy().into_owned(),
-                Some("win-11c-b07-dirty"),
-                None,
-            )
-            .await
-            .expect("open dirty guard repo");
-            let repo_id = snap_0.repo_id.clone();
+                    // 1d. 拒删当前 HEAD 分支（force=false 与 force=true 均必须拒绝且引用完好）
+                    for (idx, force_flag) in [false, true].into_iter().enumerate() {
+                        let latest = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before delete current HEAD");
+                        let del_head_err = commands::repo_branch_delete_in_state(
+                            &state,
+                            BranchDeleteRequest {
+                                repo_id: repo_id.clone(),
+                                name: "feat/b07/renamed".to_string(),
+                                force: force_flag,
+                                operation_id: format!("op-11c-b07-del-head-{idx}"),
+                                expected_state_version: latest.state_version,
+                                expected_oid: Some(unmerged_oid.clone()),
+                            },
+                        )
+                        .await
+                        .expect_err("deleting current HEAD branch must fail");
+                        assert!(
+                            matches!(
+                                del_head_err.code,
+                                AppErrorCode::InvalidInput | AppErrorCode::GitCliFailed
+                            ),
+                            "unexpected error code for deleting HEAD: {del_head_err:?}"
+                        );
+                        assert!(readonly_git_ref_exists(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            "refs/heads/feat/b07/renamed"
+                        ));
+                    }
 
-            // 建分支 feat/dirty-target 并修改 shared.txt，然后切回 main
-            let br_created = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/dirty-target".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-dirty-br".to_string(),
-                    expected_state_version: snap_0.state_version,
-                },
-            )
-            .await
-            .expect("create feat/dirty-target");
-            assert_eq!(
-                br_created.snapshot.head_branch.as_deref(),
-                Some("feat/dirty-target")
-            );
-            let _ = dual.commit_in_a(
-                "shared.txt",
-                b"line 1\nbranch target modified shared\nline 3\n",
-                "feat: modify shared on target branch",
-            );
-            let snap_t = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh on target branch");
-            let on_main = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-dirty-main".to_string(),
-                    expected_state_version: snap_t.state_version,
-                },
-            )
-            .await
-            .expect("checkout main");
-            assert_eq!(on_main.snapshot.head_branch.as_deref(), Some("main"));
-            let main_head_oid = on_main.snapshot.head_oid.clone().expect("main head oid");
+                    // 切回 main
+                    let latest_before_main =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before checkout main");
+                    let back_main = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-co-main".to_string(),
+                            expected_state_version: latest_before_main.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout back to main");
+                    assert_eq!(back_main.snapshot.head_branch.as_deref(), Some("main"));
 
-            // 在 main 上对 shared.txt 写入未提交脏修改
-            let dirty_bytes = b"line 1\nUSER UNSAVED DIRTY WORK MUST SURVIVE\nline 3\n";
-            let shared_path = dual.clone_a_path().join("shared.txt");
-            fs::write(&shared_path, dirty_bytes).expect("write dirty shared.txt");
-            let snap_dirty = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh dirty snapshot");
+                    // 1e. -d (force=false) 拒删未合并分支，分支 OID 纹丝不动
+                    let del_unmerged_err = commands::repo_branch_delete_in_state(
+                        &state,
+                        BranchDeleteRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07/renamed".to_string(),
+                            force: false,
+                            operation_id: "op-11c-b07-del-safe-reject".to_string(),
+                            expected_state_version: back_main.snapshot.state_version,
+                            expected_oid: Some(unmerged_oid.clone()),
+                        },
+                    )
+                    .await
+                    .expect_err("-d must reject deleting unmerged branch");
+                    assert!(
+                        matches!(
+                            del_unmerged_err.code,
+                            AppErrorCode::GitCliFailed | AppErrorCode::InvalidInput
+                        ),
+                        "unexpected error code for -d unmerged reject: {del_unmerged_err:?}"
+                    );
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "refs/heads/feat/b07/renamed"]
+                        ),
+                        unmerged_oid
+                    );
 
-            // 尝试 Checkout 覆盖脏文件 -> 必须失败、HEAD 留 main、脏文件原字节完好
-            let co_dirty_err = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "feat/dirty-target".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-co-dirty-reject".to_string(),
-                    expected_state_version: snap_dirty.state_version,
-                },
-            )
-            .await
-            .expect_err("checkout overwriting dirty worktree file must fail");
-            assert!(
-                matches!(
-                    co_dirty_err.code,
-                    AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
-                ),
-                "unexpected error code for dirty checkout: {co_dirty_err:?}"
-            );
-            assert_eq!(
-                fs::read(&shared_path).expect("read shared.txt after failed checkout"),
-                dirty_bytes,
-                "failed checkout must preserve user's dirty modifications untouched"
-            );
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "HEAD"]
-                ),
-                main_head_oid
-            );
+                    // 1f. -D (force=true) 强删未合并分支成功，且 -d 删除已合并分支 feat/b07/base 成功
+                    let snap_before_force_del =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before -D");
+                    let force_deleted = commands::repo_branch_delete_in_state(
+                        &state,
+                        BranchDeleteRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07/renamed".to_string(),
+                            force: true,
+                            operation_id: "op-11c-b07-del-force".to_string(),
+                            expected_state_version: snap_before_force_del.state_version,
+                            expected_oid: Some(unmerged_oid.clone()),
+                        },
+                    )
+                    .await
+                    .expect("-D must delete unmerged branch");
+                    assert!(!readonly_git_ref_exists(
+                        dual.clone_a_path(),
+                        probe_iso.path(),
+                        "refs/heads/feat/b07/renamed"
+                    ));
 
-            // 尝试 Merge 覆盖脏文件 -> 同样必须失败、原改动字节完好
-            let snap_dirty_2 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before dirty merge");
-            let merge_dirty_err = commands::repo_merge_branch_in_state(
-                &state,
-                MergeBranchRequest {
-                    repo_id: repo_id.clone(),
-                    source_ref: "feat/dirty-target".to_string(),
-                    no_fast_forward: false,
-                    operation_id: "op-11c-b07-merge-dirty-reject".to_string(),
-                    expected_state_version: snap_dirty_2.state_version,
-                },
-            )
-            .await
-            .expect_err("merge overwriting dirty worktree file must fail");
-            assert!(
-                matches!(
-                    merge_dirty_err.code,
-                    AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
-                ),
-                "unexpected error code for dirty merge: {merge_dirty_err:?}"
-            );
-            assert_eq!(
-                fs::read(&shared_path).expect("read shared.txt after failed merge"),
-                dirty_bytes,
-                "failed merge must preserve user's dirty modifications untouched"
-            );
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "HEAD"]
-                ),
-                main_head_oid
-            );
+                    let safe_deleted = commands::repo_branch_delete_in_state(
+                        &state,
+                        BranchDeleteRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07/base".to_string(),
+                            force: false,
+                            operation_id: "op-11c-b07-del-merged".to_string(),
+                            expected_state_version: force_deleted.snapshot.state_version,
+                            expected_oid: Some(base_oid.clone()),
+                        },
+                    )
+                    .await
+                    .expect("-d must delete merged branch");
+                    assert!(!readonly_git_ref_exists(
+                        dual.clone_a_path(),
+                        probe_iso.path(),
+                        "refs/heads/feat/b07/base"
+                    ));
 
-            let _ = commands::repo_close_in_state(&state, repo_id).await;
-        }
+                    // 1g. Checkout 标签进入 Detached HEAD，再切回 main
+                    let co_tag = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "v0.7.0-tag".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-co-tag".to_string(),
+                            expected_state_version: safe_deleted.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout tag must enter Detached HEAD");
+                    assert_eq!(co_tag.snapshot.head_kind, HeadKind::Detached);
+                    assert_eq!(co_tag.snapshot.head_oid.as_deref(), Some(base_oid.as_str()));
 
-        // --- 3. Merge（快进、--no-ff、冲突 + Abort + Continue）与原生 Git 对照 ---
-        {
-            let dual = DualCloneFixture::new("11c-b07-merge");
-            let snap_0 = commands::repo_open_in_state(
-                &state,
-                dual.clone_a_path().to_string_lossy().into_owned(),
-                Some("win-11c-b07-merge"),
-                None,
-            )
-            .await
-            .expect("open merge repo");
-            let repo_id = snap_0.repo_id.clone();
+                    let _ = commands::repo_close_in_state(&state, repo_id).await;
+                }
 
-            // 3a. 快进合并（no_fast_forward=false）
-            let ff_br = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07-ff".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-ff-br".to_string(),
-                    expected_state_version: snap_0.state_version,
-                },
-            )
-            .await
-            .expect("create feat/b07-ff");
-            assert_eq!(ff_br.snapshot.head_branch.as_deref(), Some("feat/b07-ff"));
-            let ff_tip = dual.commit_in_a("ff_file.txt", b"fast-forward\n", "feat: ff commit");
-            let snap_ff_co = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before checkout main for ff");
-            let back_main_1 = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-ff-main".to_string(),
-                    expected_state_version: snap_ff_co.state_version,
-                },
-            )
-            .await
-            .expect("checkout main for ff");
-            assert_eq!(back_main_1.snapshot.head_branch.as_deref(), Some("main"));
+                // --- 2. 脏工作区会被覆盖时 Checkout / Merge 失败且原改动字节级保留（无暗中清理） ---
+                {
+                    let dual = DualCloneFixture::new("11c-b07-dirty-guard");
+                    let snap_0 = commands::repo_open_in_state(
+                        &state,
+                        dual.clone_a_path().to_string_lossy().into_owned(),
+                        Some("win-11c-b07-dirty"),
+                        None,
+                    )
+                    .await
+                    .expect("open dirty guard repo");
+                    let repo_id = snap_0.repo_id.clone();
 
-            let ff_merged = commands::repo_merge_branch_in_state(
-                &state,
-                MergeBranchRequest {
-                    repo_id: repo_id.clone(),
-                    source_ref: "feat/b07-ff".to_string(),
-                    no_fast_forward: false,
-                    operation_id: "op-11c-b07-merge-ff".to_string(),
-                    expected_state_version: back_main_1.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("fast-forward merge must succeed");
-            assert_eq!(
-                ff_merged.snapshot.head_oid.as_deref(),
-                Some(ff_tip.as_str())
-            );
-            assert_eq!(dual.commit_parents(CloneSide::CloneA, "HEAD").len(), 1);
+                    // 建分支 feat/dirty-target 并修改 shared.txt，然后切回 main
+                    let br_created = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/dirty-target".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-dirty-br".to_string(),
+                            expected_state_version: snap_0.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create feat/dirty-target");
+                    assert_eq!(
+                        br_created.snapshot.head_branch.as_deref(),
+                        Some("feat/dirty-target")
+                    );
+                    let _ = dual.commit_in_a(
+                        "shared.txt",
+                        b"line 1\nbranch target modified shared\nline 3\n",
+                        "feat: modify shared on target branch",
+                    );
+                    let snap_t = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh on target branch");
+                    let on_main = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-dirty-main".to_string(),
+                            expected_state_version: snap_t.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main");
+                    assert_eq!(on_main.snapshot.head_branch.as_deref(), Some("main"));
+                    let main_head_oid = on_main.snapshot.head_oid.clone().expect("main head oid");
 
-            // 3b. --no-ff 合并（可快进但强制创建双父合并提交）
-            let noff_br = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07-noff".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-noff-br".to_string(),
-                    expected_state_version: ff_merged.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("create feat/b07-noff");
-            assert_eq!(
-                noff_br.snapshot.head_branch.as_deref(),
-                Some("feat/b07-noff")
-            );
-            let noff_tip = dual.commit_in_a("noff_file.txt", b"no-ff\n", "feat: no-ff commit");
-            let snap_noff_co = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before checkout main for noff");
-            let back_main_2 = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-noff-main".to_string(),
-                    expected_state_version: snap_noff_co.state_version,
-                },
-            )
-            .await
-            .expect("checkout main for noff");
-            assert_eq!(back_main_2.snapshot.head_branch.as_deref(), Some("main"));
+                    // 在 main 上对 shared.txt 写入未提交脏修改
+                    let dirty_bytes = b"line 1\nUSER UNSAVED DIRTY WORK MUST SURVIVE\nline 3\n";
+                    let shared_path = dual.clone_a_path().join("shared.txt");
+                    fs::write(&shared_path, dirty_bytes).expect("write dirty shared.txt");
+                    let snap_dirty = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh dirty snapshot");
 
-            let noff_merged = commands::repo_merge_branch_in_state(
-                &state,
-                MergeBranchRequest {
-                    repo_id: repo_id.clone(),
-                    source_ref: "feat/b07-noff".to_string(),
-                    no_fast_forward: true,
-                    operation_id: "op-11c-b07-merge-noff".to_string(),
-                    expected_state_version: back_main_2.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("--no-ff merge must succeed");
-            assert_eq!(noff_merged.snapshot.operation_kind, RepoOperationKind::None);
-            let noff_parents = dual.commit_parents(CloneSide::CloneA, "HEAD");
-            assert_eq!(noff_parents.len(), 2);
-            assert_eq!(noff_parents[0], ff_tip);
-            assert_eq!(noff_parents[1], noff_tip);
+                    // 尝试 Checkout 覆盖脏文件 -> 必须失败、HEAD 留 main、脏文件原字节完好
+                    let co_dirty_err = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "feat/dirty-target".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-co-dirty-reject".to_string(),
+                            expected_state_version: snap_dirty.state_version,
+                        },
+                    )
+                    .await
+                    .expect_err("checkout overwriting dirty worktree file must fail");
+                    assert!(
+                        matches!(
+                            co_dirty_err.code,
+                            AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
+                        ),
+                        "unexpected error code for dirty checkout: {co_dirty_err:?}"
+                    );
+                    assert_eq!(
+                        fs::read(&shared_path).expect("read shared.txt after failed checkout"),
+                        dirty_bytes,
+                        "failed checkout must preserve user's dirty modifications untouched"
+                    );
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "HEAD"]
+                        ),
+                        main_head_oid
+                    );
 
-            // 同步原生 Git 对照验证（在 clone_b 复现相同 ff + no-ff 合并并对比 Tree OID）
-            assert!(dual
-                .git_command(CloneSide::CloneB, &["checkout", "-b", "feat/b07-ff"])
-                .status()
-                .expect("clone_b ff branch")
-                .success());
-            let _ = dual.commit_in_b("ff_file.txt", b"fast-forward\n", "feat: ff commit");
-            assert!(dual
-                .git_command(CloneSide::CloneB, &["checkout", "main"])
-                .status()
-                .expect("clone_b main")
-                .success());
-            assert!(dual
-                .git_command(CloneSide::CloneB, &["merge", "feat/b07-ff"])
-                .status()
-                .expect("clone_b native ff merge")
-                .success());
-            assert!(dual
-                .git_command(CloneSide::CloneB, &["checkout", "-b", "feat/b07-noff"])
-                .status()
-                .expect("clone_b noff branch")
-                .success());
-            let _ = dual.commit_in_b("noff_file.txt", b"no-ff\n", "feat: no-ff commit");
-            assert!(dual
-                .git_command(CloneSide::CloneB, &["checkout", "main"])
-                .status()
-                .expect("clone_b main 2")
-                .success());
-            assert!(dual
-                .git_command(
-                    CloneSide::CloneB,
-                    &["merge", "--no-ff", "feat/b07-noff", "-m", "native no-ff"],
-                )
-                .status()
-                .expect("clone_b native no-ff merge")
-                .success());
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "HEAD^{tree}"]
-                ),
-                run_readonly_git_probe(
-                    dual.clone_b_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "HEAD^{tree}"]
-                ),
-                "merged tree OID must exactly match native git"
-            );
+                    // 尝试 Merge 覆盖脏文件 -> 同样必须失败、原改动字节完好
+                    let snap_dirty_2 =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before dirty merge");
+                    let merge_dirty_err = commands::repo_merge_branch_in_state(
+                        &state,
+                        MergeBranchRequest {
+                            repo_id: repo_id.clone(),
+                            source_ref: "feat/dirty-target".to_string(),
+                            no_fast_forward: false,
+                            operation_id: "op-11c-b07-merge-dirty-reject".to_string(),
+                            expected_state_version: snap_dirty_2.state_version,
+                        },
+                    )
+                    .await
+                    .expect_err("merge overwriting dirty worktree file must fail");
+                    assert!(
+                        matches!(
+                            merge_dirty_err.code,
+                            AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
+                        ),
+                        "unexpected error code for dirty merge: {merge_dirty_err:?}"
+                    );
+                    assert_eq!(
+                        fs::read(&shared_path).expect("read shared.txt after failed merge"),
+                        dirty_bytes,
+                        "failed merge must preserve user's dirty modifications untouched"
+                    );
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "HEAD"]
+                        ),
+                        main_head_oid
+                    );
 
-            // 3c. Merge 冲突 -> 冲突重扫 + 保留冲突现场（无暗中清理）+ Abort 恢复 + 解决后 Continue
-            let conflict_br = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07-merge-conflict".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-mc-br".to_string(),
-                    expected_state_version: noff_merged.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("create conflict branch");
-            assert_eq!(
-                conflict_br.snapshot.head_branch.as_deref(),
-                Some("feat/b07-merge-conflict")
-            );
-            let _ = dual.commit_in_a(
-                "shared.txt",
-                b"line 1\nbranch side conflict\nline 3\n",
-                "feat: branch conflict edit",
-            );
-            let snap_mc_co = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before main conflict edit");
-            let back_main_3 = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-mc-main".to_string(),
-                    expected_state_version: snap_mc_co.state_version,
-                },
-            )
-            .await
-            .expect("checkout main for conflict edit");
-            assert_eq!(back_main_3.snapshot.head_branch.as_deref(), Some("main"));
-            let main_pre_conflict_oid = dual.commit_in_a(
-                "shared.txt",
-                b"line 1\nmain side conflict\nline 3\n",
-                "feat: main conflict edit",
-            );
-            let snap_before_mc = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh before merge conflict");
-            let handle = state
-                .repo_manager
-                .get_handle(&repo_id)
-                .expect("handle for b07 merge conflict");
+                    let _ = commands::repo_close_in_state(&state, repo_id).await;
+                }
 
-            let mc_res = commands::repo_merge_branch_in_state(
-                &state,
-                MergeBranchRequest {
-                    repo_id: repo_id.clone(),
-                    source_ref: "feat/b07-merge-conflict".to_string(),
-                    no_fast_forward: false,
-                    operation_id: "op-11c-b07-merge-conflict-1".to_string(),
-                    expected_state_version: snap_before_mc.state_version,
-                },
-            )
-            .await;
-            let mc_snap = assert_branch_op_entered_conflict(
-                &state,
-                &repo_id,
-                mc_res,
-                RepoOperationKind::Merging,
-                "shared.txt",
-                "b07 merge conflict",
-            )
-            .await;
-            let conflict_text = fs::read_to_string(dual.clone_a_path().join("shared.txt"))
-                .expect("read conflict file");
-            assert!(
-                conflict_text.contains("<<<<<<<") && conflict_text.contains(">>>>>>>"),
-                "merge conflict markers must stay intact without silent cleanup"
-            );
+                // --- 3. Merge（快进、--no-ff、冲突 + Abort + Continue）与原生 Git 对照 ---
+                {
+                    let dual = DualCloneFixture::new("11c-b07-merge");
+                    let snap_0 = commands::repo_open_in_state(
+                        &state,
+                        dual.clone_a_path().to_string_lossy().into_owned(),
+                        Some("win-11c-b07-merge"),
+                        None,
+                    )
+                    .await
+                    .expect("open merge repo");
+                    let repo_id = snap_0.repo_id.clone();
 
-            let aborted_mc = execute_operation_exit(
-                &handle,
-                OperationExitRequest::new(OperationExitAction::Abort, "op-11c-b07-mc-abort")
-                    .with_expected_versions(
-                        Some(mc_snap.state_version),
-                        Some(mc_snap.index_version),
-                    ),
-                None,
-            )
-            .await
-            .expect("abort b07 merge conflict");
-            assert_eq!(aborted_mc.operation_kind, RepoOperationKind::None);
-            assert_eq!(aborted_mc.conflict_count, 0);
-            assert_eq!(
-                aborted_mc.head_oid.as_deref(),
-                Some(main_pre_conflict_oid.as_str())
-            );
-            assert_eq!(
-                fs::read(dual.clone_a_path().join("shared.txt")).expect("read restored shared.txt"),
-                b"line 1\nmain side conflict\nline 3\n"
-            );
+                    // 3a. 快进合并（no_fast_forward=false）
+                    let ff_br = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07-ff".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-ff-br".to_string(),
+                            expected_state_version: snap_0.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create feat/b07-ff");
+                    assert_eq!(ff_br.snapshot.head_branch.as_deref(), Some("feat/b07-ff"));
+                    let ff_tip =
+                        dual.commit_in_a("ff_file.txt", b"fast-forward\n", "feat: ff commit");
+                    let snap_ff_co = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh before checkout main for ff");
+                    let back_main_1 = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-ff-main".to_string(),
+                            expected_state_version: snap_ff_co.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main for ff");
+                    assert_eq!(back_main_1.snapshot.head_branch.as_deref(), Some("main"));
 
-            // 再次触发 Merge 冲突 -> 解决 + 暂存 -> Continue 完成双父合并
-            let mc_res_2 = commands::repo_merge_branch_in_state(
-                &state,
-                MergeBranchRequest {
-                    repo_id: repo_id.clone(),
-                    source_ref: "feat/b07-merge-conflict".to_string(),
-                    no_fast_forward: false,
-                    operation_id: "op-11c-b07-merge-conflict-2".to_string(),
-                    expected_state_version: aborted_mc.state_version,
-                },
-            )
-            .await;
-            let mc_snap_2 = assert_branch_op_entered_conflict(
-                &state,
-                &repo_id,
-                mc_res_2,
-                RepoOperationKind::Merging,
-                "shared.txt",
-                "b07 merge conflict round 2",
-            )
-            .await;
-            fs::write(
-                dual.clone_a_path().join("shared.txt"),
-                b"line 1\nresolved merge conflict\nline 3\n",
-            )
-            .expect("resolve merge conflict");
-            let staged_mc = stage_paths(
-                &handle,
-                StagePathsRequest {
-                    repo_id: repo_id.clone(),
-                    paths: vec!["shared.txt".to_string()],
-                    operation_id: "op-11c-b07-mc-stage-resolved".to_string(),
-                    expected_state_version: mc_snap_2.state_version,
-                    expected_index_version: mc_snap_2.index_version,
-                },
-                None,
-            )
-            .await
-            .expect("stage resolved merge conflict");
-            let continued_mc = execute_operation_exit(
-                &handle,
-                OperationExitRequest::new(OperationExitAction::Continue, "op-11c-b07-mc-cont")
-                    .with_expected_versions(
-                        Some(staged_mc.state_version),
-                        Some(staged_mc.index_version),
-                    ),
-                None,
-            )
-            .await
-            .expect("continue b07 merge conflict");
-            assert_eq!(continued_mc.operation_kind, RepoOperationKind::None);
-            assert_eq!(continued_mc.conflict_count, 0);
-            assert_eq!(dual.commit_parents(CloneSide::CloneA, "HEAD").len(), 2);
+                    let ff_merged = commands::repo_merge_branch_in_state(
+                        &state,
+                        MergeBranchRequest {
+                            repo_id: repo_id.clone(),
+                            source_ref: "feat/b07-ff".to_string(),
+                            no_fast_forward: false,
+                            operation_id: "op-11c-b07-merge-ff".to_string(),
+                            expected_state_version: back_main_1.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("fast-forward merge must succeed");
+                    assert_eq!(
+                        ff_merged.snapshot.head_oid.as_deref(),
+                        Some(ff_tip.as_str())
+                    );
+                    assert_eq!(dual.commit_parents(CloneSide::CloneA, "HEAD").len(), 1);
 
-            let _ = commands::repo_close_in_state(&state, repo_id).await;
-        }
+                    // 3b. --no-ff 合并（可快进但强制创建双父合并提交）
+                    let noff_br = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07-noff".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-noff-br".to_string(),
+                            expected_state_version: ff_merged.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create feat/b07-noff");
+                    assert_eq!(
+                        noff_br.snapshot.head_branch.as_deref(),
+                        Some("feat/b07-noff")
+                    );
+                    let noff_tip =
+                        dual.commit_in_a("noff_file.txt", b"no-ff\n", "feat: no-ff commit");
+                    let snap_noff_co =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before checkout main for noff");
+                    let back_main_2 = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-noff-main".to_string(),
+                            expected_state_version: snap_noff_co.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main for noff");
+                    assert_eq!(back_main_2.snapshot.head_branch.as_deref(), Some("main"));
 
-        // --- 4. Rebase（正常线性变基 + 脏工作区保护 + 冲突重扫与 Abort / Continue 恢复） ---
-        {
-            let dual = DualCloneFixture::new("11c-b07-rebase");
-            let snap_0 = commands::repo_open_in_state(
-                &state,
-                dual.clone_a_path().to_string_lossy().into_owned(),
-                Some("win-11c-b07-rebase"),
-                None,
-            )
-            .await
-            .expect("open rebase repo");
-            let repo_id = snap_0.repo_id.clone();
+                    let noff_merged = commands::repo_merge_branch_in_state(
+                        &state,
+                        MergeBranchRequest {
+                            repo_id: repo_id.clone(),
+                            source_ref: "feat/b07-noff".to_string(),
+                            no_fast_forward: true,
+                            operation_id: "op-11c-b07-merge-noff".to_string(),
+                            expected_state_version: back_main_2.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("--no-ff merge must succeed");
+                    assert_eq!(noff_merged.snapshot.operation_kind, RepoOperationKind::None);
+                    let noff_parents = dual.commit_parents(CloneSide::CloneA, "HEAD");
+                    assert_eq!(noff_parents.len(), 2);
+                    assert_eq!(noff_parents[0], ff_tip);
+                    assert_eq!(noff_parents[1], noff_tip);
 
-            // 4a. 正常线性 Rebase
-            let rb_clean_br = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07-rb-clean".to_string(),
-                    start_point: None,
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-rb-clean-br".to_string(),
-                    expected_state_version: snap_0.state_version,
-                },
-            )
-            .await
-            .expect("create feat/b07-rb-clean");
-            assert_eq!(
-                rb_clean_br.snapshot.head_branch.as_deref(),
-                Some("feat/b07-rb-clean")
-            );
-            let _ = dual.commit_in_a("rb_feat.txt", b"rb feat\n", "feat: rebase feature commit");
-            let snap_rb_1 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh after rb feat commit");
-            let on_main = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-rb-main".to_string(),
-                    expected_state_version: snap_rb_1.state_version,
-                },
-            )
-            .await
-            .expect("checkout main for rb");
-            assert_eq!(on_main.snapshot.head_branch.as_deref(), Some("main"));
-            let main_tip_oid =
-                dual.commit_in_a("rb_main.txt", b"rb main\n", "feat: rebase main commit");
-            let snap_rb_2 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh after main commit");
-            let on_rb_feat = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "feat/b07-rb-clean".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-rb-back-feat".to_string(),
-                    expected_state_version: snap_rb_2.state_version,
-                },
-            )
-            .await
-            .expect("checkout feat/b07-rb-clean");
+                    // 同步原生 Git 对照验证（在 clone_b 复现相同 ff + no-ff 合并并对比 Tree OID）
+                    assert!(dual
+                        .git_command(CloneSide::CloneB, &["checkout", "-b", "feat/b07-ff"])
+                        .status()
+                        .expect("clone_b ff branch")
+                        .success());
+                    let _ = dual.commit_in_b("ff_file.txt", b"fast-forward\n", "feat: ff commit");
+                    assert!(dual
+                        .git_command(CloneSide::CloneB, &["checkout", "main"])
+                        .status()
+                        .expect("clone_b main")
+                        .success());
+                    assert!(dual
+                        .git_command(CloneSide::CloneB, &["merge", "feat/b07-ff"])
+                        .status()
+                        .expect("clone_b native ff merge")
+                        .success());
+                    assert!(dual
+                        .git_command(CloneSide::CloneB, &["checkout", "-b", "feat/b07-noff"])
+                        .status()
+                        .expect("clone_b noff branch")
+                        .success());
+                    let _ = dual.commit_in_b("noff_file.txt", b"no-ff\n", "feat: no-ff commit");
+                    assert!(dual
+                        .git_command(CloneSide::CloneB, &["checkout", "main"])
+                        .status()
+                        .expect("clone_b main 2")
+                        .success());
+                    assert!(dual
+                        .git_command(
+                            CloneSide::CloneB,
+                            &["merge", "--no-ff", "feat/b07-noff", "-m", "native no-ff"],
+                        )
+                        .status()
+                        .expect("clone_b native no-ff merge")
+                        .success());
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "HEAD^{tree}"]
+                        ),
+                        run_readonly_git_probe(
+                            dual.clone_b_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "HEAD^{tree}"]
+                        ),
+                        "merged tree OID must exactly match native git"
+                    );
 
-            // 先验证脏工作区阻止 Rebase 且保留原修改
-            let dirty_rb_path = dual.clone_a_path().join("rb_feat.txt");
-            let dirty_rb_bytes = b"rb feat\nUNCOMMITTED DIRTY LINE\n";
-            fs::write(&dirty_rb_path, dirty_rb_bytes).expect("write dirty rb_feat.txt");
-            let snap_dirty_rb = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh dirty rb snapshot");
-            let head_before_dirty_rb = on_rb_feat.snapshot.head_oid.clone().expect("head oid");
-            let rb_dirty_err = commands::repo_rebase_branch_in_state(
-                &state,
-                RebaseBranchRequest {
-                    repo_id: repo_id.clone(),
-                    onto_ref: "main".to_string(),
-                    operation_id: "op-11c-b07-rb-dirty-reject".to_string(),
-                    expected_state_version: snap_dirty_rb.state_version,
-                },
-            )
-            .await
-            .expect_err("rebase with dirty tracked file must fail");
-            assert!(
-                matches!(
-                    rb_dirty_err.code,
-                    AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
-                ),
-                "unexpected dirty rebase error: {rb_dirty_err:?}"
-            );
-            assert_eq!(
-                fs::read(&dirty_rb_path).expect("read dirty rb_feat.txt"),
-                dirty_rb_bytes
-            );
-            assert_eq!(
-                run_readonly_git_probe(
-                    dual.clone_a_path(),
-                    probe_iso.path(),
-                    &["rev-parse", "HEAD"]
-                ),
-                head_before_dirty_rb
-            );
+                    // 3c. Merge 冲突 -> 冲突重扫 + 保留冲突现场（无暗中清理）+ Abort 恢复 + 解决后 Continue
+                    let conflict_br = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07-merge-conflict".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-mc-br".to_string(),
+                            expected_state_version: noff_merged.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create conflict branch");
+                    assert_eq!(
+                        conflict_br.snapshot.head_branch.as_deref(),
+                        Some("feat/b07-merge-conflict")
+                    );
+                    let _ = dual.commit_in_a(
+                        "shared.txt",
+                        b"line 1\nbranch side conflict\nline 3\n",
+                        "feat: branch conflict edit",
+                    );
+                    let snap_mc_co = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh before main conflict edit");
+                    let back_main_3 = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-mc-main".to_string(),
+                            expected_state_version: snap_mc_co.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main for conflict edit");
+                    assert_eq!(back_main_3.snapshot.head_branch.as_deref(), Some("main"));
+                    let main_pre_conflict_oid = dual.commit_in_a(
+                        "shared.txt",
+                        b"line 1\nmain side conflict\nline 3\n",
+                        "feat: main conflict edit",
+                    );
+                    let snap_before_mc =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh before merge conflict");
+                    let handle = state
+                        .repo_manager
+                        .get_handle(&repo_id)
+                        .expect("handle for b07 merge conflict");
 
-            // 恢复干净工作区后执行正常 Rebase
-            fs::write(&dirty_rb_path, b"rb feat\n").expect("restore rb_feat.txt");
-            let snap_clean_rb = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh clean rb snapshot");
-            let rebased = commands::repo_rebase_branch_in_state(
-                &state,
-                RebaseBranchRequest {
-                    repo_id: repo_id.clone(),
-                    onto_ref: "main".to_string(),
-                    operation_id: "op-11c-b07-rb-clean-exec".to_string(),
-                    expected_state_version: snap_clean_rb.state_version,
-                },
-            )
-            .await
-            .expect("clean rebase onto main must succeed");
-            assert_eq!(rebased.snapshot.operation_kind, RepoOperationKind::None);
-            assert_eq!(
-                rebased.snapshot.head_branch.as_deref(),
-                Some("feat/b07-rb-clean")
-            );
-            assert_eq!(
-                dual.commit_parents(CloneSide::CloneA, "HEAD"),
-                vec![main_tip_oid]
-            );
-            assert!(dual.clone_a_path().join("rb_main.txt").is_file());
-            assert!(dual.clone_a_path().join("rb_feat.txt").is_file());
+                    let mc_res = commands::repo_merge_branch_in_state(
+                        &state,
+                        MergeBranchRequest {
+                            repo_id: repo_id.clone(),
+                            source_ref: "feat/b07-merge-conflict".to_string(),
+                            no_fast_forward: false,
+                            operation_id: "op-11c-b07-merge-conflict-1".to_string(),
+                            expected_state_version: snap_before_mc.state_version,
+                        },
+                    )
+                    .await;
+                    let mc_snap = assert_branch_op_entered_conflict(
+                        &state,
+                        &repo_id,
+                        mc_res,
+                        RepoOperationKind::Merging,
+                        "shared.txt",
+                        "b07 merge conflict",
+                    )
+                    .await;
+                    let conflict_text = fs::read_to_string(dual.clone_a_path().join("shared.txt"))
+                        .expect("read conflict file");
+                    assert!(
+                        conflict_text.contains("<<<<<<<") && conflict_text.contains(">>>>>>>"),
+                        "merge conflict markers must stay intact without silent cleanup"
+                    );
 
-            // 4b. Rebase 冲突 -> 冲突重扫 + Abort 恢复 + 二次解决后 Continue
-            let rb_conflict_br = commands::repo_branch_create_in_state(
-                &state,
-                BranchCreateRequest {
-                    repo_id: repo_id.clone(),
-                    name: "feat/b07-rb-conflict".to_string(),
-                    start_point: Some("main".to_string()),
-                    checkout_after_create: true,
-                    operation_id: "op-11c-b07-rb-conf-br".to_string(),
-                    expected_state_version: rebased.snapshot.state_version,
-                },
-            )
-            .await
-            .expect("create feat/b07-rb-conflict");
-            assert_eq!(
-                rb_conflict_br.snapshot.head_branch.as_deref(),
-                Some("feat/b07-rb-conflict")
-            );
-            let rb_pre_oid = dual.commit_in_a(
-                "shared.txt",
-                b"line 1\nrebase topic conflict\nline 3\n",
-                "feat: rb conflict topic",
-            );
-            let snap_rb_c1 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh rb conflict topic");
-            let on_main_c = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "main".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-rb-conf-main".to_string(),
-                    expected_state_version: snap_rb_c1.state_version,
-                },
-            )
-            .await
-            .expect("checkout main for rb conflict");
-            assert_eq!(on_main_c.snapshot.head_branch.as_deref(), Some("main"));
-            let main_conf_oid = dual.commit_in_a(
-                "shared.txt",
-                b"line 1\nrebase main conflict\nline 3\n",
-                "feat: rb conflict main",
-            );
-            let snap_rb_c2 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
-                .await
-                .expect("refresh main rb conflict");
-            let back_rb_conf = commands::repo_checkout_ref_in_state(
-                &state,
-                CheckoutRefRequest {
-                    repo_id: repo_id.clone(),
-                    target_ref: "feat/b07-rb-conflict".to_string(),
-                    intent: RefSelectionIntent::Checkout,
-                    operation_id: "op-11c-b07-rb-conf-back".to_string(),
-                    expected_state_version: snap_rb_c2.state_version,
-                },
-            )
-            .await
-            .expect("checkout feat/b07-rb-conflict");
-            let handle = state
-                .repo_manager
-                .get_handle(&repo_id)
-                .expect("handle rebase conflict");
+                    let aborted_mc = execute_operation_exit(
+                        &handle,
+                        OperationExitRequest::new(
+                            OperationExitAction::Abort,
+                            "op-11c-b07-mc-abort",
+                        )
+                        .with_expected_versions(
+                            Some(mc_snap.state_version),
+                            Some(mc_snap.index_version),
+                        ),
+                        None,
+                    )
+                    .await
+                    .expect("abort b07 merge conflict");
+                    assert_eq!(aborted_mc.operation_kind, RepoOperationKind::None);
+                    assert_eq!(aborted_mc.conflict_count, 0);
+                    assert_eq!(
+                        aborted_mc.head_oid.as_deref(),
+                        Some(main_pre_conflict_oid.as_str())
+                    );
+                    assert_eq!(
+                        fs::read(dual.clone_a_path().join("shared.txt"))
+                            .expect("read restored shared.txt"),
+                        b"line 1\nmain side conflict\nline 3\n"
+                    );
 
-            let rb_c_res = commands::repo_rebase_branch_in_state(
-                &state,
-                RebaseBranchRequest {
-                    repo_id: repo_id.clone(),
-                    onto_ref: "main".to_string(),
-                    operation_id: "op-11c-b07-rb-conflict-exec-1".to_string(),
-                    expected_state_version: back_rb_conf.snapshot.state_version,
-                },
-            )
-            .await;
-            let rb_c_snap = assert_branch_op_entered_conflict(
-                &state,
-                &repo_id,
-                rb_c_res,
-                RepoOperationKind::Rebasing,
-                "shared.txt",
-                "b07 rebase conflict",
-            )
-            .await;
-            let rb_conflict_disk = fs::read_to_string(dual.clone_a_path().join("shared.txt"))
-                .expect("read rebase conflict markers");
-            assert!(rb_conflict_disk.contains("<<<<<<<") && rb_conflict_disk.contains(">>>>>>>"));
+                    // 再次触发 Merge 冲突 -> 解决 + 暂存 -> Continue 完成双父合并
+                    let mc_res_2 = commands::repo_merge_branch_in_state(
+                        &state,
+                        MergeBranchRequest {
+                            repo_id: repo_id.clone(),
+                            source_ref: "feat/b07-merge-conflict".to_string(),
+                            no_fast_forward: false,
+                            operation_id: "op-11c-b07-merge-conflict-2".to_string(),
+                            expected_state_version: aborted_mc.state_version,
+                        },
+                    )
+                    .await;
+                    let mc_snap_2 = assert_branch_op_entered_conflict(
+                        &state,
+                        &repo_id,
+                        mc_res_2,
+                        RepoOperationKind::Merging,
+                        "shared.txt",
+                        "b07 merge conflict round 2",
+                    )
+                    .await;
+                    fs::write(
+                        dual.clone_a_path().join("shared.txt"),
+                        b"line 1\nresolved merge conflict\nline 3\n",
+                    )
+                    .expect("resolve merge conflict");
+                    let staged_mc = stage_paths(
+                        &handle,
+                        StagePathsRequest {
+                            repo_id: repo_id.clone(),
+                            paths: vec!["shared.txt".to_string()],
+                            operation_id: "op-11c-b07-mc-stage-resolved".to_string(),
+                            expected_state_version: mc_snap_2.state_version,
+                            expected_index_version: mc_snap_2.index_version,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("stage resolved merge conflict");
+                    let continued_mc = execute_operation_exit(
+                        &handle,
+                        OperationExitRequest::new(
+                            OperationExitAction::Continue,
+                            "op-11c-b07-mc-cont",
+                        )
+                        .with_expected_versions(
+                            Some(staged_mc.state_version),
+                            Some(staged_mc.index_version),
+                        ),
+                        None,
+                    )
+                    .await
+                    .expect("continue b07 merge conflict");
+                    assert_eq!(continued_mc.operation_kind, RepoOperationKind::None);
+                    assert_eq!(continued_mc.conflict_count, 0);
+                    assert_eq!(dual.commit_parents(CloneSide::CloneA, "HEAD").len(), 2);
 
-            let aborted_rb = execute_operation_exit(
-                &handle,
-                OperationExitRequest::new(OperationExitAction::Abort, "op-11c-b07-rb-abort")
-                    .with_expected_versions(
-                        Some(rb_c_snap.state_version),
-                        Some(rb_c_snap.index_version),
-                    ),
-                None,
-            )
-            .await
-            .expect("abort rebase conflict");
-            assert_eq!(aborted_rb.operation_kind, RepoOperationKind::None);
-            assert_eq!(aborted_rb.head_oid.as_deref(), Some(rb_pre_oid.as_str()));
-            assert_eq!(
-                aborted_rb.head_branch.as_deref(),
-                Some("feat/b07-rb-conflict")
-            );
+                    let _ = commands::repo_close_in_state(&state, repo_id).await;
+                }
 
-            // 再次触发 Rebase 冲突 -> 解决 + 暂存 -> Continue 完成线性变基
-            let rb_c_res_2 = commands::repo_rebase_branch_in_state(
-                &state,
-                RebaseBranchRequest {
-                    repo_id: repo_id.clone(),
-                    onto_ref: "main".to_string(),
-                    operation_id: "op-11c-b07-rb-conflict-exec-2".to_string(),
-                    expected_state_version: aborted_rb.state_version,
-                },
-            )
-            .await;
-            let rb_c_snap_2 = assert_branch_op_entered_conflict(
-                &state,
-                &repo_id,
-                rb_c_res_2,
-                RepoOperationKind::Rebasing,
-                "shared.txt",
-                "b07 rebase conflict round 2",
-            )
-            .await;
-            fs::write(
-                dual.clone_a_path().join("shared.txt"),
-                b"line 1\nresolved rebase conflict\nline 3\n",
-            )
-            .expect("resolve rebase conflict");
-            let staged_rb = stage_paths(
-                &handle,
-                StagePathsRequest {
-                    repo_id: repo_id.clone(),
-                    paths: vec!["shared.txt".to_string()],
-                    operation_id: "op-11c-b07-rb-stage-resolved".to_string(),
-                    expected_state_version: rb_c_snap_2.state_version,
-                    expected_index_version: rb_c_snap_2.index_version,
-                },
-                None,
-            )
-            .await
-            .expect("stage resolved rebase conflict");
-            let continued_rb = execute_operation_exit(
-                &handle,
-                OperationExitRequest::new(OperationExitAction::Continue, "op-11c-b07-rb-cont")
-                    .with_expected_versions(
-                        Some(staged_rb.state_version),
-                        Some(staged_rb.index_version),
-                    ),
-                None,
-            )
-            .await
-            .expect("continue rebase conflict");
-            assert_eq!(continued_rb.operation_kind, RepoOperationKind::None);
-            assert_eq!(
-                dual.commit_parents(CloneSide::CloneA, "HEAD"),
-                vec![main_conf_oid]
-            );
+                // --- 4. Rebase（正常线性变基 + 脏工作区保护 + 冲突重扫与 Abort / Continue 恢复） ---
+                {
+                    let dual = DualCloneFixture::new("11c-b07-rebase");
+                    let snap_0 = commands::repo_open_in_state(
+                        &state,
+                        dual.clone_a_path().to_string_lossy().into_owned(),
+                        Some("win-11c-b07-rebase"),
+                        None,
+                    )
+                    .await
+                    .expect("open rebase repo");
+                    let repo_id = snap_0.repo_id.clone();
 
-            let _ = commands::repo_close_in_state(&state, repo_id).await;
-        }
-    });
+                    // 4a. 正常线性 Rebase
+                    let rb_clean_br = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07-rb-clean".to_string(),
+                            start_point: None,
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-rb-clean-br".to_string(),
+                            expected_state_version: snap_0.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create feat/b07-rb-clean");
+                    assert_eq!(
+                        rb_clean_br.snapshot.head_branch.as_deref(),
+                        Some("feat/b07-rb-clean")
+                    );
+                    let _ = dual.commit_in_a(
+                        "rb_feat.txt",
+                        b"rb feat\n",
+                        "feat: rebase feature commit",
+                    );
+                    let snap_rb_1 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh after rb feat commit");
+                    let on_main = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-rb-main".to_string(),
+                            expected_state_version: snap_rb_1.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main for rb");
+                    assert_eq!(on_main.snapshot.head_branch.as_deref(), Some("main"));
+                    let main_tip_oid =
+                        dual.commit_in_a("rb_main.txt", b"rb main\n", "feat: rebase main commit");
+                    let snap_rb_2 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh after main commit");
+                    let on_rb_feat = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "feat/b07-rb-clean".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-rb-back-feat".to_string(),
+                            expected_state_version: snap_rb_2.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout feat/b07-rb-clean");
 
-    app_data_fixture.assert_isolated_unchanged();
+                    // 先验证脏工作区阻止 Rebase 且保留原修改
+                    let dirty_rb_path = dual.clone_a_path().join("rb_feat.txt");
+                    let dirty_rb_bytes = b"rb feat\nUNCOMMITTED DIRTY LINE\n";
+                    fs::write(&dirty_rb_path, dirty_rb_bytes).expect("write dirty rb_feat.txt");
+                    let snap_dirty_rb =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh dirty rb snapshot");
+                    let head_before_dirty_rb =
+                        on_rb_feat.snapshot.head_oid.clone().expect("head oid");
+                    let rb_dirty_err = commands::repo_rebase_branch_in_state(
+                        &state,
+                        RebaseBranchRequest {
+                            repo_id: repo_id.clone(),
+                            onto_ref: "main".to_string(),
+                            operation_id: "op-11c-b07-rb-dirty-reject".to_string(),
+                            expected_state_version: snap_dirty_rb.state_version,
+                        },
+                    )
+                    .await
+                    .expect_err("rebase with dirty tracked file must fail");
+                    assert!(
+                        matches!(
+                            rb_dirty_err.code,
+                            AppErrorCode::GitCliFailed | AppErrorCode::RepoConflict
+                        ),
+                        "unexpected dirty rebase error: {rb_dirty_err:?}"
+                    );
+                    assert_eq!(
+                        fs::read(&dirty_rb_path).expect("read dirty rb_feat.txt"),
+                        dirty_rb_bytes
+                    );
+                    assert_eq!(
+                        run_readonly_git_probe(
+                            dual.clone_a_path(),
+                            probe_iso.path(),
+                            &["rev-parse", "HEAD"]
+                        ),
+                        head_before_dirty_rb
+                    );
+
+                    // 恢复干净工作区后执行正常 Rebase
+                    fs::write(&dirty_rb_path, b"rb feat\n").expect("restore rb_feat.txt");
+                    let snap_clean_rb =
+                        commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                            .await
+                            .expect("refresh clean rb snapshot");
+                    let rebased = commands::repo_rebase_branch_in_state(
+                        &state,
+                        RebaseBranchRequest {
+                            repo_id: repo_id.clone(),
+                            onto_ref: "main".to_string(),
+                            operation_id: "op-11c-b07-rb-clean-exec".to_string(),
+                            expected_state_version: snap_clean_rb.state_version,
+                        },
+                    )
+                    .await
+                    .expect("clean rebase onto main must succeed");
+                    assert_eq!(rebased.snapshot.operation_kind, RepoOperationKind::None);
+                    assert_eq!(
+                        rebased.snapshot.head_branch.as_deref(),
+                        Some("feat/b07-rb-clean")
+                    );
+                    assert_eq!(
+                        dual.commit_parents(CloneSide::CloneA, "HEAD"),
+                        vec![main_tip_oid]
+                    );
+                    assert!(dual.clone_a_path().join("rb_main.txt").is_file());
+                    assert!(dual.clone_a_path().join("rb_feat.txt").is_file());
+
+                    // 4b. Rebase 冲突 -> 冲突重扫 + Abort 恢复 + 二次解决后 Continue
+                    let rb_conflict_br = commands::repo_branch_create_in_state(
+                        &state,
+                        BranchCreateRequest {
+                            repo_id: repo_id.clone(),
+                            name: "feat/b07-rb-conflict".to_string(),
+                            start_point: Some("main".to_string()),
+                            checkout_after_create: true,
+                            operation_id: "op-11c-b07-rb-conf-br".to_string(),
+                            expected_state_version: rebased.snapshot.state_version,
+                        },
+                    )
+                    .await
+                    .expect("create feat/b07-rb-conflict");
+                    assert_eq!(
+                        rb_conflict_br.snapshot.head_branch.as_deref(),
+                        Some("feat/b07-rb-conflict")
+                    );
+                    let rb_pre_oid = dual.commit_in_a(
+                        "shared.txt",
+                        b"line 1\nrebase topic conflict\nline 3\n",
+                        "feat: rb conflict topic",
+                    );
+                    let snap_rb_c1 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh rb conflict topic");
+                    let on_main_c = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "main".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-rb-conf-main".to_string(),
+                            expected_state_version: snap_rb_c1.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout main for rb conflict");
+                    assert_eq!(on_main_c.snapshot.head_branch.as_deref(), Some("main"));
+                    let main_conf_oid = dual.commit_in_a(
+                        "shared.txt",
+                        b"line 1\nrebase main conflict\nline 3\n",
+                        "feat: rb conflict main",
+                    );
+                    let snap_rb_c2 = commands::repo_get_snapshot_in_state(&state, repo_id.clone())
+                        .await
+                        .expect("refresh main rb conflict");
+                    let back_rb_conf = commands::repo_checkout_ref_in_state(
+                        &state,
+                        CheckoutRefRequest {
+                            repo_id: repo_id.clone(),
+                            target_ref: "feat/b07-rb-conflict".to_string(),
+                            intent: RefSelectionIntent::Checkout,
+                            operation_id: "op-11c-b07-rb-conf-back".to_string(),
+                            expected_state_version: snap_rb_c2.state_version,
+                        },
+                    )
+                    .await
+                    .expect("checkout feat/b07-rb-conflict");
+                    let handle = state
+                        .repo_manager
+                        .get_handle(&repo_id)
+                        .expect("handle rebase conflict");
+
+                    let rb_c_res = commands::repo_rebase_branch_in_state(
+                        &state,
+                        RebaseBranchRequest {
+                            repo_id: repo_id.clone(),
+                            onto_ref: "main".to_string(),
+                            operation_id: "op-11c-b07-rb-conflict-exec-1".to_string(),
+                            expected_state_version: back_rb_conf.snapshot.state_version,
+                        },
+                    )
+                    .await;
+                    let rb_c_snap = assert_branch_op_entered_conflict(
+                        &state,
+                        &repo_id,
+                        rb_c_res,
+                        RepoOperationKind::Rebasing,
+                        "shared.txt",
+                        "b07 rebase conflict",
+                    )
+                    .await;
+                    let rb_conflict_disk =
+                        fs::read_to_string(dual.clone_a_path().join("shared.txt"))
+                            .expect("read rebase conflict markers");
+                    assert!(
+                        rb_conflict_disk.contains("<<<<<<<")
+                            && rb_conflict_disk.contains(">>>>>>>")
+                    );
+
+                    let aborted_rb = execute_operation_exit(
+                        &handle,
+                        OperationExitRequest::new(
+                            OperationExitAction::Abort,
+                            "op-11c-b07-rb-abort",
+                        )
+                        .with_expected_versions(
+                            Some(rb_c_snap.state_version),
+                            Some(rb_c_snap.index_version),
+                        ),
+                        None,
+                    )
+                    .await
+                    .expect("abort rebase conflict");
+                    assert_eq!(aborted_rb.operation_kind, RepoOperationKind::None);
+                    assert_eq!(aborted_rb.head_oid.as_deref(), Some(rb_pre_oid.as_str()));
+                    assert_eq!(
+                        aborted_rb.head_branch.as_deref(),
+                        Some("feat/b07-rb-conflict")
+                    );
+
+                    // 再次触发 Rebase 冲突 -> 解决 + 暂存 -> Continue 完成线性变基
+                    let rb_c_res_2 = commands::repo_rebase_branch_in_state(
+                        &state,
+                        RebaseBranchRequest {
+                            repo_id: repo_id.clone(),
+                            onto_ref: "main".to_string(),
+                            operation_id: "op-11c-b07-rb-conflict-exec-2".to_string(),
+                            expected_state_version: aborted_rb.state_version,
+                        },
+                    )
+                    .await;
+                    let rb_c_snap_2 = assert_branch_op_entered_conflict(
+                        &state,
+                        &repo_id,
+                        rb_c_res_2,
+                        RepoOperationKind::Rebasing,
+                        "shared.txt",
+                        "b07 rebase conflict round 2",
+                    )
+                    .await;
+                    fs::write(
+                        dual.clone_a_path().join("shared.txt"),
+                        b"line 1\nresolved rebase conflict\nline 3\n",
+                    )
+                    .expect("resolve rebase conflict");
+                    let staged_rb = stage_paths(
+                        &handle,
+                        StagePathsRequest {
+                            repo_id: repo_id.clone(),
+                            paths: vec!["shared.txt".to_string()],
+                            operation_id: "op-11c-b07-rb-stage-resolved".to_string(),
+                            expected_state_version: rb_c_snap_2.state_version,
+                            expected_index_version: rb_c_snap_2.index_version,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("stage resolved rebase conflict");
+                    let continued_rb = execute_operation_exit(
+                        &handle,
+                        OperationExitRequest::new(
+                            OperationExitAction::Continue,
+                            "op-11c-b07-rb-cont",
+                        )
+                        .with_expected_versions(
+                            Some(staged_rb.state_version),
+                            Some(staged_rb.index_version),
+                        ),
+                        None,
+                    )
+                    .await
+                    .expect("continue rebase conflict");
+                    assert_eq!(continued_rb.operation_kind, RepoOperationKind::None);
+                    assert_eq!(
+                        dual.commit_parents(CloneSide::CloneA, "HEAD"),
+                        vec![main_conf_oid]
+                    );
+
+                    let _ = commands::repo_close_in_state(&state, repo_id).await;
+                }
+            }));
+
+            app_data_fixture.assert_isolated_unchanged();
+        })
+        .expect("spawn b07 test thread with 8 MiB stack")
+        .join()
+        .expect("b07 test thread must succeed without panic");
 }
 
 // ============================================================================
@@ -7359,111 +8705,71 @@ fn write_b08_slow_upload_pack_fixture(
     )
 }
 
-/// 跨平台通过 Python 3 创建文件或目录符号链接（经统一平台进程策略封装，零平台条件编译分支）
-fn try_create_symlink_via_python(
-    env_state: &EnvFixState,
-    target: &Path,
-    link: &Path,
-    is_dir: bool,
-) -> bool {
-    let python_bin = resolve_python3_for_test(env_state);
-    let target_clean = strip_windows_verbatim_prefix(target);
-    let link_clean = strip_windows_verbatim_prefix(link);
-    let template_spec = build_git_command_spec(
-        current_platform(),
-        None,
-        &[],
-        None,
-        AuthMode::BackgroundNonInteractive,
-        PathResolutionMode::BuiltinFastPaths,
-    );
-    let os_spec = OsCommandSpec {
-        program: python_bin.into_os_string(),
-        args: vec![
-            OsString::from("-c"),
-            OsString::from(
-                "import os, sys; os.symlink(sys.argv[1], sys.argv[2], target_is_directory=(sys.argv[3] == '1'))",
-            ),
-            target_clean.into_os_string(),
-            link_clean.into_os_string(),
-            OsString::from(if is_dir { "1" } else { "0" }),
-        ],
-        cwd: link.parent().map(Path::to_path_buf),
-        policy: template_spec.policy,
-    };
-    let output = build_std_command_os(&os_spec).output();
-    output.is_ok_and(|out| out.status.success())
-}
-
-/// 跨平台创建真实符号链接或 Windows 免特权 NTFS 重解析点（目录联接 `mklink /J`），绝不因 Windows 权限不足静默跳过
-fn create_symlink_or_reparse_for_test(
-    env_state: &EnvFixState,
-    target: &Path,
-    link: &Path,
-    is_dir: bool,
-    windows_junction_target_dir: &Path,
-) {
-    if try_create_symlink_via_python(env_state, target, link, is_dir) {
-        assert!(
-            is_symlink_or_reparse_point(link).unwrap_or_else(|err| {
-                panic!(
-                    "is_symlink_or_reparse_point failed on created symlink '{}': {err}",
-                    link.display()
-                )
-            }),
-            "created symlink '{}' must be detected by is_symlink_or_reparse_point",
-            link.display()
-        );
-        return;
-    }
-    assert_eq!(
-        current_platform(),
-        PlatformTarget::Windows,
-        "creating symlink '{}' -> '{}' must succeed on POSIX hosts",
-        link.display(),
-        target.display()
-    );
-
-    let template_spec = build_git_command_spec(
-        current_platform(),
-        None,
-        &[],
-        None,
-        AuthMode::BackgroundNonInteractive,
-        PathResolutionMode::BuiltinFastPaths,
-    );
-    let junction_spec = OsCommandSpec {
-        program: OsString::from("cmd.exe"),
-        args: vec![
-            OsString::from("/C"),
-            OsString::from("mklink"),
-            OsString::from("/J"),
-            strip_windows_verbatim_prefix(link).into_os_string(),
-            strip_windows_verbatim_prefix(windows_junction_target_dir).into_os_string(),
-        ],
-        cwd: link.parent().map(Path::to_path_buf),
-        policy: template_spec.policy,
-    };
-    let out = build_std_command_os(&junction_spec)
-        .output()
-        .expect("spawn cmd.exe /C mklink /J for Windows unprivileged reparse point");
-    assert!(
-        out.status.success(),
-        "Windows mklink /J fallback failed for '{}' -> '{}': stdout={}, stderr={}",
-        link.display(),
-        windows_junction_target_dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+/// RES-R1-P1-05（裁定二）：严格创建真实文件符号链接（绝不返回 `None` 静默跳过，绝不用目录联接替代文件链接；失败即测试失败）
+fn create_file_symlink_strict_for_test(target: &Path, link: &Path) {
+    create_file_symlink_for_test(target, link).unwrap_or_else(|err| {
+        panic!(
+            "RES-R1-P1-05 (Ruling 2): creating file symlink '{}' -> '{}' must succeed without fallback or skip: {err}",
+            link.display(),
+            target.display()
+        )
+    });
     assert!(
         is_symlink_or_reparse_point(link).unwrap_or_else(|err| {
             panic!(
-                "is_symlink_or_reparse_point failed on Windows junction '{}': {err}",
+                "is_symlink_or_reparse_point failed on file symlink '{}': {err}",
                 link.display()
             )
         }),
-        "Windows NTFS junction '{}' must be detected by is_symlink_or_reparse_point",
+        "created file symlink '{}' must be detected by is_symlink_or_reparse_point",
         link.display()
+    );
+    let actual_target = fs::read_link(link).unwrap_or_else(|err| {
+        panic!(
+            "read_link failed on created file symlink '{}': {err}",
+            link.display()
+        )
+    });
+    assert_eq!(
+        fs::canonicalize(&actual_target).expect("canonicalize actual file symlink target"),
+        fs::canonicalize(target).expect("canonicalize expected file symlink target"),
+        "created file symlink '{}' must resolve to exact target '{}'",
+        link.display(),
+        target.display()
+    );
+}
+
+/// RES-R1-P1-05（裁定二）：严格创建独立目录符号链接 / Windows 目录重解析点（`mklink /J`，失败即测试失败）
+fn create_dir_reparse_strict_for_test(target_dir: &Path, link: &Path) {
+    create_dir_reparse_or_symlink_for_test(target_dir, link).unwrap_or_else(|err| {
+        panic!(
+            "RES-R1-P1-05 (Ruling 2): creating directory reparse/symlink '{}' -> '{}' must succeed: {err}",
+            link.display(),
+            target_dir.display()
+        )
+    });
+    assert!(
+        is_symlink_or_reparse_point(link).unwrap_or_else(|err| {
+            panic!(
+                "is_symlink_or_reparse_point failed on directory reparse/symlink '{}': {err}",
+                link.display()
+            )
+        }),
+        "created directory reparse/symlink '{}' must be detected by is_symlink_or_reparse_point",
+        link.display()
+    );
+    let actual_target = fs::read_link(link).unwrap_or_else(|err| {
+        panic!(
+            "read_link failed on created directory reparse/symlink '{}': {err}",
+            link.display()
+        )
+    });
+    assert_eq!(
+        fs::canonicalize(&actual_target).expect("canonicalize actual dir reparse target"),
+        fs::canonicalize(target_dir).expect("canonicalize expected dir reparse target"),
+        "created directory reparse/symlink '{}' must resolve to exact target dir '{}'",
+        link.display(),
+        target_dir.display()
     );
 }
 
@@ -8017,10 +9323,17 @@ fn capture_dir_sha256_manifest(root: &Path, skip_dot_git: bool) -> BTreeMap<Stri
                     )
                 });
             if is_link_or_reparse {
-                let target = fs::read_link(&path)
-                    .map(|t| t.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| "<reparse>".to_string());
-                out.insert(rel, format!("symlink:{target}"));
+                // I-R2-P1-10：恢复 read_link 失败即显式失败，绝不用固定 "<reparse>" 占位值掩盖两个不同目标
+                let target = fs::read_link(&path).unwrap_or_else(|err| {
+                    panic!(
+                        "read_link '{}' for Q11 manifest must not fail: {err}",
+                        path.display()
+                    )
+                });
+                out.insert(
+                    rel,
+                    format!("symlink:{}", target.to_string_lossy().replace('\\', "/")),
+                );
             } else if meta.is_dir() {
                 walk(base, &path, skip_dot_git, out);
             } else if meta.is_file() {
@@ -8266,44 +9579,55 @@ struct B09GitArgvLogEntry {
     argv: Vec<String>,
     #[allow(dead_code)]
     optional_locks: Option<String>,
+    #[serde(default)]
+    inner_create_no_window: bool,
 }
 
-/// 跨平台（POSIX + Windows）编译并缓存零依赖原生 `git` / `git.exe` 审计间谍二进制字节（零平台 `#[cfg]`）
+/// 跨平台（POSIX + Windows）编译并缓存零依赖原生 `git` / `git.exe` 审计间谍二进制字节（零平台 `#[cfg]`；Windows 内层真实 git 严格附加 `CREATE_NO_WINDOW`，I-R2-P1-13）
 fn build_b09_cross_platform_git_spy_binary_bytes() -> &'static [u8] {
     static SPY_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     SPY_BYTES.get_or_init(|| {
         let build_dir = ExclusiveTempDir::new_or_panic("turret-b09-git-spy-build");
         let src_path = build_dir.path().join("b09_git_spy.rs");
-        let out_name = if current_platform() == PlatformTarget::Windows {
-            "git.exe"
-        } else {
-            "git"
-        };
+        let is_windows = current_platform() == PlatformTarget::Windows;
+        let out_name = if is_windows { "git.exe" } else { "git" };
         let out_path = build_dir.path().join(out_name);
-        let spy_source = r#"use std::env;
-use std::fs::{self, OpenOptions};
+        let win_ext_import = if is_windows {
+            "use std::os::windows::process::CommandExt;\n"
+        } else {
+            ""
+        };
+        let win_creation_flags = if is_windows {
+            "    inner_cmd.creation_flags(0x0800_0000);\n"
+        } else {
+            ""
+        };
+        let inner_cnw_lit = if is_windows { "true" } else { "false" };
+        let spy_source = format!(
+            r#"use std::env;
+use std::fs::{{self, OpenOptions}};
 use std::io::Write;
-use std::process::{Command, Stdio};
+{win_ext_import}use std::process::{{Command, Stdio}};
 
-fn esc(s: &str) -> String {
+fn esc(s: &str) -> String {{
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
+    for ch in s.chars() {{
+        match ch {{
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{:04x}}", c as u32)),
             c => out.push(c),
-        }
-    }
+        }}
+    }}
     out.push('"');
     out
-}
+}}
 
-fn main() {
+fn main() {{
     let exe = env::current_exe().expect("resolve spy exe path");
     let cfg_path = exe.parent().expect("spy parent").join("git_spy.cfg");
     let cfg_raw = fs::read_to_string(&cfg_path).expect("read git_spy.cfg");
@@ -8318,7 +9642,7 @@ fn main() {
     let argv_json: Vec<String> = args_os.iter().map(|a| esc(&a.to_string_lossy())).collect();
     let opt_locks = env::var("GIT_OPTIONAL_LOCKS").unwrap_or_default();
     let record = format!(
-        "{{\"cwd\":{},\"argv\":[{}],\"optionalLocks\":{}}}\n",
+        "{{{{ \"cwd\":{{}},\"argv\":[{{}}],\"optionalLocks\":{{}},\"innerCreateNoWindow\":{inner_cnw_lit}}}}}\n",
         esc(&cwd),
         argv_json.join(","),
         esc(&opt_locks),
@@ -8331,16 +9655,17 @@ fn main() {
     file.write_all(record.as_bytes()).expect("write git spy log");
     let _ = file.flush();
 
-    let status = Command::new(&real_git)
+    let mut inner_cmd = Command::new(&real_git);
+    inner_cmd
         .args(&args_os)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .expect("spawn real git from spy");
+        .stderr(Stdio::inherit());
+{win_creation_flags}    let status = inner_cmd.status().expect("spawn real git from spy");
     std::process::exit(status.code().unwrap_or(1));
-}
-"#;
+}}
+"#
+        );
         fs::write(&src_path, spy_source).expect("write b09_git_spy.rs");
         let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| {
             if current_platform() == PlatformTarget::Windows {
@@ -9679,13 +11004,8 @@ fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
 
                 fs::rename(staging_dir, &moved_aside_root)
                     .expect("move staging dir aside before symlink replacement");
-                create_symlink_or_reparse_for_test(
-                    &env_for_sym_hook,
-                    &outside_dir_for_hook,
-                    staging_dir,
-                    true,
-                    &outside_dir_for_hook,
-                );
+                let _ = &env_for_sym_hook;
+                create_dir_reparse_strict_for_test(&outside_dir_for_hook, staging_dir);
                 sym_created_flag_cb.store(true, Ordering::SeqCst);
 
                 let id_after = symlink_file_identity(staging_dir)
@@ -9825,14 +11145,14 @@ fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
                 }),
             "retained staging path must still be a real symlink or Windows reparse point"
         );
-        if let Ok(link_target) = fs::read_link(&recorded_sym_link) {
-            assert_eq!(
-                fs::canonicalize(&link_target).expect("canonicalize link target"),
-                fs::canonicalize(&outside_protected_dir)
-                    .expect("canonicalize outside_protected_dir"),
-                "retained staging symlink/reparse must point to outside_protected_dir"
-            );
-        }
+        // I-R2-P1-10：恢复 read_link 失败即显式失败（移除条件跳过 if let Ok）
+        let link_target = fs::read_link(&recorded_sym_link)
+            .expect("retained staging symlink/reparse must be readable via read_link");
+        assert_eq!(
+            fs::canonicalize(&link_target).expect("canonicalize link target"),
+            fs::canonicalize(&outside_protected_dir).expect("canonicalize outside_protected_dir"),
+            "retained staging symlink/reparse must point to outside_protected_dir"
+        );
         assert_eq!(
             fs::read(&precious_outside_file)
                 .expect("outside protected file behind symlink must remain 100% untouched"),
@@ -10998,14 +12318,7 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 .expect("write external decoy dir sentinel");
 
             fs::remove_file(&sym_cfg_path).expect("remove regular config before symlink swap");
-            let env_for_link = EnvFixState::new();
-            create_symlink_or_reparse_for_test(
-                &env_for_link,
-                &external_decoy_cfg,
-                &sym_cfg_path,
-                false,
-                &external_decoy_dir,
-            );
+            create_file_symlink_strict_for_test(&external_decoy_cfg, &sym_cfg_path);
             {
                 let sym_snap_open = commands::repo_open_in_state(
                     &state,
@@ -11073,6 +12386,11 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 if argv_spy.is_active() {
                     let spy_after = argv_spy.read_entries();
                     for entry in &spy_after[spy_offset_before..] {
+                        assert_eq!(
+                            entry.inner_create_no_window,
+                            current_platform() == PlatformTarget::Windows,
+                            "I-R2-P1-13: b09 git spy inner process must enforce CREATE_NO_WINDOW on Windows"
+                        );
                         assert!(
                             audit_git_config_argv_and_extract_written_key(
                                 &entry.argv,
@@ -11084,9 +12402,9 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                     }
                 }
                 assert_eq!(
-                    fs::read(&external_decoy_cfg).expect("read external decoy after reject"),
+                    fs::read(&external_decoy_cfg).expect("read actual file symlink target after reject"),
                     decoy_before,
-                    "D-R1-P0-01: external decoy config behind symlink must remain byte-for-byte untouched"
+                    "RES-R1-P1-05 (Ruling 2): external decoy config behind file symlink must remain byte-for-byte untouched"
                 );
                 assert!(
                     diff_sha256_manifests(
@@ -11137,20 +12455,12 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                     system_cfg_before
                 );
 
-                // 8c（D-R2-P0-01）：恢复普通 .git/config，但将 .git/config.lock 设为指向仓外诱饵的符号链接/重解析点 -> 同样必须拒写且六项零变化
-                fs::remove_file(&sym_cfg_path)
-                    .or_else(|_| fs::remove_dir(&sym_cfg_path))
-                    .expect("remove config symlink/reparse");
+                // 8c（D-R2-P0-01 + RES-R1-P1-05 裁定二）：分别独立且强制验收 `.git/config.lock` 为文件符号链接与目录重解析点
+                fs::remove_file(&sym_cfg_path).expect("remove config file symlink");
                 fs::write(&sym_cfg_path, &orig_sym_cfg_bytes)
                     .expect("restore regular config for config.lock symlink test");
                 let sym_lock_path = sym_repo_dir.join(".git").join("config.lock");
-                create_symlink_or_reparse_for_test(
-                    &env_for_link,
-                    &external_decoy_cfg,
-                    &sym_lock_path,
-                    false,
-                    &external_decoy_dir,
-                );
+                create_file_symlink_strict_for_test(&external_decoy_cfg, &sym_lock_path);
                 let lock_id_snap = audited_repo_get_identity(
                     &q11_audit,
                     &state,
@@ -11185,7 +12495,7 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                     false,
                 )
                 .await
-                .expect_err("D-R2-P0-01: symlinked .git/config.lock must be rejected before write");
+                .expect_err("D-R2-P0-01: file symlink .git/config.lock must be rejected before write");
                 assert_eq!(lock_err.code, AppErrorCode::IoError);
                 assert_eq!(
                     lock_err
@@ -11196,15 +12506,99 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                     Some("local_config_lock_symlink")
                 );
                 assert_eq!(
-                    fs::read(&external_decoy_cfg).expect("read external decoy after lock reject"),
+                    fs::read(&external_decoy_cfg).expect("read external decoy after lock file symlink reject"),
                     decoy_before
+                );
+                fs::remove_file(&sym_lock_path).expect("remove config.lock file symlink");
+
+                // 8c-dir：独立强制验收目录重解析点作为 `.git/config.lock`
+                create_dir_reparse_strict_for_test(&external_decoy_dir, &sym_lock_path);
+                let lock_dir_err = audited_repo_set_identity(
+                    &q11_audit,
+                    &state,
+                    &sym_repo_dir,
+                    &repo_b_dir,
+                    RepoIdentityUpdateRequest {
+                        repo_id: sym_repo_id.clone(),
+                        operation_id: "op-b09-p0-01-lock-dir-reparse-reject".to_string(),
+                        expected_config_version: lock_id_snap.config_version.clone(),
+                        expected_common_git_dir_path: lock_id_snap.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Escaped Lock Dir Reparse Write".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                    "step8c-config-lock-dir-reparse-reject",
+                    true,
+                    false,
+                )
+                .await
+                .expect_err("RES-R1-P1-05: directory reparse .git/config.lock must be rejected before write");
+                assert_eq!(lock_dir_err.code, AppErrorCode::IoError);
+                assert_eq!(
+                    lock_dir_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str()),
+                    Some("local_config_lock_symlink")
                 );
                 assert_eq!(
                     fs::read(&external_decoy_dir_sentinel)
-                        .expect("read external decoy dir sentinel after lock reject"),
+                        .expect("read external decoy dir sentinel after lock dir reparse reject"),
                     decoy_dir_sentinel_bytes
                 );
                 let _ = fs::remove_file(&sym_lock_path).or_else(|_| fs::remove_dir(&sym_lock_path));
+
+                // 8d（RES-R1-P1-05 裁定二）：独立显式验收目录符号链接/Windows 目录联接替换 `.git/config`
+                let dir_link_snap = audited_repo_get_identity(
+                    &q11_audit,
+                    &state,
+                    &sym_repo_dir,
+                    &repo_b_dir,
+                    RepoIdentityRequest {
+                        repo_id: sym_repo_id.clone(),
+                    },
+                    "step8d-get-dir-reparse-config",
+                )
+                .await
+                .expect("read identity snapshot before dir-reparse config");
+                fs::remove_file(&sym_cfg_path).expect("remove regular config before dir reparse test");
+                create_dir_reparse_strict_for_test(&external_decoy_dir, &sym_cfg_path);
+                let dir_link_err = commands::repo_set_identity_in_state(
+                    &state,
+                    RepoIdentityUpdateRequest {
+                        repo_id: sym_repo_id.clone(),
+                        operation_id: "op-b09-p1-10-dir-reparse-reject".to_string(),
+                        expected_config_version: dir_link_snap.config_version.clone(),
+                        expected_common_git_dir_path: dir_link_snap.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Must Not Write Through Dir Reparse".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                )
+                .await
+                .expect_err("I-R2-P1-10: directory symlink/junction .git/config must be rejected");
+                assert_eq!(dir_link_err.code, AppErrorCode::IoError);
+                assert_eq!(
+                    dir_link_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str()),
+                    Some("local_config_symlink")
+                );
+                assert_eq!(
+                    fs::read(&external_decoy_dir_sentinel)
+                        .expect("dir reparse target sentinel must remain untouched"),
+                    decoy_dir_sentinel_bytes
+                );
+                let _ = fs::remove_file(&sym_cfg_path).or_else(|_| fs::remove_dir(&sym_cfg_path));
+                fs::write(&sym_cfg_path, &orig_sym_cfg_bytes)
+                    .expect("restore regular config after dir reparse test");
 
                 let _ = commands::repo_close_in_state(&state, sym_repo_id).await;
             }
@@ -11350,6 +12744,10 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 && repo_a_raw_commit.contains("KEY=TURRET11DB09KEY"),
             "repoA enabled-signing commit must embed isolated signature header: {repo_a_raw_commit}"
         );
+        assert!(
+            repo_a_raw_commit.contains("1720000000 +0000"),
+            "RES-R1-P2-01: repoA real commit must use deterministic fixed timestamp: {repo_a_raw_commit}"
+        );
         let verify_a_out = build_b09_readonly_git_cmd(
             &repo_a_dir,
             work_root,
@@ -11414,6 +12812,10 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
             !repo_b_raw_commit.contains("gpgsig ")
                 && !repo_b_raw_commit.contains("BEGIN PGP SIGNATURE"),
             "repoB disabled-signing commit must NOT contain any gpgsig header: {repo_b_raw_commit}"
+        );
+        assert!(
+            repo_b_raw_commit.contains("1720000000 +0000"),
+            "RES-R1-P2-01: repoB real commit must use deterministic fixed timestamp: {repo_b_raw_commit}"
         );
 
         // 只读探针核实两仓 git log 与 git config --local 精确匹配各自选择，互不串扰

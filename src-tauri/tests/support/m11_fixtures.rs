@@ -22,8 +22,8 @@ use turret_lib::ipc::{
 };
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    is_executable_file, is_process_alive, normalize_os_path, strip_inherited_git_env, AuthMode,
-    ExclusiveTempDir, OsCommandSpec, PathResolutionMode, PlatformTarget,
+    is_executable_file, is_process_alive, normalize_os_path, AuthMode, ExclusiveTempDir,
+    OsCommandSpec, PathResolutionMode, PlatformTarget,
 };
 
 const M11_BASE_COMMIT_TIMESTAMP: i64 = 1_720_000_000;
@@ -112,9 +112,8 @@ impl IsolatedGitEnv {
         }
     }
 
-    /// 将全部隔离配置与目录环境变量应用到指定子进程命令
+    /// 将全部隔离配置与目录环境变量应用到指定子进程命令（I-R2-P2-03：仅覆盖未由平台策略锁定的隔离项，绝不重复调用 `strip_inherited_git_env` 抹除 `GIT_SSH_COMMAND`）
     fn apply_to_command(&self, cmd: &mut Command) {
-        strip_inherited_git_env(cmd);
         cmd.env("HOME", &self.home_dir);
         cmd.env("USERPROFILE", &self.home_dir);
         cmd.env("XDG_CONFIG_HOME", &self.xdg_config_home);
@@ -1001,12 +1000,11 @@ impl BareRemoteFixture {
         build_isolated_git_command(&self.bare_dir, &self.git_env, args)
     }
 
-    /// 读取裸仓内指定引用（如 `refs/heads/main`）指向的提交 OID
+    /// 读取裸仓内指定引用（如 `refs/heads/main`）指向的提交 OID（I-R2-P2-03：纯只读探针显式禁用可选锁）
     pub fn ref_oid(&self, rev: &str) -> Option<String> {
-        let out = self
-            .git_command(&["rev-parse", "--verify", rev])
-            .output()
-            .ok()?;
+        let mut cmd = self.git_command(&["--no-optional-locks", "rev-parse", "--verify", rev]);
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -2907,19 +2905,6 @@ pub fn audit_gitconfig_file_readonly(path: &Path) -> Result<HostGitConfigAuditSn
         modified_unix_nanos,
         sha256_hex: Some(digest),
     })
-}
-
-/// 对宿主 `~/.gitconfig` 执行纯只读存在性、大小、修改时间与哈希审计（读取异常显式返回 `Err`，绝不打印原文）
-pub fn audit_host_gitconfig_readonly() -> Result<HostGitConfigAuditSnapshot, String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            "unable to resolve host HOME or USERPROFILE directory for ~/.gitconfig audit"
-                .to_string()
-        })?;
-    audit_gitconfig_file_readonly(&home.join(".gitconfig"))
 }
 
 /// 断言给定路径字符串已归一化且不含空 OsStr 异常（便于辅助跨平台路径断言）

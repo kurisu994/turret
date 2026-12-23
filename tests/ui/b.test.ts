@@ -4191,6 +4191,43 @@ describe('M1.1 UI Acceptance Suite (b01–b07 + Multi-Repo Isolation + Unified A
   });
 
   // --------------------------------------------------------------------------
+  // I-R2-P2-04 (P11 10k 规模): 10,000 条提交完整游标翻页与跨 100 条分页边界键盘连选独立参考游标校验
+  // --------------------------------------------------------------------------
+  it('I-R2-P2-04 (P11 10k Scale): validates 10,000-commit pagination and cross-100-boundary keyboard rapid selection with independent reference cursor', () => {
+    const report = runP11BaselineMeasurement({
+      seed: 20261119,
+      folderCount: 8,
+      bookmarkCount: 40,
+      recentCount: 20,
+      coldStartWarmup: 1,
+      coldStartSamples: 3,
+      switchWarmup: 1,
+      switchSamples: 3,
+      historyCommitCount: 10_000,
+      historyPageSize: 100,
+      paginationWarmupRuns: 1,
+      paginationMeasuredRuns: 3,
+      keyboardStepsPerRun: 140,
+      keyboardWarmupRuns: 1,
+      keyboardMeasuredRuns: 3,
+    });
+
+    expect(report.stage).toBe('P11');
+    expect(report.status).toBe('BASELINE_MEASURED_LOCAL_ONLY');
+    expect(report.integrityPassed).toBe(true);
+    expect(report.historyFastPagination.commitCount).toBe(10_000);
+    expect(report.historyFastPagination.totalPagesMeasured).toBe(300);
+    expect(report.historyFastPagination.duplicateOidCount).toBe(0);
+    expect(report.historyFastPagination.missingOidCount).toBe(0);
+    expect(report.historyFastPagination.invalidPageResponseCount).toBe(0);
+    expect(report.historyKeyboardSelection.commitCount).toBe(10_000);
+    expect(report.historyKeyboardSelection.totalStepsMeasured).toBe(420);
+    expect(report.historyKeyboardSelection.injectedStaleResponses).toBeGreaterThan(0);
+    expect(report.historyKeyboardSelection.staleDetailAppliedCount).toBe(0);
+    expect(report.historyKeyboardSelection.wrongSelectionCount).toBe(0);
+  });
+
+  // --------------------------------------------------------------------------
   // b08 (11D.4): 真实 App 壳 + Bookmarks + CloneDialog + CloneProgress 全链路验收
   // --------------------------------------------------------------------------
   it('b08: opens real CloneDialog from Bookmarks, renders streaming and unknown progress, waits for cleanup terminal on cancel, refuses opening on cancel/fail, and opens cloned repo strictly once on completion', async () => {

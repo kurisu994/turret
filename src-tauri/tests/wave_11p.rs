@@ -16,9 +16,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use support::m11_fixtures::{
-    audit_gitconfig_file_readonly, audit_host_gitconfig_readonly,
-    validate_single_normal_target_name, BareRemoteFixture, CloneSide, DualCloneFixture,
-    IsolatedGitConfigFixture, MultiRepoWindowStub, RealGitCloneProbeOptions, SlowTransportFixture,
+    audit_gitconfig_file_readonly, validate_single_normal_target_name, BareRemoteFixture,
+    CloneSide, DualCloneFixture, IsolatedGitConfigFixture, MultiRepoWindowStub,
+    RealGitCloneProbeOptions, SlowTransportFixture,
 };
 use turret_lib::ipc::{
     self, is_allowed_repo_identity_git_key, parse_git_clone_progress_chunk,
@@ -253,6 +253,69 @@ impl IsolatedAppDataFixture {
 
     fn active_data_dir(&self) -> &Path {
         &self.active_data_dir
+    }
+
+    /// 构造完全隔离宿主配置的 Git 子进程环境变量集合（RES-R1-P1-04 裁定三：独立 HOME/USERPROFILE/XDG/GIT_CONFIG_* 与固定时间）
+    fn isolated_git_envs(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let iso_root = self.fixture_root.join("isolated-git-env");
+        let home_dir = iso_root.join("home");
+        let xdg_dir = iso_root.join("xdg");
+        let global_cfg = iso_root.join("global.gitconfig");
+        let system_cfg = iso_root.join("system.gitconfig");
+        fs::create_dir_all(&home_dir).expect("create 11p isolated git home");
+        fs::create_dir_all(&xdg_dir).expect("create 11p isolated git xdg");
+        if !global_cfg.exists() {
+            fs::write(&global_cfg, b"").expect("create 11p isolated global.gitconfig");
+        }
+        if !system_cfg.exists() {
+            fs::write(&system_cfg, b"").expect("create 11p isolated system.gitconfig");
+        }
+        vec![
+            (
+                std::ffi::OsString::from("HOME"),
+                home_dir.clone().into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("USERPROFILE"),
+                home_dir.into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("XDG_CONFIG_HOME"),
+                xdg_dir.into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("GIT_CONFIG_GLOBAL"),
+                global_cfg.into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("GIT_CONFIG_SYSTEM"),
+                system_cfg.into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("GIT_CONFIG_NOSYSTEM"),
+                std::ffi::OsString::from("1"),
+            ),
+            (
+                std::ffi::OsString::from("GIT_ATTR_NOSYSTEM"),
+                std::ffi::OsString::from("1"),
+            ),
+            (
+                std::ffi::OsString::from("GIT_AUTHOR_DATE"),
+                std::ffi::OsString::from("1700000000 +0000"),
+            ),
+            (
+                std::ffi::OsString::from("GIT_COMMITTER_DATE"),
+                std::ffi::OsString::from("1700000000 +0000"),
+            ),
+        ]
+    }
+
+    /// 构造在首次仓库扫描之前即已注入完整隔离 Git 环境的 `AppState`（RES-R1-P1-04）
+    fn new_isolated_app_state(&self, data_dir: &Path) -> AppState {
+        let state = AppState::with_data_dir(data_dir);
+        state.set_git_env_overrides(self.isolated_git_envs());
+        self.assert_state_confined(&state);
+        state
     }
 
     fn active_subdir(&self, name: &str) -> PathBuf {
@@ -953,8 +1016,7 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
 
     let rt = build_current_thread_rt();
     rt.block_on(async {
-        let state = AppState::with_data_dir(&isolated_data_dir);
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state(&isolated_data_dir);
 
         // 1. `repo_close`：空 ID 返回 InvalidInput，未打开仓库 ID 幂等返回 Ok(false)
         let empty_err = commands::repo_close_in_state(&state, String::new())
@@ -2201,8 +2263,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         // 正例 4：通过隔离 AppState 的 `*_with_sink_in_state` 验证 fetch / pull / push 真实发出有序帧与唯一 Completed 终态帧
         let sink_dual = DualCloneFixture::new("11p-smoke-sync-sink");
         let sink_data_dir = app_data_fixture.active_subdir("smoke-sync-sink");
-        let sink_state = AppState::with_data_dir(&sink_data_dir);
-        app_data_fixture.assert_state_confined(&sink_state);
+        let sink_state = app_data_fixture.new_isolated_app_state(&sink_data_dir);
 
         let sink_snap_0 = commands::repo_open_in_state(
             &sink_state,
@@ -3471,12 +3532,20 @@ fn wave_11p_slow_transport_progress_replay_cancel_and_cleanup() {
 
 #[test]
 fn wave_11p_isolated_git_config_local_only_and_zero_global_mutation() {
-    // P2-07：以存在性、大小、修改时间与 SHA-256 哈希审计宿主 ~/.gitconfig（显式 Result，绝不打印原文）
-    let host_before =
-        audit_host_gitconfig_readonly().expect("host ~/.gitconfig audit before test must succeed");
+    // I-R2-P1-06：全程零访问真实宿主 `~/.gitconfig`，改用独立临时诱饵 `decoy-home/.gitconfig` 执行存在性、大小、mtime 与 SHA-256 只读审计
+    let audit_tmp = ExclusiveTempDir::new_or_panic("turret-m11-audit-check");
+    let decoy_home_dir = audit_tmp.path().join("decoy-home");
+    fs::create_dir_all(&decoy_home_dir).expect("create isolated decoy home dir");
+    let decoy_gitconfig_path = decoy_home_dir.join(".gitconfig");
+    fs::write(
+        &decoy_gitconfig_path,
+        b"[user]\n\tname = Decoy Wave11P Sentinel\n\temail = decoy-11p@invalid.local\n",
+    )
+    .expect("write isolated decoy .gitconfig");
+    let decoy_before = audit_gitconfig_file_readonly(&decoy_gitconfig_path)
+        .expect("isolated decoy .gitconfig audit before test must succeed");
 
     // 校验审计辅助函数：不存在文件 -> Ok(exists=false)、存在文件 -> 哈希审计且 Debug 不泄露敏感原文、读异常 -> Err
-    let audit_tmp = ExclusiveTempDir::new_or_panic("turret-m11-audit-check");
     let missing_file = audit_tmp.path().join("missing.gitconfig");
     let missing_snap =
         audit_gitconfig_file_readonly(&missing_file).expect("missing file audit must succeed");
@@ -3634,11 +3703,11 @@ fn wave_11p_isolated_git_config_local_only_and_zero_global_mutation() {
         "IsolatedGitConfigFixture temp root must be cleaned on Drop"
     );
 
-    let host_after =
-        audit_host_gitconfig_readonly().expect("host ~/.gitconfig audit after test must succeed");
+    let decoy_after = audit_gitconfig_file_readonly(&decoy_gitconfig_path)
+        .expect("isolated decoy .gitconfig audit after test must succeed");
     assert_eq!(
-        host_after, host_before,
-        "host ~/.gitconfig metadata and SHA-256 digest must remain unchanged"
+        decoy_after, decoy_before,
+        "isolated decoy .gitconfig metadata and SHA-256 digest must remain unchanged"
     );
 }
 

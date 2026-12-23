@@ -17,6 +17,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -52,8 +53,8 @@ use turret_lib::ipc::{
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
     is_executable_file, is_process_alive, is_symlink_or_reparse_point, normalize_os_path,
-    set_executable_permissions, strip_inherited_git_env, AuthMode, ExclusiveTempDir, OsCommandSpec,
-    PathResolutionMode, PlatformTarget,
+    set_executable_permissions, AuthMode, ExclusiveTempDir, OsCommandSpec, PathResolutionMode,
+    PlatformTarget,
 };
 use turret_lib::{
     commands, dispatch_action_envelope_to_targets, focus_or_open_repo_in_state_with_window_creator,
@@ -223,10 +224,17 @@ fn capture_dir_manifest(root: &Path, skip_dot_git: bool) -> BTreeMap<String, Str
                     )
                 });
             if is_link {
-                let target = fs::read_link(&path)
-                    .map(|t| t.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| "<reparse>".to_string());
-                out.insert(rel, format!("symlink:{target}"));
+                // I-R2-P1-10：恢复 read_link 失败即显式失败，禁止用 "<reparse>" 占位值掩盖目标差异
+                let target = fs::read_link(&path).unwrap_or_else(|err| {
+                    panic!(
+                        "read_link '{}' for 11I manifest must not fail: {err}",
+                        path.display()
+                    )
+                });
+                out.insert(
+                    rel,
+                    format!("symlink:{}", target.to_string_lossy().replace('\\', "/")),
+                );
             } else if meta.file_type().is_dir() {
                 walk(base, &path, skip_dot_git, out);
             } else if meta.file_type().is_file() {
@@ -405,7 +413,7 @@ impl Isolated11IFixture {
             policy: spec.policy,
         };
         let mut cmd = build_std_command_os(&os_spec);
-        strip_inherited_git_env(&mut cmd);
+        // I-R2-P2-03：禁止在 `build_std_command_os` 之后再次调用 `strip_inherited_git_env` 抹除平台策略已注入的后台 `GIT_SSH_COMMAND`
         for (k, v) in self.git_env_overrides() {
             cmd.env(k, v);
         }
@@ -527,42 +535,51 @@ impl Isolated11IFixture {
     }
 }
 
-/// 跨平台（POSIX + Windows）编译零依赖原生 `git` / `git.exe` 透明审计间谍二进制字节（零平台 `#[cfg]`）
+/// 跨平台（POSIX + Windows）编译零依赖原生 `git` / `git.exe` 透明审计间谍二进制字节（零平台 `#[cfg]`；Windows 内层真实 git 严格附加 `CREATE_NO_WINDOW`，I-R2-P1-13）
 fn build_11i_cross_platform_git_spy_binary_bytes() -> &'static [u8] {
     static SPY_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     SPY_BYTES.get_or_init(|| {
         let build_dir = ExclusiveTempDir::new_or_panic("turret-11i-git-spy-build");
         let src_path = build_dir.path().join("spy_11i.rs");
-        let out_name = if current_platform() == PlatformTarget::Windows {
-            "git.exe"
-        } else {
-            "git"
-        };
+        let is_windows = current_platform() == PlatformTarget::Windows;
+        let out_name = if is_windows { "git.exe" } else { "git" };
         let out_path = build_dir.path().join(out_name);
-        let spy_source = r#"use std::env;
-use std::fs::{self, OpenOptions};
+        let win_ext_import = if is_windows {
+            "use std::os::windows::process::CommandExt;\n"
+        } else {
+            ""
+        };
+        let win_creation_flags = if is_windows {
+            "    inner_cmd.creation_flags(0x0800_0000);\n"
+        } else {
+            ""
+        };
+        let inner_cnw_lit = if is_windows { "true" } else { "false" };
+        let spy_source = format!(
+            r#"use std::env;
+use std::fs::{{self, OpenOptions}};
 use std::io::Write;
-use std::process::{Command, Stdio};
+{win_ext_import}use std::process::{{Command, Stdio}};
 
-fn esc(s: &str) -> String {
+fn esc(s: &str) -> String {{
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
+    for ch in s.chars() {{
+        match ch {{
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{:04x}}", c as u32)),
             c => out.push(c),
-        }
-    }
+        }}
+    }}
     out.push('"');
     out
-}
+}}
 
-fn main() {
+fn main() {{
     let exe = env::current_exe().expect("resolve spy exe path");
     let cfg_path = exe.parent().expect("spy parent").join("git_spy.cfg");
     let cfg_raw = fs::read_to_string(&cfg_path).expect("read git_spy.cfg");
@@ -575,12 +592,29 @@ fn main() {
         .unwrap_or_default();
     let args_os: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
     let argv_json: Vec<String> = args_os.iter().map(|a| esc(&a.to_string_lossy())).collect();
+    let opt_env = |name: &str| -> String {{
+        match env::var(name) {{
+            Ok(v) => esc(&v),
+            Err(_) => "null".to_string(),
+        }}
+    }};
     let opt_locks = env::var("GIT_OPTIONAL_LOCKS").unwrap_or_default();
     let record = format!(
-        "{{\"cwd\":{},\"argv\":[{}],\"optionalLocks\":{}}}\n",
+        "{{{{ \"cwd\":{{}},\"argv\":[{{}}],\"optionalLocks\":{{}},\"innerCreateNoWindow\":{inner_cnw_lit},\"home\":{{}},\"userprofile\":{{}},\"xdgConfigHome\":{{}},\"gitConfigGlobal\":{{}},\"gitConfigSystem\":{{}},\"gitConfigNosystem\":{{}},\"gitConfigCount\":{{}},\"gitConfigParameters\":{{}},\"gitDir\":{{}},\"gitWorkTree\":{{}},\"gitCommonDir\":{{}}}}}}\n",
         esc(&cwd),
         argv_json.join(","),
         esc(&opt_locks),
+        opt_env("HOME"),
+        opt_env("USERPROFILE"),
+        opt_env("XDG_CONFIG_HOME"),
+        opt_env("GIT_CONFIG_GLOBAL"),
+        opt_env("GIT_CONFIG_SYSTEM"),
+        opt_env("GIT_CONFIG_NOSYSTEM"),
+        opt_env("GIT_CONFIG_COUNT"),
+        opt_env("GIT_CONFIG_PARAMETERS"),
+        opt_env("GIT_DIR"),
+        opt_env("GIT_WORK_TREE"),
+        opt_env("GIT_COMMON_DIR"),
     );
     let mut file = OpenOptions::new()
         .create(true)
@@ -590,16 +624,17 @@ fn main() {
     file.write_all(record.as_bytes()).expect("write git spy log");
     let _ = file.flush();
 
-    let status = Command::new(&real_git)
+    let mut inner_cmd = Command::new(&real_git);
+    inner_cmd
         .args(&args_os)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .expect("spawn real git from spy");
+        .stderr(Stdio::inherit());
+{win_creation_flags}    let status = inner_cmd.status().expect("spawn real git from spy");
     std::process::exit(status.code().unwrap_or(1));
-}
-"#;
+}}
+"#
+        );
         fs::write(&src_path, spy_source).expect("write spy_11i.rs");
         let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| {
             if current_platform() == PlatformTarget::Windows {
@@ -643,11 +678,179 @@ fn main() {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Wave11IGitArgvEntry {
-    #[allow(dead_code)]
     cwd: String,
     argv: Vec<String>,
-    #[allow(dead_code)]
     optional_locks: Option<String>,
+    #[serde(default)]
+    inner_create_no_window: bool,
+    #[serde(default)]
+    home: Option<String>,
+    #[serde(default)]
+    userprofile: Option<String>,
+    #[serde(default)]
+    xdg_config_home: Option<String>,
+    #[serde(default)]
+    git_config_global: Option<String>,
+    #[serde(default)]
+    git_config_system: Option<String>,
+    #[serde(default)]
+    git_config_nosystem: Option<String>,
+    #[serde(default)]
+    git_config_count: Option<String>,
+    #[serde(default)]
+    git_config_parameters: Option<String>,
+    #[serde(default)]
+    git_dir: Option<String>,
+    #[serde(default)]
+    git_work_tree: Option<String>,
+    #[serde(default)]
+    git_common_dir: Option<String>,
+}
+
+/// RES-R1-P2-02：带总截止时间与超时强制 `.abort()` 回收机制的并发双任务等待辅助（零 Tokio 禁用宏）
+async fn join_pair_bounded<A, B>(
+    label: &str,
+    timeout: Duration,
+    mut task_a: tokio::task::JoinHandle<A>,
+    mut task_b: tokio::task::JoinHandle<B>,
+) -> (A, B) {
+    let deadline = Instant::now() + timeout;
+    let res_a = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        &mut task_a,
+    )
+    .await;
+    let res_b = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        &mut task_b,
+    )
+    .await;
+    if res_a.is_err() || res_b.is_err() {
+        task_a.abort();
+        task_b.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut task_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut task_b).await;
+        assert!(
+            task_a.is_finished() && task_b.is_finished(),
+            "RES-R1-P2-02 ({label}): aborted concurrent tasks must finish cleanly"
+        );
+        panic!(
+            "RES-R1-P2-02 ({label}): concurrent task pair timed out after {:?} (a_done={}, b_done={})",
+            timeout,
+            res_a.is_ok(),
+            res_b.is_ok()
+        );
+    }
+    let val_a = res_a
+        .expect("res_a ok")
+        .unwrap_or_else(|e| panic!("RES-R1-P2-02 ({label}): join task A failed: {e}"));
+    let val_b = res_b
+        .expect("res_b ok")
+        .unwrap_or_else(|e| panic!("RES-R1-P2-02 ({label}): join task B failed: {e}"));
+    (val_a, val_b)
+}
+
+/// I-R2-P2-02：带固定有界超时与跨任务失败快速唤醒的并发双任务屏障（纯 `poll_fn` + `Notify`，零 Tokio 禁用宏）：
+/// 任一任务在抵达屏障前失败或触发 Drop，立即置位 `aborted` 并唤醒对端终止等待，彻底杜绝单侧失败导致永久挂死。
+struct BoundedPairBarrier {
+    arrived: AtomicUsize,
+    aborted: AtomicBool,
+    notify: tokio::sync::Notify,
+    timeout: Duration,
+    label: &'static str,
+}
+
+impl BoundedPairBarrier {
+    fn new(label: &'static str, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            arrived: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+            timeout,
+            label,
+        })
+    }
+
+    fn abort(&self) {
+        if !self.aborted.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) -> Result<(), String> {
+        let count = self.arrived.fetch_add(1, Ordering::SeqCst) + 1;
+        if count >= 2 {
+            self.notify.notify_waiters();
+            return if self.aborted.load(Ordering::Acquire) {
+                Err(format!("barrier '{}' aborted by peer failure", self.label))
+            } else {
+                Ok(())
+            };
+        }
+        let mut sleep_fut = std::pin::pin!(tokio::time::sleep(self.timeout));
+        loop {
+            let notified = self.notify.notified();
+            let mut notified_pin = std::pin::pin!(notified);
+            notified_pin.as_mut().enable();
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(format!("barrier '{}' aborted by peer failure", self.label));
+            }
+            if self.arrived.load(Ordering::Acquire) >= 2 {
+                return Ok(());
+            }
+            let woke = std::future::poll_fn(|cx| {
+                if self.aborted.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(Err(format!(
+                        "barrier '{}' aborted by peer failure",
+                        self.label
+                    )));
+                }
+                if self.arrived.load(Ordering::Acquire) >= 2 {
+                    return std::task::Poll::Ready(Ok(true));
+                }
+                if notified_pin.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Ok(false));
+                }
+                if sleep_fut.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(Err(format!(
+                        "barrier '{}' timed out after {:?}",
+                        self.label, self.timeout
+                    )));
+                }
+                std::task::Poll::Pending
+            })
+            .await?;
+            if woke {
+                return Ok(());
+            }
+        }
+    }
+}
+
+struct BarrierAbortGuard {
+    barrier: Arc<BoundedPairBarrier>,
+    armed: bool,
+}
+
+impl BarrierAbortGuard {
+    fn new(barrier: Arc<BoundedPairBarrier>) -> Self {
+        Self {
+            barrier,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BarrierAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.barrier.abort();
+        }
+    }
 }
 
 /// 跨平台原生 `git` / `git.exe` 透明审计间谍（零 Windows 条件跳过，恒活跃）
@@ -811,7 +1014,377 @@ fn expected_non_keep_keys(req: &RepoIdentityUpdateRequest) -> BTreeSet<String> {
     out
 }
 
-/// 逐次 Q11 单仓身份读取审计包装器
+/// 根据独立 `--show-scope --show-origin --list --null` 查询结果推算某配置键的本地值、生效值与预期来源（RES-R1-P1-06）
+fn resolve_independent_config_key_truth(
+    origin_map: &BTreeMap<(String, String, String), Vec<String>>,
+    key_lower: &str,
+) -> (Option<String>, Option<String>, IdentityValueOrigin) {
+    let local_val = origin_map
+        .iter()
+        .filter(|((scope, _, k), _)| scope == "local" && k == key_lower)
+        .flat_map(|(_, vals)| vals.iter())
+        .next_back()
+        .cloned();
+    // Git 优先级：command > worktree > local > global > system
+    let priority = ["worktree", "local", "global", "system"];
+    for scope_name in priority {
+        if let Some(val) = origin_map
+            .iter()
+            .filter(|((scope, _, k), _)| scope == scope_name && k == key_lower)
+            .flat_map(|(_, vals)| vals.iter())
+            .next_back()
+            .cloned()
+        {
+            let origin = match scope_name {
+                "worktree" | "local" => IdentityValueOrigin::Local,
+                "global" => IdentityValueOrigin::Global,
+                "system" => IdentityValueOrigin::System,
+                _ => IdentityValueOrigin::Inherited,
+            };
+            return (local_val, Some(val), origin);
+        }
+    }
+    (local_val, None, IdentityValueOrigin::Unset)
+}
+
+struct Q11ReadAuditBefore {
+    target_canon: PathBuf,
+    expected_home: PathBuf,
+    expected_xdg: PathBuf,
+    expected_global: PathBuf,
+    expected_system: PathBuf,
+    spy_before: usize,
+    origin_before: BTreeMap<(String, String, String), Vec<String>>,
+    wt_before: BTreeMap<String, String>,
+    git_before: BTreeMap<String, String>,
+    other_before: BTreeMap<String, String>,
+    app_before: BTreeMap<String, String>,
+    global_before: Vec<u8>,
+    system_before: Vec<u8>,
+}
+
+fn verify_q11_get_identity_after_sync(
+    fixture: &Isolated11IFixture,
+    spy: &Wave11IGitArgvSpy,
+    target_repo_dir: &Path,
+    other_repo_dir: &Path,
+    before: Q11ReadAuditBefore,
+    result: &Result<RepoIdentitySnapshot, AppError>,
+    label: &str,
+) {
+    let norm_path =
+        |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| strip_windows_verbatim_prefix(p));
+    let all_after = spy.read_entries();
+    let new_entries = &all_after[before.spy_before..];
+
+    let (truth_name_local, truth_name_eff, truth_name_origin) =
+        resolve_independent_config_key_truth(&before.origin_before, "user.name");
+    let (truth_email_local, truth_email_eff, truth_email_origin) =
+        resolve_independent_config_key_truth(&before.origin_before, "user.email");
+    let (truth_gpg_local, truth_gpg_eff, truth_gpg_origin) =
+        resolve_independent_config_key_truth(&before.origin_before, "commit.gpgsign");
+
+    if let Ok(ref snap) = result {
+        // 1. 构造本次请求预期的严格只读 git config 命令序列
+        let local_cfg_exists = target_repo_dir.join(".git").join("config").exists();
+        let mut expected_seq: Vec<Vec<&str>> = Vec::new();
+        for (key, bool_typed, has_effective) in [
+            ("user.name", false, truth_name_eff.is_some()),
+            ("user.email", false, truth_email_eff.is_some()),
+            ("commit.gpgSign", true, truth_gpg_eff.is_some()),
+        ] {
+            if local_cfg_exists {
+                if bool_typed {
+                    expected_seq.push(vec![
+                        "--no-optional-locks",
+                        "-c",
+                        "color.ui=false",
+                        "config",
+                        "--local",
+                        "--type=bool",
+                        "--null",
+                        "--get-all",
+                        "--",
+                        key,
+                    ]);
+                } else {
+                    expected_seq.push(vec![
+                        "--no-optional-locks",
+                        "-c",
+                        "color.ui=false",
+                        "config",
+                        "--local",
+                        "--null",
+                        "--get-all",
+                        "--",
+                        key,
+                    ]);
+                }
+            }
+            if bool_typed {
+                expected_seq.push(vec![
+                    "--no-optional-locks",
+                    "-c",
+                    "color.ui=false",
+                    "config",
+                    "--type=bool",
+                    "--null",
+                    "--get-all",
+                    "--",
+                    key,
+                ]);
+            } else {
+                expected_seq.push(vec![
+                    "--no-optional-locks",
+                    "-c",
+                    "color.ui=false",
+                    "config",
+                    "--null",
+                    "--get-all",
+                    "--",
+                    key,
+                ]);
+            }
+            if has_effective {
+                if bool_typed {
+                    expected_seq.push(vec![
+                        "--no-optional-locks",
+                        "-c",
+                        "color.ui=false",
+                        "config",
+                        "--show-scope",
+                        "--type=bool",
+                        "--null",
+                        "--get-all",
+                        "--",
+                        key,
+                    ]);
+                } else {
+                    expected_seq.push(vec![
+                        "--no-optional-locks",
+                        "-c",
+                        "color.ui=false",
+                        "config",
+                        "--show-scope",
+                        "--null",
+                        "--get-all",
+                        "--",
+                        key,
+                    ]);
+                }
+            }
+        }
+        let observed_argvs: Vec<Vec<&str>> = new_entries
+            .iter()
+            .map(|e| e.argv.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            observed_argvs, expected_seq,
+            "RES-R1-P1-06 ({label}): observed read git command sequence must exactly match expected read-only sequence"
+        );
+
+        // 2. 与独立 `--show-scope --show-origin` 参考查询逐字段核对返回的值与生效来源
+        assert_eq!(
+            snap.user_name.local_value, truth_name_local,
+            "RES-R1-P1-06 ({label}): userName.localValue mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.user_name.effective_value, truth_name_eff,
+            "RES-R1-P1-06 ({label}): userName.effectiveValue mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.user_name.origin, truth_name_origin,
+            "RES-R1-P1-06 ({label}): userName.origin mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.user_email.local_value, truth_email_local,
+            "RES-R1-P1-06 ({label}): userEmail.localValue mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.user_email.effective_value, truth_email_eff,
+            "RES-R1-P1-06 ({label}): userEmail.effectiveValue mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.user_email.origin, truth_email_origin,
+            "RES-R1-P1-06 ({label}): userEmail.origin mismatch vs independent config probe"
+        );
+        let expected_gpg_local = match truth_gpg_local.as_deref() {
+            None => GpgSignSetting::Inherit,
+            Some(v) if v.eq_ignore_ascii_case("true") => GpgSignSetting::Enabled,
+            Some(_) => GpgSignSetting::Disabled,
+        };
+        let expected_gpg_eff = truth_gpg_eff
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("true"));
+        assert_eq!(
+            snap.gpg_sign.local_setting, expected_gpg_local,
+            "RES-R1-P1-06 ({label}): gpgSign.localSetting mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.gpg_sign.effective_enabled, expected_gpg_eff,
+            "RES-R1-P1-06 ({label}): gpgSign.effectiveEnabled mismatch vs independent config probe"
+        );
+        assert_eq!(
+            snap.gpg_sign.origin, truth_gpg_origin,
+            "RES-R1-P1-06 ({label}): gpgSign.origin mismatch vs independent config probe"
+        );
+    }
+
+    let target_git_canon =
+        fs::canonicalize(target_repo_dir.join(".git")).expect("canonicalize target .git");
+    for entry in new_entries {
+        assert_eq!(
+            entry.inner_create_no_window,
+            current_platform() == PlatformTarget::Windows,
+            "11I Q11 read ({label}): git spy inner process must enforce CREATE_NO_WINDOW on Windows"
+        );
+        let entry_cwd_canon =
+            fs::canonicalize(Path::new(&entry.cwd)).unwrap_or_else(|_| PathBuf::from(&entry.cwd));
+        assert_eq!(
+            entry_cwd_canon, before.target_canon,
+            "11I Q11 read ({label}): every read git command must run inside target repo '{}', got '{}'",
+            before.target_canon.display(),
+            entry.cwd
+        );
+        assert_eq!(
+            entry.optional_locks.as_deref(),
+            Some("0"),
+            "11I Q11 read ({label}): every read git command must set GIT_OPTIONAL_LOCKS=0: {entry:?}"
+        );
+        assert_eq!(
+            entry.home.as_deref().map(|s| norm_path(Path::new(s))),
+            Some(before.expected_home.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess HOME must match isolated fixture home: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .userprofile
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(before.expected_home.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess USERPROFILE must match isolated fixture home: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .xdg_config_home
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(before.expected_xdg.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess XDG_CONFIG_HOME must match isolated fixture xdg: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .git_config_global
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(before.expected_global.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_CONFIG_GLOBAL must match isolated global cfg: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .git_config_system
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(before.expected_system.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_CONFIG_SYSTEM must match isolated system cfg: {entry:?}"
+        );
+        assert_eq!(
+            entry.git_config_nosystem.as_deref(),
+            Some("1"),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_CONFIG_NOSYSTEM must be 1: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .git_work_tree
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(before.target_canon.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_WORK_TREE must bind strictly to target repo: {entry:?}"
+        );
+        assert_eq!(
+            entry.git_dir.as_deref().map(|s| norm_path(Path::new(s))),
+            Some(target_git_canon.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_DIR must bind strictly to target repo .git: {entry:?}"
+        );
+        assert_eq!(
+            entry
+                .git_common_dir
+                .as_deref()
+                .map(|s| norm_path(Path::new(s))),
+            Some(target_git_canon.clone()),
+            "RES-R1-P1-06 ({label}): read subprocess GIT_COMMON_DIR must bind strictly to target repo .git: {entry:?}"
+        );
+        assert!(
+            entry.git_config_count.is_none() && entry.git_config_parameters.is_none(),
+            "RES-R1-P1-06 ({label}): read subprocess must not inject hidden GIT_CONFIG_COUNT/PARAMETERS overrides: {entry:?}"
+        );
+        let config_pos = entry
+            .argv
+            .iter()
+            .position(|a| a == "config")
+            .unwrap_or_else(|| {
+                panic!(
+                    "RES-R1-P1-06 ({label}): expected 'config' subcommand in read argv: {:?}",
+                    entry.argv
+                )
+            });
+        let pre_config: Vec<&str> = entry.argv[..config_pos]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            pre_config,
+            vec!["--no-optional-locks", "-c", "color.ui=false"],
+            "RES-R1-P1-06 ({label}): unexpected pre-config global git options (disallowing -C/extra -c/--git-dir/--work-tree): {:?}",
+            entry.argv
+        );
+        assert!(
+            audit_11i_git_config_argv_written_key(&entry.argv, label).is_none(),
+            "11I Q11 read ({label}): must never issue git config write: {:?}",
+            entry.argv
+        );
+    }
+
+    assert_eq!(
+        fixture.read_origin_config_map(target_repo_dir),
+        before.origin_before,
+        "11I Q11 read ({label}): config scope/origin map must remain identical after read"
+    );
+    assert!(diff_manifests(
+        &before.wt_before,
+        &capture_dir_manifest(target_repo_dir, true)
+    )
+    .is_empty());
+    assert!(diff_manifests(
+        &before.git_before,
+        &capture_dir_manifest(&target_repo_dir.join(".git"), false)
+    )
+    .is_empty());
+    assert!(
+        diff_manifests(
+            &before.other_before,
+            &capture_dir_manifest(other_repo_dir, false)
+        )
+        .is_empty(),
+        "11I Q11 read ({label}): independent other repo must remain untouched"
+    );
+    assert!(diff_manifests(
+        &before.app_before,
+        &capture_dir_manifest(&fixture.active_data_dir, false)
+    )
+    .is_empty());
+    assert_eq!(
+        fs::read(&fixture.global_cfg_path).expect("read global after get"),
+        before.global_before
+    );
+    assert_eq!(
+        fs::read(&fixture.system_cfg_path).expect("read system after get"),
+        before.system_before
+    );
+}
+
+/// 逐次 Q11 单仓身份读取审计包装器（RES-R1-P1-06 / I-R2-P1-11 & P1-13）：
+/// 将跨 `.await` 快照打包入堆且将全部后验审计置于同步函数，确保大型端到端 async 状态机栈帧极小。
 async fn q11_audited_get_identity(
     fixture: &Isolated11IFixture,
     spy: &Wave11IGitArgvSpy,
@@ -821,61 +1394,33 @@ async fn q11_audited_get_identity(
     req: RepoIdentityRequest,
     label: &str,
 ) -> Result<RepoIdentitySnapshot, AppError> {
-    let spy_before = spy.read_entries().len();
-    let wt_before = capture_dir_manifest(target_repo_dir, true);
-    let git_before = capture_dir_manifest(&target_repo_dir.join(".git"), false);
-    let other_before = capture_dir_manifest(other_repo_dir, false);
-    let app_before = capture_dir_manifest(&fixture.active_data_dir, false);
-    let global_before = fs::read(&fixture.global_cfg_path).expect("read global before get");
-    let system_before = fs::read(&fixture.system_cfg_path).expect("read system before get");
+    let norm_path =
+        |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| strip_windows_verbatim_prefix(p));
+    let before = Box::new(Q11ReadAuditBefore {
+        target_canon: fs::canonicalize(target_repo_dir).expect("canonicalize target repo dir"),
+        expected_home: norm_path(&fixture.home_dir),
+        expected_xdg: norm_path(&fixture.xdg_dir),
+        expected_global: norm_path(&fixture.global_cfg_path),
+        expected_system: norm_path(&fixture.system_cfg_path),
+        spy_before: spy.read_entries().len(),
+        origin_before: fixture.read_origin_config_map(target_repo_dir),
+        wt_before: capture_dir_manifest(target_repo_dir, true),
+        git_before: capture_dir_manifest(&target_repo_dir.join(".git"), false),
+        other_before: capture_dir_manifest(other_repo_dir, false),
+        app_before: capture_dir_manifest(&fixture.active_data_dir, false),
+        global_before: fs::read(&fixture.global_cfg_path).expect("read global before get"),
+        system_before: fs::read(&fixture.system_cfg_path).expect("read system before get"),
+    });
 
-    let result = commands::repo_get_identity_in_state(state, req).await;
-
-    let all_after = spy.read_entries();
-    let new_entries = &all_after[spy_before..];
-    if result.is_ok() {
-        assert!(
-            !new_entries.is_empty(),
-            "11I Q11 read ({label}): must observe real git config invocations"
-        );
-        assert!(
-            new_entries.iter().any(|e| {
-                e.argv.iter().any(|a| a == "--no-optional-locks")
-                    && e.argv.iter().any(|a| a == "config")
-            }),
-            "11I Q11 read ({label}): must invoke read-only git config with --no-optional-locks: {new_entries:?}"
-        );
-    }
-    for entry in new_entries {
-        assert!(
-            audit_11i_git_config_argv_written_key(&entry.argv, label).is_none(),
-            "11I Q11 read ({label}): must never issue git config write: {:?}",
-            entry.argv
-        );
-    }
-
-    assert!(diff_manifests(&wt_before, &capture_dir_manifest(target_repo_dir, true)).is_empty());
-    assert!(diff_manifests(
-        &git_before,
-        &capture_dir_manifest(&target_repo_dir.join(".git"), false)
-    )
-    .is_empty());
-    assert!(
-        diff_manifests(&other_before, &capture_dir_manifest(other_repo_dir, false)).is_empty(),
-        "11I Q11 read ({label}): independent other repo must remain untouched"
-    );
-    assert!(diff_manifests(
-        &app_before,
-        &capture_dir_manifest(&fixture.active_data_dir, false)
-    )
-    .is_empty());
-    assert_eq!(
-        fs::read(&fixture.global_cfg_path).expect("read global after get"),
-        global_before
-    );
-    assert_eq!(
-        fs::read(&fixture.system_cfg_path).expect("read system after get"),
-        system_before
+    let result = Box::pin(commands::repo_get_identity_in_state(state, req)).await;
+    verify_q11_get_identity_after_sync(
+        fixture,
+        spy,
+        target_repo_dir,
+        other_repo_dir,
+        *before,
+        &result,
+        label,
     );
     result
 }
@@ -1371,6 +1916,28 @@ if "--verify" in argv:
         sys.exit(0)
     status(f"[GNUPG:] BADSIG {key_id} Turret 11I Signer <11i@turret.local>\n")
     sys.exit(1)
+requested_key = None
+j = 0
+while j < len(argv):
+    tok = argv[j]
+    if tok in ("-u", "--local-user") and j + 1 < len(argv):
+        requested_key = argv[j + 1]
+        j += 2
+        continue
+    if tok.startswith("--local-user="):
+        requested_key = tok.split("=", 1)[1]
+    elif tok.startswith("-u") and len(tok) > 2:
+        requested_key = tok[2:]
+    elif tok.startswith("-") and not tok.startswith("--") and tok.endswith("u") and j + 1 < len(argv):
+        requested_key = argv[j + 1]
+        j += 2
+        continue
+    j += 1
+if requested_key != key_id:
+    status(f"[GNUPG:] INV_SGNR 0 {requested_key or ''}\n[GNUPG:] FAILURE sign 1\n")
+    sys.stderr.write(f"gpg: skipped \"{requested_key}\": key does not match expected \"{key_id}\"\n")
+    sys.stderr.flush()
+    sys.exit(2)
 sys.stdout.write(f"-----BEGIN PGP SIGNATURE-----\n\nSHA256={digest}\nKEY={key_id}\n-----END PGP SIGNATURE-----\n")
 sys.stdout.flush()
 status(f"[GNUPG:] BEGIN_SIGNING H8\n[GNUPG:] SIG_CREATED D 1 8 00 1720000000 {fp}\n")
@@ -1685,7 +2252,7 @@ fn build_http_upload_pack_cmd(
         policy: spec.policy,
     };
     let mut cmd = build_std_command_os(&os_spec);
-    strip_inherited_git_env(&mut cmd);
+    // I-R2-P2-03：保留平台策略已注入的后台安全变量，不再重复调用 `strip_inherited_git_env`
     for (k, v) in env_overrides {
         cmd.env(k, v);
     }
@@ -2264,8 +2831,8 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
             .push(repo_b_id.clone());
         assert_ne!(repo_a_id, repo_b_id);
 
-        // 通过 Tokio Barrier(2) 与并发计数强制证明 repo-a / repo-b 两个独立开窗请求真实重叠（纯净 request_id）
-        let open_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        // 通过带超时与对端失败传播的 BoundedPairBarrier 强制证明 repo-a / repo-b 两个独立开窗请求真实重叠（纯净 request_id，I-R2-P2-02）
+        let open_barrier = BoundedPairBarrier::new("stage2-dual-open", Duration::from_secs(15));
         let in_flight_opens = Arc::new(AtomicUsize::new(0));
         let max_concurrent_opens = Arc::new(AtomicUsize::new(0));
 
@@ -2274,11 +2841,12 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
              path: PathBuf,
              label: &'static str,
              req_id: &'static str,
-             barrier: Arc<tokio::sync::Barrier>,
+             barrier: Arc<BoundedPairBarrier>,
              in_flight: Arc<AtomicUsize>,
              max_conc: Arc<AtomicUsize>| {
                 tokio::spawn(async move {
-                    focus_or_open_repo_in_state_with_window_creator(
+                    let mut guard = BarrierAbortGuard::new(Arc::clone(&barrier));
+                    let res = focus_or_open_repo_in_state_with_window_creator(
                         &st,
                         WindowFocusRequest {
                             path: path.to_string_lossy().into_owned(),
@@ -2292,13 +2860,17 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                             async move {
                                 let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
                                 max_c.fetch_max(now, Ordering::SeqCst);
-                                b.wait().await;
+                                b.wait().await.map_err(AppError::internal_error)?;
                                 cur.fetch_sub(1, Ordering::SeqCst);
                                 Ok(())
                             }
                         },
                     )
-                    .await
+                    .await;
+                    if res.is_ok() {
+                        guard.disarm();
+                    }
+                    res
                 })
             };
 
@@ -2320,14 +2892,15 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
             Arc::clone(&in_flight_opens),
             Arc::clone(&max_concurrent_opens),
         );
-        let focus_a = open_a_task
-            .await
-            .expect("join concurrent open A")
-            .expect("open window for repo A");
-        let focus_b = open_b_task
-            .await
-            .expect("join concurrent open B")
-            .expect("open window for repo B");
+        let (focus_a_res, focus_b_res) = join_pair_bounded(
+            "concurrent-open-repo-a-and-b",
+            Duration::from_secs(20),
+            open_a_task,
+            open_b_task,
+        )
+        .await;
+        let focus_a = focus_a_res.expect("open window for repo A");
+        let focus_b = focus_b_res.expect("open window for repo B");
         assert_eq!(
             max_concurrent_opens.load(Ordering::SeqCst),
             2,
@@ -2352,6 +2925,96 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
         .expect("refocus existing repo A window");
         assert_eq!(refocus_a.outcome, WindowFocusOutcome::FocusedExisting);
         assert_eq!(refocus_a.window_label, "win-11i-a");
+
+        // I-R2-P1-08 恢复断言：双仓并发开窗完成后显式登记书签、精确核对书签数与两仓 recent 具体路径及全新 AppState 持久化重载
+        let bm_registered_a = commands::bookmarks_mutate_in_state(
+            &state,
+            BookmarkMutationRequest::AddBookmark {
+                name: "Repo A".to_string(),
+                worktree_path: repo_a_dir.to_string_lossy().into_owned(),
+                folder_id: Some(folder_id.clone()),
+            },
+        )
+        .await
+        .expect("register repo A bookmark in Wave-11I folder");
+        let bm_registered_dual = commands::bookmarks_mutate_in_state(
+            &state,
+            BookmarkMutationRequest::AddBookmark {
+                name: "Repo B".to_string(),
+                worktree_path: repo_b_dir.to_string_lossy().into_owned(),
+                folder_id: Some(folder_id.clone()),
+            },
+        )
+        .await
+        .expect("register repo B bookmark in Wave-11I folder");
+        assert_eq!(
+            bm_registered_a.bookmarks.len(),
+            2,
+            "adding Repo A after slow_target must yield exactly 2 bookmarks"
+        );
+        assert_eq!(
+            bm_registered_dual.bookmarks.len(),
+            3,
+            "dual-repo registration must yield exactly 3 bookmarks (slow_target + repo A + repo B)"
+        );
+        assert_eq!(
+            bm_registered_dual.recents.len(),
+            3,
+            "recents must contain slow_target, repo A and repo B (exact count = 3)"
+        );
+        let canon_slow = fs::canonicalize(&slow_target).expect("canon slow_target");
+        let canon_a = fs::canonicalize(&repo_a_dir).expect("canon repo_a_dir");
+        let canon_b = fs::canonicalize(&repo_b_dir).expect("canon repo_b_dir");
+        let recent_paths_canon: BTreeSet<PathBuf> = bm_registered_dual
+            .recents
+            .iter()
+            .map(|r| fs::canonicalize(&r.worktree_path).expect("canon recent worktree"))
+            .collect();
+        assert_eq!(
+            recent_paths_canon,
+            [canon_slow.clone(), canon_a.clone(), canon_b.clone()]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "recents must contain exact canonical paths of slow_target, repo A, and repo B"
+        );
+        let restarted_dual = AppState::with_data_dir(&fixture.active_data_dir);
+        restarted_dual.set_git_env_overrides(iso_envs.clone());
+        let persisted_dual = commands::bookmarks_list_in_state(&restarted_dual)
+            .await
+            .expect("reload bookmarks after dual-repo open and registration");
+        assert_eq!(persisted_dual.bookmarks.len(), 3);
+        assert_eq!(persisted_dual.recents.len(), 3);
+        let persisted_bm_paths: BTreeSet<PathBuf> = persisted_dual
+            .bookmarks
+            .iter()
+            .map(|b| fs::canonicalize(&b.worktree_path).expect("canon persisted bookmark path"))
+            .collect();
+        assert_eq!(
+            persisted_bm_paths,
+            [canon_slow.clone(), canon_a.clone(), canon_b.clone()]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "reloaded bookmarks must persist slow_target, repo A, and repo B"
+        );
+        let persisted_recent_paths: BTreeSet<PathBuf> = persisted_dual
+            .recents
+            .iter()
+            .map(|r| fs::canonicalize(&r.worktree_path).expect("canon persisted recent path"))
+            .collect();
+        assert_eq!(
+            persisted_recent_paths,
+            [canon_slow, canon_a, canon_b]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "reloaded recents must persist slow_target, repo A, and repo B"
+        );
+
+        // I-R2-P1-11 恢复断言：捕获整个身份阶段开始前的整段 Q11 六项基线，与下方逐次审计并存
+        let wt_a_before_id = capture_dir_manifest(&repo_a_dir, true);
+        let git_a_before_id = capture_dir_manifest(&repo_a_dir.join(".git"), false);
+        let wt_b_before_id = capture_dir_manifest(&repo_b_dir, true);
+        let git_b_before_id = capture_dir_manifest(&repo_b_dir.join(".git"), false);
+        let app_data_before_id = capture_dir_manifest(&fixture.active_data_dir, false);
 
         // 逐次 Q11 审计：分别读取与设置 repo A / repo B 单仓身份，每次独立核验真实 argv、配置来源差集与另一独立仓 100% 零变动
         let id_a_init = q11_audited_get_identity(
@@ -2439,6 +3102,40 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
         assert!(set_b.all_succeeded);
         assert_eq!(set_b.snapshot.gpg_sign.effective_enabled, Some(false));
 
+        // I-R2-P1-11 恢复整段 Q11 差集断言：身份阶段起止跨两仓工作区、两个 .git、应用数据目录、全局与系统配置全部零附带变动
+        let expected_only_config: BTreeSet<String> = ["config".to_string()].into_iter().collect();
+        assert!(
+            diff_manifests(&wt_a_before_id, &capture_dir_manifest(&repo_a_dir, true)).is_empty(),
+            "whole-phase Q11: repo A worktree must remain 100% untouched"
+        );
+        assert!(
+            diff_manifests(&wt_b_before_id, &capture_dir_manifest(&repo_b_dir, true)).is_empty(),
+            "whole-phase Q11: repo B worktree must remain 100% untouched"
+        );
+        assert_eq!(
+            diff_manifests(
+                &git_a_before_id,
+                &capture_dir_manifest(&repo_a_dir.join(".git"), false)
+            ),
+            expected_only_config,
+            "whole-phase Q11: repo A .git diff must contain strictly 'config'"
+        );
+        assert_eq!(
+            diff_manifests(
+                &git_b_before_id,
+                &capture_dir_manifest(&repo_b_dir.join(".git"), false)
+            ),
+            expected_only_config,
+            "whole-phase Q11: repo B .git diff must contain strictly 'config'"
+        );
+        assert!(
+            diff_manifests(
+                &app_data_before_id,
+                &capture_dir_manifest(&fixture.active_data_dir, false)
+            )
+            .is_empty(),
+            "whole-phase Q11: active_data_dir must remain 100% untouched across identity phase"
+        );
         assert_eq!(
             fs::read(&fixture.global_cfg_path).expect("global cfg"),
             global_bytes_initial
@@ -2448,7 +3145,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
             system_bytes_initial
         );
 
-        // 两独立仓使用 Barrier(2) 真正并发暂存与提交，核对作者与签名互不串扰
+        // 两独立仓使用 BoundedPairBarrier 真正并发暂存与提交，核对作者与签名互不串扰（I-R2-P2-02）
         fs::write(repo_a_dir.join("repo_a_signed.txt"), b"signed by Hyacine\n")
             .expect("write repo_a_signed.txt");
         fs::write(
@@ -2457,7 +3154,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
         )
         .expect("write repo_b_unsigned.txt");
 
-        let commit_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let commit_barrier = BoundedPairBarrier::new("stage2-dual-commit", Duration::from_secs(15));
         let st_ca = state.clone();
         let st_cb = state.clone();
         let rid_a = repo_a_id.clone();
@@ -2466,10 +3163,11 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
         let cb_b = Arc::clone(&commit_barrier);
 
         let commit_a_task = tokio::spawn(async move {
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&cb_a));
             let snap_a1 = commands::repo_get_snapshot_in_state(&st_ca, rid_a.clone())
                 .await
                 .expect("refresh repo A");
-            cb_a.wait().await;
+            cb_a.wait().await.expect("stage2 commit barrier A");
             let staged_a = commands::repo_stage_paths_in_state(
                 &st_ca,
                 StagePathsRequest {
@@ -2482,7 +3180,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
             )
             .await
             .expect("stage in repo A");
-            commands::repo_commit_in_state(
+            let out = commands::repo_commit_in_state(
                 &st_ca,
                 CommitRequest {
                     repo_id: rid_a,
@@ -2496,14 +3194,17 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 },
             )
             .await
-            .expect("commit signed in repo A")
+            .expect("commit signed in repo A");
+            guard.disarm();
+            out
         });
 
         let commit_b_task = tokio::spawn(async move {
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&cb_b));
             let snap_b1 = commands::repo_get_snapshot_in_state(&st_cb, rid_b.clone())
                 .await
                 .expect("refresh repo B");
-            cb_b.wait().await;
+            cb_b.wait().await.expect("stage2 commit barrier B");
             let staged_b = commands::repo_stage_paths_in_state(
                 &st_cb,
                 StagePathsRequest {
@@ -2516,7 +3217,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
             )
             .await
             .expect("stage in repo B");
-            commands::repo_commit_in_state(
+            let out = commands::repo_commit_in_state(
                 &st_cb,
                 CommitRequest {
                     repo_id: rid_b,
@@ -2530,11 +3231,18 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 },
             )
             .await
-            .expect("commit unsigned in repo B")
+            .expect("commit unsigned in repo B");
+            guard.disarm();
+            out
         });
 
-        let committed_a = commit_a_task.await.expect("join concurrent commit A");
-        let _committed_b = commit_b_task.await.expect("join concurrent commit B");
+        let (committed_a, _committed_b) = join_pair_bounded(
+            "concurrent-commit-repo-a-and-b",
+            Duration::from_secs(20),
+            commit_a_task,
+            commit_b_task,
+        )
+        .await;
 
         assert_eq!(
             fixture.run_git_ok(&repo_a_dir, &["log", "-1", "--format=%an|%ae"], true),
@@ -3552,8 +4260,8 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend([r1.clone(), r2.clone()]);
 
-        // 纯净 request_id + Barrier(2) 证明两个窗口真实并发打开
-        let open_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        // 纯净 request_id + 有界跨任务屏障证明两个窗口真实并发打开（I-R2-P2-02）
+        let open_barrier = BoundedPairBarrier::new("stage5-multi-window-open", Duration::from_secs(15));
         let active_opens = Arc::new(AtomicUsize::new(0));
         let max_opens = Arc::new(AtomicUsize::new(0));
         let st_o1 = state.clone();
@@ -3568,7 +4276,8 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
         let m2 = Arc::clone(&max_opens);
 
         let o1 = tokio::spawn(async move {
-            focus_or_open_repo_in_state_with_window_creator(
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&b1));
+            let res = focus_or_open_repo_in_state_with_window_creator(
                 &st_o1,
                 WindowFocusRequest {
                     path: d1_c.to_string_lossy().into_owned(),
@@ -3582,16 +4291,21 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
                     async move {
                         let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
                         m.fetch_max(cur, Ordering::SeqCst);
-                        b.wait().await;
+                        b.wait().await.map_err(AppError::internal_error)?;
                         a.fetch_sub(1, Ordering::SeqCst);
                         Ok(())
                     }
                 },
             )
-            .await
+            .await;
+            if res.is_ok() {
+                guard.disarm();
+            }
+            res
         });
         let o2 = tokio::spawn(async move {
-            focus_or_open_repo_in_state_with_window_creator(
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&b2));
+            let res = focus_or_open_repo_in_state_with_window_creator(
                 &st_o2,
                 WindowFocusRequest {
                     path: d2_c.to_string_lossy().into_owned(),
@@ -3605,16 +4319,27 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
                     async move {
                         let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
                         m.fetch_max(cur, Ordering::SeqCst);
-                        b.wait().await;
+                        b.wait().await.map_err(AppError::internal_error)?;
                         a.fetch_sub(1, Ordering::SeqCst);
                         Ok(())
                     }
                 },
             )
-            .await
+            .await;
+            if res.is_ok() {
+                guard.disarm();
+            }
+            res
         });
-        let _ = o1.await.expect("join open m1").expect("open win 1");
-        let _ = o2.await.expect("join open m2").expect("open win 2");
+        let (o1_res, o2_res) = join_pair_bounded(
+            "concurrent-open-multi-win-1-and-2",
+            Duration::from_secs(20),
+            o1,
+            o2,
+        )
+        .await;
+        let _ = o1_res.expect("open win 1");
+        let _ = o2_res.expect("open win 2");
         assert_eq!(
             max_opens.load(Ordering::SeqCst),
             2,
@@ -3668,7 +4393,7 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
         let expected_m2_oid = fixture.run_git_ok(&bare2, &["rev-parse", "refs/heads/main"], true);
         assert_ne!(expected_m1_oid, expected_m2_oid);
 
-        let fetch_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let fetch_barrier = BoundedPairBarrier::new("stage5-concurrent-fetch", Duration::from_secs(15));
         let frames_1 = Arc::new(Mutex::new(Vec::<SyncStreamFrame>::new()));
         let frames_2 = Arc::new(Mutex::new(Vec::<SyncStreamFrame>::new()));
         let f1_cb = Arc::clone(&frames_1);
@@ -3695,7 +4420,9 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
         let fb1 = Arc::clone(&fetch_barrier);
         let fb2 = Arc::clone(&fetch_barrier);
         let t1 = tokio::spawn(async move {
-            fb1.wait().await;
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&fb1));
+            fb1.wait().await.map_err(AppError::internal_error)?;
+            guard.disarm();
             commands::repo_fetch_with_sink_in_state(
                 &st_1,
                 FetchRequest {
@@ -3711,7 +4438,9 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
             .await
         });
         let t2 = tokio::spawn(async move {
-            fb2.wait().await;
+            let mut guard = BarrierAbortGuard::new(Arc::clone(&fb2));
+            fb2.wait().await.map_err(AppError::internal_error)?;
+            guard.disarm();
             commands::repo_fetch_with_sink_in_state(
                 &st_2,
                 FetchRequest {
@@ -3726,14 +4455,15 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
             )
             .await
         });
-        let resp_1 = t1
-            .await
-            .expect("join fetch 1")
-            .expect("concurrent fetch 1 ok");
-        let resp_2 = t2
-            .await
-            .expect("join fetch 2")
-            .expect("concurrent fetch 2 ok");
+        let (resp_1_res, resp_2_res) = join_pair_bounded(
+            "concurrent-fetch-multi-win-1-and-2",
+            Duration::from_secs(25),
+            t1,
+            t2,
+        )
+        .await;
+        let resp_1 = resp_1_res.expect("concurrent fetch 1 ok");
+        let resp_2 = resp_2_res.expect("concurrent fetch 2 ok");
 
         let captured_f1 = frames_1.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let captured_f2 = frames_2.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -4271,6 +5001,12 @@ fn wave_11i_multi_window_focus_stream_isolation_foreground_auth_and_11d_r2_guard
         .await
         .expect("clone drift source");
         let drift_expected_id = drift_clone.repo_id.expect("drift repo id");
+        // I-R2-P1-08 恢复断言：漂移克隆交付回执 worktree_path 必须存在且非空
+        let drift_wt = drift_clone.worktree_path.expect("drift wt");
+        assert!(
+            !drift_wt.is_empty(),
+            "drift clone response worktree_path must be non-empty"
+        );
         tracked_repo_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

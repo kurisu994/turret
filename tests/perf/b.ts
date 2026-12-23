@@ -1116,6 +1116,8 @@ export function measureHistoryKeyboardRapidSelection(
     collectStepTimings: number[] | null,
   ): { injectedStale: number; staleApplied: number; wrongSelections: number } => {
     let selectedOid: string | null = dataset[0].oid;
+    // I-R2-P2-04：维护独立参考索引，校验生产键盘裁决器在跨 100 条分页边界及 Home/End/ArrowUp/ArrowDown 下绝对精确
+    let expectedIndex = 0;
     let currentScrollTop = 0;
     let detailSeq = 0;
     let lastActiveRequestId = '';
@@ -1129,15 +1131,30 @@ export function measureHistoryKeyboardRapidSelection(
     for (let step = 0; step < stepsPerRun; step += 1) {
       const t0 = performance.now();
 
-      // 经生产 CommitList.svelte 键盘裁决器执行 ArrowDown / ArrowUp / Home / End 连续导航
+      // 经生产 CommitList.svelte 键盘裁决器执行 ArrowDown / ArrowUp / End / Home 连续导航（支持持续推进跨过 100 条页边界）
       const key =
-        step % 25 === 24
-          ? 'Home'
-          : step % 7 === 0 && step > 0
-            ? 'ArrowUp'
-            : 'ArrowDown';
+        step === stepsPerRun - 2
+          ? 'End'
+          : step === stepsPerRun - 1
+            ? 'Home'
+            : step % 17 === 0 && step > 0
+              ? 'ArrowUp'
+              : 'ArrowDown';
+      expectedIndex =
+        key === 'Home'
+          ? 0
+          : key === 'End'
+            ? dataset.length - 1
+            : key === 'ArrowUp'
+              ? Math.max(0, expectedIndex - 1)
+              : Math.min(dataset.length - 1, expectedIndex + 1);
       const action = resolveCommitListKeyActionProd(dataset, selectedOid, { key });
-      if (action.type !== 'select') {
+      const expectedEntry = dataset[expectedIndex];
+      if (
+        action.type !== 'select' ||
+        action.index !== expectedIndex ||
+        action.entry.oid !== expectedEntry.oid
+      ) {
         wrongSelections += 1;
         continue;
       }
@@ -1202,7 +1219,7 @@ export function measureHistoryKeyboardRapidSelection(
         }
       }
 
-      if (appliedDetail === null || appliedDetail.commitOid !== targetEntry.oid) {
+      if (appliedDetail === null || appliedDetail.commitOid !== expectedEntry.oid) {
         wrongSelections += 1;
       }
 
@@ -1212,9 +1229,8 @@ export function measureHistoryKeyboardRapidSelection(
       }
     }
 
-    // 末尾再次冲刷所有残余迟到旧响应，必须 100% 被生产校验器拒绝
-    const finalEntry =
-      dataset.find((item) => item.oid === selectedOid) ?? dataset[0];
+    // 末尾再次冲刷所有残余迟到旧响应，必须 100% 被生产校验器拒绝，且最终应用详情必须对齐独立参考索引
+    const finalEntry = dataset[expectedIndex];
     const finalExpectedCtx = {
       repoId: 'repo-p11-history',
       commitOid: finalEntry.oid,
@@ -1234,7 +1250,11 @@ export function measureHistoryKeyboardRapidSelection(
       }
     }
 
-    if (appliedDetail === null || appliedDetail.commitOid !== finalEntry.oid) {
+    if (
+      selectedOid !== finalEntry.oid ||
+      appliedDetail === null ||
+      appliedDetail.commitOid !== finalEntry.oid
+    ) {
       wrongSelections += 1;
     }
 

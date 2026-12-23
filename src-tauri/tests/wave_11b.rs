@@ -22,8 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use support::m11_fixtures::{
-    audit_host_gitconfig_readonly, BareRemoteFixture, CloneSide, DualCloneFixture,
-    IsolatedGitConfigFixture, SlowTransportFixture,
+    BareRemoteFixture, CloneSide, DualCloneFixture, IsolatedGitConfigFixture, SlowTransportFixture,
 };
 use turret_lib::env_fix::EnvFixState;
 use turret_lib::git::cli_writer::{
@@ -37,9 +36,8 @@ use turret_lib::ipc::{
 };
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    is_executable_file, is_process_alive, normalize_os_path, set_executable_permissions,
-    strip_inherited_git_env, AuthMode, ExclusiveTempDir, OsCommandSpec, PathResolutionMode,
-    PlatformTarget,
+    is_executable_file, is_process_alive, normalize_os_path, set_executable_permissions, AuthMode,
+    ExclusiveTempDir, OsCommandSpec, PathResolutionMode, PlatformTarget,
 };
 use turret_lib::{cancel_repo_operation, commands, AppState, OperationCancelStatus};
 
@@ -193,10 +191,9 @@ fn canonicalize_path_within_fixture(path: &Path) -> PathBuf {
     resolved
 }
 
-/// R1-P0-02 / 11A-P0-06 全隔离应用数据诱饵守卫与 `~/.gitconfig` 只读哈希审计（零真实应用数据目录访问、零平台 `#[cfg]`）：
-/// - 在独立临时夹具根下创建互不相交的 `active-app-data`（注入 `AppState::with_data_dir`）与 `decoy-app-data/bookmarks.json`；
-/// - 仅按长度与 SHA-256 哈希核验诱饵书签文件未发生任何变化，并断言测试 `AppState` 实际数据路径始终落在夹具根内；
-/// - 同时保留宿主 `~/.gitconfig` 只读 SHA-256 摘要比对，不存储或打印原文。
+/// R1-P0-02 / I-R2-P1-06 全隔离应用数据诱饵守卫与独立 `decoy-home/.gitconfig` 哈希审计（零真实应用数据与真实宿主 `~/.gitconfig` 访问）：
+/// - 在独立临时夹具根下创建互不相交的 `active-app-data`、`decoy-app-data/bookmarks.json` 与 `decoy-home/.gitconfig`；
+/// - 仅按长度与 SHA-256 哈希核验诱饵书签文件与诱饵 `.gitconfig` 未发生任何变化，并断言测试 `AppState` 实际数据路径始终落在夹具根内。
 struct IsolatedSyncAppDataFixture {
     _root_guard: ExclusiveTempDir,
     fixture_root: PathBuf,
@@ -204,7 +201,8 @@ struct IsolatedSyncAppDataFixture {
     decoy_data_dir: PathBuf,
     decoy_bookmarks_path: PathBuf,
     decoy_digest_before: DecoyBookmarksDigest,
-    gitconfig_before: support::m11_fixtures::HostGitConfigAuditSnapshot,
+    decoy_gitconfig_path: PathBuf,
+    decoy_gitconfig_before: support::m11_fixtures::HostGitConfigAuditSnapshot,
 }
 
 impl IsolatedSyncAppDataFixture {
@@ -214,8 +212,10 @@ impl IsolatedSyncAppDataFixture {
             fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
         let active_data_dir = fixture_root.join("active-app-data");
         let decoy_data_dir = fixture_root.join("decoy-app-data");
+        let decoy_home_dir = fixture_root.join("decoy-home");
         fs::create_dir_all(&active_data_dir).expect("create isolated active app-data dir");
         fs::create_dir_all(&decoy_data_dir).expect("create isolated decoy app-data dir");
+        fs::create_dir_all(&decoy_home_dir).expect("create isolated decoy home dir");
 
         let decoy_bookmarks_path = decoy_data_dir.join("bookmarks.json");
         let decoy_payload = serde_json::json!({
@@ -250,8 +250,15 @@ impl IsolatedSyncAppDataFixture {
             "active and decoy app-data directories must remain strictly disjoint"
         );
 
-        let gitconfig_before =
-            audit_host_gitconfig_readonly().expect("audit host ~/.gitconfig before test");
+        let decoy_gitconfig_path = decoy_home_dir.join(".gitconfig");
+        fs::write(
+            &decoy_gitconfig_path,
+            b"[user]\n\tname = Decoy Sync GitConfig\n\temail = decoy-sync@invalid.local\n",
+        )
+        .expect("write isolated decoy .gitconfig");
+        let decoy_gitconfig_before =
+            support::m11_fixtures::audit_gitconfig_file_readonly(&decoy_gitconfig_path)
+                .expect("audit isolated decoy .gitconfig before test");
 
         Self {
             _root_guard: root_guard,
@@ -260,12 +267,29 @@ impl IsolatedSyncAppDataFixture {
             decoy_data_dir,
             decoy_bookmarks_path,
             decoy_digest_before,
-            gitconfig_before,
+            decoy_gitconfig_path,
+            decoy_gitconfig_before,
         }
     }
 
-    fn active_data_dir(&self) -> &Path {
-        &self.active_data_dir
+    /// 构造与 active/decoy 均隔离的独立 Git 配置环境变量与固定提交时间（RES-R1-P1-04 裁定三 & P2-01）
+    fn isolated_git_envs(&self) -> Vec<(OsString, OsString)> {
+        let iso_root = self.fixture_root.join("isolated-git-env");
+        fs::create_dir_all(&iso_root).expect("create wave11b isolated git env root");
+        build_isolated_extra_envs(&iso_root, None)
+    }
+
+    /// 构造在首次仓库开仓扫描前即已注入完整隔离 Git 环境的 `AppState`（RES-R1-P1-04）
+    fn new_isolated_app_state(&self) -> AppState {
+        self.new_isolated_app_state_with_env(EnvFixState::new())
+    }
+
+    /// 使用指定 `EnvFixState` 构造已注入完整隔离 Git 环境的 `AppState`
+    fn new_isolated_app_state_with_env(&self, env_state: EnvFixState) -> AppState {
+        let state = AppState::with_env_and_data_dir(env_state, &self.active_data_dir);
+        state.set_git_env_overrides(self.isolated_git_envs());
+        self.assert_state_confined(&state);
+        state
     }
 
     fn assert_state_confined(&self, state: &AppState) {
@@ -328,11 +352,12 @@ impl IsolatedSyncAppDataFixture {
             );
         }
 
-        let gitconfig_after =
-            audit_host_gitconfig_readonly().expect("audit host ~/.gitconfig after test");
+        let decoy_gitconfig_after =
+            support::m11_fixtures::audit_gitconfig_file_readonly(&self.decoy_gitconfig_path)
+                .expect("audit isolated decoy .gitconfig after test");
         assert_eq!(
-            gitconfig_after, self.gitconfig_before,
-            "host ~/.gitconfig must remain byte-for-byte unchanged during sync tests"
+            decoy_gitconfig_after, self.decoy_gitconfig_before,
+            "isolated decoy .gitconfig must remain byte-for-byte unchanged during sync tests"
         );
     }
 }
@@ -425,13 +450,56 @@ fn build_isolated_extra_envs(
             system_cfg.into_os_string(),
         ),
         (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        (OsString::from("GIT_ATTR_NOSYSTEM"), OsString::from("1")),
+        (
+            OsString::from("GIT_AUTHOR_DATE"),
+            OsString::from("1700000000 +0000"),
+        ),
+        (
+            OsString::from("GIT_COMMITTER_DATE"),
+            OsString::from("1700000000 +0000"),
+        ),
     ]
 }
 
-/// 在独立隔离环境中执行单条 Git CLI 命令（用于测试夹具准备工作）
+fn is_readonly_git_subcommand(args: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx];
+        if matches!(
+            tok,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return matches!(
+            tok,
+            "rev-parse"
+                | "ls-files"
+                | "symbolic-ref"
+                | "show-ref"
+                | "log"
+                | "status"
+                | "diff"
+                | "cat-file"
+                | "for-each-ref"
+                | "ls-tree"
+                | "merge-base"
+        );
+    }
+    false
+}
+
+/// 在独立隔离环境中执行单条 Git CLI 命令（用于测试夹具准备工作，RES-R1-P2-03 仅由 `build_std_command_os` 剥离一次继承环境）
 fn run_isolated_git(cwd: &Path, isolation_root: &Path, args: &[&str]) -> String {
     let extra_envs = build_isolated_extra_envs(isolation_root, None);
     let env_state = EnvFixState::new();
+    let readonly = is_readonly_git_subcommand(args);
     let template_spec = build_git_command_spec(
         current_platform(),
         None,
@@ -440,19 +508,28 @@ fn run_isolated_git(cwd: &Path, isolation_root: &Path, args: &[&str]) -> String 
         AuthMode::BackgroundNonInteractive,
         PathResolutionMode::BuiltinFastPaths,
     );
+    let mut final_args = Vec::with_capacity(args.len() + usize::from(readonly));
+    if readonly {
+        final_args.push(OsString::from("--no-optional-locks"));
+    }
+    final_args.extend(args.iter().map(OsString::from));
     let os_spec = OsCommandSpec {
         program: OsString::from(default_git_program(current_platform())),
-        args: args.iter().map(OsString::from).collect(),
+        args: final_args,
         cwd: Some(cwd.to_path_buf()),
         policy: template_spec.policy,
     };
     let mut cmd = build_std_command_os(&os_spec);
-    strip_inherited_git_env(&mut cmd);
     cmd.env("PATH", env_state.merged_path_env());
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
+    // 最后施加后台非交互与只读策略，防止覆盖
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GCM_INTERACTIVE", "never");
+    if readonly {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
 
     let output = cmd
         .output()
@@ -801,11 +878,12 @@ fn handle_git_http_connection(
                 policy: template_spec.policy,
             };
             let mut cmd = build_std_command_os(&os_spec);
-            strip_inherited_git_env(&mut cmd);
             cmd.env("PATH", env_state.merged_path_env());
             for (k, v) in extra_envs {
                 cmd.env(k, v);
             }
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            cmd.env("GCM_INTERACTIVE", "never");
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1290,8 +1368,7 @@ fn test_b05_fetch_updates_tracking_refs_ahead_behind_prune_and_preserves_worktre
 
     rt.block_on(async {
         let dual = DualCloneFixture::new("b05-fetch");
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
 
         let initial_snap = commands::repo_open_in_state(
             &state,
@@ -1483,8 +1560,7 @@ fn test_b05_pull_merge_and_rebase_clean_and_diverged_conflict_takeover_with_exit
     let rt = build_multi_thread_rt();
 
     rt.block_on(async {
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
 
         // --- 子场景 1：PullStrategy::Merge 干净合入（双端修改不同文件形成合并提交） ---
         {
@@ -1816,8 +1892,7 @@ fn test_b05_push_normal_publish_set_upstream_and_non_fast_forward_rejection() {
     rt.block_on(async {
         let dual = DualCloneFixture::new("b05-push");
         let env_guard = ExclusiveTempDir::new_or_panic("turret-wave11b-env-push");
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
 
         let snap_0 = commands::repo_open_in_state(
             &state,
@@ -2121,6 +2196,11 @@ fn test_b06_foreground_askpass_allow_deny_cancel_and_noninteractive_blocking() {
         fs::write(seed_dir.join("seed.txt"), b"v1\n").expect("write seed v1");
         run_isolated_git(&seed_dir, work_guard.path(), &["add", "seed.txt"]);
         run_isolated_git(&seed_dir, work_guard.path(), &["commit", "-m", "init v1"]);
+        let seed_v1_obj = run_isolated_git(&seed_dir, work_guard.path(), &["cat-file", "-p", "HEAD"]);
+        assert!(
+            seed_v1_obj.contains("1700000000 +0000"),
+            "RES-R1-P2-01: seed commit v1 must use deterministic fixed timestamp: {seed_v1_obj}"
+        );
         let bare_url = bare.file_url();
         run_isolated_git(
             &seed_dir,
@@ -2171,13 +2251,17 @@ fn test_b06_foreground_askpass_allow_deny_cancel_and_noninteractive_blocking() {
             work_guard.path(),
             &["commit", "-m", "feat: remote v2"],
         );
+        let seed_v2_obj = run_isolated_git(&seed_dir, work_guard.path(), &["cat-file", "-p", "HEAD"]);
+        assert!(
+            seed_v2_obj.contains("1700000000 +0000"),
+            "RES-R1-P2-01: seed commit v2 must use deterministic fixed timestamp: {seed_v2_obj}"
+        );
         run_isolated_git(&seed_dir, work_guard.path(), &["push", "origin", "main"]);
         let expected_v2_oid = bare
             .ref_oid("refs/heads/main")
             .expect("bare main v2 OID must exist");
 
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
         let snap_0 = commands::repo_open_in_state(
             &state,
             client_dir.to_string_lossy().into_owned(),
@@ -2866,8 +2950,7 @@ fn test_b06_write_queue_serialization_stale_state_version_and_cancel_bridge() {
     rt.block_on(async {
         let dual = DualCloneFixture::new("b06-queue");
         let slow = SlowTransportFixture::new("b06-queue-slow");
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
 
         let snap_0 = commands::repo_open_in_state(
             &state,
@@ -3607,8 +3690,7 @@ fn test_r1_p0_01_plus_prefixed_branch_publish_and_push_never_force_overwrite_rem
 
     rt.block_on(async {
         let dual = DualCloneFixture::new("r1-p0-01-plus-branch");
-        let state = AppState::with_data_dir(app_data_fixture.active_data_dir());
-        app_data_fixture.assert_state_confined(&state);
+        let state = app_data_fixture.new_isolated_app_state();
 
         // 1. 在远端建立无关分支 `refs/heads/release/stable`，验证后续所有推送路径均绝不篡改或删除它
         let mut create_stable =
@@ -3945,5 +4027,216 @@ fn test_r1_p0_01_plus_prefixed_branch_publish_and_push_never_force_overwrite_rem
     });
 
     assert_eq!(active_sync_operation_count(), 0);
+    app_data_fixture.assert_isolated_unchanged();
+}
+
+// ============================================================================
+// 测试用例 7（RES-R1-P1-04 裁定三）：审计正式开仓与 Fetch 的生效 Git 子进程环境，证明绝不继承宿主 HOME
+// ============================================================================
+
+#[test]
+fn test_res_r2_p1_04_wave11b_open_and_fetch_enforce_isolated_git_env_without_host_home() {
+    let _serial = WAVE_11B_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let app_data_fixture = IsolatedSyncAppDataFixture::new("res-r2-p1-04-env-audit");
+    let rt = build_multi_thread_rt();
+
+    rt.block_on(async {
+        let dual = DualCloneFixture::new("res-r2-p1-04-env-audit");
+        let _remote_oid = dual.commit_in_b(
+            "env_audit.txt",
+            b"env audit payload\n",
+            "feat(b): env audit commit",
+        );
+        dual.push_b().expect("push env audit commit");
+
+        let spy_dir = ExclusiveTempDir::new_or_panic("turret-wave11b-env-spy");
+        let spy_bin_dir = spy_dir.path().join("bin");
+        fs::create_dir_all(&spy_bin_dir).expect("create spy bin dir");
+        let spy_log = spy_dir.path().join("git_env_audit.jsonl");
+        fs::write(&spy_log, b"").expect("init spy log");
+        let py_bin = resolve_python3_for_test(&EnvFixState::new());
+        let real_git_bin = EnvFixState::new().resolve_git_program(None);
+        let spy_py = spy_dir.path().join("git_env_spy.py");
+        let spy_cfg = spy_dir.path().join("git_env_spy_cfg.json");
+
+        let spy_py_src = r#"import json, os, subprocess, sys
+cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "git_env_spy_cfg.json"), "r", encoding="utf-8"))
+rec = {
+    "argv": sys.argv[1:],
+    "home": os.environ.get("HOME"),
+    "userprofile": os.environ.get("USERPROFILE"),
+    "xdgConfigHome": os.environ.get("XDG_CONFIG_HOME"),
+    "gitConfigGlobal": os.environ.get("GIT_CONFIG_GLOBAL"),
+    "gitConfigSystem": os.environ.get("GIT_CONFIG_SYSTEM"),
+    "gitConfigNosystem": os.environ.get("GIT_CONFIG_NOSYSTEM"),
+}
+with open(cfg["logPath"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+    f.flush()
+kw = {}
+cnw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+if cnw:
+    kw["creationflags"] = cnw
+proc = subprocess.run([cfg["realGit"]] + sys.argv[1:], **kw)
+sys.exit(proc.returncode)
+"#;
+        fs::write(&spy_py, spy_py_src.as_bytes()).expect("write git_env_spy.py");
+        fs::write(
+            &spy_cfg,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "realGit": real_git_bin,
+                "logPath": strip_windows_verbatim_prefix(&spy_log).to_string_lossy(),
+            }))
+            .expect("serialize spy cfg"),
+        )
+        .expect("write git_env_spy_cfg.json");
+
+        let wrapper_path = match current_platform() {
+            PlatformTarget::Windows => {
+                let p = spy_bin_dir.join("git.cmd");
+                fs::write(
+                    &p,
+                    format!(
+                        "@echo off\r\n\"{}\" -u \"{}\" %*\r\n",
+                        strip_windows_verbatim_prefix(&py_bin).display(),
+                        strip_windows_verbatim_prefix(&spy_py).display()
+                    ),
+                )
+                .expect("write git.cmd");
+                p
+            }
+            PlatformTarget::MacOs | PlatformTarget::Linux => {
+                let p = spy_bin_dir.join("git");
+                let py_q = py_bin.to_string_lossy().replace('\'', "'\"'\"'");
+                let sc_q = spy_py.to_string_lossy().replace('\'', "'\"'\"'");
+                fs::write(&p, format!("#!/bin/sh\nexec '{py_q}' -u '{sc_q}' \"$@\"\n"))
+                    .expect("write git wrapper");
+                set_executable_permissions(&p).expect("chmod git wrapper");
+                p
+            }
+        };
+        let _ = &wrapper_path;
+
+        let spy_env = EnvFixState::with_prepended_path_for_test(spy_bin_dir);
+        let state = app_data_fixture.new_isolated_app_state_with_env(spy_env);
+
+        let iso_envs = app_data_fixture.isolated_git_envs();
+        let expected_home = iso_envs
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| canonicalize_path_within_fixture(Path::new(v)))
+            .expect("expected isolated HOME");
+        let expected_global = iso_envs
+            .iter()
+            .find(|(k, _)| k == "GIT_CONFIG_GLOBAL")
+            .map(|(_, v)| canonicalize_path_within_fixture(Path::new(v)))
+            .expect("expected isolated GIT_CONFIG_GLOBAL");
+        let host_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(|v| canonicalize_path_within_fixture(Path::new(&v)));
+
+        let opened = commands::repo_open_in_state(
+            &state,
+            dual.clone_a_path().to_string_lossy().into_owned(),
+            None,
+            None,
+        )
+        .await
+        .expect("open repo with audited isolated git env");
+        let repo_id = opened.repo_id.clone();
+
+        let _fetch = commands::repo_fetch_with_sink_in_state(
+            &state,
+            FetchRequest {
+                repo_id: repo_id.clone(),
+                remote_name: Some("origin".to_string()),
+                prune: false,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-res-r2-p1-04-audit-fetch".to_string(),
+                expected_state_version: opened.state_version,
+            },
+            |_| {},
+        )
+        .await
+        .expect("fetch with audited isolated git env");
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AuditedGitEnvEntry {
+            argv: Vec<String>,
+            home: Option<String>,
+            userprofile: Option<String>,
+            xdg_config_home: Option<String>,
+            git_config_global: Option<String>,
+            git_config_nosystem: Option<String>,
+        }
+
+        let log_raw = fs::read_to_string(&spy_log).expect("read git_env_audit.jsonl");
+        let entries: Vec<AuditedGitEnvEntry> = log_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse audited git env json"))
+            .collect();
+        assert!(
+            entries.len() >= 2,
+            "expected multiple real Git subprocesses during open + fetch, got: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e.argv.iter().any(|a| a == "fetch")),
+            "must observe real fetch subprocess in env audit: {entries:?}"
+        );
+        for entry in &entries {
+            let child_home = entry
+                .home
+                .as_deref()
+                .map(|s| canonicalize_path_within_fixture(Path::new(s)))
+                .expect("every Git subprocess must have isolated HOME");
+            let child_up = entry
+                .userprofile
+                .as_deref()
+                .map(|s| canonicalize_path_within_fixture(Path::new(s)))
+                .expect("every Git subprocess must have isolated USERPROFILE");
+            let child_global = entry
+                .git_config_global
+                .as_deref()
+                .map(|s| canonicalize_path_within_fixture(Path::new(s)))
+                .expect("every Git subprocess must have isolated GIT_CONFIG_GLOBAL");
+            assert_eq!(
+                child_home, expected_home,
+                "child HOME must match isolated dir: {entry:?}"
+            );
+            assert_eq!(
+                child_up, expected_home,
+                "child USERPROFILE must match isolated dir: {entry:?}"
+            );
+            assert_eq!(
+                child_global, expected_global,
+                "child GIT_CONFIG_GLOBAL must match isolated file: {entry:?}"
+            );
+            assert!(
+                entry
+                    .xdg_config_home
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty()),
+                "child XDG_CONFIG_HOME must be isolated: {entry:?}"
+            );
+            assert_eq!(
+                entry.git_config_nosystem.as_deref(),
+                Some("1"),
+                "child GIT_CONFIG_NOSYSTEM must be 1: {entry:?}"
+            );
+            if let Some(ref hh) = host_home {
+                assert_ne!(
+                    &child_home, hh,
+                    "RES-R1-P1-04: child Git subprocess must NEVER inherit host HOME"
+                );
+            }
+        }
+
+        let _ = commands::repo_close_in_state(&state, repo_id).await;
+    });
     app_data_fixture.assert_isolated_unchanged();
 }
