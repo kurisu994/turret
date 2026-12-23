@@ -2029,7 +2029,13 @@
   const newFolderParentSelectId = $derived(`${idPrefix}-new-folder-parent`);
 
   function togglePanel(panel: 'add' | 'init' | 'folder'): void {
-    activePanel = activePanel === panel ? 'none' : panel;
+    const nextPanel = activePanel === panel ? 'none' : panel;
+    if (activePanel === 'add' && nextPanel !== 'add') {
+      addPath = '';
+      addName = '';
+      addFolderId = '';
+    }
+    activePanel = nextPanel;
     activeController.clearFeedback();
   }
 
@@ -2131,9 +2137,9 @@
   }
 
   function handleRequestCloneClick(): void {
-    const targetFolder = addFolderId.length > 0 ? addFolderId : null;
+    // Clone 分组选择由 CloneDialog 自身独立管理，绝不隐式沿用「添加已有仓库」表单中已取消或未提交的 addFolderId
     activeController.requestClone({
-      folderId: targetFolder,
+      folderId: null,
       suggestedTargetPath: null,
     });
   }
@@ -2576,6 +2582,9 @@
           type="button"
           class="bm-btn"
           onclick={() => {
+            addPath = '';
+            addName = '';
+            addFolderId = '';
             activePanel = 'none';
           }}
         >
@@ -2700,6 +2709,9 @@
           type="button"
           class="bm-btn"
           onclick={() => {
+            addPath = '';
+            addName = '';
+            addFolderId = '';
             activePanel = 'none';
           }}
         >
@@ -2764,6 +2776,9 @@
           type="button"
           class="bm-btn"
           onclick={() => {
+            addPath = '';
+            addName = '';
+            addFolderId = '';
             activePanel = 'none';
           }}
         >
