@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -51,9 +51,9 @@ use turret_lib::ipc::{
 };
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    is_executable_file, is_process_alive, normalize_os_path, set_executable_permissions,
-    strip_inherited_git_env, symlink_file_identity, AuthMode, ExclusiveTempDir, FileIdentity,
-    OsCommandSpec, PathResolutionMode, PlatformTarget,
+    is_executable_file, is_process_alive, is_symlink_or_reparse_point, normalize_os_path,
+    set_executable_permissions, strip_inherited_git_env, symlink_file_identity, AuthMode,
+    ExclusiveTempDir, FileIdentity, OsCommandSpec, PathResolutionMode, PlatformTarget,
 };
 use turret_lib::{
     cancel_repo_operation, commands, dispatch_action_envelope_to_targets,
@@ -222,6 +222,7 @@ struct IsolatedBAppDataFixture {
     decoy_bookmarks_path: PathBuf,
     decoy_digest_before: DecoyBookmarksDigest,
     gitconfig_before: HostGitConfigAuditSnapshot,
+    git_iso_root: PathBuf,
 }
 
 impl IsolatedBAppDataFixture {
@@ -231,8 +232,11 @@ impl IsolatedBAppDataFixture {
             fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
         let active_data_dir = fixture_root.join("active-app-data");
         let decoy_data_dir = fixture_root.join("decoy-app-data");
+        let git_iso_root = fixture_root.join("default-git-iso");
         fs::create_dir_all(&active_data_dir).expect("create isolated active app-data dir");
         fs::create_dir_all(&decoy_data_dir).expect("create isolated decoy app-data dir");
+        fs::create_dir_all(&git_iso_root).expect("create isolated default git env dir");
+        let _ = build_isolated_extra_envs(&git_iso_root, None);
 
         let decoy_bookmarks_path = decoy_data_dir.join("bookmarks.json");
         let decoy_payload = json!({
@@ -278,6 +282,7 @@ impl IsolatedBAppDataFixture {
             decoy_bookmarks_path,
             decoy_digest_before,
             gitconfig_before,
+            git_iso_root,
         }
     }
 
@@ -310,6 +315,11 @@ impl IsolatedBAppDataFixture {
             "AppState data_dir must never touch decoy_data_dir '{}'",
             self.decoy_data_dir.display()
         );
+        // 统一在首次 Git 操作前为测试 AppState 注入隔离 HOME / XDG / GIT_CONFIG_GLOBAL / NOSYSTEM（I-R1-P1-01），
+        // 若用例后续显式调用 `set_git_env_overrides` 则会覆盖此默认隔离配置
+        if state.repo_manager.git_env_overrides().is_empty() {
+            state.set_git_env_overrides(build_isolated_extra_envs(&self.git_iso_root, None));
+        }
     }
 
     fn assert_isolated_unchanged(&self) {
@@ -7349,7 +7359,7 @@ fn write_b08_slow_upload_pack_fixture(
     )
 }
 
-/// 跨平台通过 Python 3 创建文件或目录符号链接（零平台条件编译分支）
+/// 跨平台通过 Python 3 创建文件或目录符号链接（经统一平台进程策略封装，零平台条件编译分支）
 fn try_create_symlink_via_python(
     env_state: &EnvFixState,
     target: &Path,
@@ -7359,14 +7369,102 @@ fn try_create_symlink_via_python(
     let python_bin = resolve_python3_for_test(env_state);
     let target_clean = strip_windows_verbatim_prefix(target);
     let link_clean = strip_windows_verbatim_prefix(link);
-    let output = Command::new(python_bin)
-        .arg("-c")
-        .arg("import os, sys; os.symlink(sys.argv[1], sys.argv[2], target_is_directory=(sys.argv[3] == '1'))")
-        .arg(&target_clean)
-        .arg(&link_clean)
-        .arg(if is_dir { "1" } else { "0" })
-        .output();
+    let template_spec = build_git_command_spec(
+        current_platform(),
+        None,
+        &[],
+        None,
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    let os_spec = OsCommandSpec {
+        program: python_bin.into_os_string(),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from(
+                "import os, sys; os.symlink(sys.argv[1], sys.argv[2], target_is_directory=(sys.argv[3] == '1'))",
+            ),
+            target_clean.into_os_string(),
+            link_clean.into_os_string(),
+            OsString::from(if is_dir { "1" } else { "0" }),
+        ],
+        cwd: link.parent().map(Path::to_path_buf),
+        policy: template_spec.policy,
+    };
+    let output = build_std_command_os(&os_spec).output();
     output.is_ok_and(|out| out.status.success())
+}
+
+/// 跨平台创建真实符号链接或 Windows 免特权 NTFS 重解析点（目录联接 `mklink /J`），绝不因 Windows 权限不足静默跳过
+fn create_symlink_or_reparse_for_test(
+    env_state: &EnvFixState,
+    target: &Path,
+    link: &Path,
+    is_dir: bool,
+    windows_junction_target_dir: &Path,
+) {
+    if try_create_symlink_via_python(env_state, target, link, is_dir) {
+        assert!(
+            is_symlink_or_reparse_point(link).unwrap_or_else(|err| {
+                panic!(
+                    "is_symlink_or_reparse_point failed on created symlink '{}': {err}",
+                    link.display()
+                )
+            }),
+            "created symlink '{}' must be detected by is_symlink_or_reparse_point",
+            link.display()
+        );
+        return;
+    }
+    assert_eq!(
+        current_platform(),
+        PlatformTarget::Windows,
+        "creating symlink '{}' -> '{}' must succeed on POSIX hosts",
+        link.display(),
+        target.display()
+    );
+
+    let template_spec = build_git_command_spec(
+        current_platform(),
+        None,
+        &[],
+        None,
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    let junction_spec = OsCommandSpec {
+        program: OsString::from("cmd.exe"),
+        args: vec![
+            OsString::from("/C"),
+            OsString::from("mklink"),
+            OsString::from("/J"),
+            strip_windows_verbatim_prefix(link).into_os_string(),
+            strip_windows_verbatim_prefix(windows_junction_target_dir).into_os_string(),
+        ],
+        cwd: link.parent().map(Path::to_path_buf),
+        policy: template_spec.policy,
+    };
+    let out = build_std_command_os(&junction_spec)
+        .output()
+        .expect("spawn cmd.exe /C mklink /J for Windows unprivileged reparse point");
+    assert!(
+        out.status.success(),
+        "Windows mklink /J fallback failed for '{}' -> '{}': stdout={}, stderr={}",
+        link.display(),
+        windows_junction_target_dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        is_symlink_or_reparse_point(link).unwrap_or_else(|err| {
+            panic!(
+                "is_symlink_or_reparse_point failed on Windows junction '{}': {err}",
+                link.display()
+            )
+        }),
+        "Windows NTFS junction '{}' must be detected by is_symlink_or_reparse_point",
+        link.display()
+    );
 }
 
 /// 11D（b08 / b09）专用隔离应用数据与配置夹具：
@@ -7911,14 +8009,18 @@ fn capture_dir_sha256_manifest(root: &Path, skip_dot_git: bool) -> BTreeMap<Stri
                 .expect("strip manifest base root")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if meta.file_type().is_symlink() {
-                let target = fs::read_link(&path).unwrap_or_else(|err| {
-                    panic!("read_link '{}' for Q11 manifest: {err}", path.display())
+            let is_link_or_reparse = meta.file_type().is_symlink()
+                || is_symlink_or_reparse_point(&path).unwrap_or_else(|err| {
+                    panic!(
+                        "is_symlink_or_reparse_point '{}' for Q11 manifest: {err}",
+                        path.display()
+                    )
                 });
-                out.insert(
-                    rel,
-                    format!("symlink:{}", target.to_string_lossy().replace('\\', "/")),
-                );
+            if is_link_or_reparse {
+                let target = fs::read_link(&path)
+                    .map(|t| t.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| "<reparse>".to_string());
+                out.insert(rel, format!("symlink:{target}"));
             } else if meta.is_dir() {
                 walk(base, &path, skip_dot_git, out);
             } else if meta.is_file() {
@@ -8156,29 +8258,130 @@ fn read_b09_origin_config_map(
     map
 }
 
-const B09_GIT_ARGV_SPY_PY: &str = r#"import json, os, subprocess, sys
-
-cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git_spy_cfg.json")
-with open(cfg_path, "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
-
-entry = {"cwd": os.getcwd(), "argv": sys.argv[1:]}
-with open(cfg["logPath"], "a", encoding="utf-8") as log_fh:
-    log_fh.write(json.dumps(entry) + "\n")
-    log_fh.flush()
-
-proc = subprocess.run([cfg["realGitBin"], *sys.argv[1:]])
-sys.exit(proc.returncode)
-"#;
-
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct B09GitArgvLogEntry {
     #[allow(dead_code)]
     cwd: String,
     argv: Vec<String>,
+    #[allow(dead_code)]
+    optional_locks: Option<String>,
 }
 
-/// 跨平台受控 `git` argv 代理（零平台 `#[cfg]`）：在 POSIX 宿主下注入 `EnvFixState::with_prepended_path_for_test` 拦截并记录被测代码拉起的每一次真实 `git` 进程参数
+/// 跨平台（POSIX + Windows）编译并缓存零依赖原生 `git` / `git.exe` 审计间谍二进制字节（零平台 `#[cfg]`）
+fn build_b09_cross_platform_git_spy_binary_bytes() -> &'static [u8] {
+    static SPY_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    SPY_BYTES.get_or_init(|| {
+        let build_dir = ExclusiveTempDir::new_or_panic("turret-b09-git-spy-build");
+        let src_path = build_dir.path().join("b09_git_spy.rs");
+        let out_name = if current_platform() == PlatformTarget::Windows {
+            "git.exe"
+        } else {
+            "git"
+        };
+        let out_path = build_dir.path().join(out_name);
+        let spy_source = r#"use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn main() {
+    let exe = env::current_exe().expect("resolve spy exe path");
+    let cfg_path = exe.parent().expect("spy parent").join("git_spy.cfg");
+    let cfg_raw = fs::read_to_string(&cfg_path).expect("read git_spy.cfg");
+    let mut lines = cfg_raw.lines();
+    let real_git = lines.next().expect("real_git line").trim().to_string();
+    let log_path = lines.next().expect("log_path line").trim().to_string();
+
+    let cwd = env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let args_os: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let argv_json: Vec<String> = args_os.iter().map(|a| esc(&a.to_string_lossy())).collect();
+    let opt_locks = env::var("GIT_OPTIONAL_LOCKS").unwrap_or_default();
+    let record = format!(
+        "{{\"cwd\":{},\"argv\":[{}],\"optionalLocks\":{}}}\n",
+        esc(&cwd),
+        argv_json.join(","),
+        esc(&opt_locks),
+    );
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open git spy log");
+    file.write_all(record.as_bytes()).expect("write git spy log");
+    let _ = file.flush();
+
+    let status = Command::new(&real_git)
+        .args(&args_os)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .expect("spawn real git from spy");
+    std::process::exit(status.code().unwrap_or(1));
+}
+"#;
+        fs::write(&src_path, spy_source).expect("write b09_git_spy.rs");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| {
+            if current_platform() == PlatformTarget::Windows {
+                OsString::from("rustc.exe")
+            } else {
+                OsString::from("rustc")
+            }
+        });
+        let template_spec = build_git_command_spec(
+            current_platform(),
+            None,
+            &[],
+            None,
+            AuthMode::BackgroundNonInteractive,
+            PathResolutionMode::BuiltinFastPaths,
+        );
+        let compile_spec = OsCommandSpec {
+            program: rustc_bin,
+            args: vec![
+                OsString::from("--edition=2021"),
+                src_path.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                out_path.as_os_str().to_os_string(),
+            ],
+            cwd: Some(build_dir.path().to_path_buf()),
+            policy: template_spec.policy,
+        };
+        let out = build_std_command_os(&compile_spec)
+            .output()
+            .expect("invoke rustc to compile cross-platform b09 git spy");
+        assert!(
+            out.status.success(),
+            "compiling b09 cross-platform git spy failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read(&out_path).expect("read compiled b09 git spy binary")
+    })
+}
+
+/// 跨平台原生受控 `git` / `git.exe` argv 代理（零平台 `#[cfg]`）：在全部平台下拦截并记录被测代码拉起的每一次真实 `git` 进程参数
 struct B09GitArgvSpy {
     _dir: ExclusiveTempDir,
     log_path: PathBuf,
@@ -8193,45 +8396,39 @@ impl B09GitArgvSpy {
         let log_path = dir.path().join("git_argv_spy.jsonl");
         fs::write(&log_path, b"").expect("initialize b09 git argv spy log");
 
-        if current_platform() == PlatformTarget::Windows {
-            return Self {
-                _dir: dir,
-                log_path,
-                env_state: base_env,
-                active: false,
-            };
-        }
-
-        let python_bin = resolve_python3_for_test(&base_env);
         let real_git_bin = base_env.resolve_git_program(None);
         let spy_bin_dir = dir.path().join("bin");
         fs::create_dir_all(&spy_bin_dir).expect("create b09 git spy bin dir");
 
-        let py_script = spy_bin_dir.join("git_spy.py");
-        fs::write(&py_script, B09_GIT_ARGV_SPY_PY.as_bytes()).expect("write git_spy.py");
+        let exe_name = if current_platform() == PlatformTarget::Windows {
+            "git.exe"
+        } else {
+            "git"
+        };
+        let wrapper_path = spy_bin_dir.join(exe_name);
         fs::write(
-            spy_bin_dir.join("git_spy_cfg.json"),
-            serde_json::to_vec_pretty(&json!({
-                "realGitBin": real_git_bin,
-                "logPath": strip_windows_verbatim_prefix(&log_path).to_string_lossy().into_owned(),
-            }))
-            .expect("serialize git_spy_cfg.json"),
+            &wrapper_path,
+            build_b09_cross_platform_git_spy_binary_bytes(),
         )
-        .expect("write git_spy_cfg.json");
-
-        let wrapper_path = spy_bin_dir.join("git");
-        let py_str = python_bin.to_string_lossy().replace('\'', "'\"'\"'");
-        let script_str = py_script.to_string_lossy().replace('\'', "'\"'\"'");
-        let wrapper_content = format!("#!/bin/sh\nexec '{py_str}' -u '{script_str}' \"$@\"\n");
-        fs::write(&wrapper_path, wrapper_content.as_bytes()).expect("write git spy wrapper");
-        set_executable_permissions(&wrapper_path).expect("chmod +x git spy wrapper");
+        .expect("write native cross-platform b09 git spy binary");
+        if current_platform() != PlatformTarget::Windows {
+            set_executable_permissions(&wrapper_path).expect("chmod +x b09 git spy binary");
+        }
+        fs::write(
+            spy_bin_dir.join("git_spy.cfg"),
+            format!(
+                "{real_git_bin}\n{}\n",
+                strip_windows_verbatim_prefix(&log_path).display()
+            ),
+        )
+        .expect("write git_spy.cfg");
 
         let spy_env = EnvFixState::with_prepended_path_for_test(spy_bin_dir);
         let resolved = spy_env.resolve_git_program(None);
         assert_eq!(
             Path::new(&resolved),
             wrapper_path.as_path(),
-            "EnvFixState::with_prepended_path_for_test must resolve b09 git spy wrapper"
+            "EnvFixState::with_prepended_path_for_test must resolve b09 native git spy binary"
         );
 
         Self {
@@ -8523,6 +8720,100 @@ async fn audited_repo_set_identity(
     assert_eq!(
         system_bytes_after, system_bytes_before,
         "Q11 violation ({label}): isolated system gitconfig must remain byte-for-byte untouched"
+    );
+
+    result
+}
+
+/// Q11 逐次身份读取审计包装器：验证 `repo_get_identity_in_state` 对目标仓工作区、目标仓 `.git`、
+/// 另一独立仓、应用数据目录及隔离全局/系统配置严格零修改，且真实 git argv 零配置写入调用
+async fn audited_repo_get_identity(
+    ctx: &Q11AuditContext<'_>,
+    state: &AppState,
+    target_repo_dir: &Path,
+    other_repo_dir: &Path,
+    req: RepoIdentityRequest,
+    label: &str,
+) -> Result<RepoIdentitySnapshot, AppError> {
+    let spy_offset_before = ctx.spy.read_entries().len();
+
+    let target_wt_before = capture_dir_sha256_manifest(target_repo_dir, true);
+    let target_git_before = capture_dir_sha256_manifest(&target_repo_dir.join(".git"), false);
+    let other_all_before = capture_dir_sha256_manifest(other_repo_dir, false);
+    let app_data_before = capture_dir_sha256_manifest(ctx.app_data_dir, false);
+    let global_bytes_before = fs::read(ctx.global_cfg_path).expect("read global cfg before get");
+    let system_bytes_before = fs::read(ctx.system_cfg_path).expect("read system cfg before get");
+
+    let result = commands::repo_get_identity_in_state(state, req).await;
+
+    let all_entries_after = ctx.spy.read_entries();
+    let new_entries = &all_entries_after[spy_offset_before..];
+    assert!(
+        ctx.spy.is_active(),
+        "Q11 read argv violation ({label}): cross-platform git argv spy must always be active"
+    );
+    if result.is_ok() {
+        assert!(
+            !new_entries.is_empty(),
+            "Q11 read argv violation ({label}): successful identity read must execute observable real git config invocations"
+        );
+        assert!(
+            new_entries.iter().any(|entry| {
+                entry.argv.iter().any(|a| a == "--no-optional-locks")
+                    && entry.argv.iter().any(|a| a == "config")
+            }),
+            "Q11 read argv violation ({label}): identity read must invoke read-only git config with --no-optional-locks: {new_entries:?}"
+        );
+    }
+    for entry in new_entries {
+        assert!(
+            audit_git_config_argv_and_extract_written_key(&entry.argv, label).is_none(),
+            "Q11 read argv violation ({label}): identity read must never issue git config write argv: {:?}",
+            entry.argv
+        );
+    }
+
+    assert!(
+        diff_sha256_manifests(
+            &target_wt_before,
+            &capture_dir_sha256_manifest(target_repo_dir, true)
+        )
+        .is_empty(),
+        "Q11 read file diff violation ({label}): target worktree must remain byte-for-byte untouched"
+    );
+    assert!(
+        diff_sha256_manifests(
+            &target_git_before,
+            &capture_dir_sha256_manifest(&target_repo_dir.join(".git"), false)
+        )
+        .is_empty(),
+        "Q11 read file diff violation ({label}): target .git dir must remain byte-for-byte untouched"
+    );
+    assert!(
+        diff_sha256_manifests(
+            &other_all_before,
+            &capture_dir_sha256_manifest(other_repo_dir, false)
+        )
+        .is_empty(),
+        "Q11 read file diff violation ({label}): independent other repo must remain untouched"
+    );
+    assert!(
+        diff_sha256_manifests(
+            &app_data_before,
+            &capture_dir_sha256_manifest(ctx.app_data_dir, false)
+        )
+        .is_empty(),
+        "Q11 read file diff violation ({label}): app_data_dir must remain untouched"
+    );
+    assert_eq!(
+        fs::read(ctx.global_cfg_path).expect("read global cfg after get"),
+        global_bytes_before,
+        "Q11 read violation ({label}): isolated global gitconfig must remain byte-for-byte untouched"
+    );
+    assert_eq!(
+        fs::read(ctx.system_cfg_path).expect("read system cfg after get"),
+        system_bytes_before,
+        "Q11 read violation ({label}): isolated system gitconfig must remain byte-for-byte untouched"
     );
 
     result
@@ -9388,27 +9679,14 @@ fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
 
                 fs::rename(staging_dir, &moved_aside_root)
                     .expect("move staging dir aside before symlink replacement");
-                let created_symlink = try_create_symlink_via_python(
+                create_symlink_or_reparse_for_test(
                     &env_for_sym_hook,
                     &outside_dir_for_hook,
                     staging_dir,
                     true,
+                    &outside_dir_for_hook,
                 );
-                if current_platform() != PlatformTarget::Windows {
-                    assert!(
-                        created_symlink,
-                        "symlink replacement must succeed on POSIX hosts"
-                    );
-                }
-                if !created_symlink {
-                    fs::create_dir_all(staging_dir).expect("create replacement dir fallback");
-                    fs::write(
-                        staging_dir.join("replacement_sentinel.txt"),
-                        b"REPLACEMENT DIR SENTINEL\n",
-                    )
-                    .expect("write replacement dir sentinel");
-                }
-                sym_created_flag_cb.store(created_symlink, Ordering::SeqCst);
+                sym_created_flag_cb.store(true, Ordering::SeqCst);
 
                 let id_after = symlink_file_identity(staging_dir)
                     .expect("record replaced FileIdentity after symlink swap");
@@ -9531,25 +9809,28 @@ fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
         assert_eq!(actual_cancel_retained_norm, expected_retained_norm);
         assert_eq!(actual_resp_retained_norm, expected_retained_norm);
 
-        if current_platform() != PlatformTarget::Windows || sym_created_flag.load(Ordering::SeqCst)
-        {
-            assert!(
-                sym_created_flag.load(Ordering::SeqCst),
-                "symlink swap must create a real symlink on POSIX hosts"
-            );
-            let link_meta = fs::symlink_metadata(&recorded_sym_link)
-                .expect("replaced symlink itself must remain retained after RetainedUncertain");
-            assert!(
-                link_meta.file_type().is_symlink(),
-                "retained staging path must still be a real symlink"
-            );
-            let link_target =
-                fs::read_link(&recorded_sym_link).expect("read_link on retained staging symlink");
+        assert!(
+            sym_created_flag.load(Ordering::SeqCst),
+            "symlink/reparse swap must always execute without platform skip"
+        );
+        let link_meta = fs::symlink_metadata(&recorded_sym_link)
+            .expect("replaced symlink/reparse itself must remain retained after RetainedUncertain");
+        assert!(
+            link_meta.file_type().is_symlink()
+                || is_symlink_or_reparse_point(&recorded_sym_link).unwrap_or_else(|err| {
+                    panic!(
+                        "is_symlink_or_reparse_point failed on retained staging link '{}': {err}",
+                        recorded_sym_link.display()
+                    )
+                }),
+            "retained staging path must still be a real symlink or Windows reparse point"
+        );
+        if let Ok(link_target) = fs::read_link(&recorded_sym_link) {
             assert_eq!(
                 fs::canonicalize(&link_target).expect("canonicalize link target"),
                 fs::canonicalize(&outside_protected_dir)
                     .expect("canonicalize outside_protected_dir"),
-                "retained staging symlink must point to outside_protected_dir"
+                "retained staging symlink/reparse must point to outside_protected_dir"
             );
         }
         assert_eq!(
@@ -9565,13 +9846,15 @@ fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
         let _ =
             assert_clone_stream_invariants(&captured_sym, &sym_op_id, CloneTerminalKind::Cancelled);
 
-        // 移除测试制造的符号链接本身（不跟随目标），避免后续清理干扰
+        // 移除测试制造的符号链接/重解析点本身（不跟随目标），避免后续清理干扰
         let link_meta_cleanup =
             fs::symlink_metadata(&recorded_sym_link).expect("stat recorded symlink before cleanup");
-        if link_meta_cleanup.file_type().is_symlink() {
+        if link_meta_cleanup.file_type().is_symlink()
+            || is_symlink_or_reparse_point(&recorded_sym_link).unwrap_or(false)
+        {
             fs::remove_file(&recorded_sym_link)
                 .or_else(|_| fs::remove_dir(&recorded_sym_link))
-                .expect("remove test staging symlink without following target");
+                .expect("remove test staging symlink/reparse without following target");
         } else {
             fs::remove_dir_all(&recorded_sym_link).expect("remove test fallback replacement dir");
         }
@@ -10074,14 +10357,24 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         let repo_b_id = snap_b.repo_id.clone();
         assert_ne!(repo_a_id, repo_b_id);
 
+        // D-R2-P1-07：恢复 R1 整段六项 Q11 隔离基线（工作区、.git、另一独立仓、应用数据目录、隔离全局与系统配置）
+        let repo_a_worktree_before = capture_dir_sha256_manifest(&repo_a_dir, true);
+        let repo_a_git_before = capture_dir_sha256_manifest(&repo_a_dir.join(".git"), false);
+        let repo_b_all_before = capture_dir_sha256_manifest(&repo_b_dir, false);
+        let app_data_before = capture_dir_sha256_manifest(&app_data_dir, false);
+
         // ------------------------------------------------------------------
-        // 3. 未设置本地覆盖时读取：显示 Global 继承且生效值等于隔离全局配置
+        // 3. 未设置本地覆盖时读取：经逐次 Q11 零改动审计，显示 Global 继承且生效值等于隔离全局配置
         // ------------------------------------------------------------------
-        let id_a_initial: RepoIdentitySnapshot = commands::repo_get_identity_in_state(
+        let id_a_initial: RepoIdentitySnapshot = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_a_dir,
+            &repo_b_dir,
             RepoIdentityRequest {
                 repo_id: repo_a_id.clone(),
             },
+            "step3-get-initial-repo-a",
         )
         .await
         .expect("get initial repoA identity");
@@ -10558,11 +10851,15 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         // ------------------------------------------------------------------
         // 8. 只读本地配置文件场景（跨平台 set_readonly(true) + Drop 恢复 set_readonly(false)）
         // ------------------------------------------------------------------
-        let ro_snap_before = commands::repo_get_identity_in_state(
+        let ro_snap_before = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_a_dir,
+            &repo_b_dir,
             RepoIdentityRequest {
                 repo_id: repo_a_id.clone(),
             },
+            "step8-get-before-readonly",
         )
         .await
         .expect("read repoA snapshot before readonly test");
@@ -10636,7 +10933,46 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         }
 
         // ------------------------------------------------------------------
-        // 8b（D-R1-P0-01）：配置文件符号链接指向仓外可写诱饵配置 -> 必须拒绝写入且外部诱饵字节 100% 不变
+        // 9（D-R2-P1-07）：恢复 R1 整段六项 Q11 全量文件差集核验
+        // （整段身份读写期间仅目标仓 repoA/.git/config 变更，其余工作区、Index、repoB、应用数据目录、全局与系统配置全部零变更）
+        // ------------------------------------------------------------------
+        let repo_a_worktree_after_id = capture_dir_sha256_manifest(&repo_a_dir, true);
+        let repo_a_git_after_id = capture_dir_sha256_manifest(&repo_a_dir.join(".git"), false);
+        let repo_b_all_after_id = capture_dir_sha256_manifest(&repo_b_dir, false);
+        let app_data_after_id = capture_dir_sha256_manifest(&app_data_dir, false);
+
+        assert!(
+            diff_sha256_manifests(&repo_a_worktree_before, &repo_a_worktree_after_id).is_empty(),
+            "Q11 whole-span violation: repoA worktree must remain byte-for-byte unchanged during identity operations"
+        );
+        let repo_a_git_diff = diff_sha256_manifests(&repo_a_git_before, &repo_a_git_after_id);
+        let expected_only_config: BTreeSet<String> = ["config".to_string()].into_iter().collect();
+        assert_eq!(
+            repo_a_git_diff, expected_only_config,
+            "Q11 whole-span violation: repoA .git diff must contain strictly 'config', got {repo_a_git_diff:?}"
+        );
+        assert!(
+            diff_sha256_manifests(&repo_b_all_before, &repo_b_all_after_id).is_empty(),
+            "Q11 whole-span violation: independent repoB must remain completely untouched"
+        );
+        assert!(
+            diff_sha256_manifests(&app_data_before, &app_data_after_id).is_empty(),
+            "Q11 whole-span violation: app_data_dir must have zero writes during identity operations"
+        );
+        assert_eq!(
+            fs::read(&global_cfg_path).expect("read isolated global cfg after whole-span identity ops"),
+            global_cfg_before,
+            "Q11 whole-span violation: isolated global gitconfig must remain byte-for-byte untouched"
+        );
+        assert_eq!(
+            fs::read(&system_cfg_path).expect("read isolated system cfg after whole-span identity ops"),
+            system_cfg_before,
+            "Q11 whole-span violation: isolated system gitconfig must remain byte-for-byte untouched"
+        );
+
+        // ------------------------------------------------------------------
+        // 8b（D-R1-P0-01 / D-R2-P0-01 / D-R2-P1-07）：.git/config 与 .git/config.lock 符号链接指向仓外可写诱饵 ->
+        // 必须拒绝写入且外部诱饵与完整六项 Q11 清单 100% 零变化
         // ------------------------------------------------------------------
         {
             let sym_repo_dir = work_root.join("repo-symlink-guard");
@@ -10646,7 +10982,7 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 fs::read(&sym_cfg_path).expect("read original sym_repo config");
 
             let external_decoy_cfg = work_root.join("external-decoy-writable.gitconfig");
-            let mut decoy_bytes = orig_sym_cfg_bytes;
+            let mut decoy_bytes = orig_sym_cfg_bytes.clone();
             decoy_bytes.extend_from_slice(
                 b"\n[user]\n\tname = External Decoy Protected\n\temail = decoy-ext@invalid.local\n",
             );
@@ -10654,21 +10990,23 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 .expect("write external decoy writable gitconfig");
             let decoy_before = fs::read(&external_decoy_cfg).expect("read external decoy before");
 
+            let external_decoy_dir = work_root.join("external-decoy-dir");
+            fs::create_dir_all(&external_decoy_dir).expect("create external decoy dir");
+            let external_decoy_dir_sentinel = external_decoy_dir.join("decoy-sentinel.txt");
+            let decoy_dir_sentinel_bytes = b"EXTERNAL_DECOY_DIR_SENTINEL\n";
+            fs::write(&external_decoy_dir_sentinel, decoy_dir_sentinel_bytes)
+                .expect("write external decoy dir sentinel");
+
             fs::remove_file(&sym_cfg_path).expect("remove regular config before symlink swap");
             let env_for_link = EnvFixState::new();
-            let linked = try_create_symlink_via_python(
+            create_symlink_or_reparse_for_test(
                 &env_for_link,
                 &external_decoy_cfg,
                 &sym_cfg_path,
                 false,
+                &external_decoy_dir,
             );
-            if current_platform() != PlatformTarget::Windows {
-                assert!(
-                    linked,
-                    "creating .git/config symlink for D-R1-P0-01 acceptance must succeed on POSIX"
-                );
-            }
-            if linked {
+            {
                 let sym_snap_open = commands::repo_open_in_state(
                     &state,
                     sym_repo_dir.to_string_lossy().into_owned(),
@@ -10678,18 +11016,26 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 .await
                 .expect("open symlink-config repo");
                 let sym_repo_id = sym_snap_open.repo_id.clone();
-                let sym_id_before = commands::repo_get_identity_in_state(
+                let sym_id_before = audited_repo_get_identity(
+                    &q11_audit,
                     &state,
+                    &sym_repo_dir,
+                    &repo_b_dir,
                     RepoIdentityRequest {
                         repo_id: sym_repo_id.clone(),
                     },
+                    "step8b-get-symlink-config-repo",
                 )
                 .await
                 .expect("read identity snapshot on symlink-config repo");
 
                 let spy_offset_before = argv_spy.read_entries().len();
+                let sym_wt_manifest_before = capture_dir_sha256_manifest(&sym_repo_dir, true);
                 let sym_git_manifest_before =
                     capture_dir_sha256_manifest(&sym_repo_dir.join(".git"), false);
+                let repo_a_all_before_sym = capture_dir_sha256_manifest(&repo_a_dir, false);
+                let repo_b_all_before_sym = capture_dir_sha256_manifest(&repo_b_dir, false);
+                let app_data_before_sym = capture_dir_sha256_manifest(&app_data_dir, false);
                 assert!(
                     sym_git_manifest_before
                         .get("config")
@@ -10744,12 +11090,121 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
                 );
                 assert!(
                     diff_sha256_manifests(
+                        &sym_wt_manifest_before,
+                        &capture_dir_sha256_manifest(&sym_repo_dir, true),
+                    )
+                    .is_empty(),
+                    "D-R2-P1-07: symlinked repo worktree must remain untouched"
+                );
+                assert!(
+                    diff_sha256_manifests(
                         &sym_git_manifest_before,
                         &capture_dir_sha256_manifest(&sym_repo_dir.join(".git"), false),
                     )
                     .is_empty(),
                     "D-R1-P0-01: symlinked .git dir manifest must remain untouched"
                 );
+                assert!(
+                    diff_sha256_manifests(
+                        &repo_a_all_before_sym,
+                        &capture_dir_sha256_manifest(&repo_a_dir, false),
+                    )
+                    .is_empty(),
+                    "D-R2-P1-07: repoA must remain untouched during symlink rejection"
+                );
+                assert!(
+                    diff_sha256_manifests(
+                        &repo_b_all_before_sym,
+                        &capture_dir_sha256_manifest(&repo_b_dir, false),
+                    )
+                    .is_empty(),
+                    "D-R2-P1-07: repoB must remain untouched during symlink rejection"
+                );
+                assert!(
+                    diff_sha256_manifests(
+                        &app_data_before_sym,
+                        &capture_dir_sha256_manifest(&app_data_dir, false),
+                    )
+                    .is_empty(),
+                    "D-R2-P1-07: app_data_dir must remain untouched during symlink rejection"
+                );
+                assert_eq!(
+                    fs::read(&global_cfg_path).expect("read global cfg after symlink reject"),
+                    global_cfg_before
+                );
+                assert_eq!(
+                    fs::read(&system_cfg_path).expect("read system cfg after symlink reject"),
+                    system_cfg_before
+                );
+
+                // 8c（D-R2-P0-01）：恢复普通 .git/config，但将 .git/config.lock 设为指向仓外诱饵的符号链接/重解析点 -> 同样必须拒写且六项零变化
+                fs::remove_file(&sym_cfg_path)
+                    .or_else(|_| fs::remove_dir(&sym_cfg_path))
+                    .expect("remove config symlink/reparse");
+                fs::write(&sym_cfg_path, &orig_sym_cfg_bytes)
+                    .expect("restore regular config for config.lock symlink test");
+                let sym_lock_path = sym_repo_dir.join(".git").join("config.lock");
+                create_symlink_or_reparse_for_test(
+                    &env_for_link,
+                    &external_decoy_cfg,
+                    &sym_lock_path,
+                    false,
+                    &external_decoy_dir,
+                );
+                let lock_id_snap = audited_repo_get_identity(
+                    &q11_audit,
+                    &state,
+                    &sym_repo_dir,
+                    &repo_b_dir,
+                    RepoIdentityRequest {
+                        repo_id: sym_repo_id.clone(),
+                    },
+                    "step8c-get-lock-symlink-repo",
+                )
+                .await
+                .expect("read identity snapshot before config.lock symlink reject");
+
+                let lock_err = audited_repo_set_identity(
+                    &q11_audit,
+                    &state,
+                    &sym_repo_dir,
+                    &repo_b_dir,
+                    RepoIdentityUpdateRequest {
+                        repo_id: sym_repo_id.clone(),
+                        operation_id: "op-b09-p0-01-lock-symlink-reject".to_string(),
+                        expected_config_version: lock_id_snap.config_version.clone(),
+                        expected_common_git_dir_path: lock_id_snap.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Escaped Lock Symlink Write".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                    "step8c-config-lock-symlink-reject",
+                    true,
+                    false,
+                )
+                .await
+                .expect_err("D-R2-P0-01: symlinked .git/config.lock must be rejected before write");
+                assert_eq!(lock_err.code, AppErrorCode::IoError);
+                assert_eq!(
+                    lock_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str()),
+                    Some("local_config_lock_symlink")
+                );
+                assert_eq!(
+                    fs::read(&external_decoy_cfg).expect("read external decoy after lock reject"),
+                    decoy_before
+                );
+                assert_eq!(
+                    fs::read(&external_decoy_dir_sentinel)
+                        .expect("read external decoy dir sentinel after lock reject"),
+                    decoy_dir_sentinel_bytes
+                );
+                let _ = fs::remove_file(&sym_lock_path).or_else(|_| fs::remove_dir(&sym_lock_path));
 
                 let _ = commands::repo_close_in_state(&state, sym_repo_id).await;
             }
@@ -10759,19 +11214,27 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         // 10（D-R1-P1-12 & P1-13）：双独立仓经 Q11 逐次审计设置不同身份（repoA 启签、repoB 禁签），
         // 执行真实提交、git verify-commit 验签、禁签无签名头校验，以及关闭后重开两仓身份回读
         // ------------------------------------------------------------------
-        let cur_a = commands::repo_get_identity_in_state(
+        let cur_a = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_a_dir,
+            &repo_b_dir,
             RepoIdentityRequest {
                 repo_id: repo_a_id.clone(),
             },
+            "step10-get-repo-a-before-commit",
         )
         .await
         .expect("reload repoA identity before commit test");
-        let cur_b = commands::repo_get_identity_in_state(
+        let cur_b = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_b_dir,
+            &repo_a_dir,
             RepoIdentityRequest {
                 repo_id: repo_b_id.clone(),
             },
+            "step10-get-repo-b-before-commit",
         )
         .await
         .expect("load repoB identity before commit test");
@@ -11058,11 +11521,15 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         .await
         .expect("reopen repoB for identity readback");
 
-        let reopened_id_a = commands::repo_get_identity_in_state(
+        let reopened_id_a = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_a_dir,
+            &repo_b_dir,
             RepoIdentityRequest {
                 repo_id: reopened_a.repo_id.clone(),
             },
+            "step10c-get-reopened-repo-a",
         )
         .await
         .expect("readback reopened repoA identity");
@@ -11087,11 +11554,15 @@ fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
         assert_eq!(reopened_id_a.gpg_sign.effective_enabled, Some(true));
         assert_eq!(reopened_id_a.gpg_sign.origin, IdentityValueOrigin::Local);
 
-        let reopened_id_b = commands::repo_get_identity_in_state(
+        let reopened_id_b = audited_repo_get_identity(
+            &q11_audit,
             &state,
+            &repo_b_dir,
+            &repo_a_dir,
             RepoIdentityRequest {
                 repo_id: reopened_b.repo_id.clone(),
             },
+            "step10c-get-reopened-repo-b",
         )
         .await
         .expect("readback reopened repoB identity");
