@@ -33,6 +33,11 @@ import type {
   BranchOperationResponse,
   BranchRenameRequest,
   CheckoutRefRequest,
+  CloneCancelRequest,
+  CloneCancelResponse,
+  CloneRepoRequest,
+  CloneRepoResponse,
+  CloneStreamFrame,
   CommitDetailRequest,
   CommitDetailResponse,
   CommitHistoryPage,
@@ -46,6 +51,10 @@ import type {
   RebaseBranchRequest,
   RefEntry,
   RefTreeSnapshot,
+  RepoIdentityRequest,
+  RepoIdentitySnapshot,
+  RepoIdentityUpdateRequest,
+  RepoIdentityUpdateResponse,
   SyncOperationResponse,
   SyncStreamFrame,
   WindowFocusRequest,
@@ -213,6 +222,22 @@ function readEventChannelOnMessage(
   }
   return (frame: SyncStreamFrame) => {
     (fn as (f: SyncStreamFrame) => void).call(rawChannel, frame);
+  };
+}
+
+function readCloneEventChannelOnMessage(
+  args: Record<string, unknown> | undefined,
+): ((frame: CloneStreamFrame) => void) | null {
+  const rawChannel: unknown = args ? Reflect.get(args, 'onEvent') : undefined;
+  if (rawChannel === null || rawChannel === undefined || typeof rawChannel !== 'object') {
+    return null;
+  }
+  const fn: unknown = Reflect.get(rawChannel, 'onmessage');
+  if (typeof fn !== 'function') {
+    return null;
+  }
+  return (frame: CloneStreamFrame) => {
+    (fn as (f: CloneStreamFrame) => void).call(rawChannel, frame);
   };
 }
 
@@ -4162,6 +4187,1388 @@ describe('M1.1 UI Acceptance Suite (b01–b07 + Multi-Repo Isolation + Unified A
     expect(report.releaseHostRequiredMetrics).toHaveLength(4);
     for (const metric of report.releaseHostRequiredMetrics) {
       expect(metric.status).toBe('REQUIRES_RELEASE_HOST');
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // b08 (11D.4): 真实 App 壳 + Bookmarks + CloneDialog + CloneProgress 全链路验收
+  // --------------------------------------------------------------------------
+  it('b08: opens real CloneDialog from Bookmarks, renders streaming and unknown progress, waits for cleanup terminal on cancel, refuses opening on cancel/fail, and opens cloned repo strictly once on completion', async () => {
+    const clonedRepoId = 'repo-b08-cloned';
+    const clonedWorktreePath = '/tmp/turret-b08-clones/demo-app';
+    const clonedSnap = makeRepoSnapshot(clonedRepoId, {
+      stateVersion: 1,
+      indexVersion: 1,
+      worktreePath: clonedWorktreePath,
+      headBranch: 'main',
+      headOid: makeOid(808),
+    });
+    const clonedRefs = makeRichRefsSnapshot(clonedRepoId, {
+      stateVersion: 1,
+      headRef: 'refs/heads/main',
+      headOid: makeOid(808),
+    });
+
+    interface CapturedCloneAttempt {
+      request: CloneRepoRequest;
+      emit: (frame: CloneStreamFrame) => void;
+      deferred: Deferred<CloneRepoResponse>;
+    }
+
+    const cloneAttempts: CapturedCloneAttempt[] = [];
+    const cloneCancelRequests: CloneCancelRequest[] = [];
+    const focusOpenCalls: WindowFocusRequest[] = [];
+
+    const { transport } = createMockAppTransport({
+      [IPC_COMMANDS.REPO_CLONE]: (args) => {
+        const request = readRequestArg<CloneRepoRequest>(args);
+        const emit = readCloneEventChannelOnMessage(args);
+        expect(emit).not.toBeNull();
+        const deferred = createDeferred<CloneRepoResponse>();
+        cloneAttempts.push({ request, emit: emit!, deferred });
+        return deferred.promise;
+      },
+      [IPC_COMMANDS.REPO_CLONE_CANCEL]: (args): CloneCancelResponse => {
+        const request = readRequestArg<CloneCancelRequest>(args);
+        cloneCancelRequests.push(request);
+        return {
+          operationId: request.operationId,
+          accepted: true,
+          alreadyTerminal: false,
+          cleanupStatus: 'NotNeeded',
+          retainedTempPath: null,
+        };
+      },
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (args): WindowFocusResponse => {
+        const request = readRequestArg<WindowFocusRequest>(args);
+        focusOpenCalls.push(request);
+        return {
+          outcome: 'OpenedNew',
+          windowLabel: 'main',
+          repoId: clonedRepoId,
+          canonicalWorktreePath: clonedWorktreePath,
+          canonicalGitDirPath: `${clonedWorktreePath}/.git`,
+          snapshot: clonedSnap,
+        };
+      },
+      [IPC_COMMANDS.REPO_LIST_REFS]: () => clonedRefs,
+      [IPC_COMMANDS.BOOKMARKS_LIST]: () => makeBookmarkStoreSnapshot(),
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main', windowBridge: null },
+      });
+      await flushAsyncTicks(12);
+
+      // 1) 从主壳切到 Bookmarks 视图，验证旧占位条已移除并由 Bookmarks Clone 按钮打开真实 CloneDialog
+      const bookmarksTab = host.findByTestId(root, 'shell-view-tab-bookmarks');
+      expect(bookmarksTab).not.toBeNull();
+      host.dispatchEvent(bookmarksTab!, 'click');
+      await flushAsyncTicks(10);
+
+      const shellRoot = findShellRoot(root);
+      expect(shellRoot.getAttribute('data-active-view')).toBe('bookmarks');
+      expect(host.findByTestId(root, 'bookmarks-manager')).not.toBeNull();
+      expect(host.findByTestId(root, 'clone-dialog-slot')).toBeNull();
+      expect(host.findByTestId(root, 'clone-dialog')).toBeNull();
+
+      // ----------------------------------------------------------------------
+      // 场景 A：流式未知进度 + 确定进度 + 迟到/异 op 帧忽略 + 取消等待清理终态 + RetainedUncertain + 不打开仓库
+      // ----------------------------------------------------------------------
+      const cloneOpenBtn = host.findByTestId(root, 'bookmarks-clone-btn');
+      expect(cloneOpenBtn).not.toBeNull();
+      host.dispatchEvent(cloneOpenBtn!, 'click');
+      await flushAsyncTicks(6);
+
+      expect(host.findByTestId(root, 'clone-dialog')).not.toBeNull();
+
+      const remoteInputA = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInputA = host.findByTestId(root, 'clone-target-path-input')!;
+      const branchInputA = host.findByTestId(root, 'clone-branch-input')!;
+      const authSelectA = host.findByTestId(root, 'clone-auth-mode-select')!;
+
+      remoteInputA.value = 'https://github.com/turret-dev/demo-app.git';
+      host.dispatchEvent(remoteInputA, 'input');
+      targetInputA.value = '/tmp/turret-b08-clones/cancel-target';
+      host.dispatchEvent(targetInputA, 'input');
+      branchInputA.value = 'main';
+      host.dispatchEvent(branchInputA, 'input');
+      authSelectA.value = 'nonInteractive';
+      host.dispatchEvent(authSelectA, 'change');
+      flushSync();
+
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+
+      expect(cloneAttempts).toHaveLength(1);
+      const attemptA = cloneAttempts[0];
+      expect(attemptA.request.remoteUrl).toBe('https://github.com/turret-dev/demo-app.git');
+      expect(attemptA.request.targetPath).toBe('/tmp/turret-b08-clones/cancel-target');
+      expect(attemptA.request.branch).toBe('main');
+      expect(attemptA.request.authMode).toBe('nonInteractive');
+      expect(attemptA.request.operationId.length).toBeGreaterThan(0);
+
+      // 推送未知总量进度帧：严禁伪造百分比
+      attemptA.emit({
+        kind: 'progress',
+        operationId: attemptA.request.operationId,
+        seq: 1,
+        phase: 'Enumerating',
+        percent: null,
+        received: 17,
+        total: null,
+        message: 'Enumerating objects: 17',
+      });
+      flushSync();
+
+      const progressElA = host.findByTestId(root, 'clone-progress');
+      expect(progressElA).not.toBeNull();
+      expect(progressElA!.getAttribute('data-indeterminate')).toBe('true');
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-phase')!)).toContain(
+        '枚举对象',
+      );
+      const unknownPercentText = host.getTextContent(
+        host.findByTestId(root, 'clone-progress-percent')!,
+      );
+      expect(unknownPercentText).toContain('未知进度');
+      expect(unknownPercentText).not.toContain('%');
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-counts')!)).toContain(
+        '17',
+      );
+
+      // 推送确定进度帧并验证阶段、百分比与计数更新
+      attemptA.emit({
+        kind: 'progress',
+        operationId: attemptA.request.operationId,
+        seq: 2,
+        phase: 'Receiving',
+        percent: 45,
+        received: 45,
+        total: 100,
+        message: 'Receiving objects: 45% (45/100)',
+      });
+      flushSync();
+
+      expect(progressElA!.getAttribute('data-indeterminate')).toBe('false');
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-phase')!)).toContain(
+        '接收对象',
+      );
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-percent')!)).toBe('45%');
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-counts')!)).toBe(
+        '45 / 100',
+      );
+
+      // 注入旧 seq 与异 operationId 干扰帧：必须被严格忽略
+      attemptA.emit({
+        kind: 'progress',
+        operationId: attemptA.request.operationId,
+        seq: 2,
+        phase: 'Resolving',
+        percent: 99,
+        received: 99,
+        total: 100,
+        message: 'stale duplicate seq',
+      });
+      attemptA.emit({
+        kind: 'progress',
+        operationId: 'foreign-clone-op-id',
+        seq: 99,
+        phase: 'CheckingOut',
+        percent: 98,
+        received: 98,
+        total: 100,
+        message: 'cross-operation frame',
+      });
+      flushSync();
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-percent')!)).toBe('45%');
+      expect(host.getTextContent(host.findByTestId(root, 'clone-progress-phase')!)).toContain(
+        '接收对象',
+      );
+
+      // 点击取消：必须调用 REPO_CLONE_CANCEL 并保持对话框等待清理终态，绝不提前关闭或打开仓库
+      host.dispatchEvent(host.findByTestId(root, 'clone-cancel-btn')!, 'click');
+      await flushAsyncTicks(6);
+
+      expect(cloneCancelRequests).toHaveLength(1);
+      expect(cloneCancelRequests[0].operationId).toBe(attemptA.request.operationId);
+      expect(host.findByTestId(root, 'clone-dialog')!.getAttribute('data-status')).toBe(
+        'cancelling',
+      );
+      expect(host.findByTestId(root, 'clone-cleanup-status')).toBeNull();
+      expect(focusOpenCalls).toHaveLength(0);
+      expect(repoStore.activeRepoId).toBeNull();
+
+      // 推送 CleaningUp 与 RetainedUncertain 取消终态，核验保留路径展示且绝不打开仓库
+      const retainedPath = '/tmp/turret-b08-clones/.turret-clone-tmp-uncertain';
+      attemptA.emit({
+        kind: 'progress',
+        operationId: attemptA.request.operationId,
+        seq: 3,
+        phase: 'CleaningUp',
+        percent: null,
+        received: null,
+        total: null,
+        message: 'Cleaning temporary staging directory',
+      });
+      attemptA.emit({
+        kind: 'cancelled',
+        operationId: attemptA.request.operationId,
+        seq: 4,
+        cleanupStatus: 'RetainedUncertain',
+        retainedTempPath: retainedPath,
+      });
+      attemptA.deferred.resolve({
+        operationId: attemptA.request.operationId,
+        terminalKind: 'cancelled',
+        repoId: null,
+        worktreePath: null,
+        cleanupStatus: 'RetainedUncertain',
+        retainedTempPath: retainedPath,
+      });
+      await flushAsyncTicks(10);
+
+      expect(host.findByTestId(root, 'clone-dialog')!.getAttribute('data-status')).toBe(
+        'cancelled',
+      );
+      const cleanupElA = host.findByTestId(root, 'clone-cleanup-status');
+      expect(cleanupElA).not.toBeNull();
+      expect(cleanupElA!.getAttribute('data-cleanup-status')).toBe('RetainedUncertain');
+      expect(cleanupElA!.getAttribute('role')).toBe('alert');
+      const retainedElA = host.findByTestId(root, 'clone-retained-path');
+      expect(retainedElA).not.toBeNull();
+      expect(host.getTextContent(retainedElA!)).toContain(retainedPath);
+      expect(focusOpenCalls).toHaveLength(0);
+      expect(repoStore.activeRepoId).toBeNull();
+      expect(getActiveIpcChannelCount()).toBe(0);
+
+      // 终态后安全关闭对话框，仍留在 Bookmarks 视图
+      host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'clone-dialog')).toBeNull();
+      expect(shellRoot.getAttribute('data-active-view')).toBe('bookmarks');
+
+      // ----------------------------------------------------------------------
+      // 场景 B：克隆失败展示脱敏错误与清理结果，绝不打开仓库
+      // ----------------------------------------------------------------------
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'clone-dialog')).not.toBeNull();
+
+      const remoteInputB = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInputB = host.findByTestId(root, 'clone-target-path-input')!;
+      remoteInputB.value = '/tmp/turret-b08-clones/missing-remote.git';
+      host.dispatchEvent(remoteInputB, 'input');
+      targetInputB.value = '/tmp/turret-b08-clones/fail-target';
+      host.dispatchEvent(targetInputB, 'input');
+      flushSync();
+
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+      expect(cloneAttempts).toHaveLength(2);
+      const attemptB = cloneAttempts[1];
+
+      attemptB.emit({
+        kind: 'failed',
+        operationId: attemptB.request.operationId,
+        seq: 1,
+        error: {
+          code: 'GitCliFailed',
+          message: 'fatal: repository https://alice:secret-token-b08@example.com/r.git not found',
+          retryable: false,
+          details: null,
+        },
+        cleanupStatus: 'Cleaned',
+        retainedTempPath: null,
+      });
+      attemptB.deferred.resolve({
+        operationId: attemptB.request.operationId,
+        terminalKind: 'failed',
+        repoId: null,
+        worktreePath: null,
+        cleanupStatus: 'Cleaned',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(10);
+
+      expect(host.findByTestId(root, 'clone-dialog')!.getAttribute('data-status')).toBe('failed');
+      const errBannerB = host.findByTestId(root, 'clone-dialog-error');
+      expect(errBannerB).not.toBeNull();
+      const errTextB = host.getTextContent(errBannerB!);
+      expect(errTextB).toContain('GitCliFailed');
+      expect(errTextB).not.toContain('secret-token-b08');
+      expect(
+        host.findByTestId(root, 'clone-cleanup-status')!.getAttribute('data-cleanup-status'),
+      ).toBe('Cleaned');
+      expect(focusOpenCalls).toHaveLength(0);
+      expect(repoStore.activeRepoId).toBeNull();
+      expect(getActiveIpcChannelCount()).toBe(0);
+
+      host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'clone-dialog')).toBeNull();
+
+      // ----------------------------------------------------------------------
+      // 场景 C：克隆成功自动关闭对话框并严格仅打开克隆仓库一次（忽略终态后追帧）
+      // ----------------------------------------------------------------------
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'clone-dialog')).not.toBeNull();
+
+      const remoteInputC = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInputC = host.findByTestId(root, 'clone-target-path-input')!;
+      remoteInputC.value = 'https://github.com/turret-dev/demo-app.git';
+      host.dispatchEvent(remoteInputC, 'input');
+      targetInputC.value = clonedWorktreePath;
+      host.dispatchEvent(targetInputC, 'input');
+      flushSync();
+
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+      expect(cloneAttempts).toHaveLength(3);
+      const attemptC = cloneAttempts[2];
+
+      attemptC.emit({
+        kind: 'progress',
+        operationId: attemptC.request.operationId,
+        seq: 1,
+        phase: 'Receiving',
+        percent: 80,
+        received: 80,
+        total: 100,
+        message: 'Receiving objects: 80%',
+      });
+      attemptC.emit({
+        kind: 'progress',
+        operationId: attemptC.request.operationId,
+        seq: 2,
+        phase: 'CheckingOut',
+        percent: 100,
+        received: 100,
+        total: 100,
+        message: 'Updating files: 100%',
+      });
+      attemptC.emit({
+        kind: 'completed',
+        operationId: attemptC.request.operationId,
+        seq: 3,
+        repoId: clonedRepoId,
+        worktreePath: clonedWorktreePath,
+        canonicalGitDirPath: `${clonedWorktreePath}/.git`,
+        stateVersion: 1,
+      });
+      // 终态后追帧 + 响应返回均不得导致重复打开仓库
+      attemptC.emit({
+        kind: 'completed',
+        operationId: attemptC.request.operationId,
+        seq: 4,
+        repoId: clonedRepoId,
+        worktreePath: clonedWorktreePath,
+        canonicalGitDirPath: `${clonedWorktreePath}/.git`,
+        stateVersion: 1,
+      });
+      attemptC.deferred.resolve({
+        operationId: attemptC.request.operationId,
+        terminalKind: 'completed',
+        repoId: clonedRepoId,
+        worktreePath: clonedWorktreePath,
+        cleanupStatus: 'NotNeeded',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(16);
+
+      expect(host.findByTestId(root, 'clone-dialog')).toBeNull();
+      expect(focusOpenCalls).toHaveLength(1);
+      expect(focusOpenCalls[0].path).toBe(clonedWorktreePath);
+      expect(repoStore.activeRepoId).toBe(clonedRepoId);
+      expect(shellRoot.getAttribute('data-active-view')).toBe('working_copy');
+      expect(getActiveIpcChannelCount()).toBe(0);
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // b09 (11D.4): 真实 App 壳 + 设置抽屉「仓库身份」页签 + RepoIdentity 全链路验收
+  // --------------------------------------------------------------------------
+  it('b09: opens Settings Repository Identity tab in real App shell, renders inherited origins, saves single-field patch with expectedConfigVersion/expectedCommonGitDirPath, handles partial failure readback, and reloads cleanly on repo switch', async () => {
+    const repoAId = 'repo-b09-alpha';
+    const repoBId = 'repo-b09-beta';
+    const repoAPath = '/tmp/turret-b09/repo-alpha';
+    const repoBPath = '/tmp/turret-b09/repo-beta-wt';
+
+    const snapA = makeRepoSnapshot(repoAId, {
+      stateVersion: 3,
+      indexVersion: 3,
+      worktreePath: repoAPath,
+      headBranch: 'main',
+      headOid: makeOid(901),
+    });
+    const refsA = makeRichRefsSnapshot(repoAId, {
+      stateVersion: 3,
+      headRef: 'refs/heads/main',
+      headOid: makeOid(901),
+    });
+
+    const snapB = makeRepoSnapshot(repoBId, {
+      stateVersion: 5,
+      indexVersion: 5,
+      worktreePath: repoBPath,
+      headBranch: 'develop',
+      headOid: makeOid(902),
+    });
+    const refsB = makeRichRefsSnapshot(repoBId, {
+      stateVersion: 5,
+      headRef: 'refs/heads/develop',
+      headOid: makeOid(902),
+    });
+
+    let identityA: RepoIdentitySnapshot = {
+      repoId: repoAId,
+      gitDirPath: `${repoAPath}/.git`,
+      commonGitDirPath: `${repoAPath}/.git`,
+      sharesGitDir: false,
+      configVersion: 'cfg-v1-sha256:alpha-initial',
+      userName: {
+        localValue: null,
+        effectiveValue: 'Global Author',
+        origin: 'Global',
+      },
+      userEmail: {
+        localValue: null,
+        effectiveValue: 'global@turret.example',
+        origin: 'Global',
+      },
+      gpgSign: {
+        localSetting: 'Inherit',
+        effectiveEnabled: true,
+        origin: 'Global',
+      },
+    };
+
+    const identityB: RepoIdentitySnapshot = {
+      repoId: repoBId,
+      gitDirPath: '/tmp/turret-b09/main-repo/.git/worktrees/repo-beta-wt',
+      commonGitDirPath: '/tmp/turret-b09/main-repo/.git',
+      sharesGitDir: true,
+      configVersion: 'cfg-v1-sha256:beta-initial',
+      userName: {
+        localValue: 'Beta Worktree Dev',
+        effectiveValue: 'Beta Worktree Dev',
+        origin: 'Local',
+      },
+      userEmail: {
+        localValue: 'beta@turret.local',
+        effectiveValue: 'beta@turret.local',
+        origin: 'Local',
+      },
+      gpgSign: {
+        localSetting: 'Disabled',
+        effectiveEnabled: false,
+        origin: 'Local',
+      },
+    };
+
+    const getIdentityCalls: RepoIdentityRequest[] = [];
+    const setIdentityCalls: RepoIdentityUpdateRequest[] = [];
+
+    const { transport } = createMockAppTransport({
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (args): WindowFocusResponse => {
+        const req = readRequestArg<WindowFocusRequest>(args);
+        if (req.path === repoAPath) {
+          return {
+            outcome: 'OpenedNew',
+            windowLabel: 'main',
+            repoId: repoAId,
+            canonicalWorktreePath: repoAPath,
+            canonicalGitDirPath: `${repoAPath}/.git`,
+            snapshot: snapA,
+          };
+        }
+        return {
+          outcome: 'OpenedNew',
+          windowLabel: 'main',
+          repoId: repoBId,
+          canonicalWorktreePath: repoBPath,
+          canonicalGitDirPath: '/tmp/turret-b09/main-repo/.git/worktrees/repo-beta-wt',
+          snapshot: snapB,
+        };
+      },
+      [IPC_COMMANDS.REPO_LIST_REFS]: (args) => {
+        const req = readRequestArg<ListRefsRequest>(args);
+        return req.repoId === repoBId ? refsB : refsA;
+      },
+      [IPC_COMMANDS.REPO_GET_IDENTITY]: (args): RepoIdentitySnapshot => {
+        const req = readRequestArg<RepoIdentityRequest>(args);
+        getIdentityCalls.push(req);
+        return req.repoId === repoBId ? structuredClone(identityB) : structuredClone(identityA);
+      },
+      [IPC_COMMANDS.REPO_SET_IDENTITY]: (args): RepoIdentityUpdateResponse => {
+        const req = readRequestArg<RepoIdentityUpdateRequest>(args);
+        setIdentityCalls.push(req);
+
+        // 第 1 次：仅更新 user.name 成功
+        if (setIdentityCalls.length === 1) {
+          const nextName = req.userName.op === 'set' ? req.userName.value : 'Unexpected';
+          identityA = {
+            ...identityA,
+            configVersion: 'cfg-v1-sha256:alpha-v2',
+            userName: {
+              localValue: nextName,
+              effectiveValue: nextName,
+              origin: 'Local',
+            },
+          };
+          return {
+            repoId: req.repoId,
+            operationId: req.operationId,
+            allSucceeded: true,
+            results: [
+              {
+                field: 'userName',
+                gitConfigKey: 'user.name',
+                requestedOp: 'set',
+                succeeded: true,
+                error: null,
+              },
+              {
+                field: 'userEmail',
+                gitConfigKey: 'user.email',
+                requestedOp: 'keep',
+                succeeded: true,
+                error: null,
+              },
+              {
+                field: 'gpgSign',
+                gitConfigKey: 'commit.gpgSign',
+                requestedOp: 'keep',
+                succeeded: true,
+                error: null,
+              },
+            ],
+            snapshot: structuredClone(identityA),
+          };
+        }
+
+        // 第 2 次：模拟部分失败（user.email 遇锁冲突失败，commit.gpgSign 写入成功，回读快照保持真实值）
+        identityA = {
+          ...identityA,
+          configVersion: 'cfg-v1-sha256:alpha-v3',
+          gpgSign: {
+            localSetting: 'Disabled',
+            effectiveEnabled: false,
+            origin: 'Local',
+          },
+        };
+        return {
+          repoId: req.repoId,
+          operationId: req.operationId,
+          allSucceeded: false,
+          results: [
+            {
+              field: 'userName',
+              gitConfigKey: 'user.name',
+              requestedOp: 'keep',
+              succeeded: true,
+              error: null,
+            },
+            {
+              field: 'userEmail',
+              gitConfigKey: 'user.email',
+              requestedOp: 'set',
+              succeeded: false,
+              error: {
+                code: 'ExternalLock',
+                message: 'Unable to acquire .git/config.lock while updating user.email',
+                retryable: true,
+                details: { lockPath: `${repoAPath}/.git/config.lock` },
+              },
+            },
+            {
+              field: 'gpgSign',
+              gitConfigKey: 'commit.gpgSign',
+              requestedOp: 'set',
+              succeeded: true,
+              error: null,
+            },
+          ],
+          snapshot: structuredClone(identityA),
+        };
+      },
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main', windowBridge: null },
+      });
+      await flushAsyncTicks(12);
+
+      // 1) 打开仓库 A，通过 Cmd+, 打开设置抽屉并切换到「仓库身份」页签
+      await openRepoThroughToolbar(host, root, repoAPath);
+      expect(repoStore.activeRepoId).toBe(repoAId);
+
+      host.dispatchWindowEvent(
+        'keydown',
+        createMockKeyboardEvent({ key: ',', code: 'Comma', metaKey: true }),
+      );
+      await flushAsyncTicks(8);
+      expect(host.findByTestId(root, 'settings-drawer')).not.toBeNull();
+
+      const identityTab = host.findByTestId(root, 'settings-tab-identity');
+      expect(identityTab).not.toBeNull();
+      host.dispatchEvent(identityTab!, 'click');
+      await flushAsyncTicks(12);
+
+      // 2) 校验真实 RepoIdentity 挂载并展示继承来源与生效值
+      const panel = host.findByTestId(root, 'repo-identity-panel');
+      expect(panel).not.toBeNull();
+      expect(panel!.getAttribute('data-repo-id')).toBe(repoAId);
+      expect(getIdentityCalls.some((c) => c.repoId === repoAId)).toBe(true);
+      expect(host.findByTestId(root, 'repo-identity-shared-notice')).toBeNull();
+
+      expect(
+        host.findByTestId(root, 'repo-identity-userName-origin')!.getAttribute('data-origin'),
+      ).toBe('Global');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userName-origin')!),
+      ).toContain('继承自全局配置');
+      expect(
+        host.findByTestId(root, 'repo-identity-userEmail-origin')!.getAttribute('data-origin'),
+      ).toBe('Global');
+      expect(
+        host.findByTestId(root, 'repo-identity-gpgSign-origin')!.getAttribute('data-origin'),
+      ).toBe('Global');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userName-effective')!),
+      ).toContain('Global Author');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userEmail-effective')!),
+      ).toContain('global@turret.example');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-gpgSign-effective')!),
+      ).toContain('已启用');
+      expect(host.findByTestId(root, 'repo-identity-save-btn')!.disabled).toBe(true);
+
+      // 3) 只改一项（user.name）保存，验证请求严格携带 expectedConfigVersion / expectedCommonGitDirPath 与 Q11 7 键白名单
+      const userNameInput = host.findByTestId(root, 'repo-identity-userName-input')!;
+      userNameInput.value = 'RepoA Local Name';
+      host.dispatchEvent(userNameInput, 'input');
+      flushSync();
+
+      expect(host.findByTestId(root, 'repo-identity-userName-mode')!.value).toBe('set');
+      expect(host.findByTestId(root, 'repo-identity-userEmail-mode')!.value).toBe('keep');
+      expect(host.findByTestId(root, 'repo-identity-gpgSign-mode')!.value).toBe('keep');
+      expect(host.findByTestId(root, 'repo-identity-save-btn')!.disabled).toBe(false);
+
+      host.dispatchEvent(host.findByTestId(root, 'repo-identity-save-btn')!, 'click');
+      await flushAsyncTicks(12);
+
+      expect(setIdentityCalls).toHaveLength(1);
+      const req1 = setIdentityCalls[0];
+      expect(req1.repoId).toBe(repoAId);
+      expect(req1.expectedConfigVersion).toBe('cfg-v1-sha256:alpha-initial');
+      expect(req1.expectedCommonGitDirPath).toBe(`${repoAPath}/.git`);
+      expect(req1.userName).toEqual({ op: 'set', value: 'RepoA Local Name' });
+      expect(req1.userEmail).toEqual({ op: 'keep' });
+      expect(req1.gpgSign).toEqual({ op: 'keep' });
+      expect(Object.keys(req1).sort()).toEqual([
+        'expectedCommonGitDirPath',
+        'expectedConfigVersion',
+        'gpgSign',
+        'operationId',
+        'repoId',
+        'userEmail',
+        'userName',
+      ]);
+
+      expect(
+        host.findByTestId(root, 'repo-identity-userName-origin')!.getAttribute('data-origin'),
+      ).toBe('Local');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userName-effective')!),
+      ).toContain('RepoA Local Name');
+      expect(
+        host.findByTestId(root, 'repo-identity-userEmail-origin')!.getAttribute('data-origin'),
+      ).toBe('Global');
+      expect(
+        host.findByTestId(root, 'repo-identity-result-userName')!.getAttribute('data-succeeded'),
+      ).toBe('true');
+
+      // 4) 部分失败回读：user.email 写入失败、commit.gpgSign 成功，界面逐项汇报并以快照回读真实值
+      const userEmailInput = host.findByTestId(root, 'repo-identity-userEmail-input')!;
+      userEmailInput.value = 'locked-fail@turret.local';
+      host.dispatchEvent(userEmailInput, 'input');
+      const gpgSignSelect = host.findByTestId(root, 'repo-identity-gpgSign-select')!;
+      gpgSignSelect.value = 'Disabled';
+      host.dispatchEvent(gpgSignSelect, 'change');
+      flushSync();
+
+      host.dispatchEvent(host.findByTestId(root, 'repo-identity-save-btn')!, 'click');
+      await flushAsyncTicks(12);
+
+      expect(setIdentityCalls).toHaveLength(2);
+      expect(setIdentityCalls[1].expectedConfigVersion).toBe('cfg-v1-sha256:alpha-v2');
+      expect(setIdentityCalls[1].userName).toEqual({ op: 'keep' });
+      expect(setIdentityCalls[1].userEmail).toEqual({
+        op: 'set',
+        value: 'locked-fail@turret.local',
+      });
+      expect(setIdentityCalls[1].gpgSign).toEqual({ op: 'set', value: 'Disabled' });
+
+      expect(host.findByTestId(root, 'repo-identity-error')!.getAttribute('data-error-code')).toBe(
+        'PartialFailure',
+      );
+      const emailResultEl = host.findByTestId(root, 'repo-identity-result-userEmail')!;
+      expect(emailResultEl.getAttribute('data-succeeded')).toBe('false');
+      expect(emailResultEl.getAttribute('data-error-code')).toBe('ExternalLock');
+      expect(
+        host.findByTestId(root, 'repo-identity-result-gpgSign')!.getAttribute('data-succeeded'),
+      ).toBe('true');
+
+      // 真实回读：user.email 仍显示全局生效值（绝不伪造成功），commit.gpgSign 更新为已禁用
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userEmail-effective')!),
+      ).toContain('global@turret.example');
+      expect(
+        host.findByTestId(root, 'repo-identity-userEmail-origin')!.getAttribute('data-origin'),
+      ).toBe('Global');
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-gpgSign-effective')!),
+      ).toContain('已禁用');
+      expect(
+        host.findByTestId(root, 'repo-identity-gpgSign-origin')!.getAttribute('data-origin'),
+      ).toBe('Local');
+
+      // 5) 在仓库 A 输入未保存草稿后切仓至 linked worktree 仓库 B：自动丢弃旧仓草稿、重拉新仓身份并展示共享提示
+      const draftNameInput = host.findByTestId(root, 'repo-identity-userName-input')!;
+      draftNameInput.value = 'Unsaved RepoA Draft Should Drop';
+      host.dispatchEvent(draftNameInput, 'input');
+      flushSync();
+      expect(host.findByTestId(root, 'repo-identity-panel')!.getAttribute('data-dirty')).toBe(
+        'true',
+      );
+
+      // 越过 ToolbarController 默认 80ms 防双触发窗口，确保再次点击 Open Repo 可正常弹出路径输入框
+      await sleepMs(95);
+      await openRepoThroughToolbar(host, root, repoBPath);
+      await flushAsyncTicks(12);
+
+      expect(repoStore.activeRepoId).toBe(repoBId);
+      expect(getIdentityCalls.some((c) => c.repoId === repoBId)).toBe(true);
+      const reloadedPanel = host.findByTestId(root, 'repo-identity-panel')!;
+      expect(reloadedPanel.getAttribute('data-repo-id')).toBe(repoBId);
+      expect(reloadedPanel.getAttribute('data-dirty')).toBe('false');
+      expect(host.findByTestId(root, 'repo-identity-userName-input')!.value).toBe(
+        'Beta Worktree Dev',
+      );
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userEmail-effective')!),
+      ).toContain('beta@turret.local');
+      const sharedNotice = host.findByTestId(root, 'repo-identity-shared-notice');
+      expect(sharedNotice).not.toBeNull();
+      expect(sharedNotice!.getAttribute('data-common-git-dir')).toBe(
+        '/tmp/turret-b09/main-repo/.git',
+      );
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // b08 R2 (P1-07 / P1-08 / P1-09 / P2-05): 原生菜单与快捷键、原生关窗协调、交付身份核验与分组隔离
+  // --------------------------------------------------------------------------
+  it('b08 R2: wires file.clone_repo native menu & Cmd+Shift+N, prevents addFolderId leak, coordinates native window close on in-flight clone, rejects drifted repoId on open, and surfaces folder bookmark save error', async () => {
+    const folders = [
+      { id: 'folder-work', name: 'Work', parentId: null, sortOrder: 0 },
+      { id: 'folder-oss', name: 'OSS', parentId: null, sortOrder: 1 },
+    ];
+    const bookmarkSnap: BookmarkStoreSnapshot = {
+      ...makeBookmarkStoreSnapshot(),
+      folders,
+    };
+
+    interface CapturedClone {
+      request: CloneRepoRequest;
+      emit: (frame: CloneStreamFrame) => void;
+      deferred: Deferred<CloneRepoResponse>;
+    }
+    const clones: CapturedClone[] = [];
+    const cancels: CloneCancelRequest[] = [];
+    const focusCalls: WindowFocusRequest[] = [];
+    const bookmarkMutations: unknown[] = [];
+
+    let openMode: 'drift' | 'match_with_folder_err' = 'drift';
+    const expectedClonedRepoId = 'repo-b08-r2-expected';
+    const driftedRepoId = 'repo-b08-r2-drifted-other';
+    const clonedPath = '/tmp/turret-b08-r2/target-repo';
+    const expectedSnap = makeRepoSnapshot(expectedClonedRepoId, {
+      stateVersion: 1,
+      indexVersion: 1,
+      worktreePath: clonedPath,
+      headBranch: 'main',
+      headOid: makeOid(819),
+    });
+    const driftedSnap = makeRepoSnapshot(driftedRepoId, {
+      stateVersion: 1,
+      indexVersion: 1,
+      worktreePath: clonedPath,
+      headBranch: 'main',
+      headOid: makeOid(820),
+    });
+
+    const { transport } = createMockAppTransport({
+      [IPC_COMMANDS.BOOKMARKS_LIST]: () => structuredClone(bookmarkSnap),
+      [IPC_COMMANDS.BOOKMARKS_MUTATE]: (args) => {
+        bookmarkMutations.push(args);
+        const err: CommandError = {
+          code: 'IoError',
+          message: 'simulated bookmark folder write error',
+          retryable: true,
+          details: null,
+        };
+        throw err;
+      },
+      [IPC_COMMANDS.REPO_CLONE]: (args) => {
+        const request = readRequestArg<CloneRepoRequest>(args);
+        const emit = readCloneEventChannelOnMessage(args);
+        expect(emit).not.toBeNull();
+        const deferred = createDeferred<CloneRepoResponse>();
+        clones.push({ request, emit: emit!, deferred });
+        return deferred.promise;
+      },
+      [IPC_COMMANDS.REPO_CLONE_CANCEL]: (args): CloneCancelResponse => {
+        const request = readRequestArg<CloneCancelRequest>(args);
+        cancels.push(request);
+        return {
+          operationId: request.operationId,
+          accepted: true,
+          alreadyTerminal: false,
+          cleanupStatus: 'Cleaned',
+          retainedTempPath: null,
+        };
+      },
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (args): WindowFocusResponse => {
+        const request = readRequestArg<WindowFocusRequest>(args);
+        focusCalls.push(request);
+        if (openMode === 'drift') {
+          return {
+            outcome: 'OpenedNew',
+            windowLabel: 'main',
+            repoId: driftedRepoId,
+            canonicalWorktreePath: clonedPath,
+            canonicalGitDirPath: `${clonedPath}/.git`,
+            snapshot: driftedSnap,
+          };
+        }
+        return {
+          outcome: 'OpenedNew',
+          windowLabel: 'main',
+          repoId: expectedClonedRepoId,
+          canonicalWorktreePath: clonedPath,
+          canonicalGitDirPath: `${clonedPath}/.git`,
+          snapshot: expectedSnap,
+        };
+      },
+      [IPC_COMMANDS.REPO_LIST_REFS]: () =>
+        makeRichRefsSnapshot(expectedClonedRepoId, {
+          stateVersion: 1,
+          headRef: 'refs/heads/main',
+          headOid: makeOid(819),
+        }),
+    });
+    setIpcTransportAdapter(transport);
+
+    let closeRequestedHandler:
+      | ((event: { preventDefault: () => void }) => Promise<void> | void)
+      | null = null;
+    let destroyCalls = 0;
+    let closeCalls = 0;
+
+    const mockBridge: NativeWindowBridge = {
+      readGeometry: async () => ({
+        displayId: 'display-main',
+        x: 100,
+        y: 100,
+        width: 1280,
+        height: 800,
+        scaleFactor: 2,
+      }),
+      listMonitors: async () => [
+        {
+          displayId: 'display-main',
+          x: 0,
+          y: 0,
+          width: 1920,
+          height: 1080,
+          scaleFactor: 2,
+          isPrimary: true,
+        },
+      ],
+      applyGeometry: async () => {},
+      minimize: async () => {},
+      destroy: async () => {
+        destroyCalls += 1;
+      },
+      close: async () => {
+        closeCalls += 1;
+      },
+      onResized: async () => () => {},
+      onMoved: async () => () => {},
+      onScaleChanged: async () => () => {},
+      onCloseRequested: async (handler) => {
+        closeRequestedHandler = handler;
+        return () => {
+          closeRequestedHandler = null;
+        };
+      },
+    };
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main', windowBridge: mockBridge },
+      });
+      await flushAsyncTicks(12);
+
+      // 1) D-R1-P1-08：原生菜单派发 file.clone_repo 可打开 CloneDialog，再按 Cmd+Shift+N 不重复重置
+      expect(actionsStore.hasHandler('file.clone_repo')).toBe(true);
+      emitLocalIpcEvent({
+        eventName: TAURI_ACTION_EVENT_NAME,
+        repoId: null,
+        stateVersion: null,
+        seq: 901,
+        payload: {
+          actionId: 'file.clone_repo',
+          repoId: null,
+          invocationId: 'inv-clone-menu-1',
+          windowLabel: 'main',
+          selectionEpoch: repoStore.selectionGeneration,
+        },
+      });
+      await flushAsyncTicks(8);
+      expect(host.findByTestId(root, 'clone-dialog')).not.toBeNull();
+
+      // 关闭后再等待超过 Toolbar 默认 80ms 防双触发窗口后用快捷键 Cmd+Shift+N 唤起，确认双入口同源可用
+      host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'clone-dialog')).toBeNull();
+
+      await sleepMs(95);
+      host.dispatchWindowEvent(
+        'keydown',
+        createMockKeyboardEvent({ key: 'N', code: 'KeyN', metaKey: true, shiftKey: true }),
+      );
+      await flushAsyncTicks(8);
+      expect(host.findByTestId(root, 'clone-dialog')).not.toBeNull();
+      host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+
+      // 2) D-R1-P2-05：在 Bookmarks 添加表单选择分组后点取消，再点 Clone 绝不沿用已取消分组
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-bookmarks')!, 'click');
+      await flushAsyncTicks(10);
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-toggle-add-btn')!, 'click');
+      await flushAsyncTicks(4);
+      const addFolderSel = host.findByTestId(root, 'bookmarks-add-folder-select')!;
+      addFolderSel.value = 'folder-work';
+      host.dispatchEvent(addFolderSel, 'change');
+      flushSync();
+      // 点击添加表单内的取消按钮
+      const addForm = host.findByTestId(root, 'bookmarks-add-form')!;
+      const cancelAddBtn = Array.from(addForm.querySelectorAll('button')).find(
+        (btn) => host.getTextContent(btn).trim() === '取消',
+      );
+      expect(cancelAddBtn).not.toBeNull();
+      host.dispatchEvent(cancelAddBtn!, 'click');
+      await flushAsyncTicks(6);
+
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      const cloneFolderSel = host.findByTestId(root, 'clone-folder-select')!;
+      expect(cloneFolderSel).not.toBeNull();
+      expect(cloneFolderSel.value).toBe('');
+
+      // 3) D-R1-P1-07：启动在途克隆，随后触发原生窗口关闭 -> 拦截销毁、取消并等待终态；RetainedUncertain 暂缓关窗
+      const remoteInput1 = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInput1 = host.findByTestId(root, 'clone-target-path-input')!;
+      remoteInput1.value = 'https://example.invalid/slow.git';
+      host.dispatchEvent(remoteInput1, 'input');
+      targetInput1.value = '/tmp/turret-b08-r2/close-wait';
+      host.dispatchEvent(targetInput1, 'input');
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+      expect(clones).toHaveLength(1);
+      expect(closeRequestedHandler).not.toBeNull();
+
+      let prevented = false;
+      const closePromise = Promise.resolve(
+        closeRequestedHandler!({
+          preventDefault: () => {
+            prevented = true;
+          },
+        }),
+      );
+      await flushAsyncTicks(8);
+      expect(prevented).toBe(true);
+      expect(destroyCalls).toBe(0);
+      expect(closeCalls).toBe(0);
+      expect(cancels).toHaveLength(1);
+      expect(cancels[0].operationId).toBe(clones[0].request.operationId);
+
+      // 推送 RetainedUncertain 取消终态 -> 必须中止关闭窗口，保持对话框可见提示保留路径
+      clones[0].emit({
+        kind: 'cancelled',
+        operationId: clones[0].request.operationId,
+        seq: 1,
+        cleanupStatus: 'RetainedUncertain',
+        retainedTempPath: '/tmp/turret-b08-r2/.turret-clone-tmp-uncertain',
+      });
+      clones[0].deferred.resolve({
+        operationId: clones[0].request.operationId,
+        terminalKind: 'cancelled',
+        repoId: null,
+        worktreePath: null,
+        cleanupStatus: 'RetainedUncertain',
+        retainedTempPath: '/tmp/turret-b08-r2/.turret-clone-tmp-uncertain',
+      });
+      await closePromise;
+      await flushAsyncTicks(8);
+      expect(destroyCalls).toBe(0);
+      expect(host.findByTestId(root, 'clone-retained-path')).not.toBeNull();
+
+      // 关闭旧弹窗后测试 D-R1-P1-09（交付 repoId 漂移拦截）
+      host.dispatchEvent(host.findByTestId(root, 'clone-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+
+      openMode = 'drift';
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      const remoteInput2 = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInput2 = host.findByTestId(root, 'clone-target-path-input')!;
+      const folderSel2 = host.findByTestId(root, 'clone-folder-select')!;
+      remoteInput2.value = 'https://example.invalid/drift.git';
+      host.dispatchEvent(remoteInput2, 'input');
+      targetInput2.value = clonedPath;
+      host.dispatchEvent(targetInput2, 'input');
+      folderSel2.value = 'folder-oss';
+      host.dispatchEvent(folderSel2, 'change');
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+
+      clones[1].emit({
+        kind: 'completed',
+        operationId: clones[1].request.operationId,
+        seq: 1,
+        repoId: expectedClonedRepoId,
+        worktreePath: clonedPath,
+        canonicalGitDirPath: `${clonedPath}/.git`,
+        stateVersion: 1,
+      });
+      clones[1].deferred.resolve({
+        operationId: clones[1].request.operationId,
+        terminalKind: 'completed',
+        repoId: expectedClonedRepoId,
+        worktreePath: clonedPath,
+        cleanupStatus: 'NotNeeded',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(12);
+
+      // 身份漂移时绝不切换 activeRepoId、绝不登记错位仓库到书签分组，且给出冲突提示
+      expect(repoStore.activeRepoId).toBeNull();
+      expect(bookmarkMutations).toHaveLength(0);
+      expect(host.getTextContent(root)).toContain(driftedRepoId);
+
+      // 4) D-R1-P2-05：身份匹配但分组书签保存失败时，打开仓库同时明确提示分组保存失败（不静默忽略）
+      openMode = 'match_with_folder_err';
+      host.dispatchEvent(host.findByTestId(root, 'bookmarks-clone-btn')!, 'click');
+      await flushAsyncTicks(6);
+      const remoteInput3 = host.findByTestId(root, 'clone-remote-url-input')!;
+      const targetInput3 = host.findByTestId(root, 'clone-target-path-input')!;
+      const folderSel3 = host.findByTestId(root, 'clone-folder-select')!;
+      remoteInput3.value = 'https://example.invalid/ok.git';
+      host.dispatchEvent(remoteInput3, 'input');
+      targetInput3.value = clonedPath;
+      host.dispatchEvent(targetInput3, 'input');
+      folderSel3.value = 'folder-oss';
+      host.dispatchEvent(folderSel3, 'change');
+      host.dispatchEvent(host.findByTestId(root, 'clone-submit-btn')!, 'click');
+      await flushAsyncTicks(8);
+
+      clones[2].emit({
+        kind: 'completed',
+        operationId: clones[2].request.operationId,
+        seq: 1,
+        repoId: expectedClonedRepoId,
+        worktreePath: clonedPath,
+        canonicalGitDirPath: `${clonedPath}/.git`,
+        stateVersion: 1,
+      });
+      clones[2].deferred.resolve({
+        operationId: clones[2].request.operationId,
+        terminalKind: 'completed',
+        repoId: expectedClonedRepoId,
+        worktreePath: clonedPath,
+        cleanupStatus: 'NotNeeded',
+        retainedTempPath: null,
+      });
+      await flushAsyncTicks(14);
+
+      expect(repoStore.activeRepoId).toBe(expectedClonedRepoId);
+      expect(bookmarkMutations).toHaveLength(1);
+      expect(host.getTextContent(root)).toContain('保存到指定书签分组失败');
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // b09 R2 (P2-04 & P1-12): 身份保存期间防关闭设置丢失结果 + 双独立窗口隔离与重开回读
+  // --------------------------------------------------------------------------
+  it('b09 R2: blocks closing or switching settings tab while identity save is in-flight, and preserves independent repo identity on separate window allocation and reopen', async () => {
+    const repoAId = 'repo-b09-r2-a';
+    const repoAPath = '/tmp/turret-b09-r2/repo-a';
+    const repoBId = 'repo-b09-r2-b';
+    const repoBPath = '/tmp/turret-b09-r2/repo-b';
+
+    const snapA = makeRepoSnapshot(repoAId, {
+      stateVersion: 2,
+      indexVersion: 2,
+      worktreePath: repoAPath,
+      headBranch: 'main',
+      headOid: makeOid(910),
+    });
+    const snapB = makeRepoSnapshot(repoBId, {
+      stateVersion: 4,
+      indexVersion: 4,
+      worktreePath: repoBPath,
+      headBranch: 'main',
+      headOid: makeOid(911),
+    });
+
+    let identityA: RepoIdentitySnapshot = {
+      repoId: repoAId,
+      gitDirPath: `${repoAPath}/.git`,
+      commonGitDirPath: `${repoAPath}/.git`,
+      sharesGitDir: false,
+      configVersion: 'cfg-v1-sha256:r2-a-1',
+      userName: { localValue: null, effectiveValue: 'Global A', origin: 'Global' },
+      userEmail: { localValue: null, effectiveValue: 'global@turret.example', origin: 'Global' },
+      gpgSign: { localSetting: 'Inherit', effectiveEnabled: true, origin: 'Global' },
+    };
+    const identityB: RepoIdentitySnapshot = {
+      repoId: repoBId,
+      gitDirPath: `${repoBPath}/.git`,
+      commonGitDirPath: `${repoBPath}/.git`,
+      sharesGitDir: false,
+      configVersion: 'cfg-v1-sha256:r2-b-1',
+      userName: { localValue: 'Window B Dev', effectiveValue: 'Window B Dev', origin: 'Local' },
+      userEmail: { localValue: 'b@turret.local', effectiveValue: 'b@turret.local', origin: 'Local' },
+      gpgSign: { localSetting: 'Disabled', effectiveEnabled: false, origin: 'Local' },
+    };
+
+    const saveDeferred = createDeferred<RepoIdentityUpdateResponse>();
+    const focusResponses: WindowFocusResponse[] = [];
+
+    const { transport } = createMockAppTransport({
+      [IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO]: (args): WindowFocusResponse => {
+        const req = readRequestArg<WindowFocusRequest>(args);
+        if (req.path === repoAPath) {
+          const resp: WindowFocusResponse = {
+            outcome: 'OpenedNew',
+            windowLabel: 'main',
+            repoId: repoAId,
+            canonicalWorktreePath: repoAPath,
+            canonicalGitDirPath: `${repoAPath}/.git`,
+            snapshot: snapA,
+          };
+          focusResponses.push(resp);
+          return resp;
+        }
+        // 生产多窗语义：当 main 窗口已有 repoA 时，打开独立仓库 B 分配独立窗口 label 'repo-2'
+        const resp: WindowFocusResponse = {
+          outcome: 'OpenedNew',
+          windowLabel: 'repo-2',
+          repoId: repoBId,
+          canonicalWorktreePath: repoBPath,
+          canonicalGitDirPath: `${repoBPath}/.git`,
+          snapshot: snapB,
+        };
+        focusResponses.push(resp);
+        return resp;
+      },
+      [IPC_COMMANDS.REPO_LIST_REFS]: (args) => {
+        const req = readRequestArg<ListRefsRequest>(args);
+        return makeRichRefsSnapshot(req.repoId, {
+          stateVersion: req.repoId === repoBId ? 4 : 2,
+          headRef: 'refs/heads/main',
+          headOid: makeOid(req.repoId === repoBId ? 911 : 910),
+        });
+      },
+      [IPC_COMMANDS.REPO_GET_IDENTITY]: (args): RepoIdentitySnapshot => {
+        const req = readRequestArg<RepoIdentityRequest>(args);
+        return req.repoId === repoBId ? structuredClone(identityB) : structuredClone(identityA);
+      },
+      [IPC_COMMANDS.REPO_SET_IDENTITY]: () => saveDeferred.promise,
+    });
+    setIpcTransportAdapter(transport);
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<AppMountProps>(
+        'src/App.svelte',
+        host.renderer,
+      );
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main', windowBridge: null },
+      });
+      await flushAsyncTicks(12);
+
+      // 1) 在 main 窗口打开 repoA 并进入仓库身份页签发起保存（挂起中）
+      await openRepoThroughToolbar(host, root, repoAPath);
+      host.dispatchWindowEvent(
+        'keydown',
+        createMockKeyboardEvent({ key: ',', code: 'Comma', metaKey: true }),
+      );
+      await flushAsyncTicks(8);
+      host.dispatchEvent(host.findByTestId(root, 'settings-tab-identity')!, 'click');
+      await flushAsyncTicks(10);
+
+      const nameInput = host.findByTestId(root, 'repo-identity-userName-input')!;
+      nameInput.value = 'Saved Alice A';
+      host.dispatchEvent(nameInput, 'input');
+      flushSync();
+      host.dispatchEvent(host.findByTestId(root, 'repo-identity-save-btn')!, 'click');
+      await flushAsyncTicks(6);
+
+      // D-R1-P2-04：保存进行中禁用「关闭设置」按钮且按 Cmd+, 不关闭抽屉
+      const closeSettingsBtn = host.findByTestId(root, 'settings-close-btn')!;
+      expect(closeSettingsBtn.disabled).toBe(true);
+      host.dispatchEvent(closeSettingsBtn, 'click');
+      host.dispatchWindowEvent(
+        'keydown',
+        createMockKeyboardEvent({ key: ',', code: 'Comma', metaKey: true }),
+      );
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'settings-drawer')).not.toBeNull();
+      expect(host.findByTestId(root, 'repo-identity-panel')).not.toBeNull();
+
+      // 保存完成：结果完整呈现且恢复可关闭
+      identityA = {
+        ...identityA,
+        configVersion: 'cfg-v1-sha256:r2-a-2',
+        userName: { localValue: 'Saved Alice A', effectiveValue: 'Saved Alice A', origin: 'Local' },
+      };
+      saveDeferred.resolve({
+        repoId: repoAId,
+        operationId: 'op-b09-r2-save-a',
+        allSucceeded: true,
+        results: [
+          {
+            field: 'userName',
+            gitConfigKey: 'user.name',
+            requestedOp: 'set',
+            succeeded: true,
+            error: null,
+          },
+          {
+            field: 'userEmail',
+            gitConfigKey: 'user.email',
+            requestedOp: 'keep',
+            succeeded: true,
+            error: null,
+          },
+          {
+            field: 'gpgSign',
+            gitConfigKey: 'commit.gpgSign',
+            requestedOp: 'keep',
+            succeeded: true,
+            error: null,
+          },
+        ],
+        snapshot: structuredClone(identityA),
+      });
+      await flushAsyncTicks(10);
+
+      expect(host.findByTestId(root, 'repo-identity-success')).not.toBeNull();
+      expect(host.findByTestId(root, 'settings-close-btn')!.disabled).toBe(false);
+
+      // 2) 打开 repoB 时后端分配独立窗口 'repo-2'：main 窗口保持 repoA 不被串改，同时验证重开设置回读 repoA 身份一致
+      await sleepMs(95);
+      await openRepoThroughToolbar(host, root, repoBPath);
+      await flushAsyncTicks(10);
+
+      expect(focusResponses.some((r) => r.repoId === repoBId && r.windowLabel === 'repo-2')).toBe(
+        true,
+      );
+      expect(repoStore.activeRepoId).toBe(repoAId);
+
+      // 关闭并重新打开设置，确认回读的 repoA 身份仍为刚保存的 'Saved Alice A'
+      host.dispatchEvent(host.findByTestId(root, 'settings-close-btn')!, 'click');
+      await flushAsyncTicks(6);
+      expect(host.findByTestId(root, 'settings-drawer')).toBeNull();
+
+      host.dispatchWindowEvent(
+        'keydown',
+        createMockKeyboardEvent({ key: ',', code: 'Comma', metaKey: true }),
+      );
+      await flushAsyncTicks(10);
+      expect(
+        host.getTextContent(host.findByTestId(root, 'repo-identity-userName-effective')!),
+      ).toContain('Saved Alice A');
+    } finally {
+      if (mounted !== null) {
+        await unmount(mounted);
+      }
+      restoreGlobals();
     }
   });
 });

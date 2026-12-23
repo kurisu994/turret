@@ -1321,8 +1321,7 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
         .expect_err("repo_push with unregistered repo_id must return InvalidInput");
         assert_eq!(err_repo_push.code, AppErrorCode::InvalidInput);
 
-        // 3b. 11C.1 已实现的 6 个分支写命令在未注册 repoId 下返回 `AppErrorCode::InvalidInput`，
-        //     其余 2 个 11D.3 身份桩命令在合法参数下继续返回 `AppErrorCode::NotImplemented`
+        // 3b. 11C.1 已实现的 6 个分支写命令与 11D.3 已实现的 2 个单仓身份命令在未注册 repoId 下均返回 `AppErrorCode::InvalidInput`
 
         let err_branch_create = commands::repo_branch_create(BranchCreateRequest {
             repo_id: "repo-11p".to_string(),
@@ -1395,8 +1394,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             repo_id: "repo-11p".to_string(),
         })
         .await
-        .expect_err("repo_get_identity stub must return NotImplemented");
-        assert_eq!(err_get_identity.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_get_identity with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_get_identity.code, AppErrorCode::InvalidInput);
 
         let err_set_identity = commands::repo_set_identity(RepoIdentityUpdateRequest {
             repo_id: "repo-11p".to_string(),
@@ -1408,8 +1407,8 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             gpg_sign: GpgSignFieldPatch::Keep,
         })
         .await
-        .expect_err("repo_set_identity stub must return NotImplemented");
-        assert_eq!(err_set_identity.code, AppErrorCode::NotImplemented);
+        .expect_err("repo_set_identity with unregistered repo_id must return InvalidInput");
+        assert_eq!(err_set_identity.code, AppErrorCode::InvalidInput);
     });
 
     app_data_fixture.assert_isolated_unchanged();

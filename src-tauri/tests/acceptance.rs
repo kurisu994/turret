@@ -216,7 +216,7 @@ fn contract_acceptance_manifest_integrity() {
 
 #[test]
 fn contract_acceptance_b_manifest_integrity() {
-    // C-R1-P1-11：校验正式验收入口 acceptance.rs 注册的 cases/b.rs 完整覆盖 b01..=b07、并发多窗与全部 11C R2 回归用例，
+    // C-R1-P1-11 / 11D.4：校验正式验收入口 acceptance.rs 注册的 cases/b.rs 完整覆盖 b01..=b09、并发多窗与全部 11C R2 回归用例，
     // 确保 `cargo test --locked --test acceptance b01` 等命令精确命中且零漂移
     let test_fns = collect_rust_test_fn_names(CASES_B_SOURCE);
     assert!(
@@ -232,7 +232,7 @@ fn contract_acceptance_b_manifest_integrity() {
         );
     }
 
-    let required_b_ids: Vec<String> = (1..=7).map(|n| format!("b{n:02}")).collect();
+    let required_b_ids: Vec<String> = (1..=9).map(|n| format!("b{n:02}")).collect();
     for id in &required_b_ids {
         let prefix = format!("{id}_");
         let matched: Vec<&String> = test_fns
@@ -265,7 +265,7 @@ fn contract_acceptance_b_manifest_integrity() {
     let expected_b_id_set: BTreeSet<String> = required_b_ids.into_iter().collect();
     assert_eq!(
         discovered_b_ids, expected_b_id_set,
-        "bXX test IDs in cases/b.rs must exactly match b01..=b07 without gaps or extras"
+        "bXX test IDs in cases/b.rs must exactly match b01..=b09 without gaps or extras"
     );
 
     let required_extra_names = [
@@ -293,7 +293,7 @@ fn contract_acceptance_b_manifest_integrity() {
         );
     }
 
-    let expected_total = 7 + required_extra_names.len();
+    let expected_total = 9 + required_extra_names.len();
     assert_eq!(
         test_fns.len(),
         expected_total,

@@ -66,8 +66,8 @@ fn wave_11c_manifest_integrity_and_policy_guard() {
         );
     }
 
-    // 校验 b01..=b07 每个 ID 严格存在 1 条正式验收用例，无缺失或重复
-    let required_b_ids: Vec<String> = (1..=7).map(|n| format!("b{n:02}")).collect();
+    // 校验 b01..=b09 每个 ID 严格存在 1 条正式验收用例，无缺失或重复
+    let required_b_ids: Vec<String> = (1..=9).map(|n| format!("b{n:02}")).collect();
     for id in &required_b_ids {
         let prefix = format!("{id}_");
         let matched: Vec<&String> = test_fns
@@ -100,7 +100,7 @@ fn wave_11c_manifest_integrity_and_policy_guard() {
     let expected_b_id_set: BTreeSet<String> = required_b_ids.into_iter().collect();
     assert_eq!(
         discovered_b_ids, expected_b_id_set,
-        "bXX test IDs in cases/b.rs must exactly match b01..=b07 without gaps or extras"
+        "bXX test IDs in cases/b.rs must exactly match b01..=b09 without gaps or extras"
     );
 
     // 校验并发多窗不串流专项用例已注册
@@ -139,11 +139,11 @@ fn wave_11c_manifest_integrity_and_policy_guard() {
         );
     }
 
-    let expected_total = 7 + 1 + required_r2_regressions.len();
+    let expected_total = 9 + 1 + required_r2_regressions.len();
     assert_eq!(
         test_fns.len(),
         expected_total,
-        "cases/b.rs test manifest must contain exactly {expected_total} tests (b01..=b07 + concurrent_multi_window_no_stream_cross_talk + {} R2 regressions), found: {test_fns:?}",
+        "cases/b.rs test manifest must contain exactly {expected_total} tests (b01..=b09 + concurrent_multi_window_no_stream_cross_talk + {} R2 regressions), found: {test_fns:?}",
         required_r2_regressions.len()
     );
 

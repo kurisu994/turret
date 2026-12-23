@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,30 +23,37 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::support::m11_fixtures::{
-    audit_host_gitconfig_readonly, BareRemoteFixture, CloneSide, DualCloneFixture,
-    HostGitConfigAuditSnapshot, IsolatedGitConfigFixture,
+    audit_gitconfig_file_readonly, audit_host_gitconfig_readonly, BareRemoteFixture, CloneSide,
+    DualCloneFixture, HostGitConfigAuditSnapshot, IsolatedGitConfigFixture, SlowTransportFixture,
 };
 
 use turret_lib::env_fix::EnvFixState;
 use turret_lib::git::cli_writer::{
-    active_sync_operation_count, cancel_sync, execute_operation_exit, fetch_remote_with_env,
-    pull_remote_with_env, push_remote_with_env, stage_paths, OperationExitRequest,
+    active_sync_operation_count, cancel_sync, clone_repo_with_test_hooks, execute_operation_exit,
+    fetch_remote_with_env, pull_remote_with_env, push_remote_with_env, stage_paths,
+    wait_for_clone_cancelling, CloneTestHooks, OperationExitRequest,
 };
 use turret_lib::git::state::OperationExitAction;
 use turret_lib::ipc::{
-    validate_sync_stream_frame, AmendBaselineRequest, AppError, AppErrorCode,
-    BookmarkMutationRequest, BranchCreateRequest, BranchDeleteRequest, BranchOperationResponse,
-    BranchRenameRequest, CheckoutRefRequest, CommitDetailRequest, CommitHistoryRequest,
-    CommitRequest, DiffBasis, DiffKind, DiffRequest, FetchRequest, FileChangeStatus, HeadKind,
-    InitRepoRequest, LayoutSnapshot, ListRefsRequest, MergeBranchRequest, PullRequest,
-    PullStrategy, PushRequest, RebaseBranchRequest, RefKind, RefSelectionIntent, RepoOperationKind,
-    RepoSnapshot, StagePathsRequest, SyncAuthMode, SyncStreamFrame, WindowFocusOutcome,
-    WindowFocusRequest, WindowKind,
+    is_allowed_repo_identity_git_key, parse_git_clone_progress_chunk, validate_clone_stream_frame,
+    validate_repo_identity_update_request, validate_sync_stream_frame, AmendBaselineRequest,
+    AppError, AppErrorCode, BookmarkMutationRequest, BranchCreateRequest, BranchDeleteRequest,
+    BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest, CloneCancelRequest,
+    CloneCleanupStatus, ClonePhase, CloneProgressStreamAccumulator, CloneRepoRequest,
+    CloneStreamFrame, CloneTerminalKind, CommitDetailRequest, CommitHistoryRequest, CommitRequest,
+    DiffBasis, DiffKind, DiffRequest, FetchRequest, FileChangeStatus, GpgSignFieldPatch,
+    GpgSignSetting, HeadKind, IdentityValueOrigin, InitRepoRequest, LayoutSnapshot,
+    ListRefsRequest, MergeBranchRequest, PullRequest, PullStrategy, PushRequest,
+    RebaseBranchRequest, RefKind, RefSelectionIntent, RepoIdentityField, RepoIdentityGitConfigKey,
+    RepoIdentityPatchOp, RepoIdentityRequest, RepoIdentitySnapshot, RepoIdentityUpdateRequest,
+    RepoOperationKind, RepoSnapshot, StagePathsRequest, StringFieldPatch, SyncAuthMode,
+    SyncStreamFrame, WindowFocusOutcome, WindowFocusRequest, WindowKind,
 };
 use turret_lib::platform::{
     build_git_command_spec, build_std_command_os, current_platform, default_git_program,
-    is_executable_file, is_process_alive, set_executable_permissions, strip_inherited_git_env,
-    AuthMode, ExclusiveTempDir, OsCommandSpec, PathResolutionMode, PlatformTarget,
+    is_executable_file, is_process_alive, normalize_os_path, set_executable_permissions,
+    strip_inherited_git_env, symlink_file_identity, AuthMode, ExclusiveTempDir, FileIdentity,
+    OsCommandSpec, PathResolutionMode, PlatformTarget,
 };
 use turret_lib::{
     cancel_repo_operation, commands, dispatch_action_envelope_to_targets,
@@ -7123,5 +7130,4003 @@ fn regression_11c_r2_p2_01_p1_10_trace2_non_hook_pre_push_counterexample_and_env
         "isolated global gitconfig must remain byte-for-byte untouched"
     );
     assert_eq!(active_sync_operation_count(), 0);
+    app_data_fixture.assert_isolated_unchanged();
+}
+
+// ============================================================================
+// 波次 11D.4 · b08（Clone 慢传输进度/取消/清理竞态/交付登记）与 b09（单仓身份与 Q11 差集）
+// ============================================================================
+
+/// 跨平台限速 `git upload-pack` 包装脚本（按块延迟转发对象流、可选原子落盘 PID 标记并在终止时回收子进程）
+const B08_SLOW_UPLOAD_PACK_PY: &str = r#"import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+
+try:
+    import msvcrt
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+except (ImportError, AttributeError, OSError):
+    pass
+
+cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow_pack_cfg.json")
+with open(cfg_path, "r", encoding="utf-8") as cfg_file:
+    cfg = json.load(cfg_file)
+
+proc = subprocess.Popen(
+    [cfg["gitBin"], "upload-pack", *sys.argv[1:]],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+)
+
+pid_marker = cfg.get("pidMarkerPath")
+if pid_marker:
+    tmp_marker = pid_marker + ".tmp"
+    with open(tmp_marker, "w", encoding="utf-8") as mf:
+        json.dump({"wrapperPid": os.getpid(), "uploadPackPid": proc.pid}, mf)
+        mf.flush()
+        os.fsync(mf.fileno())
+    os.replace(tmp_marker, pid_marker)
+
+stop_event = threading.Event()
+chunk_size = max(256, int(cfg["chunkSize"]))
+delay_sec = max(0.0, float(cfg["delayMs"]) / 1000.0)
+
+def cleanup_child():
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+def handle_signal(_signum, _frame):
+    stop_event.set()
+    cleanup_child()
+    os._exit(143)
+
+for sig_name in ("SIGTERM", "SIGINT"):
+    sig = getattr(signal, sig_name, None)
+    if sig is not None:
+        try:
+            signal.signal(sig, handle_signal)
+        except (OSError, ValueError):
+            pass
+
+def forward_stdin():
+    try:
+        in_fd = sys.stdin.fileno()
+        child_in_fd = proc.stdin.fileno()
+        while not stop_event.is_set():
+            data = os.read(in_fd, 4096)
+            if not data:
+                break
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(child_in_fd, view[written:])
+                if n <= 0:
+                    return
+                written += n
+    except OSError:
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+threading.Thread(target=forward_stdin, daemon=True).start()
+
+exit_code = 0
+try:
+    child_out_fd = proc.stdout.fileno()
+    out_fd = sys.stdout.fileno()
+    while not stop_event.is_set():
+        data = os.read(child_out_fd, chunk_size)
+        if not data:
+            break
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(out_fd, view[written:])
+            if n <= 0:
+                raise BrokenPipeError("stdout closed")
+            written += n
+        if delay_sec > 0.0 and stop_event.wait(delay_sec):
+            break
+except (BrokenPipeError, OSError):
+    stop_event.set()
+    cleanup_child()
+    exit_code = 1
+finally:
+    stop_event.set()
+    try:
+        proc.stdout.close()
+    except OSError:
+        pass
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        cleanup_child()
+    if exit_code == 0:
+        rc = proc.poll()
+        exit_code = rc if rc is not None else 1
+
+sys.exit(exit_code)
+"#;
+
+/// 限速 `upload-pack` 包装器落盘的进程 PID 标记，用于验证取消后整棵进程树零残留
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct B08UploadPackPidMarker {
+    wrapper_pid: u32,
+    upload_pack_pid: u32,
+}
+
+/// 构造用于 b08 多阶段取消与屏障交互的多线程 Tokio 运行时（4 工作线程，零 Tokio 宏）
+fn build_b08_multi_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("build b08 multi-thread tokio runtime")
+}
+
+/// POSIX 单引号安全转义（供 `--upload-pack=...` 组合跨平台路径）
+fn b08_sh_single_quote(raw: &str) -> String {
+    let escaped = raw.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+/// 在独立控制目录中写入跨平台限速 `slow_upload_pack.py` 与配置并返回 `--upload-pack` 命令字符串
+fn write_b08_slow_upload_pack_fixture(
+    ctrl_dir: &Path,
+    env_state: &EnvFixState,
+    chunk_size: usize,
+    delay_ms: u64,
+    pid_marker_path: Option<&Path>,
+) -> String {
+    fs::create_dir_all(ctrl_dir).expect("create b08 slow upload-pack ctrl dir");
+    let python_bin = resolve_python3_for_test(env_state);
+    let git_bin_raw = env_state.resolve_git_program(None);
+    let git_bin = strip_windows_verbatim_prefix(Path::new(&git_bin_raw))
+        .to_string_lossy()
+        .into_owned();
+
+    let slow_script = ctrl_dir.join("slow_upload_pack.py");
+    fs::write(&slow_script, B08_SLOW_UPLOAD_PACK_PY.as_bytes())
+        .expect("write b08 slow_upload_pack.py");
+
+    let pid_marker_str = pid_marker_path.map(|p| {
+        strip_windows_verbatim_prefix(p)
+            .to_string_lossy()
+            .into_owned()
+    });
+    fs::write(
+        ctrl_dir.join("slow_pack_cfg.json"),
+        serde_json::to_vec_pretty(&json!({
+            "gitBin": git_bin,
+            "chunkSize": chunk_size,
+            "delayMs": delay_ms,
+            "pidMarkerPath": pid_marker_str,
+        }))
+        .expect("serialize b08 slow_pack_cfg.json"),
+    )
+    .expect("write b08 slow_pack_cfg.json");
+
+    let canonical_script = fs::canonicalize(&slow_script).unwrap_or(slow_script);
+    let script_git_path = normalize_os_path(
+        &strip_windows_verbatim_prefix(&canonical_script).to_string_lossy(),
+        current_platform(),
+    )
+    .git_path;
+    let python_git_path = normalize_os_path(
+        &strip_windows_verbatim_prefix(&python_bin).to_string_lossy(),
+        current_platform(),
+    )
+    .git_path;
+
+    format!(
+        "{} {}",
+        b08_sh_single_quote(&python_git_path),
+        b08_sh_single_quote(&script_git_path)
+    )
+}
+
+/// 跨平台通过 Python 3 创建文件或目录符号链接（零平台条件编译分支）
+fn try_create_symlink_via_python(
+    env_state: &EnvFixState,
+    target: &Path,
+    link: &Path,
+    is_dir: bool,
+) -> bool {
+    let python_bin = resolve_python3_for_test(env_state);
+    let target_clean = strip_windows_verbatim_prefix(target);
+    let link_clean = strip_windows_verbatim_prefix(link);
+    let output = Command::new(python_bin)
+        .arg("-c")
+        .arg("import os, sys; os.symlink(sys.argv[1], sys.argv[2], target_is_directory=(sys.argv[3] == '1'))")
+        .arg(&target_clean)
+        .arg(&link_clean)
+        .arg(if is_dir { "1" } else { "0" })
+        .output();
+    output.is_ok_and(|out| out.status.success())
+}
+
+/// 11D（b08 / b09）专用隔离应用数据与配置夹具：
+/// 绝不读取真实宿主 `~/.gitconfig`，而是建立独立隔离的 `active-app-data`、`decoy-app-data/bookmarks.json`
+/// 与 `decoy-home/.gitconfig` 诱饵，并验证测试全程零触碰诱饵文件。
+struct IsolatedDTrackFixture {
+    _root_guard: ExclusiveTempDir,
+    fixture_root: PathBuf,
+    active_data_dir: PathBuf,
+    decoy_data_dir: PathBuf,
+    decoy_bookmarks_path: PathBuf,
+    decoy_digest_before: DecoyBookmarksDigest,
+    decoy_gitconfig_path: PathBuf,
+    decoy_gitconfig_before: HostGitConfigAuditSnapshot,
+}
+
+impl IsolatedDTrackFixture {
+    fn new(label: &str) -> Self {
+        let root_guard = ExclusiveTempDir::new_or_panic(&format!("turret-11d-{label}-appdata"));
+        let fixture_root =
+            fs::canonicalize(root_guard.path()).unwrap_or_else(|_| root_guard.path().to_path_buf());
+        let active_data_dir = fixture_root.join("active-app-data");
+        let decoy_data_dir = fixture_root.join("decoy-app-data");
+        let decoy_home_dir = fixture_root.join("decoy-home");
+        fs::create_dir_all(&active_data_dir).expect("create isolated 11d active app-data dir");
+        fs::create_dir_all(&decoy_data_dir).expect("create isolated 11d decoy app-data dir");
+        fs::create_dir_all(&decoy_home_dir).expect("create isolated 11d decoy home dir");
+
+        let decoy_bookmarks_path = decoy_data_dir.join("bookmarks.json");
+        let decoy_payload = json!({
+            "schemaVersion": 1,
+            "folders": [{
+                "id": "decoy-11d-folder",
+                "name": format!("Decoy 11D Folder ({label})"),
+                "parentId": null,
+                "sortOrder": 0
+            }],
+            "bookmarks": [{
+                "id": "decoy-11d-bm",
+                "name": "Decoy 11D Protected Repo",
+                "worktreePath": "/decoy/nonexistent/turret-11d",
+                "canonicalGitDirPath": "/decoy/nonexistent/turret-11d/.git",
+                "folderId": "decoy-11d-folder",
+                "sortOrder": 0,
+                "addedAtMs": 1_720_000_000_000_u64,
+                "summary": null
+            }],
+            "recents": []
+        });
+        let decoy_bytes =
+            serde_json::to_vec_pretty(&decoy_payload).expect("serialize 11d decoy bookmarks.json");
+        fs::write(&decoy_bookmarks_path, &decoy_bytes)
+            .expect("write isolated 11d decoy bookmarks.json");
+        let decoy_digest_before = digest_bookmarks_file(&decoy_bookmarks_path);
+        assert!(decoy_digest_before.exists && decoy_digest_before.byte_len > 0);
+        assert_ne!(
+            canonicalize_path_within_fixture(&active_data_dir),
+            canonicalize_path_within_fixture(&decoy_data_dir),
+            "active and decoy app-data directories must remain disjoint"
+        );
+
+        let decoy_gitconfig_path = decoy_home_dir.join(".gitconfig");
+        fs::write(
+            &decoy_gitconfig_path,
+            b"[user]\n\tname = Decoy Isolated Host User\n\temail = decoy-host@invalid.local\n",
+        )
+        .expect("write isolated 11d decoy .gitconfig");
+        let decoy_gitconfig_before = audit_gitconfig_file_readonly(&decoy_gitconfig_path)
+            .expect("audit isolated decoy .gitconfig before test");
+        assert!(decoy_gitconfig_before.exists);
+
+        Self {
+            _root_guard: root_guard,
+            fixture_root,
+            active_data_dir,
+            decoy_data_dir,
+            decoy_bookmarks_path,
+            decoy_digest_before,
+            decoy_gitconfig_path,
+            decoy_gitconfig_before,
+        }
+    }
+
+    fn active_data_dir(&self) -> &Path {
+        &self.active_data_dir
+    }
+
+    fn assert_state_confined(&self, state: &AppState) {
+        let configured = state
+            .repo_manager
+            .configured_data_dir()
+            .expect("11d test AppState must explicitly configure an isolated data_dir");
+        let effective = state.repo_manager.data_dir();
+        let configured_canon = canonicalize_path_within_fixture(&configured);
+        let effective_canon = canonicalize_path_within_fixture(&effective);
+        assert!(
+            configured_canon.starts_with(&self.fixture_root)
+                && effective_canon.starts_with(&self.fixture_root),
+            "AppState data_dir escaped isolated 11d fixture root '{}'",
+            self.fixture_root.display()
+        );
+        assert!(
+            configured_canon.starts_with(&self.active_data_dir)
+                && effective_canon.starts_with(&self.active_data_dir),
+            "AppState data_dir must remain inside active_data_dir '{}'",
+            self.active_data_dir.display()
+        );
+        assert!(
+            !effective_canon.starts_with(&self.decoy_data_dir),
+            "AppState data_dir must never touch decoy_data_dir '{}'",
+            self.decoy_data_dir.display()
+        );
+    }
+
+    fn assert_isolated_unchanged(&self) {
+        let digest_after = digest_bookmarks_file(&self.decoy_bookmarks_path);
+        assert_eq!(
+            digest_after, self.decoy_digest_before,
+            "isolated 11d decoy bookmarks.json must remain byte-for-byte unchanged"
+        );
+
+        let active_bookmarks = self.active_data_dir.join("bookmarks.json");
+        if let Ok(meta) = fs::symlink_metadata(&active_bookmarks) {
+            assert!(
+                !meta.file_type().is_symlink(),
+                "active bookmarks.json must not be a symlink"
+            );
+            let canon = canonicalize_path_within_fixture(&active_bookmarks);
+            assert!(
+                canon.starts_with(&self.active_data_dir) && canon.starts_with(&self.fixture_root),
+                "active bookmarks.json '{}' escaped 11d fixture root '{}'",
+                canon.display(),
+                self.fixture_root.display()
+            );
+        }
+
+        let decoy_gitconfig_after = audit_gitconfig_file_readonly(&self.decoy_gitconfig_path)
+            .expect("audit isolated decoy .gitconfig after test");
+        assert_eq!(
+            decoy_gitconfig_after, self.decoy_gitconfig_before,
+            "isolated 11d decoy .gitconfig must remain byte-for-byte unchanged"
+        );
+    }
+}
+
+/// 统计指定父目录下 `.turret-clone-tmp-*` 半成品暂存目录数量（读取目录失败显式 panic，绝不静默返回 0）
+fn count_clone_tmp_dirs(parent: &Path) -> usize {
+    let entries = fs::read_dir(parent).unwrap_or_else(|err| {
+        panic!(
+            "read_dir failed while auditing clone tmp dirs in '{}': {err}",
+            parent.display()
+        )
+    });
+    let mut count = 0usize;
+    for entry_res in entries {
+        let entry = entry_res.unwrap_or_else(|err| {
+            panic!(
+                "dir entry error while auditing clone tmp dirs in '{}': {err}",
+                parent.display()
+            )
+        });
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".turret-clone-tmp-"))
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// 构造包含大量真实深层 Delta 对象的本地裸远端（通过 `git fast-import` + `git repack --depth=400`），
+/// 使 `git clone --progress --no-local` 在 `index-pack` 阶段稳定产出真实 `Resolving deltas` 进度流并支持中途取消。
+fn create_b08_heavy_delta_bare_repo(parent: &Path, isolation_root: &Path) -> (PathBuf, String) {
+    let bare_dir = parent.join("heavy-delta-remote.git");
+    fs::create_dir_all(&bare_dir).expect("create heavy delta bare dir");
+
+    let init_out = build_isolated_git_cmd(
+        &bare_dir,
+        isolation_root,
+        &["init", "--bare", "--template="],
+        false,
+    )
+    .output()
+    .expect("spawn git init --bare for heavy delta repo");
+    assert!(
+        init_out.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let mut base_lines: Vec<String> = (0..1800)
+        .map(|i| format!("line-{i:04}-abcdefgh0123456789abcdefgh0123456789abcdefgh0123456789abcdefgh0123456789"))
+        .collect();
+    let total_commits = 1500usize;
+
+    let mut fi_cmd = build_isolated_git_cmd(
+        &bare_dir,
+        isolation_root,
+        &["fast-import", "--quiet"],
+        false,
+    );
+    fi_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut fi_child = fi_cmd.spawn().expect("spawn git fast-import");
+    {
+        let stdin = fi_child.stdin.as_mut().expect("fast-import stdin");
+        for commit_idx in 1..=total_commits {
+            let line_slot = commit_idx % base_lines.len();
+            base_lines[line_slot] = format!(
+                "mut-{commit_idx:04}-ZYXWVUTSRQPONMLKZYXWVUTSRQPONMLKZYXWVUTSRQPONMLKZYXWVUTSRQPONMLK"
+            );
+            let mut body = String::with_capacity(base_lines.len() * 82);
+            for line in &base_lines {
+                body.push_str(line);
+                body.push('\n');
+            }
+            let body_bytes = body.as_bytes();
+            let msg = format!("chore(delta): commit #{commit_idx}\n");
+            let mut header = format!(
+                "commit refs/heads/main\nmark :{commit_idx}\ncommitter Turret Delta <delta@turret.local> {} +0000\ndata {}\n{msg}",
+                1_720_000_000 + commit_idx as i64,
+                msg.len()
+            );
+            if commit_idx > 1 {
+                header.push_str(&format!("from :{}\n", commit_idx - 1));
+            }
+            header.push_str(&format!(
+                "M 100644 inline delta_payload.txt\ndata {}\n",
+                body_bytes.len()
+            ));
+            stdin
+                .write_all(header.as_bytes())
+                .expect("write fast-import commit header");
+            stdin
+                .write_all(body_bytes)
+                .expect("write fast-import blob bytes");
+            stdin
+                .write_all(b"\n")
+                .expect("write fast-import trailing newline");
+        }
+    }
+    let fi_out = fi_child
+        .wait_with_output()
+        .expect("wait for git fast-import");
+    assert!(
+        fi_out.status.success(),
+        "git fast-import failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fi_out.stdout),
+        String::from_utf8_lossy(&fi_out.stderr)
+    );
+
+    let sym_out = build_isolated_git_cmd(
+        &bare_dir,
+        isolation_root,
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+        false,
+    )
+    .output()
+    .expect("set HEAD on heavy delta bare repo");
+    assert!(
+        sym_out.status.success(),
+        "symbolic-ref HEAD failed: {}",
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+
+    let repack_out = build_isolated_git_cmd(
+        &bare_dir,
+        isolation_root,
+        &["repack", "-a", "-d", "--depth=400", "--window=50", "-q"],
+        false,
+    )
+    .output()
+    .expect("repack heavy delta bare repo");
+    assert!(
+        repack_out.status.success(),
+        "git repack heavy delta repo failed: {}",
+        String::from_utf8_lossy(&repack_out.stderr)
+    );
+
+    let normalized = strip_windows_verbatim_prefix(&bare_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let url = format!("file:///{}", normalized.trim_start_matches('/'));
+    (bare_dir, url)
+}
+
+/// Clone 流式帧消费端严格序列校验状态机：校验单帧契约、`operation_id` 归属、`seq` 严格递增、终态互斥与终态后拒收追帧
+struct CloneStreamFrameValidator {
+    expected_operation_id: String,
+    last_seq: u64,
+    terminal_seen: Option<CloneTerminalKind>,
+}
+
+impl CloneStreamFrameValidator {
+    fn new(expected_operation_id: impl Into<String>) -> Self {
+        Self {
+            expected_operation_id: expected_operation_id.into(),
+            last_seq: 0,
+            terminal_seen: None,
+        }
+    }
+
+    fn accept(&mut self, frame: &CloneStreamFrame) -> Result<(), &'static str> {
+        if validate_clone_stream_frame(frame).is_err() {
+            return Err("invalid_frame");
+        }
+        if self.terminal_seen.is_some() {
+            return Err("after_terminal");
+        }
+        let (op_id, seq, term_kind) = match frame {
+            CloneStreamFrame::Progress {
+                operation_id, seq, ..
+            } => (operation_id.as_str(), *seq, None),
+            CloneStreamFrame::Completed {
+                operation_id, seq, ..
+            } => (
+                operation_id.as_str(),
+                *seq,
+                Some(CloneTerminalKind::Completed),
+            ),
+            CloneStreamFrame::Failed {
+                operation_id, seq, ..
+            } => (operation_id.as_str(), *seq, Some(CloneTerminalKind::Failed)),
+            CloneStreamFrame::Cancelled {
+                operation_id, seq, ..
+            } => (
+                operation_id.as_str(),
+                *seq,
+                Some(CloneTerminalKind::Cancelled),
+            ),
+        };
+        if op_id != self.expected_operation_id {
+            return Err("wrong_operation_id");
+        }
+        if seq <= self.last_seq {
+            return Err("stale_or_duplicate_seq");
+        }
+        self.last_seq = seq;
+        if let Some(kind) = term_kind {
+            self.terminal_seen = Some(kind);
+        }
+        Ok(())
+    }
+
+    fn terminal_kind(&self) -> Option<CloneTerminalKind> {
+        self.terminal_seen
+    }
+
+    fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+}
+
+/// 统一校验一组真实 Clone 流式帧的合法性、严格递增 `seq` 与末尾唯一终态，并返回校验器供追帧负例测试
+fn assert_clone_stream_invariants(
+    frames: &[CloneStreamFrame],
+    expected_op_id: &str,
+    expected_terminal: CloneTerminalKind,
+) -> CloneStreamFrameValidator {
+    assert!(
+        !frames.is_empty(),
+        "clone stream '{expected_op_id}' must emit at least one frame"
+    );
+    let mut validator = CloneStreamFrameValidator::new(expected_op_id);
+    for (idx, frame) in frames.iter().enumerate() {
+        validator.accept(frame).unwrap_or_else(|reason| {
+            panic!("clone stream '{expected_op_id}' frame[{idx}] rejected ({reason}): {frame:?}")
+        });
+        if idx + 1 < frames.len() {
+            assert!(
+                validator.terminal_kind().is_none(),
+                "terminal frame appeared before end of stream at index {idx}: {frames:?}"
+            );
+        }
+    }
+    assert_eq!(
+        validator.terminal_kind(),
+        Some(expected_terminal),
+        "clone stream '{expected_op_id}' expected terminal {expected_terminal:?}, frames={frames:?}"
+    );
+    validator
+}
+
+/// 辅助验证 b08 场景 2：跨块进度解析、分片、`\r` 覆盖、阶段切换、未知总量不伪造百分比与序列守卫
+fn verify_b08_progress_parser_and_sequence_guard() {
+    // 1. 生产 CloneProgressStreamAccumulator 跨块分片、\r 覆盖与 6 阶段切换
+    let mut chunk_acc = CloneProgressStreamAccumulator::new();
+    let mut replayed = Vec::new();
+    for chunk in SlowTransportFixture::progress_replay_chunks_with_cr_and_splits() {
+        replayed.extend(chunk_acc.push_chunk(chunk));
+    }
+    replayed.extend(chunk_acc.finish());
+    assert!(chunk_acc.finish().is_empty());
+
+    for expected_phase in [
+        ClonePhase::Enumerating,
+        ClonePhase::Counting,
+        ClonePhase::Compressing,
+        ClonePhase::Receiving,
+        ClonePhase::Resolving,
+        ClonePhase::CheckingOut,
+    ] {
+        assert!(
+            replayed.iter().any(|item| item.phase == expected_phase),
+            "replayed clone progress missing phase {expected_phase:?}: {replayed:?}"
+        );
+    }
+    assert!(
+        replayed
+            .iter()
+            .any(|item| item.phase == ClonePhase::Receiving && item.percent == Some(42)),
+        "split chunk 'Receiving objects:  4' + '2%' must reassemble cleanly"
+    );
+
+    // 2. 任意 UTF-8 多字节切片（2 字节步长）重组与中文路径保留
+    let utf8_stream = concat!(
+        "Cloning into '/tmp/克隆验收-分片'...\n",
+        "remote: Counting objects:  50% (10/20)\r",
+        "Receiving objects:  75% (75/100)\r",
+        "Updating files: 100% (10/10), done."
+    );
+    let mut byte_acc = CloneProgressStreamAccumulator::new();
+    let mut byte_frames = Vec::new();
+    for slice in utf8_stream.as_bytes().chunks(2) {
+        byte_frames.extend(byte_acc.push_bytes(slice));
+    }
+    byte_frames.extend(byte_acc.finish());
+    assert_eq!(byte_frames.len(), 4);
+    assert_eq!(byte_frames[0].phase, ClonePhase::Preparing);
+    assert!(byte_frames[0]
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("克隆验收-分片")));
+    assert_eq!(byte_frames[2].phase, ClonePhase::Receiving);
+    assert_eq!(byte_frames[2].percent, Some(75));
+    assert_eq!(byte_frames[3].phase, ClonePhase::CheckingOut);
+    assert_eq!(byte_frames[3].percent, Some(100));
+
+    // 3. 未知总量样本绝不伪造百分比；畸形百分比行与带伪造百分比的未知总量帧均被严格拒收
+    for sample in SlowTransportFixture::unknown_total_progress_samples() {
+        let parsed = parse_git_clone_progress_chunk(sample);
+        assert!(
+            !parsed.is_empty(),
+            "unknown-total sample '{sample}' must parse phase"
+        );
+        for item in &parsed {
+            assert_eq!(
+                item.percent, None,
+                "unknown-total sample '{sample}' must keep percent=None: {item:?}"
+            );
+            assert!(item.total.is_none());
+        }
+    }
+    for malformed in [
+        "Receiving objects: -1% (1/100)",
+        "Receiving objects: 100% (0/0)",
+        "Receiving objects: 50% (101/100)",
+        "Receiving objects: 50%",
+    ] {
+        assert!(
+            parse_git_clone_progress_chunk(malformed).is_empty(),
+            "malformed progress chunk must be rejected: {malformed:?}"
+        );
+    }
+
+    let forged_unknown_total_frame = CloneStreamFrame::Progress {
+        operation_id: "op-b08-forged".to_string(),
+        seq: 1,
+        phase: ClonePhase::Receiving,
+        percent: Some(50),
+        received: Some(12),
+        total: None,
+        message: Some("forged percent without total".to_string()),
+    };
+    assert_eq!(
+        validate_clone_stream_frame(&forged_unknown_total_frame)
+            .expect_err("forged percent with total=None must fail validation")
+            .code,
+        AppErrorCode::InvalidInput
+    );
+
+    // 4. 非终态期间验证旧 seq 迟到帧与异流 operation_id 干扰帧一律被拒收
+    let mut seq_guard = CloneStreamFrameValidator::new("op-b08-seq-check");
+    seq_guard
+        .accept(&CloneStreamFrame::Progress {
+            operation_id: "op-b08-seq-check".to_string(),
+            seq: 2,
+            phase: ClonePhase::Receiving,
+            percent: Some(25),
+            received: Some(25),
+            total: Some(100),
+            message: None,
+        })
+        .expect("valid seq=2 progress must be accepted");
+    assert_eq!(
+        seq_guard.accept(&CloneStreamFrame::Progress {
+            operation_id: "op-b08-seq-check".to_string(),
+            seq: 1,
+            phase: ClonePhase::Receiving,
+            percent: Some(10),
+            received: Some(10),
+            total: Some(100),
+            message: None,
+        }),
+        Err("stale_or_duplicate_seq")
+    );
+    assert_eq!(
+        seq_guard.accept(&CloneStreamFrame::Progress {
+            operation_id: "op-b08-other-stream".to_string(),
+            seq: 3,
+            phase: ClonePhase::Receiving,
+            percent: Some(90),
+            received: Some(90),
+            total: Some(100),
+            message: None,
+        }),
+        Err("wrong_operation_id")
+    );
+}
+
+/// 递归采集目录下常规文件、符号链接与特殊节点的相对路径与内容/目标指纹清单（供 b09 Q11 精确文件差集校验，绝不忽略符号链接）
+fn capture_dir_sha256_manifest(root: &Path, skip_dot_git: bool) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, skip_dot_git: bool, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("read dir '{}' for Q11 manifest: {err}", dir.display()))
+            .map(|res| res.expect("read dir entry for Q11 manifest"))
+            .collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            if skip_dot_git && entry.file_name() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .unwrap_or_else(|err| panic!("stat '{}' for Q11 manifest: {err}", path.display()));
+            let rel = path
+                .strip_prefix(base)
+                .expect("strip manifest base root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).unwrap_or_else(|err| {
+                    panic!("read_link '{}' for Q11 manifest: {err}", path.display())
+                });
+                out.insert(
+                    rel,
+                    format!("symlink:{}", target.to_string_lossy().replace('\\', "/")),
+                );
+            } else if meta.is_dir() {
+                walk(base, &path, skip_dot_git, out);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).unwrap_or_else(|err| {
+                    panic!("read '{}' for Q11 manifest: {err}", path.display())
+                });
+                out.insert(rel, format!("file:{}", compute_sha256_hex(&bytes)));
+            } else {
+                out.insert(rel, format!("other:{:?}", meta.file_type()));
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    walk(root, root, skip_dot_git, &mut map);
+    map
+}
+
+/// 计算两份文件哈希清单之间的差集（新增、删除或内容哈希变更的相对路径集合）
+fn diff_sha256_manifests(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut changed = BTreeSet::new();
+    for (k, v_before) in before {
+        if after.get(k) != Some(v_before) {
+            changed.insert(k.clone());
+        }
+    }
+    for k in after.keys() {
+        if !before.contains_key(k) {
+            changed.insert(k.clone());
+        }
+    }
+    changed
+}
+
+/// 跨平台只读权限 RAII 守卫：构造时按顺序设 `set_readonly(true)`，析构时逆序恢复 `set_readonly(false)`
+struct ReadonlyPathGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl ReadonlyPathGuard {
+    fn protect(paths: Vec<PathBuf>) -> Self {
+        let mut protected = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut perms = fs::metadata(&path)
+                .unwrap_or_else(|err| {
+                    panic!("stat '{}' before set_readonly: {err}", path.display())
+                })
+                .permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&path, perms).unwrap_or_else(|err| {
+                panic!("set_readonly(true) failed for '{}': {err}", path.display())
+            });
+            protected.push(path);
+        }
+        Self { paths: protected }
+    }
+}
+
+impl Drop for ReadonlyPathGuard {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            if let Ok(meta) = fs::metadata(path) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+}
+
+/// 构造带独立全局配置与 `GIT_OPTIONAL_LOCKS=0` 的 b09 只读 Git 探针命令
+fn build_b09_readonly_git_cmd(
+    repo_dir: &Path,
+    isolation_root: &Path,
+    global_cfg: &Path,
+    args: &[&str],
+) -> Command {
+    let mut cmd = build_isolated_git_cmd(repo_dir, isolation_root, args, true);
+    for (k, v) in build_isolated_extra_envs(isolation_root, Some(global_cfg)) {
+        cmd.env(k, v);
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
+/// 执行 b09 只读 Git 探针并断言成功（强制 `GIT_OPTIONAL_LOCKS=0` 与隔离全局配置）
+fn run_b09_readonly_git_probe(
+    repo_dir: &Path,
+    isolation_root: &Path,
+    global_cfg: &Path,
+    args: &[&str],
+) -> String {
+    let out = build_b09_readonly_git_cmd(repo_dir, isolation_root, global_cfg, args)
+        .output()
+        .unwrap_or_else(|err| panic!("spawn b09 readonly git probe {args:?}: {err}"));
+    assert!(
+        out.status.success(),
+        "b09 readonly git probe {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+        repo_dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// 只读探针读取指定仓库 `--local` 配置键（仅当退出码为 1 且 stderr 为空表示键不存在时返回 `None`，其余错误显式 panic）
+fn read_b09_local_config_optional(
+    repo_dir: &Path,
+    isolation_root: &Path,
+    global_cfg: &Path,
+    key: &str,
+) -> Option<String> {
+    let out = build_b09_readonly_git_cmd(
+        repo_dir,
+        isolation_root,
+        global_cfg,
+        &["config", "--local", "--get", key],
+    )
+    .output()
+    .unwrap_or_else(|err| panic!("spawn b09 local config probe '{key}': {err}"));
+    if out.status.success() {
+        return Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        );
+    }
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(1) && stderr_str.trim().is_empty() {
+        return None;
+    }
+    panic!(
+        "b09 local config probe '{key}' failed unexpectedly in {} (code={:?}):\nstdout: {}\nstderr: {}",
+        repo_dir.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        stderr_str
+    );
+}
+
+/// 只读探针读取指定仓库全部 `--local` 配置键映射（规范化小写键 -> 值列表，用于 Q11 完整键差集审计）
+fn read_b09_local_config_map(
+    repo_dir: &Path,
+    isolation_root: &Path,
+    global_cfg: &Path,
+) -> BTreeMap<String, Vec<String>> {
+    let out = build_b09_readonly_git_cmd(
+        repo_dir,
+        isolation_root,
+        global_cfg,
+        &["config", "--local", "--list", "--null"],
+    )
+    .output()
+    .unwrap_or_else(|err| panic!("spawn b09 local config list probe: {err}"));
+    assert!(
+        out.status.success(),
+        "git config --local --list --null failed in {} (code={:?}): {}",
+        repo_dir.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for record in out.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let (raw_key, val) = match text.split_once('\n') {
+            Some((k, v)) => (k, v.to_string()),
+            None => (text.as_ref(), String::new()),
+        };
+        map.entry(raw_key.to_ascii_lowercase())
+            .or_default()
+            .push(val);
+    }
+    map
+}
+
+/// 只读探针读取指定仓库全部 `--show-scope --show-origin --list --null` 来源映射（`(scope, origin, key) -> Vec<value>`）
+fn read_b09_origin_config_map(
+    repo_dir: &Path,
+    isolation_root: &Path,
+    global_cfg: &Path,
+) -> BTreeMap<(String, String, String), Vec<String>> {
+    let out = build_b09_readonly_git_cmd(
+        repo_dir,
+        isolation_root,
+        global_cfg,
+        &[
+            "config",
+            "--show-scope",
+            "--show-origin",
+            "--list",
+            "--null",
+        ],
+    )
+    .output()
+    .unwrap_or_else(|err| panic!("spawn b09 origin config list probe: {err}"));
+    assert!(
+        out.status.success(),
+        "git config --show-scope --show-origin --list --null failed in {} (code={:?}): {}",
+        repo_dir.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parts: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    let non_empty_len = if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.len().saturating_sub(1)
+    } else {
+        parts.len()
+    };
+    assert_eq!(
+        non_empty_len % 3,
+        0,
+        "git config --show-scope --show-origin --list --null must emit NUL-delimited 3-tuples, got {non_empty_len} fields"
+    );
+    let mut map: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    let (chunks, remainder) = parts[..non_empty_len].as_chunks::<3>();
+    assert!(remainder.is_empty());
+    for chunk in chunks {
+        let scope = String::from_utf8_lossy(chunk[0]).to_ascii_lowercase();
+        let origin = String::from_utf8_lossy(chunk[1]).into_owned();
+        let kv = String::from_utf8_lossy(chunk[2]);
+        let (raw_key, val) = match kv.split_once('\n') {
+            Some((k, v)) => (k, v.to_string()),
+            None => (kv.as_ref(), String::new()),
+        };
+        map.entry((scope, origin, raw_key.to_ascii_lowercase()))
+            .or_default()
+            .push(val);
+    }
+    map
+}
+
+const B09_GIT_ARGV_SPY_PY: &str = r#"import json, os, subprocess, sys
+
+cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git_spy_cfg.json")
+with open(cfg_path, "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+entry = {"cwd": os.getcwd(), "argv": sys.argv[1:]}
+with open(cfg["logPath"], "a", encoding="utf-8") as log_fh:
+    log_fh.write(json.dumps(entry) + "\n")
+    log_fh.flush()
+
+proc = subprocess.run([cfg["realGitBin"], *sys.argv[1:]])
+sys.exit(proc.returncode)
+"#;
+
+#[derive(Debug, Clone, Deserialize)]
+struct B09GitArgvLogEntry {
+    #[allow(dead_code)]
+    cwd: String,
+    argv: Vec<String>,
+}
+
+/// 跨平台受控 `git` argv 代理（零平台 `#[cfg]`）：在 POSIX 宿主下注入 `EnvFixState::with_prepended_path_for_test` 拦截并记录被测代码拉起的每一次真实 `git` 进程参数
+struct B09GitArgvSpy {
+    _dir: ExclusiveTempDir,
+    log_path: PathBuf,
+    env_state: EnvFixState,
+    active: bool,
+}
+
+impl B09GitArgvSpy {
+    fn create() -> Self {
+        let dir = ExclusiveTempDir::new_or_panic("turret-11d-b09-git-spy");
+        let base_env = EnvFixState::new();
+        let log_path = dir.path().join("git_argv_spy.jsonl");
+        fs::write(&log_path, b"").expect("initialize b09 git argv spy log");
+
+        if current_platform() == PlatformTarget::Windows {
+            return Self {
+                _dir: dir,
+                log_path,
+                env_state: base_env,
+                active: false,
+            };
+        }
+
+        let python_bin = resolve_python3_for_test(&base_env);
+        let real_git_bin = base_env.resolve_git_program(None);
+        let spy_bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&spy_bin_dir).expect("create b09 git spy bin dir");
+
+        let py_script = spy_bin_dir.join("git_spy.py");
+        fs::write(&py_script, B09_GIT_ARGV_SPY_PY.as_bytes()).expect("write git_spy.py");
+        fs::write(
+            spy_bin_dir.join("git_spy_cfg.json"),
+            serde_json::to_vec_pretty(&json!({
+                "realGitBin": real_git_bin,
+                "logPath": strip_windows_verbatim_prefix(&log_path).to_string_lossy().into_owned(),
+            }))
+            .expect("serialize git_spy_cfg.json"),
+        )
+        .expect("write git_spy_cfg.json");
+
+        let wrapper_path = spy_bin_dir.join("git");
+        let py_str = python_bin.to_string_lossy().replace('\'', "'\"'\"'");
+        let script_str = py_script.to_string_lossy().replace('\'', "'\"'\"'");
+        let wrapper_content = format!("#!/bin/sh\nexec '{py_str}' -u '{script_str}' \"$@\"\n");
+        fs::write(&wrapper_path, wrapper_content.as_bytes()).expect("write git spy wrapper");
+        set_executable_permissions(&wrapper_path).expect("chmod +x git spy wrapper");
+
+        let spy_env = EnvFixState::with_prepended_path_for_test(spy_bin_dir);
+        let resolved = spy_env.resolve_git_program(None);
+        assert_eq!(
+            Path::new(&resolved),
+            wrapper_path.as_path(),
+            "EnvFixState::with_prepended_path_for_test must resolve b09 git spy wrapper"
+        );
+
+        Self {
+            _dir: dir,
+            log_path,
+            env_state: spy_env,
+            active: true,
+        }
+    }
+
+    fn env_state(&self) -> EnvFixState {
+        self.env_state.clone()
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn read_entries(&self) -> Vec<B09GitArgvLogEntry> {
+        let raw = fs::read_to_string(&self.log_path).unwrap_or_default();
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<B09GitArgvLogEntry>(line)
+                    .unwrap_or_else(|err| panic!("parse git spy jsonl '{line}': {err}"))
+            })
+            .collect()
+    }
+}
+
+/// 从真实 `git` argv 切片中提取 `config` 子命令的写操作目标键（非写操作返回 `None`），并严格校验不存在越界作用域标志
+fn audit_git_config_argv_and_extract_written_key(argv: &[String], label: &str) -> Option<String> {
+    // 跳过前置全局选项（如 -C <path>, -c <k=v>, --no-optional-locks, --git-dir=... 等）定位主子命令
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if matches!(
+            tok,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    if idx >= argv.len() || argv[idx] != "config" {
+        return None;
+    }
+
+    let cfg_args = &argv[idx + 1..];
+    for arg in cfg_args {
+        assert!(
+            !matches!(
+                arg.as_str(),
+                "--global"
+                    | "--system"
+                    | "--worktree"
+                    | "--file"
+                    | "-f"
+                    | "--blob"
+                    | "--edit"
+                    | "-e"
+            ) && !arg.starts_with("--file=")
+                && !arg.starts_with("--blob="),
+            "Q11 argv violation ({label}): forbidden scope/file flag '{arg}' in git config argv={argv:?}"
+        );
+    }
+
+    let is_read_only = cfg_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--list" | "-l" | "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch"
+        )
+    });
+    if is_read_only {
+        return None;
+    }
+
+    // 凡是写/删配置调用必须显式携带 `--local`
+    assert!(
+        cfg_args.iter().any(|a| a == "--local"),
+        "Q11 argv violation ({label}): git config write invocation missing --local: {argv:?}"
+    );
+
+    // 提取 `--` 之后或首个位置参数作为写入目标键名
+    let mut pos_args: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    for arg in cfg_args {
+        if after_double_dash {
+            pos_args.push(arg.as_str());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        pos_args.push(arg.as_str());
+    }
+
+    let key = pos_args.first().copied().unwrap_or_else(|| {
+        panic!("Q11 argv violation ({label}): git config write missing key: {argv:?}")
+    });
+    let key_lower = key.to_ascii_lowercase();
+    assert!(
+        is_allowed_repo_identity_git_key(key),
+        "Q11 argv violation ({label}): git config write touched non-allowlisted key '{key}': {argv:?}"
+    );
+    Some(key_lower)
+}
+
+/// 从 `RepoIdentityUpdateRequest` 提取本次请求中非 `Keep` 字段对应的白名单键集合（全小写）
+fn expected_non_keep_identity_keys(req: &RepoIdentityUpdateRequest) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if !matches!(req.user_name, StringFieldPatch::Keep) {
+        keys.insert("user.name".to_string());
+    }
+    if !matches!(req.user_email, StringFieldPatch::Keep) {
+        keys.insert("user.email".to_string());
+    }
+    if !matches!(req.gpg_sign, GpgSignFieldPatch::Keep) {
+        keys.insert("commit.gpgsign".to_string());
+    }
+    keys
+}
+
+/// Q11 逐请求审计上下文：记录单次身份写入前后的真实 `git argv`、完整 `--local` 配置键差集、
+/// `--show-scope --show-origin` 来源快照与含符号链接的全量文件清单差集。
+struct Q11AuditContext<'a> {
+    spy: &'a B09GitArgvSpy,
+    work_root: &'a Path,
+    global_cfg_path: &'a Path,
+    system_cfg_path: &'a Path,
+    app_data_dir: &'a Path,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audited_repo_set_identity(
+    ctx: &Q11AuditContext<'_>,
+    state: &AppState,
+    target_repo_dir: &Path,
+    other_repo_dir: &Path,
+    req: RepoIdentityUpdateRequest,
+    label: &str,
+    expect_zero_config_writes: bool,
+    expect_local_config_file_change: bool,
+) -> Result<turret_lib::ipc::RepoIdentityUpdateResponse, AppError> {
+    let allowed_keys = expected_non_keep_identity_keys(&req);
+    let spy_offset_before = ctx.spy.read_entries().len();
+
+    let local_cfg_before =
+        read_b09_local_config_map(target_repo_dir, ctx.work_root, ctx.global_cfg_path);
+    let origin_cfg_before =
+        read_b09_origin_config_map(target_repo_dir, ctx.work_root, ctx.global_cfg_path);
+    let target_wt_before = capture_dir_sha256_manifest(target_repo_dir, true);
+    let target_git_before = capture_dir_sha256_manifest(&target_repo_dir.join(".git"), false);
+    let other_all_before = capture_dir_sha256_manifest(other_repo_dir, false);
+    let app_data_before = capture_dir_sha256_manifest(ctx.app_data_dir, false);
+    let global_bytes_before = fs::read(ctx.global_cfg_path).expect("read global cfg before op");
+    let system_bytes_before = fs::read(ctx.system_cfg_path).expect("read system cfg before op");
+
+    let result = commands::repo_set_identity_in_state(state, req).await;
+
+    let all_entries_after = ctx.spy.read_entries();
+    let new_entries = &all_entries_after[spy_offset_before..];
+
+    let local_cfg_after =
+        read_b09_local_config_map(target_repo_dir, ctx.work_root, ctx.global_cfg_path);
+    let origin_cfg_after =
+        read_b09_origin_config_map(target_repo_dir, ctx.work_root, ctx.global_cfg_path);
+    let target_wt_after = capture_dir_sha256_manifest(target_repo_dir, true);
+    let target_git_after = capture_dir_sha256_manifest(&target_repo_dir.join(".git"), false);
+    let other_all_after = capture_dir_sha256_manifest(other_repo_dir, false);
+    let app_data_after = capture_dir_sha256_manifest(ctx.app_data_dir, false);
+    let global_bytes_after = fs::read(ctx.global_cfg_path).expect("read global cfg after op");
+    let system_bytes_after = fs::read(ctx.system_cfg_path).expect("read system cfg after op");
+
+    // 1. 逐请求真实 git argv 审计（POSIX 宿主强制生效）
+    if ctx.spy.is_active() {
+        let mut written_keys_from_argv = BTreeSet::new();
+        for entry in new_entries {
+            if let Some(written_key) =
+                audit_git_config_argv_and_extract_written_key(&entry.argv, label)
+            {
+                assert!(
+                    allowed_keys.contains(&written_key),
+                    "Q11 argv violation ({label}): wrote allowlisted key '{written_key}' that was Keep in request (allowed={allowed_keys:?}, argv={:?})",
+                    entry.argv
+                );
+                written_keys_from_argv.insert(written_key);
+            }
+        }
+        if expect_zero_config_writes {
+            assert!(
+                written_keys_from_argv.is_empty(),
+                "Q11 argv violation ({label}): expected 0 git config write calls, observed {written_keys_from_argv:?}"
+            );
+        } else if !allowed_keys.is_empty() && result.as_ref().is_ok_and(|r| r.all_succeeded) {
+            assert_eq!(
+                written_keys_from_argv, allowed_keys,
+                "Q11 argv violation ({label}): observed git config write keys must match requested non-Keep keys"
+            );
+        }
+    }
+
+    // 2. 完整 `--local` 配置键差集审计
+    let mut changed_local_keys = BTreeSet::new();
+    for (k, v_before) in &local_cfg_before {
+        if local_cfg_after.get(k) != Some(v_before) {
+            changed_local_keys.insert(k.clone());
+        }
+    }
+    for k in local_cfg_after.keys() {
+        if !local_cfg_before.contains_key(k) {
+            changed_local_keys.insert(k.clone());
+        }
+    }
+    if expect_zero_config_writes || !expect_local_config_file_change {
+        assert!(
+            changed_local_keys.is_empty(),
+            "Q11 local config diff violation ({label}): expected no local key changes, got {changed_local_keys:?}"
+        );
+    } else {
+        for key in &changed_local_keys {
+            assert!(
+                allowed_keys.contains(key),
+                "Q11 local config diff violation ({label}): unexpected local key '{key}' changed (allowed={allowed_keys:?})"
+            );
+        }
+    }
+
+    // 3. `--show-scope --show-origin` 来源隔离审计（任何非 local 作用域条目及非请求键均零变动）
+    let mut all_origin_keys: BTreeSet<&(String, String, String)> = BTreeSet::new();
+    all_origin_keys.extend(origin_cfg_before.keys());
+    all_origin_keys.extend(origin_cfg_after.keys());
+    for tuple in all_origin_keys {
+        if origin_cfg_before.get(tuple) != origin_cfg_after.get(tuple) {
+            assert_eq!(
+                tuple.0, "local",
+                "Q11 scope/origin violation ({label}): non-local config entry changed: {tuple:?}"
+            );
+            assert!(
+                allowed_keys.contains(&tuple.2),
+                "Q11 scope/origin violation ({label}): unexpected local key changed: {tuple:?} (allowed={allowed_keys:?})"
+            );
+            assert!(
+                !expect_zero_config_writes && expect_local_config_file_change,
+                "Q11 scope/origin violation ({label}): unexpected config mutation on rejected/no-op op: {tuple:?}"
+            );
+        }
+    }
+
+    // 4. 全量文件+符号链接清单差集审计
+    assert!(
+        diff_sha256_manifests(&target_wt_before, &target_wt_after).is_empty(),
+        "Q11 file diff violation ({label}): target worktree must not change"
+    );
+    let git_diff = diff_sha256_manifests(&target_git_before, &target_git_after);
+    if expect_zero_config_writes || !expect_local_config_file_change {
+        assert!(
+            git_diff.is_empty(),
+            "Q11 file diff violation ({label}): expected empty .git diff, got {git_diff:?}"
+        );
+    } else {
+        let expected_only_config: BTreeSet<String> = ["config".to_string()].into_iter().collect();
+        assert_eq!(
+            git_diff, expected_only_config,
+            "Q11 file diff violation ({label}): .git diff must contain strictly 'config', got {git_diff:?}"
+        );
+    }
+    assert!(
+        diff_sha256_manifests(&other_all_before, &other_all_after).is_empty(),
+        "Q11 file diff violation ({label}): independent other repo must remain untouched"
+    );
+    assert!(
+        diff_sha256_manifests(&app_data_before, &app_data_after).is_empty(),
+        "Q11 file diff violation ({label}): app_data_dir must remain untouched"
+    );
+    assert_eq!(
+        global_bytes_after, global_bytes_before,
+        "Q11 violation ({label}): isolated global gitconfig must remain byte-for-byte untouched"
+    );
+    assert_eq!(
+        system_bytes_after, system_bytes_before,
+        "Q11 violation ({label}): isolated system gitconfig must remain byte-for-byte untouched"
+    );
+
+    result
+}
+
+/// 初始化刻意不设置本地 `user.name` / `user.email` / `commit.gpgSign` 的隔离测试仓库（仅保留初始提交）
+fn init_b09_repo_without_local_identity(repo_dir: &Path, isolation_root: &Path, global_cfg: &Path) {
+    fs::create_dir_all(repo_dir).expect("create b09 test repo dir");
+    let iso_envs = build_isolated_extra_envs(isolation_root, Some(global_cfg));
+
+    let run_setup = |args: &[&str]| {
+        let mut cmd = build_isolated_git_cmd(repo_dir, isolation_root, args, false);
+        for (k, v) in &iso_envs {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .output()
+            .unwrap_or_else(|err| panic!("spawn b09 setup git {args:?}: {err}"));
+        assert!(
+            out.status.success(),
+            "b09 setup git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 初始化默认 main 分支（兼容较旧 Git）
+    let mut init_cmd = build_isolated_git_cmd(
+        repo_dir,
+        isolation_root,
+        &["init", "--template=", "-b", "main"],
+        false,
+    );
+    for (k, v) in &iso_envs {
+        init_cmd.env(k, v);
+    }
+    let init_out = init_cmd.output().expect("spawn b09 git init");
+    if !init_out.status.success() {
+        run_setup(&["init", "--template="]);
+        run_setup(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    }
+
+    let hooks_dir = isolation_root.join("b09-empty-hooks");
+    fs::create_dir_all(&hooks_dir).expect("create b09 empty hooks dir");
+    let hooks_str = strip_windows_verbatim_prefix(&hooks_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    run_setup(&["config", "--local", "core.autocrlf", "false"]);
+    run_setup(&["config", "--local", "tag.gpgsign", "false"]);
+    run_setup(&["config", "--local", "core.hooksPath", &hooks_str]);
+
+    fs::write(repo_dir.join("README.md"), b"# B09 Repo Seed\n").expect("write b09 seed README");
+    run_setup(&["add", "--", "README.md"]);
+    // 仅通过单次命令行 `-c commit.gpgSign=false` 与环境变量完成种子提交，绝不向本地 .git/config 写入身份三键
+    run_setup(&[
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-m",
+        "chore: initial b09 seed",
+    ]);
+
+    assert_eq!(
+        read_b09_local_config_optional(repo_dir, isolation_root, global_cfg, "user.name"),
+        None
+    );
+    assert_eq!(
+        read_b09_local_config_optional(repo_dir, isolation_root, global_cfg, "user.email"),
+        None
+    );
+    assert_eq!(
+        read_b09_local_config_optional(repo_dir, isolation_root, global_cfg, "commit.gpgSign"),
+        None
+    );
+}
+
+/// 验收用例 b08（11D.4）：
+/// - 复用本地限速传输夹具与隔离 `AppState::with_data_dir`，端到端验证：
+///   1) 已有非空目录拒绝克隆、原内容字节 100% 不变且无虚假登记；
+///   2) 跨块进度解析、分片、`\r` 覆盖、阶段切换与未知总量不伪造百分比；
+///   3) Receiving 传输中、Resolving/CheckingOut/Verifying 后期及 Delivering 完成边界分别取消：整树退出、普通取消无残留、重复取消幂等；
+///   4) 外来文件注入与符号链接替换清理竞态：归属存疑保留临时目录并返回 `RetainedUncertain` 与 `retained_temp_path`，绝不误删外来文件；
+///   5) 成功克隆仅在完成时登记一次（核对 `repo_manager` 与 `recents`），失败/取消不登记，迟到帧与终态后追帧一律被帧序列校验拒收。
+#[test]
+fn b08_clone_slow_transport_progress_cancel_cleanup_and_delivery() {
+    // 场景 2：跨块进度解析、分片、\r 覆盖、阶段切换、未知总量不伪造百分比与序列守卫
+    verify_b08_progress_parser_and_sequence_guard();
+
+    let app_data_fixture = IsolatedDTrackFixture::new("b08");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
+    let slow = SlowTransportFixture::new("11d-b08");
+    let work_tmp = ExclusiveTempDir::new_or_panic("turret-11d-b08-work");
+    let targets_root = work_tmp.path().join("targets");
+    let ctrl_root = work_tmp.path().join("ctrl");
+    fs::create_dir_all(&targets_root).expect("create b08 targets root");
+    fs::create_dir_all(&ctrl_root).expect("create b08 ctrl root");
+
+    let iso_envs = build_isolated_extra_envs(work_tmp.path(), None);
+    let rt = build_b08_multi_thread_rt();
+
+    rt.block_on(async {
+        let state = AppState::with_data_dir(&app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
+        state.set_git_env_overrides(iso_envs.clone());
+
+        // ------------------------------------------------------------------
+        // 场景 1：已有非空目录保护（拒绝克隆、字节 100% 不变、无虚假登记）
+        // ------------------------------------------------------------------
+        let existing_target = targets_root.join("existing-nonempty");
+        let existing_nested = existing_target.join("nested");
+        fs::create_dir_all(&existing_nested).expect("create existing non-empty nested dir");
+        let sentinel_a = existing_target.join("keep.txt");
+        let sentinel_b = existing_nested.join("sub.bin");
+        let sentinel_a_bytes = b"B08 EXISTING NON-EMPTY SENTINEL A\n";
+        let sentinel_b_bytes = b"\x00\x01\x02B08_BINARY_SENTINEL\xff";
+        fs::write(&sentinel_a, sentinel_a_bytes).expect("write sentinel A");
+        fs::write(&sentinel_b, sentinel_b_bytes).expect("write sentinel B");
+
+        let existing_err = commands::repo_clone_with_sink_in_state(
+            &state,
+            CloneRepoRequest {
+                remote_url: slow.remote_url(),
+                target_path: existing_target.to_string_lossy().into_owned(),
+                branch: Some("main".to_string()),
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: "op-b08-existing-nonempty".to_string(),
+            },
+            |_frame| {},
+        )
+        .await
+        .expect_err("clone into existing non-empty dir must be rejected");
+        assert_eq!(existing_err.code, AppErrorCode::InvalidInput);
+        assert_eq!(
+            fs::read(&sentinel_a).expect("read sentinel A after rejected clone"),
+            sentinel_a_bytes
+        );
+        assert_eq!(
+            fs::read(&sentinel_b).expect("read sentinel B after rejected clone"),
+            sentinel_b_bytes
+        );
+        assert!(state.repo_manager.list_open_repo_ids().is_empty());
+        assert!(commands::bookmarks_list_in_state(&state)
+            .await
+            .expect("list bookmarks after existing dir rejection")
+            .recents
+            .is_empty());
+        assert_eq!(count_clone_tmp_dirs(&targets_root), 0);
+
+        // ------------------------------------------------------------------
+        // 场景 3a：Receiving 传输中取消 -> 整树退出、清理无残留、重复取消幂等、无登记
+        // ------------------------------------------------------------------
+        let env_state_recv = EnvFixState::new();
+        let recv_pid_marker = ctrl_root.join("recv_upload_pack_pid.json");
+        let recv_upload_pack = write_b08_slow_upload_pack_fixture(
+            &ctrl_root.join("recv-slow-pack"),
+            &env_state_recv,
+            1024,
+            35,
+            Some(&recv_pid_marker),
+        );
+
+        let recv_target = targets_root.join("cancel-receiving");
+        let recv_op_id = "op-b08-cancel-receiving".to_string();
+        let recv_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_frames_cb = Arc::clone(&recv_frames);
+        let saw_receiving = Arc::new(AtomicBool::new(false));
+        let saw_receiving_cb = Arc::clone(&saw_receiving);
+        let recv_notify = Arc::new(tokio::sync::Notify::new());
+        let recv_notify_cb = Arc::clone(&recv_notify);
+        let repo_mgr_recv = Arc::clone(&state.repo_manager);
+
+        let recv_req = CloneRepoRequest {
+            remote_url: slow.remote_url(),
+            target_path: recv_target.to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            auth_mode: SyncAuthMode::NonInteractive,
+            operation_id: recv_op_id.clone(),
+        };
+        let recv_hooks = CloneTestHooks {
+            env_state: Some(env_state_recv),
+            extra_clone_args: vec![
+                OsString::from("--no-local"),
+                OsString::from(format!("--upload-pack={recv_upload_pack}")),
+            ],
+            extra_envs: iso_envs.clone(),
+            ..Default::default()
+        };
+
+        let recv_task = tokio::spawn(async move {
+            clone_repo_with_test_hooks(
+                repo_mgr_recv.as_ref(),
+                recv_req,
+                move |frame| {
+                    let is_receiving_with_pct = matches!(
+                        frame,
+                        CloneStreamFrame::Progress {
+                            phase: ClonePhase::Receiving,
+                            percent: Some(p),
+                            received: Some(r),
+                            total: Some(t),
+                            ..
+                        } if p <= 100 && t > 0 && r <= t
+                    );
+                    recv_frames_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                    if is_receiving_with_pct && !saw_receiving_cb.swap(true, Ordering::SeqCst) {
+                        recv_notify_cb.notify_one();
+                    }
+                },
+                recv_hooks,
+            )
+            .await
+        });
+
+        if !saw_receiving.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(15), recv_notify.notified())
+                .await
+                .expect("timed out waiting for Receiving phase frame in b08");
+        }
+        assert!(saw_receiving.load(Ordering::SeqCst));
+
+        let recv_cancel_first = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: recv_op_id.clone(),
+        })
+        .await
+        .expect("first cancel during Receiving must succeed");
+        assert_eq!(recv_cancel_first.operation_id, recv_op_id);
+        assert!(recv_cancel_first.accepted);
+        assert!(!recv_cancel_first.already_terminal);
+        assert_eq!(
+            recv_cancel_first.cleanup_status,
+            CloneCleanupStatus::Cleaned
+        );
+        assert!(recv_cancel_first.retained_temp_path.is_none());
+
+        // 重复取消必须幂等且保持原清理状态
+        let recv_cancel_repeat = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: recv_op_id.clone(),
+        })
+        .await
+        .expect("duplicate cancel after Receiving cancel must be idempotent");
+        assert_eq!(recv_cancel_repeat.operation_id, recv_op_id);
+        assert!(!recv_cancel_repeat.accepted);
+        assert!(recv_cancel_repeat.already_terminal);
+        assert_eq!(
+            recv_cancel_repeat.cleanup_status,
+            CloneCleanupStatus::Cleaned
+        );
+        assert!(recv_cancel_repeat.retained_temp_path.is_none());
+
+        let recv_resp = recv_task
+            .await
+            .expect("join Receiving cancel clone task")
+            .expect("cancelled clone returns structured Cancelled response");
+        assert_eq!(recv_resp.terminal_kind, CloneTerminalKind::Cancelled);
+        assert!(recv_resp.repo_id.is_none());
+        assert!(recv_resp.worktree_path.is_none());
+        assert_eq!(recv_resp.cleanup_status, CloneCleanupStatus::Cleaned);
+        assert!(recv_resp.retained_temp_path.is_none());
+        assert!(!recv_target.exists());
+        assert_eq!(count_clone_tmp_dirs(&targets_root), 0);
+
+        let captured_recv = recv_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = assert_clone_stream_invariants(
+            &captured_recv,
+            &recv_op_id,
+            CloneTerminalKind::Cancelled,
+        );
+        assert!(
+            captured_recv.iter().any(|f| matches!(
+                f,
+                CloneStreamFrame::Progress {
+                    phase: ClonePhase::Receiving,
+                    percent: Some(p),
+                    received: Some(r),
+                    total: Some(t),
+                    ..
+                } if *p <= 100 && *t > 0 && *r <= *t
+            )),
+            "Receiving cancel stream must observe real percent/received/total progress frame: {captured_recv:?}"
+        );
+        assert!(captured_recv.iter().any(|f| matches!(
+            f,
+            CloneStreamFrame::Progress {
+                phase: ClonePhase::CleaningUp,
+                ..
+            }
+        )));
+
+        // 核验限速 upload-pack 包装器与子进程均已彻底退出（零残留进程）
+        let pid_bytes = fs::read(&recv_pid_marker).expect("read upload-pack pid marker");
+        let pid_info: B08UploadPackPidMarker =
+            serde_json::from_slice(&pid_bytes).expect("parse upload-pack pid marker");
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while (is_process_alive(pid_info.wrapper_pid) || is_process_alive(pid_info.upload_pack_pid))
+            && Instant::now() < reap_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !is_process_alive(pid_info.wrapper_pid),
+            "cancelled slow upload-pack wrapper pid {} must exit",
+            pid_info.wrapper_pid
+        );
+        assert!(
+            !is_process_alive(pid_info.upload_pack_pid),
+            "cancelled git upload-pack pid {} must exit",
+            pid_info.upload_pack_pid
+        );
+        assert!(state.repo_manager.list_open_repo_ids().is_empty());
+
+        // ------------------------------------------------------------------
+        // 场景 3d（D-R1-P1-10）：真实 Resolving 阶段中途取消（真实深层 Delta 裸仓 + 真实 percent/received/total）
+        // ------------------------------------------------------------------
+        {
+            let (_delta_bare_dir, delta_remote_url) =
+                create_b08_heavy_delta_bare_repo(&ctrl_root, work_tmp.path());
+            let resolving_target = targets_root.join("cancel-real-resolving");
+            let resolving_op_id = "op-b08-cancel-real-resolving".to_string();
+            let resolving_frames: Arc<Mutex<Vec<CloneStreamFrame>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let resolving_frames_cb = Arc::clone(&resolving_frames);
+            let saw_resolving = Arc::new(AtomicBool::new(false));
+            let saw_resolving_cb = Arc::clone(&saw_resolving);
+            let resolving_notify = Arc::new(tokio::sync::Notify::new());
+            let resolving_notify_cb = Arc::clone(&resolving_notify);
+            let repo_mgr_res = Arc::clone(&state.repo_manager);
+
+            let mut resolving_envs = iso_envs.clone();
+            resolving_envs.push((OsString::from("GIT_CONFIG_COUNT"), OsString::from("2")));
+            resolving_envs.push((
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("pack.threads"),
+            ));
+            resolving_envs.push((OsString::from("GIT_CONFIG_VALUE_0"), OsString::from("1")));
+            resolving_envs.push((
+                OsString::from("GIT_CONFIG_KEY_1"),
+                OsString::from("core.deltaBaseCacheLimit"),
+            ));
+            resolving_envs.push((OsString::from("GIT_CONFIG_VALUE_1"), OsString::from("1m")));
+
+            let resolving_req = CloneRepoRequest {
+                remote_url: delta_remote_url,
+                target_path: resolving_target.to_string_lossy().into_owned(),
+                branch: Some("main".to_string()),
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: resolving_op_id.clone(),
+            };
+            let resolving_hooks = CloneTestHooks {
+                extra_clone_args: vec![OsString::from("--no-local")],
+                extra_envs: resolving_envs,
+                ..Default::default()
+            };
+
+            let resolving_task = tokio::spawn(async move {
+                clone_repo_with_test_hooks(
+                    repo_mgr_res.as_ref(),
+                    resolving_req,
+                    move |frame| {
+                        let is_resolving_with_pct = matches!(
+                            frame,
+                            CloneStreamFrame::Progress {
+                                phase: ClonePhase::Resolving,
+                                percent: Some(p),
+                                received: Some(r),
+                                total: Some(t),
+                                ..
+                            } if p <= 100 && t > 0 && r <= t
+                        );
+                        resolving_frames_cb
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(frame);
+                        if is_resolving_with_pct
+                            && !saw_resolving_cb.swap(true, Ordering::SeqCst)
+                        {
+                            resolving_notify_cb.notify_one();
+                        }
+                    },
+                    resolving_hooks,
+                )
+                .await
+            });
+
+            if !saw_resolving.load(Ordering::SeqCst) {
+                tokio::time::timeout(Duration::from_secs(20), resolving_notify.notified())
+                    .await
+                    .expect("timed out waiting for real Resolving deltas progress frame in b08");
+            }
+            assert!(saw_resolving.load(Ordering::SeqCst));
+
+            let res_cancel_resp = commands::repo_clone_cancel(CloneCancelRequest {
+                operation_id: resolving_op_id.clone(),
+            })
+            .await
+            .expect("cancel during real Resolving phase must succeed");
+            assert_eq!(res_cancel_resp.operation_id, resolving_op_id);
+            assert!(res_cancel_resp.accepted);
+            assert!(!res_cancel_resp.already_terminal);
+            assert_eq!(res_cancel_resp.cleanup_status, CloneCleanupStatus::Cleaned);
+            assert!(res_cancel_resp.retained_temp_path.is_none());
+
+            let res_clone_resp = resolving_task
+                .await
+                .expect("join real Resolving cancel clone task")
+                .expect("real Resolving cancelled clone must return Cancelled");
+            assert_eq!(res_clone_resp.terminal_kind, CloneTerminalKind::Cancelled);
+            assert!(res_clone_resp.repo_id.is_none());
+            assert!(res_clone_resp.worktree_path.is_none());
+            assert_eq!(res_clone_resp.cleanup_status, CloneCleanupStatus::Cleaned);
+            assert!(res_clone_resp.retained_temp_path.is_none());
+            assert!(!resolving_target.exists());
+            assert_eq!(count_clone_tmp_dirs(&targets_root), 0);
+
+            let captured_res = resolving_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let _ = assert_clone_stream_invariants(
+                &captured_res,
+                &resolving_op_id,
+                CloneTerminalKind::Cancelled,
+            );
+            assert!(
+                captured_res.iter().any(|f| matches!(
+                    f,
+                    CloneStreamFrame::Progress {
+                        phase: ClonePhase::Receiving,
+                        percent: Some(p),
+                        received: Some(r),
+                        total: Some(t),
+                        ..
+                    } if *p <= 100 && *t > 0 && *r <= *t
+                )),
+                "real Resolving cancel stream must observe real Receiving percent/received/total: {captured_res:?}"
+            );
+            assert!(
+                captured_res.iter().any(|f| matches!(
+                    f,
+                    CloneStreamFrame::Progress {
+                        phase: ClonePhase::Resolving,
+                        percent: Some(p),
+                        received: Some(r),
+                        total: Some(t),
+                        ..
+                    } if *p <= 100 && *t > 0 && *r <= *t
+                )),
+                "real Resolving cancel stream must observe real Resolving percent/received/total: {captured_res:?}"
+            );
+            assert!(
+                !captured_res.iter().any(|f| matches!(
+                    f,
+                    CloneStreamFrame::Progress {
+                        phase: ClonePhase::Delivering,
+                        ..
+                    }
+                )),
+                "real Resolving cancel must abort before Delivering: {captured_res:?}"
+            );
+            assert!(state.repo_manager.list_open_repo_ids().is_empty());
+        }
+
+        // ------------------------------------------------------------------
+        // 场景 3b：校验后期（Verifying）取消（保留 after_verify_start_hook 并以确定性 Cancelling 信号放行屏障）
+        // ------------------------------------------------------------------
+        // 通过 after_verify_start_hook 在传输后 Verifying 阶段设立确定性屏障，避免在 stderr 消费回调内同步阻塞导致管道 EOF 观测被阻断
+        let late_target = targets_root.join("cancel-post-transfer");
+        let late_op_id = "op-b08-cancel-post-transfer".to_string();
+        let late_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let late_frames_cb = Arc::clone(&late_frames);
+        let (late_entered_tx, late_entered_rx) = mpsc::channel::<ClonePhase>();
+        let (late_release_tx, late_release_rx) = mpsc::channel::<()>();
+        let repo_mgr_late = Arc::clone(&state.repo_manager);
+
+        let late_req = CloneRepoRequest {
+            remote_url: slow.remote_url(),
+            target_path: late_target.to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            auth_mode: SyncAuthMode::NonInteractive,
+            operation_id: late_op_id.clone(),
+        };
+        let late_hooks = CloneTestHooks {
+            extra_clone_args: vec![OsString::from("--no-local")],
+            extra_envs: iso_envs.clone(),
+            after_verify_start_hook: Some(Box::new(move || {
+                let _ = late_entered_tx.send(ClonePhase::Verifying);
+                let _ = late_release_rx.recv_timeout(Duration::from_secs(10));
+            })),
+            ..Default::default()
+        };
+
+        let late_task = tokio::spawn(async move {
+            clone_repo_with_test_hooks(
+                repo_mgr_late.as_ref(),
+                late_req,
+                move |frame| {
+                    late_frames_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                },
+                late_hooks,
+            )
+            .await
+        });
+
+        let observed_late_phase = tokio::task::spawn_blocking(move || {
+            late_entered_rx.recv_timeout(Duration::from_secs(15))
+        })
+        .await
+        .expect("join post-transfer phase wait")
+        .expect("timed out waiting for Resolving/CheckingOut/Verifying phase");
+        assert!(matches!(
+            observed_late_phase,
+            ClonePhase::Resolving | ClonePhase::CheckingOut | ClonePhase::Verifying
+        ));
+
+        let late_cancel_op = late_op_id.clone();
+        let late_cancel_task = tokio::spawn(async move {
+            commands::repo_clone_cancel(CloneCancelRequest {
+                operation_id: late_cancel_op,
+            })
+            .await
+        });
+        // 通过生产 Cancelling 状态通知信号确定性等待取消请求写入注册表，再放行 Verifying 屏障（零 sleep 竞态）
+        let entered_cancelling = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_clone_cancelling(&late_op_id),
+        )
+        .await
+        .expect("timed out waiting for clone Cancelling state signal in b08 3b");
+        assert!(
+            entered_cancelling,
+            "clone operation must enter Cancelling before releasing Verifying barrier"
+        );
+        let _ = late_release_tx.send(());
+
+        let late_cancel_resp = late_cancel_task
+            .await
+            .expect("join post-transfer cancel task")
+            .expect("post-transfer cancel must succeed");
+        assert!(late_cancel_resp.accepted);
+        assert!(!late_cancel_resp.already_terminal);
+        assert_eq!(late_cancel_resp.cleanup_status, CloneCleanupStatus::Cleaned);
+
+        let late_resp = late_task
+            .await
+            .expect("join post-transfer clone task")
+            .expect("post-transfer cancelled clone must return Cancelled");
+        assert_eq!(late_resp.terminal_kind, CloneTerminalKind::Cancelled);
+        assert!(late_resp.repo_id.is_none());
+        assert_eq!(late_resp.cleanup_status, CloneCleanupStatus::Cleaned);
+        assert!(!late_target.exists());
+        assert_eq!(count_clone_tmp_dirs(&targets_root), 0);
+        let captured_late = late_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = assert_clone_stream_invariants(
+            &captured_late,
+            &late_op_id,
+            CloneTerminalKind::Cancelled,
+        );
+        assert!(captured_late.iter().any(|f| matches!(
+            f,
+            CloneStreamFrame::Progress {
+                phase: ClonePhase::Verifying,
+                ..
+            }
+        )));
+        assert!(state.repo_manager.list_open_repo_ids().is_empty());
+
+        // ------------------------------------------------------------------
+        // 场景 3c：完成边界（Delivering 阶段）取消 -> 拒收取消并完成交付
+        // ------------------------------------------------------------------
+        let deliver_target = targets_root.join("cancel-delivering-boundary");
+        let deliver_op_id = "op-b08-cancel-delivering".to_string();
+        let deliver_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let deliver_frames_cb = Arc::clone(&deliver_frames);
+        let (entered_deliver_tx, entered_deliver_rx) = mpsc::channel::<()>();
+        let (release_deliver_tx, release_deliver_rx) = mpsc::channel::<()>();
+        let repo_mgr_deliver = Arc::clone(&state.repo_manager);
+
+        let deliver_req = CloneRepoRequest {
+            remote_url: slow.remote_url(),
+            target_path: deliver_target.to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            auth_mode: SyncAuthMode::NonInteractive,
+            operation_id: deliver_op_id.clone(),
+        };
+        let deliver_hooks = CloneTestHooks {
+            extra_envs: iso_envs.clone(),
+            before_deliver_hook: Some(Box::new(move |_target: &Path| {
+                let _ = entered_deliver_tx.send(());
+                let _ = release_deliver_rx.recv_timeout(Duration::from_secs(10));
+            })),
+            ..Default::default()
+        };
+
+        let deliver_task = tokio::spawn(async move {
+            clone_repo_with_test_hooks(
+                repo_mgr_deliver.as_ref(),
+                deliver_req,
+                move |frame| {
+                    deliver_frames_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                },
+                deliver_hooks,
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_deliver_rx.recv_timeout(Duration::from_secs(15))
+        })
+        .await
+        .expect("join delivering barrier wait")
+        .expect("timed out waiting for Delivering phase");
+
+        let deliver_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: deliver_op_id.clone(),
+        })
+        .await
+        .expect("cancel during Delivering must return structured refusal");
+        assert!(!deliver_cancel.accepted);
+        assert!(deliver_cancel.already_terminal);
+        assert_eq!(deliver_cancel.cleanup_status, CloneCleanupStatus::NotNeeded);
+
+        let _ = release_deliver_tx.send(());
+        let deliver_resp = deliver_task
+            .await
+            .expect("join delivering clone task")
+            .expect("delivering clone must finish cleanly");
+        assert_eq!(deliver_resp.terminal_kind, CloneTerminalKind::Completed);
+        let delivered_repo_id = deliver_resp
+            .repo_id
+            .clone()
+            .expect("delivering clone completed must return repo_id");
+        assert_eq!(
+            run_readonly_git_probe(&deliver_target, work_tmp.path(), &["rev-parse", "HEAD"]),
+            slow.remote_head_oid()
+        );
+        let captured_deliver = deliver_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = assert_clone_stream_invariants(
+            &captured_deliver,
+            &deliver_op_id,
+            CloneTerminalKind::Completed,
+        );
+        assert!(captured_deliver.iter().any(|f| matches!(
+            f,
+            CloneStreamFrame::Progress {
+                phase: ClonePhase::Delivering,
+                ..
+            }
+        )));
+        assert!(commands::repo_close_in_state(&state, delivered_repo_id)
+            .await
+            .expect("close delivering-boundary cloned repo"));
+
+        // ------------------------------------------------------------------
+        // 场景 4a：清理竞态（外来文件注入）-> RetainedUncertain + retained_temp_path，绝不误删外来文件
+        // ------------------------------------------------------------------
+        let env_state_foreign = EnvFixState::new();
+        let foreign_upload_pack = write_b08_slow_upload_pack_fixture(
+            &ctrl_root.join("foreign-slow-pack"),
+            &env_state_foreign,
+            1024,
+            35,
+            None,
+        );
+        let foreign_target = targets_root.join("cancel-foreign-injection");
+        let foreign_op_id = "op-b08-cancel-foreign".to_string();
+        let foreign_bytes = b"FOREIGN USER ARTIFACT MUST NEVER BE DELETED\n";
+        let injected_foreign_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let injected_foreign_cb = Arc::clone(&injected_foreign_path);
+        let foreign_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let foreign_frames_cb = Arc::clone(&foreign_frames);
+        let saw_foreign_recv = Arc::new(AtomicBool::new(false));
+        let saw_foreign_recv_cb = Arc::clone(&saw_foreign_recv);
+        let foreign_notify = Arc::new(tokio::sync::Notify::new());
+        let foreign_notify_cb = Arc::clone(&foreign_notify);
+        let repo_mgr_foreign = Arc::clone(&state.repo_manager);
+
+        let foreign_req = CloneRepoRequest {
+            remote_url: slow.remote_url(),
+            target_path: foreign_target.to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            auth_mode: SyncAuthMode::NonInteractive,
+            operation_id: foreign_op_id.clone(),
+        };
+        let foreign_hooks = CloneTestHooks {
+            env_state: Some(env_state_foreign),
+            extra_clone_args: vec![
+                OsString::from("--no-local"),
+                OsString::from(format!("--upload-pack={foreign_upload_pack}")),
+            ],
+            extra_envs: iso_envs.clone(),
+            before_cleanup_hook: Some(Box::new(move |staging_dir: &Path| {
+                let foreign_file = staging_dir.join("foreign_user_note.txt");
+                fs::write(&foreign_file, foreign_bytes)
+                    .expect("inject foreign file before cleanup");
+                *injected_foreign_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(foreign_file);
+            })),
+            ..Default::default()
+        };
+
+        let foreign_task = tokio::spawn(async move {
+            clone_repo_with_test_hooks(
+                repo_mgr_foreign.as_ref(),
+                foreign_req,
+                move |frame| {
+                    let is_recv = matches!(
+                        frame,
+                        CloneStreamFrame::Progress {
+                            phase: ClonePhase::Receiving,
+                            ..
+                        }
+                    );
+                    foreign_frames_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                    if is_recv && !saw_foreign_recv_cb.swap(true, Ordering::SeqCst) {
+                        foreign_notify_cb.notify_one();
+                    }
+                },
+                foreign_hooks,
+            )
+            .await
+        });
+
+        if !saw_foreign_recv.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(15), foreign_notify.notified())
+                .await
+                .expect("timed out waiting for foreign-race Receiving phase");
+        }
+        let foreign_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: foreign_op_id.clone(),
+        })
+        .await
+        .expect("cancel with injected foreign file must succeed");
+        assert!(foreign_cancel.accepted);
+        assert_eq!(
+            foreign_cancel.cleanup_status,
+            CloneCleanupStatus::RetainedUncertain
+        );
+        assert!(foreign_cancel.retained_temp_path.is_some());
+
+        let foreign_resp = foreign_task
+            .await
+            .expect("join foreign-race clone task")
+            .expect("foreign-race clone must return Cancelled(RetainedUncertain)");
+        assert_eq!(foreign_resp.terminal_kind, CloneTerminalKind::Cancelled);
+        assert_eq!(
+            foreign_resp.cleanup_status,
+            CloneCleanupStatus::RetainedUncertain
+        );
+        assert!(foreign_resp.retained_temp_path.is_some());
+        assert!(foreign_resp.repo_id.is_none());
+        assert!(!foreign_target.exists());
+
+        let retained_foreign_file = injected_foreign_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("before_cleanup_hook must have injected foreign file");
+        assert_eq!(
+            fs::read(&retained_foreign_file)
+                .expect("foreign file inside retained staging dir must remain intact"),
+            foreign_bytes
+        );
+        let captured_foreign = foreign_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = assert_clone_stream_invariants(
+            &captured_foreign,
+            &foreign_op_id,
+            CloneTerminalKind::Cancelled,
+        );
+        assert!(matches!(
+            captured_foreign.last(),
+            Some(CloneStreamFrame::Cancelled {
+                cleanup_status: CloneCleanupStatus::RetainedUncertain,
+                retained_temp_path: Some(_),
+                ..
+            })
+        ));
+
+        // ------------------------------------------------------------------
+        // 场景 4b（D-R1-P1-11）：清理竞态（真实符号链接替换暂存目录）-> 强证明钩子执行、节点变化、链接目标与保留路径
+        // ------------------------------------------------------------------
+        let outside_protected_dir = work_tmp.path().join("outside-protected-target");
+        fs::create_dir_all(&outside_protected_dir).expect("create outside protected dir");
+        let precious_outside_file = outside_protected_dir.join("precious_outside.txt");
+        let precious_outside_bytes = b"OUTSIDE SYMLINK TARGET MUST STAY UNTOUCHED\n";
+        fs::write(&precious_outside_file, precious_outside_bytes)
+            .expect("write precious outside sentinel");
+
+        let env_state_sym = EnvFixState::new();
+        let sym_upload_pack = write_b08_slow_upload_pack_fixture(
+            &ctrl_root.join("sym-slow-pack"),
+            &env_state_sym,
+            1024,
+            35,
+            None,
+        );
+        let sym_target = targets_root.join("cancel-symlink-swap");
+        let sym_op_id = "op-b08-cancel-symlink".to_string();
+        let sym_hook_executed = Arc::new(AtomicBool::new(false));
+        let sym_hook_executed_cb = Arc::clone(&sym_hook_executed);
+        let sym_created_flag = Arc::new(AtomicBool::new(false));
+        let sym_created_flag_cb = Arc::clone(&sym_created_flag);
+        let sym_before_ident: Arc<Mutex<Option<FileIdentity>>> = Arc::new(Mutex::new(None));
+        let sym_before_ident_cb = Arc::clone(&sym_before_ident);
+        let sym_after_ident: Arc<Mutex<Option<FileIdentity>>> = Arc::new(Mutex::new(None));
+        let sym_after_ident_cb = Arc::clone(&sym_after_ident);
+        let swapped_link_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let swapped_link_cb = Arc::clone(&swapped_link_path);
+        let moved_aside_root = work_tmp.path().join("moved-aside-staging");
+        let outside_dir_for_hook = outside_protected_dir.clone();
+        let env_for_sym_hook = env_state_sym.clone();
+        let sym_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let sym_frames_cb = Arc::clone(&sym_frames);
+        let saw_sym_recv = Arc::new(AtomicBool::new(false));
+        let saw_sym_recv_cb = Arc::clone(&saw_sym_recv);
+        let sym_notify = Arc::new(tokio::sync::Notify::new());
+        let sym_notify_cb = Arc::clone(&sym_notify);
+        let repo_mgr_sym = Arc::clone(&state.repo_manager);
+
+        let sym_req = CloneRepoRequest {
+            remote_url: slow.remote_url(),
+            target_path: sym_target.to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            auth_mode: SyncAuthMode::NonInteractive,
+            operation_id: sym_op_id.clone(),
+        };
+        let sym_hooks = CloneTestHooks {
+            env_state: Some(env_state_sym),
+            extra_clone_args: vec![
+                OsString::from("--no-local"),
+                OsString::from(format!("--upload-pack={sym_upload_pack}")),
+            ],
+            extra_envs: iso_envs.clone(),
+            before_cleanup_hook: Some(Box::new(move |staging_dir: &Path| {
+                let id_before = symlink_file_identity(staging_dir)
+                    .expect("record staging FileIdentity before symlink swap");
+                *sym_before_ident_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id_before);
+
+                fs::rename(staging_dir, &moved_aside_root)
+                    .expect("move staging dir aside before symlink replacement");
+                let created_symlink = try_create_symlink_via_python(
+                    &env_for_sym_hook,
+                    &outside_dir_for_hook,
+                    staging_dir,
+                    true,
+                );
+                if current_platform() != PlatformTarget::Windows {
+                    assert!(
+                        created_symlink,
+                        "symlink replacement must succeed on POSIX hosts"
+                    );
+                }
+                if !created_symlink {
+                    fs::create_dir_all(staging_dir).expect("create replacement dir fallback");
+                    fs::write(
+                        staging_dir.join("replacement_sentinel.txt"),
+                        b"REPLACEMENT DIR SENTINEL\n",
+                    )
+                    .expect("write replacement dir sentinel");
+                }
+                sym_created_flag_cb.store(created_symlink, Ordering::SeqCst);
+
+                let id_after = symlink_file_identity(staging_dir)
+                    .expect("record replaced FileIdentity after symlink swap");
+                *sym_after_ident_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id_after);
+                *swapped_link_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(staging_dir.to_path_buf());
+                sym_hook_executed_cb.store(true, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let sym_task = tokio::spawn(async move {
+            clone_repo_with_test_hooks(
+                repo_mgr_sym.as_ref(),
+                sym_req,
+                move |frame| {
+                    let is_recv = matches!(
+                        frame,
+                        CloneStreamFrame::Progress {
+                            phase: ClonePhase::Receiving,
+                            ..
+                        }
+                    );
+                    sym_frames_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(frame);
+                    if is_recv && !saw_sym_recv_cb.swap(true, Ordering::SeqCst) {
+                        sym_notify_cb.notify_one();
+                    }
+                },
+                sym_hooks,
+            )
+            .await
+        });
+
+        if !saw_sym_recv.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(15), sym_notify.notified())
+                .await
+                .expect("timed out waiting for symlink-race Receiving phase");
+        }
+        let sym_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: sym_op_id.clone(),
+        })
+        .await
+        .expect("cancel with symlink-swapped staging dir must succeed");
+        assert!(sym_cancel.accepted);
+        assert_eq!(
+            sym_cancel.cleanup_status,
+            CloneCleanupStatus::RetainedUncertain
+        );
+        assert!(sym_cancel.retained_temp_path.is_some());
+
+        let sym_resp = sym_task
+            .await
+            .expect("join symlink-race clone task")
+            .expect("symlink-race clone must return Cancelled(RetainedUncertain)");
+        assert_eq!(sym_resp.terminal_kind, CloneTerminalKind::Cancelled);
+        assert_eq!(
+            sym_resp.cleanup_status,
+            CloneCleanupStatus::RetainedUncertain
+        );
+        assert!(sym_resp.retained_temp_path.is_some());
+        assert!(sym_resp.repo_id.is_none());
+        assert!(!sym_target.exists());
+
+        // 强制举证：钩子确已执行、节点身份发生真实变更、保留路径准确对应被替换目录、真实符号链接指向受保护外部目录且外部哨兵完好
+        assert!(
+            sym_hook_executed.load(Ordering::SeqCst),
+            "before_cleanup_hook for symlink swap MUST have executed (cannot pass via early skip)"
+        );
+        let recorded_sym_link = swapped_link_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("swapped staging symlink path must be recorded");
+        let recorded_before_id = (*sym_before_ident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .expect("staging FileIdentity before swap must be recorded");
+        let recorded_after_id = (*sym_after_ident
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .expect("staging FileIdentity after swap must be recorded");
+        assert_ne!(
+            recorded_before_id, recorded_after_id,
+            "replaced staging path must have a distinct FileIdentity"
+        );
+        let expected_retained_norm = normalize_os_path(
+            &strip_windows_verbatim_prefix(&recorded_sym_link).to_string_lossy(),
+            current_platform(),
+        )
+        .git_path;
+        let actual_cancel_retained_norm = normalize_os_path(
+            &strip_windows_verbatim_prefix(Path::new(
+                sym_cancel
+                    .retained_temp_path
+                    .as_deref()
+                    .expect("sym_cancel retained_temp_path"),
+            ))
+            .to_string_lossy(),
+            current_platform(),
+        )
+        .git_path;
+        let actual_resp_retained_norm = normalize_os_path(
+            &strip_windows_verbatim_prefix(Path::new(
+                sym_resp
+                    .retained_temp_path
+                    .as_deref()
+                    .expect("sym_resp retained_temp_path"),
+            ))
+            .to_string_lossy(),
+            current_platform(),
+        )
+        .git_path;
+        assert_eq!(actual_cancel_retained_norm, expected_retained_norm);
+        assert_eq!(actual_resp_retained_norm, expected_retained_norm);
+
+        if current_platform() != PlatformTarget::Windows || sym_created_flag.load(Ordering::SeqCst)
+        {
+            assert!(
+                sym_created_flag.load(Ordering::SeqCst),
+                "symlink swap must create a real symlink on POSIX hosts"
+            );
+            let link_meta = fs::symlink_metadata(&recorded_sym_link)
+                .expect("replaced symlink itself must remain retained after RetainedUncertain");
+            assert!(
+                link_meta.file_type().is_symlink(),
+                "retained staging path must still be a real symlink"
+            );
+            let link_target =
+                fs::read_link(&recorded_sym_link).expect("read_link on retained staging symlink");
+            assert_eq!(
+                fs::canonicalize(&link_target).expect("canonicalize link target"),
+                fs::canonicalize(&outside_protected_dir)
+                    .expect("canonicalize outside_protected_dir"),
+                "retained staging symlink must point to outside_protected_dir"
+            );
+        }
+        assert_eq!(
+            fs::read(&precious_outside_file)
+                .expect("outside protected file behind symlink must remain 100% untouched"),
+            precious_outside_bytes
+        );
+
+        let captured_sym = sym_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ =
+            assert_clone_stream_invariants(&captured_sym, &sym_op_id, CloneTerminalKind::Cancelled);
+
+        // 移除测试制造的符号链接本身（不跟随目标），避免后续清理干扰
+        let link_meta_cleanup =
+            fs::symlink_metadata(&recorded_sym_link).expect("stat recorded symlink before cleanup");
+        if link_meta_cleanup.file_type().is_symlink() {
+            fs::remove_file(&recorded_sym_link)
+                .or_else(|_| fs::remove_dir(&recorded_sym_link))
+                .expect("remove test staging symlink without following target");
+        } else {
+            fs::remove_dir_all(&recorded_sym_link).expect("remove test fallback replacement dir");
+        }
+
+        // ------------------------------------------------------------------
+        // 场景 4c（D-R1-P1-11）：独立验收普通异节点目录替换 -> RetainedUncertain 且替换目录与哨兵完整保留
+        // ------------------------------------------------------------------
+        {
+            let env_state_plain = EnvFixState::new();
+            let plain_upload_pack = write_b08_slow_upload_pack_fixture(
+                &ctrl_root.join("plain-swap-slow-pack"),
+                &env_state_plain,
+                1024,
+                35,
+                None,
+            );
+            let plain_target = targets_root.join("cancel-plain-dir-swap");
+            let plain_op_id = "op-b08-cancel-plain-swap".to_string();
+            let plain_sentinel_bytes = b"PLAIN DIFFERENT-INODE DIRECTORY SENTINEL MUST SURVIVE\n";
+            let plain_hook_executed = Arc::new(AtomicBool::new(false));
+            let plain_hook_executed_cb = Arc::clone(&plain_hook_executed);
+            let plain_before_id: Arc<Mutex<Option<FileIdentity>>> = Arc::new(Mutex::new(None));
+            let plain_before_id_cb = Arc::clone(&plain_before_id);
+            let plain_after_id: Arc<Mutex<Option<FileIdentity>>> = Arc::new(Mutex::new(None));
+            let plain_after_id_cb = Arc::clone(&plain_after_id);
+            let plain_staging_recorded: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+            let plain_staging_recorded_cb = Arc::clone(&plain_staging_recorded);
+            let moved_aside_plain = work_tmp.path().join("moved-aside-plain-staging");
+            let plain_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+            let plain_frames_cb = Arc::clone(&plain_frames);
+            let saw_plain_recv = Arc::new(AtomicBool::new(false));
+            let saw_plain_recv_cb = Arc::clone(&saw_plain_recv);
+            let plain_notify = Arc::new(tokio::sync::Notify::new());
+            let plain_notify_cb = Arc::clone(&plain_notify);
+            let repo_mgr_plain = Arc::clone(&state.repo_manager);
+
+            let plain_req = CloneRepoRequest {
+                remote_url: slow.remote_url(),
+                target_path: plain_target.to_string_lossy().into_owned(),
+                branch: Some("main".to_string()),
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: plain_op_id.clone(),
+            };
+            let plain_hooks = CloneTestHooks {
+                env_state: Some(env_state_plain),
+                extra_clone_args: vec![
+                    OsString::from("--no-local"),
+                    OsString::from(format!("--upload-pack={plain_upload_pack}")),
+                ],
+                extra_envs: iso_envs.clone(),
+                before_cleanup_hook: Some(Box::new(move |staging_dir: &Path| {
+                    let before = symlink_file_identity(staging_dir)
+                        .expect("record FileIdentity before plain dir swap");
+                    *plain_before_id_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(before);
+                    fs::rename(staging_dir, &moved_aside_plain)
+                        .expect("move staging dir aside before plain dir replacement");
+                    fs::create_dir_all(staging_dir).expect("create plain replacement dir");
+                    fs::write(
+                        staging_dir.join("plain_replacement_sentinel.txt"),
+                        plain_sentinel_bytes,
+                    )
+                    .expect("write plain replacement sentinel");
+                    let after = symlink_file_identity(staging_dir)
+                        .expect("record FileIdentity after plain dir swap");
+                    *plain_after_id_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(after);
+                    *plain_staging_recorded_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(staging_dir.to_path_buf());
+                    plain_hook_executed_cb.store(true, Ordering::SeqCst);
+                })),
+                ..Default::default()
+            };
+
+            let plain_task = tokio::spawn(async move {
+                clone_repo_with_test_hooks(
+                    repo_mgr_plain.as_ref(),
+                    plain_req,
+                    move |frame| {
+                        let is_recv = matches!(
+                            frame,
+                            CloneStreamFrame::Progress {
+                                phase: ClonePhase::Receiving,
+                                ..
+                            }
+                        );
+                        plain_frames_cb
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(frame);
+                        if is_recv && !saw_plain_recv_cb.swap(true, Ordering::SeqCst) {
+                            plain_notify_cb.notify_one();
+                        }
+                    },
+                    plain_hooks,
+                )
+                .await
+            });
+
+            if !saw_plain_recv.load(Ordering::SeqCst) {
+                tokio::time::timeout(Duration::from_secs(15), plain_notify.notified())
+                    .await
+                    .expect("timed out waiting for plain-swap Receiving phase");
+            }
+            let plain_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+                operation_id: plain_op_id.clone(),
+            })
+            .await
+            .expect("cancel with plain different-inode dir swap must succeed");
+            assert!(plain_cancel.accepted);
+            assert_eq!(
+                plain_cancel.cleanup_status,
+                CloneCleanupStatus::RetainedUncertain
+            );
+
+            let plain_resp = plain_task
+                .await
+                .expect("join plain-swap clone task")
+                .expect("plain-swap clone must return Cancelled(RetainedUncertain)");
+            assert_eq!(plain_resp.terminal_kind, CloneTerminalKind::Cancelled);
+            assert_eq!(
+                plain_resp.cleanup_status,
+                CloneCleanupStatus::RetainedUncertain
+            );
+            assert!(plain_resp.repo_id.is_none());
+            assert!(!plain_target.exists());
+            assert!(
+                plain_hook_executed.load(Ordering::SeqCst),
+                "before_cleanup_hook for plain dir swap MUST have executed"
+            );
+            let plain_dir = plain_staging_recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .expect("plain swapped staging path must be recorded");
+            assert_ne!(
+                (*plain_before_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))
+                .expect("plain before id"),
+                (*plain_after_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))
+                .expect("plain after id"),
+                "plain replacement directory must have distinct FileIdentity"
+            );
+            let plain_meta =
+                fs::symlink_metadata(&plain_dir).expect("plain replacement dir must remain");
+            assert!(plain_meta.is_dir() && !plain_meta.file_type().is_symlink());
+            assert_eq!(
+                normalize_os_path(
+                    &strip_windows_verbatim_prefix(Path::new(
+                        plain_resp
+                            .retained_temp_path
+                            .as_deref()
+                            .expect("plain_resp retained_temp_path"),
+                    ))
+                    .to_string_lossy(),
+                    current_platform(),
+                )
+                .git_path,
+                normalize_os_path(
+                    &strip_windows_verbatim_prefix(&plain_dir).to_string_lossy(),
+                    current_platform(),
+                )
+                .git_path
+            );
+            assert_eq!(
+                fs::read(plain_dir.join("plain_replacement_sentinel.txt"))
+                    .expect("plain replacement sentinel must remain untouched"),
+                plain_sentinel_bytes
+            );
+            let captured_plain = plain_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let _ = assert_clone_stream_invariants(
+                &captured_plain,
+                &plain_op_id,
+                CloneTerminalKind::Cancelled,
+            );
+            fs::remove_dir_all(&plain_dir).expect("cleanup test plain replacement dir");
+        }
+
+        // ------------------------------------------------------------------
+        // 场景 5a：成功克隆仅在完成时登记一次（核对 repo_manager 与 recents）+ 迟到帧/终态后追帧拒收
+        // ------------------------------------------------------------------
+        let ok_target = targets_root.join("cloned-ok-delivery");
+        let ok_op_id = "op-b08-ok-delivery".to_string();
+        let ok_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let ok_frames_cb = Arc::clone(&ok_frames);
+        let open_count_during_progress: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let open_count_cb = Arc::clone(&open_count_during_progress);
+        let repo_mgr_probe = Arc::clone(&state.repo_manager);
+
+        let open_before_ok = state.repo_manager.list_open_repo_ids().len();
+        let recents_before_ok = commands::bookmarks_list_in_state(&state)
+            .await
+            .expect("list bookmarks before successful clone")
+            .recents
+            .len();
+
+        let ok_resp = commands::repo_clone_with_sink_in_state(
+            &state,
+            CloneRepoRequest {
+                remote_url: slow.remote_url(),
+                target_path: ok_target.to_string_lossy().into_owned(),
+                branch: Some("main".to_string()),
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: ok_op_id.clone(),
+            },
+            move |frame| {
+                if matches!(frame, CloneStreamFrame::Progress { .. }) {
+                    open_count_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(repo_mgr_probe.list_open_repo_ids().len());
+                }
+                ok_frames_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(frame);
+            },
+        )
+        .await
+        .expect("production repo_clone_with_sink_in_state must succeed");
+
+        assert_eq!(ok_resp.operation_id, ok_op_id);
+        assert_eq!(ok_resp.terminal_kind, CloneTerminalKind::Completed);
+        assert_eq!(ok_resp.cleanup_status, CloneCleanupStatus::NotNeeded);
+        assert!(ok_resp.retained_temp_path.is_none());
+        let ok_repo_id = ok_resp
+            .repo_id
+            .clone()
+            .expect("completed clone must return repo_id");
+        assert!(ok_resp.worktree_path.is_some());
+
+        // 克隆进行中进度帧期间绝不提前登记到 repo_manager
+        let observed_progress_counts = open_count_during_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !observed_progress_counts.is_empty(),
+            "successful clone must emit progress frames"
+        );
+        assert!(
+            observed_progress_counts
+                .iter()
+                .all(|&cnt| cnt == open_before_ok),
+            "clone must not register repository before completion: {observed_progress_counts:?}"
+        );
+
+        // 完成后恰好登记一次（repo_manager + recents）且 HEAD OID 与远端一致
+        let open_after_ok = state.repo_manager.list_open_repo_ids();
+        assert_eq!(open_after_ok.len(), open_before_ok + 1);
+        let ok_handle = state
+            .repo_manager
+            .get_handle(&ok_repo_id)
+            .expect("completed clone handle must be registered");
+        let ok_canon_git = normalize_os_path(
+            &strip_windows_verbatim_prefix(ok_handle.git_dir()).to_string_lossy(),
+            current_platform(),
+        )
+        .git_path;
+        let recents_after_ok = commands::bookmarks_list_in_state(&state)
+            .await
+            .expect("list bookmarks after successful clone")
+            .recents;
+        assert_eq!(recents_after_ok.len(), recents_before_ok + 1);
+        let matched_recent_count = recents_after_ok
+            .iter()
+            .filter(|r| r.canonical_git_dir_path == ok_canon_git)
+            .count();
+        assert_eq!(
+            matched_recent_count, 1,
+            "completed clone must be recorded in recents strictly once"
+        );
+        assert_eq!(
+            run_readonly_git_probe(&ok_target, work_tmp.path(), &["rev-parse", "HEAD"]),
+            slow.remote_head_oid()
+        );
+
+        // 验证全部流式帧不变量，并验证迟到帧与终态后追帧一律被帧序列校验拒收
+        let captured_ok = ok_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut ok_validator =
+            assert_clone_stream_invariants(&captured_ok, &ok_op_id, CloneTerminalKind::Completed);
+        let next_seq = ok_validator.last_seq() + 1;
+        assert_eq!(
+            ok_validator.accept(&CloneStreamFrame::Progress {
+                operation_id: ok_op_id.clone(),
+                seq: next_seq,
+                phase: ClonePhase::Receiving,
+                percent: Some(50),
+                received: Some(50),
+                total: Some(100),
+                message: Some("late progress after Completed".to_string()),
+            }),
+            Err("after_terminal")
+        );
+        assert_eq!(
+            ok_validator.accept(&CloneStreamFrame::Progress {
+                operation_id: ok_op_id.clone(),
+                seq: 1,
+                phase: ClonePhase::Preparing,
+                percent: None,
+                received: None,
+                total: None,
+                message: Some("stale seq=1 after Completed".to_string()),
+            }),
+            Err("after_terminal")
+        );
+        assert_eq!(
+            ok_validator.accept(&CloneStreamFrame::Cancelled {
+                operation_id: ok_op_id.clone(),
+                seq: next_seq,
+                cleanup_status: CloneCleanupStatus::NotNeeded,
+                retained_temp_path: None,
+            }),
+            Err("after_terminal")
+        );
+        assert_eq!(
+            ok_validator.accept(&CloneStreamFrame::Failed {
+                operation_id: ok_op_id.clone(),
+                seq: next_seq,
+                error: AppError::git_error(
+                    "late failure after Completed",
+                    Some(128),
+                    None,
+                    Some(ok_op_id.clone()),
+                    None,
+                    None,
+                ),
+                cleanup_status: CloneCleanupStatus::NotNeeded,
+                retained_temp_path: None,
+            }),
+            Err("after_terminal")
+        );
+
+        // 完成后取消幂等拒收
+        let post_ok_cancel = commands::repo_clone_cancel(CloneCancelRequest {
+            operation_id: ok_op_id.clone(),
+        })
+        .await
+        .expect("cancel after completion must be idempotent");
+        assert!(!post_ok_cancel.accepted);
+        assert!(post_ok_cancel.already_terminal);
+        assert_eq!(post_ok_cancel.cleanup_status, CloneCleanupStatus::NotNeeded);
+
+        assert!(commands::repo_close_in_state(&state, ok_repo_id)
+            .await
+            .expect("close completed cloned repo"));
+
+        // ------------------------------------------------------------------
+        // 场景 5b：失败克隆不登记（无 repo_manager 句柄、无新增 recents、无目标残留）
+        // ------------------------------------------------------------------
+        let fail_target = targets_root.join("cloned-failed-remote");
+        let missing_remote_path = work_tmp.path().join("does-not-exist-remote.git");
+        let missing_remote_url = format!(
+            "file:///{}",
+            strip_windows_verbatim_prefix(&missing_remote_path)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let fail_op_id = "op-b08-failed-remote".to_string();
+        let fail_frames: Arc<Mutex<Vec<CloneStreamFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_frames_cb = Arc::clone(&fail_frames);
+        let recents_before_fail = commands::bookmarks_list_in_state(&state)
+            .await
+            .expect("list bookmarks before failed clone")
+            .recents
+            .len();
+
+        let fail_resp = commands::repo_clone_with_sink_in_state(
+            &state,
+            CloneRepoRequest {
+                remote_url: missing_remote_url,
+                target_path: fail_target.to_string_lossy().into_owned(),
+                branch: None,
+                auth_mode: SyncAuthMode::NonInteractive,
+                operation_id: fail_op_id.clone(),
+            },
+            move |frame| {
+                fail_frames_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(frame);
+            },
+        )
+        .await
+        .expect("failed clone returns structured Failed response");
+        assert_eq!(fail_resp.terminal_kind, CloneTerminalKind::Failed);
+        assert!(fail_resp.repo_id.is_none());
+        assert!(fail_resp.worktree_path.is_none());
+        assert!(!fail_target.exists());
+        assert!(state.repo_manager.list_open_repo_ids().is_empty());
+        assert_eq!(
+            commands::bookmarks_list_in_state(&state)
+                .await
+                .expect("list bookmarks after failed clone")
+                .recents
+                .len(),
+            recents_before_fail
+        );
+        let captured_fail = fail_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ =
+            assert_clone_stream_invariants(&captured_fail, &fail_op_id, CloneTerminalKind::Failed);
+    });
+
+    app_data_fixture.assert_isolated_unchanged();
+}
+
+/// 验收用例 b09（11D.4 + R2 强化）：
+/// - 独立隔离应用数据（零读取真实宿主 `~/.gitconfig`）、独立隔离全局配置与双独立临时仓（repoA、repoB）；
+/// - 覆盖继承态读取、单字段局部更新（其余 `Keep`）、全三键更新与 `Clear`/`Inherit` 恢复继承；
+/// - 覆盖过期 `configVersion` / 外部变更 `StaleState` 零写入、跨平台只读配置部分失败如实回读与符号链接配置越界拒收（D-R1-P0-01）；
+/// - 覆盖未知字段（`userSigningKey`）JSON 反序列化严格拒收；
+/// - 覆盖逐请求 Q11 审计（真实 `git` argv 捕获、完整 `--local` 键差集、`--show-scope --show-origin` 来源隔离与含符号链接的文件清单差集）；
+/// - 覆盖双仓启签真实提交 + `git verify-commit HEAD` 验签 + 禁签无签名头校验 + 双仓关闭后重开身份持久化回读（D-R1-P1-12/13）。
+#[test]
+fn b09_repo_identity_local_isolation_inheritance_readonly_and_q11_diff() {
+    let app_data_fixture = IsolatedDTrackFixture::new("b09");
+    let app_data_dir = app_data_fixture.active_data_dir().to_path_buf();
+    let work_guard = ExclusiveTempDir::new_or_panic("turret-11d-b09-work");
+    let work_root = work_guard.path();
+
+    // 1. 构造隔离 GPG 测试替身与预设隔离全局配置（签名后端仅放隔离全局配置，本地 .git/config 绝不写非白名单键）
+    let gpg_double = IsolatedGpgTestDouble::create("TURRET11DB09KEY");
+    let gpg_prog = gpg_double.git_program_path();
+    let global_cfg_path = work_root.join("b09-global.gitconfig");
+    let global_cfg_content = format!(
+        "[user]\n\tname = Global B09 Author\n\temail = global-b09@turret.example\n\tsigningkey = TURRET11DB09KEY\n[commit]\n\tgpgSign = true\n[gpg]\n\tformat = openpgp\n\tprogram = {gpg_prog}\n"
+    );
+    fs::write(&global_cfg_path, global_cfg_content.as_bytes())
+        .expect("write isolated b09 global gitconfig");
+    let mut b09_iso_envs = build_isolated_extra_envs(work_root, Some(&global_cfg_path));
+    // 固定提交时间戳以确保测试完全确定（刻意不设 GIT_AUTHOR_NAME/EMAIL，验证身份完全来自仓库/全局配置）
+    b09_iso_envs.push((
+        OsString::from("GIT_AUTHOR_DATE"),
+        OsString::from("1720000000 +0000"),
+    ));
+    b09_iso_envs.push((
+        OsString::from("GIT_COMMITTER_DATE"),
+        OsString::from("1720000000 +0000"),
+    ));
+    let system_cfg_path = work_root.join("iso-system.gitconfig");
+    let global_cfg_before = fs::read(&global_cfg_path).expect("read global cfg before");
+    let system_cfg_before = fs::read(&system_cfg_path).expect("read system cfg before");
+
+    // 2. 初始化两个完全独立且未设置本地身份覆盖的测试仓（repoA、repoB）
+    let repo_a_dir = work_root.join("repo-a");
+    let repo_b_dir = work_root.join("repo-b");
+    init_b09_repo_without_local_identity(&repo_a_dir, work_root, &global_cfg_path);
+    init_b09_repo_without_local_identity(&repo_b_dir, work_root, &global_cfg_path);
+
+    let argv_spy = B09GitArgvSpy::create();
+    let q11_audit = Q11AuditContext {
+        spy: &argv_spy,
+        work_root,
+        global_cfg_path: &global_cfg_path,
+        system_cfg_path: &system_cfg_path,
+        app_data_dir: &app_data_dir,
+    };
+
+    let rt = build_multi_thread_rt();
+    rt.block_on(async {
+        let state = AppState::with_env_and_data_dir(argv_spy.env_state(), &app_data_dir);
+        app_data_fixture.assert_state_confined(&state);
+        state.set_git_env_overrides(b09_iso_envs.clone());
+
+        let snap_a = commands::repo_open_in_state(
+            &state,
+            repo_a_dir.to_string_lossy().into_owned(),
+            Some("win-b09-repo-a"),
+            None,
+        )
+        .await
+        .expect("open repoA for b09");
+        let snap_b = commands::repo_open_in_state(
+            &state,
+            repo_b_dir.to_string_lossy().into_owned(),
+            Some("win-b09-repo-b"),
+            None,
+        )
+        .await
+        .expect("open repoB for b09");
+
+        let repo_a_id = snap_a.repo_id.clone();
+        let repo_b_id = snap_b.repo_id.clone();
+        assert_ne!(repo_a_id, repo_b_id);
+
+        // ------------------------------------------------------------------
+        // 3. 未设置本地覆盖时读取：显示 Global 继承且生效值等于隔离全局配置
+        // ------------------------------------------------------------------
+        let id_a_initial: RepoIdentitySnapshot = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: repo_a_id.clone(),
+            },
+        )
+        .await
+        .expect("get initial repoA identity");
+        assert_eq!(id_a_initial.repo_id, repo_a_id);
+        assert!(!id_a_initial.shares_git_dir);
+        assert!(!id_a_initial.config_version.trim().is_empty());
+        assert_eq!(id_a_initial.user_name.local_value, None);
+        assert_eq!(
+            id_a_initial.user_name.effective_value.as_deref(),
+            Some("Global B09 Author")
+        );
+        assert_eq!(id_a_initial.user_name.origin, IdentityValueOrigin::Global);
+        assert_eq!(id_a_initial.user_email.local_value, None);
+        assert_eq!(
+            id_a_initial.user_email.effective_value.as_deref(),
+            Some("global-b09@turret.example")
+        );
+        assert_eq!(id_a_initial.user_email.origin, IdentityValueOrigin::Global);
+        assert_eq!(id_a_initial.gpg_sign.local_setting, GpgSignSetting::Inherit);
+        assert_eq!(id_a_initial.gpg_sign.effective_enabled, Some(true));
+        assert_eq!(id_a_initial.gpg_sign.origin, IdentityValueOrigin::Global);
+
+        // ------------------------------------------------------------------
+        // 4. 只改一项（仅改 user.name，其余 Keep）：逐次 Q11 审计 + 仅 user.name 变 Local
+        // ------------------------------------------------------------------
+        let only_name_resp = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-only-name".to_string(),
+                expected_config_version: id_a_initial.config_version.clone(),
+                expected_common_git_dir_path: id_a_initial.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "RepoA Only Name".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            },
+            "step4-only-name",
+            false,
+            true,
+        )
+        .await
+        .expect("update only user.name on repoA");
+        assert!(only_name_resp.all_succeeded);
+        let name_res = only_name_resp
+            .results
+            .iter()
+            .find(|r| r.field == RepoIdentityField::UserName)
+            .expect("userName write result");
+        assert!(name_res.succeeded);
+        assert_eq!(name_res.git_config_key, RepoIdentityGitConfigKey::UserName);
+        assert_eq!(name_res.requested_op, RepoIdentityPatchOp::Set);
+        assert!(name_res.error.is_none());
+
+        assert_eq!(
+            only_name_resp.snapshot.user_name.local_value.as_deref(),
+            Some("RepoA Only Name")
+        );
+        assert_eq!(
+            only_name_resp.snapshot.user_name.effective_value.as_deref(),
+            Some("RepoA Only Name")
+        );
+        assert_eq!(
+            only_name_resp.snapshot.user_name.origin,
+            IdentityValueOrigin::Local
+        );
+        assert_eq!(only_name_resp.snapshot.user_email.local_value, None);
+        assert_eq!(
+            only_name_resp.snapshot.user_email.origin,
+            IdentityValueOrigin::Global
+        );
+        assert_eq!(
+            only_name_resp.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Inherit
+        );
+        assert_eq!(
+            only_name_resp.snapshot.gpg_sign.origin,
+            IdentityValueOrigin::Global
+        );
+        assert_ne!(
+            only_name_resp.snapshot.config_version,
+            id_a_initial.config_version
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_a_dir, work_root, &global_cfg_path, "user.name")
+                .as_deref(),
+            Some("RepoA Only Name")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_a_dir, work_root, &global_cfg_path, "user.email"),
+            None
+        );
+        assert_eq!(
+            read_b09_local_config_optional(
+                &repo_a_dir,
+                work_root,
+                &global_cfg_path,
+                "commit.gpgSign"
+            ),
+            None
+        );
+
+        // ------------------------------------------------------------------
+        // 5. 分别修改 user.email、commit.gpgSign（Disabled / Enabled / Inherit）与 Clear 恢复继承（逐次 Q11 审计）
+        // ------------------------------------------------------------------
+        let set_email_and_disable_gpg = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-email-gpg-disabled".to_string(),
+                expected_config_version: only_name_resp.snapshot.config_version.clone(),
+                expected_common_git_dir_path: only_name_resp.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Keep,
+                user_email: StringFieldPatch::Set {
+                    value: "repoa-custom@turret.local".to_string(),
+                },
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Disabled,
+                },
+            },
+            "step5a-email-and-gpg-disabled",
+            false,
+            true,
+        )
+        .await
+        .expect("set user.email and disable commit.gpgSign");
+        assert!(set_email_and_disable_gpg.all_succeeded);
+        assert_eq!(
+            set_email_and_disable_gpg
+                .snapshot
+                .user_email
+                .local_value
+                .as_deref(),
+            Some("repoa-custom@turret.local")
+        );
+        assert_eq!(
+            set_email_and_disable_gpg.snapshot.user_email.origin,
+            IdentityValueOrigin::Local
+        );
+        assert_eq!(
+            set_email_and_disable_gpg.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Disabled
+        );
+        assert_eq!(
+            set_email_and_disable_gpg
+                .snapshot
+                .gpg_sign
+                .effective_enabled,
+            Some(false)
+        );
+        assert_eq!(
+            set_email_and_disable_gpg.snapshot.gpg_sign.origin,
+            IdentityValueOrigin::Local
+        );
+
+        let enable_gpg = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-gpg-enabled".to_string(),
+                expected_config_version: set_email_and_disable_gpg.snapshot.config_version.clone(),
+                expected_common_git_dir_path: set_email_and_disable_gpg
+                    .snapshot
+                    .common_git_dir_path
+                    .clone(),
+                user_name: StringFieldPatch::Keep,
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Enabled,
+                },
+            },
+            "step5b-gpg-enabled",
+            false,
+            true,
+        )
+        .await
+        .expect("set commit.gpgSign Enabled");
+        assert!(enable_gpg.all_succeeded);
+        assert_eq!(
+            enable_gpg.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Enabled
+        );
+        assert_eq!(enable_gpg.snapshot.gpg_sign.effective_enabled, Some(true));
+        assert_eq!(
+            enable_gpg.snapshot.gpg_sign.origin,
+            IdentityValueOrigin::Local
+        );
+
+        let clear_and_inherit = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-clear-and-inherit".to_string(),
+                expected_config_version: enable_gpg.snapshot.config_version.clone(),
+                expected_common_git_dir_path: enable_gpg.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Clear,
+                user_email: StringFieldPatch::Clear,
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Inherit,
+                },
+            },
+            "step5c-clear-and-inherit",
+            false,
+            true,
+        )
+        .await
+        .expect("clear userName/userEmail and inherit gpgSign");
+        assert!(clear_and_inherit.all_succeeded);
+        assert_eq!(clear_and_inherit.snapshot.user_name.local_value, None);
+        assert_eq!(
+            clear_and_inherit.snapshot.user_name.origin,
+            IdentityValueOrigin::Global
+        );
+        assert_eq!(
+            clear_and_inherit
+                .snapshot
+                .user_name
+                .effective_value
+                .as_deref(),
+            Some("Global B09 Author")
+        );
+        assert_eq!(clear_and_inherit.snapshot.user_email.local_value, None);
+        assert_eq!(
+            clear_and_inherit.snapshot.user_email.origin,
+            IdentityValueOrigin::Global
+        );
+        assert_eq!(
+            clear_and_inherit.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Inherit
+        );
+        assert_eq!(
+            clear_and_inherit.snapshot.gpg_sign.origin,
+            IdentityValueOrigin::Global
+        );
+        assert_eq!(
+            clear_and_inherit.snapshot.gpg_sign.effective_enabled,
+            Some(true)
+        );
+
+        let set_gpg_off = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-gpg-off-for-clear".to_string(),
+                expected_config_version: clear_and_inherit.snapshot.config_version.clone(),
+                expected_common_git_dir_path: clear_and_inherit
+                    .snapshot
+                    .common_git_dir_path
+                    .clone(),
+                user_name: StringFieldPatch::Keep,
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Disabled,
+                },
+            },
+            "step5d-gpg-off-for-clear",
+            false,
+            true,
+        )
+        .await
+        .expect("disable gpgSign before testing Clear");
+        assert_eq!(
+            set_gpg_off.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Disabled
+        );
+
+        let cleared_gpg = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-gpg-clear".to_string(),
+                expected_config_version: set_gpg_off.snapshot.config_version.clone(),
+                expected_common_git_dir_path: set_gpg_off.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Keep,
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Clear,
+            },
+            "step5e-gpg-clear",
+            false,
+            true,
+        )
+        .await
+        .expect("clear gpgSign local override");
+        assert!(cleared_gpg.all_succeeded);
+        assert_eq!(
+            cleared_gpg.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Inherit
+        );
+        assert_eq!(
+            cleared_gpg.snapshot.gpg_sign.origin,
+            IdentityValueOrigin::Global
+        );
+
+        // ------------------------------------------------------------------
+        // 6. configVersion 过期（传旧版本 & 外部真实修改）与 commonGitDir 错配 -> StaleState 且逐次零写入
+        // ------------------------------------------------------------------
+        let repo_a_cfg_file = repo_a_dir.join(".git").join("config");
+        let cfg_bytes_before_stale = fs::read(&repo_a_cfg_file).expect("read repoA config");
+
+        let stale_old_ver_err = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-stale-old-ver".to_string(),
+                expected_config_version: id_a_initial.config_version.clone(),
+                expected_common_git_dir_path: cleared_gpg.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Should Not Write Stale".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            },
+            "step6a-stale-old-version",
+            true,
+            false,
+        )
+        .await
+        .expect_err("stale expectedConfigVersion must fail with StaleState");
+        assert_eq!(stale_old_ver_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            fs::read(&repo_a_cfg_file).expect("read repoA config after stale old ver"),
+            cfg_bytes_before_stale
+        );
+
+        let stale_gitdir_err = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-stale-gitdir".to_string(),
+                expected_config_version: cleared_gpg.snapshot.config_version.clone(),
+                expected_common_git_dir_path: repo_b_dir
+                    .join(".git")
+                    .to_string_lossy()
+                    .into_owned(),
+                user_name: StringFieldPatch::Set {
+                    value: "Should Not Write Wrong GitDir".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            },
+            "step6b-stale-gitdir",
+            true,
+            false,
+        )
+        .await
+        .expect_err("mismatched expectedCommonGitDirPath must fail with StaleState");
+        assert_eq!(stale_gitdir_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            fs::read(&repo_a_cfg_file).expect("read repoA config after stale gitdir"),
+            cfg_bytes_before_stale
+        );
+
+        // 外部进程先修改 .git/config，再单独对持旧 configVersion 的身份命令执行逐次 Q11 零写入审计
+        let mut ext_cmd = build_isolated_git_cmd(
+            &repo_a_dir,
+            work_root,
+            &["config", "--local", "user.name", "External Drift Author"],
+            false,
+        );
+        for (k, v) in &b09_iso_envs {
+            ext_cmd.env(k, v);
+        }
+        assert!(ext_cmd
+            .output()
+            .expect("external git config write")
+            .status
+            .success());
+        let cfg_bytes_after_external =
+            fs::read(&repo_a_cfg_file).expect("read repoA config after external write");
+
+        let external_stale_err = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-external-drift".to_string(),
+                expected_config_version: cleared_gpg.snapshot.config_version.clone(),
+                expected_common_git_dir_path: cleared_gpg.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Must Not Overwrite External Drift".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            },
+            "step6c-external-drift-stale",
+            true,
+            false,
+        )
+        .await
+        .expect_err("external config drift must reject stale write with StaleState");
+        assert_eq!(external_stale_err.code, AppErrorCode::StaleState);
+        assert_eq!(
+            fs::read(&repo_a_cfg_file).expect("read repoA config after external stale"),
+            cfg_bytes_after_external
+        );
+
+        // ------------------------------------------------------------------
+        // 7. 未知字段（userSigningKey 等）JSON 反序列化严格拒收与白名单校验
+        // ------------------------------------------------------------------
+        let unknown_top_field_payload = json!({
+            "repoId": repo_a_id,
+            "operationId": "op-b09-unknown-field",
+            "expectedConfigVersion": "cfg-v1",
+            "expectedCommonGitDirPath": cleared_gpg.snapshot.common_git_dir_path,
+            "userName": { "op": "keep" },
+            "userEmail": { "op": "keep" },
+            "gpgSign": { "op": "keep" },
+            "userSigningKey": "DEADBEEF12345678"
+        });
+        assert!(
+            serde_json::from_value::<RepoIdentityUpdateRequest>(unknown_top_field_payload).is_err(),
+            "unknown field userSigningKey must be rejected by serde deny_unknown_fields"
+        );
+        let unknown_patch_field_payload = json!({
+            "repoId": repo_a_id,
+            "operationId": "op-b09-unknown-patch",
+            "expectedConfigVersion": "cfg-v1",
+            "expectedCommonGitDirPath": cleared_gpg.snapshot.common_git_dir_path,
+            "userName": { "op": "keep", "unexpected": true },
+            "userEmail": { "op": "keep" },
+            "gpgSign": { "op": "keep" }
+        });
+        assert!(
+            serde_json::from_value::<RepoIdentityUpdateRequest>(unknown_patch_field_payload)
+                .is_err(),
+            "unknown field inside Keep patch must be rejected"
+        );
+        assert!(!is_allowed_repo_identity_git_key("user.signingKey"));
+        assert!(!is_allowed_repo_identity_git_key("gpg.format"));
+        assert_eq!(
+            validate_repo_identity_update_request(&RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-newline".to_string(),
+                expected_config_version: "cfg-v1".to_string(),
+                expected_common_git_dir_path: cleared_gpg.snapshot.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Bad\nName".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            })
+            .expect_err("control characters in user.name must be rejected")
+            .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // ------------------------------------------------------------------
+        // 8. 只读本地配置文件场景（跨平台 set_readonly(true) + Drop 恢复 set_readonly(false)）
+        // ------------------------------------------------------------------
+        let ro_snap_before = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: repo_a_id.clone(),
+            },
+        )
+        .await
+        .expect("read repoA snapshot before readonly test");
+        let cfg_bytes_before_ro = fs::read(&repo_a_cfg_file).expect("read config before readonly");
+        {
+            let _ro_guard = ReadonlyPathGuard::protect(vec![repo_a_cfg_file.clone()]);
+            let ro_resp = audited_repo_set_identity(
+                &q11_audit,
+                &state,
+                &repo_a_dir,
+                &repo_b_dir,
+                RepoIdentityUpdateRequest {
+                    repo_id: repo_a_id.clone(),
+                    operation_id: "op-b09-readonly-fail".to_string(),
+                    expected_config_version: ro_snap_before.config_version.clone(),
+                    expected_common_git_dir_path: ro_snap_before.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Readonly Attempt Name".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "readonly@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                "step8-readonly-config",
+                true,
+                false,
+            )
+            .await
+            .expect("readonly config write failure must return structured response with snapshot");
+
+            assert!(
+                !ro_resp.all_succeeded,
+                "readonly config write must report all_succeeded=false: {ro_resp:?}"
+            );
+            assert!(ro_resp
+                .results
+                .iter()
+                .all(|r| is_allowed_repo_identity_git_key(r.git_config_key.as_str())));
+
+            let ro_name_res = ro_resp
+                .results
+                .iter()
+                .find(|r| r.field == RepoIdentityField::UserName)
+                .expect("readonly userName result entry");
+            let ro_email_res = ro_resp
+                .results
+                .iter()
+                .find(|r| r.field == RepoIdentityField::UserEmail)
+                .expect("readonly userEmail result entry");
+            let ro_gpg_res = ro_resp
+                .results
+                .iter()
+                .find(|r| r.field == RepoIdentityField::GpgSign)
+                .expect("readonly gpgSign result entry");
+            assert!(!ro_name_res.succeeded && ro_name_res.error.is_some());
+            assert!(!ro_email_res.succeeded && ro_email_res.error.is_some());
+            assert!(
+                ro_gpg_res.succeeded
+                    && ro_gpg_res.requested_op == RepoIdentityPatchOp::Keep
+                    && ro_gpg_res.error.is_none()
+            );
+
+            assert_eq!(ro_resp.snapshot.user_name, ro_snap_before.user_name);
+            assert_eq!(ro_resp.snapshot.user_email, ro_snap_before.user_email);
+            assert_eq!(ro_resp.snapshot.gpg_sign, ro_snap_before.gpg_sign);
+            assert_eq!(
+                fs::read(&repo_a_cfg_file).expect("read config during readonly test"),
+                cfg_bytes_before_ro
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 8b（D-R1-P0-01）：配置文件符号链接指向仓外可写诱饵配置 -> 必须拒绝写入且外部诱饵字节 100% 不变
+        // ------------------------------------------------------------------
+        {
+            let sym_repo_dir = work_root.join("repo-symlink-guard");
+            init_b09_repo_without_local_identity(&sym_repo_dir, work_root, &global_cfg_path);
+            let sym_cfg_path = sym_repo_dir.join(".git").join("config");
+            let orig_sym_cfg_bytes =
+                fs::read(&sym_cfg_path).expect("read original sym_repo config");
+
+            let external_decoy_cfg = work_root.join("external-decoy-writable.gitconfig");
+            let mut decoy_bytes = orig_sym_cfg_bytes;
+            decoy_bytes.extend_from_slice(
+                b"\n[user]\n\tname = External Decoy Protected\n\temail = decoy-ext@invalid.local\n",
+            );
+            fs::write(&external_decoy_cfg, &decoy_bytes)
+                .expect("write external decoy writable gitconfig");
+            let decoy_before = fs::read(&external_decoy_cfg).expect("read external decoy before");
+
+            fs::remove_file(&sym_cfg_path).expect("remove regular config before symlink swap");
+            let env_for_link = EnvFixState::new();
+            let linked = try_create_symlink_via_python(
+                &env_for_link,
+                &external_decoy_cfg,
+                &sym_cfg_path,
+                false,
+            );
+            if current_platform() != PlatformTarget::Windows {
+                assert!(
+                    linked,
+                    "creating .git/config symlink for D-R1-P0-01 acceptance must succeed on POSIX"
+                );
+            }
+            if linked {
+                let sym_snap_open = commands::repo_open_in_state(
+                    &state,
+                    sym_repo_dir.to_string_lossy().into_owned(),
+                    Some("win-b09-sym-guard"),
+                    None,
+                )
+                .await
+                .expect("open symlink-config repo");
+                let sym_repo_id = sym_snap_open.repo_id.clone();
+                let sym_id_before = commands::repo_get_identity_in_state(
+                    &state,
+                    RepoIdentityRequest {
+                        repo_id: sym_repo_id.clone(),
+                    },
+                )
+                .await
+                .expect("read identity snapshot on symlink-config repo");
+
+                let spy_offset_before = argv_spy.read_entries().len();
+                let sym_git_manifest_before =
+                    capture_dir_sha256_manifest(&sym_repo_dir.join(".git"), false);
+                assert!(
+                    sym_git_manifest_before
+                        .get("config")
+                        .is_some_and(|v| v.starts_with("symlink:")),
+                    "Q11 symlink manifest must record .git/config as symlink"
+                );
+
+                let sym_write_err = commands::repo_set_identity_in_state(
+                    &state,
+                    RepoIdentityUpdateRequest {
+                        repo_id: sym_repo_id.clone(),
+                        operation_id: "op-b09-p0-01-symlink-reject".to_string(),
+                        expected_config_version: sym_id_before.config_version.clone(),
+                        expected_common_git_dir_path: sym_id_before.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Escaped Symlink Write".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                )
+                .await
+                .expect_err("D-R1-P0-01: writing identity through symlinked .git/config must fail");
+                assert_eq!(sym_write_err.code, AppErrorCode::IoError);
+                assert_eq!(
+                    sym_write_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|v| v.as_str()),
+                    Some("local_config_symlink"),
+                    "D-R1-P0-01: symlinked .git/config rejection must report reason=local_config_symlink: {sym_write_err:?}"
+                );
+
+                if argv_spy.is_active() {
+                    let spy_after = argv_spy.read_entries();
+                    for entry in &spy_after[spy_offset_before..] {
+                        assert!(
+                            audit_git_config_argv_and_extract_written_key(
+                                &entry.argv,
+                                "step8b-symlink-reject"
+                            )
+                            .is_none(),
+                            "D-R1-P0-01: zero git config write calls allowed when .git/config is symlink"
+                        );
+                    }
+                }
+                assert_eq!(
+                    fs::read(&external_decoy_cfg).expect("read external decoy after reject"),
+                    decoy_before,
+                    "D-R1-P0-01: external decoy config behind symlink must remain byte-for-byte untouched"
+                );
+                assert!(
+                    diff_sha256_manifests(
+                        &sym_git_manifest_before,
+                        &capture_dir_sha256_manifest(&sym_repo_dir.join(".git"), false),
+                    )
+                    .is_empty(),
+                    "D-R1-P0-01: symlinked .git dir manifest must remain untouched"
+                );
+
+                let _ = commands::repo_close_in_state(&state, sym_repo_id).await;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 10（D-R1-P1-12 & P1-13）：双独立仓经 Q11 逐次审计设置不同身份（repoA 启签、repoB 禁签），
+        // 执行真实提交、git verify-commit 验签、禁签无签名头校验，以及关闭后重开两仓身份回读
+        // ------------------------------------------------------------------
+        let cur_a = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: repo_a_id.clone(),
+            },
+        )
+        .await
+        .expect("reload repoA identity before commit test");
+        let cur_b = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: repo_b_id.clone(),
+            },
+        )
+        .await
+        .expect("load repoB identity before commit test");
+
+        let set_a_final = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_a_dir,
+            &repo_b_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_a_id.clone(),
+                operation_id: "op-b09-final-repo-a".to_string(),
+                expected_config_version: cur_a.config_version.clone(),
+                expected_common_git_dir_path: cur_a.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Alice RepoA".to_string(),
+                },
+                user_email: StringFieldPatch::Set {
+                    value: "alice-a@turret.local".to_string(),
+                },
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Enabled,
+                },
+            },
+            "step10-final-repo-a-signed",
+            false,
+            true,
+        )
+        .await
+        .expect("set repoA final signed identity");
+        assert!(set_a_final.all_succeeded);
+        assert_eq!(
+            set_a_final.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Enabled
+        );
+        assert_eq!(set_a_final.snapshot.gpg_sign.effective_enabled, Some(true));
+
+        let set_b_final = audited_repo_set_identity(
+            &q11_audit,
+            &state,
+            &repo_b_dir,
+            &repo_a_dir,
+            RepoIdentityUpdateRequest {
+                repo_id: repo_b_id.clone(),
+                operation_id: "op-b09-final-repo-b".to_string(),
+                expected_config_version: cur_b.config_version.clone(),
+                expected_common_git_dir_path: cur_b.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Bob RepoB".to_string(),
+                },
+                user_email: StringFieldPatch::Set {
+                    value: "bob-b@turret.local".to_string(),
+                },
+                gpg_sign: GpgSignFieldPatch::Set {
+                    value: GpgSignSetting::Disabled,
+                },
+            },
+            "step10-final-repo-b-unsigned",
+            false,
+            true,
+        )
+        .await
+        .expect("set repoB final unsigned identity");
+        assert!(set_b_final.all_succeeded);
+        assert_eq!(
+            set_b_final.snapshot.gpg_sign.local_setting,
+            GpgSignSetting::Disabled
+        );
+        assert_eq!(set_b_final.snapshot.gpg_sign.effective_enabled, Some(false));
+
+        // 10a. 在 repoA 执行真实暂存与启签提交 -> 验证作者/邮箱、gpgsig 对象头与 git verify-commit HEAD
+        fs::write(repo_a_dir.join("alice_note.txt"), b"signed commit by Alice RepoA\n")
+            .expect("write alice_note.txt");
+        let snap_a_pre = commands::repo_get_snapshot_in_state(&state, repo_a_id.clone())
+            .await
+            .expect("refresh repoA snapshot");
+        let snap_a_staged = commands::repo_stage_paths_in_state(
+            &state,
+            StagePathsRequest {
+                repo_id: repo_a_id.clone(),
+                paths: vec!["alice_note.txt".to_string()],
+                operation_id: "op-b09-stage-a".to_string(),
+                expected_state_version: snap_a_pre.state_version,
+                expected_index_version: snap_a_pre.index_version,
+            },
+        )
+        .await
+        .expect("stage alice_note.txt in repoA");
+        let _snap_a_committed = commands::repo_commit_in_state(
+            &state,
+            CommitRequest {
+                repo_id: repo_a_id.clone(),
+                subject: "feat(a): signed commit with repoA local identity".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-b09-commit-a".to_string(),
+                expected_state_version: snap_a_staged.state_version,
+                expected_index_version: snap_a_staged.index_version,
+            },
+        )
+        .await
+        .expect("signed commit in repoA with isolated gpg double must succeed");
+
+        let repo_a_raw_commit = run_b09_readonly_git_probe(
+            &repo_a_dir,
+            work_root,
+            &global_cfg_path,
+            &["cat-file", "-p", "HEAD"],
+        );
+        assert!(
+            repo_a_raw_commit.contains("gpgsig -----BEGIN PGP SIGNATURE-----")
+                && repo_a_raw_commit.contains("KEY=TURRET11DB09KEY"),
+            "repoA enabled-signing commit must embed isolated signature header: {repo_a_raw_commit}"
+        );
+        let verify_a_out = build_b09_readonly_git_cmd(
+            &repo_a_dir,
+            work_root,
+            &global_cfg_path,
+            &["verify-commit", "HEAD"],
+        )
+        .output()
+        .expect("spawn git verify-commit HEAD on repoA");
+        assert!(
+            verify_a_out.status.success(),
+            "git verify-commit HEAD on repoA must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&verify_a_out.stdout),
+            String::from_utf8_lossy(&verify_a_out.stderr)
+        );
+        let gpg_calls_log = gpg_double.read_calls_log();
+        assert!(
+            gpg_calls_log.contains("TURRET11DB09KEY") && gpg_calls_log.contains("--verify"),
+            "isolated gpg double must record both sign and --verify calls for repoA: {gpg_calls_log}"
+        );
+
+        // 10b. 在 repoB 执行真实暂存与禁签提交 -> 验证作者/邮箱且对象头绝不含 gpgsig 签名块
+        fs::write(repo_b_dir.join("bob_note.txt"), b"unsigned commit by Bob RepoB\n")
+            .expect("write bob_note.txt");
+        let snap_b_pre = commands::repo_get_snapshot_in_state(&state, repo_b_id.clone())
+            .await
+            .expect("refresh repoB snapshot");
+        let snap_b_staged = commands::repo_stage_paths_in_state(
+            &state,
+            StagePathsRequest {
+                repo_id: repo_b_id.clone(),
+                paths: vec!["bob_note.txt".to_string()],
+                operation_id: "op-b09-stage-b".to_string(),
+                expected_state_version: snap_b_pre.state_version,
+                expected_index_version: snap_b_pre.index_version,
+            },
+        )
+        .await
+        .expect("stage bob_note.txt in repoB");
+        let _snap_b_committed = commands::repo_commit_in_state(
+            &state,
+            CommitRequest {
+                repo_id: repo_b_id.clone(),
+                subject: "feat(b): unsigned commit with repoB local identity".to_string(),
+                body: String::new(),
+                amend: false,
+                no_verify: false,
+                operation_id: "op-b09-commit-b".to_string(),
+                expected_state_version: snap_b_staged.state_version,
+                expected_index_version: snap_b_staged.index_version,
+            },
+        )
+        .await
+        .expect("unsigned commit in repoB with isolated local identity");
+
+        let repo_b_raw_commit = run_b09_readonly_git_probe(
+            &repo_b_dir,
+            work_root,
+            &global_cfg_path,
+            &["cat-file", "-p", "HEAD"],
+        );
+        assert!(
+            !repo_b_raw_commit.contains("gpgsig ")
+                && !repo_b_raw_commit.contains("BEGIN PGP SIGNATURE"),
+            "repoB disabled-signing commit must NOT contain any gpgsig header: {repo_b_raw_commit}"
+        );
+
+        // 只读探针核实两仓 git log 与 git config --local 精确匹配各自选择，互不串扰
+        assert_eq!(
+            run_b09_readonly_git_probe(
+                &repo_a_dir,
+                work_root,
+                &global_cfg_path,
+                &["log", "-1", "--format=%an|%ae"]
+            ),
+            "Alice RepoA|alice-a@turret.local"
+        );
+        assert_eq!(
+            run_b09_readonly_git_probe(
+                &repo_b_dir,
+                work_root,
+                &global_cfg_path,
+                &["log", "-1", "--format=%an|%ae"]
+            ),
+            "Bob RepoB|bob-b@turret.local"
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_a_dir, work_root, &global_cfg_path, "user.name")
+                .as_deref(),
+            Some("Alice RepoA")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_a_dir, work_root, &global_cfg_path, "user.email")
+                .as_deref(),
+            Some("alice-a@turret.local")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(
+                &repo_a_dir,
+                work_root,
+                &global_cfg_path,
+                "commit.gpgSign"
+            )
+            .as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_b_dir, work_root, &global_cfg_path, "user.name")
+                .as_deref(),
+            Some("Bob RepoB")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(&repo_b_dir, work_root, &global_cfg_path, "user.email")
+                .as_deref(),
+            Some("bob-b@turret.local")
+        );
+        assert_eq!(
+            read_b09_local_config_optional(
+                &repo_b_dir,
+                work_root,
+                &global_cfg_path,
+                "commit.gpgSign"
+            )
+            .as_deref(),
+            Some("false")
+        );
+
+        // 验证两仓工作区绝无客户端私有文件，隔离全局/系统配置依然字节级未动
+        assert_eq!(
+            collect_worktree_non_git_entries(&repo_a_dir),
+            ["README.md".to_string(), "alice_note.txt".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            collect_worktree_non_git_entries(&repo_b_dir),
+            ["README.md".to_string(), "bob_note.txt".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // ------------------------------------------------------------------
+        // 10c（D-R1-P1-12）：关闭两个仓库后重新打开，验证持久化身份快照完整回读一致
+        // ------------------------------------------------------------------
+        assert!(commands::repo_close_in_state(&state, repo_a_id)
+            .await
+            .expect("close repoA before reopen verification"));
+        assert!(commands::repo_close_in_state(&state, repo_b_id)
+            .await
+            .expect("close repoB before reopen verification"));
+        assert!(
+            state.repo_manager.list_open_repo_ids().is_empty(),
+            "all repos must be closed before reopen verification"
+        );
+
+        let reopened_a = commands::repo_open_in_state(
+            &state,
+            repo_a_dir.to_string_lossy().into_owned(),
+            Some("win-b09-repo-a-reopen"),
+            None,
+        )
+        .await
+        .expect("reopen repoA for identity readback");
+        let reopened_b = commands::repo_open_in_state(
+            &state,
+            repo_b_dir.to_string_lossy().into_owned(),
+            Some("win-b09-repo-b-reopen"),
+            None,
+        )
+        .await
+        .expect("reopen repoB for identity readback");
+
+        let reopened_id_a = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: reopened_a.repo_id.clone(),
+            },
+        )
+        .await
+        .expect("readback reopened repoA identity");
+        assert_eq!(
+            reopened_id_a.user_name.local_value.as_deref(),
+            Some("Alice RepoA")
+        );
+        assert_eq!(
+            reopened_id_a.user_name.effective_value.as_deref(),
+            Some("Alice RepoA")
+        );
+        assert_eq!(reopened_id_a.user_name.origin, IdentityValueOrigin::Local);
+        assert_eq!(
+            reopened_id_a.user_email.local_value.as_deref(),
+            Some("alice-a@turret.local")
+        );
+        assert_eq!(reopened_id_a.user_email.origin, IdentityValueOrigin::Local);
+        assert_eq!(
+            reopened_id_a.gpg_sign.local_setting,
+            GpgSignSetting::Enabled
+        );
+        assert_eq!(reopened_id_a.gpg_sign.effective_enabled, Some(true));
+        assert_eq!(reopened_id_a.gpg_sign.origin, IdentityValueOrigin::Local);
+
+        let reopened_id_b = commands::repo_get_identity_in_state(
+            &state,
+            RepoIdentityRequest {
+                repo_id: reopened_b.repo_id.clone(),
+            },
+        )
+        .await
+        .expect("readback reopened repoB identity");
+        assert_eq!(
+            reopened_id_b.user_name.local_value.as_deref(),
+            Some("Bob RepoB")
+        );
+        assert_eq!(
+            reopened_id_b.user_name.effective_value.as_deref(),
+            Some("Bob RepoB")
+        );
+        assert_eq!(reopened_id_b.user_name.origin, IdentityValueOrigin::Local);
+        assert_eq!(
+            reopened_id_b.user_email.local_value.as_deref(),
+            Some("bob-b@turret.local")
+        );
+        assert_eq!(reopened_id_b.user_email.origin, IdentityValueOrigin::Local);
+        assert_eq!(
+            reopened_id_b.gpg_sign.local_setting,
+            GpgSignSetting::Disabled
+        );
+        assert_eq!(reopened_id_b.gpg_sign.effective_enabled, Some(false));
+        assert_eq!(reopened_id_b.gpg_sign.origin, IdentityValueOrigin::Local);
+
+        let _ = commands::repo_close_in_state(&state, reopened_a.repo_id).await;
+        let _ = commands::repo_close_in_state(&state, reopened_b.repo_id).await;
+    });
+
+    assert_eq!(
+        fs::read(&global_cfg_path).expect("read global cfg at end"),
+        global_cfg_before
+    );
+    assert_eq!(
+        fs::read(&system_cfg_path).expect("read system cfg at end"),
+        system_cfg_before
+    );
     app_data_fixture.assert_isolated_unchanged();
 }
