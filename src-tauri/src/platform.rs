@@ -1690,6 +1690,69 @@ pub struct FileIdentity {
     pub file_id_low: u64,
 }
 
+/// 经非跟随校验读取到的常规文件底层身份、硬链接数与只读属性
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegularFileNoFollowInfo {
+    pub identity: FileIdentity,
+    pub nlink: u64,
+    pub readonly: bool,
+}
+
+/// 基于已钉住目录句柄执行非跟随校验观察到的目录子项状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedChildEntryInfo {
+    /// 子项自身为符号链接或 Windows 重解析点（含悬空链接）
+    SymlinkOrReparse,
+    /// 子项为常规非链接文件及其节点身份、硬链接数与只读属性
+    RegularFile(RegularFileNoFollowInfo),
+    /// 子项为目录、FIFO、设备或其他非常规文件类型
+    OtherFileType,
+}
+
+/// 跨写入期存活的底层内核目录钉住句柄：
+/// - POSIX 持有已核验目录的文件描述符，支持锚定目录 fd 校验直接子项及通过 `fchdir(2)` 绑定子进程工作目录；
+/// - Windows 以不含 `FILE_SHARE_DELETE` 的共享模式持有目录内核句柄，防止持有期间目录及祖先路径被重命名或替换为重解析点。
+pub struct PinnedDirectoryHandle {
+    inner: os_adapter::OsPinnedDirectory,
+}
+
+impl PinnedDirectoryHandle {
+    /// 返回被钉住目录的底层文件系统节点身份
+    pub fn identity(&self) -> FileIdentity {
+        self.inner.identity()
+    }
+
+    /// 返回打开时校验通过的目录路径
+    pub fn path(&self) -> &std::path::Path {
+        self.inner.path()
+    }
+
+    /// 锚定在当前已钉住目录上非跟随核验直接子项（拒绝路径分隔符、NUL 与 `.`/`..`）
+    pub fn inspect_child_entry_nofollow(
+        &self,
+        name: &str,
+    ) -> std::io::Result<Option<PinnedChildEntryInfo>> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Pinned directory child entry name must be a single safe filename",
+            ));
+        }
+        self.inner.inspect_child_entry_nofollow(name)
+    }
+
+    /// 将待启动子进程的工作目录绑定到当前被钉住目录（POSIX 通过 `pre_exec` 执行 async-signal-safe `fchdir(2)`；Windows 绑定已加锁目录路径）
+    pub fn bind_command_cwd(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        self.inner.bind_command_cwd(cmd)
+    }
+}
+
 /// 翻转文件名中首个 ASCII 字母的大小写（用于只读探测目录所在卷的大小写敏感性）
 #[allow(dead_code)]
 fn flip_first_ascii_alpha_case(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
@@ -4688,6 +4751,202 @@ pub mod os_adapter {
         })
     }
 
+    /// 检测路径自身是否为符号链接或任意 Windows 重解析点（含 Junction、Mount Point、AppExecLink 等，绝不跟随目标）
+    pub(crate) fn is_symlink_or_reparse_point(path: &std::path::Path) -> std::io::Result<bool> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    }
+
+    /// 以不跟随任何重解析点的方式内核级打开常规文件句柄并核验文件属性、硬链接数与节点身份（拒绝目录、符号链接与全部重解析点）
+    pub(crate) fn inspect_regular_file_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::RegularFileNoFollowInfo> {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path must not be empty when verifying regular file identity",
+            ));
+        }
+        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+        // SAFETY: path_wide 为不含嵌入 NUL 且以 NUL 结尾的有效 UTF-16 路径缓冲；
+        // 仅设 FILE_FLAG_OPEN_REPARSE_POINT（不设 FILE_FLAG_BACKUP_SEMANTICS），拒绝目录且绝不跟随重解析点
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedWinHandle(raw_handle);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle 为有效内核文件句柄，info 具备精确 Win32 ABI 布局
+        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing Windows reparse point when expecting regular file",
+            ));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing directory when expecting regular file",
+            ));
+        }
+        let file_id_low =
+            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        Ok(super::RegularFileNoFollowInfo {
+            identity: super::FileIdentity {
+                volume_id: u64::from(info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low,
+            },
+            nlink: u64::from(info.n_number_of_links),
+            readonly: (info.dw_file_attributes & FILE_ATTRIBUTE_READONLY) != 0,
+        })
+    }
+
+    /// 以不跟随任何重解析点的方式内核级打开常规文件句柄并核验文件属性与节点身份（拒绝目录、符号链接与全部重解析点）
+    pub(crate) fn open_regular_file_identity_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        inspect_regular_file_nofollow(path).map(|info| info.identity)
+    }
+
+    /// Windows 钉住目录句柄：以不含 `FILE_SHARE_DELETE` 的共享模式打开目录，内核级禁止持有期间目录及祖先被重命名、移动或替换
+    pub(crate) struct OsPinnedDirectory {
+        _handle: OwnedWinHandle,
+        path: std::path::PathBuf,
+        identity: super::FileIdentity,
+    }
+
+    impl OsPinnedDirectory {
+        pub(crate) fn identity(&self) -> super::FileIdentity {
+            self.identity
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        pub(crate) fn inspect_child_entry_nofollow(
+            &self,
+            name: &str,
+        ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
+            let live_dir_id = symlink_file_identity(&self.path)?;
+            if live_dir_id != self.identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Pinned directory identity drifted on path during child verification",
+                ));
+            }
+            let child_path = self.path.join(name);
+            let meta = match std::fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if is_symlink_or_reparse_point(&child_path)? {
+                return Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse));
+            }
+            if !meta.file_type().is_file() {
+                return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
+            }
+            let info = inspect_regular_file_nofollow(&child_path)?;
+            Ok(Some(super::PinnedChildEntryInfo::RegularFile(info)))
+        }
+
+        pub(crate) fn bind_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+        ) -> std::io::Result<()> {
+            let live_dir_id = symlink_file_identity(&self.path)?;
+            if live_dir_id != self.identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Pinned directory identity drifted before binding command cwd",
+                ));
+            }
+            cmd.current_dir(&self.path);
+            Ok(())
+        }
+    }
+
+    /// 以非跟随重解析点且不含 `FILE_SHARE_DELETE` 的方式打开目录句柄，贯穿写入期间锁定目录及祖先路径不被替换
+    pub(crate) fn open_pinned_directory_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<OsPinnedDirectory> {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path must not be empty when pinning directory",
+            ));
+        }
+        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+        // SAFETY: path_wide 为有效 NUL 结尾 UTF-16 路径；仅允许 FILE_SHARE_READ | FILE_SHARE_WRITE，
+        // 刻意不授予 FILE_SHARE_DELETE，确保目录自身与祖先在句柄存活期间不可被重命名、移动或删除；
+        // 同时携带 FILE_FLAG_OPEN_REPARSE_POINT 绝不跟随 Junction/Mount Point/符号链接。
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedWinHandle(raw_handle);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle 为有效内核目录句柄，info 具备精确 Win32 ABI 布局
+        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing Windows reparse point when pinning directory",
+            ));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing non-directory when pinning directory",
+            ));
+        }
+        let file_id_low =
+            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        Ok(OsPinnedDirectory {
+            _handle: handle,
+            path: path.to_path_buf(),
+            identity: super::FileIdentity {
+                volume_id: u64::from(info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low,
+            },
+        })
+    }
+
     /// 通过 Win32 `MoveFileExW(flags = 0)` 执行原子无覆盖目录交付（不带 `MOVEFILE_REPLACE_EXISTING`）
     pub(crate) fn rename_dir_no_replace(
         from: &std::path::Path,
@@ -4751,6 +5010,12 @@ pub mod os_adapter {
     const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
     const RENAME_EXCL: std::ffi::c_uint = 0x0000_0004;
     const PC_CASE_SENSITIVE: std::ffi::c_int = 11;
+    const O_NOFOLLOW_DARWIN: std::ffi::c_int = 0x0100;
+    const O_DIRECTORY_DARWIN: std::ffi::c_int = 0x0010_0000;
+    const O_CLOEXEC_DARWIN: std::ffi::c_int = 0x0100_0000;
+    const ENOENT_DARWIN: i32 = 2;
+    const EISDIR_DARWIN: i32 = 21;
+    const ELOOP_DARWIN: i32 = 62;
 
     /// macOS `<sys/proc_info.h>` 中 `struct proc_bsdinfo` 的精确 ABI 布局（固定 136 字节，aarch64/x86_64 零偏差）
     #[repr(C)]
@@ -4818,6 +5083,12 @@ pub mod os_adapter {
             flags: std::ffi::c_uint,
         ) -> std::ffi::c_int;
         fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
+        fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
+        fn openat(
+            dirfd: std::ffi::c_int,
+            path: *const std::ffi::c_char,
+            oflag: std::ffi::c_int,
+        ) -> std::ffi::c_int;
     }
 
     fn read_proc_bsd_info(pid: u32) -> Option<ProcBsdInfo> {
@@ -7163,6 +7434,269 @@ pub mod os_adapter {
         })
     }
 
+    /// 检测路径自身是否为符号链接（绝不跟随链接目标）
+    pub(crate) fn is_symlink_or_reparse_point(path: &std::path::Path) -> std::io::Result<bool> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(meta.file_type().is_symlink())
+    }
+
+    /// 以 macOS 内核 `O_NOFOLLOW` 标志打开常规文件并核对文件描述符与路径节点身份一致（拒绝符号链接、目录与打开瞬间掉包）
+    pub(crate) fn inspect_regular_file_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::RegularFileNoFollowInfo> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let meta_before = std::fs::symlink_metadata(path)?;
+        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a regular non-symlink file",
+            ));
+        }
+        let id_before = super::FileIdentity {
+            volume_id: meta_before.dev(),
+            file_id_high: 0,
+            file_id_low: meta_before.ino(),
+        };
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW_DARWIN)
+            .open(path)
+        {
+            Ok(file) => {
+                let fd_meta = file.metadata()?;
+                if !fd_meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Opened descriptor is not a regular file",
+                    ));
+                }
+                let fd_id = super::FileIdentity {
+                    volume_id: fd_meta.dev(),
+                    file_id_high: 0,
+                    file_id_low: fd_meta.ino(),
+                };
+                if fd_id != id_before {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "File identity changed between lstat and open(O_NOFOLLOW)",
+                    ));
+                }
+                let meta_after = std::fs::symlink_metadata(path)?;
+                if meta_after.file_type().is_symlink()
+                    || !meta_after.file_type().is_file()
+                    || meta_after.dev() != id_before.volume_id
+                    || meta_after.ino() != id_before.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Path replaced or became symlink during identity verification",
+                    ));
+                }
+                Ok(super::RegularFileNoFollowInfo {
+                    identity: fd_id,
+                    nlink: fd_meta.nlink(),
+                    readonly: fd_meta.permissions().readonly(),
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                // 只读或无读权限文件允许在二次 lstat 严格一致且仍为非链接普通文件时返回身份，交由上层只读校验分类
+                let meta_after = std::fs::symlink_metadata(path)?;
+                if meta_after.file_type().is_symlink()
+                    || !meta_after.file_type().is_file()
+                    || meta_after.dev() != id_before.volume_id
+                    || meta_after.ino() != id_before.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Unreadable path changed or became symlink during verification",
+                    ));
+                }
+                Ok(super::RegularFileNoFollowInfo {
+                    identity: id_before,
+                    nlink: meta_after.nlink(),
+                    readonly: meta_after.permissions().readonly(),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 非跟随校验常规文件并核对已打开文件描述符与路径节点身份一致（拒绝符号链接、目录与打开瞬间掉包）
+    pub(crate) fn open_regular_file_identity_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        inspect_regular_file_nofollow(path).map(|info| info.identity)
+    }
+
+    /// macOS 钉住目录句柄：持有经 `O_NOFOLLOW | O_DIRECTORY` 打开的目录 fd，支持 `openat` 非跟随子项校验与 `fchdir` 子进程绑定
+    pub(crate) struct OsPinnedDirectory {
+        dir_file: std::fs::File,
+        path: std::path::PathBuf,
+        identity: super::FileIdentity,
+    }
+
+    impl OsPinnedDirectory {
+        pub(crate) fn identity(&self) -> super::FileIdentity {
+            self.identity
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        pub(crate) fn inspect_child_entry_nofollow(
+            &self,
+            name: &str,
+        ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = std::ffi::CString::new(name).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            // SAFETY: self.dir_file 为已核验的目录描述符，c_name 为有效 NUL 结尾文件名，
+            // 传入 O_NOFOLLOW | O_CLOEXEC 原子拒绝有效与悬空符号链接（返回 ELOOP）
+            let fd = unsafe {
+                openat(
+                    self.dir_file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: fd 为刚刚由 openat 成功返回的独占有效文件描述符
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                let meta = file.metadata()?;
+                if meta.file_type().is_file() {
+                    return Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                        super::RegularFileNoFollowInfo {
+                            identity: super::FileIdentity {
+                                volume_id: meta.dev(),
+                                file_id_high: 0,
+                                file_id_low: meta.ino(),
+                            },
+                            nlink: meta.nlink(),
+                            readonly: meta.permissions().readonly(),
+                        },
+                    )));
+                }
+                return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(ENOENT_DARWIN) => Ok(None),
+                Some(ELOOP_DARWIN) => Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)),
+                Some(EISDIR_DARWIN) => Ok(Some(super::PinnedChildEntryInfo::OtherFileType)),
+                _ if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // 无读权限文件时复核目录路径未偏移，再执行 symlink_metadata 分类
+                    let live_dir_id = symlink_file_identity(&self.path)?;
+                    if live_dir_id != self.identity {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Pinned directory identity drifted on path during unreadable child check",
+                        ));
+                    }
+                    let meta = std::fs::symlink_metadata(self.path.join(name))?;
+                    if meta.file_type().is_symlink() {
+                        Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse))
+                    } else if meta.file_type().is_file() {
+                        Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                            super::RegularFileNoFollowInfo {
+                                identity: super::FileIdentity {
+                                    volume_id: meta.dev(),
+                                    file_id_high: 0,
+                                    file_id_low: meta.ino(),
+                                },
+                                nlink: meta.nlink(),
+                                readonly: meta.permissions().readonly(),
+                            },
+                        )))
+                    } else {
+                        Ok(Some(super::PinnedChildEntryInfo::OtherFileType))
+                    }
+                }
+                _ => Err(err),
+            }
+        }
+
+        pub(crate) fn bind_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+        ) -> std::io::Result<()> {
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::process::CommandExt;
+
+            let cloned_dir = self.dir_file.try_clone()?;
+            // SAFETY: pre_exec 闭包仅调用 POSIX async-signal-safe 的 fchdir(2) 与 errno 读取；
+            // cloned_dir 带有 O_CLOEXEC，exec 后由内核自动关闭，零描述符泄漏
+            unsafe {
+                cmd.pre_exec(move || {
+                    if fchdir(cloned_dir.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// 以 `O_NOFOLLOW | O_DIRECTORY` 原子打开常规目录描述符并核验与路径节点身份一致
+    pub(crate) fn open_pinned_directory_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<OsPinnedDirectory> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let meta_before = std::fs::symlink_metadata(path)?;
+        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a regular non-symlink directory",
+            ));
+        }
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW_DARWIN | O_DIRECTORY_DARWIN)
+            .open(path)?;
+        let fd_meta = dir_file.metadata()?;
+        if !fd_meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Opened descriptor is not a directory",
+            ));
+        }
+        let fd_id = super::FileIdentity {
+            volume_id: fd_meta.dev(),
+            file_id_high: 0,
+            file_id_low: fd_meta.ino(),
+        };
+        if fd_id.volume_id != meta_before.dev() || fd_id.file_id_low != meta_before.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory identity changed between lstat and open(O_NOFOLLOW|O_DIRECTORY)",
+            ));
+        }
+        let meta_after = std::fs::symlink_metadata(path)?;
+        if meta_after.file_type().is_symlink()
+            || !meta_after.file_type().is_dir()
+            || meta_after.dev() != fd_id.volume_id
+            || meta_after.ino() != fd_id.file_id_low
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory path drifted or became symlink during pinning",
+            ));
+        }
+        Ok(OsPinnedDirectory {
+            dir_file,
+            path: path.to_path_buf(),
+            identity: fd_id,
+        })
+    }
+
     /// 通过 macOS 原生 `renamex_np(..., RENAME_EXCL)` 执行原子无覆盖目录交付（目标存在哪怕为空目录亦原子失败，绝不回退 `fs::rename`）
     pub(crate) fn rename_dir_no_replace(
         from: &std::path::Path,
@@ -7251,6 +7785,7 @@ pub mod os_adapter {
             newpath: *const std::ffi::c_char,
             flags: std::ffi::c_uint,
         ) -> std::ffi::c_int;
+        fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -9169,6 +9704,301 @@ pub mod os_adapter {
         })
     }
 
+    /// 检测路径自身是否为符号链接（绝不跟随链接目标）
+    pub(crate) fn is_symlink_or_reparse_point(path: &std::path::Path) -> std::io::Result<bool> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(meta.file_type().is_symlink())
+    }
+
+    /// 非跟随校验常规文件（经父目录句柄 `/proc/self/fd` 锚定并核对前后 `lstat` 与 `fstat` 节点身份、硬链接数一致）
+    pub(crate) fn inspect_regular_file_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::RegularFileNoFollowInfo> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let meta_before = std::fs::symlink_metadata(path)?;
+        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a regular non-symlink file",
+            ));
+        }
+        let id_before = super::FileIdentity {
+            volume_id: meta_before.dev(),
+            file_id_high: 0,
+            file_id_low: meta_before.ino(),
+        };
+
+        let open_target = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(fname)) if !parent.as_os_str().is_empty() => {
+                if let Ok(pinned_parent) = open_pinned_directory_nofollow(parent) {
+                    let proc_path = std::path::PathBuf::from(format!(
+                        "/proc/self/fd/{}",
+                        pinned_parent.dir_file.as_raw_fd()
+                    ))
+                    .join(fname);
+                    let proc_meta = std::fs::symlink_metadata(&proc_path)?;
+                    if proc_meta.file_type().is_symlink()
+                        || !proc_meta.file_type().is_file()
+                        || proc_meta.dev() != id_before.volume_id
+                        || proc_meta.ino() != id_before.file_id_low
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Path changed or became symlink under pinned parent directory",
+                        ));
+                    }
+                    std::fs::File::open(&proc_path)
+                } else {
+                    std::fs::File::open(path)
+                }
+            }
+            _ => std::fs::File::open(path),
+        };
+
+        match open_target {
+            Ok(file) => {
+                let fd_meta = file.metadata()?;
+                if !fd_meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Opened descriptor is not a regular file",
+                    ));
+                }
+                let fd_id = super::FileIdentity {
+                    volume_id: fd_meta.dev(),
+                    file_id_high: 0,
+                    file_id_low: fd_meta.ino(),
+                };
+                if fd_id != id_before {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "File identity changed between lstat and open",
+                    ));
+                }
+                let meta_after = std::fs::symlink_metadata(path)?;
+                if meta_after.file_type().is_symlink()
+                    || !meta_after.file_type().is_file()
+                    || meta_after.dev() != id_before.volume_id
+                    || meta_after.ino() != id_before.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Path replaced or became symlink during identity verification",
+                    ));
+                }
+                Ok(super::RegularFileNoFollowInfo {
+                    identity: fd_id,
+                    nlink: fd_meta.nlink(),
+                    readonly: fd_meta.permissions().readonly(),
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let meta_after = std::fs::symlink_metadata(path)?;
+                if meta_after.file_type().is_symlink()
+                    || !meta_after.file_type().is_file()
+                    || meta_after.dev() != id_before.volume_id
+                    || meta_after.ino() != id_before.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Unreadable path changed or became symlink during verification",
+                    ));
+                }
+                Ok(super::RegularFileNoFollowInfo {
+                    identity: id_before,
+                    nlink: meta_after.nlink(),
+                    readonly: meta_after.permissions().readonly(),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 非跟随校验常规文件并核对已打开文件描述符与路径节点身份一致（拒绝符号链接、目录与打开瞬间掉包）
+    pub(crate) fn open_regular_file_identity_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<super::FileIdentity> {
+        inspect_regular_file_nofollow(path).map(|info| info.identity)
+    }
+
+    /// Linux 钉住目录句柄：持有已核验目录 fd，经 `/proc/self/fd/<fd>/<name>` 锚定校验子项并通过 `fchdir` 绑定子进程
+    pub(crate) struct OsPinnedDirectory {
+        dir_file: std::fs::File,
+        path: std::path::PathBuf,
+        identity: super::FileIdentity,
+    }
+
+    impl OsPinnedDirectory {
+        pub(crate) fn identity(&self) -> super::FileIdentity {
+            self.identity
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        pub(crate) fn inspect_child_entry_nofollow(
+            &self,
+            name: &str,
+        ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+
+            let proc_child =
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", self.dir_file.as_raw_fd()))
+                    .join(name);
+            let meta_before = match std::fs::symlink_metadata(&proc_child) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if meta_before.file_type().is_symlink() {
+                return Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse));
+            }
+            if !meta_before.file_type().is_file() {
+                return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
+            }
+            let id_before = super::FileIdentity {
+                volume_id: meta_before.dev(),
+                file_id_high: 0,
+                file_id_low: meta_before.ino(),
+            };
+            match std::fs::File::open(&proc_child) {
+                Ok(file) => {
+                    let fd_meta = file.metadata()?;
+                    if !fd_meta.file_type().is_file() {
+                        return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
+                    }
+                    let fd_id = super::FileIdentity {
+                        volume_id: fd_meta.dev(),
+                        file_id_high: 0,
+                        file_id_low: fd_meta.ino(),
+                    };
+                    if fd_id != id_before {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Child file identity changed during verification",
+                        ));
+                    }
+                    let meta_after = std::fs::symlink_metadata(&proc_child)?;
+                    if meta_after.file_type().is_symlink()
+                        || !meta_after.file_type().is_file()
+                        || meta_after.dev() != fd_id.volume_id
+                        || meta_after.ino() != fd_id.file_id_low
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Child path replaced or became symlink during verification",
+                        ));
+                    }
+                    Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                        super::RegularFileNoFollowInfo {
+                            identity: fd_id,
+                            nlink: fd_meta.nlink(),
+                            readonly: fd_meta.permissions().readonly(),
+                        },
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let meta_after = std::fs::symlink_metadata(&proc_child)?;
+                    if meta_after.file_type().is_symlink() {
+                        return Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse));
+                    }
+                    if !meta_after.file_type().is_file()
+                        || meta_after.dev() != id_before.volume_id
+                        || meta_after.ino() != id_before.file_id_low
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Unreadable child path drifted during verification",
+                        ));
+                    }
+                    Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                        super::RegularFileNoFollowInfo {
+                            identity: id_before,
+                            nlink: meta_after.nlink(),
+                            readonly: meta_after.permissions().readonly(),
+                        },
+                    )))
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        pub(crate) fn bind_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+        ) -> std::io::Result<()> {
+            use std::os::unix::io::AsRawFd;
+            use std::os::unix::process::CommandExt;
+
+            let cloned_dir = self.dir_file.try_clone()?;
+            // SAFETY: pre_exec 闭包仅调用 POSIX async-signal-safe 的 fchdir(2) 与 errno 读取；
+            // cloned_dir 默认带有 O_CLOEXEC，exec 后自动关闭
+            unsafe {
+                cmd.pre_exec(move || {
+                    if fchdir(cloned_dir.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// 打开并钉住常规目录描述符，核验前后 `lstat` 与 `fstat` 身份一致
+    pub(crate) fn open_pinned_directory_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<OsPinnedDirectory> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta_before = std::fs::symlink_metadata(path)?;
+        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a regular non-symlink directory",
+            ));
+        }
+        let dir_file = std::fs::File::open(path)?;
+        let fd_meta = dir_file.metadata()?;
+        if !fd_meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Opened descriptor is not a directory",
+            ));
+        }
+        let fd_id = super::FileIdentity {
+            volume_id: fd_meta.dev(),
+            file_id_high: 0,
+            file_id_low: fd_meta.ino(),
+        };
+        if fd_id.volume_id != meta_before.dev() || fd_id.file_id_low != meta_before.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory identity changed between lstat and open",
+            ));
+        }
+        let meta_after = std::fs::symlink_metadata(path)?;
+        if meta_after.file_type().is_symlink()
+            || !meta_after.file_type().is_dir()
+            || meta_after.dev() != fd_id.volume_id
+            || meta_after.ino() != fd_id.file_id_low
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory path drifted or became symlink during pinning",
+            ));
+        }
+        Ok(OsPinnedDirectory {
+            dir_file,
+            path: path.to_path_buf(),
+            identity: fd_id,
+        })
+    }
+
     /// 通过 Linux 原生 `renameat2(AT_FDCWD, ..., RENAME_NOREPLACE)` 执行原子无覆盖目录交付；
     /// 若内核或底层文件系统不支持原生无覆盖语义，明确返回 `Unsupported` 安全失败（绝不回退 `fs::rename`）
     pub(crate) fn rename_dir_no_replace(
@@ -9751,6 +10581,34 @@ pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> std:
 /// 读取文件或目录自身底层文件系统节点身份（不跟随符号链接与重解析点）
 pub fn symlink_file_identity(path: &std::path::Path) -> std::io::Result<FileIdentity> {
     os_adapter::symlink_file_identity(path)
+}
+
+/// 跨平台检测路径自身是否为符号链接或 Windows 重解析点（含 Junction、Mount Point 等，绝不跟随链接目标）
+pub fn is_symlink_or_reparse_point(path: &std::path::Path) -> std::io::Result<bool> {
+    os_adapter::is_symlink_or_reparse_point(path)
+}
+
+/// 跨平台以不跟随符号链接或重解析点的方式校验常规文件并读取底层身份、硬链接数与只读状态
+pub fn inspect_regular_file_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<RegularFileNoFollowInfo> {
+    os_adapter::inspect_regular_file_nofollow(path)
+}
+
+/// 跨平台以不跟随符号链接或重解析点的方式校验常规文件并读取其底层文件节点身份（拒绝目录与一切链接/重解析点）
+pub fn open_regular_file_identity_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<FileIdentity> {
+    os_adapter::open_regular_file_identity_nofollow(path)
+}
+
+/// 跨平台以不跟随符号链接与重解析点的方式打开并钉住目录句柄，贯穿写入期间固定目标目录身份
+pub fn open_pinned_directory_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<PinnedDirectoryHandle> {
+    Ok(PinnedDirectoryHandle {
+        inner: os_adapter::open_pinned_directory_nofollow(path)?,
+    })
 }
 
 /// 通过平台原生语义执行原子无覆盖目录交付（macOS `renamex_np(RENAME_EXCL)`、Windows `MoveFileExW(0)`、Linux `renameat2(RENAME_NOREPLACE)`，绝不回退非原子检查再 `fs::rename`）
@@ -13474,6 +14332,138 @@ mod platform_args {
         assert_ne!(
             id_replaced, id_original,
             "replaced directory at same path must have a distinct FileIdentity"
+        );
+    }
+
+    #[test]
+    fn is_symlink_or_reparse_point_and_nofollow_regular_identity_guard() {
+        let tmp = ExclusiveTempDir::new_or_panic("turret-platform-reparse-guard");
+        let regular_file = tmp.path().join("regular.cfg");
+        let sub_dir = tmp.path().join("subdir");
+        std::fs::write(&regular_file, b"[user]\n\tname = Regular\n").expect("write regular file");
+        std::fs::create_dir(&sub_dir).expect("create subdir");
+
+        assert!(
+            !is_symlink_or_reparse_point(&regular_file).expect("check regular file reparse status")
+        );
+        assert!(!is_symlink_or_reparse_point(&sub_dir).expect("check subdir reparse status"));
+
+        let id_lstat = symlink_file_identity(&regular_file).expect("lstat regular file identity");
+        let id_nofollow = open_regular_file_identity_nofollow(&regular_file)
+            .expect("nofollow regular file identity");
+        assert_eq!(id_nofollow, id_lstat);
+
+        // 目录必须被 open_regular_file_identity_nofollow 拒绝
+        assert!(
+            open_regular_file_identity_nofollow(&sub_dir).is_err(),
+            "directory must be rejected by open_regular_file_identity_nofollow"
+        );
+
+        // 跨平台无条件创建有效与悬空链接/重解析点（POSIX 使用 /bin/ln -s；Windows 优先 mklink，无特权时回退无特权 NTFS Junction `mklink /J`）
+        let create_reparse_link =
+            |target: &std::path::Path, link: &std::path::Path, dangling: bool| {
+                if current_platform() == PlatformTarget::Windows {
+                    let mut cmd = std::process::Command::new("cmd");
+                    cmd.arg("/C").arg("mklink").arg(link).arg(target);
+                    if cmd.status().is_ok_and(|s| s.success()) {
+                        return;
+                    }
+                    // 无符号链接特权时使用 100% 免特权的 NTFS 目录联接点（IO_REPARSE_TAG_MOUNT_POINT）
+                    let junc_target = if dangling {
+                        let temp_target = tmp.path().join("dangling-junction-target");
+                        std::fs::create_dir_all(&temp_target).expect("create temp junction target");
+                        temp_target
+                    } else {
+                        sub_dir.clone()
+                    };
+                    let status = std::process::Command::new("cmd")
+                        .arg("/C")
+                        .arg("mklink")
+                        .arg("/J")
+                        .arg(link)
+                        .arg(&junc_target)
+                        .status()
+                        .expect("create NTFS directory junction via mklink /J");
+                    assert!(status.success(), "mklink /J must succeed on Windows");
+                    if dangling {
+                        std::fs::remove_dir(&junc_target)
+                            .expect("remove target to make dangling junction");
+                    }
+                } else {
+                    let status = std::process::Command::new("/bin/ln")
+                        .arg("-s")
+                        .arg(target)
+                        .arg(link)
+                        .status()
+                        .expect("create symlink via /bin/ln");
+                    assert!(status.success(), "/bin/ln -s must succeed on POSIX");
+                }
+            };
+
+        let link_path = tmp.path().join("link-to-regular.cfg");
+        let dangling_path = tmp.path().join("dangling.lock");
+        let missing_target = tmp.path().join("missing-target.cfg");
+        create_reparse_link(&regular_file, &link_path, false);
+        create_reparse_link(&missing_target, &dangling_path, true);
+
+        assert!(is_symlink_or_reparse_point(&link_path).expect("detect symlink/reparse point"));
+        assert!(
+            open_regular_file_identity_nofollow(&link_path).is_err(),
+            "symlink/reparse point must be rejected by open_regular_file_identity_nofollow"
+        );
+        assert!(is_symlink_or_reparse_point(&dangling_path).expect("detect dangling link/reparse"));
+        assert!(
+            open_regular_file_identity_nofollow(&dangling_path).is_err(),
+            "dangling symlink/reparse point must be rejected by open_regular_file_identity_nofollow"
+        );
+
+        // 验证 PinnedDirectoryHandle 钉住常规目录、锚定校验子项以及拒绝链接/重解析点目录
+        let pinned_root = open_pinned_directory_nofollow(tmp.path()).expect("pin temp root dir");
+        assert_eq!(
+            pinned_root.identity(),
+            symlink_file_identity(tmp.path()).expect("lstat temp root dir")
+        );
+        assert_eq!(
+            pinned_root
+                .inspect_child_entry_nofollow("regular.cfg")
+                .expect("inspect regular.cfg"),
+            Some(PinnedChildEntryInfo::RegularFile(RegularFileNoFollowInfo {
+                identity: id_lstat,
+                nlink: 1,
+                readonly: false,
+            }))
+        );
+        assert_eq!(
+            pinned_root
+                .inspect_child_entry_nofollow("link-to-regular.cfg")
+                .expect("inspect link-to-regular.cfg"),
+            Some(PinnedChildEntryInfo::SymlinkOrReparse)
+        );
+        assert_eq!(
+            pinned_root
+                .inspect_child_entry_nofollow("dangling.lock")
+                .expect("inspect dangling.lock"),
+            Some(PinnedChildEntryInfo::SymlinkOrReparse)
+        );
+        assert_eq!(
+            pinned_root
+                .inspect_child_entry_nofollow("subdir")
+                .expect("inspect subdir"),
+            Some(PinnedChildEntryInfo::OtherFileType)
+        );
+        assert_eq!(
+            pinned_root
+                .inspect_child_entry_nofollow("does-not-exist")
+                .expect("inspect nonexistent"),
+            None
+        );
+        assert!(
+            open_pinned_directory_nofollow(&link_path).is_err(),
+            "open_pinned_directory_nofollow must reject symlink/reparse point"
+        );
+        assert!(
+            open_pinned_directory_nofollow(&regular_file).is_err(),
+            "open_pinned_directory_nofollow must reject regular file"
         );
     }
 

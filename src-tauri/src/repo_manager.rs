@@ -205,6 +205,8 @@ pub struct WriteContext {
     pub common_dir: PathBuf,
     pub is_linked_worktree: bool,
     pub env_state: EnvFixState,
+    /// 当前仓库句柄继承的受控 Git 子进程隔离环境变量覆盖（生产默认为空）
+    pub git_env_overrides: Vec<(OsString, OsString)>,
     pub cancel: Option<CancellationToken>,
     pub base_state_version: u64,
     pub base_index_version: u64,
@@ -1960,6 +1962,7 @@ impl RepoHandle {
                     common_dir: self.canonical_common_dir.clone(),
                     is_linked_worktree: self.is_linked_worktree,
                     env_state: self.env_state.clone(),
+                    git_env_overrides: self.git_env_overrides(),
                     cancel: cancel.cloned(),
                     base_state_version: base_state,
                     base_index_version: base_index,
@@ -2647,6 +2650,68 @@ impl Drop for PendingWindowOpen {
     }
 }
 
+/// Clone 交付后登记的完整物理仓库身份与精确会话代次预期（用于开窗前阻断跨路径与同路径目录掉包）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneDeliveryExpectation {
+    pub raw_target_path: PathBuf,
+    pub canonical_worktree_root: PathBuf,
+    pub canonical_git_dir: PathBuf,
+    pub canonical_common_dir: PathBuf,
+    pub expected_repo_id: String,
+    pub session_generation: u64,
+    pub operation_id: String,
+    pub worktree_identity: crate::platform::FileIdentity,
+    pub git_dir_identity: crate::platform::FileIdentity,
+    pub common_dir_identity: crate::platform::FileIdentity,
+}
+
+/// Clone 交付后待首次开窗接管核验的一次性预期上下文（严格绑定原交付操作、物理节点身份与精确会话代次）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedCloneDelivery {
+    raw_target_path: PathBuf,
+    canonical_worktree_root: PathBuf,
+    canonical_git_dir: PathBuf,
+    canonical_common_dir: PathBuf,
+    expected_repo_id: String,
+    session_generation: u64,
+    operation_id: String,
+    worktree_identity: crate::platform::FileIdentity,
+    git_dir_identity: crate::platform::FileIdentity,
+    common_dir_identity: crate::platform::FileIdentity,
+}
+
+impl ExpectedCloneDelivery {
+    fn matches_input_paths(
+        &self,
+        raw_input: &Path,
+        abs_input: Option<&Path>,
+        canonical_wt: Option<&Path>,
+    ) -> bool {
+        self.raw_target_path == raw_input
+            || self.canonical_worktree_root == raw_input
+            || abs_input
+                .is_some_and(|p| self.raw_target_path == p || self.canonical_worktree_root == p)
+            || canonical_wt
+                .is_some_and(|p| self.raw_target_path == p || self.canonical_worktree_root == p)
+    }
+}
+
+/// 两阶段开窗前置失败结果（若命中 Clone 交付漂移，随错误一并返回精确代次的已摘除会话供上层完成完整回收）
+#[derive(Debug)]
+pub struct FocusOrOpenFailure {
+    pub error: AppError,
+    pub closed_session: Option<ClosedRepoSession>,
+}
+
+impl FocusOrOpenFailure {
+    fn boxed(error: AppError, closed_session: Option<ClosedRepoSession>) -> Box<Self> {
+        Box::new(Self {
+            error,
+            closed_session,
+        })
+    }
+}
+
 /// 全局仓库注册与并发调度管理器（按规范 `canonical_git_dir` 原子收敛同一物理仓库句柄、窗口映射、书签存储与持久写队列）
 #[derive(Debug)]
 pub struct RepoManager {
@@ -2671,6 +2736,8 @@ pub struct RepoManager {
     bookmark_summary_timeout: StdMutex<Duration>,
     /// 多仓窗口绑定表与并发打开保留位表
     window_bindings: StdMutex<WindowBindingState>,
+    /// Clone 成功交付后等待首次开窗核验的物理仓库身份与精确会话代次表（在任何原生开窗副作用前核对路径与物理节点身份）
+    pending_clone_deliveries: StdMutex<Vec<ExpectedCloneDelivery>>,
 }
 
 impl Default for RepoManager {
@@ -2701,6 +2768,7 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            pending_clone_deliveries: StdMutex::new(Vec::new()),
         }
     }
 
@@ -2729,6 +2797,7 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            pending_clone_deliveries: StdMutex::new(Vec::new()),
         }
     }
 
@@ -2767,6 +2836,11 @@ impl RepoManager {
     /// 兼容别名：使用指定 `EnvFixState` 与自定义书签数据目录构造独立的仓库管理器实例
     pub fn new_with_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
         Self::with_env_and_data_dir(env_state, data_dir)
+    }
+
+    /// 获取当前管理器持有的 `EnvFixState` 引用（供受控读写与克隆子进程复用统一环境解析状态）
+    pub fn env_state(&self) -> &EnvFixState {
+        &self.env_state
     }
 
     /// 构造 `Arc<RepoManager>` 实例
@@ -3203,6 +3277,15 @@ impl RepoManager {
             }
             None => (0, None),
         };
+        {
+            // 原 Clone 交付会话一旦被摘除/关闭，同步清理归属该 `(repo_id, session_generation)` 的待交付预期记录，
+            // 绝不残留干扰后续普通路径打开或重开后的新代次会话（I-R1-P1-05）
+            let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
+            deliveries.retain(|entry| {
+                !(entry.expected_repo_id == repo_id
+                    && (session_generation == 0 || entry.session_generation == session_generation))
+            });
+        }
         let watcher = if session_generation > 0 {
             watcher_mgr.take_watcher_for_session(repo_id, session_generation)
         } else {
@@ -3381,37 +3464,235 @@ impl RepoManager {
             .map(|session| session.repo_id)
     }
 
-    /// 两阶段聚焦或开窗入口（P1-01 / P1-02 / P1-10 / P2-09）：
-    /// - 保留原始路径（不静默裁剪前后空格），首次规范解析并冻结仓库身份（含 linked worktree `.git` 指针文件别名）；
-    /// - 若仓库已绑定窗口则返回 `FocusedExisting`；若同仓正处于开窗保留期（含建窗未完成）则返回 `ReservedConcurrent`；
-    /// - 若为新窗打开，打开并验证句柄后返回持有保留位的 `PendingWindowOpen`，由调用方在启动 watcher 与真实 Webview 建窗全部完成后调用 `commit().await` 一次性提交，失败调用 `rollback_and_wait().await` 回滚。
-    pub async fn begin_focus_or_open_repo(
+    /// 记录 Clone 刚刚成功交付的仓库物理目录身份、规范路径与精确会话代次，供随后首次开窗在一切原生副作用前核验（I-R1-P1-04 / P1-05）
+    pub fn record_clone_delivery_expectation(&self, expectation: CloneDeliveryExpectation) {
+        let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
+        deliveries.retain(|existing| {
+            existing.operation_id != expectation.operation_id
+                && !(existing.expected_repo_id == expectation.expected_repo_id
+                    && existing.session_generation == expectation.session_generation)
+        });
+        deliveries.push(ExpectedCloneDelivery {
+            raw_target_path: expectation.raw_target_path,
+            canonical_worktree_root: expectation.canonical_worktree_root,
+            canonical_git_dir: expectation.canonical_git_dir,
+            canonical_common_dir: expectation.canonical_common_dir,
+            expected_repo_id: expectation.expected_repo_id,
+            session_generation: expectation.session_generation,
+            operation_id: expectation.operation_id,
+            worktree_identity: expectation.worktree_identity,
+            git_dir_identity: expectation.git_dir_identity,
+            common_dir_identity: expectation.common_dir_identity,
+        });
+    }
+
+    /// 仅匹配并提取“仍处于原 Clone 交付会话代次且尚未绑定任何窗口”的活跃待交付预期记录：
+    /// - 惰性淘汰原会话已关闭或已绑定窗口的过期条目，避免普通路径打开误消费或影响已重开会话（I-R1-P1-05）；
+    /// - 当 `consume_only_if_matched == true` 时仅移除命中的那一条 `operation_id`，绝不波及无关交付记录。
+    fn take_active_unreferenced_clone_delivery(
+        &self,
+        raw_input_path: &Path,
+        abs_input_path: Option<&Path>,
+        canonical_worktree_path: Option<&Path>,
+    ) -> Option<ExpectedCloneDelivery> {
+        let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
+        if deliveries.is_empty() {
+            return None;
+        }
+
+        // 先淘汰已失效（原会话已关闭、已被新代次取代、或已成功绑定窗口）的陈旧交付预期
+        {
+            let bindings = lock_mutex(&self.window_bindings);
+            let reg = lock_mutex(&self.registry);
+            deliveries.retain(|entry| {
+                let session_still_current = reg
+                    .get(&entry.expected_repo_id)
+                    .and_then(|slot| slot.get())
+                    .is_some_and(|h| {
+                        h.is_session_active() && h.session_generation() == entry.session_generation
+                    });
+                let unbound = !bindings
+                    .repo_to_windows
+                    .contains_key(&entry.expected_repo_id);
+                session_still_current && unbound
+            });
+        }
+
+        let matched_idx = deliveries.iter().position(|entry| {
+            entry.matches_input_paths(raw_input_path, abs_input_path, canonical_worktree_path)
+        })?;
+        Some(deliveries.remove(matched_idx))
+    }
+
+    /// 严格按精确 `(repo_id, expected_generation)` 摘除未被任何窗口或并发开窗保留位引用的孤立 Clone 交付会话，
+    /// 返回完整 `ClosedRepoSession` 交由上层完成在途任务取消与 watcher 停机等待（I-R1-P1-05：绝不传 `None` 代次或丢弃回收结果）
+    fn close_unreferenced_repo_session_for_generation(
+        &self,
+        repo_id: &str,
+        expected_generation: u64,
+    ) -> Option<ClosedRepoSession> {
+        if expected_generation == 0 {
+            return None;
+        }
+        let watcher_mgr = self.effective_watcher_registry();
+        let plan = {
+            let bindings = lock_mutex(&self.window_bindings);
+            if bindings.repo_to_windows.contains_key(repo_id)
+                || bindings.opening_by_repo.contains_key(repo_id)
+            {
+                return None;
+            }
+            self.detach_repo_session_while_bindings_locked(
+                repo_id,
+                Some(expected_generation),
+                &watcher_mgr,
+            )
+        }?;
+        Some(Self::finalize_detached_repo_session(plan))
+    }
+
+    /// 两阶段聚焦或开窗入口（含失败时的精确代次已摘除会话返回值，供 `lib.rs` 执行完整在途资源与 watcher 停机回收）：
+    /// - 保留 `requestId` 的纯净请求标识语义，完全基于后端真实登记的 `ExpectedCloneDelivery`（含工作树/Git目录/公共目录底层物理身份与会话代次）核验；
+    /// - 在分配窗口保留位、打开句柄、挂载 watcher、创建/聚焦原生窗口与写入最近记录之前拦截跨路径与同路径物理仓库替换漂移。
+    pub async fn begin_focus_or_open_repo_with_cleanup(
         self: &Arc<Self>,
         request: WindowFocusRequest,
-    ) -> Result<WindowFocusPreparation, AppError> {
-        let raw_path = validate_non_empty_path_field(&request.path, "path")?;
-        let _req_id = validate_non_empty_field(&request.request_id, "requestId")?;
+    ) -> Result<WindowFocusPreparation, Box<FocusOrOpenFailure>> {
+        let raw_path = validate_non_empty_path_field(&request.path, "path")
+            .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
+        let req_id = validate_non_empty_field(&request.request_id, "requestId")
+            .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
         if request
             .preferred_window_label
             .as_deref()
             .is_some_and(|preferred| preferred.chars().any(char::is_control))
         {
-            return Err(AppError::invalid_input(
-                "preferredWindowLabel must not contain control characters",
+            return Err(FocusOrOpenFailure::boxed(
+                AppError::invalid_input("preferredWindowLabel must not contain control characters"),
+                None,
             ));
         }
 
         let input_path = PathBuf::from(&raw_path);
-        let canonical =
-            tokio::task::spawn_blocking(move || resolve_canonical_repo_paths(&input_path))
-                .await
-                .map_err(|err| {
-                    AppError::internal_error(format!(
-                        "Failed joining canonical repository path resolution task: {err}"
-                    ))
-                })??;
+        let input_path_for_resolve = input_path.clone();
+        let resolved_probe = tokio::task::spawn_blocking(move || {
+            let abs_input = if input_path_for_resolve.is_absolute() {
+                Some(input_path_for_resolve.clone())
+            } else {
+                std::env::current_dir()
+                    .ok()
+                    .map(|cwd| cwd.join(&input_path_for_resolve))
+            };
+            let canonical_res = resolve_canonical_repo_paths(&input_path_for_resolve);
+            match canonical_res {
+                Ok(canonical) => {
+                    let wt_id =
+                        crate::platform::symlink_file_identity(&canonical.worktree_root).ok();
+                    let gd_id = crate::platform::symlink_file_identity(&canonical.git_dir).ok();
+                    let cd_id = crate::platform::symlink_file_identity(&canonical.common_dir).ok();
+                    (abs_input, Ok((canonical, wt_id, gd_id, cd_id)))
+                }
+                Err(err) => (abs_input, Err(err)),
+            }
+        })
+        .await
+        .map_err(|err| {
+            FocusOrOpenFailure::boxed(
+                AppError::internal_error(format!(
+                    "Failed joining canonical repository path resolution task: {err}"
+                )),
+                None,
+            )
+        })?;
+
+        let (abs_input, canonical_outcome) = resolved_probe;
+        let (canonical, actual_wt_id, actual_gd_id, actual_cd_id) = match canonical_outcome {
+            Ok(tuple) => tuple,
+            Err(resolve_err) => {
+                // 仅当失败路径精确命中一条当前仍活跃未绑定窗口的 Clone 交付预期时，才消费该条目并按精确代次回收原会话
+                if let Some(delivery) = self.take_active_unreferenced_clone_delivery(
+                    &input_path,
+                    abs_input.as_deref(),
+                    None,
+                ) {
+                    let closed_session = self.close_unreferenced_repo_session_for_generation(
+                        &delivery.expected_repo_id,
+                        delivery.session_generation,
+                    );
+                    return Err(FocusOrOpenFailure::boxed(
+                        AppError::stale_state(
+                            format!(
+                                "Clone delivery target path became invalid before window open for repo '{}': {}",
+                                delivery.expected_repo_id, resolve_err.message
+                            ),
+                            Some(req_id),
+                            None,
+                            None,
+                        )
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "clone_delivery_repo_id_mismatch",
+                            "expectedRepoId": delivery.expected_repo_id,
+                            "operationId": delivery.operation_id,
+                            "sessionGeneration": delivery.session_generation,
+                            "physicalIdentityDrifted": true,
+                        }))
+                        .sanitize(),
+                        closed_session,
+                    ));
+                }
+                return Err(FocusOrOpenFailure::boxed(resolve_err, None));
+            }
+        };
 
         let repo_id = derive_repo_id(&canonical.git_dir);
+
+        // I-R1-P1-04 & I-R1-P1-05：在分配窗口保留位、打开句柄、挂载 watcher、创建/聚焦原生窗口与写入 recents 之前，
+        // 完整核验后端登记的交付预期（同时校验 repoId、规范路径与工作树/Git目录/公共目录底层物理节点身份）
+        if let Some(delivery) = self.take_active_unreferenced_clone_delivery(
+            &input_path,
+            abs_input.as_deref(),
+            Some(&canonical.worktree_root),
+        ) {
+            let paths_match = delivery.expected_repo_id == repo_id
+                && delivery.canonical_worktree_root == canonical.worktree_root
+                && delivery.canonical_git_dir == canonical.git_dir
+                && delivery.canonical_common_dir == canonical.common_dir;
+            let physical_match = actual_wt_id == Some(delivery.worktree_identity)
+                && actual_gd_id == Some(delivery.git_dir_identity)
+                && actual_cd_id == Some(delivery.common_dir_identity);
+
+            if !paths_match || !physical_match {
+                let closed_session = self.close_unreferenced_repo_session_for_generation(
+                    &delivery.expected_repo_id,
+                    delivery.session_generation,
+                );
+                return Err(FocusOrOpenFailure::boxed(
+                    AppError::stale_state(
+                        format!(
+                            "Clone delivery repository identity drifted before window open: expected repo '{}' (op '{}'), actual repo '{}' (physical_match={})",
+                            delivery.expected_repo_id,
+                            delivery.operation_id,
+                            repo_id,
+                            physical_match
+                        ),
+                        Some(req_id),
+                        None,
+                        None,
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "clone_delivery_repo_id_mismatch",
+                        "expectedRepoId": delivery.expected_repo_id,
+                        "actualRepoId": repo_id,
+                        "operationId": delivery.operation_id,
+                        "sessionGeneration": delivery.session_generation,
+                        "physicalIdentityDrifted": !physical_match,
+                    }))
+                    .sanitize(),
+                    closed_session,
+                ));
+            }
+        }
+
         let canonical_worktree_path = canonical_path_to_string(&canonical.worktree_root);
         let canonical_git_dir_path = canonical_path_to_string(&canonical.git_dir);
 
@@ -3471,7 +3752,8 @@ impl RepoManager {
             FocusSlotDecision::ExistingWindow(existing_label) => {
                 let (handle, snapshot) = self
                     .open_repo_handle_with_expected_identity(canonical, None)
-                    .await?;
+                    .await
+                    .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
                 Ok(WindowFocusPreparation::FocusedExisting {
                     response: WindowFocusResponse {
                         outcome: WindowFocusOutcome::FocusedExisting,
@@ -3499,7 +3781,8 @@ impl RepoManager {
                 let had_existing_handle = self.get_handle(&repo_id).is_ok();
                 let (handle, snapshot) = self
                     .open_repo_handle_with_expected_identity(canonical.clone(), None)
-                    .await?;
+                    .await
+                    .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
 
                 let pending = PendingWindowOpen {
                     manager: Arc::clone(self),
@@ -3516,6 +3799,26 @@ impl RepoManager {
                 };
                 reservation_guard.disarm();
                 Ok(WindowFocusPreparation::ReservedNew(pending))
+            }
+        }
+    }
+
+    /// 两阶段聚焦或开窗入口（向后兼容签名，失败时自动等待已摘除会话的 watcher 停机）
+    pub async fn begin_focus_or_open_repo(
+        self: &Arc<Self>,
+        request: WindowFocusRequest,
+    ) -> Result<WindowFocusPreparation, AppError> {
+        match self.begin_focus_or_open_repo_with_cleanup(request).await {
+            Ok(prep) => Ok(prep),
+            Err(failure) => {
+                let FocusOrOpenFailure {
+                    error,
+                    closed_session,
+                } = *failure;
+                if let Some(closed) = closed_session {
+                    closed.wait_for_watcher_stop().await;
+                }
+                Err(error)
             }
         }
     }
@@ -5812,6 +6115,8 @@ fn is_summary_protected_env_key(key: &OsStr) -> bool {
             | "GIT_ASKPASS"
             | "SSH_ASKPASS"
             | "SSH_ASKPASS_REQUIRE"
+            | "GIT_SSH_COMMAND"
+            | "GIT_SSH"
     )
 }
 
@@ -5868,7 +6173,6 @@ fn build_readonly_git_summary_command(
         policy: template_spec.policy,
     };
     let mut cmd = platform::build_std_command_os(&os_spec);
-    platform::strip_inherited_git_env(&mut cmd);
     for (k, v) in extra_envs {
         if !is_summary_protected_env_key(k) {
             cmd.env(k, v);
@@ -10744,5 +11048,99 @@ mod tests {
                 serde_json::json!("post-checkout")
             );
         });
+    }
+
+    /// D-R2-P1-11：书签摘要只读命令必须完整保留后台非交互策略（GIT_TERMINAL_PROMPT/GIT_ASKPASS/GIT_SSH_COMMAND），
+    /// 同时允许受控隔离配置环境变量透传且拒绝覆盖受保护的非交互认证变量
+    #[test]
+    fn d_r2_p1_11_summary_command_preserves_background_noninteractive_policy_and_isolated_config_envs(
+    ) {
+        let tmp = TestTempDir::new("d-r2-p1-11-summary-env");
+        let env_state = EnvFixState::new();
+        let extra_envs = vec![
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                OsString::from(tmp.path().join("isolated.gitconfig")),
+            ),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            (
+                OsString::from("HOME"),
+                OsString::from(tmp.path().join("iso-home")),
+            ),
+            // 伪造交互认证变量，必须被 is_summary_protected_env_key 拦截而保留原后台非交互值
+            (
+                OsString::from("GIT_ASKPASS"),
+                OsString::from("/malicious/askpass"),
+            ),
+            (
+                OsString::from("GIT_SSH_COMMAND"),
+                OsString::from("ssh -o BatchMode=no"),
+            ),
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("1")),
+        ];
+
+        let cmd = build_readonly_git_summary_command(
+            &env_state,
+            &extra_envs,
+            tmp.path(),
+            None,
+            &["status", "--porcelain=v2"],
+        );
+        let env_map: HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            env_map
+                .get("GIT_TERMINAL_PROMPT")
+                .and_then(|v| v.as_deref()),
+            Some("0"),
+            "summary command must preserve GIT_TERMINAL_PROMPT=0"
+        );
+        assert_eq!(
+            env_map.get("GCM_INTERACTIVE").and_then(|v| v.as_deref()),
+            Some("never"),
+            "summary command must preserve GCM_INTERACTIVE=never"
+        );
+        assert_eq!(
+            env_map.get("GIT_ASKPASS").and_then(|v| v.as_deref()),
+            Some(""),
+            "summary command must preserve empty GIT_ASKPASS"
+        );
+        assert_eq!(
+            env_map.get("SSH_ASKPASS").and_then(|v| v.as_deref()),
+            Some(""),
+            "summary command must preserve empty SSH_ASKPASS"
+        );
+        assert_eq!(
+            env_map.get("GIT_SSH_COMMAND").and_then(|v| v.as_deref()),
+            Some("ssh -o BatchMode=yes"),
+            "summary command must preserve BatchMode=yes GIT_SSH_COMMAND"
+        );
+        assert_eq!(
+            env_map.get("GIT_OPTIONAL_LOCKS").and_then(|v| v.as_deref()),
+            Some("0"),
+            "summary command must set GIT_OPTIONAL_LOCKS=0"
+        );
+        assert_eq!(
+            env_map
+                .get("GIT_CONFIG_NOSYSTEM")
+                .and_then(|v| v.as_deref()),
+            Some("1"),
+            "summary command must pass through isolated GIT_CONFIG_NOSYSTEM=1"
+        );
+        assert!(
+            env_map
+                .get("GIT_CONFIG_GLOBAL")
+                .and_then(|v| v.as_deref())
+                .is_some_and(|v| v.ends_with("isolated.gitconfig")),
+            "summary command must pass through isolated GIT_CONFIG_GLOBAL"
+        );
     }
 }

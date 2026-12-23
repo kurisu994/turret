@@ -23,7 +23,7 @@ use crate::ipc::{
     validate_checkout_ref_request, validate_clone_request, validate_clone_stream_frame,
     validate_fetch_request, validate_optional_commit_oid, validate_plain_branch_name,
     validate_pull_request, validate_push_request, validate_repo_identity_update_request,
-    validate_sync_stream_frame, AppError, BranchCreateRequest, BranchDeleteRequest,
+    validate_sync_stream_frame, AppError, AppErrorCode, BranchCreateRequest, BranchDeleteRequest,
     BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest, CloneCancelRequest,
     CloneCancelResponse, CloneCleanupStatus, ClonePhase, CloneProgressStreamAccumulator,
     CloneRepoRequest, CloneRepoResponse, CloneStreamFrame, CloneTerminalKind, CommitRequest,
@@ -39,8 +39,8 @@ use crate::ipc::{
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget};
 use crate::repo_manager::{
-    derive_repo_id, resolve_canonical_repo_paths, RepoHandle, RepoManager, RepoSessionToken,
-    WriteContext, WriteOpRequest,
+    derive_repo_id, resolve_canonical_repo_paths, CloneDeliveryExpectation, RepoHandle,
+    RepoManager, RepoSessionToken, WriteContext, WriteOpRequest,
 };
 
 /// 常规本地 Git 写命令超时上限（30 秒）
@@ -207,10 +207,13 @@ pub async fn stage_paths(
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
             verify_write_context_identity_async(&ctx).await?;
 
-            let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             state::validate_state_action(&probe, StateAction::Stage)?;
 
-            let runner = ProcessRunner::new(ctx.env_state.clone());
+            let runner = ProcessRunner::new(ctx.env_state.clone())
+                .with_extra_envs(ctx.git_env_overrides.clone());
             let is_unborn = probe.head_kind == HeadKind::Unborn || probe.head_oid.is_none();
             // 在写队列内按当前权威 Index、HEAD 树与工作区状态复核每个请求路径：
             // - 拒绝普通目录与未选中的双向文件-目录祖先冲突，杜绝 `git add` 递归暂存或隐式删掉未选暂存项；
@@ -351,10 +354,13 @@ pub async fn unstage_paths(
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
             verify_write_context_identity_async(&ctx).await?;
 
-            let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             state::validate_state_action(&probe, StateAction::Unstage)?;
 
-            let runner = ProcessRunner::new(ctx.env_state.clone());
+            let runner = ProcessRunner::new(ctx.env_state.clone())
+                .with_extra_envs(ctx.git_env_overrides.clone());
             let is_unborn = probe.head_kind == HeadKind::Unborn || probe.head_oid.is_none();
 
             // 在写队列内按当前权威 Index、HEAD 树与工作区复核全部待撤销路径：
@@ -560,7 +566,9 @@ async fn commit_internal(
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
             verify_write_context_identity_async(&ctx).await?;
 
-            let initial_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let initial_probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             validate_commit_state(&initial_probe, amend)?;
             let initial_index_fp = compute_index_fingerprint_async(&ctx.git_dir).await?;
 
@@ -583,7 +591,8 @@ async fn commit_internal(
                 index_fingerprint: initial_index_fp,
             };
 
-            let runner = ProcessRunner::new(ctx.env_state.clone());
+            let runner = ProcessRunner::new(ctx.env_state.clone())
+                .with_extra_envs(ctx.git_env_overrides.clone());
             let pre_head_parents = if amend {
                 match baseline.head_oid.as_deref() {
                     Some(head_oid) => {
@@ -641,7 +650,9 @@ async fn commit_internal(
             verify_write_context_identity_async(&ctx).await?;
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
 
-            let final_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let final_probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             let final_index_fp = compute_index_fingerprint_async(&ctx.git_dir).await?;
             if !commit_precondition_matches(&baseline, &final_probe, &final_index_fp) {
                 return Err(AppError::stale_state(
@@ -838,14 +849,17 @@ pub async fn create_branch_at_head(
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
             verify_write_context_identity_async(&ctx).await?;
 
-            let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             state::validate_state_action(&probe, StateAction::CreateBranchAtHead)?;
 
             let head_oid = probe.head_oid.clone().ok_or_else(|| {
                 AppError::invalid_input("Cannot create a branch at an unborn HEAD with no commits")
             })?;
 
-            let runner = ProcessRunner::new(ctx.env_state.clone());
+            let runner = ProcessRunner::new(ctx.env_state.clone())
+                .with_extra_envs(ctx.git_env_overrides.clone());
 
             // 调用原生 `git check-ref-format --branch <name>` 严格校验分支名合法性
             let check_args = [
@@ -959,7 +973,9 @@ pub async fn execute_operation_exit(
             ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
             verify_write_context_identity_async(&ctx).await?;
 
-            let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+            let probe =
+                probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                    .await?;
             state::validate_state_action(&probe, StateAction::Operation(action))?;
 
             let (subcommand, flag, non_interactive_editor) =
@@ -981,7 +997,8 @@ pub async fn execute_operation_exit(
             args.push(OsString::from(subcommand));
             args.push(OsString::from(flag));
 
-            let runner = ProcessRunner::new(ctx.env_state.clone());
+            let runner = ProcessRunner::new(ctx.env_state.clone())
+                .with_extra_envs(ctx.git_env_overrides.clone());
             let cmd = build_write_git_command_with_auth_and_envs(
                 &runner,
                 &ctx,
@@ -1008,7 +1025,7 @@ pub async fn execute_operation_exit(
                     action,
                     OperationExitAction::Continue | OperationExitAction::Skip
                 ) {
-                    probe_state_async(&ctx.worktree_root, &ctx.env_state)
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
                         .await
                         .is_ok_and(|p| p.conflict_count > 0)
                 } else {
@@ -1132,14 +1149,18 @@ fn ensure_no_external_index_lock(git_dir: &Path, operation_id: &str) -> Result<(
 async fn probe_state_async(
     worktree_root: &Path,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<RepoStateProbe, AppError> {
     let wt = worktree_root.to_path_buf();
     let env = env_state.clone();
-    tokio::task::spawn_blocking(move || state::probe_repo_state_with_env(&wt, &env))
-        .await
-        .map_err(|err| {
-            AppError::internal_error(format!("Failed joining repository state probe: {err}"))
-        })?
+    let envs = extra_envs.to_vec();
+    tokio::task::spawn_blocking(move || {
+        state::probe_repo_state_with_env_and_overrides(&wt, &env, &envs)
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!("Failed joining repository state probe: {err}"))
+    })?
 }
 
 async fn compute_index_fingerprint_async(git_dir: &Path) -> Result<IndexFingerprint, AppError> {
@@ -1871,7 +1892,8 @@ async fn run_update_index_force_remove(
             ))
         })?;
 
-    let runner = ProcessRunner::new(ctx.env_state.clone());
+    let runner =
+        ProcessRunner::new(ctx.env_state.clone()).with_extra_envs(ctx.git_env_overrides.clone());
     let args = [
         OsString::from("--literal-pathspecs"),
         OsString::from("-c"),
@@ -4725,9 +4747,10 @@ fn inspect_target_path_entry(
     }
 }
 
-/// 校验可选默认分支名（词法规则 + 原生 `git check-ref-format --branch`）
+/// 校验可选默认分支名（词法规则 + 原生 `git check-ref-format --branch`，透传受控隔离环境变量）
 async fn validate_default_branch_name(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     branch_name: &str,
 ) -> Result<String, AppError> {
     if branch_name.trim().is_empty() {
@@ -4745,7 +4768,7 @@ async fn validate_default_branch_name(
     }
     validate_branch_name_lexical(branch_name)?;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(extra_envs.to_vec());
     let args = [
         OsString::from("check-ref-format"),
         OsString::from("--branch"),
@@ -4878,10 +4901,13 @@ async fn init_repo_internal(
     let env_state = options
         .env_state
         .take()
-        .unwrap_or_else(|| EnvFixState::shared().clone());
+        .unwrap_or_else(|| manager.env_state().clone());
+    let init_extra_envs = manager.git_env_overrides();
 
     let requested_branch = match request.default_branch.as_deref() {
-        Some(branch) => Some(validate_default_branch_name(&env_state, branch).await?),
+        Some(branch) => {
+            Some(validate_default_branch_name(&env_state, &init_extra_envs, branch).await?)
+        }
         None => None,
     };
 
@@ -7140,6 +7166,7 @@ fn safe_remove_audited_staging_tree_sync(
 async fn cleanup_clone_staging_dir_async(
     ctx: &CloneStagingContext,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     post_clone_manifest: Option<Arc<StagingContentManifest>>,
 ) -> (CloneCleanupStatus, Option<String>) {
     let retained_display = sanitize_retained_temp_path(Some(ctx.display_staging_path()));
@@ -7158,8 +7185,8 @@ async fn cleanup_clone_staging_dir_async(
         }
         StagingPreCleanupAudit::CleanReadyToDelete(plan) => plan,
         StagingPreCleanupAudit::NeedsTrackedWorktreeCheck(mut plan) => {
-            // 纯只读查询暂存仓库 `.git/index` 中的全部追踪条目（模式 + 对象 OID）与 `core.autocrlf` 设置
-            let runner = ProcessRunner::new(env_state.clone());
+            // 纯只读查询暂存仓库 `.git/index` 中的全部追踪条目（模式 + 对象 OID）与 `core.autocrlf` 设置，完整继承受控隔离环境变量
+            let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(extra_envs.to_vec());
             let args = [
                 OsString::from("--no-optional-locks"),
                 OsString::from("-c"),
@@ -8333,6 +8360,7 @@ where
         request,
         on_frame,
         CloneInternalOptions {
+            env_state: Some(manager.env_state().clone()),
             extra_envs: manager.git_env_overrides(),
             ..CloneInternalOptions::default()
         },
@@ -8352,12 +8380,15 @@ where
     F: Fn(CloneStreamFrame) + Send + Sync + 'static,
 {
     let merged_envs = merge_git_env_overrides(manager.git_env_overrides(), &hooks.extra_envs);
+    let env_state = hooks
+        .env_state
+        .or_else(|| Some(manager.env_state().clone()));
     clone_repo_internal(
         manager,
         request,
         on_frame,
         CloneInternalOptions {
-            env_state: hooks.env_state,
+            env_state,
             extra_clone_args: hooks.extra_clone_args,
             extra_envs: merged_envs,
             after_verify_start_hook: hooks.after_verify_start_hook,
@@ -8637,7 +8668,7 @@ where
     let env_state = options
         .env_state
         .take()
-        .unwrap_or_else(|| EnvFixState::shared().clone());
+        .unwrap_or_else(|| manager.env_state().clone());
 
     if session_guard.is_cancelling_or_cancelled() {
         emitter.emit_progress(
@@ -8652,7 +8683,8 @@ where
             let _ = tokio::task::spawn_blocking(move || hook(&staging_path)).await;
         }
         let (cleanup_status, retained_temp_path) =
-            cleanup_clone_staging_dir_async(&staging_ctx, &env_state, None).await;
+            cleanup_clone_staging_dir_async(&staging_ctx, &env_state, &options.extra_envs, None)
+                .await;
         emitter.emit_cancelled(cleanup_status, retained_temp_path.clone());
         session_guard.finish(CloneTerminalOutcome {
             cleanup_status,
@@ -8669,7 +8701,7 @@ where
     }
 
     // 5. 构建并运行受监管的 `git clone --progress` 子进程树
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(options.extra_envs.clone());
     let cmd = build_clone_git_command(
         &runner,
         &CloneGitCommandParams {
@@ -8708,8 +8740,13 @@ where
                 let staging_path = staging_ctx.staging_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || hook(&staging_path)).await;
             }
-            let (cleanup_status, retained_temp_path) =
-                cleanup_clone_staging_dir_async(&staging_ctx, &env_state, None).await;
+            let (cleanup_status, retained_temp_path) = cleanup_clone_staging_dir_async(
+                &staging_ctx,
+                &env_state,
+                &options.extra_envs,
+                None,
+            )
+            .await;
             match adj {
                 CloneFailureOrCancelAdjudication::AlreadyCancelled => {
                     emitter.emit_cancelled(cleanup_status, retained_temp_path.clone());
@@ -8767,7 +8804,8 @@ where
                 let staging_path = staging_ctx.staging_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || hook(&staging_path)).await;
             }
-            cleanup_clone_staging_dir_async(&staging_ctx, &env_state, None).await
+            cleanup_clone_staging_dir_async(&staging_ctx, &env_state, &options.extra_envs, None)
+                .await
         } else {
             (
                 CloneCleanupStatus::RetainedUncertain,
@@ -8856,7 +8894,8 @@ where
                     let staging_path = staging_ctx.staging_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || hook(&staging_path)).await;
                 }
-                cleanup_clone_staging_dir_async(&staging_ctx, &env_state, None).await
+                cleanup_clone_staging_dir_async(&staging_ctx, &env_state, &options.extra_envs, None)
+                    .await
             } else {
                 (
                     CloneCleanupStatus::RetainedUncertain,
@@ -8916,6 +8955,7 @@ where
             cleanup_clone_staging_dir_async(
                 &staging_ctx,
                 &env_state,
+                &options.extra_envs,
                 Some(Arc::clone(&post_clone_manifest)),
             )
             .await
@@ -9085,6 +9125,7 @@ where
                 cleanup_clone_staging_dir_async(
                     &staging_ctx,
                     &env_state,
+                    &options.extra_envs,
                     Some(Arc::clone(&post_clone_manifest)),
                 )
                 .await
@@ -9128,16 +9169,23 @@ where
 
             let post_open_wt = delivered_canonical.clone();
             let post_open_gd = delivered_canonical_git_dir.clone();
+            let post_open_cd = handle.common_dir().to_path_buf();
             let expected_wt_id = verified_identity.work_dir_identity;
             let expected_gd_id = verified_identity.git_dir_identity;
-            let handle_matches_live_fs = tokio::task::spawn_blocking(move || {
-                platform::symlink_file_identity(&post_open_wt).ok() == Some(expected_wt_id)
-                    && platform::symlink_file_identity(&post_open_gd).ok() == Some(expected_gd_id)
+            let live_fs_probe = tokio::task::spawn_blocking(move || {
+                let wt_ok =
+                    platform::symlink_file_identity(&post_open_wt).ok() == Some(expected_wt_id);
+                let gd_ok =
+                    platform::symlink_file_identity(&post_open_gd).ok() == Some(expected_gd_id);
+                let cd_id = platform::symlink_file_identity(&post_open_cd).ok();
+                (wt_ok && gd_ok, cd_id)
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or((false, None));
+            let (handle_matches_live_fs, common_dir_identity_opt) = live_fs_probe;
 
-            if !handle_matches_basic || !handle_matches_live_fs {
+            if !handle_matches_basic || !handle_matches_live_fs || common_dir_identity_opt.is_none()
+            {
                 let _ = manager.close_repo(handle.repo_id());
                 let _ = session_guard.lock_failed_or_cancelled(false);
                 exec.disarm_on_completed();
@@ -9164,9 +9212,24 @@ where
 
             exec.disarm_on_completed();
             let repo_id = handle.repo_id().to_string();
+            let session_generation = handle.session_generation();
             let worktree_path = snapshot.worktree_path.clone();
             let canonical_git_dir_path = snapshot.git_dir_path.clone();
             let state_version = snapshot.state_version;
+            // I-R1-P1-04 & I-R1-P1-05：在发射 Completed 帧前登记完整物理目录身份与精确会话代次，
+            // 确保随后开窗无需依赖 requestId 后缀即可拦截跨路径与同路径物理仓库掉包
+            manager.record_clone_delivery_expectation(CloneDeliveryExpectation {
+                raw_target_path: resolved.target_path.clone(),
+                canonical_worktree_root: delivered_canonical.clone(),
+                canonical_git_dir: delivered_canonical_git_dir.clone(),
+                canonical_common_dir: handle.common_dir().to_path_buf(),
+                expected_repo_id: repo_id.clone(),
+                session_generation,
+                operation_id: operation_id.clone(),
+                worktree_identity: expected_wt_id,
+                git_dir_identity: expected_gd_id,
+                common_dir_identity: common_dir_identity_opt.expect("verified common_dir identity"),
+            });
             emitter.emit_completed(
                 repo_id.clone(),
                 worktree_path.clone(),
@@ -10009,6 +10072,30 @@ pub fn signal_cancel_syncs_for_repo(repo_id: &str) -> usize {
 /// 返回当前同步注册表中仍处于活跃态的远程同步操作数量（用于诊断与零泄漏验证）
 pub fn active_sync_operation_count() -> usize {
     lock_std_mutex(shared_sync_registry()).active.len()
+}
+
+/// 返回指定 `repo_id` 在同步注册表中仍处于活跃态的远程同步操作数量（避免并行测试间全进程计数误报）
+pub fn active_sync_operation_count_for_repo(repo_id: &str) -> usize {
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    lock_std_mutex(shared_sync_registry())
+        .active
+        .values()
+        .filter(|entry| entry.repo_id == trimmed)
+        .count()
+}
+
+/// 查询指定 `operation_id` 是否仍在同步注册表中处于活跃态（用于按单测作用域精准核验零残留）
+pub fn is_sync_operation_active(operation_id: &str) -> bool {
+    let trimmed = operation_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    lock_std_mutex(shared_sync_registry())
+        .active
+        .contains_key(trimmed)
 }
 
 /// 同步流式帧有序发射器（保证 `seq` 单调递增、每帧通过契约校验、脱敏且终态互斥）
@@ -12087,7 +12174,8 @@ where
                     args.push(OsString::from(clean_remote));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 let cmd = build_sync_git_command(
                     &runner,
                     &ctx,
@@ -12261,7 +12349,9 @@ where
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let pre_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let pre_probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if pre_probe.operation_kind != RepoOperationKind::None || pre_probe.conflict_count > 0 {
                     return Err(AppError::repo_conflict(
                         format!(
@@ -12274,7 +12364,8 @@ where
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 // R1-P1-06：若指定了来源分支名，在最终参数构造前再次以词法与 git check-ref-format 双重校验
                 if let Some(ref branch) = branch_name {
                     verify_sync_branch_name_with_git(
@@ -12344,7 +12435,12 @@ where
 
                 if !exec.output.success {
                     // 冲突场景绝不暗中清理用户改动：通过权威状态探针确认 Merge/Rebase 冲突态后交由 StatusBanner 接管
-                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                    let post_probe = probe_state_async(
+                        &ctx.worktree_root,
+                        &ctx.env_state,
+                        &ctx.git_env_overrides,
+                    )
+                    .await?;
                     let entered_conflict_state = post_probe.conflict_count > 0
                         || matches!(
                             post_probe.operation_kind,
@@ -12509,14 +12605,17 @@ where
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let pre_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let pre_probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if pre_probe.head_kind == HeadKind::Unborn || pre_probe.head_oid.is_none() {
                     return Err(AppError::invalid_input(
                         "Cannot push an unborn repository with no commits",
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 let need_upstream = set_upstream || publish;
 
                 // 1. 确定最终本地源分支短名（普通 Push 与 Publish 均显式锁定单分支，绝不退回隐式全局/镜像推送）
@@ -13411,7 +13510,9 @@ async fn classify_post_checkout_hook_failure_if_applicable(
         .await
         .unwrap_or(None);
 
-    let Ok(post_probe) = probe_state_async(&ctx.worktree_root, &ctx.env_state).await else {
+    let Ok(post_probe) =
+        probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides).await
+    else {
         return None;
     };
     let head_matches_target = match expected_head_branch {
@@ -13754,7 +13855,9 @@ pub async fn branch_create(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if checkout_after_create
                     && (probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0)
                 {
@@ -13769,7 +13872,8 @@ pub async fn branch_create(
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 verify_branch_name_with_git(&runner, &ctx, "name", &branch_name, &extra_envs)
                     .await?;
 
@@ -13964,7 +14068,8 @@ pub async fn branch_rename(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 verify_branch_name_with_git(&runner, &ctx, "oldName", &old_name, &extra_envs)
                     .await?;
                 verify_branch_name_with_git(&runner, &ctx, "newName", &new_name, &extra_envs)
@@ -14081,14 +14186,17 @@ pub async fn branch_delete(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if probe.head_branch.as_deref() == Some(branch_name.as_str()) {
                     return Err(AppError::invalid_input(format!(
                         "禁止删除当前 HEAD 所在分支 '{branch_name}'，请先切换到其他分支"
                     )));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 verify_branch_name_with_git(&runner, &ctx, "name", &branch_name, &extra_envs)
                     .await?;
 
@@ -14393,7 +14501,9 @@ pub async fn checkout_ref(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
                     return Err(AppError::repo_conflict(
                         format!(
@@ -14406,7 +14516,8 @@ pub async fn checkout_ref(
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 let resolved_target =
                     if let Some(short_branch) = target_ref.strip_prefix("refs/heads/") {
                         validate_plain_branch_name("targetRef", short_branch, true)?;
@@ -14614,7 +14725,9 @@ pub async fn merge_branch(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
                     return Err(AppError::repo_conflict(
                         format!(
@@ -14632,7 +14745,8 @@ pub async fn merge_branch(
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 if source_ref.starts_with("refs/")
                     && !exact_ref_exists(&runner, &ctx, &source_ref, &extra_envs).await?
                 {
@@ -14691,9 +14805,13 @@ pub async fn merge_branch(
                     ));
                 }
                 if !output.success {
-                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state)
-                        .await
-                        .ok();
+                    let post_probe = probe_state_async(
+                        &ctx.worktree_root,
+                        &ctx.env_state,
+                        &ctx.git_env_overrides,
+                    )
+                    .await
+                    .ok();
                     return Err(classify_branch_write_error(
                         &output,
                         &ctx.git_dir,
@@ -14753,7 +14871,9 @@ pub async fn rebase_branch(
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                let probe = probe_state_async(&ctx.worktree_root, &ctx.env_state).await?;
+                let probe =
+                    probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
+                        .await?;
                 if probe.operation_kind != RepoOperationKind::None || probe.conflict_count > 0 {
                     return Err(AppError::repo_conflict(
                         format!(
@@ -14771,7 +14891,8 @@ pub async fn rebase_branch(
                     ));
                 }
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(ctx.git_env_overrides.clone());
                 if onto_ref.starts_with("refs/")
                     && !exact_ref_exists(&runner, &ctx, &onto_ref, &extra_envs).await?
                 {
@@ -14824,9 +14945,13 @@ pub async fn rebase_branch(
                     ));
                 }
                 if !output.success {
-                    let post_probe = probe_state_async(&ctx.worktree_root, &ctx.env_state)
-                        .await
-                        .ok();
+                    let post_probe = probe_state_async(
+                        &ctx.worktree_root,
+                        &ctx.env_state,
+                        &ctx.git_env_overrides,
+                    )
+                    .await
+                    .ok();
                     return Err(classify_branch_write_error(
                         &output,
                         &ctx.git_dir,
@@ -15081,6 +15206,16 @@ struct IdentityGitTarget<'a> {
 /// 测试专用单仓身份逐项写入后置钩子类型（允许在写锁内确定性注入外部 `.git/config.lock`、外部改写或链接替换）
 type IdentityAfterFieldHook = Box<dyn FnMut(RepoIdentityField) + Send + 'static>;
 
+/// 测试专用单仓身份写入细粒度边界钩子集合（零生产路径开销，仅测试注入）
+#[derive(Default)]
+struct IdentityWriteTestHooks {
+    after_field_hook: Option<IdentityAfterFieldHook>,
+    before_spawn_hook: Option<Box<dyn FnMut(RepoIdentityGitConfigKey) + Send + 'static>>,
+    after_exec_before_post_verify_hook:
+        Option<Box<dyn FnMut(RepoIdentityGitConfigKey) + Send + 'static>>,
+    waiting_on_shared_lock_notify: Option<Arc<tokio::sync::Notify>>,
+}
+
 /// 测试专用单仓身份读快照钩子类型（允许在读取 `user.name` 后、复核 `version_after` 前注入并发修改）
 #[cfg(test)]
 type IdentityAfterReadNameHook = Box<dyn FnMut(u8) + Send + 'static>;
@@ -15184,15 +15319,144 @@ fn bump_identity_write_epoch(common_dir: &Path) -> u64 {
     next
 }
 
-/// 写前严格核验 `<common_dir>/config` 自身（`symlink_metadata`，绝不跟随符号链接或重解析点）：
-/// - 拒绝 `common_dir` 非规范目录、`config.lock` 为符号链接、`config` 为符号链接 / 非常规文件 / 规范路径越出 `common_dir`、以及除 `NotFound` 外的任意元数据或文件身份查询失败；
+/// 写前/写后经非跟随校验确认归属于当前仓库 `common_dir` 的本地配置目标身份
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedLocalConfigTarget {
+    common_dir_identity: platform::FileIdentity,
+    config_identity: Option<platform::FileIdentity>,
+}
+
+/// 辅助校验关联工作树 `git_dir` 及其潜在配置与锁路径不存在符号链接或 Windows 重解析点
+fn verify_git_dir_config_entries_safe_sync(
+    git_dir: &Path,
+    common_dir: &Path,
+    operation_id: Option<&str>,
+    key_str: Option<&str>,
+) -> Result<(), AppError> {
+    if git_dir == common_dir {
+        return Ok(());
+    }
+    let attach_op = |mut err: AppError| {
+        if let Some(op) = operation_id {
+            err.operation_id = Some(op.to_string());
+        }
+        err.sanitize()
+    };
+
+    let gd_meta = fs::symlink_metadata(git_dir).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "校验工作树 Git 目录 '{}' 元数据失败: {err}",
+                git_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_dir_metadata_error",
+                "gitDirPath": git_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    let gd_is_reparse = platform::is_symlink_or_reparse_point(git_dir).unwrap_or(true);
+    if gd_is_reparse || !gd_meta.file_type().is_dir() {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "工作树 Git 目录 '{}' 为符号链接/重解析点或非目录，拒绝写入本地身份配置",
+                git_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_dir_not_regular_dir",
+                "gitDirPath": git_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+    let canonical_gd = fs::canonicalize(git_dir).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "规范化工作树 Git 目录 '{}' 失败: {err}",
+                git_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_dir_canonicalize_error",
+                "gitDirPath": git_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    if canonical_gd != git_dir {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "工作树 Git 目录 '{}' 规范路径已发生偏移（实际 '{}'），拒绝写入本地身份配置",
+                git_dir.display(),
+                canonical_gd.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "git_dir_canonical_mismatch",
+                "gitDirPath": git_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    for name in [
+        "config",
+        "config.lock",
+        "config.worktree",
+        "config.worktree.lock",
+    ] {
+        let candidate = git_dir.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                if platform::is_symlink_or_reparse_point(&candidate).unwrap_or(true) {
+                    let reason = if name.ends_with(".lock") {
+                        "local_config_lock_symlink"
+                    } else {
+                        "local_config_symlink"
+                    };
+                    return Err(attach_op(
+                        AppError::io_error(format!(
+                            "工作树配置文件 '{}' 为符号链接或重解析点，拒绝写入以防越界修改",
+                            candidate.display()
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": reason,
+                            "configPath": candidate.to_string_lossy(),
+                            "gitConfigKey": key_str,
+                        })),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "检查工作树配置文件 '{}' 元数据失败: {err}",
+                        candidate.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_metadata_error",
+                        "configPath": candidate.to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 写前严格核验 `<common_dir>/config` 及锁文件自身（经平台适配层绝不跟随符号链接与 Windows 任意重解析点）：
+/// - 拒绝 `common_dir` / `git_dir` 非规范目录或重解析点、`config.lock` 为符号链接/重解析点或非普通文件、`config` 为符号链接/重解析点/非常规文件/规范路径与父目录身份越出 `common_dir`；
+/// - 使用 `platform::open_regular_file_identity_nofollow` 做句柄级常规文件身份绑定校验；
 /// - 当 `require_writable == true` 时额外拒绝只读属性，防止 POSIX 上 `git config` 借 lockfile+rename 绕过用户显式只读保护。
 fn verify_local_config_file_safe_sync(
+    git_dir: &Path,
     common_dir: &Path,
     operation_id: Option<&str>,
     key: Option<RepoIdentityGitConfigKey>,
     require_writable: bool,
-) -> Result<Option<platform::FileIdentity>, AppError> {
+) -> Result<VerifiedLocalConfigTarget, AppError> {
     let key_str = key.map(|k| k.as_str());
     let attach_op = |mut err: AppError| {
         if let Some(op) = operation_id {
@@ -15214,10 +15478,11 @@ fn verify_local_config_file_safe_sync(
             })),
         )
     })?;
-    if common_meta.file_type().is_symlink() || !common_meta.file_type().is_dir() {
+    let common_is_reparse = platform::is_symlink_or_reparse_point(common_dir).unwrap_or(true);
+    if common_is_reparse || !common_meta.file_type().is_dir() {
         return Err(attach_op(
             AppError::io_error(format!(
-                "仓库公共 Git 目录 '{}' 为符号链接或非目录，拒绝写入本地身份配置",
+                "仓库公共 Git 目录 '{}' 为符号链接/重解析点或非目录，拒绝写入本地身份配置",
                 common_dir.display()
             ))
             .with_sanitized_details(serde_json::json!({
@@ -15227,6 +15492,19 @@ fn verify_local_config_file_safe_sync(
             })),
         ));
     }
+    let common_dir_identity = platform::symlink_file_identity(common_dir).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "获取仓库公共 Git 目录 '{}' 底层节点身份失败: {err}",
+                common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "common_dir_identity_unavailable",
+                "commonGitDirPath": common_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
     let canonical_common_dir = fs::canonicalize(common_dir).map_err(|err| {
         attach_op(
             AppError::io_error(format!(
@@ -15240,10 +15518,24 @@ fn verify_local_config_file_safe_sync(
             })),
         )
     })?;
-    if canonical_common_dir != common_dir {
+    let canon_common_identity =
+        platform::symlink_file_identity(&canonical_common_dir).map_err(|err| {
+            attach_op(
+                AppError::io_error(format!(
+                    "核验规范仓库公共 Git 目录 '{}' 身份失败: {err}",
+                    canonical_common_dir.display()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "common_dir_identity_unavailable",
+                    "commonGitDirPath": common_dir.to_string_lossy(),
+                    "gitConfigKey": key_str,
+                })),
+            )
+        })?;
+    if canonical_common_dir != common_dir || canon_common_identity != common_dir_identity {
         return Err(attach_op(
             AppError::io_error(format!(
-                "仓库公共 Git 目录 '{}' 规范路径已发生偏移（实际 '{}'），拒绝写入本地身份配置",
+                "仓库公共 Git 目录 '{}' 规范路径或底层节点已发生偏移（实际 '{}'），拒绝写入本地身份配置",
                 common_dir.display(),
                 canonical_common_dir.display()
             ))
@@ -15255,23 +15547,68 @@ fn verify_local_config_file_safe_sync(
         ));
     }
 
-    // 禁止跟随已存在的符号链接 `config.lock`（绝不删除外部锁文件）
+    verify_git_dir_config_entries_safe_sync(git_dir, common_dir, operation_id, key_str)?;
+
+    // 禁止跟随已存在的符号链接/重解析点、硬链接或非普通文件 `config.lock`（绝不删除外部普通锁文件）
     let config_lock_path = common_dir.join("config.lock");
     match fs::symlink_metadata(&config_lock_path) {
-        Ok(lock_meta) if lock_meta.file_type().is_symlink() => {
-            return Err(attach_op(
-                AppError::io_error(format!(
-                    "仓库配置锁文件 '{}' 为符号链接，拒绝写入本地身份配置以防越界修改",
-                    config_lock_path.display()
-                ))
-                .with_sanitized_details(serde_json::json!({
-                    "reason": "local_config_lock_symlink",
-                    "lockPath": config_lock_path.to_string_lossy(),
-                    "gitConfigKey": key_str,
-                })),
-            ));
+        Ok(lock_meta) => {
+            if platform::is_symlink_or_reparse_point(&config_lock_path).unwrap_or(true) {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库配置锁文件 '{}' 为符号链接或重解析点，拒绝写入本地身份配置以防越界修改",
+                        config_lock_path.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_symlink",
+                        "lockPath": config_lock_path.to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            if !lock_meta.file_type().is_file() {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库配置锁文件 '{}' 不是普通文件，拒绝写入本地身份配置",
+                        config_lock_path.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_invalid_type",
+                        "lockPath": config_lock_path.to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            let lock_info =
+                platform::inspect_regular_file_nofollow(&config_lock_path).map_err(|err| {
+                    attach_op(
+                        AppError::io_error(format!(
+                            "句柄级校验仓库配置锁文件 '{}' 失败: {err}",
+                            config_lock_path.display()
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "local_config_lock_metadata_error",
+                            "lockPath": config_lock_path.to_string_lossy(),
+                            "gitConfigKey": key_str,
+                        })),
+                    )
+                })?;
+            if lock_info.nlink > 1 {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库配置锁文件 '{}' 存在异常硬链接（nlink={}），拒绝写入以防越界修改",
+                        config_lock_path.display(),
+                        lock_info.nlink
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_hardlinked",
+                        "lockPath": config_lock_path.to_string_lossy(),
+                        "nlink": lock_info.nlink,
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
         }
-        Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
             return Err(attach_op(
@@ -15291,7 +15628,12 @@ fn verify_local_config_file_safe_sync(
     let config_path = common_dir.join("config");
     let meta = match fs::symlink_metadata(&config_path) {
         Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(VerifiedLocalConfigTarget {
+                common_dir_identity,
+                config_identity: None,
+            });
+        }
         Err(err) => {
             return Err(attach_op(
                 AppError::io_error(format!(
@@ -15307,10 +15649,10 @@ fn verify_local_config_file_safe_sync(
         }
     };
 
-    if meta.file_type().is_symlink() {
+    if platform::is_symlink_or_reparse_point(&config_path).unwrap_or(true) {
         return Err(attach_op(
             AppError::io_error(format!(
-                "仓库本地配置文件 '{}' 是符号链接，拒绝写入以防修改仓库外配置",
+                "仓库本地配置文件 '{}' 是符号链接或重解析点，拒绝写入以防修改仓库外配置",
                 config_path.display()
             ))
             .with_sanitized_details(serde_json::json!({
@@ -15335,10 +15677,11 @@ fn verify_local_config_file_safe_sync(
         ));
     }
 
-    let identity = platform::symlink_file_identity(&config_path).map_err(|err| {
+    // 句柄级非跟随普通文件身份与硬链接数核验（Windows 核对 FILE_FLAG_OPEN_REPARSE_POINT + GetFileInformationByHandle，macOS 核对 O_NOFOLLOW）
+    let file_info = platform::inspect_regular_file_nofollow(&config_path).map_err(|err| {
         attach_op(
             AppError::io_error(format!(
-                "获取仓库本地配置文件 '{}' 底层文件身份失败: {err}",
+                "句柄级校验仓库本地配置文件 '{}' 底层身份失败: {err}",
                 config_path.display()
             ))
             .with_sanitized_details(serde_json::json!({
@@ -15348,8 +15691,24 @@ fn verify_local_config_file_safe_sync(
             })),
         )
     })?;
+    if file_info.nlink > 1 {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库本地配置文件 '{}' 存在异常硬链接（nlink={}），拒绝写入以防影响仓库外文件",
+                config_path.display(),
+                file_info.nlink
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_hardlinked",
+                "configPath": config_path.to_string_lossy(),
+                "nlink": file_info.nlink,
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+    let identity = file_info.identity;
 
-    // 双重防线：核验规范路径仍归属于 `canonical_common_dir` 且节点身份与非跟随结果一致，拦截重解析点/挂载点重定向
+    // 双重防线：核验规范路径与规范父目录节点身份均严格归属于 `canonical_common_dir`，拦截重解析点/挂载点重定向
     let canonical_config = fs::canonicalize(&config_path).map_err(|err| {
         attach_op(
             AppError::io_error(format!(
@@ -15363,6 +15722,9 @@ fn verify_local_config_file_safe_sync(
             })),
         )
     })?;
+    let canon_parent_identity = canonical_config
+        .parent()
+        .and_then(|p| platform::symlink_file_identity(p).ok());
     let canon_identity = platform::symlink_file_identity(&canonical_config).map_err(|err| {
         attach_op(
             AppError::io_error(format!(
@@ -15377,8 +15739,10 @@ fn verify_local_config_file_safe_sync(
         )
     })?;
     if canonical_config.parent() != Some(canonical_common_dir.as_path())
+        || canon_parent_identity != Some(common_dir_identity)
         || canonical_config.file_name() != Some(OsStr::new("config"))
         || canon_identity != identity
+        || identity.volume_id != common_dir_identity.volume_id
     {
         return Err(attach_op(
             AppError::io_error(format!(
@@ -15394,7 +15758,7 @@ fn verify_local_config_file_safe_sync(
         ));
     }
 
-    if require_writable && meta.permissions().readonly() {
+    if require_writable && (file_info.readonly || meta.permissions().readonly()) {
         let key_label = key_str.unwrap_or("identity");
         return Err(attach_op(
             AppError::io_error(format!(
@@ -15409,19 +15773,485 @@ fn verify_local_config_file_safe_sync(
         ));
     }
 
-    Ok(Some(identity))
+    Ok(VerifiedLocalConfigTarget {
+        common_dir_identity,
+        config_identity: Some(identity),
+    })
+}
+
+/// 贯穿单次 `git config --local` 写入与写后复核周期的目录句柄钉住会话（I-R1-P0-01）：
+/// - 写前以非跟随方式打开并持有 `common_dir`（及 linked worktree `git_dir`）的内核目录句柄；
+/// - 将子进程工作目录直接锚定到 `common_dir` 句柄（POSIX `fchdir(fd)` + `GIT_DIR=.` + `GIT_COMMON_DIR=.`；Windows 无 `FILE_SHARE_DELETE` 内核锁目录）；
+/// - 同步提供紧邻 `spawn` 前与子进程退出后的锚定目录句柄非跟随校验，直至写后复核完成后才释放句柄。
+struct PinnedLocalConfigSession {
+    common_dir_handle: platform::PinnedDirectoryHandle,
+    git_dir_handle: Option<platform::PinnedDirectoryHandle>,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl PinnedLocalConfigSession {
+    fn open_and_verify_sync(
+        git_dir: &Path,
+        common_dir: &Path,
+        operation_id: Option<&str>,
+        key: RepoIdentityGitConfigKey,
+        require_writable: bool,
+    ) -> Result<(Self, VerifiedLocalConfigTarget), AppError> {
+        let attach_op = |mut err: AppError| {
+            if let Some(op) = operation_id {
+                err.operation_id = Some(op.to_string());
+            }
+            err.sanitize()
+        };
+
+        let verified = verify_local_config_file_safe_sync(
+            git_dir,
+            common_dir,
+            operation_id,
+            Some(key),
+            require_writable,
+        )?;
+
+        let common_dir_handle =
+            platform::open_pinned_directory_nofollow(common_dir).map_err(|err| {
+                attach_op(
+                    AppError::io_error(format!(
+                        "打开并钉住仓库公共目录 '{}' 句柄失败: {err}",
+                        common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "common_dir_pin_failed",
+                        "commonGitDirPath": common_dir.to_string_lossy(),
+                        "gitConfigKey": key.as_str(),
+                    })),
+                )
+            })?;
+        if common_dir_handle.identity() != verified.common_dir_identity {
+            return Err(attach_op(
+                AppError::io_error(format!(
+                    "钉住仓库公共目录 '{}' 期间检测到目录底层身份漂移，拒绝写入配置键 '{}'",
+                    common_dir.display(),
+                    key.as_str()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "common_dir_canonical_mismatch",
+                    "commonGitDirPath": common_dir.to_string_lossy(),
+                    "gitConfigKey": key.as_str(),
+                })),
+            ));
+        }
+
+        let git_dir_handle = if git_dir != common_dir {
+            let gd_handle = platform::open_pinned_directory_nofollow(git_dir).map_err(|err| {
+                attach_op(
+                    AppError::io_error(format!(
+                        "打开并钉住工作树 Git 目录 '{}' 句柄失败: {err}",
+                        git_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "git_dir_pin_failed",
+                        "gitDirPath": git_dir.to_string_lossy(),
+                        "gitConfigKey": key.as_str(),
+                    })),
+                )
+            })?;
+            Some(gd_handle)
+        } else {
+            None
+        };
+
+        let session = Self {
+            common_dir_handle,
+            git_dir_handle,
+            git_dir: git_dir.to_path_buf(),
+            common_dir: common_dir.to_path_buf(),
+        };
+        let pinned_verified =
+            session.verify_entries_sync(operation_id, key, require_writable, false)?;
+        Ok((session, pinned_verified))
+    }
+
+    fn common_dir_handle(&self) -> &platform::PinnedDirectoryHandle {
+        &self.common_dir_handle
+    }
+
+    /// 锚定在已钉住目录句柄上同步执行非跟随安全校验（用于紧邻 `spawn` 前与写后复核，零 `.await` 调度间隔）
+    fn verify_entries_sync(
+        &self,
+        operation_id: Option<&str>,
+        key: RepoIdentityGitConfigKey,
+        require_writable: bool,
+        is_post_write: bool,
+    ) -> Result<VerifiedLocalConfigTarget, AppError> {
+        let key_str = key.as_str();
+        let attach_op = |mut err: AppError| {
+            if let Some(op) = operation_id {
+                err.operation_id = Some(op.to_string());
+            }
+            err.sanitize()
+        };
+
+        let expected_common_id = self.common_dir_handle.identity();
+        let live_common_reparse =
+            platform::is_symlink_or_reparse_point(&self.common_dir).unwrap_or(true);
+        let live_common_id = platform::symlink_file_identity(&self.common_dir).ok();
+        let live_common_canon = fs::canonicalize(&self.common_dir).ok();
+        if live_common_reparse
+            || live_common_id != Some(expected_common_id)
+            || live_common_canon.as_deref() != Some(self.common_dir.as_path())
+        {
+            let reason = if is_post_write {
+                "post_write_common_dir_identity_changed"
+            } else {
+                "common_dir_canonical_mismatch"
+            };
+            return Err(attach_op(
+                AppError::io_error(format!(
+                    "仓库公共目录 '{}' 底层节点身份或路径已发生变更，拒绝采纳配置键 '{}' 写入",
+                    self.common_dir.display(),
+                    key_str
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": reason,
+                    "commonGitDirPath": self.common_dir.to_string_lossy(),
+                    "gitConfigKey": key_str,
+                })),
+            ));
+        }
+
+        if let Some(ref gd_handle) = self.git_dir_handle {
+            let expected_gd_id = gd_handle.identity();
+            let live_gd_reparse =
+                platform::is_symlink_or_reparse_point(&self.git_dir).unwrap_or(true);
+            let live_gd_id = platform::symlink_file_identity(&self.git_dir).ok();
+            let live_gd_canon = fs::canonicalize(&self.git_dir).ok();
+            if live_gd_reparse
+                || live_gd_id != Some(expected_gd_id)
+                || live_gd_canon.as_deref() != Some(self.git_dir.as_path())
+            {
+                let reason = if is_post_write {
+                    "post_write_git_dir_identity_changed"
+                } else {
+                    "git_dir_canonical_mismatch"
+                };
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "工作树 Git 目录 '{}' 底层节点身份或路径已发生变更，拒绝配置键 '{}' 写入",
+                        self.git_dir.display(),
+                        key_str
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": reason,
+                        "gitDirPath": self.git_dir.to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            for wt_entry in [
+                "config",
+                "config.lock",
+                "config.worktree",
+                "config.worktree.lock",
+            ] {
+                match gd_handle.inspect_child_entry_nofollow(wt_entry) {
+                    Ok(Some(platform::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                        let reason = if wt_entry.ends_with(".lock") {
+                            "local_config_lock_symlink"
+                        } else {
+                            "local_config_symlink"
+                        };
+                        return Err(attach_op(
+                            AppError::io_error(format!(
+                                "工作树配置文件 '{}/{wt_entry}' 为符号链接或重解析点，拒绝写入",
+                                self.git_dir.display()
+                            ))
+                            .with_sanitized_details(
+                                serde_json::json!({
+                                    "reason": reason,
+                                    "configPath": self.git_dir.join(wt_entry).to_string_lossy(),
+                                    "gitConfigKey": key_str,
+                                }),
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        return Err(attach_op(
+                            AppError::io_error(format!(
+                                "锚定校验工作树配置文件 '{}/{wt_entry}' 失败: {err}",
+                                self.git_dir.display()
+                            ))
+                            .with_sanitized_details(
+                                serde_json::json!({
+                                    "reason": "local_config_metadata_error",
+                                    "configPath": self.git_dir.join(wt_entry).to_string_lossy(),
+                                    "gitConfigKey": key_str,
+                                }),
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 锚定在已钉住的 common_dir 句柄上校验 config.lock
+        match self
+            .common_dir_handle
+            .inspect_child_entry_nofollow("config.lock")
+        {
+            Ok(None) => {}
+            Ok(Some(platform::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库配置锁文件 '{}/config.lock' 为符号链接或重解析点，拒绝写入以防越界修改",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_symlink",
+                        "lockPath": self.common_dir.join("config.lock").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            Ok(Some(platform::PinnedChildEntryInfo::OtherFileType)) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库配置锁文件 '{}/config.lock' 不是普通文件，拒绝写入",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_invalid_type",
+                        "lockPath": self.common_dir.join("config.lock").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            Ok(Some(platform::PinnedChildEntryInfo::RegularFile(lock_info))) => {
+                if lock_info.nlink > 1 {
+                    return Err(attach_op(
+                        AppError::io_error(format!(
+                            "仓库配置锁文件 '{}/config.lock' 存在异常硬链接（nlink={}），拒绝写入",
+                            self.common_dir.display(),
+                            lock_info.nlink
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "local_config_lock_hardlinked",
+                            "lockPath": self.common_dir.join("config.lock").to_string_lossy(),
+                            "nlink": lock_info.nlink,
+                            "gitConfigKey": key_str,
+                        })),
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "锚定校验仓库配置锁文件 '{}/config.lock' 失败: {err}",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_lock_metadata_error",
+                        "lockPath": self.common_dir.join("config.lock").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+        }
+
+        // 锚定在已钉住的 common_dir 句柄上校验 config
+        let config_identity = match self
+            .common_dir_handle
+            .inspect_child_entry_nofollow("config")
+        {
+            Ok(None) => None,
+            Ok(Some(platform::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库本地配置文件 '{}/config' 是符号链接或重解析点，拒绝写入以防修改仓库外配置",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_symlink",
+                        "configPath": self.common_dir.join("config").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            Ok(Some(platform::PinnedChildEntryInfo::OtherFileType)) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "仓库本地配置文件 '{}/config' 不是普通文件，拒绝写入",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_invalid_file_type",
+                        "configPath": self.common_dir.join("config").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+            Ok(Some(platform::PinnedChildEntryInfo::RegularFile(info))) => {
+                if info.nlink > 1 {
+                    return Err(attach_op(
+                        AppError::io_error(format!(
+                            "仓库本地配置文件 '{}/config' 存在异常硬链接（nlink={}），拒绝写入以防影响仓库外文件",
+                            self.common_dir.display(),
+                            info.nlink
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "local_config_hardlinked",
+                            "configPath": self.common_dir.join("config").to_string_lossy(),
+                            "nlink": info.nlink,
+                            "gitConfigKey": key_str,
+                        })),
+                    ));
+                }
+                if info.identity.volume_id != expected_common_id.volume_id {
+                    return Err(attach_op(
+                        AppError::io_error(format!(
+                            "仓库本地配置文件 '{}/config' 所在卷与仓库公共目录不一致，拒绝写入",
+                            self.common_dir.display()
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "local_config_escaped_common_dir",
+                            "configPath": self.common_dir.join("config").to_string_lossy(),
+                            "gitConfigKey": key_str,
+                        })),
+                    ));
+                }
+                if require_writable && info.readonly {
+                    return Err(attach_op(
+                        AppError::io_error(format!(
+                            "仓库本地配置文件 '{}/config' 为只读，拒绝更新配置键 '{key_str}'",
+                            self.common_dir.display()
+                        ))
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "readonly_local_config",
+                            "configPath": self.common_dir.join("config").to_string_lossy(),
+                            "gitConfigKey": key_str,
+                        })),
+                    ));
+                }
+                Some(info.identity)
+            }
+            Err(err) => {
+                return Err(attach_op(
+                    AppError::io_error(format!(
+                        "锚定校验仓库本地配置文件 '{}/config' 失败: {err}",
+                        self.common_dir.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "local_config_metadata_error",
+                        "configPath": self.common_dir.join("config").to_string_lossy(),
+                        "gitConfigKey": key_str,
+                    })),
+                ));
+            }
+        };
+
+        Ok(VerifiedLocalConfigTarget {
+            common_dir_identity: expected_common_id,
+            config_identity,
+        })
+    }
+
+    fn verify_after_exec_sync(
+        &self,
+        operation_id: Option<&str>,
+        key: RepoIdentityGitConfigKey,
+        expect_file_present: bool,
+    ) -> Result<VerifiedLocalConfigTarget, AppError> {
+        let verified = self.verify_entries_sync(operation_id, key, false, true)?;
+        if expect_file_present && verified.config_identity.is_none() {
+            let mut err = AppError::io_error(format!(
+                "写入配置键 '{}' 后未在仓库公共目录 '{}' 内观察到预期本地配置文件",
+                key.as_str(),
+                self.common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "post_write_local_config_missing",
+                "commonGitDirPath": self.common_dir.to_string_lossy(),
+                "gitConfigKey": key.as_str(),
+            }));
+            if let Some(op) = operation_id {
+                err.operation_id = Some(op.to_string());
+            }
+            return Err(err.sanitize());
+        }
+        Ok(verified)
+    }
+}
+
+/// 在钉住目录句柄存活期间，以纯 `git config --local` 独立 argv 构造锚定到 `common_dir` 内核目录节点的写入子进程命令：
+/// - POSIX 在 `fork` 后经 `pre_exec(fchdir)` 将子进程工作目录直接固定到 `common_dir` inode，并设 `GIT_DIR=.`、`GIT_COMMON_DIR=.`；
+/// - Windows 依托无 `FILE_SHARE_DELETE` 目录句柄锁定目录路径不被重命名/替换，并设 `GIT_DIR=.`、`GIT_COMMON_DIR=.`；
+/// - 严禁改变任何 `git config --local` 白名单参数或写入非本地作用域。
+fn build_pinned_identity_write_git_command(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    pinned: &PinnedLocalConfigSession,
+    args: &[OsString],
+    operation_id: &str,
+) -> Result<std::process::Command, AppError> {
+    let mut full_args = Vec::with_capacity(args.len() + 2);
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("color.ui=false"));
+    full_args.extend(args.iter().cloned());
+
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        None,
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+
+    for (k, v) in target.extra_envs {
+        if !is_protected_repo_identity_env_key(k) && !is_non_interactive_blocked_auth_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
+
+    pinned
+        .common_dir_handle()
+        .bind_command_cwd(&mut cmd)
+        .map_err(|err| {
+            let mut app_err = AppError::io_error(format!(
+                "将 git config --local 子进程绑定至已钉住目录 '{}' 失败: {err}",
+                target.common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "pinned_dir_command_bind_failed",
+                "commonGitDirPath": target.common_dir.to_string_lossy(),
+            }));
+            app_err.operation_id = Some(operation_id.to_string());
+            app_err.sanitize()
+        })?;
+
+    cmd.env("GIT_DIR", ".");
+    cmd.env("GIT_COMMON_DIR", ".");
+    cmd.env_remove("GIT_WORK_TREE");
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    Ok(cmd)
 }
 
 async fn verify_local_config_file_safe_async(
+    git_dir: &Path,
     common_dir: &Path,
     operation_id: Option<&str>,
     key: Option<RepoIdentityGitConfigKey>,
     require_writable: bool,
-) -> Result<Option<platform::FileIdentity>, AppError> {
+) -> Result<VerifiedLocalConfigTarget, AppError> {
+    let git_dir_owned = git_dir.to_path_buf();
     let common_dir_owned = common_dir.to_path_buf();
     let op_owned = operation_id.map(ToString::to_string);
     tokio::task::spawn_blocking(move || {
         verify_local_config_file_safe_sync(
+            &git_dir_owned,
             &common_dir_owned,
             op_owned.as_deref(),
             key,
@@ -15505,28 +16335,22 @@ async fn compute_identity_config_version_async(
                             path.display()
                         ))
                     })?;
-                    if meta.file_type().is_symlink() {
+                    let is_reparse = platform::is_symlink_or_reparse_point(path).unwrap_or(true);
+                    if is_reparse {
+                        // D-R2-P0-01：符号链接或重解析点绝不跟随读取目标文件内容，仅将链接节点身份与目标路径字面量纳入版本哈希
                         hasher.update(b"L\0ID\0");
                         hasher.update(&identity.volume_id.to_be_bytes());
                         hasher.update(&identity.file_id_high.to_be_bytes());
                         hasher.update(&identity.file_id_low.to_be_bytes());
-                        let target = fs::read_link(path).map_err(|err| {
-                            AppError::io_error(format!(
-                                "读取仓库配置符号链接 '{}' 目标失败: {err}",
-                                path.display()
-                            ))
-                        })?;
-                        let target_bytes = target.as_os_str().as_encoded_bytes();
-                        hasher.update(&(target_bytes.len() as u64).to_be_bytes());
-                        hasher.update(target_bytes);
-                        match fs::read(path) {
-                            Ok(bytes) => {
-                                hasher.update(b"B\0");
-                                hasher.update(&(bytes.len() as u64).to_be_bytes());
-                                hasher.update(&bytes);
+                        match fs::read_link(path) {
+                            Ok(target) => {
+                                let target_bytes = target.as_os_str().as_encoded_bytes();
+                                hasher.update(b"T\0");
+                                hasher.update(&(target_bytes.len() as u64).to_be_bytes());
+                                hasher.update(target_bytes);
                             }
                             Err(_) => {
-                                hasher.update(b"U\0");
+                                hasher.update(b"REPARSE\0");
                             }
                         }
                     } else if meta.file_type().is_file() {
@@ -15620,9 +16444,7 @@ fn build_identity_git_command(
 
     cmd.env("GIT_DIR", path_for_git_env(target.git_dir));
     cmd.env("GIT_WORK_TREE", path_for_git_env(target.worktree_root));
-    if target.common_dir != target.git_dir {
-        cmd.env("GIT_COMMON_DIR", path_for_git_env(target.common_dir));
-    }
+    cmd.env("GIT_COMMON_DIR", path_for_git_env(target.common_dir));
     cmd.env("LC_ALL", "C");
     cmd.env("LANG", "C");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -16105,27 +16927,100 @@ fn classify_identity_config_write_error(
         .sanitize()
 }
 
-/// 严格通过独立 argv 调用系统 `git config --local --replace-all -- <key> <value>` 写入白名单单仓配置键
+/// 单字段 `git config --local` 写入执行的完整状态结果（独立区分配置是否已/可能修改、是否必须中止后续字段、以及写后验证结果）
+struct IdentityFieldExecOutcome {
+    config_mutated: bool,
+    abort_remaining_fields: bool,
+    session_stale_before_spawn: bool,
+    verified_target: Option<VerifiedLocalConfigTarget>,
+    result: Result<(), AppError>,
+}
+
+/// 将写后安全边界违规错误与原始 Git 失败诊断合并，绝不丢弃任一方证据
+fn merge_post_write_violation_with_git_error(
+    mut post_err: AppError,
+    git_err: AppError,
+    config_mutated: bool,
+) -> AppError {
+    let original_details = post_err.details.take();
+    post_err
+        .with_sanitized_details(serde_json::json!({
+            "reason": original_details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("post_write_safety_violation"),
+            "configMutated": config_mutated,
+            "postVerifyDetails": original_details,
+            "gitCommandError": {
+                "code": git_err.code,
+                "message": git_err.message,
+                "details": git_err.details,
+            },
+        }))
+        .sanitize()
+}
+
+/// 严格通过独立 argv 调用系统 `git config --local --replace-all -- <key> <value>` 写入白名单单仓配置键：
+/// - 贯穿写入与写后复核周期持有 `PinnedLocalConfigSession`（POSIX `fchdir(dir_fd)` + `GIT_DIR=.`，Windows 无 `FILE_SHARE_DELETE` 目录锁）；
+/// - 在 `run_command_with_pre_spawn_check` 启动紧邻同步边界复核会话存活与锚定目录内文件安全（零异步调度空档）；
+/// - 独立记录写入事实，即使子进程成功后的写后复核失败也绝不丢失 `config_mutated=true`，且失败分支绝不丢弃写后复核错误。
 async fn set_local_identity_config_key(
     runner: &ProcessRunner,
     ctx: &WriteContext,
+    session_token: &Arc<RepoSessionToken>,
     target: &IdentityGitTarget<'_>,
     key: RepoIdentityGitConfigKey,
     value: &str,
-) -> Result<(), AppError> {
+    hooks: &mut IdentityWriteTestHooks,
+) -> IdentityFieldExecOutcome {
     let key_str = key.as_str();
     if !is_allowed_repo_identity_git_key(key_str) {
-        return Err(AppError::invalid_input(format!(
-            "拒绝写入非白名单 Git 配置键 '{key_str}'"
-        )));
+        return IdentityFieldExecOutcome {
+            config_mutated: false,
+            abort_remaining_fields: false,
+            session_stale_before_spawn: false,
+            verified_target: None,
+            result: Err(AppError::invalid_input(format!(
+                "拒绝写入非白名单 Git 配置键 '{key_str}'"
+            ))),
+        };
     }
-    let _ = verify_local_config_file_safe_async(
+
+    if let Err(err) = ensure_identity_session_still_active(
+        session_token,
+        ctx,
+        "session_closed_before_identity_pin",
+    ) {
+        return IdentityFieldExecOutcome {
+            config_mutated: false,
+            abort_remaining_fields: true,
+            session_stale_before_spawn: err.code == AppErrorCode::StaleState,
+            verified_target: None,
+            result: Err(err),
+        };
+    }
+
+    let (pinned, pre_verified) = match PinnedLocalConfigSession::open_and_verify_sync(
+        &ctx.git_dir,
         &ctx.common_dir,
         Some(&ctx.operation_id),
-        Some(key),
+        key,
         true,
-    )
-    .await?;
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+    let pre_config_bytes = fs::read(ctx.common_dir.join("config")).ok();
+
     let args = [
         OsString::from("config"),
         OsString::from("--local"),
@@ -16134,42 +17029,168 @@ async fn set_local_identity_config_key(
         OsString::from(key_str),
         OsString::from(value),
     ];
-    let cmd = build_identity_git_command(runner, target, &args, false);
-    let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
-        .await?;
-    if !output.success {
-        return Err(classify_identity_config_write_error(
-            &output,
-            &ctx.common_dir,
-            &ctx.operation_id,
-            key,
-        ));
+    let cmd = match build_pinned_identity_write_git_command(
+        runner,
+        target,
+        &pinned,
+        &args,
+        &ctx.operation_id,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+
+    if let Some(hook) = hooks.before_spawn_hook.as_mut() {
+        hook(key);
     }
-    Ok(())
+
+    let output = match runner
+        .run_command_with_pre_spawn_check(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT), || {
+            ensure_identity_session_still_active(
+                session_token,
+                ctx,
+                "session_closed_at_identity_spawn_boundary",
+            )?;
+            pinned
+                .verify_entries_sync(Some(&ctx.operation_id), key, true, false)
+                .map(|_| ())
+        })
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let is_stale = err.code == AppErrorCode::StaleState;
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: is_stale,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+
+    if let Some(hook) = hooks.after_exec_before_post_verify_hook.as_mut() {
+        hook(key);
+    }
+
+    let post_verify = pinned.verify_after_exec_sync(Some(&ctx.operation_id), key, output.success);
+    let post_file_changed = match &post_verify {
+        Ok(post) => {
+            post.config_identity != pre_verified.config_identity
+                || fs::read(ctx.common_dir.join("config")).ok() != pre_config_bytes
+        }
+        Err(_) => true,
+    };
+
+    if !output.success {
+        let git_err =
+            classify_identity_config_write_error(&output, &ctx.common_dir, &ctx.operation_id, key);
+        let maybe_mutated = output.timed_out || output.cancelled || post_file_changed;
+        return match post_verify {
+            Ok(verified) => IdentityFieldExecOutcome {
+                config_mutated: maybe_mutated,
+                abort_remaining_fields: maybe_mutated,
+                session_stale_before_spawn: false,
+                verified_target: Some(verified),
+                result: Err(git_err),
+            },
+            Err(post_err) => IdentityFieldExecOutcome {
+                config_mutated: true,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(merge_post_write_violation_with_git_error(
+                    post_err, git_err, true,
+                )),
+            },
+        };
+    }
+
+    // 子进程已成功退出，无论写后复核成败都必须保留已写入事实（I-R1-P1-03）
+    match post_verify {
+        Ok(post_verified) => IdentityFieldExecOutcome {
+            config_mutated: true,
+            abort_remaining_fields: false,
+            session_stale_before_spawn: false,
+            verified_target: Some(post_verified),
+            result: Ok(()),
+        },
+        Err(post_err) => IdentityFieldExecOutcome {
+            config_mutated: true,
+            abort_remaining_fields: true,
+            session_stale_before_spawn: false,
+            verified_target: None,
+            result: Err(post_err),
+        },
+    }
 }
 
 /// 严格通过独立 argv 调用系统 `git config --local --unset-all -- <key>` 清除白名单单仓配置键
-/// （返回 `Ok(true)` 表示确实移除了本地配置项；键原本不存在返回退出码 5 且无 stderr 时视作幂等成功并返回 `Ok(false)`）
+/// （键原本不存在返回退出码 5 且无 stderr 时视作幂等未修改；子进程成功后的写后复核失败同样保留已修改事实）
 async fn unset_local_identity_config_key(
     runner: &ProcessRunner,
     ctx: &WriteContext,
+    session_token: &Arc<RepoSessionToken>,
     target: &IdentityGitTarget<'_>,
     key: RepoIdentityGitConfigKey,
-) -> Result<bool, AppError> {
+    hooks: &mut IdentityWriteTestHooks,
+) -> IdentityFieldExecOutcome {
     let key_str = key.as_str();
     if !is_allowed_repo_identity_git_key(key_str) {
-        return Err(AppError::invalid_input(format!(
-            "拒绝清除非白名单 Git 配置键 '{key_str}'"
-        )));
+        return IdentityFieldExecOutcome {
+            config_mutated: false,
+            abort_remaining_fields: false,
+            session_stale_before_spawn: false,
+            verified_target: None,
+            result: Err(AppError::invalid_input(format!(
+                "拒绝清除非白名单 Git 配置键 '{key_str}'"
+            ))),
+        };
     }
-    let _ = verify_local_config_file_safe_async(
+
+    if let Err(err) = ensure_identity_session_still_active(
+        session_token,
+        ctx,
+        "session_closed_before_identity_pin",
+    ) {
+        return IdentityFieldExecOutcome {
+            config_mutated: false,
+            abort_remaining_fields: true,
+            session_stale_before_spawn: err.code == AppErrorCode::StaleState,
+            verified_target: None,
+            result: Err(err),
+        };
+    }
+
+    let (pinned, pre_verified) = match PinnedLocalConfigSession::open_and_verify_sync(
+        &ctx.git_dir,
         &ctx.common_dir,
         Some(&ctx.operation_id),
-        Some(key),
+        key,
         true,
-    )
-    .await?;
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+    let pre_config_bytes = fs::read(ctx.common_dir.join("config")).ok();
+
     let args = [
         OsString::from("config"),
         OsString::from("--local"),
@@ -16177,27 +17198,135 @@ async fn unset_local_identity_config_key(
         OsString::from("--"),
         OsString::from(key_str),
     ];
-    let cmd = build_identity_git_command(runner, target, &args, false);
-    let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
-        .await?;
-    if output.success {
-        return Ok(true);
+    let cmd = match build_pinned_identity_write_git_command(
+        runner,
+        target,
+        &pinned,
+        &args,
+        &ctx.operation_id,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+
+    if let Some(hook) = hooks.before_spawn_hook.as_mut() {
+        hook(key);
     }
+
+    let output = match runner
+        .run_command_with_pre_spawn_check(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT), || {
+            ensure_identity_session_still_active(
+                session_token,
+                ctx,
+                "session_closed_at_identity_spawn_boundary",
+            )?;
+            pinned
+                .verify_entries_sync(Some(&ctx.operation_id), key, true, false)
+                .map(|_| ())
+        })
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let is_stale = err.code == AppErrorCode::StaleState;
+            return IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: is_stale,
+                verified_target: None,
+                result: Err(err),
+            };
+        }
+    };
+
+    if let Some(hook) = hooks.after_exec_before_post_verify_hook.as_mut() {
+        hook(key);
+    }
+
+    if output.success {
+        return match pinned.verify_after_exec_sync(
+            Some(&ctx.operation_id),
+            key,
+            pre_verified.config_identity.is_some(),
+        ) {
+            Ok(post_verified) => IdentityFieldExecOutcome {
+                config_mutated: true,
+                abort_remaining_fields: false,
+                session_stale_before_spawn: false,
+                verified_target: Some(post_verified),
+                result: Ok(()),
+            },
+            Err(post_err) => IdentityFieldExecOutcome {
+                config_mutated: true,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(post_err),
+            },
+        };
+    }
+
     // `git config --unset-all` 在键原本不存在时稳定返回退出码 5 且 stderr 为空
     if !output.cancelled
         && !output.timed_out
         && output.status_code == Some(5)
         && output.stderr_lossy().trim().is_empty()
     {
-        return Ok(false);
+        return match pinned.verify_after_exec_sync(Some(&ctx.operation_id), key, false) {
+            Ok(post_verified) => IdentityFieldExecOutcome {
+                config_mutated: false,
+                abort_remaining_fields: false,
+                session_stale_before_spawn: false,
+                verified_target: Some(post_verified),
+                result: Ok(()),
+            },
+            Err(post_err) => IdentityFieldExecOutcome {
+                config_mutated: true,
+                abort_remaining_fields: true,
+                session_stale_before_spawn: false,
+                verified_target: None,
+                result: Err(post_err),
+            },
+        };
     }
-    Err(classify_identity_config_write_error(
-        &output,
-        &ctx.common_dir,
-        &ctx.operation_id,
-        key,
-    ))
+
+    let post_verify = pinned.verify_after_exec_sync(Some(&ctx.operation_id), key, false);
+    let post_file_changed = match &post_verify {
+        Ok(post) => {
+            post.config_identity != pre_verified.config_identity
+                || fs::read(ctx.common_dir.join("config")).ok() != pre_config_bytes
+        }
+        Err(_) => true,
+    };
+    let git_err =
+        classify_identity_config_write_error(&output, &ctx.common_dir, &ctx.operation_id, key);
+    let maybe_mutated = output.timed_out || output.cancelled || post_file_changed;
+    match post_verify {
+        Ok(verified) => IdentityFieldExecOutcome {
+            config_mutated: maybe_mutated,
+            abort_remaining_fields: maybe_mutated,
+            session_stale_before_spawn: false,
+            verified_target: Some(verified),
+            result: Err(git_err),
+        },
+        Err(post_err) => IdentityFieldExecOutcome {
+            config_mutated: true,
+            abort_remaining_fields: true,
+            session_stale_before_spawn: false,
+            verified_target: None,
+            result: Err(merge_post_write_violation_with_git_error(
+                post_err, git_err, true,
+            )),
+        },
+    }
 }
 
 /// 当写后回读或写后仓库重扫失败时，在不修改冻结契约的前提下经由 `AppError.details` 完整保留已落盘与失败字段明细及恢复指引
@@ -16282,14 +17411,135 @@ fn verify_field_result_matches_readback(
     );
 }
 
-/// 在每个非 `Keep` 字段写入前核验配置安全与连续版本未漂移，防止同请求跨字段写入期间覆盖外部并发修改
+/// 校验不可变仓库会话令牌仍处于活动态（供共享身份写锁等待与每个字段写入前调用，防失效旧会话继续写入）
+fn ensure_identity_session_still_active(
+    session_token: &crate::repo_manager::RepoSessionToken,
+    ctx: &WriteContext,
+    reason: &str,
+) -> Result<(), AppError> {
+    check_cancelled(
+        ctx.cancel.as_ref(),
+        &ctx.operation_id,
+        "repo_set_identity cancelled",
+    )?;
+    if session_token.is_closed() {
+        return Err(AppError::stale_state(
+            format!(
+                "仓库 '{}' 的会话已关闭或被重开取代，拒绝继续写入身份配置",
+                ctx.repo_id
+            ),
+            Some(ctx.operation_id.clone()),
+            Some(ctx.base_state_version),
+            Some(ctx.base_index_version),
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": reason,
+            "repoId": ctx.repo_id,
+            "sessionGeneration": session_token.session_generation(),
+        }))
+        .sanitize());
+    }
+    Ok(())
+}
+
+/// D-R2-P1-03：在等待跨工作树共享身份写锁期间同步响应不可变 `session_token` 失效与取消令牌（纯 `poll_fn`，零禁用宏）
+async fn acquire_shared_identity_mutex_for_session<'a>(
+    mutex: &'a tokio::sync::Mutex<()>,
+    session_token: &crate::repo_manager::RepoSessionToken,
+    ctx: &WriteContext,
+    waiting_notify: Option<Arc<tokio::sync::Notify>>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, AppError> {
+    ensure_identity_session_still_active(
+        session_token,
+        ctx,
+        "session_closed_before_shared_identity_lock",
+    )?;
+    if let Ok(guard) = mutex.try_lock() {
+        if let Err(err) = ensure_identity_session_still_active(
+            session_token,
+            ctx,
+            "session_closed_on_shared_identity_lock",
+        ) {
+            drop(guard);
+            return Err(err);
+        }
+        return Ok(guard);
+    }
+
+    let mut lock_fut = std::pin::pin!(mutex.lock());
+    let mut session_closed_fut = std::pin::pin!(session_token.closed());
+    let mut cancel_fut = std::pin::pin!(async {
+        if let Some(tok) = ctx.cancel.as_ref() {
+            tok.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    });
+    let mut notified_waiting = false;
+
+    std::future::poll_fn(|cx| {
+        if let Err(err) = ensure_identity_session_still_active(
+            session_token,
+            ctx,
+            "session_closed_while_waiting_shared_identity_lock",
+        ) {
+            return std::task::Poll::Ready(Err(err));
+        }
+        if let std::task::Poll::Ready(guard) = lock_fut.as_mut().poll(cx) {
+            if let Err(err) = ensure_identity_session_still_active(
+                session_token,
+                ctx,
+                "session_closed_on_shared_identity_lock",
+            ) {
+                drop(guard);
+                return std::task::Poll::Ready(Err(err));
+            }
+            return std::task::Poll::Ready(Ok(guard));
+        }
+        if session_closed_fut.as_mut().poll(cx).is_ready() {
+            if let Err(err) = ensure_identity_session_still_active(
+                session_token,
+                ctx,
+                "session_closed_while_waiting_shared_identity_lock",
+            ) {
+                return std::task::Poll::Ready(Err(err));
+            }
+        }
+        if ctx.cancel.is_some() && cancel_fut.as_mut().poll(cx).is_ready() {
+            if let Err(err) = ensure_identity_session_still_active(
+                session_token,
+                ctx,
+                "cancelled_while_waiting_shared_identity_lock",
+            ) {
+                return std::task::Poll::Ready(Err(err));
+            }
+        }
+        if !notified_waiting {
+            notified_waiting = true;
+            if let Some(ref notify) = waiting_notify {
+                notify.notify_one();
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// 在每个非 `Keep` 字段写入前核验会话存活、配置安全与连续版本未漂移，防止同请求跨字段写入期间覆盖外部并发修改
 async fn verify_mid_write_config_continuity(
     ctx: &WriteContext,
+    session_token: &crate::repo_manager::RepoSessionToken,
     key: RepoIdentityGitConfigKey,
     expected_version: &str,
-    expected_identity: Option<platform::FileIdentity>,
+    expected_target: VerifiedLocalConfigTarget,
 ) -> Result<(), AppError> {
-    let live_identity = verify_local_config_file_safe_async(
+    ensure_identity_session_still_active(
+        session_token,
+        ctx,
+        "session_closed_before_identity_field_write",
+    )?;
+    let live_target = verify_local_config_file_safe_async(
+        &ctx.git_dir,
         &ctx.common_dir,
         Some(&ctx.operation_id),
         Some(key),
@@ -16297,7 +17547,12 @@ async fn verify_mid_write_config_continuity(
     )
     .await?;
     let live_version = compute_identity_config_version_async(&ctx.git_dir, &ctx.common_dir).await?;
-    if live_identity != expected_identity || live_version != expected_version {
+    ensure_identity_session_still_active(
+        session_token,
+        ctx,
+        "session_closed_after_identity_field_continuity_check",
+    )?;
+    if live_target != expected_target || live_version != expected_version {
         return Err(AppError::stale_state(
             format!(
                 "写入配置键 '{}' 前检测到本地配置发生外部变更，已中止后续字段写入以避免覆盖外部修改",
@@ -16362,8 +17617,8 @@ pub async fn get_repo_identity(
 
     verify_handle_live_identity_async(handle).await?;
 
-    let runner = ProcessRunner::new(handle.env_state().clone());
     let extra_envs = handle.git_env_overrides();
+    let runner = ProcessRunner::new(handle.env_state().clone()).with_extra_envs(extra_envs.clone());
     let target = IdentityGitTarget {
         worktree_root: handle.worktree_root(),
         git_dir: handle.git_dir(),
@@ -16388,7 +17643,43 @@ pub async fn set_repo_identity(
 async fn set_repo_identity_internal(
     handle: &RepoHandle,
     request: RepoIdentityUpdateRequest,
-    mut after_field_hook: Option<IdentityAfterFieldHook>,
+    after_field_hook: Option<IdentityAfterFieldHook>,
+) -> Result<RepoIdentityUpdateResponse, AppError> {
+    set_repo_identity_with_test_hooks(
+        handle,
+        request,
+        IdentityWriteTestHooks {
+            after_field_hook,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+fn make_aborted_remaining_field_error(
+    ctx: &WriteContext,
+    key: RepoIdentityGitConfigKey,
+) -> AppError {
+    AppError::stale_state(
+        format!(
+            "前序配置写入出现安全归属异常或会话失效，已中止后续配置键 '{}' 的写入",
+            key.as_str()
+        ),
+        Some(ctx.operation_id.clone()),
+        Some(ctx.base_state_version),
+        Some(ctx.base_index_version),
+    )
+    .with_sanitized_details(serde_json::json!({
+        "reason": "aborted_after_previous_field_safety_or_session_failure",
+        "gitConfigKey": key.as_str(),
+    }))
+    .sanitize()
+}
+
+async fn set_repo_identity_with_test_hooks(
+    handle: &RepoHandle,
+    request: RepoIdentityUpdateRequest,
+    mut test_hooks: IdentityWriteTestHooks,
 ) -> Result<RepoIdentityUpdateResponse, AppError> {
     validate_repo_identity_update_request(&request)?;
     verify_request_repo_id(handle, &request.repo_id)?;
@@ -16415,6 +17706,9 @@ async fn set_repo_identity_internal(
     let gpg_sign_patch = request.gpg_sign;
     let extra_envs = handle.git_env_overrides();
     let write_req = WriteOpRequest::new(operation_id);
+    let session_token_for_write = Arc::clone(&session_token);
+    let any_config_mutated_shared = Arc::new(AtomicBool::new(false));
+    let any_config_mutated_for_post = Arc::clone(&any_config_mutated_shared);
 
     let outcome = handle
         .execute_write_for_session_with_post_publish(
@@ -16422,14 +17716,27 @@ async fn set_repo_identity_internal(
             &session_token,
             None,
             move |ctx| async move {
-                // 按规范 `common_dir` 获取跨工作树共享异步写锁，序列化主仓与所有 linked worktree 的并发身份修改
+                let waiting_notify = test_hooks.waiting_on_shared_lock_notify.take();
+                // D-R2-P1-03：按规范 `common_dir` 获取跨工作树共享异步写锁，等待期间实时响应旧会话失效并立即中止
                 let shared_identity_mutex = get_shared_identity_write_mutex(&ctx.common_dir);
-                let _shared_identity_guard = shared_identity_mutex.lock().await;
+                let _shared_identity_guard = acquire_shared_identity_mutex_for_session(
+                    &shared_identity_mutex,
+                    &session_token_for_write,
+                    &ctx,
+                    waiting_notify,
+                )
+                .await?;
 
+                ensure_identity_session_still_active(
+                    &session_token_for_write,
+                    &ctx,
+                    "session_closed_after_shared_identity_lock",
+                )?;
                 verify_write_context_identity_async(&ctx).await?;
 
-                // 写前拒绝符号链接、重解析点、异常文件类型、配置路径越界与元数据失败（合法普通只读文件交由逐项校验返回结构化失败回读）
-                let pre_write_config_identity = verify_local_config_file_safe_async(
+                // D-R2-P0-01：写前在共享写锁内拒绝符号链接、Windows 重解析点、硬链接、异常文件类型、配置路径越界与元数据失败
+                let pre_write_target = verify_local_config_file_safe_async(
+                    &ctx.git_dir,
                     &ctx.common_dir,
                     Some(&ctx.operation_id),
                     None,
@@ -16437,7 +17744,8 @@ async fn set_repo_identity_internal(
                 )
                 .await?;
 
-                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let runner = ProcessRunner::new(ctx.env_state.clone())
+                    .with_extra_envs(extra_envs.clone());
                 let target = IdentityGitTarget {
                     worktree_root: &ctx.worktree_root,
                     git_dir: &ctx.git_dir,
@@ -16485,10 +17793,18 @@ async fn set_repo_identity_internal(
                     })));
                 }
 
+                // 首次实际写入前再次确认会话依然有效
+                ensure_identity_session_still_active(
+                    &session_token_for_write,
+                    &ctx,
+                    "session_closed_before_first_identity_write",
+                )?;
+
                 let mut running_config_version = current.config_version.clone();
-                let mut running_config_identity = pre_write_config_identity;
+                let mut running_config_target = pre_write_target;
                 let mut results = Vec::with_capacity(3);
                 let mut any_config_mutated = false;
+                let mut abort_remaining_fields = false;
 
                 // 1. user.name
                 let name_op = user_name_patch.op();
@@ -16497,77 +17813,38 @@ async fn set_repo_identity_internal(
                     StringFieldPatch::Set { value } => {
                         match verify_mid_write_config_continuity(
                             &ctx,
+                            &session_token_for_write,
                             RepoIdentityGitConfigKey::UserName,
                             &running_config_version,
-                            running_config_identity,
+                            running_config_target,
                         )
                         .await
                         {
                             Ok(()) => {
-                                let res = set_local_identity_config_key(
+                                let exec = set_local_identity_config_key(
                                     &runner,
                                     &ctx,
+                                    &session_token_for_write,
                                     &target,
                                     RepoIdentityGitConfigKey::UserName,
                                     value,
+                                    &mut test_hooks,
                                 )
                                 .await;
-                                if res.is_ok() {
-                                    any_config_mutated = true;
-                                    if let Ok(next_id) = verify_local_config_file_safe_async(
-                                        &ctx.common_dir,
-                                        Some(&ctx.operation_id),
-                                        Some(RepoIdentityGitConfigKey::UserName),
-                                        false,
-                                    )
-                                    .await
-                                    {
-                                        running_config_identity = next_id;
-                                    }
-                                    if let Ok(next_ver) = compute_identity_config_version_async(
-                                        &ctx.git_dir,
-                                        &ctx.common_dir,
-                                    )
-                                    .await
-                                    {
-                                        running_config_version = next_ver;
-                                    }
-                                }
-                                res
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
-                    StringFieldPatch::Clear => {
-                        match verify_mid_write_config_continuity(
-                            &ctx,
-                            RepoIdentityGitConfigKey::UserName,
-                            &running_config_version,
-                            running_config_identity,
-                        )
-                        .await
-                        {
-                            Ok(()) => match unset_local_identity_config_key(
-                                &runner,
-                                &ctx,
-                                &target,
-                                RepoIdentityGitConfigKey::UserName,
-                            )
-                            .await
-                            {
-                                Ok(mutated) => {
-                                    any_config_mutated |= mutated;
-                                    if mutated {
-                                        if let Ok(next_id) = verify_local_config_file_safe_async(
-                                            &ctx.common_dir,
-                                            Some(&ctx.operation_id),
-                                            Some(RepoIdentityGitConfigKey::UserName),
-                                            false,
-                                        )
-                                        .await
-                                        {
-                                            running_config_identity = next_id;
-                                        }
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                abort_remaining_fields |= exec.abort_remaining_fields;
+                                let field_res =
+                                    if exec.session_stale_before_spawn && !any_config_mutated {
+                                        exec.result?;
+                                        Ok(())
+                                    } else {
+                                        exec.result
+                                    };
+                                if let Some(post_target) = exec.verified_target {
+                                    if exec.config_mutated {
+                                        running_config_target = post_target;
                                         if let Ok(next_ver) = compute_identity_config_version_async(
                                             &ctx.git_dir,
                                             &ctx.common_dir,
@@ -16577,11 +17854,75 @@ async fn set_repo_identity_internal(
                                             running_config_version = next_ver;
                                         }
                                     }
-                                    Ok(())
                                 }
-                                Err(err) => Err(err),
-                            },
-                            Err(err) => Err(err),
+                                field_res
+                            }
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
+                    StringFieldPatch::Clear => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            &session_token_for_write,
+                            RepoIdentityGitConfigKey::UserName,
+                            &running_config_version,
+                            running_config_target,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let exec = unset_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &session_token_for_write,
+                                    &target,
+                                    RepoIdentityGitConfigKey::UserName,
+                                    &mut test_hooks,
+                                )
+                                .await;
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                abort_remaining_fields |= exec.abort_remaining_fields;
+                                let field_res =
+                                    if exec.session_stale_before_spawn && !any_config_mutated {
+                                        exec.result?;
+                                        Ok(())
+                                    } else {
+                                        exec.result
+                                    };
+                                if let Some(post_target) = exec.verified_target {
+                                    if exec.config_mutated {
+                                        running_config_target = post_target;
+                                        if let Ok(next_ver) = compute_identity_config_version_async(
+                                            &ctx.git_dir,
+                                            &ctx.common_dir,
+                                        )
+                                        .await
+                                        {
+                                            running_config_version = next_ver;
+                                        }
+                                    }
+                                }
+                                field_res
+                            }
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
                         }
                     }
                 };
@@ -16590,7 +17931,7 @@ async fn set_repo_identity_internal(
                     name_op,
                     name_outcome,
                 ));
-                if let Some(hook) = after_field_hook.as_mut() {
+                if let Some(hook) = test_hooks.after_field_hook.as_mut() {
                     hook(RepoIdentityField::UserName);
                 }
 
@@ -16598,80 +17939,45 @@ async fn set_repo_identity_internal(
                 let email_op = user_email_patch.op();
                 let email_outcome = match &user_email_patch {
                     StringFieldPatch::Keep => Ok(()),
+                    _ if abort_remaining_fields => Err(make_aborted_remaining_field_error(
+                        &ctx,
+                        RepoIdentityGitConfigKey::UserEmail,
+                    )),
                     StringFieldPatch::Set { value } => {
                         match verify_mid_write_config_continuity(
                             &ctx,
+                            &session_token_for_write,
                             RepoIdentityGitConfigKey::UserEmail,
                             &running_config_version,
-                            running_config_identity,
+                            running_config_target,
                         )
                         .await
                         {
                             Ok(()) => {
-                                let res = set_local_identity_config_key(
+                                let exec = set_local_identity_config_key(
                                     &runner,
                                     &ctx,
+                                    &session_token_for_write,
                                     &target,
                                     RepoIdentityGitConfigKey::UserEmail,
                                     value,
+                                    &mut test_hooks,
                                 )
                                 .await;
-                                if res.is_ok() {
-                                    any_config_mutated = true;
-                                    if let Ok(next_id) = verify_local_config_file_safe_async(
-                                        &ctx.common_dir,
-                                        Some(&ctx.operation_id),
-                                        Some(RepoIdentityGitConfigKey::UserEmail),
-                                        false,
-                                    )
-                                    .await
-                                    {
-                                        running_config_identity = next_id;
-                                    }
-                                    if let Ok(next_ver) = compute_identity_config_version_async(
-                                        &ctx.git_dir,
-                                        &ctx.common_dir,
-                                    )
-                                    .await
-                                    {
-                                        running_config_version = next_ver;
-                                    }
-                                }
-                                res
-                            }
-                            Err(err) => Err(err),
-                        }
-                    }
-                    StringFieldPatch::Clear => {
-                        match verify_mid_write_config_continuity(
-                            &ctx,
-                            RepoIdentityGitConfigKey::UserEmail,
-                            &running_config_version,
-                            running_config_identity,
-                        )
-                        .await
-                        {
-                            Ok(()) => match unset_local_identity_config_key(
-                                &runner,
-                                &ctx,
-                                &target,
-                                RepoIdentityGitConfigKey::UserEmail,
-                            )
-                            .await
-                            {
-                                Ok(mutated) => {
-                                    any_config_mutated |= mutated;
-                                    if mutated {
-                                        if let Ok(next_id) = verify_local_config_file_safe_async(
-                                            &ctx.common_dir,
-                                            Some(&ctx.operation_id),
-                                            Some(RepoIdentityGitConfigKey::UserEmail),
-                                            false,
-                                        )
-                                        .await
-                                        {
-                                            running_config_identity = next_id;
-                                        }
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                abort_remaining_fields |= exec.abort_remaining_fields;
+                                let field_res =
+                                    if exec.session_stale_before_spawn && !any_config_mutated {
+                                        exec.result?;
+                                        Ok(())
+                                    } else {
+                                        exec.result
+                                    };
+                                if let Some(post_target) = exec.verified_target {
+                                    if exec.config_mutated {
+                                        running_config_target = post_target;
                                         if let Ok(next_ver) = compute_identity_config_version_async(
                                             &ctx.git_dir,
                                             &ctx.common_dir,
@@ -16681,11 +17987,75 @@ async fn set_repo_identity_internal(
                                             running_config_version = next_ver;
                                         }
                                     }
-                                    Ok(())
                                 }
-                                Err(err) => Err(err),
-                            },
-                            Err(err) => Err(err),
+                                field_res
+                            }
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
+                    StringFieldPatch::Clear => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            &session_token_for_write,
+                            RepoIdentityGitConfigKey::UserEmail,
+                            &running_config_version,
+                            running_config_target,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let exec = unset_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &session_token_for_write,
+                                    &target,
+                                    RepoIdentityGitConfigKey::UserEmail,
+                                    &mut test_hooks,
+                                )
+                                .await;
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                abort_remaining_fields |= exec.abort_remaining_fields;
+                                let field_res =
+                                    if exec.session_stale_before_spawn && !any_config_mutated {
+                                        exec.result?;
+                                        Ok(())
+                                    } else {
+                                        exec.result
+                                    };
+                                if let Some(post_target) = exec.verified_target {
+                                    if exec.config_mutated {
+                                        running_config_target = post_target;
+                                        if let Ok(next_ver) = compute_identity_config_version_async(
+                                            &ctx.git_dir,
+                                            &ctx.common_dir,
+                                        )
+                                        .await
+                                        {
+                                            running_config_version = next_ver;
+                                        }
+                                    }
+                                }
+                                field_res
+                            }
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
                         }
                     }
                 };
@@ -16694,7 +18064,7 @@ async fn set_repo_identity_internal(
                     email_op,
                     email_outcome,
                 ));
-                if let Some(hook) = after_field_hook.as_mut() {
+                if let Some(hook) = test_hooks.after_field_hook.as_mut() {
                     hook(RepoIdentityField::UserEmail);
                 }
 
@@ -16702,32 +18072,52 @@ async fn set_repo_identity_internal(
                 let gpg_op = gpg_sign_patch.op();
                 let gpg_outcome = match &gpg_sign_patch {
                     GpgSignFieldPatch::Keep => Ok(()),
+                    _ if abort_remaining_fields => Err(make_aborted_remaining_field_error(
+                        &ctx,
+                        RepoIdentityGitConfigKey::CommitGpgSign,
+                    )),
                     GpgSignFieldPatch::Set {
                         value: GpgSignSetting::Enabled,
                     } => {
                         match verify_mid_write_config_continuity(
                             &ctx,
+                            &session_token_for_write,
                             RepoIdentityGitConfigKey::CommitGpgSign,
                             &running_config_version,
-                            running_config_identity,
+                            running_config_target,
                         )
                         .await
                         {
                             Ok(()) => {
-                                let res = set_local_identity_config_key(
+                                let exec = set_local_identity_config_key(
                                     &runner,
                                     &ctx,
+                                    &session_token_for_write,
                                     &target,
                                     RepoIdentityGitConfigKey::CommitGpgSign,
                                     "true",
+                                    &mut test_hooks,
                                 )
                                 .await;
-                                if res.is_ok() {
-                                    any_config_mutated = true;
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                if exec.session_stale_before_spawn && !any_config_mutated {
+                                    exec.result?;
+                                    Ok(())
+                                } else {
+                                    exec.result
                                 }
-                                res
                             }
-                            Err(err) => Err(err),
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
                         }
                     }
                     GpgSignFieldPatch::Set {
@@ -16735,27 +18125,43 @@ async fn set_repo_identity_internal(
                     } => {
                         match verify_mid_write_config_continuity(
                             &ctx,
+                            &session_token_for_write,
                             RepoIdentityGitConfigKey::CommitGpgSign,
                             &running_config_version,
-                            running_config_identity,
+                            running_config_target,
                         )
                         .await
                         {
                             Ok(()) => {
-                                let res = set_local_identity_config_key(
+                                let exec = set_local_identity_config_key(
                                     &runner,
                                     &ctx,
+                                    &session_token_for_write,
                                     &target,
                                     RepoIdentityGitConfigKey::CommitGpgSign,
                                     "false",
+                                    &mut test_hooks,
                                 )
                                 .await;
-                                if res.is_ok() {
-                                    any_config_mutated = true;
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                if exec.session_stale_before_spawn && !any_config_mutated {
+                                    exec.result?;
+                                    Ok(())
+                                } else {
+                                    exec.result
                                 }
-                                res
                             }
-                            Err(err) => Err(err),
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
                         }
                     }
                     GpgSignFieldPatch::Set {
@@ -16764,27 +18170,42 @@ async fn set_repo_identity_internal(
                     | GpgSignFieldPatch::Clear => {
                         match verify_mid_write_config_continuity(
                             &ctx,
+                            &session_token_for_write,
                             RepoIdentityGitConfigKey::CommitGpgSign,
                             &running_config_version,
-                            running_config_identity,
+                            running_config_target,
                         )
                         .await
                         {
-                            Ok(()) => match unset_local_identity_config_key(
-                                &runner,
-                                &ctx,
-                                &target,
-                                RepoIdentityGitConfigKey::CommitGpgSign,
-                            )
-                            .await
-                            {
-                                Ok(mutated) => {
-                                    any_config_mutated |= mutated;
+                            Ok(()) => {
+                                let exec = unset_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &session_token_for_write,
+                                    &target,
+                                    RepoIdentityGitConfigKey::CommitGpgSign,
+                                    &mut test_hooks,
+                                )
+                                .await;
+                                any_config_mutated |= exec.config_mutated;
+                                any_config_mutated_shared
+                                    .store(any_config_mutated, Ordering::Release);
+                                if exec.session_stale_before_spawn && !any_config_mutated {
+                                    exec.result?;
                                     Ok(())
+                                } else {
+                                    exec.result
                                 }
-                                Err(err) => Err(err),
-                            },
-                            Err(err) => Err(err),
+                            }
+                            Err(err) => {
+                                if err.code == AppErrorCode::StaleState
+                                    && session_token_for_write.is_closed()
+                                    && !any_config_mutated
+                                {
+                                    return Err(err);
+                                }
+                                Err(err)
+                            }
                         }
                     }
                 };
@@ -16793,7 +18214,7 @@ async fn set_repo_identity_internal(
                     gpg_op,
                     gpg_outcome,
                 ));
-                if let Some(hook) = after_field_hook.as_mut() {
+                if let Some(hook) = test_hooks.after_field_hook.as_mut() {
                     hook(RepoIdentityField::GpgSign);
                 }
 
@@ -16925,9 +18346,10 @@ async fn set_repo_identity_internal(
             },
             move |response, snapshot, rescan_err| async move {
                 if let Some(err) = rescan_err {
-                    let any_mutated = response.results.iter().any(|r| {
-                        r.requested_op != RepoIdentityPatchOp::Keep && r.succeeded
-                    });
+                    let any_mutated = any_config_mutated_for_post.load(Ordering::Acquire)
+                        || response.results.iter().any(|r| {
+                            r.requested_op != RepoIdentityPatchOp::Keep && r.succeeded
+                        });
                     return Err(attach_identity_write_results_to_error(
                         err,
                         "post_write_repo_rescan",
@@ -16949,7 +18371,6 @@ async fn set_repo_identity_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::AppErrorCode;
 
     fn build_test_rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -16958,9 +18379,168 @@ mod tests {
             .expect("build current-thread tokio runtime")
     }
 
+    /// 统一构造经平台进程策略（Windows `CREATE_NO_WINDOW`）封装的隔离测试 Git 命令
+    fn build_isolated_test_git_cmd(
+        env_state: &EnvFixState,
+        cwd: &Path,
+        args: &[&str],
+        extra_envs: &[(OsString, OsString)],
+    ) -> std::process::Command {
+        let git_bin = env_state.resolve_git_program(None);
+        let template_spec = platform::build_git_command_spec(
+            platform::current_platform(),
+            Some(&git_bin),
+            &[],
+            None,
+            AuthMode::BackgroundNonInteractive,
+            PathResolutionMode::BuiltinFastPaths,
+        );
+        let os_spec = platform::OsCommandSpec {
+            program: OsString::from(git_bin),
+            args: args.iter().map(OsString::from).collect(),
+            cwd: Some(cwd.to_path_buf()),
+            policy: template_spec.policy,
+        };
+        let mut cmd = platform::build_std_command_os(&os_spec);
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("LANG", "C");
+        cmd
+    }
+
+    /// 跨平台（POSIX + Windows）编译零依赖原生 `git` / `git.exe` 透明审计间谍二进制并缓存字节（零平台 `#[cfg]`）
+    fn build_cross_platform_git_spy_binary_bytes() -> &'static [u8] {
+        static SPY_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        SPY_BYTES.get_or_init(|| {
+            let build_dir = ExclusiveTempDir::new_or_panic("turret-git-spy-build");
+            let src_path = build_dir.path().join("git_spy.rs");
+            let out_name = if platform::current_platform() == PlatformTarget::Windows {
+                "git.exe"
+            } else {
+                "git"
+            };
+            let out_path = build_dir.path().join(out_name);
+            let spy_source = r#"use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn main() {
+    let exe = env::current_exe().expect("resolve spy exe path");
+    let cfg_path = exe.parent().expect("spy parent").join("git_spy.cfg");
+    let cfg_raw = fs::read_to_string(&cfg_path).expect("read git_spy.cfg");
+    let mut lines = cfg_raw.lines();
+    let real_git = lines.next().expect("real_git line in git_spy.cfg").trim().to_string();
+    let log_path = lines.next().expect("log_path line in git_spy.cfg").trim().to_string();
+
+    let cwd = env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let args_os: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let argv_json: Vec<String> = args_os
+        .iter()
+        .map(|a| esc(&a.to_string_lossy()))
+        .collect();
+    let get_var = |k: &str| env::var(k).unwrap_or_default();
+    let record = format!(
+        "{{\"cwd\":{},\"argv\":[{}],\"home\":{},\"userprofile\":{},\"xdg\":{},\"global\":{},\"system\":{},\"nosystem\":{},\"optionalLocks\":{}}}\n",
+        esc(&cwd),
+        argv_json.join(","),
+        esc(&get_var("HOME")),
+        esc(&get_var("USERPROFILE")),
+        esc(&get_var("XDG_CONFIG_HOME")),
+        esc(&get_var("GIT_CONFIG_GLOBAL")),
+        esc(&get_var("GIT_CONFIG_SYSTEM")),
+        esc(&get_var("GIT_CONFIG_NOSYSTEM")),
+        esc(&get_var("GIT_OPTIONAL_LOCKS")),
+    );
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open git spy log");
+    file.write_all(record.as_bytes()).expect("write git spy log");
+    let _ = file.flush();
+
+    let status = Command::new(&real_git)
+        .args(&args_os)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .expect("spawn real git from spy");
+    std::process::exit(status.code().unwrap_or(1));
+}
+"#;
+            fs::write(&src_path, spy_source).expect("write git_spy.rs");
+
+            let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| {
+                if platform::current_platform() == PlatformTarget::Windows {
+                    OsString::from("rustc.exe")
+                } else {
+                    OsString::from("rustc")
+                }
+            });
+            let template_spec = platform::build_git_command_spec(
+                platform::current_platform(),
+                None,
+                &[],
+                None,
+                AuthMode::BackgroundNonInteractive,
+                PathResolutionMode::BuiltinFastPaths,
+            );
+            let compile_spec = platform::OsCommandSpec {
+                program: rustc_bin,
+                args: vec![
+                    OsString::from("--edition=2021"),
+                    src_path.as_os_str().to_os_string(),
+                    OsString::from("-o"),
+                    out_path.as_os_str().to_os_string(),
+                ],
+                cwd: Some(build_dir.path().to_path_buf()),
+                policy: template_spec.policy,
+            };
+            let out = platform::build_std_command_os(&compile_spec)
+                .output()
+                .expect("compile cross-platform git spy binary via rustc");
+            assert!(
+                out.status.success(),
+                "rustc failed compiling git spy binary:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            fs::read(&out_path).expect("read compiled git spy binary bytes")
+        })
+    }
+
     struct TempGitRepo {
         _guard: ExclusiveTempDir,
         repo_dir: PathBuf,
+        home_dir: PathBuf,
+        xdg_dir: PathBuf,
         empty_gitconfig: PathBuf,
         env_state: EnvFixState,
     }
@@ -16969,14 +18549,20 @@ mod tests {
         fn new(prefix: &str, with_initial_commit: bool) -> Self {
             let guard = ExclusiveTempDir::new_or_panic(prefix);
             let repo_dir = guard.path().join("repo");
+            let home_dir = guard.path().join("iso-home");
+            let xdg_dir = guard.path().join("iso-xdg");
             let empty_gitconfig = guard.path().join("empty.gitconfig");
             fs::create_dir_all(&repo_dir).expect("create repo dir");
+            fs::create_dir_all(&home_dir).expect("create iso-home dir");
+            fs::create_dir_all(&xdg_dir).expect("create iso-xdg dir");
             fs::write(&empty_gitconfig, b"").expect("create isolated gitconfig");
             let env_state = EnvFixState::new();
 
             let repo = Self {
                 _guard: guard,
                 repo_dir,
+                home_dir,
+                xdg_dir,
                 empty_gitconfig,
                 env_state,
             };
@@ -17013,20 +18599,51 @@ mod tests {
         }
 
         fn git_raw(&self, args: &[&str]) -> std::process::Output {
-            let git_bin = self.env_state.resolve_git_program(None);
-            let mut cmd = std::process::Command::new(git_bin);
-            platform::strip_inherited_git_env(&mut cmd);
-            cmd.current_dir(&self.repo_dir)
-                .env("GIT_CONFIG_GLOBAL", &self.empty_gitconfig)
-                .env("GIT_CONFIG_SYSTEM", &self.empty_gitconfig)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Turret Writer Test")
-                .env("GIT_AUTHOR_EMAIL", "writer@turret.local")
-                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-                .env("GIT_COMMITTER_NAME", "Turret Writer Test")
-                .env("GIT_COMMITTER_EMAIL", "writer@turret.local")
-                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-                .args(args)
+            let extra_envs = vec![
+                (OsString::from("HOME"), path_for_git_env(&self.home_dir)),
+                (
+                    OsString::from("USERPROFILE"),
+                    path_for_git_env(&self.home_dir),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    path_for_git_env(&self.xdg_dir),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    path_for_git_env(&self.empty_gitconfig),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    path_for_git_env(&self.empty_gitconfig),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+                (
+                    OsString::from("GIT_AUTHOR_NAME"),
+                    OsString::from("Turret Writer Test"),
+                ),
+                (
+                    OsString::from("GIT_AUTHOR_EMAIL"),
+                    OsString::from("writer@turret.local"),
+                ),
+                (
+                    OsString::from("GIT_AUTHOR_DATE"),
+                    OsString::from("1700000000 +0000"),
+                ),
+                (
+                    OsString::from("GIT_COMMITTER_NAME"),
+                    OsString::from("Turret Writer Test"),
+                ),
+                (
+                    OsString::from("GIT_COMMITTER_EMAIL"),
+                    OsString::from("writer@turret.local"),
+                ),
+                (
+                    OsString::from("GIT_COMMITTER_DATE"),
+                    OsString::from("1700000000 +0000"),
+                ),
+            ];
+            build_isolated_test_git_cmd(&self.env_state, &self.repo_dir, args, &extra_envs)
                 .output()
                 .expect("run isolated git command")
         }
@@ -18322,6 +19939,7 @@ mod tests {
                 common_dir: handle.common_dir().to_path_buf(),
                 is_linked_worktree: false,
                 env_state: repo.env_state.clone(),
+                git_env_overrides: Vec::new(),
                 cancel: None,
                 base_state_version: snap0.state_version,
                 base_index_version: snap0.index_version,
@@ -18348,6 +19966,7 @@ mod tests {
                 common_dir: handle.common_dir().to_path_buf(),
                 is_linked_worktree: true,
                 env_state: repo.env_state.clone(),
+                git_env_overrides: Vec::new(),
                 cancel: None,
                 base_state_version: 1,
                 base_index_version: 1,
@@ -19546,8 +21165,15 @@ mod tests {
             .expect("build multi-thread tokio runtime")
     }
 
-    /// 跨平台零 `#[cfg]` 符号链接创建辅助函数（Windows 无符号链接权限时返回 `false` 以便安全跳过符号链接子断言）
-    fn create_test_symlink(target: &Path, link_path: &Path, is_dir: bool) -> bool {
+    /// 跨平台零 `#[cfg]` 符号链接/重解析点创建辅助函数：
+    /// - POSIX 使用 `/bin/ln -s`；
+    /// - Windows 优先尝试 `mklink`；无符号链接特权时自动回退至免特权 NTFS 目录联接重解析点 `mklink /J`（绝不静默跳过核心测试断言）
+    fn create_test_symlink_or_reparse(
+        target: &Path,
+        link_path: &Path,
+        is_dir: bool,
+        fallback_junction_root: &Path,
+    ) -> bool {
         if platform::current_platform() == PlatformTarget::Windows {
             let mut cmd = std::process::Command::new("cmd");
             cmd.arg("/C").arg("mklink");
@@ -19555,7 +21181,35 @@ mod tests {
                 cmd.arg("/D");
             }
             cmd.arg(link_path).arg(target);
-            cmd.output().is_ok_and(|o| o.status.success())
+            if cmd.output().is_ok_and(|o| o.status.success()) {
+                return true;
+            }
+            let target_exists = fs::symlink_metadata(target).is_ok();
+            let (junc_target, remove_target_after) = if is_dir && target_exists {
+                (target.to_path_buf(), false)
+            } else {
+                let unique = format!("junc-target-{}", uuid::Uuid::new_v4().simple());
+                let dir = fallback_junction_root.join(unique);
+                fs::create_dir_all(&dir).expect("create fallback junction target dir");
+                (dir, !target_exists)
+            };
+            let out = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link_path)
+                .arg(&junc_target)
+                .output()
+                .expect("run cmd /C mklink /J");
+            assert!(
+                out.status.success(),
+                "mklink /J must succeed on Windows without admin privileges: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if remove_target_after {
+                let _ = fs::remove_dir(&junc_target);
+            }
+            true
         } else {
             let out = std::process::Command::new("/bin/ln")
                 .arg("-s")
@@ -19572,11 +21226,21 @@ mod tests {
         }
     }
 
-    /// 隔离本地 bare 远端夹具（含多提交与双分支，全程隔离 Git 全局/系统配置）
+    /// 跨平台零 `#[cfg]` 符号链接创建辅助函数（兼容既有调用点）
+    fn create_test_symlink(target: &Path, link_path: &Path, is_dir: bool) -> bool {
+        let fallback_root = link_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        create_test_symlink_or_reparse(target, link_path, is_dir, fallback_root)
+    }
+
+    /// 隔离本地 bare 远端夹具（含多提交与双分支，全程隔离 HOME/XDG 与 Git 全局/系统配置）
     struct TempBareRemote {
         _guard: ExclusiveTempDir,
         bare_dir: PathBuf,
         env_state: EnvFixState,
+        iso_envs: Vec<(OsString, OsString)>,
         main_head_oid: String,
         release_head_oid: String,
     }
@@ -19586,29 +21250,43 @@ mod tests {
             let guard = ExclusiveTempDir::new_or_panic(prefix);
             let bare_dir = guard.path().join("origin.git");
             let seed_dir = guard.path().join("seed");
+            let home_dir = guard.path().join("iso-home");
+            let xdg_dir = guard.path().join("iso-xdg");
             let empty_cfg = guard.path().join("empty.gitconfig");
             fs::create_dir_all(&bare_dir).expect("create bare dir");
             fs::create_dir_all(&seed_dir).expect("create seed dir");
+            fs::create_dir_all(&home_dir).expect("create bare iso-home dir");
+            fs::create_dir_all(&xdg_dir).expect("create bare iso-xdg dir");
             fs::write(&empty_cfg, b"").expect("write isolated gitconfig");
 
             let env_state = EnvFixState::new();
-            let git_bin = env_state.resolve_git_program(None);
+            let iso_envs = vec![
+                (OsString::from("HOME"), path_for_git_env(&home_dir)),
+                (OsString::from("USERPROFILE"), path_for_git_env(&home_dir)),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    path_for_git_env(&xdg_dir),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    path_for_git_env(&empty_cfg),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    path_for_git_env(&empty_cfg),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            ];
 
             let run_git = |cwd: &Path, args: &[&str]| -> String {
-                let mut cmd = std::process::Command::new(&git_bin);
-                platform::strip_inherited_git_env(&mut cmd);
+                let mut cmd = build_isolated_test_git_cmd(&env_state, cwd, args, &iso_envs);
                 let out = cmd
-                    .current_dir(cwd)
-                    .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-                    .env("GIT_CONFIG_SYSTEM", &empty_cfg)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
                     .env("GIT_AUTHOR_NAME", "Turret Bare Seed")
                     .env("GIT_AUTHOR_EMAIL", "seed@turret.local")
                     .env("GIT_AUTHOR_DATE", "1700000000 +0000")
                     .env("GIT_COMMITTER_NAME", "Turret Bare Seed")
                     .env("GIT_COMMITTER_EMAIL", "seed@turret.local")
                     .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-                    .args(args)
                     .output()
                     .expect("run seed git");
                 assert!(
@@ -19663,6 +21341,7 @@ mod tests {
                 _guard: guard,
                 bare_dir,
                 env_state,
+                iso_envs,
                 main_head_oid,
                 release_head_oid,
             }
@@ -20934,6 +22613,7 @@ mod tests {
                 common_dir: root_handle.common_dir().to_path_buf(),
                 is_linked_worktree: false,
                 env_state: root_repo.env_state.clone(),
+                git_env_overrides: Vec::new(),
                 cancel: None,
                 base_state_version: bypassed.snapshot.state_version,
                 base_index_version: bypassed.snapshot.index_version,
@@ -21371,12 +23051,10 @@ mod tests {
                 let ctx = create_owned_clone_staging_dir_sync(&resolved, label, None)
                     .ok()
                     .expect("create owned staging dir");
-                let git_bin = remote.env_state.resolve_git_program(None);
-                let mut cmd = std::process::Command::new(git_bin);
-                platform::strip_inherited_git_env(&mut cmd);
-                let out = cmd
-                    .current_dir(&ctx.staging_dir)
-                    .args([
+                let out = build_isolated_test_git_cmd(
+                    &remote.env_state,
+                    &ctx.staging_dir,
+                    &[
                         "-c",
                         "core.autocrlf=false",
                         "clone",
@@ -21385,9 +23063,11 @@ mod tests {
                         "--",
                         &remote.file_url(),
                         &ctx.clone_work_dir.to_string_lossy(),
-                    ])
-                    .output()
-                    .expect("run fixture clone into staging");
+                    ],
+                    &remote.iso_envs,
+                )
+                .output()
+                .expect("run fixture clone into staging");
                 assert!(out.status.success(), "fixture clone failed: {out:?}");
                 ctx
             };
@@ -21399,7 +23079,8 @@ mod tests {
             )
             .expect("tamper README without manifest");
             let (st_c1, path_c1) =
-                cleanup_clone_staging_dir_async(&ctx_c1, &remote.env_state, None).await;
+                cleanup_clone_staging_dir_async(&ctx_c1, &remote.env_state, &remote.iso_envs, None)
+                    .await;
             assert_eq!(st_c1, CloneCleanupStatus::RetainedUncertain);
             assert!(path_c1.is_some());
             assert_eq!(
@@ -21414,7 +23095,8 @@ mod tests {
             )
             .expect("inject notes.private without manifest");
             let (st_c2, path_c2) =
-                cleanup_clone_staging_dir_async(&ctx_c2, &remote.env_state, None).await;
+                cleanup_clone_staging_dir_async(&ctx_c2, &remote.env_state, &remote.iso_envs, None)
+                    .await;
             assert_eq!(st_c2, CloneCleanupStatus::RetainedUncertain);
             assert!(path_c2.is_some());
             assert_eq!(
@@ -21430,13 +23112,14 @@ mod tests {
                 StagingPreCleanupAudit::NeedsTrackedWorktreeCheck(p) => p,
                 _ => panic!("expected NeedsTrackedWorktreeCheck for clean cloned staging"),
             };
-            let mut ls_cmd = std::process::Command::new(remote.env_state.resolve_git_program(None));
-            platform::strip_inherited_git_env(&mut ls_cmd);
-            let ls_out = ls_cmd
-                .current_dir(&ctx_c3.clone_work_dir)
-                .args(["ls-files", "-s", "-z"])
-                .output()
-                .expect("run ls-files -s -z");
+            let ls_out = build_isolated_test_git_cmd(
+                &remote.env_state,
+                &ctx_c3.clone_work_dir,
+                &["ls-files", "-s", "-z"],
+                &remote.iso_envs,
+            )
+            .output()
+            .expect("run ls-files -s -z");
             assert!(ls_out.status.success());
             let (tracked_files, tracked_dirs) =
                 parse_clone_tracked_index_blobs_z(&ls_out.stdout).expect("parse tracked blobs");
@@ -25676,6 +27359,7 @@ branch refs/heads/feat/in-use\n";
                 common_dir: handle.common_dir().to_path_buf(),
                 is_linked_worktree: false,
                 env_state: upstream.env_state.clone(),
+                git_env_overrides: Vec::new(),
                 cancel: None,
                 base_state_version: snap_dot.state_version,
                 base_index_version: snap_dot.index_version,
@@ -26078,6 +27762,7 @@ branch refs/heads/feat/in-use\n";
                 common_dir: handle.common_dir().to_path_buf(),
                 is_linked_worktree: false,
                 env_state: repo.env_state.clone(),
+                git_env_overrides: Vec::new(),
                 cancel: None,
                 base_state_version: snap0.state_version,
                 base_index_version: snap0.index_version,
@@ -26406,6 +28091,7 @@ branch refs/heads/feat/in-use\n";
 
             let envs = vec![
                 (OsString::from("HOME"), path_for_git_env(&home_dir)),
+                (OsString::from("USERPROFILE"), path_for_git_env(&home_dir)),
                 (
                     OsString::from("XDG_CONFIG_HOME"),
                     path_for_git_env(&xdg_dir),
@@ -26433,23 +28119,14 @@ branch refs/heads/feat/in-use\n";
         }
 
         fn git_ok(&self, cwd: &Path, args: &[&str]) -> String {
-            let git_bin = self.env_state.resolve_git_program(None);
-            let mut cmd = std::process::Command::new(git_bin);
-            platform::strip_inherited_git_env(&mut cmd);
-            cmd.current_dir(cwd)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .env("GIT_AUTHOR_NAME", "Seed Author")
+            let mut cmd = build_isolated_test_git_cmd(&self.env_state, cwd, args, &self.envs);
+            cmd.env("GIT_AUTHOR_NAME", "Seed Author")
                 .env("GIT_AUTHOR_EMAIL", "seed@turret.local")
                 .env("GIT_AUTHOR_DATE", "1700000000 +0000")
                 .env("GIT_COMMITTER_NAME", "Seed Author")
                 .env("GIT_COMMITTER_EMAIL", "seed@turret.local")
                 .env("GIT_COMMITTER_DATE", "1700000000 +0000");
-            for (k, v) in &self.envs {
-                cmd.env(k, v);
-            }
-            let out = cmd.args(args).output().expect("spawn isolated git helper");
+            let out = cmd.output().expect("spawn isolated git helper");
             assert!(
                 out.status.success(),
                 "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
@@ -27299,14 +28976,17 @@ branch refs/heads/feat/in-use\n";
             let local_cfg_path = handle.common_dir().join("config");
             let backup_cfg_bytes = fs::read(&local_cfg_path).expect("backup original local config");
             fs::remove_file(&local_cfg_path).expect("remove original local config");
-            let created_link = create_test_symlink(&decoy_external_cfg, &local_cfg_path, false);
-            if platform::current_platform() != PlatformTarget::Windows {
-                assert!(
-                    created_link,
-                    "creating file symlink must succeed on POSIX hosts"
-                );
-            }
-            if created_link {
+            let created_link = create_test_symlink_or_reparse(
+                &decoy_external_cfg,
+                &local_cfg_path,
+                false,
+                &env.root_dir,
+            );
+            assert!(
+                created_link,
+                "creating file symlink or Windows NTFS junction reparse point must succeed"
+            );
+            {
                 // 正常读取身份快照后提交写入，必须在写入前直接拒绝符号链接且绝不修改外部诱饵配置
                 let snap_link = get_repo_identity(
                     &handle,
@@ -27836,6 +29516,1082 @@ branch refs/heads/feat/in-use\n";
                 .get("recoveryHint")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty()));
+        });
+    }
+
+    /// D-R2-P0-01：独立验证 `.git/config.lock` 为指向仓外诱饵的符号链接、悬空符号链接与目录类型时均在写前直接拒绝，
+    /// 外部诱饵与本地 `.git/config` 字节 100% 不变；同时验证计算版本哈希不跟随符号链接读取仓外内容
+    #[test]
+    fn d_r2_p0_01_identity_write_rejects_config_lock_symlink_dangling_and_target_decoy() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-d-r2-p0-01-lock-guard",
+                "[user]\n\tname = Global Lock Guard\n\temail = global-lock@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-lock-guard");
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-lock-guard");
+
+            let local_cfg = handle.common_dir().join("config");
+            let local_lock = handle.common_dir().join("config.lock");
+            let cfg_before = fs::read(&local_cfg).expect("read local config before lock test");
+
+            let snap0 = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read initial identity snapshot");
+
+            // 1. config.lock 为目录（非常规文件）时必须以 local_config_lock_invalid_type 拒绝
+            fs::create_dir(&local_lock).expect("create dir config.lock");
+            let dir_lock_err = set_repo_identity(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-d-r2-p0-01-dir-lock".to_string(),
+                    expected_config_version: snap0.config_version.clone(),
+                    expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Must Not Write Dir Lock".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect_err("directory config.lock must be rejected before write");
+            assert_eq!(dir_lock_err.code, AppErrorCode::IoError);
+            assert_eq!(
+                dir_lock_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("local_config_lock_invalid_type")
+            );
+            assert_eq!(
+                fs::read(&local_cfg).expect("re-read config after dir lock reject"),
+                cfg_before
+            );
+            fs::remove_dir(&local_lock).expect("remove dir config.lock");
+
+            // 2. config.lock 为指向仓外可写诱饵文件的符号链接/重解析点以及悬空链接/重解析点（全平台无条件执行，零跳过）
+            let decoy_lock_target = env.root_dir.join("decoy-outside-lock-target.txt");
+            let decoy_bytes = b"DECOY_LOCK_TARGET_MUST_NOT_CHANGE\n";
+            fs::write(&decoy_lock_target, decoy_bytes).expect("write decoy lock target");
+
+            let created_target_link = create_test_symlink_or_reparse(
+                &decoy_lock_target,
+                &local_lock,
+                false,
+                &env.root_dir,
+            );
+            assert!(
+                created_target_link,
+                "creating config.lock symlink/reparse point must succeed on all platforms"
+            );
+            let remove_link_entry = |p: &Path| {
+                if fs::remove_file(p).is_err() {
+                    fs::remove_dir(p).expect("remove junction/symlink entry");
+                }
+            };
+            {
+                let err_link = set_repo_identity(
+                    &handle,
+                    RepoIdentityUpdateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        operation_id: "op-d-r2-p0-01-lock-symlink".to_string(),
+                        expected_config_version: snap0.config_version.clone(),
+                        expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Must Not Follow Lock Symlink".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                )
+                .await
+                .expect_err("symlink/reparse config.lock must be rejected");
+                assert_eq!(err_link.code, AppErrorCode::IoError);
+                assert_eq!(
+                    err_link
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("local_config_lock_symlink")
+                );
+                assert_eq!(
+                    fs::read(&decoy_lock_target).expect("re-read decoy lock target"),
+                    decoy_bytes
+                );
+                assert_eq!(
+                    fs::read(&local_cfg).expect("re-read local config after lock symlink"),
+                    cfg_before
+                );
+                remove_link_entry(&local_lock);
+
+                // 悬空符号链接/重解析点 config.lock 同样必须以 local_config_lock_symlink 拒绝
+                let missing_target = env.root_dir.join("nonexistent-dangling-lock-target.txt");
+                assert!(create_test_symlink_or_reparse(
+                    &missing_target,
+                    &local_lock,
+                    false,
+                    &env.root_dir
+                ));
+                let err_dangling = set_repo_identity(
+                    &handle,
+                    RepoIdentityUpdateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        operation_id: "op-d-r2-p0-01-lock-dangling".to_string(),
+                        expected_config_version: snap0.config_version.clone(),
+                        expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Must Not Follow Dangling Lock".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                )
+                .await
+                .expect_err("dangling symlink/reparse config.lock must be rejected");
+                assert_eq!(err_dangling.code, AppErrorCode::IoError);
+                assert_eq!(
+                    err_dangling
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("local_config_lock_symlink")
+                );
+                assert!(!missing_target.exists());
+                remove_link_entry(&local_lock);
+
+                // 3. 当 .git/config 为符号链接/重解析点时，compute_identity_config_version_async 不跟随读取目标内容
+                let external_target = env.root_dir.join("external-version-target.cfg");
+                fs::write(&external_target, b"[user]\n\tname = Before\n")
+                    .expect("write external version target");
+                fs::remove_file(&local_cfg).expect("remove regular config");
+                assert!(create_test_symlink_or_reparse(
+                    &external_target,
+                    &local_cfg,
+                    false,
+                    &env.root_dir
+                ));
+                let ver_a =
+                    compute_identity_config_version_async(handle.git_dir(), handle.common_dir())
+                        .await
+                        .expect("compute version for symlink config A");
+                fs::write(&external_target, b"[user]\n\tname = ExternalTargetMutated\n")
+                    .expect("mutate external target bytes");
+                let ver_b =
+                    compute_identity_config_version_async(handle.git_dir(), handle.common_dir())
+                        .await
+                        .expect("compute version for symlink config B");
+                assert_eq!(
+                    ver_a, ver_b,
+                    "configVersion calculation must not dereference or read symlink target file bytes"
+                );
+                remove_link_entry(&local_cfg);
+                fs::write(&local_cfg, &cfg_before).expect("restore regular config");
+            }
+        });
+    }
+
+    /// D-R2-P1-01 & I-R1-P1-01 & I-R1-P1-06：全平台（含 Windows 原生 git.exe 间谍）分阶段审计 stage / commit / clone cleanup
+    /// 拉起的每一次真实 Git 子进程的阶段覆盖、工作目录与完整受控隔离环境（HOME / USERPROFILE / XDG_CONFIG_HOME / GIT_CONFIG_GLOBAL / GIT_CONFIG_NOSYSTEM=1）
+    #[test]
+    fn d_r2_p1_01_stage_commit_and_clone_cleanup_probes_never_read_host_gitconfig() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AuditedGitSpawn {
+            cwd: String,
+            argv: Vec<String>,
+            home: String,
+            userprofile: String,
+            xdg: String,
+            global: String,
+            system: String,
+            nosystem: String,
+        }
+
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-d-r2-p1-01-env-audit",
+                "[user]\n\tname = Isolated Env Audit\n\temail = iso-audit@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-env-audit");
+            let env_log_path = env.root_dir.join("git-child-env-audit.jsonl");
+            fs::write(&env_log_path, b"").expect("initialize audit jsonl");
+
+            let real_git = env.env_state.resolve_git_program(None);
+            let spy_bin_dir = env.root_dir.join("spy-git-bin");
+            fs::create_dir_all(&spy_bin_dir).expect("create spy git bin dir");
+            let spy_exe_name = if platform::current_platform() == PlatformTarget::Windows {
+                "git.exe"
+            } else {
+                "git"
+            };
+            let wrapper_path = spy_bin_dir.join(spy_exe_name);
+            fs::write(&wrapper_path, build_cross_platform_git_spy_binary_bytes())
+                .expect("write native cross-platform git spy binary");
+            if platform::current_platform() != PlatformTarget::Windows {
+                platform::set_executable_permissions(&wrapper_path)
+                    .expect("chmod native git spy binary");
+            }
+            fs::write(
+                spy_bin_dir.join("git_spy.cfg"),
+                format!("{real_git}\n{}\n", env_log_path.display()),
+            )
+            .expect("write git_spy.cfg");
+
+            let spy_env_state = EnvFixState::with_prepended_path_for_test(spy_bin_dir);
+            assert_eq!(
+                Path::new(&spy_env_state.resolve_git_program(None)),
+                wrapper_path.as_path(),
+                "spy EnvFixState must resolve cross-platform native git spy binary"
+            );
+
+            let read_entries = || -> Vec<AuditedGitSpawn> {
+                fs::read_to_string(&env_log_path)
+                    .expect("read git spy jsonl")
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        serde_json::from_str::<AuditedGitSpawn>(line)
+                            .unwrap_or_else(|e| panic!("parse spy entry '{line}': {e}"))
+                    })
+                    .collect()
+            };
+
+            let expected_home = path_for_git_env(&env.root_dir.join("home"))
+                .to_string_lossy()
+                .into_owned();
+            let expected_xdg = path_for_git_env(&env.root_dir.join("xdg"))
+                .to_string_lossy()
+                .into_owned();
+            let expected_global = path_for_git_env(&env.global_gitconfig)
+                .to_string_lossy()
+                .into_owned();
+            let expected_system = path_for_git_env(&env.system_gitconfig)
+                .to_string_lossy()
+                .into_owned();
+            let canon_repo = fs::canonicalize(&repo_dir).expect("canon repo_dir");
+
+            let assert_stage_isolated =
+                |stage_name: &str, entries: &[AuditedGitSpawn], expected_cwd: &Path| {
+                    assert!(
+                        !entries.is_empty(),
+                        "{stage_name}: must observe real git subprocess invocations"
+                    );
+                    let expected_canon = fs::canonicalize(expected_cwd)
+                        .unwrap_or_else(|_| expected_cwd.to_path_buf());
+                    for entry in entries {
+                        let actual_canon = fs::canonicalize(Path::new(&entry.cwd))
+                            .unwrap_or_else(|_| PathBuf::from(&entry.cwd));
+                        assert_eq!(
+                            actual_canon, expected_canon,
+                            "{stage_name}: unexpected git cwd {:?} for argv={:?}",
+                            entry.cwd, entry.argv
+                        );
+                        assert_eq!(
+                            entry.home, expected_home,
+                            "{stage_name}: missed isolated HOME for argv={:?}",
+                            entry.argv
+                        );
+                        assert_eq!(
+                            entry.userprofile, expected_home,
+                            "{stage_name}: missed isolated USERPROFILE for argv={:?}",
+                            entry.argv
+                        );
+                        assert_eq!(
+                            entry.xdg, expected_xdg,
+                            "{stage_name}: missed isolated XDG_CONFIG_HOME for argv={:?}",
+                            entry.argv
+                        );
+                        assert_eq!(
+                            entry.global, expected_global,
+                            "{stage_name}: missed isolated GIT_CONFIG_GLOBAL for argv={:?}",
+                            entry.argv
+                        );
+                        assert_eq!(
+                            entry.system, expected_system,
+                            "{stage_name}: missed isolated GIT_CONFIG_SYSTEM for argv={:?}",
+                            entry.argv
+                        );
+                        assert_eq!(
+                            entry.nosystem, "1",
+                            "{stage_name}: missed GIT_CONFIG_NOSYSTEM=1 for argv={:?}",
+                            entry.argv
+                        );
+                    }
+                };
+
+            let mgr = RepoManager::new_with_data_dir(spy_env_state.clone(), &env.app_data_dir);
+            mgr.set_git_env_overrides(env.envs.clone());
+
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-env-audit");
+
+            // 阶段 1：stage_paths 独立切片审计
+            fs::write(repo_dir.join("audited.txt"), b"audit isolation\n").expect("write file");
+            let snap_pre = handle
+                .refresh_snapshot(None)
+                .await
+                .expect("refresh snapshot");
+            let offset_stage = read_entries().len();
+            let snap_staged = stage_paths(
+                &handle,
+                StagePathsRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    paths: vec!["audited.txt".to_string()],
+                    operation_id: "op-p1-01-stage".to_string(),
+                    expected_state_version: snap_pre.state_version,
+                    expected_index_version: snap_pre.index_version,
+                },
+                None,
+            )
+            .await
+            .expect("stage_paths must succeed with isolated env");
+            let stage_entries = &read_entries()[offset_stage..];
+            assert_stage_isolated("stage_paths", stage_entries, &canon_repo);
+            assert!(
+                stage_entries
+                    .iter()
+                    .any(|e| e.argv.iter().any(|a| a == "add")),
+                "stage_paths must execute git add under isolated env: {stage_entries:?}"
+            );
+
+            // 阶段 2：commit 独立切片审计
+            let offset_commit = read_entries().len();
+            let _snap_committed = commit(
+                &handle,
+                CommitRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    subject: "feat(p1-01): isolated commit env check".to_string(),
+                    body: String::new(),
+                    amend: false,
+                    no_verify: false,
+                    operation_id: "op-p1-01-commit".to_string(),
+                    expected_state_version: snap_staged.state_version,
+                    expected_index_version: snap_staged.index_version,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("commit must succeed with isolated env");
+            let commit_entries = &read_entries()[offset_commit..];
+            assert_stage_isolated("commit", commit_entries, &canon_repo);
+            assert!(
+                commit_entries
+                    .iter()
+                    .any(|e| e.argv.iter().any(|a| a == "commit")),
+                "commit must execute git commit under isolated env: {commit_entries:?}"
+            );
+
+            // 阶段 3：Clone 暂存目录清理探针独立切片审计
+            let staging_target = env.root_dir.join("staging-cleanup-target");
+            let resolved =
+                resolve_and_validate_repo_target_path(&staging_target.to_string_lossy(), false)
+                    .expect("resolve staging cleanup target");
+            let staging_ctx =
+                create_owned_clone_staging_dir_sync(&resolved, "op-p1-01-cleanup", None)
+                    .ok()
+                    .expect("create staging ctx");
+            env.git_ok(
+                &staging_ctx.staging_dir,
+                &[
+                    "-c",
+                    "core.autocrlf=false",
+                    "clone",
+                    "--branch",
+                    "main",
+                    "--",
+                    &repo_dir.to_string_lossy(),
+                    &staging_ctx.clone_work_dir.to_string_lossy(),
+                ],
+            );
+            let clone_work_dir_expected = fs::canonicalize(&staging_ctx.clone_work_dir)
+                .unwrap_or_else(|_| staging_ctx.clone_work_dir.clone());
+            let offset_cleanup = read_entries().len();
+            let (cleanup_status, _) =
+                cleanup_clone_staging_dir_async(&staging_ctx, &spy_env_state, &env.envs, None)
+                    .await;
+            assert_eq!(cleanup_status, CloneCleanupStatus::Cleaned);
+            let cleanup_entries = &read_entries()[offset_cleanup..];
+            assert!(
+                !cleanup_entries.is_empty(),
+                "cleanup probe must invoke audited git commands"
+            );
+            assert!(
+                cleanup_entries
+                    .iter()
+                    .any(|e| e.argv.iter().any(|a| a == "ls-files")),
+                "cleanup probe must invoke ls-files under audited env: {cleanup_entries:?}"
+            );
+            for entry in cleanup_entries {
+                assert_eq!(entry.home, expected_home);
+                assert_eq!(entry.userprofile, expected_home);
+                assert_eq!(entry.xdg, expected_xdg);
+                assert_eq!(entry.global, expected_global);
+                assert_eq!(entry.system, expected_system);
+                assert_eq!(entry.nosystem, "1");
+                assert!(
+                    entry.cwd.ends_with("repo")
+                        || Path::new(&entry.cwd) == clone_work_dir_expected.as_path(),
+                    "cleanup probe cwd must remain inside staging clone work dir: {:?}",
+                    entry.cwd
+                );
+            }
+        });
+    }
+
+    /// D-R2-P1-03 & I-R1-P2-01：关联工作树通过确定性等待屏障进入共享身份写锁等待后，若会话关闭并重开，
+    /// 旧会话排队保存必须立即唤醒返回 StaleState 且绝不写入，主仓释放锁后重开新会话可正常保存
+    #[test]
+    fn d_r2_p1_03_shared_identity_lock_aborts_waiting_linked_worktree_when_session_closes_and_reopens(
+    ) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime for shared identity lock session test");
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-d-r2-p1-03-shared-lock",
+                "[user]\n\tname = Global Shared Lock\n\temail = global-shared@turret.example\n",
+            );
+            let main_dir = env.init_clean_repo("main-repo");
+            let wt_dir = env.root_dir.join("linked-wt");
+            env.git_ok(
+                &main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/wt-lock",
+                    &wt_dir.to_string_lossy(),
+                ],
+            );
+
+            let mgr = Arc::new(env.new_manager());
+            let (main_h, _) = mgr
+                .open_repo_handle(&main_dir, None)
+                .await
+                .expect("open main repo");
+            let (wt_h1, _) = mgr
+                .open_repo_handle(&wt_dir, None)
+                .await
+                .expect("open linked worktree session 1");
+            assert_eq!(main_h.common_dir(), wt_h1.common_dir());
+
+            let snap_wt1 = get_repo_identity(
+                &wt_h1,
+                RepoIdentityRequest {
+                    repo_id: wt_h1.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read wt session 1 identity snapshot");
+
+            // 模拟主工作树持有跨工作树共享身份写锁且尚未修改任何配置版本
+            let shared_mutex = get_shared_identity_write_mutex(main_h.common_dir());
+            let shared_guard = shared_mutex.lock().await;
+
+            let waiting_notify = Arc::new(tokio::sync::Notify::new());
+            let waiting_notify_for_task = Arc::clone(&waiting_notify);
+            let wt_h1_task = Arc::clone(&wt_h1);
+            let old_req = RepoIdentityUpdateRequest {
+                repo_id: wt_h1.repo_id().to_string(),
+                operation_id: "op-d-r2-p1-03-stale-wt1".to_string(),
+                expected_config_version: snap_wt1.config_version.clone(),
+                expected_common_git_dir_path: snap_wt1.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Stale Session 1 Must Not Write".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            };
+            let old_save_task = tokio::spawn(async move {
+                set_repo_identity_with_test_hooks(
+                    &wt_h1_task,
+                    old_req,
+                    IdentityWriteTestHooks {
+                        waiting_on_shared_lock_notify: Some(waiting_notify_for_task),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+
+            // 确定性屏障等待 old_save_task 确实越过单仓写队列并进入第二层 shared_identity_mutex 等待（零固定睡眠）
+            tokio::time::timeout(Duration::from_secs(5), waiting_notify.notified())
+                .await
+                .expect("old session task must reach shared identity mutex waiting stage");
+            assert!(
+                !old_save_task.is_finished(),
+                "old session write must be blocked on shared identity mutex before session close"
+            );
+
+            // 在共享锁尚未释放期间关闭关联工作树会话 1 并立即重开会话 2
+            let closed_wt1 = mgr
+                .close_repo_session(wt_h1.repo_id())
+                .expect("close linked worktree session 1");
+            assert!(closed_wt1.session_token.is_some());
+            let (wt_h2, _) = mgr
+                .open_repo_handle(&wt_dir, None)
+                .await
+                .expect("reopen linked worktree session 2");
+
+            // 旧会话保存任务必须在主仓尚未释放共享锁时就立即被唤醒中止并返回 StaleState
+            let old_err = tokio::time::timeout(Duration::from_secs(2), old_save_task)
+                .await
+                .expect("old session waiting on shared lock must abort promptly on close")
+                .expect("join old session task")
+                .expect_err("old closed session must fail with StaleState");
+            assert_eq!(old_err.code, AppErrorCode::StaleState);
+
+            // 释放主仓持有的共享锁（模拟主仓未改变 configVersion），验证配置文件中绝无旧会话写入，且新会话可正常保存
+            drop(shared_guard);
+            let after_abort_snap = get_repo_identity(
+                &wt_h2,
+                RepoIdentityRequest {
+                    repo_id: wt_h2.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read wt session 2 snapshot after old session aborted");
+            assert_eq!(
+                after_abort_snap.user_name.local_value, None,
+                "aborted old session must have written zero values to shared config"
+            );
+
+            let new_save_resp = set_repo_identity(
+                &wt_h2,
+                RepoIdentityUpdateRequest {
+                    repo_id: wt_h2.repo_id().to_string(),
+                    operation_id: "op-d-r2-p1-03-fresh-wt2".to_string(),
+                    expected_config_version: after_abort_snap.config_version.clone(),
+                    expected_common_git_dir_path: after_abort_snap.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Fresh Session 2 Author".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect("reopened session 2 must save cleanly after shared lock releases");
+            assert!(new_save_resp.all_succeeded);
+            assert_eq!(
+                new_save_resp.snapshot.user_name.local_value.as_deref(),
+                Some("Fresh Session 2 Author")
+            );
+        });
+    }
+
+    /// I-R1-P0-01：验证硬链接配置直接拒绝、启动边界调包目录拦截（且绑定目录句柄隔离仓外诱饵）以及失败路径绝不丢弃写后复核安全错误
+    #[test]
+    fn i_r1_p0_01_pinned_dir_protects_outside_decoy_across_validation_and_spawn_boundary() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-i-r1-p0-01-pinned",
+                "[user]\n\tname = Global Pinned\n\temail = pinned@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-pinned");
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-pinned");
+
+            let local_cfg = handle.common_dir().join("config");
+            let cfg_backup = fs::read(&local_cfg).expect("backup local config");
+
+            // 1. 同卷硬链接到仓外诱饵文件（nlink == 2）必须以 local_config_hardlinked 拒绝且诱饵零修改
+            let decoy_hardlink_cfg = env.root_dir.join("decoy-hardlink-outside.cfg");
+            let decoy_hardlink_bytes =
+                b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[user]\n\tname = Decoy Hardlink\n";
+            fs::write(&decoy_hardlink_cfg, decoy_hardlink_bytes)
+                .expect("write decoy hardlink target");
+            fs::remove_file(&local_cfg).expect("remove original config");
+            fs::hard_link(&decoy_hardlink_cfg, &local_cfg)
+                .expect("create hard link from decoy outside config to .git/config");
+
+            let snap_hl = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read snapshot with hardlinked config");
+            let hl_err = set_repo_identity(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-i-r1-p0-01-hardlink".to_string(),
+                    expected_config_version: snap_hl.config_version.clone(),
+                    expected_common_git_dir_path: snap_hl.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Must Reject Hardlink".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect_err("hardlinked .git/config must be rejected before write");
+            assert_eq!(hl_err.code, AppErrorCode::IoError);
+            assert_eq!(
+                hl_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("local_config_hardlinked")
+            );
+            assert_eq!(
+                fs::read(&decoy_hardlink_cfg).expect("re-read hardlink decoy"),
+                decoy_hardlink_bytes
+            );
+
+            // 恢复常规本地配置文件
+            fs::remove_file(&local_cfg).expect("remove hardlinked config");
+            fs::write(&local_cfg, &cfg_backup).expect("restore regular local config");
+
+            // 2. 在通过异步写前校验之后、同步 pre_spawn_check 紧邻前将 config 换为指向仓外诱饵的链接/重解析点：
+            //    启动边界同步复核必须直接拦截且零子进程启动，仓外诱饵与原配置零改动
+            let decoy_spawn_cfg = env.root_dir.join("decoy-spawn-boundary.cfg");
+            let decoy_spawn_bytes = b"[user]\n\tname = Decoy At Spawn Boundary\n";
+            fs::write(&decoy_spawn_cfg, decoy_spawn_bytes).expect("write decoy spawn cfg");
+
+            let snap_before_spawn = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read snapshot before spawn boundary test");
+
+            let local_cfg_swap = local_cfg.clone();
+            let decoy_swap_target = decoy_spawn_cfg.clone();
+            let root_for_swap = env.root_dir.clone();
+            let spawn_swap_resp = set_repo_identity_with_test_hooks(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-i-r1-p0-01-spawn-swap".to_string(),
+                    expected_config_version: snap_before_spawn.config_version.clone(),
+                    expected_common_git_dir_path: snap_before_spawn.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Must Not Escape Spawn Boundary".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "aborted-second@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                IdentityWriteTestHooks {
+                    before_spawn_hook: Some(Box::new(move |key| {
+                        if key == RepoIdentityGitConfigKey::UserName {
+                            fs::remove_file(&local_cfg_swap)
+                                .expect("remove config right before spawn");
+                            assert!(create_test_symlink_or_reparse(
+                                &decoy_swap_target,
+                                &local_cfg_swap,
+                                false,
+                                &root_for_swap
+                            ));
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // 先恢复常规文件，再断言结果与诱饵零改动
+            if fs::remove_file(&local_cfg).is_err() {
+                let _ = fs::remove_dir(&local_cfg);
+            }
+            fs::write(&local_cfg, &cfg_backup).expect("restore regular config after spawn swap");
+
+            assert_eq!(
+                fs::read(&decoy_spawn_cfg).expect("re-read spawn decoy"),
+                decoy_spawn_bytes,
+                "outside decoy config must remain byte-for-byte untouched when swapped right before spawn"
+            );
+            match spawn_swap_resp {
+                Ok(resp) => {
+                    assert!(!resp.all_succeeded);
+                    assert!(!resp.results[0].succeeded);
+                    assert_eq!(
+                        resp.results[0]
+                            .error
+                            .as_ref()
+                            .and_then(|e| e.details.as_ref())
+                            .and_then(|d| d.get("reason"))
+                            .and_then(serde_json::Value::as_str),
+                        Some("local_config_symlink")
+                    );
+                    assert!(!resp.results[1].succeeded);
+                    assert_eq!(
+                        resp.results[1]
+                            .error
+                            .as_ref()
+                            .and_then(|e| e.details.as_ref())
+                            .and_then(|d| d.get("reason"))
+                            .and_then(serde_json::Value::as_str),
+                        Some("aborted_after_previous_field_safety_or_session_failure")
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err.details
+                            .as_ref()
+                            .and_then(|d| d.get("anyConfigMutated"))
+                            .and_then(serde_json::Value::as_bool),
+                        Some(false)
+                    );
+                }
+            }
+
+            // 3. 验证 PinnedDirectoryHandle 贯穿写入期间对仓外目录掉包的隔离能力：
+            //    钉住 common_dir 后即使外部将 common_dir 移走并替换，绑定子进程绝不写入仓外诱饵目录
+            let outside_git_dir = env.root_dir.join("outside-decoy-git-dir");
+            fs::create_dir_all(&outside_git_dir).expect("create outside decoy git dir");
+            let outside_cfg = outside_git_dir.join("config");
+            let outside_cfg_bytes = b"[user]\n\tname = Outside Dir Untouched\n";
+            fs::write(&outside_cfg, outside_cfg_bytes).expect("write outside decoy dir config");
+
+            let (pinned_direct, _) = PinnedLocalConfigSession::open_and_verify_sync(
+                handle.git_dir(),
+                handle.common_dir(),
+                Some("op-direct-pin-check"),
+                RepoIdentityGitConfigKey::UserName,
+                true,
+            )
+            .expect("open pinned session");
+            let moved_git = env.root_dir.join("moved-real-git-dir");
+            let move_res = fs::rename(handle.common_dir(), &moved_git);
+            if platform::current_platform() == PlatformTarget::Windows {
+                // Windows 无 FILE_SHARE_DELETE 句柄在内核层直接禁止重命名 common_dir
+                assert!(
+                    move_res.is_err(),
+                    "Windows pinned directory without FILE_SHARE_DELETE must block renaming .git"
+                );
+            } else {
+                move_res.expect("rename .git aside on POSIX");
+                assert!(create_test_symlink_or_reparse(
+                    &outside_git_dir,
+                    handle.common_dir(),
+                    true,
+                    &env.root_dir
+                ));
+                let runner = ProcessRunner::new(handle.env_state().clone())
+                    .with_extra_envs(env.envs.clone());
+                let target = IdentityGitTarget {
+                    worktree_root: handle.worktree_root(),
+                    git_dir: handle.git_dir(),
+                    common_dir: handle.common_dir(),
+                    extra_envs: &env.envs,
+                };
+                let args = [
+                    OsString::from("config"),
+                    OsString::from("--local"),
+                    OsString::from("--replace-all"),
+                    OsString::from("--"),
+                    OsString::from("user.name"),
+                    OsString::from("Confined To Pinned Inode"),
+                ];
+                let cmd = build_pinned_identity_write_git_command(
+                    &runner,
+                    &target,
+                    &pinned_direct,
+                    &args,
+                    "op-direct-pin-check",
+                )
+                .expect("build pinned write command");
+                let out = runner
+                    .run_command(cmd, None, Some(WRITE_GIT_TIMEOUT))
+                    .await
+                    .expect("run pinned write command");
+                assert!(out.success);
+                // 仓外诱饵目录配置 100% 未受影响，写入严格落入已被移走的原真实仓库 inode
+                assert_eq!(
+                    fs::read(&outside_cfg).expect("re-read outside decoy dir config"),
+                    outside_cfg_bytes
+                );
+                assert!(
+                    String::from_utf8_lossy(
+                        &fs::read(moved_git.join("config")).expect("read moved real config")
+                    )
+                    .contains("Confined To Pinned Inode")
+                );
+                // 写后复核必须准确捕获目录身份变更
+                let post_err = pinned_direct
+                    .verify_after_exec_sync(
+                        Some("op-direct-pin-check"),
+                        RepoIdentityGitConfigKey::UserName,
+                        true,
+                    )
+                    .expect_err("post-write check must detect common_dir replacement");
+                assert_eq!(
+                    post_err
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("post_write_common_dir_identity_changed")
+                );
+                let _ = fs::remove_file(handle.common_dir());
+                fs::rename(&moved_git, handle.common_dir()).expect("restore real .git dir");
+            }
+            drop(pinned_direct);
+        });
+    }
+
+    /// I-R1-P1-02：在获得共享锁且完成异步写前检查之后、首个字段子进程 spawn 紧邻边界关闭并重开会话，
+    /// 旧会话必须返回 StaleState 且零子进程写入，新会话可正常保存
+    #[test]
+    fn i_r1_p1_02_session_close_at_field_spawn_boundary_aborts_with_stale_state_and_zero_writes() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-i-r1-p1-02-spawn-session",
+                "[user]\n\tname = Global Spawn Session\n\temail = spawn-sess@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-spawn-session");
+            let mgr = Arc::new(env.new_manager());
+            let (h1, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open session 1");
+            let local_cfg = h1.common_dir().join("config");
+            let cfg_before = fs::read(&local_cfg).expect("read config before spawn session close");
+            let snap1 = get_repo_identity(
+                &h1,
+                RepoIdentityRequest {
+                    repo_id: h1.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read snapshot session 1");
+
+            let mgr_for_close = Arc::clone(&mgr);
+            let repo_id_for_close = h1.repo_id().to_string();
+            let err = set_repo_identity_with_test_hooks(
+                &h1,
+                RepoIdentityUpdateRequest {
+                    repo_id: h1.repo_id().to_string(),
+                    operation_id: "op-i-r1-p1-02-stale-spawn".to_string(),
+                    expected_config_version: snap1.config_version.clone(),
+                    expected_common_git_dir_path: snap1.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Stale At Spawn Must Not Write".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "stale-spawn@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                IdentityWriteTestHooks {
+                    before_spawn_hook: Some(Box::new(move |key| {
+                        if key == RepoIdentityGitConfigKey::UserName {
+                            let closed = mgr_for_close
+                                .close_repo_session(&repo_id_for_close)
+                                .expect("close session 1 right before spawn");
+                            assert!(closed.session_token.is_some());
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("closing session at spawn boundary must abort with StaleState");
+
+            assert_eq!(err.code, AppErrorCode::StaleState);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("session_closed_at_identity_spawn_boundary")
+            );
+            assert_eq!(
+                fs::read(&local_cfg).expect("re-read config after stale spawn abort"),
+                cfg_before,
+                "zero bytes may be written when session closes at field spawn boundary"
+            );
+
+            // 重开新会话后可正常写入
+            let (h2, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("reopen session 2");
+            let snap2 = get_repo_identity(
+                &h2,
+                RepoIdentityRequest {
+                    repo_id: h2.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read snapshot session 2");
+            let saved = set_repo_identity(
+                &h2,
+                RepoIdentityUpdateRequest {
+                    repo_id: h2.repo_id().to_string(),
+                    operation_id: "op-i-r1-p1-02-fresh-save".to_string(),
+                    expected_config_version: snap2.config_version,
+                    expected_common_git_dir_path: snap2.common_git_dir_path,
+                    user_name: StringFieldPatch::Set {
+                        value: "Fresh Session Saved".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect("reopened session 2 must save cleanly");
+            assert!(saved.all_succeeded);
+            assert_eq!(
+                saved.snapshot.user_name.local_value.as_deref(),
+                Some("Fresh Session Saved")
+            );
+        });
+    }
+
+    /// I-R1-P1-03：单字段 Git 子进程写入成功退出后若写后复核失败且随后回读失败，
+    /// 绝不可将已发生的写入记录为未修改：必须推进 write_epoch、中止后续字段并在错误详情中准确标记 anyConfigMutated=true
+    #[test]
+    fn i_r1_p1_03_post_write_verification_failure_preserves_mutation_fact_and_advances_epoch() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-i-r1-p1-03-post-fail",
+                "[user]\n\tname = Global Post Fail\n\temail = post-fail@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-post-fail");
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-post-fail");
+
+            let local_cfg = handle.common_dir().join("config");
+            let snap0 = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read initial snapshot");
+            let epoch_before = current_identity_write_epoch(handle.common_dir());
+
+            let cfg_for_hook = local_cfg.clone();
+            let backup_after_write = env.root_dir.join("captured-after-git-write.cfg");
+            let backup_for_hook = backup_after_write.clone();
+
+            let err = set_repo_identity_with_test_hooks(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-i-r1-p1-03-post-verify-fail".to_string(),
+                    expected_config_version: snap0.config_version.clone(),
+                    expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Actually Mutated Before Post Verify Fail".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "must-not-run-after-post-fail@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                IdentityWriteTestHooks {
+                    after_exec_before_post_verify_hook: Some(Box::new(move |key| {
+                        if key == RepoIdentityGitConfigKey::UserName {
+                            // 保存 Git 已真实落盘的配置内容，再将 config 替换为目录触发写后复核与最终回读双失败
+                            let mutated_bytes =
+                                fs::read(&cfg_for_hook).expect("read mutated config");
+                            fs::write(&backup_for_hook, &mutated_bytes)
+                                .expect("backup mutated config");
+                            fs::remove_file(&cfg_for_hook)
+                                .expect("remove config before post-verify");
+                            fs::create_dir(&cfg_for_hook)
+                                .expect("replace config with dir to fail post-verify and readback");
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("dir replacement after git write must fail readback with preserved mutation details");
+
+            // 恢复本地配置文件确保测试目录整洁退出
+            let _ = fs::remove_dir(&local_cfg);
+            let written_bytes = fs::read(&backup_after_write).expect("read captured written bytes");
+            fs::write(&local_cfg, &written_bytes).expect("restore written config");
+
+            assert!(
+                String::from_utf8_lossy(&written_bytes)
+                    .contains("Actually Mutated Before Post Verify Fail"),
+                "git config --local must have actually mutated .git/config before post-verify failure"
+            );
+            assert!(
+                current_identity_write_epoch(handle.common_dir()) > epoch_before,
+                "identity write epoch must advance when git command succeeded despite post-verify failure"
+            );
+            let details = err
+                .details
+                .as_ref()
+                .expect("post-write failure must attach structured details");
+            assert_eq!(
+                details
+                    .get("anyConfigMutated")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true),
+                "anyConfigMutated must remain true even when post-write verification failed: {details}"
+            );
+            assert_eq!(
+                details
+                    .get("writeSucceeded")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true),
+                "writeSucceeded must remain true when git write happened: {details}"
+            );
+            let field_results = details
+                .get("fieldResults")
+                .and_then(serde_json::Value::as_array)
+                .expect("fieldResults array");
+            assert_eq!(field_results.len(), 3);
+            assert_eq!(
+                field_results[0]
+                    .get("succeeded")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                field_results[1]
+                    .get("error")
+                    .and_then(|e| e.get("details"))
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("aborted_after_previous_field_safety_or_session_failure")
+            );
         });
     }
 }

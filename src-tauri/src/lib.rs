@@ -419,7 +419,25 @@ where
     OnCommitted: FnOnce(W),
     OnCommitErr: FnOnce(W),
 {
-    match state.repo_manager.begin_focus_or_open_repo(request).await? {
+    let prep = match state
+        .repo_manager
+        .begin_focus_or_open_repo_with_cleanup(request)
+        .await
+    {
+        Ok(prep) => prep,
+        Err(failure) => {
+            let repo_manager::FocusOrOpenFailure {
+                error,
+                closed_session,
+            } = *failure;
+            if let Some(closed) = closed_session {
+                finalize_closed_repo_session(&closed).await;
+            }
+            return Err(error);
+        }
+    };
+
+    match prep {
         crate::repo_manager::WindowFocusPreparation::ReservedConcurrent { response } => {
             Ok(response)
         }
@@ -3198,24 +3216,28 @@ pub mod commands {
             ));
         }
 
-        // 实时纯只读探测磁盘 HEAD 状态，防止外部 `git reset --soft` / `update-ref` 移动 HEAD 但 index_version 未变
+        // 实时纯只读探测磁盘 HEAD 状态（透传仓库隔离环境变量），防止外部 `git reset --soft` / `update-ref` 移动 HEAD 但 index_version 未变
         let wt_root = handle.worktree_root().to_path_buf();
-        let probe = tokio::task::spawn_blocking(move || git::state::probe_repo_state(&wt_root))
-            .await
-            .map_err(|err| {
-                AppError::internal_error(format!("Failed joining live HEAD check for AI: {err}"))
-            })?
-            .map_err(|err| {
-                AppError::stale_state(
-                    format!(
-                        "Repository HEAD became unreadable before AI generation: {}",
-                        err.message
-                    ),
-                    Some(request.operation_id.clone()),
-                    Some(cur_state),
-                    Some(cur_index),
-                )
-            })?;
+        let env_state = handle.env_state().clone();
+        let extra_envs = handle.git_env_overrides();
+        let probe = tokio::task::spawn_blocking(move || {
+            git::state::probe_repo_state_with_env_and_overrides(&wt_root, &env_state, &extra_envs)
+        })
+        .await
+        .map_err(|err| {
+            AppError::internal_error(format!("Failed joining live HEAD check for AI: {err}"))
+        })?
+        .map_err(|err| {
+            AppError::stale_state(
+                format!(
+                    "Repository HEAD became unreadable before AI generation: {}",
+                    err.message
+                ),
+                Some(request.operation_id.clone()),
+                Some(cur_state),
+                Some(cur_index),
+            )
+        })?;
 
         if probe.head_kind != snapshot.head_kind || probe.head_oid != snapshot.head_oid {
             return Err(AppError::stale_state(
@@ -4221,14 +4243,14 @@ pub mod commands {
         repo_init_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 在指定 `AppState` 中绑定可选窗口标签执行克隆核心入口：
-    /// - 登记窗口与在途 Clone 归属，窗口异常销毁时自动取消并回收半成品；
-    /// - 拦截流式 `Completed` 帧，确保后端先完成 `record_recent_repo_async` 与监听器挂载后再发送 `Completed` 帧，杜绝前端刷新读到旧书签快照。
-    pub async fn repo_clone_with_sink_for_window_in_state<F>(
+    /// 在指定 `AppState` 中通过受控测试钩子与流式帧回调执行完整克隆命令层（与生产 `repo_clone_with_sink_for_window_in_state` 共用全部登记与门控逻辑）
+    #[doc(hidden)]
+    pub async fn repo_clone_with_test_hooks_for_window_in_state<F>(
         state: &crate::AppState,
         window_label: Option<&str>,
         request: ipc::CloneRepoRequest,
         on_frame: F,
+        hooks: git::cli_writer::CloneTestHooks,
     ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
     where
         F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
@@ -4243,15 +4265,19 @@ pub mod commands {
             Arc::new(StdMutex::new(None));
         let pending_completed_cb = Arc::clone(&pending_completed_frame);
 
-        let response =
-            git::cli_writer::clone_repo(state.repo_manager.as_ref(), request, move |frame| {
+        let response = git::cli_writer::clone_repo_with_test_hooks(
+            state.repo_manager.as_ref(),
+            request,
+            move |frame| {
                 if matches!(frame, ipc::CloneStreamFrame::Completed { .. }) {
                     *crate::lock_mutex(&pending_completed_cb) = Some(frame);
                 } else {
                     forward_on_frame(frame);
                 }
-            })
-            .await?;
+            },
+            hooks,
+        )
+        .await?;
 
         if response.terminal_kind == ipc::CloneTerminalKind::Completed {
             if let Some(ref repo_id) = response.repo_id {
@@ -4267,6 +4293,42 @@ pub mod commands {
         }
 
         Ok(response)
+    }
+
+    /// 在指定 `AppState` 中通过受控测试钩子与流式帧回调执行克隆（供 11I 端到端链路贯通正式命令层登记）
+    #[doc(hidden)]
+    pub async fn repo_clone_with_test_hooks_in_state<F>(
+        state: &crate::AppState,
+        request: ipc::CloneRepoRequest,
+        on_frame: F,
+        hooks: git::cli_writer::CloneTestHooks,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
+    where
+        F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
+    {
+        repo_clone_with_test_hooks_for_window_in_state(state, None, request, on_frame, hooks).await
+    }
+
+    /// 在指定 `AppState` 中绑定可选窗口标签执行克隆核心入口：
+    /// - 登记窗口与在途 Clone 归属，窗口异常销毁时自动取消并回收半成品；
+    /// - 拦截流式 `Completed` 帧，确保后端先完成 `record_recent_repo_async` 与监听器挂载后再发送 `Completed` 帧，杜绝前端刷新读到旧书签快照。
+    pub async fn repo_clone_with_sink_for_window_in_state<F>(
+        state: &crate::AppState,
+        window_label: Option<&str>,
+        request: ipc::CloneRepoRequest,
+        on_frame: F,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
+    where
+        F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
+    {
+        repo_clone_with_test_hooks_for_window_in_state(
+            state,
+            window_label,
+            request,
+            on_frame,
+            git::cli_writer::CloneTestHooks::default(),
+        )
+        .await
     }
 
     /// 在指定 `AppState` 中克隆远端 Git 仓库核心入口（接受自定义流式帧回调，P0-06 / P2-07）
@@ -4292,6 +4354,55 @@ pub mod commands {
         repo_clone_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
     }
 
+    /// 在任意线程（含 Windows stderr 读取 `std::thread` 等非 Tokio 线程）安全投递在途 Clone 断连取消任务并支持可选完成确认通知，绝不触发 `tokio::spawn` panic
+    pub(crate) fn dispatch_clone_disconnect_cancel_with_ack(
+        rt_handle: Option<&tokio::runtime::Handle>,
+        operation_id: String,
+        ack_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        if operation_id.trim().is_empty() {
+            if let Some(tx) = ack_tx {
+                let _ = tx.send(());
+            }
+            return;
+        }
+        if let Some(handle) = rt_handle {
+            handle.spawn(async move {
+                let _ =
+                    git::cli_writer::cancel_clone(ipc::CloneCancelRequest { operation_id }).await;
+                if let Some(tx) = ack_tx {
+                    let _ = tx.send(());
+                }
+            });
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("turret-clone-disconnect-cancel".to_string())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        let _ =
+                            git::cli_writer::cancel_clone(ipc::CloneCancelRequest { operation_id })
+                                .await;
+                    });
+                }
+                if let Some(tx) = ack_tx {
+                    let _ = tx.send(());
+                }
+            });
+    }
+
+    /// 在任意线程（含 Windows stderr 读取 `std::thread` 等非 Tokio 线程）安全投递在途 Clone 断连取消任务，绝不触发 `tokio::spawn` panic
+    pub(crate) fn dispatch_clone_disconnect_cancel(
+        rt_handle: Option<&tokio::runtime::Handle>,
+        operation_id: String,
+    ) {
+        dispatch_clone_disconnect_cancel_with_ack(rt_handle, operation_id, None);
+    }
+
     /// 在指定 `AppState` 中绑定可选窗口标签通过 Tauri Channel 执行克隆（通道因窗口销毁断连时自动触发在途克隆取消回收）
     pub async fn repo_clone_for_window_in_state(
         state: &crate::AppState,
@@ -4302,6 +4413,8 @@ pub mod commands {
         let op_id_for_disconnect = request.operation_id.trim().to_string();
         let disconnect_cancel_triggered = Arc::new(AtomicBool::new(false));
         let disconnect_flag_cb = Arc::clone(&disconnect_cancel_triggered);
+        // D-R2-P1-05：在异步入口捕获当前 Tokio Runtime Handle，供非 Tokio 进度读取线程安全跨线程投递取消任务
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
 
         repo_clone_with_sink_for_window_in_state(state, window_label, request, move |frame| {
             let is_progress = matches!(frame, ipc::CloneStreamFrame::Progress { .. });
@@ -4310,13 +4423,7 @@ pub mod commands {
                 && !op_id_for_disconnect.is_empty()
                 && !disconnect_flag_cb.swap(true, Ordering::SeqCst)
             {
-                let op_id = op_id_for_disconnect.clone();
-                tokio::spawn(async move {
-                    let _ = git::cli_writer::cancel_clone(ipc::CloneCancelRequest {
-                        operation_id: op_id,
-                    })
-                    .await;
-                });
+                dispatch_clone_disconnect_cancel(rt_handle.as_ref(), op_id_for_disconnect.clone());
             }
         })
         .await
@@ -11870,6 +11977,425 @@ mod tests {
             .expect("pre-cancelled clone after window destroy returns Cancelled");
             assert_eq!(resp.terminal_kind, ipc::CloneTerminalKind::Cancelled);
             assert!(!target_dir.exists());
+        });
+    }
+
+    /// D-R2-P1-05 & I-R1-P1-01 & I-R1-P2-01：从脱离 Tokio 运行时上下文的普通 `std::thread` 触发 Clone 断连取消派发绝不 panic，
+    /// 全程注入隔离 Git 环境并通过确定性 `oneshot` 屏障确认提前取消完成（零固定睡眠）
+    #[test]
+    fn d_r2_p1_05_clone_disconnect_cancel_from_plain_std_thread_never_panics_and_cancels_clone() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime for disconnect cancel test");
+        rt.block_on(async {
+            let tmp = crate::platform::ExclusiveTempDir::new("turret-d-r2-p1-05")
+                .expect("create isolated temp dir");
+            let app_data_dir = tmp.path().join("app-data");
+            let home_dir = tmp.path().join("iso-home");
+            let xdg_dir = tmp.path().join("iso-xdg");
+            let global_cfg = tmp.path().join("global.gitconfig");
+            let sys_cfg = tmp.path().join("system.gitconfig");
+            std::fs::create_dir_all(&app_data_dir).expect("create app_data_dir");
+            std::fs::create_dir_all(&home_dir).expect("create home_dir");
+            std::fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+            std::fs::write(&global_cfg, b"").expect("write global cfg");
+            std::fs::write(&sys_cfg, b"").expect("write sys cfg");
+
+            let state = AppState::with_data_dir(&app_data_dir);
+            state.set_git_env_overrides(vec![
+                (
+                    std::ffi::OsString::from("HOME"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("USERPROFILE"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("XDG_CONFIG_HOME"),
+                    xdg_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_GLOBAL"),
+                    global_cfg.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_SYSTEM"),
+                    sys_cfg.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_NOSYSTEM"),
+                    std::ffi::OsString::from("1"),
+                ),
+            ]);
+            let rt_handle = tokio::runtime::Handle::current();
+
+            // 1. 携带捕获到的 Tokio Handle 在无 Tokio 上下文的裸 std::thread 中触发断连取消（oneshot 确定性屏障）
+            let op_id_with_handle =
+                format!("op-disconnect-handle-{}", uuid::Uuid::new_v4().simple());
+            let op_clone_1 = op_id_with_handle.clone();
+            let handle_for_thread = rt_handle.clone();
+            let (ack_tx_1, ack_rx_1) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "plain std::thread must not have an ambient Tokio runtime context"
+                );
+                commands::dispatch_clone_disconnect_cancel_with_ack(
+                    Some(&handle_for_thread),
+                    op_clone_1,
+                    Some(ack_tx_1),
+                );
+            })
+            .join()
+            .expect("plain std::thread disconnect cancel with handle must not panic");
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx_1)
+                .await
+                .expect("timed out waiting for handle-dispatched disconnect cancel ack")
+                .expect("ack channel closed");
+            let target_1 = tmp.path().join("cancelled-by-handle");
+            let resp_1 = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: "file:///nonexistent/d-r2-p1-05-a.git".to_string(),
+                    target_path: target_1.to_string_lossy().into_owned(),
+                    branch: None,
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: op_id_with_handle,
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("pre-cancelled clone via handle dispatch must return Cancelled");
+            assert_eq!(resp_1.terminal_kind, ipc::CloneTerminalKind::Cancelled);
+            assert!(!target_1.exists());
+
+            // 2. 兜底分支（无 Tokio Handle）同样在裸 std::thread 中安全运行且零 panic（oneshot 确定性屏障）
+            let op_id_fallback =
+                format!("op-disconnect-fallback-{}", uuid::Uuid::new_v4().simple());
+            let op_clone_2 = op_id_fallback.clone();
+            let (ack_tx_2, ack_rx_2) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                commands::dispatch_clone_disconnect_cancel_with_ack(
+                    None,
+                    op_clone_2,
+                    Some(ack_tx_2),
+                );
+            })
+            .join()
+            .expect("plain std::thread disconnect cancel fallback must not panic");
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx_2)
+                .await
+                .expect("timed out waiting for fallback disconnect cancel ack")
+                .expect("ack channel closed");
+            let target_2 = tmp.path().join("cancelled-by-fallback");
+            let resp_2 = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: "file:///nonexistent/d-r2-p1-05-b.git".to_string(),
+                    target_path: target_2.to_string_lossy().into_owned(),
+                    branch: None,
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: op_id_fallback,
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("pre-cancelled clone via fallback thread must return Cancelled");
+            assert_eq!(resp_2.terminal_kind, ipc::CloneTerminalKind::Cancelled);
+            assert!(!target_2.exists());
+        });
+    }
+
+    /// D-R2-P1-06 & I-R1-P1-04 & I-R1-P1-05 & I-R1-P1-06 & I-R1-P1-13：
+    /// 全平台无条件验证同路径物理目录替换（路径派生 repoId 相同但底层物理目录 FileIdentity 变化）在原生开窗前被后端交付上下文以 StaleState 拦截、
+    /// 纯净 requestId（不编入预期 repoId）生效、原会话与 watcher 按精确代次完整回收、bookmarks.json 零额外变更，且关闭重开新代次不受旧交付记录影响
+    #[test]
+    fn d_r2_p1_06_clone_delivery_repo_id_mismatch_blocks_before_native_window_side_effects() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime for clone delivery drift guard test");
+        rt.block_on(async {
+            let tmp = crate::platform::ExclusiveTempDir::new("turret-d-r2-p1-06")
+                .expect("create isolated temp dir");
+            let app_data_dir = tmp.path().join("app-data");
+            let home_dir = tmp.path().join("home");
+            let xdg_dir = tmp.path().join("xdg");
+            let global_cfg = tmp.path().join("global.gitconfig");
+            let sys_cfg = tmp.path().join("system.gitconfig");
+            std::fs::create_dir_all(&app_data_dir).expect("create app_data_dir");
+            std::fs::create_dir_all(&home_dir).expect("create home_dir");
+            std::fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+            std::fs::write(
+                &global_cfg,
+                b"[user]\n\tname = Clone Guard\n\temail = clone-guard@turret.local\n",
+            )
+            .expect("write global cfg");
+            std::fs::write(&sys_cfg, b"").expect("write sys cfg");
+
+            let iso_envs = vec![
+                (
+                    std::ffi::OsString::from("HOME"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("USERPROFILE"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("XDG_CONFIG_HOME"),
+                    xdg_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_GLOBAL"),
+                    global_cfg.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_SYSTEM"),
+                    sys_cfg.as_os_str().to_os_string(),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_NOSYSTEM"),
+                    std::ffi::OsString::from("1"),
+                ),
+            ];
+
+            let run_git = |cwd: &Path, args: &[&str]| {
+                let git_bin = crate::env_fix::EnvFixState::new().resolve_git_program(None);
+                let template_spec = crate::platform::build_git_command_spec(
+                    crate::platform::current_platform(),
+                    Some(&git_bin),
+                    &[],
+                    None,
+                    crate::platform::AuthMode::BackgroundNonInteractive,
+                    crate::platform::PathResolutionMode::BuiltinFastPaths,
+                );
+                let os_spec = crate::platform::OsCommandSpec {
+                    program: std::ffi::OsString::from(git_bin),
+                    args: args.iter().map(std::ffi::OsString::from).collect(),
+                    cwd: Some(cwd.to_path_buf()),
+                    policy: template_spec.policy,
+                };
+                let mut cmd = crate::platform::build_std_command_os(&os_spec);
+                cmd.env("GIT_TERMINAL_PROMPT", "0")
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C")
+                    .env("GIT_AUTHOR_DATE", "1720000000 +0000")
+                    .env("GIT_COMMITTER_DATE", "1720000000 +0000");
+                for (k, v) in &iso_envs {
+                    cmd.env(k, v);
+                }
+                let out = cmd.output().expect("run isolated git setup");
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+
+            // 构造源仓与另一个独立的替代仓
+            let src_repo = tmp.path().join("source-repo");
+            let impostor_repo = tmp.path().join("impostor-repo");
+            std::fs::create_dir_all(&src_repo).expect("create src_repo");
+            std::fs::create_dir_all(&impostor_repo).expect("create impostor_repo");
+            for (dir, content) in [
+                (&src_repo, b"source\n".as_slice()),
+                (&impostor_repo, b"impostor\n".as_slice()),
+            ] {
+                run_git(dir, &["init", "--template=", "-b", "main"]);
+                std::fs::write(dir.join("README.md"), content).expect("write README.md");
+                run_git(dir, &["add", "README.md"]);
+                run_git(
+                    dir,
+                    &[
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "tag.gpgsign=false",
+                        "commit",
+                        "-m",
+                        "init",
+                    ],
+                );
+            }
+
+            let state = AppState::with_data_dir(&app_data_dir);
+            state.set_git_env_overrides(iso_envs.clone());
+
+            // 场景 A：全平台无条件验证同路径物理目录替换（规范路径与路径派生 repoId 相同，物理目录 FileIdentity 变化）
+            let delivered_dir = tmp.path().join("cloned-target");
+            let clone_resp = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: src_repo.to_string_lossy().into_owned(),
+                    target_path: delivered_dir.to_string_lossy().into_owned(),
+                    branch: Some("main".to_string()),
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: format!("op-p1-06-{}", uuid::Uuid::new_v4().simple()),
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("clone source repo");
+            assert_eq!(clone_resp.terminal_kind, ipc::CloneTerminalKind::Completed);
+            let delivered_repo_id = clone_resp.repo_id.expect("delivered repo_id");
+            let delivered_wt = clone_resp.worktree_path.expect("delivered worktree_path");
+            let bm_file_path = app_data_dir.join("bookmarks.json");
+            let bm_bytes_before_open =
+                std::fs::read(&bm_file_path).expect("read bookmarks.json before drifted open");
+
+            // 保持目标路径完全不变，将交付目录移走并把另一独立物理仓库移入相同路径
+            let moved_aside = tmp.path().join("cloned-moved-aside");
+            std::fs::rename(&delivered_dir, &moved_aside).expect("move cloned dir aside");
+            std::fs::rename(&impostor_repo, &delivered_dir)
+                .expect("move impostor repo onto identical delivered_dir path");
+
+            let impostor_canonical_git =
+                std::fs::canonicalize(delivered_dir.join(".git")).expect("canon impostor .git");
+            let impostor_repo_id = crate::repo_manager::derive_repo_id(&impostor_canonical_git);
+            assert_eq!(
+                impostor_repo_id, delivered_repo_id,
+                "same-path physical replacement must keep identical path-derived repoId to prove physical FileIdentity check"
+            );
+
+            // 使用纯净 requestId（无隐式后缀），完全依赖后端登记的物理交付上下文在建窗前拦截
+            let window_create_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let window_create_cb = Arc::clone(&window_create_calls);
+            let req = ipc::WindowFocusRequest {
+                path: delivered_wt,
+                preferred_window_label: Some("main".to_string()),
+                request_id: "clone-open-1".to_string(),
+            };
+
+            let err = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                req,
+                move |_label, _title| {
+                    let c = Arc::clone(&window_create_cb);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("same-path physical clone delivery drift must be rejected before native window open");
+
+            assert_eq!(err.code, ipc::AppErrorCode::StaleState);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("clone_delivery_repo_id_mismatch")
+            );
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("physicalIdentityDrifted"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                window_create_calls.load(Ordering::SeqCst),
+                0,
+                "zero native windows may be created when clone delivery physical identity drifts"
+            );
+            assert!(
+                state
+                    .repo_manager
+                    .window_label_for_repo(&delivered_repo_id)
+                    .is_none(),
+                "drifted repo must have zero window bindings"
+            );
+            assert!(
+                state.repo_manager.get_handle(&delivered_repo_id).is_err(),
+                "original unreferenced clone session must be cleanly detached and recycled on drift"
+            );
+            assert_eq!(
+                std::fs::read(&bm_file_path).expect("read bookmarks.json after drift reject"),
+                bm_bytes_before_open,
+                "drifted window open must not mutate bookmarks.json"
+            );
+
+            // 场景 B（I-R1-P1-05 会话代次归属隔离）：Clone 交付会话关闭后重开新代次无窗口会话，
+            // 旧交付记录随旧会话关闭自动清除，绝不误杀或干扰重开后的新代次会话
+            let gen_target = tmp.path().join("cloned-gen-isolation");
+            let gen_clone = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: src_repo.to_string_lossy().into_owned(),
+                    target_path: gen_target.to_string_lossy().into_owned(),
+                    branch: Some("main".to_string()),
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: format!("op-p1-05-gen-{}", uuid::Uuid::new_v4().simple()),
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("clone for session generation isolation");
+            let gen_repo_id = gen_clone.repo_id.expect("gen repo id");
+            let gen_wt = gen_clone.worktree_path.expect("gen wt");
+            let gen1 = state
+                .repo_manager
+                .get_handle(&gen_repo_id)
+                .expect("handle gen 1")
+                .session_generation();
+
+            assert!(commands::repo_close_in_state(&state, gen_repo_id.clone())
+                .await
+                .expect("close gen 1"));
+            let (reopened_h, _) = state
+                .repo_manager
+                .open_repo_handle(&gen_target, None)
+                .await
+                .expect("reopen unattached gen 2");
+            let gen2 = reopened_h.session_generation();
+            assert!(gen2 > gen1);
+
+            // 无关路径解析失败绝不误删、也不误关 gen2
+            let _ = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: tmp.path().join("nonexistent-unrelated").to_string_lossy().into_owned(),
+                    preferred_window_label: None,
+                    request_id: "unrelated-bad-path".to_string(),
+                },
+                |_, _| async { Ok(()) },
+            )
+            .await
+            .expect_err("unrelated nonexistent path fails cleanly");
+            assert_eq!(
+                state
+                    .repo_manager
+                    .get_handle(&gen_repo_id)
+                    .expect("gen 2 must survive")
+                    .session_generation(),
+                gen2
+            );
+
+            // 正常打开 gen2 顺利绑定窗口
+            let opened_gen2 = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: gen_wt,
+                    preferred_window_label: Some("win-gen2".to_string()),
+                    request_id: "normal-open-gen2".to_string(),
+                },
+                |_, _| async { Ok(()) },
+            )
+            .await
+            .expect("opening reopened gen 2 must succeed");
+            assert_eq!(opened_gen2.outcome, ipc::WindowFocusOutcome::OpenedNew);
+            assert_eq!(opened_gen2.window_label, "win-gen2");
+            let _ = commands::repo_close_in_state(&state, gen_repo_id).await;
         });
     }
 }

@@ -717,13 +717,17 @@ impl ProcessRunner {
         self.run_command_raw(cmd, cancel, timeout).await
     }
 
-    /// 直接以无损 `std::process::Command` 执行子进程（支持整树终止、实时流保留、超时、Drop 清理与有界排流）
-    pub async fn run_command_raw(
+    /// 在真正启动子进程前紧邻执行同步守卫检查（中间零 `.await` 间隔，用于会话失效与目标文件归属启动边界拦截）
+    pub async fn run_command_with_pre_spawn_check<F>(
         &self,
         mut cmd: std::process::Command,
         cancel: Option<&CancellationToken>,
         timeout: Option<Duration>,
-    ) -> Result<CommandOutput, AppError> {
+        pre_spawn_check: F,
+    ) -> Result<CommandOutput, AppError>
+    where
+        F: FnOnce() -> Result<(), AppError>,
+    {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(CommandOutput {
                 status_code: None,
@@ -749,6 +753,20 @@ impl ProcessRunner {
         if !has_explicit_path {
             cmd.env("PATH", self.env_state.merged_path_env());
         }
+
+        // 启动紧邻边界同步检查：与 spawn_supervised_async 处于同一同步步，彻底消除异步调度空档
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: true,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            });
+        }
+        pre_spawn_check()?;
 
         let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
             AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
@@ -783,6 +801,17 @@ impl ProcessRunner {
             timeout,
         )
         .await
+    }
+
+    /// 直接以无损 `std::process::Command` 执行子进程（支持整树终止、实时流保留、超时、Drop 清理与有界排流）
+    pub async fn run_command_raw(
+        &self,
+        cmd: std::process::Command,
+        cancel: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+    ) -> Result<CommandOutput, AppError> {
+        self.run_command_with_pre_spawn_check(cmd, cancel, timeout, || Ok(()))
+            .await
     }
 
     async fn drive_supervised_command(
