@@ -56,14 +56,24 @@ static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// 单个已打开仓库会话的不可变身份与关闭状态令牌：
 /// - 每次打开仓库会话（含持写重开新建会话代次）分配全局单调递增的 `session_generation`（>= 1）；
-/// - 关仓时先原子将 `closed` 置为 `true` 再摘除句柄与清理租约，旧代次令牌永久失效且绝不复活；
-/// - 供 `git/reader.rs` 图片预览签发/解析与 `watcher.rs` 防错代停机共用，完全兼容独立非 `shared()` 管理器实例。
+/// - 关仓时先经 `launch_gate` 互斥协调再原子将 `closed` 置为 `true` 并摘除句柄与清理租约，旧代次令牌永久失效且绝不复活；
+/// - 供 `git/reader.rs` 图片预览签发/解析、`git/cli_writer.rs` 写进程启动许可与 `watcher.rs` 防错代停机共用，完全兼容独立非 `shared()` 管理器实例。
 #[derive(Debug)]
 pub struct RepoSessionToken {
     repo_id: String,
     session_generation: u64,
     closed: Arc<AtomicBool>,
+    /// 会话关闭与写进程实际 `spawn` 之间的轻量互斥门控（仅在同步 `spawn` 瞬间持有，绝不跨 `.await` 持有，I-R2-P1-02）
+    launch_gate: StdMutex<bool>,
     closed_notify: Arc<Notify>,
+}
+
+/// 写命令实际拉起子进程期间持有的短期会话启动许可（I-R2-P1-02）：
+/// 持有该许可期间，同一会话的 `mark_closed()` 将等待同步 `spawn` 完成后才继续，
+/// 彻底闭合“最后文件系统核验与实际启动子进程之间会话被并发关闭”的竞态窗口。
+#[derive(Debug)]
+pub struct SessionLaunchPermit<'a> {
+    _guard: MutexGuard<'a, bool>,
 }
 
 impl RepoSessionToken {
@@ -75,6 +85,7 @@ impl RepoSessionToken {
             repo_id,
             session_generation,
             closed: Arc::new(AtomicBool::new(false)),
+            launch_gate: StdMutex::new(false),
             closed_notify: Arc::new(Notify::new()),
         })
     }
@@ -99,6 +110,16 @@ impl RepoSessionToken {
         !self.is_closed()
     }
 
+    /// 原子申请“会话仍处于活跃状态”的写进程启动许可（I-R2-P1-02）：
+    /// 许可仅覆盖同步 `spawn` 瞬间，绝不跨 `.await` 或子进程等待持有；若会话已关闭则返回 `None`。
+    pub fn try_acquire_launch_permit(&self) -> Option<SessionLaunchPermit<'_>> {
+        let guard = lock_mutex(&self.launch_gate);
+        if *guard || self.is_closed() {
+            return None;
+        }
+        Some(SessionLaunchPermit { _guard: guard })
+    }
+
     /// 返回底层原子关闭标记句柄（供跨模块共享观测）
     pub fn closed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.closed)
@@ -121,7 +142,12 @@ impl RepoSessionToken {
     }
 
     fn mark_closed(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
+        let already_closed = {
+            let mut guard = lock_mutex(&self.launch_gate);
+            *guard = true;
+            self.closed.swap(true, Ordering::SeqCst)
+        };
+        if !already_closed {
             self.closed_notify.notify_waiters();
         }
     }
@@ -135,7 +161,7 @@ fn lock_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-/// 规范化解析后的仓库身份路径集合
+/// 规范化解析后的仓库身份路径与物理目录节点身份集合（I-R2-P1-05）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalRepoPaths {
     /// 经规范化后的工作区根目录
@@ -144,6 +170,12 @@ pub struct CanonicalRepoPaths {
     pub git_dir: PathBuf,
     /// 经规范化后的共享公共目录
     pub common_dir: PathBuf,
+    /// 工作区根目录底层物理文件节点身份（dev/ino 或 Windows volume/file index）
+    pub worktree_identity: crate::platform::FileIdentity,
+    /// `.git` 元数据目录底层物理文件节点身份
+    pub git_dir_identity: crate::platform::FileIdentity,
+    /// 共享公共目录底层物理文件节点身份
+    pub common_dir_identity: crate::platform::FileIdentity,
     /// 当前仓库实例是否为 linked worktree
     pub is_linked_worktree: bool,
 }
@@ -587,6 +619,9 @@ pub struct RepoHandle {
     canonical_worktree_root: PathBuf,
     canonical_git_dir: PathBuf,
     canonical_common_dir: PathBuf,
+    worktree_identity: crate::platform::FileIdentity,
+    git_dir_identity: crate::platform::FileIdentity,
+    common_dir_identity: crate::platform::FileIdentity,
     is_linked_worktree: bool,
     env_state: EnvFixState,
     /// 可选受控 Git 子进程环境变量覆盖（生产默认为空；供隔离测试贯通 HOME / GIT_CONFIG_GLOBAL / 固定时间与身份，P1-10）
@@ -692,6 +727,9 @@ impl RepoHandle {
             canonical_worktree_root: canonical.worktree_root,
             canonical_git_dir: canonical.git_dir,
             canonical_common_dir: canonical.common_dir,
+            worktree_identity: canonical.worktree_identity,
+            git_dir_identity: canonical.git_dir_identity,
+            common_dir_identity: canonical.common_dir_identity,
             is_linked_worktree: canonical.is_linked_worktree,
             env_state,
             git_env_overrides,
@@ -833,6 +871,9 @@ impl RepoHandle {
             worktree_root: self.canonical_worktree_root.clone(),
             git_dir: self.canonical_git_dir.clone(),
             common_dir: self.canonical_common_dir.clone(),
+            worktree_identity: self.worktree_identity,
+            git_dir_identity: self.git_dir_identity,
+            common_dir_identity: self.common_dir_identity,
             is_linked_worktree: self.is_linked_worktree,
         }
     }
@@ -870,6 +911,9 @@ impl RepoHandle {
         self.canonical_worktree_root == canonical.worktree_root
             && self.canonical_git_dir == canonical.git_dir
             && self.canonical_common_dir == canonical.common_dir
+            && self.worktree_identity == canonical.worktree_identity
+            && self.git_dir_identity == canonical.git_dir_identity
+            && self.common_dir_identity == canonical.common_dir_identity
             && self.is_linked_worktree == canonical.is_linked_worktree
             && derive_repo_id(&canonical.git_dir) == self.repo_id
     }
@@ -2057,12 +2101,54 @@ impl RepoHandle {
                 match write_result {
                     Ok(value) if allow_rescan_error_in_post_publish => {
                         let fallback_snapshot = self.latest_snapshot();
-                        let (final_value, final_snapshot) =
-                            post_publish(value, fallback_snapshot, Some(rescan_err)).await?;
-                        Ok(WriteOpOutcome {
-                            value: final_value,
-                            snapshot: final_snapshot,
-                        })
+                        let rescan_code_str = format!("{:?}", rescan_err.code);
+                        let rescan_msg = rescan_err.message.clone();
+                        let rescan_details = rescan_err.details.clone();
+                        match post_publish(value, fallback_snapshot, Some(rescan_err)).await {
+                            Ok((final_value, final_snapshot)) => Ok(WriteOpOutcome {
+                                value: final_value,
+                                snapshot: final_snapshot,
+                            }),
+                            Err(mut post_err) => {
+                                // I-R2-P1-03 / D-R2-P1-04：post_publish 返回错误时必须完整保留重扫恢复标记、最新版本号与重扫错误诊断，绝不吞掉恢复上下文
+                                if post_err.operation_id.is_none() {
+                                    post_err.operation_id = Some(request.operation_id);
+                                }
+                                if post_err.latest_state_version.is_none() {
+                                    post_err.latest_state_version = Some(fb_state);
+                                }
+                                if post_err.latest_index_version.is_none() {
+                                    post_err.latest_index_version = Some(fb_index);
+                                }
+                                if self.needs_recovery() {
+                                    let obj = match post_err
+                                        .details
+                                        .as_mut()
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        Some(existing) => existing,
+                                        None => {
+                                            post_err.details = Some(serde_json::json!({}));
+                                            post_err
+                                                .details
+                                                .as_mut()
+                                                .and_then(serde_json::Value::as_object_mut)
+                                                .expect("initialized json object")
+                                        }
+                                    };
+                                    obj.entry("needsRecovery".to_string())
+                                        .or_insert(serde_json::Value::Bool(true));
+                                    obj.entry("rescanError".to_string())
+                                        .or_insert(serde_json::Value::String(rescan_msg));
+                                    obj.entry("rescanErrorCode".to_string())
+                                        .or_insert(serde_json::Value::String(rescan_code_str));
+                                    if let Some(rd) = rescan_details {
+                                        obj.entry("rescanDetails".to_string()).or_insert(rd);
+                                    }
+                                }
+                                Err(post_err)
+                            }
+                        }
                     }
                     Ok(_) => Err(build_rescan_failure_error(
                         request.operation_id,
@@ -2213,7 +2299,7 @@ struct OpenReservation {
     canonical_git_dir_path: String,
 }
 
-/// 窗口与仓库双向绑定表及并发打开保留位状态（仅在短期内存互斥锁内操作，绝不跨 `.await` 持有）
+/// 窗口与仓库双向绑定表、并发打开保留位及 Clone 待交付核验状态（单一锁管理，统一锁序 `window_bindings -> registry`，绝不跨 `.await` 持有，I-R2-P1-01）
 #[derive(Debug)]
 struct WindowBindingState {
     next_window_seq: u64,
@@ -2226,12 +2312,17 @@ struct WindowBindingState {
     opening_by_repo: HashMap<String, OpenReservation>,
     /// 正在并发打开中已预留的窗口标签：`window_label -> repo_id`
     reserved_windows: HashMap<String, String>,
+    /// Clone 成功交付后等待首次开窗接管提交的物理仓库身份与精确会话代次表（并入同锁消除锁序反转，I-R2-P1-01 / I-R2-P1-04）
+    pending_clone_deliveries: Vec<ExpectedCloneDelivery>,
     /// 保留位提交或回滚时的状态变更通知（供新窗口启动瞬时等待对应标签完成提交）
     commit_notify: Arc<Notify>,
+    /// 无丢唤醒的窗口绑定/交付状态单调序列通道（供已认领 Clone 交付的并发开窗有序等待，RES-R1-P1-02）
+    commit_seq_tx: watch::Sender<u64>,
 }
 
 impl Default for WindowBindingState {
     fn default() -> Self {
+        let (commit_seq_tx, _) = watch::channel(0u64);
         Self {
             next_window_seq: 0,
             next_reservation_id: 0,
@@ -2239,12 +2330,22 @@ impl Default for WindowBindingState {
             repo_to_windows: HashMap::new(),
             opening_by_repo: HashMap::new(),
             reserved_windows: HashMap::new(),
+            pending_clone_deliveries: Vec::new(),
             commit_notify: Arc::new(Notify::new()),
+            commit_seq_tx,
         }
     }
 }
 
 impl WindowBindingState {
+    /// 推进单调状态序列并返回 `commit_notify` 句柄，保证任何持锁后订阅的等待方绝不丢失唤醒（RES-R1-P1-02）
+    fn signal_state_change_locked(&self) -> Arc<Notify> {
+        self.commit_seq_tx.send_modify(|seq| {
+            *seq = seq.saturating_add(1);
+        });
+        Arc::clone(&self.commit_notify)
+    }
+
     fn is_window_label_in_use(&self, label: &str) -> bool {
         self.window_to_repo.contains_key(label) || self.reserved_windows.contains_key(label)
     }
@@ -2381,7 +2482,13 @@ impl Drop for OpenReservationGuard<'_> {
             {
                 state.reserved_windows.remove(&self.window_label);
             }
-            Arc::clone(&state.commit_notify)
+            // 开窗保留位未提交即释放时，恢复被该保留位认领的 Clone 待交付记录，确保重试仍受物理身份核验保护（I-R2-P1-04）
+            for entry in &mut state.pending_clone_deliveries {
+                if entry.claimed_by_reservation_id == Some(self.reservation_id) {
+                    entry.claimed_by_reservation_id = None;
+                }
+            }
+            state.signal_state_change_locked()
         };
         notify.notify_waiters();
     }
@@ -2424,6 +2531,7 @@ struct DetachRepoPlan {
 
 /// 两阶段窗口聚焦/开窗的预备结果（P1-01：使开窗保留位全程覆盖 watcher 启动与真实 Webview 建窗）
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum WindowFocusPreparation {
     /// 仓库已绑定既有窗口，可直接聚焦（附带最新句柄与快照）
     FocusedExisting {
@@ -2438,7 +2546,7 @@ pub enum WindowFocusPreparation {
     ReservedNew(PendingWindowOpen),
 }
 
-/// 持有开窗并发保留位的两阶段守卫（覆盖仓库打开、watcher 启动与真实 Webview 建窗全过程）
+/// 持有开窗并发保留位的两阶段守卫（覆盖仓库打开、watcher 启动、真实 Webview 建窗及物理身份最终提交全过程，I-R2-P1-04 / I-R2-P1-05）
 #[derive(Debug)]
 pub struct PendingWindowOpen {
     manager: Arc<RepoManager>,
@@ -2452,6 +2560,8 @@ pub struct PendingWindowOpen {
     snapshot: RepoSnapshot,
     /// 本次开窗前该仓库是否尚无已注册句柄（用于失败回滚时判定是否摘除未引用句柄）
     opened_fresh_handle: bool,
+    /// 若本次开窗承接了一条活跃 Clone 待交付预期，全程携带至 `commit_with_cleanup()` 最终校验并提交后再移除（I-R2-P1-04 / I-R2-P1-05）
+    claimed_clone_delivery: Option<ExpectedCloneDelivery>,
     settled: bool,
 }
 
@@ -2486,34 +2596,176 @@ impl PendingWindowOpen {
         &self.snapshot
     }
 
-    /// 在 watcher 启动与真实 Webview 建窗全部成功后一次性提交窗口绑定并记录最近打开仓库：
-    /// - 提交前强制复核实时仓库工作区、`git_dir`、`common_dir` 与 `repo_id` 精确一致（P1-02）；
-    /// - 若期间发生身份漂移或会话已被关闭，自动回滚保留位与未引用句柄并返回 `StaleState`。
-    pub async fn commit(mut self) -> Result<WindowFocusResponse, AppError> {
-        if self.handle.is_closed() {
+    /// 仅提交窗口绑定与交付消费、不立即写入最近打开记录（供 `lib.rs` 先完成原生窗口 `show`/`set_focus` 后再记录最近仓库，并在激活失败时完整回滚，RES-R1-P1-03）。
+    /// 提交前复核会话存活、规范路径、三个底层物理目录身份及预约/交付归属。
+    pub async fn commit_binding_only_with_cleanup(
+        self,
+    ) -> Result<WindowFocusResponse, Box<FocusOrOpenFailure>> {
+        self.commit_inner(false, None::<fn() -> std::future::Ready<()>>)
+            .await
+    }
+
+    /// 在 watcher 启动与真实 Webview 建窗全部成功后一次性提交窗口绑定并记录最近打开仓库（含精确代次失败清理返回值，I-R2-P1-04 / I-R2-P1-05 / RES-R1-P1-03）：
+    /// - 提交前强制复核会话存活、规范路径及三个底层物理目录身份（`worktree` / `git_dir` / `common_dir`）均未漂移；
+    /// - 异步校验完成后，在统一锁序 `window_bindings -> registry` 内重新确认预约 ID、注册句柄、会话代次与交付归属，再提交绑定；
+    /// - 若承接 Clone 待交付预期且异步建窗期间发生跨路径或同路径物理替换，立即消费该交付预期、按精确代次摘除原会话并返回 `FocusOrOpenFailure`（含 `ClosedRepoSession`）；
+    /// - 仅在最终绑定提交成功时才移除被认领的待交付记录。
+    pub async fn commit_with_cleanup(self) -> Result<WindowFocusResponse, Box<FocusOrOpenFailure>> {
+        self.commit_inner(true, None::<fn() -> std::future::Ready<()>>)
+            .await
+    }
+
+    /// 测试专用钩子入口：在异步身份校验完成后、统一提交锁获取前注入并发关仓/撤销竞态，验证提交前二次资格确认（RES-R1-P1-03）
+    #[cfg(test)]
+    pub(crate) async fn commit_with_cleanup_after_async_verify_hook<F, Fut>(
+        self,
+        after_verify_hook: F,
+    ) -> Result<WindowFocusResponse, Box<FocusOrOpenFailure>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.commit_inner(true, Some(after_verify_hook)).await
+    }
+
+    async fn commit_inner<F, Fut>(
+        mut self,
+        record_recent: bool,
+        after_verify_hook: Option<F>,
+    ) -> Result<WindowFocusResponse, Box<FocusOrOpenFailure>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        if self.handle.is_closed()
+            || self
+                .claimed_clone_delivery
+                .as_ref()
+                .is_some_and(|d| self.handle.session_generation() != d.session_generation)
+        {
             let (state_ver, index_ver) = self.handle.current_versions();
-            if let Some(closed) = self.rollback_inner() {
-                closed.wait_for_watcher_stop().await;
-            }
-            return Err(AppError::stale_state(
-                format!(
-                    "Repository session '{}' closed before window '{}' could be committed",
-                    self.repo_id, self.window_label
+            let closed = self.rollback_inner(self.claimed_clone_delivery.is_some());
+            return Err(FocusOrOpenFailure::boxed(
+                AppError::stale_state(
+                    format!(
+                        "Repository session '{}' closed before window '{}' could be committed",
+                        self.repo_id, self.window_label
+                    ),
+                    None,
+                    Some(state_ver),
+                    Some(index_ver),
                 ),
-                None,
-                Some(state_ver),
-                Some(index_ver),
+                closed,
             ));
         }
 
         if let Err(err) = self.handle.verify_matches_canonical(&self.canonical, None) {
-            if let Some(closed) = self.rollback_inner() {
-                closed.wait_for_watcher_stop().await;
-            }
-            return Err(err);
+            let closed = self.rollback_inner(self.claimed_clone_delivery.is_some());
+            return Err(FocusOrOpenFailure::boxed(err, closed));
         }
 
-        if let Err(err) = verify_live_canonical_identity_async(
+        if let Some(delivery) = self.claimed_clone_delivery.clone() {
+            let expected_canonical = self.canonical.clone();
+            let delivery_probe = tokio::task::spawn_blocking(move || {
+                let raw_res = resolve_canonical_repo_paths(&delivery.raw_target_path);
+                let canon_res = resolve_canonical_repo_paths(&expected_canonical.worktree_root);
+                (raw_res, canon_res)
+            })
+            .await
+            .map_err(|err| {
+                let closed = self.rollback_inner(false);
+                FocusOrOpenFailure::boxed(
+                    AppError::internal_error(format!(
+                        "Failed joining clone delivery commit identity verification task: {err}"
+                    )),
+                    closed,
+                )
+            })?;
+
+            let (raw_res, canon_res) = delivery_probe;
+            let live_match_err: Option<AppError> = match (raw_res, canon_res) {
+                (Ok(live_raw), Ok(live_canon)) => {
+                    let raw_repo_id = derive_repo_id(&live_raw.git_dir);
+                    let canon_repo_id = derive_repo_id(&live_canon.git_dir);
+                    let paths_match = raw_repo_id == delivery.expected_repo_id
+                        && canon_repo_id == delivery.expected_repo_id
+                        && live_raw.worktree_root == delivery.canonical_worktree_root
+                        && live_raw.git_dir == delivery.canonical_git_dir
+                        && live_raw.common_dir == delivery.canonical_common_dir
+                        && live_canon.worktree_root == delivery.canonical_worktree_root
+                        && live_canon.git_dir == delivery.canonical_git_dir
+                        && live_canon.common_dir == delivery.canonical_common_dir;
+                    let physical_match = live_raw.worktree_identity == delivery.worktree_identity
+                        && live_raw.git_dir_identity == delivery.git_dir_identity
+                        && live_raw.common_dir_identity == delivery.common_dir_identity
+                        && live_canon.worktree_identity == delivery.worktree_identity
+                        && live_canon.git_dir_identity == delivery.git_dir_identity
+                        && live_canon.common_dir_identity == delivery.common_dir_identity;
+                    if paths_match && physical_match {
+                        None
+                    } else {
+                        let actual_repo_id = if raw_repo_id != delivery.expected_repo_id {
+                            raw_repo_id
+                        } else {
+                            canon_repo_id
+                        };
+                        let (cur_state, cur_index) = self.handle.current_versions();
+                        Some(
+                            AppError::stale_state(
+                                format!(
+                                    "Clone delivery repository identity drifted during async window creation: expected repo '{}' (op '{}'), actual repo '{}' (physical_match={})",
+                                    delivery.expected_repo_id,
+                                    delivery.operation_id,
+                                    actual_repo_id,
+                                    physical_match
+                                ),
+                                None,
+                                Some(cur_state),
+                                Some(cur_index),
+                            )
+                            .with_sanitized_details(serde_json::json!({
+                                "reason": "clone_delivery_repo_id_mismatch",
+                                "expectedRepoId": delivery.expected_repo_id,
+                                "actualRepoId": actual_repo_id,
+                                "operationId": delivery.operation_id,
+                                "cloneGeneration": delivery.clone_generation,
+                                "sessionGeneration": delivery.session_generation,
+                                "physicalIdentityDrifted": !physical_match,
+                            }))
+                            .sanitize(),
+                        )
+                    }
+                }
+                (Err(err), _) | (_, Err(err)) => {
+                    let (cur_state, cur_index) = self.handle.current_versions();
+                    Some(
+                        AppError::stale_state(
+                            format!(
+                                "Clone delivery target path became invalid during async window creation for repo '{}': {}",
+                                delivery.expected_repo_id, err.message
+                            ),
+                            None,
+                            Some(cur_state),
+                            Some(cur_index),
+                        )
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "clone_delivery_repo_id_mismatch",
+                            "expectedRepoId": delivery.expected_repo_id,
+                            "operationId": delivery.operation_id,
+                            "cloneGeneration": delivery.clone_generation,
+                            "sessionGeneration": delivery.session_generation,
+                            "physicalIdentityDrifted": true,
+                        }))
+                        .sanitize(),
+                    )
+                }
+            };
+
+            if let Some(drift_err) = live_match_err {
+                let closed = self.rollback_inner(true);
+                return Err(FocusOrOpenFailure::boxed(drift_err, closed));
+            }
+        } else if let Err(err) = verify_live_canonical_identity_async(
             self.canonical.clone(),
             self.repo_id.clone(),
             None,
@@ -2521,31 +2773,93 @@ impl PendingWindowOpen {
         )
         .await
         {
-            if let Some(closed) = self.rollback_inner() {
-                closed.wait_for_watcher_stop().await;
-            }
-            return Err(err);
+            let closed = self.rollback_inner(false);
+            return Err(FocusOrOpenFailure::boxed(err, closed));
         }
 
-        let (final_outcome, final_window_label, notify) = {
+        if let Some(hook) = after_verify_hook {
+            hook().await;
+        }
+
+        // RES-R1-P1-03：异步校验完成后，在统一锁序 `window_bindings -> registry` 下重新确认预约 ID、注册句柄、会话代次与交付归属，再提交窗口绑定
+        let commit_attempt = {
             let mut state = lock_mutex(&self.manager.window_bindings);
-            if state
+            let reg = lock_mutex(&self.manager.registry);
+
+            let reservation_valid = state
                 .opening_by_repo
                 .get(&self.repo_id)
-                .is_some_and(|rec| rec.reservation_id == self.reservation_id)
-            {
-                state.opening_by_repo.remove(&self.repo_id);
-            }
-            if state
-                .reserved_windows
-                .get(&self.window_label)
-                .is_some_and(|owner| owner == &self.repo_id)
-            {
-                state.reserved_windows.remove(&self.window_label);
-            }
+                .is_some_and(|rec| rec.reservation_id == self.reservation_id);
+            let registered_handle = reg.get(&self.repo_id).and_then(|slot| slot.get());
+            let session_valid = !self.handle.is_closed()
+                && registered_handle.is_some_and(|registered| {
+                    Arc::ptr_eq(registered, &self.handle)
+                        && registered.is_session_active()
+                        && registered.session_generation() == self.handle.session_generation()
+                });
+            let delivery_valid = match self.claimed_clone_delivery.as_ref() {
+                None => true,
+                Some(delivery) => {
+                    self.handle.session_generation() == delivery.session_generation
+                        && state.pending_clone_deliveries.iter().any(|entry| {
+                            entry.operation_id == delivery.operation_id
+                                && entry.clone_generation == delivery.clone_generation
+                                && entry.expected_repo_id == delivery.expected_repo_id
+                                && entry.session_generation == delivery.session_generation
+                                && entry.claimed_by_reservation_id == Some(self.reservation_id)
+                        })
+                }
+            };
 
-            let (outcome, label) =
-                if let Some(existing_label) = state.window_label_for_repo_locked(&self.repo_id) {
+            if !reservation_valid || !session_valid || !delivery_valid {
+                drop(reg);
+                if state
+                    .opening_by_repo
+                    .get(&self.repo_id)
+                    .is_some_and(|rec| rec.reservation_id == self.reservation_id)
+                {
+                    state.opening_by_repo.remove(&self.repo_id);
+                }
+                if state
+                    .reserved_windows
+                    .get(&self.window_label)
+                    .is_some_and(|owner| owner == &self.repo_id)
+                {
+                    state.reserved_windows.remove(&self.window_label);
+                }
+                if let Some(ref delivery) = self.claimed_clone_delivery {
+                    if !session_valid {
+                        state.pending_clone_deliveries.retain(|entry| {
+                            !(entry.operation_id == delivery.operation_id
+                                && entry.clone_generation == delivery.clone_generation
+                                && entry.expected_repo_id == delivery.expected_repo_id
+                                && entry.session_generation == delivery.session_generation)
+                        });
+                    } else {
+                        for entry in &mut state.pending_clone_deliveries {
+                            if entry.claimed_by_reservation_id == Some(self.reservation_id) {
+                                entry.claimed_by_reservation_id = None;
+                            }
+                        }
+                    }
+                }
+                self.settled = true;
+                let notify = state.signal_state_change_locked();
+                Err((notify, reservation_valid, session_valid, delivery_valid))
+            } else {
+                drop(reg);
+                state.opening_by_repo.remove(&self.repo_id);
+                if state
+                    .reserved_windows
+                    .get(&self.window_label)
+                    .is_some_and(|owner| owner == &self.repo_id)
+                {
+                    state.reserved_windows.remove(&self.window_label);
+                }
+
+                let (outcome, label) = if let Some(existing_label) =
+                    state.window_label_for_repo_locked(&self.repo_id)
+                {
                     (WindowFocusOutcome::FocusedExisting, existing_label)
                 } else {
                     let effective_label = if state.window_to_repo.contains_key(&self.window_label) {
@@ -2556,13 +2870,59 @@ impl PendingWindowOpen {
                     let _ = state.bind_locked(&effective_label, &self.repo_id);
                     (WindowFocusOutcome::OpenedNew, effective_label)
                 };
-            self.settled = true;
-            (outcome, label, Arc::clone(&state.commit_notify))
+                // 仅在窗口绑定最终提交成功时消费被本次保留位认领的 Clone 待交付记录（I-R2-P1-04）
+                if let Some(ref delivery) = self.claimed_clone_delivery {
+                    state.pending_clone_deliveries.retain(|entry| {
+                        !(entry.operation_id == delivery.operation_id
+                            && entry.clone_generation == delivery.clone_generation
+                            && entry.expected_repo_id == delivery.expected_repo_id
+                            && entry.session_generation == delivery.session_generation)
+                    });
+                }
+                self.settled = true;
+                let notify = state.signal_state_change_locked();
+                Ok((outcome, label, notify))
+            }
+        };
+
+        let (final_outcome, final_window_label, notify) = match commit_attempt {
+            Ok(tuple) => tuple,
+            Err((notify, reservation_valid, session_valid, delivery_valid)) => {
+                notify.notify_waiters();
+                let (state_ver, index_ver) = self.handle.current_versions();
+                return Err(FocusOrOpenFailure::boxed(
+                    AppError::stale_state(
+                        format!(
+                            "Window commit qualification revoked after async verification for repo '{}' window '{}' (reservation_valid={}, session_valid={}, delivery_valid={})",
+                            self.repo_id,
+                            self.window_label,
+                            reservation_valid,
+                            session_valid,
+                            delivery_valid
+                        ),
+                        None,
+                        Some(state_ver),
+                        Some(index_ver),
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "window_commit_qualification_revoked",
+                        "repoId": self.repo_id,
+                        "windowLabel": self.window_label,
+                        "reservationValid": reservation_valid,
+                        "sessionValid": session_valid,
+                        "deliveryValid": delivery_valid,
+                    }))
+                    .sanitize(),
+                    None,
+                ));
+            }
         };
         notify.notify_waiters();
 
-        // 仅在窗口绑定成功提交后再持久化最近打开记录（且遵循 P0-05 绝不覆写损坏书签）
-        let _ = self.manager.record_recent_repo_async(&self.handle).await;
+        // 仅在调用方要求立即记录（且窗口绑定已提交成功）时持久化最近打开记录（遵循 P0-05 绝不覆写损坏书签）
+        if record_recent {
+            let _ = self.manager.record_recent_repo_async(&self.handle).await;
+        }
 
         Ok(WindowFocusResponse {
             outcome: final_outcome,
@@ -2574,21 +2934,38 @@ impl PendingWindowOpen {
         })
     }
 
-    /// 同步回滚开窗保留位：原子摘除本次未被引用的新打开句柄与对应代次 watcher，绝不写最近记录
+    /// 在 watcher 启动与真实 Webview 建窗全部成功后一次性提交窗口绑定并记录最近打开仓库（向后兼容入口，失败时自动等待已摘除会话 watcher 停机）
+    pub async fn commit(self) -> Result<WindowFocusResponse, AppError> {
+        match self.commit_with_cleanup().await {
+            Ok(resp) => Ok(resp),
+            Err(failure) => {
+                let FocusOrOpenFailure {
+                    error,
+                    closed_session,
+                } = *failure;
+                if let Some(closed) = closed_session {
+                    closed.wait_for_watcher_stop().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// 同步回滚开窗保留位：若为瞬态建窗/watcher 失败则恢复待交付预期记录以支持后续重试，绝不写最近记录（I-R2-P1-04）
     pub fn rollback(mut self) -> Option<ClosedRepoSession> {
-        self.rollback_inner()
+        self.rollback_inner(false)
     }
 
     /// 异步回滚开窗保留位并在锁外等待本次对应代次 watcher 彻底退出，绝不写最近记录
     pub async fn rollback_and_wait(mut self) -> Option<ClosedRepoSession> {
-        let closed = self.rollback_inner();
+        let closed = self.rollback_inner(false);
         if let Some(ref session) = closed {
             session.wait_for_watcher_stop().await;
         }
         closed
     }
 
-    fn rollback_inner(&mut self) -> Option<ClosedRepoSession> {
+    fn rollback_inner(&mut self, consume_and_close_delivery: bool) -> Option<ClosedRepoSession> {
         if self.settled {
             return None;
         }
@@ -2613,12 +2990,37 @@ impl PendingWindowOpen {
                 state.reserved_windows.remove(&self.window_label);
             }
 
+            if let Some(ref delivery) = self.claimed_clone_delivery {
+                if consume_and_close_delivery {
+                    state.pending_clone_deliveries.retain(|entry| {
+                        !(entry.operation_id == delivery.operation_id
+                            && entry.clone_generation == delivery.clone_generation
+                            && entry.expected_repo_id == delivery.expected_repo_id
+                            && entry.session_generation == delivery.session_generation)
+                    });
+                } else {
+                    for entry in &mut state.pending_clone_deliveries {
+                        if entry.claimed_by_reservation_id == Some(self.reservation_id) {
+                            entry.claimed_by_reservation_id = None;
+                        }
+                    }
+                }
+            }
+
             let unreferenced = !state.repo_to_windows.contains_key(&self.repo_id)
                 && !state.opening_by_repo.contains_key(&self.repo_id);
-            let plan = if unreferenced && self.opened_fresh_handle {
+            let plan = if unreferenced && (self.opened_fresh_handle || consume_and_close_delivery) {
+                let detach_gen = if consume_and_close_delivery {
+                    self.claimed_clone_delivery
+                        .as_ref()
+                        .map_or(target_gen, |d| d.session_generation)
+                } else {
+                    target_gen
+                };
                 self.manager.detach_repo_session_while_bindings_locked(
+                    &mut state,
                     &self.repo_id,
-                    Some(target_gen),
+                    Some(detach_gen),
                     &watcher_mgr,
                 )
             } else if unreferenced {
@@ -2634,7 +3036,7 @@ impl PendingWindowOpen {
             } else {
                 None
             };
-            (plan, Arc::clone(&state.commit_notify))
+            (plan, state.signal_state_change_locked())
         };
         notify.notify_waiters();
 
@@ -2645,12 +3047,12 @@ impl PendingWindowOpen {
 impl Drop for PendingWindowOpen {
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self.rollback_inner();
+            let _ = self.rollback_inner(false);
         }
     }
 }
 
-/// Clone 交付后登记的完整物理仓库身份与精确会话代次预期（用于开窗前阻断跨路径与同路径目录掉包）
+/// Clone 交付后登记的完整物理仓库身份、操作代次与精确会话代次预期（用于开窗全流程阻断跨路径与同路径目录掉包，I-R2-P1-04 / I-R2-P1-05）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneDeliveryExpectation {
     pub raw_target_path: PathBuf,
@@ -2660,12 +3062,13 @@ pub struct CloneDeliveryExpectation {
     pub expected_repo_id: String,
     pub session_generation: u64,
     pub operation_id: String,
+    pub clone_generation: u64,
     pub worktree_identity: crate::platform::FileIdentity,
     pub git_dir_identity: crate::platform::FileIdentity,
     pub common_dir_identity: crate::platform::FileIdentity,
 }
 
-/// Clone 交付后待首次开窗接管核验的一次性预期上下文（严格绑定原交付操作、物理节点身份与精确会话代次）
+/// Clone 交付后待首次开窗接管提交核验的预期上下文（严格绑定操作代次、物理节点身份、精确会话代次与在途保留位，I-R2-P1-04 / I-R2-P1-05）
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExpectedCloneDelivery {
     raw_target_path: PathBuf,
@@ -2675,9 +3078,12 @@ struct ExpectedCloneDelivery {
     expected_repo_id: String,
     session_generation: u64,
     operation_id: String,
+    clone_generation: u64,
     worktree_identity: crate::platform::FileIdentity,
     git_dir_identity: crate::platform::FileIdentity,
     common_dir_identity: crate::platform::FileIdentity,
+    /// 当前正承接该交付预期的开窗保留位 ID（提交前保留记录，回滚时清零恢复）
+    claimed_by_reservation_id: Option<u64>,
 }
 
 impl ExpectedCloneDelivery {
@@ -2718,6 +3124,8 @@ pub struct RepoManager {
     env_state: EnvFixState,
     /// 可选受控 Git 子进程环境变量覆盖（生产默认为空；由本管理器打开的全部句柄共享，P1-10）
     git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
+    /// 隔离数据目录实例自带的默认 Git 环境隔离根目录（仅 `with_env_and_data_dir` 构造时创建，生产 `new`/`shared` 为 `None`，RES-R1-P1-04）
+    _default_isolated_git_env_dir: Option<Arc<crate::platform::ExclusiveTempDir>>,
     registry: StdMutex<HashMap<String, Arc<OnceCell<Arc<RepoHandle>>>>>,
     /// 独立于 `close_repo()` 生命周期的持久协调表：保存每仓唯一写队列、活动写计数、单调版本水位与存活句柄弱引用
     coordinators: StdMutex<HashMap<String, Arc<RepoCoordinatorEntry>>>,
@@ -2734,10 +3142,8 @@ pub struct RepoManager {
     last_bookmark_error: Arc<StdMutex<Option<AppError>>>,
     /// 书签摘要受监管只读 Git 探测单命令超时（生产默认 5 秒，测试可配置更短超时验证超时边界）
     bookmark_summary_timeout: StdMutex<Duration>,
-    /// 多仓窗口绑定表与并发打开保留位表
+    /// 多仓窗口绑定表、并发打开保留位表与 Clone 待交付核验表（单一锁，严守 `window_bindings -> registry` 锁序）
     window_bindings: StdMutex<WindowBindingState>,
-    /// Clone 成功交付后等待首次开窗核验的物理仓库身份与精确会话代次表（在任何原生开窗副作用前核对路径与物理节点身份）
-    pending_clone_deliveries: StdMutex<Vec<ExpectedCloneDelivery>>,
 }
 
 impl Default for RepoManager {
@@ -2753,11 +3159,53 @@ impl RepoManager {
         SHARED.get_or_init(|| Arc::new(RepoManager::new(EnvFixState::shared().clone())))
     }
 
+    /// 为隔离应用数据目录实例建立独立于 `data_dir` 之外的默认 Git 隔离环境，阻断首次扫描前的宿主 `HOME`/`~/.gitconfig` 继承（RES-R1-P1-04）
+    fn build_default_isolated_git_env() -> (
+        Option<Arc<crate::platform::ExclusiveTempDir>>,
+        Vec<(OsString, OsString)>,
+    ) {
+        let Ok(iso_dir) = crate::platform::ExclusiveTempDir::new("turret-state-git-iso") else {
+            return (None, Vec::new());
+        };
+        let home_dir = iso_dir.path().join("home");
+        let xdg_dir = iso_dir.path().join("xdg");
+        let global_cfg = iso_dir.path().join("global.gitconfig");
+        let system_cfg = iso_dir.path().join("system.gitconfig");
+        let _ = fs::create_dir_all(&home_dir);
+        let _ = fs::create_dir_all(&xdg_dir);
+        let _ = fs::write(&global_cfg, b"");
+        let _ = fs::write(&system_cfg, b"");
+        let envs = vec![
+            (OsString::from("HOME"), home_dir.as_os_str().to_os_string()),
+            (
+                OsString::from("USERPROFILE"),
+                home_dir.as_os_str().to_os_string(),
+            ),
+            (
+                OsString::from("XDG_CONFIG_HOME"),
+                xdg_dir.as_os_str().to_os_string(),
+            ),
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                global_cfg.as_os_str().to_os_string(),
+            ),
+            (
+                OsString::from("GIT_CONFIG_SYSTEM"),
+                system_cfg.as_os_str().to_os_string(),
+            ),
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+            (OsString::from("GCM_INTERACTIVE"), OsString::from("never")),
+        ];
+        (Some(Arc::new(iso_dir)), envs)
+    }
+
     /// 使用指定 `EnvFixState` 构造独立的仓库管理器实例（未显式配置书签数据目录，`record_recent_repo` 不写入宿主目录）
     pub fn new(env_state: EnvFixState) -> Self {
         Self {
             env_state,
             git_env_overrides: Arc::new(StdMutex::new(Vec::new())),
+            _default_isolated_git_env_dir: None,
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
@@ -2768,7 +3216,6 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
-            pending_clone_deliveries: StdMutex::new(Vec::new()),
         }
     }
 
@@ -2782,11 +3229,13 @@ impl RepoManager {
         Arc::new(Self::with_data_dir(data_dir))
     }
 
-    /// 使用指定 `EnvFixState` 与独占应用数据目录构造隔离的仓库管理器实例（P0-06）
+    /// 使用指定 `EnvFixState` 与独占应用数据目录构造隔离的仓库管理器实例（P0-06 & RES-R1-P1-04：默认预注入隔离 Git 环境变量）
     pub fn with_env_and_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
+        let (iso_dir, default_envs) = Self::build_default_isolated_git_env();
         Self {
             env_state,
-            git_env_overrides: Arc::new(StdMutex::new(Vec::new())),
+            git_env_overrides: Arc::new(StdMutex::new(default_envs)),
+            _default_isolated_git_env_dir: iso_dir,
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
@@ -2797,7 +3246,6 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
-            pending_clone_deliveries: StdMutex::new(Vec::new()),
         }
     }
 
@@ -3209,14 +3657,18 @@ impl RepoManager {
         })
     }
 
-    /// 获取指定已打开仓库的实时只读快照（不占写锁，自动感知外部写入并按序号与代际守卫推进版本）
+    /// 获取指定已打开仓库的实时只读快照；当仓库处于 `needs_recovery` 状态时自动执行受串行写队列保护的恢复重扫并解除阻塞标记（RES-R1-P1-01）
     pub async fn get_snapshot(
         &self,
         repo_id: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<RepoSnapshot, AppError> {
         let handle = self.get_handle(repo_id)?;
-        handle.refresh_snapshot(cancel).await
+        if handle.needs_recovery() {
+            handle.recover_snapshot(cancel).await
+        } else {
+            handle.refresh_snapshot(cancel).await
+        }
     }
 
     /// 实时只读获取指定仓库的固定 Index 快照（绝不占写锁）
@@ -3250,10 +3702,11 @@ impl RepoManager {
         ids
     }
 
-    /// 在已持有 `window_bindings` 锁的临界区内原子摘除句柄、先标记会话失效并按精确 `session_generation` 摘除对应 watcher：
-    /// 锁序严格为 `window_bindings -> registry -> watcher_mgr.watchers`，绝不在任何锁内执行 `stop()` 或清理回调。
+    /// 在已持有 `window_bindings` 锁的临界区内原子摘除句柄、先标记会话失效、同步清理同代次待交付预期并按精确 `session_generation` 摘除对应 watcher：
+    /// 锁序严格为 `window_bindings -> registry -> watcher_mgr.watchers`，绝不在任何锁内执行 `stop()` 或清理回调（I-R2-P1-01）。
     fn detach_repo_session_while_bindings_locked(
         &self,
+        bindings: &mut WindowBindingState,
         repo_id: &str,
         expected_generation: Option<u64>,
         watcher_mgr: &crate::watcher::WatcherManager,
@@ -3277,15 +3730,15 @@ impl RepoManager {
             }
             None => (0, None),
         };
-        {
-            // 原 Clone 交付会话一旦被摘除/关闭，同步清理归属该 `(repo_id, session_generation)` 的待交付预期记录，
-            // 绝不残留干扰后续普通路径打开或重开后的新代次会话（I-R1-P1-05）
-            let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
-            deliveries.retain(|entry| {
-                !(entry.expected_repo_id == repo_id
-                    && (session_generation == 0 || entry.session_generation == session_generation))
-            });
-        }
+        // 原 Clone 交付会话一旦被摘除/关闭，同步在已持有的 `window_bindings` 锁内清理归属该 `(repo_id, session_generation)` 的待交付预期记录，
+        // 绝不再次获取外层锁导致锁序反转，也绝不残留干扰后续普通路径打开或重开后的新代次会话（I-R2-P1-01 / I-R2-P1-04）
+        bindings.pending_clone_deliveries.retain(|entry| {
+            !(entry.expected_repo_id == repo_id
+                && (session_generation == 0 || entry.session_generation == session_generation))
+        });
+        bindings.commit_seq_tx.send_modify(|seq| {
+            *seq = seq.saturating_add(1);
+        });
         let watcher = if session_generation > 0 {
             watcher_mgr.take_watcher_for_session(repo_id, session_generation)
         } else {
@@ -3298,6 +3751,32 @@ impl RepoManager {
             handle,
             watcher,
         })
+    }
+
+    /// 在已持有 `window_bindings` 锁的前提下，按 `window_bindings -> registry` 统一锁序淘汰已失效（原会话已关闭、已被新代次取代、或已绑定窗口）的待交付预期记录（I-R2-P1-01 / I-R2-P1-04）
+    fn prune_stale_clone_deliveries_locked(&self, bindings: &mut WindowBindingState) {
+        if bindings.pending_clone_deliveries.is_empty() {
+            return;
+        }
+        let reg = lock_mutex(&self.registry);
+        bindings.pending_clone_deliveries.retain(|entry| {
+            let session_still_current = reg
+                .get(&entry.expected_repo_id)
+                .and_then(|slot| slot.get())
+                .is_some_and(|h| {
+                    h.is_session_active() && h.session_generation() == entry.session_generation
+                });
+            let unbound = !bindings
+                .repo_to_windows
+                .contains_key(&entry.expected_repo_id);
+            let claim_alive = entry.claimed_by_reservation_id.is_none_or(|res_id| {
+                bindings
+                    .opening_by_repo
+                    .get(&entry.expected_repo_id)
+                    .is_some_and(|rec| rec.reservation_id == res_id)
+            });
+            session_still_current && unbound && claim_alive
+        });
     }
 
     /// 锁外完成关仓收尾：同步协调器水位、清理该仓图片预览租约、非阻塞触发已摘除的具体 watcher 停止并返回 `ClosedRepoSession`
@@ -3330,7 +3809,12 @@ impl RepoManager {
         let plan = {
             let mut bindings = lock_mutex(&self.window_bindings);
             bindings.unbind_all_for_repo_locked(trimmed);
-            self.detach_repo_session_while_bindings_locked(trimmed, None, &watcher_mgr)
+            self.detach_repo_session_while_bindings_locked(
+                &mut bindings,
+                trimmed,
+                None,
+                &watcher_mgr,
+            )
         }?;
         Some(Self::finalize_detached_repo_session(plan))
     }
@@ -3358,7 +3842,12 @@ impl RepoManager {
         let plan = {
             let mut bindings = lock_mutex(&self.window_bindings);
             let unreferenced_prev = bindings.bind_locked(label, repo)?;
-            self.detach_repo_session_while_bindings_locked(&unreferenced_prev, None, &watcher_mgr)
+            self.detach_repo_session_while_bindings_locked(
+                &mut bindings,
+                &unreferenced_prev,
+                None,
+                &watcher_mgr,
+            )
         }?;
         Some(Self::finalize_detached_repo_session(plan))
     }
@@ -3436,6 +3925,77 @@ impl RepoManager {
         self.get_handle(&repo_id).ok()
     }
 
+    /// 按统一锁序 `window_bindings -> registry` 核对指定窗口是否仍绑定到处于活跃状态且代次匹配的仓库会话（供原生显示/聚焦前有效性守卫，RES-R1-P1-03）
+    pub fn is_window_bound_to_active_session(
+        &self,
+        window_label: &str,
+        repo_id: &str,
+        expected_generation: u64,
+    ) -> bool {
+        let label = window_label.trim();
+        let repo = repo_id.trim();
+        if label.is_empty() || repo.is_empty() || expected_generation == 0 {
+            return false;
+        }
+        let bindings = lock_mutex(&self.window_bindings);
+        if !bindings
+            .window_to_repo
+            .get(label)
+            .is_some_and(|owner| owner == repo)
+        {
+            return false;
+        }
+        let reg = lock_mutex(&self.registry);
+        reg.get(repo)
+            .and_then(|slot| slot.get())
+            .is_some_and(|h| h.is_session_active() && h.session_generation() == expected_generation)
+    }
+
+    /// 原生窗口显示/聚焦失败或激活前会话失效时的统一回滚入口（RES-R1-P1-03）：
+    /// 按 `window_bindings -> registry` 锁序解绑失败窗口，若目标仓已无其他窗口或并发保留位引用则按精确代次摘除会话与 watcher。
+    pub fn rollback_window_after_native_activation_failure(
+        &self,
+        window_label: &str,
+        repo_id: &str,
+        expected_generation: u64,
+    ) -> Option<ClosedRepoSession> {
+        let label = window_label.trim();
+        let repo = repo_id.trim();
+        if label.is_empty() || repo.is_empty() {
+            return None;
+        }
+        let watcher_mgr = self.effective_watcher_registry();
+        let (plan, notify) = {
+            let mut bindings = lock_mutex(&self.window_bindings);
+            let unreferenced = if bindings
+                .window_to_repo
+                .get(label)
+                .is_some_and(|owner| owner == repo)
+            {
+                bindings
+                    .unbind_locked(label)
+                    .is_some_and(|(_, still_ref)| !still_ref)
+            } else {
+                !bindings.repo_to_windows.contains_key(repo)
+                    && !bindings.opening_by_repo.contains_key(repo)
+            };
+            let plan = if unreferenced && expected_generation > 0 {
+                self.detach_repo_session_while_bindings_locked(
+                    &mut bindings,
+                    repo,
+                    Some(expected_generation),
+                    &watcher_mgr,
+                )
+            } else {
+                None
+            };
+            let notify = bindings.signal_state_change_locked();
+            (plan, notify)
+        };
+        notify.notify_waiters();
+        plan.map(Self::finalize_detached_repo_session)
+    }
+
     /// 在同一原子临界区内完成窗口解绑、最后引用判定、会话失效、句柄与对应代次 watcher 一次性摘除（P1-05）；
     /// 若原仓库仍被其他窗口或开窗保留位引用则返回 `None`，否则返回 `Some(ClosedRepoSession)` 供调用方锁外等待停机。
     pub fn release_window_and_close_session(
@@ -3453,7 +4013,12 @@ impl RepoManager {
             if still_referenced {
                 return None;
             }
-            self.detach_repo_session_while_bindings_locked(&repo_id, None, &watcher_mgr)
+            self.detach_repo_session_while_bindings_locked(
+                &mut bindings,
+                &repo_id,
+                None,
+                &watcher_mgr,
+            )
         }?;
         Some(Self::finalize_detached_repo_session(plan))
     }
@@ -3464,69 +4029,40 @@ impl RepoManager {
             .map(|session| session.repo_id)
     }
 
-    /// 记录 Clone 刚刚成功交付的仓库物理目录身份、规范路径与精确会话代次，供随后首次开窗在一切原生副作用前核验（I-R1-P1-04 / P1-05）
+    /// 记录 Clone 刚刚成功交付的仓库物理目录身份、操作代次、规范路径与精确会话代次，供随后首次开窗全流程核验（I-R2-P1-01 / I-R2-P1-04 / I-R2-P1-05）：
+    /// - 严格按 `(operation_id, clone_generation, expected_repo_id, session_generation)` 归属，绝不因新克隆复用既有 `operation_id` 而误删另一仓库或另一代次的活跃预期。
     pub fn record_clone_delivery_expectation(&self, expectation: CloneDeliveryExpectation) {
-        let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
-        deliveries.retain(|existing| {
-            existing.operation_id != expectation.operation_id
-                && !(existing.expected_repo_id == expectation.expected_repo_id
-                    && existing.session_generation == expectation.session_generation)
+        let mut bindings = lock_mutex(&self.window_bindings);
+        self.prune_stale_clone_deliveries_locked(&mut bindings);
+        bindings.pending_clone_deliveries.retain(|existing| {
+            let same_clone_op_instance = existing.operation_id == expectation.operation_id
+                && existing.clone_generation == expectation.clone_generation
+                && existing.expected_repo_id == expectation.expected_repo_id;
+            let same_repo_session = existing.expected_repo_id == expectation.expected_repo_id
+                && existing.session_generation == expectation.session_generation;
+            !same_clone_op_instance && !same_repo_session
         });
-        deliveries.push(ExpectedCloneDelivery {
-            raw_target_path: expectation.raw_target_path,
-            canonical_worktree_root: expectation.canonical_worktree_root,
-            canonical_git_dir: expectation.canonical_git_dir,
-            canonical_common_dir: expectation.canonical_common_dir,
-            expected_repo_id: expectation.expected_repo_id,
-            session_generation: expectation.session_generation,
-            operation_id: expectation.operation_id,
-            worktree_identity: expectation.worktree_identity,
-            git_dir_identity: expectation.git_dir_identity,
-            common_dir_identity: expectation.common_dir_identity,
-        });
-    }
-
-    /// 仅匹配并提取“仍处于原 Clone 交付会话代次且尚未绑定任何窗口”的活跃待交付预期记录：
-    /// - 惰性淘汰原会话已关闭或已绑定窗口的过期条目，避免普通路径打开误消费或影响已重开会话（I-R1-P1-05）；
-    /// - 当 `consume_only_if_matched == true` 时仅移除命中的那一条 `operation_id`，绝不波及无关交付记录。
-    fn take_active_unreferenced_clone_delivery(
-        &self,
-        raw_input_path: &Path,
-        abs_input_path: Option<&Path>,
-        canonical_worktree_path: Option<&Path>,
-    ) -> Option<ExpectedCloneDelivery> {
-        let mut deliveries = lock_mutex(&self.pending_clone_deliveries);
-        if deliveries.is_empty() {
-            return None;
-        }
-
-        // 先淘汰已失效（原会话已关闭、已被新代次取代、或已成功绑定窗口）的陈旧交付预期
-        {
-            let bindings = lock_mutex(&self.window_bindings);
-            let reg = lock_mutex(&self.registry);
-            deliveries.retain(|entry| {
-                let session_still_current = reg
-                    .get(&entry.expected_repo_id)
-                    .and_then(|slot| slot.get())
-                    .is_some_and(|h| {
-                        h.is_session_active() && h.session_generation() == entry.session_generation
-                    });
-                let unbound = !bindings
-                    .repo_to_windows
-                    .contains_key(&entry.expected_repo_id);
-                session_still_current && unbound
+        bindings
+            .pending_clone_deliveries
+            .push(ExpectedCloneDelivery {
+                raw_target_path: expectation.raw_target_path,
+                canonical_worktree_root: expectation.canonical_worktree_root,
+                canonical_git_dir: expectation.canonical_git_dir,
+                canonical_common_dir: expectation.canonical_common_dir,
+                expected_repo_id: expectation.expected_repo_id,
+                session_generation: expectation.session_generation,
+                operation_id: expectation.operation_id,
+                clone_generation: expectation.clone_generation,
+                worktree_identity: expectation.worktree_identity,
+                git_dir_identity: expectation.git_dir_identity,
+                common_dir_identity: expectation.common_dir_identity,
+                claimed_by_reservation_id: None,
             });
-        }
-
-        let matched_idx = deliveries.iter().position(|entry| {
-            entry.matches_input_paths(raw_input_path, abs_input_path, canonical_worktree_path)
-        })?;
-        Some(deliveries.remove(matched_idx))
     }
 
     /// 严格按精确 `(repo_id, expected_generation)` 摘除未被任何窗口或并发开窗保留位引用的孤立 Clone 交付会话，
-    /// 返回完整 `ClosedRepoSession` 交由上层完成在途任务取消与 watcher 停机等待（I-R1-P1-05：绝不传 `None` 代次或丢弃回收结果）
-    fn close_unreferenced_repo_session_for_generation(
+    /// 返回完整 `ClosedRepoSession` 交由上层完成在途任务取消与 watcher 停机等待（I-R2-P1-04：供 Clone 登记漂移路径与开窗漂移路径共用）
+    pub(crate) fn close_unreferenced_repo_session_for_generation(
         &self,
         repo_id: &str,
         expected_generation: u64,
@@ -3536,13 +4072,14 @@ impl RepoManager {
         }
         let watcher_mgr = self.effective_watcher_registry();
         let plan = {
-            let bindings = lock_mutex(&self.window_bindings);
+            let mut bindings = lock_mutex(&self.window_bindings);
             if bindings.repo_to_windows.contains_key(repo_id)
                 || bindings.opening_by_repo.contains_key(repo_id)
             {
                 return None;
             }
             self.detach_repo_session_while_bindings_locked(
+                &mut bindings,
                 repo_id,
                 Some(expected_generation),
                 &watcher_mgr,
@@ -3552,8 +4089,9 @@ impl RepoManager {
     }
 
     /// 两阶段聚焦或开窗入口（含失败时的精确代次已摘除会话返回值，供 `lib.rs` 执行完整在途资源与 watcher 停机回收）：
-    /// - 保留 `requestId` 的纯净请求标识语义，完全基于后端真实登记的 `ExpectedCloneDelivery`（含工作树/Git目录/公共目录底层物理身份与会话代次）核验；
-    /// - 在分配窗口保留位、打开句柄、挂载 watcher、创建/聚焦原生窗口与写入最近记录之前拦截跨路径与同路径物理仓库替换漂移。
+    /// - 保留 `requestId` 的纯净请求标识语义，并在单一 `window_bindings -> registry` 锁序临界区内完成交付预期核验、漂移判定与窗口保留位认领（I-R2-P1-01 / P1-04 / P1-05）；
+    /// - 匹配通过时仅将交付预期标记为被本次保留位认领而不提前删除，直至 `commit_with_cleanup()` 最终物理身份复核通过才移除；
+    /// - 若建窗或 watcher 启动瞬态失败回滚，恢复待交付预期记录供后续重试继续校验。
     pub async fn begin_focus_or_open_repo_with_cleanup(
         self: &Arc<Self>,
         request: WindowFocusRequest,
@@ -3574,56 +4112,323 @@ impl RepoManager {
         }
 
         let input_path = PathBuf::from(&raw_path);
-        let input_path_for_resolve = input_path.clone();
-        let resolved_probe = tokio::task::spawn_blocking(move || {
-            let abs_input = if input_path_for_resolve.is_absolute() {
-                Some(input_path_for_resolve.clone())
-            } else {
-                std::env::current_dir()
-                    .ok()
-                    .map(|cwd| cwd.join(&input_path_for_resolve))
-            };
-            let canonical_res = resolve_canonical_repo_paths(&input_path_for_resolve);
-            match canonical_res {
-                Ok(canonical) => {
-                    let wt_id =
-                        crate::platform::symlink_file_identity(&canonical.worktree_root).ok();
-                    let gd_id = crate::platform::symlink_file_identity(&canonical.git_dir).ok();
-                    let cd_id = crate::platform::symlink_file_identity(&canonical.common_dir).ok();
-                    (abs_input, Ok((canonical, wt_id, gd_id, cd_id)))
-                }
-                Err(err) => (abs_input, Err(err)),
-            }
-        })
-        .await
-        .map_err(|err| {
-            FocusOrOpenFailure::boxed(
-                AppError::internal_error(format!(
-                    "Failed joining canonical repository path resolution task: {err}"
-                )),
-                None,
-            )
-        })?;
+        // RES-R1-P1-02：已认领的 Clone 交付预期持续保护原路径与预期仓库；并发请求等待在途交付完成或失败，超时即拒绝绝不绕过
+        const CLAIMED_CLONE_DELIVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+        let wait_deadline = Instant::now() + CLAIMED_CLONE_DELIVERY_WAIT_TIMEOUT;
 
-        let (abs_input, canonical_outcome) = resolved_probe;
-        let (canonical, actual_wt_id, actual_gd_id, actual_cd_id) = match canonical_outcome {
-            Ok(tuple) => tuple,
-            Err(resolve_err) => {
-                // 仅当失败路径精确命中一条当前仍活跃未绑定窗口的 Clone 交付预期时，才消费该条目并按精确代次回收原会话
-                if let Some(delivery) = self.take_active_unreferenced_clone_delivery(
-                    &input_path,
-                    abs_input.as_deref(),
+        loop {
+            let input_path_for_resolve = input_path.clone();
+            let resolved_probe = tokio::task::spawn_blocking(move || {
+                let abs_input = if input_path_for_resolve.is_absolute() {
+                    Some(input_path_for_resolve.clone())
+                } else {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|cwd| cwd.join(&input_path_for_resolve))
+                };
+                let canonical_res = resolve_canonical_repo_paths(&input_path_for_resolve);
+                (abs_input, canonical_res)
+            })
+            .await
+            .map_err(|err| {
+                FocusOrOpenFailure::boxed(
+                    AppError::internal_error(format!(
+                        "Failed joining canonical repository path resolution task: {err}"
+                    )),
                     None,
-                ) {
-                    let closed_session = self.close_unreferenced_repo_session_for_generation(
-                        &delivery.expected_repo_id,
-                        delivery.session_generation,
+                )
+            })?;
+
+            let (abs_input, canonical_outcome) = resolved_probe;
+            let canonical = match canonical_outcome {
+                Ok(canonical) => canonical,
+                Err(resolve_err) => {
+                    // RES-R1-P1-02：无论交付预期是否已被其他保留位认领，路径失效时均拒绝放行；仅在未被认领时消费条目并摘除原会话
+                    let watcher_mgr = self.effective_watcher_registry();
+                    let drift_cleanup = {
+                        let mut bindings = lock_mutex(&self.window_bindings);
+                        self.prune_stale_clone_deliveries_locked(&mut bindings);
+                        let matched_idx =
+                            bindings.pending_clone_deliveries.iter().position(|entry| {
+                                entry.matches_input_paths(&input_path, abs_input.as_deref(), None)
+                            });
+                        if let Some(idx) = matched_idx {
+                            let unclaimed_and_idle = bindings.pending_clone_deliveries[idx]
+                                .claimed_by_reservation_id
+                                .is_none()
+                                && !bindings.opening_by_repo.contains_key(
+                                    &bindings.pending_clone_deliveries[idx].expected_repo_id,
+                                );
+                            if unclaimed_and_idle {
+                                let delivery = bindings.pending_clone_deliveries.remove(idx);
+                                let plan = self.detach_repo_session_while_bindings_locked(
+                                    &mut bindings,
+                                    &delivery.expected_repo_id,
+                                    Some(delivery.session_generation),
+                                    &watcher_mgr,
+                                );
+                                let notify = bindings.signal_state_change_locked();
+                                Some((delivery, plan, Some(notify)))
+                            } else {
+                                let delivery = bindings.pending_clone_deliveries[idx].clone();
+                                Some((delivery, None, None))
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((delivery, plan, notify)) = drift_cleanup {
+                        if let Some(n) = notify {
+                            n.notify_waiters();
+                        }
+                        let closed_session = plan.map(Self::finalize_detached_repo_session);
+                        return Err(FocusOrOpenFailure::boxed(
+                            AppError::stale_state(
+                                format!(
+                                    "Clone delivery target path became invalid before window open for repo '{}': {}",
+                                    delivery.expected_repo_id, resolve_err.message
+                                ),
+                                Some(req_id),
+                                None,
+                                None,
+                            )
+                            .with_sanitized_details(serde_json::json!({
+                                "reason": "clone_delivery_repo_id_mismatch",
+                                "expectedRepoId": delivery.expected_repo_id,
+                                "operationId": delivery.operation_id,
+                                "cloneGeneration": delivery.clone_generation,
+                                "sessionGeneration": delivery.session_generation,
+                                "physicalIdentityDrifted": true,
+                            }))
+                            .sanitize(),
+                            closed_session,
+                        ));
+                    }
+                    return Err(FocusOrOpenFailure::boxed(resolve_err, None));
+                }
+            };
+
+            let repo_id = derive_repo_id(&canonical.git_dir);
+            let canonical_worktree_path = canonical_path_to_string(&canonical.worktree_root);
+            let canonical_git_dir_path = canonical_path_to_string(&canonical.git_dir);
+
+            enum FocusSlotDecision {
+                CloneDeliveryDrifted {
+                    delivery: ExpectedCloneDelivery,
+                    physical_match: bool,
+                    plan: Option<DetachRepoPlan>,
+                    notify: Option<Arc<Notify>>,
+                },
+                WaitClaimedCloneDelivery {
+                    delivery: ExpectedCloneDelivery,
+                    state_rx: watch::Receiver<u64>,
+                },
+                ExistingWindow(String),
+                ConcurrentReservation(OpenReservation),
+                ReservedNew {
+                    window_label: String,
+                    reservation_id: u64,
+                    claimed_clone_delivery: Option<ExpectedCloneDelivery>,
+                },
+            }
+
+            let watcher_mgr = self.effective_watcher_registry();
+            let decision = {
+                let mut state = lock_mutex(&self.window_bindings);
+                self.prune_stale_clone_deliveries_locked(&mut state);
+
+                // RES-R1-P1-02 / I-R2-P1-01 / P1-04 / P1-05：匹配任何活跃待交付预期（包括已被并发开窗认领者），杜绝并发绕过替换仓打开
+                let matched_delivery_idx =
+                    state.pending_clone_deliveries.iter().position(|entry| {
+                        entry.matches_input_paths(
+                            &input_path,
+                            abs_input.as_deref(),
+                            Some(&canonical.worktree_root),
+                        )
+                    });
+
+                if let Some(idx) = matched_delivery_idx {
+                    let paths_match = {
+                        let delivery = &state.pending_clone_deliveries[idx];
+                        delivery.expected_repo_id == repo_id
+                            && delivery.canonical_worktree_root == canonical.worktree_root
+                            && delivery.canonical_git_dir == canonical.git_dir
+                            && delivery.canonical_common_dir == canonical.common_dir
+                    };
+                    let physical_match = {
+                        let delivery = &state.pending_clone_deliveries[idx];
+                        canonical.worktree_identity == delivery.worktree_identity
+                            && canonical.git_dir_identity == delivery.git_dir_identity
+                            && canonical.common_dir_identity == delivery.common_dir_identity
+                    };
+                    let unclaimed_and_idle = state.pending_clone_deliveries[idx]
+                        .claimed_by_reservation_id
+                        .is_none()
+                        && !state
+                            .opening_by_repo
+                            .contains_key(&state.pending_clone_deliveries[idx].expected_repo_id);
+
+                    if !paths_match || !physical_match {
+                        if unclaimed_and_idle {
+                            let delivery = state.pending_clone_deliveries.remove(idx);
+                            let plan = self.detach_repo_session_while_bindings_locked(
+                                &mut state,
+                                &delivery.expected_repo_id,
+                                Some(delivery.session_generation),
+                                &watcher_mgr,
+                            );
+                            let notify = state.signal_state_change_locked();
+                            FocusSlotDecision::CloneDeliveryDrifted {
+                                delivery,
+                                physical_match,
+                                plan,
+                                notify: Some(notify),
+                            }
+                        } else {
+                            // 交付已被另一在途请求认领，但目标路径已漂移：立即拒绝本请求，绝不绕过打开替代仓（保留原认领由原请求提交期一并清理）
+                            let delivery = state.pending_clone_deliveries[idx].clone();
+                            FocusSlotDecision::CloneDeliveryDrifted {
+                                delivery,
+                                physical_match,
+                                plan: None,
+                                notify: None,
+                            }
+                        }
+                    } else if !unclaimed_and_idle {
+                        // 目标路径与物理身份仍合法，但前序请求正认领此交付：订阅状态变更后有界等待其完成或失败
+                        let delivery = state.pending_clone_deliveries[idx].clone();
+                        let state_rx = state.commit_seq_tx.subscribe();
+                        FocusSlotDecision::WaitClaimedCloneDelivery { delivery, state_rx }
+                    } else {
+                        // 校验通过且空闲：认领但不删除，保留至 `commit_with_cleanup()` 最终提交成功才移除
+                        let window_label =
+                            state.allocate_window_label(request.preferred_window_label.as_deref());
+                        state.next_reservation_id = state.next_reservation_id.saturating_add(1);
+                        let reservation_id = state.next_reservation_id;
+                        state.opening_by_repo.insert(
+                            repo_id.clone(),
+                            OpenReservation {
+                                reservation_id,
+                                repo_id: repo_id.clone(),
+                                window_label: window_label.clone(),
+                                canonical_worktree_path: canonical_worktree_path.clone(),
+                                canonical_git_dir_path: canonical_git_dir_path.clone(),
+                            },
+                        );
+                        state
+                            .reserved_windows
+                            .insert(window_label.clone(), repo_id.clone());
+                        state.pending_clone_deliveries[idx].claimed_by_reservation_id =
+                            Some(reservation_id);
+                        let claimed = state.pending_clone_deliveries[idx].clone();
+                        FocusSlotDecision::ReservedNew {
+                            window_label,
+                            reservation_id,
+                            claimed_clone_delivery: Some(claimed),
+                        }
+                    }
+                } else if let Some(existing_label) = state.window_label_for_repo_locked(&repo_id) {
+                    FocusSlotDecision::ExistingWindow(existing_label)
+                } else if let Some(existing_res) = state.opening_by_repo.get(&repo_id).cloned() {
+                    FocusSlotDecision::ConcurrentReservation(existing_res)
+                } else {
+                    let window_label =
+                        state.allocate_window_label(request.preferred_window_label.as_deref());
+                    state.next_reservation_id = state.next_reservation_id.saturating_add(1);
+                    let reservation_id = state.next_reservation_id;
+                    state.opening_by_repo.insert(
+                        repo_id.clone(),
+                        OpenReservation {
+                            reservation_id,
+                            repo_id: repo_id.clone(),
+                            window_label: window_label.clone(),
+                            canonical_worktree_path: canonical_worktree_path.clone(),
+                            canonical_git_dir_path: canonical_git_dir_path.clone(),
+                        },
                     );
+                    state
+                        .reserved_windows
+                        .insert(window_label.clone(), repo_id.clone());
+                    FocusSlotDecision::ReservedNew {
+                        window_label,
+                        reservation_id,
+                        claimed_clone_delivery: None,
+                    }
+                }
+            };
+
+            match decision {
+                FocusSlotDecision::WaitClaimedCloneDelivery {
+                    delivery,
+                    mut state_rx,
+                } => {
+                    let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(FocusOrOpenFailure::boxed(
+                            AppError::stale_state(
+                                format!(
+                                    "Timed out waiting for in-flight clone delivery open for repo '{}' (op '{}')",
+                                    delivery.expected_repo_id, delivery.operation_id
+                                ),
+                                Some(req_id),
+                                None,
+                                None,
+                            )
+                            .with_sanitized_details(serde_json::json!({
+                                "reason": "clone_delivery_in_flight_timeout",
+                                "expectedRepoId": delivery.expected_repo_id,
+                                "operationId": delivery.operation_id,
+                                "cloneGeneration": delivery.clone_generation,
+                                "sessionGeneration": delivery.session_generation,
+                            }))
+                            .sanitize(),
+                            None,
+                        ));
+                    }
+                    match tokio::time::timeout(remaining, state_rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) | Err(_) => {
+                            return Err(FocusOrOpenFailure::boxed(
+                                AppError::stale_state(
+                                    format!(
+                                        "Timed out waiting for in-flight clone delivery open for repo '{}' (op '{}')",
+                                        delivery.expected_repo_id, delivery.operation_id
+                                    ),
+                                    Some(req_id),
+                                    None,
+                                    None,
+                                )
+                                .with_sanitized_details(serde_json::json!({
+                                    "reason": "clone_delivery_in_flight_timeout",
+                                    "expectedRepoId": delivery.expected_repo_id,
+                                    "operationId": delivery.operation_id,
+                                    "cloneGeneration": delivery.clone_generation,
+                                    "sessionGeneration": delivery.session_generation,
+                                }))
+                                .sanitize(),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                FocusSlotDecision::CloneDeliveryDrifted {
+                    delivery,
+                    physical_match,
+                    plan,
+                    notify,
+                } => {
+                    if let Some(n) = notify {
+                        n.notify_waiters();
+                    }
+                    let closed_session = plan.map(Self::finalize_detached_repo_session);
                     return Err(FocusOrOpenFailure::boxed(
                         AppError::stale_state(
                             format!(
-                                "Clone delivery target path became invalid before window open for repo '{}': {}",
-                                delivery.expected_repo_id, resolve_err.message
+                                "Clone delivery repository identity drifted before window open: expected repo '{}' (op '{}'), actual repo '{}' (physical_match={})",
+                                delivery.expected_repo_id,
+                                delivery.operation_id,
+                                repo_id,
+                                physical_match
                             ),
                             Some(req_id),
                             None,
@@ -3632,173 +4437,150 @@ impl RepoManager {
                         .with_sanitized_details(serde_json::json!({
                             "reason": "clone_delivery_repo_id_mismatch",
                             "expectedRepoId": delivery.expected_repo_id,
+                            "actualRepoId": repo_id,
                             "operationId": delivery.operation_id,
+                            "cloneGeneration": delivery.clone_generation,
                             "sessionGeneration": delivery.session_generation,
-                            "physicalIdentityDrifted": true,
+                            "physicalIdentityDrifted": !physical_match,
                         }))
                         .sanitize(),
                         closed_session,
                     ));
                 }
-                return Err(FocusOrOpenFailure::boxed(resolve_err, None));
-            }
-        };
-
-        let repo_id = derive_repo_id(&canonical.git_dir);
-
-        // I-R1-P1-04 & I-R1-P1-05：在分配窗口保留位、打开句柄、挂载 watcher、创建/聚焦原生窗口与写入 recents 之前，
-        // 完整核验后端登记的交付预期（同时校验 repoId、规范路径与工作树/Git目录/公共目录底层物理节点身份）
-        if let Some(delivery) = self.take_active_unreferenced_clone_delivery(
-            &input_path,
-            abs_input.as_deref(),
-            Some(&canonical.worktree_root),
-        ) {
-            let paths_match = delivery.expected_repo_id == repo_id
-                && delivery.canonical_worktree_root == canonical.worktree_root
-                && delivery.canonical_git_dir == canonical.git_dir
-                && delivery.canonical_common_dir == canonical.common_dir;
-            let physical_match = actual_wt_id == Some(delivery.worktree_identity)
-                && actual_gd_id == Some(delivery.git_dir_identity)
-                && actual_cd_id == Some(delivery.common_dir_identity);
-
-            if !paths_match || !physical_match {
-                let closed_session = self.close_unreferenced_repo_session_for_generation(
-                    &delivery.expected_repo_id,
-                    delivery.session_generation,
-                );
-                return Err(FocusOrOpenFailure::boxed(
-                    AppError::stale_state(
-                        format!(
-                            "Clone delivery repository identity drifted before window open: expected repo '{}' (op '{}'), actual repo '{}' (physical_match={})",
-                            delivery.expected_repo_id,
-                            delivery.operation_id,
-                            repo_id,
-                            physical_match
-                        ),
-                        Some(req_id),
-                        None,
-                        None,
-                    )
-                    .with_sanitized_details(serde_json::json!({
-                        "reason": "clone_delivery_repo_id_mismatch",
-                        "expectedRepoId": delivery.expected_repo_id,
-                        "actualRepoId": repo_id,
-                        "operationId": delivery.operation_id,
-                        "sessionGeneration": delivery.session_generation,
-                        "physicalIdentityDrifted": !physical_match,
-                    }))
-                    .sanitize(),
-                    closed_session,
-                ));
-            }
-        }
-
-        let canonical_worktree_path = canonical_path_to_string(&canonical.worktree_root);
-        let canonical_git_dir_path = canonical_path_to_string(&canonical.git_dir);
-
-        enum FocusSlotDecision {
-            ExistingWindow(String),
-            ConcurrentReservation(OpenReservation),
-            ReservedNew {
-                window_label: String,
-                reservation_id: u64,
-            },
-        }
-
-        let decision = {
-            let mut state = lock_mutex(&self.window_bindings);
-            if let Some(existing_label) = state.window_label_for_repo_locked(&repo_id) {
-                FocusSlotDecision::ExistingWindow(existing_label)
-            } else if let Some(existing_res) = state.opening_by_repo.get(&repo_id).cloned() {
-                FocusSlotDecision::ConcurrentReservation(existing_res)
-            } else {
-                let window_label =
-                    state.allocate_window_label(request.preferred_window_label.as_deref());
-                state.next_reservation_id = state.next_reservation_id.saturating_add(1);
-                let reservation_id = state.next_reservation_id;
-                state.opening_by_repo.insert(
-                    repo_id.clone(),
-                    OpenReservation {
-                        reservation_id,
-                        repo_id: repo_id.clone(),
-                        window_label: window_label.clone(),
-                        canonical_worktree_path: canonical_worktree_path.clone(),
-                        canonical_git_dir_path: canonical_git_dir_path.clone(),
-                    },
-                );
-                state
-                    .reserved_windows
-                    .insert(window_label.clone(), repo_id.clone());
+                FocusSlotDecision::ConcurrentReservation(res) => {
+                    return Ok(WindowFocusPreparation::ReservedConcurrent {
+                        response: WindowFocusResponse {
+                            outcome: WindowFocusOutcome::ReservedConcurrent,
+                            window_label: res.window_label,
+                            repo_id: res.repo_id,
+                            canonical_worktree_path: res.canonical_worktree_path,
+                            canonical_git_dir_path: res.canonical_git_dir_path,
+                            snapshot: None,
+                        },
+                    });
+                }
+                FocusSlotDecision::ExistingWindow(existing_label) => {
+                    let (handle, snapshot) = self
+                        .open_repo_handle_with_expected_identity(canonical, None)
+                        .await
+                        .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
+                    return Ok(WindowFocusPreparation::FocusedExisting {
+                        response: WindowFocusResponse {
+                            outcome: WindowFocusOutcome::FocusedExisting,
+                            window_label: existing_label,
+                            repo_id: handle.repo_id().to_string(),
+                            canonical_worktree_path,
+                            canonical_git_dir_path,
+                            snapshot: Some(snapshot),
+                        },
+                        handle,
+                    });
+                }
                 FocusSlotDecision::ReservedNew {
                     window_label,
                     reservation_id,
-                }
-            }
-        };
+                    claimed_clone_delivery,
+                } => {
+                    let mut reservation_guard = OpenReservationGuard {
+                        window_bindings: &self.window_bindings,
+                        repo_id: repo_id.clone(),
+                        window_label: window_label.clone(),
+                        reservation_id,
+                        disarmed: false,
+                    };
 
-        match decision {
-            FocusSlotDecision::ConcurrentReservation(res) => {
-                Ok(WindowFocusPreparation::ReservedConcurrent {
-                    response: WindowFocusResponse {
-                        outcome: WindowFocusOutcome::ReservedConcurrent,
-                        window_label: res.window_label,
-                        repo_id: res.repo_id,
-                        canonical_worktree_path: res.canonical_worktree_path,
-                        canonical_git_dir_path: res.canonical_git_dir_path,
-                        snapshot: None,
-                    },
-                })
-            }
-            FocusSlotDecision::ExistingWindow(existing_label) => {
-                let (handle, snapshot) = self
-                    .open_repo_handle_with_expected_identity(canonical, None)
-                    .await
-                    .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
-                Ok(WindowFocusPreparation::FocusedExisting {
-                    response: WindowFocusResponse {
-                        outcome: WindowFocusOutcome::FocusedExisting,
-                        window_label: existing_label,
-                        repo_id: handle.repo_id().to_string(),
+                    let had_existing_handle = self.get_handle(&repo_id).is_ok();
+                    let (handle, snapshot) = match self
+                        .open_repo_handle_with_expected_identity(canonical.clone(), None)
+                        .await
+                    {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            if let Some(delivery) = claimed_clone_delivery {
+                                if error.code == AppErrorCode::StaleState {
+                                    let watcher_mgr = self.effective_watcher_registry();
+                                    let (plan, notify) = {
+                                        let mut state = lock_mutex(&self.window_bindings);
+                                        if state
+                                            .opening_by_repo
+                                            .get(&repo_id)
+                                            .is_some_and(|rec| rec.reservation_id == reservation_id)
+                                        {
+                                            state.opening_by_repo.remove(&repo_id);
+                                        }
+                                        if state
+                                            .reserved_windows
+                                            .get(&window_label)
+                                            .is_some_and(|owner| owner == &repo_id)
+                                        {
+                                            state.reserved_windows.remove(&window_label);
+                                        }
+                                        state.pending_clone_deliveries.retain(|entry| {
+                                            !(entry.operation_id == delivery.operation_id
+                                                && entry.clone_generation
+                                                    == delivery.clone_generation
+                                                && entry.expected_repo_id
+                                                    == delivery.expected_repo_id
+                                                && entry.session_generation
+                                                    == delivery.session_generation)
+                                        });
+                                        reservation_guard.disarm();
+                                        let plan = self.detach_repo_session_while_bindings_locked(
+                                            &mut state,
+                                            &delivery.expected_repo_id,
+                                            Some(delivery.session_generation),
+                                            &watcher_mgr,
+                                        );
+                                        let notify = state.signal_state_change_locked();
+                                        (plan, notify)
+                                    };
+                                    notify.notify_waiters();
+                                    let closed = plan.map(Self::finalize_detached_repo_session);
+                                    return Err(FocusOrOpenFailure::boxed(
+                                        AppError::stale_state(
+                                            format!(
+                                                "Clone delivery repository identity drifted during handle open for repo '{}': {}",
+                                                delivery.expected_repo_id, error.message
+                                            ),
+                                            Some(req_id),
+                                            error.latest_state_version,
+                                            error.latest_index_version,
+                                        )
+                                        .with_sanitized_details(serde_json::json!({
+                                            "reason": "clone_delivery_repo_id_mismatch",
+                                            "expectedRepoId": delivery.expected_repo_id,
+                                            "actualRepoId": repo_id,
+                                            "operationId": delivery.operation_id,
+                                            "cloneGeneration": delivery.clone_generation,
+                                            "sessionGeneration": delivery.session_generation,
+                                            "physicalIdentityDrifted": true,
+                                        }))
+                                        .sanitize(),
+                                        closed,
+                                    ));
+                                }
+                            }
+                            return Err(FocusOrOpenFailure::boxed(error, None));
+                        }
+                    };
+
+                    let pending = PendingWindowOpen {
+                        manager: Arc::clone(self),
+                        reservation_id,
+                        repo_id,
+                        window_label,
+                        canonical,
                         canonical_worktree_path,
                         canonical_git_dir_path,
-                        snapshot: Some(snapshot),
-                    },
-                    handle,
-                })
-            }
-            FocusSlotDecision::ReservedNew {
-                window_label,
-                reservation_id,
-            } => {
-                let mut reservation_guard = OpenReservationGuard {
-                    window_bindings: &self.window_bindings,
-                    repo_id: repo_id.clone(),
-                    window_label: window_label.clone(),
-                    reservation_id,
-                    disarmed: false,
-                };
-
-                let had_existing_handle = self.get_handle(&repo_id).is_ok();
-                let (handle, snapshot) = self
-                    .open_repo_handle_with_expected_identity(canonical.clone(), None)
-                    .await
-                    .map_err(|error| FocusOrOpenFailure::boxed(error, None))?;
-
-                let pending = PendingWindowOpen {
-                    manager: Arc::clone(self),
-                    reservation_id,
-                    repo_id,
-                    window_label,
-                    canonical,
-                    canonical_worktree_path,
-                    canonical_git_dir_path,
-                    handle,
-                    snapshot,
-                    opened_fresh_handle: !had_existing_handle,
-                    settled: false,
-                };
-                reservation_guard.disarm();
-                Ok(WindowFocusPreparation::ReservedNew(pending))
+                        handle,
+                        snapshot,
+                        opened_fresh_handle: !had_existing_handle,
+                        claimed_clone_delivery,
+                        settled: false,
+                    };
+                    reservation_guard.disarm();
+                    return Ok(WindowFocusPreparation::ReservedNew(pending));
+                }
             }
         }
     }
@@ -3986,6 +4768,7 @@ impl RepoManager {
                             && !state.opening_by_repo.contains_key(&repo_id);
                         let plan = if unreferenced && !had_existing_handle {
                             self.detach_repo_session_while_bindings_locked(
+                                &mut state,
                                 &repo_id,
                                 Some(target_gen),
                                 &watcher_mgr,
@@ -4474,6 +5257,8 @@ fn build_rescan_failure_error(
                         "stage",
                         "repoId",
                         "anyConfigMutated",
+                        "maybeConfigMutated",
+                        "writeOutcomeUncertain",
                         "allSucceeded",
                         "succeededFields",
                         "failedFields",
@@ -4484,6 +5269,10 @@ fn build_rescan_failure_error(
                         if let Some(val) = src.get(key) {
                             dst.insert(key.to_string(), val.clone());
                         }
+                    }
+                } else if !dst.contains_key("reason") {
+                    if let Some(reason_val) = src.get("reason") {
+                        dst.insert("reason".to_string(), reason_val.clone());
                     }
                 }
             }
@@ -4578,18 +5367,22 @@ fn verify_live_worktree_identity_sync(
         )
     })?;
 
-    if actual.worktree_root == expected.worktree_root
+    let paths_match = actual.worktree_root == expected.worktree_root
         && actual.git_dir == expected.git_dir
         && actual.common_dir == expected.common_dir
         && actual.is_linked_worktree == expected.is_linked_worktree
-        && derive_repo_id(&actual.git_dir) == expected_repo_id
-    {
+        && derive_repo_id(&actual.git_dir) == expected_repo_id;
+    let physical_match = actual.worktree_identity == expected.worktree_identity
+        && actual.git_dir_identity == expected.git_dir_identity
+        && actual.common_dir_identity == expected.common_dir_identity;
+
+    if paths_match && physical_match {
         return Ok(());
     }
 
     Err(AppError::stale_state(
         format!(
-            "Repository identity drifted for '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={})",
+            "Repository identity drifted for '{}': expected (worktree={}, git_dir={}, common_dir={}, linked={}), actual (worktree={}, git_dir={}, common_dir={}, linked={}, physical_match={})",
             expected_repo_id,
             expected.worktree_root.display(),
             expected.git_dir.display(),
@@ -4599,6 +5392,7 @@ fn verify_live_worktree_identity_sync(
             actual.git_dir.display(),
             actual.common_dir.display(),
             actual.is_linked_worktree,
+            physical_match,
         ),
         operation_id,
         latest_state,
@@ -4659,7 +5453,7 @@ fn parse_symbolic_ref_target_bytes(raw: &[u8]) -> Option<&[u8]> {
 }
 
 fn config_uses_non_files_ref_storage(dir: &Path) -> bool {
-    let Ok(bytes) = fs::read(dir.join("config")) else {
+    let Ok(bytes) = crate::platform::read_regular_file_nonblocking(&dir.join("config")) else {
         return false;
     };
     let mut in_extensions = false;
@@ -4985,10 +5779,32 @@ pub fn resolve_canonical_repo_paths(input_path: &Path) -> Result<CanonicalRepoPa
         )));
     }
 
+    let worktree_identity = platform::symlink_file_identity(&worktree_root).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to inspect worktree identity '{}': {err}",
+            worktree_root.display()
+        ))
+    })?;
+    let git_dir_identity = platform::symlink_file_identity(&git_dir).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to inspect git_dir identity '{}': {err}",
+            git_dir.display()
+        ))
+    })?;
+    let common_dir_identity = platform::symlink_file_identity(&common_dir).map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to inspect common_dir identity '{}': {err}",
+            common_dir.display()
+        ))
+    })?;
+
     Ok(CanonicalRepoPaths {
         worktree_root,
         git_dir,
         common_dir,
+        worktree_identity,
+        git_dir_identity,
+        common_dir_identity,
         is_linked_worktree: resolved.is_linked_worktree,
     })
 }
@@ -11142,5 +11958,479 @@ mod tests {
                 .is_some_and(|v| v.ends_with("isolated.gitconfig")),
             "summary command must pass through isolated GIT_CONFIG_GLOBAL"
         );
+    }
+
+    /// I-R2-P1-01：存在待交付 Clone A 时，高强度并发交错执行“A 仓开窗提取交付预期”与“B 仓关闭最后一个窗口摘除会话”，
+    /// 依托单一 `window_bindings -> registry` 锁序彻底消除锁序反转死锁（有界超时断言零死锁）
+    #[test]
+    fn i_r2_p1_01_concurrent_pending_clone_open_and_close_last_window_never_deadlocks() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime for lock-order regression");
+
+        rt.block_on(async {
+            let tmp = TestTempDir::new("turret-i-r2-p1-01-lock-order");
+            let data_dir = tmp.path().join("app-data");
+            let home_dir = tmp.path().join("iso-home");
+            let xdg_dir = tmp.path().join("iso-xdg");
+            let global_cfg = tmp.path().join("global.gitconfig");
+            let system_cfg = tmp.path().join("system.gitconfig");
+            for dir in [&data_dir, &home_dir, &xdg_dir] {
+                fs::create_dir_all(dir).expect("create isolated test dir");
+            }
+            fs::write(
+                &global_cfg,
+                b"[user]\n\tname = Lock Order Test\n\temail = lock@turret.local\n",
+            )
+            .expect("write global cfg");
+            fs::write(&system_cfg, b"").expect("write system cfg");
+
+            let repo_a_dir = tmp.path().join("repo-a");
+            let repo_b_dir = tmp.path().join("repo-b");
+            let iso_envs = vec![
+                (OsString::from("HOME"), home_dir.as_os_str().to_os_string()),
+                (
+                    OsString::from("USERPROFILE"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    xdg_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    global_cfg.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    system_cfg.as_os_str().to_os_string(),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+                (
+                    OsString::from("GIT_AUTHOR_DATE"),
+                    OsString::from("1700000000 +0000"),
+                ),
+                (
+                    OsString::from("GIT_COMMITTER_DATE"),
+                    OsString::from("1700000000 +0000"),
+                ),
+            ];
+
+            let env_state = EnvFixState::new();
+            let git_bin = env_state.resolve_git_program(None);
+            let run_git = |cwd: &Path, args: &[&str]| {
+                let spec = platform::build_git_command_spec(
+                    platform::current_platform(),
+                    Some(&git_bin),
+                    &[],
+                    None,
+                    AuthMode::BackgroundNonInteractive,
+                    PathResolutionMode::BuiltinFastPaths,
+                );
+                let os_spec = OsCommandSpec {
+                    program: OsString::from(&git_bin),
+                    args: args.iter().map(OsString::from).collect(),
+                    cwd: Some(cwd.to_path_buf()),
+                    policy: spec.policy,
+                };
+                let mut cmd = platform::build_std_command_os(&os_spec);
+                for (k, v) in &iso_envs {
+                    cmd.env(k, v);
+                }
+                let out = cmd.output().expect("run isolated git");
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+
+            for dir in [&repo_a_dir, &repo_b_dir] {
+                fs::create_dir_all(dir).expect("create repo dir");
+                run_git(dir, &["init", "--template=", "-b", "main"]);
+                fs::write(dir.join("README.md"), b"lock-order\n").expect("write README");
+                run_git(dir, &["add", "README.md"]);
+                run_git(
+                    dir,
+                    &[
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "tag.gpgsign=false",
+                        "commit",
+                        "-m",
+                        "init",
+                    ],
+                );
+            }
+
+            let manager = RepoManager::with_env_and_data_dir_shared(env_state, &data_dir);
+            manager.set_git_env_overrides(iso_envs);
+
+            // 连续 20 轮同步屏障并发：每轮同时登记待交付 A 仓 + 打开 B 仓绑定最后一窗，
+            // 再通过同步屏障让线程 1 并发开窗 A（消费待交付）与线程 2 并发关闭 B 仓最后一窗（摘除会话）
+            for round in 0..20u64 {
+                let (ha, _) = manager
+                    .open_repo_handle(&repo_a_dir, None)
+                    .await
+                    .expect("open repo A");
+                let canon_a = resolve_canonical_repo_paths(&repo_a_dir).expect("canon repo A");
+                manager.record_clone_delivery_expectation(CloneDeliveryExpectation {
+                    raw_target_path: repo_a_dir.clone(),
+                    canonical_worktree_root: canon_a.worktree_root,
+                    canonical_git_dir: canon_a.git_dir,
+                    canonical_common_dir: canon_a.common_dir,
+                    expected_repo_id: ha.repo_id().to_string(),
+                    session_generation: ha.session_generation(),
+                    operation_id: format!("op-lock-order-a-{round}"),
+                    clone_generation: round + 1,
+                    worktree_identity: canon_a.worktree_identity,
+                    git_dir_identity: canon_a.git_dir_identity,
+                    common_dir_identity: canon_a.common_dir_identity,
+                });
+
+                let (hb, _) = manager
+                    .open_repo_handle(&repo_b_dir, None)
+                    .await
+                    .expect("open repo B");
+                let win_b = format!("win-b-lock-order-{round}");
+                manager.bind_window_repo(&win_b, hb.repo_id());
+
+                /// 有界双方同步门闩（基于 `Mutex + Condvar::wait_timeout`，绝不永久阻塞线程池，RES-R1-P2-02）
+                struct BoundedTwoPartyGate {
+                    state: StdMutex<(usize, bool)>,
+                    cv: std::sync::Condvar,
+                }
+                impl BoundedTwoPartyGate {
+                    fn new() -> Self {
+                        Self {
+                            state: StdMutex::new((0, false)),
+                            cv: std::sync::Condvar::new(),
+                        }
+                    }
+                    fn wait_bounded(&self, timeout: Duration) -> Result<(), &'static str> {
+                        let deadline = Instant::now() + timeout;
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.1 {
+                            return Err("gate aborted");
+                        }
+                        guard.0 += 1;
+                        if guard.0 >= 2 {
+                            self.cv.notify_all();
+                            return Ok(());
+                        }
+                        while guard.0 < 2 && !guard.1 {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                guard.1 = true;
+                                self.cv.notify_all();
+                                return Err("gate timed out");
+                            }
+                            let (next_guard, wait_res) =
+                                self.cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                            if wait_res.timed_out() && guard.0 < 2 {
+                                guard.1 = true;
+                                self.cv.notify_all();
+                                return Err("gate timed out");
+                            }
+                        }
+                        if guard.1 {
+                            Err("gate aborted")
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    fn abort(&self) {
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.1 = true;
+                        self.cv.notify_all();
+                    }
+                }
+
+                let start_gate = Arc::new(BoundedTwoPartyGate::new());
+                let mgr_a = Arc::clone(&manager);
+                let path_a = repo_a_dir.clone();
+                let gate_a = Arc::clone(&start_gate);
+                let win_a = format!("win-a-lock-order-{round}");
+                let mut open_a_fut = tokio::spawn(async move {
+                    let gate_wait = tokio::task::spawn_blocking(move || {
+                        gate_a.wait_bounded(Duration::from_secs(3))
+                    })
+                    .await
+                    .expect("join gate_a");
+                    assert!(gate_wait.is_ok(), "bounded start gate A failed: {gate_wait:?}");
+                    let prep = mgr_a
+                        .begin_focus_or_open_repo(WindowFocusRequest {
+                            path: path_a.to_string_lossy().into_owned(),
+                            preferred_window_label: Some(win_a),
+                            request_id: format!("req-lock-order-a-{round}"),
+                        })
+                        .await
+                        .expect("begin open repo A");
+                    match prep {
+                        WindowFocusPreparation::ReservedNew(pending) => {
+                            let _ = pending.commit().await.expect("commit open repo A");
+                        }
+                        WindowFocusPreparation::FocusedExisting { .. }
+                        | WindowFocusPreparation::ReservedConcurrent { .. } => {
+                            panic!("expected ReservedNew for fresh repo A in round {round}");
+                        }
+                    }
+                });
+
+                let mgr_b = Arc::clone(&manager);
+                let gate_b = Arc::clone(&start_gate);
+                let win_b_clone = win_b.clone();
+                let mut close_b_fut = tokio::task::spawn_blocking(move || {
+                    let gate_wait = gate_b.wait_bounded(Duration::from_secs(3));
+                    assert!(gate_wait.is_ok(), "bounded start gate B failed: {gate_wait:?}");
+                    mgr_b
+                        .release_window_and_close_session(&win_b_clone)
+                        .expect("close last window for repo B must detach session")
+                });
+
+                let round_deadline = Instant::now() + Duration::from_secs(8);
+                let open_res = tokio::time::timeout(
+                    round_deadline.saturating_duration_since(Instant::now()),
+                    &mut open_a_fut,
+                )
+                .await;
+                let close_res = tokio::time::timeout(
+                    round_deadline.saturating_duration_since(Instant::now()),
+                    &mut close_b_fut,
+                )
+                .await;
+                if open_res.is_err() || close_res.is_err() {
+                    start_gate.abort();
+                    open_a_fut.abort();
+                    close_b_fut.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), open_a_fut).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), close_b_fut).await;
+                    panic!(
+                        "round {round} timed out (open_ok={}, close_ok={}): lock-order inversion deadlock detected between pending clone open and window close",
+                        open_res.is_ok(),
+                        close_res.is_ok()
+                    );
+                }
+                open_res
+                    .expect("open timeout")
+                    .expect("join open A");
+                let closed_b = close_res
+                    .expect("close timeout")
+                    .expect("join close B");
+                closed_b.wait_for_watcher_stop().await;
+
+                // 释放本轮 A 仓窗口准备下一轮
+                let win_a_cleanup = format!("win-a-lock-order-{round}");
+                if let Some(closed_a) = manager.release_window_and_close_session(&win_a_cleanup) {
+                    closed_a.wait_for_watcher_stop().await;
+                }
+            }
+        });
+    }
+
+    /// RES-R1-P1-02：已认领的 Clone 交付预期在途期间，既阻断并发开窗绕过打开替代仓 B，也让合法同路径并发开窗等待交付完成转为 `FocusedExisting`
+    #[test]
+    fn res_r2_p1_02_claimed_clone_delivery_blocks_concurrent_drift_and_waits_for_commit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread rt");
+        rt.block_on(async {
+            let root = TestTempDir::new("res-r2-p1-02-claimed-delivery");
+            let data_dir = root.path().join("app-data");
+            let repo_a = root.path().join("target-repo");
+            let repo_b_stage = root.path().join("replacement-repo");
+            let repo_a_backup = root.path().join("target-repo-backup");
+            init_test_repo(&repo_a);
+            init_test_repo(&repo_b_stage);
+
+            let manager = RepoManager::with_data_dir_shared(&data_dir);
+
+            // 场景 1：请求 A 认领 Clone 交付但尚未提交 -> 磁盘路径被替换成替代仓 B -> 并发请求 2 必须被拒绝（StaleState），绝不能绕过保护打开 B
+            let (ha, _) = manager
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open repo A");
+            let canon_a = resolve_canonical_repo_paths(&repo_a).expect("canon A");
+            manager.record_clone_delivery_expectation(CloneDeliveryExpectation {
+                raw_target_path: repo_a.clone(),
+                canonical_worktree_root: canon_a.worktree_root.clone(),
+                canonical_git_dir: canon_a.git_dir.clone(),
+                canonical_common_dir: canon_a.common_dir.clone(),
+                expected_repo_id: ha.repo_id().to_string(),
+                session_generation: ha.session_generation(),
+                operation_id: "op-res-p1-02-drift".to_string(),
+                clone_generation: 1,
+                worktree_identity: canon_a.worktree_identity,
+                git_dir_identity: canon_a.git_dir_identity,
+                common_dir_identity: canon_a.common_dir_identity,
+            });
+
+            let prep_a = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-a-1".to_string()),
+                    request_id: "req-a-1".to_string(),
+                })
+                .await
+                .expect("first claim must succeed");
+            let pending_a = match prep_a {
+                WindowFocusPreparation::ReservedNew(p) => p,
+                other => panic!("expected ReservedNew, got {other:?}"),
+            };
+
+            // 在请求 A 认领且未 commit 期间把目标路径替换成替代仓 B
+            fs::rename(&repo_a, &repo_a_backup).expect("move A away");
+            fs::rename(&repo_b_stage, &repo_a).expect("swap B into target path");
+
+            let err_b = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-b-bypass".to_string()),
+                    request_id: "req-b-bypass".to_string(),
+                })
+                .await
+                .expect_err("concurrent open during claimed delivery drift must be rejected");
+            assert_eq!(err_b.code, AppErrorCode::StaleState);
+            assert!(
+                manager.repo_id_for_window("win-b-bypass").is_none(),
+                "replacement repo B must never bind a window"
+            );
+
+            // 请求 A 最终提交时也会检出漂移并完整清理原会话
+            let commit_err = pending_a
+                .commit()
+                .await
+                .expect_err("original claimed delivery commit must reject drift");
+            assert_eq!(commit_err.code, AppErrorCode::StaleState);
+
+            // 场景 2：恢复合法原仓，登记新交付预期；请求 1 认领在途时请求 2 并发到达，必须等待请求 1 提交成功并转为 FocusedExisting
+            fs::rename(&repo_a, &repo_b_stage).expect("move B back");
+            fs::rename(&repo_a_backup, &repo_a).expect("restore A");
+
+            let (ha2, _) = manager
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("reopen repo A");
+            let canon_a2 = resolve_canonical_repo_paths(&repo_a).expect("canon A2");
+            manager.record_clone_delivery_expectation(CloneDeliveryExpectation {
+                raw_target_path: repo_a.clone(),
+                canonical_worktree_root: canon_a2.worktree_root,
+                canonical_git_dir: canon_a2.git_dir,
+                canonical_common_dir: canon_a2.common_dir,
+                expected_repo_id: ha2.repo_id().to_string(),
+                session_generation: ha2.session_generation(),
+                operation_id: "op-res-p1-02-wait".to_string(),
+                clone_generation: 2,
+                worktree_identity: canon_a2.worktree_identity,
+                git_dir_identity: canon_a2.git_dir_identity,
+                common_dir_identity: canon_a2.common_dir_identity,
+            });
+
+            let prep_1 = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_a.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-a-primary".to_string()),
+                    request_id: "req-a-primary".to_string(),
+                })
+                .await
+                .expect("primary claim succeeds");
+            let pending_1 = match prep_1 {
+                WindowFocusPreparation::ReservedNew(p) => p,
+                other => panic!("expected ReservedNew, got {other:?}"),
+            };
+
+            let mgr_waiter = Arc::clone(&manager);
+            let path_waiter = repo_a.to_string_lossy().into_owned();
+            let waiter_task = tokio::spawn(async move {
+                mgr_waiter
+                    .begin_focus_or_open_repo(WindowFocusRequest {
+                        path: path_waiter,
+                        preferred_window_label: Some("win-a-secondary".to_string()),
+                        request_id: "req-a-secondary".to_string(),
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !waiter_task.is_finished(),
+                "concurrent opener must wait while claimed clone delivery is still in-flight"
+            );
+
+            let resp_1 = pending_1.commit().await.expect("primary commit succeeds");
+            assert_eq!(resp_1.outcome, WindowFocusOutcome::OpenedNew);
+            assert_eq!(resp_1.window_label, "win-a-primary");
+
+            let prep_2 = tokio::time::timeout(Duration::from_secs(5), waiter_task)
+                .await
+                .expect("waiter must wake promptly after commit")
+                .expect("join waiter")
+                .expect("waiter must resolve to FocusedExisting");
+            match prep_2 {
+                WindowFocusPreparation::FocusedExisting { response, .. } => {
+                    assert_eq!(response.outcome, WindowFocusOutcome::FocusedExisting);
+                    assert_eq!(response.window_label, "win-a-primary");
+                    assert_eq!(response.repo_id, ha2.repo_id());
+                }
+                other => panic!("expected FocusedExisting after primary commit, got {other:?}"),
+            }
+        });
+    }
+
+    /// RES-R1-P1-03：异步目录与交付验证完成后、最终提交锁前若会话被关闭，统一锁序复核必须拒绝提交且不绑定窗口
+    #[test]
+    fn res_r2_p1_03_commit_rechecks_session_and_reservation_after_async_verify() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread rt");
+        rt.block_on(async {
+            let root = TestTempDir::new("res-r2-p1-03-post-async-recheck");
+            let data_dir = root.path().join("app-data");
+            let repo_dir = root.path().join("repo");
+            init_test_repo(&repo_dir);
+
+            let manager = RepoManager::with_data_dir_shared(&data_dir);
+            let prep = manager
+                .begin_focus_or_open_repo(WindowFocusRequest {
+                    path: repo_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-recheck".to_string()),
+                    request_id: "req-recheck".to_string(),
+                })
+                .await
+                .expect("begin open");
+            let pending = match prep {
+                WindowFocusPreparation::ReservedNew(p) => p,
+                other => panic!("expected ReservedNew, got {other:?}"),
+            };
+            let repo_id = pending.repo_id().to_string();
+            let mgr_for_hook = Arc::clone(&manager);
+            let repo_id_for_hook = repo_id.clone();
+
+            let err = pending
+                .commit_with_cleanup_after_async_verify_hook(move || async move {
+                    let closed = mgr_for_hook
+                        .close_repo_session(&repo_id_for_hook)
+                        .expect("close session during post-verify window");
+                    closed.wait_for_watcher_stop().await;
+                })
+                .await
+                .expect_err("commit must fail when session closed after async verify");
+            assert_eq!(err.error.code, AppErrorCode::StaleState);
+            assert!(
+                manager.repo_id_for_window("win-recheck").is_none(),
+                "window must never bind to a closed session"
+            );
+            assert!(
+                manager.window_label_for_repo(&repo_id).is_none(),
+                "closed repo must not have any bound window"
+            );
+        });
     }
 }

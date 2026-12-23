@@ -1709,9 +1709,101 @@ pub enum PinnedChildEntryInfo {
     OtherFileType,
 }
 
+/// 锚定目录上的 `.git/config` 事务锁与提交错误分类（贯穿写入期持续归属保护）
+#[derive(Debug)]
+pub enum LocalConfigLockError {
+    /// `.git/config` 为符号链接或 Windows 重解析点
+    ConfigSymlink,
+    /// `.git/config` 为 FIFO、设备、目录或其他非常规文件
+    ConfigNotRegular,
+    /// `.git/config` 硬链接数大于 1，存在仓外共享节点风险
+    ConfigHardlinked,
+    /// `.git/config` 在锁定或提交期间发生内容、节点身份或存在性漂移
+    ConfigDrifted,
+    /// `.git/config.lock` 为符号链接或 Windows 重解析点
+    LockSymlink,
+    /// `.git/config.lock` 为 FIFO、设备、目录或其他非常规文件
+    LockNotRegular,
+    /// `.git/config.lock` 已被外部持有（严禁删除外部锁文件）
+    AlreadyLocked,
+    /// 本次创建的 `.git/config.lock` 在写入或提交期间被外部替换或移除
+    LockReplacedDuringWrite,
+    /// 当前文件系统或内核不支持非跟随原子交换提交，拒绝降级无保护路径写入
+    AtomicCommitUnsupported(String),
+    /// 仓库工作区、git_dir 或 common_dir 在写入或提交边界发生路径/身份漂移
+    TargetDrifted(String),
+    /// 底层系统 I/O 错误
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for LocalConfigLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfigSymlink => write!(f, "local git config is a symlink or reparse point"),
+            Self::ConfigNotRegular => write!(f, "local git config is not a regular file"),
+            Self::ConfigHardlinked => write!(f, "local git config has multiple hard links"),
+            Self::ConfigDrifted => write!(f, "local git config drifted during write"),
+            Self::LockSymlink => write!(f, "local git config.lock is a symlink or reparse point"),
+            Self::LockNotRegular => write!(f, "local git config.lock is not a regular file"),
+            Self::AlreadyLocked => write!(f, "local git config.lock is already held"),
+            Self::LockReplacedDuringWrite => {
+                write!(f, "local git config.lock was replaced during write")
+            }
+            Self::AtomicCommitUnsupported(msg) => {
+                write!(f, "atomic non-following config commit unsupported: {msg}")
+            }
+            Self::TargetDrifted(msg) => write!(f, "repository target drifted: {msg}"),
+            Self::Io(err) => write!(f, "local git config lock io error: {err}"),
+        }
+    }
+}
+
+/// 贯穿单次 `.git/config` 字段修改与原子提交的内核锚定事务锁句柄：
+/// - 写前在已钉住 `common_dir` 内独占创建 `config.lock` 并锁定已校验基线 `config`；
+/// - 实际写入内容由独立 `git config --local` 在受控隔离目录产出，再写入独占锁句柄并通过内核非跟随原子交换提交；
+/// - 提交期间若发生目录重命名、子项替换、同 inode 原地改写或锁替换，立即拒绝或原子换回，绝不触碰仓外诱饵与外部锁。
+pub struct PinnedLocalConfigWriteLock {
+    inner: os_adapter::OsPinnedLocalConfigWriteLock,
+}
+
+impl PinnedLocalConfigWriteLock {
+    /// 返回锁定时校验通过的基线 `config` 完整原始字节（基线不存在时为 `None`）
+    pub fn baseline_bytes(&self) -> Option<&[u8]> {
+        self.inner.baseline_bytes()
+    }
+
+    /// 返回锁定时校验通过的基线 `config` 文件系统节点身份（基线不存在时为 `None`）
+    pub fn baseline_identity(&self) -> Option<FileIdentity> {
+        self.inner.baseline_identity()
+    }
+
+    /// 返回本次独占创建的 `config.lock` 文件系统节点身份
+    pub fn lock_identity(&self) -> FileIdentity {
+        self.inner.lock_identity()
+    }
+
+    /// 将真实 `git config --local` 产出的完整配置字节写入已持有的独占 `config.lock` 句柄并刷盘
+    pub fn write_staged_bytes(&mut self, new_bytes: &[u8]) -> Result<(), LocalConfigLockError> {
+        self.inner.write_staged_bytes(new_bytes)
+    }
+
+    /// 在提交临界边界再次核对目标归属、锁身份与基线完整字节后，执行内核非跟随原子提交，返回提交后的新 `config` 节点身份
+    pub fn commit<F>(self, verify_target: F) -> Result<FileIdentity, LocalConfigLockError>
+    where
+        F: Fn() -> Result<(), String>,
+    {
+        self.inner.commit(verify_target)
+    }
+
+    /// 主动放弃本次事务：仅当 `config.lock` 仍为本次创建的 `lock_identity` 时才清理，绝不删除外来锁文件
+    pub fn abort(self) {
+        self.inner.abort();
+    }
+}
+
 /// 跨写入期存活的底层内核目录钉住句柄：
-/// - POSIX 持有已核验目录的文件描述符，支持锚定目录 fd 校验直接子项及通过 `fchdir(2)` 绑定子进程工作目录；
-/// - Windows 以不含 `FILE_SHARE_DELETE` 的共享模式持有目录内核句柄，防止持有期间目录及祖先路径被重命名或替换为重解析点。
+/// - POSIX 持有已核验目录的文件描述符，支持锚定目录 fd 非跟随打开/校验/删除直接子项与事务锁提交，以及通过 `pre_exec` 绑定子进程工作目录；
+/// - Windows 以不含 `FILE_SHARE_DELETE` 的共享模式持有目标目录及其整条祖先目录链句柄，并经 `GetFinalPathNameByHandleW` 校验内核路径未漂移。
 pub struct PinnedDirectoryHandle {
     inner: os_adapter::OsPinnedDirectory,
 }
@@ -1727,11 +1819,7 @@ impl PinnedDirectoryHandle {
         self.inner.path()
     }
 
-    /// 锚定在当前已钉住目录上非跟随核验直接子项（拒绝路径分隔符、NUL 与 `.`/`..`）
-    pub fn inspect_child_entry_nofollow(
-        &self,
-        name: &str,
-    ) -> std::io::Result<Option<PinnedChildEntryInfo>> {
+    fn validate_child_name(name: &str) -> std::io::Result<()> {
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -1744,12 +1832,119 @@ impl PinnedDirectoryHandle {
                 "Pinned directory child entry name must be a single safe filename",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_child_name_os(name: &std::ffi::OsStr) -> std::io::Result<()> {
+        if name.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Pinned directory child entry name must not be empty",
+            ));
+        }
+        let mut comps = std::path::Path::new(name).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(single)), None) if single == name => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Pinned directory child entry name must be a single safe filename",
+                ));
+            }
+        }
+        let lossy = name.to_string_lossy();
+        if lossy.contains('/') || lossy.contains('\\') || lossy.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Pinned directory child entry name must not contain path separators or NUL",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 锚定在当前已钉住目录上非跟随核验直接子项（拒绝路径分隔符、NUL 与 `.`/`..`；永不阻塞于 FIFO）
+    pub fn inspect_child_entry_nofollow(
+        &self,
+        name: &str,
+    ) -> std::io::Result<Option<PinnedChildEntryInfo>> {
+        Self::validate_child_name(name)?;
         self.inner.inspect_child_entry_nofollow(name)
     }
 
-    /// 将待启动子进程的工作目录绑定到当前被钉住目录（POSIX 通过 `pre_exec` 执行 async-signal-safe `fchdir(2)`；Windows 绑定已加锁目录路径）
+    /// 锚定在当前已钉住目录上以非跟随、非阻塞方式打开直接常规子文件句柄，返回同一句柄的元数据与只读 `File`：
+    /// - 不存在时返回 `Ok(None)`；符号链接、重解析点或非常规文件（含 FIFO/设备/目录）立即返回 `InvalidInput` 错误；
+    /// - Windows 上 `allow_delete_share=false` 时不授予 `FILE_SHARE_WRITE | FILE_SHARE_DELETE`；
+    ///   `allow_delete_share=true` 时仅授予 `FILE_SHARE_READ | FILE_SHARE_DELETE`。
+    pub fn open_child_regular_file_nofollow(
+        &self,
+        name: &str,
+        allow_delete_share: bool,
+    ) -> std::io::Result<Option<(RegularFileNoFollowInfo, std::fs::File)>> {
+        Self::validate_child_name(name)?;
+        self.inner
+            .open_child_regular_file_nofollow(name, allow_delete_share)
+    }
+
+    /// 锚定在当前已钉住目录上按原始 `OsStr` 文件名非跟随、非阻塞打开直接常规子文件（支持含换行等任意合法字节文件名）
+    pub fn open_child_regular_file_nofollow_os(
+        &self,
+        name: &std::ffi::OsStr,
+        allow_delete_share: bool,
+    ) -> std::io::Result<Option<(RegularFileNoFollowInfo, std::fs::File)>> {
+        Self::validate_child_name_os(name)?;
+        self.inner
+            .open_child_regular_file_nofollow_os(name, allow_delete_share)
+    }
+
+    /// 锚定在当前已钉住目录上核对节点身份后删除直接子文件（POSIX `unlinkat`，Windows 句柄 `FileDispositionInfo`，消除路径替换空窗）
+    pub fn unlink_child_file_nofollow(
+        &self,
+        name: &std::ffi::OsStr,
+        expected_identity: Option<FileIdentity>,
+    ) -> std::io::Result<()> {
+        Self::validate_child_name_os(name)?;
+        self.inner
+            .unlink_child_file_nofollow(name, expected_identity)
+    }
+
+    /// 锚定在当前已钉住目录上核对目录节点身份后删除空直接子目录（POSIX `unlinkat(AT_REMOVEDIR)`，Windows 句柄 `FileDispositionInfo`）
+    pub fn rmdir_child_dir_nofollow(
+        &self,
+        name: &std::ffi::OsStr,
+        expected_identity: FileIdentity,
+    ) -> std::io::Result<()> {
+        Self::validate_child_name_os(name)?;
+        self.inner.rmdir_child_dir_nofollow(name, expected_identity)
+    }
+
+    /// 在当前已钉住的 `common_dir` 上建立贯穿写入与提交的本地配置事务锁（独占创建 `config.lock` 并校验锁定基线 `config`）
+    pub fn acquire_local_config_write_lock(
+        &self,
+        expected_config_identity: Option<FileIdentity>,
+    ) -> Result<PinnedLocalConfigWriteLock, LocalConfigLockError> {
+        let inner = self
+            .inner
+            .acquire_local_config_write_lock(expected_config_identity)?;
+        Ok(PinnedLocalConfigWriteLock { inner })
+    }
+
+    /// 将待启动子进程的工作目录绑定到当前被钉住目录（POSIX 通过 `pre_exec` 执行 async-signal-safe `fchdir(2)`；Windows 校验内核句柄路径后绑定目录）
     pub fn bind_command_cwd(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
         self.inner.bind_command_cwd(cmd)
+    }
+
+    /// 将身份配置写入子进程严格绑定到当前钉住目录，并在紧邻进程启动/执行前复核祖先目录链、目标目录身份、`config.lock` 缺失与 `config` 节点身份
+    pub fn bind_strict_identity_command_cwd(
+        &self,
+        cmd: &mut std::process::Command,
+        expected_ancestors_and_dir: &[(std::path::PathBuf, FileIdentity)],
+        expected_config_identity: Option<FileIdentity>,
+    ) -> std::io::Result<()> {
+        self.inner.bind_strict_identity_command_cwd(
+            cmd,
+            expected_ancestors_and_dir,
+            expected_config_identity,
+        )
     }
 }
 
@@ -2555,7 +2750,20 @@ pub mod os_adapter {
             h_file: WinHandle,
             lp_file_information: *mut ByHandleFileInformation,
         ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            h_file: WinHandle,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
         fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetFileType(h_file: WinHandle) -> u32;
+        fn SetFileInformationByHandle(
+            h_file: WinHandle,
+            file_information_class: u32,
+            lp_file_information: *const std::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
     }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -2563,6 +2771,20 @@ pub mod os_adapter {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+    const CREATE_NEW_DISP: u32 = 1;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+    const ERROR_FILE_EXISTS_WIN32: i32 = 80;
+    const ERROR_ALREADY_EXISTS_WIN32: i32 = 183;
+
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -4475,11 +4697,76 @@ pub mod os_adapter {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn read_regular_file_nonblocking(
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+
+        let meta = std::fs::metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path is not a regular file",
+            ));
+        }
+        let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
+        // SAFETY: file.as_raw_handle() 为刚刚成功打开的有效 Windows 文件句柄
+        let file_type = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Opened Windows handle is not a disk regular file",
+            ));
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn create_file_symlink_for_test(
         target: &std::path::Path,
         link: &std::path::Path,
     ) -> std::io::Result<()> {
         std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_dir_reparse_or_symlink_for_test(
+        target_dir: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let template_spec = super::build_git_command_spec(
+            super::PlatformTarget::Windows,
+            None,
+            &[],
+            None,
+            super::AuthMode::BackgroundNonInteractive,
+            super::PathResolutionMode::BuiltinFastPaths,
+        );
+        let os_spec = super::OsCommandSpec {
+            program: std::ffi::OsString::from("cmd.exe"),
+            args: vec![
+                std::ffi::OsString::from("/C"),
+                std::ffi::OsString::from("mklink"),
+                std::ffi::OsString::from("/J"),
+                super::strip_windows_verbatim_prefix(link).into_os_string(),
+                super::strip_windows_verbatim_prefix(target_dir).into_os_string(),
+            ],
+            cwd: link.parent().map(std::path::Path::to_path_buf),
+            policy: template_spec.policy,
+        };
+        let out = super::build_std_command_os(&os_spec).output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "Windows mklink /J failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )))
+        }
     }
 
     #[allow(dead_code)]
@@ -4759,6 +5046,176 @@ pub mod os_adapter {
             || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     }
 
+    /// 通过 Win32 `GetFinalPathNameByHandleW` 直接向内核反查已打开句柄当前对应的最终规范路径（UTF-16 单元序列）
+    fn query_final_path_by_handle(handle: WinHandle) -> std::io::Result<Vec<u16>> {
+        let needed =
+            unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; (needed as usize).saturating_add(1)];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if written == 0 || (written as usize) >= buf.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        buf.truncate(written as usize);
+        Ok(buf)
+    }
+
+    /// 以不跟随重解析点且不含 `FILE_SHARE_DELETE` 的方式打开单个目录句柄并核验其为真实非重解析点目录
+    fn open_single_pinned_dir_handle_nofollow(
+        path: &std::path::Path,
+    ) -> std::io::Result<(OwnedWinHandle, super::FileIdentity)> {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+        // SAFETY: path_wide 为 NUL 结尾有效 UTF-16 路径；仅授予 FILE_SHARE_READ | FILE_SHARE_WRITE
+        // （不含 FILE_SHARE_DELETE），确保当前打开的目录对象自身在句柄存活期间不可被删除或重命名；
+        // 同时携带 FILE_FLAG_OPEN_REPARSE_POINT 绝不跟随 Junction/Mount Point/符号链接。
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedWinHandle(raw_handle);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle 为有效内核目录句柄，info 具备精确 Win32 ABI 布局
+        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing Windows reparse point when pinning directory",
+            ));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing non-directory when pinning directory",
+            ));
+        }
+        let file_id_low =
+            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        Ok((
+            handle,
+            super::FileIdentity {
+                volume_id: u64::from(info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low,
+            },
+        ))
+    }
+
+    /// 以不跟随任何重解析点的方式内核级打开常规文件句柄并返回 `(RegularFileNoFollowInfo, File)`：
+    /// - `allow_delete_share = false`：仅授予 `FILE_SHARE_READ`（不含 `FILE_SHARE_WRITE | FILE_SHARE_DELETE`），用于原子校验并读取字节；
+    /// - `allow_delete_share = true`：仅授予 `FILE_SHARE_READ | FILE_SHARE_DELETE`（不含 `FILE_SHARE_WRITE`），阻止外部原地修改同时允许 Git 原子替换。
+    fn open_regular_file_handle_nofollow(
+        path: &std::path::Path,
+        allow_delete_share: bool,
+    ) -> std::io::Result<(super::RegularFileNoFollowInfo, std::fs::File)> {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path must not be empty when verifying regular file identity",
+            ));
+        }
+        // 打开句柄前先执行非跟随元数据检查，防止打开重解析点、目录或命名管道端点
+        {
+            use std::os::windows::fs::MetadataExt;
+            let pre_meta = std::fs::symlink_metadata(path)?;
+            if pre_meta.file_type().is_symlink()
+                || (pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing Windows reparse point when expecting regular file",
+                ));
+            }
+            if !pre_meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing non-regular file when expecting regular file",
+                ));
+            }
+        }
+        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+        let share_mode = if allow_delete_share {
+            FILE_SHARE_READ | FILE_SHARE_DELETE
+        } else {
+            FILE_SHARE_READ
+        };
+        // SAFETY: path_wide 为不含嵌入 NUL 且以 NUL 结尾的有效 UTF-16 路径缓冲；
+        // 仅设 FILE_FLAG_OPEN_REPARSE_POINT（不设 FILE_FLAG_BACKUP_SEMANTICS），拒绝目录且绝不跟随重解析点
+        let raw_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_READ,
+                share_mode,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedWinHandle(raw_handle);
+        // SAFETY: handle 为有效打开句柄，拒绝管道/字符设备等非磁盘文件类型
+        if unsafe { GetFileType(handle.raw()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing non-disk Windows handle (pipe/device) when expecting regular file",
+            ));
+        }
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle 为有效内核文件句柄，info 具备精确 Win32 ABI 布局
+        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing Windows reparse point when expecting regular file",
+            ));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing directory when expecting regular file",
+            ));
+        }
+        let file_id_low =
+            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+        let file_info = super::RegularFileNoFollowInfo {
+            identity: super::FileIdentity {
+                volume_id: u64::from(info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low,
+            },
+            nlink: u64::from(info.n_number_of_links),
+            readonly: (info.dw_file_attributes & FILE_ATTRIBUTE_READONLY) != 0,
+        };
+        // SAFETY: handle.into_raw() 移交唯一所有权给 std::fs::File
+        let file = unsafe { std::fs::File::from_raw_handle(handle.into_raw()) };
+        Ok((file_info, file))
+    }
+
     /// 以不跟随任何重解析点的方式内核级打开常规文件句柄并核验文件属性、硬链接数与节点身份（拒绝目录、符号链接与全部重解析点）
     pub(crate) fn inspect_regular_file_nofollow(
         path: &std::path::Path,
@@ -4771,24 +5228,61 @@ pub mod os_adapter {
                 "Path must not be empty when verifying regular file identity",
             ));
         }
+        {
+            use std::os::windows::fs::MetadataExt;
+            let pre_meta = std::fs::symlink_metadata(path)?;
+            if pre_meta.file_type().is_symlink()
+                || (pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing Windows reparse point when expecting regular file",
+                ));
+            }
+            if !pre_meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing non-regular file when expecting regular file",
+                ));
+            }
+        }
         let path_wide = os_str_to_wide_nul(path.as_os_str())?;
-        // SAFETY: path_wide 为不含嵌入 NUL 且以 NUL 结尾的有效 UTF-16 路径缓冲；
-        // 仅设 FILE_FLAG_OPEN_REPARSE_POINT（不设 FILE_FLAG_BACKUP_SEMANTICS），拒绝目录且绝不跟随重解析点
+        // 优先尝试仅 FILE_SHARE_READ（不允许并发写删）；若遇到无读权限或共享冲突再降级仅查元数据（desired_access = 0）
         let raw_handle = unsafe {
-            CreateFileW(
+            let h = CreateFileW(
                 path_wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                GENERIC_READ,
+                FILE_SHARE_READ,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
-            )
+            );
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                h
+            } else {
+                CreateFileW(
+                    path_wide.as_ptr(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            }
         };
         if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
         let handle = OwnedWinHandle(raw_handle);
+        // SAFETY: handle 为有效打开句柄，拒绝管道/设备等非磁盘文件
+        if unsafe { GetFileType(handle.raw()) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing non-disk Windows handle when inspecting regular file",
+            ));
+        }
         let mut info = ByHandleFileInformation::default();
         // SAFETY: handle 为有效内核文件句柄，info 具备精确 Win32 ABI 布局
         let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
@@ -4827,10 +5321,15 @@ pub mod os_adapter {
         inspect_regular_file_nofollow(path).map(|info| info.identity)
     }
 
-    /// Windows 钉住目录句柄：以不含 `FILE_SHARE_DELETE` 的共享模式打开目录，内核级禁止持有期间目录及祖先被重命名、移动或替换
+    /// Windows 钉住目录句柄：
+    /// - 以不含 `FILE_SHARE_DELETE` 的共享模式同时持有目标目录与全部已打开祖先目录句柄，按 Win32 `CreateFileW` 对象级共享语义阻止整条目录链对象在持有期间被删除或重命名；
+    /// - 每次子项访问与子进程绑定均经 `GetFinalPathNameByHandleW` 校验内核句柄最终路径未漂移；
+    /// - 注意：目录句柄本身无法替代对独立 `git.exe` 进程内部路径解析的约束，仍须配合写前/启动边界/写后非跟随校验与既有 `config` 无写共享句柄共同生效。
     pub(crate) struct OsPinnedDirectory {
-        _handle: OwnedWinHandle,
+        handle: OwnedWinHandle,
+        _ancestor_handles: Vec<OwnedWinHandle>,
         path: std::path::PathBuf,
+        final_path_wide: Vec<u16>,
         identity: super::FileIdentity,
     }
 
@@ -4843,17 +5342,29 @@ pub mod os_adapter {
             &self.path
         }
 
-        pub(crate) fn inspect_child_entry_nofollow(
-            &self,
-            name: &str,
-        ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
+        fn verify_pinned_handle_unchanged(&self) -> std::io::Result<()> {
+            let live_final = query_final_path_by_handle(self.handle.raw())?;
+            if live_final != self.final_path_wide {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Pinned Windows directory final handle path drifted",
+                ));
+            }
             let live_dir_id = symlink_file_identity(&self.path)?;
             if live_dir_id != self.identity {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "Pinned directory identity drifted on path during child verification",
+                    "Pinned directory identity drifted on path during verification",
                 ));
             }
+            Ok(())
+        }
+
+        pub(crate) fn inspect_child_entry_nofollow(
+            &self,
+            name: &str,
+        ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
+            self.verify_pinned_handle_unchanged()?;
             let child_path = self.path.join(name);
             let meta = match std::fs::symlink_metadata(&child_path) {
                 Ok(m) => m,
@@ -4870,80 +5381,591 @@ pub mod os_adapter {
             Ok(Some(super::PinnedChildEntryInfo::RegularFile(info)))
         }
 
+        pub(crate) fn open_child_regular_file_nofollow(
+            &self,
+            name: &str,
+            allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            self.open_child_regular_file_nofollow_os(std::ffi::OsStr::new(name), allow_delete_share)
+        }
+
+        pub(crate) fn open_child_regular_file_nofollow_os(
+            &self,
+            name: &std::ffi::OsStr,
+            allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            self.verify_pinned_handle_unchanged()?;
+            let child_path = self.path.join(name);
+            match open_regular_file_handle_nofollow(&child_path, allow_delete_share) {
+                Ok(pair) => Ok(Some(pair)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+
+        pub(crate) fn unlink_child_file_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+            self.verify_pinned_handle_unchanged()?;
+            let child_path = self.path.join(name);
+            let child_wide = os_str_to_wide_nul(child_path.as_os_str())?;
+            // SAFETY: 打开直接子文件句柄（不跟随重解析点、不授予写/删共享），核对身份后经同一句柄标记删除
+            let raw_handle = unsafe {
+                CreateFileW(
+                    child_wide.as_ptr(),
+                    DELETE_ACCESS,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let handle = OwnedWinHandle(raw_handle);
+            let mut info = ByHandleFileInformation::default();
+            if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing to unlink directory entry via unlink_child_file_nofollow",
+                ));
+            }
+            if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing to unlink reparse point via unlink_child_file_nofollow",
+                ));
+            }
+            if let Some(exp) = expected_identity {
+                let actual = super::FileIdentity {
+                    volume_id: u64::from(info.dw_volume_serial_number),
+                    file_id_high: 0,
+                    file_id_low: (u64::from(info.n_file_index_high) << 32)
+                        | u64::from(info.n_file_index_low),
+                };
+                if actual != exp || info.n_number_of_links != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Child file identity or link count drifted before handle-anchored delete",
+                    ));
+                }
+            }
+            let disp = FileDispositionInfo { delete_file: 1 };
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.raw(),
+                    FILE_DISPOSITION_INFO_CLASS,
+                    std::ptr::from_ref(&disp).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<FileDispositionInfo>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn rmdir_child_dir_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: super::FileIdentity,
+        ) -> std::io::Result<()> {
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+            self.verify_pinned_handle_unchanged()?;
+            let child_path = self.path.join(name);
+            let child_wide = os_str_to_wide_nul(child_path.as_os_str())?;
+            let raw_handle = unsafe {
+                CreateFileW(
+                    child_wide.as_ptr(),
+                    DELETE_ACCESS,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let handle = OwnedWinHandle(raw_handle);
+            let mut info = ByHandleFileInformation::default();
+            if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing to rmdir non-directory or reparse point",
+                ));
+            }
+            let actual = super::FileIdentity {
+                volume_id: u64::from(info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low: (u64::from(info.n_file_index_high) << 32)
+                    | u64::from(info.n_file_index_low),
+            };
+            if actual != expected_identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child directory identity drifted before handle-anchored rmdir",
+                ));
+            }
+            let disp = FileDispositionInfo { delete_file: 1 };
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.raw(),
+                    FILE_DISPOSITION_INFO_CLASS,
+                    std::ptr::from_ref(&disp).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<FileDispositionInfo>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn acquire_local_config_write_lock(
+            &self,
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> Result<OsPinnedLocalConfigWriteLock, super::LocalConfigLockError> {
+            use std::io::Read;
+            use std::os::windows::io::FromRawHandle;
+
+            self.verify_pinned_handle_unchanged()
+                .map_err(|err| super::LocalConfigLockError::TargetDrifted(err.to_string()))?;
+
+            // 1. 先检查并持有基线 config 的只读独占删除/写入保护句柄（dwShareMode = FILE_SHARE_READ）
+            let mut baseline_guard_file: Option<std::fs::File> = None;
+            let mut baseline_bytes: Option<Vec<u8>> = None;
+            let mut baseline_identity: Option<super::FileIdentity> = None;
+            match self.inspect_child_entry_nofollow("config") {
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    return Err(super::LocalConfigLockError::ConfigSymlink);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                    return Err(super::LocalConfigLockError::ConfigNotRegular);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(_))) => {
+                    let Some(exp_id) = expected_config_identity else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    let opened = self
+                        .open_child_regular_file_nofollow("config", false)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    let Some((info, mut file)) = opened else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp_id {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                    let mut buf = Vec::new();
+                    file.read_to_end(&mut buf)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    baseline_guard_file = Some(file);
+                    baseline_bytes = Some(buf);
+                    baseline_identity = Some(info.identity);
+                }
+                Ok(None) => {
+                    if expected_config_identity.is_some() {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                Err(err) => return Err(super::LocalConfigLockError::Io(err)),
+            }
+
+            // 2. 独占创建 common_dir\config.lock（CREATE_NEW + dwShareMode=0 + DELETE 权限，防止外部访问与替换）
+            let lock_path = self.path.join("config.lock");
+            let lock_wide = os_str_to_wide_nul(lock_path.as_os_str())
+                .map_err(super::LocalConfigLockError::Io)?;
+            let raw_lock = unsafe {
+                CreateFileW(
+                    lock_wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE_ACCESS | DELETE_ACCESS,
+                    0,
+                    std::ptr::null(),
+                    CREATE_NEW_DISP,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw_lock.is_null() || raw_lock == INVALID_HANDLE_VALUE {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_FILE_EXISTS_WIN32) | Some(ERROR_ALREADY_EXISTS_WIN32)
+                ) {
+                    return match self.inspect_child_entry_nofollow("config.lock") {
+                        Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                            Err(super::LocalConfigLockError::LockSymlink)
+                        }
+                        Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                            Err(super::LocalConfigLockError::LockNotRegular)
+                        }
+                        _ => Err(super::LocalConfigLockError::AlreadyLocked),
+                    };
+                }
+                return Err(super::LocalConfigLockError::Io(err));
+            }
+            let lock_owned = OwnedWinHandle(raw_lock);
+            let mut lock_info = ByHandleFileInformation::default();
+            if unsafe { GetFileInformationByHandle(lock_owned.raw(), &mut lock_info) } == 0 {
+                return Err(super::LocalConfigLockError::Io(
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            let lock_identity = super::FileIdentity {
+                volume_id: u64::from(lock_info.dw_volume_serial_number),
+                file_id_high: 0,
+                file_id_low: (u64::from(lock_info.n_file_index_high) << 32)
+                    | u64::from(lock_info.n_file_index_low),
+            };
+            // SAFETY: lock_owned 移交唯一所有权给 std::fs::File
+            let lock_file = unsafe { std::fs::File::from_raw_handle(lock_owned.into_raw()) };
+
+            // 重新打开一份独立目录钉住句柄随事务锁存活
+            let dir_pin = open_pinned_directory_nofollow(&self.path)
+                .map_err(|err| super::LocalConfigLockError::TargetDrifted(err.to_string()))?;
+            if dir_pin.identity != self.identity {
+                return Err(super::LocalConfigLockError::TargetDrifted(
+                    "common_dir identity changed while acquiring config lock".to_string(),
+                ));
+            }
+
+            Ok(OsPinnedLocalConfigWriteLock {
+                dir_pin,
+                baseline_guard_file,
+                baseline_bytes,
+                baseline_identity,
+                lock_file: Some(lock_file),
+                lock_identity,
+                committed: false,
+            })
+        }
+
         pub(crate) fn bind_command_cwd(
             &self,
             cmd: &mut std::process::Command,
         ) -> std::io::Result<()> {
-            let live_dir_id = symlink_file_identity(&self.path)?;
-            if live_dir_id != self.identity {
+            self.verify_pinned_handle_unchanged()?;
+            cmd.current_dir(&self.path);
+            Ok(())
+        }
+
+        pub(crate) fn bind_strict_identity_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+            expected_ancestors_and_dir: &[(std::path::PathBuf, super::FileIdentity)],
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            self.verify_pinned_handle_unchanged()?;
+            for (anc_path, expected_id) in expected_ancestors_and_dir {
+                if is_symlink_or_reparse_point(anc_path)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Ancestor path became reparse point before Windows command bind",
+                    ));
+                }
+                if symlink_file_identity(anc_path)? != *expected_id {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Ancestor directory identity drifted before Windows command bind",
+                    ));
+                }
+            }
+            if self.inspect_child_entry_nofollow("config.lock")?.is_some() {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Pinned directory identity drifted before binding command cwd",
+                    std::io::ErrorKind::AlreadyExists,
+                    "Unexpected config.lock present before Windows command bind",
                 ));
+            }
+            match (
+                self.inspect_child_entry_nofollow("config")?,
+                expected_config_identity,
+            ) {
+                (None, None) => {}
+                (Some(super::PinnedChildEntryInfo::RegularFile(info)), Some(exp))
+                    if info.identity == exp && info.nlink == 1 => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Config file identity or link state drifted before Windows command bind",
+                    ));
+                }
             }
             cmd.current_dir(&self.path);
             Ok(())
         }
     }
 
-    /// 以非跟随重解析点且不含 `FILE_SHARE_DELETE` 的方式打开目录句柄，贯穿写入期间锁定目录及祖先路径不被替换
+    /// Windows 钉住配置事务锁：贯穿执行期持有目录链无删除句柄、基线 `config` 只读共享句柄与独占 `config.lock` 句柄，
+    /// 提交时以 `SetFileInformationByHandle(FileRenameInfo)` 在已打开句柄上原子替换目标，放弃时仅标记自有独占句柄删除。
+    pub(crate) struct OsPinnedLocalConfigWriteLock {
+        dir_pin: OsPinnedDirectory,
+        baseline_guard_file: Option<std::fs::File>,
+        baseline_bytes: Option<Vec<u8>>,
+        baseline_identity: Option<super::FileIdentity>,
+        lock_file: Option<std::fs::File>,
+        lock_identity: super::FileIdentity,
+        committed: bool,
+    }
+
+    impl OsPinnedLocalConfigWriteLock {
+        pub(crate) fn baseline_bytes(&self) -> Option<&[u8]> {
+            self.baseline_bytes.as_deref()
+        }
+
+        pub(crate) fn baseline_identity(&self) -> Option<super::FileIdentity> {
+            self.baseline_identity
+        }
+
+        pub(crate) fn lock_identity(&self) -> super::FileIdentity {
+            self.lock_identity
+        }
+
+        pub(crate) fn write_staged_bytes(
+            &mut self,
+            new_bytes: &[u8],
+        ) -> Result<(), super::LocalConfigLockError> {
+            use std::io::{Seek, SeekFrom, Write};
+            let lock_file = self
+                .lock_file
+                .as_mut()
+                .ok_or(super::LocalConfigLockError::LockReplacedDuringWrite)?;
+            lock_file
+                .seek(SeekFrom::Start(0))
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .set_len(0)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .write_all(new_bytes)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .sync_all()
+                .map_err(super::LocalConfigLockError::Io)?;
+            Ok(())
+        }
+
+        fn mark_exclusive_lock_delete_on_close(&mut self) {
+            use std::os::windows::io::AsRawHandle;
+            if let Some(lock_file) = self.lock_file.take() {
+                let disp = FileDispositionInfo { delete_file: 1 };
+                let _ = unsafe {
+                    SetFileInformationByHandle(
+                        lock_file.as_raw_handle(),
+                        FILE_DISPOSITION_INFO_CLASS,
+                        std::ptr::from_ref(&disp).cast::<std::ffi::c_void>(),
+                        std::mem::size_of::<FileDispositionInfo>() as u32,
+                    )
+                };
+                drop(lock_file);
+            }
+        }
+
+        pub(crate) fn commit<F>(
+            mut self,
+            verify_target: F,
+        ) -> Result<super::FileIdentity, super::LocalConfigLockError>
+        where
+            F: Fn() -> Result<(), String>,
+        {
+            use std::os::windows::io::AsRawHandle;
+
+            verify_target().map_err(super::LocalConfigLockError::TargetDrifted)?;
+            self.dir_pin
+                .verify_pinned_handle_unchanged()
+                .map_err(|err| super::LocalConfigLockError::TargetDrifted(err.to_string()))?;
+
+            // 复核当前 config 状态（基线仍由 baseline_guard_file 阻止写删；无基线时确保目标未被新建）
+            match (
+                self.dir_pin.inspect_child_entry_nofollow("config"),
+                self.baseline_identity,
+            ) {
+                (Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)), _) => {
+                    return Err(super::LocalConfigLockError::ConfigSymlink);
+                }
+                (Ok(Some(super::PinnedChildEntryInfo::OtherFileType)), _) => {
+                    return Err(super::LocalConfigLockError::ConfigNotRegular);
+                }
+                (Ok(Some(super::PinnedChildEntryInfo::RegularFile(info))), Some(exp)) => {
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                (Ok(None), None) => {}
+                (Ok(_), _) => return Err(super::LocalConfigLockError::ConfigDrifted),
+                (Err(err), _) => return Err(super::LocalConfigLockError::Io(err)),
+            }
+
+            let target_path = self.dir_pin.path.join("config");
+            let target_wide: Vec<u16> = target_path.as_os_str().encode_wide().collect();
+            if target_wide.contains(&0) {
+                return Err(super::LocalConfigLockError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Target config path contains embedded NUL",
+                )));
+            }
+            let byte_len = u32::try_from(target_wide.len().saturating_mul(2)).map_err(|_| {
+                super::LocalConfigLockError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Target config path too long",
+                ))
+            })?;
+
+            // 构造对齐的 FILE_RENAME_INFO 结构体（64-bit / 32-bit 兼容：头含 ReplaceIfExists + RootDirectory + FileNameLength + UTF-16 FileName）
+            #[repr(C)]
+            struct FileRenameInfoHeader {
+                replace_if_exists: u8,
+                _pad: [u8; std::mem::size_of::<usize>() - 1],
+                root_directory: WinHandle,
+                file_name_length: u32,
+            }
+            let header_size = std::mem::size_of::<FileRenameInfoHeader>();
+            let total_size = header_size + target_wide.len() * 2 + 2;
+            let mut raw_buf = vec![0usize; total_size.div_ceil(std::mem::size_of::<usize>())];
+            let header = FileRenameInfoHeader {
+                replace_if_exists: if self.baseline_identity.is_some() {
+                    1
+                } else {
+                    0
+                },
+                _pad: [0u8; std::mem::size_of::<usize>() - 1],
+                root_directory: std::ptr::null_mut(),
+                file_name_length: byte_len,
+            };
+            unsafe {
+                let dst_bytes = raw_buf.as_mut_ptr().cast::<u8>();
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&header).cast::<u8>(),
+                    dst_bytes,
+                    header_size,
+                );
+                std::ptr::copy_nonoverlapping(
+                    target_wide.as_ptr().cast::<u8>(),
+                    dst_bytes.add(header_size),
+                    target_wide.len() * 2,
+                );
+            }
+
+            // 仅在调用内核 FileRenameInfo 前瞬间释放只读共享基线句柄
+            drop(self.baseline_guard_file.take());
+            let lock_file = self
+                .lock_file
+                .as_ref()
+                .ok_or(super::LocalConfigLockError::LockReplacedDuringWrite)?;
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    lock_file.as_raw_handle(),
+                    FILE_RENAME_INFO_CLASS,
+                    raw_buf.as_ptr().cast::<std::ffi::c_void>(),
+                    total_size as u32,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_FILE_EXISTS_WIN32) | Some(ERROR_ALREADY_EXISTS_WIN32)
+                ) {
+                    return Err(super::LocalConfigLockError::ConfigDrifted);
+                }
+                return Err(super::LocalConfigLockError::Io(err));
+            }
+            drop(self.lock_file.take());
+            self.committed = true;
+
+            // 提交后复核目标文件节点身份严格等于 lock_identity
+            let committed_info = inspect_regular_file_nofollow(&target_path)
+                .map_err(super::LocalConfigLockError::Io)?;
+            if committed_info.identity != self.lock_identity {
+                return Err(super::LocalConfigLockError::ConfigDrifted);
+            }
+            Ok(self.lock_identity)
+        }
+
+        pub(crate) fn abort(mut self) {
+            self.mark_exclusive_lock_delete_on_close();
+            self.committed = true;
+        }
+    }
+
+    impl Drop for OsPinnedLocalConfigWriteLock {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.mark_exclusive_lock_delete_on_close();
+            }
+        }
+    }
+
+    /// 以非跟随重解析点且不含 `FILE_SHARE_DELETE` 的方式打开目标目录及其整条祖先目录链句柄，并记录内核最终规范路径
     pub(crate) fn open_pinned_directory_nofollow(
         path: &std::path::Path,
     ) -> std::io::Result<OsPinnedDirectory> {
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
         if path.as_os_str().is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Path must not be empty when pinning directory",
             ));
         }
-        let path_wide = os_str_to_wide_nul(path.as_os_str())?;
-        // SAFETY: path_wide 为有效 NUL 结尾 UTF-16 路径；仅允许 FILE_SHARE_READ | FILE_SHARE_WRITE，
-        // 刻意不授予 FILE_SHARE_DELETE，确保目录自身与祖先在句柄存活期间不可被重命名、移动或删除；
-        // 同时携带 FILE_FLAG_OPEN_REPARSE_POINT 绝不跟随 Junction/Mount Point/符号链接。
-        let raw_handle = unsafe {
-            CreateFileW(
-                path_wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
+        let canonical = std::fs::canonicalize(path)?;
+        let (handle, identity) = open_single_pinned_dir_handle_nofollow(&canonical)?;
+        let final_path_wide = query_final_path_by_handle(handle.raw())?;
+
+        // 沿规范路径向上逐级以不含 FILE_SHARE_DELETE 方式钉住全部祖先目录（跳过无法打开的卷根外权限受限顶层时若非盘符根则拒绝）
+        let mut ancestor_handles = Vec::new();
+        let mut cur = canonical.parent();
+        while let Some(anc) = cur {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            match open_single_pinned_dir_handle_nofollow(anc) {
+                Ok((anc_handle, _)) => ancestor_handles.push(anc_handle),
+                Err(err) => {
+                    // 仅允许在最顶层盘符根本身（parent 为 None）因卷权限不可打开时跳过，其余任意中间祖先必须成功钉住且非重解析点
+                    if anc.parent().is_some() {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+            cur = anc.parent();
         }
-        let handle = OwnedWinHandle(raw_handle);
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: handle 为有效内核目录句柄，info 具备精确 Win32 ABI 布局
-        let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+
+        // 二次核验路径与已打开句柄身份完全一致，杜绝打开祖先链期间的路径漂移
+        if is_symlink_or_reparse_point(path)?
+            || symlink_file_identity(path)? != identity
+            || query_final_path_by_handle(handle.raw())? != final_path_wide
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Refusing Windows reparse point when pinning directory",
+                "Directory path drifted while pinning ancestor chain",
             ));
         }
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Refusing non-directory when pinning directory",
-            ));
-        }
-        let file_id_low =
-            (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+
         Ok(OsPinnedDirectory {
-            _handle: handle,
-            path: path.to_path_buf(),
-            identity: super::FileIdentity {
-                volume_id: u64::from(info.dw_volume_serial_number),
-                file_id_high: 0,
-                file_id_low,
-            },
+            handle,
+            _ancestor_handles: ancestor_handles,
+            path: canonical,
+            final_path_wide,
+            identity,
         })
     }
 
@@ -5008,14 +6030,29 @@ pub mod os_adapter {
     const CTL_KERN: std::ffi::c_int = 1;
     const KERN_PROCARGS2: std::ffi::c_int = 49;
     const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+    const RENAME_SWAP_DARWIN: std::ffi::c_uint = 0x0000_0002;
     const RENAME_EXCL: std::ffi::c_uint = 0x0000_0004;
     const PC_CASE_SENSITIVE: std::ffi::c_int = 11;
+    const O_WRONLY_DARWIN: std::ffi::c_int = 0x0001;
+    const O_NONBLOCK_DARWIN: std::ffi::c_int = 0x0004;
     const O_NOFOLLOW_DARWIN: std::ffi::c_int = 0x0100;
+    const O_CREAT_DARWIN: std::ffi::c_int = 0x0200;
+    const O_EXCL_DARWIN: std::ffi::c_int = 0x0800;
     const O_DIRECTORY_DARWIN: std::ffi::c_int = 0x0010_0000;
     const O_CLOEXEC_DARWIN: std::ffi::c_int = 0x0100_0000;
+    const F_GETFL_DARWIN: std::ffi::c_int = 3;
+    const F_SETFL_DARWIN: std::ffi::c_int = 4;
+    const AT_FDCWD_DARWIN: std::ffi::c_int = -2;
+    const AT_REMOVEDIR_DARWIN: std::ffi::c_int = 0x0080;
     const ENOENT_DARWIN: i32 = 2;
+    const EEXIST_DARWIN: i32 = 17;
+    const EXDEV_DARWIN: i32 = 18;
+    const ENOTDIR_DARWIN: i32 = 20;
     const EISDIR_DARWIN: i32 = 21;
+    const EINVAL_DARWIN: i32 = 22;
+    const ENOTSUP_DARWIN: i32 = 45;
     const ELOOP_DARWIN: i32 = 62;
+    const ENOSYS_DARWIN: i32 = 78;
 
     /// macOS `<sys/proc_info.h>` 中 `struct proc_bsdinfo` 的精确 ABI 布局（固定 136 字节，aarch64/x86_64 零偏差）
     #[repr(C)]
@@ -5082,13 +6119,43 @@ pub mod os_adapter {
             to: *const std::ffi::c_char,
             flags: std::ffi::c_uint,
         ) -> std::ffi::c_int;
+        fn renameatx_np(
+            fromfd: std::ffi::c_int,
+            from: *const std::ffi::c_char,
+            tofd: std::ffi::c_int,
+            to: *const std::ffi::c_char,
+            flags: std::ffi::c_uint,
+        ) -> std::ffi::c_int;
         fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
         fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
         fn openat(
             dirfd: std::ffi::c_int,
             path: *const std::ffi::c_char,
             oflag: std::ffi::c_int,
+            ...
         ) -> std::ffi::c_int;
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            path: *const std::ffi::c_char,
+            flag: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    /// 清除已确认常规文件描述符上的 `O_NONBLOCK` 标志，确保后续常规读写语义正常
+    fn clear_fd_nonblock_darwin(fd: std::ffi::c_int) -> std::io::Result<()> {
+        // SAFETY: fd 为有效已打开文件描述符，F_GETFL / F_SETFL 符合 Darwin ABI
+        let flags = unsafe { fcntl(fd, F_GETFL_DARWIN) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (flags & O_NONBLOCK_DARWIN) != 0 {
+            let cleared = flags & !O_NONBLOCK_DARWIN;
+            if unsafe { fcntl(fd, F_SETFL_DARWIN, cleared) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     fn read_proc_bsd_info(pid: u32) -> Option<ProcBsdInfo> {
@@ -7135,12 +8202,45 @@ pub mod os_adapter {
         "/usr/bin:/bin".to_string()
     }
 
+    /// 非阻塞读取常规文件内容（允许跟随指向普通文件的符号链接，但以 `O_NONBLOCK` 打开并经 `fstat` 拒绝 FIFO/socket/设备与目录，RES-R1-P1-11）
+    pub(crate) fn read_regular_file_nonblocking(
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Opened descriptor is not a regular file",
+            ));
+        }
+        clear_fd_nonblock_darwin(file.as_raw_fd())?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn create_file_symlink_for_test(
         target: &std::path::Path,
         link: &std::path::Path,
     ) -> std::io::Result<()> {
         std::os::unix::fs::symlink(target, link)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_dir_reparse_or_symlink_for_test(
+        target_dir: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target_dir, link)
     }
 
     #[allow(dead_code)]
@@ -7459,7 +8559,7 @@ pub mod os_adapter {
         };
         match std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW_DARWIN)
+            .custom_flags(O_NOFOLLOW_DARWIN | O_NONBLOCK_DARWIN)
             .open(path)
         {
             Ok(file) => {
@@ -7558,12 +8658,12 @@ pub mod os_adapter {
                 )
             })?;
             // SAFETY: self.dir_file 为已核验的目录描述符，c_name 为有效 NUL 结尾文件名，
-            // 传入 O_NOFOLLOW | O_CLOEXEC 原子拒绝有效与悬空符号链接（返回 ELOOP）
+            // 传入 O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK 原子拒绝符号链接且绝不阻塞于无写端 FIFO
             let fd = unsafe {
                 openat(
                     self.dir_file.as_raw_fd(),
                     c_name.as_ptr(),
-                    O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN,
+                    O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN,
                 )
             };
             if fd >= 0 {
@@ -7622,6 +8722,315 @@ pub mod os_adapter {
             }
         }
 
+        pub(crate) fn open_child_regular_file_nofollow(
+            &self,
+            name: &str,
+            allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            self.open_child_regular_file_nofollow_os(std::ffi::OsStr::new(name), allow_delete_share)
+        }
+
+        pub(crate) fn open_child_regular_file_nofollow_os(
+            &self,
+            name: &std::ffi::OsStr,
+            _allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            // SAFETY: self.dir_file 为已核验目录 fd，c_name 为 NUL 结尾文件名，
+            // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK 原子拒绝符号链接且绝不阻塞于无写端 FIFO
+            let fd = unsafe {
+                openat(
+                    self.dir_file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ENOENT_DARWIN) {
+                    return Ok(None);
+                }
+                if matches!(err.raw_os_error(), Some(ELOOP_DARWIN) | Some(EISDIR_DARWIN)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing non-regular or symlink child '{}': {err}",
+                            name.to_string_lossy()
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            // SAFETY: fd 为 openat 返回的独占有效描述符
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Child '{}' is not a regular file", name.to_string_lossy()),
+                ));
+            }
+            clear_fd_nonblock_darwin(file.as_raw_fd())?;
+            let info = super::RegularFileNoFollowInfo {
+                identity: super::FileIdentity {
+                    volume_id: meta.dev(),
+                    file_id_high: 0,
+                    file_id_low: meta.ino(),
+                },
+                nlink: meta.nlink(),
+                readonly: meta.permissions().readonly(),
+            };
+            Ok(Some((info, file)))
+        }
+
+        pub(crate) fn unlink_child_file_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            let dir_fd = self.dir_file.as_raw_fd();
+            if let Some(exp_id) = expected_identity {
+                let fd = unsafe {
+                    openat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN,
+                    )
+                };
+                if fd >= 0 {
+                    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    let meta = file.metadata()?;
+                    if !meta.file_type().is_file()
+                        || meta.nlink() != 1
+                        || meta.dev() != exp_id.volume_id
+                        || meta.ino() != exp_id.file_id_low
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Child file identity or link count drifted before unlinkat",
+                        ));
+                    }
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        let live_dir_id = symlink_file_identity(&self.path)?;
+                        if live_dir_id != self.identity {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "Pinned directory drifted before unreadable child unlinkat",
+                            ));
+                        }
+                        let meta = std::fs::symlink_metadata(self.path.join(name))?;
+                        if !meta.file_type().is_file()
+                            || meta.nlink() != 1
+                            || meta.dev() != exp_id.volume_id
+                            || meta.ino() != exp_id.file_id_low
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "Unreadable child file identity drifted before unlinkat",
+                            ));
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+            // SAFETY: 锚定在已核验 dir_fd 与单层文件名上执行 unlinkat(..., 0)，绝不跨越路径重解析
+            if unsafe { unlinkat(dir_fd, c_name.as_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn rmdir_child_dir_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: super::FileIdentity,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child directory name contains NUL byte",
+                )
+            })?;
+            let dir_fd = self.dir_file.as_raw_fd();
+            let fd = unsafe {
+                openat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    O_NOFOLLOW_DARWIN | O_DIRECTORY_DARWIN | O_CLOEXEC_DARWIN,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ELOOP_DARWIN) | Some(ENOTDIR_DARWIN)
+                ) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Refusing to rmdir symlink or non-directory child",
+                    ));
+                }
+                return Err(err);
+            }
+            {
+                let child_dir = unsafe { std::fs::File::from_raw_fd(fd) };
+                let meta = child_dir.metadata()?;
+                if !meta.file_type().is_dir()
+                    || meta.dev() != expected_identity.volume_id
+                    || meta.ino() != expected_identity.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Child directory identity drifted before unlinkat(AT_REMOVEDIR)",
+                    ));
+                }
+            }
+            // SAFETY: 锚定在已核验 dir_fd 上原子删除空目录
+            if unsafe { unlinkat(dir_fd, c_name.as_ptr(), AT_REMOVEDIR_DARWIN) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn acquire_local_config_write_lock(
+            &self,
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> Result<OsPinnedLocalConfigWriteLock, super::LocalConfigLockError> {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let dir_fd = self.dir_file.as_raw_fd();
+            // 1. 核验并读取基线 config（全流程使用非阻塞 O_NOFOLLOW|O_NONBLOCK，拒绝符号链接、FIFO 与多硬链接）
+            let mut baseline_bytes: Option<Vec<u8>> = None;
+            let mut baseline_identity: Option<super::FileIdentity> = None;
+            let mut lock_mode: u32 = 0o644;
+            match self.inspect_child_entry_nofollow("config") {
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    return Err(super::LocalConfigLockError::ConfigSymlink);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                    return Err(super::LocalConfigLockError::ConfigNotRegular);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(_))) => {
+                    let Some(exp_id) = expected_config_identity else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    let opened = self
+                        .open_child_regular_file_nofollow("config", false)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    let Some((info, mut file)) = opened else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp_id {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                    if let Ok(meta) = file.metadata() {
+                        lock_mode = meta.permissions().mode() & 0o777;
+                    }
+                    let mut buf = Vec::new();
+                    file.read_to_end(&mut buf)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    baseline_bytes = Some(buf);
+                    baseline_identity = Some(info.identity);
+                }
+                Ok(None) => {
+                    if expected_config_identity.is_some() {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                Err(err) => return Err(super::LocalConfigLockError::Io(err)),
+            }
+
+            // 2. 在已钉住 dir_fd 内原子独占创建 config.lock（O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK）
+            let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+            let lock_fd = unsafe {
+                openat(
+                    dir_fd,
+                    c_lock.as_ptr(),
+                    O_WRONLY_DARWIN
+                        | O_CREAT_DARWIN
+                        | O_EXCL_DARWIN
+                        | O_NOFOLLOW_DARWIN
+                        | O_CLOEXEC_DARWIN
+                        | O_NONBLOCK_DARWIN,
+                    lock_mode as std::ffi::c_uint,
+                )
+            };
+            if lock_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(EEXIST_DARWIN) {
+                    return match self.inspect_child_entry_nofollow("config.lock") {
+                        Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                            Err(super::LocalConfigLockError::LockSymlink)
+                        }
+                        Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                            Err(super::LocalConfigLockError::LockNotRegular)
+                        }
+                        _ => Err(super::LocalConfigLockError::AlreadyLocked),
+                    };
+                }
+                return Err(super::LocalConfigLockError::Io(err));
+            }
+            let lock_file = unsafe { std::fs::File::from_raw_fd(lock_fd) };
+            let lock_meta = lock_file
+                .metadata()
+                .map_err(super::LocalConfigLockError::Io)?;
+            if !lock_meta.file_type().is_file() {
+                return Err(super::LocalConfigLockError::LockNotRegular);
+            }
+            clear_fd_nonblock_darwin(lock_file.as_raw_fd())
+                .map_err(super::LocalConfigLockError::Io)?;
+            let lock_identity = super::FileIdentity {
+                volume_id: lock_meta.dev(),
+                file_id_high: 0,
+                file_id_low: lock_meta.ino(),
+            };
+            let cloned_dir = self
+                .dir_file
+                .try_clone()
+                .map_err(super::LocalConfigLockError::Io)?;
+            Ok(OsPinnedLocalConfigWriteLock {
+                dir_file: cloned_dir,
+                dir_path: self.path.clone(),
+                dir_identity: self.identity,
+                baseline_bytes,
+                baseline_identity,
+                lock_file: Some(lock_file),
+                lock_identity,
+                committed: false,
+            })
+        }
+
         pub(crate) fn bind_command_cwd(
             &self,
             cmd: &mut std::process::Command,
@@ -7641,6 +9050,386 @@ pub mod os_adapter {
                 });
             }
             Ok(())
+        }
+
+        pub(crate) fn bind_strict_identity_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+            expected_ancestors_and_dir: &[(std::path::PathBuf, super::FileIdentity)],
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            use std::os::unix::process::CommandExt;
+
+            let cloned_dir = self.dir_file.try_clone()?;
+            let mut ancestor_checks = Vec::with_capacity(expected_ancestors_and_dir.len());
+            for (anc_path, anc_id) in expected_ancestors_and_dir {
+                let c_path =
+                    std::ffi::CString::new(anc_path.as_os_str().as_bytes()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Ancestor path contains NUL byte",
+                        )
+                    })?;
+                ancestor_checks.push((c_path, *anc_id));
+            }
+            let c_lock_name = std::ffi::CString::new("config.lock").expect("static cstr");
+            let c_cfg_name = std::ffi::CString::new("config").expect("static cstr");
+
+            // SAFETY: pre_exec 闭包内仅调用 async-signal-safe 的 fchdir / openat / fstat / close 系统调用，
+            // 全部 CString 均在 fork 前完成分配，闭包内零堆分配、零锁。
+            unsafe {
+                cmd.pre_exec(move || {
+                    let dir_fd = cloned_dir.as_raw_fd();
+                    if fchdir(dir_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // 1. 紧邻 execve 前按非跟随 O_NOFOLLOW|O_DIRECTORY 复核全部祖先目录与目标目录节点身份
+                    for (c_path, expected_id) in &ancestor_checks {
+                        let fd = openat(
+                            AT_FDCWD_DARWIN,
+                            c_path.as_ptr(),
+                            O_NOFOLLOW_DARWIN | O_DIRECTORY_DARWIN | O_CLOEXEC_DARWIN,
+                        );
+                        if fd < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        let dir_obj = std::fs::File::from_raw_fd(fd);
+                        let meta = dir_obj.metadata()?;
+                        if !meta.file_type().is_dir()
+                            || meta.dev() != expected_id.volume_id
+                            || meta.ino() != expected_id.file_id_low
+                        {
+                            return Err(std::io::Error::from_raw_os_error(EXDEV_DARWIN));
+                        }
+                    }
+                    // 2. 紧邻 execve 前核对 config.lock 必须不存在（加 O_NONBLOCK 杜绝无写端 FIFO 卡死 pre_exec）
+                    let lock_fd = openat(
+                        dir_fd,
+                        c_lock_name.as_ptr(),
+                        O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN,
+                    );
+                    if lock_fd >= 0 {
+                        let _lock_file = std::fs::File::from_raw_fd(lock_fd);
+                        return Err(std::io::Error::from_raw_os_error(EEXIST_DARWIN));
+                    }
+                    let lock_err = std::io::Error::last_os_error();
+                    if lock_err.raw_os_error() != Some(ENOENT_DARWIN) {
+                        return Err(lock_err);
+                    }
+                    // 3. 紧邻 execve 前核对 config 节点身份、常规文件类型与单硬链接（O_NONBLOCK 永不阻塞 FIFO）
+                    let cfg_fd = openat(
+                        dir_fd,
+                        c_cfg_name.as_ptr(),
+                        O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN | O_NONBLOCK_DARWIN,
+                    );
+                    match expected_config_identity {
+                        Some(exp_id) => {
+                            if cfg_fd < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            let cfg_file = std::fs::File::from_raw_fd(cfg_fd);
+                            let meta = cfg_file.metadata()?;
+                            if !meta.file_type().is_file()
+                                || meta.nlink() != 1
+                                || meta.dev() != exp_id.volume_id
+                                || meta.ino() != exp_id.file_id_low
+                            {
+                                return Err(std::io::Error::from_raw_os_error(EXDEV_DARWIN));
+                            }
+                        }
+                        None => {
+                            if cfg_fd >= 0 {
+                                let _cfg_file = std::fs::File::from_raw_fd(cfg_fd);
+                                return Err(std::io::Error::from_raw_os_error(EEXIST_DARWIN));
+                            }
+                            let cfg_err = std::io::Error::last_os_error();
+                            if cfg_err.raw_os_error() != Some(ENOENT_DARWIN) {
+                                return Err(cfg_err);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// macOS 钉住目录配置事务锁：通过 `renameatx_np(dir_fd, "config.lock", dir_fd, "config", RENAME_SWAP / RENAME_EXCL)`
+    /// 在已钉住 `dir_fd` 上实现非跟随原子提交与换出旧节点全字节复核，任何窗口内漂移均立即原子换回。
+    pub(crate) struct OsPinnedLocalConfigWriteLock {
+        dir_file: std::fs::File,
+        dir_path: std::path::PathBuf,
+        dir_identity: super::FileIdentity,
+        baseline_bytes: Option<Vec<u8>>,
+        baseline_identity: Option<super::FileIdentity>,
+        lock_file: Option<std::fs::File>,
+        lock_identity: super::FileIdentity,
+        committed: bool,
+    }
+
+    impl OsPinnedLocalConfigWriteLock {
+        pub(crate) fn baseline_bytes(&self) -> Option<&[u8]> {
+            self.baseline_bytes.as_deref()
+        }
+
+        pub(crate) fn baseline_identity(&self) -> Option<super::FileIdentity> {
+            self.baseline_identity
+        }
+
+        pub(crate) fn lock_identity(&self) -> super::FileIdentity {
+            self.lock_identity
+        }
+
+        pub(crate) fn write_staged_bytes(
+            &mut self,
+            new_bytes: &[u8],
+        ) -> Result<(), super::LocalConfigLockError> {
+            use std::io::{Seek, SeekFrom, Write};
+            let lock_file = self
+                .lock_file
+                .as_mut()
+                .ok_or(super::LocalConfigLockError::LockReplacedDuringWrite)?;
+            lock_file
+                .seek(SeekFrom::Start(0))
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .set_len(0)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .write_all(new_bytes)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .sync_all()
+                .map_err(super::LocalConfigLockError::Io)?;
+            Ok(())
+        }
+
+        fn temp_dir_view(&self) -> Result<OsPinnedDirectory, std::io::Error> {
+            Ok(OsPinnedDirectory {
+                dir_file: self.dir_file.try_clone()?,
+                path: self.dir_path.clone(),
+                identity: self.dir_identity,
+            })
+        }
+
+        fn inspect_and_read_entry_exact(
+            dir_view: &OsPinnedDirectory,
+            name: &str,
+        ) -> Result<Option<(super::RegularFileNoFollowInfo, Vec<u8>)>, super::LocalConfigLockError>
+        {
+            use std::io::Read;
+            match dir_view.inspect_child_entry_nofollow(name) {
+                Ok(None) => Ok(None),
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    Err(super::LocalConfigLockError::ConfigSymlink)
+                }
+                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                    Err(super::LocalConfigLockError::ConfigNotRegular)
+                }
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(_))) => {
+                    let opened = dir_view
+                        .open_child_regular_file_nofollow(name, false)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    let Some((info, mut file)) = opened else {
+                        return Ok(None);
+                    };
+                    let mut buf = Vec::new();
+                    file.read_to_end(&mut buf)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    Ok(Some((info, buf)))
+                }
+                Err(err) => Err(super::LocalConfigLockError::Io(err)),
+            }
+        }
+
+        fn cleanup_owned_lock_file(&mut self) {
+            use std::os::unix::io::AsRawFd;
+            drop(self.lock_file.take());
+            let Ok(dir_view) = self.temp_dir_view() else {
+                return;
+            };
+            if let Ok(Some(super::PinnedChildEntryInfo::RegularFile(info))) =
+                dir_view.inspect_child_entry_nofollow("config.lock")
+            {
+                if info.identity == self.lock_identity && info.nlink == 1 {
+                    let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+                    let _ = unsafe { unlinkat(self.dir_file.as_raw_fd(), c_lock.as_ptr(), 0) };
+                }
+            }
+        }
+
+        pub(crate) fn commit<F>(
+            mut self,
+            verify_target: F,
+        ) -> Result<super::FileIdentity, super::LocalConfigLockError>
+        where
+            F: Fn() -> Result<(), String>,
+        {
+            use std::os::unix::io::AsRawFd;
+
+            // 1. 提交前复核目录路径链与目标仓库身份未漂移
+            verify_target().map_err(super::LocalConfigLockError::TargetDrifted)?;
+            let dir_view = self
+                .temp_dir_view()
+                .map_err(super::LocalConfigLockError::Io)?;
+
+            // 2. 复核 config.lock 仍是本次独占创建的节点且单硬链接（若已被外部替换，绝不删除外来锁）
+            match dir_view.inspect_child_entry_nofollow("config.lock") {
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(info)))
+                    if info.identity == self.lock_identity && info.nlink == 1 => {}
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::LockSymlink);
+                }
+                _ => {
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::LockReplacedDuringWrite);
+                }
+            }
+
+            // 3. 复核提交临界点 config 的完整身份、单硬链接与逐字节内容
+            match (
+                Self::inspect_and_read_entry_exact(&dir_view, "config")?,
+                self.baseline_identity,
+                self.baseline_bytes.as_deref(),
+            ) {
+                (Some((info, bytes)), Some(exp_id), Some(exp_bytes)) => {
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp_id || bytes.as_slice() != exp_bytes {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                (None, None, None) => {}
+                _ => return Err(super::LocalConfigLockError::ConfigDrifted),
+            }
+
+            // 关闭已刷盘锁句柄并准备原子交换
+            drop(self.lock_file.take());
+            let dir_fd = self.dir_file.as_raw_fd();
+            let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+            let c_cfg = std::ffi::CString::new("config").expect("static cstr");
+
+            if let (Some(exp_id), Some(exp_bytes)) =
+                (self.baseline_identity, self.baseline_bytes.as_deref())
+            {
+                // SAFETY: 均在已钉住的同一 dir_fd 内原子交换目录项，绝不跟随符号链接
+                let rc = unsafe {
+                    renameatx_np(
+                        dir_fd,
+                        c_lock.as_ptr(),
+                        dir_fd,
+                        c_cfg.as_ptr(),
+                        RENAME_SWAP_DARWIN,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return match err.raw_os_error() {
+                        Some(ENOTSUP_DARWIN) | Some(ENOSYS_DARWIN) | Some(EINVAL_DARWIN) => Err(
+                            super::LocalConfigLockError::AtomicCommitUnsupported(err.to_string()),
+                        ),
+                        Some(ENOENT_DARWIN) => Err(super::LocalConfigLockError::ConfigDrifted),
+                        _ => Err(super::LocalConfigLockError::Io(err)),
+                    };
+                }
+
+                // 交换后立即核验被换到 "config.lock" 位置的旧条目仍精确等于预期基线，且目录链未在纳秒窗内漂移
+                let swapped_check = Self::inspect_and_read_entry_exact(&dir_view, "config.lock")
+                    .and_then(|entry| match entry {
+                        Some((info, bytes)) => {
+                            if info.nlink != 1 {
+                                Err(super::LocalConfigLockError::ConfigHardlinked)
+                            } else if info.identity != exp_id || bytes.as_slice() != exp_bytes {
+                                Err(super::LocalConfigLockError::ConfigDrifted)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Err(super::LocalConfigLockError::ConfigDrifted),
+                    })
+                    .and_then(|()| {
+                        verify_target().map_err(super::LocalConfigLockError::TargetDrifted)
+                    });
+
+                if let Err(post_err) = swapped_check {
+                    // 极窄窗口内发现漂移/符号链接/目录搬移：立即原子换回原状，再由 Drop 清理自有 config.lock
+                    let _ = unsafe {
+                        renameatx_np(
+                            dir_fd,
+                            c_lock.as_ptr(),
+                            dir_fd,
+                            c_cfg.as_ptr(),
+                            RENAME_SWAP_DARWIN,
+                        )
+                    };
+                    return Err(post_err);
+                }
+
+                // 换出旧基线验证无误：移除旧条目并落盘目录元数据
+                let _ = unsafe { unlinkat(dir_fd, c_lock.as_ptr(), 0) };
+                let _ = self.dir_file.sync_all();
+                self.committed = true;
+                Ok(self.lock_identity)
+            } else {
+                // 基线不存在：使用 RENAME_EXCL 原子无覆盖创建 config
+                let rc = unsafe {
+                    renameatx_np(dir_fd, c_lock.as_ptr(), dir_fd, c_cfg.as_ptr(), RENAME_EXCL)
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return match err.raw_os_error() {
+                        Some(ENOTSUP_DARWIN) | Some(ENOSYS_DARWIN) | Some(EINVAL_DARWIN) => Err(
+                            super::LocalConfigLockError::AtomicCommitUnsupported(err.to_string()),
+                        ),
+                        Some(EEXIST_DARWIN) => {
+                            match dir_view.inspect_child_entry_nofollow("config") {
+                                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                                    Err(super::LocalConfigLockError::ConfigSymlink)
+                                }
+                                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                                    Err(super::LocalConfigLockError::ConfigNotRegular)
+                                }
+                                _ => Err(super::LocalConfigLockError::ConfigDrifted),
+                            }
+                        }
+                        _ => Err(super::LocalConfigLockError::Io(err)),
+                    };
+                }
+                if let Err(drift_msg) = verify_target() {
+                    // 若目录在纳秒窗内已搬移，撤销刚写入的新 config
+                    if let Ok(Some(super::PinnedChildEntryInfo::RegularFile(info))) =
+                        dir_view.inspect_child_entry_nofollow("config")
+                    {
+                        if info.identity == self.lock_identity && info.nlink == 1 {
+                            let _ = unsafe { unlinkat(dir_fd, c_cfg.as_ptr(), 0) };
+                        }
+                    }
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::TargetDrifted(drift_msg));
+                }
+                let _ = self.dir_file.sync_all();
+                self.committed = true;
+                Ok(self.lock_identity)
+            }
+        }
+
+        pub(crate) fn abort(mut self) {
+            self.cleanup_owned_lock_file();
+            self.committed = true;
+        }
+    }
+
+    impl Drop for OsPinnedLocalConfigWriteLock {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.cleanup_owned_lock_file();
+            }
         }
     }
 
@@ -7766,10 +9555,33 @@ pub mod os_adapter {
     const EPERM: i32 = 1;
     const SC_CLK_TCK: std::ffi::c_int = 2;
     const AT_FDCWD: std::ffi::c_int = -100;
+    const AT_REMOVEDIR_LINUX: std::ffi::c_int = 0x200;
     const RENAME_NOREPLACE: std::ffi::c_uint = 1;
-    const ENOSYS: i32 = 38;
+    const RENAME_EXCHANGE_LINUX: std::ffi::c_uint = 2;
+    const ENOENT_LINUX: i32 = 2;
+    const EEXIST_LINUX: i32 = 17;
+    const EXDEV_LINUX: i32 = 18;
+    const ENOTDIR_LINUX: i32 = 20;
+    const EISDIR_LINUX: i32 = 21;
     const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    const ELOOP_LINUX: i32 = 40;
     const EOPNOTSUPP: i32 = 95;
+    const O_WRONLY_LINUX: std::ffi::c_int = 0o1;
+    const O_CREAT_LINUX: std::ffi::c_int = 0o0100;
+    const O_EXCL_LINUX: std::ffi::c_int = 0o0200;
+    const O_NONBLOCK_LINUX: std::ffi::c_int = 0o4000;
+    const O_CLOEXEC_LINUX: std::ffi::c_int = 0o200_0000;
+    const F_GETFL_LINUX: std::ffi::c_int = 3;
+    const F_SETFL_LINUX: std::ffi::c_int = 4;
+
+    /// 运行时依据 `std::env::consts::ARCH` 返回 Linux 内核冻结 ABI 常量 `(O_DIRECTORY, O_NOFOLLOW)`（零新增平台 `#[cfg]`）
+    fn linux_open_dir_nofollow_flags() -> (std::ffi::c_int, std::ffi::c_int) {
+        match std::env::consts::ARCH {
+            "aarch64" | "arm" | "powerpc" | "powerpc64" => (0o004_0000, 0o010_0000),
+            _ => (0o020_0000, 0o040_0000),
+        }
+    }
 
     extern "C" {
         fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
@@ -7786,6 +9598,32 @@ pub mod os_adapter {
             flags: std::ffi::c_uint,
         ) -> std::ffi::c_int;
         fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
+        fn openat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+            ...
+        ) -> std::ffi::c_int;
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    fn clear_fd_nonblock_linux(fd: std::ffi::c_int) -> std::io::Result<()> {
+        let flags = unsafe { fcntl(fd, F_GETFL_LINUX) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (flags & O_NONBLOCK_LINUX) != 0 {
+            let cleared = flags & !O_NONBLOCK_LINUX;
+            if unsafe { fcntl(fd, F_SETFL_LINUX, cleared) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     fn current_pgrp() -> Option<u32> {
@@ -9658,12 +11496,45 @@ pub mod os_adapter {
         "/usr/bin:/bin".to_string()
     }
 
+    /// 非阻塞读取常规文件内容（允许跟随指向普通文件的符号链接，但以 `O_NONBLOCK` 打开并经 `fstat` 拒绝 FIFO/socket/设备与目录，RES-R1-P1-11）
+    pub(crate) fn read_regular_file_nonblocking(
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_CLOEXEC_LINUX | O_NONBLOCK_LINUX)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Opened descriptor is not a regular file",
+            ));
+        }
+        clear_fd_nonblock_linux(file.as_raw_fd())?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn create_file_symlink_for_test(
         target: &std::path::Path,
         link: &std::path::Path,
     ) -> std::io::Result<()> {
         std::os::unix::fs::symlink(target, link)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn create_dir_reparse_or_symlink_for_test(
+        target_dir: &std::path::Path,
+        link: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target_dir, link)
     }
 
     #[allow(dead_code)]
@@ -9717,103 +11588,68 @@ pub mod os_adapter {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
 
-        let meta_before = std::fs::symlink_metadata(path)?;
-        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_file() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+
+        let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path contains NUL byte")
+        })?;
+        // SAFETY: c_path 为 NUL 结尾有效路径，openat(AT_FDCWD, ..., O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK) 原子拒绝符号链接且不阻塞于 FIFO
+        let fd = unsafe {
+            openat(
+                AT_FDCWD,
+                c_path.as_ptr(),
+                o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: fd 为 openat 返回的独占有效描述符
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let fd_meta = file.metadata()?;
+            if !fd_meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Opened descriptor is not a regular file",
+                ));
+            }
+            return Ok(super::RegularFileNoFollowInfo {
+                identity: super::FileIdentity {
+                    volume_id: fd_meta.dev(),
+                    file_id_high: 0,
+                    file_id_low: fd_meta.ino(),
+                },
+                nlink: fd_meta.nlink(),
+                readonly: fd_meta.permissions().readonly(),
+            });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ELOOP_LINUX) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Expected a regular non-symlink file",
             ));
         }
-        let id_before = super::FileIdentity {
-            volume_id: meta_before.dev(),
-            file_id_high: 0,
-            file_id_low: meta_before.ino(),
-        };
-
-        let open_target = match (path.parent(), path.file_name()) {
-            (Some(parent), Some(fname)) if !parent.as_os_str().is_empty() => {
-                if let Ok(pinned_parent) = open_pinned_directory_nofollow(parent) {
-                    let proc_path = std::path::PathBuf::from(format!(
-                        "/proc/self/fd/{}",
-                        pinned_parent.dir_file.as_raw_fd()
-                    ))
-                    .join(fname);
-                    let proc_meta = std::fs::symlink_metadata(&proc_path)?;
-                    if proc_meta.file_type().is_symlink()
-                        || !proc_meta.file_type().is_file()
-                        || proc_meta.dev() != id_before.volume_id
-                        || proc_meta.ino() != id_before.file_id_low
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Path changed or became symlink under pinned parent directory",
-                        ));
-                    }
-                    std::fs::File::open(&proc_path)
-                } else {
-                    std::fs::File::open(path)
-                }
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            let meta_after = std::fs::symlink_metadata(path)?;
+            if meta_after.file_type().is_symlink() || !meta_after.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Expected a regular non-symlink file",
+                ));
             }
-            _ => std::fs::File::open(path),
-        };
-
-        match open_target {
-            Ok(file) => {
-                let fd_meta = file.metadata()?;
-                if !fd_meta.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Opened descriptor is not a regular file",
-                    ));
-                }
-                let fd_id = super::FileIdentity {
-                    volume_id: fd_meta.dev(),
+            return Ok(super::RegularFileNoFollowInfo {
+                identity: super::FileIdentity {
+                    volume_id: meta_after.dev(),
                     file_id_high: 0,
-                    file_id_low: fd_meta.ino(),
-                };
-                if fd_id != id_before {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "File identity changed between lstat and open",
-                    ));
-                }
-                let meta_after = std::fs::symlink_metadata(path)?;
-                if meta_after.file_type().is_symlink()
-                    || !meta_after.file_type().is_file()
-                    || meta_after.dev() != id_before.volume_id
-                    || meta_after.ino() != id_before.file_id_low
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Path replaced or became symlink during identity verification",
-                    ));
-                }
-                Ok(super::RegularFileNoFollowInfo {
-                    identity: fd_id,
-                    nlink: fd_meta.nlink(),
-                    readonly: fd_meta.permissions().readonly(),
-                })
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                let meta_after = std::fs::symlink_metadata(path)?;
-                if meta_after.file_type().is_symlink()
-                    || !meta_after.file_type().is_file()
-                    || meta_after.dev() != id_before.volume_id
-                    || meta_after.ino() != id_before.file_id_low
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Unreadable path changed or became symlink during verification",
-                    ));
-                }
-                Ok(super::RegularFileNoFollowInfo {
-                    identity: id_before,
-                    nlink: meta_after.nlink(),
-                    readonly: meta_after.permissions().readonly(),
-                })
-            }
-            Err(err) => Err(err),
+                    file_id_low: meta_after.ino(),
+                },
+                nlink: meta_after.nlink(),
+                readonly: meta_after.permissions().readonly(),
+            });
         }
+        Err(err)
     }
 
     /// 非跟随校验常规文件并核对已打开文件描述符与路径节点身份一致（拒绝符号链接、目录与打开瞬间掉包）
@@ -9823,7 +11659,7 @@ pub mod os_adapter {
         inspect_regular_file_nofollow(path).map(|info| info.identity)
     }
 
-    /// Linux 钉住目录句柄：持有已核验目录 fd，经 `/proc/self/fd/<fd>/<name>` 锚定校验子项并通过 `fchdir` 绑定子进程
+    /// Linux 钉住目录句柄：持有经 `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 打开的目录 fd，经 `openat` 原子非跟随校验子项并通过 `fchdir` 绑定子进程
     pub(crate) struct OsPinnedDirectory {
         dir_file: std::fs::File,
         path: std::path::PathBuf,
@@ -9844,87 +11680,374 @@ pub mod os_adapter {
             name: &str,
         ) -> std::io::Result<Option<super::PinnedChildEntryInfo>> {
             use std::os::unix::fs::MetadataExt;
-            use std::os::unix::io::AsRawFd;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
 
-            let proc_child =
-                std::path::PathBuf::from(format!("/proc/self/fd/{}", self.dir_file.as_raw_fd()))
-                    .join(name);
-            let meta_before = match std::fs::symlink_metadata(&proc_child) {
-                Ok(m) => m,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
+            let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+            let c_name = std::ffi::CString::new(name).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            // SAFETY: self.dir_file 为已核验目录 fd，c_name 为有效 NUL 结尾文件名，O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK 原子拒绝符号链接且不阻塞 FIFO
+            let fd = unsafe {
+                openat(
+                    self.dir_file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+                )
             };
-            if meta_before.file_type().is_symlink() {
-                return Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse));
-            }
-            if !meta_before.file_type().is_file() {
+            if fd >= 0 {
+                // SAFETY: fd 为 openat 返回的独占有效描述符
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                let meta = file.metadata()?;
+                if meta.file_type().is_file() {
+                    return Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                        super::RegularFileNoFollowInfo {
+                            identity: super::FileIdentity {
+                                volume_id: meta.dev(),
+                                file_id_high: 0,
+                                file_id_low: meta.ino(),
+                            },
+                            nlink: meta.nlink(),
+                            readonly: meta.permissions().readonly(),
+                        },
+                    )));
+                }
                 return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
             }
-            let id_before = super::FileIdentity {
-                volume_id: meta_before.dev(),
-                file_id_high: 0,
-                file_id_low: meta_before.ino(),
-            };
-            match std::fs::File::open(&proc_child) {
-                Ok(file) => {
-                    let fd_meta = file.metadata()?;
-                    if !fd_meta.file_type().is_file() {
-                        return Ok(Some(super::PinnedChildEntryInfo::OtherFileType));
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(ENOENT_LINUX) => Ok(None),
+                Some(ELOOP_LINUX) => Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)),
+                Some(EISDIR_LINUX) => Ok(Some(super::PinnedChildEntryInfo::OtherFileType)),
+                _ if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let proc_child = std::path::PathBuf::from(format!(
+                        "/proc/self/fd/{}",
+                        self.dir_file.as_raw_fd()
+                    ))
+                    .join(name);
+                    let meta = std::fs::symlink_metadata(&proc_child)?;
+                    if meta.file_type().is_symlink() {
+                        Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse))
+                    } else if meta.file_type().is_file() {
+                        Ok(Some(super::PinnedChildEntryInfo::RegularFile(
+                            super::RegularFileNoFollowInfo {
+                                identity: super::FileIdentity {
+                                    volume_id: meta.dev(),
+                                    file_id_high: 0,
+                                    file_id_low: meta.ino(),
+                                },
+                                nlink: meta.nlink(),
+                                readonly: meta.permissions().readonly(),
+                            },
+                        )))
+                    } else {
+                        Ok(Some(super::PinnedChildEntryInfo::OtherFileType))
                     }
-                    let fd_id = super::FileIdentity {
-                        volume_id: fd_meta.dev(),
-                        file_id_high: 0,
-                        file_id_low: fd_meta.ino(),
-                    };
-                    if fd_id != id_before {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Child file identity changed during verification",
-                        ));
-                    }
-                    let meta_after = std::fs::symlink_metadata(&proc_child)?;
-                    if meta_after.file_type().is_symlink()
-                        || !meta_after.file_type().is_file()
-                        || meta_after.dev() != fd_id.volume_id
-                        || meta_after.ino() != fd_id.file_id_low
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Child path replaced or became symlink during verification",
-                        ));
-                    }
-                    Ok(Some(super::PinnedChildEntryInfo::RegularFile(
-                        super::RegularFileNoFollowInfo {
-                            identity: fd_id,
-                            nlink: fd_meta.nlink(),
-                            readonly: fd_meta.permissions().readonly(),
-                        },
-                    )))
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    let meta_after = std::fs::symlink_metadata(&proc_child)?;
-                    if meta_after.file_type().is_symlink() {
-                        return Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse));
-                    }
-                    if !meta_after.file_type().is_file()
-                        || meta_after.dev() != id_before.volume_id
-                        || meta_after.ino() != id_before.file_id_low
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Unreadable child path drifted during verification",
-                        ));
-                    }
-                    Ok(Some(super::PinnedChildEntryInfo::RegularFile(
-                        super::RegularFileNoFollowInfo {
-                            identity: id_before,
-                            nlink: meta_after.nlink(),
-                            readonly: meta_after.permissions().readonly(),
-                        },
-                    )))
-                }
-                Err(err) => Err(err),
+                _ => Err(err),
             }
+        }
+
+        pub(crate) fn open_child_regular_file_nofollow(
+            &self,
+            name: &str,
+            allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            self.open_child_regular_file_nofollow_os(std::ffi::OsStr::new(name), allow_delete_share)
+        }
+
+        pub(crate) fn open_child_regular_file_nofollow_os(
+            &self,
+            name: &std::ffi::OsStr,
+            _allow_delete_share: bool,
+        ) -> std::io::Result<Option<(super::RegularFileNoFollowInfo, std::fs::File)>> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            // SAFETY: self.dir_file 为已核验目录 fd，c_name 为有效 NUL 结尾文件名，O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK 拒绝符号链接且不阻塞 FIFO
+            let fd = unsafe {
+                openat(
+                    self.dir_file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ENOENT_LINUX) {
+                    return Ok(None);
+                }
+                if matches!(err.raw_os_error(), Some(ELOOP_LINUX) | Some(EISDIR_LINUX)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing non-regular or symlink child '{}': {err}",
+                            name.to_string_lossy()
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            // SAFETY: fd 为 openat 返回的独占有效描述符
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Child '{}' is not a regular file", name.to_string_lossy()),
+                ));
+            }
+            clear_fd_nonblock_linux(file.as_raw_fd())?;
+            let info = super::RegularFileNoFollowInfo {
+                identity: super::FileIdentity {
+                    volume_id: meta.dev(),
+                    file_id_high: 0,
+                    file_id_low: meta.ino(),
+                },
+                nlink: meta.nlink(),
+                readonly: meta.permissions().readonly(),
+            };
+            Ok(Some((info, file)))
+        }
+
+        pub(crate) fn unlink_child_file_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child entry name contains NUL byte",
+                )
+            })?;
+            let dir_fd = self.dir_file.as_raw_fd();
+            if let Some(exp_id) = expected_identity {
+                let fd = unsafe {
+                    openat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+                    )
+                };
+                if fd >= 0 {
+                    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    let meta = file.metadata()?;
+                    if !meta.file_type().is_file()
+                        || meta.nlink() != 1
+                        || meta.dev() != exp_id.volume_id
+                        || meta.ino() != exp_id.file_id_low
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Child file identity or link count drifted before unlinkat",
+                        ));
+                    }
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        let proc_child =
+                            std::path::PathBuf::from(format!("/proc/self/fd/{dir_fd}")).join(name);
+                        let meta = std::fs::symlink_metadata(&proc_child)?;
+                        if !meta.file_type().is_file()
+                            || meta.nlink() != 1
+                            || meta.dev() != exp_id.volume_id
+                            || meta.ino() != exp_id.file_id_low
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "Unreadable child file identity drifted before unlinkat",
+                            ));
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+            if unsafe { unlinkat(dir_fd, c_name.as_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn rmdir_child_dir_nofollow(
+            &self,
+            name: &std::ffi::OsStr,
+            expected_identity: super::FileIdentity,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let (o_directory, o_nofollow) = linux_open_dir_nofollow_flags();
+            let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Child directory name contains NUL byte",
+                )
+            })?;
+            let dir_fd = self.dir_file.as_raw_fd();
+            let fd = unsafe {
+                openat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    o_nofollow | o_directory | O_CLOEXEC_LINUX,
+                )
+            };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(ELOOP_LINUX) | Some(ENOTDIR_LINUX)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Refusing to rmdir symlink or non-directory child",
+                    ));
+                }
+                return Err(err);
+            }
+            {
+                let child_dir = unsafe { std::fs::File::from_raw_fd(fd) };
+                let meta = child_dir.metadata()?;
+                if !meta.file_type().is_dir()
+                    || meta.dev() != expected_identity.volume_id
+                    || meta.ino() != expected_identity.file_id_low
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Child directory identity drifted before unlinkat(AT_REMOVEDIR)",
+                    ));
+                }
+            }
+            if unsafe { unlinkat(dir_fd, c_name.as_ptr(), AT_REMOVEDIR_LINUX) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn acquire_local_config_write_lock(
+            &self,
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> Result<OsPinnedLocalConfigWriteLock, super::LocalConfigLockError> {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+            let dir_fd = self.dir_file.as_raw_fd();
+            let mut baseline_bytes: Option<Vec<u8>> = None;
+            let mut baseline_identity: Option<super::FileIdentity> = None;
+            let mut lock_mode: u32 = 0o644;
+            match self.inspect_child_entry_nofollow("config") {
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    return Err(super::LocalConfigLockError::ConfigSymlink);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                    return Err(super::LocalConfigLockError::ConfigNotRegular);
+                }
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(_))) => {
+                    let Some(exp_id) = expected_config_identity else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    let opened = self
+                        .open_child_regular_file_nofollow("config", false)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    let Some((info, mut file)) = opened else {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    };
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp_id {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                    if let Ok(meta) = file.metadata() {
+                        lock_mode = meta.permissions().mode() & 0o777;
+                    }
+                    let mut buf = Vec::new();
+                    file.read_to_end(&mut buf)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    baseline_bytes = Some(buf);
+                    baseline_identity = Some(info.identity);
+                }
+                Ok(None) => {
+                    if expected_config_identity.is_some() {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                Err(err) => return Err(super::LocalConfigLockError::Io(err)),
+            }
+
+            let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+            let lock_fd = unsafe {
+                openat(
+                    dir_fd,
+                    c_lock.as_ptr(),
+                    O_WRONLY_LINUX
+                        | O_CREAT_LINUX
+                        | O_EXCL_LINUX
+                        | o_nofollow
+                        | O_CLOEXEC_LINUX
+                        | O_NONBLOCK_LINUX,
+                    lock_mode as std::ffi::c_uint,
+                )
+            };
+            if lock_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(EEXIST_LINUX) {
+                    return match self.inspect_child_entry_nofollow("config.lock") {
+                        Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                            Err(super::LocalConfigLockError::LockSymlink)
+                        }
+                        Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                            Err(super::LocalConfigLockError::LockNotRegular)
+                        }
+                        _ => Err(super::LocalConfigLockError::AlreadyLocked),
+                    };
+                }
+                return Err(super::LocalConfigLockError::Io(err));
+            }
+            let lock_file = unsafe { std::fs::File::from_raw_fd(lock_fd) };
+            let lock_meta = lock_file
+                .metadata()
+                .map_err(super::LocalConfigLockError::Io)?;
+            if !lock_meta.file_type().is_file() {
+                return Err(super::LocalConfigLockError::LockNotRegular);
+            }
+            clear_fd_nonblock_linux(lock_file.as_raw_fd())
+                .map_err(super::LocalConfigLockError::Io)?;
+            let lock_identity = super::FileIdentity {
+                volume_id: lock_meta.dev(),
+                file_id_high: 0,
+                file_id_low: lock_meta.ino(),
+            };
+            let cloned_dir = self
+                .dir_file
+                .try_clone()
+                .map_err(super::LocalConfigLockError::Io)?;
+            Ok(OsPinnedLocalConfigWriteLock {
+                dir_file: cloned_dir,
+                dir_path: self.path.clone(),
+                dir_identity: self.identity,
+                baseline_bytes,
+                baseline_identity,
+                lock_file: Some(lock_file),
+                lock_identity,
+                committed: false,
+            })
         }
 
         pub(crate) fn bind_command_cwd(
@@ -9947,22 +12070,412 @@ pub mod os_adapter {
             }
             Ok(())
         }
+
+        pub(crate) fn bind_strict_identity_command_cwd(
+            &self,
+            cmd: &mut std::process::Command,
+            expected_ancestors_and_dir: &[(std::path::PathBuf, super::FileIdentity)],
+            expected_config_identity: Option<super::FileIdentity>,
+        ) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            use std::os::unix::process::CommandExt;
+
+            let (o_directory, o_nofollow) = linux_open_dir_nofollow_flags();
+            let cloned_dir = self.dir_file.try_clone()?;
+            let mut ancestor_checks = Vec::with_capacity(expected_ancestors_and_dir.len());
+            for (anc_path, anc_id) in expected_ancestors_and_dir {
+                let c_path =
+                    std::ffi::CString::new(anc_path.as_os_str().as_bytes()).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Ancestor path contains NUL byte",
+                        )
+                    })?;
+                ancestor_checks.push((c_path, *anc_id));
+            }
+            let c_lock_name = std::ffi::CString::new("config.lock").expect("static cstr");
+            let c_cfg_name = std::ffi::CString::new("config").expect("static cstr");
+
+            // SAFETY: pre_exec 闭包仅调用 async-signal-safe 的 fchdir / openat / fstat / close 系统调用，零堆分配。
+            unsafe {
+                cmd.pre_exec(move || {
+                    let dir_fd = cloned_dir.as_raw_fd();
+                    if fchdir(dir_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    for (c_path, expected_id) in &ancestor_checks {
+                        let fd = openat(
+                            AT_FDCWD,
+                            c_path.as_ptr(),
+                            o_nofollow | o_directory | O_CLOEXEC_LINUX,
+                        );
+                        if fd < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        let dir_obj = std::fs::File::from_raw_fd(fd);
+                        let meta = dir_obj.metadata()?;
+                        if !meta.file_type().is_dir()
+                            || meta.dev() != expected_id.volume_id
+                            || meta.ino() != expected_id.file_id_low
+                        {
+                            return Err(std::io::Error::from_raw_os_error(EXDEV_LINUX));
+                        }
+                    }
+                    let lock_fd = openat(
+                        dir_fd,
+                        c_lock_name.as_ptr(),
+                        o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+                    );
+                    if lock_fd >= 0 {
+                        let _lock_file = std::fs::File::from_raw_fd(lock_fd);
+                        return Err(std::io::Error::from_raw_os_error(EEXIST_LINUX));
+                    }
+                    let lock_err = std::io::Error::last_os_error();
+                    if lock_err.raw_os_error() != Some(ENOENT_LINUX) {
+                        return Err(lock_err);
+                    }
+                    let cfg_fd = openat(
+                        dir_fd,
+                        c_cfg_name.as_ptr(),
+                        o_nofollow | O_CLOEXEC_LINUX | O_NONBLOCK_LINUX,
+                    );
+                    match expected_config_identity {
+                        Some(exp_id) => {
+                            if cfg_fd < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            let cfg_file = std::fs::File::from_raw_fd(cfg_fd);
+                            let meta = cfg_file.metadata()?;
+                            if !meta.file_type().is_file()
+                                || meta.nlink() != 1
+                                || meta.dev() != exp_id.volume_id
+                                || meta.ino() != exp_id.file_id_low
+                            {
+                                return Err(std::io::Error::from_raw_os_error(EXDEV_LINUX));
+                            }
+                        }
+                        None => {
+                            if cfg_fd >= 0 {
+                                let _cfg_file = std::fs::File::from_raw_fd(cfg_fd);
+                                return Err(std::io::Error::from_raw_os_error(EEXIST_LINUX));
+                            }
+                            let cfg_err = std::io::Error::last_os_error();
+                            if cfg_err.raw_os_error() != Some(ENOENT_LINUX) {
+                                return Err(cfg_err);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            Ok(())
+        }
     }
 
-    /// 打开并钉住常规目录描述符，核验前后 `lstat` 与 `fstat` 身份一致
+    /// Linux 钉住目录配置事务锁：通过 `renameat2(dir_fd, "config.lock", dir_fd, "config", RENAME_EXCHANGE / RENAME_NOREPLACE)`
+    /// 在已钉住 `dir_fd` 上实现非跟随原子提交与换出旧节点全字节复核，任何漂移均立即原子换回。
+    pub(crate) struct OsPinnedLocalConfigWriteLock {
+        dir_file: std::fs::File,
+        dir_path: std::path::PathBuf,
+        dir_identity: super::FileIdentity,
+        baseline_bytes: Option<Vec<u8>>,
+        baseline_identity: Option<super::FileIdentity>,
+        lock_file: Option<std::fs::File>,
+        lock_identity: super::FileIdentity,
+        committed: bool,
+    }
+
+    impl OsPinnedLocalConfigWriteLock {
+        pub(crate) fn baseline_bytes(&self) -> Option<&[u8]> {
+            self.baseline_bytes.as_deref()
+        }
+
+        pub(crate) fn baseline_identity(&self) -> Option<super::FileIdentity> {
+            self.baseline_identity
+        }
+
+        pub(crate) fn lock_identity(&self) -> super::FileIdentity {
+            self.lock_identity
+        }
+
+        pub(crate) fn write_staged_bytes(
+            &mut self,
+            new_bytes: &[u8],
+        ) -> Result<(), super::LocalConfigLockError> {
+            use std::io::{Seek, SeekFrom, Write};
+            let lock_file = self
+                .lock_file
+                .as_mut()
+                .ok_or(super::LocalConfigLockError::LockReplacedDuringWrite)?;
+            lock_file
+                .seek(SeekFrom::Start(0))
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .set_len(0)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .write_all(new_bytes)
+                .map_err(super::LocalConfigLockError::Io)?;
+            lock_file
+                .sync_all()
+                .map_err(super::LocalConfigLockError::Io)?;
+            Ok(())
+        }
+
+        fn temp_dir_view(&self) -> Result<OsPinnedDirectory, std::io::Error> {
+            Ok(OsPinnedDirectory {
+                dir_file: self.dir_file.try_clone()?,
+                path: self.dir_path.clone(),
+                identity: self.dir_identity,
+            })
+        }
+
+        fn inspect_and_read_entry_exact(
+            dir_view: &OsPinnedDirectory,
+            name: &str,
+        ) -> Result<Option<(super::RegularFileNoFollowInfo, Vec<u8>)>, super::LocalConfigLockError>
+        {
+            use std::io::Read;
+            match dir_view.inspect_child_entry_nofollow(name) {
+                Ok(None) => Ok(None),
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    Err(super::LocalConfigLockError::ConfigSymlink)
+                }
+                Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                    Err(super::LocalConfigLockError::ConfigNotRegular)
+                }
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(_))) => {
+                    let opened = dir_view
+                        .open_child_regular_file_nofollow(name, false)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    let Some((info, mut file)) = opened else {
+                        return Ok(None);
+                    };
+                    let mut buf = Vec::new();
+                    file.read_to_end(&mut buf)
+                        .map_err(super::LocalConfigLockError::Io)?;
+                    Ok(Some((info, buf)))
+                }
+                Err(err) => Err(super::LocalConfigLockError::Io(err)),
+            }
+        }
+
+        fn cleanup_owned_lock_file(&mut self) {
+            use std::os::unix::io::AsRawFd;
+            drop(self.lock_file.take());
+            let Ok(dir_view) = self.temp_dir_view() else {
+                return;
+            };
+            if let Ok(Some(super::PinnedChildEntryInfo::RegularFile(info))) =
+                dir_view.inspect_child_entry_nofollow("config.lock")
+            {
+                if info.identity == self.lock_identity && info.nlink == 1 {
+                    let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+                    let _ = unsafe { unlinkat(self.dir_file.as_raw_fd(), c_lock.as_ptr(), 0) };
+                }
+            }
+        }
+
+        pub(crate) fn commit<F>(
+            mut self,
+            verify_target: F,
+        ) -> Result<super::FileIdentity, super::LocalConfigLockError>
+        where
+            F: Fn() -> Result<(), String>,
+        {
+            use std::os::unix::io::AsRawFd;
+
+            verify_target().map_err(super::LocalConfigLockError::TargetDrifted)?;
+            let dir_view = self
+                .temp_dir_view()
+                .map_err(super::LocalConfigLockError::Io)?;
+
+            match dir_view.inspect_child_entry_nofollow("config.lock") {
+                Ok(Some(super::PinnedChildEntryInfo::RegularFile(info)))
+                    if info.identity == self.lock_identity && info.nlink == 1 => {}
+                Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::LockSymlink);
+                }
+                _ => {
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::LockReplacedDuringWrite);
+                }
+            }
+
+            match (
+                Self::inspect_and_read_entry_exact(&dir_view, "config")?,
+                self.baseline_identity,
+                self.baseline_bytes.as_deref(),
+            ) {
+                (Some((info, bytes)), Some(exp_id), Some(exp_bytes)) => {
+                    if info.nlink != 1 {
+                        return Err(super::LocalConfigLockError::ConfigHardlinked);
+                    }
+                    if info.identity != exp_id || bytes.as_slice() != exp_bytes {
+                        return Err(super::LocalConfigLockError::ConfigDrifted);
+                    }
+                }
+                (None, None, None) => {}
+                _ => return Err(super::LocalConfigLockError::ConfigDrifted),
+            }
+
+            drop(self.lock_file.take());
+            let dir_fd = self.dir_file.as_raw_fd();
+            let c_lock = std::ffi::CString::new("config.lock").expect("static cstr");
+            let c_cfg = std::ffi::CString::new("config").expect("static cstr");
+
+            if let (Some(exp_id), Some(exp_bytes)) =
+                (self.baseline_identity, self.baseline_bytes.as_deref())
+            {
+                let rc = unsafe {
+                    renameat2(
+                        dir_fd,
+                        c_lock.as_ptr(),
+                        dir_fd,
+                        c_cfg.as_ptr(),
+                        RENAME_EXCHANGE_LINUX,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return match err.raw_os_error() {
+                        Some(EOPNOTSUPP) | Some(ENOSYS) | Some(EINVAL) => Err(
+                            super::LocalConfigLockError::AtomicCommitUnsupported(err.to_string()),
+                        ),
+                        Some(ENOENT_LINUX) => Err(super::LocalConfigLockError::ConfigDrifted),
+                        _ => Err(super::LocalConfigLockError::Io(err)),
+                    };
+                }
+
+                let swapped_check = Self::inspect_and_read_entry_exact(&dir_view, "config.lock")
+                    .and_then(|entry| match entry {
+                        Some((info, bytes)) => {
+                            if info.nlink != 1 {
+                                Err(super::LocalConfigLockError::ConfigHardlinked)
+                            } else if info.identity != exp_id || bytes.as_slice() != exp_bytes {
+                                Err(super::LocalConfigLockError::ConfigDrifted)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Err(super::LocalConfigLockError::ConfigDrifted),
+                    })
+                    .and_then(|()| {
+                        verify_target().map_err(super::LocalConfigLockError::TargetDrifted)
+                    });
+
+                if let Err(post_err) = swapped_check {
+                    let _ = unsafe {
+                        renameat2(
+                            dir_fd,
+                            c_lock.as_ptr(),
+                            dir_fd,
+                            c_cfg.as_ptr(),
+                            RENAME_EXCHANGE_LINUX,
+                        )
+                    };
+                    return Err(post_err);
+                }
+
+                let _ = unsafe { unlinkat(dir_fd, c_lock.as_ptr(), 0) };
+                let _ = self.dir_file.sync_all();
+                self.committed = true;
+                Ok(self.lock_identity)
+            } else {
+                let rc = unsafe {
+                    renameat2(
+                        dir_fd,
+                        c_lock.as_ptr(),
+                        dir_fd,
+                        c_cfg.as_ptr(),
+                        RENAME_NOREPLACE,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return match err.raw_os_error() {
+                        Some(EOPNOTSUPP) | Some(ENOSYS) | Some(EINVAL) => Err(
+                            super::LocalConfigLockError::AtomicCommitUnsupported(err.to_string()),
+                        ),
+                        Some(EEXIST_LINUX) => match dir_view.inspect_child_entry_nofollow("config")
+                        {
+                            Ok(Some(super::PinnedChildEntryInfo::SymlinkOrReparse)) => {
+                                Err(super::LocalConfigLockError::ConfigSymlink)
+                            }
+                            Ok(Some(super::PinnedChildEntryInfo::OtherFileType)) => {
+                                Err(super::LocalConfigLockError::ConfigNotRegular)
+                            }
+                            _ => Err(super::LocalConfigLockError::ConfigDrifted),
+                        },
+                        _ => Err(super::LocalConfigLockError::Io(err)),
+                    };
+                }
+                if let Err(drift_msg) = verify_target() {
+                    if let Ok(Some(super::PinnedChildEntryInfo::RegularFile(info))) =
+                        dir_view.inspect_child_entry_nofollow("config")
+                    {
+                        if info.identity == self.lock_identity && info.nlink == 1 {
+                            let _ = unsafe { unlinkat(dir_fd, c_cfg.as_ptr(), 0) };
+                        }
+                    }
+                    self.committed = true;
+                    return Err(super::LocalConfigLockError::TargetDrifted(drift_msg));
+                }
+                let _ = self.dir_file.sync_all();
+                self.committed = true;
+                Ok(self.lock_identity)
+            }
+        }
+
+        pub(crate) fn abort(mut self) {
+            self.cleanup_owned_lock_file();
+            self.committed = true;
+        }
+    }
+
+    impl Drop for OsPinnedLocalConfigWriteLock {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.cleanup_owned_lock_file();
+            }
+        }
+    }
+
+    /// 以 `openat(AT_FDCWD, ..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` 原子打开并钉住常规目录描述符
     pub(crate) fn open_pinned_directory_nofollow(
         path: &std::path::Path,
     ) -> std::io::Result<OsPinnedDirectory> {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
 
-        let meta_before = std::fs::symlink_metadata(path)?;
-        if meta_before.file_type().is_symlink() || !meta_before.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Expected a regular non-symlink directory",
-            ));
+        let (o_directory, o_nofollow) = linux_open_dir_nofollow_flags();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path contains NUL byte")
+        })?;
+        // SAFETY: c_path 为 NUL 结尾有效路径，O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC 原子拒绝符号链接与非目录
+        let fd = unsafe {
+            openat(
+                AT_FDCWD,
+                c_path.as_ptr(),
+                o_nofollow | o_directory | O_CLOEXEC_LINUX,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ELOOP_LINUX) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Expected a regular non-symlink directory",
+                ));
+            }
+            return Err(err);
         }
-        let dir_file = std::fs::File::open(path)?;
+        // SAFETY: fd 为 openat 返回的独占有效目录描述符
+        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
         let fd_meta = dir_file.metadata()?;
         if !fd_meta.file_type().is_dir() {
             return Err(std::io::Error::new(
@@ -9975,12 +12488,6 @@ pub mod os_adapter {
             file_id_high: 0,
             file_id_low: fd_meta.ino(),
         };
-        if fd_id.volume_id != meta_before.dev() || fd_id.file_id_low != meta_before.ino() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Directory identity changed between lstat and open",
-            ));
-        }
         let meta_after = std::fs::symlink_metadata(path)?;
         if meta_after.file_type().is_symlink()
             || !meta_after.file_type().is_dir()
@@ -10619,6 +13126,57 @@ pub fn rename_dir_no_replace(from: &std::path::Path, to: &std::path::Path) -> st
 /// 探测指定已存在目录所在实际卷/目录的大小写敏感性（返回 `true` 表示区分大小写，`false` 表示不区分大小写）
 pub fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
     os_adapter::is_dir_case_sensitive(dir)
+}
+
+/// 非阻塞读取常规文件内容：允许跟随指向普通文件的符号链接，但绝不在 FIFO/命名管道、socket 或设备节点上挂起（RES-R1-P1-11）
+pub fn read_regular_file_nonblocking(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    os_adapter::read_regular_file_nonblocking(path)
+}
+
+/// 零阻塞元数据核验：若路径存在（含符号链接目标）且既非常规文件也非目录（例如 FIFO/命名管道、socket、字符/块设备），立即返回错误以防后续 Git 子进程或探测永久阻塞（RES-R1-P1-11）
+pub fn reject_special_non_regular_entry(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(lmeta) => {
+            if !lmeta.file_type().is_symlink()
+                && !lmeta.file_type().is_file()
+                && !lmeta.file_type().is_dir()
+            {
+                return Err(format!(
+                    "Path '{}' is a special non-regular file (FIFO/socket/device)",
+                    path.display()
+                ));
+            }
+            if lmeta.file_type().is_symlink() {
+                if let Ok(tmeta) = std::fs::metadata(path) {
+                    if !tmeta.file_type().is_file() && !tmeta.file_type().is_dir() {
+                        return Err(format!(
+                            "Symlink '{}' targets a special non-regular file (FIFO/socket/device)",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// 跨平台测试辅助：创建严格指向目标文件的符号链接（Windows 调用 `symlink_file`，绝不静默跳过或退化为目录联接）
+pub fn create_file_symlink_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    os_adapter::create_file_symlink_for_test(target, link)
+}
+
+/// 跨平台测试辅助：创建指向目标目录的符号链接或 Windows 目录重解析点（`mklink /J`，强制 `CREATE_NO_WINDOW`）
+pub fn create_dir_reparse_or_symlink_for_test(
+    target_dir: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    os_adapter::create_dir_reparse_or_symlink_for_test(target_dir, link)
 }
 
 /// 解析平台受信任系统绝对路径下的 `curl` 可执行文件（校验存在、规范路径、常规文件与权限安全性，绝不盲信完整宿主 `PATH`）

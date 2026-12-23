@@ -717,16 +717,21 @@ impl ProcessRunner {
         self.run_command_raw(cmd, cancel, timeout).await
     }
 
-    /// 在真正启动子进程前紧邻执行同步守卫检查（中间零 `.await` 间隔，用于会话失效与目标文件归属启动边界拦截）
-    pub async fn run_command_with_pre_spawn_check<F>(
+    /// 在真正启动子进程前紧邻执行同步守卫检查，并在子进程实际 `spawn` 成功后、等待退出前触发可选 `on_spawned` 回调（用于确定性测试屏障）：
+    /// - 闭包可返回同步启动许可守卫 `P`（例如 `RepoSessionToken` 的 `SessionLaunchPermit`），该守卫严格跨越 `spawn_supervised_async` 完成后再释放，杜绝检查通过后被并发关仓穿透；
+    /// - 可选 `spawned_flag` 在子进程实际 `spawn` 成功那一刻立即置为 `true`，供调用方在后续排流或进程树确认失败时精确区分“未启动”与“已启动但结果不确定”。
+    pub async fn run_command_tracking_spawn_with_post_spawn<F, P, H>(
         &self,
         mut cmd: std::process::Command,
         cancel: Option<&CancellationToken>,
         timeout: Option<Duration>,
+        spawned_flag: Option<&std::sync::atomic::AtomicBool>,
         pre_spawn_check: F,
+        on_spawned: H,
     ) -> Result<CommandOutput, AppError>
     where
-        F: FnOnce() -> Result<(), AppError>,
+        F: FnOnce() -> Result<P, AppError>,
+        H: FnOnce(),
     {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(CommandOutput {
@@ -754,7 +759,7 @@ impl ProcessRunner {
             cmd.env("PATH", self.env_state.merged_path_env());
         }
 
-        // 启动紧邻边界同步检查：与 spawn_supervised_async 处于同一同步步，彻底消除异步调度空档
+        // 启动紧邻边界同步检查：持许可守卫跨越 spawn_supervised_async，消除检查与 spawn 间的并发空档
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Ok(CommandOutput {
                 status_code: None,
@@ -766,11 +771,17 @@ impl ProcessRunner {
                 stream_drain_timed_out: false,
             });
         }
-        pre_spawn_check()?;
+        let launch_permit = pre_spawn_check()?;
+        let spawn_result = platform::spawn_supervised_async(cmd);
+        drop(launch_permit);
 
-        let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
+        let (mut child, mut tree) = spawn_result.map_err(|err| {
             AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
         })?;
+        if let Some(flag) = spawned_flag {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        on_spawned();
 
         let stdout_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stderr_sink = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -801,6 +812,46 @@ impl ProcessRunner {
             timeout,
         )
         .await
+    }
+
+    /// 在真正启动子进程前紧邻执行同步守卫检查（中间零 `.await` 间隔，用于会话失效与目标文件归属启动边界拦截）：
+    /// - 闭包可返回同步启动许可守卫 `P`（例如 `RepoSessionToken` 的 `SessionLaunchPermit`），该守卫严格跨越 `spawn_supervised_async` 完成后再释放，杜绝检查通过后被并发关仓穿透；
+    /// - 可选 `spawned_flag` 在子进程实际 `spawn` 成功那一刻立即置为 `true`，供调用方在后续排流或进程树确认失败时精确区分“未启动”与“已启动但结果不确定”。
+    pub async fn run_command_tracking_spawn<F, P>(
+        &self,
+        cmd: std::process::Command,
+        cancel: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+        spawned_flag: Option<&std::sync::atomic::AtomicBool>,
+        pre_spawn_check: F,
+    ) -> Result<CommandOutput, AppError>
+    where
+        F: FnOnce() -> Result<P, AppError>,
+    {
+        self.run_command_tracking_spawn_with_post_spawn(
+            cmd,
+            cancel,
+            timeout,
+            spawned_flag,
+            pre_spawn_check,
+            || {},
+        )
+        .await
+    }
+
+    /// 在真正启动子进程前紧邻执行同步守卫检查（兼容原无状态跟踪签名）
+    pub async fn run_command_with_pre_spawn_check<F, P>(
+        &self,
+        cmd: std::process::Command,
+        cancel: Option<&CancellationToken>,
+        timeout: Option<Duration>,
+        pre_spawn_check: F,
+    ) -> Result<CommandOutput, AppError>
+    where
+        F: FnOnce() -> Result<P, AppError>,
+    {
+        self.run_command_tracking_spawn(cmd, cancel, timeout, None, pre_spawn_check)
+            .await
     }
 
     /// 直接以无损 `std::process::Command` 执行子进程（支持整树终止、实时流保留、超时、Drop 清理与有界排流）

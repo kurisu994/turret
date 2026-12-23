@@ -1639,6 +1639,18 @@ async fn probe_consistency_anchor(
             let canon_wt = canonicalize_path(&paths.worktree_root, "worktree root")?;
             let canon_git = canonicalize_path(&paths.git_dir, "git_dir")?;
             let canon_common = canonicalize_path(&paths.common_dir, "common_dir")?;
+            // RES-R1-P1-11：启动任何配置读取或只读 Git 子进程前拦截 FIFO/socket/设备等特殊配置文件，防止内核阻塞拖垮重扫或关仓
+            for special_candidate in [
+                canon_common.join("config"),
+                canon_git.join("config"),
+                canon_git.join("config.worktree"),
+            ] {
+                if let Err(msg) =
+                    crate::platform::reject_special_non_regular_entry(&special_candidate)
+                {
+                    return Err(AppError::io_error(msg));
+                }
+            }
             let (op_kind, op_step, op_total) = probe_operation_state_readonly(&canon_git)?;
             let index_fp = compute_index_fingerprint(&canon_git)?;
             Ok::<_, AppError>((
@@ -1919,7 +1931,7 @@ fn has_non_files_ref_backend(paths: &state::RepoGitPaths) -> bool {
 }
 
 fn config_uses_non_files_ref_storage(dir: &Path) -> bool {
-    let Ok(bytes) = fs::read(dir.join("config")) else {
+    let Ok(bytes) = crate::platform::read_regular_file_nonblocking(&dir.join("config")) else {
         return false;
     };
     let mut in_extensions = false;
@@ -4245,7 +4257,7 @@ fn select_empty_tree_oid(git_dir: &Path, common_dir: &Path) -> &'static str {
 }
 
 fn config_uses_sha256_objects(dir: &Path) -> bool {
-    let Ok(bytes) = fs::read(dir.join("config")) else {
+    let Ok(bytes) = crate::platform::read_regular_file_nonblocking(&dir.join("config")) else {
         return false;
     };
     let mut in_extensions = false;
@@ -4845,7 +4857,7 @@ fn collect_local_config_filter_entries(
         git_dir.join("config.worktree"),
     ];
     for cfg in config_files {
-        if let Ok(bytes) = fs::read(&cfg) {
+        if let Ok(bytes) = crate::platform::read_regular_file_nonblocking(&cfg) {
             parse_config_filter_entries(&bytes, &mut map);
         }
     }
@@ -14709,6 +14721,10 @@ async fn list_refs_with_env_internal(
                 };
 
             if let Some(short) = rec.full_name.strip_prefix("refs/heads/") {
+                // C-R2-P0-01：过滤 `refs/heads/*` 下的本地符号引用别名，禁止其冒充普通本地分支进入普通删除与切换操作
+                if !rec.symref.is_empty() {
+                    continue;
+                }
                 let short_name = short.to_string();
                 let is_head = head_kind == HeadKind::Normal
                     && head_ref.as_deref() == Some(rec.full_name.as_str());

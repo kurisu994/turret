@@ -151,10 +151,10 @@ impl AppState {
         if let Some(existing_label) = self.repo_manager.window_label_for_repo(&repo_id) {
             if existing_label != caller_label {
                 ensure_watcher_started_for_handle(self, &handle)?;
-                let _ = self.repo_manager.record_recent_repo_async(&handle).await;
                 if let Some(app_handle) = app {
-                    focus_existing_tauri_window(app_handle, &existing_label);
+                    focus_existing_tauri_window(app_handle, &existing_label)?;
                 }
+                let _ = self.repo_manager.record_recent_repo_async(&handle).await;
                 return Ok(snapshot);
             }
         }
@@ -243,13 +243,35 @@ fn resolve_active_window_label_from_app(app: &tauri::AppHandle) -> String {
     DEFAULT_MAIN_WINDOW_LABEL.to_string()
 }
 
-/// 在 Tauri 运行时中恢复并聚焦指定标签的已有窗口
-fn focus_existing_tauri_window(app: &tauri::AppHandle, window_label: &str) {
-    if let Some(existing_window) = app.get_webview_window(window_label) {
-        let _ = existing_window.unminimize();
-        let _ = existing_window.show();
-        let _ = existing_window.set_focus();
-    }
+/// 在 Tauri 运行时中恢复并聚焦指定标签的已有窗口，严格传播原生窗口激活错误（RES-R1-P1-03）
+fn focus_existing_tauri_window(
+    app: &tauri::AppHandle,
+    window_label: &str,
+) -> Result<(), ipc::AppError> {
+    let Some(existing_window) = app.get_webview_window(window_label) else {
+        return Err(ipc::AppError::stale_state(
+            format!("Native window '{window_label}' is no longer available to focus"),
+            None,
+            None,
+            None,
+        ));
+    };
+    existing_window.unminimize().map_err(|err| {
+        ipc::AppError::internal_error(format!(
+            "Failed to unminimize repository window '{window_label}': {err}"
+        ))
+    })?;
+    existing_window.show().map_err(|err| {
+        ipc::AppError::internal_error(format!(
+            "Failed to show repository window '{window_label}': {err}"
+        ))
+    })?;
+    existing_window.set_focus().map_err(|err| {
+        ipc::AppError::internal_error(format!(
+            "Failed to focus repository window '{window_label}': {err}"
+        ))
+    })?;
+    Ok(())
 }
 
 /// 根据仓库规范工作区路径构造多仓窗口标题
@@ -401,9 +423,9 @@ pub async fn handle_window_close_lifecycle(
     }
 }
 
-/// 两阶段开窗核心状态机（P1-01 / P2-07）：
-/// 保留位覆盖 watcher 启动与窗口创建全流程；仅在全部完成后一次性提交窗口绑定与最近记录，
-/// 任一步失败时回滚保留位与未引用资源且不留下脏最近记录或假 `FocusedExisting`。
+/// 两阶段开窗核心状态机（P1-01 / P2-07 / RES-R1-P1-03）：
+/// 保留位覆盖 watcher 启动与窗口创建全流程；绑定提交与原生窗口显示/聚焦前均重新核对会话与绑定有效性；
+/// 原生激活失败时自动销毁已建窗口、回滚绑定与无引用会话、不写最近记录并返回真实错误。
 async fn focus_or_open_repo_core<W, OnFocused, CreateWindow, CreateFut, OnCommitted, OnCommitErr>(
     state: &AppState,
     request: ipc::WindowFocusRequest,
@@ -413,10 +435,10 @@ async fn focus_or_open_repo_core<W, OnFocused, CreateWindow, CreateFut, OnCommit
     on_commit_err: OnCommitErr,
 ) -> Result<ipc::WindowFocusResponse, ipc::AppError>
 where
-    OnFocused: FnOnce(&str),
+    OnFocused: FnOnce(&str) -> Result<(), ipc::AppError>,
     CreateWindow: FnOnce(String, String) -> CreateFut,
     CreateFut: std::future::Future<Output = Result<W, ipc::AppError>>,
-    OnCommitted: FnOnce(W),
+    OnCommitted: FnOnce(&W, &ipc::WindowFocusResponse) -> Result<(), ipc::AppError>,
     OnCommitErr: FnOnce(W),
 {
     let prep = match state
@@ -443,8 +465,25 @@ where
         }
         crate::repo_manager::WindowFocusPreparation::FocusedExisting { response, handle } => {
             ensure_watcher_started_for_handle(state, &handle)?;
+            let gen = handle.session_generation();
+            if !state.repo_manager.is_window_bound_to_active_session(
+                &response.window_label,
+                &response.repo_id,
+                gen,
+            ) {
+                let (state_ver, index_ver) = handle.current_versions();
+                return Err(ipc::AppError::stale_state(
+                    format!(
+                        "Repository session '{}' or window '{}' became inactive before focusing",
+                        response.repo_id, response.window_label
+                    ),
+                    None,
+                    Some(state_ver),
+                    Some(index_ver),
+                ));
+            }
+            on_focused_existing(&response.window_label)?;
             let _ = state.repo_manager.record_recent_repo_async(&handle).await;
-            on_focused_existing(&response.window_label);
             Ok(response)
         }
         crate::repo_manager::WindowFocusPreparation::ReservedNew(pending) => {
@@ -467,14 +506,76 @@ where
                 }
             };
 
-            match pending.commit().await {
+            let committed_handle = Arc::clone(pending.handle());
+            let committed_gen = committed_handle.session_generation();
+
+            match pending.commit_binding_only_with_cleanup().await {
                 Ok(response) => {
-                    on_committed(created_window);
+                    // RES-R1-P1-03：原生显示与聚焦前再次核对绑定与会话有效性，防止激活瞬间操作已失效会话
+                    if !state.repo_manager.is_window_bound_to_active_session(
+                        &response.window_label,
+                        &response.repo_id,
+                        committed_gen,
+                    ) {
+                        on_commit_err(created_window);
+                        if response.outcome == ipc::WindowFocusOutcome::OpenedNew {
+                            if let Some(closed) = state
+                                .repo_manager
+                                .rollback_window_after_native_activation_failure(
+                                    &response.window_label,
+                                    &response.repo_id,
+                                    committed_gen,
+                                )
+                            {
+                                finalize_closed_repo_session(&closed).await;
+                            }
+                        }
+                        let (state_ver, index_ver) = committed_handle.current_versions();
+                        return Err(ipc::AppError::stale_state(
+                            format!(
+                                "Repository session '{}' closed before native window '{}' activation",
+                                response.repo_id, response.window_label
+                            ),
+                            None,
+                            Some(state_ver),
+                            Some(index_ver),
+                        ));
+                    }
+
+                    if let Err(activate_err) = on_committed(&created_window, &response) {
+                        on_commit_err(created_window);
+                        if response.outcome == ipc::WindowFocusOutcome::OpenedNew {
+                            if let Some(closed) = state
+                                .repo_manager
+                                .rollback_window_after_native_activation_failure(
+                                    &response.window_label,
+                                    &response.repo_id,
+                                    committed_gen,
+                                )
+                            {
+                                finalize_closed_repo_session(&closed).await;
+                            }
+                        }
+                        return Err(activate_err);
+                    }
+
+                    // 仅在绑定提交与原生窗口显示/聚焦全部成功后才写入最近打开记录
+                    let _ = state
+                        .repo_manager
+                        .record_recent_repo_async(&committed_handle)
+                        .await;
                     Ok(response)
                 }
-                Err(err) => {
+                Err(failure) => {
                     on_commit_err(created_window);
-                    Err(err)
+                    let repo_manager::FocusOrOpenFailure {
+                        error,
+                        closed_session,
+                    } = *failure;
+                    if let Some(closed) = closed_session {
+                        finalize_closed_repo_session(&closed).await;
+                    }
+                    Err(error)
                 }
             }
         }
@@ -491,13 +592,47 @@ where
     F: FnOnce(String, String) -> Fut,
     Fut: std::future::Future<Output = Result<(), ipc::AppError>>,
 {
-    focus_or_open_repo_core(state, request, |_| {}, create_window, |()| {}, |()| {}).await
+    focus_or_open_repo_core(
+        state,
+        request,
+        |_| Ok(()),
+        create_window,
+        |&(), _| Ok(()),
+        |()| {},
+    )
+    .await
 }
 
-/// 按规范路径聚焦已有仓库窗口或创建新窗口的核心协调逻辑（P1-01 / P2-07）：
-/// - 保留位全程覆盖 `RepoWatcher` 启动与 `WebviewWindowBuilder::build()`，完成后才一次性提交绑定与最近记录；
+/// 带可注入原生激活与销毁回滚钩子的两阶段开窗入口（供 RES-R1-P1-03 回归验证原生 show/set_focus 失败完整回滚）
+#[cfg(test)]
+async fn focus_or_open_repo_in_state_with_activation_hooks<W, F, Fut, OnAct, OnDestroy>(
+    state: &AppState,
+    request: ipc::WindowFocusRequest,
+    create_window: F,
+    on_activate: OnAct,
+    on_destroy: OnDestroy,
+) -> Result<ipc::WindowFocusResponse, ipc::AppError>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<W, ipc::AppError>>,
+    OnAct: FnOnce(&W, &ipc::WindowFocusResponse) -> Result<(), ipc::AppError>,
+    OnDestroy: FnOnce(W),
+{
+    focus_or_open_repo_core(
+        state,
+        request,
+        |_| Ok(()),
+        create_window,
+        on_activate,
+        on_destroy,
+    )
+    .await
+}
+
+/// 按规范路径聚焦已有仓库窗口或创建新窗口的核心协调逻辑（P1-01 / P2-07 / RES-R1-P1-03）：
+/// - 保留位全程覆盖 `RepoWatcher` 启动与 `WebviewWindowBuilder::build()`，完成后才一次性提交绑定；
 /// - 存在 Tauri `AppHandle` 时先聚焦已有 `WebviewWindow`，不存在时按默认布局尺寸创建新窗口（初始隐藏并在 commit 后显示聚焦）；
-/// - 任一步失败时立即回滚保留位与未引用句柄/watcher，并在 commit 失败时销毁已创建的窗口。
+/// - 任一步失败（含原生 `show`/`set_focus` 失败）时立即销毁已创建窗口、回滚绑定与未引用句柄/watcher、不写最近记录并返回真实错误。
 pub async fn focus_or_open_repo_in_state(
     state: &AppState,
     request: ipc::WindowFocusRequest,
@@ -516,8 +651,9 @@ pub async fn focus_or_open_repo_in_state(
         request,
         move |label| {
             if let Some(ref app_handle) = app_for_focus {
-                focus_existing_tauri_window(app_handle, label);
+                focus_existing_tauri_window(app_handle, label)?;
             }
+            Ok(())
         },
         move |window_label, title| async move {
             let Some(app_handle) = app_for_create else {
@@ -547,16 +683,43 @@ pub async fn focus_or_open_repo_in_state(
             })?;
             Ok(TauriOpenWindowHandle::Created(new_window))
         },
-        |win_handle| match win_handle {
-            TauriOpenWindowHandle::None => {}
+        |win_handle, resp| match win_handle {
+            TauriOpenWindowHandle::None => Ok(()),
             TauriOpenWindowHandle::Reused(win) => {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+                win.unminimize().map_err(|err| {
+                    ipc::AppError::internal_error(format!(
+                        "Failed to unminimize repository window '{}': {err}",
+                        resp.window_label
+                    ))
+                })?;
+                win.show().map_err(|err| {
+                    ipc::AppError::internal_error(format!(
+                        "Failed to show repository window '{}': {err}",
+                        resp.window_label
+                    ))
+                })?;
+                win.set_focus().map_err(|err| {
+                    ipc::AppError::internal_error(format!(
+                        "Failed to focus repository window '{}': {err}",
+                        resp.window_label
+                    ))
+                })?;
+                Ok(())
             }
             TauriOpenWindowHandle::Created(win) => {
-                let _ = win.show();
-                let _ = win.set_focus();
+                win.show().map_err(|err| {
+                    ipc::AppError::internal_error(format!(
+                        "Failed to show newly created repository window '{}': {err}",
+                        resp.window_label
+                    ))
+                })?;
+                win.set_focus().map_err(|err| {
+                    ipc::AppError::internal_error(format!(
+                        "Failed to focus newly created repository window '{}': {err}",
+                        resp.window_label
+                    ))
+                })?;
+                Ok(())
             }
         },
         |win_handle| {
@@ -12229,7 +12392,121 @@ mod tests {
             let state = AppState::with_data_dir(&app_data_dir);
             state.set_git_env_overrides(iso_envs.clone());
 
-            // 场景 A：全平台无条件验证同路径物理目录替换（规范路径与路径派生 repoId 相同，物理目录 FileIdentity 变化）
+            // 场景 A（I-R2-P1-09 恢复异 repoId 漂移验收）：Clone 交付目录移走并替换为指向另一独立仓的符号链接/Windows 目录联接，
+            // 规范 gitdir 变为 impostor_repo（actual_repo_id != delivered_repo_id），使用纯净 requestId 拦截且零建窗/零错仓句柄/零错仓绑定/零错仓 recent/原会话回收
+            let diff_id_target = tmp.path().join("cloned-diff-id-target");
+            let diff_clone = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: src_repo.to_string_lossy().into_owned(),
+                    target_path: diff_id_target.to_string_lossy().into_owned(),
+                    branch: Some("main".to_string()),
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: format!("op-p1-09-diff-id-{}", uuid::Uuid::new_v4().simple()),
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("clone source repo for diff-id drift");
+            assert_eq!(diff_clone.terminal_kind, ipc::CloneTerminalKind::Completed);
+            let diff_delivered_repo_id = diff_clone.repo_id.expect("diff delivered repo_id");
+            let diff_delivered_wt = diff_clone.worktree_path.expect("diff delivered worktree_path");
+            let diff_moved_aside = tmp.path().join("cloned-diff-id-moved-aside");
+            std::fs::rename(&diff_id_target, &diff_moved_aside).expect("move diff_id_target aside");
+            if crate::platform::current_platform() == crate::platform::PlatformTarget::Windows {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&diff_id_target)
+                    .arg(&impostor_repo)
+                    .status()
+                    .expect("mklink /J impostor repo to diff_id_target");
+                assert!(status.success(), "Windows mklink /J must succeed");
+            } else {
+                let status = std::process::Command::new("/bin/ln")
+                    .arg("-s")
+                    .arg(&impostor_repo)
+                    .arg(&diff_id_target)
+                    .status()
+                    .expect("symlink impostor repo to diff_id_target");
+                assert!(status.success(), "POSIX ln -s must succeed");
+            }
+            let diff_impostor_canonical_git =
+                std::fs::canonicalize(diff_id_target.join(".git")).expect("canon impostor .git");
+            let diff_impostor_repo_id =
+                crate::repo_manager::derive_repo_id(&diff_impostor_canonical_git);
+            assert_ne!(
+                diff_impostor_repo_id, diff_delivered_repo_id,
+                "symlink/junction to independent impostor_repo must yield a different repoId"
+            );
+
+            let diff_win_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let diff_win_cb = Arc::clone(&diff_win_calls);
+            let diff_err = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: diff_delivered_wt,
+                    preferred_window_label: Some("main".to_string()),
+                    request_id: "clone-open-diff-id-1".to_string(),
+                },
+                move |_label, _title| {
+                    let c = Arc::clone(&diff_win_cb);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("different-repoId clone delivery drift must be rejected before native window open");
+            assert_eq!(diff_err.code, ipc::AppErrorCode::StaleState);
+            assert_eq!(
+                diff_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("clone_delivery_repo_id_mismatch")
+            );
+            assert_eq!(
+                diff_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("actualRepoId"))
+                    .and_then(serde_json::Value::as_str),
+                Some(diff_impostor_repo_id.as_str())
+            );
+            assert_eq!(
+                diff_win_calls.load(Ordering::SeqCst),
+                0,
+                "zero native windows may be created when clone delivery repoId drifts"
+            );
+            assert!(
+                state
+                    .repo_manager
+                    .window_label_for_repo(&diff_impostor_repo_id)
+                    .is_none(),
+                "impostor repo must have zero window bindings"
+            );
+            assert!(
+                state.repo_manager.get_handle(&diff_impostor_repo_id).is_err(),
+                "impostor repo must not be opened in RepoManager"
+            );
+            assert!(
+                state.repo_manager.get_handle(&diff_delivered_repo_id).is_err(),
+                "original unreferenced clone session must be reclaimed on diff-id drift"
+            );
+            let bm_after_diff = commands::bookmarks_list_in_state(&state)
+                .await
+                .expect("list bookmarks after diff-id drift reject");
+            assert!(
+                bm_after_diff.recents.iter().all(|r| r.canonical_git_dir_path
+                    != diff_impostor_canonical_git.to_string_lossy()),
+                "impostor repo must never be persisted into recents"
+            );
+            let _ = std::fs::remove_file(&diff_id_target)
+                .or_else(|_| std::fs::remove_dir(&diff_id_target));
+
+            // 场景 B（同 ID 物理替换）：规范路径与路径派生 repoId 相同，底层物理目录 FileIdentity 变化
             let delivered_dir = tmp.path().join("cloned-target");
             let clone_resp = commands::repo_clone_with_sink_in_state(
                 &state,
@@ -12325,7 +12602,173 @@ mod tests {
                 "drifted window open must not mutate bookmarks.json"
             );
 
-            // 场景 B（I-R1-P1-05 会话代次归属隔离）：Clone 交付会话关闭后重开新代次无窗口会话，
+            // 场景 C（I-R2-P1-04 失败回滚恢复交付预期 + 复用 operation_id 隔离）：
+            // C1：克隆仓 1 使用共享 op_id，首次开窗在 create_window 失败并回滚 -> 交付预期必须恢复，随后同路径掉包仍能被拦截；
+            // C2：克隆仓 2 复用同一已终结 operation_id，绝不清除克隆仓 1 的活跃交付预期。
+            let shared_op_id = format!("op-reused-{}", uuid::Uuid::new_v4().simple());
+            let retry_dir_1 = tmp.path().join("cloned-retry-1");
+            let retry_dir_2 = tmp.path().join("cloned-retry-2");
+            let retry_impostor_1 = tmp.path().join("retry-impostor-1");
+            std::fs::create_dir_all(&retry_impostor_1).expect("create retry_impostor_1");
+            run_git(&retry_impostor_1, &["init", "--template=", "-b", "main"]);
+            std::fs::write(retry_impostor_1.join("README.md"), b"retry-impostor\n")
+                .expect("write retry impostor README");
+            run_git(&retry_impostor_1, &["add", "README.md"]);
+            run_git(
+                &retry_impostor_1,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "impostor init",
+                ],
+            );
+
+            let c1 = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: src_repo.to_string_lossy().into_owned(),
+                    target_path: retry_dir_1.to_string_lossy().into_owned(),
+                    branch: Some("main".to_string()),
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: shared_op_id.clone(),
+                },
+                |_| {},
+            )
+            .await
+            .expect("clone retry_dir_1");
+            let c1_repo_id = c1.repo_id.expect("c1 repo id");
+            let c1_wt = c1.worktree_path.expect("c1 wt");
+
+            // 复用完全相同的 operation_id 克隆第二个独立仓 -> 不得覆盖或删除 c1 的活跃待交付预期
+            let c2 = commands::repo_clone_with_sink_in_state(
+                &state,
+                ipc::CloneRepoRequest {
+                    remote_url: src_repo.to_string_lossy().into_owned(),
+                    target_path: retry_dir_2.to_string_lossy().into_owned(),
+                    branch: Some("main".to_string()),
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: shared_op_id,
+                },
+                |_| {},
+            )
+            .await
+            .expect("clone retry_dir_2 reusing terminated op_id");
+            let c2_repo_id = c2.repo_id.expect("c2 repo id");
+
+            // c1 首次开窗在 create_window 瞬态失败并回滚 -> 预期记录必须恢复、原克隆会话仍存活
+            let transient_err = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: c1_wt.clone(),
+                    preferred_window_label: Some("win-c1-fail".to_string()),
+                    request_id: "c1-open-fail".to_string(),
+                },
+                |_, _| async { Err(ipc::AppError::io_error("simulated transient webview failure")) },
+            )
+            .await
+            .expect_err("simulated create_window failure must return error");
+            assert_eq!(transient_err.code, ipc::AppErrorCode::IoError);
+            assert!(
+                state.repo_manager.get_handle(&c1_repo_id).is_ok(),
+                "transient create_window rollback must preserve original unreferenced clone session"
+            );
+
+            // 现在在重试前将 retry_dir_1 同路径物理掉包 -> 恢复的交付预期仍必须拦截
+            let retry_dir_1_aside = tmp.path().join("cloned-retry-1-aside");
+            std::fs::rename(&retry_dir_1, &retry_dir_1_aside).expect("move retry_dir_1 aside");
+            std::fs::rename(&retry_impostor_1, &retry_dir_1).expect("swap retry_impostor_1 in");
+            let retry_drift_err = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: c1_wt,
+                    preferred_window_label: Some("win-c1-retry".to_string()),
+                    request_id: "c1-open-retry".to_string(),
+                },
+                |_, _| async { panic!("restored delivery expectation must reject before create_window") },
+            )
+            .await
+            .expect_err("I-R2-P1-04: restored delivery expectation after rollback and reused op_id must still reject drift");
+            assert_eq!(retry_drift_err.code, ipc::AppErrorCode::StaleState);
+            assert_eq!(
+                retry_drift_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("clone_delivery_repo_id_mismatch")
+            );
+            assert!(state.repo_manager.get_handle(&c1_repo_id).is_err());
+
+            // 场景 D（I-R2-P1-05 异步建窗期间物理目录替换）：
+            // 在 `create_window` 异步回调执行期间把 `retry_dir_2` 同路径物理掉包 -> `commit_with_cleanup` 必须拦截、销毁窗口并回收原会话
+            let async_impostor = tmp.path().join("async-swap-impostor");
+            std::fs::create_dir_all(&async_impostor).expect("create async_impostor");
+            run_git(&async_impostor, &["init", "--template=", "-b", "main"]);
+            std::fs::write(async_impostor.join("README.md"), b"async-impostor\n")
+                .expect("write async impostor README");
+            run_git(&async_impostor, &["add", "README.md"]);
+            run_git(
+                &async_impostor,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "async impostor init",
+                ],
+            );
+            let retry_dir_2_for_cb = retry_dir_2.clone();
+            let retry_dir_2_aside = tmp.path().join("cloned-retry-2-aside");
+            let async_swap_err = focus_or_open_repo_in_state_with_window_creator(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: retry_dir_2.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-c2-async-swap".to_string()),
+                    request_id: "c2-open-async-swap".to_string(),
+                },
+                move |_label, _title| async move {
+                    std::fs::rename(&retry_dir_2_for_cb, &retry_dir_2_aside)
+                        .expect("move retry_dir_2 aside during async create_window");
+                    std::fs::rename(&async_impostor, &retry_dir_2_for_cb)
+                        .expect("swap async_impostor in during async create_window");
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("I-R2-P1-05: physical directory replacement during async create_window must be rejected at commit_with_cleanup");
+            assert_eq!(async_swap_err.code, ipc::AppErrorCode::StaleState);
+            assert_eq!(
+                async_swap_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("clone_delivery_repo_id_mismatch")
+            );
+            assert_eq!(
+                async_swap_err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("physicalIdentityDrifted"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert!(
+                state.repo_manager.window_label_for_repo(&c2_repo_id).is_none(),
+                "async commit drift must leave zero window binding"
+            );
+            assert!(
+                state.repo_manager.get_handle(&c2_repo_id).is_err(),
+                "async commit drift must cleanly detach and recycle original clone session"
+            );
+
+            // 场景 E（I-R1-P1-05 会话代次归属隔离）：Clone 交付会话关闭后重开新代次无窗口会话，
             // 旧交付记录随旧会话关闭自动清除，绝不误杀或干扰重开后的新代次会话
             let gen_target = tmp.path().join("cloned-gen-isolation");
             let gen_clone = commands::repo_clone_with_sink_in_state(
@@ -12396,6 +12839,117 @@ mod tests {
             assert_eq!(opened_gen2.outcome, ipc::WindowFocusOutcome::OpenedNew);
             assert_eq!(opened_gen2.window_label, "win-gen2");
             let _ = commands::repo_close_in_state(&state, gen_repo_id).await;
+        });
+    }
+
+    /// RES-R1-P1-03：原生窗口 `show`/`set_focus` 失败时，必须销毁已建窗口、回滚绑定与无引用会话、不写最近记录并返回真实错误
+    #[test]
+    fn res_r2_p1_03_native_activation_failure_rolls_back_binding_session_and_recents() {
+        use std::ffi::OsString;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread rt");
+        rt.block_on(async {
+            let tmp =
+                crate::platform::ExclusiveTempDir::new("res-r2-p1-03-native-activation-rollback")
+                    .expect("create isolated tmp");
+            let data_dir = tmp.path().join("app-data");
+            let home_dir = tmp.path().join("home");
+            std::fs::create_dir_all(&home_dir).expect("create isolated home");
+            let repo_dir = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+            let env_state = crate::env_fix::EnvFixState::new();
+            let git_bin = env_state.resolve_git_program(None);
+            let repo_dir_str = repo_dir.to_string_lossy().into_owned();
+            let init_spec = crate::platform::build_git_command_spec(
+                crate::platform::current_platform(),
+                Some(&git_bin),
+                &["init", "-b", "main"],
+                Some(&repo_dir_str),
+                crate::platform::AuthMode::BackgroundNonInteractive,
+                crate::platform::PathResolutionMode::BuiltinFastPaths,
+            );
+            let mut init_cmd = crate::platform::build_std_command(&init_spec);
+            init_cmd
+                .env("HOME", &home_dir)
+                .env("USERPROFILE", &home_dir)
+                .env("XDG_CONFIG_HOME", &home_dir)
+                .env("GIT_CONFIG_GLOBAL", home_dir.join("empty.gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            assert!(init_cmd.status().expect("git init").success());
+
+            let state = AppState::with_env_and_data_dir(env_state, &data_dir);
+            state.set_git_env_overrides(vec![
+                (OsString::from("HOME"), home_dir.as_os_str().to_os_string()),
+                (
+                    OsString::from("USERPROFILE"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    home_dir.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    home_dir.join("empty.gitconfig").into_os_string(),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            ]);
+
+            let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let destroyed_for_cb = Arc::clone(&destroyed);
+            let err = focus_or_open_repo_in_state_with_activation_hooks(
+                &state,
+                ipc::WindowFocusRequest {
+                    path: repo_dir.to_string_lossy().into_owned(),
+                    preferred_window_label: Some("win-activate-fail".to_string()),
+                    request_id: "req-activate-fail".to_string(),
+                },
+                |label, _title| async move { Ok(label) },
+                |_created_win, _resp| {
+                    Err(ipc::AppError::internal_error(
+                        "simulated native show/set_focus failure",
+                    ))
+                },
+                move |_created_win| {
+                    destroyed_for_cb.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+            .expect_err("native activation failure must propagate real error");
+
+            assert_eq!(err.code, ipc::AppErrorCode::Internal);
+            assert!(
+                err.message
+                    .contains("simulated native show/set_focus failure"),
+                "must return real activation error, got: {}",
+                err.message
+            );
+            assert!(
+                destroyed.load(Ordering::SeqCst),
+                "created window must be destroyed on native activation failure"
+            );
+            assert!(
+                state
+                    .repo_manager
+                    .repo_id_for_window("win-activate-fail")
+                    .is_none(),
+                "window binding must be rolled back on native activation failure"
+            );
+            assert!(
+                state.repo_manager.list_open_repo_ids().is_empty(),
+                "unreferenced repo session must be closed on native activation failure"
+            );
+            let bookmarks = state
+                .repo_manager
+                .list_bookmarks()
+                .expect("list bookmarks after rollback");
+            assert!(
+                bookmarks.recents.is_empty(),
+                "failed native activation must not write recent repos"
+            );
         });
     }
 }

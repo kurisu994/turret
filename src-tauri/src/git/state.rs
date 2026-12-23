@@ -825,7 +825,7 @@ fn is_invalid_ref_placeholder(target: &[u8]) -> bool {
 
 fn config_uses_non_files_ref_storage(dir: &Path) -> bool {
     let config_path = dir.join("config");
-    let Ok(bytes) = fs::read(&config_path) else {
+    let Ok(bytes) = crate::platform::read_regular_file_nonblocking(&config_path) else {
         return false;
     };
     let mut in_extensions = false;
@@ -891,6 +891,15 @@ fn probe_head_state_with_env_and_overrides(
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
+    for special_candidate in [
+        paths.common_dir.join("config"),
+        paths.git_dir.join("config"),
+        paths.git_dir.join("config.worktree"),
+    ] {
+        if let Err(msg) = crate::platform::reject_special_non_regular_entry(&special_candidate) {
+            return Err(AppError::io_error(msg));
+        }
+    }
     if has_non_files_ref_backend(paths) {
         return probe_head_via_git_cli(paths, env_state, extra_envs, false);
     }
