@@ -3580,14 +3580,17 @@
     );
   }
 
-  /** 将当前活跃仓库的按仓忙碌状态同步到 repoStore.isBusy，切仓时立即释放旧仓阻塞 */
+  /** 将当前活跃仓库的按仓忙碌状态同步到 repoStore.isBusy 与 appFocusStore.isBusy，切仓与写后收口时立即释放旧仓阻塞 */
   function syncRepoStoreBusyForActiveRepo(): void {
     const activeId = repoStore.activeRepoId;
     if (activeId === null) {
       repoStore.setBusy(false);
+      appFocusStore.setBusy(false);
       return;
     }
-    repoStore.setBusy(isRepoBusyNow(activeId));
+    const busy = isRepoBusyNow(activeId);
+    repoStore.setBusy(busy);
+    appFocusStore.setBusy(busy);
   }
 
   function setInFlightSyncOp(repoId: string, operationId: string): void {
@@ -4565,7 +4568,7 @@
         : null;
     const myRefreshSeq = ++cloneBookmarksRefreshSeq;
 
-    // 1. 先按交付路径执行打开/聚焦并严格核对规范 repoId 一致，杜绝克隆完成到开窗之间目标路径被替换为另一仓库
+    // 1. 先按交付路径执行打开/聚焦，保持 requestId 纯净语义，由后端已登记的物理交付上下文在原生开窗副作用前核验身份，同时保留前端兜底防线
     let openedResponse: WindowFocusResponse | null = null;
     try {
       const response = await windowFocusOrOpenRepo({
@@ -4592,6 +4595,22 @@
         return;
       }
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      const detailRecord =
+        normalized.details !== null && typeof normalized.details === 'object'
+          ? normalized.details
+          : null;
+      const driftReason =
+        detailRecord !== null ? Reflect.get(detailRecord, 'reason') : null;
+      const actualRepoId =
+        detailRecord !== null ? Reflect.get(detailRecord, 'actualRepoId') : null;
+      if (driftReason === 'clone_delivery_repo_id_mismatch') {
+        const actualLabel =
+          typeof actualRepoId === 'string' && actualRepoId.length > 0
+            ? actualRepoId
+            : '未知仓库';
+        activeShellNotice = `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径已漂移为不同仓库（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`;
+        return;
+      }
       activeShellNotice = `克隆已完成，但打开仓库失败 [${normalized.code}]：${normalized.message}`;
     }
 
