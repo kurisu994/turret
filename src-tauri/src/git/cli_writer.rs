@@ -19,18 +19,23 @@ use crate::env_fix::{CancellationToken, CommandOutput, EnvFixState, ProcessRunne
 use crate::git::reader::{self, IndexFingerprint};
 use crate::git::state::{self, OperationExitAction, RepoStateProbe, StateAction};
 use crate::ipc::{
-    sanitize_diagnostic, sanitize_json_value, validate_checkout_ref_request,
-    validate_clone_request, validate_clone_stream_frame, validate_fetch_request,
-    validate_optional_commit_oid, validate_plain_branch_name, validate_pull_request,
-    validate_push_request, validate_sync_stream_frame, AppError, BranchCreateRequest,
-    BranchDeleteRequest, BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest,
-    CloneCancelRequest, CloneCancelResponse, CloneCleanupStatus, ClonePhase,
-    CloneProgressStreamAccumulator, CloneRepoRequest, CloneRepoResponse, CloneStreamFrame,
-    CloneTerminalKind, CommitRequest, FetchRequest, FileChangeStatus, HeadKind, InitRepoRequest,
-    InitRepoResponse, ListRefsRequest, MergeBranchRequest, PullRequest, PullStrategy, PushRequest,
-    RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoOperationKind, RepoSnapshot,
-    StagePathsRequest, SyncAuthMode, SyncOperationResponse, SyncStreamFrame, UnstagePathsRequest,
-    MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION,
+    is_allowed_repo_identity_git_key, sanitize_diagnostic, sanitize_json_value,
+    validate_checkout_ref_request, validate_clone_request, validate_clone_stream_frame,
+    validate_fetch_request, validate_optional_commit_oid, validate_plain_branch_name,
+    validate_pull_request, validate_push_request, validate_repo_identity_update_request,
+    validate_sync_stream_frame, AppError, BranchCreateRequest, BranchDeleteRequest,
+    BranchOperationResponse, BranchRenameRequest, CheckoutRefRequest, CloneCancelRequest,
+    CloneCancelResponse, CloneCleanupStatus, ClonePhase, CloneProgressStreamAccumulator,
+    CloneRepoRequest, CloneRepoResponse, CloneStreamFrame, CloneTerminalKind, CommitRequest,
+    FetchRequest, FileChangeStatus, GpgSignFieldPatch, GpgSignSetting, HeadKind,
+    IdentityValueOrigin, InitRepoRequest, InitRepoResponse, ListRefsRequest, MergeBranchRequest,
+    PullRequest, PullStrategy, PushRequest, RebaseBranchRequest, RefSelectionIntent,
+    RefTreeSnapshot, RepoIdentityField, RepoIdentityFieldWriteResult, RepoIdentityGitConfigKey,
+    RepoIdentityGpgSignField, RepoIdentityPatchOp, RepoIdentityRequest, RepoIdentitySnapshot,
+    RepoIdentityStringField, RepoIdentityUpdateRequest, RepoIdentityUpdateResponse,
+    RepoOperationKind, RepoSnapshot, StagePathsRequest, StringFieldPatch, SyncAuthMode,
+    SyncOperationResponse, SyncStreamFrame, UnstagePathsRequest, MAX_JS_SAFE_INT,
+    MIN_EXPECTED_STATE_VERSION,
 };
 use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode, PlatformTarget};
 use crate::repo_manager::{
@@ -4206,6 +4211,7 @@ struct CloneActiveEntry {
     generation: u64,
     phase: CloneSessionPhase,
     cancel_token: CancellationToken,
+    cancelling_notify: Arc<Notify>,
     terminal_tx: watch::Sender<Option<CloneTerminalOutcome>>,
 }
 
@@ -4283,6 +4289,7 @@ impl CloneRegistryState {
             .is_some_and(|entry| entry.generation == generation)
         {
             if let Some(entry) = self.active.remove(operation_id) {
+                entry.cancelling_notify.notify_waiters();
                 let _ = entry.terminal_tx.send(Some(outcome.clone()));
             }
         }
@@ -4351,12 +4358,14 @@ impl CloneSessionRegistrationGuard {
             CloneSessionPhase::Cancellable
         };
         let (terminal_tx, _rx) = watch::channel(None);
+        let cancelling_notify = Arc::new(Notify::new());
         reg.active.insert(
             operation_id.to_string(),
             CloneActiveEntry {
                 generation,
                 phase,
                 cancel_token: cancel_token.clone(),
+                cancelling_notify,
                 terminal_tx,
             },
         );
@@ -4943,7 +4952,7 @@ async fn init_repo_internal(
         AppError::internal_error(format!("Failed joining init_repo directory setup: {err}"))
     })??;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(manager.git_env_overrides());
     let mut init_args = vec![
         OsString::from("-c"),
         OsString::from("color.ui=false"),
@@ -5310,6 +5319,7 @@ pub struct CloneTestHooks {
     pub env_state: Option<EnvFixState>,
     pub extra_clone_args: Vec<OsString>,
     pub extra_envs: Vec<(OsString, OsString)>,
+    pub after_verify_start_hook: Option<Box<dyn FnOnce() + Send>>,
     pub before_deliver_hook: Option<ClonePathHook>,
     pub before_cleanup_hook: Option<ClonePathHook>,
 }
@@ -7284,6 +7294,7 @@ fn verify_clone_artifact_identity_sync(
     repo_dir: &Path,
     expected: &VerifiedCloneArtifactIdentity,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<(), AppError> {
     let work_meta = fs::symlink_metadata(repo_dir).map_err(|err| {
         AppError::io_error(format!(
@@ -7390,7 +7401,7 @@ fn verify_clone_artifact_identity_sync(
         ));
     }
 
-    let probe = state::probe_repo_state_with_env(repo_dir, env_state)?;
+    let probe = state::probe_repo_state_with_env_and_overrides(repo_dir, env_state, extra_envs)?;
     if probe.head_oid != expected.resolved_head_oid {
         return Err(AppError::repo_conflict(
             "Cloned repository HEAD OID drifted before delivery; refusing to deliver",
@@ -7406,6 +7417,7 @@ fn verify_clone_artifact_identity_sync(
 fn verify_cloned_staging_repo_sync(
     ctx: &CloneStagingContext,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<(VerifiedCloneArtifactIdentity, StagingContentManifest), AppError> {
     if !verify_clone_staging_ownership_sync(ctx) {
         return Err(AppError::io_error(
@@ -7510,7 +7522,8 @@ fn verify_cloned_staging_repo_sync(
         .map_err(|err| AppError::io_error(format!("Failed reading cloned .git/config: {err}")))?;
 
     let _ = state::resolve_git_paths(&ctx.clone_work_dir)?;
-    let probe = state::probe_repo_state_with_env(&ctx.clone_work_dir, env_state)?;
+    let probe =
+        state::probe_repo_state_with_env_and_overrides(&ctx.clone_work_dir, env_state, extra_envs)?;
     let manifest = capture_staging_content_manifest_sync(ctx)?;
 
     Ok((
@@ -8315,7 +8328,16 @@ pub async fn clone_repo<F>(
 where
     F: Fn(CloneStreamFrame) + Send + Sync + 'static,
 {
-    clone_repo_internal(manager, request, on_frame, CloneInternalOptions::default()).await
+    clone_repo_internal(
+        manager,
+        request,
+        on_frame,
+        CloneInternalOptions {
+            extra_envs: manager.git_env_overrides(),
+            ..CloneInternalOptions::default()
+        },
+    )
+    .await
 }
 
 /// 仅供集成测试使用的带受控钩子的克隆入口（与生产 `clone_repo` 共用同一状态机、注册表与 `cancel_clone`）
@@ -8329,6 +8351,7 @@ pub async fn clone_repo_with_test_hooks<F>(
 where
     F: Fn(CloneStreamFrame) + Send + Sync + 'static,
 {
+    let merged_envs = merge_git_env_overrides(manager.git_env_overrides(), &hooks.extra_envs);
     clone_repo_internal(
         manager,
         request,
@@ -8336,13 +8359,64 @@ where
         CloneInternalOptions {
             env_state: hooks.env_state,
             extra_clone_args: hooks.extra_clone_args,
-            extra_envs: hooks.extra_envs,
+            extra_envs: merged_envs,
+            after_verify_start_hook: hooks.after_verify_start_hook,
             before_deliver_hook: hooks.before_deliver_hook,
             before_cleanup_hook: hooks.before_cleanup_hook,
             ..CloneInternalOptions::default()
         },
     )
     .await
+}
+
+/// 仅供集成测试等待指定 `operation_id` 进入 `Cancelling` 状态（消除固定时长睡眠竞态）
+#[doc(hidden)]
+pub async fn wait_for_clone_cancelling(operation_id: &str) -> bool {
+    let trimmed = operation_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    loop {
+        let maybe_notify = {
+            let reg = lock_std_mutex(shared_clone_registry());
+            match reg.active.get(trimmed) {
+                Some(entry) if entry.phase == CloneSessionPhase::Cancelling => return true,
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        CloneSessionPhase::Failing | CloneSessionPhase::Delivering
+                    ) =>
+                {
+                    return false;
+                }
+                Some(entry) => Some(Arc::clone(&entry.cancelling_notify)),
+                None => return false,
+            }
+        };
+        let Some(notify) = maybe_notify else {
+            return false;
+        };
+        let notified = notify.notified();
+        let mut pinned = std::pin::pin!(notified);
+        pinned.as_mut().enable();
+        {
+            let reg = lock_std_mutex(shared_clone_registry());
+            match reg.active.get(trimmed) {
+                Some(entry) if entry.phase == CloneSessionPhase::Cancelling => return true,
+                Some(entry)
+                    if matches!(
+                        entry.phase,
+                        CloneSessionPhase::Failing | CloneSessionPhase::Delivering
+                    ) =>
+                {
+                    return false;
+                }
+                None => return false,
+                Some(_) => {}
+            }
+        }
+        pinned.await;
+    }
 }
 
 async fn clone_repo_internal<F>(
@@ -8756,8 +8830,9 @@ where
     }
     let verify_ctx = staging_ctx.clone();
     let verify_env = env_state.clone();
+    let verify_extra_envs = options.extra_envs.clone();
     let verify_res = tokio::task::spawn_blocking(move || {
-        verify_cloned_staging_repo_sync(&verify_ctx, &verify_env)
+        verify_cloned_staging_repo_sync(&verify_ctx, &verify_env, &verify_extra_envs)
     })
     .await
     .map_err(|err| {
@@ -8899,6 +8974,7 @@ where
     let deliver_op_id = operation_id.clone();
     let deliver_identity = verified_identity.clone();
     let deliver_env = env_state.clone();
+    let deliver_extra_envs = options.extra_envs.clone();
     let after_check_hook = options
         .after_final_existence_check_before_rename_hook
         .take();
@@ -8913,6 +8989,7 @@ where
                 &deliver_ctx.clone_work_dir,
                 &deliver_identity,
                 &deliver_env,
+                &deliver_extra_envs,
             )?;
 
             match fs::symlink_metadata(&deliver_target) {
@@ -8961,7 +9038,12 @@ where
                     )),
                 })?;
 
-            verify_clone_artifact_identity_sync(&deliver_target, &deliver_identity, &deliver_env)?;
+            verify_clone_artifact_identity_sync(
+                &deliver_target,
+                &deliver_identity,
+                &deliver_env,
+                &deliver_extra_envs,
+            )?;
             let canonical_worktree = fs::canonicalize(&deliver_target).map_err(|err| {
                 AppError::io_error(format!(
                     "Failed canonicalizing delivered repository '{}': {err}",
@@ -9169,6 +9251,7 @@ pub async fn cancel_clone(request: CloneCancelRequest) -> Result<CloneCancelResp
             match entry.phase {
                 CloneSessionPhase::Cancellable => {
                     entry.phase = CloneSessionPhase::Cancelling;
+                    entry.cancelling_notify.notify_waiters();
                     CancelDecision::AcceptAndWait {
                         cancel_token: entry.cancel_token.clone(),
                         terminal_rx: entry.terminal_tx.subscribe(),
@@ -14762,6 +14845,2100 @@ pub async fn rebase_branch(
                     rescan_err,
                 )
                 .await
+            },
+        )
+        .await?;
+
+    Ok(outcome.value)
+}
+
+// ============================================================================
+// 11D.3：单仓身份只读查询与严格白名单 `--local` 串行写入
+// ============================================================================
+
+/// 纯 Rust 标准库流式 SHA-256 实现（严格遵循 FIPS 180-4，用于生成确定性 `configVersion` 摘要）
+struct IdentitySha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bits: u64,
+}
+
+impl IdentitySha256 {
+    const H0: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self
+            .total_bits
+            .wrapping_add((data.len() as u64).wrapping_shl(3));
+
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            if data.len() < needed {
+                self.buffer[self.buffer_len..self.buffer_len + data.len()].copy_from_slice(data);
+                self.buffer_len += data.len();
+                return;
+            }
+            self.buffer[self.buffer_len..64].copy_from_slice(&data[..needed]);
+            let block = self.buffer;
+            self.compress_block(&block);
+            self.buffer_len = 0;
+            data = &data[needed..];
+        }
+
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress_block(&block);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bits;
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            self.compress_block(&block);
+            self.buffer = [0u8; 64];
+            self.buffer_len = 0;
+        } else {
+            self.buffer[self.buffer_len..56].fill(0);
+        }
+
+        self.buffer[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buffer;
+        self.compress_block(&block);
+
+        let mut digest = [0u8; 32];
+        for (idx, word) in self.state.iter().enumerate() {
+            digest[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn compress_block(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+/// 单仓身份 Git 子进程调用的目标仓库规范路径与隔离环境覆盖上下文
+struct IdentityGitTarget<'a> {
+    worktree_root: &'a Path,
+    git_dir: &'a Path,
+    common_dir: &'a Path,
+    extra_envs: &'a [(OsString, OsString)],
+}
+
+/// 测试专用单仓身份逐项写入后置钩子类型（允许在写锁内确定性注入外部 `.git/config.lock`、外部改写或链接替换）
+type IdentityAfterFieldHook = Box<dyn FnMut(RepoIdentityField) + Send + 'static>;
+
+/// 测试专用单仓身份读快照钩子类型（允许在读取 `user.name` 后、复核 `version_after` 前注入并发修改）
+#[cfg(test)]
+type IdentityAfterReadNameHook = Box<dyn FnMut(u8) + Send + 'static>;
+
+/// 校验身份读取请求中的 `repo_id` 非空且不含控制字符
+fn validate_identity_repo_id(repo_id: &str) -> Result<(), AppError> {
+    if repo_id.trim().is_empty() {
+        return Err(AppError::invalid_input("repoId must not be empty"));
+    }
+    if repo_id.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(
+            "repoId must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// 复核只读读取前目标仓库句柄在磁盘上的规范身份未发生漂移
+async fn verify_handle_live_identity_async(handle: &RepoHandle) -> Result<(), AppError> {
+    let expected_worktree = handle.worktree_root().to_path_buf();
+    let expected_git_dir = handle.git_dir().to_path_buf();
+    let expected_common_dir = handle.common_dir().to_path_buf();
+    let expected_linked = handle.is_linked_worktree();
+    let expected_repo_id = handle.repo_id().to_string();
+    let (cur_state, cur_index) = handle.current_versions();
+
+    tokio::task::spawn_blocking(move || {
+        let actual = resolve_canonical_repo_paths(&expected_worktree).map_err(|err| {
+            AppError::stale_state(
+                format!(
+                    "仓库 '{expected_repo_id}' 在读取身份前发生漂移或不可访问: {}",
+                    err.message
+                ),
+                None,
+                Some(cur_state),
+                Some(cur_index),
+            )
+        })?;
+        if actual.worktree_root == expected_worktree
+            && actual.git_dir == expected_git_dir
+            && actual.common_dir == expected_common_dir
+            && actual.is_linked_worktree == expected_linked
+            && derive_repo_id(&actual.git_dir) == expected_repo_id
+        {
+            Ok(())
+        } else {
+            Err(AppError::stale_state(
+                format!(
+                    "仓库 '{expected_repo_id}' 规范身份已漂移，预期 git_dir='{}'，实际 git_dir='{}'",
+                    expected_git_dir.display(),
+                    actual.git_dir.display(),
+                ),
+                None,
+                Some(cur_state),
+                Some(cur_index),
+            ))
+        }
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining live repository identity verification: {err}"
+        ))
+    })?
+}
+
+/// 按规范 `common_dir` 维护单仓身份写入单调代次，防止配置写入后全量清除回到原字节时出现 ABA `configVersion` 碰撞
+fn shared_identity_write_epochs() -> &'static StdMutex<HashMap<PathBuf, u64>> {
+    static EPOCHS: OnceLock<StdMutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 按规范 `common_dir` 维护共享工作树身份写入异步互斥表，串行化主工作树与所有 linked worktree 的并发身份配置写入
+/// （锁序严格遵循 `repo_write_mutex -> common_dir_identity_mutex`，永不反向，彻底消除死锁与互相覆盖）
+fn shared_identity_write_mutexes(
+) -> &'static StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+    static MUTEXES: OnceLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    MUTEXES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn get_shared_identity_write_mutex(common_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = lock_std_mutex(shared_identity_write_mutexes());
+    Arc::clone(
+        map.entry(common_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn current_identity_write_epoch(common_dir: &Path) -> u64 {
+    lock_std_mutex(shared_identity_write_epochs())
+        .get(common_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_identity_write_epoch(common_dir: &Path) -> u64 {
+    let mut map = lock_std_mutex(shared_identity_write_epochs());
+    let next = map.get(common_dir).copied().unwrap_or(0).saturating_add(1);
+    map.insert(common_dir.to_path_buf(), next);
+    next
+}
+
+/// 写前严格核验 `<common_dir>/config` 自身（`symlink_metadata`，绝不跟随符号链接或重解析点）：
+/// - 拒绝 `common_dir` 非规范目录、`config.lock` 为符号链接、`config` 为符号链接 / 非常规文件 / 规范路径越出 `common_dir`、以及除 `NotFound` 外的任意元数据或文件身份查询失败；
+/// - 当 `require_writable == true` 时额外拒绝只读属性，防止 POSIX 上 `git config` 借 lockfile+rename 绕过用户显式只读保护。
+fn verify_local_config_file_safe_sync(
+    common_dir: &Path,
+    operation_id: Option<&str>,
+    key: Option<RepoIdentityGitConfigKey>,
+    require_writable: bool,
+) -> Result<Option<platform::FileIdentity>, AppError> {
+    let key_str = key.map(|k| k.as_str());
+    let attach_op = |mut err: AppError| {
+        if let Some(op) = operation_id {
+            err.operation_id = Some(op.to_string());
+        }
+        err.sanitize()
+    };
+
+    let common_meta = fs::symlink_metadata(common_dir).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "校验仓库公共 Git 目录 '{}' 元数据失败: {err}",
+                common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "common_dir_metadata_error",
+                "commonGitDirPath": common_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    if common_meta.file_type().is_symlink() || !common_meta.file_type().is_dir() {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库公共 Git 目录 '{}' 为符号链接或非目录，拒绝写入本地身份配置",
+                common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "common_dir_not_regular_dir",
+                "commonGitDirPath": common_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+    let canonical_common_dir = fs::canonicalize(common_dir).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "规范化仓库公共 Git 目录 '{}' 失败: {err}",
+                common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "common_dir_canonicalize_error",
+                "commonGitDirPath": common_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    if canonical_common_dir != common_dir {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库公共 Git 目录 '{}' 规范路径已发生偏移（实际 '{}'），拒绝写入本地身份配置",
+                common_dir.display(),
+                canonical_common_dir.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "common_dir_canonical_mismatch",
+                "commonGitDirPath": common_dir.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    // 禁止跟随已存在的符号链接 `config.lock`（绝不删除外部锁文件）
+    let config_lock_path = common_dir.join("config.lock");
+    match fs::symlink_metadata(&config_lock_path) {
+        Ok(lock_meta) if lock_meta.file_type().is_symlink() => {
+            return Err(attach_op(
+                AppError::io_error(format!(
+                    "仓库配置锁文件 '{}' 为符号链接，拒绝写入本地身份配置以防越界修改",
+                    config_lock_path.display()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "local_config_lock_symlink",
+                    "lockPath": config_lock_path.to_string_lossy(),
+                    "gitConfigKey": key_str,
+                })),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(attach_op(
+                AppError::io_error(format!(
+                    "检查仓库配置锁文件 '{}' 元数据失败: {err}",
+                    config_lock_path.display()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "local_config_lock_metadata_error",
+                    "lockPath": config_lock_path.to_string_lossy(),
+                    "gitConfigKey": key_str,
+                })),
+            ));
+        }
+    }
+
+    let config_path = common_dir.join("config");
+    let meta = match fs::symlink_metadata(&config_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(attach_op(
+                AppError::io_error(format!(
+                    "检查仓库本地配置文件 '{}' 元数据失败: {err}",
+                    config_path.display()
+                ))
+                .with_sanitized_details(serde_json::json!({
+                    "reason": "local_config_metadata_error",
+                    "configPath": config_path.to_string_lossy(),
+                    "gitConfigKey": key_str,
+                })),
+            ));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库本地配置文件 '{}' 是符号链接，拒绝写入以防修改仓库外配置",
+                config_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_symlink",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    if !meta.file_type().is_file() {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库本地配置文件 '{}' 不是普通文件，拒绝写入本地身份配置",
+                config_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_invalid_file_type",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    let identity = platform::symlink_file_identity(&config_path).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "获取仓库本地配置文件 '{}' 底层文件身份失败: {err}",
+                config_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_identity_unavailable",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+
+    // 双重防线：核验规范路径仍归属于 `canonical_common_dir` 且节点身份与非跟随结果一致，拦截重解析点/挂载点重定向
+    let canonical_config = fs::canonicalize(&config_path).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "规范化仓库本地配置文件 '{}' 失败: {err}",
+                config_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_canonicalize_error",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    let canon_identity = platform::symlink_file_identity(&canonical_config).map_err(|err| {
+        attach_op(
+            AppError::io_error(format!(
+                "校验规范配置文件 '{}' 身份失败: {err}",
+                canonical_config.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_identity_unavailable",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        )
+    })?;
+    if canonical_config.parent() != Some(canonical_common_dir.as_path())
+        || canonical_config.file_name() != Some(OsStr::new("config"))
+        || canon_identity != identity
+    {
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库本地配置文件 '{}' 实际指向仓库公共目录之外（'{}'），拒绝写入",
+                config_path.display(),
+                canonical_config.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "local_config_escaped_common_dir",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    if require_writable && meta.permissions().readonly() {
+        let key_label = key_str.unwrap_or("identity");
+        return Err(attach_op(
+            AppError::io_error(format!(
+                "仓库本地配置文件 '{}' 为只读，拒绝更新配置键 '{key_label}'",
+                config_path.display()
+            ))
+            .with_sanitized_details(serde_json::json!({
+                "reason": "readonly_local_config",
+                "configPath": config_path.to_string_lossy(),
+                "gitConfigKey": key_str,
+            })),
+        ));
+    }
+
+    Ok(Some(identity))
+}
+
+async fn verify_local_config_file_safe_async(
+    common_dir: &Path,
+    operation_id: Option<&str>,
+    key: Option<RepoIdentityGitConfigKey>,
+    require_writable: bool,
+) -> Result<Option<platform::FileIdentity>, AppError> {
+    let common_dir_owned = common_dir.to_path_buf();
+    let op_owned = operation_id.map(ToString::to_string);
+    tokio::task::spawn_blocking(move || {
+        verify_local_config_file_safe_sync(
+            &common_dir_owned,
+            op_owned.as_deref(),
+            key,
+            require_writable,
+        )
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining local config safety verification: {err}"
+        ))
+    })?
+}
+
+/// 判定当前仓库是否与其他工作树共享公共 `.git/config`：
+/// - linked worktree（`git_dir != common_dir`）直接返回 `true`；
+/// - 主工作树（`git_dir == common_dir`）若 `<common_dir>/worktrees/` 下存在含合法 `gitdir` 文件的关联 worktree 亦返回 `true`，
+///   让主仓也能清晰告知用户修改公共本地配置会影响关联工作树。
+async fn compute_shares_git_dir_async(git_dir: &Path, common_dir: &Path) -> bool {
+    if git_dir != common_dir {
+        return true;
+    }
+    let worktrees_dir = common_dir.join("worktrees");
+    tokio::task::spawn_blocking(move || {
+        let Ok(wt_meta) = fs::symlink_metadata(&worktrees_dir) else {
+            return false;
+        };
+        if wt_meta.file_type().is_symlink() || !wt_meta.file_type().is_dir() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() || !entry_meta.file_type().is_dir() {
+                continue;
+            }
+            let gitdir_file = entry_path.join("gitdir");
+            if fs::symlink_metadata(&gitdir_file)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// 基于单调写代次、底层文件身份、链接状态以及 `common_dir/config` 与 `git_dir/config.worktree` 的完整原始字节计算确定性 SHA-256 `configVersion`，
+/// 防止等长同 mtime 外部改写、写入后清除回原字节的 ABA 碰撞以及配置文件被替换为符号链接；除 `NotFound` 外的元数据、身份或读取错误直接显式上报
+async fn compute_identity_config_version_async(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Result<String, AppError> {
+    let common_config_path = common_dir.join("config");
+    let worktree_config_path = git_dir.join("config.worktree");
+    let write_epoch = current_identity_write_epoch(common_dir);
+
+    tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+        let mut hasher = IdentitySha256::new();
+        hasher.update(b"turret-repo-identity-config-v1\0");
+        hasher.update(b"write-epoch\0");
+        hasher.update(&write_epoch.to_be_bytes());
+
+        for (label, path) in [
+            (b"\0common-config\0".as_slice(), &common_config_path),
+            (b"\0worktree-config\0".as_slice(), &worktree_config_path),
+        ] {
+            hasher.update(label);
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    let identity = platform::symlink_file_identity(path).map_err(|err| {
+                        AppError::io_error(format!(
+                            "获取仓库配置文件 '{}' 底层文件身份失败: {err}",
+                            path.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        hasher.update(b"L\0ID\0");
+                        hasher.update(&identity.volume_id.to_be_bytes());
+                        hasher.update(&identity.file_id_high.to_be_bytes());
+                        hasher.update(&identity.file_id_low.to_be_bytes());
+                        let target = fs::read_link(path).map_err(|err| {
+                            AppError::io_error(format!(
+                                "读取仓库配置符号链接 '{}' 目标失败: {err}",
+                                path.display()
+                            ))
+                        })?;
+                        let target_bytes = target.as_os_str().as_encoded_bytes();
+                        hasher.update(&(target_bytes.len() as u64).to_be_bytes());
+                        hasher.update(target_bytes);
+                        match fs::read(path) {
+                            Ok(bytes) => {
+                                hasher.update(b"B\0");
+                                hasher.update(&(bytes.len() as u64).to_be_bytes());
+                                hasher.update(&bytes);
+                            }
+                            Err(_) => {
+                                hasher.update(b"U\0");
+                            }
+                        }
+                    } else if meta.file_type().is_file() {
+                        let bytes = fs::read(path).map_err(|err| {
+                            AppError::io_error(format!(
+                                "读取仓库配置文件 '{}' 失败: {err}",
+                                path.display()
+                            ))
+                        })?;
+                        hasher.update(b"P\0ID\0");
+                        hasher.update(&identity.volume_id.to_be_bytes());
+                        hasher.update(&identity.file_id_high.to_be_bytes());
+                        hasher.update(&identity.file_id_low.to_be_bytes());
+                        hasher.update(&(bytes.len() as u64).to_be_bytes());
+                        hasher.update(&bytes);
+                    } else {
+                        return Err(AppError::io_error(format!(
+                            "仓库配置文件 '{}' 不是普通文件，无法计算配置版本",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    hasher.update(b"M\0");
+                }
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "检查仓库配置文件 '{}' 元数据失败: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+
+        Ok(format!("cfg-v1-sha256:{}", hasher.finalize_hex()))
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!(
+            "Failed joining identity config version calculation: {err}"
+        ))
+    })?
+}
+
+/// 核对调用方传入的 `expectedCommonGitDirPath` 是否与目标仓库规范 `common_dir` 一致
+async fn common_git_dir_matches_async(expected: &str, actual_canonical: &Path) -> bool {
+    if expected == actual_canonical.to_string_lossy() {
+        return true;
+    }
+    let expected_path = PathBuf::from(expected);
+    let actual_owned = actual_canonical.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        fs::canonicalize(&expected_path).is_ok_and(|canon| canon == actual_owned)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// 构造单仓身份读/写 Git 子进程命令：
+/// - 严格采用独立 argv、后台非交互策略与跨平台隐藏控制台窗口标志；
+/// - 完整透传 `extra_envs`（受控隔离环境变量），并锁定 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR`；
+/// - 只读模式强制附加 `--no-optional-locks` 与 `GIT_OPTIONAL_LOCKS=0`，绝不写入任何文件。
+fn build_identity_git_command(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    args: &[OsString],
+    readonly: bool,
+) -> std::process::Command {
+    let mut full_args = Vec::with_capacity(args.len() + 3);
+    if readonly {
+        full_args.push(OsString::from("--no-optional-locks"));
+    }
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("color.ui=false"));
+    full_args.extend(args.iter().cloned());
+
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(target.worktree_root),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+
+    for (k, v) in target.extra_envs {
+        if !is_protected_repo_identity_env_key(k) && !is_non_interactive_blocked_auth_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
+
+    cmd.env("GIT_DIR", path_for_git_env(target.git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(target.worktree_root));
+    if target.common_dir != target.git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(target.common_dir));
+    }
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if readonly {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    cmd
+}
+
+/// 解析 `git config --null --get-all <key>` 的 NUL 结尾输出为有序值列表（保留空值与原始字符）
+fn parse_git_config_null_values(stdout: &[u8]) -> Vec<String> {
+    if stdout.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = stdout.strip_suffix(b"\0").unwrap_or(stdout);
+    trimmed
+        .split(|&b| b == 0)
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+/// 将 Git `--show-scope` 作用域标签映射为契约枚举 `IdentityValueOrigin`
+fn map_git_config_scope_to_origin(scope: &str) -> IdentityValueOrigin {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "local" | "worktree" => IdentityValueOrigin::Local,
+        "global" => IdentityValueOrigin::Global,
+        "system" => IdentityValueOrigin::System,
+        "" => IdentityValueOrigin::Unset,
+        _ => IdentityValueOrigin::Inherited,
+    }
+}
+
+/// 从 `git config --show-scope --null --get-all <key>` 输出中解析末条生效记录的作用域：
+/// 同时兼容 Git 2.26+ 标准 `scope\0value\0` 与 `scope\tvalue\0` 两种分隔形态，并与精确无损 `expected_last_value` 交叉核验
+fn parse_last_scope_from_show_scope_null(
+    stdout: &[u8],
+    expected_count: usize,
+    expected_last_value: &str,
+) -> Option<String> {
+    if stdout.is_empty() || expected_count == 0 {
+        return None;
+    }
+    let trimmed = stdout.strip_suffix(b"\0").unwrap_or(stdout);
+    let tokens: Vec<String> = trimmed
+        .split(|&b| b == 0)
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+
+    // 1. 标准 `--show-scope --null` 成对输出：`scope\0value\0`（共 2 * N 项）
+    if tokens.len() == expected_count.saturating_mul(2) && tokens.len() >= 2 {
+        let scope = &tokens[tokens.len() - 2];
+        let value = &tokens[tokens.len() - 1];
+        if value == expected_last_value {
+            return Some(scope.clone());
+        }
+    }
+
+    // 2. 兼容制表符分隔输出：`scope\tvalue\0`（共 N 项）
+    if tokens.len() == expected_count {
+        if let Some((scope, value)) = tokens[tokens.len() - 1].split_once('\t') {
+            if value == expected_last_value {
+                return Some(scope.to_string());
+            }
+        }
+    }
+
+    // 3. 兜底匹配偶数成对尾记录
+    if tokens.len() >= 2
+        && tokens.len().is_multiple_of(2)
+        && tokens[tokens.len() - 1] == expected_last_value
+    {
+        return Some(tokens[tokens.len() - 2].clone());
+    }
+
+    None
+}
+
+/// 将 `git config --type=bool` 返回的规范布尔文本解析为 `bool`
+fn parse_git_bool_value(raw: &str, key: &str) -> Result<bool, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(AppError::git_error(
+            format!("读取 Git 布尔配置 '{key}' 时收到非预期结果 '{other}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )),
+    }
+}
+
+/// 执行只读 `git config ... --null --get-all -- <key>`，仅在退出码为 1 且 stderr 为空时视作键未设置
+async fn run_readonly_git_config_get_all(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    scope_and_type_args: &[&str],
+    key: &str,
+) -> Result<Vec<String>, AppError> {
+    // 若显式查询 `--local` 且仓库本地 `common_dir/config` 文件不存在，直接返回空列表
+    if scope_and_type_args.contains(&"--local") {
+        let common_cfg = target.common_dir.join("config");
+        if fs::symlink_metadata(&common_cfg).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut args = Vec::with_capacity(scope_and_type_args.len() + 5);
+    args.push(OsString::from("config"));
+    for flag in scope_and_type_args {
+        args.push(OsString::from(flag));
+    }
+    args.push(OsString::from("--null"));
+    args.push(OsString::from("--get-all"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+
+    let cmd = build_identity_git_command(runner, target, &args, true);
+    let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            format!("git config read cancelled for {key}"),
+            None,
+            None,
+        ));
+    }
+    if output.timed_out {
+        return Err(output.to_git_error(&format!("git config --get-all {key}"), None));
+    }
+    if !output.success {
+        if output.status_code == Some(1) && output.stderr_lossy().trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(output.to_git_error(&format!("git config --get-all {key}"), None));
+    }
+    Ok(parse_git_config_null_values(&output.stdout))
+}
+
+/// 仅用于旧版 Git 不支持 `--show-scope` 时的回退分层探针（配置文件缺失视作该层未命中）
+async fn probe_fallback_scope_last_value(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    scope_flag: &str,
+    bool_typed: bool,
+    key: &str,
+) -> Option<String> {
+    let mut args = vec![OsString::from("config"), OsString::from(scope_flag)];
+    if bool_typed {
+        args.push(OsString::from("--type=bool"));
+    }
+    args.push(OsString::from("--null"));
+    args.push(OsString::from("--get-all"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+
+    let cmd = build_identity_git_command(runner, target, &args, true);
+    let output = runner
+        .run_command(cmd, None, Some(AUX_GIT_TIMEOUT))
+        .await
+        .ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_git_config_null_values(&output.stdout)
+        .into_iter()
+        .last()
+}
+
+/// 判定已生效 Git 配置键的真实来源（优先使用原生 `--show-scope --null` 并与无作用域值交叉校验，老版本自动回退分层探测）
+async fn detect_git_config_origin(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    key: &str,
+    bool_typed: bool,
+    effective_count: usize,
+    effective_last_value: &str,
+    local_last_value: Option<&str>,
+) -> Result<IdentityValueOrigin, AppError> {
+    let mut args = vec![OsString::from("config"), OsString::from("--show-scope")];
+    if bool_typed {
+        args.push(OsString::from("--type=bool"));
+    }
+    args.push(OsString::from("--null"));
+    args.push(OsString::from("--get-all"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+
+    let cmd = build_identity_git_command(runner, target, &args, true);
+    let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            format!("git config --show-scope cancelled for {key}"),
+            None,
+            None,
+        ));
+    }
+    if output.timed_out {
+        return Err(output.to_git_error(&format!("git config --show-scope {key}"), None));
+    }
+
+    if output.success {
+        if let Some(scope) = parse_last_scope_from_show_scope_null(
+            &output.stdout,
+            effective_count,
+            effective_last_value,
+        ) {
+            return Ok(map_git_config_scope_to_origin(&scope));
+        }
+    } else {
+        let stderr_lower = output.stderr_lossy().to_ascii_lowercase();
+        let unsupported_flag = stderr_lower.contains("unknown option")
+            || stderr_lower.contains("unrecognized")
+            || output.status_code == Some(129);
+        if !unsupported_flag {
+            if output.status_code == Some(1) && stderr_lower.trim().is_empty() {
+                return Ok(IdentityValueOrigin::Unset);
+            }
+            return Err(output.to_git_error(&format!("git config --show-scope {key}"), None));
+        }
+    }
+
+    // 兼容极老 Git 版本的分层回退判定：worktree -> local -> global -> system -> inherited
+    let wt_enabled = probe_fallback_scope_last_value(
+        runner,
+        target,
+        "--local",
+        true,
+        "extensions.worktreeConfig",
+    )
+    .await
+    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if wt_enabled
+        && probe_fallback_scope_last_value(runner, target, "--worktree", bool_typed, key)
+            .await
+            .as_deref()
+            == Some(effective_last_value)
+    {
+        return Ok(IdentityValueOrigin::Local);
+    }
+    if local_last_value == Some(effective_last_value) {
+        return Ok(IdentityValueOrigin::Local);
+    }
+    if probe_fallback_scope_last_value(runner, target, "--global", bool_typed, key)
+        .await
+        .as_deref()
+        == Some(effective_last_value)
+    {
+        return Ok(IdentityValueOrigin::Global);
+    }
+    if probe_fallback_scope_last_value(runner, target, "--system", bool_typed, key)
+        .await
+        .as_deref()
+        == Some(effective_last_value)
+    {
+        return Ok(IdentityValueOrigin::System);
+    }
+    Ok(IdentityValueOrigin::Inherited)
+}
+
+/// 纯只读读取单个字符串身份字段（`user.name` 或 `user.email`）的 `--local` 值、生效值与来源
+async fn read_identity_string_field(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+    key: RepoIdentityGitConfigKey,
+) -> Result<RepoIdentityStringField, AppError> {
+    let key_str = key.as_str();
+    let local_value = run_readonly_git_config_get_all(runner, target, &["--local"], key_str)
+        .await?
+        .into_iter()
+        .last();
+
+    let mut effective_vals = run_readonly_git_config_get_all(runner, target, &[], key_str).await?;
+    let effective_count = effective_vals.len();
+    let Some(effective_value) = effective_vals.pop() else {
+        return Ok(RepoIdentityStringField {
+            local_value,
+            effective_value: None,
+            origin: IdentityValueOrigin::Unset,
+        });
+    };
+
+    let origin = detect_git_config_origin(
+        runner,
+        target,
+        key_str,
+        false,
+        effective_count,
+        &effective_value,
+        local_value.as_deref(),
+    )
+    .await?;
+
+    Ok(RepoIdentityStringField {
+        local_value,
+        effective_value: Some(effective_value),
+        origin,
+    })
+}
+
+/// 纯只读读取 `commit.gpgSign` 三态本地覆盖、最终生效布尔值与来源（严格遵循 Git `--type=bool` 布尔语义）
+async fn read_identity_gpg_sign_field(
+    runner: &ProcessRunner,
+    target: &IdentityGitTarget<'_>,
+) -> Result<RepoIdentityGpgSignField, AppError> {
+    let key_str = RepoIdentityGitConfigKey::CommitGpgSign.as_str();
+    let local_raw =
+        run_readonly_git_config_get_all(runner, target, &["--local", "--type=bool"], key_str)
+            .await?
+            .into_iter()
+            .last();
+    let local_setting = match local_raw.as_deref() {
+        None => GpgSignSetting::Inherit,
+        Some(raw) => {
+            if parse_git_bool_value(raw, key_str)? {
+                GpgSignSetting::Enabled
+            } else {
+                GpgSignSetting::Disabled
+            }
+        }
+    };
+
+    let mut effective_vals =
+        run_readonly_git_config_get_all(runner, target, &["--type=bool"], key_str).await?;
+    let effective_count = effective_vals.len();
+    let Some(effective_raw) = effective_vals.pop() else {
+        return Ok(RepoIdentityGpgSignField {
+            local_setting,
+            effective_enabled: None,
+            origin: IdentityValueOrigin::Unset,
+        });
+    };
+
+    let effective_enabled = parse_git_bool_value(&effective_raw, key_str)?;
+    let origin = detect_git_config_origin(
+        runner,
+        target,
+        key_str,
+        true,
+        effective_count,
+        &effective_raw,
+        local_raw.as_deref(),
+    )
+    .await?;
+
+    Ok(RepoIdentityGpgSignField {
+        local_setting,
+        effective_enabled: Some(effective_enabled),
+        origin,
+    })
+}
+
+/// 读取自洽的单仓身份完整快照（前后比对 `configVersion` 防止读期间并发修改导致版本与字段错位；重试耗尽仍漂移时返回 `StaleState`，绝不放行错配快照）
+async fn read_repo_identity_snapshot(
+    runner: &ProcessRunner,
+    repo_id: &str,
+    target: &IdentityGitTarget<'_>,
+) -> Result<RepoIdentitySnapshot, AppError> {
+    read_repo_identity_snapshot_core(runner, repo_id, target, None).await
+}
+
+async fn read_repo_identity_snapshot_core(
+    runner: &ProcessRunner,
+    repo_id: &str,
+    target: &IdentityGitTarget<'_>,
+    mut after_read_name_hook: Option<&mut (dyn FnMut(u8) + Send)>,
+) -> Result<RepoIdentitySnapshot, AppError> {
+    const MAX_ATTEMPTS: u8 = 3;
+    let mut last_before = String::new();
+    let mut last_after = String::new();
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let version_before =
+            compute_identity_config_version_async(target.git_dir, target.common_dir).await?;
+        let user_name =
+            read_identity_string_field(runner, target, RepoIdentityGitConfigKey::UserName).await?;
+        if let Some(hook) = after_read_name_hook.as_deref_mut() {
+            hook(attempt);
+        }
+        let user_email =
+            read_identity_string_field(runner, target, RepoIdentityGitConfigKey::UserEmail).await?;
+        let gpg_sign = read_identity_gpg_sign_field(runner, target).await?;
+        let version_after =
+            compute_identity_config_version_async(target.git_dir, target.common_dir).await?;
+
+        if version_before == version_after {
+            let shares_git_dir =
+                compute_shares_git_dir_async(target.git_dir, target.common_dir).await;
+            return Ok(RepoIdentitySnapshot {
+                repo_id: repo_id.to_string(),
+                git_dir_path: target.git_dir.to_string_lossy().into_owned(),
+                common_git_dir_path: target.common_dir.to_string_lossy().into_owned(),
+                shares_git_dir,
+                config_version: version_after,
+                user_name,
+                user_email,
+                gpg_sign,
+            });
+        }
+        last_before = version_before;
+        last_after = version_after;
+    }
+
+    Err(AppError::stale_state(
+        format!(
+            "读取仓库 '{repo_id}' 身份配置期间本地配置持续发生并发变更，无法生成一致快照，请重试"
+        ),
+        None,
+        None,
+        None,
+    )
+    .with_sanitized_details(serde_json::json!({
+        "reason": "identity_snapshot_concurrent_drift",
+        "repoId": repo_id,
+        "versionBefore": last_before,
+        "versionAfter": last_after,
+        "attempts": MAX_ATTEMPTS,
+    })))
+}
+
+/// 对单仓身份配置写入失败执行精准分类与凭据脱敏（专门识别 `.git/config.lock` 外部锁冲突，绝不删除锁文件）
+fn classify_identity_config_write_error(
+    output: &CommandOutput,
+    common_dir: &Path,
+    operation_id: &str,
+    key: RepoIdentityGitConfigKey,
+) -> AppError {
+    let key_str = key.as_str();
+    if output.cancelled {
+        return AppError::cancelled(
+            Some(operation_id.to_string()),
+            format!("git config --local {key_str} cancelled"),
+            None,
+            None,
+        );
+    }
+    if !output.timed_out {
+        let raw_stderr = output.stderr_lossy();
+        let lower = raw_stderr.to_ascii_lowercase();
+        let config_lock_path = common_dir.join("config.lock");
+        let is_config_lock = lower.contains("could not lock config file")
+            && (lower.contains("file exists")
+                || lower.contains("already exists")
+                || fs::symlink_metadata(&config_lock_path).is_ok());
+
+        if is_config_lock {
+            let lock_path = extract_quoted_lock_path(&raw_stderr)
+                .unwrap_or_else(|| sanitize_diagnostic(&config_lock_path.to_string_lossy()));
+            let detail = sanitize_diagnostic(raw_stderr.trim());
+            let msg = if detail.is_empty() {
+                format!("Unable to acquire .git/config.lock while updating {key_str}")
+            } else {
+                format!("Unable to acquire .git/config.lock while updating {key_str}: {detail}")
+            };
+            let mut err = AppError::external_lock(msg, Some(lock_path));
+            err.operation_id = Some(operation_id.to_string());
+            return err.sanitize();
+        }
+
+        if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, common_dir) {
+            let detail = sanitize_diagnostic(raw_stderr.trim());
+            let msg = if detail.is_empty() {
+                format!("Unable to acquire Git lock while updating {key_str}")
+            } else {
+                format!("Unable to acquire Git lock while updating {key_str}: {detail}")
+            };
+            let mut err = AppError::external_lock(msg, lock_path);
+            err.operation_id = Some(operation_id.to_string());
+            return err.sanitize();
+        }
+    }
+
+    output
+        .to_git_error(
+            &format!("git config --local {key_str}"),
+            Some(operation_id.to_string()),
+        )
+        .sanitize()
+}
+
+/// 严格通过独立 argv 调用系统 `git config --local --replace-all -- <key> <value>` 写入白名单单仓配置键
+async fn set_local_identity_config_key(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    target: &IdentityGitTarget<'_>,
+    key: RepoIdentityGitConfigKey,
+    value: &str,
+) -> Result<(), AppError> {
+    let key_str = key.as_str();
+    if !is_allowed_repo_identity_git_key(key_str) {
+        return Err(AppError::invalid_input(format!(
+            "拒绝写入非白名单 Git 配置键 '{key_str}'"
+        )));
+    }
+    let _ = verify_local_config_file_safe_async(
+        &ctx.common_dir,
+        Some(&ctx.operation_id),
+        Some(key),
+        true,
+    )
+    .await?;
+    let args = [
+        OsString::from("config"),
+        OsString::from("--local"),
+        OsString::from("--replace-all"),
+        OsString::from("--"),
+        OsString::from(key_str),
+        OsString::from(value),
+    ];
+    let cmd = build_identity_git_command(runner, target, &args, false);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+        .await?;
+    if !output.success {
+        return Err(classify_identity_config_write_error(
+            &output,
+            &ctx.common_dir,
+            &ctx.operation_id,
+            key,
+        ));
+    }
+    Ok(())
+}
+
+/// 严格通过独立 argv 调用系统 `git config --local --unset-all -- <key>` 清除白名单单仓配置键
+/// （返回 `Ok(true)` 表示确实移除了本地配置项；键原本不存在返回退出码 5 且无 stderr 时视作幂等成功并返回 `Ok(false)`）
+async fn unset_local_identity_config_key(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    target: &IdentityGitTarget<'_>,
+    key: RepoIdentityGitConfigKey,
+) -> Result<bool, AppError> {
+    let key_str = key.as_str();
+    if !is_allowed_repo_identity_git_key(key_str) {
+        return Err(AppError::invalid_input(format!(
+            "拒绝清除非白名单 Git 配置键 '{key_str}'"
+        )));
+    }
+    let _ = verify_local_config_file_safe_async(
+        &ctx.common_dir,
+        Some(&ctx.operation_id),
+        Some(key),
+        true,
+    )
+    .await?;
+    let args = [
+        OsString::from("config"),
+        OsString::from("--local"),
+        OsString::from("--unset-all"),
+        OsString::from("--"),
+        OsString::from(key_str),
+    ];
+    let cmd = build_identity_git_command(runner, target, &args, false);
+    let output = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
+        .await?;
+    if output.success {
+        return Ok(true);
+    }
+    // `git config --unset-all` 在键原本不存在时稳定返回退出码 5 且 stderr 为空
+    if !output.cancelled
+        && !output.timed_out
+        && output.status_code == Some(5)
+        && output.stderr_lossy().trim().is_empty()
+    {
+        return Ok(false);
+    }
+    Err(classify_identity_config_write_error(
+        &output,
+        &ctx.common_dir,
+        &ctx.operation_id,
+        key,
+    ))
+}
+
+/// 当写后回读或写后仓库重扫失败时，在不修改冻结契约的前提下经由 `AppError.details` 完整保留已落盘与失败字段明细及恢复指引
+fn attach_identity_write_results_to_error(
+    mut err: AppError,
+    stage: &str,
+    operation_id: &str,
+    repo_id: &str,
+    results: &[RepoIdentityFieldWriteResult],
+    snapshot: Option<&RepoIdentitySnapshot>,
+    any_config_mutated: bool,
+) -> AppError {
+    if err.operation_id.is_none() {
+        err.operation_id = Some(operation_id.to_string());
+    }
+    let succeeded_fields: Vec<&str> = results
+        .iter()
+        .filter(|r| r.requested_op != RepoIdentityPatchOp::Keep && r.succeeded)
+        .map(|r| r.git_config_key.as_str())
+        .collect();
+    let failed_fields: Vec<&str> = results
+        .iter()
+        .filter(|r| !r.succeeded)
+        .map(|r| r.git_config_key.as_str())
+        .collect();
+    let original_details = err.details.take();
+    let recovery_hint = if any_config_mutated || !succeeded_fields.is_empty() {
+        "部分或全部单仓身份配置可能已写入本地 .git/config，请重新加载仓库身份快照核对最终配置值后再决定是否重试。"
+    } else {
+        "请重新加载仓库身份快照以恢复最新状态。"
+    };
+    err.with_sanitized_details(serde_json::json!({
+        "reason": "identity_post_write_failure",
+        "writeSucceeded": any_config_mutated,
+        "stage": stage,
+        "repoId": repo_id,
+        "operationId": operation_id,
+        "anyConfigMutated": any_config_mutated,
+        "allSucceeded": results.iter().all(|r| r.succeeded),
+        "succeededFields": succeeded_fields,
+        "failedFields": failed_fields,
+        "fieldResults": results,
+        "snapshot": snapshot,
+        "recoveryHint": recovery_hint,
+        "originalDetails": original_details,
+    }))
+    .sanitize()
+}
+
+/// 核验单个非 `Keep` 字段在最终回读快照中的本地值是否严格匹配请求语义（Set / Clear / Inherit），
+/// 若写后遭外部改写导致实际配置与预期不一致，将对应字段结果标记为失败并附加结构化 `StaleState` 诊断
+fn verify_field_result_matches_readback(
+    result: &mut RepoIdentityFieldWriteResult,
+    expected_desc: &str,
+    actual_desc: &str,
+    matches_expected: bool,
+    operation_id: &str,
+    ctx: &WriteContext,
+) {
+    if result.requested_op == RepoIdentityPatchOp::Keep || !result.succeeded || matches_expected {
+        return;
+    }
+    let key_str = result.git_config_key.as_str();
+    result.succeeded = false;
+    result.error = Some(
+        AppError::stale_state(
+            format!(
+                "配置键 '{key_str}' 写后回读结果与预期不一致（预期 {expected_desc}，实际 {actual_desc}），本地配置可能已被外部并发修改"
+            ),
+            Some(operation_id.to_string()),
+            Some(ctx.base_state_version),
+            Some(ctx.base_index_version),
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "post_write_value_mismatch",
+            "gitConfigKey": key_str,
+            "requestedOp": result.requested_op,
+            "expectedLocalValue": expected_desc,
+            "actualLocalValue": actual_desc,
+        }))
+        .sanitize(),
+    );
+}
+
+/// 在每个非 `Keep` 字段写入前核验配置安全与连续版本未漂移，防止同请求跨字段写入期间覆盖外部并发修改
+async fn verify_mid_write_config_continuity(
+    ctx: &WriteContext,
+    key: RepoIdentityGitConfigKey,
+    expected_version: &str,
+    expected_identity: Option<platform::FileIdentity>,
+) -> Result<(), AppError> {
+    let live_identity = verify_local_config_file_safe_async(
+        &ctx.common_dir,
+        Some(&ctx.operation_id),
+        Some(key),
+        true,
+    )
+    .await?;
+    let live_version = compute_identity_config_version_async(&ctx.git_dir, &ctx.common_dir).await?;
+    if live_identity != expected_identity || live_version != expected_version {
+        return Err(AppError::stale_state(
+            format!(
+                "写入配置键 '{}' 前检测到本地配置发生外部变更，已中止后续字段写入以避免覆盖外部修改",
+                key.as_str()
+            ),
+            Some(ctx.operation_id.clone()),
+            Some(ctx.base_state_version),
+            Some(ctx.base_index_version),
+        )
+        .with_sanitized_details(serde_json::json!({
+            "reason": "mid_write_external_config_drift",
+            "gitConfigKey": key.as_str(),
+            "expectedConfigVersion": expected_version,
+            "actualConfigVersion": live_version,
+        }))
+        .sanitize());
+    }
+    Ok(())
+}
+
+/// 将单字段写入结果封装为脱敏后的 `RepoIdentityFieldWriteResult`
+fn make_identity_write_result(
+    field: RepoIdentityField,
+    requested_op: RepoIdentityPatchOp,
+    outcome: Result<(), AppError>,
+) -> RepoIdentityFieldWriteResult {
+    match outcome {
+        Ok(()) => RepoIdentityFieldWriteResult {
+            field,
+            git_config_key: field.git_config_key_enum(),
+            requested_op,
+            succeeded: true,
+            error: None,
+        },
+        Err(err) => RepoIdentityFieldWriteResult {
+            field,
+            git_config_key: field.git_config_key_enum(),
+            requested_op,
+            succeeded: false,
+            error: Some(err.sanitize()),
+        },
+    }
+}
+
+/// 纯只读查询指定仓库的身份配置快照（`user.name`、`user.email`、`commit.gpgSign` 的 `--local` 覆盖、实际生效值、来源与 `configVersion`），
+/// 绝不获取写锁、绝不写入任何文件，并识别 linked worktree 共享 `common_dir` 状态
+pub async fn get_repo_identity(
+    handle: &RepoHandle,
+    request: RepoIdentityRequest,
+) -> Result<RepoIdentitySnapshot, AppError> {
+    validate_identity_repo_id(&request.repo_id)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+    if handle.is_closed() {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!("仓库 '{}' 会话已关闭，无法读取身份配置", request.repo_id),
+            None,
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+
+    verify_handle_live_identity_async(handle).await?;
+
+    let runner = ProcessRunner::new(handle.env_state().clone());
+    let extra_envs = handle.git_env_overrides();
+    let target = IdentityGitTarget {
+        worktree_root: handle.worktree_root(),
+        git_dir: handle.git_dir(),
+        common_dir: handle.common_dir(),
+        extra_envs: &extra_envs,
+    };
+
+    read_repo_identity_snapshot(&runner, handle.repo_id(), &target).await
+}
+
+/// 在单仓串行写队列内按严格白名单局部更新 `user.name`、`user.email`、`commit.gpgSign` 的 `--local` 配置：
+/// - 写前校验 `expectedCommonGitDirPath` 与 `expectedConfigVersion`，任一不匹配返回 `StaleState` 且零写入；
+/// - 仅通过系统 `git config --local` 独立 argv 读写/清除三项标准键，绝不触碰 `--global`/`--system` 或直接改写 `.git/config`；
+/// - 单项失败时如实记录逐项明细并继续尝试其余非 `keep` 项，最后回读最新 `RepoIdentitySnapshot` 返回。
+pub async fn set_repo_identity(
+    handle: &RepoHandle,
+    request: RepoIdentityUpdateRequest,
+) -> Result<RepoIdentityUpdateResponse, AppError> {
+    set_repo_identity_internal(handle, request, None).await
+}
+
+async fn set_repo_identity_internal(
+    handle: &RepoHandle,
+    request: RepoIdentityUpdateRequest,
+    mut after_field_hook: Option<IdentityAfterFieldHook>,
+) -> Result<RepoIdentityUpdateResponse, AppError> {
+    validate_repo_identity_update_request(&request)?;
+    verify_request_repo_id(handle, &request.repo_id)?;
+
+    let operation_id = request.operation_id.trim().to_string();
+    let session_token = handle.session_token();
+    if !handle.is_session_token_current(&session_token) {
+        let (cur_state, cur_index) = handle.current_versions();
+        return Err(AppError::stale_state(
+            format!(
+                "仓库 '{}' 的会话已关闭或过期，拒绝写入身份配置",
+                request.repo_id
+            ),
+            Some(operation_id),
+            Some(cur_state),
+            Some(cur_index),
+        ));
+    }
+
+    let expected_config_version = request.expected_config_version;
+    let expected_common_git_dir_path = request.expected_common_git_dir_path;
+    let user_name_patch = request.user_name;
+    let user_email_patch = request.user_email;
+    let gpg_sign_patch = request.gpg_sign;
+    let extra_envs = handle.git_env_overrides();
+    let write_req = WriteOpRequest::new(operation_id);
+
+    let outcome = handle
+        .execute_write_for_session_with_post_publish(
+            write_req,
+            &session_token,
+            None,
+            move |ctx| async move {
+                // 按规范 `common_dir` 获取跨工作树共享异步写锁，序列化主仓与所有 linked worktree 的并发身份修改
+                let shared_identity_mutex = get_shared_identity_write_mutex(&ctx.common_dir);
+                let _shared_identity_guard = shared_identity_mutex.lock().await;
+
+                verify_write_context_identity_async(&ctx).await?;
+
+                // 写前拒绝符号链接、重解析点、异常文件类型、配置路径越界与元数据失败（合法普通只读文件交由逐项校验返回结构化失败回读）
+                let pre_write_config_identity = verify_local_config_file_safe_async(
+                    &ctx.common_dir,
+                    Some(&ctx.operation_id),
+                    None,
+                    false,
+                )
+                .await?;
+
+                let runner = ProcessRunner::new(ctx.env_state.clone());
+                let target = IdentityGitTarget {
+                    worktree_root: &ctx.worktree_root,
+                    git_dir: &ctx.git_dir,
+                    common_dir: &ctx.common_dir,
+                    extra_envs: &extra_envs,
+                };
+
+                // 写锁内重新读取当前身份快照，防止外部进程或并发窗口覆盖
+                let current = read_repo_identity_snapshot(&runner, &ctx.repo_id, &target).await?;
+
+                if !common_git_dir_matches_async(&expected_common_git_dir_path, &ctx.common_dir)
+                    .await
+                {
+                    return Err(AppError::stale_state(
+                        format!(
+                            "仓库 '{}' 的 commonGitDirPath 不匹配，拒绝写入身份配置（预期 '{}'，实际 '{}'）",
+                            ctx.repo_id, expected_common_git_dir_path, current.common_git_dir_path
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "common_git_dir_mismatch",
+                        "expectedCommonGitDirPath": expected_common_git_dir_path,
+                        "actualCommonGitDirPath": current.common_git_dir_path,
+                        "latestConfigVersion": current.config_version,
+                    })));
+                }
+
+                if expected_config_version != current.config_version {
+                    return Err(AppError::stale_state(
+                        format!(
+                            "仓库 '{}' 的本地配置版本已过期，拒绝写入身份配置（预期 '{}'，最新 '{}'）",
+                            ctx.repo_id, expected_config_version, current.config_version
+                        ),
+                        Some(ctx.operation_id.clone()),
+                        Some(ctx.base_state_version),
+                        Some(ctx.base_index_version),
+                    )
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "stale_config_version",
+                        "expectedConfigVersion": expected_config_version,
+                        "latestConfigVersion": current.config_version,
+                    })));
+                }
+
+                let mut running_config_version = current.config_version.clone();
+                let mut running_config_identity = pre_write_config_identity;
+                let mut results = Vec::with_capacity(3);
+                let mut any_config_mutated = false;
+
+                // 1. user.name
+                let name_op = user_name_patch.op();
+                let name_outcome = match &user_name_patch {
+                    StringFieldPatch::Keep => Ok(()),
+                    StringFieldPatch::Set { value } => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::UserName,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let res = set_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &target,
+                                    RepoIdentityGitConfigKey::UserName,
+                                    value,
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    any_config_mutated = true;
+                                    if let Ok(next_id) = verify_local_config_file_safe_async(
+                                        &ctx.common_dir,
+                                        Some(&ctx.operation_id),
+                                        Some(RepoIdentityGitConfigKey::UserName),
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        running_config_identity = next_id;
+                                    }
+                                    if let Ok(next_ver) = compute_identity_config_version_async(
+                                        &ctx.git_dir,
+                                        &ctx.common_dir,
+                                    )
+                                    .await
+                                    {
+                                        running_config_version = next_ver;
+                                    }
+                                }
+                                res
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    StringFieldPatch::Clear => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::UserName,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => match unset_local_identity_config_key(
+                                &runner,
+                                &ctx,
+                                &target,
+                                RepoIdentityGitConfigKey::UserName,
+                            )
+                            .await
+                            {
+                                Ok(mutated) => {
+                                    any_config_mutated |= mutated;
+                                    if mutated {
+                                        if let Ok(next_id) = verify_local_config_file_safe_async(
+                                            &ctx.common_dir,
+                                            Some(&ctx.operation_id),
+                                            Some(RepoIdentityGitConfigKey::UserName),
+                                            false,
+                                        )
+                                        .await
+                                        {
+                                            running_config_identity = next_id;
+                                        }
+                                        if let Ok(next_ver) = compute_identity_config_version_async(
+                                            &ctx.git_dir,
+                                            &ctx.common_dir,
+                                        )
+                                        .await
+                                        {
+                                            running_config_version = next_ver;
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                results.push(make_identity_write_result(
+                    RepoIdentityField::UserName,
+                    name_op,
+                    name_outcome,
+                ));
+                if let Some(hook) = after_field_hook.as_mut() {
+                    hook(RepoIdentityField::UserName);
+                }
+
+                // 2. user.email
+                let email_op = user_email_patch.op();
+                let email_outcome = match &user_email_patch {
+                    StringFieldPatch::Keep => Ok(()),
+                    StringFieldPatch::Set { value } => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::UserEmail,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let res = set_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &target,
+                                    RepoIdentityGitConfigKey::UserEmail,
+                                    value,
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    any_config_mutated = true;
+                                    if let Ok(next_id) = verify_local_config_file_safe_async(
+                                        &ctx.common_dir,
+                                        Some(&ctx.operation_id),
+                                        Some(RepoIdentityGitConfigKey::UserEmail),
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        running_config_identity = next_id;
+                                    }
+                                    if let Ok(next_ver) = compute_identity_config_version_async(
+                                        &ctx.git_dir,
+                                        &ctx.common_dir,
+                                    )
+                                    .await
+                                    {
+                                        running_config_version = next_ver;
+                                    }
+                                }
+                                res
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    StringFieldPatch::Clear => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::UserEmail,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => match unset_local_identity_config_key(
+                                &runner,
+                                &ctx,
+                                &target,
+                                RepoIdentityGitConfigKey::UserEmail,
+                            )
+                            .await
+                            {
+                                Ok(mutated) => {
+                                    any_config_mutated |= mutated;
+                                    if mutated {
+                                        if let Ok(next_id) = verify_local_config_file_safe_async(
+                                            &ctx.common_dir,
+                                            Some(&ctx.operation_id),
+                                            Some(RepoIdentityGitConfigKey::UserEmail),
+                                            false,
+                                        )
+                                        .await
+                                        {
+                                            running_config_identity = next_id;
+                                        }
+                                        if let Ok(next_ver) = compute_identity_config_version_async(
+                                            &ctx.git_dir,
+                                            &ctx.common_dir,
+                                        )
+                                        .await
+                                        {
+                                            running_config_version = next_ver;
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                results.push(make_identity_write_result(
+                    RepoIdentityField::UserEmail,
+                    email_op,
+                    email_outcome,
+                ));
+                if let Some(hook) = after_field_hook.as_mut() {
+                    hook(RepoIdentityField::UserEmail);
+                }
+
+                // 3. commit.gpgSign
+                let gpg_op = gpg_sign_patch.op();
+                let gpg_outcome = match &gpg_sign_patch {
+                    GpgSignFieldPatch::Keep => Ok(()),
+                    GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Enabled,
+                    } => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::CommitGpgSign,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let res = set_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &target,
+                                    RepoIdentityGitConfigKey::CommitGpgSign,
+                                    "true",
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    any_config_mutated = true;
+                                }
+                                res
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Disabled,
+                    } => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::CommitGpgSign,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let res = set_local_identity_config_key(
+                                    &runner,
+                                    &ctx,
+                                    &target,
+                                    RepoIdentityGitConfigKey::CommitGpgSign,
+                                    "false",
+                                )
+                                .await;
+                                if res.is_ok() {
+                                    any_config_mutated = true;
+                                }
+                                res
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Inherit,
+                    }
+                    | GpgSignFieldPatch::Clear => {
+                        match verify_mid_write_config_continuity(
+                            &ctx,
+                            RepoIdentityGitConfigKey::CommitGpgSign,
+                            &running_config_version,
+                            running_config_identity,
+                        )
+                        .await
+                        {
+                            Ok(()) => match unset_local_identity_config_key(
+                                &runner,
+                                &ctx,
+                                &target,
+                                RepoIdentityGitConfigKey::CommitGpgSign,
+                            )
+                            .await
+                            {
+                                Ok(mutated) => {
+                                    any_config_mutated |= mutated;
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            },
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                results.push(make_identity_write_result(
+                    RepoIdentityField::GpgSign,
+                    gpg_op,
+                    gpg_outcome,
+                ));
+                if let Some(hook) = after_field_hook.as_mut() {
+                    hook(RepoIdentityField::GpgSign);
+                }
+
+                if any_config_mutated {
+                    let _ = bump_identity_write_epoch(&ctx.common_dir);
+                }
+
+                let snapshot = match read_repo_identity_snapshot(&runner, &ctx.repo_id, &target).await
+                {
+                    Ok(snap) => snap,
+                    Err(readback_err) => {
+                        return Err(attach_identity_write_results_to_error(
+                            readback_err,
+                            "post_write_identity_readback",
+                            &ctx.operation_id,
+                            &ctx.repo_id,
+                            &results,
+                            None,
+                            any_config_mutated,
+                        ));
+                    }
+                };
+
+                // 按 Set / Clear / Inherit 预期语义逐字段核对最终回读本地值，确保成功判定与真实配置严格一致
+                match &user_name_patch {
+                    StringFieldPatch::Keep => {}
+                    StringFieldPatch::Set { value } => {
+                        let actual = snapshot
+                            .user_name
+                            .local_value
+                            .as_deref()
+                            .unwrap_or("<unset>");
+                        verify_field_result_matches_readback(
+                            &mut results[0],
+                            value,
+                            actual,
+                            snapshot.user_name.local_value.as_deref() == Some(value.as_str()),
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                    StringFieldPatch::Clear => {
+                        let actual = snapshot
+                            .user_name
+                            .local_value
+                            .as_deref()
+                            .unwrap_or("<unset>");
+                        verify_field_result_matches_readback(
+                            &mut results[0],
+                            "<unset>",
+                            actual,
+                            snapshot.user_name.local_value.is_none(),
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                }
+
+                match &user_email_patch {
+                    StringFieldPatch::Keep => {}
+                    StringFieldPatch::Set { value } => {
+                        let actual = snapshot
+                            .user_email
+                            .local_value
+                            .as_deref()
+                            .unwrap_or("<unset>");
+                        verify_field_result_matches_readback(
+                            &mut results[1],
+                            value,
+                            actual,
+                            snapshot.user_email.local_value.as_deref() == Some(value.as_str()),
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                    StringFieldPatch::Clear => {
+                        let actual = snapshot
+                            .user_email
+                            .local_value
+                            .as_deref()
+                            .unwrap_or("<unset>");
+                        verify_field_result_matches_readback(
+                            &mut results[1],
+                            "<unset>",
+                            actual,
+                            snapshot.user_email.local_value.is_none(),
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                }
+
+                match &gpg_sign_patch {
+                    GpgSignFieldPatch::Keep => {}
+                    GpgSignFieldPatch::Set { value } => {
+                        let expected_label = format!("{value:?}");
+                        let actual_label = format!("{:?}", snapshot.gpg_sign.local_setting);
+                        verify_field_result_matches_readback(
+                            &mut results[2],
+                            &expected_label,
+                            &actual_label,
+                            snapshot.gpg_sign.local_setting == *value,
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                    GpgSignFieldPatch::Clear => {
+                        let actual_label = format!("{:?}", snapshot.gpg_sign.local_setting);
+                        verify_field_result_matches_readback(
+                            &mut results[2],
+                            "Inherit",
+                            &actual_label,
+                            snapshot.gpg_sign.local_setting == GpgSignSetting::Inherit,
+                            &ctx.operation_id,
+                            &ctx,
+                        );
+                    }
+                }
+
+                let all_succeeded = results.iter().all(|item| item.succeeded);
+
+                Ok::<RepoIdentityUpdateResponse, AppError>(RepoIdentityUpdateResponse {
+                    repo_id: ctx.repo_id,
+                    operation_id: ctx.operation_id,
+                    all_succeeded,
+                    results,
+                    snapshot,
+                })
+            },
+            move |response, snapshot, rescan_err| async move {
+                if let Some(err) = rescan_err {
+                    let any_mutated = response.results.iter().any(|r| {
+                        r.requested_op != RepoIdentityPatchOp::Keep && r.succeeded
+                    });
+                    return Err(attach_identity_write_results_to_error(
+                        err,
+                        "post_write_repo_rescan",
+                        &response.operation_id,
+                        &response.repo_id,
+                        &response.results,
+                        Some(&response.snapshot),
+                        any_mutated,
+                    ));
+                }
+                Ok((response, snapshot))
             },
         )
         .await?;
@@ -24194,5 +26371,1471 @@ branch refs/heads/feat/in-use\n";
             trace2_post_checkout_hook_failure(neg_post_co_non_hook.as_bytes()),
             None
         );
+    }
+
+    // ========================================================================
+    // 11D.3：单仓身份读写、worktree、并发版本门禁、部分失败回读与强隔离单测
+    // ========================================================================
+
+    struct IsolatedIdentityTestHarness {
+        _guard: ExclusiveTempDir,
+        root_dir: PathBuf,
+        global_gitconfig: PathBuf,
+        system_gitconfig: PathBuf,
+        app_data_dir: PathBuf,
+        env_state: EnvFixState,
+        envs: Vec<(OsString, OsString)>,
+    }
+
+    impl IsolatedIdentityTestHarness {
+        fn new(prefix: &str, global_config_content: &str) -> Self {
+            let guard = ExclusiveTempDir::new_or_panic(prefix);
+            let root_dir = guard.path().to_path_buf();
+            let home_dir = root_dir.join("home");
+            let xdg_dir = root_dir.join("xdg");
+            let app_data_dir = root_dir.join("app-data");
+            let global_gitconfig = root_dir.join("global.gitconfig");
+            let system_gitconfig = root_dir.join("system.gitconfig");
+
+            fs::create_dir_all(&home_dir).expect("create isolated home dir");
+            fs::create_dir_all(&xdg_dir).expect("create isolated xdg dir");
+            fs::create_dir_all(&app_data_dir).expect("create isolated app data dir");
+            fs::write(&global_gitconfig, global_config_content)
+                .expect("write isolated global.gitconfig");
+            fs::write(&system_gitconfig, b"").expect("write isolated system.gitconfig");
+
+            let envs = vec![
+                (OsString::from("HOME"), path_for_git_env(&home_dir)),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    path_for_git_env(&xdg_dir),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    path_for_git_env(&global_gitconfig),
+                ),
+                (
+                    OsString::from("GIT_CONFIG_SYSTEM"),
+                    path_for_git_env(&system_gitconfig),
+                ),
+                (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            ];
+
+            Self {
+                _guard: guard,
+                root_dir,
+                global_gitconfig,
+                system_gitconfig,
+                app_data_dir,
+                env_state: EnvFixState::new(),
+                envs,
+            }
+        }
+
+        fn git_ok(&self, cwd: &Path, args: &[&str]) -> String {
+            let git_bin = self.env_state.resolve_git_program(None);
+            let mut cmd = std::process::Command::new(git_bin);
+            platform::strip_inherited_git_env(&mut cmd);
+            cmd.current_dir(cwd)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .env("GIT_AUTHOR_NAME", "Seed Author")
+                .env("GIT_AUTHOR_EMAIL", "seed@turret.local")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_NAME", "Seed Author")
+                .env("GIT_COMMITTER_EMAIL", "seed@turret.local")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+            for (k, v) in &self.envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.args(args).output().expect("spawn isolated git helper");
+            assert!(
+                out.status.success(),
+                "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn init_clean_repo(&self, name: &str) -> PathBuf {
+            let repo_dir = self.root_dir.join(name);
+            fs::create_dir_all(&repo_dir).expect("create isolated repo dir");
+            self.git_ok(&repo_dir, &["init", "--template=", "-b", "main"]);
+            self.git_ok(&repo_dir, &["config", "--local", "core.autocrlf", "false"]);
+            fs::write(repo_dir.join("README.md"), format!("# {name}\n")).expect("write README.md");
+            self.git_ok(&repo_dir, &["add", "README.md"]);
+            self.git_ok(
+                &repo_dir,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "chore: initial commit",
+                ],
+            );
+            repo_dir
+        }
+
+        fn new_manager(&self) -> RepoManager {
+            let manager =
+                RepoManager::new_with_data_dir(self.env_state.clone(), &self.app_data_dir);
+            manager.set_git_env_overrides(self.envs.clone());
+            manager
+        }
+
+        fn global_config_bytes(&self) -> Vec<u8> {
+            fs::read(&self.global_gitconfig).expect("read isolated global.gitconfig")
+        }
+
+        fn system_config_bytes(&self) -> Vec<u8> {
+            fs::read(&self.system_gitconfig).expect("read isolated system.gitconfig")
+        }
+    }
+
+    #[test]
+    fn repo_identity_pure_parsers_and_sha256_vectors() {
+        let mut empty_hasher = IdentitySha256::new();
+        empty_hasher.update(b"");
+        assert_eq!(
+            empty_hasher.finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut abc_hasher = IdentitySha256::new();
+        abc_hasher.update(b"abc");
+        assert_eq!(
+            abc_hasher.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        assert_eq!(parse_git_config_null_values(b""), Vec::<String>::new());
+        assert_eq!(
+            parse_git_config_null_values(b"Alice Dev\0"),
+            vec!["Alice Dev".to_string()]
+        );
+        assert_eq!(parse_git_config_null_values(b"\0"), vec![String::new()]);
+        assert_eq!(
+            parse_git_config_null_values(b"Old Name\0-New Name\0"),
+            vec!["Old Name".to_string(), "-New Name".to_string()]
+        );
+
+        // NUL 成对格式（scope\0value\0）与 TAB 分隔格式（scope\tvalue\0）
+        assert_eq!(
+            parse_last_scope_from_show_scope_null(
+                b"global\0Global Alice\0local\0Local Alice\0",
+                2,
+                "Local Alice",
+            )
+            .as_deref(),
+            Some("local")
+        );
+        assert_eq!(
+            parse_last_scope_from_show_scope_null(
+                b"global\tGlobal Alice\0worktree\tWT Alice\0",
+                2,
+                "WT Alice",
+            )
+            .as_deref(),
+            Some("worktree")
+        );
+        assert_eq!(
+            parse_last_scope_from_show_scope_null(b"local\0\0", 1, "").as_deref(),
+            Some("local")
+        );
+
+        assert_eq!(
+            map_git_config_scope_to_origin("local"),
+            IdentityValueOrigin::Local
+        );
+        assert_eq!(
+            map_git_config_scope_to_origin("worktree"),
+            IdentityValueOrigin::Local
+        );
+        assert_eq!(
+            map_git_config_scope_to_origin("global"),
+            IdentityValueOrigin::Global
+        );
+        assert_eq!(
+            map_git_config_scope_to_origin("system"),
+            IdentityValueOrigin::System
+        );
+        assert_eq!(
+            map_git_config_scope_to_origin("command"),
+            IdentityValueOrigin::Inherited
+        );
+        assert_eq!(
+            map_git_config_scope_to_origin(""),
+            IdentityValueOrigin::Unset
+        );
+    }
+
+    #[test]
+    fn repo_identity_read_unset_global_local_and_linked_worktree() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            // 1. 全局与本地均未设置 -> Unset
+            let unset_env = IsolatedIdentityTestHarness::new("turret-id-read-unset", "");
+            let repo_unset = unset_env.init_clean_repo("repo-unset");
+            let unset_mgr = unset_env.new_manager();
+            let (unset_handle, _) = unset_mgr
+                .open_repo_handle(&repo_unset, None)
+                .await
+                .expect("open unset repo");
+
+            let local_cfg_before =
+                fs::read(unset_handle.common_dir().join("config")).expect("read local config");
+            let snap_unset = get_repo_identity(
+                &unset_handle,
+                RepoIdentityRequest {
+                    repo_id: unset_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read unset identity");
+            assert!(!snap_unset.shares_git_dir);
+            assert_eq!(snap_unset.git_dir_path, snap_unset.common_git_dir_path);
+            assert!(snap_unset.config_version.starts_with("cfg-v1-sha256:"));
+            assert_eq!(snap_unset.user_name.local_value, None);
+            assert_eq!(snap_unset.user_name.effective_value, None);
+            assert_eq!(snap_unset.user_name.origin, IdentityValueOrigin::Unset);
+            assert_eq!(snap_unset.user_email.local_value, None);
+            assert_eq!(snap_unset.user_email.effective_value, None);
+            assert_eq!(snap_unset.user_email.origin, IdentityValueOrigin::Unset);
+            assert_eq!(snap_unset.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(snap_unset.gpg_sign.effective_enabled, None);
+            assert_eq!(snap_unset.gpg_sign.origin, IdentityValueOrigin::Unset);
+            assert_eq!(
+                fs::read(unset_handle.common_dir().join("config")).expect("re-read local config"),
+                local_cfg_before,
+                "readonly get_repo_identity must never mutate local git config"
+            );
+
+            // 2. 隔离全局配置继承 -> Global，本地覆盖 -> Local，linked worktree -> sharesGitDir=true 与 worktreeConfig 覆盖
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-read-linked",
+                "[user]\n\tname = Global Alice\n\temail = global@example.com\n[commit]\n\tgpgSign = true\n",
+            );
+            let global_before = env.global_config_bytes();
+            let main_repo = env.init_clean_repo("main-repo");
+            let mgr = env.new_manager();
+            let (main_handle, _) = mgr
+                .open_repo_handle(&main_repo, None)
+                .await
+                .expect("open main repo");
+
+            // 尚无 linked worktree 时，独立主仓 shares_git_dir 应为 false
+            let snap_main_alone = get_repo_identity(
+                &main_handle,
+                RepoIdentityRequest {
+                    repo_id: main_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read standalone main repo identity before worktree add");
+            assert!(!snap_main_alone.shares_git_dir);
+
+            let wt_dir = env.root_dir.join("linked-wt");
+            env.git_ok(
+                &main_repo,
+                &["worktree", "add", "-b", "feat/wt-id", &wt_dir.to_string_lossy()],
+            );
+            let (wt_handle, _) = mgr
+                .open_repo_handle(&wt_dir, None)
+                .await
+                .expect("open linked worktree");
+
+            // 存在 linked worktree 后，主工作树同样与 linked worktree 共享公共 .git/config，shares_git_dir 应为 true
+            let snap_global = get_repo_identity(
+                &main_handle,
+                RepoIdentityRequest {
+                    repo_id: main_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read inherited global identity");
+            assert!(snap_global.shares_git_dir);
+            assert_eq!(snap_global.git_dir_path, snap_global.common_git_dir_path);
+            assert_eq!(snap_global.user_name.local_value, None);
+            assert_eq!(
+                snap_global.user_name.effective_value.as_deref(),
+                Some("Global Alice")
+            );
+            assert_eq!(snap_global.user_name.origin, IdentityValueOrigin::Global);
+            assert_eq!(
+                snap_global.user_email.effective_value.as_deref(),
+                Some("global@example.com")
+            );
+            assert_eq!(snap_global.user_email.origin, IdentityValueOrigin::Global);
+            assert_eq!(snap_global.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(snap_global.gpg_sign.effective_enabled, Some(true));
+            assert_eq!(snap_global.gpg_sign.origin, IdentityValueOrigin::Global);
+
+            // 在主仓设置本地覆盖，主仓与 linked worktree 均可见且 linked worktree 标记 shares_git_dir == true
+            env.git_ok(&main_repo, &["config", "--local", "user.name", "Local Common Alice"]);
+            let snap_wt_shared = get_repo_identity(
+                &wt_handle,
+                RepoIdentityRequest {
+                    repo_id: wt_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read linked worktree identity");
+            assert!(snap_wt_shared.shares_git_dir);
+            assert_ne!(snap_wt_shared.git_dir_path, snap_wt_shared.common_git_dir_path);
+            assert_eq!(snap_wt_shared.common_git_dir_path, snap_global.common_git_dir_path);
+            assert_eq!(
+                snap_wt_shared.user_name.local_value.as_deref(),
+                Some("Local Common Alice")
+            );
+            assert_eq!(
+                snap_wt_shared.user_name.effective_value.as_deref(),
+                Some("Local Common Alice")
+            );
+            assert_eq!(snap_wt_shared.user_name.origin, IdentityValueOrigin::Local);
+
+            // 启用 extensions.worktreeConfig 并在 linked worktree 单独覆盖 user.name 与 commit.gpgSign
+            env.git_ok(&main_repo, &["config", "--local", "core.repositoryFormatVersion", "1"]);
+            env.git_ok(&main_repo, &["config", "--local", "extensions.worktreeConfig", "true"]);
+            let ver_before_wt_override = get_repo_identity(
+                &wt_handle,
+                RepoIdentityRequest {
+                    repo_id: wt_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read before worktree override")
+            .config_version;
+
+            env.git_ok(&wt_dir, &["config", "--worktree", "user.name", "Worktree Override"]);
+            env.git_ok(&wt_dir, &["config", "--worktree", "commit.gpgSign", "false"]);
+
+            let snap_wt_override = get_repo_identity(
+                &wt_handle,
+                RepoIdentityRequest {
+                    repo_id: wt_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read linked worktree with config.worktree override");
+            assert_ne!(snap_wt_override.config_version, ver_before_wt_override);
+            assert_eq!(
+                snap_wt_override.user_name.local_value.as_deref(),
+                Some("Local Common Alice")
+            );
+            assert_eq!(
+                snap_wt_override.user_name.effective_value.as_deref(),
+                Some("Worktree Override")
+            );
+            assert_eq!(snap_wt_override.user_name.origin, IdentityValueOrigin::Local);
+            assert_eq!(snap_wt_override.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(snap_wt_override.gpg_sign.effective_enabled, Some(false));
+            assert_eq!(snap_wt_override.gpg_sign.origin, IdentityValueOrigin::Local);
+            assert_eq!(env.global_config_bytes(), global_before);
+        });
+    }
+
+    #[test]
+    fn repo_identity_partial_update_clear_repo_switch_and_strict_isolation() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-partial-clear-switch",
+                "[user]\n\tname = Global User\n\temail = global@turret.example\n[commit]\n\tgpgSign = true\n",
+            );
+            let repo_a = env.init_clean_repo("repo-a");
+            let repo_b = env.init_clean_repo("repo-b");
+
+            let mgr = env.new_manager();
+            let (handle_a, _) = mgr
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open repo-a");
+            let (handle_b, _) = mgr
+                .open_repo_handle(&repo_b, None)
+                .await
+                .expect("open repo-b");
+
+            let global_before = env.global_config_bytes();
+            let system_before = env.system_config_bytes();
+            let repo_a_readme_before = fs::read(repo_a.join("README.md")).expect("read README.md");
+            let repo_a_index_before =
+                fs::read(handle_a.git_dir().join("index")).expect("read index");
+            let repo_b_cfg_before =
+                fs::read(handle_b.common_dir().join("config")).expect("read repo-b config");
+
+            let snap_a0 = get_repo_identity(
+                &handle_a,
+                RepoIdentityRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("get repo-a initial identity");
+
+            // 1. 只修改一项 user.name（带前导 `-` 验证 `--` 选项隔离），其余两项保持 Keep
+            let resp_a1 = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-a1".to_string(),
+                    expected_config_version: snap_a0.config_version.clone(),
+                    expected_common_git_dir_path: snap_a0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "-Alice Repo A".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect("partial update user.name on repo-a must succeed");
+            assert!(resp_a1.all_succeeded);
+            assert_eq!(resp_a1.results.len(), 3);
+            assert_eq!(resp_a1.results[0].field, RepoIdentityField::UserName);
+            assert_eq!(resp_a1.results[0].requested_op, RepoIdentityPatchOp::Set);
+            assert!(resp_a1.results[0].succeeded);
+            assert_eq!(resp_a1.results[1].field, RepoIdentityField::UserEmail);
+            assert_eq!(resp_a1.results[1].requested_op, RepoIdentityPatchOp::Keep);
+            assert!(resp_a1.results[1].succeeded);
+            assert_eq!(resp_a1.results[2].field, RepoIdentityField::GpgSign);
+            assert_eq!(resp_a1.results[2].requested_op, RepoIdentityPatchOp::Keep);
+            assert!(resp_a1.results[2].succeeded);
+            assert_ne!(resp_a1.snapshot.config_version, snap_a0.config_version);
+            assert_eq!(
+                resp_a1.snapshot.user_name.local_value.as_deref(),
+                Some("-Alice Repo A")
+            );
+            assert_eq!(
+                resp_a1.snapshot.user_name.effective_value.as_deref(),
+                Some("-Alice Repo A")
+            );
+            assert_eq!(resp_a1.snapshot.user_name.origin, IdentityValueOrigin::Local);
+            assert_eq!(resp_a1.snapshot.user_email.local_value, None);
+            assert_eq!(
+                resp_a1.snapshot.user_email.effective_value.as_deref(),
+                Some("global@turret.example")
+            );
+            assert_eq!(resp_a1.snapshot.user_email.origin, IdentityValueOrigin::Global);
+            assert_eq!(resp_a1.snapshot.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(resp_a1.snapshot.gpg_sign.effective_enabled, Some(true));
+            assert_eq!(
+                fs::read(handle_b.common_dir().join("config")).expect("re-read repo-b config"),
+                repo_b_cfg_before,
+                "updating repo-a must leave repo-b config byte-identical"
+            );
+
+            // 2. 更新 repo-a 的 email 与 gpgSign=Disabled，并独立设置 repo-b 的不同身份（切仓互不干扰）
+            let resp_a2 = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-a2".to_string(),
+                    expected_config_version: resp_a1.snapshot.config_version.clone(),
+                    expected_common_git_dir_path: resp_a1.snapshot.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Keep,
+                    user_email: StringFieldPatch::Set {
+                        value: "alice-a@repo.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Disabled,
+                    },
+                },
+            )
+            .await
+            .expect("update email and gpgSign on repo-a");
+            assert!(resp_a2.all_succeeded);
+            assert_eq!(
+                resp_a2.snapshot.user_email.local_value.as_deref(),
+                Some("alice-a@repo.local")
+            );
+            assert_eq!(resp_a2.snapshot.gpg_sign.local_setting, GpgSignSetting::Disabled);
+            assert_eq!(resp_a2.snapshot.gpg_sign.effective_enabled, Some(false));
+            assert_eq!(resp_a2.snapshot.gpg_sign.origin, IdentityValueOrigin::Local);
+
+            let snap_b0 = get_repo_identity(
+                &handle_b,
+                RepoIdentityRequest {
+                    repo_id: handle_b.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("get repo-b initial identity");
+            let resp_b1 = set_repo_identity(
+                &handle_b,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_b.repo_id().to_string(),
+                    operation_id: "op-id-b1".to_string(),
+                    expected_config_version: snap_b0.config_version.clone(),
+                    expected_common_git_dir_path: snap_b0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Bob Repo B".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "bob-b@repo.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Enabled,
+                    },
+                },
+            )
+            .await
+            .expect("update repo-b identity");
+            assert!(resp_b1.all_succeeded);
+            assert_eq!(
+                resp_b1.snapshot.user_name.local_value.as_deref(),
+                Some("Bob Repo B")
+            );
+            assert_eq!(resp_b1.snapshot.gpg_sign.local_setting, GpgSignSetting::Enabled);
+
+            // 切回 repo-a 验证未受 repo-b 影响
+            let snap_a_check = get_repo_identity(
+                &handle_a,
+                RepoIdentityRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("re-read repo-a after repo-b write");
+            assert_eq!(
+                snap_a_check.user_name.local_value.as_deref(),
+                Some("-Alice Repo A")
+            );
+            assert_eq!(snap_a_check.gpg_sign.local_setting, GpgSignSetting::Disabled);
+
+            // 3. 清除覆盖恢复继承：Clear（user.name）与 Set(GpgSignSetting::Inherit)（commit.gpgSign）
+            let resp_a_clear = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-a-clear".to_string(),
+                    expected_config_version: snap_a_check.config_version.clone(),
+                    expected_common_git_dir_path: snap_a_check.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Clear,
+                    user_email: StringFieldPatch::Clear,
+                    gpg_sign: GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Inherit,
+                    },
+                },
+            )
+            .await
+            .expect("clear repo-a overrides back to inherited");
+            assert!(resp_a_clear.all_succeeded);
+            assert_eq!(resp_a_clear.snapshot.user_name.local_value, None);
+            assert_eq!(
+                resp_a_clear.snapshot.user_name.effective_value.as_deref(),
+                Some("Global User")
+            );
+            assert_eq!(resp_a_clear.snapshot.user_name.origin, IdentityValueOrigin::Global);
+            assert_eq!(resp_a_clear.snapshot.user_email.local_value, None);
+            assert_eq!(resp_a_clear.snapshot.user_email.origin, IdentityValueOrigin::Global);
+            assert_eq!(resp_a_clear.snapshot.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(resp_a_clear.snapshot.gpg_sign.effective_enabled, Some(true));
+            assert_eq!(resp_a_clear.snapshot.gpg_sign.origin, IdentityValueOrigin::Global);
+
+            // 对已清除的键再次执行 Clear 必须幂等成功
+            let resp_a_idempotent = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-a-clear-again".to_string(),
+                    expected_config_version: resp_a_clear.snapshot.config_version.clone(),
+                    expected_common_git_dir_path: resp_a_clear.snapshot.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Clear,
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Clear,
+                },
+            )
+            .await
+            .expect("idempotent clear of absent local keys must succeed");
+            assert!(resp_a_idempotent.all_succeeded);
+
+            // 隔离性硬断言：全局/系统配置、工作区文件与 Index 字节前后完全不变
+            assert_eq!(env.global_config_bytes(), global_before);
+            assert_eq!(env.system_config_bytes(), system_before);
+            assert_eq!(
+                fs::read(repo_a.join("README.md")).expect("re-read README.md"),
+                repo_a_readme_before
+            );
+            assert_eq!(
+                fs::read(handle_a.git_dir().join("index")).expect("re-read index"),
+                repo_a_index_before
+            );
+        });
+    }
+
+    #[test]
+    fn repo_identity_rejects_stale_config_version_and_mismatched_common_git_dir() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new("turret-id-stale-guard", "");
+            let repo_a = env.init_clean_repo("repo-stale-a");
+            let repo_b = env.init_clean_repo("repo-stale-b");
+            env.git_ok(&repo_a, &["config", "--local", "user.name", "Alice 1"]);
+
+            let mgr = env.new_manager();
+            let (handle_a, _) = mgr
+                .open_repo_handle(&repo_a, None)
+                .await
+                .expect("open repo-stale-a");
+            let (handle_b, _) = mgr
+                .open_repo_handle(&repo_b, None)
+                .await
+                .expect("open repo-stale-b");
+
+            let snap_a0 = get_repo_identity(
+                &handle_a,
+                RepoIdentityRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("initial repo-a snapshot");
+
+            // 1. 外部对 .git/config 做等长改写（"Alice 1" -> "Alice 2"），验证基于完整内容 SHA-256 的 configVersion 必然变化
+            env.git_ok(&repo_a, &["config", "--local", "user.name", "Alice 2"]);
+            let cfg_after_external =
+                fs::read(handle_a.common_dir().join("config")).expect("read external config");
+
+            let stale_ver_err = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-stale-ver".to_string(),
+                    expected_config_version: snap_a0.config_version.clone(),
+                    expected_common_git_dir_path: snap_a0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Stale Overwrite".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect_err("stale configVersion must be rejected with StaleState");
+            assert_eq!(stale_ver_err.code, AppErrorCode::StaleState);
+            assert_eq!(
+                fs::read(handle_a.common_dir().join("config")).expect("re-read config"),
+                cfg_after_external,
+                "stale configVersion rejection must leave .git/config byte-identical"
+            );
+
+            // 2. 使用最新 configVersion 但传入 repo-b 的 commonGitDirPath -> 必须返回 StaleState 且零写入
+            let snap_a1 = get_repo_identity(
+                &handle_a,
+                RepoIdentityRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("fresh repo-a snapshot");
+            assert_ne!(snap_a1.config_version, snap_a0.config_version);
+
+            let snap_b0 = get_repo_identity(
+                &handle_b,
+                RepoIdentityRequest {
+                    repo_id: handle_b.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("repo-b snapshot");
+            let repo_b_cfg_before =
+                fs::read(handle_b.common_dir().join("config")).expect("read repo-b config");
+
+            let mismatch_dir_err = set_repo_identity(
+                &handle_a,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle_a.repo_id().to_string(),
+                    operation_id: "op-id-mismatch-dir".to_string(),
+                    expected_config_version: snap_a1.config_version.clone(),
+                    expected_common_git_dir_path: snap_b0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Wrong Repo Overwrite".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+            )
+            .await
+            .expect_err("mismatched expectedCommonGitDirPath must return StaleState");
+            assert_eq!(mismatch_dir_err.code, AppErrorCode::StaleState);
+            assert_eq!(
+                fs::read(handle_a.common_dir().join("config")).expect("re-read repo-a config"),
+                cfg_after_external
+            );
+            assert_eq!(
+                fs::read(handle_b.common_dir().join("config")).expect("re-read repo-b config"),
+                repo_b_cfg_before
+            );
+        });
+    }
+
+    #[test]
+    fn repo_identity_partial_failure_reports_truthful_results_and_readback_snapshot() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-partial-fail",
+                "[user]\n\tname = Global User\n\temail = global@turret.example\n[commit]\n\tgpgSign = true\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-partial");
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-partial");
+
+            let global_before = env.global_config_bytes();
+            let index_before = fs::read(handle.git_dir().join("index")).expect("read index");
+            let snap0 = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read initial snapshot");
+
+            // 1. 中途锁冲突部分失败：user.name 写入成功后注入真实外部 .git/config.lock，
+            //    导致 commit.gpgSign 写入返回 ExternalLock；最终返回 Ok 且逐项如实汇报 + 回读最新真实快照
+            let lock_path = handle.common_dir().join("config.lock");
+            let lock_path_for_hook = lock_path.clone();
+            let hook: IdentityAfterFieldHook = Box::new(move |field| {
+                if field == RepoIdentityField::UserName {
+                    fs::write(&lock_path_for_hook, b"external-config-lock-sentinel")
+                        .expect("create external config.lock sentinel");
+                }
+            });
+
+            let partial_resp = set_repo_identity_internal(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-id-partial-lock".to_string(),
+                    expected_config_version: snap0.config_version.clone(),
+                    expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Partial Alice".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Disabled,
+                    },
+                },
+                Some(hook),
+            )
+            .await
+            .expect("partial failure must return structured Ok response with readback snapshot");
+
+            assert!(!partial_resp.all_succeeded);
+            assert_eq!(partial_resp.results.len(), 3);
+            assert!(partial_resp.results[0].succeeded);
+            assert!(partial_resp.results[0].error.is_none());
+            assert!(partial_resp.results[1].succeeded);
+            assert_eq!(partial_resp.results[1].requested_op, RepoIdentityPatchOp::Keep);
+            assert!(!partial_resp.results[2].succeeded);
+            let gpg_err = partial_resp.results[2]
+                .error
+                .as_ref()
+                .expect("failed gpgSign result must carry structured error");
+            assert_eq!(gpg_err.code, AppErrorCode::ExternalLock);
+            assert!(gpg_err.retryable);
+            assert!(gpg_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("lockPath"))
+                .and_then(serde_json::Value::as_str)
+                .is_some());
+
+            // 回读快照必须真实反映：user.name 已生效且 configVersion 推进，commit.gpgSign 保持原继承状态
+            assert_ne!(partial_resp.snapshot.config_version, snap0.config_version);
+            assert_eq!(
+                partial_resp.snapshot.user_name.local_value.as_deref(),
+                Some("Partial Alice")
+            );
+            assert_eq!(partial_resp.snapshot.gpg_sign.local_setting, GpgSignSetting::Inherit);
+            assert_eq!(partial_resp.snapshot.gpg_sign.effective_enabled, Some(true));
+            assert_eq!(
+                fs::read(&lock_path).expect("external config.lock must remain untouched"),
+                b"external-config-lock-sentinel"
+            );
+
+            // 2. 公开入口 set_repo_identity 在外部 config.lock 持续存在时如实回报所有非 keep 项失败且不破坏原配置与锁文件
+            let cfg_before_second =
+                fs::read(handle.common_dir().join("config")).expect("read config before second");
+            let locked_resp = set_repo_identity(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-id-all-locked".to_string(),
+                    expected_config_version: partial_resp.snapshot.config_version.clone(),
+                    expected_common_git_dir_path: partial_resp.snapshot.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Blocked Alice".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Clear,
+                },
+            )
+            .await
+            .expect("locked set_repo_identity must return structured Ok with field errors");
+            assert!(!locked_resp.all_succeeded);
+            assert!(!locked_resp.results[0].succeeded);
+            assert_eq!(
+                locked_resp.results[0].error.as_ref().map(|e| e.code),
+                Some(AppErrorCode::ExternalLock)
+            );
+            assert!(locked_resp.results[1].succeeded);
+            assert!(!locked_resp.results[2].succeeded);
+            assert_eq!(
+                locked_resp.results[2].error.as_ref().map(|e| e.code),
+                Some(AppErrorCode::ExternalLock)
+            );
+            assert_eq!(
+                fs::read(handle.common_dir().join("config")).expect("re-read config"),
+                cfg_before_second
+            );
+            assert_eq!(
+                fs::read(&lock_path).expect("config.lock must never be deleted by client"),
+                b"external-config-lock-sentinel"
+            );
+
+            fs::remove_file(&lock_path).expect("cleanup test config.lock");
+
+            // 3. 只读本地配置文件场景（跨平台 set_readonly(true)，测试后恢复可写）：
+            //    验证只读配置阻止覆写并如实逐项报错 + 回读原状态
+            let config_path = handle.common_dir().join("config");
+            let cfg_before_readonly = fs::read(&config_path).expect("read config before readonly");
+            let orig_perms = fs::metadata(&config_path).expect("stat config").permissions();
+            let mut ro_perms = orig_perms.clone();
+            ro_perms.set_readonly(true);
+            fs::set_permissions(&config_path, ro_perms).expect("set local config readonly");
+
+            let ro_resp = set_repo_identity(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-id-readonly-cfg".to_string(),
+                    expected_config_version: locked_resp.snapshot.config_version.clone(),
+                    expected_common_git_dir_path: locked_resp.snapshot.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Readonly Blocked".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Set {
+                        value: GpgSignSetting::Disabled,
+                    },
+                },
+            )
+            .await;
+
+            // 无论断言结果如何先恢复原始可写权限，确保临时目录 Drop 干净回收且不触发 set_readonly(false)
+            fs::set_permissions(&config_path, orig_perms).expect("restore local config writable");
+
+            let ro_resp =
+                ro_resp.expect("readonly local config must return structured Ok with field errors");
+            assert!(!ro_resp.all_succeeded);
+            assert!(!ro_resp.results[0].succeeded);
+            assert_eq!(
+                ro_resp.results[0].error.as_ref().map(|e| e.code),
+                Some(AppErrorCode::IoError)
+            );
+            assert!(ro_resp.results[1].succeeded);
+            assert!(!ro_resp.results[2].succeeded);
+            assert_eq!(
+                ro_resp.results[2].error.as_ref().map(|e| e.code),
+                Some(AppErrorCode::IoError)
+            );
+            assert_eq!(ro_resp.snapshot.config_version, locked_resp.snapshot.config_version);
+            assert_eq!(
+                fs::read(&config_path).expect("re-read config after readonly rejection"),
+                cfg_before_readonly
+            );
+
+            assert_eq!(env.global_config_bytes(), global_before);
+            assert_eq!(
+                fs::read(handle.git_dir().join("index")).expect("re-read index"),
+                index_before
+            );
+        });
+    }
+
+    #[test]
+    fn d_r1_p0_01_identity_write_rejects_symlink_config_and_mid_write_symlink_swap() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-p0-01-symlink",
+                "[user]\n\tname = Global Original\n\temail = global@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-symlink-cfg");
+            let other_repo_dir = env.init_clean_repo("repo-decoy-other");
+
+            // 独立模拟全局配置诱饵（与测试进程全局配置分离）和另一独立仓库配置诱饵
+            let decoy_external_cfg = env.root_dir.join("decoy-simulated-global.gitconfig");
+            let decoy_external_bytes =
+                b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[user]\n\tname = External Decoy Name\n";
+            fs::write(&decoy_external_cfg, decoy_external_bytes)
+                .expect("write external decoy gitconfig");
+
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-symlink-cfg");
+            let (other_handle, _) = mgr
+                .open_repo_handle(&other_repo_dir, None)
+                .await
+                .expect("open repo-decoy-other");
+            let other_cfg_path = other_handle.common_dir().join("config");
+            let other_cfg_before = fs::read(&other_cfg_path).expect("read other repo config");
+
+            // 1. 将 common_dir/config 替换为指向模拟外部全局配置的符号链接
+            let local_cfg_path = handle.common_dir().join("config");
+            let backup_cfg_bytes = fs::read(&local_cfg_path).expect("backup original local config");
+            fs::remove_file(&local_cfg_path).expect("remove original local config");
+            let created_link = create_test_symlink(&decoy_external_cfg, &local_cfg_path, false);
+            if platform::current_platform() != PlatformTarget::Windows {
+                assert!(
+                    created_link,
+                    "creating file symlink must succeed on POSIX hosts"
+                );
+            }
+            if created_link {
+                // 正常读取身份快照后提交写入，必须在写入前直接拒绝符号链接且绝不修改外部诱饵配置
+                let snap_link = get_repo_identity(
+                    &handle,
+                    RepoIdentityRequest {
+                        repo_id: handle.repo_id().to_string(),
+                    },
+                )
+                .await
+                .expect("read snapshot with symlinked config");
+                let err = set_repo_identity(
+                    &handle,
+                    RepoIdentityUpdateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        operation_id: "op-p0-01-symlink-write".to_string(),
+                        expected_config_version: snap_link.config_version.clone(),
+                        expected_common_git_dir_path: snap_link.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "Must Not Escape Via Symlink".to_string(),
+                        },
+                        user_email: StringFieldPatch::Keep,
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                )
+                .await
+                .expect_err("writing through symlinked .git/config must be rejected");
+                assert_eq!(err.code, AppErrorCode::IoError);
+                assert_eq!(
+                    err.details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("local_config_symlink")
+                );
+                assert_eq!(
+                    fs::read(&decoy_external_cfg).expect("re-read external decoy config"),
+                    decoy_external_bytes,
+                    "external decoy config behind symlink must remain byte-for-byte untouched"
+                );
+
+                // 2. 恢复正常本地配置文件，在 user.name 写完后、user.email 写入前将 config 替换为指向另一仓库配置的符号链接
+                fs::remove_file(&local_cfg_path).expect("remove config symlink");
+                fs::write(&local_cfg_path, &backup_cfg_bytes).expect("restore regular local config");
+
+                let snap_regular = get_repo_identity(
+                    &handle,
+                    RepoIdentityRequest {
+                        repo_id: handle.repo_id().to_string(),
+                    },
+                )
+                .await
+                .expect("read regular config snapshot");
+
+                let swap_cfg_path = local_cfg_path.clone();
+                let swap_target_other = other_cfg_path.clone();
+                let swap_hook: IdentityAfterFieldHook = Box::new(move |field| {
+                    if field == RepoIdentityField::UserName {
+                        fs::remove_file(&swap_cfg_path)
+                            .expect("remove local config mid-write before symlink swap");
+                        assert!(
+                            create_test_symlink(&swap_target_other, &swap_cfg_path, false),
+                            "mid-write symlink swap must succeed"
+                        );
+                    }
+                });
+
+                let mid_resp = set_repo_identity_internal(
+                    &handle,
+                    RepoIdentityUpdateRequest {
+                        repo_id: handle.repo_id().to_string(),
+                        operation_id: "op-p0-01-mid-write-swap".to_string(),
+                        expected_config_version: snap_regular.config_version.clone(),
+                        expected_common_git_dir_path: snap_regular.common_git_dir_path.clone(),
+                        user_name: StringFieldPatch::Set {
+                            value: "First Field OK".to_string(),
+                        },
+                        user_email: StringFieldPatch::Set {
+                            value: "must-not-write-other-repo@turret.local".to_string(),
+                        },
+                        gpg_sign: GpgSignFieldPatch::Keep,
+                    },
+                    Some(swap_hook),
+                )
+                .await
+                .expect("mid-write swap returns structured partial failure response");
+
+                assert!(!mid_resp.all_succeeded);
+                assert!(!mid_resp.results[1].succeeded);
+                assert_eq!(
+                    mid_resp.results[1]
+                        .error
+                        .as_ref()
+                        .and_then(|e| e.details.as_ref())
+                        .and_then(|d| d.get("reason"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("local_config_symlink")
+                );
+                assert_eq!(
+                    fs::read(&other_cfg_path).expect("re-read other repo config"),
+                    other_cfg_before,
+                    "another repository config targeted by mid-write symlink must remain 100% untouched"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn d_r1_p1_02_identity_snapshot_rejects_persistent_concurrent_drift_with_stale_state() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-p1-02-drift",
+                "[user]\n\tname = Global Base\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-drift");
+            env.git_ok(
+                &repo_dir,
+                &["config", "--local", "user.name", "Initial Name"],
+            );
+
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-drift");
+
+            let runner = ProcessRunner::new(handle.env_state().clone());
+            let extra_envs = handle.git_env_overrides();
+            let target = IdentityGitTarget {
+                worktree_root: handle.worktree_root(),
+                git_dir: handle.git_dir(),
+                common_dir: handle.common_dir(),
+                extra_envs: &extra_envs,
+            };
+
+            // 连续每一轮在读取 user.name 后修改本地配置，验证重试耗尽后必返 StaleState，绝不放行错位快照
+            let repo_for_hook = repo_dir.clone();
+            let env_state_for_hook = handle.env_state().clone();
+            let envs_for_hook = extra_envs.clone();
+            let mut hook: IdentityAfterReadNameHook = Box::new(move |attempt| {
+                let next_name = format!("Drifted Name Attempt {attempt}");
+                let git_bin = env_state_for_hook.resolve_git_program(None);
+                let mut cmd = std::process::Command::new(git_bin);
+                platform::strip_inherited_git_env(&mut cmd);
+                cmd.current_dir(&repo_for_hook);
+                for (k, v) in &envs_for_hook {
+                    cmd.env(k, v);
+                }
+                let out = cmd
+                    .args(["config", "--local", "user.name", &next_name])
+                    .output()
+                    .expect("mutate local config during snapshot read");
+                assert!(out.status.success());
+            });
+
+            let err = read_repo_identity_snapshot_core(
+                &runner,
+                handle.repo_id(),
+                &target,
+                Some(hook.as_mut()),
+            )
+            .await
+            .expect_err("persistent drift across all read attempts must return StaleState");
+            assert_eq!(err.code, AppErrorCode::StaleState);
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("identity_snapshot_concurrent_drift")
+            );
+        });
+    }
+
+    #[test]
+    fn d_r1_p1_03_shared_worktree_concurrent_identity_writes_serialize_and_block_mid_write_drift() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread tokio runtime for concurrent worktree test");
+
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-p1-03-concurrent-wt",
+                "[user]\n\tname = Global Shared\n\temail = global@turret.example\n",
+            );
+            let main_repo = env.init_clean_repo("main-shared");
+            let wt_dir = env.root_dir.join("linked-shared-wt");
+            env.git_ok(
+                &main_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/shared-id",
+                    &wt_dir.to_string_lossy(),
+                ],
+            );
+
+            let mgr = env.new_manager();
+            let (main_handle, _) = mgr
+                .open_repo_handle(&main_repo, None)
+                .await
+                .expect("open main-shared");
+            let (wt_handle, _) = mgr
+                .open_repo_handle(&wt_dir, None)
+                .await
+                .expect("open linked-shared-wt");
+            assert_ne!(main_handle.repo_id(), wt_handle.repo_id());
+            assert_eq!(main_handle.common_dir(), wt_handle.common_dir());
+
+            // 1. 主仓与 linked worktree 同时读取同一初始 configVersion，随后并发写入不同 user.name
+            let snap_main = get_repo_identity(
+                &main_handle,
+                RepoIdentityRequest {
+                    repo_id: main_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read main snapshot");
+            let snap_wt = get_repo_identity(
+                &wt_handle,
+                RepoIdentityRequest {
+                    repo_id: wt_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read worktree snapshot");
+            assert_eq!(snap_main.config_version, snap_wt.config_version);
+
+            let h_main = Arc::clone(&main_handle);
+            let h_wt = Arc::clone(&wt_handle);
+            let req_main = RepoIdentityUpdateRequest {
+                repo_id: h_main.repo_id().to_string(),
+                operation_id: "op-p1-03-main".to_string(),
+                expected_config_version: snap_main.config_version.clone(),
+                expected_common_git_dir_path: snap_main.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Main Window Author".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            };
+            let req_wt = RepoIdentityUpdateRequest {
+                repo_id: h_wt.repo_id().to_string(),
+                operation_id: "op-p1-03-wt".to_string(),
+                expected_config_version: snap_wt.config_version.clone(),
+                expected_common_git_dir_path: snap_wt.common_git_dir_path.clone(),
+                user_name: StringFieldPatch::Set {
+                    value: "Worktree Window Author".to_string(),
+                },
+                user_email: StringFieldPatch::Keep,
+                gpg_sign: GpgSignFieldPatch::Keep,
+            };
+
+            let t1 = tokio::spawn(async move { set_repo_identity(&h_main, req_main).await });
+            let t2 = tokio::spawn(async move { set_repo_identity(&h_wt, req_wt).await });
+            let r1 = t1.await.expect("join main identity write");
+            let r2 = t2.await.expect("join worktree identity write");
+
+            // 必须恰好一个成功、另一个返回 StaleState，绝不允许两者双成功互相静默覆盖
+            let (winner_name, loser_err) = match (r1, r2) {
+                (Ok(ok), Err(err)) => {
+                    assert!(ok.all_succeeded);
+                    (
+                        ok.snapshot
+                            .user_name
+                            .local_value
+                            .expect("winner must set local user.name"),
+                        err,
+                    )
+                }
+                (Err(err), Ok(ok)) => {
+                    assert!(ok.all_succeeded);
+                    (
+                        ok.snapshot
+                            .user_name
+                            .local_value
+                            .expect("winner must set local user.name"),
+                        err,
+                    )
+                }
+                (Ok(a), Ok(b)) => {
+                    panic!(
+                        "concurrent shared-worktree writes must NOT both succeed: a={a:?}, b={b:?}"
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    panic!("one concurrent shared-worktree write must succeed: a={a:?}, b={b:?}");
+                }
+            };
+            assert_eq!(loser_err.code, AppErrorCode::StaleState);
+
+            let final_snap = get_repo_identity(
+                &main_handle,
+                RepoIdentityRequest {
+                    repo_id: main_handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read final snapshot after concurrent writes");
+            assert_eq!(
+                final_snap.user_name.local_value.as_deref(),
+                Some(winner_name.as_str())
+            );
+
+            // 2. 同请求内字段 1（user.name）写完后、字段 2（user.email）写前发生外部修改，字段 2 必须被拒绝而非覆盖外部修改
+            let main_for_hook = main_repo.clone();
+            let env_state_for_hook = main_handle.env_state().clone();
+            let envs_for_hook = main_handle.git_env_overrides();
+            let mid_drift_hook: IdentityAfterFieldHook = Box::new(move |field| {
+                if field == RepoIdentityField::UserName {
+                    let git_bin = env_state_for_hook.resolve_git_program(None);
+                    let mut cmd = std::process::Command::new(git_bin);
+                    platform::strip_inherited_git_env(&mut cmd);
+                    cmd.current_dir(&main_for_hook);
+                    for (k, v) in &envs_for_hook {
+                        cmd.env(k, v);
+                    }
+                    let out = cmd
+                        .args([
+                            "config",
+                            "--local",
+                            "user.email",
+                            "external-mid-drift@turret.local",
+                        ])
+                        .output()
+                        .expect("external mid-write email modification");
+                    assert!(out.status.success());
+                }
+            });
+
+            let mid_drift_resp = set_repo_identity_internal(
+                &main_handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: main_handle.repo_id().to_string(),
+                    operation_id: "op-p1-03-mid-drift".to_string(),
+                    expected_config_version: final_snap.config_version.clone(),
+                    expected_common_git_dir_path: final_snap.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Mid Drift Name".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "must-not-overwrite-external@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                Some(mid_drift_hook),
+            )
+            .await
+            .expect("mid-write drift returns structured partial failure response");
+
+            assert!(!mid_drift_resp.all_succeeded);
+            assert!(mid_drift_resp.results[0].succeeded);
+            assert!(!mid_drift_resp.results[1].succeeded);
+            assert_eq!(
+                mid_drift_resp.results[1].error.as_ref().map(|e| e.code),
+                Some(AppErrorCode::StaleState)
+            );
+            assert_eq!(
+                mid_drift_resp.snapshot.user_email.local_value.as_deref(),
+                Some("external-mid-drift@turret.local"),
+                "external email change during mid-write must not be overwritten"
+            );
+        });
+    }
+
+    #[test]
+    fn d_r1_p1_04_identity_post_write_value_mismatch_and_readback_failure_preserve_field_details() {
+        let rt = build_test_rt();
+        rt.block_on(async {
+            let env = IsolatedIdentityTestHarness::new(
+                "turret-id-p1-04-truthful",
+                "[user]\n\tname = Global Truth\n\temail = truth@turret.example\n",
+            );
+            let repo_dir = env.init_clean_repo("repo-truthful");
+            let mgr = env.new_manager();
+            let (handle, _) = mgr
+                .open_repo_handle(&repo_dir, None)
+                .await
+                .expect("open repo-truthful");
+
+            let snap0 = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read initial snapshot");
+
+            // 1. 写完三项后、最终回读前外部将 user.name 改写成另一值：必须报告 all_succeeded=false 与 post_write_value_mismatch
+            let repo_for_tamper = repo_dir.clone();
+            let env_state_for_tamper = handle.env_state().clone();
+            let envs_for_tamper = handle.git_env_overrides();
+            let tamper_hook: IdentityAfterFieldHook = Box::new(move |field| {
+                if field == RepoIdentityField::GpgSign {
+                    let git_bin = env_state_for_tamper.resolve_git_program(None);
+                    let mut cmd = std::process::Command::new(git_bin);
+                    platform::strip_inherited_git_env(&mut cmd);
+                    cmd.current_dir(&repo_for_tamper);
+                    for (k, v) in &envs_for_tamper {
+                        cmd.env(k, v);
+                    }
+                    let out = cmd
+                        .args(["config", "--local", "user.name", "Externally Tampered Name"])
+                        .output()
+                        .expect("externally tamper user.name before readback");
+                    assert!(out.status.success());
+                }
+            });
+
+            let tampered_resp = set_repo_identity_internal(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-p1-04-tamper".to_string(),
+                    expected_config_version: snap0.config_version.clone(),
+                    expected_common_git_dir_path: snap0.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Requested Alice".to_string(),
+                    },
+                    user_email: StringFieldPatch::Set {
+                        value: "requested@turret.local".to_string(),
+                    },
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                Some(tamper_hook),
+            )
+            .await
+            .expect("post-write tampered readback returns structured response");
+
+            assert!(
+                !tampered_resp.all_succeeded,
+                "post-write value mismatch must NOT report all_succeeded=true"
+            );
+            assert!(!tampered_resp.results[0].succeeded);
+            assert_eq!(
+                tampered_resp.results[0]
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.details.as_ref())
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str),
+                Some("post_write_value_mismatch")
+            );
+            assert!(tampered_resp.results[1].succeeded);
+            assert_eq!(
+                tampered_resp.snapshot.user_name.local_value.as_deref(),
+                Some("Externally Tampered Name")
+            );
+
+            // 2. 写后回读异常（在写完后将 .git/config 损坏为非普通文件目录以触发最终回读失败）：
+            //    返回的 AppError.details 必须完整保留已写入字段、失败字段与恢复建议，绝不丢失逐项结果
+            let snap1 = get_repo_identity(
+                &handle,
+                RepoIdentityRequest {
+                    repo_id: handle.repo_id().to_string(),
+                },
+            )
+            .await
+            .expect("read snapshot before readback failure test");
+
+            let cfg_path = handle.common_dir().join("config");
+            let saved_cfg = fs::read(&cfg_path).expect("backup config before readback fail test");
+            let cfg_for_break = cfg_path.clone();
+            let break_readback_hook: IdentityAfterFieldHook = Box::new(move |field| {
+                if field == RepoIdentityField::GpgSign {
+                    fs::remove_file(&cfg_for_break)
+                        .expect("remove config before replacing with dir");
+                    fs::create_dir(&cfg_for_break)
+                        .expect("replace config with dir to fail readback");
+                }
+            });
+
+            let readback_err = set_repo_identity_internal(
+                &handle,
+                RepoIdentityUpdateRequest {
+                    repo_id: handle.repo_id().to_string(),
+                    operation_id: "op-p1-04-readback-fail".to_string(),
+                    expected_config_version: snap1.config_version.clone(),
+                    expected_common_git_dir_path: snap1.common_git_dir_path.clone(),
+                    user_name: StringFieldPatch::Set {
+                        value: "Committed Before Readback Fail".to_string(),
+                    },
+                    user_email: StringFieldPatch::Keep,
+                    gpg_sign: GpgSignFieldPatch::Keep,
+                },
+                Some(break_readback_hook),
+            )
+            .await
+            .expect_err(
+                "broken readback must return structured AppError with preserved field results",
+            );
+
+            // 立即恢复配置文件以便临时目录干净回收
+            let _ = fs::remove_dir(&cfg_path);
+            let _ = fs::write(&cfg_path, &saved_cfg);
+
+            let details = readback_err
+                .details
+                .as_ref()
+                .expect("readback error must carry details with preserved fieldResults");
+            assert_eq!(
+                details.get("reason").and_then(serde_json::Value::as_str),
+                Some("identity_post_write_failure")
+            );
+            assert_eq!(
+                details.get("stage").and_then(serde_json::Value::as_str),
+                Some("post_write_identity_readback")
+            );
+            assert_eq!(
+                details
+                    .get("succeededFields")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()),
+                Some(vec!["user.name"])
+            );
+            assert!(details
+                .get("fieldResults")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.len() == 3));
+            assert!(details
+                .get("recoveryHint")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()));
+        });
     }
 }

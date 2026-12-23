@@ -82,6 +82,20 @@ impl EnvFixState {
         Self::new_with_initial_system_path_and_paths(initial_system_path, current_process_paths())
     }
 
+    /// 构造在系统 PATH 最前端插入指定目录的 `EnvFixState`（仅供集成测试挂载透明 Git argv 审计包装器，不改变生产逻辑）
+    #[doc(hidden)]
+    pub fn with_prepended_path_for_test(prepend_dir: PathBuf) -> Self {
+        let mut paths = Vec::new();
+        paths.push(prepend_dir);
+        for p in current_process_paths() {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        let initial_system_path = join_paths_lossy(&paths);
+        Self::new_with_initial_system_path_and_paths(initial_system_path, paths)
+    }
+
     /// 使用指定初始系统 `PATH` 构造状态（供测试确定性验证两轮真实 Shell 刷新隔离）
     #[cfg(test)]
     pub(crate) fn new_with_initial_system_path(initial_system_path: OsString) -> Self {
@@ -418,10 +432,37 @@ impl CommandOutput {
     }
 }
 
-/// 绑定 `EnvFixState` 的跨平台异步进程执行器，统一注入 `PATH`、进程组与整树取消策略
+/// 绑定 `EnvFixState` 的跨平台异步进程执行器，统一注入 `PATH`、可选隔离环境变量、进程组与整树取消策略
 #[derive(Debug, Clone)]
 pub struct ProcessRunner {
     env_state: EnvFixState,
+    extra_envs: Vec<(OsString, OsString)>,
+}
+
+fn is_protected_runner_env_key(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_OPTIONAL_LOCKS"
+    )
+}
+
+fn is_runner_non_interactive_blocked_key(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GIT_TERMINAL_PROMPT"
+            | "GCM_INTERACTIVE"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "SSH_ASKPASS_REQUIRE"
+    )
 }
 
 struct ProcessTreeGuard {
@@ -573,7 +614,16 @@ async fn drain_streams_bounded(
 impl ProcessRunner {
     /// 基于指定环境 PATH 状态构造进程执行器
     pub fn new(env_state: EnvFixState) -> Self {
-        Self { env_state }
+        Self {
+            env_state,
+            extra_envs: Vec::new(),
+        }
+    }
+
+    /// 附加受控隔离环境变量覆盖（如测试夹具注入的 `HOME` / `XDG_CONFIG_HOME` / `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_NOSYSTEM`）
+    pub fn with_extra_envs(mut self, envs: Vec<(OsString, OsString)>) -> Self {
+        self.extra_envs = envs;
+        self
     }
 
     /// 构建跨平台 Git 命令描述（自动解析可执行路径并应用认证与进程树策略）
@@ -623,6 +673,16 @@ impl ProcessRunner {
         };
         let mut std_cmd = platform::build_std_command_os(&os_spec);
         platform::prepare_process_group(&mut std_cmd);
+        let non_interactive = matches!(auth_mode, AuthMode::BackgroundNonInteractive);
+        for (key, value) in &self.extra_envs {
+            if is_protected_runner_env_key(key) {
+                continue;
+            }
+            if non_interactive && is_runner_non_interactive_blocked_key(key) {
+                continue;
+            }
+            std_cmd.env(key, value);
+        }
         std_cmd.env("PATH", self.env_state.merged_path_env());
         std_cmd
     }

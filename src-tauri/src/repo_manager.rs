@@ -15,8 +15,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OnceCell, Semaphore};
 
 use crate::env_fix::{CancellationToken, EnvFixState, ProcessRunner};
 use crate::git::reader::{
-    compute_index_fingerprint, scan_repo_snapshot_with_expected_identity, FixedIndexSnapshot,
-    FrozenRepoIdentity, IndexFingerprint, RepoScanResult,
+    compute_index_fingerprint, scan_repo_snapshot_with_expected_identity_and_envs,
+    FixedIndexSnapshot, FrozenRepoIdentity, IndexFingerprint, RepoScanResult,
 };
 use crate::git::state::resolve_git_paths;
 use crate::ipc::{
@@ -1106,13 +1106,15 @@ impl RepoHandle {
         self.verify_live_worktree_identity_async(None).await?;
         let ticket = self.begin_read_ticket();
         let expected_identity = self.frozen_identity();
-        let scan = scan_repo_snapshot_with_expected_identity(
+        let extra_envs = self.git_env_overrides();
+        let scan = scan_repo_snapshot_with_expected_identity_and_envs(
             &self.repo_id,
             &self.canonical_worktree_root,
             Some(&expected_identity),
             ticket.captured_state_version,
             ticket.captured_index_version,
             &self.env_state,
+            &extra_envs,
             cancel,
         )
         .await?;
@@ -1139,13 +1141,15 @@ impl RepoHandle {
         self.verify_live_worktree_identity_async(None).await?;
         let ticket = self.begin_read_ticket();
         let expected_identity = self.frozen_identity();
-        let scan = scan_repo_snapshot_with_expected_identity(
+        let extra_envs = self.git_env_overrides();
+        let scan = scan_repo_snapshot_with_expected_identity_and_envs(
             &self.repo_id,
             &self.canonical_worktree_root,
             Some(&expected_identity),
             ticket.captured_state_version,
             ticket.captured_index_version,
             &self.env_state,
+            &extra_envs,
             cancel,
         )
         .await?;
@@ -1271,14 +1275,16 @@ impl RepoHandle {
         let mut simple_guard = SimpleEpochGuard::enter(&self.state, &self.coordinator);
         let (cur_state, cur_index) = self.current_versions();
         let expected_identity = self.frozen_identity();
+        let extra_envs = self.git_env_overrides();
 
-        let scan = match scan_repo_snapshot_with_expected_identity(
+        let scan = match scan_repo_snapshot_with_expected_identity_and_envs(
             &self.repo_id,
             &self.canonical_worktree_root,
             Some(&expected_identity),
             cur_state.saturating_add(1),
             cur_index,
             &self.env_state,
+            &extra_envs,
             cancel,
         )
         .await
@@ -1334,14 +1340,16 @@ impl RepoHandle {
         let mut simple_guard = SimpleEpochGuard::enter(&self.state, &self.coordinator);
         let (cur_state, cur_index) = self.current_versions();
         let expected_identity = self.frozen_identity();
+        let extra_envs = self.git_env_overrides();
 
-        let mut scan = scan_repo_snapshot_with_expected_identity(
+        let mut scan = scan_repo_snapshot_with_expected_identity_and_envs(
             &self.repo_id,
             &self.canonical_worktree_root,
             Some(&expected_identity),
             cur_state.saturating_add(1),
             cur_index,
             &self.env_state,
+            &extra_envs,
             cancel,
         )
         .await?;
@@ -1968,13 +1976,15 @@ impl RepoHandle {
         {
             Ok(()) => {
                 let expected_identity = self.frozen_identity();
-                match scan_repo_snapshot_with_expected_identity(
+                let extra_envs = self.git_env_overrides();
+                match scan_repo_snapshot_with_expected_identity_and_envs(
                     &self.repo_id,
                     &self.canonical_worktree_root,
                     Some(&expected_identity),
                     base_state.saturating_add(1),
                     base_index,
                     &self.env_state,
+                    &extra_envs,
                     None,
                 )
                 .await
@@ -3001,13 +3011,15 @@ impl RepoManager {
 
                     let (hint_state, hint_index) = init_coordinator.next_open_version_hints();
                     let expected_identity = init_canonical.to_frozen_identity();
-                    let scan = scan_repo_snapshot_with_expected_identity(
+                    let initial_extra_envs = lock_mutex(&git_env_overrides).clone();
+                    let scan = scan_repo_snapshot_with_expected_identity_and_envs(
                         &init_repo_id,
                         &init_canonical.worktree_root,
                         Some(&expected_identity),
                         hint_state,
                         hint_index,
                         &env_state,
+                        &initial_extra_envs,
                         cancel,
                     )
                     .await?;
@@ -3841,7 +3853,13 @@ impl RepoManager {
                 let valid_name = validate_non_empty_field(name, "name")?;
                 let valid_path = validate_non_empty_path_field(worktree_path, "worktreePath")?;
                 let canonical = resolve_canonical_repo_paths(Path::new(&valid_path))?;
-                verify_real_git_repo_identity_sync(&self.env_state, &canonical, timeout)?;
+                let extra_envs = self.git_env_overrides();
+                verify_real_git_repo_identity_sync(
+                    &self.env_state,
+                    &extra_envs,
+                    &canonical,
+                    timeout,
+                )?;
                 Some((valid_name, canonical))
             }
             _ => None,
@@ -3885,7 +3903,14 @@ impl RepoManager {
                                 "Failed joining bookmark repository path resolution task: {err}"
                             ))
                         })??;
-                verify_real_git_repo_identity_async(&self.env_state, &canonical, timeout).await?;
+                let extra_envs = self.git_env_overrides();
+                verify_real_git_repo_identity_async(
+                    &self.env_state,
+                    &extra_envs,
+                    &canonical,
+                    timeout,
+                )
+                .await?;
                 Some((valid_name, canonical))
             }
             _ => None,
@@ -3933,10 +3958,12 @@ impl RepoManager {
             })
             .collect();
         let timeout = self.bookmark_summary_timeout();
+        let extra_envs = self.git_env_overrides();
 
         for bookmark in &mut store.bookmarks {
             bookmark.summary = compute_bookmark_summary_sync(
                 &self.env_state,
+                &extra_envs,
                 bookmark,
                 open_by_key.get(&canonical_dedup_key(&bookmark.canonical_git_dir_path)),
                 timeout,
@@ -3962,12 +3989,14 @@ impl RepoManager {
             })
             .collect();
         let timeout = self.bookmark_summary_timeout();
+        let extra_envs = self.git_env_overrides();
         let semaphore = Arc::new(Semaphore::new(BOOKMARK_SUMMARY_MAX_CONCURRENCY));
         let mut tasks = Vec::with_capacity(store.bookmarks.len());
 
         for (idx, bookmark) in store.bookmarks.iter().cloned().enumerate() {
             let sem = Arc::clone(&semaphore);
             let env_state = self.env_state.clone();
+            let task_envs = extra_envs.clone();
             let open_handle = open_by_key
                 .get(&canonical_dedup_key(&bookmark.canonical_git_dir_path))
                 .cloned();
@@ -3975,8 +4004,14 @@ impl RepoManager {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return (idx, None);
                 };
-                let summary =
-                    compute_bookmark_summary_async(env_state, bookmark, open_handle, timeout).await;
+                let summary = compute_bookmark_summary_async(
+                    env_state,
+                    task_envs,
+                    bookmark,
+                    open_handle,
+                    timeout,
+                )
+                .await;
                 (idx, summary)
             }));
         }
@@ -4109,7 +4144,7 @@ fn build_rescan_failure_error(
                 .and_then(|d| d.get("writeSucceeded"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let details = serde_json::json!({
+            let mut details = serde_json::json!({
                 "needsRecovery": true,
                 "writeSucceeded": write_succeeded,
                 "operationId": effective_op_id,
@@ -4120,6 +4155,35 @@ fn build_rescan_failure_error(
                 "rescanErrorCode": rescan_code_str,
                 "rescanDetails": rescan_err.details,
             });
+            // 保留单仓身份写后回读/重扫失败时的逐项落盘明细到顶层 details，避免被双重错误包装遮蔽
+            if let (Some(dst), Some(src)) = (
+                details.as_object_mut(),
+                primary
+                    .details
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object),
+            ) {
+                if src.get("reason").and_then(serde_json::Value::as_str)
+                    == Some("identity_post_write_failure")
+                {
+                    for key in [
+                        "reason",
+                        "stage",
+                        "repoId",
+                        "anyConfigMutated",
+                        "allSucceeded",
+                        "succeededFields",
+                        "failedFields",
+                        "fieldResults",
+                        "snapshot",
+                        "recoveryHint",
+                    ] {
+                        if let Some(val) = src.get(key) {
+                            dst.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+            }
             AppError {
                 code,
                 message: sanitize_diagnostic(&format!(
@@ -5732,9 +5796,29 @@ fn read_last_fetch_timestamp_ms(git_dir: &Path, common_dir: &Path) -> Option<u64
     }
 }
 
-/// 构造轻量只读 Git 摘要探测命令（应用跨平台进程策略、背景非交互、严禁刷新 Index；可选是否显式绑定 `--git-dir`）
+fn is_summary_protected_env_key(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_OPTIONAL_LOCKS"
+            | "GIT_TERMINAL_PROMPT"
+            | "GCM_INTERACTIVE"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "SSH_ASKPASS_REQUIRE"
+    )
+}
+
+/// 构造轻量只读 Git 摘要探测命令（应用跨平台进程策略、背景非交互、受控隔离环境变量覆盖、严禁刷新 Index；可选是否显式绑定 `--git-dir`）
 fn build_readonly_git_summary_command(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     worktree_root: &Path,
     explicit_git_dir: Option<&Path>,
     args: &[&str],
@@ -5784,6 +5868,12 @@ fn build_readonly_git_summary_command(
         policy: template_spec.policy,
     };
     let mut cmd = platform::build_std_command_os(&os_spec);
+    platform::strip_inherited_git_env(&mut cmd);
+    for (k, v) in extra_envs {
+        if !is_summary_protected_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
     cmd.env("PATH", env_state.merged_path_env());
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.env("LC_ALL", "C");
@@ -6064,11 +6154,13 @@ fn verify_rev_parse_identity_output(
 /// 同步通过真实 Git `rev-parse` 验证候选规范仓库的真实工作区、`git_dir` 与 `common_dir` 身份（拒绝空 `.git` 等伪仓库，P1-09）
 fn verify_real_git_repo_identity_sync(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     expected: &CanonicalRepoPaths,
     timeout: Duration,
 ) -> Result<(), AppError> {
     let cmd = build_readonly_git_summary_command(
         env_state,
+        extra_envs,
         &expected.worktree_root,
         None,
         &[
@@ -6091,11 +6183,13 @@ fn verify_real_git_repo_identity_sync(
 /// 异步通过受监管真实 Git `rev-parse` 验证候选规范仓库身份（P1-09 / P2-07）
 async fn verify_real_git_repo_identity_async(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     expected: &CanonicalRepoPaths,
     timeout: Duration,
 ) -> Result<(), AppError> {
     let cmd = build_readonly_git_summary_command(
         env_state,
+        extra_envs,
         &expected.worktree_root,
         None,
         &[
@@ -6154,12 +6248,14 @@ fn parse_symbolic_ref_line(stdout: &[u8]) -> Option<String> {
 /// 同步纯只读计算当前 HEAD 相对上游追踪分支的 `(ahead, behind)` 计数（受监管带超时，无上游返回 `(0, 0)`）
 fn probe_head_ahead_behind_sync(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     worktree_root: &Path,
     git_dir: &Path,
     timeout: Duration,
 ) -> (u32, u32) {
     let cmd = build_readonly_git_summary_command(
         env_state,
+        extra_envs,
         worktree_root,
         Some(git_dir),
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
@@ -6173,12 +6269,14 @@ fn probe_head_ahead_behind_sync(
 /// 异步纯只读计算当前 HEAD 相对上游追踪分支的 `(ahead, behind)` 计数（受监管带超时，无上游返回 `(0, 0)`）
 async fn probe_head_ahead_behind_async(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     worktree_root: &Path,
     git_dir: &Path,
     timeout: Duration,
 ) -> (u32, u32) {
     let cmd = build_readonly_git_summary_command(
         env_state,
+        extra_envs,
         worktree_root,
         Some(git_dir),
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
@@ -6192,6 +6290,7 @@ async fn probe_head_ahead_behind_async(
 /// 同步计算单个书签的 `BookmarkRepoSummary`（P1-09：严格匹配已保存规范 `git_dir`、真实 Git 校验、探测失败返回 `None` 绝不伪造 `dirty=false`）
 fn compute_bookmark_summary_sync(
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     entry: &BookmarkEntry,
     open_handle: Option<&Arc<RepoHandle>>,
     timeout: Duration,
@@ -6220,6 +6319,7 @@ fn compute_bookmark_summary_sync(
                 if snap.head_kind == HeadKind::Normal && snap.head_branch.is_some() {
                     probe_head_ahead_behind_sync(
                         env_state,
+                        extra_envs,
                         handle.worktree_root(),
                         handle.git_dir(),
                         timeout,
@@ -6244,11 +6344,12 @@ fn compute_bookmark_summary_sync(
     if canonical_dedup_key(&canonical_path_to_string(&canonical.git_dir)) != dedup_key {
         return None;
     }
-    verify_real_git_repo_identity_sync(env_state, &canonical, timeout).ok()?;
+    verify_real_git_repo_identity_sync(env_state, extra_envs, &canonical, timeout).ok()?;
 
     // 脏状态探测失败或超时必须返回 None，绝不伪造 dirty=false
     let status_cmd = build_readonly_git_summary_command(
         env_state,
+        extra_envs,
         &canonical.worktree_root,
         Some(&canonical.git_dir),
         &["status", "--porcelain=v1", "-z", "-uall"],
@@ -6266,6 +6367,7 @@ fn compute_bookmark_summary_sync(
             _ => {
                 let sym_cmd = build_readonly_git_summary_command(
                     env_state,
+                    extra_envs,
                     &canonical.worktree_root,
                     Some(&canonical.git_dir),
                     &["symbolic-ref", "-q", "HEAD"],
@@ -6282,6 +6384,7 @@ fn compute_bookmark_summary_sync(
     let (ahead, behind) = if is_normal_branch {
         probe_head_ahead_behind_sync(
             env_state,
+            extra_envs,
             &canonical.worktree_root,
             &canonical.git_dir,
             timeout,
@@ -6304,6 +6407,7 @@ fn compute_bookmark_summary_sync(
 /// 异步非阻塞计算单个书签的 `BookmarkRepoSummary`（P1-09 / P2-07）
 async fn compute_bookmark_summary_async(
     env_state: EnvFixState,
+    extra_envs: Vec<(OsString, OsString)>,
     entry: BookmarkEntry,
     open_handle: Option<Arc<RepoHandle>>,
     timeout: Duration,
@@ -6338,6 +6442,7 @@ async fn compute_bookmark_summary_async(
                     if snap.head_kind == HeadKind::Normal && snap.head_branch.is_some() {
                         probe_head_ahead_behind_async(
                             &env_state,
+                            &extra_envs,
                             handle.worktree_root(),
                             handle.git_dir(),
                             timeout,
@@ -6368,12 +6473,13 @@ async fn compute_bookmark_summary_async(
         return None;
     }
 
-    verify_real_git_repo_identity_async(&env_state, &canonical, timeout)
+    verify_real_git_repo_identity_async(&env_state, &extra_envs, &canonical, timeout)
         .await
         .ok()?;
 
     let status_cmd = build_readonly_git_summary_command(
         &env_state,
+        &extra_envs,
         &canonical.worktree_root,
         Some(&canonical.git_dir),
         &["status", "--porcelain=v1", "-z", "-uall"],
@@ -6400,6 +6506,7 @@ async fn compute_bookmark_summary_async(
         _ => {
             let sym_cmd = build_readonly_git_summary_command(
                 &env_state,
+                &extra_envs,
                 &canonical.worktree_root,
                 Some(&canonical.git_dir),
                 &["symbolic-ref", "-q", "HEAD"],
@@ -6415,6 +6522,7 @@ async fn compute_bookmark_summary_async(
     let (ahead, behind) = if is_normal_branch {
         probe_head_ahead_behind_async(
             &env_state,
+            &extra_envs,
             &canonical.worktree_root,
             &canonical.git_dir,
             timeout,

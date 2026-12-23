@@ -22,7 +22,7 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::env_fix::CancellationToken;
 use crate::git::reader::{
-    decode_repo_path_bytes, scan_repo_snapshot_with_expected_identity, FrozenRepoIdentity,
+    decode_repo_path_bytes, scan_repo_snapshot_with_expected_identity_and_envs, FrozenRepoIdentity,
 };
 use crate::ipc::{sanitize_diagnostic, AppError, AppErrorCode, RepoSnapshot};
 use crate::platform;
@@ -2228,13 +2228,15 @@ impl WatcherShared {
             common_dir: self.identity.common_dir.clone(),
             is_linked_worktree: self.identity.is_linked_worktree,
         };
-        let scan = scan_repo_snapshot_with_expected_identity(
+        let extra_envs = self.handle.git_env_overrides();
+        let scan = scan_repo_snapshot_with_expected_identity_and_envs(
             self.handle.repo_id(),
             self.handle.worktree_root(),
             Some(&expected_identity),
             ticket.captured_state_version,
             ticket.captured_index_version,
             &env_state,
+            &extra_envs,
             cancel,
         )
         .await?;

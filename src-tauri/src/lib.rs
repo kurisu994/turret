@@ -318,11 +318,73 @@ fn begin_release_window_resources_session(
     closed_session
 }
 
-/// 完整释放窗口资源并等待被摘除的具体 `RepoWatcher` 实例彻底停机（供窗口销毁事件、打开失败回滚与集成测试复用）
+/// 按窗口标签追踪在途 Clone 操作 ID（用于窗口异常销毁时强制取消并清理半成品，防止孤儿进程残留）
+fn shared_window_clone_operations() -> &'static StdMutex<HashMap<String, HashSet<String>>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+struct WindowCloneOperationGuard {
+    window_label: String,
+    operation_id: String,
+}
+
+impl WindowCloneOperationGuard {
+    fn register(window_label: Option<&str>, operation_id: &str) -> Option<Self> {
+        let label = window_label?.trim();
+        let op_id = operation_id.trim();
+        if label.is_empty() || op_id.is_empty() {
+            return None;
+        }
+        let mut map = lock_mutex(shared_window_clone_operations());
+        map.entry(label.to_string())
+            .or_default()
+            .insert(op_id.to_string());
+        Some(Self {
+            window_label: label.to_string(),
+            operation_id: op_id.to_string(),
+        })
+    }
+}
+
+impl Drop for WindowCloneOperationGuard {
+    fn drop(&mut self) {
+        let mut map = lock_mutex(shared_window_clone_operations());
+        if let Some(ops) = map.get_mut(&self.window_label) {
+            ops.remove(&self.operation_id);
+            if ops.is_empty() {
+                map.remove(&self.window_label);
+            }
+        }
+    }
+}
+
+fn take_window_clone_operations(window_label: &str) -> Vec<String> {
+    let trimmed = window_label.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut map = lock_mutex(shared_window_clone_operations());
+    map.remove(trimmed)
+        .map(|ops| ops.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// 完整释放窗口资源：强制取消并等待该窗口归属的在途 Clone 清理完成，并等待被摘除的具体 `RepoWatcher` 实例彻底停机
 pub async fn release_window_resources(state: &AppState, window_label: &str) -> Option<String> {
-    let closed_session = begin_release_window_resources_session(state, window_label)?;
-    closed_session.wait_for_watcher_stop().await;
-    Some(closed_session.repo_id)
+    let clone_ops = take_window_clone_operations(window_label);
+    let closed_session = begin_release_window_resources_session(state, window_label);
+    for op_id in clone_ops {
+        let _ = git::cli_writer::cancel_clone(ipc::CloneCancelRequest {
+            operation_id: op_id,
+        })
+        .await;
+    }
+    if let Some(session) = closed_session {
+        session.wait_for_watcher_stop().await;
+        return Some(session.repo_id);
+    }
+    None
 }
 
 /// 按窗口关闭生命周期阶段协调资源释放（P1-06）：
@@ -4159,6 +4221,54 @@ pub mod commands {
         repo_init_in_state(&crate::AppState::shared(), request).await
     }
 
+    /// 在指定 `AppState` 中绑定可选窗口标签执行克隆核心入口：
+    /// - 登记窗口与在途 Clone 归属，窗口异常销毁时自动取消并回收半成品；
+    /// - 拦截流式 `Completed` 帧，确保后端先完成 `record_recent_repo_async` 与监听器挂载后再发送 `Completed` 帧，杜绝前端刷新读到旧书签快照。
+    pub async fn repo_clone_with_sink_for_window_in_state<F>(
+        state: &crate::AppState,
+        window_label: Option<&str>,
+        request: ipc::CloneRepoRequest,
+        on_frame: F,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError>
+    where
+        F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
+    {
+        ipc::validate_clone_request(&request)?;
+        let _window_clone_guard =
+            crate::WindowCloneOperationGuard::register(window_label, &request.operation_id);
+
+        let user_on_frame = Arc::new(on_frame);
+        let forward_on_frame = Arc::clone(&user_on_frame);
+        let pending_completed_frame: Arc<StdMutex<Option<ipc::CloneStreamFrame>>> =
+            Arc::new(StdMutex::new(None));
+        let pending_completed_cb = Arc::clone(&pending_completed_frame);
+
+        let response =
+            git::cli_writer::clone_repo(state.repo_manager.as_ref(), request, move |frame| {
+                if matches!(frame, ipc::CloneStreamFrame::Completed { .. }) {
+                    *crate::lock_mutex(&pending_completed_cb) = Some(frame);
+                } else {
+                    forward_on_frame(frame);
+                }
+            })
+            .await?;
+
+        if response.terminal_kind == ipc::CloneTerminalKind::Completed {
+            if let Some(ref repo_id) = response.repo_id {
+                if let Ok(handle) = state.repo_manager.get_handle(repo_id) {
+                    let _ = state.repo_manager.record_recent_repo_async(&handle).await;
+                    let _ = crate::ensure_watcher_started_for_handle(state, &handle);
+                }
+            }
+        }
+
+        if let Some(completed_frame) = crate::lock_mutex(&pending_completed_frame).take() {
+            user_on_frame(completed_frame);
+        }
+
+        Ok(response)
+    }
+
     /// 在指定 `AppState` 中克隆远端 Git 仓库核心入口（接受自定义流式帧回调，P0-06 / P2-07）
     pub async fn repo_clone_with_sink_in_state<F>(
         state: &crate::AppState,
@@ -4168,18 +4278,7 @@ pub mod commands {
     where
         F: Fn(ipc::CloneStreamFrame) + Send + Sync + 'static,
     {
-        ipc::validate_clone_request(&request)?;
-        let response =
-            git::cli_writer::clone_repo(state.repo_manager.as_ref(), request, on_frame).await?;
-        if response.terminal_kind == ipc::CloneTerminalKind::Completed {
-            if let Some(ref repo_id) = response.repo_id {
-                if let Ok(handle) = state.repo_manager.get_handle(repo_id) {
-                    let _ = state.repo_manager.record_recent_repo_async(&handle).await;
-                    let _ = crate::ensure_watcher_started_for_handle(state, &handle);
-                }
-            }
-        }
-        Ok(response)
+        repo_clone_with_sink_for_window_in_state(state, None, request, on_frame).await
     }
 
     /// 克隆远端 Git 仓库核心入口（接受自定义流式帧回调，供 `repo_clone` 命令与既有调用方共用）
@@ -4193,25 +4292,59 @@ pub mod commands {
         repo_clone_with_sink_in_state(&crate::AppState::shared(), request, on_frame).await
     }
 
+    /// 在指定 `AppState` 中绑定可选窗口标签通过 Tauri Channel 执行克隆（通道因窗口销毁断连时自动触发在途克隆取消回收）
+    pub async fn repo_clone_for_window_in_state(
+        state: &crate::AppState,
+        window_label: Option<&str>,
+        request: ipc::CloneRepoRequest,
+        on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
+    ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
+        let op_id_for_disconnect = request.operation_id.trim().to_string();
+        let disconnect_cancel_triggered = Arc::new(AtomicBool::new(false));
+        let disconnect_flag_cb = Arc::clone(&disconnect_cancel_triggered);
+
+        repo_clone_with_sink_for_window_in_state(state, window_label, request, move |frame| {
+            let is_progress = matches!(frame, ipc::CloneStreamFrame::Progress { .. });
+            if on_event.send(frame).is_err()
+                && is_progress
+                && !op_id_for_disconnect.is_empty()
+                && !disconnect_flag_cb.swap(true, Ordering::SeqCst)
+            {
+                let op_id = op_id_for_disconnect.clone();
+                tokio::spawn(async move {
+                    let _ = git::cli_writer::cancel_clone(ipc::CloneCancelRequest {
+                        operation_id: op_id,
+                    })
+                    .await;
+                });
+            }
+        })
+        .await
+    }
+
     /// 在指定 `AppState` 中通过 Tauri Channel 执行克隆（P0-06）
     pub async fn repo_clone_in_state(
         state: &crate::AppState,
         request: ipc::CloneRepoRequest,
         on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
     ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
-        repo_clone_with_sink_in_state(state, request, move |frame| {
-            let _ = on_event.send(frame);
-        })
-        .await
+        repo_clone_for_window_in_state(state, None, request, on_event).await
     }
 
-    /// 克隆远端 Git 仓库并通过 Tauri Channel 实时转发进度与终态帧（11A.3 真实实现）
+    /// 克隆远端 Git 仓库并通过 Tauri Channel 实时转发进度与终态帧（11A.3 / 11D.1 真实实现，绑定发起窗口归属）
     #[tauri::command]
     pub async fn repo_clone(
+        window: tauri::WebviewWindow,
         request: ipc::CloneRepoRequest,
         on_event: tauri::ipc::Channel<ipc::CloneStreamFrame>,
     ) -> Result<ipc::CloneRepoResponse, ipc::AppError> {
-        repo_clone_in_state(&crate::AppState::shared(), request, on_event).await
+        repo_clone_for_window_in_state(
+            &crate::AppState::shared(),
+            Some(window.label()),
+            request,
+            on_event,
+        )
+        .await
     }
 
     /// 取消进行中的克隆操作并汇报临时目录清理结果（11A.3 真实实现）
@@ -4623,22 +4756,47 @@ pub mod commands {
         repo_rebase_branch_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 读取单仓身份配置快照（11P 冻结桩，计划波次 11D.3 实现）
+    /// 在指定 `AppState` 中只读查询单仓身份配置快照（11D.3 真实实现，仅读不写）
+    pub async fn repo_get_identity_in_state(
+        state: &crate::AppState,
+        request: ipc::RepoIdentityRequest,
+    ) -> Result<ipc::RepoIdentitySnapshot, ipc::AppError> {
+        if request.repo_id.trim().is_empty() {
+            return Err(AppError::invalid_input("repoId must not be empty"));
+        }
+        if request.repo_id.chars().any(char::is_control) {
+            return Err(AppError::invalid_input(
+                "repoId must not contain control characters",
+            ));
+        }
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::cli_writer::get_repo_identity(&handle, request).await
+    }
+
+    /// 读取单仓身份配置快照（11D.3 真实实现）
     #[tauri::command]
     pub async fn repo_get_identity(
         request: ipc::RepoIdentityRequest,
     ) -> Result<ipc::RepoIdentitySnapshot, ipc::AppError> {
-        let _ = request;
-        Err(AppError::not_implemented("repo_get_identity", "11D.3"))
+        repo_get_identity_in_state(&crate::AppState::shared(), request).await
     }
 
-    /// 按白名单局部更新单仓 `--local` 身份配置（11P 冻结桩，计划波次 11D.3 实现）
+    /// 在指定 `AppState` 中按白名单局部更新单仓 `--local` 身份配置（11D.3 真实实现，经单仓串行写队列执行）
+    pub async fn repo_set_identity_in_state(
+        state: &crate::AppState,
+        request: ipc::RepoIdentityUpdateRequest,
+    ) -> Result<ipc::RepoIdentityUpdateResponse, ipc::AppError> {
+        ipc::validate_repo_identity_update_request(&request)?;
+        let handle = state.repo_manager.get_handle(&request.repo_id)?;
+        git::cli_writer::set_repo_identity(&handle, request).await
+    }
+
+    /// 按白名单局部更新单仓 `--local` 身份配置（11D.3 真实实现）
     #[tauri::command]
     pub async fn repo_set_identity(
         request: ipc::RepoIdentityUpdateRequest,
     ) -> Result<ipc::RepoIdentityUpdateResponse, ipc::AppError> {
-        ipc::validate_repo_identity_update_request(&request)?;
-        Err(AppError::not_implemented("repo_set_identity", "11D.3"))
+        repo_set_identity_in_state(&crate::AppState::shared(), request).await
     }
 }
 
@@ -5303,7 +5461,7 @@ pub fn build_native_menu_spec(target: crate::platform::PlatformTarget) -> Native
         menu_action_item(
             "file.clone_repo",
             "Clone Repository...",
-            false,
+            true,
             Some(if is_mac {
                 "Cmd+Shift+N"
             } else {
@@ -6461,6 +6619,7 @@ fn is_dispatchable_native_menu_action(action_id: &str) -> bool {
             | "app.settings"
             | "repo.open_quickly"
             | "file.open_repo"
+            | "file.clone_repo"
             | "view.working_copy"
             | "view.history"
             | "view.diff_unified"
@@ -6782,13 +6941,21 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
                 // P1-06：关闭请求仍可能被前端 preventDefault() 取消或销毁失败，严禁提前释放仓库句柄、watcher 或预览资源
             }
             tauri::WindowEvent::Destroyed => {
-                // P1-05 / P1-06：仅在不可撤销销毁阶段原子摘除会话+句柄+具体 watcher 实例，并在锁外等待该实例退出
+                // P1-05 / P1-06 / 11D P1-07：不可撤销销毁阶段原子摘除会话+句柄+具体 watcher 实例，并强制取消该窗口发起的在途 Clone 任务
                 let state = AppState::shared();
-                if let Some(closed_session) =
-                    begin_release_window_resources_session(&state, window.label())
-                {
+                let clone_ops = take_window_clone_operations(window.label());
+                let closed_session = begin_release_window_resources_session(&state, window.label());
+                if !clone_ops.is_empty() || closed_session.is_some() {
                     tauri::async_runtime::spawn(async move {
-                        closed_session.wait_for_watcher_stop().await;
+                        for op_id in clone_ops {
+                            let _ = git::cli_writer::cancel_clone(ipc::CloneCancelRequest {
+                                operation_id: op_id,
+                            })
+                            .await;
+                        }
+                        if let Some(session) = closed_session {
+                            session.wait_for_watcher_stop().await;
+                        }
                     });
                 }
             }
@@ -7302,7 +7469,7 @@ pub async fn dispatch_ipc_smoke_in_state(
                 request: ipc::RepoIdentityRequest,
             }
             let args: Args = parse_args(payload)?;
-            to_json(Box::pin(commands::repo_get_identity(args.request)).await?)
+            to_json(Box::pin(commands::repo_get_identity_in_state(state, args.request)).await?)
         }
         "repo_set_identity" => {
             #[derive(Deserialize)]
@@ -7312,7 +7479,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             }
             let args: Args = parse_args(payload)?;
             ipc::validate_repo_identity_update_request(&args.request)?;
-            to_json(Box::pin(commands::repo_set_identity(args.request)).await?)
+            to_json(Box::pin(commands::repo_set_identity_in_state(state, args.request)).await?)
         }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
@@ -11617,5 +11784,92 @@ mod tests {
         assert!(lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&cleanup_op));
         let _ = cancel_operations_for_repo_session(&repo_a, 7);
         assert!(!lock_mutex(shared_active_operation_registry()).has_pre_cancel_for_op(&cleanup_op));
+    }
+
+    /// D-R1-P1-08：双端原生菜单必须默认启用 `file.clone_repo`（macOS Cmd+Shift+N / Windows Ctrl+Shift+N）并放行定向单次分发
+    #[test]
+    fn d_r1_p1_08_native_menu_enables_and_dispatches_file_clone_repo() {
+        for (target, expected_accel) in [
+            (crate::platform::PlatformTarget::MacOs, "Cmd+Shift+N"),
+            (crate::platform::PlatformTarget::Windows, "Ctrl+Shift+N"),
+        ] {
+            let spec = build_native_menu_spec(target);
+            let file_group = spec
+                .groups
+                .iter()
+                .find(|g| g.title == "File")
+                .expect("File menu group");
+            let clone_entry = file_group
+                .entries
+                .iter()
+                .find(|e| e.id.as_deref() == Some("file.clone_repo"))
+                .expect("file.clone_repo entry");
+            assert!(
+                clone_entry.enabled,
+                "file.clone_repo must be enabled for {target:?}"
+            );
+            assert_eq!(clone_entry.accelerator.as_deref(), Some(expected_accel));
+        }
+
+        assert!(is_dispatchable_native_menu_action("file.clone_repo"));
+        let win_label = "win-d-r1-p1-08";
+        clear_window_menu_context(Some(win_label));
+        let targets = [ActionTargetWindow {
+            label: win_label.to_string(),
+            focused: true,
+        }];
+        let mut emitted = Vec::new();
+        let delivery = handle_native_menu_event_to_targets("file.clone_repo", &targets, |l, e| {
+            emitted.push((l.to_string(), e.clone()));
+            Ok(())
+        })
+        .expect("dispatch file.clone_repo")
+        .expect("file.clone_repo must produce single delivery");
+        assert_eq!(delivery.target_window_label.as_deref(), Some(win_label));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].1.payload.action_id, "file.clone_repo");
+        clear_window_menu_context(Some(win_label));
+    }
+
+    /// D-R1-P1-07：窗口销毁时自动回收并取消归属该窗口的在途 Clone 操作（即使该窗口尚未绑定任何仓库）
+    #[test]
+    fn d_r1_p1_07_window_destroy_cancels_owned_clone_operation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime for window destroy clone recovery test");
+        rt.block_on(async {
+            let data_dir = crate::platform::ExclusiveTempDir::new("turret-d-r1-p1-07")
+                .expect("create isolated app data dir");
+            let state = AppState::with_data_dir(data_dir.path());
+            let win_label = "win-clone-destroy-owner";
+            let op_id = format!("op-win-destroy-{}", uuid::Uuid::new_v4().simple());
+
+            let _guard = WindowCloneOperationGuard::register(Some(win_label), &op_id)
+                .expect("register window-owned clone op");
+
+            // 模拟窗口不可撤销销毁：释放窗口资源必须取出并取消归属该窗口的 Clone（记录提前取消标记）
+            let closed = release_window_resources(&state, win_label).await;
+            assert!(closed.is_none());
+
+            // 若随后同 operation_id 启动克隆，因销毁阶段已发出取消记录，必须立即以 Cancelled 结束且零目录残留
+            let target_dir = data_dir.path().join("should-not-exist-clone");
+            let resp = commands::repo_clone_with_sink_for_window_in_state(
+                &state,
+                Some(win_label),
+                ipc::CloneRepoRequest {
+                    remote_url: "file:///nonexistent/source.git".to_string(),
+                    target_path: target_dir.to_string_lossy().into_owned(),
+                    branch: None,
+                    auth_mode: ipc::SyncAuthMode::NonInteractive,
+                    operation_id: op_id.clone(),
+                },
+                |_frame| {},
+            )
+            .await
+            .expect("pre-cancelled clone after window destroy returns Cancelled");
+            assert_eq!(resp.terminal_kind, ipc::CloneTerminalKind::Cancelled);
+            assert!(!target_dir.exists());
+        });
     }
 }

@@ -470,6 +470,31 @@ pub(crate) async fn scan_repo_snapshot_with_expected_identity(
     env_state: &EnvFixState,
     cancel: Option<&CancellationToken>,
 ) -> Result<RepoScanResult, AppError> {
+    scan_repo_snapshot_with_expected_identity_and_envs(
+        repo_id,
+        worktree_path,
+        expected_identity,
+        state_version,
+        index_version,
+        env_state,
+        &[],
+        cancel,
+    )
+    .await
+}
+
+/// 绑定已冻结预期规范身份与受控隔离环境变量覆盖执行纯只读仓库扫描（透传 `HOME`/`XDG_CONFIG_HOME`/`GIT_CONFIG_*` 避免读取宿主配置）
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_repo_snapshot_with_expected_identity_and_envs(
+    repo_id: &str,
+    worktree_path: &Path,
+    expected_identity: Option<&FrozenRepoIdentity>,
+    state_version: u64,
+    index_version: u64,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+) -> Result<RepoScanResult, AppError> {
     check_cancelled(cancel, "Repository scan cancelled")?;
 
     let expected_binding_opt = expected_identity.map(GitRepoBinding::from_frozen);
@@ -483,7 +508,7 @@ pub(crate) async fn scan_repo_snapshot_with_expected_identity(
         .await?;
     }
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(extra_envs.to_vec());
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
         check_cancelled(cancel, "Repository scan cancelled")?;
@@ -6605,7 +6630,7 @@ async fn read_file_diff_with_env_internal(
     let is_snapshot_untracked = !in_fixed_index
         && snapshot_entry.is_some_and(|entry| entry.worktree_status == FileChangeStatus::Untracked);
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
     let anchor_probe_ctx = LiveAnchorProbeCtx {
         handle,
         runner: &runner,
@@ -14542,7 +14567,7 @@ async fn list_refs_with_env_internal(
     let session_token = handle.session_token();
     verify_active_repo_session(handle, &session_token, "list_refs")?;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
         verify_active_repo_session(handle, &session_token, "list_refs")?;
@@ -15092,7 +15117,7 @@ pub async fn list_history_with_env(
     let session_token = handle.session_token();
     verify_active_repo_session(handle, &session_token, "list_history")?;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
     let session_gen = session_token.session_generation();
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
@@ -15786,7 +15811,7 @@ pub async fn get_commit_detail_with_env(
     verify_active_repo_session(handle, &session_token, "get_commit_detail")?;
 
     let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
 
     let resolved_commit_oid =
         resolve_commit_oid_readonly(&runner, &binding, &request.commit_oid, "commitOid").await?;
@@ -15872,7 +15897,7 @@ async fn read_commit_file_diff_with_env_internal(
     verify_active_repo_session(handle, session_token, "commit diff read")?;
 
     let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
 
     // P1-13：读前复核实时 `.git/index` 指纹与实时 HEAD 与当前版本快照一致，
     // 防止外部推进 HEAD 后旧版本请求以 `commitOid=HEAD` 读到另一提交内容
@@ -16735,7 +16760,7 @@ async fn get_amend_baseline_with_env_internal(
     let session_token = handle.session_token();
     verify_active_repo_session(handle, &session_token, "get_amend_baseline")?;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
         verify_active_repo_session(handle, &session_token, "get_amend_baseline")?;

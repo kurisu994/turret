@@ -1,5 +1,6 @@
 //! 只读 Git 仓库路径解析、状态机探测与允许操作校验模块
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -421,12 +422,39 @@ pub fn probe_repo_state_with_env(
     repo_path: &Path,
     env_state: &EnvFixState,
 ) -> Result<RepoStateProbe, AppError> {
-    probe_repo_state_with_hook(repo_path, env_state, |_attempt, _paths| {})
+    probe_repo_state_with_env_and_overrides(repo_path, env_state, &[])
 }
 
+/// 使用指定 `EnvFixState` 与受控隔离环境变量覆盖纯只读探测本地 Git 仓库状态（绝不泄露读取宿主配置）
+pub fn probe_repo_state_with_env_and_overrides(
+    repo_path: &Path,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<RepoStateProbe, AppError> {
+    probe_repo_state_with_hook_and_overrides(
+        repo_path,
+        env_state,
+        extra_envs,
+        |_attempt, _paths| {},
+    )
+}
+
+#[cfg(test)]
 fn probe_repo_state_with_hook<F>(
     repo_path: &Path,
     env_state: &EnvFixState,
+    after_probe_hook: F,
+) -> Result<RepoStateProbe, AppError>
+where
+    F: FnMut(usize, &RepoGitPaths),
+{
+    probe_repo_state_with_hook_and_overrides(repo_path, env_state, &[], after_probe_hook)
+}
+
+fn probe_repo_state_with_hook_and_overrides<F>(
+    repo_path: &Path,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     mut after_probe_hook: F,
 ) -> Result<RepoStateProbe, AppError>
 where
@@ -437,10 +465,10 @@ where
         let before_identity = canonicalize_repo_identity(&paths)?;
         let before_fp = sample_repo_state_fingerprint(&paths)?;
 
-        let head_res = probe_head_state_with_env(&paths, env_state);
+        let head_res = probe_head_state_with_env_and_overrides(&paths, env_state, extra_envs);
         let op_res = probe_operation_state(&paths.git_dir);
         let status_res = match (&head_res, &op_res) {
-            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(&paths, env_state)),
+            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(&paths, env_state, extra_envs)),
             _ => None,
         };
 
@@ -855,8 +883,16 @@ fn probe_head_state_with_env(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
+    probe_head_state_with_env_and_overrides(paths, env_state, &[])
+}
+
+fn probe_head_state_with_env_and_overrides(
+    paths: &RepoGitPaths,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     if has_non_files_ref_backend(paths) {
-        return probe_head_via_git_cli(paths, env_state, false);
+        return probe_head_via_git_cli(paths, env_state, extra_envs, false);
     }
 
     let head_path = paths.git_dir.join("HEAD");
@@ -876,11 +912,11 @@ fn probe_head_state_with_env(
 
     if let Some(target_bytes) = parse_symbolic_ref_target_bytes(trimmed_head) {
         if is_invalid_ref_placeholder(target_bytes) {
-            return probe_head_via_git_cli(paths, env_state, true);
+            return probe_head_via_git_cli(paths, env_state, extra_envs, true);
         }
         let target = match std::str::from_utf8(target_bytes) {
             Ok(s) => s,
-            Err(_) => return probe_head_via_git_cli(paths, env_state, false),
+            Err(_) => return probe_head_via_git_cli(paths, env_state, extra_envs, false),
         };
         let head_branch = target
             .strip_prefix("refs/heads/")
@@ -912,12 +948,14 @@ fn probe_head_state_with_env(
 fn probe_head_via_git_cli(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     invalid_placeholder_without_backend: bool,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     let worktree_root = &paths.worktree_root;
     let sym_cmd = build_isolated_readonly_git_command(
         paths,
         env_state,
+        extra_envs,
         &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"],
     );
     let sym_out = run_std_command_with_timeout(
@@ -962,6 +1000,7 @@ fn probe_head_via_git_cli(
     let rev_cmd = build_isolated_readonly_git_command(
         paths,
         env_state,
+        extra_envs,
         &["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"],
     );
     let rev_out = run_std_command_with_timeout(
@@ -1243,9 +1282,29 @@ fn path_for_git_env(path: &Path) -> std::ffi::OsString {
     path.as_os_str().to_os_string()
 }
 
+fn is_state_probe_protected_env_key(key: &OsStr) -> bool {
+    let upper = key.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_OPTIONAL_LOCKS"
+            | "GIT_TERMINAL_PROMPT"
+            | "GCM_INTERACTIVE"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "SSH_ASKPASS_REQUIRE"
+    )
+}
+
 fn build_isolated_readonly_git_command(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     args: &[&str],
 ) -> std::process::Command {
     let policy_spec = platform::build_git_command_spec(
@@ -1263,6 +1322,11 @@ fn build_isolated_readonly_git_command(
     platform::strip_inherited_git_env(&mut cmd);
     platform::apply_platform_process_flags(&mut cmd, &policy_spec.policy);
     platform::prepare_process_group(&mut cmd);
+    for (k, v) in extra_envs {
+        if !is_state_probe_protected_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     cmd.env("GIT_DIR", path_for_git_env(&paths.git_dir));
     cmd.env("GIT_WORK_TREE", path_for_git_env(&paths.worktree_root));
@@ -1844,11 +1908,13 @@ fn run_std_command_with_timeout(
 fn run_readonly_porcelain_status(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
 ) -> Result<PorcelainStatusSummary, AppError> {
     let worktree_root = &paths.worktree_root;
     let cmd = build_isolated_readonly_git_command(
         paths,
         env_state,
+        extra_envs,
         &[
             "--no-optional-locks",
             "-c",
