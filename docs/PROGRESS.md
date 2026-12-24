@@ -1,11 +1,11 @@
 # Turret 长任务进度
-运行 ID = turret-write-safety-001    序号 = 30    更新时间 = 2026-12-24T07:51:22Z
+运行 ID = turret-write-safety-001    序号 = 34    更新时间 = 2026-12-24T08:22:47Z
 工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / 265153b2da227b8e30fc38d2290070ac5b9d53fa    存量差异摘要 = 开始规划时工作区干净；收窄修复已提交，未签收，见 TX-NARROW2-001
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.1    当前波次 = [写入安全重构](M1_1_WRITE_SAFETY.md)    子步骤 = SAFE-1 机制验证 BLOCKED；未接入实验代码，五项 P0 均未核销，G-M1.1 未启动，12P 不放行
-当前冻结契约版本 = SAFE-1    冻结清单 SHA-256 = de224412baceadad815aef46a23ddcaa20efddd26a1546c57b6724c51d5892da
+当前活跃阶段 = M1.1    当前重点 = 第一阶段 Git 图形界面的分支管理与合并体验；[写入安全专项](M1_1_WRITE_SAFETY.md) SAFE-2 仍阻塞，暂停 SAFE-3 调研；不变更准入结论
+当前冻结契约版本 = SAFE-2    冻结清单 SHA-256 = 8634490bfe75c732eb32249517ffe0562a525813c11edd07f95267409a4f9674
 最近一次绿灯检查点本地 Git Commit SHA = b10cbfd（沿用原账本记录；后续封顶及收窄修复不是新绿灯）
-检查点事务 = TX-SAFE-002 / 保护机制专项验证 / 265153b + SAFE-I 成功路径 / BLOCKED（非晋级）
+检查点事务 = TX-SAFE-003 / Clone 隔离试验 / c689191 / BLOCKED（非晋级）
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -119,6 +119,15 @@ abe3a906e6eaf123c56ae168b0a16568d65d609faa018e25b707f2b595d3d841  src-tauri/src/
 d2780a7e7c7b7c116b30aa1c06a704b97b1089bccb1eae48337b1cb0bbaf0901  src-tauri/src/git/cli_writer/tests/identity_guard.rs
 ```
 
+### SAFE-2 · Clone 流程与布局（2026-12-24）
+
+SAFE-1 的 66 项与 `c689191` 一致，摘要 `de224412baceadad815aef46a23ddcaa20efddd26a1546c57b6724c51d5892da`。新增两项只读夹具，仅限试验副本，仍按路径字节序合并，总摘要见页首。
+
+```text
+348ef78e9f77ad39b8c8d3a748eb1384097d1cc6d65bfcc43cb0f6f36dc05cf5  probe/clone_barrier_upload_pack.py
+bd58b75b8c9bec71ab4278893fddaa4847d8991ce3be3a631ca0399a22bacd34  probe/fetch_receiving_check.py
+```
+
 ## 波次与任务卡
 | 勾选 | 阶段 | 波次 | ID | 状态 | 负责人及写集 | 基线及隔离区 | 回报或失败复现 | 证据 |
 |---|---|---|---|---|---|---|---|---|
@@ -187,6 +196,9 @@ d2780a7e7c7b7c116b30aa1c06a704b97b1089bccb1eae48337b1cb0bbaf0901  src-tauri/src/
 | [ ] | M1.1 | 保护机制验证 | SAFE-1D | FAILED | deepseek-flash (max) / delete 副本 probe/ | SAFE-1 / delete | macOS 最终删除条件，05；已交回；7 种组合均会误删已关闭描述符的外改与替换条目 | TX-SAFE-002 |
 | [ ] | M1.1 | 保护机制验证 | SAFE-1P2 | FAILED | deepseek-flash (max) / p2 副本 src-tauri/src/git/cli_writer/pull_guard/targets.rs 及 targets/，probe/ | SAFE-1P + 目录反例 | 已交回；启动前子项通过，进程启动后仍有 1 败 | TX-SAFE-002 |
 | [ ] | M1.1 | 保护机制验证 | SAFE-1C2 | BLOCKED | deepseek-flash (max) / c2 副本 probe/ 新文件 | c-git 的两个探针脚本 | 超时收回，已独立复跑；接收阶段保留用户文件，但普通取消仍有临时包 | TX-SAFE-002 |
+| [ ] | M1.1 | Clone 流程验证 | SAFE-2R | FAILED | deepseek-flash (max) / receive 副本 probe/ 新文件 | SAFE-2 | 已交回；延迟建仓仅保护接收期，检出覆盖同名新文件 | TX-SAFE-003 |
+| [ ] | M1.1 | Clone 布局验证 | SAFE-2D | FAILED | deepseek-flash (max) / deliver 副本 probe/ 新文件 | SAFE-2 | 已交回；不覆盖目标，但默认分支、忽略文件与来源隔离失败 | TX-SAFE-003 |
+| [ ] | M1.1 | Clone 检出对照 | SAFE-2D2 | BLOCKED | deepseek-flash (max) / d2 副本 probe/deliver.py 的 stage_receive | SAFE-2 | 已交回；默认分支及检出前同名文件对照通过，来源隔离及取消清理未解决 | TX-SAFE-003 |
 | [ ] | M1.2 | 12P | 12P | PENDING | C / M1.2 串行前置：冻结原始 Patch、Hunk 动作、废纸篓、Ignore、Stash、历史动作、lease、RemoteSpec 与 TagSpec | NONE | NONE | NONE |
 | [ ] | M1.2 | 12A | 12A | PENDING | C / 12A 波次派发与原始来源金样交付 | NONE | NONE | NONE |
 | [ ] | M1.2 | 12A | 12A.1 | PENDING | R / src-tauri/src/git/reader.rs | NONE | NONE | NONE |
@@ -547,6 +559,28 @@ d2780a7e7c7b7c116b30aa1c06a704b97b1089bccb1eae48337b1cb0bbaf0901  src-tauri/src/
 
 本机临时归档 `/tmp/turret-safe1.zr5t46Cy/safe-002.tgz`（SHA-256 `6fb3db691130f81b28247b3b5ee5ab44c08d8df12dd90eb8bdc4f8cd7af3eea7`），已解包复核 127 项命令、输出和探针记录。见包内 `REPLAY.md`。采集 exit 0 不代表产品通过。
 
+### TX-SAFE-003 · SAFE-2 Clone 隔离试验
+
+SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 `883aa9b`、`45857f6`、`9e1a1ef`、`c689191`，未推送。用户允许在无 .git 的隔离副本探索内部克隆流程和临时接收区布局，不授权产品接线、改协议、增加依赖或权限。仅以本地 Git、独立临时仓及模拟数据区验证；既有 b08 和五项 P0 原断言不变。副本基线 `c6891914f8cbba80e63ee6c5ff20caa3ce687e64`，证据根 `/tmp/ts2.qhcuqr2V/`，receive、deliver、verify 各 68/68。
+
+开发副本已收回。原始实验与验收脚本清单 `qa-original.sha256`（SHA-256 `ce5f9ecc2d2b89a1fe4594cec20be5765d181da1b08c6b5fb8b84f9581229676`）。首轮：接收脚本 3/3、交付脚本 8/8，但独立检查发现索引解析时取消有余留，检出能覆盖用户刚保存的文件，默认分支和交付隔离亦有反例。保留原样，另从同一基线和交付脚本 `6033fc295908` 建 d2（68/68），只复核检出差异。
+
+协调者在 verify/probe 重放原件，在 review2 只换 D2 的 `deliver.py`（`314ae9bdfce4`），其余脚本逐字一致。以下为 Python 3.15.3、Apple Git 2.54.0、macOS 本机同卷结果。命令均为 `python3 -B <脚本>`，列出证据子目录及退出码；脚本结束后移除夹具不计为产品清理。
+
+| 证据 / 脚本 | 结果和适用边界 |
+|---|---|
+| r-case / receive.py | 3/3（0）。本地单分支 upload-pack 管道收完 6293600 字节后建仓、索引、检出成功。524288 字节取消，或缓冲到 2 MiB 再读 1 字节明确拒绝，进程组已退出、用户文件保留、未见接收产物。不是网络 Clone，无真实 Receiving 百分比。12 MiB 只限制接收数据长度；`rx` 仍引用缓冲，不能从脚本布尔值推断释放时间或内存峰值。 |
+| layout-observation / layout_qa.py | 4 项观测（0）。模拟应用目录内 init + fetch，两次真实 Receiving 66% 时取消，均整组退出，目标区无本次产物，新增笔记均保留，但各留 458604 字节临时包。另两例：完整输入建索引成功；中断输入时 index-pack 返回 128，留 524288 字节。 |
+| resolve、resolve-mid / resolve_qa.py | 各 1 过 1 败（均 1）。两次给 index-pack 完整的 547054 字节包，正常完成均可读提交；分别在真实 Resolving 0/1470、441/1470 时暂停并取消，整组退出后目标未创建，接收仓内各留 547034 字节临时文件。后者仅收紧屏障。 |
+| d-case → d2-case / deliver.py | 各 8/8（0）。main 正例与直接 Clone 的配置、分支、上游、提交和文件相符；同卷无覆盖移动拒绝空、非空和临时出现的目标。新增或已改文件随仓移动，成功后包装标记仍在。两项取消仅跳过交付并留存来源，不是普通取消清理通过。 |
+| d-independent → d2-independent / delivery_qa.py | 1/3 → 2/3（均 1）。trunk 检出修正，临时出现的目标均未覆盖。两次在最后核对后由另一进程新建被忽略的笔记，目录、HEAD、配置和 status 检查结果未变，笔记随源仓移动，字节未丢失，但未隔离。 |
+| checkout-independent → d2-checkout / checkout_qa.py | 1/3 → 2/3（均 1）。接收后由另一进程创建同名笔记并读回。R 的 reset 检出均覆盖笔记且原型报成功。D 拒绝普通笔记却覆盖被忽略的笔记；D2 对两种均拒绝并保留。 |
+| d-branch → d2-branch / branch_qa.py | 0/2（1）→ 2/2（0）。D 在 main 仍存在时未跟随 release/stable，且目录换文件时覆盖被忽略的子文件。D2 读取本次 fetch 获得的 origin/HEAD，并用 checkout --no-overwrite-ignore，默认分支、上游及内容对照通过，保住子文件。未证明能阻止 Git 执行中新增的内容。 |
+
+**结论：BLOCKED**。两条路线是分别验证的机制，不是完整 Clone。普通取消不能靠转移余留或盲删达标；无覆盖交付不保护来源。开发与验收副本收回后各 68/68，主工作区 66/66，未改产品、测试或契约。保留前次 b08 首败与五项 P0。本轮未跑产品 b08、全量门禁、真实 IPC、跨卷、网络认证、崩溃恢复或 Windows 实机。
+
+本机临时归档 `/tmp/ts2.qhcuqr2V/safe-003.tgz`（SHA-256 `2f222df98c4d432af633f4db734c0098dc83725f4ebcb0bc16687e06fd4f7f8f`），解包后 104 项校验一致。含 12 组命令、输出、时间与退出码，探针、清单及 `REPLAY.md`。
+
 ## 本地检查点与恢复
 | 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
 |---|---|---|---|---|---|---|
@@ -570,6 +604,7 @@ d2780a7e7c7b7c116b30aa1c06a704b97b1089bccb1eae48337b1cb0bbaf0901  src-tauri/src/
 | TX-NARROW2-001 | 第二轮收窄定向修复（非绿灯） | dd25e4ed9a8094c39ec617a26b71b31850a09a60 | diff SHA-256 4c41b6919706cc822fd5135bbb5e02b1b4f5e126a5a6a8cbafa8337ac7e455c1 | FAILED（自动化通过，独立审查不签收） | 265153b2da227b8e30fc38d2290070ac5b9d53fa | 先执行 SAFE-0，不豁免 P0 |
 | TX-SAFE-001 | SAFE-0 隔离验证（非绿灯） | 265153b | SAFE-0 / 见上方分包证据 | FAILED（含数据丢失反例） | NONE | 仅 SAFE-I 成功路径已接线；暂停其余相关写入与依赖派发 |
 | TX-SAFE-002 | SAFE-1 机制验证（非绿灯） | 265153b + SAFE-I 子项 | SAFE-1 / 见上方分包证据 | BLOCKED（执行期与取消保护未满足） | NONE | 先审定保护边界，不接入原型 |
+| TX-SAFE-003 | SAFE-2 Clone 隔离试验（非绿灯） | c689191 | SAFE-2 / 见上方原始与对照证据 | BLOCKED（接收区未隔离、解析取消有余留） | NONE | 不接入原型，先审定隔离和释放机制 |
 
-未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001、TX-SAFE-002 / 须先有不同于最后一次采样的保护依据，保持正常路径与五项 P0 断言
-下一波次唯一启动指令 = RESUME SAFE-1 先核对 TX-SAFE-002，审定执行期保护与 Clone 接收区隔离边界，未经批准不改架构、不接线原型、不进入 G-M1.1 或 12P。
+未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001、TX-SAFE-002、TX-SAFE-003 / 有可验证的接收区排他写入和取消释放方案后再审
+下一波次唯一启动指令 = 优先在隔离测试仓验证桌面分支主流程：建分支、切换、提交、合并及冲突后继续或中止。暂停 SAFE-3 平台调研；五项 P0 不豁免，不进入 G-M1.1 或 12P。
