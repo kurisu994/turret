@@ -91,6 +91,7 @@ cargo test --locked
 ## 继续阅读
 
 - [产品与架构规格](docs/PROJECT_SPEC.md) 描述目标体验和里程碑范围。
+- [工作台改版方案](docs/UI_REDESIGN.md) 记录与 Tower 的界面对比、分支与提交图设计、改版顺序和验收方法。
 - [实施计划](docs/IMPLEMENTATION_PLAN.md) 定义波次、契约和晋级门禁。[进度账本](docs/PROGRESS.md) 记录实际结果与豁免。
 - [Agent 协作规则](AGENTS.md) 和 [记忆银行索引](memory-bank/README.md) 提供修改边界、路径规范与分支交接入口。
 
