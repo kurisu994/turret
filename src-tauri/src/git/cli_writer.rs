@@ -22456,6 +22456,8 @@ fn classify_identity_config_write_error(
         .sanitize()
 }
 
+mod identity_guard;
+
 /// 单字段身份配置写入的精确事实状态机（RES-R1-P1-01 / I-R2-P1-03）：
 /// 按字段独立保留“尚未启动”“确认未改”“已启动但结果不确定”“Git/提交已生效但后验复核失败”“修改已验证”以及“已修改但最终回读不一致”，
 /// 绝不允许从 `r.succeeded` 反推是否落盘，也绝不因其它字段已确认修改而掩盖本字段不确定态。
@@ -22653,7 +22655,7 @@ async fn capture_pinned_fd_local_config_raw_entries_async(
 ///    若发现任何外部并发修改则立即拒绝回滚以防覆盖外部写入；
 /// 2) 对无等号写法的 `commit.gpgSign`（布尔真值 `true`），绝不写回空串导致签名被关掉，而是用 `"true"` 恢复签名启用语义，
 ///    同时因原始词条由无等号变为显式 `gpgSign = true` 无法证明零变更，返回 `None` 进入 `StartedOutcomeUncertain` 与真实恢复流程；
-/// 3) 回滚 `pre_spawn_check` 持有 `SessionLaunchPermit` 跨越整个执行期，并用 `verify_entries_matching_expected_sync` 锁定当前目标与版本；
+/// 3) 回滚启动前用 `SessionLaunchPermit` 仅覆盖同步 `spawn` 边界（不跨子进程执行期或写后复核持有），并用 `verify_entries_matching_expected_sync` 锁定当前目标与版本；
 /// 4) 仅当回滚后完整无损原始词条表与写前快照 100% 完全一致且布尔语义与安全核验均通过时才返回 `Some((target, version))`。
 #[allow(clippy::too_many_arguments)]
 async fn try_rollback_direct_local_identity_key(
@@ -22933,7 +22935,7 @@ async fn try_rollback_moved_pinned_dir_identity_key(
 /// 统一对真实目标仓库直接执行单字段 `git config --local` 修改（RES-R2-P0-01 / Q11 红线）：
 /// 1) 固定 `common_dir` 与祖先目录链，核对预期版本与基线，并只读采集完整无损原始词条快照（含 `commit.gpgSign` 布尔语义）用于失败回滚归属证明；
 /// 2) 仅对真实目标仓库执行独立 argv `git config --local --replace-all/--unset-all -- <key> [value]`，严禁在临时目录改副本再由 Rust 写入真实 `config.lock` 或替换真实 `config`；
-/// 3) 在 `pre_spawn_check` 内完成安全校验、祖先归属校验并获取 `SessionLaunchPermit` 持续持有至子进程退出及写后复核完成，POSIX `pre_exec` 紧邻 `execve` 复核目录链、无锁、节点身份与完整原始字节；
+/// 3) 在 `pre_spawn_check` 内完成安全校验、祖先归属校验并申请 `SessionLaunchPermit`（该许可仅覆盖同步 `spawn` 瞬间，不跨子进程执行期或写后复核持有），POSIX `pre_exec` 紧邻 `execve` 复核目录链、无锁、节点身份与完整原始字节；
 /// 4) 任何已启动进程后的超时、取消、排流异常、目录/归属漂移或无法证明无损恢复的回滚失败一律归类为 `StartedOutcomeUncertain` 并触发真实恢复，绝不静默归类为 `VerifiedNoOp` 或 `writeSucceeded=true`。
 #[allow(clippy::too_many_arguments)]
 async fn execute_direct_local_identity_config_key(
@@ -23501,12 +23503,35 @@ async fn execute_direct_local_identity_config_key(
                     result: Err(drift_err),
                 };
             }
-            IdentityFieldExecOutcome {
-                write_fact: IdentityFieldWriteFact::VerifiedMutated,
-                abort_remaining_fields: false,
-                session_stale_before_spawn: false,
-                verified_target: Some((post_target, post_ver)),
-                result: Ok(()),
+            match identity_guard::verify_identity_write_ownership_after_success(
+                runner,
+                target,
+                &pinned,
+                ctx,
+                key,
+                value_to_set,
+                expected_target,
+                expected_version,
+                &post_target,
+                &post_ver,
+                &prev_raw_entries,
+            )
+            .await
+            {
+                Ok(verified_post) => IdentityFieldExecOutcome {
+                    write_fact: IdentityFieldWriteFact::VerifiedMutated,
+                    abort_remaining_fields: false,
+                    session_stale_before_spawn: false,
+                    verified_target: Some((verified_post.target, verified_post.version)),
+                    result: Ok(()),
+                },
+                Err(ownership_err) => IdentityFieldExecOutcome {
+                    write_fact: IdentityFieldWriteFact::GitExitedSuccessPostVerifyFailed,
+                    abort_remaining_fields: true,
+                    session_stale_before_spawn: false,
+                    verified_target: None,
+                    result: Err(ownership_err),
+                },
             }
         }
         Err(readback_err) => IdentityFieldExecOutcome {
