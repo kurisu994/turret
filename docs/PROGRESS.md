@@ -1,11 +1,19 @@
 # Turret 长任务进度
-运行 ID = turret-write-safety-001    序号 = 34    更新时间 = 2026-12-24T08:22:47Z
-工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / 265153b2da227b8e30fc38d2290070ac5b9d53fa    存量差异摘要 = 开始规划时工作区干净；收窄修复已提交，未签收，见 TX-NARROW2-001
+运行 ID = turret-branches-001    序号 = 36    更新时间 = 2026-12-24T08:45:07Z
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / c6891914f8cbba80e63ee6c5ff20caa3ce687e64    存量差异摘要 = docs/M1_1_WRITE_SAFETY.md、docs/PROGRESS.md、memory-bank/active/main.md，保留 SAFE-2 证据与方向调整
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.1    当前重点 = 第一阶段 Git 图形界面的分支管理与合并体验；[写入安全专项](M1_1_WRITE_SAFETY.md) SAFE-2 仍阻塞，暂停 SAFE-3 调研；不变更准入结论
-当前冻结契约版本 = SAFE-2    冻结清单 SHA-256 = 8634490bfe75c732eb32249517ffe0562a525813c11edd07f95267409a4f9674
+当前活跃阶段 = M1.1    当前重点 = 日常分支管理、合并和冲突恢复    子步骤 = 定向自动化通过，桌面待验
+当前冻结契约版本 = BRANCH-1    冻结清单 SHA-256 = e774c3c45b20443f8eeda9df4826426f082e8ebea74783dd45740f42864d7d5f
 最近一次绿灯检查点本地 Git Commit SHA = b10cbfd（沿用原账本记录；后续封顶及收窄修复不是新绿灯）
-检查点事务 = TX-SAFE-003 / Clone 隔离试验 / c689191 / BLOCKED（非晋级）
+检查点事务 = TX-BRANCH-001 / 文档调整与定向验证 / c689191 / 非晋级
+
+## 第一阶段进度：分支与合并
+
+**先验[从建分支到合并、冲突恢复](IMPLEMENTATION_PLAN.md#第一阶段验收顺序)，再验远端协作和多仓。** Tower 约 80% 的常用功能是目标，尚无实测覆盖率。写入安全[专项暂停](M1_1_WRITE_SAFETY.md)，保留首败，五项 P0 不豁免；不启动 SAFE-3、G-M1.1 或 12P。
+
+- **已有入口**：单击浏览和显式检出分开。本地分支菜单支持新建、切换、重命名、删除、Merge 和 Rebase。合并确认框显示来源、当前目标和策略，Working Copy 提供继续与中止。
+- **当前差距**：直接检出远端引用会分离 HEAD，不等于创建跟踪分支。合并确认不是逐文件预演。冲突文件需自行在编辑器中打开，主窗口未给文件列表与状态横幅传入 `onOpenInEditor`。
+- **待桌面实测**：用独立数据区和测试仓把 `feature/login` 合入 `main`，核对提交范围、合并方向和历史；再验证冲突后继续与中止。[定向测试](#tx-branch-001--分支主流程定向验证)不能代替这一步。
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -60,7 +68,7 @@
 
 ### SAFE-0 · 以 265153b 校准写入安全切片（2026-12-24）
 
-保留上述 v10P-3 原表。SAFE-0 按同一算法对 63 项重算：23 项沿用原表，以下列出 22 项历史变更的现值和 18 项新增只读基准。已按 Git 历史核对，三个隔离实现副本各 63/63 一致。仅校准基线，不修改共享契约、不追认验收。`cli_writer.rs` 是待改文件，起始 SHA-256 为 `0da06237b118b7feba5113c9a1356fe25edde6788d67858850f8b6e1898ed8eb`。
+保留上述 v10P-3 原表。SAFE-0 按同一算法对 63 项重算：23 项沿用原表，以下列出 22 项历史变更的现值和 18 项新增只读基准。总摘要 `e32a346a2fdf70c35c62e3dd7e8cd3a4884e8f810a2ae730af533505e48bcb9c`。已按 Git 历史核对，三个隔离实现副本各 63/63 一致。仅校准基线，不修改共享契约、不追认验收。`cli_writer.rs` 是待改文件，起始 SHA-256 为 `0da06237b118b7feba5113c9a1356fe25edde6788d67858850f8b6e1898ed8eb`。
 
 <details><summary>SAFE-0 覆盖及新增项（SHA-256、两个空格、相对路径）</summary>
 
@@ -111,7 +119,7 @@ fd32a58fc29bbc9ee7ebcf6a7a5105865d4c0eb1888348ae189dc547b52deb83  tests/fixtures
 
 ### SAFE-1 · 非发布的机制验证（2026-12-24）
 
-沿用 SAFE-0 的 63 项，增加下列三项，合并后以路径按字节序重排。仅验证副本可加实验屏障，未授权产品接线。总摘要见页首。
+沿用 SAFE-0 的 63 项，增加下列三项，合并后以路径按字节序重排。仅验证副本可加实验屏障，未授权产品接线。总摘要见下方 SAFE-2 的基线说明。
 
 ```text
 8aaa245527e743f9e1f20d76b64ae6acc9f840332874bde146bb81c4fb6b5ca5  src-tauri/src/git/cli_writer.rs
@@ -121,11 +129,20 @@ d2780a7e7c7b7c116b30aa1c06a704b97b1089bccb1eae48337b1cb0bbaf0901  src-tauri/src/
 
 ### SAFE-2 · Clone 流程与布局（2026-12-24）
 
-SAFE-1 的 66 项与 `c689191` 一致，摘要 `de224412baceadad815aef46a23ddcaa20efddd26a1546c57b6724c51d5892da`。新增两项只读夹具，仅限试验副本，仍按路径字节序合并，总摘要见页首。
+SAFE-1 的 66 项与 `c689191` 一致，摘要 `de224412baceadad815aef46a23ddcaa20efddd26a1546c57b6724c51d5892da`。新增两项只读夹具，仅限试验副本，仍按路径字节序合并，总摘要 `8634490bfe75c732eb32249517ffe0562a525813c11edd07f95267409a4f9674`。
 
 ```text
 348ef78e9f77ad39b8c8d3a748eb1384097d1cc6d65bfcc43cb0f6f36dc05cf5  probe/clone_barrier_upload_pack.py
 bd58b75b8c9bec71ab4278893fddaa4847d8991ce3be3a631ca0399a22bacd34  probe/fetch_receiving_check.py
+```
+
+### BRANCH-1 · 第一阶段分支与合并（2026-12-24）
+
+按用户要求单独调整产品规格与实施计划。以 SAFE-1 的 66 项为底，替换下列两项，其余 64 项不变，按路径字节序计算总摘要。SAFE-2 的两个试验夹具不属于产品。旧清单与结论保留。
+
+```text
+f1a4bd0e0eaf5e34fb235b98bac050221046c496a831842bd591c56a73589eda  docs/IMPLEMENTATION_PLAN.md
+ede49304dcc6117b06d395f74dddf7bb18c7af30733f616dfa91684b1e08cf1b  docs/PROJECT_SPEC.md
 ```
 
 ## 波次与任务卡
@@ -581,6 +598,20 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
 
 本机临时归档 `/tmp/ts2.qhcuqr2V/safe-003.tgz`（SHA-256 `2f222df98c4d432af633f4db734c0098dc83725f4ebcb0bc16687e06fd4f7f8f`），解包后 104 项校验一致。含 12 组命令、输出、时间与退出码，探针、清单及 `REPLAY.md`。
 
+### TX-BRANCH-001 · 分支主流程定向验证
+
+本次只调整项目文档。产品与测试基线 `c6891914f8cbba80e63ee6c5ff20caa3ce687e64`。此前 `turret-write-safety-001` 从 `265153b` 开始，SAFE-2 结果与暂停决定见 `f0a0e46`。调整前主仓与 archive 副本均核对 66/66；调整后 BRANCH-1 复核 66/66。
+
+在无 .git 的临时副本执行，独立 HOME、Git 配置、临时目录与 Cargo target，真实 Git 用例使用隔离夹具。以下退出码均为 0；日志与命令暂存 `/tmp/turret-branch.WxnmEgHo/evidence/`。
+
+| 观察层 | 命令与实际命中 | 能说明什么 |
+|---|---|---|
+| 组件单测 | `pnpm run test:unit 11C.2.test.ts 11C.3.test.ts`，27/27 | 分支树、菜单、工具栏与动作条件 |
+| 内存 UI | `pnpm run test:ui b.test.ts -t 'b0[237]:'` 2 过、16 过滤；改用 `-t b03` 1 过、17 过滤；`pnpm run test:ui a03.test.ts` 1/1 | 浏览与检出、历史与父提交、分支操作对话框和冲突出口。合计 4 个不同用例，过滤项不计通过。已有 Svelte 弃用提示 |
+| Rust 与 Git | src-tauri 下 `cargo test --locked --test acceptance -- b::b02_refs_tree b::b03_history b::b07_branch --test-threads=1`，3 过、0 忽略、57 过滤 | 真实引用、历史与文件变化；含脏改动保护、快进、非快进合并、变基、冲突 Continue 与 Abort |
+
+桌面端未启动。`src-tauri/src/lib.rs` 的 `resolve_trusted_app_data_dir` 由 Tauri 解析目录，启动时给书签和凭据元数据管理器使用。测试中的 `AppState::with_data_dir` 不会改变普通桌面进程的目录。不能用真实数据区做验收。未做 Tower 配对、Windows 实机、全量门禁或里程碑晋级。
+
 ## 本地检查点与恢复
 | 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
 |---|---|---|---|---|---|---|
@@ -605,6 +636,7 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
 | TX-SAFE-001 | SAFE-0 隔离验证（非绿灯） | 265153b | SAFE-0 / 见上方分包证据 | FAILED（含数据丢失反例） | NONE | 仅 SAFE-I 成功路径已接线；暂停其余相关写入与依赖派发 |
 | TX-SAFE-002 | SAFE-1 机制验证（非绿灯） | 265153b + SAFE-I 子项 | SAFE-1 / 见上方分包证据 | BLOCKED（执行期与取消保护未满足） | NONE | 先审定保护边界，不接入原型 |
 | TX-SAFE-003 | SAFE-2 Clone 隔离试验（非绿灯） | c689191 | SAFE-2 / 见上方原始与对照证据 | BLOCKED（接收区未隔离、解析取消有余留） | NONE | 不接入原型，先审定隔离和释放机制 |
+| TX-BRANCH-001 | 第一阶段分支体验（非晋级） | f0a0e46 | BRANCH-1 | 定向 34 项通过，真实桌面待验 | NONE | 核实桌面应用数据隔离，验证前两步 |
 
-未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001、TX-SAFE-002、TX-SAFE-003 / 有可验证的接收区排他写入和取消释放方案后再审
-下一波次唯一启动指令 = 优先在隔离测试仓验证桌面分支主流程：建分支、切换、提交、合并及冲突后继续或中止。暂停 SAFE-3 平台调研；五项 P0 不豁免，不进入 G-M1.1 或 12P。
+未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001 至 TX-SAFE-003 / 暂停专项，影响主流程时单独处理
+下一波次唯一启动指令 = 在独立应用数据环境验证桌面分支主流程：先建分支、提交、切回并合并，再核对冲突后继续及中止。未确认隔离不启动，不触及用户仓。
