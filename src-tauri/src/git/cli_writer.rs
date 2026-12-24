@@ -24896,6 +24896,8 @@ async fn set_repo_identity_with_test_hooks(
 mod tests {
     use super::*;
 
+    mod identity_guard;
+
     fn build_test_rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
