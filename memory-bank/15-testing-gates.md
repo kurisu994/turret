@@ -24,7 +24,7 @@ paths:
 
 ## 如何判定
 
-根目录可跑 `pnpm run test:unit 11C.2.test.ts` 或 `pnpm run test:ui b.test.ts`，`src-tauri/` 下跑 `cargo test --locked --test wave_11c` 或 `cargo test --locked --test acceptance b01`。完整门禁见 [AGENTS.md](../AGENTS.md)。
+分支主流程按[实施计划](../docs/IMPLEMENTATION_PLAN.md#第一阶段验收顺序)定向验收。`tests/ui/b.test.ts` 是内存 UI，`b07_branch` 在隔离仓运行真实 Git，二者均非真实桌面验收。`AppState::with_data_dir` 仅隔离使用该实例的测试，不能据此推定普通桌面进程也使用临时目录。完整门禁见 [AGENTS.md](../AGENTS.md)。
 
 - 测试同样受 `lint.mjs` 的双重断言禁令和 `check-platform-branches.mjs` 的平台白名单约束。新增检查用故障样本证明能拦截错误。
 - `scripts/perf.mjs` 仅 `10P` 输出 `BASELINE_FROZEN_ONLY`。`tests/perf/` 的预检与预算不能替代实机采样。正式阶段未采样时应显式失败。
