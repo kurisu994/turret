@@ -8,3 +8,4 @@ src-tauri/gen/
 coverage/
 .env
 .env.*
+temp/
