@@ -3,8 +3,12 @@ name: 11-desktop-platform
 description: Tauri 启动、窗口权限、系统环境与进程监管
 paths:
   - "src-tauri/src/main.rs"
+  - "src-tauri/src/desktop.rs"
+  - "src-tauri/src/desktop/**"
   - "src-tauri/src/platform.rs"
+  - "src-tauri/src/platform/**"
   - "src-tauri/src/env_fix.rs"
+  - "src-tauri/src/env_fix/**"
   - "src-tauri/Cargo.toml"
   - "src-tauri/build.rs"
   - "src-tauri/tauri.conf.json"
@@ -15,7 +19,7 @@ paths:
 
 ## 启动链路
 
-- `build.rs` 运行 `tauri_build`。`main.rs` 调用 `turret_lib::run()`，在 `lib.rs` 组装应用、窗口和 IPC。
+- `build.rs` 运行 `tauri_build`。`main.rs` 调用 `lib.rs` 导出的 `turret_lib::run()`。应用组装在 `desktop/startup.rs`，窗口生命周期在 `desktop/window.rs`，命令注册表仍在 `lib.rs`。
 - `tauri.conf.json` 的 `devUrl` 与 Vite 端口一致，构建读取 `../dist`。`main` 初始 1280 × 800，最小 900 × 600。验证窄窗、屏幕移除和缩放后的布局。
 - `capabilities/default.json` 限定 `main` 和 `repo-*`。按窗口及操作授予最小权限。改图片预览协议同时核对 CSP 与资源生命周期，不能关闭 CSP 解决加载失败。
 - Rust 2021、Tauri 2。Tokio 只用 `sync`、`time`、`process`、`rt-multi-thread`，无 `macros`。测试显式构造运行时，依赖或权限变更须按冻结流程协调。

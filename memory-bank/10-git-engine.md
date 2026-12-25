@@ -4,7 +4,9 @@ description: Git 只读扫描、仓库会话、写队列与 Diff 分片
 paths:
   - "src-tauri/src/git/**"
   - "src-tauri/src/repo_manager.rs"
+  - "src-tauri/src/repo_manager/**"
   - "src-tauri/src/watcher.rs"
+  - "src-tauri/src/watcher/**"
   - "src-tauri/src/thresholds.rs"
 ---
 

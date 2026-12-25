@@ -5,6 +5,7 @@ paths:
   - "src/*.ts"
   - "src/*.svelte"
   - "src/app.css"
+  - "src/app/**"
   - "src/components/**"
   - "src/stores/**"
   - "src/lib/actions.ts"
@@ -21,7 +22,7 @@ paths:
 ## 入口与分工
 
 - `src/main.ts` 挂载 `#app` 并裁决右键。`App.svelte` 协调窗口、仓库和任务。组件消费 `$stores` 的 Runes 状态，经 `$lib/ipc` 和 `$lib/ipc_m11` 调用后端。禁止直接访问 Tauri API、执行 Git 或保管凭据。
-- pnpm、Svelte 5、TypeScript strict、Vite 和 Tailwind CSS。设计变量归 `src/app.css`。`vite.config.ts` 负责 ES Worker、别名和 Vitest 的 Runes 编译，改后验证构建与测试。
+- pnpm、Svelte 5、TypeScript strict、Vite 和 Tailwind CSS。`App.svelte` 组装三栏，`src/app/` 存放窗口、分支、同步等控制器和子视图。设计变量归 `src/app.css`。`vite.config.ts` 负责 ES Worker、别名和 Vitest 的 Runes 编译，改后验证构建与测试。
 - `layout.svelte.ts` 负责窗口和分栏恢复，检查 900px 窄窗、缩放、屏幕移除和 Working Copy 上下分栏。拖动使用 Pointer Events，避免 HTML5 原生拖放。控件区防误选，输入、Diff 和提交详情保留复制能力。
 
 ## 切换与并发

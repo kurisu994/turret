@@ -5,7 +5,7 @@ Turret 是 macOS 14+ 与 Windows 10/11 上的图形化 Git 客户端。第一阶
 ## 一次操作如何流转
 
 1. **窗口与选择**。`src/main.ts` 挂载 Svelte 5 应用。`App.svelte` 协调书签和仓库视图，左栏决定上下文，中栏显示工作区或历史，右栏展示所选差异或提交详情。`src/stores/` 的 Runes 状态按仓库隔离选择、草稿、焦点与布局。
-2. **跨进程调用**。TypeScript 通过 `src/lib/ipc.ts` 及其 M1.1 扩展调用 Tauri 2。`src-tauri/src/main.rs` 调用 `turret_lib::run()`，`lib.rs` 统一注册命令、连接窗口、菜单、事件与 Rust 服务。Serde 负责 DTO 序列化，共享 JSON 金样约束两端。
+2. **跨进程调用**。TypeScript 通过 `src/lib/ipc.ts` 及其 M1.1 扩展调用 Tauri 2。`src-tauri/src/main.rs` 调用 `turret_lib::run()`，`lib.rs` 统一注册命令，`desktop/startup.rs` 组装窗口、菜单、事件与 Rust 服务。Serde 负责 DTO 序列化，共享 JSON 金样约束两端。
 3. **仓库真值**。`RepoManager` 以规范 gitdir 识别工作区。读端通过文件系统与只读 Git CLI 取得状态、历史、Diff。写端在每仓队列中调用系统 Git，重扫后发布新快照。外部文件变化、窗口聚焦和手工刷新都应回到这条读路径。
 4. **耗时任务**。Rust 使用 Tokio 管理异步任务。流式操作带身份和序号，界面在用户切换仓库或更改选择后丢弃过期结果。AI 读取固定的暂存快照，经 OpenAI 兼容 SSE 返回草稿，用户决定是否提交。Shiki 高亮在 Worker 执行，长列表由 TanStack 虚拟化。
 

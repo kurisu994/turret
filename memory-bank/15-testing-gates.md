@@ -3,6 +3,10 @@ name: 15-testing-gates
 description: 隔离 Git 夹具、契约金样、UI 测试和门禁证据
 paths:
   - "src-tauri/tests/**"
+  - "src-tauri/src/tests.rs"
+  - "src-tauri/src/**/tests.rs"
+  - "src-tauri/src/**/tests/**"
+  - "src-tauri/src/platform/platform_args.rs"
   - "tests/**"
   - "scripts/*.mjs"
 ---
@@ -13,7 +17,7 @@ paths:
 
 - `src-tauri/tests/acceptance.rs` 注册契约、`cases/a.rs` 与 `cases/b.rs`，`cases_a.rs` 仅占位。波次回归用 `wave_*.rs`（含 `wave_11c.rs`）。复用 `support/` 下的仓库、传输和 SSE 夹具。
 - `tests/unit/` 做定向回归。`tests/contract/` 与 Rust 共享 `tests/fixtures/contracts/` 金样。核对双向序列化和错误路径，禁止弱化断言。
-- `tests/ui/a-shared.ts` 在 Node 中提供内存宿主。媒体测试依赖 `dwebp`、`ffmpeg`、`xmllint`，显示效果另验 WebView。部分 Git 夹具需 Python 3。
+- `tests/ui/a-shared.ts` 在 Node 中提供内存宿主，`tests/ui/source-modules.ts` 为自定义渲染器加载 `src/app/`、`src/components/` 下真实的 TS 模块。媒体测试依赖 `dwebp`、`ffmpeg`、`xmllint`，显示效果另验 WebView。部分 Git 夹具需 Python 3。
 
 ## 隔离是验收前提
 
