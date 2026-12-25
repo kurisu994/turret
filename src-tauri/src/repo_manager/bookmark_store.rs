@@ -26,17 +26,41 @@ impl Drop for OwnedBookmarkTempFileGuard {
 pub(super) fn read_bookmark_store_file(
     store_path: &Path,
 ) -> Result<BookmarkStoreSnapshot, AppError> {
-    let bytes = match fs::read(store_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(empty_bookmark_store()),
-        Err(err) => {
-            return Err(AppError::io_error(format!(
-                "Failed to read bookmark store '{}' (original file preserved): {err}",
-                store_path.display()
-            ))
-            .with_sanitized_details(serde_json::json!({
-                "reason": "bookmark_store_io_error",
-            })));
+    let bytes = match crate::desktop::expected_isolated_app_data_dir_identity_for_file(store_path)?
+    {
+        Some(expected_dir_identity) => {
+            // D0 隔离模式：严格通过固定目录句柄与非跟随单硬链接读取防逃逸（P0-01）
+            match platform::read_pinned_regular_file_nofollow(store_path, expected_dir_identity) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(empty_bookmark_store()),
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "Failed to read bookmark store '{}' (original file preserved): {err}",
+                        store_path.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "bookmark_store_io_error",
+                    })));
+                }
+            }
+        }
+        None => {
+            // 非隔离生产模式：100% 沿用基线 fs::read 读取路径（P2-01）
+            match fs::read(store_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Ok(empty_bookmark_store());
+                }
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "Failed to read bookmark store '{}' (original file preserved): {err}",
+                        store_path.display()
+                    ))
+                    .with_sanitized_details(serde_json::json!({
+                        "reason": "bookmark_store_io_error",
+                    })));
+                }
+            }
         }
     };
 
@@ -404,12 +428,31 @@ pub(super) fn write_bookmark_store_file(
     let parent = store_path
         .parent()
         .ok_or_else(|| AppError::io_error("Bookmark store path has no parent directory"))?;
-    fs::create_dir_all(parent).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to create bookmark data directory '{}': {err}",
-            parent.display()
-        ))
-    })?;
+    let pinned_dir =
+        match crate::desktop::expected_isolated_app_data_dir_identity_for_file(store_path)? {
+            Some(expected_dir_identity) => Some(
+                platform::verify_pinned_regular_file_target_for_write(
+                    store_path,
+                    expected_dir_identity,
+                )
+                .map_err(|err| {
+                    AppError::io_error(format!(
+                        "Failed to verify bookmark data directory '{}' before write: {err}",
+                        parent.display()
+                    ))
+                })?,
+            ),
+            None => {
+                // 非隔离生产模式：100% 沿用基线建目录与原子替换路径（P2-01）
+                fs::create_dir_all(parent).map_err(|err| {
+                    AppError::io_error(format!(
+                        "Failed to create bookmark data directory '{}': {err}",
+                        parent.display()
+                    ))
+                })?;
+                None
+            }
+        };
 
     let bytes = serde_json::to_vec_pretty(store).map_err(|err| {
         AppError::serialization_error(format!("Failed to serialize bookmark store JSON: {err}"))
@@ -455,7 +498,13 @@ pub(super) fn write_bookmark_store_file(
     })?;
     drop(file);
 
-    platform::atomic_replace_file(&tmp_path, store_path).map_err(|err| {
+    match pinned_dir {
+        Some(ref pinned) => {
+            platform::atomic_replace_pinned_regular_file(pinned, &tmp_path, store_path)
+        }
+        None => platform::atomic_replace_file(&tmp_path, store_path),
+    }
+    .map_err(|err| {
         AppError::io_error(format!(
             "Failed to atomically replace bookmark store '{}': {err}",
             store_path.display()

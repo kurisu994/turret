@@ -15,6 +15,72 @@ impl ProcessRunner {
         self
     }
 
+    /// 判断当前执行器是否处于 D0 隔离模式
+    pub fn is_d0_isolated(&self) -> bool {
+        self.env_state.is_d0_isolated()
+    }
+
+    /// 测试专用：对已有 `std::process::Command` 执行与 `run_command` 同源的隔离环境补齐与继承 `GIT_*` 剥离，便于精确断言 `git --version` 探针环境
+    #[cfg(test)]
+    pub(crate) fn prepare_command_envs_for_test(
+        &self,
+        cmd: &mut std::process::Command,
+    ) -> Result<(), AppError> {
+        self.apply_missing_isolation_envs(cmd, false)?;
+        platform::strip_unconfigured_inherited_git_env(cmd);
+        Ok(())
+    }
+
+    /// 按跨平台环境变量名匹配规则将缺失的受控隔离变量补齐到命令（保留命令上已显式设置的非移除键值，P1-01）
+    fn apply_missing_isolation_envs(
+        &self,
+        cmd: &mut std::process::Command,
+        non_interactive: bool,
+    ) -> Result<(), AppError> {
+        let mut default_iso_envs = self.env_state.default_git_env_overrides();
+        if default_iso_envs.is_empty() && crate::desktop::is_isolated_data_dir_env_set() {
+            // 进程设置了隔离环境变量但隔离运行时尚未初始化时 fail-closed 拒绝，绝不放行未隔离 Git 子进程
+            if let Some(iso) = crate::desktop::get_initialized_isolated_runtime()? {
+                default_iso_envs = iso.git_env_overrides();
+            }
+        }
+        if self.extra_envs.is_empty() && default_iso_envs.is_empty() {
+            return Ok(());
+        }
+
+        let is_windows = platform::current_platform() == PlatformTarget::Windows;
+        let mut explicit_keys: Vec<OsString> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_os_string()))
+            .collect();
+        let has_explicit_key = |keys: &[OsString], target: &OsStr| -> bool {
+            keys.iter().any(|existing| {
+                if is_windows {
+                    existing
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(target.as_encoded_bytes())
+                } else {
+                    existing.as_encoded_bytes() == target.as_encoded_bytes()
+                }
+            })
+        };
+
+        for (key, value) in self.extra_envs.iter().chain(default_iso_envs.iter()) {
+            if is_protected_runner_env_key(key) {
+                continue;
+            }
+            if non_interactive && is_runner_non_interactive_blocked_key(key) {
+                continue;
+            }
+            if has_explicit_key(&explicit_keys, key) {
+                continue;
+            }
+            cmd.env(key, value);
+            explicit_keys.push(key.clone());
+        }
+        Ok(())
+    }
+
     /// 构建跨平台 Git 命令描述（自动解析可执行路径并应用认证与进程树策略）
     pub fn build_git_spec(
         &self,
@@ -63,14 +129,30 @@ impl ProcessRunner {
         let mut std_cmd = platform::build_std_command_os(&os_spec);
         platform::prepare_process_group(&mut std_cmd);
         let non_interactive = matches!(auth_mode, AuthMode::BackgroundNonInteractive);
-        for (key, value) in &self.extra_envs {
+        let default_iso_envs = self.env_state.default_git_env_overrides();
+        let is_windows = platform::current_platform() == PlatformTarget::Windows;
+        let mut applied_keys: Vec<OsString> = Vec::new();
+        for (key, value) in self.extra_envs.iter().chain(default_iso_envs.iter()) {
             if is_protected_runner_env_key(key) {
                 continue;
             }
             if non_interactive && is_runner_non_interactive_blocked_key(key) {
                 continue;
             }
+            let already_set = applied_keys.iter().any(|existing| {
+                if is_windows {
+                    existing
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(key.as_encoded_bytes())
+                } else {
+                    existing.as_encoded_bytes() == key.as_encoded_bytes()
+                }
+            });
+            if already_set {
+                continue;
+            }
             std_cmd.env(key, value);
+            applied_keys.push(key.clone());
         }
         std_cmd.env("PATH", self.env_state.merged_path_env());
         std_cmd
@@ -86,6 +168,10 @@ impl ProcessRunner {
         };
         let mut std_cmd = platform::build_std_command_os(&os_spec);
         platform::prepare_process_group(&mut std_cmd);
+        let _ = self.apply_missing_isolation_envs(
+            &mut std_cmd,
+            matches!(spec.policy.auth_mode, AuthMode::BackgroundNonInteractive),
+        );
         std_cmd.env("PATH", self.env_state.merged_path_env());
 
         let mut cmd = tokio::process::Command::from(std_cmd);
@@ -135,6 +221,8 @@ impl ProcessRunner {
         }
 
         let program_label = cmd.get_program().to_string_lossy().into_owned();
+        // P1-01：在剥离未配置继承 `GIT_*` 之前，先补齐冻结 ipc.rs 版本探针等入口缺失的 D0 隔离环境变量
+        self.apply_missing_isolation_envs(&mut cmd, false)?;
         platform::strip_unconfigured_inherited_git_env(&mut cmd);
         let is_windows = platform::current_platform() == PlatformTarget::Windows;
         let has_explicit_path = cmd.get_envs().any(|(k, _)| {

@@ -130,6 +130,8 @@ fn spaced_executable_path_and_spaced_arguments_execute_properly() {
         initial_system_path: OsString::new(),
         generation: Arc::new(AtomicU64::new(0)),
         refresh_started: Arc::new(AtomicBool::new(false)),
+        isolated_mode: Arc::new(AtomicBool::new(false)),
+        isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
     };
     assert_eq!(
         custom_state.resolve_git_program(None),
@@ -630,6 +632,8 @@ fn resolve_git_program_skips_non_executable_files_and_picks_later_executable() {
         initial_system_path: OsString::new(),
         generation: Arc::new(AtomicU64::new(0)),
         refresh_started: Arc::new(AtomicBool::new(false)),
+        isolated_mode: Arc::new(AtomicBool::new(false)),
+        isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
     };
 
     assert_eq!(state.resolve_git_program(None), exec_git.to_string_lossy());
@@ -944,6 +948,8 @@ fn resolve_git_program_os_rejects_0641_owned_non_executable_and_picks_0755() {
         initial_system_path: OsString::new(),
         generation: Arc::new(AtomicU64::new(0)),
         refresh_started: Arc::new(AtomicBool::new(false)),
+        isolated_mode: Arc::new(AtomicBool::new(false)),
+        isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
     };
 
     assert_eq!(state.resolve_git_program_os(None), git_0755.as_os_str());

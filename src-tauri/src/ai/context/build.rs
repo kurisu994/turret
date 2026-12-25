@@ -27,8 +27,10 @@ pub async fn build_ai_commit_context(
     let env_state = handle
         .run_readonly_task(cancel, |ctx| async move { Ok(ctx.env_state) })
         .await?;
+    let extra_envs = handle.git_env_overrides();
 
-    build_ai_commit_context_with_env(fixed, options, &env_state, cancel).await
+    build_ai_commit_context_with_env_and_overrides(fixed, options, &env_state, &extra_envs, cancel)
+        .await
 }
 
 /// 使用显式 `EnvFixState` 基于不可变 `FixedIndexSnapshot` 纯只读构建 AI Commit 上下文
@@ -36,6 +38,17 @@ pub async fn build_ai_commit_context_with_env(
     fixed: &FixedIndexSnapshot,
     options: AiContextOptions,
     env_state: &EnvFixState,
+    cancel: Option<&CancellationToken>,
+) -> Result<AiCommitContext, AppError> {
+    build_ai_commit_context_with_env_and_overrides(fixed, options, env_state, &[], cancel).await
+}
+
+/// 使用显式 `EnvFixState` 与受控 Git 隔离环境变量覆盖纯只读构建 AI Commit 上下文
+async fn build_ai_commit_context_with_env_and_overrides(
+    fixed: &FixedIndexSnapshot,
+    options: AiContextOptions,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
     cancel: Option<&CancellationToken>,
 ) -> Result<AiCommitContext, AppError> {
     check_cancelled(cancel, "AI commit context build cancelled before start")?;
@@ -87,7 +100,7 @@ pub async fn build_ai_commit_context_with_env(
         ))
     })??;
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(extra_envs.to_vec());
     let empty_tree_oid = if is_sha256 {
         EMPTY_TREE_OID_SHA256
     } else {

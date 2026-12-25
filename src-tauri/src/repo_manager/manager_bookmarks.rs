@@ -60,7 +60,7 @@ impl RepoManager {
     /// 同步读取持久化书签、分组文件夹与最近打开列表，并为有效仓库填充 `BookmarkRepoSummary`（兼容同步测试调用）
     pub fn list_bookmarks(&self) -> Result<BookmarkStoreSnapshot, AppError> {
         let open_handles = self.snapshot_open_handles();
-        let raw_dir = self.data_dir();
+        let raw_dir = self.resolve_bookmark_data_dir()?;
         let store = load_bookmark_store_on_disk(
             &raw_dir,
             &open_handles,
@@ -75,7 +75,7 @@ impl RepoManager {
     /// 磁盘读取在 `spawn_blocking` 中执行，书签仓库摘要经受监管子进程、超时保护与有界并发计算，绝不阻塞 Tokio 工作线程。
     pub async fn list_bookmarks_async(&self) -> Result<BookmarkStoreSnapshot, AppError> {
         let open_handles = self.snapshot_open_handles();
-        let raw_dir = self.data_dir();
+        let raw_dir = self.resolve_bookmark_data_dir()?;
         let bookmark_lock = Arc::clone(&self.bookmark_lock);
         let last_err = Arc::clone(&self.last_bookmark_error);
         let handles_for_load = open_handles.clone();
@@ -98,7 +98,7 @@ impl RepoManager {
         request: BookmarkMutationRequest,
     ) -> Result<BookmarkStoreSnapshot, AppError> {
         let open_handles = self.snapshot_open_handles();
-        let raw_dir = self.data_dir();
+        let raw_dir = self.resolve_bookmark_data_dir()?;
         let timeout = self.bookmark_summary_timeout();
 
         // 若为新增书签，在持书签文件锁之前保留原始路径并执行真实 Git 仓库身份校验（P1-09 / P1-10）
@@ -142,7 +142,7 @@ impl RepoManager {
         request: BookmarkMutationRequest,
     ) -> Result<BookmarkStoreSnapshot, AppError> {
         let open_handles = self.snapshot_open_handles();
-        let raw_dir = self.data_dir();
+        let raw_dir = self.resolve_bookmark_data_dir()?;
         let timeout = self.bookmark_summary_timeout();
 
         let prepared_add = match &request {

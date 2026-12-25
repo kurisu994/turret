@@ -31,13 +31,15 @@ pub(super) struct EnvFixInner {
     pub(super) diagnostic: Option<String>,
 }
 
-/// 非阻塞环境 PATH 管理状态（首帧立即使用内置系统路径，后台异步融合登录 Shell 环境）
+/// 非阻塞环境 PATH 管理状态（首帧立即使用内置系统路径，后台异步融合登录 Shell 环境；D0 隔离模式下禁用真实登录 Shell 并注入受控 Git 隔离变量）
 #[derive(Debug, Clone)]
 pub struct EnvFixState {
     pub(super) inner: Arc<RwLock<EnvFixInner>>,
     pub(super) initial_system_path: OsString,
     pub(super) generation: Arc<AtomicU64>,
     pub(super) refresh_started: Arc<AtomicBool>,
+    pub(super) isolated_mode: Arc<AtomicBool>,
+    pub(super) isolated_git_env_overrides: Arc<RwLock<Vec<(OsString, OsString)>>>,
 }
 
 pub(super) enum RefreshExtractOutcome {
@@ -111,11 +113,52 @@ impl EnvFixState {
             initial_system_path,
             generation: Arc::new(AtomicU64::new(0)),
             refresh_started: Arc::new(AtomicBool::new(false)),
+            isolated_mode: Arc::new(AtomicBool::new(false)),
+            isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
-    /// 幂等零阻塞触发后台登录 Shell PATH 刷新（全局仅触发一次，兼容非 Tokio 线程调用）
+    /// 启用 D0 显式隔离模式：禁用真实登录 Shell（`$SHELL -lc`）后台刷新并绑定进程级默认 Git 隔离环境变量（P1-01 / P1-02）
+    pub fn configure_isolation(&self, git_env_overrides: Vec<(OsString, OsString)>) {
+        self.isolated_mode.store(true, Ordering::Release);
+        self.refresh_started.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .isolated_git_env_overrides
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = git_env_overrides;
+    }
+
+    /// 判断当前环境状态是否处于 D0 隔离模式（本实例显式启用或进程设置了 `TURRET_ISOLATED_DATA_DIR`）
+    pub fn is_d0_isolated(&self) -> bool {
+        self.isolated_mode.load(Ordering::Acquire) || crate::desktop::is_isolated_data_dir_env_set()
+    }
+
+    /// 读取当前环境状态生效的默认 Git 隔离环境变量覆盖（非隔离模式为空；进程隔离启动时覆盖 `git --version` 等全部子进程）
+    pub fn default_git_env_overrides(&self) -> Vec<(OsString, OsString)> {
+        let local = self
+            .isolated_git_env_overrides
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !local.is_empty() {
+            return local;
+        }
+        if crate::desktop::is_isolated_data_dir_env_set() {
+            if let Ok(Some(iso)) = crate::desktop::get_initialized_isolated_runtime() {
+                return iso.git_env_overrides();
+            }
+        }
+        Vec::new()
+    }
+
+    /// 幂等零阻塞触发后台登录 Shell PATH 刷新（全局仅触发一次，兼容非 Tokio 线程调用；D0 隔离模式下严格禁用登录 Shell 刷新）
     pub fn ensure_background_refresh(&self, timeout: Duration) {
+        if self.is_d0_isolated() {
+            // P1-02：隔离模式严禁派生宿主 `$SHELL -lc` 执行用户登录脚本，继续使用受控初始 PATH
+            self.refresh_started.store(true, Ordering::SeqCst);
+            return;
+        }
         if !self.refresh_started.swap(true, Ordering::SeqCst) {
             if tokio::runtime::Handle::try_current().is_ok() {
                 drop(self.spawn_background_refresh(timeout));
@@ -190,12 +233,16 @@ impl EnvFixState {
         self.spawn_background_refresh_with_shell(timeout, None)
     }
 
-    /// 使用可选自定义 Shell 路径执行后台 PATH 刷新（复用统一 `ProcessRunner` 监管与超时整树终止）
+    /// 使用可选自定义 Shell 路径执行后台 PATH 刷新（复用统一 `ProcessRunner` 监管与超时整树终止；D0 隔离模式禁用真实登录 Shell）
     pub fn spawn_background_refresh_with_shell(
         &self,
         timeout: Duration,
         shell_override: Option<PathBuf>,
     ) -> tokio::task::JoinHandle<EnvPathStatus> {
+        if self.is_d0_isolated() {
+            let status = self.snapshot().status;
+            return tokio::spawn(async move { status });
+        }
         let runner = ProcessRunner::new(self.clone());
         self.spawn_background_refresh_outcome(timeout, move || async move {
             extract_login_shell_paths_with_runner(&runner, shell_override, timeout).await

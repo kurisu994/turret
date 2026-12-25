@@ -39,9 +39,11 @@ pub(super) fn builtin_system_paths(target: PlatformTarget) -> Vec<PathBuf> {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-            if let Some(home) = std::env::var_os("HOME") {
-                if !home.is_empty() {
-                    paths.push(PathBuf::from(home).join(".local").join("bin"));
+            if !crate::desktop::is_isolated_data_dir_env_set() {
+                if let Some(home) = std::env::var_os("HOME") {
+                    if !home.is_empty() {
+                        paths.push(PathBuf::from(home).join(".local").join("bin"));
+                    }
                 }
             }
             paths

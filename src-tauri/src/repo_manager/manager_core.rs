@@ -253,10 +253,13 @@ impl RepoManager {
     }
 }
 impl RepoManager {
-    /// 获取当前生效的书签持久化应用数据目录（优先返回显式配置目录，未配置时按需解析并缓存默认数据目录）
+    /// 获取当前生效的书签持久化应用数据目录（优先返回显式配置目录；隔离模式下复用冻结的隔离目录，绝不回退宿主默认目录）
     pub fn data_dir(&self) -> PathBuf {
         if let Some(configured) = lock_mutex(&self.data_dir).clone() {
             return configured;
+        }
+        if let Ok(Some(iso)) = crate::desktop::get_initialized_isolated_runtime() {
+            return iso.app_data_dir.clone();
         }
         let mut fallback = lock_mutex(&self.fallback_data_dir);
         if let Some(ref existing) = *fallback {
@@ -265,6 +268,18 @@ impl RepoManager {
         let resolved = default_bookmark_data_dir();
         *fallback = Some(resolved.clone());
         resolved
+    }
+
+    /// 按 fail-closed 语义解析书签读写使用的应用数据目录：
+    /// 隔离环境变量已设置但尚未配置目录且隔离运行时尚未初始化时直接返回错误，杜绝回退默认宿主书签目录（P1-06）。
+    pub(super) fn resolve_bookmark_data_dir(&self) -> Result<PathBuf, AppError> {
+        if let Some(configured) = lock_mutex(&self.data_dir).clone() {
+            return Ok(configured);
+        }
+        if let Some(iso) = crate::desktop::get_initialized_isolated_runtime()? {
+            return Ok(iso.app_data_dir.clone());
+        }
+        Ok(self.data_dir())
     }
 }
 impl RepoManager {
