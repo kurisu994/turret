@@ -126,12 +126,13 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
     deps.setSelectedCommitOid(null);
   }
 
-  /** 侧边栏分支/远端/标签单击（intent: 'BrowseHistory'）：仅切换历史浏览目标，绝不改 HEAD */
+  /** 侧边栏分支/远端/标签/分离头单击（intent: 'BrowseHistory'）：仅切换历史浏览目标，绝不改 HEAD */
   function handleSidebarBrowseRef(event: SidebarBranchSelectionEvent): void {
     if (event.intent !== 'BrowseHistory') {
       return;
     }
-    switchToHistoryView(event.refName);
+    // 分离头卡片使用 refName === 'HEAD'，映射到 null（默认 HEAD 提交历史）以复用既有历史视图与 detached 标签投影
+    switchToHistoryView(event.refName === 'HEAD' ? null : event.refName);
   }
 
   /** 侧边栏分支/远端/标签双击或右键「Checkout」（intent: 'Checkout'）：显式调用 repoCheckoutRef（传入完整引用） */

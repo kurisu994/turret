@@ -48,20 +48,25 @@ export function collectOpenRepoPaths(
   return paths;
 }
 
-/** 构建侧边栏分支分区输入 */
+/** 构建侧边栏分支分区输入（分离头态、Unborn 空仓及权威 refTree 为空时严禁捏造虚假 HEAD 本地分支） */
 export function buildSidebarBranches(
   activeRepoRefs: RefTreeSnapshot | null,
   snapshot: RepoSnapshot | null,
 ): SidebarBranchInput[] {
-  if (activeRepoRefs !== null && activeRepoRefs.localBranches.length > 0) {
+  const isDetached = snapshot?.headKind === 'Detached';
+  const isUnborn = snapshot?.headKind === 'Unborn';
+  if (activeRepoRefs !== null) {
+    if (activeRepoRefs.localBranches.length === 0) {
+      return [];
+    }
     return activeRepoRefs.localBranches.map((branch) => ({
       name: branch.shortName,
-      isHead: branch.isHead,
+      isHead: !isDetached && branch.isHead,
       ahead: branch.aheadBehind?.ahead,
       behind: branch.aheadBehind?.behind,
     }));
   }
-  if (!snapshot || !snapshot.headBranch) {
+  if (!snapshot || isDetached || isUnborn || !snapshot.headBranch) {
     return [];
   }
   return [{ name: snapshot.headBranch, isHead: true }];
@@ -130,12 +135,16 @@ export function resolveSidebarSelectedId(
   return 'workspace:history';
 }
 
-/** 推导历史视图当前引用短标签 */
+/** 推导历史视图当前引用短标签（分离头态明确显示 detached @ <shortOid>） */
 export function deriveActiveHistoryRefLabel(
   historyRefName: string | null,
   snapshot: RepoSnapshot | null,
 ): string {
-  if (historyRefName === null) {
+  if (historyRefName === null || historyRefName === 'HEAD') {
+    if (snapshot?.headKind === 'Detached') {
+      const shortOid = snapshot.headOid?.trim().slice(0, 7) ?? '';
+      return shortOid.length > 0 ? `HEAD (detached @ ${shortOid})` : 'HEAD (detached)';
+    }
     return snapshot?.headBranch ?? 'HEAD';
   }
   if (historyRefName.startsWith('refs/heads/')) {

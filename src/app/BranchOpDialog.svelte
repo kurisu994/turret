@@ -1,6 +1,7 @@
 <script lang="ts">
   // 分支轻量操作对话框视图（Rename / Delete / Merge / Rebase / Checkout）：与业务控制分离，持有自身 scoped styles 与焦点/Escape 交互。
   import { untrack } from 'svelte';
+  import type { HeadKind } from '$lib/ipc';
   import type {
     BranchOpDialogState,
     CheckoutDialogOption,
@@ -12,6 +13,8 @@
     checkoutOptions,
     renameValidation,
     headBranch,
+    headKind = null,
+    headOid = null,
     onClose,
     onSubmit,
     onDialogChange,
@@ -20,10 +23,27 @@
     checkoutOptions: readonly CheckoutDialogOption[];
     renameValidation: RenameDialogValidation;
     headBranch: string | null;
+    headKind?: HeadKind | null;
+    headOid?: string | null;
     onClose: () => void;
     onSubmit: (event: SubmitEvent) => void;
     onDialogChange: (next: BranchOpDialogState) => void;
   } = $props();
+
+  /** 面向用户的当前检出目标文案（区分正常本地分支与分离头） */
+  const currentTargetDesc = $derived.by<{ prefix: string; code: string }>(() => {
+    if (headKind === 'Detached') {
+      const shortOid = headOid?.trim().slice(0, 7) ?? '';
+      return {
+        prefix: '当前分离头',
+        code: shortOid.length > 0 ? `detached @ ${shortOid}` : 'HEAD (detached)',
+      };
+    }
+    return {
+      prefix: '当前分支',
+      code: headBranch ?? 'HEAD',
+    };
+  });
 
   let inputEl = $state<HTMLInputElement | null>(null);
 
@@ -168,7 +188,7 @@
         </label>
       {:else if dialog.kind === 'merge'}
         <p class="branch-op-desc">
-          将 <code class="branch-op-code">{dialog.entry.shortName}</code> 合并到当前分支 <code class="branch-op-code">{headBranch ?? 'HEAD'}</code>。如遇冲突将保留现场并交由 Working Copy 状态横幅处理。
+          将 <code class="branch-op-code">{dialog.entry.shortName}</code> 合并到{currentTargetDesc.prefix} <code class="branch-op-code">{currentTargetDesc.code}</code>。如遇冲突将保留现场并交由 Working Copy 状态横幅处理。
         </p>
         <label class="branch-op-checkbox-row" for="branch-op-merge-noff-checkbox">
           <input
@@ -191,7 +211,7 @@
         </label>
       {:else if dialog.kind === 'rebase'}
         <p class="branch-op-desc">
-          将当前分支 <code class="branch-op-code">{headBranch ?? 'HEAD'}</code> 的提交变基至 <code class="branch-op-code">{dialog.entry.shortName}</code> 之上。该操作会重写当前分支提交历史；如遇冲突将保留现场并交由 Working Copy 状态横幅接管。
+          将{currentTargetDesc.prefix} <code class="branch-op-code">{currentTargetDesc.code}</code> 的提交变基至 <code class="branch-op-code">{dialog.entry.shortName}</code> 之上。该操作会重写当前提交历史；如遇冲突将保留现场并交由 Working Copy 状态横幅接管。
         </p>
       {:else}
         {@const currentTargetRef = dialog.targetRef}

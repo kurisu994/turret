@@ -77,6 +77,8 @@
     checkoutOptions={shellDerived.checkoutDialogOptions}
     renameValidation={shellDerived.renameDialogValidation}
     headBranch={repoStore.snapshot?.headBranch ?? null}
+    headKind={repoStore.snapshot?.headKind ?? null}
+    headOid={repoStore.snapshot?.headOid ?? null}
     onClose={branchOps.closeBranchOpDialog}
     onSubmit={branchOps.handleBranchOpDialogSubmit}
     onDialogChange={(next) => {

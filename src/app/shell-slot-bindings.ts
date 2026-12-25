@@ -351,6 +351,18 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get refTree() {
       return shellDerived.activeRepoRefs;
     },
+    get headKind() {
+      return repoStore.snapshot?.headKind ?? null;
+    },
+    get headOid() {
+      return repoStore.snapshot?.headOid ?? null;
+    },
+    get headBranch() {
+      return repoStore.snapshot?.headBranch ?? null;
+    },
+    get canCreateBranchAtHead() {
+      return repoStore.snapshot?.allowedActions.canCreateBranchAtHead ?? false;
+    },
     get selectedRef() {
       return shellDerived.sidebarSelectedRef;
     },
@@ -371,7 +383,8 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get platform() {
       return shellDerived.keyboardPlatform;
     },
-    showBookmarksEntry: true,
+    // UI-2 收拢重复导航：由顶部单条主工具栏提供单一 Bookmarks 仓库切换入口，侧栏专注当前仓库导航与分支树
+    showBookmarksEntry: false,
     get bookmarksSelected() {
       return ui.activeView === 'bookmarks';
     },
@@ -385,6 +398,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onDeleteBranch: branchOps.openDeleteBranchDialog,
     onMergeIntoCurrent: branchOps.openMergeBranchDialog,
     onRebaseCurrentOnto: branchOps.openRebaseBranchDialog,
+    onCreateBranchAtHead,
   };
 
   /** Working Copy 状态横幅 Props 适配器 */
