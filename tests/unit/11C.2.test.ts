@@ -119,6 +119,7 @@ interface RefTreeContextMenuPayload {
 
 type BranchContextMenuActionId =
   | 'checkout'
+  | 'create_tracking_branch'
   | 'new_branch_from'
   | 'rename'
   | 'delete'
@@ -1505,11 +1506,37 @@ describe('11C.2 R2 远端/标签上下文菜单、键盘定位、多实例互斥
     expect(resolveBranchesTreeAriaLabel('tags')).toBe('标签引用树');
     expect(resolveBranchesTreeAriaLabel('tags', '自定义标签树')).toBe('自定义标签树');
 
-    // 纯函数校验：远端分支与标签的 6 项菜单启用与禁用规则（含中文原因及忙碌/禁用态）
-    for (const targetEntry of [remoteEntry, tagEntry]) {
-      const items = buildBranchContextMenuItems(targetEntry);
-      const byId = new Map(items.map((item) => [item.id, item]));
-      expect(items.map((i) => i.id)).toEqual([
+    // 纯函数校验：普通远端分支为 7 项（含「创建本地跟踪分支…」且 Checkout 标注「检出（分离头）」），
+    // 标签与 origin/HEAD 符号引用为标准 6 项（绝不误现「创建本地跟踪分支…」）
+    const remoteHeadEntry: RefEntry = {
+      fullName: 'refs/remotes/origin/HEAD',
+      shortName: 'origin/HEAD',
+      kind: 'RemoteBranch',
+      targetOid: remoteEntry.targetOid,
+      isHead: false,
+      upstreamFullName: null,
+      aheadBehind: null,
+      remoteName: 'origin',
+    };
+
+    const remoteItems = buildBranchContextMenuItems(remoteEntry);
+    expect(remoteItems.map((i) => i.id)).toEqual([
+      'checkout',
+      'create_tracking_branch',
+      'new_branch_from',
+      'rename',
+      'delete',
+      'merge_into_current',
+      'rebase_current_onto',
+    ]);
+    const remoteById = new Map(remoteItems.map((item) => [item.id, item]));
+    expect(remoteById.get('checkout')?.label).toBe('检出（分离头）');
+    expect(remoteById.get('create_tracking_branch')?.label).toContain('创建本地跟踪分支');
+    expect(remoteById.get('create_tracking_branch')?.disabled).toBe(false);
+
+    for (const nonTrackingEntry of [tagEntry, remoteHeadEntry]) {
+      const nonTrackItems = buildBranchContextMenuItems(nonTrackingEntry);
+      expect(nonTrackItems.map((i) => i.id)).toEqual([
         'checkout',
         'new_branch_from',
         'rename',
@@ -1517,6 +1544,11 @@ describe('11C.2 R2 远端/标签上下文菜单、键盘定位、多实例互斥
         'merge_into_current',
         'rebase_current_onto',
       ]);
+    }
+
+    for (const targetEntry of [remoteEntry, tagEntry]) {
+      const items = buildBranchContextMenuItems(targetEntry);
+      const byId = new Map(items.map((item) => [item.id, item]));
       expect(byId.get('checkout')?.disabled).toBe(false);
       expect(byId.get('new_branch_from')?.disabled).toBe(false);
       expect(byId.get('merge_into_current')?.disabled).toBe(false);
@@ -1764,10 +1796,15 @@ describe('11C.2 R2 远端/标签上下文菜单、键盘定位、多实例互斥
             source: 'context_menu',
           });
 
-          // 键盘 ContextMenu 打开后按 ArrowDown 聚焦 New Branch from… 再按 Enter 触发
+          // 键盘 ContextMenu 打开后按一次 ArrowDown 聚焦「创建本地跟踪分支…」，再按一次聚焦 New Branch from… 后 Enter 触发
           host.dispatchEvent(remoteLeaf, 'keydown', { key: 'ContextMenu' });
           flushSync();
           const secondMenu = host.findByTestId(root, 'branch-context-menu')!;
+          host.dispatchEvent(secondMenu, 'keydown', { key: 'ArrowDown' });
+          flushSync();
+          expect(document.activeElement).toBe(
+            host.findByTestId(root, 'branch-context-action-create_tracking_branch'),
+          );
           host.dispatchEvent(secondMenu, 'keydown', { key: 'ArrowDown' });
           flushSync();
           expect(document.activeElement).toBe(
