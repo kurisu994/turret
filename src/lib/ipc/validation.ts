@@ -1,0 +1,269 @@
+// M1.1 冻结数值边界、基础类型守卫与跨业务共享的字段校验工具
+
+import { isCommandError } from './errors';
+import type { CommandError } from './errors';
+import type { CloneTerminalKind } from './m11-clone';
+
+// 0. 跨边界冻结数值边界常量（与 Rust `ipc_m11.rs` 严格同源）
+// ============================================================================
+
+/** JavaScript IEEE-754 安全整数绝对值上界（2^53 - 1，与 Rust `MAX_JS_SAFE_INT` 严格一致） */
+export const MAX_JS_SAFE_INT = 9_007_199_254_740_991;
+
+/** 无符号 32 位整数上界（与 Rust `u32::MAX` 严格一致） */
+export const MAX_U32 = 4_294_967_295;
+
+/** 提交历史分页单次查询条数硬上限（与 Rust `MAX_HISTORY_PAGE_LIMIT` 严格一致） */
+export const MAX_HISTORY_PAGE_LIMIT = 1000;
+
+/** 写操作期望状态版本号最小合法值（与 Rust `MIN_EXPECTED_STATE_VERSION` 严格一致） */
+export const MIN_EXPECTED_STATE_VERSION = 1;
+/** 检查单操作通道标识是否包含 ASCII 控制字符（0x00..=0x1F 与 0x7F） */
+export function hasOperationIdControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断未知值是否为普通非数组对象 */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 检查字符串是否包含 NUL、换行符或其他 ASCII 控制字符（0x00..=0x1F 与 0x7F） */
+export function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 检查字符串是否包含任意空白字符或 ASCII 控制字符 */
+export function hasWhitespaceOrControlChar(value: string): boolean {
+  return hasControlChar(value) || /\s/.test(value);
+}
+
+/** 校验非空且不含控制字符的字符串 */
+export function isNonEmptyCleanString(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !hasControlChar(value)
+  );
+}
+
+/** 判定给定帧 kind 是否属于流式终态（completed / failed / cancelled） */
+export function isTerminalFrameKind(value: unknown): value is CloneTerminalKind {
+  return value === 'completed' || value === 'failed' || value === 'cancelled';
+}
+
+/** 判定给定值是否为合法的 JS 有符号安全整数（|n| <= MAX_JS_SAFE_INT） */
+export function isSafeJsInt(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    Math.abs(value) <= MAX_JS_SAFE_INT
+  );
+}
+
+/** 判定给定值是否为合法的非负 JS 安全整数（0..=MAX_JS_SAFE_INT） */
+export function isSafeNonNegativeInt(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_JS_SAFE_INT
+  );
+}
+
+/** 判定给定值是否为合法的无符号 32 位安全整数（0..=MAX_U32） */
+export function isValidU32(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_U32
+  );
+}
+
+/** 判定给定值是否为合法的期望状态版本号（MIN_EXPECTED_STATE_VERSION..=MAX_JS_SAFE_INT） */
+export function isValidExpectedStateVersion(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_EXPECTED_STATE_VERSION &&
+    value <= MAX_JS_SAFE_INT
+  );
+}
+
+/** 判定给定值是否为合法的历史分页 limit（1..=MAX_HISTORY_PAGE_LIMIT） */
+export function isValidHistoryLimit(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_HISTORY_PAGE_LIMIT
+  );
+}
+
+/** 判定给定值是否为合法的百分比整数（0..=100） */
+export function isValidPercent(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= 100
+  );
+}
+
+/** 判定给定值是否为结构与整数边界均合法的 CommandError */
+export function isValidCommandErrorValue(value: unknown): value is CommandError {
+  if (!isCommandError(value)) {
+    return false;
+  }
+  if (
+    value.latestStateVersion !== undefined &&
+    !isSafeNonNegativeInt(value.latestStateVersion)
+  ) {
+    return false;
+  }
+  if (
+    value.latestIndexVersion !== undefined &&
+    !isSafeNonNegativeInt(value.latestIndexVersion)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** 构造统一结构的 InvalidInput CommandError */
+export function createInvalidInputError(
+  message: string,
+  details: unknown,
+): CommandError {
+  return {
+    code: 'InvalidInput',
+    message,
+    retryable: false,
+    details,
+  };
+}
+
+/** 契约静态校验通用返回结构 */
+export interface M11ValidationResult {
+  ok: boolean;
+  errors: string[];
+}
+
+/** 将契约校验失败结果统一转为 InvalidInput CommandError 抛出 */
+export function assertM11Validation(
+  result: M11ValidationResult,
+  commandName: string,
+): void {
+  if (!result.ok) {
+    throw createInvalidInputError(
+      `${commandName} 参数校验失败：${result.errors.join('；')}`,
+      {
+        command: commandName,
+        errors: result.errors,
+      },
+    );
+  }
+}
+
+export function validateRequiredNonEmptyField(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+): void {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    errors.push(`${fieldName} 必须为非空字符串。`);
+    return;
+  }
+  if (hasControlChar(value)) {
+    errors.push(`${fieldName} 不得包含 NUL、换行符或控制字符。`);
+  }
+}
+
+export function validateNullableNonEmptyField(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+): void {
+  if (value === null) {
+    return;
+  }
+  validateRequiredNonEmptyField(value, fieldName, errors);
+}
+
+export function validateRequiredGitArgField(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+): void {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    errors.push(`${fieldName} 必须为非空字符串。`);
+    return;
+  }
+  if (hasWhitespaceOrControlChar(value)) {
+    errors.push(`${fieldName} 不得包含空白或控制字符。`);
+  }
+  if (value.trim().startsWith('-')) {
+    errors.push(`${fieldName} 不得以 '-' 开头（防止 Git CLI 选项注入）。`);
+  }
+}
+
+export function validateOptionalGitArgField(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+  allowUndefined = false,
+): void {
+  if (value === null || (allowUndefined && value === undefined)) {
+    return;
+  }
+  validateRequiredGitArgField(value, fieldName, errors);
+}
+
+export function validateExpectedStateVersionField(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+): void {
+  if (!isValidExpectedStateVersion(value)) {
+    errors.push(
+      `${fieldName} 必须为 ${MIN_EXPECTED_STATE_VERSION}..=${MAX_JS_SAFE_INT} 范围内的安全整数。`,
+    );
+  }
+}
+
+export function validateU32Field(
+  value: unknown,
+  fieldName: string,
+  errors: string[],
+  min = 0,
+): void {
+  if (!isValidU32(value) || value < min) {
+    errors.push(`${fieldName} 必须为 ${min}..=${MAX_U32} 范围内的安全整数。`);
+  }
+}
+
+export function validateAllowedKeys(
+  record: object,
+  allowedKeys: ReadonlySet<string>,
+  scopeLabel: string,
+  errors: string[],
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      errors.push(`${scopeLabel} 包含白名单之外的未知字段 "${key}"。`);
+    }
+  }
+}
