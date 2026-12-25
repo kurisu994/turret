@@ -3723,3 +3723,172 @@ fn strip_windows_verbatim_prefix_for_cmd_handles_drive_unc_and_plain_paths() {
         std::ffi::OsString::from("/tmp/plain/path")
     );
 }
+
+#[test]
+fn editor_launch_spec_builds_safe_shell_free_specs_for_all_platforms() {
+    let mac_path = std::path::Path::new("/Users/dev/repo/-weird script.command");
+    let mac_spec =
+        build_editor_launch_spec_for_target(PlatformTarget::MacOs, mac_path).expect("macOS spec");
+    assert_eq!(mac_spec.program, "open");
+    assert_eq!(
+        mac_spec.args,
+        vec![
+            std::ffi::OsString::from("-t"),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("/Users/dev/repo/-weird script.command"),
+        ]
+    );
+    assert!(mac_spec.wait_for_exit);
+
+    // Windows 必须将 fs::canonicalize 产出的 \\?\ 与 \\?\UNC\ Verbatim 路径规范化为常规 Win32 路径
+    let win_verbatim_drive = std::path::Path::new(r"\\?\C:\Users\dev\repo\conflict.bat");
+    let win_spec = build_editor_launch_spec_for_target(PlatformTarget::Windows, win_verbatim_drive)
+        .expect("Windows verbatim drive spec");
+    assert_eq!(win_spec.program, "notepad.exe");
+    assert_eq!(
+        win_spec.args,
+        vec![std::ffi::OsString::from(r"C:\Users\dev\repo\conflict.bat")]
+    );
+    assert!(!win_spec.wait_for_exit);
+    assert_ne!(win_spec.program, "cmd");
+    assert_ne!(win_spec.program, "cmd.exe");
+    assert_ne!(win_spec.program, "powershell");
+
+    let win_verbatim_unc = std::path::Path::new(r"\\?\UNC\fileserver\share\repo\src\conflict.ts");
+    let win_unc_spec =
+        build_editor_launch_spec_for_target(PlatformTarget::Windows, win_verbatim_unc)
+            .expect("Windows verbatim UNC spec");
+    assert_eq!(win_unc_spec.program, "notepad.exe");
+    assert_eq!(
+        win_unc_spec.args,
+        vec![std::ffi::OsString::from(
+            r"\\fileserver\share\repo\src\conflict.ts"
+        )]
+    );
+
+    // 超长 Verbatim 路径（>= 260 UTF-16 码元）保留 \\?\ 扩展前缀，避免破坏长路径边界
+    let long_tail = format!("{}\\conflict.ts", "a".repeat(265));
+    let long_verbatim = format!(r"\\?\C:\{long_tail}");
+    let win_long_spec = build_editor_launch_spec_for_target(
+        PlatformTarget::Windows,
+        std::path::Path::new(&long_verbatim),
+    )
+    .expect("Windows long verbatim path should preserve prefix");
+    assert_eq!(
+        win_long_spec.args,
+        vec![std::ffi::OsString::from(&long_verbatim)]
+    );
+
+    // Windows 拒绝尾随空格、尾随点、保留设备名与非法设备命名空间
+    for unsafe_win in [
+        r"\\?\C:\repo\conflict.txt ",
+        r"\\?\C:\repo\conflict.txt.",
+        r"\\?\C:\repo\CON.txt",
+        r"\\?\C:\repo\sub\nul",
+        r"\\?\C:\repo\LPT1.log",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.txt",
+        r"\\.\PhysicalDrive0",
+        "relative-win.txt",
+        "-dash-option",
+    ] {
+        assert!(
+            build_editor_launch_spec_for_target(
+                PlatformTarget::Windows,
+                std::path::Path::new(unsafe_win)
+            )
+            .is_err(),
+            "unsafe Windows path '{unsafe_win}' must be rejected"
+        );
+    }
+
+    // Linux 绝不使用通用 xdg-open，必须使用白名单纯文本编辑器并附带 `--` 选项终止符
+    let linux_path = std::path::Path::new("/home/dev/repo/中文 冲突.txt");
+    let linux_spec =
+        build_editor_launch_spec_for_target(PlatformTarget::Linux, linux_path).expect("Linux spec");
+    assert_ne!(linux_spec.program, "xdg-open");
+    assert!(LINUX_SAFE_TEXT_EDITORS.contains(&linux_spec.program.as_str()));
+    assert_eq!(
+        linux_spec.args,
+        vec![
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("/home/dev/repo/中文 冲突.txt"),
+        ]
+    );
+    assert!(!linux_spec.wait_for_exit);
+
+    // 三端统一拒绝非绝对路径（防止 `-` 开头选项注入）
+    for rel_or_flag in ["-rf", "--help", "src/conflict.ts", ""] {
+        for target in [
+            PlatformTarget::MacOs,
+            PlatformTarget::Windows,
+            PlatformTarget::Linux,
+        ] {
+            assert!(
+                build_editor_launch_spec_for_target(target, std::path::Path::new(rel_or_flag))
+                    .is_err(),
+                "non-absolute path '{rel_or_flag}' must be rejected on {target:?}"
+            );
+        }
+    }
+
+    // Linux 在受控 PATH 中仅采信白名单纯文本编辑器，绝不采信 xdg-open 或 Shell 注入
+    let linux_bin_dir = ExclusiveTempDir::new("turret-linux-editor-path").expect("temp dir");
+    let kate_bin = linux_bin_dir.path().join("kate");
+    std::fs::write(&kate_bin, b"#!/bin/sh\nexit 0\n").expect("write fake kate");
+    set_executable_permissions(&kate_bin).expect("chmod kate");
+    let xdg_bin = linux_bin_dir.path().join("xdg-open");
+    std::fs::write(&xdg_bin, b"#!/bin/sh\nexit 0\n").expect("write fake xdg-open");
+    set_executable_permissions(&xdg_bin).expect("chmod xdg-open");
+
+    let resolved_kate = resolve_editor_launch_spec_for_target(
+        PlatformTarget::Linux,
+        linux_path,
+        Some(linux_bin_dir.path().as_os_str()),
+        Some("xdg-open"),
+    )
+    .expect("Linux resolve ignores xdg-open and picks installed safe editor");
+    assert_eq!(resolved_kate.program, "kate");
+    assert_eq!(
+        resolved_kate.args,
+        vec![
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("/home/dev/repo/中文 冲突.txt"),
+        ]
+    );
+
+    let resolved_shell_inject = resolve_editor_launch_spec_for_target(
+        PlatformTarget::Linux,
+        linux_path,
+        Some(linux_bin_dir.path().as_os_str()),
+        Some("sh -c evil"),
+    )
+    .expect("Linux resolve rejects shell preference");
+    assert_eq!(resolved_shell_inject.program, "kate");
+
+    // 验证当前宿主 os_adapter 与快捷构造入口完全一致，并组装为无 Shell Command
+    let host_path = match current_platform() {
+        PlatformTarget::Windows => std::path::Path::new(r"\\?\C:\turret\sample.txt"),
+        PlatformTarget::MacOs | PlatformTarget::Linux => {
+            std::path::Path::new("/tmp/turret/ sample .txt")
+        }
+    };
+    let host_spec = build_editor_launch_spec(host_path).expect("host spec");
+    assert_eq!(
+        host_spec,
+        os_adapter::CurrentOsAdapter::build_editor_launch_spec(host_path).expect("adapter spec")
+    );
+    assert_eq!(
+        host_spec,
+        build_editor_launch_spec_for_target(current_platform(), host_path).expect("target spec")
+    );
+    let std_cmd = build_editor_std_command(&host_spec);
+    assert_eq!(
+        std_cmd.get_program(),
+        std::ffi::OsStr::new(&host_spec.program)
+    );
+    let actual_args: Vec<std::ffi::OsString> = std_cmd
+        .get_args()
+        .map(std::ffi::OsStr::to_os_string)
+        .collect();
+    assert_eq!(actual_args, host_spec.args);
+}

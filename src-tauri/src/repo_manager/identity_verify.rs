@@ -229,6 +229,34 @@ pub(super) fn verify_live_worktree_identity_sync(
 ) -> Result<(), AppError> {
     let latest_state = versions.map(|v| v.0);
     let latest_index = versions.map(|v| v.1);
+
+    // 不对已规范化的工作区根盲目跟随符号链接：若根路径被替换为符号链接/重解析点立即按身份漂移拒绝
+    let wt_meta = fs::symlink_metadata(&expected.worktree_root).map_err(|err| {
+        AppError::stale_state(
+            format!(
+                "Repository worktree root became unavailable at '{}': {err}",
+                expected.worktree_root.display()
+            ),
+            operation_id.clone(),
+            latest_state,
+            latest_index,
+        )
+    })?;
+    if wt_meta.file_type().is_symlink()
+        || platform::is_symlink_or_reparse_point(&expected.worktree_root).unwrap_or(false)
+        || !wt_meta.is_dir()
+    {
+        return Err(AppError::stale_state(
+            format!(
+                "Repository worktree root was replaced by a symlink or non-directory at '{}'",
+                expected.worktree_root.display()
+            ),
+            operation_id,
+            latest_state,
+            latest_index,
+        ));
+    }
+
     let actual = resolve_canonical_repo_paths(&expected.worktree_root).map_err(|err| {
         AppError::stale_state(
             format!(

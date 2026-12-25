@@ -52,7 +52,8 @@ pub(crate) use filesystem::{
     os_keychain_delete_secret, os_keychain_get_secret, os_keychain_set_secret, NativeKeychainError,
 };
 pub use policy_types::{
-    AuthMode, CancellationPolicy, CommandSpec, PathResolutionMode, PlatformTarget, ProcessPolicy,
+    AuthMode, CancellationPolicy, CommandSpec, EditorLaunchSpec, PathResolutionMode,
+    PlatformTarget, ProcessPolicy,
 };
 pub use process_io::ExclusiveTempDir;
 use process_io::PROCESS_TREE_SEQ;
@@ -80,8 +81,9 @@ use process_tree_identity::{
     PROCESS_TREE_NONCE_ENV,
 };
 pub use text_path::{
-    format_display_path, normalize_git_path, normalize_os_path, normalize_text, restore_text,
-    GitRawPath, LineEnding, NormalizedPath, NormalizedText,
+    format_display_path, normalize_git_path, normalize_os_path, normalize_text,
+    normalize_windows_editor_target_path, restore_text, GitRawPath, LineEnding, NormalizedPath,
+    NormalizedText,
 };
 
 /// Windows 创建标志接收器 trait：由 `std::process::Command` 与记录适配器共用，消除测试与生产脱节假绿
@@ -189,6 +191,13 @@ pub trait PlatformOsAdapter {
 
     /// 将平台进程策略应用到底层命令适配器
     fn configure_command<C: ProcessCommandAdapter>(cmd: &mut C, policy: &ProcessPolicy);
+
+    /// 为规范化后的目标文件构造无 Shell 外部编辑器启动规格（强制绝对路径与跨平台路径规范化）
+    fn build_editor_launch_spec(
+        canonical_path: &std::path::Path,
+    ) -> Result<EditorLaunchSpec, String> {
+        build_editor_launch_spec_for_target(Self::target(), canonical_path)
+    }
 }
 
 /// 共享的 Windows 平台策略核心实现（由生产 Windows 适配器与跨端同源测试共用）
@@ -222,8 +231,8 @@ pub mod os_adapter {
     mod termination;
 
     use super::{
-        apply_windows_os_policy_to, PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter,
-        ProcessPolicy,
+        apply_windows_os_policy_to, build_editor_launch_spec_for_target, EditorLaunchSpec,
+        PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter, ProcessPolicy,
     };
 
     pub(crate) use file_identity::{
@@ -269,6 +278,12 @@ pub mod os_adapter {
         fn configure_command<C: ProcessCommandAdapter>(cmd: &mut C, policy: &ProcessPolicy) {
             apply_windows_os_policy_to(cmd, policy);
         }
+
+        fn build_editor_launch_spec(
+            canonical_path: &std::path::Path,
+        ) -> Result<EditorLaunchSpec, String> {
+            build_editor_launch_spec_for_target(PlatformTarget::Windows, canonical_path)
+        }
     }
 
     pub(crate) fn set_std_creation_flags(cmd: &mut std::process::Command, flags: u32) {
@@ -297,8 +312,8 @@ pub mod os_adapter {
     mod termination_sync;
 
     use super::{
-        apply_posix_os_policy, PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter,
-        ProcessPolicy,
+        apply_posix_os_policy, build_editor_launch_spec_for_target, EditorLaunchSpec,
+        PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter, ProcessPolicy,
     };
 
     pub(crate) use filesystem::{
@@ -342,6 +357,12 @@ pub mod os_adapter {
         fn configure_command<C: ProcessCommandAdapter>(cmd: &mut C, policy: &ProcessPolicy) {
             apply_posix_os_policy(cmd, policy);
         }
+
+        fn build_editor_launch_spec(
+            canonical_path: &std::path::Path,
+        ) -> Result<EditorLaunchSpec, String> {
+            build_editor_launch_spec_for_target(PlatformTarget::MacOs, canonical_path)
+        }
     }
 
     pub(crate) fn set_std_creation_flags(_cmd: &mut std::process::Command, _flags: u32) {}
@@ -367,8 +388,8 @@ pub mod os_adapter {
     mod termination_sync;
 
     use super::{
-        apply_posix_os_policy, PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter,
-        ProcessPolicy,
+        apply_posix_os_policy, build_editor_launch_spec_for_target, EditorLaunchSpec,
+        PlatformOsAdapter, PlatformTarget, ProcessCommandAdapter, ProcessPolicy,
     };
 
     pub(crate) use filesystem::{
@@ -412,6 +433,12 @@ pub mod os_adapter {
         fn configure_command<C: ProcessCommandAdapter>(cmd: &mut C, policy: &ProcessPolicy) {
             apply_posix_os_policy(cmd, policy);
         }
+
+        fn build_editor_launch_spec(
+            canonical_path: &std::path::Path,
+        ) -> Result<EditorLaunchSpec, String> {
+            build_editor_launch_spec_for_target(PlatformTarget::Linux, canonical_path)
+        }
     }
 
     pub(crate) fn set_std_creation_flags(_cmd: &mut std::process::Command, _flags: u32) {}
@@ -419,6 +446,231 @@ pub mod os_adapter {
 
 #[cfg(target_os = "linux")]
 pub use os_adapter::CurrentOsAdapter as LinuxOsAdapter;
+
+/// Linux 下允许作为外部纯文本编辑器唤起的受控图形文本编辑器白名单：
+/// 均支持 `-- <path>` 选项终止符，严禁使用通用 MIME 分发器（`xdg-open` / `gio`）或 Shell 以防 `.desktop` / 脚本执行。
+pub const LINUX_SAFE_TEXT_EDITORS: &[&str] = &[
+    "gnome-text-editor",
+    "gedit",
+    "kate",
+    "kwrite",
+    "mousepad",
+    "xed",
+    "pluma",
+    "geany",
+    "leafpad",
+    "code",
+    "codium",
+    "subl",
+];
+
+/// 校验 POSIX（macOS / Linux）外部编辑器目标路径为绝对路径且不含 NUL，彻底杜绝 `-` 开头相对路径选项注入
+fn validate_posix_absolute_editor_path(
+    canonical_path: &std::path::Path,
+) -> Result<std::ffi::OsString, String> {
+    let bytes = canonical_path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return Err("外部编辑器目标路径必须为绝对路径，禁止使用相对路径或选项参数".to_string());
+    }
+    if bytes.contains(&0) {
+        return Err("外部编辑器目标路径包含 NUL 字节，已拒绝用外部编辑器打开".to_string());
+    }
+    Ok(canonical_path.as_os_str().to_os_string())
+}
+
+/// 从可选的 `VISUAL`/`EDITOR` 环境变量值中安全提取受控 Linux 纯文本编辑器白名单条目（拒绝带参数、Shell 元字符或非白名单命令）
+fn parse_safe_linux_editor_preference(
+    raw: &str,
+) -> Option<(Option<std::path::PathBuf>, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\'
+                )
+        })
+    {
+        return None;
+    }
+
+    if trimmed.starts_with('/') {
+        let candidate_path = std::path::PathBuf::from(trimmed);
+        let file_name = candidate_path.file_name()?.to_str()?;
+        let matched = LINUX_SAFE_TEXT_EDITORS
+            .iter()
+            .copied()
+            .find(|&allowed| allowed == file_name)?;
+        return Some((Some(candidate_path), matched));
+    }
+
+    if trimmed.contains('/') {
+        return None;
+    }
+
+    let matched = LINUX_SAFE_TEXT_EDITORS
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == trimmed)?;
+    Some((None, matched))
+}
+
+/// 在给定 `PATH` 环境变量中查找指定可执行文件名是否存在且可执行
+fn find_executable_in_path_env(path_env: &std::ffi::OsStr, program_name: &str) -> bool {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(program_name);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 按指定目标平台纯构造外部编辑器无 Shell 启动规格（绝不调用 Shell、通用 MIME `xdg-open` 或执行脚本文件）
+pub fn build_editor_launch_spec_for_target(
+    target: PlatformTarget,
+    canonical_path: &std::path::Path,
+) -> Result<EditorLaunchSpec, String> {
+    match target {
+        PlatformTarget::MacOs => {
+            let path_arg = validate_posix_absolute_editor_path(canonical_path)?;
+            Ok(EditorLaunchSpec {
+                program: "open".to_string(),
+                args: vec![
+                    std::ffi::OsString::from("-t"),
+                    std::ffi::OsString::from("--"),
+                    path_arg,
+                ],
+                wait_for_exit: true,
+            })
+        }
+        PlatformTarget::Windows => {
+            let path_arg = normalize_windows_editor_target_path(canonical_path)?;
+            Ok(EditorLaunchSpec {
+                program: "notepad.exe".to_string(),
+                args: vec![path_arg],
+                wait_for_exit: false,
+            })
+        }
+        PlatformTarget::Linux => {
+            let path_arg = validate_posix_absolute_editor_path(canonical_path)?;
+            Ok(EditorLaunchSpec {
+                program: LINUX_SAFE_TEXT_EDITORS[0].to_string(),
+                args: vec![std::ffi::OsString::from("--"), path_arg],
+                wait_for_exit: false,
+            })
+        }
+    }
+}
+
+/// 按目标平台与受控 `PATH`/编辑器偏好解析外部编辑器无 Shell 启动规格：
+/// - macOS 使用 `open -t -- <canonical_path>`；
+/// - Windows 规范化剥离常规 `\\?\` / `\\?\UNC\` 前缀后使用 `notepad.exe <path>`；
+/// - Linux 仅在受控图形纯文本编辑器白名单内匹配已安装编辑器并附加 `--` 选项终止符，严禁回退通用 `xdg-open`。
+pub fn resolve_editor_launch_spec_for_target(
+    target: PlatformTarget,
+    canonical_path: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+    preferred_editor: Option<&str>,
+) -> Result<EditorLaunchSpec, String> {
+    if target != PlatformTarget::Linux {
+        return build_editor_launch_spec_for_target(target, canonical_path);
+    }
+
+    let path_arg = validate_posix_absolute_editor_path(canonical_path)?;
+
+    if let Some(pref_raw) = preferred_editor {
+        if let Some((abs_candidate, allowed_name)) = parse_safe_linux_editor_preference(pref_raw) {
+            if let Some(abs_path) = abs_candidate {
+                if is_executable_file(&abs_path) {
+                    return Ok(EditorLaunchSpec {
+                        program: abs_path.to_string_lossy().into_owned(),
+                        args: vec![std::ffi::OsString::from("--"), path_arg],
+                        wait_for_exit: false,
+                    });
+                }
+            } else if path_env.is_some_and(|env| find_executable_in_path_env(env, allowed_name)) {
+                return Ok(EditorLaunchSpec {
+                    program: allowed_name.to_string(),
+                    args: vec![std::ffi::OsString::from("--"), path_arg],
+                    wait_for_exit: false,
+                });
+            }
+        }
+    }
+
+    if let Some(env) = path_env {
+        for &candidate in LINUX_SAFE_TEXT_EDITORS {
+            if find_executable_in_path_env(env, candidate) {
+                return Ok(EditorLaunchSpec {
+                    program: candidate.to_string(),
+                    args: vec![std::ffi::OsString::from("--"), path_arg],
+                    wait_for_exit: false,
+                });
+            }
+        }
+    }
+
+    Ok(EditorLaunchSpec {
+        program: LINUX_SAFE_TEXT_EDITORS[0].to_string(),
+        args: vec![std::ffi::OsString::from("--"), path_arg],
+        wait_for_exit: false,
+    })
+}
+
+/// 为当前宿主平台构造外部编辑器无 Shell 启动规格
+pub fn build_editor_launch_spec(
+    canonical_path: &std::path::Path,
+) -> Result<EditorLaunchSpec, String> {
+    os_adapter::CurrentOsAdapter::build_editor_launch_spec(canonical_path)
+}
+
+/// 为当前宿主平台结合受控 `PATH` 解析外部编辑器无 Shell 启动规格
+pub fn resolve_editor_launch_spec(
+    canonical_path: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<EditorLaunchSpec, String> {
+    let target = current_platform();
+    let preferred = if target == PlatformTarget::Linux {
+        std::env::var("VISUAL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("EDITOR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+    } else {
+        None
+    };
+    resolve_editor_launch_spec_for_target(target, canonical_path, path_env, preferred.as_deref())
+}
+
+/// 基于 `EditorLaunchSpec` 构造应用了当前平台进程策略的无 Shell `std::process::Command`
+pub fn build_editor_std_command(spec: &EditorLaunchSpec) -> std::process::Command {
+    // 复用统一平台进程策略构造（Windows 自动附带 `CREATE_NO_WINDOW`，前台交互不抑制图形环境）
+    let policy = build_git_command_spec(
+        current_platform(),
+        Some(spec.program.as_str()),
+        &[],
+        None,
+        AuthMode::ForegroundInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    )
+    .policy;
+    let os_spec = OsCommandSpec {
+        program: std::ffi::OsString::from(&spec.program),
+        args: spec.args.clone(),
+        cwd: None,
+        policy,
+    };
+    build_std_command_os(&os_spec)
+}
 
 /// 获取当前运行宿主平台标识
 pub fn current_platform() -> PlatformTarget {

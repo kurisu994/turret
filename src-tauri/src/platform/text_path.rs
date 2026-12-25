@@ -98,6 +98,50 @@ pub(super) fn decode_hex_nibble(ch: u8) -> Result<u8, String> {
         _ => Err(format!("Invalid hex character byte: {ch}")),
     }
 }
+/// Windows 传统 `MAX_PATH` 路径长度边界（含结尾 NUL 前为 259 个 UTF-16 码元；达到或超过 260 时需保留 `\\?\` 扩展前缀）
+const WINDOWS_CLASSIC_MAX_PATH: usize = 260;
+
+/// 判断路径段基名是否命中 Windows 保留设备名（大小写不敏感，防御剥离 `\\?\` 后触发设备访问或归一化截断）
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_stream = trimmed.split(':').next().unwrap_or(trimmed);
+    let stem = without_stream
+        .split('.')
+        .next()
+        .unwrap_or(without_stream)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// 剥离 Windows 扩展长度前缀（`\\?\C:\...` -> `C:\...`，`\\?\UNC\server\share\...` -> `\\server\share\...`），供 `cmd.exe` / `mklink` 等不支持 verbatim 前缀的命令行工具使用
 #[allow(dead_code)]
 pub(super) fn strip_windows_verbatim_prefix_for_cmd(path: &std::path::Path) -> std::ffi::OsString {
@@ -120,6 +164,123 @@ pub(super) fn strip_windows_verbatim_prefix_for_cmd(path: &std::path::Path) -> s
         }
     }
     path.as_os_str().to_os_string()
+}
+
+/// 规范化 Windows 外部编辑器目标路径：
+/// - 强制要求 Windows 绝对路径（盘符绝对路径、UNC 路径或 `\\?\` / `\\?\UNC\` Verbatim 路径），拒绝相对路径与设备命名空间（`\\.\`、`\\?\Volume{...}`）；
+/// - 在剥离 `\\?\` 前严格拦截尾随空格、尾随点与 Windows 保留设备名，避免 Win32 归一化静默截断并指向同目录其他文件；
+/// - 常规长度（`< MAX_PATH`）下通过 `strip_windows_verbatim_prefix_for_cmd` 将 `\\?\C:\...` / `\\?\UNC\...` 还原为 `C:\...` / `\\server\share\...`，兼容 Windows 11 新版 `notepad.exe`；
+/// - 超长 Verbatim 路径（`>= MAX_PATH` UTF-16 码元）保留 `\\?\` 前缀，避免破坏长路径边界。
+pub fn normalize_windows_editor_target_path(
+    canonical_path: &std::path::Path,
+) -> Result<std::ffi::OsString, String> {
+    let text = canonical_path.to_str().ok_or_else(|| {
+        "Windows 目标文件路径包含非法 UTF-8 字符，无法传递给外部编辑器".to_string()
+    })?;
+    if text.is_empty() || text.contains('\0') || text.chars().any(char::is_control) {
+        return Err("Windows 目标文件路径为空或包含非法控制字符，已拒绝打开".to_string());
+    }
+
+    let is_verbatim = text.starts_with(r"\\?\");
+    let (stripped_text, rel_tail): (String, String) = if let Some(rest) = text.strip_prefix(r"\\?\")
+    {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 4
+            && rest_bytes[0..3].eq_ignore_ascii_case(b"UNC")
+            && rest_bytes[3] == b'\\'
+        {
+            let unc_after_prefix = &rest[4..];
+            let mut parts = unc_after_prefix.splitn(3, '\\');
+            let server = parts.next().unwrap_or("");
+            let share = parts.next().unwrap_or("");
+            let tail = parts.next().unwrap_or("");
+            if server.is_empty() || share.is_empty() || tail.is_empty() {
+                return Err(
+                    "Windows UNC 扩展路径缺少服务器、共享名或目标文件路径，已拒绝打开".to_string(),
+                );
+            }
+            let stripped = strip_windows_verbatim_prefix_for_cmd(canonical_path)
+                .to_string_lossy()
+                .into_owned();
+            (stripped, tail.to_string())
+        } else if rest_bytes.len() >= 3
+            && rest_bytes[0].is_ascii_alphabetic()
+            && rest_bytes[1] == b':'
+            && rest_bytes[2] == b'\\'
+        {
+            let tail = &rest[3..];
+            if tail.is_empty() {
+                return Err("Windows 扩展目标路径仅指向盘符根目录，无法作为文件打开".to_string());
+            }
+            let stripped = strip_windows_verbatim_prefix_for_cmd(canonical_path)
+                .to_string_lossy()
+                .into_owned();
+            (stripped, tail.to_string())
+        } else {
+            return Err(
+                "不支持的 Windows 扩展设备路径命名空间，已拒绝用外部编辑器打开".to_string(),
+            );
+        }
+    } else if text.starts_with(r"\\.\") {
+        return Err("禁止通过外部编辑器打开 Windows 设备命名空间路径".to_string());
+    } else if let Some(unc_body) = text.strip_prefix(r"\\") {
+        let normalized_body = unc_body.replace('/', "\\");
+        let mut parts = normalized_body.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() || tail.is_empty() {
+            return Err("Windows UNC 路径缺少服务器、共享名或目标文件路径，已拒绝打开".to_string());
+        }
+        (format!(r"\\{normalized_body}"), tail.to_string())
+    } else {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let normalized = text.replace('/', "\\");
+            let tail = &normalized[3..];
+            if tail.is_empty() {
+                return Err("Windows 目标路径仅指向盘符根目录，无法作为文件打开".to_string());
+            }
+            (normalized.clone(), tail.to_string())
+        } else {
+            return Err(
+                "Windows 外部编辑器目标路径必须为绝对路径，禁止相对路径或选项参数".to_string(),
+            );
+        }
+    };
+
+    // 校验所有相对路径段，防止剥离 `\\?\` 后被 Win32 归一化静默截断或命中保留设备名
+    let mut segment_count = 0usize;
+    for seg in rel_tail.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("Windows 目标路径包含空段或目录穿越段，已拒绝用外部编辑器打开".to_string());
+        }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return Err(
+                "Windows 目标路径包含尾随空格或尾随点，剥离扩展前缀后可能引发路径归一化冲突，已拒绝打开"
+                    .to_string(),
+            );
+        }
+        if is_windows_reserved_device_name(seg) {
+            return Err("Windows 目标路径命中系统保留设备名，已拒绝用外部编辑器打开".to_string());
+        }
+        segment_count += 1;
+    }
+    if segment_count == 0 {
+        return Err("Windows 目标文件路径不能为空".to_string());
+    }
+
+    let stripped_utf16_len = stripped_text.encode_utf16().count();
+    if is_verbatim && stripped_utf16_len >= WINDOWS_CLASSIC_MAX_PATH {
+        // 超出传统 MAX_PATH 时保留原 `\\?\` 扩展前缀，避免破坏长路径边界
+        Ok(canonical_path.as_os_str().to_os_string())
+    } else {
+        Ok(std::ffi::OsString::from(stripped_text))
+    }
 }
 
 /// 翻转文件名中首个 ASCII 字母的大小写（用于只读探测目录所在卷的大小写敏感性）

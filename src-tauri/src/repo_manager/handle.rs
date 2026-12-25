@@ -402,7 +402,21 @@ impl RepoHandle {
     }
 }
 impl RepoHandle {
-    pub(super) async fn verify_live_worktree_identity_async(
+    /// 同步核验当前仓库句柄绑定的工作区、git_dir、common_dir 实时路径与物理文件身份（FileIdentity）未漂移
+    pub fn verify_live_worktree_identity_sync(
+        &self,
+        operation_id: Option<String>,
+    ) -> Result<(), AppError> {
+        verify_live_worktree_identity_sync(
+            &self.canonical_paths(),
+            &self.repo_id,
+            operation_id,
+            Some(self.current_versions()),
+        )
+    }
+
+    /// 异步核验当前仓库句柄绑定的工作区、git_dir、common_dir 实时路径与物理文件身份（FileIdentity）未漂移
+    pub async fn verify_live_worktree_identity_async(
         &self,
         operation_id: Option<String>,
     ) -> Result<(), AppError> {

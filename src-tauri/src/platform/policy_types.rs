@@ -79,3 +79,14 @@ pub struct CommandSpec {
     pub cwd: Option<String>,
     pub policy: ProcessPolicy,
 }
+
+/// 跨平台外部编辑器无 Shell 启动规格（隔离参数构造与实际系统进程唤起，防止脚本执行与参数注入）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorLaunchSpec {
+    /// 外部编辑器或系统文本打开器可执行程序名称（严禁使用 Shell 或通用 MIME 分发器）
+    pub program: String,
+    /// 传递给目标程序的独立 argv 参数列表
+    pub args: Vec<std::ffi::OsString>,
+    /// 是否阻塞等待启动器进程退出并核验退出状态（macOS `open` 需要等待，Windows/Linux 脱离启动并执行快速退出失败探测）
+    pub wait_for_exit: bool,
+}
