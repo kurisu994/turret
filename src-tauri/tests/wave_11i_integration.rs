@@ -3395,6 +3395,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 name: "feat/11i-publish".to_string(),
                 start_point: None,
                 checkout_after_create: true,
+                track_upstream: false,
                 operation_id: "op-11i-create-pub-br".to_string(),
                 expected_state_version: co_main.snapshot.state_version,
             },

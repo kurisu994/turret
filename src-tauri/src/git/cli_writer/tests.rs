@@ -1,5 +1,9 @@
 use super::*;
 
+mod branch_track_r3_regressions;
+mod branch_track_r4_regressions;
+mod branch_track_upstream;
+mod branch_track_upstream_edge;
 mod identity_guard;
 
 fn build_test_rt() -> tokio::runtime::Runtime {
@@ -7213,6 +7217,7 @@ fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
                 name: "feat/alpha".to_string(),
                 start_point: None,
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-create-stay".to_string(),
                 expected_state_version: snap0.state_version,
             },
@@ -7245,6 +7250,7 @@ fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
                 name: "feat/from-c1".to_string(),
                 start_point: Some(c1_oid.clone()),
                 checkout_after_create: true,
+                track_upstream: false,
                 operation_id: "op-11c1-create-co".to_string(),
                 expected_state_version: create_stay.snapshot.state_version,
             },
@@ -7278,6 +7284,7 @@ fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
                 name: "feat/alpha".to_string(),
                 start_point: Some(c1_oid.clone()),
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-create-dup".to_string(),
                 expected_state_version: create_checkout.snapshot.state_version,
             },
@@ -7534,6 +7541,7 @@ fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
                 name: "feat/impossible".to_string(),
                 start_point: None,
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-unborn-create".to_string(),
                 expected_state_version: u_snap.state_version,
             },
@@ -8222,6 +8230,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                 name: "feat/helper".to_string(),
                 start_point: None,
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-guard-seed".to_string(),
                 expected_state_version: snap0.state_version,
             },
@@ -8242,6 +8251,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                     name: "feat/stale".to_string(),
                     start_point: None,
                     checkout_after_create: false,
+                    track_upstream: false,
                     operation_id: "op-11c1-stale-create".to_string(),
                     expected_state_version: stale_ver,
                 },
@@ -8347,6 +8357,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                     name: "--force".to_string(),
                     start_point: None,
                     checkout_after_create: false,
+                    track_upstream: false,
                     operation_id: "op-11c1-dash-create-name".to_string(),
                     expected_state_version: live_ver,
                 },
@@ -8365,6 +8376,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                     name: "feat/ok-name".to_string(),
                     start_point: Some("--track=direct".to_string()),
                     checkout_after_create: true,
+                    track_upstream: false,
                     operation_id: "op-11c1-dash-create-sp".to_string(),
                     expected_state_version: live_ver,
                 },
@@ -8488,6 +8500,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                 name: "feat/locked".to_string(),
                 start_point: None,
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-ext-lock".to_string(),
                 expected_state_version: live_ver,
             },
@@ -8512,6 +8525,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                 name: "feat/cancelled".to_string(),
                 start_point: None,
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-11c1-pre-cancel".to_string(),
                 expected_state_version: handle.latest_snapshot().state_version,
             },
@@ -8592,6 +8606,7 @@ fn c_r1_p0_01_checkout_create_and_merge_protect_ignored_files_with_no_overwrite_
                 name: "feat/from-ignored-branch".to_string(),
                 start_point: Some("refs/heads/feat/adds-ignored".to_string()),
                 checkout_after_create: true,
+                track_upstream: false,
                 operation_id: "op-cr1-p001-create-co".to_string(),
                 expected_state_version: cur_ver,
             },
@@ -9147,6 +9162,7 @@ fn c_r1_p1_02_and_p1_03_ambiguous_branch_tag_frozen_oid_rename_full_ref_and_merg
                 name: "feat/from-branch-ref".to_string(),
                 start_point: Some("refs/heads/dup-ref".to_string()),
                 checkout_after_create: false,
+                track_upstream: false,
                 operation_id: "op-cr1-p102-create-branch".to_string(),
                 expected_state_version: snap0.state_version,
             },
@@ -9434,6 +9450,7 @@ fn c_r1_p1_04_post_write_rescan_failure_and_post_checkout_hook_failure_preserve_
                     name: "feat/created-with-hook".to_string(),
                     start_point: None,
                     checkout_after_create: true,
+                    track_upstream: false,
                     operation_id: "op-cr1-p104-create-hook".to_string(),
                     expected_state_version: snap_after_co.state_version,
                 },
