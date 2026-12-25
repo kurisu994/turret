@@ -10,6 +10,11 @@ import {
   normalizeDisplaySegments,
   formatFileDisplayLabel,
 } from './fileListModel';
+import {
+  evaluateDirectoryStageToggleEligibility,
+  resolveDirectoryToggleTargetPaths,
+  summarizeDirectoryEntries,
+} from './fileListDirModel';
 import type {
   FileListViewMode,
   FileTreeDirNode,
@@ -89,18 +94,26 @@ export function buildFileTree(files: readonly FileStatusEntry[]): FileTreeNode[]
   function finalize(
     node: InternalDirBuilder,
     depth: number,
-  ): { nodes: FileTreeNode[]; fileCount: number; conflictCount: number } {
+  ): {
+    nodes: FileTreeNode[];
+    fileCount: number;
+    conflictCount: number;
+    leafEntries: FileStatusEntry[];
+  } {
     const sortedDirs = [...node.dirs.values()].sort((left, right) =>
       compareLexicographically(left.name, right.name),
     );
     const dirNodes: FileTreeDirNode[] = [];
+    const collectedLeafEntries: FileStatusEntry[] = [];
     let totalFiles = 0;
     let totalConflicts = 0;
 
     for (const dir of sortedDirs) {
       const sub = finalize(dir, depth + 1);
+      const summary = summarizeDirectoryEntries(sub.leafEntries);
       totalFiles += sub.fileCount;
       totalConflicts += sub.conflictCount;
+      collectedLeafEntries.push(...sub.leafEntries);
       dirNodes.push({
         kind: 'dir',
         id: `dir:${dir.dirPath}`,
@@ -110,6 +123,11 @@ export function buildFileTree(files: readonly FileStatusEntry[]): FileTreeNode[]
         children: sub.nodes,
         fileCount: sub.fileCount,
         conflictCount: sub.conflictCount,
+        checkboxState: summary.checkboxState,
+        stagedCount: summary.stagedCount,
+        unstagedCount: summary.unstagedCount,
+        stageablePaths: summary.stageablePaths,
+        unstageablePaths: summary.unstageablePaths,
       });
     }
 
@@ -128,6 +146,7 @@ export function buildFileTree(files: readonly FileStatusEntry[]): FileTreeNode[]
         if (isConflictedEntry(entry)) {
           totalConflicts += 1;
         }
+        collectedLeafEntries.push(entry);
         return {
           kind: 'file',
           id: `file:${entry.repoPath}`,
@@ -142,6 +161,7 @@ export function buildFileTree(files: readonly FileStatusEntry[]): FileTreeNode[]
       nodes: [...dirNodes, ...fileNodes],
       fileCount: totalFiles,
       conflictCount: totalConflicts,
+      leafEntries: collectedLeafEntries,
     };
   }
 
@@ -212,6 +232,11 @@ export function flattenVisibleFileItems(
           expanded,
           fileCount: node.fileCount,
           conflictCount: node.conflictCount,
+          checkboxState: node.checkboxState,
+          stagedCount: node.stagedCount,
+          unstagedCount: node.unstagedCount,
+          stageablePaths: node.stageablePaths,
+          unstageablePaths: node.unstageablePaths,
         });
         if (expanded) {
           visit(node.children, node.id);
@@ -411,7 +436,38 @@ export function resolveFileListKeyAction(
         intent: eligibility.intent,
       };
     }
-    return { type: 'toggle_dir', dirPath: currentRow.dirPath };
+
+    // 树形视图目录行 Space：经目录三态资格门控后触发目录级暂存/取消暂存，与 ArrowLeft/ArrowRight/Enter 折叠展开互不冲突
+    const targetPaths = resolveDirectoryToggleTargetPaths(
+      currentRow.checkboxState,
+      currentRow.stageablePaths,
+      currentRow.unstageablePaths,
+    );
+    const isPendingOption = options?.isPending;
+    const dirPending =
+      typeof isPendingOption === 'function'
+        ? targetPaths.some((targetPath) => isPendingOption(targetPath))
+        : (isPendingOption ?? false);
+    const dirEligibility = evaluateDirectoryStageToggleEligibility({
+      dirPath: currentRow.dirPath,
+      checkboxState: currentRow.checkboxState,
+      stageablePaths: currentRow.stageablePaths,
+      unstageablePaths: currentRow.unstageablePaths,
+      hasRepo: options?.hasRepo ?? true,
+      allowedActions: options?.allowedActions,
+      isBusy: options?.isBusy ?? false,
+      isPending: dirPending,
+      hasStageHandler: options?.hasStageHandler,
+      hasUnstageHandler: options?.hasUnstageHandler,
+    });
+    if (!dirEligibility.allowed) {
+      return { type: 'none' };
+    }
+    return {
+      type: 'toggle_dir_stage',
+      row: currentRow,
+      intent: dirEligibility.intent,
+    };
   }
 
   switch (event.key) {

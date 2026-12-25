@@ -13,6 +13,10 @@
     stagedFileCount: number;
     /** 部分暂存（半选）文件数 */
     partialFileCount: number;
+    /** 本次将提交的已暂存文件总数（全暂存 + 部分暂存非冲突文件） */
+    commitIncludedCount?: number;
+    /** 存在工作区未暂存变更的文件数 */
+    unstagedFileCount?: number;
     /** 存在冲突的文件数 */
     conflictFileCount: number;
     /** 当前生效的视图模式（tree / flat） */
@@ -49,6 +53,8 @@
     fileCount,
     stagedFileCount,
     partialFileCount,
+    commitIncludedCount,
+    unstagedFileCount = 0,
     conflictFileCount,
     activeViewMode,
     canStageAll,
@@ -65,19 +71,62 @@
     onRetryError,
     onDismissError,
   }: FileListToolbarProps = $props();
+
+  const resolvedCommitIncludedCount = $derived<number>(
+    commitIncludedCount ?? stagedFileCount + partialFileCount,
+  );
 </script>
 
-<header class="file-list-toolbar">
-  <div class="file-summary" data-testid="file-list-summary">
-    <span class="summary-count">{fileCount} 个变更文件</span>
-    {#if stagedFileCount > 0}
-      <span class="summary-pill summary-pill-staged">已暂存 {stagedFileCount}</span>
-    {/if}
+<header class="file-list-toolbar" data-testid="file-list-toolbar">
+  <div
+    class="file-summary"
+    data-testid="file-list-summary"
+    data-staged-count={resolvedCommitIncludedCount}
+    data-partial-count={partialFileCount}
+    data-unstaged-count={unstagedFileCount}
+    data-conflict-count={conflictFileCount}
+  >
+    <span class="summary-count">{fileCount} 个变更</span>
+    <span
+      class={[
+        'summary-pill',
+        resolvedCommitIncludedCount > 0 ? 'summary-pill-staged' : 'summary-pill-neutral',
+      ]}
+      data-testid="file-list-summary-staged"
+      title={
+        resolvedCommitIncludedCount > 0
+          ? `本次将提交 ${resolvedCommitIncludedCount} 个已暂存文件（全暂存 ${stagedFileCount}，部分暂存 ${partialFileCount}）`
+          : '当前暂存区暂无将提交的文件'
+      }
+    >
+      将提交 {resolvedCommitIncludedCount}
+    </span>
     {#if partialFileCount > 0}
-      <span class="summary-pill summary-pill-partial">部分暂存 {partialFileCount}</span>
+      <span
+        class="summary-pill summary-pill-partial"
+        data-testid="file-list-summary-partial"
+        title={`有 ${partialFileCount} 个文件同时含已暂存与未暂存更改，仅暂存部分会进入本次提交`}
+      >
+        部分暂存 {partialFileCount}
+      </span>
+    {/if}
+    {#if unstagedFileCount > 0}
+      <span
+        class="summary-pill summary-pill-unstaged"
+        data-testid="file-list-summary-unstaged"
+        title={`工作区存在 ${unstagedFileCount} 个未暂存文件变更`}
+      >
+        未暂存 {unstagedFileCount}
+      </span>
     {/if}
     {#if conflictFileCount > 0}
-      <span class="summary-pill summary-pill-conflict">冲突 {conflictFileCount}</span>
+      <span
+        class="summary-pill summary-pill-conflict"
+        data-testid="file-list-summary-conflict"
+        title={`存在 ${conflictFileCount} 个冲突文件，解决并暂存后才可继续`}
+      >
+        冲突 {conflictFileCount}
+      </span>
     {/if}
   </div>
 
@@ -85,7 +134,7 @@
     <div class="view-mode-group" role="group" aria-label="文件列表视图切换">
       <button
         type="button"
-        class={['tool-btn', activeViewMode === 'tree' && 'tool-btn-active']}
+        class={['segment-btn', activeViewMode === 'tree' && 'segment-btn-active']}
         data-testid="file-list-mode-tree"
         aria-pressed={activeViewMode === 'tree'}
         onclick={() => onSwitchViewMode('tree')}
@@ -94,7 +143,7 @@
       </button>
       <button
         type="button"
-        class={['tool-btn', activeViewMode === 'flat' && 'tool-btn-active']}
+        class={['segment-btn', activeViewMode === 'flat' && 'segment-btn-active']}
         data-testid="file-list-mode-flat"
         aria-pressed={activeViewMode === 'flat'}
         onclick={() => onSwitchViewMode('flat')}
@@ -190,11 +239,12 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--wc-toolbar-gap);
+    padding: var(--wc-toolbar-pad-y) var(--wc-toolbar-pad-x);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .file-summary {
@@ -203,34 +253,55 @@
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
+    max-width: 100%;
   }
 
   .summary-count {
     font-size: var(--font-size-xs);
     font-weight: 600;
     color: var(--text-secondary);
+    white-space: nowrap;
   }
 
   .summary-pill {
-    padding: 0 var(--space-2);
+    display: inline-flex;
+    align-items: center;
+    padding: 0 var(--space-1-5);
+    border: var(--space-hairline) solid transparent;
     border-radius: var(--radius-pill);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .summary-pill-neutral {
+    background: var(--bg-panel);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
   }
 
   .summary-pill-staged {
-    background: var(--status-success-bg);
-    color: var(--status-success-text);
+    background: var(--wc-staged-bg);
+    border-color: var(--wc-staged-border);
+    color: var(--wc-staged-text);
   }
 
   .summary-pill-partial {
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
+    background: var(--wc-partial-bg);
+    border-color: var(--wc-partial-border);
+    color: var(--wc-partial-text);
+  }
+
+  .summary-pill-unstaged {
+    background: var(--wc-unstaged-bg);
+    border-color: var(--wc-unstaged-border);
+    color: var(--wc-unstaged-text);
   }
 
   .summary-pill-conflict {
     background: var(--status-error-bg);
+    border-color: var(--wc-conflict-row-border);
     color: var(--status-error-text);
   }
 
@@ -238,14 +309,56 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--wc-toolbar-gap);
+    min-width: 0;
+    max-width: 100%;
   }
 
-  .view-mode-group,
-  .bulk-actions {
+  .view-mode-group {
     display: inline-flex;
     align-items: center;
+    padding: var(--space-half);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-segment);
+    flex-shrink: 0;
+  }
+
+  .segment-btn {
+    padding: var(--space-half) var(--space-1-5);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .segment-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .segment-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  .segment-btn-active {
+    background: var(--bg-panel);
+    color: var(--accent-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-segment);
+  }
+
+  .bulk-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: var(--space-1);
+    min-width: 0;
   }
 
   .tool-btn {
@@ -274,23 +387,18 @@
     cursor: not-allowed;
   }
 
-  .tool-btn-active {
-    background: var(--bg-selected);
-    border-color: var(--accent-primary);
-    color: var(--accent-primary);
-    font-weight: 600;
-  }
-
   .file-list-error {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-    padding: var(--space-1) var(--space-3);
+    padding: var(--space-1) var(--wc-toolbar-pad-x);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     background: var(--status-error-bg);
     color: var(--status-error-text);
     font-size: var(--font-size-xs);
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .error-code-badge {
@@ -312,7 +420,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-3);
+    padding: var(--space-1) var(--wc-toolbar-pad-x);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-muted);
@@ -323,12 +431,14 @@
   }
 
   .col-checkbox {
-    width: calc(var(--space-3) + var(--space-2));
+    width: var(--wc-checkbox-col-width);
+    text-align: center;
+    white-space: nowrap;
     flex-shrink: 0;
   }
 
   .col-status {
-    width: calc(var(--space-3) + var(--space-1));
+    width: var(--wc-status-col-width);
     text-align: center;
     font-family: var(--font-mono);
     flex-shrink: 0;

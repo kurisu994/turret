@@ -6,6 +6,8 @@ import {
   formatFileDisplayLabel,
   getFileChangeStatusBadge,
   isConflictedEntry,
+  isStagedStatus,
+  isUnstagedStatus,
   resolveSpaceToggleAction,
   type FileCheckboxState,
   type FileDisplayLabel,
@@ -16,6 +18,19 @@ import {
   type FileStageToggleEligibility,
   type StatusBadgeInfo,
 } from './fileListModel';
+import {
+  evaluateDirectoryStageToggleEligibility,
+  getDirectoryCheckboxActionLabel,
+  resolveDirectoryToggleTargetPaths,
+} from './fileListDirModel';
+
+/** 目录行渲染期派生模型（含三态复选框资格、禁用原因与在途状态） */
+export type RenderedFileListDirRow = FileListVisibleDirRow & {
+  rowPending: boolean;
+  toggleEligibility: FileStageToggleEligibility;
+  checkboxDisabledReason: string | null;
+  checkboxActionLabel: string;
+};
 
 /** 文件行渲染期派生模型（替代模板内局部变量，保持 Svelte 5 Runes 纯派生） */
 export type RenderedFileListFileRow = FileListVisibleFileRow & {
@@ -30,12 +45,21 @@ export type RenderedFileListFileRow = FileListVisibleFileRow & {
 };
 
 /** 列表可见行渲染模型联合类型 */
-export type RenderedFileListRow = FileListVisibleDirRow | RenderedFileListFileRow;
+export type RenderedFileListRow = RenderedFileListDirRow | RenderedFileListFileRow;
 
 /** 文件列表顶部摘要统计数量 */
 export interface FileListSummaryCounts {
+  /** 已全量暂存文件数 */
   stagedFileCount: number;
+  /** 部分暂存（半选）文件数 */
   partialFileCount: number;
+  /** 本次将提交的已暂存文件总数（全暂存 + 部分暂存非冲突文件） */
+  commitIncludedCount: number;
+  /** 存在工作区未暂存变更的文件数（含纯未暂存、未跟踪及部分暂存的工作区改动） */
+  unstagedFileCount: number;
+  /** 仅在工作区未暂存的非冲突文件数 */
+  pureUnstagedFileCount: number;
+  /** 冲突文件数 */
   conflictFileCount: number;
 }
 
@@ -61,29 +85,48 @@ export interface BuildRenderedFileListRowsInput {
   isPathInFlight: (repoPath: string) => boolean;
 }
 
-/** 汇总文件列表中全暂存、部分暂存与冲突文件数量 */
+/** 汇总文件列表中将提交已暂存、全暂存、部分暂存、未暂存与冲突文件数量 */
 export function computeFileListSummaryCounts(
   files: readonly FileStatusEntry[],
 ): FileListSummaryCounts {
   let stagedFileCount = 0;
   let partialFileCount = 0;
+  let commitIncludedCount = 0;
+  let unstagedFileCount = 0;
+  let pureUnstagedFileCount = 0;
   let conflictFileCount = 0;
 
   for (const entry of files) {
+    const conflicted = isConflictedEntry(entry);
     const checkboxState = computeCheckboxState(entry);
     if (checkboxState === 'checked') {
       stagedFileCount += 1;
     } else if (checkboxState === 'indeterminate') {
       partialFileCount += 1;
     }
-    if (isConflictedEntry(entry)) {
+    if (conflicted) {
       conflictFileCount += 1;
+      continue;
+    }
+    const hasStaged = isStagedStatus(entry.indexStatus);
+    const hasUnstaged = isUnstagedStatus(entry.worktreeStatus);
+    if (hasStaged) {
+      commitIncludedCount += 1;
+    }
+    if (hasUnstaged) {
+      unstagedFileCount += 1;
+      if (!hasStaged) {
+        pureUnstagedFileCount += 1;
+      }
     }
   }
 
   return {
     stagedFileCount,
     partialFileCount,
+    commitIncludedCount,
+    unstagedFileCount,
+    pureUnstagedFileCount,
     conflictFileCount,
   };
 }
@@ -292,13 +335,44 @@ export function evaluateBulkActionsViewModel(
   };
 }
 
-/** 将可见列表行映射为包含徽标、展示名、在途态与能力门控的完整渲染行模型 */
+/** 将可见列表行映射为包含目录三态、徽标、展示名、在途态与能力门控的完整渲染行模型 */
 export function buildRenderedFileListRows(
   input: BuildRenderedFileListRowsInput,
 ): RenderedFileListRow[] {
   return input.visibleRows.map((row) => {
     if (row.kind === 'dir') {
-      return row;
+      const targetPaths = resolveDirectoryToggleTargetPaths(
+        row.checkboxState,
+        row.stageablePaths,
+        row.unstageablePaths,
+      );
+      const rowPending = targetPaths.some((targetPath) =>
+        input.isPathInFlight(targetPath),
+      );
+      const toggleEligibility = evaluateDirectoryStageToggleEligibility({
+        dirPath: row.dirPath,
+        checkboxState: row.checkboxState,
+        stageablePaths: row.stageablePaths,
+        unstageablePaths: row.unstageablePaths,
+        hasRepo: input.hasActiveRepo,
+        allowedActions: input.allowedActions,
+        isBusy: input.isBusy,
+        isPending: rowPending,
+        hasStageHandler: input.hasStageHandler,
+        hasUnstageHandler: input.hasUnstageHandler,
+      });
+      return {
+        ...row,
+        rowPending,
+        toggleEligibility,
+        checkboxDisabledReason: formatToggleDisableReason(toggleEligibility),
+        checkboxActionLabel: getDirectoryCheckboxActionLabel(
+          row.dirPath,
+          row.checkboxState,
+          targetPaths.length,
+          row.conflictCount,
+        ),
+      };
     }
 
     const rowPending = input.isPathInFlight(row.repoPath);

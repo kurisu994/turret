@@ -29,7 +29,15 @@
   } from './fileListModel';
   import * as __mod_fileListTree from './fileListTree';
   import * as __mod_fileListActions from './fileListActions';
+  import * as __mod_fileListDirModel from './fileListDirModel';
   import type { AllowedActions, CommandError, FileStatusEntry } from '$lib/ipc';
+  export const computeDirectoryCheckboxState = __mod_fileListDirModel.computeDirectoryCheckboxState;
+  export const summarizeDirectoryEntries = __mod_fileListDirModel.summarizeDirectoryEntries;
+  export const resolveDirectoryToggleIntent = __mod_fileListDirModel.resolveDirectoryToggleIntent;
+  export const resolveDirectoryToggleTargetPaths =
+    __mod_fileListDirModel.resolveDirectoryToggleTargetPaths;
+  export const evaluateDirectoryStageToggleEligibility =
+    __mod_fileListDirModel.evaluateDirectoryStageToggleEligibility;
   export const isStagedStatus = __mod_fileListModel.isStagedStatus;
   export const isUnstagedStatus = __mod_fileListModel.isUnstagedStatus;
   export const isConflictedEntry = __mod_fileListModel.isConflictedEntry;
@@ -496,6 +504,25 @@
     );
   }
 
+  function triggerToggleDirectory(row: FileListVisibleDirRow): void {
+    // 发起目录暂存/取消暂存前清理旧外部编辑器错误，确保最新操作结果可见
+    editorLauncher.clearError();
+    ensureCoordinatorRepoSynced();
+    void actionCoordinator.runDirectoryStageToggle(
+      row,
+      {
+        onStagePaths,
+        onUnstagePaths,
+      },
+      {
+        repoId,
+        hasRepo: hasActiveRepo,
+        allowedActions,
+        isBusy: effectiveBusy,
+      },
+    );
+  }
+
   function handleStageAllClick(): void {
     if (!bulkActions.canStageAll) {
       return;
@@ -570,6 +597,7 @@
       onSelectFile?.(entry);
     },
     triggerToggleFile,
+    triggerToggleDirectory,
     setDirCollapsed,
     toggleDirCollapsed,
   });
@@ -588,6 +616,8 @@
     fileCount={files.length}
     stagedFileCount={summaryCounts.stagedFileCount}
     partialFileCount={summaryCounts.partialFileCount}
+    commitIncludedCount={summaryCounts.commitIncludedCount}
+    unstagedFileCount={summaryCounts.unstagedFileCount}
     conflictFileCount={summaryCounts.conflictFileCount}
     {activeViewMode}
     canStageAll={bulkActions.canStageAll}
@@ -631,6 +661,7 @@
           canOpenInEditor={hasActiveRepo && !effectiveBusy && !isEditorOpening}
           pendingEditorPath={effectivePendingEditorPath}
           onSelectDir={selectDirRow}
+          onToggleDirStage={triggerToggleDirectory}
           onSelectFile={selectFileRow}
           onToggleFileStage={(entry) => triggerToggleFile(entry, false)}
           onOpenConflictInEditor={handleOpenConflictInEditor}

@@ -215,6 +215,55 @@
   --details-large-diff-accent: #b45309;
   --details-hint-pill-bg: #eef2ff;
   --details-hint-pill-text: #3730a3;
+
+  /* UI-5 工作区文件列表、双基准 Diff 与提交表单语义 Token（三段主题与 900px 窄窗严格对称） */
+  --wc-toolbar-pad-x: 12px;
+  --wc-toolbar-pad-y: 8px;
+  --wc-toolbar-gap: 8px;
+  --wc-row-pad-y: 4px;
+  --wc-row-indent-step: 12px;
+  --wc-row-min-height: 26px;
+  --wc-checkbox-size: 14px;
+  --wc-checkbox-col-width: 28px;
+  --wc-status-col-width: 18px;
+  --wc-composer-pad-x: 12px;
+  --wc-composer-pad-y: 10px;
+  --wc-composer-gap: 8px;
+  --wc-composer-options-min-width: 240px;
+  --wc-composer-body-min-height: 76px;
+  --wc-ai-bar-pad-x: 8px;
+  --wc-ai-bar-pad-y: 6px;
+  --wc-diff-basis-bar-pad-x: 14px;
+  --wc-diff-basis-bar-pad-y: 5px;
+
+  --wc-staged-bg: #dcfce7;
+  --wc-staged-border: #86efac;
+  --wc-staged-text: #166534;
+  --wc-partial-bg: #fef3c7;
+  --wc-partial-border: #f59e0b;
+  --wc-partial-text: #92400e;
+  --wc-unstaged-bg: #f1f5f9;
+  --wc-unstaged-border: #cbd5e1;
+  --wc-unstaged-text: #475467;
+  --wc-conflict-row-bg: #fef2f2;
+  --wc-conflict-row-border: #fca5a5;
+  --wc-amend-banner-bg: #eff6ff;
+  --wc-amend-banner-border: #93c5fd;
+  --wc-amend-banner-text: #1e40af;
+  --wc-hook-stage-bg: #ede9fe;
+  --wc-hook-stage-text: #5b21b6;
+  --wc-ai-degraded-bg: #f8fafc;
+  --wc-ai-degraded-border: #e2e8f0;
+  --wc-ai-degraded-text: #64748b;
+  --wc-basis-staged-bg: #ecfdf3;
+  --wc-basis-staged-border: #86efac;
+  --wc-basis-staged-text: #166534;
+  --wc-basis-unstaged-bg: #f8fafc;
+  --wc-basis-unstaged-border: #cbd5e1;
+  --wc-basis-unstaged-text: #334155;
+  --wc-submit-reason-bg: #f8fafc;
+  --wc-submit-reason-border: #d8dce4;
+  --wc-submit-reason-text: #475467;
 }
 
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
@@ -268,6 +317,24 @@
     --details-file-row-min-height: 24px;
     --details-icon-size: 11px;
     --details-toolbar-identity-min-width: 116px;
+    --wc-toolbar-pad-x: 8px;
+    --wc-toolbar-pad-y: 6px;
+    --wc-toolbar-gap: 4px;
+    --wc-row-pad-y: 3px;
+    --wc-row-indent-step: 8px;
+    --wc-row-min-height: 24px;
+    --wc-checkbox-size: 13px;
+    --wc-checkbox-col-width: 26px;
+    --wc-status-col-width: 16px;
+    --wc-composer-pad-x: 8px;
+    --wc-composer-pad-y: 8px;
+    --wc-composer-gap: 6px;
+    --wc-composer-options-min-width: 228px;
+    --wc-composer-body-min-height: 58px;
+    --wc-ai-bar-pad-x: 6px;
+    --wc-ai-bar-pad-y: 4px;
+    --wc-diff-basis-bar-pad-x: 10px;
+    --wc-diff-basis-bar-pad-y: 4px;
   }
 }
 
@@ -377,6 +444,35 @@
     --details-large-diff-accent: #fcd34d;
     --details-hint-pill-bg: rgba(79, 70, 229, 0.28);
     --details-hint-pill-text: #c7d2fe;
+
+    --wc-staged-bg: rgba(22, 101, 52, 0.34);
+    --wc-staged-border: rgba(134, 239, 172, 0.42);
+    --wc-staged-text: #86efac;
+    --wc-partial-bg: rgba(146, 64, 14, 0.34);
+    --wc-partial-border: rgba(252, 211, 77, 0.45);
+    --wc-partial-text: #fcd34d;
+    --wc-unstaged-bg: rgba(148, 163, 184, 0.16);
+    --wc-unstaged-border: rgba(148, 163, 184, 0.36);
+    --wc-unstaged-text: #cbd5e1;
+    --wc-conflict-row-bg: rgba(153, 27, 27, 0.26);
+    --wc-conflict-row-border: rgba(252, 165, 165, 0.42);
+    --wc-amend-banner-bg: rgba(30, 58, 95, 0.46);
+    --wc-amend-banner-border: rgba(96, 165, 250, 0.45);
+    --wc-amend-banner-text: #bfdbfe;
+    --wc-hook-stage-bg: rgba(109, 40, 217, 0.32);
+    --wc-hook-stage-text: #ddd6fe;
+    --wc-ai-degraded-bg: #181c23;
+    --wc-ai-degraded-border: #272d38;
+    --wc-ai-degraded-text: #94a3b8;
+    --wc-basis-staged-bg: rgba(22, 101, 52, 0.24);
+    --wc-basis-staged-border: rgba(134, 239, 172, 0.38);
+    --wc-basis-staged-text: #86efac;
+    --wc-basis-unstaged-bg: rgba(30, 41, 59, 0.55);
+    --wc-basis-unstaged-border: #334155;
+    --wc-basis-unstaged-text: #cbd5e1;
+    --wc-submit-reason-bg: #181c23;
+    --wc-submit-reason-border: #2b313d;
+    --wc-submit-reason-text: #b8c0cc;
   }
 }
 
@@ -487,6 +583,35 @@
   --details-large-diff-accent: #fcd34d;
   --details-hint-pill-bg: rgba(79, 70, 229, 0.28);
   --details-hint-pill-text: #c7d2fe;
+
+  --wc-staged-bg: rgba(22, 101, 52, 0.34);
+  --wc-staged-border: rgba(134, 239, 172, 0.42);
+  --wc-staged-text: #86efac;
+  --wc-partial-bg: rgba(146, 64, 14, 0.34);
+  --wc-partial-border: rgba(252, 211, 77, 0.45);
+  --wc-partial-text: #fcd34d;
+  --wc-unstaged-bg: rgba(148, 163, 184, 0.16);
+  --wc-unstaged-border: rgba(148, 163, 184, 0.36);
+  --wc-unstaged-text: #cbd5e1;
+  --wc-conflict-row-bg: rgba(153, 27, 27, 0.26);
+  --wc-conflict-row-border: rgba(252, 165, 165, 0.42);
+  --wc-amend-banner-bg: rgba(30, 58, 95, 0.46);
+  --wc-amend-banner-border: rgba(96, 165, 250, 0.45);
+  --wc-amend-banner-text: #bfdbfe;
+  --wc-hook-stage-bg: rgba(109, 40, 217, 0.32);
+  --wc-hook-stage-text: #ddd6fe;
+  --wc-ai-degraded-bg: #181c23;
+  --wc-ai-degraded-border: #272d38;
+  --wc-ai-degraded-text: #94a3b8;
+  --wc-basis-staged-bg: rgba(22, 101, 52, 0.24);
+  --wc-basis-staged-border: rgba(134, 239, 172, 0.38);
+  --wc-basis-staged-text: #86efac;
+  --wc-basis-unstaged-bg: rgba(30, 41, 59, 0.55);
+  --wc-basis-unstaged-border: #334155;
+  --wc-basis-unstaged-text: #cbd5e1;
+  --wc-submit-reason-bg: #181c23;
+  --wc-submit-reason-border: #2b313d;
+  --wc-submit-reason-text: #b8c0cc;
 }
 
 /* 显式强制亮色主题 */

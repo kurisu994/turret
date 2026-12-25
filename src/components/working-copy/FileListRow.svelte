@@ -28,6 +28,8 @@
     pendingEditorPath?: string | null;
     /** 点击目录行回调 */
     onSelectDir: (row: FileListVisibleDirRow) => void;
+    /** 点击目录三态复选框触发目录级暂存/取消暂存回调 */
+    onToggleDirStage?: (row: FileListVisibleDirRow) => void;
     /** 点击文件行回调 */
     onSelectFile: (row: FileListVisibleFileRow) => void;
     /** 点击三态复选框触发单文件暂存/撤暂存回调 */
@@ -48,6 +50,7 @@
     canOpenInEditor,
     pendingEditorPath = null,
     onSelectDir,
+    onToggleDirStage,
     onSelectFile,
     onToggleFileStage,
     onOpenConflictInEditor,
@@ -62,6 +65,7 @@
       'file-row',
       'dir-row',
       isFocused && 'file-row-focused',
+      row.rowPending && 'file-row-pending',
     ]}
     style={`--row-depth: ${row.depth}`}
     role="treeitem"
@@ -72,10 +76,55 @@
     data-testid="file-list-dir-row"
     data-row-id={row.id}
     data-dir-path={row.dirPath}
+    data-checkbox-state={row.checkboxState}
+    data-staged-count={row.stagedCount}
+    data-file-count={row.fileCount}
     onclick={() => onSelectDir(row)}
     onkeydown={(event) => onRowKeyDown(event, row)}
     onfocus={() => onRowFocus(row.id)}
   >
+    <span class="checkbox-slot">
+      <button
+        type="button"
+        class={[
+          'tri-checkbox',
+          row.checkboxState === 'checked' && 'tri-checkbox-checked',
+          row.checkboxState === 'indeterminate' && 'tri-checkbox-indeterminate',
+        ]}
+        role="checkbox"
+        aria-checked={getCheckboxAriaChecked(row.checkboxState)}
+        aria-label={row.checkboxActionLabel}
+        tabindex={-1}
+        disabled={!row.toggleEligibility.allowed || !onToggleDirStage}
+        aria-disabled={!row.toggleEligibility.allowed || !onToggleDirStage ? 'true' : undefined}
+        title={row.checkboxDisabledReason ?? row.checkboxActionLabel}
+        data-testid="file-list-dir-checkbox"
+        data-dir-path={row.dirPath}
+        data-checkbox-state={row.checkboxState}
+        data-indeterminate={row.checkboxState === 'indeterminate' ? 'true' : 'false'}
+        onclick={(event) => {
+          event.stopPropagation();
+          onToggleDirStage?.(row);
+        }}
+        onkeydown={(event) => {
+          if (event.key === ' ' || event.code === 'Space' || event.key === 'Enter') {
+            event.stopPropagation();
+          }
+        }}
+      >
+        {#if row.rowPending}
+          <span class="checkbox-pending-dot" aria-hidden="true"></span>
+        {:else if row.checkboxState === 'checked'}
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.2 6.2l2.5 2.5 5.1-5.4" />
+          </svg>
+        {:else if row.checkboxState === 'indeterminate'}
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 6h7" />
+          </svg>
+        {/if}
+      </button>
+    </span>
     <span class="dir-chevron" aria-hidden="true">
       <svg class={['chevron-icon', row.expanded && 'chevron-icon-expanded']} width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
         <path d="M6 4l4 4-4 4" />
@@ -87,7 +136,13 @@
       </svg>
     </span>
     <span class="dir-name" title={row.dirPath}>{row.name}</span>
-    <span class="dir-meta">{row.fileCount}</span>
+    <span
+      class={['dir-meta', row.stagedCount > 0 && 'dir-meta-staged']}
+      data-testid="file-list-dir-counts"
+      title={`目录内已暂存 ${row.stagedCount} / 共 ${row.fileCount} 个变更文件`}
+    >
+      {row.stagedCount}/{row.fileCount}
+    </span>
     {#if row.conflictCount > 0}
       <span class="conflict-tag">冲突 {row.conflictCount}</span>
     {/if}
@@ -117,45 +172,48 @@
     onkeydown={(event) => onRowKeyDown(event, row)}
     onfocus={() => onRowFocus(row.id)}
   >
-    <button
-      type="button"
-      class={[
-        'tri-checkbox',
-        row.checkboxState === 'checked' && 'tri-checkbox-checked',
-        row.checkboxState === 'indeterminate' && 'tri-checkbox-indeterminate',
-      ]}
-      role="checkbox"
-      aria-checked={getCheckboxAriaChecked(row.checkboxState)}
-      aria-label={getCheckboxActionLabel(row.entry)}
-      tabindex={-1}
-      disabled={!row.toggleEligibility.allowed}
-      aria-disabled={!row.toggleEligibility.allowed ? 'true' : undefined}
-      title={row.checkboxDisabledReason ?? getCheckboxActionLabel(row.entry)}
-      data-testid="file-list-checkbox"
-      data-checkbox-path={row.repoPath}
-      data-checkbox-state={row.checkboxState}
-      onclick={(event) => {
-        event.stopPropagation();
-        onToggleFileStage(row.entry);
-      }}
-      onkeydown={(event) => {
-        if (event.key === ' ' || event.code === 'Space') {
+    <span class="checkbox-slot">
+      <button
+        type="button"
+        class={[
+          'tri-checkbox',
+          row.checkboxState === 'checked' && 'tri-checkbox-checked',
+          row.checkboxState === 'indeterminate' && 'tri-checkbox-indeterminate',
+        ]}
+        role="checkbox"
+        aria-checked={getCheckboxAriaChecked(row.checkboxState)}
+        aria-label={getCheckboxActionLabel(row.entry)}
+        tabindex={-1}
+        disabled={!row.toggleEligibility.allowed}
+        aria-disabled={!row.toggleEligibility.allowed ? 'true' : undefined}
+        title={row.checkboxDisabledReason ?? getCheckboxActionLabel(row.entry)}
+        data-testid="file-list-checkbox"
+        data-checkbox-path={row.repoPath}
+        data-checkbox-state={row.checkboxState}
+        data-indeterminate={row.checkboxState === 'indeterminate' ? 'true' : 'false'}
+        onclick={(event) => {
           event.stopPropagation();
-        }
-      }}
-    >
-      {#if row.rowPending}
-        <span class="checkbox-pending-dot" aria-hidden="true"></span>
-      {:else if row.checkboxState === 'checked'}
-        <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2.2 6.2l2.5 2.5 5.1-5.4" />
-        </svg>
-      {:else if row.checkboxState === 'indeterminate'}
-        <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2.5 6h7" />
-        </svg>
-      {/if}
-    </button>
+          onToggleFileStage(row.entry);
+        }}
+        onkeydown={(event) => {
+          if (event.key === ' ' || event.code === 'Space') {
+            event.stopPropagation();
+          }
+        }}
+      >
+        {#if row.rowPending}
+          <span class="checkbox-pending-dot" aria-hidden="true"></span>
+        {:else if row.checkboxState === 'checked'}
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.2 6.2l2.5 2.5 5.1-5.4" />
+          </svg>
+        {:else if row.checkboxState === 'indeterminate'}
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 6h7" />
+          </svg>
+        {/if}
+      </button>
+    </span>
 
     <span
       class={[
@@ -281,8 +339,10 @@
     display: flex;
     align-items: center;
     gap: var(--space-1);
-    padding-block: var(--space-1);
-    padding-inline-start: calc(var(--space-2) + var(--row-depth, 0) * var(--space-3));
+    min-height: var(--wc-row-min-height);
+    min-width: 0;
+    padding-block: var(--wc-row-pad-y);
+    padding-inline-start: calc(var(--wc-toolbar-pad-x) - var(--space-1) + var(--row-depth, 0) * var(--wc-row-indent-step));
     padding-inline-end: var(--space-2);
     border-radius: var(--radius-sm);
     cursor: pointer;
@@ -308,7 +368,8 @@
   }
 
   .file-row-conflicted {
-    background: var(--status-error-bg);
+    background: var(--wc-conflict-row-bg);
+    box-shadow: inset var(--sidebar-indicator-width) 0 0 var(--wc-conflict-row-border);
   }
 
   .file-row-pending {
@@ -346,9 +407,24 @@
   }
 
   .dir-meta {
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-pill);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .dir-meta-staged {
+    background: var(--wc-staged-bg);
+    color: var(--wc-staged-text);
+  }
+
+  .checkbox-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--wc-checkbox-col-width);
     flex-shrink: 0;
   }
 
@@ -356,8 +432,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: calc(var(--space-3) + var(--space-half));
-    height: calc(var(--space-3) + var(--space-half));
+    width: var(--wc-checkbox-size);
+    height: var(--wc-checkbox-size);
     padding: 0;
     border: var(--space-hairline) solid var(--border-strong);
     border-radius: var(--radius-sm);
@@ -367,15 +443,24 @@
     flex-shrink: 0;
   }
 
+  .tri-checkbox:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
   .tri-checkbox:disabled {
     opacity: 0.55;
     cursor: not-allowed;
   }
 
-  .tri-checkbox-checked,
-  .tri-checkbox-indeterminate {
+  .tri-checkbox-checked {
     background: var(--accent-primary);
     border-color: var(--accent-primary);
+  }
+
+  .tri-checkbox-indeterminate {
+    background: var(--wc-partial-border);
+    border-color: var(--wc-partial-border);
   }
 
   .checkbox-pending-dot {
@@ -389,7 +474,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: calc(var(--space-3) + var(--space-1));
+    width: var(--wc-status-col-width);
     border-radius: var(--radius-sm);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);

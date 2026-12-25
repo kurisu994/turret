@@ -41,6 +41,16 @@ export interface FileTreeDirNode {
   children: FileTreeNode[];
   fileCount: number;
   conflictCount: number;
+  /** 目录聚合三态复选框状态（全选 / 半选 / 未选） */
+  checkboxState: FileCheckboxState;
+  /** 本次将提交的已暂存文件计数（全暂存 + 部分暂存非冲突文件） */
+  stagedCount: number;
+  /** 仍含工作区未暂存改动的文件计数 */
+  unstagedCount: number;
+  /** 点击目录复选框暂存时的目标路径列表 */
+  stageablePaths: readonly string[];
+  /** 点击目录复选框取消暂存时的目标路径列表 */
+  unstageablePaths: readonly string[];
 }
 
 /** 树形视图中的文件叶子节点 */
@@ -67,6 +77,16 @@ export interface FileListVisibleDirRow {
   expanded: boolean;
   fileCount: number;
   conflictCount: number;
+  /** 目录聚合三态复选框状态（全选 / 半选 / 未选） */
+  checkboxState: FileCheckboxState;
+  /** 本次将提交的已暂存文件计数（全暂存 + 部分暂存非冲突文件） */
+  stagedCount: number;
+  /** 仍含工作区未暂存改动的文件计数 */
+  unstagedCount: number;
+  /** 点击目录复选框暂存时的目标路径列表 */
+  stageablePaths: readonly string[];
+  /** 点击目录复选框取消暂存时的目标路径列表 */
+  unstageablePaths: readonly string[];
 }
 
 /** 展平后的可见文件行 */
@@ -98,6 +118,7 @@ export interface ScrollAnchorSnapshot {
 export type FileListKeyAction =
   | { type: 'select'; rowId: string; repoPath: string | null }
   | { type: 'toggle_stage'; entry: FileStatusEntry; intent: FileToggleIntent }
+  | { type: 'toggle_dir_stage'; row: FileListVisibleDirRow; intent: FileToggleIntent }
   | { type: 'expand_dir'; dirPath: string }
   | { type: 'collapse_dir'; dirPath: string }
   | { type: 'toggle_dir'; dirPath: string }
@@ -212,6 +233,14 @@ export interface FileListActionCoordinator {
     entry: FileStatusEntry,
     handlers: Pick<FileListActionHandlers, 'onStagePaths' | 'onUnstagePaths'>,
     options?: FileListToggleActionOptions,
+  ): Promise<FileListActionResult>;
+  runDirectoryStageToggle(
+    dirRow: Pick<
+      FileListVisibleDirRow,
+      'dirPath' | 'checkboxState' | 'stageablePaths' | 'unstageablePaths'
+    >,
+    handlers: Pick<FileListActionHandlers, 'onStagePaths' | 'onUnstagePaths'>,
+    options?: Omit<FileListToggleActionOptions, 'requireSelected' | 'selectedPath'>,
   ): Promise<FileListActionResult>;
   runStageAll(
     files: readonly FileStatusEntry[],

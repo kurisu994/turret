@@ -5,6 +5,11 @@ import {
   resolveToggleTargetPaths,
   evaluateFileStageToggleEligibility,
 } from './fileListModel';
+import {
+  evaluateDirectoryStageToggleEligibility,
+  resolveDirectoryToggleIntent,
+  resolveDirectoryToggleTargetPaths,
+} from './fileListDirModel';
 import type {
   FileListBulkActionKind,
   FileListActionState,
@@ -13,6 +18,7 @@ import type {
   FileListBulkActionOptions,
   FileListActionHandlers,
   FileListActionCoordinator,
+  FileListVisibleDirRow,
 } from './fileListModel';
 import { getStageablePaths, getUnstageablePaths } from './fileListTree';
 
@@ -188,6 +194,123 @@ export function createFileListActionCoordinator(
         hasHandler: Boolean(runner),
         requireSelected: options?.requireSelected ?? false,
         selectedPath: options?.selectedPath,
+      });
+
+      if (!eligibility.allowed || !runner || targetPaths.length === 0) {
+        return {
+          ok: false,
+          skipped: true,
+          stale: false,
+          intent,
+          paths: targetPaths,
+          error: null,
+        };
+      }
+
+      const requestGeneration = generation;
+      const requestRepoId = repoCheck.repoId;
+      const token = ++nextTokenSeq;
+      pendingByToken.set(token, targetPaths);
+      lastActionError = null;
+      emit();
+
+      try {
+        await runner([...targetPaths]);
+        if (
+          requestGeneration !== generation ||
+          activeRepoId !== requestRepoId ||
+          !pendingByToken.has(token)
+        ) {
+          return {
+            ok: false,
+            skipped: false,
+            stale: true,
+            intent,
+            paths: targetPaths,
+            error: null,
+          };
+        }
+        pendingByToken.delete(token);
+        lastActionError = null;
+        emit();
+        return {
+          ok: true,
+          skipped: false,
+          stale: false,
+          intent,
+          paths: targetPaths,
+          error: null,
+        };
+      } catch (err) {
+        const normalized = normalizeCommandError(err);
+        if (
+          requestGeneration !== generation ||
+          activeRepoId !== requestRepoId ||
+          !pendingByToken.has(token)
+        ) {
+          return {
+            ok: false,
+            skipped: false,
+            stale: true,
+            intent,
+            paths: targetPaths,
+            error: normalized,
+          };
+        }
+        pendingByToken.delete(token);
+        lastActionError = normalized;
+        emit();
+        return {
+          ok: false,
+          skipped: false,
+          stale: false,
+          intent,
+          paths: targetPaths,
+          error: normalized,
+        };
+      }
+    },
+
+    async runDirectoryStageToggle(
+      dirRow: Pick<
+        FileListVisibleDirRow,
+        'dirPath' | 'checkboxState' | 'stageablePaths' | 'unstageablePaths'
+      >,
+      handlers: Pick<FileListActionHandlers, 'onStagePaths' | 'onUnstagePaths'>,
+      options?: Omit<FileListToggleActionOptions, 'requireSelected' | 'selectedPath'>,
+    ): Promise<FileListActionResult> {
+      const intent = resolveDirectoryToggleIntent(dirRow.checkboxState);
+      const targetPaths = resolveDirectoryToggleTargetPaths(
+        dirRow.checkboxState,
+        dirRow.stageablePaths,
+        dirRow.unstageablePaths,
+      );
+
+      const repoCheck = resolveRequestRepo(options?.repoId);
+      if (!repoCheck.valid) {
+        return {
+          ok: false,
+          skipped: true,
+          stale: true,
+          intent,
+          paths: targetPaths,
+          error: null,
+        };
+      }
+
+      const runner =
+        intent === 'stage' ? handlers.onStagePaths : handlers.onUnstagePaths;
+      const eligibility = evaluateDirectoryStageToggleEligibility({
+        dirPath: dirRow.dirPath,
+        checkboxState: dirRow.checkboxState,
+        stageablePaths: dirRow.stageablePaths,
+        unstageablePaths: dirRow.unstageablePaths,
+        hasRepo: resolveHasRepo(options?.hasRepo, options?.repoId),
+        allowedActions: options?.allowedActions,
+        isBusy: options?.isBusy ?? false,
+        isPending: pendingBulkToken !== null || hasAnyPendingPath(targetPaths),
+        hasStageHandler: Boolean(handlers.onStagePaths),
+        hasUnstageHandler: Boolean(handlers.onUnstagePaths),
       });
 
       if (!eligibility.allowed || !runner || targetPaths.length === 0) {

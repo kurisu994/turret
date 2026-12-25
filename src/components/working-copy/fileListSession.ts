@@ -3,6 +3,7 @@ import { normalizeCommandError } from '$lib/ipc';
 import type { AllowedActions, CommandError, FileStatusEntry } from '$lib/ipc';
 import type {
   FileListKeyAction,
+  FileListVisibleDirRow,
   FileListVisibleRow,
   ResolveFileListKeyActionOptions,
   ScrollAnchorSnapshot,
@@ -327,6 +328,7 @@ export interface FileListKeyboardContext {
   setLocalSelectedPath: (repoPath: string | null) => void;
   notifySelectFile: (entry: FileStatusEntry | null) => void;
   triggerToggleFile: (entry: FileStatusEntry, requireSelected: boolean) => void;
+  triggerToggleDirectory?: (row: FileListVisibleDirRow) => void;
   setDirCollapsed: (dirPath: string, collapsed: boolean) => void;
   toggleDirCollapsed: (dirPath: string) => void;
 }
@@ -364,6 +366,10 @@ export function createFileListKeyboardDispatcher(ctx: FileListKeyboardContext): 
       }
       case 'toggle_stage': {
         ctx.triggerToggleFile(action.entry, true);
+        break;
+      }
+      case 'toggle_dir_stage': {
+        ctx.triggerToggleDirectory?.(action.row);
         break;
       }
       case 'expand_dir': {
