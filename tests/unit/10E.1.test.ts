@@ -49,6 +49,7 @@ import * as DiffViewerModule from '../../src/components/diff-viewer/DiffViewer.s
 import * as UnifiedDiffFormatModule from '../../src/components/diff-viewer/unifiedDiffFormat';
 import * as UnifiedDiffRowsModule from '../../src/components/diff-viewer/unifiedDiffRows';
 import * as DiffViewerModelModule from '../../src/components/diff-viewer/diffViewerModel';
+import * as DiffBasisModelModule from '../../src/components/diff-viewer/diffBasisModel';
 import * as DiffViewerControllerModule from '../../src/components/diff-viewer/diffViewerController';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -800,6 +801,7 @@ async function compileClientDiffViewerForMount(
     './unifiedDiffFormat': UnifiedDiffFormatModule,
     './unifiedDiffRows': UnifiedDiffRowsModule,
     './diffViewerModel': DiffViewerModelModule,
+    './diffBasisModel': DiffBasisModelModule,
     './diffViewerController': DiffViewerControllerModule,
     './diffPreviewHandles': diffPreviewHandlesModule,
     './diffViewerPropSync': diffViewerPropSyncModule,
