@@ -3,6 +3,7 @@ import type {
   GpgSignFieldPatch,
   GpgSignSetting,
   IdentityValueOrigin,
+  RepoIdentityField,
   RepoIdentityFieldWriteResult,
   RepoIdentityGpgSignField,
   RepoIdentityPatchOp,
@@ -390,4 +391,95 @@ export function defaultGenerateRepoIdentityOperationId(): string {
     return crypto.randomUUID();
   }
   return `repo-identity-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+/** 单仓身份面板顶部告警汇总结构 */
+export interface RepoIdentityActiveAlert {
+  code: string;
+  message: string;
+}
+
+/** 从保存响应或异常详情的逐项结果列表中查找指定字段的写入结果 */
+export function findRepoIdentityFieldResult(
+  results: readonly RepoIdentityFieldWriteResult[],
+  field: RepoIdentityField,
+): RepoIdentityFieldWriteResult | null {
+  return results.find((item) => item.field === field) ?? null;
+}
+
+/** 从保存响应的逐项结果列表中提取写入结果不确定或要求恢复重扫的配置键（RES-R1-P1-01） */
+export function extractUncertainFieldKeysFromResponse(
+  response: RepoIdentityUpdateResponse,
+): string[] {
+  return response.results
+    .filter(
+      (item) =>
+        !item.succeeded &&
+        isRecordObject(item.error?.details) &&
+        (Reflect.get(item.error.details, 'writeOutcomeUncertain') === true ||
+          Reflect.get(item.error.details, 'needsRecovery') === true),
+    )
+    .map((item) => item.gitConfigKey);
+}
+
+/** 按优先级归并校验错误、读取错误、写后失败详情与部分失败告警文本 */
+export function buildRepoIdentityActiveAlert(params: {
+  validationError: string | null;
+  loadError: CommandError | null;
+  saveError: CommandError | null;
+  lastResponse: RepoIdentityUpdateResponse | null;
+}): RepoIdentityActiveAlert | null {
+  const { validationError, loadError, saveError, lastResponse } = params;
+  if (validationError !== null) {
+    return { code: 'InvalidInput', message: validationError };
+  }
+  if (loadError !== null) {
+    return {
+      code: loadError.code,
+      message: `[${loadError.code}] ${loadError.message}`,
+    };
+  }
+  if (saveError !== null) {
+    const extracted = extractPostWriteErrorPayload(saveError);
+    if (extracted !== null) {
+      const parts: string[] = [`[${saveError.code}] ${saveError.message}`];
+      if (extracted.mutatedFields.length > 0) {
+        parts.push(`已确认修改字段：${extracted.mutatedFields.join('、')}`);
+      } else if (extracted.succeededFields.length > 0) {
+        parts.push(`已落盘字段：${extracted.succeededFields.join('、')}`);
+      }
+      if (extracted.uncertainFields.length > 0) {
+        parts.push(`写入结果不确定字段：${extracted.uncertainFields.join('、')}`);
+      }
+      if (extracted.failedFields.length > 0) {
+        parts.push(`失败字段：${extracted.failedFields.join('、')}`);
+      }
+      if (extracted.recoveryHint !== null) {
+        parts.push(extracted.recoveryHint);
+      }
+      return {
+        code: saveError.code,
+        message: parts.join('；'),
+      };
+    }
+    return {
+      code: saveError.code,
+      message: `[${saveError.code}] ${saveError.message}`,
+    };
+  }
+  if (lastResponse !== null && !lastResponse.allSucceeded) {
+    const hasMismatch = lastResponse.results.some(
+      (item) =>
+        !item.succeeded &&
+        isRecordObject(item.error?.details) &&
+        Reflect.get(item.error.details, 'reason') === 'post_write_value_mismatch',
+    );
+    return {
+      code: 'PartialFailure',
+      message: hasMismatch
+        ? '写后回读发现实际配置与请求值不一致（可能存在外部并发修改），界面已按最新配置回读刷新，请核查下方逐项结果明细。'
+        : '部分配置项保存失败，界面已按实际配置回读刷新，请核查下方逐项结果明细。',
+    };
+  }
+  return null;
 }

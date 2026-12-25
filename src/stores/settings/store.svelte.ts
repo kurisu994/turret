@@ -1,32 +1,24 @@
-// 响应式 General 与 AI 设置 Store 实现（安全落盘、校验与凭据状态协调）
+// 响应式 General 与 AI 设置 Store 装配层（协调安全落盘、恢复阻断与系统凭据生命周期）
 
-import { extractConfirmedAiConfigVersion, type CommandErrorCode } from '$lib/ipc';
 import {
   createDefaultStorageAdapter,
   defaultSecretAdapter,
 } from './adapters';
-import {
-  validateAiSettings,
-  validateApiKeyInput,
-} from './ai-validation';
-import {
-  normalizeAiEndpointFingerprint,
-  validateBaseUrl,
-} from './base-url';
+import { validateAiSettings } from './ai-validation';
 import {
   normalizeKeychainAccount,
   validateGeneralSettings,
 } from './general-validation';
+import { toPersistedSettingsPayload } from './persistence';
 import {
-  parsePersistedSettingsWithAudit,
-  serializePersistedSettings,
-  toPersistedSettingsPayload,
-  validatePersistedSettingsPayload,
-} from './persistence';
-import {
-  classifySecretAdapterError,
-  formatUnknownError,
-} from './redaction';
+  evaluateSettingsRecoveryBlock,
+  persistValidatedSettingsPayload,
+  readAndSanitizePersistedSettings,
+  resolvePostAiSaveRecoveryState,
+  type RecoveryBlockDecision,
+  type SafePersistResult,
+} from './recovery-policy';
+import { createSettingsSecretLifecycle } from './secret-lifecycle.svelte';
 import {
   DEFAULT_AI_SETTINGS,
   DEFAULT_GENERAL_SETTINGS,
@@ -34,7 +26,6 @@ import {
   type AiSettingsField,
   type AiSettingsState,
   type AiValidationErrors,
-  type ApiKeyActionResult,
   type CreateSettingsStoreOptions,
   type GeneralSettingsField,
   type GeneralSettingsState,
@@ -50,6 +41,7 @@ import {
   type StorageAdapter,
 } from './types';
 
+/** 创建 General 与 AI 设置响应式 Store（仅管理应用偏好与 AI 非敏感配置及凭据状态，绝不混入单仓 Git 身份） */
 export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   const storage: StorageAdapter = options.storage ?? createDefaultStorageAdapter();
   const secrets: SecretAdapter = options.secrets ?? defaultSecretAdapter;
@@ -63,31 +55,16 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   let ai = $state<AiSettingsState>({ ...DEFAULT_AI_SETTINGS });
   let generalErrors = $state<GeneralValidationErrors>({});
   let aiErrors = $state<AiValidationErrors>({});
-  let apiKeyError = $state<string | null>(null);
-  let apiKeyErrorCode = $state<CommandErrorCode | null>(null);
   let storageError = $state<string | null>(null);
   let isLoaded = $state<boolean>(false);
   let isBusy = $state<boolean>(false);
-  let inFlightKeyOps = $state<number>(0);
   let lastSavedSection = $state<SettingsSavedSection | null>(null);
   let lastSavedAt = $state<number | null>(null);
   let aiSaveRevision = $state<number>(0);
-  let confirmedConfigVersion = $state<number>(0);
-  let activeConfigVersion = $state<number | null>(null);
-  let hasConfirmedConfigVersionProbe = $state<boolean>(false);
-  let hasSecretMetadataProbe = $state<boolean>(false);
   let endpointConfirmationRequired = $state<boolean>(false);
   let recoveryBlocked = $state<boolean>(false);
   let recoveryBlockReason = $state<string | null>(null);
   let recoveryBlockCode = $state<SettingsRecoveryBlockReasonCode | null>(null);
-  let boundEndpointFingerprint = $state<string | null>(null);
-  let hasBoundEndpoint = $state<boolean>(false);
-  let endpointBindingRequiredMeta = $state<boolean>(false);
-
-  // 凭据变更序号与共享单调代际计数器：保存/清除在启动与完成时均递增代际，彻底阻断正向与反向竞态
-  let secretMutationSeq = 0;
-  let secretGeneration = 0;
-  let refreshStatusSeq = 0;
 
   const generalView = $derived<Readonly<GeneralSettingsState>>(
     Object.freeze({
@@ -113,173 +90,62 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
   const aiErrorsView = $derived<Readonly<AiValidationErrors>>(
     Object.freeze({ ...aiErrors }),
   );
-
-  const isKeyOperationPending = $derived<boolean>(inFlightKeyOps > 0);
-  const apiKeyUnavailable = $derived<boolean>(apiKeyErrorCode === 'NotImplemented');
   const hasGeneralErrors = $derived<boolean>(Object.keys(generalErrors).length > 0);
   const hasAiErrors = $derived<boolean>(Object.keys(aiErrors).length > 0);
-  const endpointBindingMismatch = $derived.by<boolean>(() => {
-    if (boundEndpointFingerprint === null) {
-      return false;
-    }
-    const currentFingerprint = normalizeAiEndpointFingerprint(ai.baseUrl);
-    return currentFingerprint === null || currentFingerprint !== boundEndpointFingerprint;
-  });
-  const endpointBindingRequired = $derived.by<boolean>(() => {
-    if (!ai.apiKeyConfigured || !hasSecretMetadataProbe) {
-      return false;
-    }
-    return (
-      endpointBindingRequiredMeta ||
-      !hasBoundEndpoint ||
-      boundEndpointFingerprint === null
-    );
+
+  /** 将恢复阻断判定结果一次性写入响应式字段 */
+  function applyRecoveryDecision(decision: RecoveryBlockDecision): void {
+    endpointConfirmationRequired = decision.endpointConfirmationRequired;
+    recoveryBlocked = decision.recoveryBlocked;
+    recoveryBlockCode = decision.recoveryBlockCode;
+    recoveryBlockReason = decision.recoveryBlockReason;
+  }
+
+  // 装配系统凭据状态探测与写入/清除生命周期子控制器
+  const secretLifecycle = createSettingsSecretLifecycle({
+    secrets,
+    keychainAccount,
+    getAiBaseUrl: () => ai.baseUrl,
+    getApiKeyConfigured: () => ai.apiKeyConfigured,
+    setApiKeyConfigured: (configured) => {
+      ai = {
+        ...ai,
+        apiKeyConfigured: configured,
+      };
+    },
+    canBindEndpointByRecoveryState: () =>
+      !endpointConfirmationRequired &&
+      (!recoveryBlocked || recoveryBlockCode === 'unbound_endpoint_credential'),
+    onUnboundCredentialResolved: () => {
+      if (recoveryBlockCode === 'unbound_endpoint_credential') {
+        recoveryBlocked = false;
+        recoveryBlockCode = null;
+        recoveryBlockReason = null;
+      }
+    },
+    onSecretSaved: () => {
+      lastSavedSection = 'apiKey';
+      lastSavedAt = Date.now();
+    },
   });
 
-  /**
-   * 统一安全落盘入口（10D P0-01）：
-   * 写盘前对完整配置（general 与 ai 全部字段，含输入原文与投影归一化结果）执行重验，
-   * 任一字段不合法立即拦截落盘并返回明确校验错误。
-   */
+  /** 执行安全重验落盘并同步 storageError 状态 */
   function persistSafePayload(
     nextGeneral: GeneralSettingsState,
     nextAi: PersistedAiSettings,
-  ):
-    | { ok: true; payload: PersistedSettingsPayload }
-    | {
-        ok: false;
-        error: string;
-        generalErrors?: GeneralValidationErrors;
-        aiErrors?: AiValidationErrors;
-      } {
-    const rawGeneralValidation = validateGeneralSettings(nextGeneral);
-    const rawAiValidation = validateAiSettings(nextAi);
-    if (!rawGeneralValidation.valid || !rawAiValidation.valid) {
-      const firstError =
-        Object.values(rawGeneralValidation.errors)[0] ??
-        Object.values(rawAiValidation.errors)[0] ??
-        '配置存在未通过安全校验的字段，已阻止持久化写入';
-      return {
-        ok: false,
-        error: firstError,
-        generalErrors: rawGeneralValidation.errors,
-        aiErrors: rawAiValidation.errors,
-      };
-    }
-
-    const payload = toPersistedSettingsPayload(nextGeneral, nextAi);
-    const fullValidation = validatePersistedSettingsPayload(payload);
-    if (!fullValidation.valid) {
-      const firstError =
-        Object.values(fullValidation.generalErrors)[0] ??
-        Object.values(fullValidation.aiErrors)[0] ??
-        '规范化后的配置存在非法字段，已阻止持久化写入';
-      return {
-        ok: false,
-        error: firstError,
-        generalErrors: fullValidation.generalErrors,
-        aiErrors: fullValidation.aiErrors,
-      };
-    }
-
-    try {
-      storage.setItem(storageKey, serializePersistedSettings(payload));
+  ): SafePersistResult {
+    const result = persistValidatedSettingsPayload(
+      storage,
+      storageKey,
+      nextGeneral,
+      nextAi,
+    );
+    if (result.ok) {
       storageError = null;
-      return { ok: true, payload };
-    } catch (err) {
-      const message = formatUnknownError(err, '保存配置到本地存储失败');
-      storageError = message;
-      return { ok: false, error: message };
+    } else if (result.isStorageFailure) {
+      storageError = result.error;
     }
-  }
-
-  /** 仅查询系统凭据库非敏感元数据配置态（零明文密钥读取，受单调代际防护，并同步记录 confirmedConfigVersion 与绑定端点指纹） */
-  async function refreshApiKeyStatus(): Promise<boolean> {
-    const observedGeneration = secretGeneration;
-    const currentRefreshSeq = ++refreshStatusSeq;
-    const supportsVersionProbe =
-      typeof secrets.getLastConfirmedConfigVersion === 'function';
-    const supportsMetadataProbe =
-      typeof secrets.getLastSecretMetadata === 'function';
-    try {
-      const configured = Boolean(await secrets.hasApiKey(keychainAccount));
-      const observedVersion = supportsVersionProbe
-        ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
-        : null;
-      const observedMetadata = supportsMetadataProbe
-        ? (secrets.getLastSecretMetadata?.() ?? null)
-        : null;
-      if (supportsVersionProbe) {
-        hasConfirmedConfigVersionProbe = true;
-        if (observedVersion !== null && observedVersion > confirmedConfigVersion) {
-          confirmedConfigVersion = observedVersion;
-        }
-      }
-      if (
-        observedGeneration === secretGeneration &&
-        currentRefreshSeq === refreshStatusSeq &&
-        inFlightKeyOps === 0
-      ) {
-        ai = {
-          ...ai,
-          apiKeyConfigured: configured,
-        };
-        if (observedMetadata !== null) {
-          hasSecretMetadataProbe = true;
-          boundEndpointFingerprint = observedMetadata.boundEndpointFingerprint;
-          hasBoundEndpoint = observedMetadata.hasBoundEndpoint;
-          activeConfigVersion = observedMetadata.activeConfigVersion ?? null;
-          endpointBindingRequiredMeta =
-            observedMetadata.endpointBindingRequired ??
-            (observedMetadata.configured && !observedMetadata.hasBoundEndpoint);
-        }
-        apiKeyError = null;
-        apiKeyErrorCode = null;
-      }
-      return ai.apiKeyConfigured;
-    } catch (err) {
-      const observedVersion =
-        (supportsVersionProbe
-          ? (secrets.getLastConfirmedConfigVersion?.() ?? null)
-          : null) ?? extractConfirmedAiConfigVersion(err);
-      const observedMetadata = supportsMetadataProbe
-        ? (secrets.getLastSecretMetadata?.() ?? null)
-        : null;
-      if (supportsVersionProbe) {
-        hasConfirmedConfigVersionProbe = true;
-      }
-      if (observedVersion !== null && observedVersion > confirmedConfigVersion) {
-        confirmedConfigVersion = observedVersion;
-      }
-      if (
-        observedGeneration === secretGeneration &&
-        currentRefreshSeq === refreshStatusSeq &&
-        inFlightKeyOps === 0
-      ) {
-        const classified = classifySecretAdapterError(err, 'check');
-        if (
-          classified.code === 'NotImplemented' ||
-          classified.code === 'SerializationError'
-        ) {
-          ai = {
-            ...ai,
-            apiKeyConfigured: false,
-          };
-        }
-        if (observedMetadata !== null) {
-          hasSecretMetadataProbe = true;
-          boundEndpointFingerprint = observedMetadata.boundEndpointFingerprint;
-          hasBoundEndpoint = observedMetadata.hasBoundEndpoint;
-          activeConfigVersion = observedMetadata.activeConfigVersion ?? null;
-          endpointBindingRequiredMeta =
-            observedMetadata.endpointBindingRequired ??
-            (observedMetadata.configured && !observedMetadata.hasBoundEndpoint);
-        }
-        apiKeyError = classified.message;
-        apiKeyErrorCode = classified.code;
-      }
-      return ai.apiKeyConfigured;
-    }
+    return result;
   }
 
   /**
@@ -290,95 +156,38 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
    */
   async function load(): Promise<SettingsLoadResult> {
     isBusy = true;
-    let loadError: string | null = null;
     try {
-      let raw: string | null = null;
-      try {
-        raw = storage.getItem(storageKey);
-        storageError = null;
-      } catch (err) {
-        loadError = formatUnknownError(err, '读取本地设置失败');
-        storageError = loadError;
-      }
+      const readResult = readAndSanitizePersistedSettings(storage, storageKey);
+      storageError = readResult.loadError;
 
-      const {
-        payload: parsedRestored,
-        sanitized,
-        storageMissing,
-        jsonCorrupted,
-        baseUrlSanitized,
-      } = parsePersistedSettingsWithAudit(raw);
-      const restoredValidation = validatePersistedSettingsPayload(parsedRestored);
-      const restored = restoredValidation.valid
-        ? parsedRestored
-        : toPersistedSettingsPayload(DEFAULT_GENERAL_SETTINGS, DEFAULT_AI_SETTINGS);
-      const effectiveBaseUrlSanitized = baseUrlSanitized || !restoredValidation.valid;
-      const shouldWriteBack = sanitized || !restoredValidation.valid;
-      if (shouldWriteBack && loadError === null) {
-        try {
-          storage.setItem(storageKey, serializePersistedSettings(restored));
-        } catch {
-          // 历史脏数据写回净化失败时仍以内存中的安全默认值为准，绝不在 UI 回显脏 URL
-        }
-      }
-      general = { ...restored.general };
+      general = { ...readResult.restored.general };
       ai = {
-        ...restored.ai,
+        ...readResult.restored.ai,
         apiKeyConfigured: ai.apiKeyConfigured,
       };
       generalErrors = {};
       aiErrors = {};
 
-      await refreshApiKeyStatus();
+      await secretLifecycle.refreshApiKeyStatus();
 
-      const hasHistoricalCredentials =
-        ai.apiKeyConfigured || hasBoundEndpoint || boundEndpointFingerprint !== null;
-      const loadedEndpointFingerprint = normalizeAiEndpointFingerprint(restored.ai.baseUrl);
-      const hasBoundEndpointMismatch =
-        boundEndpointFingerprint !== null &&
-        (loadedEndpointFingerprint === null ||
-          loadedEndpointFingerprint !== boundEndpointFingerprint);
-
-      let nextBlockCode: SettingsRecoveryBlockReasonCode | null = null;
-      let nextBlockReason: string | null = null;
-
-      if (loadError !== null) {
-        nextBlockCode = 'storage_read_failed';
-        nextBlockReason = `本地设置读取失败（${loadError}），为防止将私有凭据与代码上下文外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL 并显式保存确认。`;
-      } else if (jsonCorrupted) {
-        nextBlockCode = 'json_corrupted';
-        nextBlockReason =
-          '本地设置 JSON 已损坏或缺少 AI 配置段并已回退默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL 并显式保存确认。';
-      } else if (effectiveBaseUrlSanitized) {
-        nextBlockCode = 'base_url_sanitized';
-        nextBlockReason =
-          '原有 AI Base URL 未通过安全校验并已净化回退至默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中重新输入有效 Base URL 并显式保存确认。';
-      } else if (storageMissing && hasHistoricalCredentials) {
-        nextBlockCode = 'missing_settings_with_credentials';
-        nextBlockReason =
-          '本地 AI 设置缺失但检测到历史凭据元数据，当前仅回退默认端点，为防止私有凭据外发至未经确认的默认端点，已阻断自动同步与 AI 生成，请在设置中核对 Base URL（必要时重新保存凭据）并显式保存确认。';
-      } else if (hasBoundEndpointMismatch) {
-        nextBlockCode = 'bound_endpoint_mismatch';
-        nextBlockReason =
-          '当前恢复的 AI Base URL 与历史凭据绑定的端点不一致，已阻断自动同步与 AI 生成，请在设置中核对端点并重新保存配置与凭据。';
-      } else if (endpointBindingRequired) {
-        nextBlockCode = 'unbound_endpoint_credential';
-        nextBlockReason =
-          '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
-      }
-
-      // 仅本地端点恢复异常时要求先保存 AI 配置确认 Base URL；旧未绑定凭据场景允许在核对当前 Base URL 后直接重新保存 API Key 建立绑定
-      endpointConfirmationRequired =
-        nextBlockCode !== null && nextBlockCode !== 'unbound_endpoint_credential';
-      recoveryBlocked = nextBlockCode !== null;
-      recoveryBlockCode = nextBlockCode;
-      recoveryBlockReason = nextBlockReason;
+      const decision = evaluateSettingsRecoveryBlock({
+        loadError: readResult.loadError,
+        jsonCorrupted: readResult.jsonCorrupted,
+        effectiveBaseUrlSanitized: readResult.effectiveBaseUrlSanitized,
+        storageMissing: readResult.storageMissing,
+        restoredBaseUrl: readResult.restored.ai.baseUrl,
+        apiKeyConfigured: ai.apiKeyConfigured,
+        hasBoundEndpoint: secretLifecycle.hasBoundEndpoint,
+        boundEndpointFingerprint: secretLifecycle.boundEndpointFingerprint,
+        endpointBindingRequired: secretLifecycle.endpointBindingRequired,
+      });
+      applyRecoveryDecision(decision);
 
       isLoaded = true;
-      const ok = loadError === null && apiKeyError === null;
+      const ok = readResult.loadError === null && secretLifecycle.apiKeyError === null;
       return {
         ok,
-        error: loadError ?? apiKeyError,
+        error: readResult.loadError ?? secretLifecycle.apiKeyError,
         endpointConfirmationRequired,
         recoveryBlocked,
         recoveryBlockReason,
@@ -463,19 +272,10 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       apiKeyConfigured: ai.apiKeyConfigured,
     };
     aiErrors = {};
-    // 仅当用户在设置中显式保存并重新确认有效端点后，才解除端点未确认阻断；
-    // 若系统凭据仍处于未绑定端点状态（R2-NEW-P0-01），继续保持未绑定阻断直至用户重新保存 API Key 建立绑定
-    endpointConfirmationRequired = false;
-    if (endpointBindingRequired) {
-      recoveryBlocked = true;
-      recoveryBlockCode = 'unbound_endpoint_credential';
-      recoveryBlockReason =
-        '检测到已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点）。请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
-    } else {
-      recoveryBlocked = false;
-      recoveryBlockCode = null;
-      recoveryBlockReason = null;
-    }
+    // 显式保存并确认有效端点后解除端点未确认阻断；旧未绑定凭据场景继续保持阻断直至重存 API Key
+    applyRecoveryDecision(
+      resolvePostAiSaveRecoveryState(secretLifecycle.endpointBindingRequired),
+    );
     aiSaveRevision += 1;
     lastSavedSection = 'ai';
     lastSavedAt = Date.now();
@@ -484,174 +284,6 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       errors: {},
       storageError: null,
     };
-  }
-
-  /** 校验并将 API Key 写入系统凭据适配器；Store 内绝不保留明文密钥，异常统一受控脱敏 */
-  async function saveApiKey(rawKey: string): Promise<ApiKeyActionResult> {
-    const validationError = validateApiKeyInput(rawKey);
-    if (validationError !== null) {
-      apiKeyError = validationError;
-      apiKeyErrorCode = 'InvalidInput';
-      return {
-        ok: false,
-        configured: ai.apiKeyConfigured,
-        error: validationError,
-        code: 'InvalidInput',
-      };
-    }
-
-    const myMutationSeq = ++secretMutationSeq;
-    secretGeneration += 1;
-    inFlightKeyOps += 1;
-    apiKeyError = null;
-    apiKeyErrorCode = null;
-    // 端点尚未确认时严禁把默认端点绑定写入密钥元数据（R2-NEW-P0-01）；
-    // 仅当本地端点已确认（或仅因旧凭据未绑定端点触发阻断）且当前 Base URL 合法时允许携带当前 Base URL 建立绑定
-    const canBindCurrentEndpoint =
-      !endpointConfirmationRequired &&
-      (!recoveryBlocked || recoveryBlockCode === 'unbound_endpoint_credential') &&
-      validateBaseUrl(ai.baseUrl) === null;
-    const confirmedBaseUrl = canBindCurrentEndpoint ? ai.baseUrl.trim() : undefined;
-    const supportsMetadataProbe = typeof secrets.getLastSecretMetadata === 'function';
-    try {
-      await secrets.setApiKey(
-        keychainAccount,
-        rawKey.trim(),
-        confirmedBaseUrl !== undefined ? { baseUrl: confirmedBaseUrl } : undefined,
-      );
-      secretGeneration += 1;
-      if (myMutationSeq === secretMutationSeq) {
-        ai = {
-          ...ai,
-          apiKeyConfigured: true,
-        };
-        if (confirmedBaseUrl !== undefined) {
-          const nextFingerprint = normalizeAiEndpointFingerprint(confirmedBaseUrl);
-          boundEndpointFingerprint = nextFingerprint;
-          hasBoundEndpoint = nextFingerprint !== null;
-          endpointBindingRequiredMeta = !hasBoundEndpoint;
-          if (hasBoundEndpoint && recoveryBlockCode === 'unbound_endpoint_credential') {
-            recoveryBlocked = false;
-            recoveryBlockCode = null;
-            recoveryBlockReason = null;
-          }
-        } else if (supportsMetadataProbe) {
-          boundEndpointFingerprint = null;
-          hasBoundEndpoint = false;
-          endpointBindingRequiredMeta = true;
-        }
-        apiKeyError = null;
-        apiKeyErrorCode = null;
-        lastSavedSection = 'apiKey';
-        lastSavedAt = Date.now();
-      }
-      return {
-        ok: true,
-        configured: ai.apiKeyConfigured,
-        error: null,
-      };
-    } catch (err) {
-      secretGeneration += 1;
-      const classified = classifySecretAdapterError(err, 'save');
-      if (myMutationSeq === secretMutationSeq) {
-        if (classified.code === 'NotImplemented') {
-          ai = {
-            ...ai,
-            apiKeyConfigured: false,
-          };
-        } else if (supportsMetadataProbe) {
-          // 同步后端 fail-closed 状态：凭据更新异常后失效旧绑定，防止陈旧前端状态误判已就绪
-          const observedMeta = secrets.getLastSecretMetadata?.() ?? null;
-          if (observedMeta !== null) {
-            hasSecretMetadataProbe = true;
-            ai = {
-              ...ai,
-              apiKeyConfigured: observedMeta.configured,
-            };
-            boundEndpointFingerprint = observedMeta.boundEndpointFingerprint;
-            hasBoundEndpoint = observedMeta.hasBoundEndpoint;
-            endpointBindingRequiredMeta =
-              observedMeta.endpointBindingRequired ??
-              (observedMeta.configured && !observedMeta.hasBoundEndpoint);
-          } else {
-            ai = {
-              ...ai,
-              apiKeyConfigured: false,
-            };
-            boundEndpointFingerprint = null;
-            hasBoundEndpoint = false;
-            endpointBindingRequiredMeta = false;
-          }
-        }
-        apiKeyError = classified.message;
-        apiKeyErrorCode = classified.code;
-      }
-      return {
-        ok: false,
-        configured: ai.apiKeyConfigured,
-        error: classified.message,
-        code: classified.code,
-      };
-    } finally {
-      inFlightKeyOps = Math.max(0, inFlightKeyOps - 1);
-    }
-  }
-
-  /** 从系统凭据适配器清除 API Key 并更新配置状态为未配置（异常统一受控脱敏） */
-  async function clearApiKey(): Promise<ApiKeyActionResult> {
-    const myMutationSeq = ++secretMutationSeq;
-    secretGeneration += 1;
-    inFlightKeyOps += 1;
-    apiKeyError = null;
-    apiKeyErrorCode = null;
-    try {
-      await secrets.clearApiKey(keychainAccount);
-      secretGeneration += 1;
-      if (myMutationSeq === secretMutationSeq) {
-        ai = {
-          ...ai,
-          apiKeyConfigured: false,
-        };
-        boundEndpointFingerprint = null;
-        hasBoundEndpoint = false;
-        endpointBindingRequiredMeta = false;
-        if (recoveryBlockCode === 'unbound_endpoint_credential') {
-          recoveryBlocked = false;
-          recoveryBlockCode = null;
-          recoveryBlockReason = null;
-        }
-        apiKeyError = null;
-        apiKeyErrorCode = null;
-        lastSavedSection = 'apiKey';
-        lastSavedAt = Date.now();
-      }
-      return {
-        ok: true,
-        configured: ai.apiKeyConfigured,
-        error: null,
-      };
-    } catch (err) {
-      secretGeneration += 1;
-      const classified = classifySecretAdapterError(err, 'clear');
-      if (myMutationSeq === secretMutationSeq) {
-        if (classified.code === 'NotImplemented') {
-          ai = {
-            ...ai,
-            apiKeyConfigured: false,
-          };
-        }
-        apiKeyError = classified.message;
-        apiKeyErrorCode = classified.code;
-      }
-      return {
-        ok: false,
-        configured: ai.apiKeyConfigured,
-        error: classified.message,
-        code: classified.code,
-      };
-    } finally {
-      inFlightKeyOps = Math.max(0, inFlightKeyOps - 1);
-    }
   }
 
   /** 恢复 General 与/或 AI 默认非敏感配置（不写入、不泄露也不静默篡改明文密钥） */
@@ -667,7 +299,9 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
 
     const persisted = persistSafePayload(nextGeneral, nextAiPersisted);
     if (!persisted.ok) {
-      const combinedErrors: Partial<Record<GeneralSettingsField | AiSettingsField, string>> = {
+      const combinedErrors: Partial<
+        Record<GeneralSettingsField | AiSettingsField, string>
+      > = {
         ...(persisted.generalErrors ?? {}),
         ...(persisted.aiErrors ?? {}),
       };
@@ -722,8 +356,7 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       aiErrors = {};
     }
     if (scope === 'all' || scope === 'apiKey') {
-      apiKeyError = null;
-      apiKeyErrorCode = null;
+      secretLifecycle.clearErrors();
     }
   }
 
@@ -741,13 +374,13 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       return aiErrorsView;
     },
     get apiKeyError() {
-      return apiKeyError;
+      return secretLifecycle.apiKeyError;
     },
     get apiKeyErrorCode() {
-      return apiKeyErrorCode;
+      return secretLifecycle.apiKeyErrorCode;
     },
     get apiKeyUnavailable() {
-      return apiKeyUnavailable;
+      return secretLifecycle.apiKeyUnavailable;
     },
     get storageError() {
       return storageError;
@@ -759,7 +392,7 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       return isBusy;
     },
     get isKeyOperationPending() {
-      return isKeyOperationPending;
+      return secretLifecycle.isKeyOperationPending;
     },
     get hasGeneralErrors() {
       return hasGeneralErrors;
@@ -777,13 +410,13 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       return aiSaveRevision;
     },
     get confirmedConfigVersion() {
-      return confirmedConfigVersion;
+      return secretLifecycle.confirmedConfigVersion;
     },
     get activeConfigVersion() {
-      return activeConfigVersion;
+      return secretLifecycle.activeConfigVersion;
     },
     get hasConfirmedConfigVersionProbe() {
-      return hasConfirmedConfigVersionProbe;
+      return secretLifecycle.hasConfirmedConfigVersionProbe;
     },
     get endpointConfirmationRequired() {
       return endpointConfirmationRequired;
@@ -798,16 +431,16 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       return recoveryBlockCode;
     },
     get boundEndpointFingerprint() {
-      return boundEndpointFingerprint;
+      return secretLifecycle.boundEndpointFingerprint;
     },
     get hasBoundEndpoint() {
-      return hasBoundEndpoint;
+      return secretLifecycle.hasBoundEndpoint;
     },
     get endpointBindingRequired() {
-      return endpointBindingRequired;
+      return secretLifecycle.endpointBindingRequired;
     },
     get endpointBindingMismatch() {
-      return endpointBindingMismatch;
+      return secretLifecycle.endpointBindingMismatch;
     },
     get keychainAccount() {
       return keychainAccount;
@@ -816,11 +449,11 @@ export function createSettingsStore(options: CreateSettingsStoreOptions = {}) {
       return storageKey;
     },
     load,
-    refreshApiKeyStatus,
+    refreshApiKeyStatus: secretLifecycle.refreshApiKeyStatus,
     saveGeneral,
     saveAi,
-    saveApiKey,
-    clearApiKey,
+    saveApiKey: secretLifecycle.saveApiKey,
+    clearApiKey: secretLifecycle.clearApiKey,
     resetDefaults,
     getPersistedSnapshot,
     clearValidationErrors,
