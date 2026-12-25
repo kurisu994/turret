@@ -2,16 +2,19 @@ import type { CommandError } from '$lib/ipc';
 
 // 分支写操作部分成功语义、目标 OID 变化识别与本地分支短名校验。
 
-  /** 分支写操作部分成功语义解析结果（C-R1-P1-04） */
+  /** 分支写操作部分成功语义解析结果（C-R1-P1-04 / P1-03） */
   export interface BranchWritePartialOutcome {
     writeSucceeded: boolean;
     needsRecovery: boolean;
     hookFailed: boolean;
     hookName: string | null;
+    partialWrite: boolean;
+    upstreamConfigFailed: boolean;
+    branchCreated: boolean;
     reason: string | null;
   }
 
-  /** 解析后端分支写操作错误详情中的 `writeSucceeded` / `needsRecovery` / `hookFailed` / `hookName`（C-R1-P1-04） */
+  /** 解析后端分支写操作错误详情中的 `writeSucceeded` / `needsRecovery` / `hookFailed` / `partialWrite` 等语义（C-R1-P1-04 / P1-03） */
   export function parseBranchWritePartialOutcome(
     error: CommandError,
   ): BranchWritePartialOutcome {
@@ -21,6 +24,9 @@ import type { CommandError } from '$lib/ipc';
         needsRecovery: false,
         hookFailed: false,
         hookName: null,
+        partialWrite: false,
+        upstreamConfigFailed: false,
+        branchCreated: false,
         reason: null,
       };
     }
@@ -29,6 +35,12 @@ import type { CommandError } from '$lib/ipc';
     const hookFailed =
       Reflect.get(error.details, 'hookFailed') === true ||
       (writeSucceeded && error.code === 'HookFailed');
+    const partialWrite = Reflect.get(error.details, 'partialWrite') === true;
+    const upstreamConfigFailed =
+      Reflect.get(error.details, 'upstreamConfigFailed') === true;
+    const branchCreated =
+      Reflect.get(error.details, 'branchCreated') === true ||
+      Reflect.get(error.details, 'branchExists') === true;
     const rawHookName: unknown = Reflect.get(error.details, 'hookName');
     const hookName =
       typeof rawHookName === 'string' && rawHookName.trim().length > 0
@@ -44,6 +56,9 @@ import type { CommandError } from '$lib/ipc';
       needsRecovery,
       hookFailed,
       hookName,
+      partialWrite,
+      upstreamConfigFailed,
+      branchCreated,
       reason,
     };
   }
@@ -84,13 +99,10 @@ import type { CommandError } from '$lib/ipc';
     if (rawName.length === 0 || rawName.trim().length === 0) {
       return { valid: false, error: '分支名称不能为空。' };
     }
-    for (let i = 0; i < rawName.length; i += 1) {
-      const code = rawName.charCodeAt(i);
-      if (code <= 0x1f || code === 0x7f) {
-        return { valid: false, error: '分支名称不能包含换行或控制字符。' };
-      }
+    if (/\p{Cc}/u.test(rawName)) {
+      return { valid: false, error: '分支名称不能包含换行或控制字符。' };
     }
-    if (/\s/.test(rawName)) {
+    if (/\p{White_Space}/u.test(rawName)) {
       return { valid: false, error: '分支名称不能包含空格或空白字符。' };
     }
     if (rawName.startsWith('-')) {

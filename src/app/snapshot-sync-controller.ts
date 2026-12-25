@@ -39,8 +39,7 @@ export interface SnapshotSyncControllerDeps {
   bumpHistoryRefreshSeq: () => void;
   setHistoryRefName: (ref: string | null) => void;
   setSelectedCommitOid: (oid: string | null) => void;
-  setBranchCreateDialogOpen: (open: boolean) => void;
-  setBranchDefaultStartPoint: (startPoint: string | null) => void;
+  resetBranchCreateDialogState: () => void;
   setBranchOpDialog: (dialog: null) => void;
   getActiveView: () => ShellActiveView;
   setBookmarksSnapshot: (snapshot: null) => void;
@@ -124,8 +123,7 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       deps.setHistoryRefName(null);
       deps.setSelectedCommitOid(null);
       deps.bumpHistoryRefreshSeq();
-      deps.setBranchCreateDialogOpen(false);
-      deps.setBranchDefaultStartPoint(null);
+      deps.resetBranchCreateDialogState();
       deps.setBranchOpDialog(null);
       if (deps.getActiveView() !== 'bookmarks') {
         deps.setBookmarksSnapshot(null);

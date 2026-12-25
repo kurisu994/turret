@@ -11,6 +11,7 @@ import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelt
 import type {
   BranchCheckoutTriggerPayload,
   BranchCreateTriggerPayload,
+  BranchStartPointKind,
 } from './Branch.types';
 import type { PushTriggerPayload, PushUpstreamStatus } from './Push.types';
 import type {
@@ -85,8 +86,18 @@ export interface ToolbarProps {
   nonFastForwardDetail?: string | null;
   /** 受控新建分支对话框显隐（供 Cmd/Ctrl+B、原生菜单或侧边栏 New Branch from… 触发） */
   branchCreateDialogOpen?: boolean;
+  /** 新建分支对话框打开会话令牌（用于拦截切仓或重开后迟到的关闭回调，P1-05） */
+  branchCreateOpenToken?: number;
   /** 新建分支对话框预填起点 */
   branchDefaultStartPoint?: string | null;
+  /** 新建分支对话框预填起点语义模式（P1-01） */
+  branchDefaultStartPointKind?: BranchStartPointKind;
+  /** 新建分支对话框预填建议分支名（如从远端分支创建本地跟踪分支） */
+  branchDefaultName?: string | null;
+  /** 新建分支对话框是否以远端跟踪模式打开 */
+  branchDefaultTrackUpstream?: boolean;
+  /** 新建分支对话框远端跟踪模式展示的上游分支名（如 origin/feature/login） */
+  branchDefaultUpstreamLabel?: string | null;
   /** 外层附加同步与分支能力覆盖（确保与原生菜单启用态 100% 同源） */
   canFetch?: boolean;
   canPull?: boolean;
@@ -149,8 +160,8 @@ export interface ToolbarProps {
   onCreateBranch?: (
     payload: BranchCreateTriggerPayload,
   ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
-  /** 11C Branch 新建分支对话框开关同步回调 */
-  onBranchCreateDialogOpenChange?: (open: boolean) => void;
+  /** 11C Branch 新建分支对话框开关同步回调（关闭时可选携带打开令牌以过滤过期回调） */
+  onBranchCreateDialogOpenChange?: (open: boolean, expectedToken?: number) => void;
   /** 暴露当前活动 ToolbarController 引用（供父壳快捷键与原生菜单共享同一防双触发管线） */
   onControllerReady?: (controller: ToolbarController | null) => void;
   /** 通过默认 windowFocusOrOpenRepo 完成聚焦/开窗时的结构化回调 */

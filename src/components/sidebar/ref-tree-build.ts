@@ -46,22 +46,20 @@ export function mapRefKindToGroup(kind: RefKind): RefTreeGroupKind {
   return 'local';
 }
 
-/** 规范化引用叶子节点 ID（优先采用全局唯一的 fullName） */
+/** 规范化引用叶子节点 ID（优先采用全局唯一且未裁剪的原始 fullName，防止含尾部 Unicode 空白的引用与合法引用碰撞，R3-P1-06） */
 export function resolveRefLeafNodeId(entry: RefEntry): string {
-  const full = entry.fullName.trim();
-  if (full.length > 0) {
-    return full;
+  if (entry.fullName.length > 0 && entry.fullName.trim().length > 0) {
+    return entry.fullName;
   }
-  return `${entry.kind}:${entry.shortName.trim()}`;
+  return `${entry.kind}:${entry.shortName}`;
 }
 
-/** 解析本地分支或标签用于展示与路径拆分的规范路径 */
+/** 解析本地分支或标签用于展示与路径拆分的原始路径（不裁剪尾部 Unicode 空白，R3-P1-06） */
 function resolveNormalizedLocalOrTagPath(entry: RefEntry): string {
-  const shortName = entry.shortName.trim();
-  if (shortName.length > 0) {
-    return shortName;
+  if (entry.shortName.length > 0 && entry.shortName.trim().length > 0) {
+    return entry.shortName;
   }
-  const full = entry.fullName.trim();
+  const full = entry.fullName;
   if (full.startsWith('refs/heads/')) {
     return full.slice('refs/heads/'.length);
   }
@@ -71,15 +69,15 @@ function resolveNormalizedLocalOrTagPath(entry: RefEntry): string {
   return full;
 }
 
-/** 解析远端分支所属远端名称与远端内相对路径（自动剥除 refs/remotes/<remote>/ 或 <remote>/ 前缀） */
+/** 解析远端分支所属远端名称与远端内相对路径（剥除 refs/remotes/<remote>/ 或 <remote>/ 前缀，保留相对路径原始字符不裁剪空白，R3-P1-06） */
 export function resolveRemoteBranchParts(entry: RefEntry): {
   remoteName: string;
   relativePath: string;
   displayPath: string;
 } | null {
-  let rawPath = entry.shortName.trim();
-  if (rawPath.length === 0) {
-    const full = entry.fullName.trim();
+  let rawPath = entry.shortName;
+  if (rawPath.length === 0 || rawPath.trim().length === 0) {
+    const full = entry.fullName;
     rawPath = full.startsWith('refs/remotes/')
       ? full.slice('refs/remotes/'.length)
       : full;
@@ -108,7 +106,6 @@ export function resolveRemoteBranchParts(entry: RefEntry): {
 
   const segments = relativeRaw
     .split('/')
-    .map((seg) => seg.trim())
     .filter((seg) => seg.length > 0);
   if (remoteName.length === 0 || segments.length === 0) {
     return null;
@@ -185,7 +182,6 @@ function buildSlashHierarchyNodes(
   for (const item of items) {
     const segments = item.relativePath
       .split('/')
-      .map((seg) => seg.trim())
       .filter((seg) => seg.length > 0);
     if (segments.length === 0) {
       continue;

@@ -147,7 +147,7 @@ export function createNativeMenuSynchronizer(
   return { syncNow };
 }
 
-/** 切仓或仓库选择代次变化时的按仓忙碌态同步、垂直拖动取消与旧仓分支对话框清理（P0-04 / C-R1-P1-09） */
+/** 切仓或仓库选择代次变化时的按仓忙碌态同步、垂直拖动取消与旧仓分支对话框完整清理（P0-04 / C-R1-P1-09 / P1-04 / P1-05） */
 export function runRepoSwitchCleanupEffect(
   ui: ShellViewState,
   repoOperationState: RepoOperationState,
@@ -156,13 +156,17 @@ export function runRepoSwitchCleanupEffect(
   const activeId = repoStore.activeRepoId;
   const activeGen = repoStore.selectionGeneration;
   untrack(() => {
-    if (
+    const repoChanged =
       ui.lastObservedBusyRepoId !== undefined &&
-      activeId !== ui.lastObservedBusyRepoId
-    ) {
+      activeId !== ui.lastObservedBusyRepoId;
+    const generationChanged =
+      ui.lastObservedSelectionGeneration !== undefined &&
+      activeGen !== ui.lastObservedSelectionGeneration;
+    if (repoChanged) {
       repoOperationState.syncRepoStoreBusyForActiveRepo();
     }
     ui.lastObservedBusyRepoId = activeId;
+    ui.lastObservedSelectionGeneration = activeGen;
     cancelVerticalDrag();
     if (
       ui.branchOpDialog !== null &&
@@ -171,9 +175,17 @@ export function runRepoSwitchCleanupEffect(
     ) {
       ui.branchOpDialog = null;
     }
-    if (activeId === null) {
-      ui.branchCreateDialogOpen = false;
-      ui.branchDefaultStartPoint = null;
+    const createDialogScopeMismatch =
+      ui.branchCreateDialogRepoId !== null &&
+      (ui.branchCreateDialogRepoId !== activeId ||
+        ui.branchCreateDialogGeneration !== activeGen);
+    if (
+      activeId === null ||
+      repoChanged ||
+      generationChanged ||
+      createDialogScopeMismatch
+    ) {
+      ui.resetBranchCreateDialogState();
     }
   });
 }

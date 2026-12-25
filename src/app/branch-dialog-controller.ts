@@ -8,6 +8,11 @@ import {
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
 import {
+  isRemoteSymbolicHeadEntry,
+  suggestLocalBranchNameFromRemote,
+} from '../components/sidebar/branches-model';
+import type { BranchStartPointKind } from '../components/toolbar/Branch.types';
+import {
   isBranchTargetOidChangedError,
   normalizeOptionalCommitOid,
 } from './branch-input';
@@ -23,13 +28,23 @@ export interface BranchDialogControllerDeps {
   guardBranchRecoveryBlocked: (repoId: string) => boolean;
   isAnyOperationBusy: () => boolean;
   isCanNewBranchNow: () => boolean;
+  isCanCreateBranchFromExplicitRefNow: () => boolean;
   isCanCheckoutBranchNow: () => boolean;
   getActiveRepoRefs: () => RefTreeSnapshot | null;
   getActiveLocalBranchNames: () => readonly string[];
   getBranchOpDialog: () => BranchOpDialogState | null;
   setBranchOpDialog: (dialog: BranchOpDialogState | null) => void;
-  setBranchCreateDialogOpen: (open: boolean) => void;
-  setBranchDefaultStartPoint: (startPoint: string | null) => void;
+  getBranchCreateOpenToken: () => number;
+  resetBranchCreateDialogState: () => void;
+  openBranchCreateDialogState: (params: {
+    repoId: string;
+    generation: number;
+    startPoint: string | null;
+    startPointKind: BranchStartPointKind;
+    defaultName: string | null;
+    trackUpstream: boolean;
+    upstreamLabel: string | null;
+  }) => number;
   setNotice: (notice: string | null) => void;
   switchToWorkingCopyView: () => void;
   sanitizeToolbarError: (error: CommandError) => CommandError;
@@ -55,15 +70,37 @@ export interface BranchDialogControllerDeps {
 
 /** 创建分支操作对话框业务控制器 */
 export function createBranchDialogController(deps: BranchDialogControllerDeps) {
-  /** 打开工具栏 Branch.svelte 新建分支对话框（可预填完整引用起点，如侧边栏右键 New Branch from…） */
-  function openNewBranchDialog(startPoint: string | null = null): void {
+  /** 打开新建分支对话框附加预填选项（如 F2a 提交 OID 模式或 F1 远端跟踪分支预填名与上游展示标签） */
+  interface OpenNewBranchDialogOptions {
+    startPointKind?: BranchStartPointKind;
+    defaultName?: string | null;
+    trackUpstream?: boolean;
+    upstreamLabel?: string | null;
+  }
+
+  /** 打开工具栏 Branch.svelte 新建分支对话框（所有入口均显式初始化完整参数，绝不残留旧态，P1-01 / P1-04 / P2-04） */
+  function openNewBranchDialog(
+    startPoint: string | null = null,
+    options?: OpenNewBranchDialogOptions,
+  ): void {
     const snap = repoStore.snapshot;
-    if (snap !== null && deps.guardBranchRecoveryBlocked(snap.repoId)) {
+    if (snap === null) {
       return;
     }
-    if (!deps.isCanNewBranchNow()) {
+    if (deps.guardBranchRecoveryBlocked(snap.repoId)) {
+      return;
+    }
+    // R3-P1-06：严禁在校验前裁剪 startPoint 的首尾空白（含 Unicode 空白），保留原始值送入校验层显式拒绝
+    const rawStartPoint =
+      startPoint !== null && startPoint.length > 0 ? startPoint : null;
+    const hasExplicitStartPoint = rawStartPoint !== null;
+    const trackUpstream = options?.trackUpstream === true;
+    const canOpen = hasExplicitStartPoint
+      ? deps.isCanCreateBranchFromExplicitRefNow()
+      : deps.isCanNewBranchNow();
+    if (!canOpen) {
       if (
-        snap !== null &&
+        !hasExplicitStartPoint &&
         snap.headKind === 'Unborn' &&
         !snap.allowedActions.canCreateBranchAtHead
       ) {
@@ -72,15 +109,53 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       return;
     }
     deps.setBranchOpDialog(null);
-    deps.setBranchDefaultStartPoint(startPoint);
-    deps.setBranchCreateDialogOpen(true);
+    deps.openBranchCreateDialogState({
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      startPoint: rawStartPoint,
+      startPointKind:
+        options?.startPointKind ?? (trackUpstream ? 'remote_tracking' : 'auto'),
+      defaultName: options?.defaultName ?? null,
+      trackUpstream,
+      upstreamLabel: trackUpstream ? (options?.upstreamLabel ?? null) : null,
+    });
   }
 
-  function handleBranchCreateDialogOpenChange(open: boolean): void {
-    deps.setBranchCreateDialogOpen(open);
-    if (!open) {
-      deps.setBranchDefaultStartPoint(null);
+  /** 从侧边栏远端分支打开「创建本地跟踪分支」对话框（自动剥离远端前缀作为建议本地名并启用 trackUpstream） */
+  function openCreateTrackingBranchDialog(entry: RefEntry): void {
+    if (entry.kind !== 'RemoteBranch' || isRemoteSymbolicHeadEntry(entry)) {
+      return;
     }
+    const suggestion = suggestLocalBranchNameFromRemote(entry);
+    if (suggestion === null) {
+      return;
+    }
+    const fullRemoteRef = resolveFullRefNameForEntry(entry);
+    openNewBranchDialog(fullRemoteRef, {
+      startPointKind: 'remote_tracking',
+      defaultName: suggestion.localBranchName,
+      trackUpstream: true,
+      upstreamLabel: suggestion.upstreamDisplayName,
+    });
+  }
+
+  /** 受控对话框开关变更处理：普通打开走完整默认初始化（P1-04），关闭校验打开令牌过滤过期回调（P1-05） */
+  function handleBranchCreateDialogOpenChange(
+    open: boolean,
+    expectedToken?: number,
+  ): void {
+    if (open) {
+      openNewBranchDialog(null);
+      return;
+    }
+    if (
+      expectedToken !== undefined &&
+      expectedToken > 0 &&
+      expectedToken !== deps.getBranchCreateOpenToken()
+    ) {
+      return;
+    }
+    deps.resetBranchCreateDialogState();
   }
 
   /** 打开轻量 Checkout... 对话框（供原生菜单 Branch -> Checkout... 与 Cmd/Ctrl+Shift+B 调用） */
@@ -93,7 +168,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
     ) {
       return;
     }
-    deps.setBranchCreateDialogOpen(false);
+    deps.resetBranchCreateDialogState();
     const firstNonHead = buildCheckoutDialogOptions(deps.getActiveRepoRefs()).find(
       (opt) => !opt.isHead,
     );
@@ -117,7 +192,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
     ) {
       return;
     }
-    deps.setBranchCreateDialogOpen(false);
+    deps.resetBranchCreateDialogState();
     deps.setBranchOpDialog({
       kind: 'rename',
       repoId: snap.repoId,
@@ -144,7 +219,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       deps.setNotice('无法删除当前检出的分支（HEAD），请先切换到其他分支。');
       return;
     }
-    deps.setBranchCreateDialogOpen(false);
+    deps.resetBranchCreateDialogState();
     // C-R1-P0-02：打开删除对话框时冻结完整本地引用名、目标提交 OID、仓库 ID 与会话代次
     const frozenFullRefName = resolveFullRefNameForEntry(entry);
     const frozenExpectedOid = normalizeOptionalCommitOid(entry.targetOid);
@@ -182,7 +257,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       );
       return;
     }
-    deps.setBranchCreateDialogOpen(false);
+    deps.resetBranchCreateDialogState();
     deps.setBranchOpDialog({
       kind: 'merge',
       repoId: snap.repoId,
@@ -214,7 +289,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       );
       return;
     }
-    deps.setBranchCreateDialogOpen(false);
+    deps.resetBranchCreateDialogState();
     deps.setBranchOpDialog({
       kind: 'rebase',
       repoId: snap.repoId,
@@ -405,6 +480,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
 
   return {
     openNewBranchDialog,
+    openCreateTrackingBranchDialog,
     handleBranchCreateDialogOpenChange,
     openCheckoutBranchDialog,
     openRenameBranchDialog,

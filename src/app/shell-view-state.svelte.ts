@@ -7,6 +7,7 @@ import type {
 import type { VerticalSplitterKind } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
+import type { BranchStartPointKind } from '../components/toolbar/Branch.types';
 import type { ToolbarController } from '../components/toolbar/Toolbar.types';
 import type { AppAiConfigState } from './ai-config';
 import type {
@@ -86,7 +87,14 @@ export class ShellViewState {
   selectedCommitOid = $state<string | null>(null);
   historyRefreshSeq = $state<number>(0);
   branchCreateDialogOpen = $state<boolean>(false);
+  branchCreateOpenToken = $state<number>(0);
+  branchCreateDialogRepoId = $state<string | null>(null);
+  branchCreateDialogGeneration = $state<number>(0);
   branchDefaultStartPoint = $state<string | null>(null);
+  branchDefaultStartPointKind = $state<BranchStartPointKind>('auto');
+  branchDefaultName = $state<string | null>(null);
+  branchDefaultTrackUpstream = $state<boolean>(false);
+  branchDefaultUpstreamLabel = $state<string | null>(null);
   branchOpDialog = $state<BranchOpDialogState | null>(null);
 
   // ── AI 后端配置同步单调确认版本号与恢复阻断态 ──
@@ -99,6 +107,55 @@ export class ShellViewState {
   activeCloneCloseCoordinator: CloneCloseCoordinator | null = null;
   pendingManualRefresh: PendingManualRefresh | null = null;
   lastObservedBusyRepoId: string | null | undefined = undefined;
+  lastObservedSelectionGeneration: number | undefined = undefined;
+
+  /** 集中清理新建分支对话框的全部受控状态并作废当前打开令牌，杜绝跨仓或重复打开时的状态泄漏（P1-04 / P1-05） */
+  resetBranchCreateDialogState(): void {
+    const hasDirtyDialogState =
+      this.branchCreateDialogOpen ||
+      this.branchCreateDialogRepoId !== null ||
+      this.branchCreateDialogGeneration !== 0 ||
+      this.branchDefaultStartPoint !== null ||
+      this.branchDefaultStartPointKind !== 'auto' ||
+      this.branchDefaultName !== null ||
+      this.branchDefaultTrackUpstream ||
+      this.branchDefaultUpstreamLabel !== null;
+    if (!hasDirtyDialogState) {
+      return;
+    }
+    this.branchCreateOpenToken += 1;
+    this.branchCreateDialogOpen = false;
+    this.branchCreateDialogRepoId = null;
+    this.branchCreateDialogGeneration = 0;
+    this.branchDefaultStartPoint = null;
+    this.branchDefaultStartPointKind = 'auto';
+    this.branchDefaultName = null;
+    this.branchDefaultTrackUpstream = false;
+    this.branchDefaultUpstreamLabel = null;
+  }
+
+  /** 以完整显式参数初始化并打开新建分支对话框，分配唯一打开令牌并绑定当前仓库与代次（P1-01 / P1-04 / P1-05） */
+  openBranchCreateDialogState(params: {
+    repoId: string;
+    generation: number;
+    startPoint: string | null;
+    startPointKind: BranchStartPointKind;
+    defaultName: string | null;
+    trackUpstream: boolean;
+    upstreamLabel: string | null;
+  }): number {
+    this.branchCreateOpenToken += 1;
+    const token = this.branchCreateOpenToken;
+    this.branchCreateDialogRepoId = params.repoId;
+    this.branchCreateDialogGeneration = params.generation;
+    this.branchDefaultStartPoint = params.startPoint;
+    this.branchDefaultStartPointKind = params.startPointKind;
+    this.branchDefaultName = params.defaultName;
+    this.branchDefaultTrackUpstream = params.trackUpstream;
+    this.branchDefaultUpstreamLabel = params.upstreamLabel;
+    this.branchCreateDialogOpen = true;
+    return token;
+  }
 
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
   isModalOpen(): boolean {

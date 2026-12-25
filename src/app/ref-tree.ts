@@ -5,27 +5,31 @@ import type { RefTreeSnapshot, RepoSnapshot } from '$lib/ipc';
   /** 仓库当前分支上游跟踪明确三态（修复 R2-P1-01：严禁将未知态折叠为无上游） */
   export type RepoUpstreamStatus = 'unknown' | 'configured' | 'none';
 
-  /** 为引用条目解析完整 Git 引用名（refs/heads/...、refs/remotes/...、refs/tags/...），杜绝同名标签歧义（C-R1-P1-02） */
+  /**
+   * 为引用条目解析完整 Git 引用名（refs/heads/...、refs/remotes/...、refs/tags/...），杜绝同名标签歧义（C-R1-P1-02 / R3-P1-06）：
+   * 严禁在校验前裁剪首尾空白（含 Unicode 空白如 \u00A0、\u3000、\uFEFF），防止将非法引用静默改写为另一条真实引用。
+   */
   export function resolveFullRefNameForEntry(entry: {
     fullName: string;
     shortName: string;
     kind: 'LocalBranch' | 'RemoteBranch' | 'Tag';
   }): string {
-    const full = entry.fullName.trim();
-    if (full.startsWith('refs/')) {
+    const full = entry.fullName;
+    if (full.length > 0 && (full.startsWith('refs/') || full.trimStart().startsWith('refs/'))) {
       return full;
     }
-    const short = entry.shortName.trim();
-    if (short.startsWith('refs/')) {
+    const short = entry.shortName;
+    if (short.length > 0 && (short.startsWith('refs/') || short.trimStart().startsWith('refs/'))) {
       return short;
     }
+    const base = short.length > 0 ? short : full;
     if (entry.kind === 'RemoteBranch') {
-      return `refs/remotes/${short}`;
+      return `refs/remotes/${base}`;
     }
     if (entry.kind === 'Tag') {
-      return `refs/tags/${short}`;
+      return `refs/tags/${base}`;
     }
-    return `refs/heads/${short}`;
+    return `refs/heads/${base}`;
   }
 
   /**

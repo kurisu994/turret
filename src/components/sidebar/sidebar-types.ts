@@ -77,6 +77,8 @@ export interface SidebarProps {
   onCheckoutRef?: (event: BranchSelectionEvent) => void;
   /** 分支右键菜单统一动作回调（全部 6 项均触发） */
   onBranchContextAction?: (event: BranchContextActionEvent) => void;
+  /** 分支右键菜单：基于该远端分支创建本地跟踪分支 */
+  onCreateTrackingBranch?: (entry: RefEntry) => void;
   /** 分支右键菜单：基于该分支新建分支（New Branch from…） */
   onNewBranchFrom?: (entry: RefEntry) => void;
   /** 分支右键菜单：重命名分支（Rename…） */

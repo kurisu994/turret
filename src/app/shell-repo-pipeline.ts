@@ -91,11 +91,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     setSelectedCommitOid: (oid) => {
       ui.selectedCommitOid = oid;
     },
-    setBranchCreateDialogOpen: (open) => {
-      ui.branchCreateDialogOpen = open;
-    },
-    setBranchDefaultStartPoint: (startPoint) => {
-      ui.branchDefaultStartPoint = startPoint;
+    resetBranchCreateDialogState: () => {
+      ui.resetBranchCreateDialogState();
     },
     setBranchOpDialog: (dialog) => {
       ui.branchOpDialog = dialog;

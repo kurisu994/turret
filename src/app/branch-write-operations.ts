@@ -17,6 +17,7 @@ interface BranchCreateTriggerPayload {
   name: string;
   startPoint: string | null;
   checkoutAfterCreate: boolean;
+  trackUpstream?: boolean;
 }
 
 function nextOperationId(prefix: string): string {
@@ -74,11 +75,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
 
     repoOperationState.setInFlightBranchOp(targetRepoId, operationId);
     try {
+      const trackUpstream = payload.trackUpstream === true;
       const response = await repoBranchCreate({
         repoId: targetRepoId,
         name: payload.name,
         startPoint: payload.startPoint,
         checkoutAfterCreate: payload.checkoutAfterCreate,
+        ...(trackUpstream ? { trackUpstream: true } : {}),
         operationId,
         expectedStateVersion: snap.stateVersion,
       });
@@ -92,13 +95,16 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
       });
 
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        // P2-06：仅清理当前仓库同源的旧 branch_create 错误横幅，不误清其他并发操作或跨仓错误
+        repoStore.clearErrorForSource(targetRepoId, 'branch_create');
         if (payload.checkoutAfterCreate) {
           repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
         }
+        const kindLabel = trackUpstream ? '本地跟踪分支' : '分支';
         deps.setNotice(
           payload.checkoutAfterCreate
-            ? `已创建并检出分支 ${payload.name} (state v${response.snapshot.stateVersion})。`
-            : `已创建分支 ${payload.name} (state v${response.snapshot.stateVersion})。`,
+            ? `已创建并检出${kindLabel} ${payload.name} (state v${response.snapshot.stateVersion})。`
+            : `已创建${kindLabel} ${payload.name} (state v${response.snapshot.stateVersion})。`,
         );
       }
       activityController.completeTask(task.taskId, {
@@ -111,7 +117,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
       if (
-        support.handleBranchWritePartialOutcomeError({
+        await support.handleBranchWritePartialOutcomeError({
           targetRepoId,
           capturedGen,
           taskId: task.taskId,
@@ -142,7 +148,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         return null;
       }
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(normalized);
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: 'branch_create',
+        });
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {
@@ -224,6 +233,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
       });
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.clearErrorForSource(targetRepoId, 'branch_checkout');
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
         deps.setNotice(`已检出 ${displayRef} (state v${response.snapshot.stateVersion})。`);
       }
@@ -234,7 +244,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
       if (
-        support.handleBranchWritePartialOutcomeError({
+        await support.handleBranchWritePartialOutcomeError({
           targetRepoId,
           capturedGen,
           taskId: task.taskId,
@@ -267,7 +277,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
       }
 
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(normalized);
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: 'branch_checkout',
+        });
         deps.setNotice(
           isLocalChangesOverwrittenConflict(normalized)
             ? `无法检出 ${displayRef}：工作区存在会被覆盖的未提交改动，已中止检出并完整保留原有改动。`
@@ -343,6 +356,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
       });
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.clearErrorForSource(targetRepoId, 'branch_rename');
         if (deps.getHistoryRefName() === `refs/heads/${oldName}`) {
           deps.setHistoryRefName(`refs/heads/${newName}`);
         }
@@ -355,7 +369,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
       if (
-        support.handleBranchWritePartialOutcomeError({
+        await support.handleBranchWritePartialOutcomeError({
           targetRepoId,
           capturedGen,
           taskId: task.taskId,
@@ -386,7 +400,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         return null;
       }
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(normalized);
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: 'branch_rename',
+        });
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {

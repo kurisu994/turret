@@ -10,6 +10,7 @@
     CUSTOM_START_POINT_SENTINEL,
     type BranchNameValidationErrorCode,
     type BranchNameValidationResult,
+    type BranchStartPointKind,
     type BranchStartPointValidationResult,
     type BranchStartPointDraft,
     type BranchDropdownItem,
@@ -37,7 +38,7 @@
     validateBranchName, validateBranchStartPoint, resolveInitialStartPointDraft,
     buildBranchDropdownItems, buildBranchCurrentSummary, captureBranchFocusTarget,
     evaluateBranchActionCapability, type BranchNameValidationErrorCode, type BranchNameValidationResult,
-    type BranchStartPointValidationResult, type BranchStartPointDraft, type BranchDropdownItem,
+    type BranchStartPointKind, type BranchStartPointValidationResult, type BranchStartPointDraft, type BranchDropdownItem,
     type BranchCurrentSummary, type BranchCheckoutTriggerPayload, type BranchCreateTriggerPayload,
     type BranchActionCapability, type BranchFocusableTarget, type BranchProps,
   };
@@ -59,7 +60,13 @@
     deliveredActionIds = undefined,
     isBusy = false,
     createDialogOpen = undefined,
+    createDialogOpenToken = 0,
+    selectionGeneration = 0,
     defaultStartPoint = null,
+    defaultStartPointKind = 'auto',
+    defaultBranchName = null,
+    defaultTrackUpstream = false,
+    defaultUpstreamLabel = null,
     platform = detectKeyboardPlatform(),
     onCheckoutBranch = undefined,
     onCreateBranch = undefined,
@@ -153,6 +160,19 @@
     }),
   );
 
+  // P2-04：基于显式起点（如远端跟踪分支）建分支不依赖当前 HEAD，单独评估能力以保持 Unborn 仓库入口与提交一致
+  const explicitStartPointNewBranchCapability = $derived<BranchActionCapability>(
+    evaluateBranchActionCapability(BRANCH_ACTION_IDS.NEW, runtimeContext, {
+      snapshot,
+      actions: resolvedActions,
+      syncWithStore: shouldSyncWithActionsStore,
+      deliveredWaves,
+      deliveredActionIds,
+      platform,
+      allowExplicitStartPoint: true,
+    }),
+  );
+
   const checkoutCapability = $derived<BranchActionCapability>(
     evaluateBranchActionCapability(BRANCH_ACTION_IDS.CHECKOUT, runtimeContext, {
       snapshot,
@@ -187,12 +207,16 @@
     onCreateDialogOpenChange?.(true);
   }
 
-  function handleDialogRequestClose(): void {
+  function handleDialogRequestClose(expectedToken?: number): void {
     dialogOriginElement = null;
     if (createDialogOpen === undefined) {
       internalDialogOpen = false;
     }
-    onCreateDialogOpenChange?.(false);
+    if (expectedToken !== undefined && expectedToken > 0) {
+      onCreateDialogOpenChange?.(false, expectedToken);
+    } else {
+      onCreateDialogOpenChange?.(false);
+    }
   }
 
   // 下拉列表展开期间监听 Escape 与外部点击关闭
@@ -356,12 +380,19 @@
 
 <BranchCreateDialog
   open={isDialogOpen}
+  openToken={createDialogOpenToken}
+  {selectionGeneration}
   {snapshot}
   {localBranchItems}
   {localBranchNames}
   {currentSummary}
   {defaultStartPoint}
+  {defaultStartPointKind}
+  {defaultBranchName}
+  {defaultTrackUpstream}
+  {defaultUpstreamLabel}
   canCreate={newBranchCapability.enabled}
+  canCreateFromExplicitStartPoint={explicitStartPointNewBranchCapability.enabled}
   {runtimeContext}
   {resolvedActions}
   originElement={dialogOriginElement}

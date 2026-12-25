@@ -8,6 +8,7 @@ import type { FocusStore } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
 import type { ToolbarController } from '../components/toolbar/Toolbar.types';
+import { normalizeOptionalCommitOid } from './branch-input';
 import type { ShellBranchOperations } from './branch-operations-bundle';
 import { resolveFullRefNameForEntry } from './ref-tree';
 import {
@@ -85,6 +86,32 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   };
   const onNewBranchFrom = (entry: RefEntry): void => {
     branchOps.openNewBranchDialog(resolveFullRefNameForEntry(entry));
+  };
+  const onCreateTrackingBranch = (entry: RefEntry): void => {
+    branchOps.openCreateTrackingBranchDialog(entry);
+  };
+  /** 在分离头状态横幅点击「在此创建分支」时，严格校验 40/64 位 OID 格式与当前快照一致，并以 commit_oid 模式打开对话框（P1-01 / P2-05） */
+  const onCreateBranchAtHead = (headOid: string): void => {
+    const snap = repoStore.snapshot;
+    if (
+      snap === null ||
+      snap.headKind !== 'Detached' ||
+      !snap.allowedActions.canCreateBranchAtHead
+    ) {
+      return;
+    }
+    const normalizedOid = normalizeOptionalCommitOid(headOid);
+    const snapshotOid = normalizeOptionalCommitOid(snap.headOid);
+    if (
+      normalizedOid === null ||
+      snapshotOid === null ||
+      normalizedOid !== snapshotOid
+    ) {
+      return;
+    }
+    branchOps.openNewBranchDialog(normalizedOid, {
+      startPointKind: 'commit_oid',
+    });
   };
   const onContinueOperation = (): Promise<void> =>
     repoPipeline.runRepoOperationExit('continue');
@@ -170,8 +197,23 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get branchCreateDialogOpen() {
       return ui.branchCreateDialogOpen;
     },
+    get branchCreateOpenToken() {
+      return ui.branchCreateOpenToken;
+    },
     get branchDefaultStartPoint() {
       return ui.branchDefaultStartPoint;
+    },
+    get branchDefaultStartPointKind() {
+      return ui.branchDefaultStartPointKind;
+    },
+    get branchDefaultName() {
+      return ui.branchDefaultName;
+    },
+    get branchDefaultTrackUpstream() {
+      return ui.branchDefaultTrackUpstream;
+    },
+    get branchDefaultUpstreamLabel() {
+      return ui.branchDefaultUpstreamLabel;
     },
     get canFetch() {
       return shellDerived.canFetchNow;
@@ -263,6 +305,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onSelectBookmarks: viewNav.switchToBookmarksView,
     onBrowseRef: viewNav.handleSidebarBrowseRef,
     onCheckoutRef: viewNav.handleSidebarCheckoutRef,
+    onCreateTrackingBranch,
     onNewBranchFrom,
     onRenameBranch: branchOps.openRenameBranchDialog,
     onDeleteBranch: branchOps.openDeleteBranchDialog,
@@ -281,6 +324,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get isBusy() {
       return shellDerived.isAnyOperationBusy;
     },
+    onCreateBranchAtHead,
     onContinueOperation,
     onSkipOperation,
     onAbortOperation,

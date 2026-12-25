@@ -416,6 +416,9 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     get canNewBranchNow() {
       return syncAndBranchCapabilities.canNewBranchNow;
     },
+    get canCreateBranchFromExplicitRefNow() {
+      return syncAndBranchCapabilities.canCreateBranchFromExplicitRefNow;
+    },
     get canCheckoutBranchNow() {
       return syncAndBranchCapabilities.canCheckoutBranchNow;
     },

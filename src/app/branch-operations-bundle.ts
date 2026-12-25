@@ -55,12 +55,15 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
     switchToWorkingCopyView: deps.switchToWorkingCopyView,
     closeAllBranchDialogs: () => {
-      ui.branchCreateDialogOpen = false;
-      ui.branchDefaultStartPoint = null;
+      ui.resetBranchCreateDialogState();
       ui.branchOpDialog = null;
     },
     clearBranchDefaultStartPoint: () => {
       ui.branchDefaultStartPoint = null;
+      ui.branchDefaultStartPointKind = 'auto';
+      ui.branchDefaultName = null;
+      ui.branchDefaultTrackUpstream = false;
+      ui.branchDefaultUpstreamLabel = null;
     },
   };
 
@@ -74,6 +77,8 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
       support.guardBranchRecoveryBlocked(repoId),
     isAnyOperationBusy: () => derived.isAnyOperationBusy,
     isCanNewBranchNow: () => derived.canNewBranchNow,
+    isCanCreateBranchFromExplicitRefNow: () =>
+      derived.canCreateBranchFromExplicitRefNow,
     isCanCheckoutBranchNow: () => derived.canCheckoutBranchNow,
     getActiveRepoRefs: () => derived.activeRepoRefs,
     getActiveLocalBranchNames: () => derived.activeLocalBranchNames,
@@ -81,12 +86,12 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     setBranchOpDialog: (dialog) => {
       ui.branchOpDialog = dialog;
     },
-    setBranchCreateDialogOpen: (open) => {
-      ui.branchCreateDialogOpen = open;
+    getBranchCreateOpenToken: () => ui.branchCreateOpenToken,
+    resetBranchCreateDialogState: () => {
+      ui.resetBranchCreateDialogState();
     },
-    setBranchDefaultStartPoint: (startPoint) => {
-      ui.branchDefaultStartPoint = startPoint;
-    },
+    openBranchCreateDialogState: (params) =>
+      ui.openBranchCreateDialogState(params),
     setNotice: (notice) => {
       ui.activeShellNotice = notice;
     },
@@ -103,6 +108,8 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     executeCreateBranch: writeOps.executeCreateBranch,
     executeCheckoutRef: writeOps.executeCheckoutRef,
     openNewBranchDialog: dialogController.openNewBranchDialog,
+    openCreateTrackingBranchDialog:
+      dialogController.openCreateTrackingBranchDialog,
     handleBranchCreateDialogOpenChange:
       dialogController.handleBranchCreateDialogOpenChange,
     openCheckoutBranchDialog: dialogController.openCheckoutBranchDialog,

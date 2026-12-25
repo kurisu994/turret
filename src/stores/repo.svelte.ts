@@ -46,6 +46,12 @@ export interface ApplyDiffOptions {
   requestId?: string;
 }
 
+/** 仓库级错误来源归属，用于同类操作重试成功后精准清理旧错误横幅而不误清其他并发/跨仓错误 */
+export interface RepoErrorAttribution {
+  repoId: string | null;
+  source: string;
+}
+
 /** 创建响应式仓库状态 Store 实例 */
 export function createRepoStore() {
   let activeRepoId = $state<string | null>(null);
@@ -63,6 +69,7 @@ export function createRepoStore() {
   const repoSnapshots = new Map<string, RepoSnapshot>();
 
   let activeDiffRequest: ActiveDiffRequest | null = null;
+  let lastErrorAttribution: RepoErrorAttribution | null = null;
   let pendingReloadToken: string | null = null;
   let pendingReloadRepoId: string | null = null;
   let tokenCounter = 0;
@@ -293,6 +300,7 @@ export function createRepoStore() {
     pendingReloadRepoId = null;
     diff = null;
     lastError = null;
+    lastErrorAttribution = null;
 
     if (repoId === null) {
       activeRepoId = null;
@@ -314,8 +322,31 @@ export function createRepoStore() {
     isBusy = busy;
   }
 
-  function setError(error: CommandError | null): void {
+  function setError(
+    error: CommandError | null,
+    attribution?: RepoErrorAttribution | null,
+  ): void {
     lastError = error;
+    lastErrorAttribution =
+      error === null
+        ? null
+        : (attribution ?? { repoId: activeRepoId, source: 'unknown' });
+  }
+
+  /** 仅当当前错误归属指定仓库且来源于同一操作类别时才清除，避免误清其他并发操作或跨仓错误 */
+  function clearErrorForSource(repoId: string, source: string): boolean {
+    if (
+      lastError === null ||
+      activeRepoId !== repoId ||
+      lastErrorAttribution === null ||
+      lastErrorAttribution.repoId !== repoId ||
+      lastErrorAttribution.source !== source
+    ) {
+      return false;
+    }
+    lastError = null;
+    lastErrorAttribution = null;
+    return true;
   }
 
   /** 冷启动探测 IPC 连通性并严格校验 ping nonce/pong，不匹配时拒绝继续引导 */
@@ -406,6 +437,7 @@ export function createRepoStore() {
     snapshot = null;
     diff = null;
     lastError = null;
+    lastErrorAttribution = null;
     isBusy = false;
     activeDiffRequest = null;
     pendingReloadToken = null;
@@ -468,6 +500,7 @@ export function createRepoStore() {
     closeRepo,
     setBusy,
     setError,
+    clearErrorForSource,
     bootstrapApp,
     loadBoundRepoForWindow,
     reset,

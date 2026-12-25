@@ -20,6 +20,9 @@ export const BRANCH_DEFAULT_DELIVERED_WAVES: ReadonlySet<string> = new Set([
 /** 自定义起点下拉哨兵值 */
 export const CUSTOM_START_POINT_SENTINEL = '__custom__' as const;
 
+/** 预填起点语义模式：区分普通引用、锁定提交 OID（F2a，跳过本地分支短名重映射）与远端跟踪引用（F1） */
+export type BranchStartPointKind = 'auto' | 'commit_oid' | 'remote_tracking';
+
 /** 客户端分支名合法性校验失败原因码 */
 export type BranchNameValidationErrorCode =
   | 'empty'
@@ -100,6 +103,8 @@ export interface BranchCreateTriggerPayload {
   name: string;
   startPoint: string | null;
   checkoutAfterCreate: boolean;
+  /** 是否建立到远端起点的 upstream 跟踪关系（普通建分支时省略以保持向后兼容） */
+  trackUpstream?: boolean;
   expectedStateVersion: number;
 }
 
@@ -140,8 +145,20 @@ export interface BranchProps {
   isBusy?: boolean;
   /** 外部受控控制 New Branch 对话框显隐（用于快捷键 Cmd+B / 侧边栏 New Branch from… 直接打开） */
   createDialogOpen?: boolean;
+  /** 受控模式下每次打开对话框分配的唯一令牌（用于拦截切仓/重开后的过期异步关闭回调，P1-05） */
+  createDialogOpenToken?: number;
+  /** 当前仓库选择代次（用于切仓后拦截过期提交回调，P1-05） */
+  selectionGeneration?: number;
   /** 打开 New Branch 对话框时的预填起点（例如右键某分支选 New Branch from…） */
   defaultStartPoint?: string | null;
+  /** 预填起点的语义模式（commit_oid 表示 F2a 提交 OID，强制跳过本地分支短名重映射，P1-01） */
+  defaultStartPointKind?: BranchStartPointKind;
+  /** 打开 New Branch 对话框时的预填建议本地分支名（例如从远端分支创建跟踪分支） */
+  defaultBranchName?: string | null;
+  /** 打开 New Branch 对话框时是否启用远端上游跟踪模式 */
+  defaultTrackUpstream?: boolean;
+  /** 远端上游跟踪模式下的展示名（例如 origin/feature/login） */
+  defaultUpstreamLabel?: string | null;
   /** 快捷键展示平台 */
   platform?: KeyboardPlatform;
   /** 点击本地分支执行 Checkout 回调 */
@@ -152,6 +169,6 @@ export interface BranchProps {
   onCreateBranch?: (
     payload: BranchCreateTriggerPayload,
   ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
-  /** New Branch 对话框开关变化通知（受控模式下供父级同步 createDialogOpen） */
-  onCreateDialogOpenChange?: (open: boolean) => void;
+  /** New Branch 对话框开关变化通知（受控模式下供父级同步 createDialogOpen；关闭时回传对应打开令牌） */
+  onCreateDialogOpenChange?: (open: boolean, expectedToken?: number) => void;
 }

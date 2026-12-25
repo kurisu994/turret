@@ -7,6 +7,7 @@ import {
 import { repoStore } from '$stores/repo.svelte';
 import type { ActivityController } from './activity-types';
 import { parseBranchWritePartialOutcome } from './branch-input';
+import { isRefTreeConsistentWithSnapshot } from './ref-tree';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 
 /** 事务性快照/引用写入入参 */
@@ -54,18 +55,19 @@ export interface BranchOperationDeps {
 /** 创建分支写操作共享协同辅助 */
 export function createBranchOperationSupport(deps: BranchOperationDeps) {
   /**
-   * 统一处理分支写操作的「实际已写入成功但后续状态刷新/Hook 失败」语义（C-R1-P1-04）：
+   * 统一处理分支写操作的「实际已写入成功但后续状态刷新/Hook 失败」语义（C-R1-P1-04 / R2-P2-04）：
    * - `writeSucceeded && needsRecovery`：按仓库登记恢复阻断（阻止重复分支写入直到手动/恢复刷新成功）、关闭弹窗并明确提示；
-   * - `writeSucceeded && hookFailed`（如 `post-checkout` 非零退出但 HEAD 已切换）：关闭弹窗、立即刷新快照与 refs 并明确提示实际已写入成功但 Hook 失败；
+   * - `writeSucceeded && hookFailed` 或 `writeSucceeded && partialWrite`：关闭弹窗、真正 `await` 刷新快照与引用树，
+   *   仅在双刷新均确认成功时提示「已刷新最新仓库状态」；任一刷新失败则如实提示状态可能未同步并登记恢复阻断，绝不误报已刷新；
    * 返回 `true` 表示已按部分成功收口，调用方不再伪装成普通未写入失败。
    */
-  function handleBranchWritePartialOutcomeError(params: {
+  async function handleBranchWritePartialOutcomeError(params: {
     targetRepoId: string;
     capturedGen: number;
     taskId: string;
     actionLabel: string;
     error: CommandError;
-  }): boolean {
+  }): Promise<boolean> {
     const partial = parseBranchWritePartialOutcome(params.error);
     if (!partial.writeSucceeded) {
       return false;
@@ -78,23 +80,109 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
       deps.activityController.failTask(params.taskId, params.error);
       if (deps.isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
         deps.closeAllBranchDialogs();
-        repoStore.setError(params.error);
+        repoStore.setError(params.error, {
+          repoId: params.targetRepoId,
+          source: 'branch_recovery',
+        });
         deps.setNotice(recoveryNotice);
       }
       return true;
     }
 
-    if (partial.hookFailed) {
-      const hookLabel = partial.hookName ?? 'Git Hook';
-      const hookNotice = `${params.actionLabel}分支写入已成功，但 ${hookLabel} Hook 执行失败（${params.error.message}），已刷新最新仓库状态。`;
+    if (partial.hookFailed || partial.partialWrite) {
       deps.activityController.failTask(params.taskId, params.error);
-      if (deps.isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
+      const isActiveBeforeRefresh = deps.isSameActiveRepoSession(
+        params.targetRepoId,
+        params.capturedGen,
+      );
+      if (isActiveBeforeRefresh) {
         deps.closeAllBranchDialogs();
-        void deps.rescanRepoSnapshot(params.targetRepoId).catch(() => {});
-        void deps.loadRefsForActiveRepo(params.targetRepoId, params.capturedGen, {
-          invalidateHistoryOnRefChange: true,
-        });
-        deps.setNotice(hookNotice);
+        if (partial.partialWrite) {
+          repoStore.setError(params.error, {
+            repoId: params.targetRepoId,
+            source: 'branch_partial_write',
+          });
+        }
+      }
+
+      let rescannedSnapshot: RepoSnapshot | null = null;
+      let refreshedRefs: RefTreeSnapshot | null = null;
+      if (isActiveBeforeRefresh) {
+        try {
+          rescannedSnapshot = await deps.rescanRepoSnapshot(params.targetRepoId);
+          if (deps.isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
+            try {
+              refreshedRefs = await deps.loadRefsForActiveRepo(
+                params.targetRepoId,
+                params.capturedGen,
+                {
+                  invalidateHistoryOnRefChange: true,
+                  snapshotOverride: rescannedSnapshot,
+                },
+              );
+            } catch {
+              refreshedRefs = null;
+            }
+          }
+        } catch {
+          rescannedSnapshot = null;
+        }
+      }
+
+      // R3-P2-02：刷新后的快照与引用树必须严格满足事务一致性（stateVersion 与 HEAD 一致）；
+      // 若任一刷新失败或快照与引用树版本/HEAD 不一致，绝不得提示“已刷新最新仓库状态”，必须提示状态尚未同步并建立恢复阻断。
+      const activeSnapshotAfterRefresh =
+        repoStore.snapshot !== null && repoStore.snapshot.repoId === params.targetRepoId
+          ? repoStore.snapshot
+          : null;
+      const effectiveSnapshot =
+        activeSnapshotAfterRefresh !== null &&
+        rescannedSnapshot !== null &&
+        activeSnapshotAfterRefresh.stateVersion >= rescannedSnapshot.stateVersion
+          ? activeSnapshotAfterRefresh
+          : rescannedSnapshot;
+      const snapshotAndRefsFetched =
+        rescannedSnapshot !== null && effectiveSnapshot !== null && refreshedRefs !== null;
+      const fullyRefreshed =
+        rescannedSnapshot !== null &&
+        effectiveSnapshot !== null &&
+        refreshedRefs !== null &&
+        isRefTreeConsistentWithSnapshot(rescannedSnapshot, refreshedRefs) &&
+        isRefTreeConsistentWithSnapshot(effectiveSnapshot, refreshedRefs);
+
+      const hookLabel = partial.hookName ?? 'Git Hook';
+      const successNotice = partial.hookFailed
+        ? `${params.actionLabel}分支写入已成功，但 ${hookLabel} Hook 执行失败（${params.error.message}），已刷新最新仓库状态。`
+        : partial.upstreamConfigFailed
+          ? `${params.actionLabel}${params.error.message}（已刷新最新仓库状态，请勿重复创建分支。）`
+          : `${params.actionLabel}已产生部分写入（${params.error.message}），已刷新最新仓库状态，请核对后再操作。`;
+      const refreshFailedNotice = snapshotAndRefsFetched
+        ? partial.hookFailed
+          ? `${params.actionLabel}分支写入已成功，但 ${hookLabel} Hook 执行失败（${params.error.message}），且快照与引用树状态尚未同步，请先手动刷新恢复。`
+          : partial.upstreamConfigFailed
+            ? `${params.actionLabel}${params.error.message}（快照与引用树状态尚未同步，请勿重复创建分支并先手动刷新恢复。）`
+            : `${params.actionLabel}已产生部分写入（${params.error.message}），但快照与引用树状态尚未同步，请先手动刷新恢复。`
+        : partial.hookFailed
+          ? `${params.actionLabel}分支写入已成功，但 ${hookLabel} Hook 执行失败（${params.error.message}），且后续状态刷新失败，仓库状态可能未同步，请手动刷新恢复。`
+          : partial.upstreamConfigFailed
+            ? `${params.actionLabel}${params.error.message}（后续状态刷新失败，仓库状态可能未同步，请勿重复创建分支并先手动刷新恢复。）`
+            : `${params.actionLabel}已产生部分写入（${params.error.message}），但后续状态刷新失败，仓库状态可能未同步，请先手动刷新恢复。`;
+
+      if (isActiveBeforeRefresh && !fullyRefreshed) {
+        deps.repoOperationState.markRepoNeedsRecovery(
+          params.targetRepoId,
+          refreshFailedNotice,
+        );
+      }
+
+      if (deps.isSameActiveRepoSession(params.targetRepoId, params.capturedGen)) {
+        if (!fullyRefreshed && partial.hookFailed) {
+          repoStore.setError(params.error, {
+            repoId: params.targetRepoId,
+            source: 'branch_recovery',
+          });
+        }
+        deps.setNotice(fullyRefreshed ? successNotice : refreshFailedNotice);
       }
       return true;
     }

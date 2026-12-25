@@ -13,18 +13,14 @@ export function resolveEffectiveRefTreeSelectedId(params: {
     params.controlledSelectedRef !== undefined
       ? params.controlledSelectedRef
       : params.uncontrolledSelectedRef;
-  if (candidate === null) {
-    return null;
-  }
-  const trimmed = candidate.trim();
-  if (trimmed.length === 0) {
+  if (candidate === null || candidate.length === 0 || candidate.trim().length === 0) {
     return null;
   }
 
   const exact = params.visibleNodes.find(
     (node) =>
       node.selectable &&
-      (node.id === trimmed || node.fullName === trimmed),
+      (node.id === candidate || node.fullName === candidate),
   );
   if (exact) {
     return exact.id;
@@ -33,7 +29,7 @@ export function resolveEffectiveRefTreeSelectedId(params: {
   const byShortName = params.visibleNodes.find(
     (node) =>
       node.selectable &&
-      (node.displayPath === trimmed || node.entry?.shortName === trimmed),
+      (node.displayPath === candidate || node.entry?.shortName === candidate),
   );
   return byShortName?.id ?? null;
 }

@@ -14,6 +14,7 @@
   import type {
     BranchCheckoutTriggerPayload,
     BranchCreateTriggerPayload,
+    BranchStartPointKind,
   } from './Branch.types';
   import Push from './Push.svelte';
   import type { PushTriggerPayload, PushUpstreamStatus } from './Push.types';
@@ -47,7 +48,13 @@
     deliveredActionIds?: ReadonlySet<string> | readonly string[];
     isBusy: boolean;
     branchCreateDialogOpen?: boolean;
+    branchCreateOpenToken?: number;
+    selectionGeneration?: number;
     branchDefaultStartPoint: string | null;
+    branchDefaultStartPointKind?: BranchStartPointKind;
+    branchDefaultName?: string | null;
+    branchDefaultTrackUpstream?: boolean;
+    branchDefaultUpstreamLabel?: string | null;
     canFetch?: boolean;
     canPull?: boolean;
     pushCanOverrideForChild?: boolean;
@@ -72,7 +79,7 @@
     onCreateBranch?: (
       payload: BranchCreateTriggerPayload,
     ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
-    onBranchCreateDialogOpenChange?: (open: boolean) => void;
+    onBranchCreateDialogOpenChange?: (open: boolean, expectedToken?: number) => void;
   }
 
   let {
@@ -93,7 +100,13 @@
     deliveredActionIds = undefined,
     isBusy,
     branchCreateDialogOpen = undefined,
+    branchCreateOpenToken = 0,
+    selectionGeneration = 0,
     branchDefaultStartPoint,
+    branchDefaultStartPointKind = 'auto',
+    branchDefaultName = null,
+    branchDefaultTrackUpstream = false,
+    branchDefaultUpstreamLabel = null,
     canFetch = undefined,
     canPull = undefined,
     pushCanOverrideForChild = undefined,
@@ -149,7 +162,13 @@
           {deliveredActionIds}
           {isBusy}
           createDialogOpen={branchCreateDialogOpen}
+          createDialogOpenToken={branchCreateOpenToken}
+          {selectionGeneration}
           defaultStartPoint={branchDefaultStartPoint}
+          defaultStartPointKind={branchDefaultStartPointKind}
+          defaultBranchName={branchDefaultName}
+          defaultTrackUpstream={branchDefaultTrackUpstream}
+          defaultUpstreamLabel={branchDefaultUpstreamLabel}
           {platform}
           {onCheckoutBranch}
           {onCreateBranch}

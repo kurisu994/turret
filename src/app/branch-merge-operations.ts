@@ -137,6 +137,10 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
       }
 
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.clearErrorForSource(
+          targetRepoId,
+          isMerge ? 'branch_merge' : 'branch_rebase',
+        );
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
         deps.setNotice(`${actionLabel} 完成 (state v${response.snapshot.stateVersion})。`);
       }
@@ -147,7 +151,7 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
       if (
-        support.handleBranchWritePartialOutcomeError({
+        await support.handleBranchWritePartialOutcomeError({
           targetRepoId,
           capturedGen,
           taskId: task.taskId,
@@ -232,14 +236,20 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
 
         // 脏工作区会被覆盖：原字节已完整保留，未进入冲突态，留在本对话框与提示区反馈
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-          repoStore.setError(conflictErr);
+          repoStore.setError(conflictErr, {
+            repoId: targetRepoId,
+            source: isMerge ? 'branch_merge' : 'branch_rebase',
+          });
           deps.setNotice(`无法${actionLabel}：工作区存在会被覆盖的未提交改动，已中止操作并完整保留原有改动。`);
         }
         throw conflictErr;
       }
 
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(normalized);
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: isMerge ? 'branch_merge' : 'branch_rebase',
+        });
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {

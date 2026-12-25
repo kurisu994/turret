@@ -231,6 +231,8 @@ export function evaluateBranchActionCapability(
     deliveredWaves?: DeliveredWavesOption;
     deliveredActionIds?: ReadonlySet<string> | readonly string[];
     platform?: KeyboardPlatform;
+    /** 为 true 时评估基于显式起点（如远端跟踪分支）建分支的能力，不依赖当前 HEAD 是否已出生（P2-04） */
+    allowExplicitStartPoint?: boolean;
   },
 ): BranchActionCapability {
   const platform = options.platform ?? detectKeyboardPlatform();
@@ -274,6 +276,7 @@ export function evaluateBranchActionCapability(
 
   if (
     actionId === BRANCH_ACTION_IDS.NEW &&
+    options.allowExplicitStartPoint !== true &&
     options.snapshot !== null &&
     options.snapshot.headKind === 'Unborn' &&
     !options.snapshot.allowedActions.canCreateBranchAtHead

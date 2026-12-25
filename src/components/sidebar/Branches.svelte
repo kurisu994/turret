@@ -21,9 +21,13 @@
   export {
     BRANCH_CONTEXT_MENU_ACTION_ORDER,
     BRANCH_CONTEXT_MENU_LABELS,
+    REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER,
   } from './branches-types';
   export {
+    REMOTE_BRANCH_CHECKOUT_DETACHED_LABEL,
     isBranchCheckoutAllowed,
+    isRemoteSymbolicHeadEntry,
+    suggestLocalBranchNameFromRemote,
     buildBranchContextMenuItems,
     formatBranchesLastFetchTime,
     resolveBranchesEntries,
@@ -95,6 +99,7 @@
     onBrowseRef = undefined,
     onCheckoutRef = undefined,
     onContextAction = undefined,
+    onCreateTrackingBranch = undefined,
     onNewBranchFrom = undefined,
     onRenameBranch = undefined,
     onDeleteBranch = undefined,
@@ -357,6 +362,9 @@
     const actionEvent = buildBranchContextActionEvent(item.id, targetEntry);
 
     switch (item.id) {
+      case 'create_tracking_branch':
+        onCreateTrackingBranch?.(targetEntry);
+        break;
       case 'new_branch_from':
         onNewBranchFrom?.(targetEntry);
         break;

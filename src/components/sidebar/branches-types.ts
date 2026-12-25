@@ -17,15 +17,27 @@ export type {
 
 export type BranchContextMenuActionId =
   | 'checkout'
+  | 'create_tracking_branch'
   | 'new_branch_from'
   | 'rename'
   | 'delete'
   | 'merge_into_current'
   | 'rebase_current_onto';
 
-/** 分支右键菜单动作固定顺序 */
+/** 本地分支与标签右键菜单动作固定顺序 */
 export const BRANCH_CONTEXT_MENU_ACTION_ORDER: readonly BranchContextMenuActionId[] = [
   'checkout',
+  'new_branch_from',
+  'rename',
+  'delete',
+  'merge_into_current',
+  'rebase_current_onto',
+] as const;
+
+/** 可跟踪远端分支右键菜单动作固定顺序（与「检出（分离头）」明确区分） */
+export const REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER: readonly BranchContextMenuActionId[] = [
+  'checkout',
+  'create_tracking_branch',
   'new_branch_from',
   'rename',
   'delete',
@@ -38,6 +50,7 @@ export const BRANCH_CONTEXT_MENU_LABELS: Readonly<
   Record<BranchContextMenuActionId, string>
 > = {
   checkout: 'Checkout',
+  create_tracking_branch: '创建本地跟踪分支…',
   new_branch_from: 'New Branch from…',
   rename: 'Rename…',
   delete: 'Delete…',
@@ -145,6 +158,8 @@ export interface BranchesProps {
   onCheckoutRef?: (event: BranchSelectionEvent) => void;
   /** 右键菜单统一动作回调（全部 6 项均回调） */
   onContextAction?: (event: BranchContextActionEvent) => void;
+  /** 右键菜单专项回调：基于该远端分支创建本地跟踪分支（仅对非 HEAD 符号引用的远端分支可用） */
+  onCreateTrackingBranch?: (entry: RefEntry) => void;
   /** 右键菜单专项回调：基于该分支新建分支（New Branch from…） */
   onNewBranchFrom?: (entry: RefEntry) => void;
   /** 右键菜单专项回调：重命名分支（Rename…） */

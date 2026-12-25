@@ -1,13 +1,66 @@
 
-// 侧边栏分支区块纯逻辑：Checkout 规则、6 项右键菜单、Fetch 时间与模式默认文案
+// 侧边栏分支区块纯逻辑：Checkout 规则、右键菜单（含远端分支创建本地跟踪分支）、Fetch 时间与模式默认文案
 import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
+import { resolveRemoteBranchParts } from './ref-tree-build';
 import type { RefTreeMode } from './ref-tree-types';
 import {
   BRANCH_CONTEXT_MENU_ACTION_ORDER,
   BRANCH_CONTEXT_MENU_LABELS,
+  REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER,
   type BranchContextMenuItem,
   type BuildBranchContextMenuOptions,
 } from './branches-types';
+
+/** 远端分支「检出（分离头）」文案，与「创建本地跟踪分支…」明确区分 */
+export const REMOTE_BRANCH_CHECKOUT_DETACHED_LABEL = '检出（分离头）';
+
+/**
+ * 判断引用条目是否为远端 HEAD 符号引用（如 refs/remotes/origin/HEAD 或 origin/HEAD，R3-P2-01）：
+ * - 当后端已结合有效 fetch refspec 核实该条目为非符号直接引用并填充合法 `trackableBranchName`（如自定义 refspec 下的 `release/HEAD`）时，
+ *   绝不仅凭相对路径名称 `HEAD` 误隐藏跟踪菜单；
+ * - 缺省无后端映射元数据时，仍过滤顶层相对路径为 `HEAD` 的符号引用。
+ */
+export function isRemoteSymbolicHeadEntry(entry: RefEntry): boolean {
+  if (entry.kind !== 'RemoteBranch') {
+    return false;
+  }
+  if (
+    typeof entry.trackableBranchName === 'string' &&
+    entry.trackableBranchName.length > 0 &&
+    entry.trackableBranchName !== 'HEAD'
+  ) {
+    return false;
+  }
+  const parts = resolveRemoteBranchParts(entry);
+  if (parts === null) {
+    return true;
+  }
+  return parts.relativePath === 'HEAD';
+}
+
+/** 从远端跟踪分支条目推导建议的本地分支名（优先使用后端有效 refspec 推导的 `trackableBranchName`，否则剥离远端前缀）与上游展示名 */
+export function suggestLocalBranchNameFromRemote(entry: RefEntry): {
+  localBranchName: string;
+  upstreamDisplayName: string;
+} | null {
+  if (entry.kind !== 'RemoteBranch' || isRemoteSymbolicHeadEntry(entry)) {
+    return null;
+  }
+  const parts = resolveRemoteBranchParts(entry);
+  if (parts === null || parts.relativePath.length === 0) {
+    return null;
+  }
+  const localBranchName =
+    typeof entry.trackableBranchName === 'string' &&
+    entry.trackableBranchName.length > 0 &&
+    entry.trackableBranchName !== 'HEAD'
+      ? entry.trackableBranchName
+      : parts.relativePath;
+  return {
+    localBranchName,
+    upstreamDisplayName: parts.displayPath,
+  };
+}
 
 /** 判断目标引用当前是否允许执行 Checkout 操作 */
 export function isBranchCheckoutAllowed(
@@ -36,14 +89,10 @@ export function isBranchCheckoutAllowed(
 }
 
 /**
- * 为指定引用构建分支右键/上下文菜单全部 6 项及其启用态与中文禁用原因：
- * 1. Checkout
- * 2. New Branch from…
- * 3. Rename…
- * 4. Delete…
- * 5. Merge into current
- * 6. Rebase current onto…
- * 当前分支（isHead）的「Checkout」与「Delete…」（及自指向的 Merge/Rebase）明确禁用并附带中文原因。
+ * 为指定引用构建分支右键/上下文菜单项及其启用态与中文禁用原因：
+ * - 本地分支与标签固定 6 项：Checkout、New Branch from…、Rename…、Delete…、Merge into current、Rebase current onto…；
+ * - 普通远端跟踪分支（排除 origin/HEAD 等符号引用）额外提供「创建本地跟踪分支…」，并将 Checkout 文案明确标注为「检出（分离头）」；
+ * - 当前分支（isHead）的「Checkout」与「Delete…」（及自指向的 Merge/Rebase）明确禁用并附带中文原因。
  */
 export function buildBranchContextMenuItems(
   entry: RefEntry,
@@ -55,9 +104,17 @@ export function buildBranchContextMenuItems(
       ? '当前仓库暂不可执行分支操作'
       : null;
   const isLocal = entry.kind === 'LocalBranch';
+  const isRemote = entry.kind === 'RemoteBranch';
+  const isTrackableRemote = isRemote && !isRemoteSymbolicHeadEntry(entry);
+  const actionOrder = isTrackableRemote
+    ? REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER
+    : BRANCH_CONTEXT_MENU_ACTION_ORDER;
 
-  return BRANCH_CONTEXT_MENU_ACTION_ORDER.map((actionId): BranchContextMenuItem => {
-    const label = BRANCH_CONTEXT_MENU_LABELS[actionId];
+  return actionOrder.map((actionId): BranchContextMenuItem => {
+    const label =
+      actionId === 'checkout' && isRemote
+        ? REMOTE_BRANCH_CHECKOUT_DETACHED_LABEL
+        : BRANCH_CONTEXT_MENU_LABELS[actionId];
     const destructive = actionId === 'delete';
 
     if (actionId === 'checkout') {
@@ -67,6 +124,16 @@ export function buildBranchContextMenuItems(
         label,
         disabled: !check.allowed,
         disabledReason: check.reason,
+        destructive,
+      };
+    }
+
+    if (actionId === 'create_tracking_branch') {
+      return {
+        id: actionId,
+        label,
+        disabled: busyOrDisabledReason !== null,
+        disabledReason: busyOrDisabledReason,
         destructive,
       };
     }

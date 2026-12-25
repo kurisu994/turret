@@ -105,6 +105,7 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
       });
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.clearErrorForSource(targetRepoId, 'branch_delete');
         if (
           deps.getHistoryRefName() === fullRefName ||
           deps.getHistoryRefName() === `refs/heads/${shortName}`
@@ -121,7 +122,7 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
       if (
-        support.handleBranchWritePartialOutcomeError({
+        await support.handleBranchWritePartialOutcomeError({
           targetRepoId,
           capturedGen,
           taskId: task.taskId,
@@ -159,7 +160,10 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
           }
         : normalized;
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(surfacedError);
+        repoStore.setError(surfacedError, {
+          repoId: targetRepoId,
+          source: 'branch_delete',
+        });
         if (normalized.code === 'StaleState') {
           if (oidChanged) {
             deps.setNotice(`分支 ${shortName} 目标提交已变化，已中止删除并刷新状态，请核对最新提交后重新确认。`);

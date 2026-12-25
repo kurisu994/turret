@@ -1,6 +1,6 @@
 <script lang="ts">
-  // 新建分支模态对话框：分支名与起点客户端校验、自定义引用哨兵分离、Escape/Enter 交互与焦点捕获恢复
-  import { untrack } from 'svelte';
+  // 新建分支模态对话框：分支名与起点客户端校验、自定义引用哨兵分离、跨仓/重开令牌防护、Escape/Enter 交互与焦点捕获恢复
+  import { onDestroy, untrack } from 'svelte';
   import type { ActionRuntimeContext } from '$lib/actions';
   import { normalizeCommandError, type CommandError, type RepoSnapshot } from '$lib/ipc';
   import type { BranchOperationResponse } from '$lib/ipc_m11';
@@ -15,22 +15,31 @@
     type BranchDropdownItem,
     type BranchFocusableTarget,
     type BranchNameValidationResult,
+    type BranchStartPointKind,
     type BranchStartPointValidationResult,
   } from './Branch.types';
   import {
     resolveInitialStartPointDraft,
     validateBranchName,
     validateBranchStartPoint,
+    validateUnbornCheckoutConflict,
   } from './Branch.validation';
 
   interface BranchCreateDialogProps {
     open: boolean;
+    openToken?: number;
+    selectionGeneration?: number;
     snapshot: RepoSnapshot | null;
     localBranchItems: readonly BranchDropdownItem[];
     localBranchNames: readonly string[];
     currentSummary: BranchCurrentSummary;
     defaultStartPoint: string | null;
+    defaultStartPointKind?: BranchStartPointKind;
+    defaultBranchName?: string | null;
+    defaultTrackUpstream?: boolean;
+    defaultUpstreamLabel?: string | null;
     canCreate: boolean;
+    canCreateFromExplicitStartPoint?: boolean;
     runtimeContext: ActionRuntimeContext;
     resolvedActions: ActionsStore;
     originElement: unknown;
@@ -38,18 +47,25 @@
     onCreateBranch?: (
       payload: BranchCreateTriggerPayload,
     ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
-    onRequestClose: () => void;
+    onRequestClose: (expectedToken?: number) => void;
     onSubmittingChange: (submitting: boolean) => void;
   }
 
   let {
     open,
+    openToken = 0,
+    selectionGeneration = 0,
     snapshot,
     localBranchItems,
     localBranchNames,
     currentSummary,
     defaultStartPoint,
+    defaultStartPointKind = 'auto',
+    defaultBranchName = null,
+    defaultTrackUpstream = false,
+    defaultUpstreamLabel = null,
     canCreate,
+    canCreateFromExplicitStartPoint = undefined,
     runtimeContext,
     resolvedActions,
     originElement,
@@ -64,6 +80,8 @@
   let startPointSelect = $state<string>('');
   let customStartPoint = $state<string>('');
   let checkoutAfterCreate = $state<boolean>(true);
+  let trackUpstreamMode = $state<boolean>(false);
+  let trackingUpstreamLabel = $state<string | null>(null);
   let submittingCreate = $state<boolean>(false);
   let submitError = $state<CommandError | null>(null);
 
@@ -72,7 +90,15 @@
   let previousDialogFocus: BranchFocusableTarget | null = null;
   let wasDialogOpen = false;
   let focusRestoredForClose = false;
-  let draftInitializedForOpen = false;
+  let lastInitializedExternalToken = 0;
+  let localOpenToken = 0;
+  let componentDestroyed = false;
+
+  onDestroy(() => {
+    componentDestroyed = true;
+    localOpenToken += 1;
+    previousDialogFocus = null;
+  });
 
   const nameValidation = $derived<BranchNameValidationResult>(
     validateBranchName(branchNameInput, localBranchNames),
@@ -86,8 +112,29 @@
         : null,
   );
 
-  const startPointValidation = $derived<BranchStartPointValidationResult>(
-    validateBranchStartPoint(effectiveRawStartPoint),
+  const startPointValidation = $derived.by<BranchStartPointValidationResult>(() => {
+    if (
+      trackUpstreamMode &&
+      effectiveRawStartPoint !== null &&
+      effectiveRawStartPoint.length > 0 &&
+      /^ +$/.test(effectiveRawStartPoint)
+    ) {
+      return {
+        valid: false,
+        normalized: null,
+        error: '起点引用不能包含空格、Unicode 空白或控制字符。',
+      };
+    }
+    return validateBranchStartPoint(effectiveRawStartPoint);
+  });
+
+  // R2-P1-07：Unborn HEAD 下取消检出且分支名与当前未出生 HEAD 同名时，会静默改变 HEAD 状态，须同步拦截
+  const unbornCheckoutConflict = $derived<{ valid: boolean; error: string | null }>(
+    validateUnbornCheckoutConflict({
+      snapshot,
+      branchName: branchNameInput,
+      checkoutAfterCreate,
+    }),
   );
 
   const showNameError = $derived<boolean>(
@@ -95,34 +142,74 @@
       (branchNameTouched || branchNameInput.length > 0),
   );
 
+  // P2-04：显式指定远端/提交起点（或跟踪模式）时不依赖当前 HEAD 是否已出生
+  const effectiveCanCreate = $derived<boolean>(
+    trackUpstreamMode || (startPointValidation.valid && startPointValidation.normalized !== null)
+      ? (canCreateFromExplicitStartPoint ?? canCreate)
+      : canCreate,
+  );
+
   const canSubmitCreate = $derived<boolean>(
     snapshot !== null &&
       !submittingCreate &&
-      canCreate &&
+      effectiveCanCreate &&
       nameValidation.valid &&
-      startPointValidation.valid,
+      startPointValidation.valid &&
+      unbornCheckoutConflict.valid &&
+      (!trackUpstreamMode || startPointValidation.normalized !== null),
   );
 
   function setSubmitting(next: boolean): void {
+    if (componentDestroyed) {
+      return;
+    }
     submittingCreate = next;
     onSubmittingChange(next);
   }
 
-  function initializeDialogDraft(prefillStartPoint: string | null): void {
-    branchNameInput = '';
+  function formatFallbackUpstreamLabel(startPoint: string | null): string | null {
+    if (startPoint === null) {
+      return null;
+    }
+    const trimmed = startPoint.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    return trimmed.startsWith('refs/remotes/')
+      ? trimmed.slice('refs/remotes/'.length)
+      : trimmed;
+  }
+
+  function initializeDialogDraft(
+    prefillStartPoint: string | null,
+    prefillStartPointKind: BranchStartPointKind,
+    prefillBranchName: string | null,
+    prefillTrackUpstream: boolean,
+    prefillUpstreamLabel: string | null,
+  ): void {
+    branchNameInput = prefillBranchName ?? '';
     branchNameTouched = false;
     checkoutAfterCreate = true;
     submitError = null;
+    trackUpstreamMode = prefillTrackUpstream === true;
+    trackingUpstreamLabel = trackUpstreamMode
+      ? (prefillUpstreamLabel?.trim() ||
+          formatFallbackUpstreamLabel(prefillStartPoint))
+      : null;
+    const effectiveKind: BranchStartPointKind = trackUpstreamMode
+      ? 'remote_tracking'
+      : prefillStartPointKind;
     const initialDraft = resolveInitialStartPointDraft(
       prefillStartPoint,
       localBranchItems,
+      effectiveKind,
     );
     startPointSelect = initialDraft.startPointSelect;
     customStartPoint = initialDraft.customStartPoint;
   }
 
   function restoreDialogFocusOnce(): void {
-    if (focusRestoredForClose) {
+    if (focusRestoredForClose || componentDestroyed) {
       return;
     }
     focusRestoredForClose = true;
@@ -135,11 +222,17 @@
     fallbackFocusEl?.focus();
   }
 
-  function closeDialog(restoreFocus = true): void {
+  function closeDialog(restoreFocus = true, expectedExternalToken?: number): void {
+    if (componentDestroyed) {
+      return;
+    }
+    localOpenToken += 1;
     setSubmitting(false);
     submitError = null;
-    draftInitializedForOpen = false;
-    onRequestClose();
+    trackUpstreamMode = false;
+    trackingUpstreamLabel = null;
+    const tokenToEmit = expectedExternalToken ?? openToken;
+    onRequestClose(tokenToEmit > 0 ? tokenToEmit : undefined);
     if (restoreFocus) {
       restoreDialogFocusOnce();
     } else {
@@ -148,30 +241,42 @@
     }
   }
 
-  // 监测对话框开关转换：须在聚焦 $effect 之前注册，确保打开时先捕获原焦点（如外部触发按钮）再自动聚焦输入框
+  // 监测对话框开关与打开令牌转换：须在聚焦 $effect 之前注册，确保打开时先捕获原焦点并递增会话令牌
   $effect(() => {
     const openNow = open;
-    if (openNow && !wasDialogOpen) {
+    const externalTokenNow = openToken;
+    if (openNow && (!wasDialogOpen || (externalTokenNow > 0 && externalTokenNow !== lastInitializedExternalToken))) {
+      const openingFresh = !wasDialogOpen;
       wasDialogOpen = true;
       untrack(() => {
-        focusRestoredForClose = false;
-        if (previousDialogFocus === null) {
-          const candidate =
-            originElement ??
-            (typeof document !== 'undefined' ? document.activeElement : null);
-          previousDialogFocus = captureBranchFocusTarget(candidate);
+        localOpenToken += 1;
+        lastInitializedExternalToken = externalTokenNow;
+        if (openingFresh) {
+          focusRestoredForClose = false;
+          if (previousDialogFocus === null) {
+            const candidate =
+              originElement ??
+              (typeof document !== 'undefined' ? document.activeElement : null);
+            previousDialogFocus = captureBranchFocusTarget(candidate);
+          }
         }
-        if (!draftInitializedForOpen) {
-          initializeDialogDraft(defaultStartPoint);
-          draftInitializedForOpen = true;
-        }
+        setSubmitting(false);
+        initializeDialogDraft(
+          defaultStartPoint,
+          defaultStartPointKind,
+          defaultBranchName,
+          defaultTrackUpstream,
+          defaultUpstreamLabel,
+        );
       });
     } else if (!openNow && wasDialogOpen) {
       wasDialogOpen = false;
       untrack(() => {
+        localOpenToken += 1;
         setSubmitting(false);
         submitError = null;
-        draftInitializedForOpen = false;
+        trackUpstreamMode = false;
+        trackingUpstreamLabel = null;
         restoreDialogFocusOnce();
       });
     }
@@ -210,12 +315,31 @@
 
   async function handleCreateSubmit(): Promise<void> {
     branchNameTouched = true;
-    if (!nameValidation.valid || !startPointValidation.valid) {
+    if (
+      !nameValidation.valid ||
+      !startPointValidation.valid ||
+      !unbornCheckoutConflict.valid ||
+      (trackUpstreamMode && startPointValidation.normalized === null)
+    ) {
       return;
     }
-    if (snapshot === null || submittingCreate || !canCreate) {
+    if (snapshot === null || submittingCreate || !effectiveCanCreate) {
       return;
     }
+
+    // P1-05：捕获本次打开与提交所属的实例令牌、仓库 ID 与选择代次，防止切仓或重开后迟到响应误关新对话框
+    const capturedLocalToken = localOpenToken;
+    const capturedExternalToken = openToken;
+    const capturedRepoId = snapshot.repoId;
+    const capturedGeneration = selectionGeneration;
+
+    const isSubmitSessionStillActive = (): boolean =>
+      !componentDestroyed &&
+      open &&
+      localOpenToken === capturedLocalToken &&
+      openToken === capturedExternalToken &&
+      snapshot?.repoId === capturedRepoId &&
+      selectionGeneration === capturedGeneration;
 
     setSubmitting(true);
     submitError = null;
@@ -225,6 +349,7 @@
       name: branchNameInput,
       startPoint: startPointValidation.normalized,
       checkoutAfterCreate,
+      ...(trackUpstreamMode ? { trackUpstream: true } : {}),
       expectedStateVersion: snapshot.stateVersion,
     };
 
@@ -236,16 +361,27 @@
           BRANCH_ACTION_IDS.NEW,
           runtimeContext,
         );
+        if (!isSubmitSessionStillActive()) {
+          return;
+        }
         if (!res.executed && res.error) {
           submitError = redactCommandError(res.error);
           return;
         }
       }
-      closeDialog(true);
+      if (!isSubmitSessionStillActive()) {
+        return;
+      }
+      closeDialog(true, capturedExternalToken);
     } catch (err) {
+      if (!isSubmitSessionStillActive()) {
+        return;
+      }
       submitError = redactCommandError(normalizeCommandError(err));
     } finally {
-      setSubmitting(false);
+      if (isSubmitSessionStillActive()) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -289,7 +425,7 @@
     >
       <header class="branch-dialog-header">
         <h2 id="new-branch-dialog-title" class="branch-dialog-title">
-          New Branch
+          {trackUpstreamMode ? '创建本地跟踪分支' : 'New Branch'}
         </h2>
         <button
           type="button"
@@ -305,8 +441,24 @@
       <form
         class="branch-dialog-form"
         data-testid="new-branch-form"
+        data-track-upstream={trackUpstreamMode ? 'true' : 'false'}
         onsubmit={handleFormSubmit}
       >
+        {#if trackUpstreamMode && trackingUpstreamLabel}
+          <div
+            class="branch-tracking-hint"
+            role="status"
+            data-testid="new-branch-track-upstream-hint"
+            data-upstream-ref={effectiveRawStartPoint ?? ''}
+          >
+            <strong class="branch-tracking-hint-title">
+              将跟踪上游远端分支：{trackingUpstreamLabel}
+            </strong>
+            <p class="branch-tracking-hint-desc">
+              创建后将自动建立本地分支与该远端分支的 upstream 跟踪关系。
+            </p>
+          </div>
+        {/if}
         <div class="branch-field">
           <label class="branch-field-label" for="new-branch-name-input">
             分支名称
@@ -353,14 +505,16 @@
 
         <div class="branch-field">
           <label class="branch-field-label" for="new-branch-start-point-select">
-            起点（可选，留空默认当前 HEAD）
+            {trackUpstreamMode
+              ? '上游远端分支起点'
+              : '起点（可选，留空默认当前 HEAD）'}
           </label>
           <select
             id="new-branch-start-point-select"
             class="branch-select-input"
             data-testid="new-branch-start-point-select"
             value={startPointSelect}
-            disabled={submittingCreate}
+            disabled={submittingCreate || trackUpstreamMode}
             onchange={(event) => {
               startPointSelect = event.currentTarget.value;
               if (startPointSelect !== CUSTOM_START_POINT_SENTINEL) {
@@ -396,7 +550,7 @@
               aria-label="自定义起点引用或提交 SHA"
               placeholder="输入分支、标签名或提交 SHA（留空则使用当前 HEAD）"
               value={customStartPoint}
-              disabled={submittingCreate}
+              disabled={submittingCreate || trackUpstreamMode}
               oninput={(event) => {
                 customStartPoint = event.currentTarget.value;
                 if (submitError !== null) {
@@ -425,12 +579,28 @@
             data-testid="new-branch-checkout-checkbox"
             checked={checkoutAfterCreate}
             disabled={submittingCreate}
+            aria-invalid={!unbornCheckoutConflict.valid ? 'true' : 'false'}
+            aria-describedby={!unbornCheckoutConflict.valid ? 'new-branch-unborn-checkout-error' : undefined}
             onchange={(event) => {
               checkoutAfterCreate = event.currentTarget.checked;
+              if (submitError !== null) {
+                submitError = null;
+              }
             }}
           />
           <span>创建后立即检出该分支（Checkout after create）</span>
         </label>
+
+        {#if !unbornCheckoutConflict.valid && unbornCheckoutConflict.error}
+          <p
+            id="new-branch-unborn-checkout-error"
+            class="branch-field-error"
+            role="alert"
+            data-testid="new-branch-unborn-checkout-error"
+          >
+            {unbornCheckoutConflict.error}
+          </p>
+        {/if}
 
         {#if submitError !== null}
           <div
@@ -538,6 +708,29 @@
     flex-direction: column;
     gap: var(--space-3);
     padding: var(--space-3);
+  }
+
+  .branch-tracking-hint {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-half);
+    padding: var(--space-2);
+    border: var(--space-hairline) solid var(--accent-primary);
+    border-radius: var(--radius-sm);
+    background: var(--bg-selected);
+    color: var(--text-primary);
+  }
+
+  .branch-tracking-hint-title {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    font-family: var(--font-mono);
+  }
+
+  .branch-tracking-hint-desc {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
   }
 
   .branch-field {

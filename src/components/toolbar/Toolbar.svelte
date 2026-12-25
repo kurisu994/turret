@@ -106,7 +106,12 @@
     rejectedNonFastForward = false,
     nonFastForwardDetail = null,
     branchCreateDialogOpen = undefined,
+    branchCreateOpenToken = 0,
     branchDefaultStartPoint = null,
+    branchDefaultStartPointKind = 'auto',
+    branchDefaultName = null,
+    branchDefaultTrackUpstream = false,
+    branchDefaultUpstreamLabel = null,
     canFetch = undefined,
     canPull = undefined,
     canPush = undefined,
@@ -498,7 +503,13 @@
     {deliveredActionIds}
     {isBusy}
     {branchCreateDialogOpen}
+    {branchCreateOpenToken}
+    selectionGeneration={effectiveRepoGeneration}
     {branchDefaultStartPoint}
+    {branchDefaultStartPointKind}
+    {branchDefaultName}
+    {branchDefaultTrackUpstream}
+    {branchDefaultUpstreamLabel}
     {canFetch}
     {canPull}
     {pushCanOverrideForChild}

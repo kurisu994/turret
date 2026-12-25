@@ -1,4 +1,5 @@
 import type { CommandError, RepoOperationKind, RepoSnapshot } from '$lib/ipc';
+import { normalizeOptionalCommitOid } from '../../app/branch-input';
 import type {
   StatusBannerTone,
   OperationButtonDescriptor,
@@ -207,11 +208,11 @@ export function evaluateRetryTargetEligibility(
     }
 
     case 'create_branch': {
+      const normalizedHeadOid = normalizeOptionalCommitOid(snapshot.headOid);
       if (
         snapshot.headKind !== 'Detached' ||
         !snapshot.allowedActions.canCreateBranchAtHead ||
-        snapshot.headOid === null ||
-        snapshot.headOid.trim().length === 0 ||
+        normalizedHeadOid === null ||
         snapshot.headOid !== target.headOid
       ) {
         return { allowed: false, reason: '当前 HEAD 状态已变化，不允许原地创建分支' };
@@ -398,18 +399,26 @@ export function buildStatusBannerModel(
     }
 
     if (snapshot.headKind === 'Detached') {
-      const shortOid = formatShortOid(snapshot.headOid);
+      // P2-05：严格复用 40/64 位十六进制 OID 格式校验，拒绝畸形 headOid（如 "main"）启用建分支入口
+      const normalizedHeadOid = normalizeOptionalCommitOid(snapshot.headOid);
+      const hasRawHeadOid =
+        snapshot.headOid !== null && snapshot.headOid.trim().length > 0;
+      const shortOid = formatShortOid(normalizedHeadOid);
       const canCreateBranch =
         !isBusy &&
         hasCreateBranchHandler &&
         snapshot.allowedActions.canCreateBranchAtHead &&
-        snapshot.headOid !== null &&
-        snapshot.headOid.trim().length > 0;
+        normalizedHeadOid !== null;
 
       let createBranchDisabledReason: string | null = null;
       if (isBusy) {
         createBranchDisabledReason = '当前正在执行仓库操作，请稍候';
-      } else if (!snapshot.allowedActions.canCreateBranchAtHead || shortOid === null) {
+      } else if (hasRawHeadOid && normalizedHeadOid === null) {
+        createBranchDisabledReason = '当前 HEAD 提交 OID 格式无效，无法在此创建分支';
+      } else if (
+        !snapshot.allowedActions.canCreateBranchAtHead ||
+        normalizedHeadOid === null
+      ) {
         createBranchDisabledReason = '当前无有效 HEAD 提交，无法在此创建分支';
       } else if (!hasCreateBranchHandler) {
         createBranchDisabledReason = '未绑定创建分支处理器';
@@ -418,7 +427,7 @@ export function buildStatusBannerModel(
       detached = {
         visible: true,
         shortOid,
-        fullOid: snapshot.headOid,
+        fullOid: normalizedHeadOid,
         headline: shortOid
           ? `分离头指针 (Detached HEAD · ${shortOid})`
           : '分离头指针 (Detached HEAD)',

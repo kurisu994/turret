@@ -24,6 +24,7 @@
     onBrowseRef,
     onCheckoutRef,
     onBranchContextAction,
+    onCreateTrackingBranch,
     onNewBranchFrom,
     onRenameBranch,
     onDeleteBranch,
@@ -45,6 +46,7 @@
     onBrowseRef: (event: BranchSelectionEvent) => void;
     onCheckoutRef: (event: BranchSelectionEvent) => void;
     onBranchContextAction: ((event: BranchContextActionEvent) => void) | undefined;
+    onCreateTrackingBranch: ((entry: RefEntry) => void) | undefined;
     onNewBranchFrom: ((entry: RefEntry) => void) | undefined;
     onRenameBranch: ((entry: RefEntry) => void) | undefined;
     onDeleteBranch: ((entry: RefEntry) => void) | undefined;
@@ -73,6 +75,7 @@
         onBrowseRef={onBrowseRef}
         onCheckoutRef={onCheckoutRef}
         onContextAction={onBranchContextAction}
+        {onCreateTrackingBranch}
         {onNewBranchFrom}
         {onRenameBranch}
         {onDeleteBranch}
@@ -99,6 +102,7 @@
         onBrowseRef={onBrowseRef}
         onCheckoutRef={onCheckoutRef}
         onContextAction={onBranchContextAction}
+        {onCreateTrackingBranch}
         {onNewBranchFrom}
         {onRenameBranch}
         {onDeleteBranch}
@@ -125,6 +129,7 @@
         onBrowseRef={onBrowseRef}
         onCheckoutRef={onCheckoutRef}
         onContextAction={onBranchContextAction}
+        {onCreateTrackingBranch}
         {onNewBranchFrom}
         {onRenameBranch}
         {onDeleteBranch}

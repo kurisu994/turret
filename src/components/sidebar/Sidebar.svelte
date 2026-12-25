@@ -86,6 +86,7 @@
     onBrowseRef = undefined,
     onCheckoutRef = undefined,
     onBranchContextAction = undefined,
+    onCreateTrackingBranch = undefined,
     onNewBranchFrom = undefined,
     onRenameBranch = undefined,
     onDeleteBranch = undefined,
@@ -137,6 +138,7 @@
         onBrowseRef !== undefined ||
         onCheckoutRef !== undefined ||
         onBranchContextAction !== undefined ||
+        onCreateTrackingBranch !== undefined ||
         onNewBranchFrom !== undefined ||
         onRenameBranch !== undefined ||
         onDeleteBranch !== undefined ||
@@ -404,6 +406,7 @@
                   onBrowseRef={handleEmbeddedBrowseRef}
                   onCheckoutRef={handleEmbeddedCheckoutRef}
                   {onBranchContextAction}
+                  {onCreateTrackingBranch}
                   {onNewBranchFrom}
                   {onRenameBranch}
                   {onDeleteBranch}

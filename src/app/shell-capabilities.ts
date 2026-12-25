@@ -10,6 +10,8 @@ export interface ShellSyncAndBranchCapabilities {
   canPullNow: boolean;
   canPushNow: boolean;
   canNewBranchNow: boolean;
+  /** 基于显式引用起点（如远端跟踪分支）创建分支的能力：不依赖当前 HEAD 是否已出生（P2-04） */
+  canCreateBranchFromExplicitRefNow: boolean;
   canCheckoutBranchNow: boolean;
 }
 
@@ -88,6 +90,9 @@ export function computeSyncAndBranchCapabilities(params: {
     !activeRepoNeedsRecovery &&
     !(snap.headKind === 'Unborn' && !snap.allowedActions.canCreateBranchAtHead);
 
+  const canCreateBranchFromExplicitRefNow =
+    snap !== null && !isAnyOperationBusy && !activeRepoNeedsRecovery;
+
   const canCheckoutBranchNow =
     snap !== null && !isAnyOperationBusy && !activeRepoNeedsRecovery;
 
@@ -96,6 +101,7 @@ export function computeSyncAndBranchCapabilities(params: {
     canPullNow,
     canPushNow,
     canNewBranchNow,
+    canCreateBranchFromExplicitRefNow,
     canCheckoutBranchNow,
   };
 }
