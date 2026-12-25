@@ -1,25 +1,12 @@
-// 基于 Svelte 5 Runes 的提交编辑器状态库：按仓库隔离草稿与提交选项、严格分离用户草稿与 AI 流式预览、支持 50/72 软提示、Hook 实时输出与防串仓/乱序保护
-
 import {
-  IPC_COMMANDS,
-  aiGenerateCommitMessage,
-  buildAiConfigClearActionId,
-  classifyAiEndpointBindingError,
   createIpcChannel,
   getIpcTransportAdapter,
-  invokeCommand,
-  isCommandError,
   isTauriRuntime,
   listenIpcEvent,
-  normalizeCommandError,
-  parseAiConfigMutationResponse,
   type AiCommitMode,
-  type AiConfigAuthorityState,
   type AiGenerateCommitRequest,
-  type CommandError,
   type CommitRequest,
   type HeadKind,
-  type IpcChannelBinding,
   type IpcChannelLike,
   type IpcStreamFrame,
   type RepoOperationKind,
@@ -27,14 +14,10 @@ import {
   type UnlistenFn,
 } from '$lib/ipc';
 import {
-  repoGetAmendBaseline,
-  type AmendBaselineRequest,
-  type AmendBaselineResponse,
   type RefTreeSnapshot,
 } from '$lib/ipc_m11';
 import {
   getActionById,
-  normalizeShortcut,
   type ActionRuntimeContext,
   type FocusScope,
 } from '$lib/actions';
@@ -43,574 +26,230 @@ import {
   shouldInterceptShortcut,
   type ActionsStore,
 } from '$stores/actions.svelte';
+
+// 纯模块（校验/类型、文本解析、IPC 适配、脱敏与辅助）从 ./draft/* 具名引入并保持原入口导出
 import {
-  redactSecretFromMessage,
-  validateBaseUrl,
-  validateModel,
-  type AiSettingsState,
-} from '$stores/settings.svelte';
+  SUBJECT_SOFT_LIMIT,
+  BODY_LINE_SOFT_LIMIT,
+  REPO_COMMIT_HOOK_OUTPUT_EVENT,
+  MAX_AI_REQUEST_TERMINALS,
+  MAX_SEEN_REQUEST_IDS,
+  DEFAULT_TERMINAL_FRAME_GRACE_MS,
+  DEFAULT_DRAFT_WINDOW_ID,
+  AI_GENERATE_ACTION_ID,
+} from './draft/types';
+import type {
+  AppError,
+  CommitHookOutputEvent,
+  AiConfirmedConfigBinding,
+  AiStreamPhase,
+  AiStreamTerminalKind,
+  AiStreamApplyMode,
+  AiControlsUiState,
+  AiShortcutPlatform,
+  DraftUpdatePatch,
+  DraftCommitParams,
+  PendingLatestVersions,
+  CommitExecutor,
+  SnapshotRefresher,
+  SnapshotApplier,
+  CommitOperationCanceller,
+  DraftCommitOptions,
+  DraftCommitResult,
+  AmendBaselineLoader,
+  PreAmendDraftBackup,
+  AmendBaselineState,
+  SetAmendOptions,
+  AmendToggleResult,
+  CreateDraftStoreOptions,
+  AmendDraftModifiedFields,
+  AmendSnapshotCheckTarget,
+  ConfirmAmendTargetOptions,
+  SyncRepoRefsOptions,
+} from './draft/types';
+export {
+  SUBJECT_SOFT_LIMIT,
+  BODY_LINE_SOFT_LIMIT,
+  NO_VERIFY_SCOPE_NOTE,
+  REPO_COMMIT_HOOK_OUTPUT_EVENT,
+  MAX_AI_REQUEST_TERMINALS,
+  MAX_SEEN_REQUEST_IDS,
+  DEFAULT_TERMINAL_FRAME_GRACE_MS,
+  DEFAULT_DRAFT_WINDOW_ID,
+  AI_GENERATE_ACTION_ID,
+} from './draft/types';
+export type {
+  AppError,
+  CommitHookOutputEvent,
+  AiConfirmedConfigBinding,
+  AiStreamPhase,
+  AiStreamTerminalKind,
+  AiStreamApplyMode,
+  AiControlsUiState,
+  AiShortcutPlatform,
+  DraftUpdatePatch,
+  DraftCommitParams,
+  PendingLatestVersions,
+  CommitExecutor,
+  SnapshotRefresher,
+  SnapshotApplier,
+  DraftCommitStartContext,
+  DraftCommitSettledContext,
+  CommitOperationCanceller,
+  DraftCommitOptions,
+  DraftCommitResult,
+  ParsedFenceLine,
+  ParsedCommitPreview,
+  AmendBaselineLoader,
+  PreAmendDraftBackup,
+  AmendBaselineState,
+  SetAmendOptions,
+  AmendToggleResult,
+  CreateDraftStoreOptions,
+  AmendDraftModifiedFields,
+  AmendSnapshotCheckTarget,
+  ConfirmAmendTargetOptions,
+  SyncRepoRefsOptions,
+  AmendPushedRiskEvaluation,
+} from './draft/types';
+import type {
+  DomFocusElementLike,
+  AiKeyboardEventLike,
+  AiDraftSnapshot,
+  AiManuallyEditedFields,
+  AiStreamCancelReason,
+  AiStreamIdentity,
+  AiActiveStreamMetadata,
+  AiStreamTerminalRecord,
+  AiRequestDispatchState,
+  AiCancelLifecyclePhase,
+  AiCancelLifecycleEvent,
+  AiStopGenerationResult,
+  AiCancelStatusRecord,
+  AiCancelRetryResult,
+  AiCancelErrorCallback,
+  AiStreamFrameContext,
+  AiStreamCancelCallback,
+  AiGenerationTransport,
+  StartAiGenerationParams,
+  StartAiGenerationOptions,
+  StopAiGenerationOptions,
+  AiGenerationSkipReason,
+  AiGenerationOutcome,
+  AiGenerationHandle,
+} from './draft/ai-types';
+export type {
+  DomFocusElementLike,
+  AiKeyboardEventLike,
+  AiDraftSnapshot,
+  AiManuallyEditedFields,
+  AiConfigurationReadiness,
+  ResolvedDomFocusContext,
+  AiStreamCancelReason,
+  AiStreamIdentity,
+  AiActiveStreamMetadata,
+  AiStreamTerminalRecord,
+  AiCancelAttemptStatus,
+  AiRequestDispatchState,
+  AiCancelLifecyclePhase,
+  AiCancelLifecycleEvent,
+  AiStopGenerationResult,
+  AiCancelStatusRecord,
+  AiCancelRetryResult,
+  AiCancelErrorContext,
+  AiCancelErrorCallback,
+  AiStreamFrameContext,
+  AiStreamCancelCallback,
+  AiGenerationTransport,
+  StartAiGenerationParams,
+  StartAiGenerationOptions,
+  StopAiGenerationOptions,
+  AiGenerationSkipReason,
+  AiGenerationOutcome,
+  AiGenerationHandle,
+} from './draft/ai-types';
+import {
+  isFiniteNumber,
+  normalizeOid,
+  generateUniqueEntropy,
+  allocateStoreInstanceSeq,
+  allocateAiRequestSeq,
+  allocateCommitOpSeq,
+  addBoundedSetEntry,
+  setBoundedMapEntry,
+} from './draft/primitives';
+import {
+  countCodePoints,
+  computeBodyMaxLineLength,
+  parseCommitMessagePreview,
+  extractErrorStderr,
+  extractHookLogLines,
+} from './draft/commit-message';
+export {
+  countCodePoints,
+  computeBodyMaxLineLength,
+  parseFenceLine,
+  stripOuterMarkdownFence,
+  parseCommitMessagePreview,
+  parseCommitMessage,
+  extractErrorStderr,
+  extractHookLogLines,
+  getCommitErrorGuidance,
+} from './draft/commit-message';
+import {
+  isIpcStreamFrame,
+  isCommitHookOutputEvent,
+  invokeRepoCommit,
+  invokeRepoGetSnapshot,
+  invokeRepoGetAmendBaseline,
+  isPromiseLikeChannel,
+  invokeCancelOperation,
+  defaultAiGenerationTransport,
+} from './draft/ipc-adapter';
+export {
+  isIpcStreamFrame,
+  invokeRepoCommit,
+  invokeRepoGetSnapshot,
+  invokeRepoGetAmendBaseline,
+  invokeAiGenerateCommitMessage,
+  invokeAiCancelGeneration,
+  invokeCancelOperation,
+  syncDispatchedAiConfigVersionFloor,
+  invokeSyncAiRuntimeConfig,
+  invokeClearAiRuntimeConfig,
+  invokeCancelRepoAiGenerations,
+  defaultAiGenerationTransport,
+} from './draft/ipc-adapter';
+export type { AiRuntimeConfigSyncPayload } from './draft/ipc-adapter';
+import {
+  applyPushedRiskToAmendBaseline,
+  computeRepoRefsFingerprint,
+  evaluateAmendPushedRiskFromRefs,
+  deriveAmendBaselineState,
+  getAmendUnavailableReason,
+} from './draft/amend-baseline';
+export {
+  formatUpstreamRefLabel,
+  buildAmendPushedWarningMessage,
+  evaluateAmendPushedRiskFromRefs,
+  deriveAmendBaselineState,
+  getAmendUnavailableReason,
+} from './draft/amend-baseline';
+import { sanitizeAiErrorMessage, sanitizeAiError, normalizeAndSanitizeError } from './draft/ai-redaction';
+export { sanitizeAiErrorMessage, sanitizeAiError } from './draft/ai-redaction';
+import { getAiErrorGuidance } from './draft/ai-readiness';
+export { getAiErrorGuidance, evaluateAiConfigurationReadiness } from './draft/ai-readiness';
+import { resolveDomFocusContext } from './draft/dom-focus';
+export { resolveDomFocusContext } from './draft/dom-focus';
+import { detectAiShortcutPlatform, getAiGenerateShortcutLabel, matchesAiGenerateShortcut } from './draft/ai-shortcuts';
+export {
+  detectAiShortcutPlatform,
+  getAiGenerateShortcutLabel,
+  formatAiKeyboardEventShortcut,
+  matchesAiGenerateShortcut,
+} from './draft/ai-shortcuts';
+import { normalizeConfirmedAiConfigBinding, resolveTerminalFrameGraceMs } from './draft/store-config';
 
-/** 与后端 AppError 等价的前端结构化错误别名 */
-export type AppError = CommandError;
-
-/** 提交标题建议字符上限（仅软提示，绝不截断） */
-export const SUBJECT_SOFT_LIMIT = 50;
-
-/** 提交正文单行建议字符上限（仅软提示，绝不截断） */
-export const BODY_LINE_SOFT_LIMIT = 72;
-
-/** `--no-verify` 跳过范围的如实说明文案 */
-export const NO_VERIFY_SCOPE_NOTE =
-  '仅跳过 pre-commit、commit-msg 等客户端可跳过钩子；不会跳过 prepare-commit-msg、提交签名、作者身份校验、仓库锁检查或远端服务端钩子。';
-
-/** 后端 `repo_commit` 实时转发脱敏 Hook 输出的 Tauri 事件名（与 Rust `REPO_COMMIT_HOOK_OUTPUT_EVENT` 一致） */
-export const REPO_COMMIT_HOOK_OUTPUT_EVENT = 'turret:repo-commit-hook-output';
-
-/** 后端 `repo_commit` 推送的单条脱敏 Hook 输出事件载荷 */
-export interface CommitHookOutputEvent {
-  repoId: string;
-  operationId: string;
-  seq: number;
-  line: string;
-  stream?: 'stdout' | 'stderr';
-}
-
-/** AI 终态历史与取消状态缓存的最大有界保留条数（FIFO 淘汰，防止长期运行内存累积） */
-export const MAX_AI_REQUEST_TERMINALS = 256;
-
-/** 已见 requestId 防重集合的最大有界保留条数（FIFO 淘汰，绝不淘汰当前活跃请求） */
-export const MAX_SEEN_REQUEST_IDS = 1024;
-
-/** 生成 invoke 先于终态 Channel 帧到达时的默认宽限等待窗口（毫秒，R2-NEW-P1-02） */
-export const DEFAULT_TERMINAL_FRAME_GRACE_MS = 1_000;
-
-/** 与后端当前已确认 AI 运行时配置严格绑定的生成预期身份（P0-07 / R2-NEW-P0-01） */
-export interface AiConfirmedConfigBinding {
-  configVersion: number;
-  expectedBaseUrl: string;
-  expectedModel: string;
-}
-
-/** 默认窗口归属标识 */
-export const DEFAULT_DRAFT_WINDOW_ID = 'window-main';
-
-/** 冻结的 AI 提交信息生成动作 ID（与 src/lib/actions.ts 中 ACTION_CATALOG 一致） */
-export const AI_GENERATE_ACTION_ID = 'composer.ai_generate';
-
-/** AI 流式预览生命周期状态 */
-export type AiStreamPhase = 'idle' | 'streaming' | 'completed' | 'failed' | 'cancelled';
-
-/** 单个 AI 流式请求的唯一终态分类 */
-export type AiStreamTerminalKind = 'completed' | 'cancelled' | 'failed';
-
-/** AI 流式输出写入模式：默认隔离预览（10D.2 契约），可选直接流式填充草稿并在失败/停止时回滚原稿 */
-export type AiStreamApplyMode = 'preview' | 'direct';
-
-/** AiControls 面板按钮与反馈状态机枚举 */
-export type AiControlsUiState = 'idle' | 'generating' | 'completed' | 'cancelled' | 'error';
-
-/** AI 快捷键展示与裁决平台标识 */
-export type AiShortcutPlatform = 'macos' | 'windows';
-
-/** 真实 DOM 焦点解析兼容的最小元素节点结构（同时兼容真实 Element 与无头测试桩） */
-export interface DomFocusElementLike {
-  tagName?: string;
-  type?: string;
-  readOnly?: boolean;
-  disabled?: boolean;
-  isContentEditable?: boolean;
-  parentElement?: DomFocusElementLike | null;
-  getAttribute?: (name: string) => string | null;
-  closest?: (selector: string) => DomFocusElementLike | null;
-}
-
-/** 类 KeyboardEvent 接口（兼容真实浏览器事件与 Node 单测桩） */
-export interface AiKeyboardEventLike {
-  key: string;
-  code?: string;
-  metaKey?: boolean;
-  ctrlKey?: boolean;
-  altKey?: boolean;
-  shiftKey?: boolean;
-  repeat?: boolean;
-  defaultPrevented?: boolean;
-  target?: EventTarget | DomFocusElementLike | null;
-  preventDefault?: () => void;
-  stopPropagation?: () => void;
-}
-
-/** 发起 AI 生成前捕获的用户原稿快照（供停止或失败时完整恢复） */
-export interface AiDraftSnapshot {
-  subject: string;
-  body: string;
-  draftRevision: number;
-}
-
-/** 按字段独立追踪的用户手改状态（用于 direct 模式下单字段手改不丢失另一字段原稿） */
-export interface AiManuallyEditedFields {
-  subject: boolean;
-  body: boolean;
-}
-
-/** AI 配置就绪检查结果 */
-export interface AiConfigurationReadiness {
-  configured: boolean;
-  reason: string | null;
-}
-
-/** 真实 DOM 焦点归属解析结果 */
-export interface ResolvedDomFocusContext {
-  focusScope: FocusScope;
-  isTextInputFocused: boolean;
-}
-
-/** AI 流式生成中止或预览失效原因 */
-export type AiStreamCancelReason =
-  | 'manual_edit'
-  | 'user_cancel'
-  | 'repo_switch'
-  | 'index_changed'
-  | 'head_changed'
-  | 'amend_toggled'
-  | 'committed'
-  | 'adopted'
-  | 'dismissed'
-  | 'superseded'
-  | 'disposed'
-  | 'reset';
-
-/** 冻结单次 AI 流式请求的完整身份四元组（requestId / repoId / indexVersion / draftRevision）与关联元数据 */
-export interface AiStreamIdentity {
-  requestId: string;
-  operationId: string;
-  repoId: string;
-  indexVersion: number;
-  draftRevision: number;
-  commitMode?: AiCommitMode;
-  baseOid?: string | null;
-  windowId?: string;
-}
-
-/** 当前活跃 AI 请求绑定的完整仓库与窗口元数据 */
-export interface AiActiveStreamMetadata {
-  requestId: string;
-  operationId: string;
-  repoId: string;
-  windowId: string;
-  indexVersion: number;
-  draftRevision: number;
-  commitMode: AiCommitMode;
-  baseOid: string | null;
-}
-
-/** 单个 AI 流式请求的不可变唯一终态记录 */
-export interface AiStreamTerminalRecord {
-  requestId: string;
-  operationId: string;
-  repoId: string;
-  windowId: string;
-  indexVersion: number;
-  draftRevision: number;
-  commitMode: AiCommitMode;
-  baseOid: string | null;
-  terminal: AiStreamTerminalKind;
-  reason: AiStreamCancelReason | null;
-  error: AppError | null;
-  lastSeq: number;
-  terminalTransitionCount: number;
-}
-
-/** 底层取消命令调用状态 */
-export type AiCancelAttemptStatus = 'in_flight' | 'succeeded' | 'failed';
-
-/** 单个 AI 生成请求的底层传输派发阶段（10I P0-09：严格区分未发出 invoke、在途与终态） */
-export type AiRequestDispatchState = 'uninvoked' | 'in_flight' | 'terminal';
-
-/** 单个 AI 请求的底层取消确认生命周期状态（清晰分离本地废弃、取消请求中、底层确认已取消与取消失败，10E P0-06） */
-export type AiCancelLifecyclePhase =
-  | 'none'
-  | 'local_discarded'
-  | 'cancelling'
-  | 'cancelled'
-  | 'cancel_failed';
-
-/** 绑定 (requestId, operationId) 的 AI 取消生命周期记录 */
-export interface AiCancelLifecycleEvent {
-  requestId: string;
-  operationId: string | null;
-  repoId: string | null;
-  windowId: string;
-  phase: AiCancelLifecyclePhase;
-  reason: AiStreamCancelReason | null;
-  localDiscarded: boolean;
-  backendConfirmed: boolean;
-  /** 是否在尚未发出底层 invoke（uninvoked）前即已本地收口取消（10I P0-09） */
-  cancelledBeforeInvoke?: boolean;
-  /** 记录该事件时刻请求的底层派发阶段（10I P0-09） */
-  dispatchState?: AiRequestDispatchState;
-  attempts: number;
-  error: AppError | null;
-}
-
-/** 停止 AI 生成返回的结构化取消结果（10E P0-05 / P0-06 / 10I P0-09） */
-export interface AiStopGenerationResult {
-  ok: boolean;
-  requestId: string | null;
-  operationId: string | null;
-  status: AiCancelAttemptStatus | 'idle' | 'not_found';
-  attempts: number;
-  error: AppError | null;
-  phase: AiCancelLifecyclePhase;
-  localDiscarded: boolean;
-  backendConfirmed: boolean;
-  cancelledBeforeInvoke?: boolean;
-  dispatchState?: AiRequestDispatchState;
-}
-
-/** 单个 requestId 的取消状态追踪记录（可观测且支持失败后重试） */
-export interface AiCancelStatusRecord {
-  requestId: string;
-  operationId: string | null;
-  repoId: string | null;
-  windowId: string;
-  status: AiCancelAttemptStatus;
-  attempts: number;
-  error: AppError | null;
-}
-
-/** 重试取消操作返回结果 */
-export interface AiCancelRetryResult {
-  ok: boolean;
-  requestId: string | null;
-  operationId?: string | null;
-  status: AiCancelAttemptStatus | 'not_found';
-  attempts: number;
-  error: AppError | null;
-  phase?: AiCancelLifecyclePhase;
-  backendConfirmed?: boolean;
-  dispatchState?: AiRequestDispatchState;
-}
-
-/** 取消失败可观测回调上下文 */
-export interface AiCancelErrorContext {
-  requestId: string;
-  operationId?: string | null;
-  repoId?: string | null;
-  windowId?: string;
-}
-
-/** 底层取消失败回调签名 */
-export type AiCancelErrorCallback = (
-  identity: AiCancelErrorContext,
-  error: AppError,
-) => void;
-
-/** 喂入流式帧时可选传入的当前外部仓库/暂存/草稿/模式/HEAD/窗口/会话代际上下文 */
-export interface AiStreamFrameContext {
-  currentRepoId?: string | null;
-  currentIndexVersion?: number;
-  currentDraftRevision?: number;
-  currentCommitMode?: AiCommitMode;
-  currentBaseOid?: string | null;
-  currentHeadOid?: string | null;
-  currentWindowId?: string;
-  sessionGeneration?: number;
-}
-
-/** 流式取消回调签名 */
-export type AiStreamCancelCallback = (
-  identity: AiStreamIdentity,
-  reason: AiStreamCancelReason,
-) => void | Promise<void>;
-
-/** 可注入的 AI 流式生成传输层接口（默认直连冻结 IPC 命令与安全 Channel） */
-export interface AiGenerationTransport {
-  /** 创建绑定双 ID 的安全流式 Channel（缺省使用 ipc.ts 的 createIpcChannel） */
-  createChannel?: (
-    onMessage: (frame: IpcStreamFrame) => void,
-    binding: IpcChannelBinding,
-  ) => Promise<IpcChannelLike<IpcStreamFrame>> | IpcChannelLike<IpcStreamFrame>;
-  /** 发起底层 AI 流式生成请求 */
-  generateCommitMessage: (
-    request: AiGenerateCommitRequest,
-    channel: IpcChannelLike<IpcStreamFrame>,
-  ) => Promise<void>;
-  /** 取消底层进行中的 AI 生成请求（终止 Rust HTTP 连接） */
-  cancelGeneration: (requestId: string) => Promise<void> | void;
-}
-
-/** 发起 AI 流式生成入参 */
-export interface StartAiGenerationParams {
-  repoId?: string;
-  indexVersion: number;
-  baseOid?: string | null;
-  commitMode?: AiCommitMode;
-  requestId?: string;
-  operationId?: string;
-  windowId?: string;
-  applyMode?: AiStreamApplyMode;
-  /** 可选绑定的后端已确认 AI 配置版本号（P0-07，缺省读取 store.confirmedAiConfigBinding） */
-  configVersion?: number;
-  /** 可选绑定的预期 AI 端点 Base URL（P0-07 / R2-NEW-P0-01，缺省读取 store.confirmedAiConfigBinding） */
-  expectedBaseUrl?: string;
-  /** 可选绑定的预期 AI 模型名称（P0-07，缺省读取 store.confirmedAiConfigBinding） */
-  expectedModel?: string;
-}
-
-/** 发起 AI 生成调用的可选扩展项 */
-export interface StartAiGenerationOptions {
-  transport?: AiGenerationTransport;
-  /** 若为 true，先取消进行中的旧请求再立即启动新请求（用于重新生成） */
-  replaceActive?: boolean;
-  /** 可选覆盖本次请求的终态 Channel 帧宽限等待时间（毫秒，R2-NEW-P1-02） */
-  terminalFrameGraceMs?: number;
-  onCancel?: AiStreamCancelCallback;
-  onCancelError?: AiCancelErrorCallback;
-}
-
-/** 停止 AI 生成调用可选扩展项 */
-export interface StopAiGenerationOptions {
-  /** 若上次底层取消命令失败，传 true 时允许立即重新向后端发送取消命令 */
-  retryFailed?: boolean;
-}
-
-/** 跳过发起 AI 生成的原因 */
-export type AiGenerationSkipReason =
-  | 'already_streaming'
-  | 'invalid_params'
-  | 'repo_mismatch'
-  | 'window_mismatch'
-  | 'duplicate_request_id'
-  | 'stale_index_version'
-  | 'stale_base_oid'
-  | 'commit_mode_mismatch'
-  | 'amend_baseline_not_ready'
-  | 'disposed';
-
-/** 单次 AI 流式生成会话终态结果 */
-export interface AiGenerationOutcome {
-  requestId: string | null;
-  operationId: string | null;
-  terminal: AiStreamTerminalKind | 'rejected';
-  reason: AiStreamCancelReason | null;
-  error: AppError | null;
-  subject: string;
-  body: string;
-}
-
-/** 发起 AI 生成返回的会话句柄 */
-export interface AiGenerationHandle {
-  started: boolean;
-  skipReason?: AiGenerationSkipReason;
-  request: AiGenerateCommitRequest | null;
-  identity: AiStreamIdentity | null;
-  done: Promise<AiGenerationOutcome>;
-}
-
-/** 批量更新草稿字段入参 */
-export interface DraftUpdatePatch {
-  subject?: string;
-  body?: string;
-}
-
-/** 触发提交所需的仓库版本上下文参数 */
-export interface DraftCommitParams {
-  repoId: string;
-  stateVersion: number;
-  indexVersion: number;
-  operationId?: string;
-  /** 可选提交前复核的当前仓库 HEAD OID（Amend 模式下与已确认基准双保险校验） */
-  expectedHeadOid?: string | null;
-}
-
-/** 仓库状态落后或 Hook 修改后待确认的最新版本信息 */
-export interface PendingLatestVersions {
-  stateVersion: number | null;
-  indexVersion: number | null;
-}
-
-/** 可注入的提交命令执行器（默认直连后端 `repo_commit`） */
-export type CommitExecutor = (request: CommitRequest) => Promise<RepoSnapshot>;
-
-/** 可注入的最新仓库快照拉取器（默认直连后端 `repo_get_snapshot`） */
-export type SnapshotRefresher = (repoId: string) => Promise<RepoSnapshot>;
-
-/** 接收刷新后最新快照的上层应用回调 */
-export type SnapshotApplier = (snapshot: RepoSnapshot) => void | boolean;
-
-/** 提交启动时通知上层（如 Activity 关联真实 operationId 与取消令牌） */
-export interface DraftCommitStartContext {
-  repoId: string;
-  operationId: string;
-  request: CommitRequest;
-}
-
-/** 提交落定（成功、失败、取消或 stale）时通知上层 */
-export interface DraftCommitSettledContext {
-  repoId: string;
-  operationId: string;
-  result: DraftCommitResult;
-}
-
-/** 可注入的提交操作取消器（默认走后端 action_dispatch `operation.cancel:<operationId>`） */
-export type CommitOperationCanceller = (
-  operationId: string,
-  repoId: string,
-) => Promise<void> | void;
-
-/** 提交调用可选扩展项 */
-export interface DraftCommitOptions {
-  refreshSnapshot?: SnapshotRefresher;
-  onSnapshotRefreshed?: SnapshotApplier;
-  onCommitStart?: (context: DraftCommitStartContext) => void;
-  onCommitSettled?: (context: DraftCommitSettledContext) => void;
-}
-
-/** 提交操作结构化结果 */
-export interface DraftCommitResult {
-  ok: boolean;
-  /** 若提交在途期间发生切仓、重置或代际变更，则明确标记为 true 且绝不携带旧仓成功快照 */
-  stale: boolean;
-  snapshot: RepoSnapshot | null;
-  error: AppError | null;
-  request: CommitRequest | null;
-  /** Hook 拒绝或 StaleState 触发刷新后取得的最新仓库快照（如有） */
-  refreshedSnapshot?: RepoSnapshot | null;
-}
-
-/** 解析后的单行 Markdown 围栏信息 */
-export interface ParsedFenceLine {
-  char: '`' | '~';
-  length: number;
-  info: string;
-}
-
-/** 解析后的提交信息预览 */
-export interface ParsedCommitPreview {
-  subject: string;
-  body: string;
-}
-
-/** 可注入的 Amend 基准信息加载器（默认直连后端 `repo_get_amend_baseline`） */
-export type AmendBaselineLoader = (
-  request: AmendBaselineRequest,
-) => Promise<AmendBaselineResponse>;
-
-/** 勾选 Amend 前保存的普通模式原稿备份（用于取消勾选 Amend 时无损恢复） */
-export interface PreAmendDraftBackup {
-  subject: string;
-  body: string;
-}
-
-/** 规范化后的 Amend 基准状态视图（严格基于冻结 AmendBaselineResponse 派生，供 DraftStore 与 Composer 消费） */
-export interface AmendBaselineState {
-  repoId: string;
-  stateVersion: number;
-  indexVersion: number;
-  headOid: string;
-  parentOids: readonly string[];
-  parentCount: number;
-  subject: string;
-  body: string;
-  /** 与冻结字段 subject 一致的便捷别名 */
-  headSubject: string;
-  /** 与冻结字段 body 一致的便捷别名 */
-  headBody: string;
-  /** 当前仓库是否存在有效 HEAD 提交 */
-  hasHead: boolean;
-  /** 当前仓库状态是否允许执行 Amend（与后端 canAmendMessageOnly / check_amend_allowed 对齐） */
-  canAmend: boolean;
-  /** 是否允许无新增暂存变更的仅改说明 Amend 提交 */
-  canAmendMessageOnly: boolean;
-  /** 与 canAmendMessageOnly 一致的便捷别名 */
-  allowMessageOnlyAmend: boolean;
-  isRootCommit: boolean;
-  isMergeCommit: boolean;
-  isPushedToUpstream: boolean;
-  upstreamRef: string | null;
-  /** 已推送至上游分支时的客观风险提示文案（仅提示不阻断；未推送时为 null） */
-  warningMessage: string | null;
-  /** Amend 模式下 AI 生成 commit message 的 Diff 对比首父 OID（根提交为 null，表示相对空树） */
-  aiDiffParentOid: string | null;
-  /** 根提交或多父合并提交的 Amend 基准说明（普通单父提交时为 null） */
-  commitStructureNote: string | null;
-}
-
-/** 切换 Amend 模式时的可选配置项 */
-export interface SetAmendOptions {
-  /** 可选注入自定义 Amend 基准加载器（单测或自定义链路） */
-  baselineLoader?: AmendBaselineLoader;
-  /** 已处于 Amend 模式时是否强制重新拉取基准（默认 false） */
-  forceReload?: boolean;
-}
-
-/** 切换或加载 Amend 基准返回的结构化结果（永不 reject） */
-export interface AmendToggleResult {
-  ok: boolean;
-  amend: boolean;
-  /** 若异步加载期间发生取消 Amend、切仓、HEAD 漂移或被更新请求取代，则标记为 true */
-  stale: boolean;
-  baseline: AmendBaselineState | null;
-  error: AppError | null;
-}
-
-/** createDraftStore 初始化选项 */
-export interface CreateDraftStoreOptions {
-  repoId?: string | null;
-  indexVersion?: number | null;
-  headOid?: string | null;
-  headKind?: HeadKind | null;
-  windowId?: string;
-  initialSubject?: string;
-  initialBody?: string;
-  initialDraftRevision?: number;
-  refreshSnapshot?: SnapshotRefresher;
-  onSnapshotRefreshed?: SnapshotApplier;
-  /** 可选注入默认 Amend 基准加载器（缺省在 Tauri 或 IPC 适配器环境下直连 repoGetAmendBaseline） */
-  amendBaselineLoader?: AmendBaselineLoader;
-  aiTransport?: AiGenerationTransport;
-  onCancelError?: AiCancelErrorCallback;
-  maxRequestHistory?: number;
-  /** 可选自定义生成 invoke resolve 后等待终态 Channel 帧的宽限时长（毫秒，默认 1000ms，R2-NEW-P1-02） */
-  terminalFrameGraceMs?: number;
-  /** 可选初始已确认 AI 配置绑定（P0-07） */
-  confirmedAiConfigBinding?: AiConfirmedConfigBinding | null;
-}
-
-/** 按字段独立追踪 Amend 基准加载期间的用户修改标记（避免单字段编辑造成混稿或失败丢稿，R1-P1-02） */
-export interface AmendDraftModifiedFields {
-  subject: boolean;
-  body: boolean;
-}
-
-/** Amend 基准就绪校验所需的最小仓库快照字段集合 */
-export type AmendSnapshotCheckTarget = Pick<
-  RepoSnapshot,
-  'repoId' | 'headOid' | 'headKind' | 'operationKind' | 'conflictCount'
->;
-
-/** 确认 HEAD 漂移后的新 Amend 目标时的可选参数 */
-export interface ConfirmAmendTargetOptions {
-  /** 是否用新 HEAD 基准的原提交说明覆盖当前草稿（默认 false，保留用户已编辑内容） */
-  applyBaselineMessage?: boolean;
-}
-
-/** 同步仓库引用树或重验 Amend 已推送风险时的可选参数（R1-P2-05） */
-export interface SyncRepoRefsOptions {
-  /** 可选注入自定义 Amend 基准加载器 */
-  baselineLoader?: AmendBaselineLoader;
-  /** 当 refs 指纹未变化时是否仍强制触发重验（默认 false） */
-  forceReverify?: boolean;
-}
-
-/** 基于 RefTreeSnapshot 评估当前 HEAD 提交已推送上游风险的确定性结果（R1-P2-05） */
-export interface AmendPushedRiskEvaluation {
-  determined: boolean;
-  isPushedToUpstream: boolean;
-  upstreamRef: string | null;
-  /** 是否通过非标准 refs/remotes/ 前缀的自定义跟踪引用映射完成判定 */
-  usedCustomTrackingRef: boolean;
-}
 
 /** 单个仓库的隔离草稿与提交状态槽 */
 interface RepoDraftSlot {
@@ -682,1726 +321,15 @@ function createEmptyRepoSlot(overrides?: Partial<RepoDraftSlot>): RepoDraftSlot 
   };
 }
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
 
-/** 按 Unicode 码点统计文本字符数（与 Rust `chars().count()` 一致） */
-export function countCodePoints(text: string): number {
-  return [...text].length;
-}
 
-/** 计算正文各行中的最大字符数（空正文返回 0） */
-export function computeBodyMaxLineLength(body: string): number {
-  if (body.length === 0) {
-    return 0;
-  }
-  const normalized = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  let maxLen = 0;
-  for (const line of normalized.split('\n')) {
-    const len = countCodePoints(line);
-    if (len > maxLen) {
-      maxLen = len;
-    }
-  }
-  return maxLen;
-}
 
-/** 解析已 trim 的单行 Markdown 围栏头或尾（与 Rust `parse_fence_line` 逐字符一致） */
-export function parseFenceLine(trimmed: string): ParsedFenceLine | null {
-  if (trimmed.length < 3) {
-    return null;
-  }
-  const first = trimmed[0];
-  if (first !== '`' && first !== '~') {
-    return null;
-  }
 
-  let len = 0;
-  while (len < trimmed.length && trimmed[len] === first) {
-    len += 1;
-  }
-  if (len < 3) {
-    return null;
-  }
 
-  const info = trimmed.slice(len).trim();
-  // CommonMark 规则：反引号围栏的 info string 中不得包含反引号，避免误伤行内代码
-  if (first === '`' && info.includes('`')) {
-    return null;
-  }
 
-  return { char: first, length: len, info };
-}
 
-/** 仅剥离成对包裹整段文本的最外层 Markdown 代码块围栏（与 Rust `strip_outer_commit_fence` 逐字符一致） */
-export function stripOuterMarkdownFence(raw: string): string {
-  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const lines = normalized.split('\n');
 
-  let firstNonBlank = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].trim().length > 0) {
-      firstNonBlank = i;
-      break;
-    }
-  }
-  if (firstNonBlank === -1) {
-    return raw;
-  }
 
-  let lastNonBlank = -1;
-  for (let i = lines.length - 1; i >= firstNonBlank; i -= 1) {
-    if (lines[i].trim().length > 0) {
-      lastNonBlank = i;
-      break;
-    }
-  }
-  if (lastNonBlank <= firstNonBlank) {
-    return raw;
-  }
-
-  const openFence = parseFenceLine(lines[firstNonBlank].trim());
-  if (openFence === null) {
-    return raw;
-  }
-
-  const closeFence = parseFenceLine(lines[lastNonBlank].trim());
-  if (
-    closeFence === null ||
-    closeFence.char !== openFence.char ||
-    closeFence.length < openFence.length ||
-    closeFence.info !== ''
-  ) {
-    return raw;
-  }
-
-  // 按嵌套深度追踪同字符且宽度 >= 外层的围栏：支持同宽子代码块，同时拒绝独立双代码块误剥离
-  let depth = 1;
-  for (let i = firstNonBlank + 1; i < lastNonBlank; i += 1) {
-    const fence = parseFenceLine(lines[i].trim());
-    if (fence === null) {
-      continue;
-    }
-    if (fence.char === openFence.char && fence.length >= openFence.length) {
-      if (fence.info.length === 0) {
-        depth -= 1;
-        if (depth === 0) {
-          return raw;
-        }
-      } else {
-        depth += 1;
-      }
-    }
-  }
-
-  if (depth !== 1) {
-    return raw;
-  }
-
-  return lines.slice(firstNonBlank + 1, lastNonBlank).join('\n');
-}
-
-/** 确定性解析流式文本：剥离最外层围栏后取首非空行为 Subject，仅消费标题后唯一约定空行分隔符并完整保留正文首尾空行与换行 */
-export function parseCommitMessagePreview(raw: string): ParsedCommitPreview {
-  const stripped = stripOuterMarkdownFence(raw);
-  const normalized = stripped.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const lines = normalized.split('\n');
-
-  let subjectIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].trim().length > 0) {
-      subjectIdx = i;
-      break;
-    }
-  }
-
-  if (subjectIdx === -1) {
-    return { subject: '', body: '' };
-  }
-
-  const subject = lines[subjectIdx].trim();
-  const rest = lines.slice(subjectIdx + 1);
-  const hasNonBlankBody = rest.some((line) => line.trim().length > 0);
-  if (!hasNonBlankBody) {
-    return { subject, body: '' };
-  }
-
-  // 仅当标题后第一行为空白行时消费这唯一 1 行作为约定分隔符，正文内部与首尾空行全部保留
-  const bodyLines = rest[0].trim().length === 0 ? rest.slice(1) : rest;
-  return { subject, body: bodyLines.join('\n') };
-}
-
-/** 与 Rust `parse_commit_message` 对齐的导出别名 */
-export const parseCommitMessage = parseCommitMessagePreview;
-
-/** 从结构化 AppError.details 中提取脱敏后的 stderr 与可选流截断说明 */
-export function extractErrorStderr(error: AppError | null): string | null {
-  if (error === null || error.details === null || typeof error.details !== 'object') {
-    return null;
-  }
-
-  const record = error.details as Record<string, unknown>;
-  const parts: string[] = [];
-
-  if (typeof record.stderr === 'string' && record.stderr.trim().length > 0) {
-    parts.push(record.stderr.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
-  }
-
-  if (
-    typeof record.hookStreamNote === 'string' &&
-    record.hookStreamNote.trim().length > 0
-  ) {
-    const note = record.hookStreamNote.trim();
-    if (!parts.some((chunk) => chunk.includes(note))) {
-      parts.push(note);
-    }
-  }
-
-  return parts.length > 0 ? parts.join('\n') : null;
-}
-
-/** 将多行 stderr 拆分为用于 Hook 面板展示的日志行数组 */
-export function extractHookLogLines(stderr: string | null): string[] {
-  if (stderr === null || stderr.trim().length === 0) {
-    return [];
-  }
-  const normalized = stderr.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const lines = normalized.split('\n');
-  while (lines.length > 0 && lines[lines.length - 1].length === 0) {
-    lines.pop();
-  }
-  return lines;
-}
-
-/** 为提交失败错误生成简洁客观的中文操作指引 */
-export function getCommitErrorGuidance(error: AppError): string {
-  switch (error.code) {
-    case 'HookFailed':
-      return '本地 Git Hook 拒绝了本次提交。已完整保留提交草稿，请查看下方 stderr 输出并确认最新仓库快照后重试，或按需勾选 --no-verify 仅跳过可跳过客户端钩子。';
-    case 'ExternalLock':
-      return '检测到外部 Git 进程持有锁文件（如 index.lock），未自动删锁。已保留提交草稿，请等待外部操作完成后重试。';
-    case 'StaleState':
-      return '仓库 HEAD 或暂存区已在外部发生变化。已保留提交草稿，请刷新并确认最新暂存内容后重试提交。';
-    case 'RepoConflict':
-      return '当前工作区存在未解决的合并冲突，无法直接提交。已保留提交草稿，请先解决冲突并暂存。';
-    case 'InvalidInput':
-      return '提交参数或当前暂存状态不满足要求，已保留草稿，请检查后重试。';
-    case 'Cancelled':
-      return '提交操作已取消，当前草稿内容已完整保留。';
-    case 'GitCliFailed':
-      return 'Git 提交命令返回非零退出码，已保留草稿，请展开下方详细输出排查原因。';
-    case 'AuthFailed':
-      return '身份或签名校验失败，已保留草稿，请检查本机签名密钥与认证配置。';
-    case 'IoError':
-      return '本地文件读写失败，已保留草稿，请检查磁盘与目录权限。';
-    case 'NotImplemented':
-      return '当前功能尚未接入。';
-    case 'SerializationError':
-      return '前后端数据序列化异常，请检查请求参数。';
-    case 'Internal':
-      return '提交执行期间发生内部错误，草稿内容已完整保留。';
-  }
-}
-
-/** 严格校验未知 JSON 对象是否符合 Rust/TS 冻结的 `IpcStreamFrame` 协议 */
-export function isIpcStreamFrame(value: unknown): value is IpcStreamFrame {
-  if (value === null || typeof value !== 'object') {
-    return false;
-  }
-
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.kind !== 'string' || !isFiniteNumber(candidate.seq)) {
-    return false;
-  }
-
-  switch (candidate.kind) {
-    case 'progress':
-      return (
-        typeof candidate.operationId === 'string' &&
-        (candidate.requestId === undefined ||
-          candidate.requestId === null ||
-          typeof candidate.requestId === 'string') &&
-        typeof candidate.phase === 'string' &&
-        (candidate.percent === null || isFiniteNumber(candidate.percent)) &&
-        (candidate.message === null || typeof candidate.message === 'string')
-      );
-    case 'delta':
-      return (
-        typeof candidate.requestId === 'string' &&
-        typeof candidate.operationId === 'string' &&
-        typeof candidate.chunk === 'string'
-      );
-    case 'completed':
-      return (
-        typeof candidate.requestId === 'string' &&
-        typeof candidate.operationId === 'string' &&
-        isFiniteNumber(candidate.stateVersion)
-      );
-    case 'failed':
-      return (
-        typeof candidate.requestId === 'string' &&
-        typeof candidate.operationId === 'string' &&
-        isCommandError(candidate.error)
-      );
-    case 'cancelled':
-      return (
-        typeof candidate.requestId === 'string' &&
-        typeof candidate.operationId === 'string'
-      );
-    default:
-      return false;
-  }
-}
-
-/** 判断未知载荷是否为合法的提交 Hook 实时输出事件 */
-function isCommitHookOutputEvent(value: unknown): value is CommitHookOutputEvent {
-  if (value === null || typeof value !== 'object') {
-    return false;
-  }
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.repoId === 'string' &&
-    typeof candidate.operationId === 'string' &&
-    isFiniteNumber(candidate.seq) &&
-    typeof candidate.line === 'string'
-  );
-}
-
-/** 通过冻结 IPC 命令通道调用后端 `repo_commit` */
-export function invokeRepoCommit(request: CommitRequest): Promise<RepoSnapshot> {
-  return invokeCommand(IPC_COMMANDS.REPO_COMMIT, { request });
-}
-
-/** 通过冻结 IPC 命令通道调用后端 `repo_get_snapshot` */
-export function invokeRepoGetSnapshot(repoId: string): Promise<RepoSnapshot> {
-  return invokeCommand(IPC_COMMANDS.REPO_GET_SNAPSHOT, { repoId });
-}
-
-/** 通过冻结 M1.1 IPC 命令通道调用后端 `repo_get_amend_baseline` */
-export function invokeRepoGetAmendBaseline(
-  request: AmendBaselineRequest,
-): Promise<AmendBaselineResponse> {
-  return repoGetAmendBaseline(request);
-}
-
-/** 将远端上游全引用名（如 `refs/remotes/origin/main`）格式化为简洁可读名称 */
-export function formatUpstreamRefLabel(upstreamRef: string | null): string | null {
-  if (upstreamRef === null) {
-    return null;
-  }
-  const trimmed = upstreamRef.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
-  if (trimmed.startsWith('refs/remotes/')) {
-    return trimmed.slice('refs/remotes/'.length);
-  }
-  return trimmed;
-}
-
-/** 根据已推送标记与上游引用名生成统一的客观风险提示文案（仅提示不阻断） */
-export function buildAmendPushedWarningMessage(
-  isPushedToUpstream: boolean,
-  upstreamRef: string | null,
-): string | null {
-  if (!isPushedToUpstream) {
-    return null;
-  }
-  const upstreamLabel = formatUpstreamRefLabel(upstreamRef);
-  return upstreamLabel !== null
-    ? `当前 HEAD 提交已推送至上游分支（${upstreamLabel}）。Amend 将改写提交历史并生成新 SHA，后续推送可能需要安全强推（Force Push with Lease）；此提示不会阻断您继续 Amend。`
-    : '当前 HEAD 提交已推送至上游远端分支。Amend 将改写提交历史并生成新 SHA，后续推送可能需要安全强推（Force Push with Lease）；此提示不会阻断您继续 Amend。';
-}
-
-/** 基于最新已推送状态与上游引用构造更新后的 AmendBaselineState 不可变副本 */
-function applyPushedRiskToAmendBaseline(
-  baseline: AmendBaselineState,
-  isPushedToUpstream: boolean,
-  upstreamRef: string | null,
-): AmendBaselineState {
-  const warningMessage = buildAmendPushedWarningMessage(
-    isPushedToUpstream,
-    upstreamRef,
-  );
-  if (
-    baseline.isPushedToUpstream === isPushedToUpstream &&
-    baseline.upstreamRef === upstreamRef &&
-    baseline.warningMessage === warningMessage
-  ) {
-    return baseline;
-  }
-  return {
-    ...baseline,
-    isPushedToUpstream,
-    upstreamRef,
-    warningMessage,
-  };
-}
-
-/** 计算 RefTreeSnapshot 的确定性指纹，用于检测 HEAD 不变时的远端/跟踪引用变动（R1-P2-05） */
-function computeRepoRefsFingerprint(refs: RefTreeSnapshot): string {
-  const localSig = refs.localBranches
-    .map((branch) => ({
-      fullName: branch.fullName,
-      targetOid: normalizeOid(branch.targetOid) ?? '',
-      isHead: branch.isHead,
-      upstreamFullName: branch.upstreamFullName ?? null,
-      ahead: branch.aheadBehind?.ahead ?? null,
-      behind: branch.aheadBehind?.behind ?? null,
-      diverged: branch.aheadBehind?.diverged ?? null,
-    }))
-    .sort((a, b) => a.fullName.localeCompare(b.fullName));
-  const remoteSig = refs.remoteBranches
-    .map((remote) => ({
-      fullName: remote.fullName,
-      targetOid: normalizeOid(remote.targetOid) ?? '',
-      remoteName: remote.remoteName ?? null,
-    }))
-    .sort((a, b) => a.fullName.localeCompare(b.fullName));
-  return JSON.stringify({
-    repoId: refs.repoId,
-    headRef: refs.headRef ?? null,
-    headOid: normalizeOid(refs.headOid),
-    localBranches: localSig,
-    remoteBranches: remoteSig,
-  });
-}
-
-/**
- * 基于前端已持有的 RefTreeSnapshot 重新核实指定 HEAD 提交的远端已推送风险（R1-P2-05）：
- * - 排除 `refs/heads/...` 本地跟踪分支（与后端 `remote=.` 边界保持一致）；
- * - 同时支持标准 `refs/remotes/...` 与自定义跟踪引用命名空间（如 `refs/tracked/...`、`refs/custom-remotes/...`）；
- * - 通过远端引用 OID 精确命中或 `aheadBehind.ahead === 0` 准确判断 HEAD 是否已被远端包含。
- */
-export function evaluateAmendPushedRiskFromRefs(
-  refs: RefTreeSnapshot,
-  headOid: string,
-): AmendPushedRiskEvaluation {
-  const normalizedHeadOid = normalizeOid(headOid);
-  if (normalizedHeadOid === null) {
-    return {
-      determined: false,
-      isPushedToUpstream: false,
-      upstreamRef: null,
-      usedCustomTrackingRef: false,
-    };
-  }
-
-  const refsHeadOid = normalizeOid(refs.headOid);
-  if (refsHeadOid !== null && refsHeadOid !== normalizedHeadOid) {
-    return {
-      determined: false,
-      isPushedToUpstream: false,
-      upstreamRef: null,
-      usedCustomTrackingRef: false,
-    };
-  }
-
-  const headBranch =
-    refs.localBranches.find((branch) => branch.isHead) ??
-    (refs.headRef !== null
-      ? refs.localBranches.find((branch) => branch.fullName === refs.headRef)
-      : undefined);
-
-  if (headBranch === undefined) {
-    // 分离头指针（Detached HEAD）不绑定分支上游
-    return {
-      determined: true,
-      isPushedToUpstream: false,
-      upstreamRef: null,
-      usedCustomTrackingRef: false,
-    };
-  }
-
-  if (normalizeOid(headBranch.targetOid) !== normalizedHeadOid) {
-    return {
-      determined: false,
-      isPushedToUpstream: false,
-      upstreamRef: null,
-      usedCustomTrackingRef: false,
-    };
-  }
-
-  const rawUpstream = headBranch.upstreamFullName?.trim() ?? '';
-  if (rawUpstream.length === 0 || rawUpstream.startsWith('refs/heads/')) {
-    return {
-      determined: true,
-      isPushedToUpstream: false,
-      upstreamRef: null,
-      usedCustomTrackingRef: false,
-    };
-  }
-
-  const usedCustomTrackingRef = !rawUpstream.startsWith('refs/remotes/');
-  const matchedRemote = refs.remoteBranches.find(
-    (remote) => remote.fullName.trim() === rawUpstream,
-  );
-
-  if (
-    matchedRemote !== undefined &&
-    normalizeOid(matchedRemote.targetOid) === normalizedHeadOid
-  ) {
-    return {
-      determined: true,
-      isPushedToUpstream: true,
-      upstreamRef: rawUpstream,
-      usedCustomTrackingRef,
-    };
-  }
-
-  if (headBranch.aheadBehind !== null) {
-    return {
-      determined: true,
-      isPushedToUpstream: headBranch.aheadBehind.ahead === 0,
-      upstreamRef: rawUpstream,
-      usedCustomTrackingRef,
-    };
-  }
-
-  if (matchedRemote !== undefined) {
-    // 远端跟踪引用存在但 OID 与 HEAD 不同且缺少 aheadBehind 时，需由后端祖先检查裁定
-    return {
-      determined: false,
-      isPushedToUpstream: false,
-      upstreamRef: rawUpstream,
-      usedCustomTrackingRef,
-    };
-  }
-
-  // 上游跟踪引用已失效（[gone]）且无 aheadBehind
-  return {
-    determined: true,
-    isPushedToUpstream: false,
-    upstreamRef: null,
-    usedCustomTrackingRef,
-  };
-}
-
-/**
- * 将后端冻结 DTO `AmendBaselineResponse` 确定性映射为前端消费的 `AmendBaselineState`：
- * - 保留全部原始冻结字段，并派生 `parentCount`、`aiDiffParentOid`（首父 HEAD^1 或根提交 null）、
- *   已推送上游风险提示 `warningMessage`（只提示不阻断）及根提交/多父合并提交说明 `commitStructureNote`。
- */
-export function deriveAmendBaselineState(
-  response: AmendBaselineResponse,
-): AmendBaselineState {
-  const normalizedHeadOid = normalizeOid(response.headOid) ?? response.headOid.trim();
-  const normalizedParents = response.parentOids
-    .map((oid) => normalizeOid(oid))
-    .filter((oid): oid is string => oid !== null);
-  const parentCount = normalizedParents.length;
-  const isRootCommit = response.isRootCommit || parentCount === 0;
-  const isMergeCommit = response.isMergeCommit || parentCount >= 2;
-  const hasHead = normalizedHeadOid.length > 0;
-  const canAmend = hasHead && response.canAmendMessageOnly;
-  const aiDiffParentOid = isRootCommit ? null : (normalizedParents[0] ?? null);
-
-  const warningMessage = buildAmendPushedWarningMessage(
-    response.isPushedToUpstream,
-    response.upstreamRef,
-  );
-
-  const commitStructureNote = isRootCommit
-    ? '当前 HEAD 为根提交（0 个父提交）：Amend 后仍保持为无父根提交，AI 生成将相对空树（Empty Tree）计算变更范围。'
-    : isMergeCommit
-      ? `当前 HEAD 为多父合并提交（${parentCount} 个父提交）：Amend 将保留原有全部父提交关系，AI 生成将相对首父（HEAD^1）计算变更范围。`
-      : null;
-
-  return {
-    repoId: response.repoId,
-    stateVersion: response.stateVersion,
-    indexVersion: response.indexVersion,
-    headOid: normalizedHeadOid,
-    parentOids: Object.freeze([...normalizedParents]),
-    parentCount,
-    subject: response.subject,
-    body: response.body,
-    headSubject: response.subject,
-    headBody: response.body,
-    hasHead,
-    canAmend,
-    canAmendMessageOnly: response.canAmendMessageOnly,
-    allowMessageOnlyAmend: response.canAmendMessageOnly,
-    isRootCommit,
-    isMergeCommit,
-    isPushedToUpstream: response.isPushedToUpstream,
-    upstreamRef: response.upstreamRef,
-    warningMessage,
-    aiDiffParentOid,
-    commitStructureNote,
-  };
-}
-
-/** 统一评估当前仓库是否禁用 Amend 并给出清晰中文原因（允许 Amend 时返回 null） */
-export function getAmendUnavailableReason(context: {
-  hasRepo?: boolean;
-  headKind?: HeadKind | null;
-  operationKind?: RepoOperationKind | null;
-  conflictCount?: number;
-  baseline?: AmendBaselineState | null;
-}): string | null {
-  if (context.hasRepo === false) {
-    return '请先打开本地仓库后再启用 Amend';
-  }
-  if (context.headKind === 'Unborn') {
-    return '空仓库（Unborn HEAD）尚无历史提交，无法执行 Amend';
-  }
-  if ((context.conflictCount ?? 0) > 0) {
-    return '工作区存在未解决冲突，请先解决冲突后再执行 Amend';
-  }
-  if (context.operationKind && context.operationKind !== 'None') {
-    switch (context.operationKind) {
-      case 'Merging':
-        return '当前正在进行 Merge 操作，无法执行 Amend';
-      case 'Rebasing':
-        return '当前正在进行 Rebase 操作，无法执行 Amend';
-      case 'CherryPicking':
-        return '当前正在进行 Cherry-pick 操作，无法执行 Amend';
-      case 'Reverting':
-        return '当前正在进行 Revert 操作，无法执行 Amend';
-    }
-  }
-  if (context.baseline !== undefined && context.baseline !== null) {
-    if (!context.baseline.hasHead) {
-      return '当前仓库尚无历史提交，无法执行 Amend';
-    }
-    if (!context.baseline.canAmend) {
-      return '当前仓库状态不允许执行 Amend（存在进行中操作或未解决冲突）';
-    }
-  }
-  return null;
-}
-
-function isPromiseLikeChannel(
-  value: IpcChannelLike<IpcStreamFrame> | Promise<IpcChannelLike<IpcStreamFrame>>,
-): value is Promise<IpcChannelLike<IpcStreamFrame>> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof Reflect.get(value, 'then') === 'function'
-  );
-}
-
-/** 通过冻结 IPC 命令通道调用后端 `ai_generate_commit_message` */
-export function invokeAiGenerateCommitMessage(
-  request: AiGenerateCommitRequest,
-  channel: IpcChannelLike<IpcStreamFrame>,
-): Promise<void> {
-  return aiGenerateCommitMessage(request, channel);
-}
-
-/** 通过冻结 IPC 命令通道调用后端 `ai_cancel_generation` 终止底层 Rust HTTP 请求 */
-export function invokeAiCancelGeneration(requestId: string): Promise<void> {
-  return invokeCommand(IPC_COMMANDS.AI_CANCEL_GENERATION, { requestId });
-}
-
-/** 通过冻结 `action_dispatch` 取消后端进行中的真实 Git/Hook 操作（P0-06） */
-export async function invokeCancelOperation(
-  operationId: string,
-  repoId: string | null = null,
-): Promise<void> {
-  const trimmed = operationId.trim();
-  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId: `operation.cancel:${trimmed}`,
-    repoId,
-  });
-}
-
-/** 同步前端有效 AI 运行时配置到后端 `action_dispatch`（10E P0-04 / P0-07：携带正整数单调 configVersion 与可选 CAS 基线 expectedBaseConfigVersion，严禁传伪造密钥/不安全标志） */
-export interface AiRuntimeConfigSyncPayload {
-  configVersion?: number;
-  expectedBaseConfigVersion?: number | null;
-  baseUrl: string;
-  model: string;
-  systemPrompt?: string;
-  charBudget?: number;
-  includeRecentTitles?: boolean;
-  recentTitleLimit?: number;
-}
-
-let lastDispatchedAiConfigVersion = 0;
-
-/** 按后端已确认水位抬高前端默认 AI 配置同步版本号下限，防止重载或多窗口从 0 撞墙（10I P0-07） */
-export function syncDispatchedAiConfigVersionFloor(confirmedVersion: number): number {
-  if (
-    typeof confirmedVersion === 'number' &&
-    Number.isSafeInteger(confirmedVersion) &&
-    confirmedVersion > lastDispatchedAiConfigVersion
-  ) {
-    lastDispatchedAiConfigVersion = confirmedVersion;
-  }
-  return lastDispatchedAiConfigVersion;
-}
-
-/** 分配或推进单调递增的 AI 配置同步版本号（显式传入非正或非整数版本直接抛 InvalidInput） */
-function resolveNextAiConfigVersion(requestedVersion?: number): number {
-  if (requestedVersion !== undefined) {
-    if (
-      typeof requestedVersion !== 'number' ||
-      !Number.isSafeInteger(requestedVersion) ||
-      requestedVersion < 1
-    ) {
-      const err: CommandError = {
-        code: 'InvalidInput',
-        message: 'ai.config.sync configVersion must be a positive safe integer (>= 1).',
-        retryable: false,
-        details: {
-          reason: 'invalid_config_version',
-          configVersion: requestedVersion,
-        },
-      };
-      throw err;
-    }
-    lastDispatchedAiConfigVersion = Math.max(
-      lastDispatchedAiConfigVersion,
-      requestedVersion,
-    );
-    return requestedVersion;
-  }
-  lastDispatchedAiConfigVersion += 1;
-  return lastDispatchedAiConfigVersion;
-}
-
-/** 通过冻结 `action_dispatch` 将已校验的 AI 非敏感配置按白名单与单调版本同步到后端运行时，并返回后端权威水位快照（10E P0-04 / P0-07） */
-export async function invokeSyncAiRuntimeConfig(
-  payload: AiRuntimeConfigSyncPayload,
-): Promise<AiConfigAuthorityState> {
-  const hasBase =
-    payload.expectedBaseConfigVersion !== undefined &&
-    payload.expectedBaseConfigVersion !== null;
-  if (
-    hasBase &&
-    (typeof payload.expectedBaseConfigVersion !== 'number' ||
-      !Number.isSafeInteger(payload.expectedBaseConfigVersion) ||
-      payload.expectedBaseConfigVersion < 0)
-  ) {
-    const err: CommandError = {
-      code: 'InvalidInput',
-      message:
-        'ai.config.sync expectedBaseConfigVersion must be a non-negative safe integer (>= 0).',
-      retryable: false,
-      details: {
-        reason: 'invalid_expected_base_config_version',
-        expectedBaseConfigVersion: payload.expectedBaseConfigVersion,
-      },
-    };
-    throw err;
-  }
-
-  const configVersion = resolveNextAiConfigVersion(payload.configVersion);
-  const sanitizedPayload: {
-    configVersion: number;
-    expectedBaseConfigVersion?: number;
-    baseUrl: string;
-    model: string;
-    systemPrompt?: string;
-    charBudget?: number;
-    includeRecentTitles?: boolean;
-    recentTitleLimit?: number;
-  } = {
-    configVersion,
-    baseUrl: payload.baseUrl,
-    model: payload.model,
-  };
-  if (hasBase && typeof payload.expectedBaseConfigVersion === 'number') {
-    sanitizedPayload.expectedBaseConfigVersion = payload.expectedBaseConfigVersion;
-  }
-  if (payload.systemPrompt !== undefined) {
-    sanitizedPayload.systemPrompt = payload.systemPrompt;
-  }
-  if (payload.charBudget !== undefined) {
-    sanitizedPayload.charBudget = payload.charBudget;
-  }
-  if (payload.includeRecentTitles !== undefined) {
-    sanitizedPayload.includeRecentTitles = payload.includeRecentTitles;
-  }
-  if (payload.recentTitleLimit !== undefined) {
-    sanitizedPayload.recentTitleLimit = payload.recentTitleLimit;
-  }
-
-  const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId: `ai.config.sync:${JSON.stringify(sanitizedPayload)}`,
-    repoId: null,
-  });
-  const authority = parseAiConfigMutationResponse(raw);
-  if (authority.confirmedConfigVersion !== null) {
-    syncDispatchedAiConfigVersionFloor(authority.confirmedConfigVersion);
-  }
-  return authority;
-}
-
-/** 通过冻结 `action_dispatch` 清除后端 AI 已配置状态（P0-04 / P0-07：支持携带正整数 configVersion 与可选 CAS 基线 expectedBaseConfigVersion，并返回后端权威水位快照） */
-export async function invokeClearAiRuntimeConfig(
-  configVersion?: number | null,
-  expectedBaseConfigVersion?: number | null,
-): Promise<AiConfigAuthorityState> {
-  const actionId = buildAiConfigClearActionId(
-    configVersion,
-    expectedBaseConfigVersion,
-  );
-  if (
-    typeof configVersion === 'number' &&
-    Number.isSafeInteger(configVersion) &&
-    configVersion >= 1
-  ) {
-    lastDispatchedAiConfigVersion = Math.max(
-      lastDispatchedAiConfigVersion,
-      configVersion,
-    );
-  }
-  const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId,
-    repoId: null,
-  });
-  const authority = parseAiConfigMutationResponse(raw);
-  if (authority.confirmedConfigVersion !== null) {
-    syncDispatchedAiConfigVersionFloor(authority.confirmedConfigVersion);
-  }
-  return authority;
-}
-
-/** 通过冻结 `action_dispatch` 取消并清理指定仓库的全部在途 AI 请求（P1-16） */
-export async function invokeCancelRepoAiGenerations(repoId: string): Promise<void> {
-  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId: 'ai.cancel_repo',
-    repoId,
-  });
-}
-
-/** 默认生产 AI 生成传输层（直连冻结 IPC 命令与安全 Channel） */
-const defaultAiGenerationTransportImpl: AiGenerationTransport = {
-  createChannel: (onMessage, binding) =>
-    createIpcChannel<IpcStreamFrame>(onMessage, binding),
-  generateCommitMessage: invokeAiGenerateCommitMessage,
-  cancelGeneration: invokeAiCancelGeneration,
-};
-export const defaultAiGenerationTransport: Readonly<AiGenerationTransport> = Object.freeze(
-  defaultAiGenerationTransportImpl,
-);
-
-const URL_USERINFO_TERMINATORS: ReadonlySet<string> = new Set([
-  '/',
-  '?',
-  '#',
-  '"',
-  "'",
-  '<',
-  '>',
-  ' ',
-  '\t',
-  '\r',
-  '\n',
-]);
-
-const EXACT_SENSITIVE_KEY_NAMES: ReadonlySet<string> = new Set([
-  'authorization',
-  'proxy_authorization',
-  'api_key',
-  'apikey',
-  'x_api_key',
-  'x_auth_token',
-  'x_access_token',
-  'x_secret_key',
-  'x_token',
-  'x_key',
-  'auth_token',
-  'access_token',
-  'accesstoken',
-  'refresh_token',
-  'refreshtoken',
-  'id_token',
-  'private_token',
-  'csrf_token',
-  'session_token',
-  'client_secret',
-  'clientsecret',
-  'private_key',
-  'privatekey',
-  'secret_key',
-  'secretkey',
-  'signing_key',
-  'encryption_key',
-  'raw_key',
-  'rawkey',
-  'password',
-  'passwd',
-  'pwd',
-  'secret',
-  'token',
-  'credential',
-  'credentials',
-  'bearer',
-  'cookie',
-  'set_cookie',
-]);
-
-const SENSITIVE_KEY_SUFFIXES: readonly string[] = [
-  '_api_key',
-  '_apikey',
-  '_auth_token',
-  '_access_token',
-  '_refresh_token',
-  '_private_token',
-  '_session_token',
-  '_id_token',
-  '_csrf_token',
-  '_token',
-  '_secret',
-  '_secret_key',
-  '_access_key',
-  '_private_key',
-  '_signing_key',
-  '_encryption_key',
-  '_auth_key',
-  '_password',
-  '_passwd',
-  '_authorization',
-  '_credential',
-  '_credentials',
-];
-
-const SENSITIVE_KEY_SEGMENTS: ReadonlySet<string> = new Set([
-  'secret',
-  'password',
-  'passwd',
-  'apikey',
-  'authorization',
-  'credential',
-  'credentials',
-]);
-
-const AUTH_HEADER_MULTI_PARAM_SCHEMES: ReadonlySet<string> = new Set([
-  'digest',
-  'aws4-hmac-sha256',
-]);
-
-const STANDALONE_AUTH_SCHEME_RE =
-  /(^|[^A-Za-z0-9_-])(Bearer|Basic)([ \t]+)([^\s"',;}\])]+)/gi;
-
-const STANDALONE_TOKEN_PREFIX_RE =
-  /(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{4,}|(?:github_pat_|ghp_|gho_|ghu_|ghs_|ghr_|glpat-|gldt-|glrt-|xox[bpoas]-)[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})/g;
-
-function normalizeKeyForSensitivityCheck(rawKey: string): string {
-  return rawKey
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/-/g, '_')
-    .toLowerCase();
-}
-
-/** 判断环境变量名、HTTP Header 名或错误详情属性名是否属于敏感凭据键（支持任意下划线/连字符前缀） */
-function isSensitiveFieldKey(rawKey: string): boolean {
-  const normalized = normalizeKeyForSensitivityCheck(rawKey);
-  if (normalized.length === 0) {
-    return false;
-  }
-  if (EXACT_SENSITIVE_KEY_NAMES.has(normalized)) {
-    return true;
-  }
-  for (const suffix of SENSITIVE_KEY_SUFFIXES) {
-    if (normalized.endsWith(suffix)) {
-      return true;
-    }
-  }
-  const segments = normalized.split('_').filter((part) => part.length > 0);
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    if (SENSITIVE_KEY_SEGMENTS.has(seg)) {
-      return true;
-    }
-    const next = segments[i + 1];
-    if (
-      next !== undefined &&
-      ((seg === 'api' && next === 'key') ||
-        (seg === 'private' && next === 'key') ||
-        (seg === 'access' && next === 'key') ||
-        (seg === 'auth' && (next === 'key' || next === 'token')) ||
-        ((seg === 'access' || seg === 'refresh' || seg === 'bearer') &&
-          next === 'token'))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** 确定性扫描并脱敏 URL authority 内嵌凭据（兼容密码中含 `@` 的场景） */
-function redactUrlCredentialsInText(input: string): string {
-  let out = '';
-  let cursor = 0;
-
-  while (cursor < input.length) {
-    const schemeIdx = input.indexOf('://', cursor);
-    if (schemeIdx === -1) {
-      out += input.slice(cursor);
-      break;
-    }
-
-    const schemeEnd = schemeIdx + 3;
-    out += input.slice(cursor, schemeEnd);
-
-    let authorityEnd = schemeEnd;
-    while (
-      authorityEnd < input.length &&
-      !URL_USERINFO_TERMINATORS.has(input[authorityEnd])
-    ) {
-      authorityEnd += 1;
-    }
-
-    const authority = input.slice(schemeEnd, authorityEnd);
-    const lastAtRel = authority.lastIndexOf('@');
-    if (lastAtRel >= 0) {
-      const userinfo = authority.slice(0, lastAtRel);
-      if (userinfo.includes(':')) {
-        out += '***:***@';
-      } else if (userinfo.length > 0) {
-        out += '***@';
-      } else {
-        out += '@';
-      }
-      cursor = schemeEnd + lastAtRel + 1;
-    } else {
-      cursor = schemeEnd;
-    }
-  }
-
-  return out;
-}
-
-function isKeyIdentChar(ch: string): boolean {
-  return /[A-Za-z0-9_-]/.test(ch);
-}
-
-function isUnquotedSecretDelimiter(ch: string): boolean {
-  return (
-    ch === ' ' ||
-    ch === '\t' ||
-    ch === '\r' ||
-    ch === '\n' ||
-    ch === '&' ||
-    ch === ';' ||
-    ch === ',' ||
-    ch === '}' ||
-    ch === ']' ||
-    ch === ')' ||
-    ch === '"' ||
-    ch === "'"
-  );
-}
-
-function matchSensitiveKeyTokenAt(
-  input: string,
-  idx: number,
-): { rawKey: string; normalizedKey: string; afterKey: number } | null {
-  // 1. 转义引号键，例如 \"OPENAI_API_KEY\" 或 \"x-api-key\"
-  if (input.startsWith('\\"', idx)) {
-    let end = idx + 2;
-    while (end < input.length && isKeyIdentChar(input[end])) {
-      end += 1;
-    }
-    if (end > idx + 2 && input.startsWith('\\"', end)) {
-      const rawKey = input.slice(idx + 2, end);
-      if (isSensitiveFieldKey(rawKey)) {
-        return {
-          rawKey,
-          normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
-          afterKey: end + 2,
-        };
-      }
-    }
-    return null;
-  }
-
-  // 2. 标准单/双引号键，例如 "apiKey" 或 'X-Auth-Token'
-  const ch = input[idx];
-  if ((ch === '"' || ch === "'") && (idx === 0 || input[idx - 1] !== '\\')) {
-    let end = idx + 1;
-    while (end < input.length && isKeyIdentChar(input[end])) {
-      end += 1;
-    }
-    if (end > idx + 1 && end < input.length && input[end] === ch) {
-      const rawKey = input.slice(idx + 1, end);
-      if (isSensitiveFieldKey(rawKey)) {
-        return {
-          rawKey,
-          normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
-          afterKey: end + 1,
-        };
-      }
-    }
-    return null;
-  }
-
-  // 3. 无引号完整标识符（要求前后都不是标识符字符，彻底避免下划线边界漏匹配与普通词误伤）
-  if (
-    /[A-Za-z]/.test(ch) &&
-    (idx === 0 || !isKeyIdentChar(input[idx - 1]))
-  ) {
-    let end = idx + 1;
-    while (end < input.length && isKeyIdentChar(input[end])) {
-      end += 1;
-    }
-    const rawKey = input.slice(idx, end);
-    if (isSensitiveFieldKey(rawKey)) {
-      return {
-        rawKey,
-        normalizedKey: normalizeKeyForSensitivityCheck(rawKey),
-        afterKey: end,
-      };
-    }
-  }
-
-  return null;
-}
-
-/** 扫描并脱敏环境变量、HTTP 认证头（含自定义认证头）与 JSON 凭据键值对 */
-function redactSensitiveKeyValues(input: string): string {
-  let out = '';
-  let idx = 0;
-
-  while (idx < input.length) {
-    const matched = matchSensitiveKeyTokenAt(input, idx);
-    if (matched !== null) {
-      let sepIdx = matched.afterKey;
-      while (sepIdx < input.length && (input[sepIdx] === ' ' || input[sepIdx] === '\t')) {
-        sepIdx += 1;
-      }
-
-      if (sepIdx < input.length && (input[sepIdx] === '=' || input[sepIdx] === ':')) {
-        let valStart = sepIdx + 1;
-        while (
-          valStart < input.length &&
-          (input[valStart] === ' ' || input[valStart] === '\t')
-        ) {
-          valStart += 1;
-        }
-
-        if (valStart < input.length && input[valStart] !== '\r' && input[valStart] !== '\n') {
-          // A. 转义引号值 \"...\"
-          if (input.startsWith('\\"', valStart)) {
-            let scan = valStart + 2;
-            let closed = false;
-            while (scan < input.length) {
-              if (input[scan] === '\r' || input[scan] === '\n') {
-                break;
-              }
-              if (input.startsWith('\\"', scan)) {
-                scan += 2;
-                closed = true;
-                break;
-              }
-              if (input[scan] === '\\' && scan + 1 < input.length) {
-                scan += 2;
-              } else {
-                scan += 1;
-              }
-            }
-            if (closed) {
-              out += `${input.slice(idx, valStart)}\\"[REDACTED]\\"`;
-              idx = scan;
-              continue;
-            }
-          }
-
-          // B. 标准单/双引号值 "..." / '...'
-          const quote = input[valStart];
-          if (quote === '"' || quote === "'") {
-            let scan = valStart + 1;
-            let closed = false;
-            while (scan < input.length) {
-              if (input[scan] === '\r' || input[scan] === '\n') {
-                break;
-              }
-              if (input[scan] === '\\' && scan + 1 < input.length) {
-                scan += 2;
-                continue;
-              }
-              if (input[scan] === quote) {
-                scan += 1;
-                closed = true;
-                break;
-              }
-              scan += 1;
-            }
-            if (closed) {
-              out += `${input.slice(idx, valStart)}${quote}[REDACTED]${quote}`;
-              idx = scan;
-              continue;
-            }
-          }
-
-          // C. 无引号值（含 Authorization / Proxy-Authorization 的方案+凭据与多参数方案）
-          let firstEnd = valStart;
-          while (
-            firstEnd < input.length &&
-            !isUnquotedSecretDelimiter(input[firstEnd])
-          ) {
-            firstEnd += 1;
-          }
-
-          if (firstEnd > valStart) {
-            const firstToken = input.slice(valStart, firstEnd);
-            const firstLower = firstToken.toLowerCase();
-            const isAuthHeader =
-              matched.normalizedKey === 'authorization' ||
-              matched.normalizedKey === 'proxy_authorization' ||
-              matched.normalizedKey.endsWith('_authorization');
-
-            if (isAuthHeader) {
-              let afterFirstSpaces = firstEnd;
-              while (
-                afterFirstSpaces < input.length &&
-                (input[afterFirstSpaces] === ' ' || input[afterFirstSpaces] === '\t')
-              ) {
-                afterFirstSpaces += 1;
-              }
-
-              if (
-                AUTH_HEADER_MULTI_PARAM_SCHEMES.has(firstLower) &&
-                afterFirstSpaces > firstEnd &&
-                afterFirstSpaces < input.length &&
-                input[afterFirstSpaces] !== '\r' &&
-                input[afterFirstSpaces] !== '\n'
-              ) {
-                let paramEnd = afterFirstSpaces;
-                while (
-                  paramEnd < input.length &&
-                  input[paramEnd] !== '\r' &&
-                  input[paramEnd] !== '\n' &&
-                  input[paramEnd] !== ';' &&
-                  input[paramEnd] !== '}' &&
-                  input[paramEnd] !== ']' &&
-                  input[paramEnd] !== ')'
-                ) {
-                  paramEnd += 1;
-                }
-                out += `${input.slice(idx, afterFirstSpaces)}[REDACTED]`;
-                idx = paramEnd;
-                continue;
-              }
-
-              // 形如 Authorization: Bearer <tok> 或 Authorization: CustomScheme <tok>
-              if (
-                /^[A-Za-z][A-Za-z0-9._-]{1,31}$/.test(firstToken) &&
-                afterFirstSpaces > firstEnd &&
-                afterFirstSpaces < input.length &&
-                !isUnquotedSecretDelimiter(input[afterFirstSpaces])
-              ) {
-                let credEnd = afterFirstSpaces;
-                while (
-                  credEnd < input.length &&
-                  !isUnquotedSecretDelimiter(input[credEnd])
-                ) {
-                  credEnd += 1;
-                }
-                const nextToken = input.slice(afterFirstSpaces, credEnd);
-                // 避免吞掉紧随其后的下一个 Header 名（如 `X-Next:`）
-                if (!nextToken.endsWith(':')) {
-                  out += `${input.slice(idx, afterFirstSpaces)}[REDACTED]`;
-                  idx = credEnd;
-                  continue;
-                }
-              }
-            }
-
-            out += `${input.slice(idx, valStart)}[REDACTED]`;
-            idx = firstEnd;
-            continue;
-          }
-        }
-      }
-    }
-
-    out += input[idx];
-    idx += 1;
-  }
-
-  return out;
-}
-
-/** 脱敏错误消息、stderr 与 Hook 日志中可能残留的环境变量密钥、认证头、API Key、Bearer/Basic 或 URL 凭据（P1-18） */
-export function sanitizeAiErrorMessage(message: string): string {
-  if (message.length === 0) {
-    return message;
-  }
-  let scrubbed = redactUrlCredentialsInText(message);
-  scrubbed = redactSensitiveKeyValues(scrubbed);
-  scrubbed = scrubbed.replace(
-    STANDALONE_AUTH_SCHEME_RE,
-    (_match, lead: string, scheme: string, space: string) =>
-      `${lead}${scheme}${space}[REDACTED]`,
-  );
-  scrubbed = scrubbed.replace(STANDALONE_TOKEN_PREFIX_RE, '$1[REDACTED]');
-  return redactSecretFromMessage(scrubbed);
-}
-
-function sanitizeUnknownErrorDetail(
-  value: unknown,
-  depth = 0,
-  seen: WeakSet<object> = new WeakSet(),
-): unknown {
-  if (depth > 8 || value === null || value === undefined) {
-    return value;
-  }
-  if (typeof value === 'string') {
-    return sanitizeAiErrorMessage(value);
-  }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      return '[CIRCULAR]';
-    }
-    seen.add(value);
-    return value.map((item) => sanitizeUnknownErrorDetail(item, depth + 1, seen));
-  }
-  if (typeof value === 'object') {
-    if (seen.has(value)) {
-      return '[CIRCULAR]';
-    }
-    seen.add(value);
-    const cleaned: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      if (isSensitiveFieldKey(key)) {
-        if (typeof entry === 'string') {
-          cleaned[key] = entry.length > 0 ? '[REDACTED]' : '';
-        } else if (entry !== null && typeof entry === 'object') {
-          cleaned[key] = sanitizeUnknownErrorDetail(entry, depth + 1, seen);
-        } else {
-          cleaned[key] = '[REDACTED]';
-        }
-      } else {
-        cleaned[key] = sanitizeUnknownErrorDetail(entry, depth + 1, seen);
-      }
-    }
-    return cleaned;
-  }
-  return value;
-}
-
-/** 构造脱敏后的错误副本供 Store 入库与界面展示（覆盖 message 与嵌套 details，绝不泄露明文凭据） */
-export function sanitizeAiError(error: AppError | null): AppError | null {
-  if (error === null) {
-    return null;
-  }
-  return {
-    ...error,
-    message: sanitizeAiErrorMessage(error.message),
-    details: sanitizeUnknownErrorDetail(error.details),
-  };
-}
-
-/** 归一化并统一脱敏未知异常为可安全入库的 AppError */
-function normalizeAndSanitizeError(err: unknown): AppError {
-  const normalized = normalizeCommandError(err);
-  return sanitizeAiError(normalized) ?? {
-    ...normalized,
-    message: sanitizeAiErrorMessage(normalized.message),
-  };
-}
-
-/** 为后端 AI 生成错误提供可理解、可操作的中文指引（R2-NEW-P0-01：重点识别未绑定端点与端点不一致拒绝错误） */
-export function getAiErrorGuidance(error: AppError | null): string | null {
-  const bindingError = classifyAiEndpointBindingError(error);
-  if (bindingError === 'missing') {
-    return '已保存的 API Key 尚未绑定 AI 端点，已拒绝生成（绝不静默回落默认端点）。请前往设置页核对 Base URL 并重新保存 API Key 以建立端点绑定。';
-  }
-  if (bindingError === 'mismatch') {
-    return '当前 AI Base URL 与已保存凭据绑定的端点不一致，已拒绝生成。请前往设置页核对端点并重新保存 API Key。';
-  }
-  return null;
-}
-
-/** 基于真实 AI 设置与凭据就绪状态评估是否允许启用 AI 生成入口（P0-04 / R2-NEW-P0-01，绝不静默回退默认外部服务） */
-export function evaluateAiConfigurationReadiness(
-  aiSettings:
-    | Pick<AiSettingsState, 'baseUrl' | 'model' | 'apiKeyConfigured'>
-    | null
-    | undefined,
-  options?: {
-    apiKeyUnavailable?: boolean;
-    apiKeyError?: string | null;
-    endpointBindingRequired?: boolean;
-    endpointBindingMismatch?: boolean;
-  },
-): AiConfigurationReadiness {
-  if (aiSettings === null || aiSettings === undefined) {
-    return {
-      configured: false,
-      reason: '尚未加载 AI 配置，请先在设置中完成端点、模型与 API Key 配置',
-    };
-  }
-  const baseUrlErr = validateBaseUrl(aiSettings.baseUrl);
-  if (baseUrlErr !== null) {
-    return {
-      configured: false,
-      reason: `AI 接口地址未就绪：${baseUrlErr}`,
-    };
-  }
-  const modelErr = validateModel(aiSettings.model);
-  if (modelErr !== null) {
-    return {
-      configured: false,
-      reason: `AI 模型未就绪：${modelErr}`,
-    };
-  }
-  if (options?.apiKeyUnavailable === true) {
-    const customErr = options.apiKeyError?.trim();
-    return {
-      configured: false,
-      reason:
-        customErr && customErr.length > 0
-          ? customErr
-          : '系统凭据库当前不可用，API Key 未就绪，已禁用 AI 生成',
-    };
-  }
-  if (!aiSettings.apiKeyConfigured) {
-    return {
-      configured: false,
-      reason: '尚未配置 AI API Key，请先在设置中保存凭据后再生成',
-    };
-  }
-  if (options?.endpointBindingRequired === true) {
-    return {
-      configured: false,
-      reason:
-        '已保存的 API Key 尚未绑定 AI 端点，已阻断自动同步与 AI 生成（绝不静默回落默认端点），请在设置页核对 Base URL 并重新保存 API Key 以建立端点绑定',
-    };
-  }
-  if (options?.endpointBindingMismatch === true) {
-    return {
-      configured: false,
-      reason:
-        '当前 AI Base URL 与已保存凭据绑定的端点不一致，已阻止生成，请在设置中重新保存该端点对应的 API Key',
-    };
-  }
-  return {
-    configured: true,
-    reason: null,
-  };
-}
-
-const VALID_DOM_FOCUS_SCOPES: ReadonlySet<FocusScope> = new Set<FocusScope>([
-  'global',
-  'bookmarks',
-  'sidebar',
-  'working_copy',
-  'file_list',
-  'composer',
-  'commit_list',
-  'stash_list',
-  'diff_viewer',
-  'text_input',
-]);
-
-const NON_TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
-  'button',
-  'checkbox',
-  'color',
-  'file',
-  'hidden',
-  'image',
-  'radio',
-  'range',
-  'reset',
-  'submit',
-]);
-
-function asDomElementLike(value: unknown): DomFocusElementLike | null {
-  if (value === null || typeof value !== 'object') {
-    return null;
-  }
-  const candidate = value as DomFocusElementLike;
-  if (
-    typeof candidate.tagName === 'string' ||
-    typeof candidate.getAttribute === 'function' ||
-    typeof candidate.closest === 'function'
-  ) {
-    return candidate;
-  }
-  return null;
-}
-
-function isEditableDomElement(el: DomFocusElementLike | null): boolean {
-  if (el === null) {
-    return false;
-  }
-  if (el.isContentEditable === true) {
-    return true;
-  }
-  const tag = (el.tagName ?? '').toUpperCase();
-  if (tag === 'TEXTAREA') {
-    return el.readOnly !== true && el.disabled !== true;
-  }
-  if (tag === 'INPUT') {
-    const inputType = (el.type ?? el.getAttribute?.('type') ?? 'text').toLowerCase();
-    if (NON_TEXT_INPUT_TYPES.has(inputType)) {
-      return false;
-    }
-    return el.readOnly !== true && el.disabled !== true;
-  }
-  return false;
-}
-
-function findFocusScopeFromDomElement(el: DomFocusElementLike | null): FocusScope | null {
-  if (el === null) {
-    return null;
-  }
-  if (typeof el.closest === 'function') {
-    const host = el.closest('[data-focus-scope]');
-    const raw = host?.getAttribute?.('data-focus-scope') ?? null;
-    if (raw !== null && VALID_DOM_FOCUS_SCOPES.has(raw as FocusScope)) {
-      return raw as FocusScope;
-    }
-  }
-  let cursor: DomFocusElementLike | null = el;
-  let guard = 0;
-  while (cursor !== null && guard < 64) {
-    const raw = cursor.getAttribute?.('data-focus-scope') ?? null;
-    if (raw !== null && VALID_DOM_FOCUS_SCOPES.has(raw as FocusScope)) {
-      return raw as FocusScope;
-    }
-    cursor = cursor.parentElement ?? null;
-    guard += 1;
-  }
-  return null;
-}
-
-/** 基于真实事件目标或 `document.activeElement` 解析当前 DOM 焦点作用域与文本输入态（P1-17） */
-export function resolveDomFocusContext(
-  target?: EventTarget | Element | DomFocusElementLike | null,
-  fallbackScope: FocusScope = 'global',
-): ResolvedDomFocusContext {
-  const activeEl =
-    typeof document !== 'undefined' ? asDomElementLike(document.activeElement) : null;
-  const targetEl = asDomElementLike(target);
-
-  // 若事件 target 是有效子元素（而非 window/document/body），优先使用真实焦点元素或 target
-  const primaryEl =
-    activeEl !== null && (activeEl.tagName ?? '').toUpperCase() !== 'BODY'
-      ? activeEl
-      : targetEl ?? activeEl;
-
-  const resolvedScope =
-    findFocusScopeFromDomElement(primaryEl) ??
-    (primaryEl !== targetEl ? findFocusScopeFromDomElement(targetEl) : null) ??
-    fallbackScope;
-
-  const isTextInputFocused =
-    isEditableDomElement(primaryEl) ||
-    (primaryEl !== targetEl && isEditableDomElement(targetEl));
-
-  return {
-    focusScope: resolvedScope,
-    isTextInputFocused,
-  };
-}
-
-function normalizeOid(oid: string | null | undefined): string | null {
-  if (typeof oid !== 'string') {
-    return null;
-  }
-  const trimmed = oid.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-// 模块级单调序列与实例标识：确保跨 store、跨窗口、同仓并发签发的 requestId / operationId 全局唯一（P1-16）
-let globalStoreInstanceSeq = 0;
-let globalAiRequestSeq = 0;
-let globalCommitOpSeq = 0;
-
-function generateUniqueEntropy(): string {
-  if (
-    typeof globalThis !== 'undefined' &&
-    typeof globalThis.crypto !== 'undefined' &&
-    typeof globalThis.crypto.randomUUID === 'function'
-  ) {
-    return globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12);
-  }
-  const timePart = Date.now().toString(36);
-  const randPart = Math.floor(Math.random() * 0xffffffff)
-    .toString(36)
-    .padStart(7, '0');
-  return `${timePart}${randPart}`;
-}
-
-function addBoundedSetEntry(
-  set: Set<string>,
-  value: string,
-  maxSize: number,
-  protectedValue?: string | null,
-): void {
-  if (set.has(value)) {
-    return;
-  }
-  while (set.size >= maxSize) {
-    let evicted = false;
-    for (const oldest of set) {
-      if (oldest === protectedValue) {
-        continue;
-      }
-      set.delete(oldest);
-      evicted = true;
-      break;
-    }
-    if (!evicted) {
-      break;
-    }
-  }
-  set.add(value);
-}
-
-function setBoundedMapEntry<V>(
-  map: Map<string, V>,
-  key: string,
-  value: V,
-  maxSize: number,
-  protectedKey?: string | null,
-): void {
-  if (map.has(key)) {
-    map.delete(key);
-  }
-  while (map.size >= maxSize) {
-    let evicted = false;
-    for (const oldestKey of map.keys()) {
-      if (oldestKey === protectedKey) {
-        continue;
-      }
-      map.delete(oldestKey);
-      evicted = true;
-      break;
-    }
-    if (!evicted) {
-      break;
-    }
-  }
-  map.set(key, value);
-}
-
-const IGNORED_AI_MODIFIER_KEYS: ReadonlySet<string> = new Set([
-  'Meta',
-  'Control',
-  'Alt',
-  'Shift',
-  'CapsLock',
-]);
-
-/** 检测当前运行环境的快捷键平台家族（macOS vs Windows/Linux） */
-export function detectAiShortcutPlatform(): AiShortcutPlatform {
-  if (typeof navigator === 'undefined') {
-    return 'macos';
-  }
-  const source = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`;
-  return /Mac|iPhone|iPad|iPod/i.test(source) ? 'macos' : 'windows';
-}
-
-/** 从冻结动作目录读取 `composer.ai_generate` 在指定平台的标准快捷键提示文本 */
-export function getAiGenerateShortcutLabel(
-  platform: AiShortcutPlatform = detectAiShortcutPlatform(),
-): string {
-  const action = getActionById(AI_GENERATE_ACTION_ID);
-  const shortcut =
-    platform === 'macos' ? action?.macosShortcut : action?.windowsShortcut;
-  return shortcut ?? (platform === 'macos' ? 'Cmd+Shift+G' : 'Ctrl+Shift+G');
-}
-
-/** 将键盘事件归一化为与 ACTION_CATALOG 一致的快捷键表达式 */
-export function formatAiKeyboardEventShortcut(
-  event: AiKeyboardEventLike,
-  platform: AiShortcutPlatform,
-): string | null {
-  if (!event.key && !event.code) {
-    return null;
-  }
-  if (IGNORED_AI_MODIFIER_KEYS.has(event.key)) {
-    return null;
-  }
-
-  const parts: string[] = [];
-  if (platform === 'macos') {
-    if (event.metaKey) {
-      parts.push('Cmd');
-    }
-    if (event.ctrlKey) {
-      parts.push('Ctrl');
-    }
-  } else {
-    if (event.ctrlKey) {
-      parts.push('Ctrl');
-    }
-    if (event.metaKey) {
-      parts.push('Meta');
-    }
-  }
-
-  if (event.altKey) {
-    parts.push('Alt');
-  }
-  if (event.shiftKey) {
-    parts.push('Shift');
-  }
-
-  let keyToken = event.key === ' ' || event.code === 'Space' ? 'Space' : event.key;
-  if (event.code) {
-    const keyMatch = /^Key([A-Z])$/.exec(event.code);
-    const digitMatch = /^Digit([0-9])$/.exec(event.code);
-    if (event.altKey && keyMatch) {
-      keyToken = keyMatch[1];
-    } else if (event.altKey && digitMatch) {
-      keyToken = digitMatch[1];
-    } else if ((!keyToken || keyToken.length === 0) && keyMatch) {
-      keyToken = keyMatch[1];
-    }
-  }
-
-  parts.push(keyToken);
-  const normalized = normalizeShortcut(parts.join('+'));
-  return normalized.length > 0 ? normalized : null;
-}
-
-/** 判定键盘事件是否精确命中当前平台下的 AI 生成快捷键（Cmd+Shift+G / Ctrl+Shift+G） */
-export function matchesAiGenerateShortcut(
-  event: AiKeyboardEventLike,
-  platform: AiShortcutPlatform = detectAiShortcutPlatform(),
-): boolean {
-  const expected = normalizeShortcut(getAiGenerateShortcutLabel(platform));
-  const actual = formatAiKeyboardEventShortcut(event, platform);
-  return actual !== null && expected.length > 0 && actual === expected;
-}
-
-function normalizeConfirmedAiConfigBinding(
-  binding: AiConfirmedConfigBinding | null | undefined,
-): AiConfirmedConfigBinding | null {
-  if (binding === null || binding === undefined || typeof binding !== 'object') {
-    return null;
-  }
-  const { configVersion, expectedBaseUrl, expectedModel } = binding;
-  if (
-    typeof configVersion !== 'number' ||
-    !Number.isSafeInteger(configVersion) ||
-    configVersion < 1 ||
-    typeof expectedBaseUrl !== 'string' ||
-    expectedBaseUrl.trim().length === 0 ||
-    typeof expectedModel !== 'string' ||
-    expectedModel.trim().length === 0
-  ) {
-    return null;
-  }
-  return {
-    configVersion,
-    expectedBaseUrl: expectedBaseUrl.trim(),
-    expectedModel: expectedModel.trim(),
-  };
-}
-
-function resolveTerminalFrameGraceMs(
-  overrideMs: number | undefined,
-  fallbackMs: number,
-): number {
-  const candidate = overrideMs !== undefined ? overrideMs : fallbackMs;
-  if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
-    return Math.floor(candidate);
-  }
-  return DEFAULT_TERMINAL_FRAME_GRACE_MS;
-}
 
 /** 创建按仓库隔离草稿与提交选项、并严格隔离 AI 流式预览的 Store 实例 */
 export function createDraftStore(
@@ -2445,7 +373,7 @@ export function createDraftStore(
     optionsObj?.terminalFrameGraceMs,
     DEFAULT_TERMINAL_FRAME_GRACE_MS,
   );
-  const storeInstanceId = `s${++globalStoreInstanceSeq}-${generateUniqueEntropy().slice(0, 6)}`;
+  const storeInstanceId = `s${allocateStoreInstanceSeq()}-${generateUniqueEntropy().slice(0, 6)}`;
 
   // 按 repoId 独立维护各仓库草稿槽与提交诊断状态，切仓 A->B->A 绝不串仓也绝不丢稿
   const repoSlots = new Map<string, RepoDraftSlot>();
@@ -2986,9 +914,9 @@ export function createDraftStore(
   }
 
   function createCommitOperationId(targetRepoId: string): string {
-    globalCommitOpSeq += 1;
+    const commitOpSeq = allocateCommitOpSeq();
     const entropy = generateUniqueEntropy().slice(0, 8);
-    return `op-commit-${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${globalCommitOpSeq}-${entropy}`;
+    return `op-commit-${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${commitOpSeq}-${entropy}`;
   }
 
   /** 签发全新的全局唯一 AI 流式请求身份（模块级单调序列 + 实例标识 + 随机熵，杜绝跨 store/跨窗口碰撞，P1-16） */
@@ -3012,9 +940,9 @@ export function createDraftStore(
     if (!isFiniteNumber(targetRevision)) {
       return null;
     }
-    globalAiRequestSeq += 1;
+    const aiRequestSeq = allocateAiRequestSeq();
     const entropy = generateUniqueEntropy();
-    const suffix = `${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${streamSessionGeneration + 1}-${globalAiRequestSeq}-${entropy}`;
+    const suffix = `${targetRepoId}-${storeInstanceId}-${repoSwitchGeneration}-${streamSessionGeneration + 1}-${aiRequestSeq}-${entropy}`;
     return {
       requestId: `ai-req-${suffix}`,
       operationId: `op-ai-${suffix}`,
