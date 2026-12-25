@@ -1,0 +1,126 @@
+// 应用壳响应式视图状态容器（Svelte 5 Runes）：仅保管壳层 UI、对话框、历史选区与 AI 配置同步状态，不含业务控制逻辑或 IPC 副作用。
+import type {
+  BookmarkStoreSnapshot,
+  DiffBasis,
+  RefTreeSnapshot,
+} from '$lib/ipc';
+import type { VerticalSplitterKind } from '$stores/layout.svelte';
+import { repoStore } from '$stores/repo.svelte';
+import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
+import type { ToolbarController } from '../components/toolbar/Toolbar.types';
+import type { AppAiConfigState } from './ai-config';
+import type {
+  BookmarkCloneRequest,
+  CloneCloseCoordinator,
+} from './bookmark-clone-workflow';
+import type { BranchOpDialogState } from './branch-dialog-model';
+import type { PendingManualRefresh } from './repo-snapshot-controller';
+import type { AppliedRepoMeta } from './snapshot-sync-controller';
+import type {
+  SettingsTab,
+  ShellActiveView,
+  ThemeMode,
+} from './shell-constants';
+import type { ExternalOpenWindowRegistry } from './window-registry';
+
+/** 创建初始 AI 配置同步状态快照 */
+export function createInitialAiConfigState(): AppAiConfigState {
+  return {
+    latestConfigVersion: 0,
+    authoritativeWatermark: 0,
+    authoritativeActiveVersion: null,
+    confirmedConfigVersion: 0,
+    confirmedBaseUrl: null,
+    confirmedModel: null,
+    bootstrapped: false,
+    syncInFlight: false,
+    syncError: null,
+    recoveryBlocked: false,
+    recoveryBlockReason: null,
+    endpointBindingRequired: false,
+    configConfirmed: false,
+  };
+}
+
+/**
+ * 主应用壳响应式状态容器：
+ * - 将分散在 App.svelte 顶层的 `$state` 字段与轻量非响应式句柄聚合为强类型结构；
+ * - 严格保持每个响应式字段由 Svelte 5 `$state` 驱动，不引入隐式副作用或跨层依赖。
+ */
+export class ShellViewState {
+  // ── 视图、主题与布局 UI 态 ──
+  themeMode = $state<ThemeMode>('auto');
+  systemPrefersDark = $state<boolean>(false);
+  activeView = $state<ShellActiveView>('working_copy');
+  activeShellNotice = $state<string | null>(null);
+  sidebarVisible = $state<boolean>(true);
+  diffViewMode = $state<DiffViewMode>('unified');
+  ignoreWhitespace = $state<boolean>(false);
+  selectedFilePath = $state<string | null>(null);
+  diffBasis = $state<DiffBasis>('Unstaged');
+  activityOpen = $state<boolean>(false);
+  activityStateTick = $state<number>(0);
+  workspaceColumnsEl = $state<HTMLDivElement | null>(null);
+  activeVerticalSplitter = $state<VerticalSplitterKind | null>(null);
+
+  // ── 设置抽屉与仓库身份保存态 ──
+  settingsOpen = $state<boolean>(false);
+  settingsTab = $state<SettingsTab>('ai');
+  repoIdentitySaving = $state<boolean>(false);
+
+  // ── 书签、OpenQuickly、外部窗口映射与 Clone 请求态 ──
+  openQuicklyOpen = $state<boolean>(false);
+  openQuicklyGeneration = $state<number>(0);
+  bookmarksSnapshot = $state<BookmarkStoreSnapshot | null>(null);
+  /** 由主壳外部变更（如 Clone 完成后）单向推送给 Bookmarks 的最新快照，避免回流触发多余重置 */
+  externalBookmarksSnapshot = $state<BookmarkStoreSnapshot | null>(null);
+  externalOpenWindowRegistry = $state<ExternalOpenWindowRegistry>({
+    windowsByRepoId: {},
+    pathsByRepoId: {},
+  });
+  pendingCloneRequest = $state<BookmarkCloneRequest | null>(null);
+
+  // ── 引用树、历史选区与分支对话框态 ──
+  repoRefs = $state<RefTreeSnapshot | null>(null);
+  historyRefName = $state<string | null>(null);
+  selectedCommitOid = $state<string | null>(null);
+  historyRefreshSeq = $state<number>(0);
+  branchCreateDialogOpen = $state<boolean>(false);
+  branchDefaultStartPoint = $state<string | null>(null);
+  branchOpDialog = $state<BranchOpDialogState | null>(null);
+
+  // ── AI 后端配置同步单调确认版本号与恢复阻断态 ──
+  aiConfigState = $state<AppAiConfigState>(createInitialAiConfigState());
+
+  // ── 非响应式瞬态运行句柄（不驱动模板重渲染） ──
+  isShellMounted = false;
+  lastAppliedRepoMeta: AppliedRepoMeta | null = null;
+  activeToolbarController: ToolbarController | null = null;
+  activeCloneCloseCoordinator: CloneCloseCoordinator | null = null;
+  pendingManualRefresh: PendingManualRefresh | null = null;
+  lastObservedBusyRepoId: string | null | undefined = undefined;
+
+  /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
+  isModalOpen(): boolean {
+    return (
+      this.openQuicklyOpen ||
+      this.pendingCloneRequest !== null ||
+      this.branchCreateDialogOpen ||
+      this.branchOpDialog !== null
+    );
+  }
+
+  /** 在每一次异步 await 返回后重验组件挂载、活跃仓库与会话代次，拦截切仓迟到结果（C-R1-P1-09） */
+  isSameActiveRepoSession(targetRepoId: string, capturedGen: number): boolean {
+    return (
+      this.isShellMounted &&
+      repoStore.activeRepoId === targetRepoId &&
+      repoStore.selectionGeneration === capturedGen
+    );
+  }
+}
+
+/** 创建应用壳响应式状态实例 */
+export function createShellViewState(): ShellViewState {
+  return new ShellViewState();
+}

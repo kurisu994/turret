@@ -1,0 +1,257 @@
+// 仓库快照、引用树、写操作、提交/AI 与分支刷新恢复管线装配（复用现有 src/app/* 控制器）。
+import {
+  normalizeCommandError,
+  type CommandError,
+  type RepoSnapshot,
+} from '$lib/ipc';
+import type { FocusStore } from '$stores/focus.svelte';
+import { repoStore } from '$stores/repo.svelte';
+import type { ActivityController } from './activity-types';
+import type { AiActivityCoordinator } from './ai-activity-coordinator';
+import type { AppAiConfigController } from './ai-config';
+import { createCommitAiController } from './commit-ai-controller';
+import { generateUniqueOperationId } from './operation-id';
+import { isRefTreeConsistentWithSnapshot } from './ref-tree';
+import type { RepoOperationState } from './repo-operation-state.svelte';
+import { createRepoSnapshotController } from './repo-snapshot-controller';
+import { createRepoWriteOperations } from './repo-write-operations';
+import { createRefsLoader } from './refs-loader';
+import type { ShellDerivedState } from './shell-derived.svelte';
+import type { ShellViewState } from './shell-view-state.svelte';
+import { createSnapshotSyncController } from './snapshot-sync-controller';
+
+/** 仓库快照与写入管线显式依赖 */
+export interface ShellRepoPipelineDeps {
+  ui: ShellViewState;
+  derived: ShellDerivedState;
+  focusStore: FocusStore;
+  repoOperationState: RepoOperationState;
+  activityController: ActivityController;
+  aiConfigController: AppAiConfigController;
+  aiActivityCoordinator: AiActivityCoordinator;
+  cancelVerticalDrag: () => void;
+  loadAndRestoreRepoLayout: (
+    repoId: string | null,
+    targetSelectionEpoch?: number,
+  ) => Promise<void>;
+  invokeRefreshRepoSnapshot: (repoId: string) => Promise<RepoSnapshot>;
+  sanitizeToolbarError: (error: CommandError) => CommandError;
+  invokeCancelBackendOperation: (
+    operationId: string,
+    repoId: string | null,
+  ) => Promise<void>;
+}
+
+/** 组装仓库快照加载、跨 Store 同步、Git 写入与提交/AI 协同管线 */
+export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
+  const { ui, derived, repoOperationState, activityController } = deps;
+
+  const isSameActiveRepoSession = (
+    targetRepoId: string,
+    capturedGen: number,
+  ): boolean => ui.isSameActiveRepoSession(targetRepoId, capturedGen);
+
+  const refsLoader = createRefsLoader({
+    isSameActiveRepoSession,
+    getRepoRefs: () => ui.repoRefs,
+    setRepoRefs: (refs) => {
+      ui.repoRefs = refs;
+    },
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+    repoOperationState,
+  });
+
+  const snapshotSync = createSnapshotSyncController({
+    focusStore: deps.focusStore,
+    repoOperationState,
+    getHasUpstream: () => derived.hasUpstream,
+    getIsAnyOperationBusy: () => derived.isAnyOperationBusy,
+    getSelectedFilePath: () => ui.selectedFilePath,
+    setSelectedFilePath: (path) => {
+      ui.selectedFilePath = path;
+    },
+    getDiffBasis: () => ui.diffBasis,
+    setDiffBasis: (basis) => {
+      ui.diffBasis = basis;
+    },
+    getLastAppliedRepoMeta: () => ui.lastAppliedRepoMeta,
+    setLastAppliedRepoMeta: (meta) => {
+      ui.lastAppliedRepoMeta = meta;
+    },
+    cancelVerticalDrag: deps.cancelVerticalDrag,
+    resetRefsForRepoSwitch: refsLoader.resetRefsForRepoSwitch,
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+    setHistoryRefName: (ref) => {
+      ui.historyRefName = ref;
+    },
+    setSelectedCommitOid: (oid) => {
+      ui.selectedCommitOid = oid;
+    },
+    setBranchCreateDialogOpen: (open) => {
+      ui.branchCreateDialogOpen = open;
+    },
+    setBranchDefaultStartPoint: (startPoint) => {
+      ui.branchDefaultStartPoint = startPoint;
+    },
+    setBranchOpDialog: (dialog) => {
+      ui.branchOpDialog = dialog;
+    },
+    getActiveView: () => ui.activeView,
+    setBookmarksSnapshot: (snapshot) => {
+      ui.bookmarksSnapshot = snapshot;
+    },
+    setExternalBookmarksSnapshot: (snapshot) => {
+      ui.externalBookmarksSnapshot = snapshot;
+    },
+    getExternalOpenWindowRegistry: () => ui.externalOpenWindowRegistry,
+    setExternalOpenWindowRegistry: (next) => {
+      ui.externalOpenWindowRegistry = next;
+    },
+    loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    loadAndRestoreRepoLayout: deps.loadAndRestoreRepoLayout,
+  });
+
+  const repoSnapshot = createRepoSnapshotController({
+    activityController,
+    repoOperationState,
+    isSameActiveRepoSession,
+    getRepoRefs: () => ui.repoRefs,
+    acceptTransactionalRefs: refsLoader.acceptTransactionalRefs,
+    syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+    getExternalOpenWindowRegistry: () => ui.externalOpenWindowRegistry,
+    getWindowLabel: () => derived.currentWindowLabel,
+    setNotice: (notice) => {
+      ui.activeShellNotice = notice;
+    },
+    getPendingManualRefresh: () => ui.pendingManualRefresh,
+    setPendingManualRefresh: (next) => {
+      ui.pendingManualRefresh = next;
+    },
+    loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    nextOperationId: (prefix) => generateUniqueOperationId(prefix),
+    invokeRefreshRepoSnapshot: deps.invokeRefreshRepoSnapshot,
+  });
+
+  const repoWrite = createRepoWriteOperations({
+    activityController,
+    repoOperationState,
+    invokeCancelBackendOperation: deps.invokeCancelBackendOperation,
+    isSameActiveRepoSession,
+    rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
+    syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    nextOperationId: (prefix) => generateUniqueOperationId(prefix),
+  });
+
+  const commitAi = createCommitAiController({
+    aiConfigController: deps.aiConfigController,
+    aiActivityCoordinator: deps.aiActivityCoordinator,
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    getIsAnyOperationBusy: () => derived.isAnyOperationBusy,
+    setNotice: (notice) => {
+      ui.activeShellNotice = notice;
+    },
+    handleIncomingSnapshot: repoSnapshot.handleIncomingSnapshot,
+    executeRepoCommit: repoWrite.executeRepoCommit,
+    rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
+    loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+  });
+
+  /** 刷新并恢复指定仓库在写后刷新失败后的状态与引用树（C-R1-P1-04） */
+  async function recoverRepoAfterBranchRefreshFailure(
+    repoId: string,
+  ): Promise<boolean> {
+    const capturedGen = repoStore.selectionGeneration;
+    if (!isSameActiveRepoSession(repoId, capturedGen)) {
+      return false;
+    }
+    try {
+      const refreshedSnap = await repoSnapshot.rescanRepoSnapshot(repoId);
+      if (!isSameActiveRepoSession(repoId, capturedGen)) {
+        return false;
+      }
+      const freshRefs = await refsLoader.loadRefsForActiveRepo(
+        repoId,
+        capturedGen,
+        {
+          invalidateHistoryOnRefChange: true,
+          snapshotOverride: refreshedSnap,
+        },
+      );
+      if (
+        freshRefs !== null &&
+        isSameActiveRepoSession(repoId, capturedGen) &&
+        isRefTreeConsistentWithSnapshot(refreshedSnap, freshRefs)
+      ) {
+        repoOperationState.clearRepoNeedsRecovery(repoId);
+        repoStore.setError(null);
+        ui.activeShellNotice = `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`;
+        return true;
+      }
+      return false;
+    } catch (err) {
+      const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+      if (isSameActiveRepoSession(repoId, capturedGen)) {
+        repoStore.setError(normalized);
+        ui.activeShellNotice = `刷新恢复失败 [${normalized.code}]：${normalized.message}`;
+      }
+      return false;
+    }
+  }
+
+  /** 单仓身份设置触发仓库恢复重扫：经由冻结 repo_get_snapshot 触发 recover_snapshot 并同步最新快照（RES-R1-P1-01） */
+  async function handleRepoIdentityRecover(targetRepoId: string): Promise<void> {
+    const recovered = await repoSnapshot.recoverSnapshotForRepo(targetRepoId);
+    if (!ui.isShellMounted || repoStore.activeRepoId !== targetRepoId) {
+      return;
+    }
+    repoSnapshot.handleIncomingSnapshot(recovered, {
+      verifiedCurrentWindowOwner: true,
+    });
+  }
+
+  /** StatusBanner 错误重试回调：恢复阻断态下执行分支刷新恢复，否则重扫仓库快照 */
+  async function handleStatusBannerRetryError(): Promise<void> {
+    if (repoStore.activeRepoId === null) {
+      return;
+    }
+    if (derived.activeRepoNeedsRecovery) {
+      await recoverRepoAfterBranchRefreshFailure(repoStore.activeRepoId);
+    } else {
+      await repoSnapshot.rescanRepoSnapshot(repoStore.activeRepoId);
+    }
+  }
+
+  return {
+    isSameActiveRepoSession,
+    loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    applyTransactionalRepoAndRefs: repoSnapshot.applyTransactionalRepoAndRefs,
+    handleIncomingSnapshot: repoSnapshot.handleIncomingSnapshot,
+    handleRefreshRepo: repoSnapshot.handleRefreshRepo,
+    rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
+    runRepoOperationExit: repoWrite.runRepoOperationExit,
+    runStageOrUnstagePaths: repoWrite.runStageOrUnstagePaths,
+    executeRepoCommit: repoWrite.executeRepoCommit,
+    handleComposerAmendChange: commitAi.handleComposerAmendChange,
+    handleToggleAmendAction: commitAi.handleToggleAmendAction,
+    handleCommitSuccess: commitAi.handleCommitSuccess,
+    handleCommitAction: commitAi.handleCommitAction,
+    handleAiGenerateStart: commitAi.handleAiGenerateStart,
+    recoverRepoAfterBranchRefreshFailure,
+    handleRepoIdentityRecover,
+    handleStatusBannerRetryError,
+  };
+}
+
+/** 仓库快照与写入管线返回类型 */
+export type ShellRepoPipeline = ReturnType<typeof createShellRepoPipeline>;
