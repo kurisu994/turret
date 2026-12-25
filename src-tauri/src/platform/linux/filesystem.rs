@@ -24,6 +24,74 @@ pub(crate) fn set_executable_permissions(path: &std::path::Path) -> std::io::Res
     set_file_mode(path, 0o755)
 }
 
+/// 强制设置隔离敏感目录为仅当前用户可访问的私有权限（Linux `0o700`）
+pub(crate) fn set_private_dir_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to set private directory permissions on symlink or non-directory",
+        ));
+    }
+    set_file_mode(path, 0o700)
+}
+
+/// 强制设置隔离敏感文件为仅当前用户可读写权限（Linux `0o600`）
+pub(crate) fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to set private file permissions on symlink or non-regular file",
+        ));
+    }
+    set_file_mode(path, 0o600)
+}
+
+/// 以私有权限（Linux `0o600`）与非跟随语义独占创建常规新文件（绝不覆盖已有文件或跟随符号链接）
+pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (_, o_nofollow) = linux_open_dir_nofollow_flags();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(o_nofollow | O_CLOEXEC_LINUX)
+        .open(path)?;
+    set_file_mode(path, 0o600)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn verify_private_permissions_for_test(
+    dir: &std::path::Path,
+    file: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir_meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| format!("Failed reading dir metadata '{}': {err}", dir.display()))?;
+    let dir_mode = dir_meta.permissions().mode() & 0o777;
+    if dir_mode != 0o700 {
+        return Err(format!(
+            "Expected private dir mode 0o700 on '{}', got 0o{dir_mode:o}",
+            dir.display()
+        ));
+    }
+    let file_meta = std::fs::symlink_metadata(file)
+        .map_err(|err| format!("Failed reading file metadata '{}': {err}", file.display()))?;
+    let file_mode = file_meta.permissions().mode() & 0o777;
+    if file_mode != 0o600 {
+        return Err(format!(
+            "Expected private file mode 0o600 on '{}', got 0o{file_mode:o}",
+            file.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {

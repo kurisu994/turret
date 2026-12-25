@@ -28,16 +28,22 @@ pub use env::{
     build_std_command, build_std_command_os, is_command_env_cleared, is_git_env_key,
     strip_inherited_git_env, strip_unconfigured_inherited_git_env, INHERITED_GIT_ENV_VARS,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use filesystem::verify_private_permissions_for_test;
 pub use filesystem::{
-    atomic_replace_file, create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
+    atomic_replace_file, atomic_replace_pinned_regular_file,
+    create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test, create_private_file_new,
     create_special_nonregular_entry_for_test, inspect_regular_file_nofollow, is_dir_case_sensitive,
     is_executable_file, is_process_alive, is_symlink_or_reparse_point,
     open_pinned_directory_nofollow, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
-    prepare_process_group, read_regular_file_nonblocking, reject_special_non_regular_entry,
-    remove_special_nonregular_entry_for_test, rename_dir_no_replace, resolve_trusted_curl_binary,
-    set_executable_permissions, split_os_path_bytes, symlink_file_identity,
-    terminate_process_tree_step, trusted_curl_path_env,
-    verify_nonblocking_special_device_rejection_for_test, FileIdentity, PinnedChildEntryInfo,
+    prepare_process_group, read_pinned_regular_file_nofollow, read_regular_file_nonblocking,
+    reject_special_non_regular_entry, remove_special_nonregular_entry_for_test,
+    rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
+    set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
+    symlink_file_identity, terminate_process_tree_step, trusted_curl_path_env,
+    verify_nonblocking_special_device_rejection_for_test,
+    verify_pinned_regular_file_target_for_write, FileIdentity, PinnedChildEntryInfo,
     PinnedDirectoryHandle, RegularFileNoFollowInfo,
 };
 #[cfg(not(platform_branch_harness))]
@@ -228,12 +234,16 @@ pub mod os_adapter {
         symlink_file_identity, verify_nonblocking_special_device_rejection_for_test,
     };
     pub(crate) use filesystem::{
-        atomic_replace_file, is_dir_case_sensitive, is_executable_file, path_buf_from_raw_bytes,
-        rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
+        atomic_replace_file, create_private_file_new, is_dir_case_sensitive, is_executable_file,
+        path_buf_from_raw_bytes, rename_dir_no_replace, resolve_trusted_curl_binary,
+        set_executable_permissions, set_private_dir_permissions, set_private_file_permissions,
         split_os_path_bytes, trusted_curl_path_env,
     };
     #[cfg(test)]
-    pub(crate) use filesystem::{is_non_root_user, set_file_mode, validate_trusted_curl_candidate};
+    pub(crate) use filesystem::{
+        is_non_root_user, set_file_mode, validate_trusted_curl_candidate,
+        verify_private_permissions_for_test,
+    };
     pub(crate) use keychain::{keychain_delete_secret, keychain_get_secret, keychain_set_secret};
     pub(crate) use pinned_dir::{open_pinned_directory_nofollow, OsPinnedDirectory};
     #[cfg(not(platform_branch_harness))]
@@ -293,16 +303,20 @@ pub mod os_adapter {
 
     pub(crate) use filesystem::{
         atomic_replace_file, create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
-        create_special_nonregular_entry_for_test, inspect_regular_file_nofollow,
-        is_dir_case_sensitive, is_executable_file, is_symlink_or_reparse_point,
-        open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
+        create_private_file_new, create_special_nonregular_entry_for_test,
+        inspect_regular_file_nofollow, is_dir_case_sensitive, is_executable_file,
+        is_symlink_or_reparse_point, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
         read_regular_file_nonblocking, remove_special_nonregular_entry_for_test,
         rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
-        split_os_path_bytes, symlink_file_identity, trusted_curl_path_env,
+        set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
+        symlink_file_identity, trusted_curl_path_env,
         verify_nonblocking_special_device_rejection_for_test,
     };
     #[cfg(test)]
-    pub(crate) use filesystem::{is_non_root_user, set_file_mode, validate_trusted_curl_candidate};
+    pub(crate) use filesystem::{
+        is_non_root_user, set_file_mode, validate_trusted_curl_candidate,
+        verify_private_permissions_for_test,
+    };
     pub(crate) use keychain::{keychain_delete_secret, keychain_get_secret, keychain_set_secret};
     pub(crate) use pinned_dir::{open_pinned_directory_nofollow, OsPinnedDirectory};
     pub(super) use process_identity::sample_reap_bound;
@@ -359,16 +373,20 @@ pub mod os_adapter {
 
     pub(crate) use filesystem::{
         atomic_replace_file, create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
-        create_special_nonregular_entry_for_test, inspect_regular_file_nofollow,
-        is_dir_case_sensitive, is_executable_file, is_symlink_or_reparse_point,
-        open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
+        create_private_file_new, create_special_nonregular_entry_for_test,
+        inspect_regular_file_nofollow, is_dir_case_sensitive, is_executable_file,
+        is_symlink_or_reparse_point, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
         read_regular_file_nonblocking, remove_special_nonregular_entry_for_test,
         rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
-        split_os_path_bytes, symlink_file_identity, trusted_curl_path_env,
+        set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
+        symlink_file_identity, trusted_curl_path_env,
         verify_nonblocking_special_device_rejection_for_test,
     };
     #[cfg(test)]
-    pub(crate) use filesystem::{is_non_root_user, set_file_mode, validate_trusted_curl_candidate};
+    pub(crate) use filesystem::{
+        is_non_root_user, set_file_mode, validate_trusted_curl_candidate,
+        verify_private_permissions_for_test,
+    };
     pub(crate) use keychain::{keychain_delete_secret, keychain_get_secret, keychain_set_secret};
     pub(crate) use pinned_dir::{open_pinned_directory_nofollow, OsPinnedDirectory};
     pub(super) use process_identity::sample_reap_bound;

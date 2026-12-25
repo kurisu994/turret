@@ -22,6 +22,59 @@ pub(crate) fn set_executable_permissions(path: &std::path::Path) -> std::io::Res
     Ok(())
 }
 
+/// 校验隔离敏感目录为非重解析点常规目录（Windows 由当前用户隔离目录 ACL 保护，保持最小非破坏边界）
+pub(crate) fn set_private_dir_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.file_type().is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to set private directory permissions on reparse point or non-directory",
+        ));
+    }
+    Ok(())
+}
+
+/// 校验隔离敏感文件为非重解析点常规文件（Windows 继承当前用户隔离目录 ACL）
+pub(crate) fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.file_type().is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to set private file permissions on reparse point or non-regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// 以独占新建语义创建隔离敏感文件（绝不覆盖已有目标或跟随既有符号链接）
+pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn verify_private_permissions_for_test(
+    dir: &std::path::Path,
+    file: &std::path::Path,
+) -> Result<(), String> {
+    set_private_dir_permissions(dir)
+        .map_err(|err| format!("Invalid Windows private dir '{}': {err}", dir.display()))?;
+    set_private_file_permissions(file)
+        .map_err(|err| format!("Invalid Windows private file '{}': {err}", file.display()))?;
+    Ok(())
+}
+
 pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }

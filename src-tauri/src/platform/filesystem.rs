@@ -290,6 +290,223 @@ pub fn set_executable_permissions(path: &std::path::Path) -> std::io::Result<()>
     os_adapter::set_executable_permissions(path)
 }
 
+/// 强制设置隔离敏感目录为仅当前用户可访问的私有权限（POSIX 设为 `0o700`，Windows 核验非重解析点目录）
+pub fn set_private_dir_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    os_adapter::set_private_dir_permissions(path)
+}
+
+/// 强制设置隔离敏感文件为仅当前用户可读写权限（POSIX 设为 `0o600`，Windows 核验非重解析点常规文件）
+pub fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    os_adapter::set_private_file_permissions(path)
+}
+
+/// 以私有权限（POSIX `0o600`）与非跟随语义独占创建常规新文件（绝不覆盖已有文件或跟随符号链接）
+pub fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    os_adapter::create_private_file_new(path)
+}
+
+/// 跨平台测试辅助：校验隔离凭据目录与文件权限符合当前平台私有约束（POSIX 严格断言 `0o700`/`0o600`）
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn verify_private_permissions_for_test(
+    dir: &std::path::Path,
+    file: &std::path::Path,
+) -> Result<(), String> {
+    os_adapter::verify_private_permissions_for_test(dir, file)
+}
+
+/// D0 隔离模式专用：通过固定目录句柄与非跟随常规文件句柄安全读取隔离应用数据文件（P0-01 防逃逸，P2-01 严禁非隔离生产路径误用）：
+/// - 必须提供启动期钉住的预期目录身份 `expected_dir_identity`，父目录缺失或身份漂移立即返回错误；
+/// - 目标子文件不存在返回 `Ok(None)`；符号链接、重解析点、目录、FIFO/设备或多硬链接文件（`nlink != 1`）一律返回 `InvalidInput` 拒绝读取。
+pub fn read_pinned_regular_file_nofollow(
+    path: &std::path::Path,
+    expected_dir_identity: FileIdentity,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target file path is missing parent directory",
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target file path is missing file name",
+        )
+    })?;
+
+    let pinned_dir = open_pinned_directory_nofollow(parent)?;
+    if pinned_dir.identity() != expected_dir_identity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Pinned application data directory identity drifted before read",
+        ));
+    }
+
+    let opened = pinned_dir.open_child_regular_file_nofollow_os(file_name, false)?;
+    let Some((info, mut file)) = opened else {
+        let live_id = symlink_file_identity(parent)?;
+        if live_id != pinned_dir.identity() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Pinned application data directory identity drifted while checking missing file",
+            ));
+        }
+        return Ok(None);
+    };
+
+    if info.nlink != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to read multi-hardlinked application data file '{}' (nlink={})",
+                path.display(),
+                info.nlink
+            ),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    let live_id = symlink_file_identity(parent)?;
+    if live_id != pinned_dir.identity() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Pinned application data directory identity drifted during read",
+        ));
+    }
+
+    Ok(Some(bytes))
+}
+
+/// D0 隔离模式专用：写入隔离应用数据文件前固定父目录句柄并核验目标条目归属（P0-01 防逃逸，P2-01 严禁非隔离生产路径误用）：
+/// - 拒绝重建缺失的隔离目录，并严格核验父目录身份等于 `expected_dir_identity`；
+/// - 若目标已存在，拒绝符号链接、重解析点、非常规文件以及多硬链接文件（`nlink != 1`）。
+pub fn verify_pinned_regular_file_target_for_write(
+    target_path: &std::path::Path,
+    expected_dir_identity: FileIdentity,
+) -> std::io::Result<PinnedDirectoryHandle> {
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target file path is missing parent directory",
+        )
+    })?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Target file path must have a valid UTF-8 file name",
+            )
+        })?;
+
+    let pinned_dir = open_pinned_directory_nofollow(parent)?;
+    if pinned_dir.identity() != expected_dir_identity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Pinned application data directory identity drifted before write",
+        ));
+    }
+
+    match pinned_dir.inspect_child_entry_nofollow(file_name)? {
+        None => {}
+        Some(PinnedChildEntryInfo::RegularFile(info)) if info.nlink == 1 => {}
+        Some(PinnedChildEntryInfo::RegularFile(info)) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to replace multi-hardlinked file '{}' (nlink={})",
+                    target_path.display(),
+                    info.nlink
+                ),
+            ));
+        }
+        Some(PinnedChildEntryInfo::SymlinkOrReparse) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to replace symlink or reparse point '{}'",
+                    target_path.display()
+                ),
+            ));
+        }
+        Some(PinnedChildEntryInfo::OtherFileType) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to replace non-regular file '{}'",
+                    target_path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(pinned_dir)
+}
+
+/// 在已钉住父目录句柄上二次核验目录身份与目标文件归属后执行平台原生原子替换
+pub fn atomic_replace_pinned_regular_file(
+    pinned_dir: &PinnedDirectoryHandle,
+    tmp_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target file path is missing parent directory",
+        )
+    })?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Target file path must have a valid UTF-8 file name",
+            )
+        })?;
+
+    if is_symlink_or_reparse_point(parent)?
+        || symlink_file_identity(parent)? != pinned_dir.identity()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Pinned directory identity drifted right before atomic replace",
+        ));
+    }
+
+    match pinned_dir.inspect_child_entry_nofollow(file_name)? {
+        None => {}
+        Some(PinnedChildEntryInfo::RegularFile(info)) if info.nlink == 1 => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Target entry '{}' became symlink, non-regular, or multi-hardlinked before atomic replace",
+                    target_path.display()
+                ),
+            ));
+        }
+    }
+
+    atomic_replace_file(tmp_path, target_path)?;
+
+    if is_symlink_or_reparse_point(parent)?
+        || symlink_file_identity(parent)? != pinned_dir.identity()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Pinned directory identity drifted after atomic replace",
+        ));
+    }
+    Ok(())
+}
+
 /// 检查路径是否为真实可执行普通文件（POSIX 校验 `is_file() && access(X_OK) == 0`，Windows 校验 `is_file()`）
 pub fn is_executable_file(path: &std::path::Path) -> bool {
     os_adapter::is_executable_file(path)
