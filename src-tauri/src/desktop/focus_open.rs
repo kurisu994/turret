@@ -245,7 +245,8 @@ pub async fn focus_or_open_repo_in_state(
             if let Some(existing) = app_handle.get_webview_window(&window_label) {
                 return Ok(TauriOpenWindowHandle::Reused(existing));
             }
-            let new_window = tauri::WebviewWindowBuilder::new(
+            let isolated_runtime = get_initialized_isolated_runtime()?;
+            let mut builder = tauri::WebviewWindowBuilder::new(
                 &app_handle,
                 window_label.as_str(),
                 tauri::WebviewUrl::App(PathBuf::from("index.html")),
@@ -257,9 +258,14 @@ pub async fn focus_or_open_repo_in_state(
                 f64::from(ipc::DEFAULT_LAYOUT_HEIGHT),
             )
             .min_inner_size(f64::from(ipc::MIN_WINDOW_WIDTH), 600.0)
-            .resizable(true)
-            .build()
-            .map_err(|err| {
+            .resizable(true);
+            if let Some(ref iso) = isolated_runtime {
+                // 隔离模式下动态创建的多仓窗口同时启用无痕 WebView 存储与隔离 WebView 数据目录（P1-07），绝不触碰宿主持久化存储
+                builder = builder
+                    .incognito(true)
+                    .data_directory(iso.webview_dir.clone());
+            }
+            let new_window = builder.build().map_err(|err| {
                 ipc::AppError::internal_error(format!(
                     "Failed to create repository window '{window_label}': {err}"
                 ))

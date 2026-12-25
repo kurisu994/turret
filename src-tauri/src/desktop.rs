@@ -21,6 +21,8 @@ use crate::{
 mod action_dispatch;
 mod commit_hook;
 mod focus_open;
+mod isolation;
+mod isolation_fs;
 mod layout;
 mod layout_io;
 mod menu_app;
@@ -54,6 +56,21 @@ pub(super) use focus_open::focus_or_open_repo_in_state_with_activation_hooks;
 pub use focus_open::{
     focus_or_open_repo_in_state, focus_or_open_repo_in_state_with_window_creator,
 };
+pub(crate) use isolation::expected_isolated_app_data_dir_identity_for_file;
+pub(super) use isolation::mount_isolated_runtime_to_shared_services;
+pub use isolation::{
+    apply_isolation_to_tauri_config, apply_isolation_to_window_configs,
+    get_initialized_isolated_runtime, init_process_isolated_runtime_once,
+    is_isolated_data_dir_env_set, parse_isolated_data_dir_value,
+    prepare_isolated_runtime_from_value, resolve_isolated_runtime_from_env,
+    should_enable_webview_incognito_from_env, should_enable_webview_incognito_from_value,
+    IsolatedRuntimeConfig, TURRET_ISOLATED_DATA_DIR_ENV,
+};
+pub(crate) use isolation_fs::{
+    normalize_lexical_path_for_nofollow, validate_isolated_dir_git_boundary,
+};
+#[cfg(test)]
+pub(super) use layout::resolve_trusted_app_data_dir_with_fallback;
 pub(super) use layout::{
     atomic_write_layout_store, default_layout_for, layout_storage_key, normalize_layout_repo_id,
     normalize_path_lexical_and_canonical, read_layout_store_file, resolve_trusted_app_data_dir,

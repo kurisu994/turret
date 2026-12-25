@@ -127,28 +127,33 @@ use commands::operations::{
     register_active_sync_operation_token_for_session,
 };
 pub use commands::runtime_state::{AiCancelStatus, AiRuntimeConfig, OperationCancelStatus};
+pub use desktop::{
+    apply_isolation_to_tauri_config, apply_isolation_to_window_configs, attach_repo_version_bridge,
+    build_action_dispatch_envelope, build_native_app_menu, build_native_menu_spec,
+    clear_window_menu_context, create_tauri_builder, dispatch_action_envelope_to_targets,
+    dispatch_ipc_smoke, dispatch_ipc_smoke_in_state, dispatch_native_menu_action_to_targets,
+    execute_ipc_smoke_report, focus_or_open_repo_in_state,
+    focus_or_open_repo_in_state_with_window_creator, get_initialized_isolated_runtime,
+    get_window_menu_context, handle_native_menu_event_to_targets, handle_window_close_lifecycle,
+    init_process_isolated_runtime_once, install_commit_hook_bridge, install_repo_version_bridge,
+    is_isolated_data_dir_env_set, layout_load_in_dir, layout_save_in_dir,
+    parse_isolated_data_dir_value, prepare_isolated_runtime_from_value,
+    register_action_dispatch_listener, register_commit_hook_listener, release_window_resources,
+    resolve_commit_hook_target_window, resolve_isolated_runtime_from_env,
+    resolve_turret_preview_uri, run, sanitize_loaded_layout,
+    should_enable_webview_incognito_from_env, should_enable_webview_incognito_from_value,
+    sync_window_menu_context_json, unregister_action_dispatch_listener,
+    unregister_commit_hook_listener, validate_layout_app_data_dir, validate_layout_ownership,
+    validate_layout_snapshot_for_save, ActionDispatchDelivery, ActionDispatchEventPayload,
+    ActionTargetWindow, AppState, CommitHookOutputEvent, IpcSmokeReport, IsolatedRuntimeConfig,
+    MenuItemSyncState, NativeMenuEntry, NativeMenuEntryKind, NativeMenuGroup, NativeMenuSpec,
+    PreviewProtocolResponse, WindowCloseLifecyclePhase, WindowMenuContext, ACTION_DISPATCH_EVENT,
+    REPO_COMMIT_HOOK_OUTPUT_EVENT, TURRET_ISOLATED_DATA_DIR_ENV, TURRET_PREVIEW_SCHEME,
+};
 use desktop::{
     apply_window_menu_state_to_app, build_commit_hook_sink, emit_action_dispatch_event,
     ensure_watcher_started_for_handle, lock_mutex, resolve_trusted_app_data_dir,
     WindowCloneOperationGuard, DEFAULT_MAIN_WINDOW_LABEL,
-};
-pub use desktop::{
-    attach_repo_version_bridge, build_action_dispatch_envelope, build_native_app_menu,
-    build_native_menu_spec, clear_window_menu_context, create_tauri_builder,
-    dispatch_action_envelope_to_targets, dispatch_ipc_smoke, dispatch_ipc_smoke_in_state,
-    dispatch_native_menu_action_to_targets, execute_ipc_smoke_report, focus_or_open_repo_in_state,
-    focus_or_open_repo_in_state_with_window_creator, get_window_menu_context,
-    handle_native_menu_event_to_targets, handle_window_close_lifecycle, install_commit_hook_bridge,
-    install_repo_version_bridge, layout_load_in_dir, layout_save_in_dir,
-    register_action_dispatch_listener, register_commit_hook_listener, release_window_resources,
-    resolve_commit_hook_target_window, resolve_turret_preview_uri, run, sanitize_loaded_layout,
-    sync_window_menu_context_json, unregister_action_dispatch_listener,
-    unregister_commit_hook_listener, validate_layout_app_data_dir, validate_layout_ownership,
-    validate_layout_snapshot_for_save, ActionDispatchDelivery, ActionDispatchEventPayload,
-    ActionTargetWindow, AppState, CommitHookOutputEvent, IpcSmokeReport, MenuItemSyncState,
-    NativeMenuEntry, NativeMenuEntryKind, NativeMenuGroup, NativeMenuSpec, PreviewProtocolResponse,
-    WindowCloseLifecyclePhase, WindowMenuContext, ACTION_DISPATCH_EVENT,
-    REPO_COMMIT_HOOK_OUTPUT_EVENT, TURRET_PREVIEW_SCHEME,
 };
 #[cfg(test)]
 use desktop::{

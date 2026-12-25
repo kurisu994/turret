@@ -108,9 +108,12 @@ pub fn ping(request: PingRequest) -> Result<PingResponse, AppError> {
     crate::ipc::ping(request)
 }
 
-/// 应用冷启动基础环境与默认配置引导命令
+/// 应用冷启动基础环境与默认配置引导命令（隔离模式下复用已冻结 `<root>/app-data` 且 fail-closed，未设置隔离变量时 100% 保持原逻辑）
 #[tauri::command]
 pub async fn app_bootstrap(app: tauri::AppHandle) -> Result<AppBootstrapResponse, AppError> {
+    if let Some(iso) = crate::get_initialized_isolated_runtime()? {
+        return crate::ipc::app_bootstrap_with_data_dir(Ok(iso.app_data_dir.clone())).await;
+    }
     crate::ipc::app_bootstrap(app).await
 }
 

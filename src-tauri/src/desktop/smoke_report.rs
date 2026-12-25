@@ -191,10 +191,23 @@ pub(crate) async fn run_real_tauri_ipc_smoke(app_handle: tauri::AppHandle) {
             }
         }
 
-        let app_data_dir = app_handle
-            .path()
-            .app_data_dir()
-            .map_err(|err| err.to_string());
+        let app_data_dir = if let Some(iso) = get_initialized_isolated_runtime()? {
+            // 隔离模式下复用启动期冻结的唯一 `<root>/app-data`，并核验 `app_bootstrap` 实际返回目录严格一致
+            let expected_dir = iso.app_data_dir.to_string_lossy();
+            if direct_bootstrap.app_data_dir != expected_dir {
+                return Err(ipc::AppError::internal_error(format!(
+                    "Isolated smoke bootstrap app_data_dir mismatch: expected '{}', got '{}'",
+                    expected_dir, direct_bootstrap.app_data_dir
+                )));
+            }
+            Ok(iso.app_data_dir.clone())
+        } else {
+            // 非隔离模式 100% 保持原有 Tauri 路径解析行为（P2-01）
+            app_handle
+                .path()
+                .app_data_dir()
+                .map_err(|err| err.to_string())
+        };
         execute_ipc_smoke_report(app_data_dir, Some(main_label), "tauri-desktop-runtime").await
     }
     .await;

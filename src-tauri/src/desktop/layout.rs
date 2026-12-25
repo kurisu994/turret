@@ -146,10 +146,33 @@ pub fn validate_layout_app_data_dir(
     Ok(canonical)
 }
 
-/// 直接从可信 Tauri `AppHandle` 解析并校验应用数据目录（失败直接返回错误，绝不回退环境变量或临时目录）
+/// 基于显式隔离环境变量值与默认 Tauri 目录解析器解析应用数据目录（fail-closed，供无全局竞争单测验证）：
+/// - `isolated_env = Some(_)`：严格校验并准备隔离根目录，返回 `<root>/app-data`；非法直接返回 `Err`，绝不调用 `resolve_default`；
+/// - `isolated_env = None`：100% 沿用默认解析器并执行布局目录边界校验。
+#[cfg(test)]
+pub(crate) fn resolve_trusted_app_data_dir_with_fallback<F>(
+    isolated_env: Option<&std::ffi::OsStr>,
+    resolve_default: F,
+) -> Result<PathBuf, ipc::AppError>
+where
+    F: FnOnce() -> Result<PathBuf, ipc::AppError>,
+{
+    if let Some(isolated) = prepare_isolated_runtime_from_value(isolated_env)? {
+        return Ok(isolated.app_data_dir);
+    }
+    let resolved = resolve_default()?;
+    validate_layout_app_data_dir(&resolved)
+}
+
+/// 直接从可信 Tauri `AppHandle` 解析并校验应用数据目录：
+/// - 若进程处于隔离模式，直接复用启动阶段单次冻结的 `<root>/app-data`（未初始化则 fail-closed 报错，绝不重复解析或调用 `app.path().app_data_dir()`）；
+/// - 未设置隔离环境变量时 100% 保持原逻辑（失败直接返回错误，绝不回退环境变量或临时目录）。
 pub(crate) fn resolve_trusted_app_data_dir(
     app: &tauri::AppHandle,
 ) -> Result<PathBuf, ipc::AppError> {
+    if let Some(isolated) = get_initialized_isolated_runtime()? {
+        return Ok(isolated.app_data_dir.clone());
+    }
     let resolved = app.path().app_data_dir().map_err(|err| {
         ipc::AppError::io_error(format!("无法从 Tauri 运行时解析可信应用数据目录: {err}"))
     })?;
@@ -322,21 +345,42 @@ pub(crate) enum ReadLayoutStoreOutcome {
     CorruptJson,
 }
 
-/// 读取布局存储文件：仅 `ErrorKind::NotFound` 视为空存储，其他 I/O 错误必须保留原文件并直接返回错误
+/// 读取布局存储文件：
+/// - D0 隔离模式下经固定目录句柄与非跟随单硬链接校验（P0-01 防逃逸）；
+/// - 非隔离生产模式下 100% 沿用基线 `std::fs::read`（P2-01）；
+///
+/// 仅文件缺失视为空存储，其余 I/O 错误必须保留原文件并直接返回错误。
 pub(crate) fn read_layout_store_file(
     store_path: &std::path::Path,
 ) -> Result<ReadLayoutStoreOutcome, ipc::AppError> {
-    let bytes = match std::fs::read(store_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ReadLayoutStoreOutcome::NotFound);
+    let bytes = match expected_isolated_app_data_dir_identity_for_file(store_path)? {
+        Some(expected_dir_identity) => {
+            match crate::platform::read_pinned_regular_file_nofollow(
+                store_path,
+                expected_dir_identity,
+            ) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(ReadLayoutStoreOutcome::NotFound),
+                Err(err) => {
+                    return Err(ipc::AppError::io_error(format!(
+                        "读取布局存储文件 '{}' 失败（已保留原文件）: {err}",
+                        store_path.display()
+                    )));
+                }
+            }
         }
-        Err(err) => {
-            return Err(ipc::AppError::io_error(format!(
-                "读取布局存储文件 '{}' 失败（已保留原文件）: {err}",
-                store_path.display()
-            )));
-        }
+        None => match std::fs::read(store_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ReadLayoutStoreOutcome::NotFound);
+            }
+            Err(err) => {
+                return Err(ipc::AppError::io_error(format!(
+                    "读取布局存储文件 '{}' 失败（已保留原文件）: {err}",
+                    store_path.display()
+                )));
+            }
+        },
     };
 
     match serde_json::from_slice::<LayoutStoreFile>(&bytes) {
@@ -372,12 +416,30 @@ pub(crate) fn atomic_write_layout_store(
     let parent = target_path
         .parent()
         .ok_or_else(|| ipc::AppError::io_error("布局存储路径缺少父目录"))?;
-    std::fs::create_dir_all(parent).map_err(|err| {
-        ipc::AppError::io_error(format!(
-            "创建布局应用数据目录 '{}' 失败: {err}",
-            parent.display()
-        ))
-    })?;
+    let pinned_dir = match expected_isolated_app_data_dir_identity_for_file(target_path)? {
+        Some(expected_dir_identity) => Some(
+            crate::platform::verify_pinned_regular_file_target_for_write(
+                target_path,
+                expected_dir_identity,
+            )
+            .map_err(|err| {
+                ipc::AppError::io_error(format!(
+                    "校验布局应用数据目录 '{}' 失败: {err}",
+                    parent.display()
+                ))
+            })?,
+        ),
+        None => {
+            // 非隔离生产模式：100% 沿用基线建目录与原子替换路径（P2-01）
+            std::fs::create_dir_all(parent).map_err(|err| {
+                ipc::AppError::io_error(format!(
+                    "创建布局应用数据目录 '{}' 失败: {err}",
+                    parent.display()
+                ))
+            })?;
+            None
+        }
+    };
 
     let seq = NEXT_LAYOUT_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
@@ -420,8 +482,14 @@ pub(crate) fn atomic_write_layout_store(
     })?;
     drop(file);
 
-    // 严禁先删除旧目标文件；直接调用平台原生原子替换（POSIX rename / Windows MoveFileExW）
-    crate::platform::atomic_replace_file(&tmp_path, target_path).map_err(|err| {
+    // 严禁先删除旧目标文件；隔离模式下复核钉住目录身份后原子替换，非隔离模式直接调用平台原生原子替换
+    match pinned_dir {
+        Some(ref pinned) => {
+            crate::platform::atomic_replace_pinned_regular_file(pinned, &tmp_path, target_path)
+        }
+        None => crate::platform::atomic_replace_file(&tmp_path, target_path),
+    }
+    .map_err(|err| {
         ipc::AppError::io_error(format!(
             "原子替换布局存储文件 '{}' 失败（原文件已保留）: {err}",
             target_path.display()

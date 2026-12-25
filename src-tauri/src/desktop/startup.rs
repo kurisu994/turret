@@ -6,10 +6,23 @@ pub(crate) fn setup_tauri_app_core(app: &tauri::App) -> Result<(), Box<dyn std::
     let shared_repo_manager = crate::repo_manager::RepoManager::shared();
     shared_repo_manager
         .set_watcher_registry(Arc::clone(crate::watcher::RepoWatcherRegistry::shared()));
-    if let Ok(app_data_dir) = resolve_trusted_app_data_dir(app.handle()) {
+    if let Some(isolated) = get_initialized_isolated_runtime()? {
+        // 显式隔离模式已在窗口创建前完成单次解析与共享服务挂载，此处只核验一致性而不重复解析或探针
+        if shared_repo_manager.configured_data_dir().as_deref()
+            != Some(isolated.app_data_dir.as_path())
+        {
+            mount_isolated_runtime_to_shared_services(&isolated)?;
+        }
+    } else if let Ok(app_data_dir) = resolve_trusted_app_data_dir(app.handle()) {
         shared_repo_manager.set_data_dir(&app_data_dir);
-        let _ =
-            crate::ai::keychain::KeychainManager::shared().configure_metadata_dir(&app_data_dir);
+        if let Err(err) =
+            crate::ai::keychain::KeychainManager::shared().configure_metadata_dir(&app_data_dir)
+        {
+            eprintln!(
+                "[turret:ai] 初始化 AI 凭据非敏感元数据失败（已保持 fail-closed 阻断写入）: {}",
+                err.message
+            );
+        }
     }
     let menu = build_native_app_menu(app.handle())?;
     app.set_menu(menu)?;
@@ -82,8 +95,37 @@ pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
 
 /// 启动 Turret Tauri 桌面应用运行时（支持 `TURRET_IPC_SMOKE=1` 触发真实 Tauri 双向 IPC 冒烟并退出）
 pub fn run() {
+    // 在构建 Tauri 运行时与创建任何窗口之前单次解析、校验并冻结隔离运行时配置（P1-06）；
+    // 若 TURRET_ISOLATED_DATA_DIR 非法或共享服务挂载失败，直接输出错误并终止进程，绝不启动窗口或回退真实目录
+    let isolated_runtime = match init_process_isolated_runtime_once() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "[turret:isolation] 隔离启动配置 {} 校验失败，已中止启动: {}",
+                TURRET_ISOLATED_DATA_DIR_ENV, err.message
+            );
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(ref iso) = isolated_runtime {
+        if let Err(err) = mount_isolated_runtime_to_shared_services(iso) {
+            eprintln!(
+                "[turret:isolation] 隔离运行态共享服务挂载失败，已中止启动: {}",
+                err.message
+            );
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    }
+
     let smoke_enabled = std::env::var("TURRET_IPC_SMOKE").as_deref() == Ok("1");
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    if let Some(ref iso) = isolated_runtime {
+        // 隔离模式下在 build(context) 前覆盖 Tauri 应用目录（含 Windows WebView2 local_data）并将全部预声明窗口切换为无痕+隔离数据目录（P1-07）
+        apply_isolation_to_tauri_config(context.config_mut(), iso);
+    }
     if smoke_enabled {
         let triggered = Arc::new(AtomicBool::new(false));
         let builder = create_tauri_builder().setup(|app| {
