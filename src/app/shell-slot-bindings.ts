@@ -128,8 +128,29 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     repoPipeline.runRepoOperationExit('skip');
   const onAbortOperation = (): Promise<void> =>
     repoPipeline.runRepoOperationExit('abort');
-  const onDismissError = (): void => {
+  /** 统一清理底栏与状态横幅的当前错误：同步清理 repoStore.lastError 与当前仓库 syncActivity.lastError */
+  const onDismissStatusError = (): void => {
+    const repoId = repoStore.activeRepoId;
+    if (repoId !== null) {
+      const currentSync = repoOperationState.getStoredSyncActivity(repoId);
+      if (currentSync?.active) {
+        // 同步在途时仅清理本次同步刚产生的错误（如取消失败），避免误清其他未处理错误
+        repoStore.clearErrorForSource(repoId, 'sync');
+        repoOperationState.updateRepoSyncActivity(repoId, (prev) => ({
+          ...prev,
+          lastError: null,
+        }));
+        return;
+      }
+      repoOperationState.updateRepoSyncActivity(repoId, (prev) => ({
+        ...prev,
+        lastError: null,
+      }));
+    }
     repoStore.setError(null);
+  };
+  const onDismissError = (): void => {
+    onDismissStatusError();
   };
   const onOpenAiSettings = (): void => {
     ui.settingsTab = 'ai';
@@ -494,6 +515,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   return {
     handleDiffViewModeChange,
     handleIgnoreWhitespaceChange,
+    onDismissStatusError,
     toolbarProps,
     sidebarProps,
     statusBannerProps,

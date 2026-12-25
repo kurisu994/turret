@@ -6,6 +6,7 @@ import type {
   SidebarSelectionItem,
   SidebarTagInput,
 } from '$stores/focus.svelte';
+import { redactActivityText } from '../components/toolbar/Activity.redact';
 import type { ExternalOpenWindowRegistry } from './window-registry';
 
 type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
@@ -183,22 +184,166 @@ export function buildDiffTarget(
   };
 }
 
-/** 推导底部状态栏健康度文案 */
+/** 底部状态栏面向用户的精简状态摘要 */
+export interface ShellStatusBarSummary {
+  tone: 'idle' | 'ready' | 'running' | 'warning' | 'error';
+  prefix: string;
+  text: string;
+  tooltip: string;
+  /** 当前展示的是否为可由用户直接关闭的错误提示（与冲突/运行/就绪态区分） */
+  dismissibleError: boolean;
+}
+
+/** 推导底部状态栏环境就绪文案（面向用户，不暴露内部 IPC 与调试标识，并对错误信息做凭据脱敏） */
 export function deriveBootstrapHealthText(
   lastError: { code: string; message: string } | null,
-  bootstrap: { platform: string; arch: string } | null,
+  bootstrap: {
+    platform: string;
+    arch: string;
+    gitAvailable?: boolean;
+    gitVersion?: string | null;
+  } | null,
   isNonTauriFallback: boolean,
 ): string {
   if (lastError) {
-    return `IPC Error (${lastError.code}): ${lastError.message}`;
+    return `状态异常：${redactActivityText(lastError.message)}`;
   }
   if (bootstrap) {
-    return `IPC Ready · ${bootstrap.platform}/${bootstrap.arch}`;
+    if (bootstrap.gitAvailable === false) {
+      return '未检测到可用的 Git 环境';
+    }
+    return '环境已就绪，请打开本地仓库';
   }
   if (isNonTauriFallback) {
-    return 'Browser Preview Mode (Non-Tauri Fallback)';
+    return '预览模式 · 等待打开本地仓库';
   }
-  return 'Initializing IPC...';
+  return '正在准备本地工作环境…';
+}
+
+/**
+ * 推导底部状态栏面向用户的状态摘要（覆盖在途进度、在途取消错误、历史错误、冲突/进行中操作、就绪与空仓引导）：
+ * - 当 `syncRunning` 或 `activityRunningCount > 0` 为真时优先展示实时进度，禁止历史残留 `lastError` 遮蔽当前进度；
+ * - 仅当前在途同步自身刚产生的 `inFlightSyncError`（如取消失败/流式失败帧）允许在运行态提示；
+ * - 所有面向用户的错误/进度/提示文本均经 `redactActivityText` 脱敏兜底。
+ */
+export function deriveStatusBarSummary(params: {
+  snapshot: RepoSnapshot | null;
+  repoLabel: string | null;
+  lastError: { code: string; message: string } | null;
+  inFlightSyncError?: { code: string; message: string } | null;
+  bootstrapHealthText: string;
+  syncRunning: boolean;
+  syncOperationLabel: string | null;
+  activityRunningCount: number;
+  activityFailedCount: number;
+}): ShellStatusBarSummary {
+  const {
+    snapshot,
+    repoLabel,
+    lastError,
+    inFlightSyncError = null,
+    bootstrapHealthText,
+    syncRunning,
+    syncOperationLabel,
+    activityRunningCount,
+  } = params;
+
+  if (syncRunning) {
+    if (inFlightSyncError) {
+      const safeErrorText = `操作失败：${redactActivityText(inFlightSyncError.message)}`;
+      return {
+        tone: 'error',
+        prefix: '错误',
+        text: safeErrorText,
+        tooltip: safeErrorText,
+        dismissibleError: true,
+      };
+    }
+    const label = redactActivityText(syncOperationLabel ?? '正在同步远端仓库…');
+    return {
+      tone: 'running',
+      prefix: '同步中',
+      text: label,
+      tooltip: label,
+      dismissibleError: false,
+    };
+  }
+
+  if (activityRunningCount > 0) {
+    const text = `正在执行 ${activityRunningCount} 项后台任务`;
+    return {
+      tone: 'running',
+      prefix: '运行中',
+      text,
+      tooltip: text,
+      dismissibleError: false,
+    };
+  }
+
+  if (lastError) {
+    const text = `操作失败：${redactActivityText(lastError.message)}`;
+    return {
+      tone: 'error',
+      prefix: '错误',
+      text,
+      tooltip: text,
+      dismissibleError: true,
+    };
+  }
+
+  if (snapshot !== null) {
+    const displayRepo = repoLabel ?? snapshot.repoId;
+    const headText =
+      snapshot.headKind === 'Detached'
+        ? `分离头 ${snapshot.headOid ? snapshot.headOid.slice(0, 7) : 'HEAD'}`
+        : snapshot.headKind === 'Unborn'
+          ? `初始分支 ${snapshot.headBranch ?? 'main'}`
+          : (snapshot.headBranch ?? 'HEAD');
+
+    if (snapshot.conflictCount > 0) {
+      const text = `${displayRepo} · ${headText} · 存在 ${snapshot.conflictCount} 个冲突文件`;
+      return {
+        tone: 'error',
+        prefix: '冲突',
+        text,
+        tooltip: text,
+        dismissibleError: false,
+      };
+    }
+
+    if (snapshot.operationKind !== 'None') {
+      const text = `${displayRepo} · ${headText} · 进行中：${snapshot.operationKind}`;
+      return {
+        tone: 'warning',
+        prefix: '进行中',
+        text,
+        tooltip: text,
+        dismissibleError: false,
+      };
+    }
+
+    const changeSummary =
+      snapshot.files.length > 0
+        ? `${snapshot.files.length} 项未提交改动`
+        : '工作区干净';
+    const text = `${displayRepo} · ${headText} · ${changeSummary}`;
+    return {
+      tone: 'ready',
+      prefix: '就绪',
+      text,
+      tooltip: text,
+      dismissibleError: false,
+    };
+  }
+
+  const safeBootstrapText = redactActivityText(bootstrapHealthText);
+  return {
+    tone: 'idle',
+    prefix: '空仓',
+    text: safeBootstrapText,
+    tooltip: safeBootstrapText,
+    dismissibleError: false,
+  };
 }
 
 /** 将侧边栏选中项解析为后端可筛选的完整 Git 引用名 */

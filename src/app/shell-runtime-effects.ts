@@ -32,6 +32,10 @@ import {
 import type { ShellDerivedState } from './shell-derived.svelte';
 import { attachShellIpcSubscriptions } from './shell-ipc-subscriptions';
 import type { ShellRepoPipeline } from './shell-repo-pipeline';
+import {
+  clearDocumentThemeDataset,
+  syncDocumentThemeDataset,
+} from './shell-view-navigation';
 import type { ShellViewState } from './shell-view-state.svelte';
 import type { ShellWorkspaceInteractions } from './shell-workspace-interactions';
 
@@ -236,6 +240,8 @@ export function mountShellRuntimeServices(deps: {
 }): () => void {
   const { ui, derived, nativeLayout, repoPipeline, interactions } = deps;
   ui.isShellMounted = true;
+  // 挂载伊始按当前 ui.themeMode 对账同步文档根节点 data-theme，清除可能残留的脏主题属性
+  syncDocumentThemeDataset(ui.themeMode);
   // 挂载伊始同步对齐 layoutStore 与 repoStore 的初始作用域与 selectionEpoch，避免冷启动瞬间失配
   layoutStore.bindRepoScope(repoStore.activeRepoId, {
     selectionEpoch: repoStore.selectionGeneration,
@@ -305,6 +311,7 @@ export function mountShellRuntimeServices(deps: {
   return () => {
     mounted = false;
     ui.isShellMounted = false;
+    clearDocumentThemeDataset();
     nativeWindowLifecycle.cleanup();
     ipcSubscriptions.cleanup();
     nativeLayout.clearNativeBoundsCommitTimer();

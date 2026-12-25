@@ -125,6 +125,7 @@
     runAiConfigSyncEffect,
     runRepoSwitchCleanupEffect,
   } from './app/shell-runtime-effects';
+  import { syncDocumentThemeDataset } from './app/shell-view-navigation';
   import { createShellRuntimeWiring } from './app/shell-runtime-wiring';
 
   let { resolvePreview, releasePreview, windowBridge, windowLabel }: AppProps = $props();
@@ -207,6 +208,11 @@
     }
   });
 
+  // 响应式同步主题模式至文档根节点 dataset.theme，确保挂载与模式变化始终与 UI 一致
+  $effect(() => {
+    syncDocumentThemeDataset(ui.themeMode);
+  });
+
   $effect(() => interactions.attachDomListeners());
 
   onDestroy(() => { shell.dispose(); });
@@ -244,21 +250,23 @@
   data-ai-config-confirmed={shellDerived.aiConfigConfirmed ? 'true' : 'false'}
   data-ai-recovery-blocked={shellDerived.aiRecoveryBlocked ? 'true' : 'false'}
 >
-  <!-- 顶部工具栏：正式接入 Toolbar.svelte -->
+  <!-- 单条主工具栏：统一承载仓库与当前分支摘要、主视图切换、仓库/分支/同步动作组与活动入口 -->
   <div class="turret-toolbar-slot" data-testid="toolbar-slot">
-    <Toolbar {...slotBindings.toolbarProps} />
+    <Toolbar {...slotBindings.toolbarProps}>
+      {#snippet viewNavigation()}
+        <ShellViewBar
+          embedded={true}
+          activeView={ui.activeView}
+          hasRepo={repoStore.hasRepo}
+          amendActive={draftStore.amend}
+          activeHistoryRefLabel={shellDerived.activeHistoryRefLabel}
+          onSwitchWorkingCopy={viewNav.switchToWorkingCopyView}
+          onSwitchHistory={() => viewNav.switchToHistoryView()}
+          onSwitchBookmarks={viewNav.switchToBookmarksView}
+        />
+      {/snippet}
+    </Toolbar>
   </div>
-
-  <!-- 顶栏主视图切换条 -->
-  <ShellViewBar
-    activeView={ui.activeView}
-    hasRepo={repoStore.hasRepo}
-    amendActive={draftStore.amend}
-    activeHistoryRefLabel={shellDerived.activeHistoryRefLabel}
-    onSwitchWorkingCopy={viewNav.switchToWorkingCopyView}
-    onSwitchHistory={() => viewNav.switchToHistoryView()}
-    onSwitchBookmarks={viewNav.switchToBookmarksView}
-  />
 
   <!-- 浮层、对话框、通知条与设置抽屉群组 -->
   <ShellOverlays
@@ -338,7 +346,7 @@
                 {#if repoStore.snapshot || repoStore.lastError}
                   <StatusBanner {...slotBindings.statusBannerProps} />
                 {:else}
-                  <span class="muted-text">Working Copy — Open a local repository to inspect status.</span>
+                  <span class="muted-text">工作区 — 打开本地仓库以查看变更状态。</span>
                 {/if}
               </section>
             {/snippet}
@@ -440,7 +448,14 @@
 
   <!-- 底部状态栏与明暗主题切换器 -->
   <footer class="turret-statusbar" data-testid="statusbar-slot">
-    <ShellStatusBar {ui} {shellDerived} onSelectThemeMode={viewNav.setThemeMode} />
+    <ShellStatusBar
+      {ui}
+      {shellDerived}
+      onSelectThemeMode={viewNav.setThemeMode}
+      onOpenActivity={() => { ui.activityOpen = true; }}
+      onCancelSync={slotBindings.toolbarProps.onCancelSync}
+      onDismissError={slotBindings.onDismissStatusError}
+    />
   </footer>
 </div>
 

@@ -29,6 +29,8 @@
       type="button"
       class="notice-close-btn"
       data-testid="branch-recovery-refresh-btn"
+      title="刷新仓库状态并解除恢复阻断"
+      aria-label="刷新恢复仓库状态"
       onclick={onRecover}
     >
       刷新恢复
@@ -42,9 +44,11 @@
     <button
       type="button"
       class="notice-close-btn"
+      title="关闭通知"
+      aria-label="关闭通知"
       onclick={onDismissNotice}
     >
-      Dismiss
+      关闭
     </button>
   </div>
 {/if}
@@ -59,6 +63,7 @@
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
+    font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     flex-shrink: 0;
   }
@@ -70,6 +75,7 @@
     padding: var(--space-1) var(--space-3);
     background: var(--bg-selected);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
+    font-family: var(--font-sans);
     font-size: var(--font-size-sm);
   }
 
@@ -79,7 +85,19 @@
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-primary);
+    font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .notice-close-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .notice-close-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
   }
 </style>

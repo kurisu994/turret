@@ -128,7 +128,9 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     ),
   );
 
-  const shellLayoutStyle = $derived<string>(computeShellLayoutStyle(activeLayout));
+  const shellLayoutStyle = $derived<string>(
+    computeShellLayoutStyle(activeLayout, layoutStore.columnWidths),
+  );
 
   const resolvedDiffTheme = $derived<'light' | 'dark'>(
     ui.themeMode === 'dark' || (ui.themeMode === 'auto' && ui.systemPrefersDark)

@@ -18,6 +18,26 @@ import { resolveSidebarItemRefName } from './shell-projections';
 type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
 type ThemeMode = 'auto' | 'light' | 'dark';
 
+/** 将应用壳主题模式同步写入文档根节点 data-theme（auto 时移除属性以跟随系统偏好） */
+export function syncDocumentThemeDataset(mode: ThemeMode): void {
+  if (typeof document === 'undefined' || !document.documentElement?.dataset) {
+    return;
+  }
+  if (mode === 'auto') {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = mode;
+  }
+}
+
+/** 清理文档根节点残留的 data-theme 属性（应用壳卸载或测试清理时调用） */
+export function clearDocumentThemeDataset(): void {
+  if (typeof document === 'undefined' || !document.documentElement?.dataset) {
+    return;
+  }
+  delete document.documentElement.dataset.theme;
+}
+
 /** 侧边栏引用选择事件最小结构（与 Branches.svelte 公开契约一致） */
 export interface SidebarBranchSelectionEvent {
   entry: RefEntry;
@@ -176,14 +196,7 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
 
   function setThemeMode(mode: ThemeMode): void {
     deps.setThemeModeState(mode);
-    if (typeof document === 'undefined') {
-      return;
-    }
-    if (mode === 'auto') {
-      delete document.documentElement.dataset.theme;
-    } else {
-      document.documentElement.dataset.theme = mode;
-    }
+    syncDocumentThemeDataset(mode);
   }
 
   return {

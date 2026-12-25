@@ -150,6 +150,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       select: true,
     });
 
+    // 启动新一轮同步时清理同仓残留的同步错误，避免旧错误干扰本次执行与状态展示
+    repoStore.clearErrorForSource(targetRepoId, 'sync');
     repoOperationState.setSyncTaskBinding(targetRepoId, {
       operationId,
       taskId: task.taskId,
@@ -276,6 +278,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
 
       // C-R1-P1-09：在 await 返回后实时重验当前活跃仓与代次，切仓后迟到结果绝不接管新仓视图或写通知
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        // 同步正常返回终态（成功/冲突/非快进）后清理历史同步错误，防止底栏与横幅残留旧错
+        repoStore.clearErrorForSource(targetRepoId, 'sync');
         // R2-P1-06 & C-R1-P1-14：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用
         applyTransactionalRepoAndRefs({
           targetRepoId,
@@ -405,7 +409,10 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         Reflect.get(normalized.details, 'reason') === 'process_exit_unconfirmed';
 
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-        repoStore.setError(normalized);
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: 'sync',
+        });
         deps.setNotice(
           isExitUnconfirmed
             ? `${titleMap[kind]} 进程树退出尚未确认 [${normalized.code}]：${normalized.message}`
@@ -494,10 +501,11 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     repoOperationState.setPullStrategy(repoId, strategy);
   }
 
-  /** 关闭当前仓库的同步错误或非快进拒推横幅 */
+  /** 关闭当前仓库的同步错误或非快进拒推横幅（同步清理 repoStore 中归属 sync 的错误与 syncActivity.lastError） */
   function handleDismissSyncError(): void {
     const repoId = repoStore.activeRepoId;
     if (repoId !== null) {
+      repoStore.clearErrorForSource(repoId, 'sync');
       repoOperationState.setRepoNonFastForwardState(repoId, false);
       repoOperationState.updateRepoSyncActivity(repoId, (prev) => ({
         ...prev,
