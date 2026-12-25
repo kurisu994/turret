@@ -70,8 +70,27 @@ impl KeychainManager {
         let normalized = normalize_account_name(account)?;
         validate_secret_value(&secret)?;
 
+        // 持 backend 共享读锁贯穿写入三阶段，避免在途写跨越后端切换与元数据重绑定边界（P2-02）
+        let backend_guard = self.read_backend();
         let write_lock = self.account_write_lock(&normalized);
         let _write_guard = lock_unpoisoned(&write_lock);
+
+        // 阶段 0（初始化失败阻断，P1-09）：若生产元数据初始化已失败，先阻断写入并确保内存无残留可生成态，
+        // 避免静默跳过元数据落盘、提前写入系统凭据或污染从未本地提交过的账号代际
+        {
+            let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+            if let Err(err) = self.ensure_metadata_persistence_ready_locked() {
+                let mut guard = self.lock_state();
+                if guard.configured_accounts.contains(&normalized)
+                    || guard.bound_endpoints.contains_key(&normalized)
+                    || guard.cache.contains_key(&normalized)
+                    || guard.in_flight.contains_key(&normalized)
+                {
+                    Self::revoke_account_memory_state_on_failure_locked(&mut guard, &normalized);
+                }
+                return Err(err);
+            }
+        }
 
         // 阶段 1（fail-closed 预失效）：写系统凭据前先撤销内存配置态/端点绑定/短期缓存/在途读并清除磁盘旧绑定，
         // 避免后续任一步失败后两份状态不一致仍残留旧绑定并放行生成
@@ -95,7 +114,7 @@ impl KeychainManager {
         }
 
         // 阶段 2：写入系统凭据后端；失败时保持内存与磁盘均处于不可生成态（fail-closed）
-        if let Err(err) = self.backend.set_secret(&self.service, &normalized, &secret) {
+        if let Err(err) = backend_guard.set_secret(&self.service, &normalized, &secret) {
             let mut guard = self.lock_state();
             Self::revoke_account_memory_state_on_failure_locked(&mut guard, &normalized);
             let controlled = redact_backend_error_to_controlled(err);
@@ -137,10 +156,18 @@ impl KeychainManager {
     /// 按账号串行清除 API 密钥（系统钥匙串不存在时视为幂等成功），同步清除内存与持久化非敏感元数据及短期缓存
     pub fn clear_api_key(&self, account: &str) -> Result<(), AppError> {
         let normalized = normalize_account_name(account)?;
+        let backend_guard = self.read_backend();
         let write_lock = self.account_write_lock(&normalized);
         let _write_guard = lock_unpoisoned(&write_lock);
 
-        let backend_result = self.backend.delete_secret(&self.service, &normalized);
+        // 阶段 0（初始化失败阻断，P1-09）：若生产元数据初始化已失败，先阻断删除并保持零副作用
+        // （不调用 delete_secret、不修改内存配置态、不推进账号代际），避免底层凭据已删而元数据状态失配
+        {
+            let _io_guard = lock_unpoisoned(&self.metadata_io_lock);
+            self.ensure_metadata_persistence_ready_locked()?;
+        }
+
+        let backend_result = backend_guard.delete_secret(&self.service, &normalized);
 
         match backend_result {
             Ok(()) | Err(KeychainBackendError::NotFound) => {
@@ -331,6 +358,7 @@ impl KeychainManager {
         let normalized = normalize_account_name(account)?;
 
         for attempt in 0..=MAX_READ_EPOCH_RETRIES {
+            let backend_guard = self.read_backend();
             enum ReadPlan {
                 Hit(SecretString),
                 Lead {
@@ -386,7 +414,7 @@ impl KeychainManager {
                         finished: false,
                     };
 
-                    let backend_res = self.backend.get_secret(&self.service, &normalized);
+                    let backend_res = backend_guard.get_secret(&self.service, &normalized);
 
                     // 后端调用未发生 panic，后续由本分支负责清理槽位与唤醒等待者
                     leader_guard.finished = true;

@@ -1325,6 +1325,377 @@ fn credential_update_metadata_or_backend_failure_remains_fail_closed_across_rest
 }
 
 #[test]
+fn production_metadata_init_failure_blocks_save_until_rebound_and_preserves_atomic_isolated_switch()
+{
+    let app_data = platform::ExclusiveTempDir::new("turret-p1-09-meta-init-fail")
+        .expect("create isolated test dir");
+    let meta_path = app_data.path().join(KEYCHAIN_METADATA_FILE_NAME);
+    let url_a = "https://prod-a.example.test/v1";
+    let url_b = "https://prod-b.example.test/v1";
+    let expected_fp_a = "https://prod-a.example.test/v1/chat/completions";
+    let expected_fp_b = "https://prod-b.example.test/v1/chat/completions";
+
+    // 1. 制造生产启动读取 AI 元数据发生 I/O 失败（同名阻塞目录跨平台稳定触发读取失败）
+    fs::create_dir(&meta_path).expect("create blocking directory at metadata file path");
+
+    let backend = Arc::new(MockKeychainBackend::new());
+    let manager = KeychainManager::with_backend(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+    );
+
+    // 模拟 setup_tauri_app_core() 调用 configure_metadata_dir 失败后继续运行的生产场景
+    let init_err = manager
+        .configure_metadata_dir(app_data.path())
+        .expect_err("configure_metadata_dir must fail on metadata I/O error");
+    assert_eq!(init_err.code, AppErrorCode::IoError);
+    assert_eq!(manager.metadata_path(), None);
+    assert!(!manager.is_configured("default").unwrap());
+    assert_eq!(backend.get_calls(), 0);
+
+    // 2. 初始化失败后，后续保存 API Key 必须明确返回错误：绝不静默跳过元数据落盘、绝不提前写入底层凭据、绝不发布已配置态
+    let save_err = manager
+        .set_api_key_for_endpoint(
+            "default",
+            SecretString::new("sk-blocked-on-init-fail"),
+            url_b,
+        )
+        .expect_err("saving API key after metadata init failure must fail closed");
+    assert_eq!(save_err.code, AppErrorCode::IoError);
+    assert_eq!(
+        save_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("ai_metadata_init_failed")
+    );
+    assert_eq!(
+        backend.set_calls(),
+        0,
+        "failed metadata init must block save before mutating underlying keychain"
+    );
+    assert!(!manager.is_configured("default").unwrap());
+    assert_eq!(manager.bound_endpoint_fingerprint("default").unwrap(), None);
+    assert_eq!(manager.cached_account_count(), 0);
+
+    let plain_save_err = manager
+        .set_api_key("default", SecretString::new("sk-blocked-plain"))
+        .expect_err("set_api_key must also fail closed when metadata init failed");
+    assert_eq!(plain_save_err.code, AppErrorCode::IoError);
+    assert_eq!(backend.set_calls(), 0);
+
+    // 即使外部故障目录已移除，在重新绑定或重载元数据之前仍必须阻断保存，避免在未恢复历史元数据前静默覆盖
+    fs::remove_dir(&meta_path).expect("remove blocking directory");
+    let still_blocked_err = manager
+        .set_api_key_for_endpoint("default", SecretString::new("sk-still-blocked"), url_b)
+        .expect_err("save must remain blocked until metadata is rebound or reloaded");
+    assert_eq!(still_blocked_err.code, AppErrorCode::IoError);
+    assert_eq!(backend.set_calls(), 0);
+    assert!(!manager.is_configured("default").unwrap());
+
+    // 3. 修复后重新绑定（假设磁盘原本已有端点 A 历史元数据）：完整恢复旧绑定，且随后保存新密钥与重启恢复均正常
+    let historical_json = serde_json::json!({
+        "version": 1,
+        "services": {
+            KEYCHAIN_SERVICE: {
+                "default": {
+                    "configured": true,
+                    "boundEndpointFingerprint": expected_fp_a,
+                }
+            }
+        }
+    });
+    fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&historical_json).expect("serialize historical metadata"),
+    )
+    .expect("write historical metadata");
+
+    manager
+        .configure_metadata_dir(app_data.path())
+        .expect("rebind metadata dir after repair must succeed");
+    assert_eq!(manager.metadata_path(), Some(meta_path.clone()));
+    assert!(manager.is_configured("default").unwrap());
+    assert_eq!(
+        manager.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_a.to_string())
+    );
+
+    let fp_b = manager
+        .set_api_key_for_endpoint("default", SecretString::new("sk-prod-recovered-key"), url_b)
+        .expect("save after rebind must succeed and persist metadata");
+    assert_eq!(fp_b, expected_fp_b);
+    assert_eq!(backend.set_calls(), 1);
+    let persisted_raw = fs::read_to_string(&meta_path).expect("read persisted metadata");
+    assert!(persisted_raw.contains(expected_fp_b));
+    assert!(!persisted_raw.contains("sk-prod-recovered-key"));
+
+    // 重启新实例验证零钥匙串读取恢复配置态与绑定端点，并按需读取最新密钥
+    let restarted = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        app_data.path(),
+    );
+    assert_eq!(backend.get_calls(), 0);
+    assert!(restarted.is_configured("default").unwrap());
+    assert_eq!(
+        restarted.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_b.to_string())
+    );
+    let resolved = restarted
+        .resolve_api_key_for_endpoint("default", url_b)
+        .expect("restarted instance must resolve persisted key for endpoint B");
+    assert_eq!(resolved.expose_secret(), "sk-prod-recovered-key");
+    assert_eq!(backend.get_calls(), 1);
+
+    // 4. with_backend_and_app_data_dir 构造期读取失败同样保留 InitFailed 阻断态，reload_metadata_from_disk 修复后可恢复
+    let faulty_dir = app_data.path().join("faulty-ctor-dir");
+    fs::create_dir_all(&faulty_dir).expect("create faulty ctor dir");
+    let faulty_meta = faulty_dir.join(KEYCHAIN_METADATA_FILE_NAME);
+    fs::create_dir(&faulty_meta).expect("create blocking dir for ctor test");
+    let ctor_backend = Arc::new(MockKeychainBackend::new());
+    let ctor_mgr = KeychainManager::with_backend_and_app_data_dir(
+        Arc::clone(&ctor_backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+        &faulty_dir,
+    );
+    assert_eq!(ctor_mgr.metadata_path(), None);
+    let ctor_save_err = ctor_mgr
+        .set_api_key_for_endpoint("default", SecretString::new("sk-ctor-blocked"), url_a)
+        .expect_err("constructor init failure must block subsequent save");
+    assert_eq!(ctor_save_err.code, AppErrorCode::IoError);
+    assert_eq!(ctor_backend.set_calls(), 0);
+
+    fs::remove_dir(&faulty_meta).expect("remove ctor blocking dir");
+    ctor_mgr
+        .reload_metadata_from_disk()
+        .expect("reload_metadata_from_disk should recover after disk issue is fixed");
+    assert_eq!(ctor_mgr.metadata_path(), Some(faulty_meta));
+    ctor_mgr
+        .set_api_key_for_endpoint("default", SecretString::new("sk-ctor-recovered"), url_a)
+        .expect("save must succeed after reload recovery");
+    assert_eq!(ctor_backend.set_calls(), 1);
+
+    // 5. 纯内存管理器（从未请求持久化）保持正常可用
+    let in_memory_backend = Arc::new(MockKeychainBackend::new());
+    let in_memory_mgr = KeychainManager::with_backend(
+        Arc::clone(&in_memory_backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+    );
+    assert_eq!(in_memory_mgr.metadata_path(), None);
+    in_memory_mgr
+        .set_api_key_for_endpoint("default", SecretString::new("sk-in-memory-ok"), url_a)
+        .expect("pure in-memory manager must continue to allow saves");
+    assert!(in_memory_mgr.is_configured("default").unwrap());
+    assert_eq!(in_memory_backend.set_calls(), 1);
+
+    // 6. 对照：configure_isolated_runtime 切换失败时，保持原有后端、元数据路径与内存状态完全不变
+    let bad_iso_kc = app_data.path().join("bad-iso-kc");
+    let bad_iso_app = app_data.path().join("bad-iso-app");
+    fs::create_dir_all(&bad_iso_kc).expect("create bad iso kc dir");
+    fs::create_dir_all(&bad_iso_app).expect("create bad iso app dir");
+    fs::create_dir(bad_iso_app.join(KEYCHAIN_METADATA_FILE_NAME))
+        .expect("create blocking dir in bad iso app-data");
+
+    let switch_err = restarted
+        .configure_isolated_runtime(&bad_iso_kc, &bad_iso_app)
+        .expect_err("configure_isolated_runtime must fail on unreadable metadata");
+    assert_eq!(switch_err.code, AppErrorCode::IoError);
+    assert_eq!(
+        restarted.metadata_path(),
+        Some(meta_path.clone()),
+        "failed isolated switch must keep original bound metadata_path intact"
+    );
+    assert!(restarted.is_configured("default").unwrap());
+    assert_eq!(
+        restarted.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_b.to_string())
+    );
+    restarted
+        .set_api_key_for_endpoint(
+            "default",
+            SecretString::new("sk-after-failed-switch"),
+            url_a,
+        )
+        .expect("original bound manager must remain functional after failed isolated switch");
+    assert_eq!(
+        restarted.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_a.to_string())
+    );
+}
+
+#[test]
+fn production_metadata_init_failure_blocks_clear_without_side_effects() {
+    let app_data = platform::ExclusiveTempDir::new("turret-p1-09-clear-init-fail")
+        .expect("create isolated test dir");
+    let meta_path = app_data.path().join(KEYCHAIN_METADATA_FILE_NAME);
+    let url_a = "https://prod-clear-a.example.test/v1";
+    let expected_fp_a = "https://prod-clear-a.example.test/v1/chat/completions";
+    let preexisting_secret = "sk-preexisting-clear-guard-42";
+
+    // 1. 预置底层旧凭据，并在元数据路径制造读取 I/O 失败（同名阻塞目录）
+    fs::create_dir(&meta_path).expect("create blocking directory at metadata file path");
+    let backend = Arc::new(MockKeychainBackend::new());
+    backend.insert_raw(KEYCHAIN_SERVICE, "default", preexisting_secret);
+
+    let manager = KeychainManager::with_backend(
+        Arc::clone(&backend) as Arc<dyn KeychainBackend>,
+        DEFAULT_SECRET_CACHE_TTL,
+    );
+    let init_err = manager
+        .configure_metadata_dir(app_data.path())
+        .expect_err("configure_metadata_dir must fail on metadata I/O error");
+    assert_eq!(init_err.code, AppErrorCode::IoError);
+    assert_eq!(manager.metadata_path(), None);
+    assert_eq!(backend.get_calls(), 0);
+
+    // 2. 初始化失败状态下调用 clear_api_key：必须前置阻断、零副作用（不删旧凭据、不改内存态、不推进账号代际）
+    let clear_err = manager
+        .clear_api_key("default")
+        .expect_err("clear_api_key after metadata init failure must fail closed");
+    assert_eq!(clear_err.code, AppErrorCode::IoError);
+    assert_eq!(
+        clear_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("ai_metadata_init_failed")
+    );
+    assert_eq!(
+        backend.delete_calls(),
+        0,
+        "InitFailed clear_api_key must not call backend delete_secret"
+    );
+    assert!(
+        backend.has_entry(KEYCHAIN_SERVICE, "default"),
+        "preexisting secret must remain intact in backend when clear_api_key is blocked"
+    );
+    assert!(!manager.is_configured("default").unwrap());
+    {
+        let state = manager.lock_state();
+        assert_eq!(state.mutation_epoch, 0);
+        assert!(state.account_epoch.is_empty());
+        assert!(state.cleared_at_epoch.is_empty());
+    }
+
+    // 即使移除阻塞目录，在重新绑定元数据前仍保持阻断且零副作用
+    fs::remove_dir(&meta_path).expect("remove blocking directory");
+    let still_blocked = manager
+        .clear_api_key("default")
+        .expect_err("clear_api_key must remain blocked until metadata is rebound or reloaded");
+    assert_eq!(still_blocked.code, AppErrorCode::IoError);
+    assert_eq!(
+        still_blocked
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("ai_metadata_init_failed")
+    );
+    assert_eq!(backend.delete_calls(), 0);
+    assert!(backend.has_entry(KEYCHAIN_SERVICE, "default"));
+
+    // 3. 写入历史元数据并重新绑定：因此前未推进账号代际，历史绑定与旧凭据可完整恢复
+    let historical_json = serde_json::json!({
+        "version": 1,
+        "services": {
+            KEYCHAIN_SERVICE: {
+                "default": {
+                    "configured": true,
+                    "boundEndpointFingerprint": expected_fp_a,
+                }
+            }
+        }
+    });
+    fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&historical_json).expect("serialize historical metadata"),
+    )
+    .expect("write historical metadata");
+
+    manager
+        .configure_metadata_dir(app_data.path())
+        .expect("rebind metadata dir after repair must succeed");
+    assert!(manager.is_configured("default").unwrap());
+    assert_eq!(
+        manager.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_a.to_string())
+    );
+    let resolved = manager
+        .resolve_api_key_for_endpoint("default", url_a)
+        .expect("preexisting secret must still be readable after rebind");
+    assert_eq!(resolved.expose_secret(), preexisting_secret);
+    assert_eq!(backend.get_calls(), 1);
+    assert_eq!(manager.cached_account_count(), 1);
+
+    // 4. 对照：在已有内存配置态、绑定端点与短期缓存时，若重绑到故障目录进入 InitFailed，
+    // clear_api_key 同样不得修改内存配置态、缓存或推进账号代际，且不删除底层凭据
+    let faulty_dir = app_data.path().join("faulty-rebind-for-clear");
+    fs::create_dir_all(&faulty_dir).expect("create faulty rebind dir");
+    fs::create_dir(faulty_dir.join(KEYCHAIN_METADATA_FILE_NAME))
+        .expect("create blocking dir in faulty rebind dir");
+    let (epoch_before, account_epoch_before, cleared_before) = {
+        let state = manager.lock_state();
+        (
+            state.mutation_epoch,
+            state.account_epoch.get("default").copied(),
+            state.cleared_at_epoch.get("default").copied(),
+        )
+    };
+
+    let rebind_fail = manager
+        .configure_metadata_dir(&faulty_dir)
+        .expect_err("rebind to faulty dir must enter InitFailed");
+    assert_eq!(rebind_fail.code, AppErrorCode::IoError);
+
+    let blocked_with_mem = manager
+        .clear_api_key("default")
+        .expect_err("clear_api_key under InitFailed must preserve existing in-memory state");
+    assert_eq!(blocked_with_mem.code, AppErrorCode::IoError);
+    assert_eq!(
+        blocked_with_mem
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("ai_metadata_init_failed")
+    );
+    assert_eq!(backend.delete_calls(), 0);
+    assert!(backend.has_entry(KEYCHAIN_SERVICE, "default"));
+    assert!(manager.is_configured("default").unwrap());
+    assert_eq!(
+        manager.bound_endpoint_fingerprint("default").unwrap(),
+        Some(expected_fp_a.to_string())
+    );
+    assert_eq!(manager.cached_account_count(), 1);
+    {
+        let state = manager.lock_state();
+        assert_eq!(state.mutation_epoch, epoch_before);
+        assert_eq!(
+            state.account_epoch.get("default").copied(),
+            account_epoch_before
+        );
+        assert_eq!(
+            state.cleared_at_epoch.get("default").copied(),
+            cleared_before
+        );
+    }
+
+    // 5. 重新绑定回健康目录后，clear_api_key 恢复正常执行并清除底层凭据与元数据
+    manager
+        .configure_metadata_dir(app_data.path())
+        .expect("rebind back to healthy dir must succeed");
+    manager
+        .clear_api_key("default")
+        .expect("clear_api_key must succeed after recovery");
+    assert_eq!(backend.delete_calls(), 1);
+    assert!(!backend.has_entry(KEYCHAIN_SERVICE, "default"));
+    assert!(!manager.is_configured("default").unwrap());
+}
+
+#[test]
 fn keychain_production_submodules_reject_subprocess_artifacts_and_platform_cfg() {
     fn collect_production_rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)

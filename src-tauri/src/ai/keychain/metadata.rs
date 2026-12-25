@@ -72,19 +72,37 @@ impl Drop for OwnedMetadataTempGuard {
     }
 }
 
-/// 读取非敏感密钥元数据文件：仅 `NotFound` 或损坏 JSON 安全视为空状态，其他真实 I/O 错误直接向上报告
+/// 读取非敏感密钥元数据文件：
+/// - D0 隔离模式下经固定目录句柄与非跟随单硬链接校验（P0-01 防逃逸）；
+/// - 非隔离生产模式下 100% 沿用基线 `fs::read`（P2-01）；
+///
+/// 仅文件缺失或损坏 JSON 安全视为空状态，其他真实 I/O 错误直接向上报告。
 pub(super) fn read_metadata_file(path: &Path) -> Result<ReadMetadataFileOutcome, AppError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ReadMetadataFileOutcome::NotFound);
+    let bytes = match crate::desktop::expected_isolated_app_data_dir_identity_for_file(path)? {
+        Some(expected_dir_identity) => {
+            match platform::read_pinned_regular_file_nofollow(path, expected_dir_identity) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(ReadMetadataFileOutcome::NotFound),
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "读取 AI 凭据非敏感元数据文件 '{}' 失败: {err}",
+                        path.display()
+                    )));
+                }
+            }
         }
-        Err(err) => {
-            return Err(AppError::io_error(format!(
-                "读取 AI 凭据非敏感元数据文件 '{}' 失败: {err}",
-                path.display()
-            )));
-        }
+        None => match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ReadMetadataFileOutcome::NotFound);
+            }
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "读取 AI 凭据非敏感元数据文件 '{}' 失败: {err}",
+                    path.display()
+                )));
+            }
+        },
     };
 
     match serde_json::from_slice::<SecretMetadataFile>(&bytes) {
@@ -93,17 +111,36 @@ pub(super) fn read_metadata_file(path: &Path) -> Result<ReadMetadataFileOutcome,
     }
 }
 
-/// 原子写入非敏感密钥元数据文件（`create_new` 唯一临时文件 + `sync_all` + 平台原生原子替换）
+/// 原子写入非敏感密钥元数据文件（隔离模式下钉住父目录防逃逸，非隔离生产模式沿用基线建目录与原子替换）
 pub(super) fn atomic_write_metadata_file(target_path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     let parent = target_path
         .parent()
         .ok_or_else(|| AppError::io_error("AI 凭据元数据路径缺少父目录"))?;
-    fs::create_dir_all(parent).map_err(|err| {
-        AppError::io_error(format!(
-            "创建 AI 凭据元数据目录 '{}' 失败: {err}",
-            parent.display()
-        ))
-    })?;
+    let pinned_dir =
+        match crate::desktop::expected_isolated_app_data_dir_identity_for_file(target_path)? {
+            Some(expected_dir_identity) => Some(
+                platform::verify_pinned_regular_file_target_for_write(
+                    target_path,
+                    expected_dir_identity,
+                )
+                .map_err(|err| {
+                    AppError::io_error(format!(
+                        "校验 AI 凭据元数据目录 '{}' 失败: {err}",
+                        parent.display()
+                    ))
+                })?,
+            ),
+            None => {
+                // 非隔离生产模式：100% 沿用基线建目录与原子替换路径（P2-01）
+                fs::create_dir_all(parent).map_err(|err| {
+                    AppError::io_error(format!(
+                        "创建 AI 凭据元数据目录 '{}' 失败: {err}",
+                        parent.display()
+                    ))
+                })?;
+                None
+            }
+        };
 
     let seq = NEXT_METADATA_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
@@ -145,7 +182,13 @@ pub(super) fn atomic_write_metadata_file(target_path: &Path, bytes: &[u8]) -> Re
     })?;
     drop(file);
 
-    platform::atomic_replace_file(&tmp_path, target_path).map_err(|err| {
+    match pinned_dir {
+        Some(ref pinned) => {
+            platform::atomic_replace_pinned_regular_file(pinned, &tmp_path, target_path)
+        }
+        None => platform::atomic_replace_file(&tmp_path, target_path),
+    }
+    .map_err(|err| {
         AppError::io_error(format!(
             "原子替换 AI 凭据元数据文件 '{}' 失败: {err}",
             target_path.display()
@@ -190,6 +233,18 @@ pub(super) fn sanitize_service_metadata_entries(
 pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 获取读写锁的共享读守卫并在毒化时平滑恢复
+pub(super) fn read_unpoisoned<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 获取读写锁的独占写守卫并在毒化时平滑恢复
+pub(super) fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
