@@ -1,0 +1,406 @@
+import {
+  repoBranchCreate,
+  repoBranchRename,
+  repoCheckoutRef,
+  normalizeCommandError,
+  type BranchOperationResponse,
+  type CommandError,
+} from '$lib/ipc';
+import { repoStore } from '$stores/repo.svelte';
+import { generateUniqueOperationId } from './operation-id';
+import { isLocalChangesOverwrittenConflict } from './sync-outcome';
+import type { BranchOperationDeps } from './branch-operation-support';
+import { createBranchOperationSupport } from './branch-operation-support';
+
+interface BranchCreateTriggerPayload {
+  repoId: string;
+  name: string;
+  startPoint: string | null;
+  checkoutAfterCreate: boolean;
+}
+
+function nextOperationId(prefix: string): string {
+  return generateUniqueOperationId(prefix);
+}
+
+/** 创建分支写操作控制器（Create / Checkout / Rename，显式依赖协作） */
+export function createBranchWriteOperations(deps: BranchOperationDeps) {
+  const {
+    activityController,
+    sanitizeToolbarError,
+    invokeCancelBackendOperation,
+    isSameActiveRepoSession,
+    applyTransactionalRepoAndRefs,
+    loadRefsForActiveRepo,
+    rescanRepoSnapshot,
+    repoOperationState,
+  } = deps;
+  const support = createBranchOperationSupport(deps);
+
+  /** 执行新建分支（接入 repoBranchCreate，事务回写快照与引用树，支持 P1-04 部分成功与 P1-09 按仓隔离） */
+  async function executeCreateBranch(
+    payload: BranchCreateTriggerPayload,
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    if (!snap || snap.repoId !== payload.repoId) {
+      return null;
+    }
+    if (support.guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          repoOperationState.getRecoveryReason(snap.repoId) ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (repoOperationState.isRepoBusyNow(snap.repoId) || deps.isAnyOperationBusy()) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-create');
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Create Branch ${payload.name}`,
+      operationType: 'branch_create',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    repoOperationState.setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoBranchCreate({
+        repoId: targetRepoId,
+        name: payload.name,
+        startPoint: payload.startPoint,
+        checkoutAfterCreate: payload.checkoutAfterCreate,
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (payload.checkoutAfterCreate) {
+          repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
+        }
+        deps.setNotice(
+          payload.checkoutAfterCreate
+            ? `已创建并检出分支 ${payload.name} (state v${response.snapshot.stateVersion})。`
+            : `已创建分支 ${payload.name} (state v${response.snapshot.stateVersion})。`,
+        );
+      }
+      activityController.completeTask(task.taskId, {
+        message: `分支 ${payload.name} 创建完成 (state v${response.snapshot.stateVersion})`,
+      });
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        deps.clearBranchDefaultStartPoint();
+      }
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        support.handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `创建分支 ${payload.name}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        if (normalized.code === 'StaleState') {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, normalized);
+      throw normalized;
+    } finally {
+      repoOperationState.clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+
+  /** 执行显式检出引用（严格携带完整引用与 intent: 'Checkout'，绝不自动强制丢弃脏工作区改动） */
+  async function executeCheckoutRef(
+    targetRef: string,
+    options?: { rethrowError?: boolean },
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    const normalizedRef = targetRef.trim();
+    if (!snap || normalizedRef.length === 0) {
+      return null;
+    }
+    if (support.guardBranchRecoveryBlocked(snap.repoId)) {
+      if (options?.rethrowError === true) {
+        throw {
+          code: 'StaleState',
+          message:
+            repoOperationState.getRecoveryReason(snap.repoId) ??
+            '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+          retryable: true,
+          details: { needsRecovery: true },
+        } satisfies CommandError;
+      }
+      return null;
+    }
+    if (repoOperationState.isRepoBusyNow(snap.repoId) || deps.isAnyOperationBusy()) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-checkout');
+    const displayRef = normalizedRef.startsWith('refs/heads/')
+      ? normalizedRef.slice('refs/heads/'.length)
+      : normalizedRef.startsWith('refs/remotes/')
+        ? normalizedRef.slice('refs/remotes/'.length)
+        : normalizedRef.startsWith('refs/tags/')
+          ? normalizedRef.slice('refs/tags/'.length)
+          : normalizedRef;
+
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Checkout ${displayRef}`,
+      operationType: 'branch_checkout',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    repoOperationState.setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoCheckoutRef({
+        repoId: targetRepoId,
+        targetRef: normalizedRef,
+        intent: 'Checkout',
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
+        deps.setNotice(`已检出 ${displayRef} (state v${response.snapshot.stateVersion})。`);
+      }
+      activityController.completeTask(task.taskId, {
+        message: `检出 ${displayRef} 完成 (state v${response.snapshot.stateVersion})`,
+      });
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        support.handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `检出 ${displayRef}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        deps.setNotice(
+          isLocalChangesOverwrittenConflict(normalized)
+            ? `无法检出 ${displayRef}：工作区存在会被覆盖的未提交改动，已中止检出并完整保留原有改动。`
+            : `检出 ${displayRef} 失败 [${normalized.code}]：${normalized.message}`,
+        );
+        void rescanRepoSnapshot(targetRepoId).catch(() => {});
+        void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+          invalidateHistoryOnRefChange: false,
+        });
+      }
+      activityController.failTask(task.taskId, normalized);
+      if (options?.rethrowError === true) {
+        throw normalized;
+      }
+      return null;
+    } finally {
+      repoOperationState.clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+
+  /** 执行重命名本地分支（接入 repoBranchRename） */
+  async function executeRenameBranch(
+    oldName: string,
+    newName: string,
+  ): Promise<BranchOperationResponse | null> {
+    const snap = repoStore.snapshot;
+    if (!snap) {
+      return null;
+    }
+    if (support.guardBranchRecoveryBlocked(snap.repoId)) {
+      throw {
+        code: 'StaleState',
+        message:
+          repoOperationState.getRecoveryReason(snap.repoId) ??
+          '分支写入已成功，但后续状态刷新失败，请先刷新恢复后再继续操作。',
+        retryable: true,
+        details: { needsRecovery: true },
+      } satisfies CommandError;
+    }
+    if (repoOperationState.isRepoBusyNow(snap.repoId) || deps.isAnyOperationBusy()) {
+      return null;
+    }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const operationId = nextOperationId('branch-rename');
+    const task = activityController.startTask({
+      operationId,
+      repoId: targetRepoId,
+      title: `Rename Branch ${oldName} -> ${newName}`,
+      operationType: 'branch_rename',
+      cancellable: true,
+      backendCancellable: true,
+      onCancel: () => invokeCancelBackendOperation(operationId, targetRepoId),
+      select: false,
+    });
+
+    repoOperationState.setInFlightBranchOp(targetRepoId, operationId);
+    try {
+      const response = await repoBranchRename({
+        repoId: targetRepoId,
+        oldName,
+        newName,
+        operationId,
+        expectedStateVersion: snap.stateVersion,
+      });
+
+      const applied = applyTransactionalRepoAndRefs({
+        targetRepoId,
+        capturedGen,
+        snapshot: response.snapshot,
+        refs: response.refs,
+        invalidateHistory: true,
+      });
+      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (deps.getHistoryRefName() === `refs/heads/${oldName}`) {
+          deps.setHistoryRefName(`refs/heads/${newName}`);
+        }
+        deps.setNotice(`已将分支 ${oldName} 重命名为 ${newName} (state v${response.snapshot.stateVersion})。`);
+      }
+      activityController.completeTask(task.taskId, {
+        message: `分支重命名完成 (state v${response.snapshot.stateVersion})`,
+      });
+      return response;
+    } catch (err) {
+      const normalized = sanitizeToolbarError(normalizeCommandError(err));
+      if (
+        support.handleBranchWritePartialOutcomeError({
+          targetRepoId,
+          capturedGen,
+          taskId: task.taskId,
+          actionLabel: `重命名分支 ${oldName}：`,
+          error: normalized,
+        })
+      ) {
+        return null;
+      }
+      if (normalized.code === 'Cancelled') {
+        let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          try {
+            const rescanned = await rescanRepoSnapshot(targetRepoId);
+            rescannedVersion = rescanned.stateVersion;
+          } catch {
+            // 忽略取消重扫异常
+          }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+        activityController.markCancelled(task.taskId, {
+          stateVersion: rescannedVersion,
+        });
+        return null;
+      }
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized);
+        if (normalized.code === 'StaleState') {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      }
+      activityController.failTask(task.taskId, normalized);
+      throw normalized;
+    } finally {
+      repoOperationState.clearInFlightBranchOp(targetRepoId, operationId);
+    }
+  }
+
+
+  return { executeCreateBranch, executeCheckoutRef, executeRenameBranch };
+}

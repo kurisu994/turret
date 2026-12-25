@@ -1,0 +1,169 @@
+// 仓库快照落库后的跨 Store 同步：焦点/文件选择/Diff 基准、Amend 元数据、切仓瞬态清理、引用树与布局恢复。
+import type { DiffBasis, RepoSnapshot } from '$lib/ipc';
+import { actionsStore } from '$stores/actions.svelte';
+import { draftStore } from '$stores/draft.svelte';
+import type { FocusStore } from '$stores/focus.svelte';
+import { repoStore } from '$stores/repo.svelte';
+import { resolveFileAndDiffBasisAfterSnapshot } from './file-selection';
+import type { RepoOperationState } from './repo-operation-state.svelte';
+import {
+  removeRepoFromExternalWindowRegistry,
+  type ExternalOpenWindowRegistry,
+} from './window-registry';
+
+/** 快照应用后已记录的上一次仓库元信息 */
+export interface AppliedRepoMeta {
+  repoId: string;
+  headKind: RepoSnapshot['headKind'];
+  headBranch: string | null;
+  headOid: string | null;
+  stateVersion: number;
+}
+
+type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
+
+/** 快照落库同步显式依赖 */
+export interface SnapshotSyncControllerDeps {
+  focusStore: FocusStore;
+  repoOperationState: RepoOperationState;
+  getHasUpstream: () => boolean;
+  getIsAnyOperationBusy: () => boolean;
+  getSelectedFilePath: () => string | null;
+  setSelectedFilePath: (path: string | null) => void;
+  getDiffBasis: () => DiffBasis;
+  setDiffBasis: (basis: DiffBasis) => void;
+  getLastAppliedRepoMeta: () => AppliedRepoMeta | null;
+  setLastAppliedRepoMeta: (meta: AppliedRepoMeta | null) => void;
+  cancelVerticalDrag: () => void;
+  resetRefsForRepoSwitch: () => void;
+  bumpHistoryRefreshSeq: () => void;
+  setHistoryRefName: (ref: string | null) => void;
+  setSelectedCommitOid: (oid: string | null) => void;
+  setBranchCreateDialogOpen: (open: boolean) => void;
+  setBranchDefaultStartPoint: (startPoint: string | null) => void;
+  setBranchOpDialog: (dialog: null) => void;
+  getActiveView: () => ShellActiveView;
+  setBookmarksSnapshot: (snapshot: null) => void;
+  setExternalBookmarksSnapshot: (snapshot: null) => void;
+  getExternalOpenWindowRegistry: () => ExternalOpenWindowRegistry;
+  setExternalOpenWindowRegistry: (next: ExternalOpenWindowRegistry) => void;
+  loadRefsForActiveRepo: (
+    repoId: string,
+    expectedGen: number,
+    options?: {
+      invalidateHistoryOnRefChange?: boolean;
+      snapshotOverride?: RepoSnapshot;
+    },
+  ) => Promise<unknown>;
+  loadAndRestoreRepoLayout: (
+    repoId: string | null,
+    targetSelectionEpoch?: number,
+  ) => Promise<void>;
+}
+
+/** 创建快照落库同步控制器 */
+export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
+  /** 将最新仓库快照统一同步至 repoStore、focusStore、draftStore（含 Amend 元数据）、历史/引用定向失效与布局（P1-04 / 11B R1-P1-15） */
+  function syncStoresAfterSnapshotApplied(
+    nextSnap: RepoSnapshot,
+    switchedRepo: boolean,
+    options?: {
+      skipRefsReload?: boolean;
+    },
+  ): void {
+    deps.focusStore.syncFromRepoSnapshot(nextSnap, {
+      hasUpstream: deps.getHasUpstream(),
+      isBusy: deps.getIsAnyOperationBusy(),
+    });
+
+    const syncedSelection = resolveFileAndDiffBasisAfterSnapshot({
+      files: nextSnap.files,
+      currentSelectedPath: deps.getSelectedFilePath(),
+      currentBasis: deps.getDiffBasis(),
+      switchedRepo,
+    });
+    deps.setSelectedFilePath(syncedSelection.selectedPath);
+    deps.setDiffBasis(syncedSelection.diffBasis);
+
+    const prevMeta = deps.getLastAppliedRepoMeta();
+    const headChanged =
+      switchedRepo ||
+      prevMeta === null ||
+      prevMeta.repoId !== nextSnap.repoId ||
+      prevMeta.headOid !== nextSnap.headOid ||
+      prevMeta.headBranch !== nextSnap.headBranch ||
+      prevMeta.headKind !== nextSnap.headKind;
+    const stateVersionAdvanced =
+      !switchedRepo &&
+      prevMeta !== null &&
+      prevMeta.repoId === nextSnap.repoId &&
+      nextSnap.stateVersion > prevMeta.stateVersion;
+
+    deps.setLastAppliedRepoMeta({
+      repoId: nextSnap.repoId,
+      headKind: nextSnap.headKind,
+      headBranch: nextSnap.headBranch,
+      headOid: nextSnap.headOid,
+      stateVersion: nextSnap.stateVersion,
+    });
+
+    if (switchedRepo) {
+      deps.cancelVerticalDrag();
+      // C-R1-P1-09：切仓后按新活跃仓库同步忙碌态，旧仓在途同步/分支操作绝不阻塞新仓
+      deps.repoOperationState.syncRepoStoreBusyForActiveRepo();
+      draftStore.resetForRepoSwitch(
+        nextSnap.repoId,
+        nextSnap.indexVersion,
+        nextSnap.headOid,
+      );
+      draftStore.syncRepoMetadata(nextSnap);
+      actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
+
+      // 切换仓库时彻底清空旧仓历史列表、选中提交详情、引用缓存与分支对话框瞬态，杜绝跨仓误操作
+      deps.resetRefsForRepoSwitch();
+      deps.setHistoryRefName(null);
+      deps.setSelectedCommitOid(null);
+      deps.bumpHistoryRefreshSeq();
+      deps.setBranchCreateDialogOpen(false);
+      deps.setBranchDefaultStartPoint(null);
+      deps.setBranchOpDialog(null);
+      if (deps.getActiveView() !== 'bookmarks') {
+        deps.setBookmarksSnapshot(null);
+        deps.setExternalBookmarksSnapshot(null);
+      }
+      deps.setExternalOpenWindowRegistry(
+        removeRepoFromExternalWindowRegistry(
+          deps.getExternalOpenWindowRegistry(),
+          nextSnap.repoId,
+        ),
+      );
+      if (options?.skipRefsReload !== true) {
+        void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
+          invalidateHistoryOnRefChange: false,
+        });
+      }
+      void deps.loadAndRestoreRepoLayout(nextSnap.repoId, repoStore.selectionGeneration);
+    } else {
+      // 同仓刷新同样同步 draftStore 元数据与 HEAD OID，确保位于 History/Bookmarks 视图时也能及时作废过期 Amend 基准
+      draftStore.syncRepoSnapshot(nextSnap);
+      actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
+
+      // R1-P1-15 & P2-03：同仓外部 HEAD、分支或状态版本变化时定向失效历史与引用缓存，并清除失效的旧分支非快进提示
+      if (headChanged) {
+        deps.repoOperationState.setRepoNonFastForwardState(nextSnap.repoId, false);
+        deps.bumpHistoryRefreshSeq();
+        if (options?.skipRefsReload !== true) {
+          void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
+      } else if (stateVersionAdvanced && options?.skipRefsReload !== true) {
+        void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
+          invalidateHistoryOnRefChange: true,
+        });
+      }
+    }
+  }
+
+  return { syncStoresAfterSnapshotApplied };
+}

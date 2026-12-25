@@ -1,0 +1,417 @@
+// 分支轻量操作对话框（Checkout / Rename / Delete / Merge / Rebase）状态转换、校验与提交业务控制。
+import {
+  normalizeCommandError,
+  type BranchOperationResponse,
+  type CommandError,
+  type RefEntry,
+  type RefTreeSnapshot,
+} from '$lib/ipc';
+import { repoStore } from '$stores/repo.svelte';
+import {
+  isBranchTargetOidChangedError,
+  normalizeOptionalCommitOid,
+} from './branch-input';
+import {
+  buildCheckoutDialogOptions,
+  evaluateRenameDialogValidation,
+  type BranchOpDialogState,
+} from './branch-dialog-model';
+import { resolveFullRefNameForEntry } from './ref-tree';
+
+/** 分支对话框业务控制器依赖 */
+export interface BranchDialogControllerDeps {
+  guardBranchRecoveryBlocked: (repoId: string) => boolean;
+  isAnyOperationBusy: () => boolean;
+  isCanNewBranchNow: () => boolean;
+  isCanCheckoutBranchNow: () => boolean;
+  getActiveRepoRefs: () => RefTreeSnapshot | null;
+  getActiveLocalBranchNames: () => readonly string[];
+  getBranchOpDialog: () => BranchOpDialogState | null;
+  setBranchOpDialog: (dialog: BranchOpDialogState | null) => void;
+  setBranchCreateDialogOpen: (open: boolean) => void;
+  setBranchDefaultStartPoint: (startPoint: string | null) => void;
+  setNotice: (notice: string | null) => void;
+  switchToWorkingCopyView: () => void;
+  sanitizeToolbarError: (error: CommandError) => CommandError;
+  isSameActiveRepoSession: (repoId: string, generation: number) => boolean;
+  executeRenameBranch: (oldName: string, newName: string) => Promise<unknown>;
+  executeDeleteBranch: (params: {
+    fullRefName: string;
+    shortName: string;
+    expectedOid: string | null;
+    force: boolean;
+  }) => Promise<unknown>;
+  executeMergeOrRebaseBranch: (params: {
+    mode: 'merge' | 'rebase';
+    refArg: string;
+    displayRef: string;
+    noFastForward?: boolean;
+  }) => Promise<{ ok: boolean; conflictTakeover: boolean; partialHandled?: boolean }>;
+  executeCheckoutRef: (
+    ref: string,
+    options?: { rethrowError?: boolean },
+  ) => Promise<BranchOperationResponse | null>;
+}
+
+/** 创建分支操作对话框业务控制器 */
+export function createBranchDialogController(deps: BranchDialogControllerDeps) {
+  /** 打开工具栏 Branch.svelte 新建分支对话框（可预填完整引用起点，如侧边栏右键 New Branch from…） */
+  function openNewBranchDialog(startPoint: string | null = null): void {
+    const snap = repoStore.snapshot;
+    if (snap !== null && deps.guardBranchRecoveryBlocked(snap.repoId)) {
+      return;
+    }
+    if (!deps.isCanNewBranchNow()) {
+      if (
+        snap !== null &&
+        snap.headKind === 'Unborn' &&
+        !snap.allowedActions.canCreateBranchAtHead
+      ) {
+        deps.setNotice('空仓库尚无提交，无法基于当前 HEAD 创建新分支。');
+      }
+      return;
+    }
+    deps.setBranchOpDialog(null);
+    deps.setBranchDefaultStartPoint(startPoint);
+    deps.setBranchCreateDialogOpen(true);
+  }
+
+  function handleBranchCreateDialogOpenChange(open: boolean): void {
+    deps.setBranchCreateDialogOpen(open);
+    if (!open) {
+      deps.setBranchDefaultStartPoint(null);
+    }
+  }
+
+  /** 打开轻量 Checkout... 对话框（供原生菜单 Branch -> Checkout... 与 Cmd/Ctrl+Shift+B 调用） */
+  function openCheckoutBranchDialog(): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      deps.guardBranchRecoveryBlocked(snap.repoId) ||
+      !deps.isCanCheckoutBranchNow()
+    ) {
+      return;
+    }
+    deps.setBranchCreateDialogOpen(false);
+    const firstNonHead = buildCheckoutDialogOptions(deps.getActiveRepoRefs()).find(
+      (opt) => !opt.isHead,
+    );
+    deps.setBranchOpDialog({
+      kind: 'checkout',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      targetRef: firstNonHead?.value ?? '',
+      submitting: false,
+      error: null,
+    });
+  }
+
+  function openRenameBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      deps.guardBranchRecoveryBlocked(snap.repoId) ||
+      deps.isAnyOperationBusy() ||
+      entry.kind !== 'LocalBranch'
+    ) {
+      return;
+    }
+    deps.setBranchCreateDialogOpen(false);
+    deps.setBranchOpDialog({
+      kind: 'rename',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      newName: entry.shortName,
+      touched: false,
+      submitting: false,
+      error: null,
+    });
+  }
+
+  function openDeleteBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      deps.guardBranchRecoveryBlocked(snap.repoId) ||
+      deps.isAnyOperationBusy() ||
+      entry.kind !== 'LocalBranch'
+    ) {
+      return;
+    }
+    if (entry.isHead) {
+      deps.setNotice('无法删除当前检出的分支（HEAD），请先切换到其他分支。');
+      return;
+    }
+    deps.setBranchCreateDialogOpen(false);
+    // C-R1-P0-02：打开删除对话框时冻结完整本地引用名、目标提交 OID、仓库 ID 与会话代次
+    const frozenFullRefName = resolveFullRefNameForEntry(entry);
+    const frozenExpectedOid = normalizeOptionalCommitOid(entry.targetOid);
+    deps.setBranchOpDialog({
+      kind: 'delete',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      fullRefName: frozenFullRefName,
+      expectedOid: frozenExpectedOid,
+      requiresReconfirmation: false,
+      force: false,
+      submitting: false,
+      error: null,
+    });
+  }
+
+  function openMergeBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      deps.guardBranchRecoveryBlocked(snap.repoId) ||
+      deps.isAnyOperationBusy()
+    ) {
+      return;
+    }
+    if (entry.isHead) {
+      deps.setNotice('当前分支即合并目标，无法合并到自身。');
+      return;
+    }
+    if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
+      deps.switchToWorkingCopyView();
+      deps.setNotice(
+        `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行合并。`,
+      );
+      return;
+    }
+    deps.setBranchCreateDialogOpen(false);
+    deps.setBranchOpDialog({
+      kind: 'merge',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      noFastForward: false,
+      submitting: false,
+      error: null,
+    });
+  }
+
+  function openRebaseBranchDialog(entry: RefEntry): void {
+    const snap = repoStore.snapshot;
+    if (
+      !snap ||
+      deps.guardBranchRecoveryBlocked(snap.repoId) ||
+      deps.isAnyOperationBusy()
+    ) {
+      return;
+    }
+    if (entry.isHead) {
+      deps.setNotice('当前分支即变基目标，无法变基到自身。');
+      return;
+    }
+    if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
+      deps.switchToWorkingCopyView();
+      deps.setNotice(
+        `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行变基。`,
+      );
+      return;
+    }
+    deps.setBranchCreateDialogOpen(false);
+    deps.setBranchOpDialog({
+      kind: 'rebase',
+      repoId: snap.repoId,
+      generation: repoStore.selectionGeneration,
+      entry,
+      submitting: false,
+      error: null,
+    });
+  }
+
+  function closeBranchOpDialog(): void {
+    if (deps.getBranchOpDialog()?.submitting) {
+      return;
+    }
+    deps.setBranchOpDialog(null);
+  }
+
+  /** 提交轻量分支操作对话框（Rename / Delete / Merge / Rebase / Checkout，每次 await 恢复后重验仓库与代次） */
+  async function handleBranchOpDialogSubmit(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const dialog = deps.getBranchOpDialog();
+    if (dialog === null || dialog.submitting) {
+      return;
+    }
+    if (!deps.isSameActiveRepoSession(dialog.repoId, dialog.generation)) {
+      deps.setBranchOpDialog(null);
+      return;
+    }
+
+    const isSameDialogSession = (): boolean => {
+      const current = deps.getBranchOpDialog();
+      return (
+        current !== null &&
+        current.kind === dialog.kind &&
+        current.repoId === dialog.repoId &&
+        current.generation === dialog.generation &&
+        deps.isSameActiveRepoSession(dialog.repoId, dialog.generation)
+      );
+    };
+
+    if (dialog.kind === 'rename') {
+      deps.setBranchOpDialog({ ...dialog, touched: true, error: null });
+      const validation = evaluateRenameDialogValidation(
+        dialog,
+        deps.getActiveLocalBranchNames(),
+      );
+      if (!validation.valid) {
+        return;
+      }
+      deps.setBranchOpDialog({ ...dialog, touched: true, submitting: true, error: null });
+      try {
+        await deps.executeRenameBranch(dialog.entry.shortName, dialog.newName);
+        if (isSameDialogSession()) {
+          deps.setBranchOpDialog(null);
+        }
+      } catch (err) {
+        const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+        const current = deps.getBranchOpDialog();
+        if (isSameDialogSession() && current?.kind === 'rename') {
+          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'delete') {
+      if (dialog.requiresReconfirmation) {
+        return;
+      }
+      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      try {
+        await deps.executeDeleteBranch({
+          fullRefName: dialog.fullRefName,
+          shortName: dialog.entry.shortName,
+          expectedOid: dialog.expectedOid,
+          force: dialog.force,
+        });
+        if (isSameDialogSession()) {
+          deps.setBranchOpDialog(null);
+        }
+      } catch (err) {
+        const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+        const current = deps.getBranchOpDialog();
+        if (isSameDialogSession() && current?.kind === 'delete') {
+          const needsReconfirm = isBranchTargetOidChangedError(normalized);
+          deps.setBranchOpDialog({
+            ...current,
+            submitting: false,
+            requiresReconfirmation: needsReconfirm,
+            error: normalized,
+          });
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'merge') {
+      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
+      const refArg = resolveFullRefNameForEntry(dialog.entry);
+      try {
+        const res = await deps.executeMergeOrRebaseBranch({
+          mode: 'merge',
+          refArg,
+          displayRef: dialog.entry.shortName,
+          noFastForward: dialog.noFastForward,
+        });
+        if (
+          (res.ok || res.conflictTakeover || res.partialHandled) &&
+          isSameDialogSession()
+        ) {
+          deps.setBranchOpDialog(null);
+        } else {
+          const current = deps.getBranchOpDialog();
+          if (isSameDialogSession() && current?.kind === 'merge') {
+            deps.setBranchOpDialog({ ...current, submitting: false });
+          }
+        }
+      } catch (err) {
+        const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+        const current = deps.getBranchOpDialog();
+        if (isSameDialogSession() && current?.kind === 'merge') {
+          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+        }
+      }
+      return;
+    }
+
+    if (dialog.kind === 'rebase') {
+      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
+      const refArg = resolveFullRefNameForEntry(dialog.entry);
+      try {
+        const res = await deps.executeMergeOrRebaseBranch({
+          mode: 'rebase',
+          refArg,
+          displayRef: dialog.entry.shortName,
+        });
+        if (
+          (res.ok || res.conflictTakeover || res.partialHandled) &&
+          isSameDialogSession()
+        ) {
+          deps.setBranchOpDialog(null);
+        } else {
+          const current = deps.getBranchOpDialog();
+          if (isSameDialogSession() && current?.kind === 'rebase') {
+            deps.setBranchOpDialog({ ...current, submitting: false });
+          }
+        }
+      } catch (err) {
+        const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+        const current = deps.getBranchOpDialog();
+        if (isSameDialogSession() && current?.kind === 'rebase') {
+          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+        }
+      }
+      return;
+    }
+
+    // checkout
+    const target = dialog.targetRef.trim();
+    if (target.length === 0) {
+      deps.setBranchOpDialog({
+        ...dialog,
+        error: {
+          code: 'InvalidInput',
+          message: '请选择或输入要检出的目标分支、标签或提交。',
+          retryable: false,
+          details: null,
+        },
+      });
+      return;
+    }
+    deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+    try {
+      await deps.executeCheckoutRef(target, { rethrowError: true });
+      if (isSameDialogSession()) {
+        deps.setBranchOpDialog(null);
+      }
+    } catch (err) {
+      const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
+      const current = deps.getBranchOpDialog();
+      if (isSameDialogSession() && current?.kind === 'checkout') {
+        deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+      }
+    }
+  }
+
+  return {
+    openNewBranchDialog,
+    handleBranchCreateDialogOpenChange,
+    openCheckoutBranchDialog,
+    openRenameBranchDialog,
+    openDeleteBranchDialog,
+    openMergeBranchDialog,
+    openRebaseBranchDialog,
+    closeBranchOpDialog,
+    handleBranchOpDialogSubmit,
+  };
+}
