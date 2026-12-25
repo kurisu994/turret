@@ -540,13 +540,15 @@ describe('11C.2 RefTree 多层路径折叠、远端分组、标签模式与状�
     expect(body).toContain('data-testid="ref-tree-last-fetch"');
     expect(body).toContain('5 分钟前 Fetch');
 
-    // ahead / behind / diverged 差值徽标
+    // ahead / behind / diverged 差值徽标（UI-2 P1-02：同时展示 ↑m ↓n 时不叠加冗余 ⇅，保留分叉样式与中文无障碍说明）
     expect(body).toContain('↑2');
     expect(body).toContain('↓3');
     expect(body).toContain('↑4');
     expect(body).toContain('↓2');
     expect(body).toContain('data-diverged="true"');
-    expect(body).toContain('data-testid="ref-tree-diverged-badge"');
+    expect(body).toContain('ref-sync-badge-diverged');
+    expect(body).toContain('与上游已分叉，领先 4 个提交，落后 2 个提交');
+    expect(body).not.toContain('data-testid="ref-tree-diverged-badge"');
 
     // 长分支名带完整 title 提示与多级深度缩进变量
     expect(body).toContain(
@@ -593,7 +595,9 @@ describe('11C.2 RefTree 多层路径折叠、远端分组、标签模式与状�
     expect(branchesSsr.body).toContain('data-testid="branches-tree-branch-main"');
     expect(branchesSsr.body).toContain('data-testid="branches-tree-folder-feat"');
     expect(branchesSsr.body).toContain('data-testid="branches-tree-head-indicator"');
-    expect(branchesSsr.body).toContain('data-testid="branches-tree-diverged-badge"');
+    expect(branchesSsr.body).toContain('data-diverged="true"');
+    expect(branchesSsr.body).toContain('ref-sync-badge-diverged');
+    expect(branchesSsr.body).toContain('与上游已分叉，领先 4 个提交，落后 2 个提交');
   });
 });
 

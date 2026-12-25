@@ -753,9 +753,35 @@ describe('10B.3 Sidebar 键盘导航、真实节点聚焦与不劫持 Cmd/Ctrl+C
       ),
     ).toEqual({ type: 'none' });
 
-    // Space 不在侧边栏触发任何操作
+    // UI-2（P2-03）：外层侧栏 Space 键与 Enter 对齐（分支触发 select、分区/目录触发 toggle、禁用项不触发）
+    const spaceBranch = resolveSidebarKeyAction(
+      nodes,
+      'branch:main',
+      { key: ' ', code: 'Space' },
+      'macos',
+    );
+    expect(spaceBranch.type).toBe('select');
+    if (spaceBranch.type === 'select') {
+      expect(spaceBranch.node.id).toBe('branch:main');
+    }
     expect(
-      resolveSidebarKeyAction(nodes, 'branch:main', { key: ' ', code: 'Space' }, 'macos'),
+      resolveSidebarKeyAction(
+        nodes,
+        'section:branches',
+        { key: ' ', code: 'Space' },
+        'macos',
+      ),
+    ).toEqual({
+      type: 'toggle',
+      nodeId: 'section:branches',
+    });
+    expect(
+      resolveSidebarKeyAction(
+        nodes,
+        'submodules:placeholder',
+        { key: ' ', code: 'Space' },
+        'macos',
+      ),
     ).toEqual({ type: 'none' });
   });
 
