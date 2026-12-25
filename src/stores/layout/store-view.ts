@@ -171,7 +171,10 @@ state: LayoutStoreState,
     clamped.width !== state.layout.width ||
     clamped.height !== state.layout.height ||
     clamped.sidebarWidth !== state.layout.sidebarWidth ||
-    clamped.rightPanelWidth !== state.layout.rightPanelWidth;
+    clamped.rightPanelWidth !== state.layout.rightPanelWidth ||
+    Math.abs(clamped.sidebarRatio - state.layout.sidebarRatio) > 1e-6 ||
+    Math.abs(clamped.middleRatio - state.layout.middleRatio) > 1e-6 ||
+    Math.abs(clamped.rightRatio - state.layout.rightRatio) > 1e-6;
 
   if (!changed && displayOptions?.commit !== true) {
     return cloneLayout(state.layout);

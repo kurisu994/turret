@@ -4,24 +4,26 @@
 :root {
   color-scheme: light dark;
 
-  --bg-app: #f3f4f6;
-  --bg-toolbar: #eceef2;
-  --bg-sidebar: #e7eaef;
+  --bg-app: #f4f5f7;
+  --bg-toolbar: #eef0f4;
+  --bg-sidebar: #e9ecf1;
   --bg-panel: #ffffff;
-  --bg-surface: #f8f9fb;
-  --bg-surface-hover: #edf0f5;
+  --bg-surface: #f7f8fa;
+  --bg-surface-hover: #eaedf3;
+  --bg-segment: rgba(17, 24, 39, 0.06);
+  --bg-elevated: #ffffff;
   --bg-selected: #dbeafe;
   --bg-input: #ffffff;
 
-  --border-subtle: #d6dae2;
+  --border-subtle: #d8dce4;
   --border-strong: #b6bdc9;
-  --splitter-color: #cfd4dd;
+  --splitter-color: #d2d7e0;
   --splitter-hover-color: #2563eb;
   --splitter-active-color: #1d4ed8;
 
   --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
+  --text-secondary: #475467;
+  --text-muted: #667085;
 
   --accent-primary: #2563eb;
   --accent-contrast: #ffffff;
@@ -37,13 +39,40 @@
   --status-success-bg: #dcfce7;
   --status-success-text: #166534;
 
+  --shadow-segment: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.14);
   --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.35);
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
   /* 统一桌面布局与间距 Token */
   --toolbar-height: 44px;
+  --toolbar-pad-x: 12px;
+  --toolbar-gap: 6px;
+  --toolbar-group-gap: 6px;
+  --toolbar-btn-pad-x: 7px;
+  --toolbar-divider-height: 18px;
+  --toolbar-sub-divider-height: 16px;
+  --toolbar-divider-display: block;
+  --toolbar-decorative-display: inline-flex;
+  --toolbar-icon-size: 13px;
+  --toolbar-summary-icon-size: 14px;
+  --toolbar-badge-icon-size: 12px;
+  --toolbar-summary-basis: 210px;
+  --toolbar-summary-min-width: 210px;
+  --toolbar-repo-min-width: 88px;
+  --toolbar-repo-max-width: 184px;
+  --toolbar-head-min-width: 116px;
+  --toolbar-head-max-width: 190px;
+  --toolbar-branch-max-width: 148px;
+  --toolbar-tracking-max-width: 280px;
+  --toolbar-tracking-compact-max-width: 140px;
+  --toolbar-pill-max-width: 140px;
+  --toolbar-feedback-max-width: 360px;
+  --control-height: 26px;
+  --control-height-sm: 22px;
   --statusbar-height: 26px;
+  --statusbar-control-height: 18px;
   --sidebar-width: 240px;
   --sidebar-min-width: 160px;
   --center-min-width: 280px;
@@ -74,36 +103,63 @@
   --space-hairline: 1px;
   --space-half: 2px;
   --space-1: 4px;
+  --space-1-5: 6px;
   --space-2: 8px;
   --space-3: 12px;
+  --space-4: 16px;
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-pill: 999px;
 }
 
+/* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
+@media (max-width: 960px) {
+  :root {
+    --toolbar-pad-x: 8px;
+    --toolbar-gap: 4px;
+    --toolbar-group-gap: 4px;
+    --toolbar-btn-pad-x: 6px;
+    --toolbar-divider-display: none;
+    --toolbar-decorative-display: none;
+    --toolbar-summary-basis: 184px;
+    --toolbar-summary-min-width: 184px;
+    --toolbar-repo-min-width: 72px;
+    --toolbar-repo-max-width: 128px;
+    --toolbar-head-min-width: 104px;
+    --toolbar-head-max-width: 140px;
+    --toolbar-branch-max-width: 112px;
+    --toolbar-tracking-max-width: 180px;
+    --toolbar-tracking-compact-max-width: 112px;
+    --toolbar-pill-max-width: 92px;
+    --toolbar-feedback-max-width: 220px;
+  }
+}
+
 /* 跟随系统深色主题 */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg-app: #16181d;
-    --bg-toolbar: #1e2128;
-    --bg-sidebar: #1b1e24;
-    --bg-panel: #14161a;
-    --bg-surface: #1d2027;
-    --bg-surface-hover: #262a33;
+    --bg-app: #15181e;
+    --bg-toolbar: #1c2028;
+    --bg-sidebar: #191d24;
+    --bg-panel: #13161b;
+    --bg-surface: #1d2129;
+    --bg-surface-hover: #262b35;
+    --bg-segment: rgba(255, 255, 255, 0.07);
+    --bg-elevated: #252a34;
     --bg-selected: #1e3a5f;
-    --bg-input: #111317;
+    --bg-input: #101318;
 
-    --border-subtle: #2c313c;
-    --border-strong: #3e4554;
-    --splitter-color: #2c313c;
+    --border-subtle: #2b313d;
+    --border-strong: #3f4757;
+    --splitter-color: #2b313d;
     --splitter-hover-color: #3b82f6;
     --splitter-active-color: #60a5fa;
     --image-checker-a: #1f242d;
     --image-checker-b: #2a303c;
 
     --text-primary: #f3f4f6;
-    --text-secondary: #b4bcc8;
-    --text-muted: #848d9d;
+    --text-secondary: #b8c0cc;
+    --text-muted: #8b94a5;
 
     --accent-primary: #3b82f6;
     --accent-contrast: #ffffff;
@@ -112,13 +168,15 @@
     --diff-del-bg: rgba(153, 27, 27, 0.28);
     --diff-del-text: #fca5a5;
 
-    --status-warning-bg: rgba(146, 64, 14, 0.28);
+    --status-warning-bg: rgba(146, 64, 14, 0.3);
     --status-warning-text: #fcd34d;
-    --status-error-bg: rgba(153, 27, 27, 0.3);
+    --status-error-bg: rgba(153, 27, 27, 0.32);
     --status-error-text: #fca5a5;
-    --status-success-bg: rgba(22, 101, 52, 0.28);
+    --status-success-bg: rgba(22, 101, 52, 0.3);
     --status-success-text: #86efac;
 
+    --shadow-segment: 0 1px 2px rgba(0, 0, 0, 0.36);
+    --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
     --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
   }
 }
@@ -127,26 +185,28 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-app: #16181d;
-  --bg-toolbar: #1e2128;
-  --bg-sidebar: #1b1e24;
-  --bg-panel: #14161a;
-  --bg-surface: #1d2027;
-  --bg-surface-hover: #262a33;
+  --bg-app: #15181e;
+  --bg-toolbar: #1c2028;
+  --bg-sidebar: #191d24;
+  --bg-panel: #13161b;
+  --bg-surface: #1d2129;
+  --bg-surface-hover: #262b35;
+  --bg-segment: rgba(255, 255, 255, 0.07);
+  --bg-elevated: #252a34;
   --bg-selected: #1e3a5f;
-  --bg-input: #111317;
+  --bg-input: #101318;
 
-  --border-subtle: #2c313c;
-  --border-strong: #3e4554;
-  --splitter-color: #2c313c;
+  --border-subtle: #2b313d;
+  --border-strong: #3f4757;
+  --splitter-color: #2b313d;
   --splitter-hover-color: #3b82f6;
   --splitter-active-color: #60a5fa;
   --image-checker-a: #1f242d;
   --image-checker-b: #2a303c;
 
   --text-primary: #f3f4f6;
-  --text-secondary: #b4bcc8;
-  --text-muted: #848d9d;
+  --text-secondary: #b8c0cc;
+  --text-muted: #8b94a5;
 
   --accent-primary: #3b82f6;
   --accent-contrast: #ffffff;
@@ -155,13 +215,15 @@
   --diff-del-bg: rgba(153, 27, 27, 0.28);
   --diff-del-text: #fca5a5;
 
-  --status-warning-bg: rgba(146, 64, 14, 0.28);
+  --status-warning-bg: rgba(146, 64, 14, 0.3);
   --status-warning-text: #fcd34d;
-  --status-error-bg: rgba(153, 27, 27, 0.3);
+  --status-error-bg: rgba(153, 27, 27, 0.32);
   --status-error-text: #fca5a5;
-  --status-success-bg: rgba(22, 101, 52, 0.28);
+  --status-success-bg: rgba(22, 101, 52, 0.3);
   --status-success-text: #86efac;
 
+  --shadow-segment: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
   --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
 }
 
@@ -188,6 +250,7 @@ body {
   line-height: var(--line-height-base);
   background: var(--bg-app);
   color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
 }
 
 /* 严格收窄文本复制区域：仅对输入控件、Diff 内容与 Commit 详情开放选择 */

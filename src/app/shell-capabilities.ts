@@ -1,5 +1,13 @@
 // 应用壳纯能力判定与展示投影函数：无副作用，供主壳响应式派生模块与测试共用。
-import type { LayoutSnapshot, RefTreeSnapshot, RepoSnapshot } from '$lib/ipc';
+import {
+  MIN_MIDDLE_WIDTH,
+  MIN_RIGHT_PANEL_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  type LayoutColumnWidths,
+  type LayoutSnapshot,
+  type RefTreeSnapshot,
+  type RepoSnapshot,
+} from '$lib/ipc';
 import type { ActivityControllerState } from '../components/toolbar/Activity.types';
 import type { ToolbarActivitySummary } from '../components/toolbar/Toolbar.types';
 import type { RepoUpstreamStatus } from './ref-tree';
@@ -15,9 +23,42 @@ export interface ShellSyncAndBranchCapabilities {
   canCheckoutBranchNow: boolean;
 }
 
-/** 计算三栏布局与 Working Copy 分隔条内联 CSS 自定义属性字符串 */
-export function computeShellLayoutStyle(layout: LayoutSnapshot): string {
-  return `--sidebar-ratio: ${layout.sidebarRatio}; --middle-ratio: ${layout.middleRatio}; --right-ratio: ${layout.rightRatio}; --sidebar-width: ${layout.sidebarWidth}px; --right-panel-width: ${layout.rightPanelWidth}px; --working-copy-composer-ratio: ${layout.workingCopyComposerRatio};`;
+/**
+ * 计算三栏布局与 Working Copy 分隔条内联 CSS 自定义属性字符串：
+ * 当实时视口缩窄导致持久化比例低于最小列宽（160 / 280 / 260）时，按 effectiveColumnWidths
+ * 动态输出钳位后的渲染比例，确保 900px 窄窗与拔屏缩放下右栏不溢出且不破坏原宽屏持久化偏好。
+ */
+export function computeShellLayoutStyle(
+  layout: LayoutSnapshot,
+  effectiveColumnWidths?: LayoutColumnWidths,
+): string {
+  let sidebarRatio = layout.sidebarRatio;
+  let middleRatio = layout.middleRatio;
+  let rightRatio = layout.rightRatio;
+  let sidebarWidth = layout.sidebarWidth;
+  let rightPanelWidth = layout.rightPanelWidth;
+
+  if (effectiveColumnWidths !== undefined) {
+    const available =
+      effectiveColumnWidths.sidebarWidth +
+      effectiveColumnWidths.middleWidth +
+      effectiveColumnWidths.rightWidth;
+    if (available > 0) {
+      sidebarWidth = effectiveColumnWidths.sidebarWidth;
+      rightPanelWidth = effectiveColumnWidths.rightWidth;
+      const violatesMinColumn =
+        available * sidebarRatio < MIN_SIDEBAR_WIDTH - 0.5 ||
+        available * middleRatio < MIN_MIDDLE_WIDTH - 0.5 ||
+        available * rightRatio < MIN_RIGHT_PANEL_WIDTH - 0.5;
+      if (violatesMinColumn) {
+        sidebarRatio = effectiveColumnWidths.sidebarWidth / available;
+        rightRatio = effectiveColumnWidths.rightWidth / available;
+        middleRatio = 1 - sidebarRatio - rightRatio;
+      }
+    }
+  }
+
+  return `--sidebar-ratio: ${sidebarRatio}; --middle-ratio: ${middleRatio}; --right-ratio: ${rightRatio}; --sidebar-width: ${sidebarWidth}px; --right-panel-width: ${rightPanelWidth}px; --working-copy-composer-ratio: ${layout.workingCopyComposerRatio};`;
 }
 
 /** 从 ActivityController 状态快照投影工具栏活动徽章摘要 */

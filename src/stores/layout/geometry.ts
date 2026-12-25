@@ -274,7 +274,7 @@ export function clampWindowToVisibleDisplays(
     finalY = clampNumber(roundLogicalPx(candidateY), minAllowedY, maxAllowedY);
   }
 
-  // 同步更新列宽与最终宽度的自洽关系（在极端窄屏 < 900px 情况下仍保持有效比例）
+  // 同步更新列宽与最终宽度的自洽关系（在拔屏/缩屏回收到 900px 等窄屏时同步钳位比例三元组，避免像素宽与比例脱节）
   const nextSnapshot: VersionedLayoutSnapshot = {
     ...sanitized,
     displayId: targetDisplay.displayId,
@@ -285,6 +285,24 @@ export function clampWindowToVisibleDisplays(
   };
 
   const resolvedColumns = resolveLayoutColumnWidths(nextSnapshot, nextSnapshot.width);
+  const resolvedAvailable =
+    resolvedColumns.sidebarWidth +
+    resolvedColumns.middleWidth +
+    resolvedColumns.rightWidth;
+  const violatesMinAtClampedWidth =
+    resolvedAvailable * nextSnapshot.sidebarRatio < MIN_SIDEBAR_WIDTH - 0.5 ||
+    resolvedAvailable * nextSnapshot.middleRatio < MIN_MIDDLE_WIDTH - 0.5 ||
+    resolvedAvailable * nextSnapshot.rightRatio < MIN_RIGHT_PANEL_WIDTH - 0.5;
+  if (violatesMinAtClampedWidth) {
+    const syncedRatios = normalizeRatioTriplet(
+      resolvedColumns.sidebarWidth,
+      resolvedColumns.middleWidth,
+      resolvedColumns.rightWidth,
+    );
+    nextSnapshot.sidebarRatio = syncedRatios.sidebarRatio;
+    nextSnapshot.middleRatio = syncedRatios.middleRatio;
+    nextSnapshot.rightRatio = syncedRatios.rightRatio;
+  }
   nextSnapshot.sidebarWidth = resolvedColumns.sidebarWidth;
   nextSnapshot.rightPanelWidth = resolvedColumns.rightWidth;
 
