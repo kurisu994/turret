@@ -42,12 +42,12 @@ export function syncCommitDetailsTargetProps(params: {
   if (!hasRepoOrCommitProp) {
     return;
   }
-  const parentPropChanged =
-    nextParentProp !== undefined && nextParentProp !== state.lastAppliedParentProp;
-  if (parentPropChanged) {
-    state.lastAppliedParentProp = nextParentProp;
-  }
   if (current === null) {
+    const parentPropChanged =
+      nextParentProp !== undefined && nextParentProp !== state.lastAppliedParentProp;
+    if (parentPropChanged) {
+      state.lastAppliedParentProp = nextParentProp;
+    }
     return;
   }
   const prevState: CommitDetailsState = current.getState();
@@ -63,6 +63,17 @@ export function syncCommitDetailsTargetProps(params: {
         ? rawCommitOid.trim()
         : null
       : prevState.commitOid;
+
+  // 切换仓库或提交时重置 parentOid 游标，避免切回旧提交时遗漏外部显式传入的 parentOid
+  if (resolvedRepoId !== prevState.repoId || resolvedCommitOid !== prevState.commitOid) {
+    state.lastAppliedParentProp = undefined;
+  }
+
+  const parentPropChanged =
+    nextParentProp !== undefined && nextParentProp !== state.lastAppliedParentProp;
+  if (parentPropChanged) {
+    state.lastAppliedParentProp = nextParentProp;
+  }
 
   void current.setCommit({
     repoId: resolvedRepoId,

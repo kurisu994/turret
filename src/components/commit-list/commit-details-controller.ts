@@ -66,6 +66,7 @@ export function createCommitDetailsController(
     getHostContext: () => ({
       repoId,
       commitOid,
+      hasDetail: detail !== null,
       selectedParentOid,
       stateVersion,
       indexVersion,

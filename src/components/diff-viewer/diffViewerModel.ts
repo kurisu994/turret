@@ -11,9 +11,56 @@ import type {
 } from '$lib/ipc';
 import type { ImagePreviewReleaser } from './imagePreviewModel';
 import type { HighlightInputLine, HighlightedToken, ShikiHighlightClient, ShikiThemeMode } from './shiki.worker';
-import { formatByteSize, makeDiffLineKey } from './unifiedDiffFormat';
+import {
+  formatByteSize,
+  formatTruncatedReasonLabel,
+  makeChunkKey,
+  makeDiffLineKey,
+} from './unifiedDiffFormat';
 
 export type DiffViewMode = 'unified' | 'split';
+
+/** 大 Diff 默认折叠摘要保护的行数阈值 */
+export const LARGE_DIFF_LINE_THRESHOLD = 400;
+
+/** 大 Diff 默认折叠摘要保护的字节体积阈值（128 KiB） */
+export const LARGE_DIFF_BYTE_THRESHOLD = 128 * 1024;
+
+/** 大 Diff 默认折叠摘要保护的单 Hunk 拆分片数阈值 */
+export const LARGE_DIFF_CHUNK_THRESHOLD = 2;
+
+/** 大 Diff 摘要保护形态：无需保护 / 默认折叠预览 / 后端分片摘要 */
+export type LargeDiffSummaryMode = 'none' | 'folded_preview' | 'chunked_summary';
+
+/** 大 Diff 摘要评估结果 */
+export interface LargeDiffSummaryEvaluation {
+  /** 是否触发大 Diff 按需展开保护 */
+  isLarge: boolean;
+  /** 保护形态 */
+  mode: LargeDiffSummaryMode;
+  /** 绑定仓库、提交、父节点、路径、空白设置与源指纹的唯一身份键 */
+  diffKey: string;
+  /** 总行数 */
+  totalLines: number;
+  /** 总字节体积 */
+  totalBytes: number;
+  /** 最长单行字符数 */
+  maxLineChars: number;
+  /** Hunk 数量 */
+  hunkCount: number;
+  /** 分片总数 */
+  totalChunks: number;
+  /** 已按需展开的分片数 */
+  loadedChunks: number;
+  /** 下一个待按需展开的分片切片（无未加载分片时为 null） */
+  nextUnloadedSlice: DiffChunkSlice | null;
+  /** 触发保护的中文原因列表 */
+  reasons: string[];
+  /** 紧凑统计指标文案 */
+  metricsText: string;
+  /** 当前保护状态中文说明 */
+  protectionHint: string;
+}
 
 /** 拉取单文件或单分片 Diff 的执行器签名 */
 export type DiffFetcher = (request: DiffRequest) => Promise<DiffResponse>;
@@ -485,4 +532,225 @@ export function isSameSelectionTarget(
     a.stateVersion === b.stateVersion &&
     a.indexVersion === b.indexVersion
   );
+}
+
+/** 构造绑定仓库、提交、父节点、路径、基准、忽略空白与源指纹的唯一 Diff 身份键 */
+export function buildLargeDiffIdentityKey(diff: DiffResponse): string {
+  return [
+    diff.repoId,
+    diff.commitOid ?? '',
+    diff.parentOid ?? '',
+    diff.repoPath,
+    diff.basis,
+    diff.ignoreWhitespace ? 'iw1' : 'iw0',
+    diff.sourceFingerprint,
+  ].join('|');
+}
+
+/**
+ * 判定单个 DiffResponse 是否属于大 Diff / 分片 Diff 并生成结构化保护摘要：
+ * - 仅针对 Text 差异生效（Image / ModeOnly / RenameOnly / Binary 保持其专属视图）；
+ * - 后端已启用 `summaryOnly: true` 时返回 `chunked_summary`，保留现有分片目录并支持逐片增量展开；
+ * - 未进入 `summaryOnly` 时，仅在行数、字节体积、截断标记、单 Hunk 超限拆片（`slice.totalChunks > 1`）
+ *   或未全量加载的单分片响应（`diff.lines.length < totalLines`）任一命中时返回 `folded_preview`，
+ *   不会将常规多 Hunk 小文本改动误判为大 Diff。
+ */
+export function evaluateLargeDiffSummary(
+  diff: DiffResponse | null,
+  expandedChunks?: ReadonlyMap<string, readonly DiffLine[]>,
+): LargeDiffSummaryEvaluation {
+  if (diff === null || diff.kind !== 'Text') {
+    return {
+      isLarge: false,
+      mode: 'none',
+      diffKey: '',
+      totalLines: 0,
+      totalBytes: 0,
+      maxLineChars: 0,
+      hunkCount: 0,
+      totalChunks: 0,
+      loadedChunks: 0,
+      nextUnloadedSlice: null,
+      reasons: [],
+      metricsText: '',
+      protectionHint: '',
+    };
+  }
+
+  const diffKey = buildLargeDiffIdentityKey(diff);
+  const totalLines = Math.max(diff.totalLines, diff.lines.length);
+  const totalBytes = Math.max(0, diff.totalBytes);
+  const maxLineChars = Math.max(0, diff.maxLineChars);
+  const sortedChunks = [...diff.chunks].sort((a, b) =>
+    a.hunkIndex !== b.hunkIndex ? a.hunkIndex - b.hunkIndex : a.chunkIndex - b.chunkIndex,
+  );
+  const totalChunks = Math.max(diff.totalChunks, sortedChunks.length);
+  const hunkCount = Math.max(
+    diff.hunkCount,
+    new Set(sortedChunks.map((slice) => slice.hunkIndex)).size,
+  );
+
+  const reasons: string[] = [];
+  for (const truncated of diff.truncatedReasons) {
+    const label = formatTruncatedReasonLabel(truncated);
+    if (!reasons.includes(label)) {
+      reasons.push(label);
+    }
+  }
+
+  if (diff.summaryOnly) {
+    let loadedChunks = 0;
+    let nextUnloadedSlice: DiffChunkSlice | null = null;
+    for (const slice of sortedChunks) {
+      const key = makeChunkKey(slice.hunkIndex, slice.chunkIndex);
+      if (expandedChunks?.has(key)) {
+        loadedChunks += 1;
+      } else if (nextUnloadedSlice === null) {
+        nextUnloadedSlice = slice;
+      }
+    }
+    if (reasons.length === 0) {
+      reasons.push('已启用分片摘要保护');
+    }
+
+    const chunkSummary =
+      sortedChunks.length > 0
+        ? ` · 已展开 ${loadedChunks}/${sortedChunks.length} 分片`
+        : totalChunks > 1
+          ? ` · 共 ${totalChunks} 分片`
+          : '';
+    const metricsText = `${totalLines} 行 · ${formatByteSize(totalBytes)}${chunkSummary}`;
+    const protectionHint =
+      nextUnloadedSlice !== null
+        ? '已启用按分片增量展开保护，点击下方按钮或分片条目按需加载，不一次性渲染全部内容。'
+        : sortedChunks.length > 0
+          ? '当前文件的全部分片已按需展开完成。'
+          : '此大文件超出按片索引上限，当前仅展示统计摘要。';
+
+    return {
+      isLarge: true,
+      mode: 'chunked_summary',
+      diffKey,
+      totalLines,
+      totalBytes,
+      maxLineChars,
+      hunkCount,
+      totalChunks: Math.max(sortedChunks.length, totalChunks),
+      loadedChunks,
+      nextUnloadedSlice,
+      reasons,
+      metricsText,
+      protectionHint,
+    };
+  }
+
+  const hasSplitHunkChunk = sortedChunks.some(
+    (slice) => slice.totalChunks >= LARGE_DIFF_CHUNK_THRESHOLD,
+  );
+  const isPartialChunkResponse = diff.lines.length < totalLines;
+
+  if (totalLines >= LARGE_DIFF_LINE_THRESHOLD) {
+    reasons.push(`变更行数较多（${totalLines} 行）`);
+  }
+  if (totalBytes >= LARGE_DIFF_BYTE_THRESHOLD) {
+    reasons.push(`差异体积较大（${formatByteSize(totalBytes)}）`);
+  }
+  if (hasSplitHunkChunk) {
+    reasons.push(`单区块已拆分为多分片（共 ${totalChunks} 分片）`);
+  }
+  if (isPartialChunkResponse) {
+    reasons.push(`当前仅加载部分分片（${diff.lines.length}/${totalLines} 行）`);
+  }
+
+  if (reasons.length === 0) {
+    return {
+      isLarge: false,
+      mode: 'none',
+      diffKey,
+      totalLines,
+      totalBytes,
+      maxLineChars,
+      hunkCount,
+      totalChunks,
+      loadedChunks: totalChunks,
+      nextUnloadedSlice: null,
+      reasons: [],
+      metricsText: '',
+      protectionHint: '',
+    };
+  }
+
+  let loadedChunks = totalChunks;
+  let nextUnloadedSlice: DiffChunkSlice | null = null;
+
+  if (isPartialChunkResponse) {
+    if (sortedChunks.length > 0) {
+      const lineCountByHunkId = new Map<string, number>();
+      for (const line of diff.lines) {
+        lineCountByHunkId.set(line.hunkId, (lineCountByHunkId.get(line.hunkId) ?? 0) + 1);
+      }
+
+      const slicesByHunkId = new Map<string, DiffChunkSlice[]>();
+      for (const slice of sortedChunks) {
+        const list = slicesByHunkId.get(slice.hunkId);
+        if (list) {
+          list.push(slice);
+        } else {
+          slicesByHunkId.set(slice.hunkId, [slice]);
+        }
+      }
+
+      loadedChunks = 0;
+      for (const slice of sortedChunks) {
+        const presentLines = lineCountByHunkId.get(slice.hunkId) ?? 0;
+        const hunkSlices = slicesByHunkId.get(slice.hunkId) ?? [];
+        const hunkTotalLines = hunkSlices.reduce((sum, item) => sum + item.lineCount, 0);
+        // 按 hunkId 精确归属主响应已载入切片，避免跨 Hunk 误跳过其他 Hunk 的 chunkIndex === 0 切片
+        const isInPrimaryLines =
+          presentLines > 0 &&
+          (slice.totalChunks <= 1 ||
+            (hunkSlices.length >= slice.totalChunks && presentLines >= hunkTotalLines) ||
+            slice.chunkIndex === diff.chunkIndex);
+        const chunkKey = makeChunkKey(slice.hunkIndex, slice.chunkIndex);
+        if (isInPrimaryLines || expandedChunks?.has(chunkKey)) {
+          loadedChunks += 1;
+        } else if (nextUnloadedSlice === null) {
+          nextUnloadedSlice = slice;
+        }
+      }
+    } else {
+      const primaryLoaded = diff.lines.length > 0 ? 1 : 0;
+      loadedChunks = Math.min(totalChunks, primaryLoaded + (expandedChunks?.size ?? 0));
+    }
+  }
+
+  const chunkPart =
+    isPartialChunkResponse && totalChunks > 0
+      ? ` · 已展开 ${loadedChunks}/${totalChunks} 分片`
+      : hasSplitHunkChunk && totalChunks > 1
+        ? ` · ${totalChunks} 分片`
+        : hunkCount > 0
+          ? ` · ${hunkCount} 区块`
+          : '';
+  const metricsText = `${totalLines} 行 · ${formatByteSize(totalBytes)}${chunkPart}`;
+  const protectionHint =
+    nextUnloadedSlice !== null
+      ? '大文件差异已默认折叠保护；展开后仍保持按分片增量加载，不一次性渲染全部内容。'
+      : '大文件差异已默认折叠以保持滚动流畅，点击“展开查看差异”按需渲染。';
+
+  return {
+    isLarge: true,
+    mode: 'folded_preview',
+    diffKey,
+    totalLines,
+    totalBytes,
+    maxLineChars,
+    hunkCount,
+    totalChunks,
+    loadedChunks,
+    nextUnloadedSlice,
+    reasons,
+    metricsText,
+    protectionHint,
+  };
 }

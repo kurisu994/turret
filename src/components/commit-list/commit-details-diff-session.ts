@@ -41,6 +41,7 @@ export interface CommitDetailsDiffSnapshot {
 export interface CommitDetailsSessionHostContext {
   repoId: string | null;
   commitOid: string | null;
+  hasDetail: boolean;
   selectedParentOid: string | null;
   stateVersion: number;
   indexVersion: number;
@@ -337,7 +338,12 @@ export function createCommitDetailsDiffSession(
 
   async function selectFile(repoPath: string | null): Promise<DiffResponse | null> {
     const host = deps.getHostContext();
-    if (deps.isDisposed() || host.repoId === null || host.commitOid === null) {
+    if (
+      deps.isDisposed() ||
+      host.repoId === null ||
+      host.commitOid === null ||
+      !host.hasDetail
+    ) {
       return null;
     }
     const nextPath =
@@ -366,7 +372,12 @@ export function createCommitDetailsDiffSession(
     }
     ignoreWhitespace = nextValue;
     const host = deps.getHostContext();
-    if (selectedFilePath === null || host.repoId === null || host.commitOid === null) {
+    if (
+      selectedFilePath === null ||
+      host.repoId === null ||
+      host.commitOid === null ||
+      !host.hasDetail
+    ) {
       deps.onStateChange();
       return null;
     }
@@ -381,6 +392,7 @@ export function createCommitDetailsDiffSession(
       deps.isDisposed() ||
       host.repoId === null ||
       host.commitOid === null ||
+      !host.hasDetail ||
       selectedFilePath === null
     ) {
       return null;

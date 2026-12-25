@@ -236,6 +236,16 @@ export function createCommitDetailsChunkExpander(
         deps.onDroppedStaleDiff('superseded_request', true);
         return null;
       }
+      if (
+        latest.baseDiff === null ||
+        latest.baseDiff.sourceFingerprint !== capturedBaseDiff.sourceFingerprint ||
+        latest.baseDiff.repoPath !== capturedRepoPath ||
+        normalizeOptionalOid(latest.baseDiff.parentOid) !== capturedParentOid
+      ) {
+        clearExpandingKey(chunkKey);
+        deps.onDroppedStaleDiff('source_fingerprint_mismatch', true);
+        return null;
+      }
 
       clearExpandingKey(chunkKey);
       const nextErrors = new Map(chunkErrors);
