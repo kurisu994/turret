@@ -125,7 +125,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     getExternalOpenWindowRegistry: () => ui.externalOpenWindowRegistry,
     getWindowLabel: () => derived.currentWindowLabel,
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     },
     getPendingManualRefresh: () => ui.pendingManualRefresh,
     setPendingManualRefresh: (next) => {
@@ -144,6 +144,10 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
     nextOperationId: (prefix) => generateUniqueOperationId(prefix),
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    setNotice: (notice) => {
+      ui.setShellNotice(notice);
+    },
   });
 
   const commitAi = createCommitAiController({
@@ -152,7 +156,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     sanitizeToolbarError: deps.sanitizeToolbarError,
     getIsAnyOperationBusy: () => derived.isAnyOperationBusy,
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     },
     handleIncomingSnapshot: repoSnapshot.handleIncomingSnapshot,
     executeRepoCommit: repoWrite.executeRepoCommit,
@@ -191,7 +195,13 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
       ) {
         repoOperationState.clearRepoNeedsRecovery(repoId);
         repoStore.setError(null);
-        ui.activeShellNotice = `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`;
+        ui.setShellNotice({
+          level: 'success',
+          category: 'success',
+          title: '仓库状态已恢复',
+          message: `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`,
+          nextStep: null,
+        });
         return true;
       }
       return false;
@@ -199,7 +209,14 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
       const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
       if (isSameActiveRepoSession(repoId, capturedGen)) {
         repoStore.setError(normalized);
-        ui.activeShellNotice = `刷新恢复失败 [${normalized.code}]：${normalized.message}`;
+        ui.setShellNotice({
+          level: 'error',
+          category: 'error',
+          title: '刷新恢复失败',
+          message: `刷新恢复失败 [${normalized.code}]：${normalized.message}`,
+          nextStep: '请确认仓库目录可访问且无外部 Git 锁后再次点击「刷新恢复」。',
+          errorCode: normalized.code,
+        });
       }
       return false;
     }

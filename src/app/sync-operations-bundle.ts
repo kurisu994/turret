@@ -50,7 +50,7 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     getActivePullStrategy: () => derived.activePullStrategy,
     repoOperationState: deps.repoOperationState,
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     },
     switchToWorkingCopyView: deps.switchToWorkingCopyView,
     loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,

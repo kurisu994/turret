@@ -7,6 +7,10 @@ import {
 import { repoStore } from '$stores/repo.svelte';
 import type { ActivityController } from './activity-types';
 import { parseBranchWritePartialOutcome } from './branch-input';
+import {
+  formatShellNoticePlainText,
+  type ShellNoticePayload,
+} from './branch-operation-feedback';
 import { isRefTreeConsistentWithSnapshot } from './ref-tree';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 
@@ -35,6 +39,8 @@ export interface BranchOperationDeps {
   isAnyOperationBusy: () => boolean;
   repoOperationState: RepoOperationState;
   setNotice: (notice: string | null) => void;
+  /** 可选结构化通知写入通道（存在时保留精确分级与下一步指引，缺省回退至纯文本 setNotice） */
+  setStructuredNotice?: (notice: ShellNoticePayload | null) => void;
   getHistoryRefName: () => string | null;
   setHistoryRefName: (ref: string | null) => void;
   clearSelectedCommitOid: () => void;
@@ -50,6 +56,18 @@ export interface BranchOperationDeps {
   switchToWorkingCopyView: () => void;
   closeAllBranchDialogs: () => void;
   clearBranchDefaultStartPoint: () => void;
+}
+
+/** 统一发送分支操作结构化通知（向后兼容仅注入纯文本 setNotice 的测试调用方） */
+export function emitBranchNotice(
+  deps: Pick<BranchOperationDeps, 'setNotice' | 'setStructuredNotice'>,
+  payload: ShellNoticePayload | null,
+): void {
+  if (deps.setStructuredNotice) {
+    deps.setStructuredNotice(payload);
+    return;
+  }
+  deps.setNotice(payload === null ? null : formatShellNoticePlainText(payload));
 }
 
 /** 创建分支写操作共享协同辅助 */
@@ -84,7 +102,14 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
           repoId: params.targetRepoId,
           source: 'branch_recovery',
         });
-        deps.setNotice(recoveryNotice);
+        emitBranchNotice(deps, {
+          level: 'warning',
+          category: 'partial',
+          title: '需刷新恢复',
+          message: recoveryNotice,
+          nextStep: '请点击顶部恢复横幅中的「刷新恢复」同步最新仓库状态后再继续操作。',
+          errorCode: params.error.code,
+        });
       }
       return true;
     }
@@ -182,7 +207,16 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
             source: 'branch_recovery',
           });
         }
-        deps.setNotice(fullyRefreshed ? successNotice : refreshFailedNotice);
+        emitBranchNotice(deps, {
+          level: 'warning',
+          category: 'partial',
+          title: fullyRefreshed ? '部分完成（已刷新状态）' : '部分完成（状态尚未同步）',
+          message: fullyRefreshed ? successNotice : refreshFailedNotice,
+          nextStep: fullyRefreshed
+            ? '请核对最新分支与工作区状态后再决定后续操作。'
+            : '请点击「刷新恢复」同步最新快照与引用树，勿重复提交。',
+          errorCode: params.error.code,
+        });
       }
       return true;
     }
@@ -197,7 +231,13 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
       return false;
     }
     if (repoStore.activeRepoId === repoId) {
-      deps.setNotice(reason);
+      emitBranchNotice(deps, {
+        level: 'warning',
+        category: 'rejected',
+        title: '操作已拦截（等待刷新恢复）',
+        message: reason,
+        nextStep: '请先点击顶部恢复横幅中的「刷新恢复」，待状态一致后再重试分支写操作。',
+      });
     }
     return true;
   }

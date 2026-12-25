@@ -15,6 +15,12 @@ import type {
   CloneCloseCoordinator,
 } from './bookmark-clone-workflow';
 import type { BranchOpDialogState } from './branch-dialog-model';
+import {
+  formatShellNoticePlainText,
+  inferShellNoticeFromText,
+  type ShellNoticeInput,
+  type ShellNoticePayload,
+} from './branch-operation-feedback';
 import type { PendingManualRefresh } from './repo-snapshot-controller';
 import type { AppliedRepoMeta } from './snapshot-sync-controller';
 import type {
@@ -54,6 +60,7 @@ export class ShellViewState {
   systemPrefersDark = $state<boolean>(false);
   activeView = $state<ShellActiveView>('working_copy');
   activeShellNotice = $state<string | null>(null);
+  activeShellNoticeMeta = $state<ShellNoticePayload | null>(null);
   sidebarVisible = $state<boolean>(true);
   diffViewMode = $state<DiffViewMode>('unified');
   ignoreWhitespace = $state<boolean>(false);
@@ -155,6 +162,28 @@ export class ShellViewState {
     this.branchDefaultUpstreamLabel = params.upstreamLabel;
     this.branchCreateDialogOpen = true;
     return token;
+  }
+
+  /** 统一写入或清空主壳通知（同步维护纯文本兼容字段与结构化语义分级元信息） */
+  setShellNotice(notice: ShellNoticeInput): void {
+    if (notice === null) {
+      this.activeShellNotice = null;
+      this.activeShellNoticeMeta = null;
+      return;
+    }
+    if (typeof notice === 'string') {
+      const trimmed = notice.trim();
+      if (trimmed.length === 0) {
+        this.activeShellNotice = null;
+        this.activeShellNoticeMeta = null;
+        return;
+      }
+      this.activeShellNotice = notice;
+      this.activeShellNoticeMeta = inferShellNoticeFromText(notice);
+      return;
+    }
+    this.activeShellNotice = formatShellNoticePlainText(notice);
+    this.activeShellNoticeMeta = notice;
   }
 
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */

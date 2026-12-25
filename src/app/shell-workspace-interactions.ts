@@ -38,7 +38,7 @@ export function createShellNavigationWiring(deps: ShellNavigationWiringDeps) {
       ui.activeView = view;
     },
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     },
     getHistoryRefName: () => ui.historyRefName,
     setHistoryRefName: (ref) => {
@@ -120,7 +120,7 @@ export function createShellWorkspaceInteractions(
       ui.activeCloneCloseCoordinator = next;
     },
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     },
     sanitizeToolbarError: deps.sanitizeToolbarError,
     nextOperationId: (prefix) => generateUniqueOperationId(prefix),
@@ -188,7 +188,7 @@ export function createShellWorkspaceInteractions(
       closeOpenQuicklyPanel: bookmarkClone.closeOpenQuicklyPanel,
       getShellNotice: () => ui.activeShellNotice,
       setShellNotice: (notice) => {
-        ui.activeShellNotice = notice;
+        ui.setShellNotice(notice);
       },
       getSelectedFileEntry: () => derived.selectedFileEntry,
       getIsAnyOperationBusy: () => derived.isAnyOperationBusy,

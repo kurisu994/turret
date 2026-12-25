@@ -41,7 +41,10 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     isAnyOperationBusy: () => derived.isAnyOperationBusy,
     repoOperationState: deps.repoOperationState,
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
+    },
+    setStructuredNotice: (notice) => {
+      ui.setShellNotice(notice);
     },
     getHistoryRefName: () => ui.historyRefName,
     setHistoryRefName: (ref) => {
@@ -93,7 +96,10 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     openBranchCreateDialogState: (params) =>
       ui.openBranchCreateDialogState(params),
     setNotice: (notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
+    },
+    setStructuredNotice: (notice) => {
+      ui.setShellNotice(notice);
     },
     switchToWorkingCopyView: deps.switchToWorkingCopyView,
     sanitizeToolbarError: deps.sanitizeToolbarError,

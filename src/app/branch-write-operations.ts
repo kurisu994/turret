@@ -8,9 +8,15 @@ import {
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
 import { generateUniqueOperationId } from './operation-id';
-import { isLocalChangesOverwrittenConflict } from './sync-outcome';
+import {
+  buildBranchCancelledNotice,
+  classifyBranchCommandError,
+} from './branch-operation-feedback';
 import type { BranchOperationDeps } from './branch-operation-support';
-import { createBranchOperationSupport } from './branch-operation-support';
+import {
+  createBranchOperationSupport,
+  emitBranchNotice,
+} from './branch-operation-support';
 
 interface BranchCreateTriggerPayload {
   repoId: string;
@@ -101,11 +107,15 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
           repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
         }
         const kindLabel = trackUpstream ? '本地跟踪分支' : '分支';
-        deps.setNotice(
-          payload.checkoutAfterCreate
+        emitBranchNotice(deps, {
+          level: 'success',
+          category: 'success',
+          title: payload.checkoutAfterCreate ? '创建并检出分支完成' : '创建分支完成',
+          message: payload.checkoutAfterCreate
             ? `已创建并检出${kindLabel} ${payload.name} (state v${response.snapshot.stateVersion})。`
             : `已创建${kindLabel} ${payload.name} (state v${response.snapshot.stateVersion})。`,
-        );
+          nextStep: null,
+        });
       }
       activityController.completeTask(task.taskId, {
         message: `分支 ${payload.name} 创建完成 (state v${response.snapshot.stateVersion})`,
@@ -140,6 +150,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
+            emitBranchNotice(
+              deps,
+              buildBranchCancelledNotice({
+                actionLabel: `创建分支 ${payload.name}`,
+                stateVersion: rescannedVersion,
+              }),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -152,6 +169,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
           repoId: targetRepoId,
           source: 'branch_create',
         });
+        emitBranchNotice(
+          deps,
+          classifyBranchCommandError('create', normalized, `创建分支 ${payload.name}`),
+        );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {
@@ -235,7 +256,18 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.clearErrorForSource(targetRepoId, 'branch_checkout');
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
-        deps.setNotice(`已检出 ${displayRef} (state v${response.snapshot.stateVersion})。`);
+        const enteredDetached = response.snapshot.headKind === 'Detached';
+        emitBranchNotice(deps, {
+          level: 'success',
+          category: 'success',
+          title: enteredDetached ? '已检出（进入分离头）' : '检出完成',
+          message: enteredDetached
+            ? `已检出 ${displayRef} 并进入分离头状态 (state v${response.snapshot.stateVersion})。`
+            : `已检出 ${displayRef} (state v${response.snapshot.stateVersion})。`,
+          nextStep: enteredDetached
+            ? '如需在该提交上继续开发并保留新提交，可点击状态横幅「在此创建分支」。'
+            : null,
+        });
       }
       activityController.completeTask(task.taskId, {
         message: `检出 ${displayRef} 完成 (state v${response.snapshot.stateVersion})`,
@@ -268,6 +300,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
+            emitBranchNotice(
+              deps,
+              buildBranchCancelledNotice({
+                actionLabel: `检出 ${displayRef}`,
+                stateVersion: rescannedVersion,
+              }),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -281,10 +320,9 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
           repoId: targetRepoId,
           source: 'branch_checkout',
         });
-        deps.setNotice(
-          isLocalChangesOverwrittenConflict(normalized)
-            ? `无法检出 ${displayRef}：工作区存在会被覆盖的未提交改动，已中止检出并完整保留原有改动。`
-            : `检出 ${displayRef} 失败 [${normalized.code}]：${normalized.message}`,
+        emitBranchNotice(
+          deps,
+          classifyBranchCommandError('checkout', normalized, `检出 ${displayRef}`),
         );
         void rescanRepoSnapshot(targetRepoId).catch(() => {});
         void loadRefsForActiveRepo(targetRepoId, capturedGen, {
@@ -360,7 +398,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         if (deps.getHistoryRefName() === `refs/heads/${oldName}`) {
           deps.setHistoryRefName(`refs/heads/${newName}`);
         }
-        deps.setNotice(`已将分支 ${oldName} 重命名为 ${newName} (state v${response.snapshot.stateVersion})。`);
+        emitBranchNotice(deps, {
+          level: 'success',
+          category: 'success',
+          title: '分支重命名完成',
+          message: `已将分支 ${oldName} 重命名为 ${newName} (state v${response.snapshot.stateVersion})。`,
+          nextStep: null,
+        });
       }
       activityController.completeTask(task.taskId, {
         message: `分支重命名完成 (state v${response.snapshot.stateVersion})`,
@@ -392,6 +436,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
+            emitBranchNotice(
+              deps,
+              buildBranchCancelledNotice({
+                actionLabel: `重命名分支 ${oldName}`,
+                stateVersion: rescannedVersion,
+              }),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -404,6 +455,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
           repoId: targetRepoId,
           source: 'branch_rename',
         });
+        emitBranchNotice(
+          deps,
+          classifyBranchCommandError('rename', normalized, `重命名分支 ${oldName}`),
+        );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {

@@ -4,12 +4,20 @@ import {
   invokeCommand,
   invokeRepoOperationExit,
   normalizeCommandError,
+  type CommandError,
   type CommitRequest,
   type RepoOperationExitActionKind,
   type RepoSnapshot,
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
+import { redactCommandError } from '../components/toolbar/Activity.redact';
 import type { ActivityController } from './activity-types';
+import {
+  buildBranchCancelledNotice,
+  classifyBranchCommandError,
+  classifyOperationExitOutcome,
+  type ShellNoticeInput,
+} from './branch-operation-feedback';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 
 /** 仓库写操作控制器显式依赖 */
@@ -25,6 +33,10 @@ export interface RepoWriteOperationsDeps {
     options?: { skipRefsReload?: boolean },
   ) => void;
   nextOperationId: (prefix: string) => string;
+  /** 可选命令错误脱敏函数（缺省回退至 redactCommandError，确保凭据与敏感信息绝不泄漏） */
+  sanitizeToolbarError?: (error: CommandError) => CommandError;
+  /** 可选主壳结构化通知回调（用于 Continue / Skip / Abort 完成后向用户反馈真实结果） */
+  setNotice?: (notice: ShellNoticeInput) => void;
 }
 
 /** 创建仓库写操作控制器 */
@@ -37,8 +49,9 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     rescanRepoSnapshot,
     syncStoresAfterSnapshotApplied,
   } = deps;
+  const sanitizeError = deps.sanitizeToolbarError ?? redactCommandError;
 
-  /** 执行进行中仓库操作出口（Continue / Skip / Abort）：接入后端真实 execute_operation_exit 与按仓隔离忙碌态 */
+  /** 执行进行中仓库操作出口（Continue / Skip / Abort）：接入后端真实 execute_operation_exit、按仓隔离忙碌态与真实结果反馈 */
   async function runRepoOperationExit(
     action: RepoOperationExitActionKind,
   ): Promise<void> {
@@ -46,7 +59,12 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     if (!snap || snap.operationKind === 'None') {
       return;
     }
-    if (action === 'continue' && !snap.allowedActions.canContinueOperation) {
+    const hasUnresolvedConflicts =
+      snap.conflictCount > 0 || snap.conflictedPaths.length > 0;
+    if (
+      action === 'continue' &&
+      (!snap.allowedActions.canContinueOperation || hasUnresolvedConflicts)
+    ) {
       return;
     }
     if (
@@ -60,6 +78,7 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     }
 
     const targetRepoId = snap.repoId;
+    const previousOperationKind = snap.operationKind;
     const capturedGen = repoStore.selectionGeneration;
     const operationId = deps.nextOperationId(`operation-${action}`);
     const labelMap: Record<RepoOperationExitActionKind, string> = {
@@ -67,12 +86,17 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
       skip: 'Skip Operation Step',
       abort: 'Abort Operation',
     };
+    const actionZhMap: Record<RepoOperationExitActionKind, string> = {
+      continue: '继续当前操作',
+      skip: '跳过当前提交',
+      abort: '中止当前操作',
+    };
     const cancellable = action !== 'abort';
 
     const task = activityController.startTask({
       operationId,
       repoId: targetRepoId,
-      title: `${labelMap[action]} (${snap.operationKind})`,
+      title: `${labelMap[action]} (${previousOperationKind})`,
       operationType: 'operation_exit',
       cancellable,
       backendCancellable: cancellable,
@@ -92,11 +116,44 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
         expectedIndexVersion: snap.indexVersion,
       });
       const rescanned = await rescanRepoSnapshot(targetRepoId);
+      const outcome = classifyOperationExitOutcome({
+        previousOperationKind,
+        action,
+        afterSnapshot: rescanned,
+      });
+
+      if (outcome.hasRemainingConflicts) {
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
+          deps.setNotice?.(outcome.notice);
+        }
+        activityController.failTask(task.taskId, {
+          code: 'RepoConflict',
+          message: outcome.activityMessage,
+          retryable: false,
+          details: {
+            operationKind: rescanned.operationKind,
+            conflictCount: rescanned.conflictCount,
+            conflictedPaths: rescanned.conflictedPaths,
+          },
+        });
+        return;
+      }
+
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        if (outcome.completed) {
+          repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
+          if (repoStore.lastError?.code === 'RepoConflict') {
+            repoStore.setError(null);
+          }
+        }
+        deps.setNotice?.(outcome.notice);
+      }
       activityController.completeTask(task.taskId, {
-        message: `${labelMap[action]} 完成 (state v${rescanned.stateVersion})`,
+        message: outcome.activityMessage,
       });
     } catch (err) {
-      const normalized = normalizeCommandError(err);
+      const normalized = sanitizeError(normalizeCommandError(err));
       if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
@@ -106,16 +163,68 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           } catch {
             // 重扫失败不阻断已取消终态收口
           }
+          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            deps.setNotice?.(
+              buildBranchCancelledNotice({
+                actionLabel: actionZhMap[action],
+                stateVersion: rescannedVersion,
+              }),
+            );
+          }
         }
         activityController.markCancelled(task.taskId, {
           stateVersion: rescannedVersion,
         });
-      } else {
+        // P1-2：与 branch-*-operations.ts 对齐，取消经重扫与 warning 通知收口后直接返回，绝不向 StatusBanner 抛错渲染红卡
+        return;
+      }
+
+      let rescannedConflictSnap: RepoSnapshot | null = null;
+      if (
+        normalized.code === 'RepoConflict' &&
+        isSameActiveRepoSession(targetRepoId, capturedGen)
+      ) {
+        try {
+          rescannedConflictSnap = await rescanRepoSnapshot(targetRepoId);
+        } catch {
+          // 重扫失败时回落为常规错误反馈
+        }
+      }
+      const advancedToNextConflict =
+        normalized.code === 'RepoConflict' &&
+        rescannedConflictSnap !== null &&
+        (rescannedConflictSnap.conflictCount > 0 ||
+          rescannedConflictSnap.conflictedPaths.length > 0);
+
+      if (advancedToNextConflict && rescannedConflictSnap !== null) {
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
-          repoStore.setError(normalized);
+          repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
+          const conflictOutcome = classifyOperationExitOutcome({
+            previousOperationKind,
+            action,
+            afterSnapshot: rescannedConflictSnap,
+          });
+          deps.setNotice?.(conflictOutcome.notice);
         }
         activityController.failTask(task.taskId, normalized);
+        // P1-2：多步操作推进命中下一步冲突时，由冲突恢复横幅与 warning 通知接管，不写入 repoStore.lastError 也不抛给 StatusBanner 叠加红卡
+        return;
       }
+
+      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        repoStore.setError(normalized, {
+          repoId: targetRepoId,
+          source: 'operation_exit',
+        });
+        deps.setNotice?.(
+          classifyBranchCommandError(
+            'operation_exit',
+            normalized,
+            actionZhMap[action],
+          ),
+        );
+      }
+      activityController.failTask(task.taskId, normalized);
       throw normalized;
     } finally {
       repoOperationState.clearInFlightWriteOp(targetRepoId, operationId);

@@ -7,13 +7,25 @@ import {
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
 import { generateUniqueOperationId } from './operation-id';
+import { formatHeadIdentityLabel } from './branch-dialog-summary';
+import {
+  buildBranchCancelledNotice,
+  classifyBranchCommandError,
+  classifyMergeOutcome,
+  classifyRebaseOutcome,
+  formatShellNoticePlainText,
+  resolveLatestRefTargetOid,
+} from './branch-operation-feedback';
 import {
   isBranchConflictError,
   isLocalChangesOverwrittenConflict,
   isSnapshotInConflictOrOperation,
 } from './sync-outcome';
 import type { BranchOperationDeps } from './branch-operation-support';
-import { createBranchOperationSupport } from './branch-operation-support';
+import {
+  createBranchOperationSupport,
+  emitBranchNotice,
+} from './branch-operation-support';
 
 function nextOperationId(prefix: string): string {
   return generateUniqueOperationId(prefix);
@@ -44,6 +56,7 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
     mode: 'merge' | 'rebase';
     refArg: string;
     displayRef: string;
+    sourceTargetOid?: string | null;
     noFastForward?: boolean;
   }): Promise<{ ok: boolean; conflictTakeover: boolean; partialHandled?: boolean }> {
     const snap = repoStore.snapshot;
@@ -65,6 +78,12 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const beforeHeadOid = snap.headOid;
+    const targetHeadLabel = formatHeadIdentityLabel({
+      headBranch: snap.headBranch,
+      headKind: snap.headKind,
+      headOid: snap.headOid,
+    }).code;
     const isMerge = params.mode === 'merge';
     const operationId = nextOperationId(isMerge ? 'branch-merge' : 'branch-rebase');
     const actionLabel = isMerge
@@ -109,23 +128,44 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
       });
 
+      // P2-3：优先从写后最新 response.refs 解析源引用实际 targetOid，未命中再回退到旧 sourceTargetOid
+      const latestSourceTargetOid = isMerge
+        ? resolveLatestRefTargetOid(
+            response.refs,
+            params.refArg,
+            params.sourceTargetOid ?? null,
+          )
+        : null;
+
+      const outcome = isMerge
+        ? classifyMergeOutcome({
+            sourceDisplayRef: params.displayRef,
+            targetHeadLabel,
+            beforeHeadOid,
+            sourceTargetOid: latestSourceTargetOid,
+            noFastForward: params.noFastForward === true,
+            afterSnapshot: response.snapshot,
+          })
+        : classifyRebaseOutcome({
+            ontoDisplayRef: params.displayRef,
+            targetHeadLabel,
+            beforeHeadOid,
+            afterSnapshot: response.snapshot,
+          });
+
       // 形态 A：响应返回 Ok(BranchOperationResponse) 但快照已处于冲突或 Merging/Rebasing 状态 -> 绝不报为成功
-      if (isSnapshotInConflictOrOperation(response.snapshot)) {
+      if (outcome.resultKind === 'conflict') {
         const conflictCount = Math.max(
           response.snapshot.conflictCount,
           response.snapshot.conflictedPaths.length,
         );
-        const conflictNotice =
-          conflictCount > 0
-            ? `${actionLabel} 检测到 ${conflictCount} 处冲突，已切回 Working Copy 并交由状态横幅接管，请解决冲突后继续或中止。`
-            : `${actionLabel} 进入 ${response.snapshot.operationKind} 冲突/中断状态，已切回 Working Copy 并交由状态横幅接管。`;
         if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
           switchToWorkingCopyView();
-          deps.setNotice(conflictNotice);
+          emitBranchNotice(deps, outcome.notice);
         }
         activityController.failTask(task.taskId, {
           code: 'RepoConflict',
-          message: conflictNotice,
+          message: formatShellNoticePlainText(outcome.notice),
           retryable: false,
           details: {
             operationKind: response.snapshot.operationKind,
@@ -142,10 +182,10 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
           isMerge ? 'branch_merge' : 'branch_rebase',
         );
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
-        deps.setNotice(`${actionLabel} 完成 (state v${response.snapshot.stateVersion})。`);
+        emitBranchNotice(deps, outcome.notice);
       }
       activityController.completeTask(task.taskId, {
-        message: `${actionLabel} 完成 (state v${response.snapshot.stateVersion})`,
+        message: outcome.activityMessage,
       });
       return { ok: true, conflictTakeover: false };
     } catch (err) {
@@ -176,7 +216,13 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
-            deps.setNotice(`${actionLabel} 已取消。`);
+            emitBranchNotice(
+              deps,
+              buildBranchCancelledNotice({
+                actionLabel,
+                stateVersion: rescannedVersion,
+              }),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -225,11 +271,21 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
                   rescannedSnap.conflictedPaths.length,
                 )
               : 0;
-            deps.setNotice(
-              count > 0
-                ? `${actionLabel} 检测到 ${count} 处冲突，已切回 Working Copy 并交由状态横幅接管，请解决冲突后继续或中止。`
-                : `${actionLabel} 发生冲突，已切回 Working Copy 并交由状态横幅接管。`,
-            );
+            emitBranchNotice(deps, {
+              level: 'warning',
+              category: 'conflict',
+              title: isMerge
+                ? '合并存在冲突，已进入合并恢复流程'
+                : '变基存在冲突，已进入变基恢复流程',
+              message:
+                count > 0
+                  ? `${actionLabel} 检测到 ${count} 处冲突，已切回 Working Copy 并交由状态横幅接管。`
+                  : `${actionLabel} 发生冲突，已切回 Working Copy 并交由状态横幅接管。`,
+              nextStep: isMerge
+                ? '请在状态横幅中用外部编辑器解决冲突并在工作区暂存，全部暂存后点击 Continue，或随时点击 Abort 安全中止。'
+                : '请在状态横幅中解决冲突并暂存后点击 Continue；如需跳过当前提交可点击 Skip，或随时点击 Abort 安全中止。',
+              errorCode: 'RepoConflict',
+            });
           }
           return { ok: false, conflictTakeover: true };
         }
@@ -240,7 +296,10 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
             repoId: targetRepoId,
             source: isMerge ? 'branch_merge' : 'branch_rebase',
           });
-          deps.setNotice(`无法${actionLabel}：工作区存在会被覆盖的未提交改动，已中止操作并完整保留原有改动。`);
+          emitBranchNotice(
+            deps,
+            classifyBranchCommandError(params.mode, conflictErr, actionLabel),
+          );
         }
         throw conflictErr;
       }
@@ -250,6 +309,10 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
           repoId: targetRepoId,
           source: isMerge ? 'branch_merge' : 'branch_rebase',
         });
+        emitBranchNotice(
+          deps,
+          classifyBranchCommandError(params.mode, normalized, actionLabel),
+        );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {

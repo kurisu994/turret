@@ -7,8 +7,15 @@ import {
 } from '$lib/ipc';
 import { generateUniqueOperationId } from './operation-id';
 import { isBranchTargetOidChangedError } from './branch-input';
+import {
+  buildBranchCancelledNotice,
+  classifyBranchCommandError,
+} from './branch-operation-feedback';
 import type { BranchOperationDeps } from './branch-operation-support';
-import { createBranchOperationSupport } from './branch-operation-support';
+import {
+  createBranchOperationSupport,
+  emitBranchNotice,
+} from './branch-operation-support';
 
 function nextOperationId(prefix: string): string {
   return generateUniqueOperationId(prefix);
@@ -113,7 +120,15 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
           deps.setHistoryRefName(null);
           deps.clearSelectedCommitOid();
         }
-        deps.setNotice(`已删除分支 ${shortName} (state v${response.snapshot.stateVersion})。`);
+        emitBranchNotice(deps, {
+          level: 'success',
+          category: 'success',
+          title: force ? '强制删除分支完成' : '安全删除分支完成',
+          message: force
+            ? `已强制删除本地分支 ${shortName}（-D，state v${response.snapshot.stateVersion}）。`
+            : `已安全删除本地分支 ${shortName}（-d，state v${response.snapshot.stateVersion}）。`,
+          nextStep: null,
+        });
       }
       activityController.completeTask(task.taskId, {
         message: `分支 ${shortName} 已删除 (state v${response.snapshot.stateVersion})`,
@@ -145,6 +160,13 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
+            emitBranchNotice(
+              deps,
+              buildBranchCancelledNotice({
+                actionLabel: `删除分支 ${shortName}`,
+                stateVersion: rescannedVersion,
+              }),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -164,10 +186,11 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
           repoId: targetRepoId,
           source: 'branch_delete',
         });
+        emitBranchNotice(
+          deps,
+          classifyBranchCommandError('delete', surfacedError, `删除分支 ${shortName}`),
+        );
         if (normalized.code === 'StaleState') {
-          if (oidChanged) {
-            deps.setNotice(`分支 ${shortName} 目标提交已变化，已中止删除并刷新状态，请核对最新提交后重新确认。`);
-          }
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
           void loadRefsForActiveRepo(targetRepoId, capturedGen, {
             invalidateHistoryOnRefChange: true,
