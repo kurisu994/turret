@@ -25,6 +25,11 @@ import ImageDiff from '../../src/components/diff-viewer/ImageDiff.svelte';
 import * as ImageDiffModule from '../../src/components/diff-viewer/ImageDiff.svelte';
 import MetadataDiff from '../../src/components/diff-viewer/MetadataDiff.svelte';
 import * as MetadataDiffModule from '../../src/components/diff-viewer/MetadataDiff.svelte';
+import * as ImagePreviewModelModule from '../../src/components/diff-viewer/imagePreviewModel';
+import * as ImagePreviewEncodingModule from '../../src/components/diff-viewer/imagePreviewEncoding';
+import * as ImagePreviewAuditModule from '../../src/components/diff-viewer/imagePreviewAudit';
+import * as ImagePreviewSessionSupportModule from '../../src/components/diff-viewer/imagePreviewSessionSupport';
+import * as ImagePreviewSessionModule from '../../src/components/diff-viewer/imagePreviewSession';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1600,6 +1605,11 @@ async function compileClientImageDiffForMount(
     './UnifiedDiff.svelte': {
       formatByteSize,
     },
+    './imagePreviewModel': ImagePreviewModelModule,
+    './imagePreviewEncoding': ImagePreviewEncodingModule,
+    './imagePreviewAudit': ImagePreviewAuditModule,
+    './imagePreviewSessionSupport': ImagePreviewSessionSupportModule,
+    './imagePreviewSession': ImagePreviewSessionModule,
   };
 
   const factory = new Function(

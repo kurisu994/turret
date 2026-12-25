@@ -46,6 +46,10 @@ import UnifiedDiff from '../../src/components/diff-viewer/UnifiedDiff.svelte';
 import * as UnifiedDiffModule from '../../src/components/diff-viewer/UnifiedDiff.svelte';
 import DiffViewer from '../../src/components/diff-viewer/DiffViewer.svelte';
 import * as DiffViewerModule from '../../src/components/diff-viewer/DiffViewer.svelte';
+import * as UnifiedDiffFormatModule from '../../src/components/diff-viewer/unifiedDiffFormat';
+import * as UnifiedDiffRowsModule from '../../src/components/diff-viewer/unifiedDiffRows';
+import * as DiffViewerModelModule from '../../src/components/diff-viewer/diffViewerModel';
+import * as DiffViewerControllerModule from '../../src/components/diff-viewer/diffViewerController';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -786,6 +790,10 @@ async function compileClientDiffViewerForMount(
     '@tanstack/svelte-virtual': tanstackVirtualModule,
     '$lib/ipc': ipcModule,
     './shiki.worker': shikiWorkerModule,
+    './unifiedDiffFormat': UnifiedDiffFormatModule,
+    './unifiedDiffRows': UnifiedDiffRowsModule,
+    './diffViewerModel': DiffViewerModelModule,
+    './diffViewerController': DiffViewerControllerModule,
   };
 
   const resolveDep = (deps: Record<string, unknown>, specifier: string): unknown => {
