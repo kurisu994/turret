@@ -119,3 +119,16 @@ export function evaluateRenameDialogValidation(
   );
   return validatePlainBranchNameInput(dialog.newName, others);
 }
+
+export {
+  buildBranchCreateSummary,
+  buildBranchOpSummary,
+  classifyCheckoutTargetRef,
+  formatHeadIdentityLabel,
+  formatReadableRefLabel,
+  type BranchCreateSummaryContext,
+  type BranchOpRiskLevel,
+  type BranchOpStructuredSummary,
+  type BranchOpSummaryContext,
+  type BranchOpSummaryKind,
+} from './branch-dialog-summary';

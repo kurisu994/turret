@@ -79,6 +79,7 @@
     headBranch={repoStore.snapshot?.headBranch ?? null}
     headKind={repoStore.snapshot?.headKind ?? null}
     headOid={repoStore.snapshot?.headOid ?? null}
+    browsingRefName={shellDerived.sidebarSelectedRef}
     onClose={branchOps.closeBranchOpDialog}
     onSubmit={branchOps.handleBranchOpDialogSubmit}
     onDialogChange={(next) => {
@@ -106,13 +107,14 @@
   showRecovery={shellDerived.activeRepoNeedsRecovery && repoStore.activeRepoId !== null}
   recoveryReason={shellDerived.activeRepoRecoveryReason}
   notice={ui.activeShellNotice}
+  noticeMeta={ui.activeShellNoticeMeta}
   onRecover={() => {
     if (repoStore.activeRepoId !== null) {
       void repoPipeline.recoverRepoAfterBranchRefreshFailure(repoStore.activeRepoId);
     }
   }}
   onDismissNotice={() => {
-    ui.activeShellNotice = null;
+    ui.setShellNotice(null);
   }}
 />
 
@@ -132,7 +134,7 @@
       ui.settingsOpen = false;
     }}
     onNotice={(notice) => {
-      ui.activeShellNotice = notice;
+      ui.setShellNotice(notice);
     }}
     onAiSaved={(savedAi) => {
       void aiConfigController.handleUserExplicitAiSave(savedAi);

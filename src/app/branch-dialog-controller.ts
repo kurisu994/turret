@@ -18,9 +18,14 @@ import {
 } from './branch-input';
 import {
   buildCheckoutDialogOptions,
+  classifyCheckoutTargetRef,
   evaluateRenameDialogValidation,
   type BranchOpDialogState,
 } from './branch-dialog-model';
+import {
+  formatShellNoticePlainText,
+  type ShellNoticePayload,
+} from './branch-operation-feedback';
 import { resolveFullRefNameForEntry } from './ref-tree';
 
 /** 分支对话框业务控制器依赖 */
@@ -46,6 +51,7 @@ export interface BranchDialogControllerDeps {
     upstreamLabel: string | null;
   }) => number;
   setNotice: (notice: string | null) => void;
+  setStructuredNotice?: (notice: ShellNoticePayload | null) => void;
   switchToWorkingCopyView: () => void;
   sanitizeToolbarError: (error: CommandError) => CommandError;
   isSameActiveRepoSession: (repoId: string, generation: number) => boolean;
@@ -60,6 +66,7 @@ export interface BranchDialogControllerDeps {
     mode: 'merge' | 'rebase';
     refArg: string;
     displayRef: string;
+    sourceTargetOid?: string | null;
     noFastForward?: boolean;
   }) => Promise<{ ok: boolean; conflictTakeover: boolean; partialHandled?: boolean }>;
   executeCheckoutRef: (
@@ -70,6 +77,14 @@ export interface BranchDialogControllerDeps {
 
 /** 创建分支操作对话框业务控制器 */
 export function createBranchDialogController(deps: BranchDialogControllerDeps) {
+  function emitDialogNotice(payload: ShellNoticePayload | null): void {
+    if (deps.setStructuredNotice) {
+      deps.setStructuredNotice(payload);
+      return;
+    }
+    deps.setNotice(payload === null ? null : formatShellNoticePlainText(payload));
+  }
+
   /** 打开新建分支对话框附加预填选项（如 F2a 提交 OID 模式或 F1 远端跟踪分支预填名与上游展示标签） */
   interface OpenNewBranchDialogOptions {
     startPointKind?: BranchStartPointKind;
@@ -104,7 +119,13 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
         snap.headKind === 'Unborn' &&
         !snap.allowedActions.canCreateBranchAtHead
       ) {
-        deps.setNotice('空仓库尚无提交，无法基于当前 HEAD 创建新分支。');
+        emitDialogNotice({
+          level: 'warning',
+          category: 'rejected',
+          title: '空仓库无法基于 HEAD 建分支',
+          message: '空仓库尚无提交，无法基于当前 HEAD 创建新分支。',
+          nextStep: '请先暂存并提交首个根提交，或在侧栏右键远端分支选择「创建本地跟踪分支…」。',
+        });
       }
       return;
     }
@@ -216,7 +237,13 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       return;
     }
     if (entry.isHead) {
-      deps.setNotice('无法删除当前检出的分支（HEAD），请先切换到其他分支。');
+      emitDialogNotice({
+        level: 'warning',
+        category: 'rejected',
+        title: '无法删除当前检出分支',
+        message: '无法删除当前检出的分支（HEAD），请先切换到其他分支。',
+        nextStep: '先检出其他本地分支后，再重新执行删除。',
+      });
       return;
     }
     deps.resetBranchCreateDialogState();
@@ -247,14 +274,24 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       return;
     }
     if (entry.isHead) {
-      deps.setNotice('当前分支即合并目标，无法合并到自身。');
+      emitDialogNotice({
+        level: 'warning',
+        category: 'rejected',
+        title: '无需合并到自身',
+        message: '当前分支即合并目标，无法合并到自身。',
+        nextStep: '请选择另一条分支作为合并来源。',
+      });
       return;
     }
     if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
       deps.switchToWorkingCopyView();
-      deps.setNotice(
-        `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行合并。`,
-      );
+      emitDialogNotice({
+        level: 'warning',
+        category: 'conflict',
+        title: '当前存在未完成操作或冲突',
+        message: `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行合并。`,
+        nextStep: '请先在 Working Copy 状态横幅解决冲突后点击 Continue，或点击 Abort 中止原操作。',
+      });
       return;
     }
     deps.resetBranchCreateDialogState();
@@ -279,14 +316,24 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       return;
     }
     if (entry.isHead) {
-      deps.setNotice('当前分支即变基目标，无法变基到自身。');
+      emitDialogNotice({
+        level: 'warning',
+        category: 'rejected',
+        title: '无需变基到自身',
+        message: '当前分支即变基目标，无法变基到自身。',
+        nextStep: '请选择另一条分支作为变基基准。',
+      });
       return;
     }
     if (snap.operationKind !== 'None' || snap.conflictCount > 0) {
       deps.switchToWorkingCopyView();
-      deps.setNotice(
-        `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行变基。`,
-      );
+      emitDialogNotice({
+        level: 'warning',
+        category: 'conflict',
+        title: '当前存在未完成操作或冲突',
+        message: `仓库当前处于 ${snap.operationKind} 状态，请先通过状态横幅完成或中止后再执行变基。`,
+        nextStep: '请先在 Working Copy 状态横幅解决冲突后点击 Continue，或点击 Abort 中止原操作。',
+      });
       return;
     }
     deps.resetBranchCreateDialogState();
@@ -341,8 +388,17 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       }
       deps.setBranchOpDialog({ ...dialog, touched: true, submitting: true, error: null });
       try {
-        await deps.executeRenameBranch(dialog.entry.shortName, dialog.newName);
-        if (isSameDialogSession()) {
+        const result = await deps.executeRenameBranch(
+          dialog.entry.shortName,
+          dialog.newName,
+        );
+        if (result === null) {
+          // P2-1：并发忙碌跳过或后端取消返回 null 时保留弹窗与用户输入（partialOutcome 已由内部关闭）
+          const current = deps.getBranchOpDialog();
+          if (isSameDialogSession() && current?.kind === 'rename') {
+            deps.setBranchOpDialog({ ...current, submitting: false });
+          }
+        } else if (isSameDialogSession()) {
           deps.setBranchOpDialog(null);
         }
       } catch (err) {
@@ -361,13 +417,19 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       }
       deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
       try {
-        await deps.executeDeleteBranch({
+        const result = await deps.executeDeleteBranch({
           fullRefName: dialog.fullRefName,
           shortName: dialog.entry.shortName,
           expectedOid: dialog.expectedOid,
           force: dialog.force,
         });
-        if (isSameDialogSession()) {
+        if (result === null) {
+          // P2-1：并发忙碌跳过或后端取消返回 null 时保留弹窗与用户选项（partialOutcome 已由内部关闭）
+          const current = deps.getBranchOpDialog();
+          if (isSameDialogSession() && current?.kind === 'delete') {
+            deps.setBranchOpDialog({ ...current, submitting: false });
+          }
+        } else if (isSameDialogSession()) {
           deps.setBranchOpDialog(null);
         }
       } catch (err) {
@@ -395,6 +457,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
           mode: 'merge',
           refArg,
           displayRef: dialog.entry.shortName,
+          sourceTargetOid: dialog.entry.targetOid,
           noFastForward: dialog.noFastForward,
         });
         if (
@@ -463,10 +526,28 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       });
       return;
     }
+    // P1-3：同步拦截「已是当前 HEAD」提交（含表单回车），杜绝冗余 repoCheckoutRef 与假成功通知
+    const snap = repoStore.snapshot;
+    const checkoutClassification = classifyCheckoutTargetRef({
+      targetRef: target,
+      checkoutOptions: buildCheckoutDialogOptions(deps.getActiveRepoRefs()),
+      headBranch: snap?.headBranch ?? null,
+      headKind: snap?.headKind ?? null,
+      headOid: snap?.headOid ?? null,
+    });
+    if (checkoutClassification.category === 'already_head') {
+      return;
+    }
     deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
     try {
-      await deps.executeCheckoutRef(target, { rethrowError: true });
-      if (isSameDialogSession()) {
+      const result = await deps.executeCheckoutRef(target, { rethrowError: true });
+      if (result === null) {
+        // P2-1：并发忙碌跳过或后端取消返回 null 时保留弹窗与用户输入（partialOutcome 已由内部关闭）
+        const current = deps.getBranchOpDialog();
+        if (isSameDialogSession() && current?.kind === 'checkout') {
+          deps.setBranchOpDialog({ ...current, submitting: false });
+        }
+      } else if (isSameDialogSession()) {
         deps.setBranchOpDialog(null);
       }
     } catch (err) {
