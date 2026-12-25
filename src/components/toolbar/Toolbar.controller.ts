@@ -1,51 +1,47 @@
-import {
-  ACTION_CATALOG,
-  TAURI_ACTION_EVENT_NAME,
-  getActionById,
-  normalizeShortcut,
-  type ActionRuntimeContext,
-} from '$lib/actions';
+import { getActionById, type ActionRuntimeContext } from '$lib/actions';
 import {
   listenCurrentWindowIpcEvent,
   normalizeCommandError,
   type CommandError,
   type IpcEventEnvelope,
-  type UnlistenFn,
 } from '$lib/ipc';
-import {
-  actionsStore,
-  shouldInterceptShortcut,
-  type ActionsStore,
-  type LocalActionHandler,
-} from '$stores/actions.svelte';
-import {
-  detectKeyboardPlatform,
-  formatKeyboardInputShortcut,
-  type DeliveredWavesOption,
-  type KeyboardEventLike,
-  type KeyboardPlatform,
+import { actionsStore } from '$stores/actions.svelte';
+import type {
+  DeliveredWavesOption,
+  KeyboardEventLike,
+  KeyboardPlatform,
 } from '$stores/focus.svelte';
 import {
-  type ToolbarControllerOptions,
-  type ToolbarController,
+  buildToolbarButtonDescriptors,
+  evaluateToolbarActionEnablement,
+} from './Toolbar.capability';
+import { createToolbarExecutionGuard } from './Toolbar.dedup';
+import {
+  createToolbarHandlerRegistry,
+  registerInitialToolbarHandlers,
+} from './Toolbar.handlers';
+import {
+  handleToolbarKeyDown,
+  type ToolbarKeyboardHost,
+} from './Toolbar.keyboard';
+import {
+  createNativeMenuBindingManager,
+  resolveNativeMenuEnvelope,
+  validateNativeMenuDispatchMeta,
+} from './Toolbar.nativeMenu';
+import {
   DEFAULT_DEDUP_WINDOW_MS,
-  type ToolbarActionSource,
-  type ToolbarControllerState,
-  type ToolbarDispatchOutcome,
-  MAX_INVOCATION_TOKENS,
   sanitizeToolbarError,
-  TOOLBAR_ACTION_IDS,
   type ToolbarActionEnablement,
+  type ToolbarActionSource,
   type ToolbarButtonDescriptor,
+  type ToolbarController,
+  type ToolbarControllerOptions,
+  type ToolbarControllerState,
   type ToolbarDispatchMeta,
+  type ToolbarDispatchOutcome,
   type ToolbarNativeMenuEventOptions,
 } from './Toolbar.types';
-import {
-  evaluateToolbarActionEnablement,
-  buildToolbarButtonDescriptors,
-  parseNativeMenuActionPayload,
-  extractPayloadRepoGeneration,
-} from './Toolbar.capability';
 
 /**
  * 创建工具栏同源动作控制器：
@@ -56,7 +52,6 @@ import {
 export function createToolbarController(
   options: ToolbarControllerOptions = {},
 ): ToolbarController {
-  let linkedActions: ActionsStore = options.actions ?? actionsStore;
   const getEffectiveDeliveredWaves = (): DeliveredWavesOption | undefined =>
     options.getDeliveredWaves ? options.getDeliveredWaves() : options.deliveredWaves;
   const getEffectiveDeliveredActionIds = ():
@@ -70,32 +65,58 @@ export function createToolbarController(
   const now = options.now ?? (() => Date.now());
   const defaultPlatform = options.platform;
   const subscribeEventFn = options.subscribeEvent ?? listenCurrentWindowIpcEvent;
-  let storeBindingActive = options.bindStoreImmediately ?? true;
 
-  const coreHandlers = new Map<string, LocalActionHandler>();
-  const wrappedHandlers = new Map<string, LocalActionHandler>();
-  const actionsStoreUnregisters = new Map<string, () => void>();
-  const inFlightActions = new Set<string>();
-  // 一次性同步交接令牌：仅允许 dispatch -> linkedActions.dispatchAction 同步入口消费一次，
-  // 绝不覆盖异步 await 周期，防止异步期间外部 dispatchAction 绕过 in-flight 互斥锁。
-  const pendingControllerHandoff = new Map<string, symbol>();
-  const recentExecutions = new Map<
-    string,
-    { atMs: number; source: ToolbarActionSource }
-  >();
-  const seenInvocationTokens = new Set<string>();
-  const invocationTokenQueue: string[] = [];
+  const executionGuard = createToolbarExecutionGuard({ dedupWindowMs });
   const dispatchCountByAction = new Map<string, number>();
   const listeners = new Set<(state: ToolbarControllerState) => void>();
 
-  let nativeMenuUnlistens: UnlistenFn[] = [];
-  let nativeMenuBound = false;
-  let nativeMenuBindingGeneration = 0;
   let lastDispatch: ToolbarDispatchOutcome | null = null;
   let lastError: CommandError | null = null;
   let disposed = false;
 
+  const handlerRegistry = createToolbarHandlerRegistry({
+    initialActions: options.actions ?? actionsStore,
+    bindStoreImmediately: options.bindStoreImmediately ?? true,
+    executionGuard,
+    isDisposed: () => disposed,
+    now,
+    onDirectStart: () => {
+      lastError = null;
+    },
+    onDirectSuccess: (actionId, outcome) => {
+      dispatchCountByAction.set(
+        actionId,
+        (dispatchCountByAction.get(actionId) ?? 0) + 1,
+      );
+      lastDispatch = outcome;
+    },
+    onDirectError: (error, outcome) => {
+      lastError = error;
+      lastDispatch = outcome;
+    },
+    onStateChange: () => {
+      notify();
+    },
+  });
+
+  registerInitialToolbarHandlers(handlerRegistry, options);
+
+  const nativeMenuManager = createNativeMenuBindingManager({
+    subscribeEvent: subscribeEventFn,
+    isDisposed: () => disposed,
+    onEnvelope: (envelope) => {
+      void handleNativeMenuEvent(envelope);
+    },
+    onError: (error) => {
+      lastError = error;
+    },
+    onStateChange: () => {
+      notify();
+    },
+  });
+
   function getContext(override?: Partial<ActionRuntimeContext>): ActionRuntimeContext {
+    const linkedActions = handlerRegistry.getLinkedActions();
     const base: ActionRuntimeContext = options.getContext
       ? options.getContext()
       : {
@@ -118,11 +139,11 @@ export function createToolbarController(
       counts[id] = count;
     }
     return {
-      inFlightActionIds: [...inFlightActions],
+      inFlightActionIds: executionGuard.getInFlightActionIds(),
       lastDispatch,
       lastError,
       dispatchCountByAction: counts,
-      nativeMenuBound,
+      nativeMenuBound: nativeMenuManager.isBound(),
       disposed,
     };
   }
@@ -134,192 +155,9 @@ export function createToolbarController(
     }
   }
 
-  function recordInvocationToken(token: string): void {
-    if (seenInvocationTokens.has(token)) {
-      return;
-    }
-    seenInvocationTokens.add(token);
-    invocationTokenQueue.push(token);
-    while (invocationTokenQueue.length > MAX_INVOCATION_TOKENS) {
-      const evicted = invocationTokenQueue.shift();
-      if (evicted !== undefined) {
-        seenInvocationTokens.delete(evicted);
-      }
-    }
-  }
-
-  function isDuplicateTrigger(
-    actionId: string,
-    invocationToken: string | null,
-    timestampMs: number,
-  ): 'in_flight' | 'deduplicated' | null {
-    if (inFlightActions.has(actionId)) {
-      return 'in_flight';
-    }
-    if (invocationToken !== null && seenInvocationTokens.has(invocationToken)) {
-      return 'deduplicated';
-    }
-    if (dedupWindowMs > 0) {
-      const recent = recentExecutions.get(actionId);
-      if (recent !== undefined && timestampMs - recent.atMs >= 0 && timestampMs - recent.atMs <= dedupWindowMs) {
-        return 'deduplicated';
-      }
-    }
-    return null;
-  }
-
-  function registerActionHandler(
-    actionId: string,
-    handler: LocalActionHandler,
-  ): () => void {
-    if (disposed) {
-      return () => {};
-    }
-
-    // 替换旧处理器前先注销 actionsStore 中对应条目，避免多份并存
-    actionsStoreUnregisters.get(actionId)?.();
-    actionsStoreUnregisters.delete(actionId);
-    coreHandlers.set(actionId, handler);
-
-    // 注册到 actionsStore 的同源包装器：无论从外部 actionsStore.dispatchAction 直接进入，
-    // 还是经本控制器 dispatch 进入，均共用同一去重与 in-flight 保护且仅执行核心业务一次。
-    const wrappedForActionsStore: LocalActionHandler = async (ctx) => {
-      if (disposed) {
-        return;
-      }
-      const activeHandoff = pendingControllerHandoff.get(actionId);
-      if (activeHandoff !== undefined) {
-        // 同步入口立刻消费一次性豁免令牌，不再覆盖整个 await 周期
-        pendingControllerHandoff.delete(actionId);
-        await handler(ctx);
-        return;
-      }
-
-      const currentMs = now();
-      const dup = isDuplicateTrigger(actionId, null, currentMs);
-      if (dup !== null) {
-        return;
-      }
-
-      inFlightActions.add(actionId);
-      recentExecutions.set(actionId, { atMs: currentMs, source: 'programmatic' });
-      lastError = null;
-      notify();
-
-      try {
-        await handler(ctx);
-        dispatchCountByAction.set(
-          actionId,
-          (dispatchCountByAction.get(actionId) ?? 0) + 1,
-        );
-        lastDispatch = {
-          actionId,
-          source: 'programmatic',
-          executed: true,
-          deduplicated: false,
-        };
-      } catch (err) {
-        lastError = sanitizeToolbarError(normalizeCommandError(err));
-        lastDispatch = {
-          actionId,
-          source: 'programmatic',
-          executed: false,
-          deduplicated: false,
-          reason: 'handler_error',
-          error: lastError,
-        };
-        throw err;
-      } finally {
-        inFlightActions.delete(actionId);
-        notify();
-      }
-    };
-
-    wrappedHandlers.set(actionId, wrappedForActionsStore);
-    if (storeBindingActive) {
-      const unregisterStore = linkedActions.registerHandler(
-        actionId,
-        wrappedForActionsStore,
-      );
-      actionsStoreUnregisters.set(actionId, unregisterStore);
-    }
-
-    return () => {
-      if (coreHandlers.get(actionId) === handler) {
-        coreHandlers.delete(actionId);
-        wrappedHandlers.delete(actionId);
-        actionsStoreUnregisters.get(actionId)?.();
-        actionsStoreUnregisters.delete(actionId);
-      }
-    };
-  }
-
-  /** 将本控制器全部已注册处理器绑定到指定 actionsStore，返回幂等解绑函数（供组件挂载/卸载使用） */
-  function bindActionsStore(store: ActionsStore): () => void {
-    if (disposed) {
-      return () => {};
-    }
-    for (const unregister of actionsStoreUnregisters.values()) {
-      unregister();
-    }
-    actionsStoreUnregisters.clear();
-
-    linkedActions = store;
-    storeBindingActive = true;
-
-    const localUnregisters: Array<() => void> = [];
-    for (const [actionId, wrapped] of wrappedHandlers.entries()) {
-      const unreg = store.registerHandler(actionId, wrapped);
-      actionsStoreUnregisters.set(actionId, unreg);
-      localUnregisters.push(unreg);
-    }
-
-    let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
-      for (const unreg of localUnregisters) {
-        unreg();
-      }
-      if (linkedActions === store) {
-        actionsStoreUnregisters.clear();
-        storeBindingActive = false;
-      }
-    };
-  }
-
-  if (options.onOpenQuickly) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY, options.onOpenQuickly);
-  }
-  if (options.onOpenRepo) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_REPO, options.onOpenRepo);
-  }
-  if (options.onRefreshRepo) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.REFRESH, options.onRefreshRepo);
-  }
-  if (options.onFetchRepo) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.FETCH, options.onFetchRepo);
-  }
-  if (options.onPullRepo) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.PULL, options.onPullRepo);
-  }
-  if (options.onPushRepo) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, options.onPushRepo);
-  }
-  if (options.onNewBranch) {
-    registerActionHandler(TOOLBAR_ACTION_IDS.NEW_BRANCH, options.onNewBranch);
-  }
-  if (options.onCheckoutBranch) {
-    registerActionHandler(
-      TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH,
-      options.onCheckoutBranch,
-    );
-  }
-
-  function hasHandler(actionId: string): boolean {
-    return coreHandlers.has(actionId) || linkedActions.hasHandler(actionId);
+  function recordOutcome(outcome: ToolbarDispatchOutcome): void {
+    lastDispatch = outcome;
+    notify();
   }
 
   function applyHostCapabilityGuard(
@@ -355,8 +193,8 @@ export function createToolbarController(
       evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves: getEffectiveDeliveredWaves(),
         deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(actionId),
+        inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+        hasHandler: handlerRegistry.hasHandler(actionId),
         enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
         isShortcut: evalOpts?.isShortcut ?? false,
         source: evalOpts?.source,
@@ -374,8 +212,8 @@ export function createToolbarController(
     return buildToolbarButtonDescriptors(ctx, {
       deliveredWaves: getEffectiveDeliveredWaves(),
       deliveredActionIds: getEffectiveDeliveredActionIds(),
-      inFlightActionIds: inFlightActions,
-      hasHandler,
+      inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+      hasHandler: handlerRegistry.hasHandler,
       platform: descOpts?.platform ?? defaultPlatform,
     });
   }
@@ -396,105 +234,33 @@ export function createToolbarController(
     }
 
     const currentMs = now();
-    const invocationToken =
-      meta?.invocationId && meta.invocationId.trim().length > 0
-        ? `inv:${actionId}:${meta.invocationId.trim()}`
-        : meta?.eventKey && meta.eventKey.trim().length > 0
-          ? `evt:${actionId}:${meta.eventKey.trim()}`
-          : null;
+    const invocationToken = executionGuard.buildInvocationToken(actionId, meta);
 
     // 原生菜单定向窗口标签、活动窗口、跨仓与选择代次前置守卫（10F P0-07）
     if (source === 'native_menu') {
-      const targetWindowLabel =
-        typeof meta?.targetWindowLabel === 'string' &&
-        meta.targetWindowLabel.trim().length > 0
-          ? meta.targetWindowLabel.trim()
-          : null;
-      if (targetWindowLabel !== null) {
-        const currentWindowLabel =
-          meta?.currentWindowLabel !== undefined
-            ? meta.currentWindowLabel
-            : options.getWindowLabel
-              ? options.getWindowLabel()
-              : null;
-        if (
-          typeof currentWindowLabel === 'string' &&
-          currentWindowLabel.trim().length > 0 &&
-          currentWindowLabel.trim() !== targetWindowLabel
-        ) {
-          const windowMismatchOutcome: ToolbarDispatchOutcome = {
-            actionId,
-            source,
-            executed: false,
-            deduplicated: false,
-            reason: 'window_mismatch',
-          };
-          lastDispatch = windowMismatchOutcome;
-          notify();
-          return windowMismatchOutcome;
-        }
-      }
-
-      const windowActive =
-        meta?.isWindowActive ?? (options.isWindowActive ? options.isWindowActive() : true);
-      if (!windowActive) {
-        const inactiveOutcome: ToolbarDispatchOutcome = {
+      const guardReason = validateNativeMenuDispatchMeta(meta, options);
+      if (guardReason !== null) {
+        const rejectedOutcome: ToolbarDispatchOutcome = {
           actionId,
           source,
           executed: false,
           deduplicated: false,
-          reason: 'inactive_window',
+          reason: guardReason,
         };
-        lastDispatch = inactiveOutcome;
-        notify();
-        return inactiveOutcome;
-      }
-      if (
-        options.getActiveRepoId &&
-        meta?.targetRepoId !== undefined &&
-        meta.targetRepoId !== null
-      ) {
-        const currentRepoId = options.getActiveRepoId();
-        if (currentRepoId !== meta.targetRepoId) {
-          const mismatchOutcome: ToolbarDispatchOutcome = {
-            actionId,
-            source,
-            executed: false,
-            deduplicated: false,
-            reason: 'repo_mismatch',
-          };
-          lastDispatch = mismatchOutcome;
-          notify();
-          return mismatchOutcome;
-        }
-      }
-      const expectedEpoch =
-        meta?.expectedSelectionEpoch ?? meta?.expectedGeneration ?? null;
-      const currentEpochGetter =
-        options.getSelectionEpoch ?? options.getRepoGeneration;
-      if (currentEpochGetter !== undefined && expectedEpoch !== null) {
-        const currentGen = currentEpochGetter();
-        if (currentGen !== expectedEpoch) {
-          const staleOutcome: ToolbarDispatchOutcome = {
-            actionId,
-            source,
-            executed: false,
-            deduplicated: false,
-            reason: 'stale_generation',
-          };
-          lastDispatch = staleOutcome;
-          notify();
-          return staleOutcome;
-        }
+        recordOutcome(rejectedOutcome);
+        return rejectedOutcome;
       }
     }
 
-    // 优先执行幂等与短窗防双触发守卫（即使因时间窗或 in-flight 被拦截，也必须立即登记 invocationToken，
-    // 彻底杜绝 0ms 键盘 + 10ms 全局菜单(被短窗拦截) + 100ms 专属菜单(同 invocationId) 二次执行）
-    const duplicateReason = isDuplicateTrigger(actionId, invocationToken, currentMs);
+    // 优先执行幂等与短窗防双触发守卫（即使因时间窗或 in-flight 被拦截，也必须立即登记 invocationToken）
+    const duplicateReason = executionGuard.isDuplicate(
+      actionId,
+      invocationToken,
+      currentMs,
+    );
     if (duplicateReason !== null) {
       if (invocationToken !== null) {
-        recordInvocationToken(invocationToken);
+        executionGuard.recordInvocationToken(invocationToken);
       }
       const dedupOutcome: ToolbarDispatchOutcome = {
         actionId,
@@ -503,14 +269,13 @@ export function createToolbarController(
         deduplicated: true,
         reason: duplicateReason,
       };
-      lastDispatch = dedupOutcome;
-      notify();
+      recordOutcome(dedupOutcome);
       return dedupOutcome;
     }
 
     const ctx = getContext(meta?.contextOverride);
     const actionDef = getActionById(actionId);
-    // 原生菜单栏点击不依赖单面板焦点（非选区动作与 menu.sync 启用规则严格同源），文本输入保护仍由 evaluateTextInputFocusGuard 无条件执行
+    // 原生菜单栏点击不依赖单面板焦点（非选区动作与 menu.sync 启用规则严格同源），文本输入保护仍无条件执行
     const enforceFocusScope =
       source === 'native_menu' &&
       actionDef !== undefined &&
@@ -522,8 +287,8 @@ export function createToolbarController(
       evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves: getEffectiveDeliveredWaves(),
         deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(actionId),
+        inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+        hasHandler: handlerRegistry.hasHandler(actionId),
         enforceFocusScope,
         source,
         isShortcut: source === 'keyboard',
@@ -538,25 +303,19 @@ export function createToolbarController(
         deduplicated: false,
         reason: enablement.reason ?? 'not_implemented',
       };
-      lastDispatch = skippedOutcome;
-      notify();
+      recordOutcome(skippedOutcome);
       return skippedOutcome;
     }
 
-    if (invocationToken !== null) {
-      recordInvocationToken(invocationToken);
-    }
-    inFlightActions.add(actionId);
-    recentExecutions.set(actionId, { atMs: currentMs, source });
+    executionGuard.markStarted(actionId, invocationToken, currentMs, source);
     lastError = null;
     notify();
 
+    const linkedActions = handlerRegistry.getLinkedActions();
     try {
-      // 当底层 actionsStore 已放行该动作波次且有处理器时，严格委托 actionsStore.dispatchAction 同源分发；
-      // 使用一次性同步交接令牌，绝不在 await 期间豁免外部并发分发。
+      // 当底层 actionsStore 已放行该动作波次且有处理器时，直接委托 actionsStore.dispatchAction 同源分发（不引入额外 async 跳数）
       if (linkedActions.canExecute(actionId, ctx)) {
-        const handoffToken = Symbol(`toolbar-handoff:${actionId}`);
-        pendingControllerHandoff.set(actionId, handoffToken);
+        const handoffToken = executionGuard.beginHandoff(actionId);
         try {
           const storeResult = await linkedActions.dispatchAction(actionId, ctx);
           if (!storeResult.executed) {
@@ -583,14 +342,11 @@ export function createToolbarController(
             return failedOutcome;
           }
         } finally {
-          if (pendingControllerHandoff.get(actionId) === handoffToken) {
-            pendingControllerHandoff.delete(actionId);
-          }
+          executionGuard.endHandoff(actionId, handoffToken);
         }
       } else {
-        // 11B 扩展动作（如 view.history / window.bookmarks / repo.amend_toggle / remote.*）及仅改说明 Amend 下的 repo.commit / composer.ai_generate
-        // 已通过上方 evaluateToolbarActionEnablement 完整门禁；优先执行控制器核心处理器，否则回退调用 actionsStore 已注册处理器保持同源。
-        const coreHandler = coreHandlers.get(actionId);
+        // 11B 扩展动作及仅改说明 Amend 下的提交/AI 动作优先执行核心处理器，否则回退调用 actionsStore 已注册处理器
+        const coreHandler = handlerRegistry.getCoreHandler(actionId);
         if (coreHandler) {
           await coreHandler(ctx);
         } else {
@@ -606,14 +362,11 @@ export function createToolbarController(
             lastDispatch = noHandlerOutcome;
             return noHandlerOutcome;
           }
-          const handoffToken = Symbol(`toolbar-handoff:${actionId}`);
-          pendingControllerHandoff.set(actionId, handoffToken);
+          const handoffToken = executionGuard.beginHandoff(actionId);
           try {
             await storeHandler(ctx);
           } finally {
-            if (pendingControllerHandoff.get(actionId) === handoffToken) {
-              pendingControllerHandoff.delete(actionId);
-            }
+            executionGuard.endHandoff(actionId, handoffToken);
           }
         }
       }
@@ -644,336 +397,68 @@ export function createToolbarController(
       lastDispatch = errOutcome;
       return errOutcome;
     } finally {
-      inFlightActions.delete(actionId);
+      executionGuard.markFinished(actionId);
       notify();
     }
   }
 
-  async function triggerFromButton(
+  function triggerFromButton(
     actionId: string,
     meta?: ToolbarDispatchMeta,
   ): Promise<ToolbarDispatchOutcome> {
-    return await dispatch(actionId, 'toolbar_button', meta);
+    return dispatch(actionId, 'toolbar_button', meta);
   }
 
-  async function handleKeyDown(
+  const keyboardHost: ToolbarKeyboardHost = {
+    isDisposed: () => disposed,
+    getDefaultPlatform: () => defaultPlatform,
+    getContext,
+    now,
+    hasHandler: handlerRegistry.hasHandler,
+    isDuplicateTrigger: (actionId, token, timestampMs) =>
+      executionGuard.isDuplicate(actionId, token, timestampMs),
+    evaluateShortcutEnablement: (actionId, ctx) =>
+      applyHostCapabilityGuard(
+        actionId,
+        evaluateToolbarActionEnablement(actionId, ctx, {
+          deliveredWaves: getEffectiveDeliveredWaves(),
+          deliveredActionIds: getEffectiveDeliveredActionIds(),
+          inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+          hasHandler: handlerRegistry.hasHandler(actionId),
+          enforceFocusScope: true,
+          isShortcut: true,
+        }),
+      ),
+    recordOutcome,
+    dispatchKeyboard: (actionId, meta) => dispatch(actionId, 'keyboard', meta),
+  };
+
+  function handleKeyDown(
     event: KeyboardEventLike,
     keyOpts?: {
       platform?: KeyboardPlatform;
       contextOverride?: Partial<ActionRuntimeContext>;
     },
   ): Promise<ToolbarDispatchOutcome | null> {
-    if (disposed || event.defaultPrevented === true || event.repeat === true) {
-      return null;
-    }
-
-    const platform = keyOpts?.platform ?? defaultPlatform ?? detectKeyboardPlatform();
-    const pressedShortcut = formatKeyboardInputShortcut(event, platform);
-    if (!pressedShortcut) {
-      return null;
-    }
-
-    const ctx = getContext(keyOpts?.contextOverride);
-    const matchedActions = ACTION_CATALOG.filter((action) => {
-      const raw =
-        platform === 'macos' ? action.macosShortcut : action.windowsShortcut;
-      return raw !== null && normalizeShortcut(raw) === pressedShortcut;
-    });
-
-    if (matchedActions.length === 0) {
-      return null;
-    }
-
-    const action =
-      matchedActions.find((candidate) => shouldInterceptShortcut(candidate, ctx)) ??
-      matchedActions[0];
-
-    // 文本输入焦点下，native_first 与 disabled_in_text_input 均不调用 preventDefault
-    if (ctx.isTextInputFocused) {
-      if (action.textInputPriority === 'native_first') {
-        return {
-          actionId: action.id,
-          source: 'keyboard',
-          executed: false,
-          deduplicated: false,
-          reason: 'yielded_to_text_input',
-        };
-      }
-      if (action.textInputPriority === 'disabled_in_text_input') {
-        return {
-          actionId: action.id,
-          source: 'keyboard',
-          executed: false,
-          deduplicated: false,
-          reason: 'disabled_in_text_input',
-        };
-      }
-    }
-
-    // 若短窗内刚通过原生菜单或按钮执行过同一动作，阻止 WebView 默认重载/快捷键副作用并记为去重
-    const preDup = isDuplicateTrigger(action.id, null, now());
-    if (preDup !== null && hasHandler(action.id)) {
-      event.preventDefault?.();
-      const dedupOutcome: ToolbarDispatchOutcome = {
-        actionId: action.id,
-        source: 'keyboard',
-        executed: false,
-        deduplicated: true,
-        reason: preDup,
-      };
-      lastDispatch = dedupOutcome;
-      notify();
-      return dedupOutcome;
-    }
-
-    const enablement = applyHostCapabilityGuard(
-      action.id,
-      evaluateToolbarActionEnablement(action.id, ctx, {
-        deliveredWaves: getEffectiveDeliveredWaves(),
-        deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: inFlightActions,
-        hasHandler: hasHandler(action.id),
-        enforceFocusScope: true,
-        isShortcut: true,
-      }),
-    );
-
-    // 不可执行或无处理器时绝不拦截浏览器/系统默认行为
-    if (!enablement.enabled) {
-      return {
-        actionId: action.id,
-        source: 'keyboard',
-        executed: false,
-        deduplicated: false,
-        reason: enablement.reason ?? 'not_implemented',
-      };
-    }
-
-    event.preventDefault?.();
-    return await dispatch(action.id, 'keyboard', {
-      contextOverride: keyOpts?.contextOverride,
-      platform,
-    });
+    return handleToolbarKeyDown(keyboardHost, event, keyOpts);
   }
 
-  async function handleNativeMenuEvent(
+  function handleNativeMenuEvent(
     envelope: IpcEventEnvelope<unknown>,
     menuOpts?: ToolbarNativeMenuEventOptions,
   ): Promise<ToolbarDispatchOutcome | null> {
     if (disposed) {
-      return null;
+      return Promise.resolve(null);
     }
-    const parsed = parseNativeMenuActionPayload(envelope.eventName, envelope.payload);
-    if (!parsed) {
-      return null;
+    const resolved = resolveNativeMenuEnvelope(envelope, menuOpts, options);
+    if (resolved === null) {
+      return Promise.resolve(null);
     }
-
-    // 1. 窗口标签定向校验：若载荷携带 windowLabel 且与当前窗口标签不符则直接丢弃（10F P0-07）
-    const currentWindowLabel =
-      menuOpts?.currentWindowLabel !== undefined
-        ? menuOpts.currentWindowLabel
-        : options.getWindowLabel
-          ? options.getWindowLabel()
-          : null;
-    if (
-      parsed.windowLabel !== null &&
-      typeof currentWindowLabel === 'string' &&
-      currentWindowLabel.trim().length > 0 &&
-      parsed.windowLabel !== currentWindowLabel.trim()
-    ) {
-      const windowMismatchOutcome: ToolbarDispatchOutcome = {
-        actionId: parsed.actionId,
-        source: 'native_menu',
-        executed: false,
-        deduplicated: false,
-        reason: 'window_mismatch',
-      };
-      lastDispatch = windowMismatchOutcome;
-      notify();
-      return windowMismatchOutcome;
+    if (resolved.kind === 'rejected') {
+      recordOutcome(resolved.outcome);
+      return Promise.resolve(resolved.outcome);
     }
-
-    // 2. 活动窗口校验：非活动窗口收到原生菜单事件直接丢弃不串窗
-    const windowActive =
-      menuOpts?.isWindowActive ??
-      (options.isWindowActive ? options.isWindowActive() : true);
-    if (!windowActive) {
-      const inactiveOutcome: ToolbarDispatchOutcome = {
-        actionId: parsed.actionId,
-        source: 'native_menu',
-        executed: false,
-        deduplicated: false,
-        reason: 'inactive_window',
-      };
-      lastDispatch = inactiveOutcome;
-      notify();
-      return inactiveOutcome;
-    }
-
-    // 3. 目标 repoId 校验：优先采用载荷 repoId，其次信封 repoId；不匹配当前活动仓库直接丢弃不串仓
-    const targetRepoId =
-      parsed.repoId ??
-      (typeof envelope.repoId === 'string' && envelope.repoId.trim().length > 0
-        ? envelope.repoId.trim()
-        : null);
-    const hasActiveRepoChecker =
-      menuOpts?.activeRepoId !== undefined || options.getActiveRepoId !== undefined;
-    if (hasActiveRepoChecker && targetRepoId !== null) {
-      const currentRepoId =
-        menuOpts?.activeRepoId !== undefined
-          ? menuOpts.activeRepoId
-          : options.getActiveRepoId
-            ? options.getActiveRepoId()
-            : null;
-      if (currentRepoId !== targetRepoId) {
-        const mismatchOutcome: ToolbarDispatchOutcome = {
-          actionId: parsed.actionId,
-          source: 'native_menu',
-          executed: false,
-          deduplicated: false,
-          reason: 'repo_mismatch',
-        };
-        lastDispatch = mismatchOutcome;
-        notify();
-        return mismatchOutcome;
-      }
-    }
-
-    // 4. 选择代次 selectionEpoch / repoGeneration 校验：事件携带代次与当前代次不符时直接丢弃
-    const payloadEpoch =
-      parsed.selectionEpoch ??
-      extractPayloadRepoGeneration(envelope.payload) ??
-      menuOpts?.expectedSelectionEpoch ??
-      menuOpts?.expectedGeneration ??
-      null;
-    const currentEpochGetter =
-      options.getSelectionEpoch ?? options.getRepoGeneration;
-    if (payloadEpoch !== null && currentEpochGetter !== undefined) {
-      const currentGeneration = currentEpochGetter();
-      if (currentGeneration !== payloadEpoch) {
-        const staleOutcome: ToolbarDispatchOutcome = {
-          actionId: parsed.actionId,
-          source: 'native_menu',
-          executed: false,
-          deduplicated: false,
-          reason: 'stale_generation',
-        };
-        lastDispatch = staleOutcome;
-        notify();
-        return staleOutcome;
-      }
-    }
-
-    const eventKey =
-      parsed.invocationId === null && Number.isFinite(envelope.seq) && envelope.seq > 0
-        ? `${envelope.eventName}#${envelope.seq}`
-        : null;
-
-    return await dispatch(parsed.actionId, 'native_menu', {
-      invocationId: parsed.invocationId,
-      eventKey,
-      targetWindowLabel: parsed.windowLabel,
-      currentWindowLabel,
-      targetRepoId,
-      expectedSelectionEpoch: payloadEpoch,
-      expectedGeneration: payloadEpoch,
-      isWindowActive: windowActive,
-      contextOverride: menuOpts?.contextOverride,
-    });
-  }
-
-  function unbindNativeMenuListeners(): void {
-    nativeMenuBindingGeneration += 1;
-    const toRelease = nativeMenuUnlistens;
-    nativeMenuUnlistens = [];
-    nativeMenuBound = false;
-    for (const unlisten of toRelease) {
-      try {
-        unlisten();
-      } catch {
-        // 忽略单项解绑异常
-      }
-    }
-  }
-
-  /**
-   * 幂等绑定原生菜单 IPC 监听（全局 `turret:action` 与指定动作的 `action.eventId`）：
-   * - 即使后端同时派发全局事件与专属事件，也会经同一控制器去重保证仅触发一次；
-   * - 任一监听注册失败时立即回滚并释放已取得的全部 unlisten，杜绝监听泄漏。
-   */
-  async function bindNativeMenuEvents(
-    actionIds: readonly string[] = [
-      TOOLBAR_ACTION_IDS.OPEN_QUICKLY,
-      TOOLBAR_ACTION_IDS.OPEN_REPO,
-      TOOLBAR_ACTION_IDS.REFRESH,
-    ],
-  ): Promise<() => void> {
-    unbindNativeMenuListeners();
-    if (disposed) {
-      return () => {};
-    }
-
-    const generation = nativeMenuBindingGeneration;
-    const eventNames = new Set<string>([TAURI_ACTION_EVENT_NAME]);
-    for (const id of actionIds) {
-      const def = getActionById(id);
-      if (def) {
-        eventNames.add(def.eventId);
-      }
-    }
-
-    const acquired: UnlistenFn[] = [];
-    const rollbackAcquired = (): void => {
-      for (const prev of acquired) {
-        try {
-          prev();
-        } catch {
-          // 忽略单次解绑异常，确保后续句柄全部释放
-        }
-      }
-      acquired.length = 0;
-    };
-
-    try {
-      for (const eventName of eventNames) {
-        const unlisten = await subscribeEventFn<unknown>(eventName, (envelope) => {
-          if (disposed || generation !== nativeMenuBindingGeneration) {
-            return;
-          }
-          void handleNativeMenuEvent(envelope);
-        });
-
-        if (disposed || generation !== nativeMenuBindingGeneration) {
-          try {
-            unlisten();
-          } catch {
-            // 忽略单次解绑异常
-          }
-          rollbackAcquired();
-          return () => {};
-        }
-        acquired.push(unlisten);
-      }
-    } catch (err) {
-      rollbackAcquired();
-      if (generation === nativeMenuBindingGeneration) {
-        nativeMenuBound = false;
-        lastError = sanitizeToolbarError(normalizeCommandError(err));
-        notify();
-      }
-      throw err;
-    }
-
-    nativeMenuUnlistens = acquired;
-    nativeMenuBound = true;
-    notify();
-
-    return () => {
-      if (generation === nativeMenuBindingGeneration) {
-        unbindNativeMenuListeners();
-        notify();
-      }
-    };
+    return dispatch(resolved.actionId, 'native_menu', resolved.meta);
   }
 
   function clearError(): void {
@@ -989,15 +474,9 @@ export function createToolbarController(
       return;
     }
     disposed = true;
-    unbindNativeMenuListeners();
-    for (const unregister of actionsStoreUnregisters.values()) {
-      unregister();
-    }
-    actionsStoreUnregisters.clear();
-    coreHandlers.clear();
-    wrappedHandlers.clear();
-    inFlightActions.clear();
-    pendingControllerHandoff.clear();
+    nativeMenuManager.unbind();
+    handlerRegistry.clear();
+    executionGuard.clearActiveLocks();
     notify();
     listeners.clear();
   }
@@ -1008,25 +487,24 @@ export function createToolbarController(
     getDispatchCount(actionId: string): number {
       return dispatchCountByAction.get(actionId) ?? 0;
     },
-    isActionInFlight(actionId: string): boolean {
-      return inFlightActions.has(actionId);
-    },
-    hasHandler,
+    isActionInFlight: (actionId: string) => executionGuard.isInFlight(actionId),
+    hasHandler: handlerRegistry.hasHandler,
     subscribe(listener: (state: ToolbarControllerState) => void): () => void {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    registerActionHandler,
-    bindActionsStore,
+    registerActionHandler: handlerRegistry.registerActionHandler,
+    bindActionsStore: handlerRegistry.bindActionsStore,
     evaluateAction,
     getButtonDescriptors,
     dispatch,
     triggerFromButton,
     handleKeyDown,
     handleNativeMenuEvent,
-    bindNativeMenuEvents,
+    bindNativeMenuEvents: (actionIds?: readonly string[]) =>
+      nativeMenuManager.bind(actionIds),
     clearError,
     dispose,
   };

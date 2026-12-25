@@ -1,0 +1,269 @@
+import { normalizeCommandError, type RepoSnapshot } from '$lib/ipc';
+import {
+  invokeFocusOrOpenRepo,
+  invokeOpenRepo,
+  invokeRefreshRepoSnapshot,
+  isWindowFocusFallbackError,
+  shouldConsumeWindowFocusSnapshot,
+} from './Toolbar.ipc';
+import type { ToolbarProps } from './Toolbar.props';
+import {
+  TOOLBAR_ACTION_IDS,
+  shouldAcceptAsyncRepoSnapshot,
+} from './Toolbar.types';
+
+/** 宿主级附加能力守卫：将 Pull 冲突/Detached、Push/NewBranch Unborn 等额外禁用态同步至菜单与快捷键 */
+export function isToolbarActionAllowedByHost(
+  actionId: string,
+  params: {
+    snapshot: RepoSnapshot | null;
+    canFetch?: boolean;
+    canPull?: boolean;
+    canPush?: boolean;
+    canNewBranch?: boolean;
+    canCheckoutBranch?: boolean;
+  },
+): boolean {
+  const { snapshot } = params;
+  if (actionId === TOOLBAR_ACTION_IDS.FETCH) {
+    return params.canFetch !== false;
+  }
+  if (actionId === TOOLBAR_ACTION_IDS.PULL) {
+    if (params.canPull === false) {
+      return false;
+    }
+    if (
+      snapshot !== null &&
+      (snapshot.operationKind !== 'None' ||
+        snapshot.conflictCount > 0 ||
+        snapshot.headKind === 'Detached')
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (actionId === TOOLBAR_ACTION_IDS.PUSH) {
+    if (params.canPush === false) {
+      return false;
+    }
+    if (
+      snapshot !== null &&
+      (snapshot.headKind === 'Unborn' ||
+        snapshot.headKind === 'Detached' ||
+        snapshot.headOid === null)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (actionId === TOOLBAR_ACTION_IDS.NEW_BRANCH) {
+    if (params.canNewBranch === false) {
+      return false;
+    }
+    if (
+      snapshot !== null &&
+      snapshot.headKind === 'Unborn' &&
+      !snapshot.allowedActions.canCreateBranchAtHead
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (actionId === TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH) {
+    return params.canCheckoutBranch !== false;
+  }
+  return true;
+}
+
+/** Unborn / Detached HEAD 时交由 Push.svelte 自身输出明确原因文案，避免被笼统的 canPush=false 提前覆盖（P2-04） */
+export function resolvePushCanOverrideForChild(
+  canPush: boolean | undefined,
+  snapshot: RepoSnapshot | null,
+): boolean | undefined {
+  if (
+    canPush === false &&
+    snapshot !== null &&
+    (snapshot.headKind === 'Unborn' ||
+      snapshot.headKind === 'Detached' ||
+      snapshot.headOid === null)
+  ) {
+    return undefined;
+  }
+  return canPush;
+}
+
+/** 校验指定 repoId 是否已归属于当前窗口之外的其他窗口（用于降级路径防跨窗错配） */
+export function isRepoOwnedByOtherWindow(
+  repoId: string,
+  openWindowsByRepoId: Readonly<Record<string, string>> | undefined,
+  windowLabel: string | null | undefined,
+): boolean {
+  if (!openWindowsByRepoId) {
+    return false;
+  }
+  const owner = openWindowsByRepoId[repoId];
+  if (typeof owner !== 'string' || owner.trim().length === 0) {
+    return false;
+  }
+  const normalizedCurrent =
+    typeof windowLabel === 'string' && windowLabel.trim().length > 0
+      ? windowLabel.trim()
+      : 'main';
+  return owner.trim() !== normalizedCurrent;
+}
+
+/**
+ * 执行工具栏打开仓库流程：
+ * - 保留合法前导/尾随空格路径原文（11A P1-10）；
+ * - 默认路径优先走 windowFocusOrOpenRepo 做窗口归属判定，仅在 M1.0 历史测试桩回退 repo_open；
+ * - 异步返回后严格校验销毁状态、仓库切换代次与跨窗归属。
+ */
+export async function executeToolbarOpenRepo(params: {
+  getSnapshot(): RepoSnapshot | null;
+  getRepoGeneration(): number;
+  isDisposed(): boolean;
+  getWindowLabel(): string | null | undefined;
+  getOpenWindowsByRepoId(): Readonly<Record<string, string>> | undefined;
+  getRepoPathDraft(): string;
+  setRepoPathDraft(next: string): void;
+  setRepoPathPromptOpen(open: boolean): void;
+  getDefaultRepoPath(): string;
+  nextRequestSeq(): number;
+  onOpenRepo?: ToolbarProps['onOpenRepo'];
+  onWindowFocusRepoResult?: ToolbarProps['onWindowFocusRepoResult'];
+  onSnapshotUpdated?: ToolbarProps['onSnapshotUpdated'];
+}): Promise<void> {
+  const capturedGeneration = params.getRepoGeneration();
+  const repoPathDraft = params.getRepoPathDraft();
+  const defaultRepoPath = params.getDefaultRepoPath();
+  const hasDraftInput = repoPathDraft.trim().length > 0;
+  const hasDefaultInput = defaultRepoPath.trim().length > 0;
+  // 保留合法前导/尾随空格路径原文（11A P1-10），仅用 trim 判空
+  const candidatePath = hasDraftInput
+    ? repoPathDraft
+    : hasDefaultInput
+      ? defaultRepoPath
+      : '';
+
+  if (params.onOpenRepo) {
+    const result = await params.onOpenRepo(hasDraftInput ? repoPathDraft : undefined);
+    if (
+      !params.isDisposed() &&
+      result &&
+      params.getRepoGeneration() === capturedGeneration &&
+      !isRepoOwnedByOtherWindow(
+        result.repoId,
+        params.getOpenWindowsByRepoId(),
+        params.getWindowLabel(),
+      )
+    ) {
+      params.onSnapshotUpdated?.(result);
+    }
+    if (!params.isDisposed()) {
+      params.setRepoPathPromptOpen(false);
+      if (hasDraftInput) {
+        params.setRepoPathDraft('');
+      }
+    }
+    return;
+  }
+
+  if (candidatePath.length === 0) {
+    params.setRepoPathPromptOpen(true);
+    return;
+  }
+
+  const rawWindowLabel = params.getWindowLabel();
+  const normalizedWindowLabel =
+    typeof rawWindowLabel === 'string' && rawWindowLabel.trim().length > 0
+      ? rawWindowLabel.trim()
+      : 'main';
+  const requestId = `toolbar-open-${Date.now()}-${params.nextRequestSeq()}`;
+
+  // 5.3 节修复：普通打开入口优先经 windowFocusOrOpenRepo 检查目标窗口归属，已归属他窗时仅聚焦原窗绝不串仓
+  try {
+    const response = await invokeFocusOrOpenRepo({
+      path: candidatePath,
+      preferredWindowLabel: params.getSnapshot() === null ? normalizedWindowLabel : null,
+      requestId,
+    });
+    if (params.isDisposed()) {
+      return;
+    }
+    params.setRepoPathPromptOpen(false);
+    params.setRepoPathDraft('');
+    if (params.onWindowFocusRepoResult) {
+      // 当上层显式接管 WindowFocusResponse 时，由上层统一完成归属判定、提示与快照消费，避免重复触发 onSnapshotUpdated
+      params.onWindowFocusRepoResult(response);
+    } else if (
+      params.getRepoGeneration() === capturedGeneration &&
+      shouldConsumeWindowFocusSnapshot(response, normalizedWindowLabel) &&
+      response.snapshot !== null
+    ) {
+      params.onSnapshotUpdated?.(response.snapshot);
+    }
+    return;
+  } catch (focusErr) {
+    const normalizedErr = normalizeCommandError(focusErr);
+    if (!isWindowFocusFallbackError(normalizedErr)) {
+      throw normalizedErr;
+    }
+  }
+
+  // 仅在未实现 window_focus_or_open_repo 的 M1.0 历史测试桩环境回退至 repo_open，并仍校验外部窗口归属防串仓
+  const opened = await invokeOpenRepo(candidatePath);
+  if (params.isDisposed() || params.getRepoGeneration() !== capturedGeneration) {
+    return;
+  }
+  params.setRepoPathPromptOpen(false);
+  params.setRepoPathDraft('');
+  if (
+    !isRepoOwnedByOtherWindow(
+      opened.repoId,
+      params.getOpenWindowsByRepoId(),
+      params.getWindowLabel(),
+    )
+  ) {
+    params.onSnapshotUpdated?.(opened);
+  }
+}
+
+/** 执行工具栏手动刷新并校验返回快照是否仍归属当前活动仓库与代数，防止 A 仓迟到结果污染 B 仓 */
+export async function executeToolbarRefreshRepo(params: {
+  getSnapshot(): RepoSnapshot | null;
+  getRepoGeneration(): number;
+  isDisposed(): boolean;
+  onRefreshRepo?: ToolbarProps['onRefreshRepo'];
+  onSnapshotUpdated?: ToolbarProps['onSnapshotUpdated'];
+}): Promise<void> {
+  const currentSnapshot = params.getSnapshot();
+  const targetRepoId = currentSnapshot?.repoId ?? null;
+  if (targetRepoId === null) {
+    return;
+  }
+  const capturedGeneration = params.getRepoGeneration();
+  const capturedStateVersion = currentSnapshot?.stateVersion ?? 0;
+
+  const refreshed = params.onRefreshRepo
+    ? await params.onRefreshRepo(targetRepoId)
+    : await invokeRefreshRepoSnapshot(targetRepoId);
+  if (!refreshed) {
+    return;
+  }
+
+  if (
+    !shouldAcceptAsyncRepoSnapshot({
+      requestedRepoId: targetRepoId,
+      currentRepoId: params.getSnapshot()?.repoId ?? null,
+      capturedGeneration,
+      currentGeneration: params.getRepoGeneration(),
+      capturedStateVersion,
+      receivedSnapshot: refreshed,
+      disposed: params.isDisposed(),
+    })
+  ) {
+    return;
+  }
+
+  params.onSnapshotUpdated?.(refreshed);
+}
