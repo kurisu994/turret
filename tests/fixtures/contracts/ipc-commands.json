@@ -175,6 +175,11 @@
       "name": "repo_set_identity",
       "implementedInWave": "11D.3",
       "argKeys": ["request"]
+    },
+    {
+      "name": "repo_open_in_editor",
+      "implementedInWave": "11B.2",
+      "argKeys": ["request"]
     }
   ]
 }

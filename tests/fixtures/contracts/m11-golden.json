@@ -1143,5 +1143,45 @@
     "origin/feat?q",
     "origin/feat[0]",
     "origin/feat\\slash"
+  ],
+  "openInEditorRequests": [
+    {
+      "repoId": "repo-1",
+      "path": " src/冲突 文件 .ts "
+    },
+    {
+      "repoId": "repo-1",
+      "path": "gitraw:20"
+    },
+    {
+      "repoId": "repo-1",
+      "path": "gitraw:lit:gitraw:conflict.txt"
+    },
+    {
+      "repoId": "repo-1",
+      "path": "docs/file\\\\name.txt"
+    }
+  ],
+  "openInEditorResults": [
+    {
+      "repoId": "repo-1",
+      "path": " src/冲突 文件 .ts ",
+      "opened": true
+    },
+    {
+      "repoId": "repo-1",
+      "path": "gitraw:20",
+      "opened": true
+    },
+    {
+      "repoId": "repo-1",
+      "path": "gitraw:lit:gitraw:conflict.txt",
+      "opened": true
+    },
+    {
+      "repoId": "repo-1",
+      "path": "docs/file\\\\name.txt",
+      "opened": false
+    }
   ]
 }

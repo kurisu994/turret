@@ -435,6 +435,8 @@ pub use contract::IpcEventEnvelope;
 pub use contract::IpcStreamFrame;
 pub use contract::LayoutColumnWidths;
 pub use contract::LayoutSnapshot;
+pub use contract::OpenInEditorRequest;
+pub use contract::OpenInEditorResult;
 pub use contract::PingRequest;
 pub use contract::PingResponse;
 pub use contract::RepoOperationKind;

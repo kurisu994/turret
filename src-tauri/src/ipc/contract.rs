@@ -564,3 +564,25 @@ pub struct IpcEventEnvelope<T = serde_json::Value> {
     pub seq: u64,
     pub payload: T,
 }
+
+/// 使用系统外部编辑器打开工作区文件请求 DTO
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenInEditorRequest {
+    /// 已打开仓库唯一标识（必填非空）
+    pub repo_id: String,
+    /// 仓库工作区相对路径（保留首尾空白，严禁自动裁剪）
+    pub path: String,
+}
+
+/// 使用系统外部编辑器打开工作区文件响应 DTO
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenInEditorResult {
+    /// 已打开仓库唯一标识
+    pub repo_id: String,
+    /// 请求打开的仓库工作区相对路径
+    pub path: String,
+    /// 是否已成功向系统外部编辑器发起打开请求
+    pub opened: bool,
+}

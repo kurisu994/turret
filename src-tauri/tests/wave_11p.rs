@@ -1,5 +1,5 @@
 //! 波次 11P 端到端集成测试：
-//! 1. `m11-golden.json` 39 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`/`invalidTrackUpstreamStartPoints`）往返校验与辅助函数验证；
+//! 1. `m11-golden.json` 41 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`/`invalidTrackUpstreamStartPoints`/`openInEditorRequests`/`openInEditorResults`）往返校验与辅助函数验证；
 //! 2. `ipc-commands.json`（35 命令）与 `REGISTERED_IPC_COMMANDS` 严格双向空差集校验；
 //! 3. 10 个已接入 11A 命令的真实行为/合法性验证、其余 11 个 11B.4/11C.1/11D.3 桩命令 `NotImplemented` 行为、`repo_close` 与全部 R2 P1/P2 契约加固回归测试；
 //! 4. 5 类 M1.1 测试夹具（多仓窗口桩、裸远端、双克隆、真实慢速限速整树取消与目录保护、隔离 Git 配置与宿主审计）端到端真跑与干净回收。
@@ -33,9 +33,9 @@ use turret_lib::ipc::{
     CloneTerminalKind, CommitDetailRequest, CommitDetailResponse, CommitHistoryCursor,
     CommitHistoryPage, CommitHistoryRequest, DiffBasis, DiffLineKind, DiffRequest, DiffResponse,
     FetchRequest, GpgSignFieldPatch, GpgSignSetting, InitRepoRequest, InitRepoResponse,
-    ListRefsRequest, MergeBranchRequest, PullRequest, PullStrategy, PushRequest,
-    RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoIdentityField,
-    RepoIdentityFieldWriteResult, RepoIdentityGitConfigKey, RepoIdentityPatchOp,
+    ListRefsRequest, MergeBranchRequest, OpenInEditorRequest, OpenInEditorResult, PullRequest,
+    PullStrategy, PushRequest, RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot,
+    RepoIdentityField, RepoIdentityFieldWriteResult, RepoIdentityGitConfigKey, RepoIdentityPatchOp,
     RepoIdentityRequest, RepoIdentitySnapshot, RepoIdentityUpdateRequest,
     RepoIdentityUpdateResponse, StringFieldPatch, SyncAuthMode, SyncOperationResponse,
     SyncStreamFrame, WindowFocusOutcome, WindowFocusRequest, WindowFocusResponse,
@@ -502,7 +502,7 @@ fn assert_cmd_env_path(cmd: &std::process::Command, key: &str, expected: &Path) 
     );
 }
 
-/// 对应 `tests/fixtures/contracts/m11-golden.json` 全部 39 个顶层契约字段
+/// 对应 `tests/fixtures/contracts/m11-golden.json` 全部 41 个顶层契约字段
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct M11GoldenFixture {
@@ -545,6 +545,8 @@ struct M11GoldenFixture {
     commit_diff_requests: Vec<DiffRequest>,
     commit_diff_responses: Vec<DiffResponse>,
     invalid_track_upstream_start_points: Vec<Option<String>>,
+    open_in_editor_requests: Vec<OpenInEditorRequest>,
+    open_in_editor_results: Vec<OpenInEditorResult>,
 }
 
 /// 对应 `tests/fixtures/contracts/ipc-commands.json` 单条命令清单项
@@ -577,11 +579,11 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
         .expect("m11-golden.json root must be a JSON object");
     assert_eq!(
         top_obj.len(),
-        39,
-        "m11-golden.json must contain strictly 39 top-level keys"
+        41,
+        "m11-golden.json must contain strictly 41 top-level keys"
     );
 
-    // 1. 反序列化为 Rust 强类型 DTO，前 36 键做原始 Value 无损往返，commitDiffRequests/Responses 做强类型往返
+    // 1. 反序列化为 Rust 强类型 DTO，除 commitDiffRequests/Responses 外其余 39 键做原始 Value 无损往返
     let parsed: M11GoldenFixture =
         serde_json::from_value(raw_value.clone()).expect("deserialize M11GoldenFixture");
     assert_eq!(parsed.version, "v11P-1");
@@ -591,7 +593,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
     let roundtrip_obj = roundtrip_value
         .as_object()
         .expect("re-serialized M11GoldenFixture must be an object");
-    assert_eq!(roundtrip_obj.len(), 39);
+    assert_eq!(roundtrip_obj.len(), 41);
     for (key, orig_val) in top_obj {
         if key == "commitDiffRequests" || key == "commitDiffResponses" {
             continue;
@@ -938,7 +940,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
 }
 
 #[test]
-fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
+fn wave_11p_ipc_command_registry_bidirectional_diff_36_commands() {
     let manifest_path = contracts_fixture_path("ipc-commands.json");
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed reading {}: {err}", manifest_path.display()));
@@ -948,13 +950,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
     assert_eq!(manifest.version, "v11P-1");
     assert_eq!(
         manifest.commands.len(),
-        35,
-        "ipc-commands.json must declare strictly 35 commands"
+        36,
+        "ipc-commands.json must declare strictly 36 commands"
     );
     assert_eq!(
         REGISTERED_IPC_COMMANDS.len(),
-        35,
-        "REGISTERED_IPC_COMMANDS must register strictly 35 commands"
+        36,
+        "REGISTERED_IPC_COMMANDS must register strictly 36 commands"
     );
 
     let mut manifest_set = BTreeSet::new();
@@ -1000,6 +1002,7 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_35_commands() {
             .as_slice()
     };
     assert_eq!(find_args("repo_close"), &["repoId"]);
+    assert_eq!(find_args("repo_open_in_editor"), &["request"]);
     assert!(find_args("bookmarks_list").is_empty());
     for stream_cmd in ["repo_clone", "repo_fetch", "repo_pull", "repo_push"] {
         assert_eq!(

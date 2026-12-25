@@ -142,7 +142,7 @@ pub async fn execute_ipc_smoke_report(
         layout_900px,
         repo_commit_error_code: repo_commit_err.code,
         ai_generate_error_code: ai_err.code,
-        passed: REGISTERED_IPC_COMMANDS.len() == 35,
+        passed: REGISTERED_IPC_COMMANDS.len() == 36,
     })
 }
 

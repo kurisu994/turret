@@ -516,6 +516,15 @@ pub async fn dispatch_ipc_smoke_in_state(
             ipc::validate_repo_identity_update_request(&args.request)?;
             to_json(Box::pin(commands::repo_set_identity_in_state(state, args.request)).await?)
         }
+        "repo_open_in_editor" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::OpenInEditorRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_open_in_editor_in_state(state, args.request)).await?)
+        }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
 }

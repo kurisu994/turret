@@ -512,7 +512,7 @@ fn contract_ipc_command_registry_and_action_events_match_shared_fixtures() {
         .map(|s| (*s).to_string())
         .collect();
 
-    assert_eq!(fixture_names.len(), 35);
+    assert_eq!(fixture_names.len(), 36);
     assert_eq!(
         rust_names, fixture_names,
         "Rust REGISTERED_IPC_COMMANDS and shared fixture ipc-commands.json must have empty bidirectional diff"
@@ -710,11 +710,12 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         CloneCancelResponse, CloneCleanupStatus, CloneRepoRequest, CloneRepoResponse,
         CloneStreamFrame, CommitDetailRequest, CommitDetailResponse, CommitHistoryPage,
         CommitHistoryRequest, DiffBasis, DiffLineKind, FetchRequest, InitRepoRequest,
-        InitRepoResponse, ListRefsRequest, MergeBranchRequest, PullRequest, PushRequest,
-        RebaseBranchRequest, RefSelectionIntent, RefTreeSnapshot, RepoIdentityField,
-        RepoIdentityGitConfigKey, RepoIdentityPatchOp, RepoIdentityRequest, RepoIdentitySnapshot,
-        RepoIdentityUpdateRequest, RepoIdentityUpdateResponse, SyncAuthMode, SyncOperationResponse,
-        SyncStreamFrame, WindowFocusRequest, WindowFocusResponse,
+        InitRepoResponse, ListRefsRequest, MergeBranchRequest, OpenInEditorRequest,
+        OpenInEditorResult, PullRequest, PushRequest, RebaseBranchRequest, RefSelectionIntent,
+        RefTreeSnapshot, RepoIdentityField, RepoIdentityGitConfigKey, RepoIdentityPatchOp,
+        RepoIdentityRequest, RepoIdentitySnapshot, RepoIdentityUpdateRequest,
+        RepoIdentityUpdateResponse, SyncAuthMode, SyncOperationResponse, SyncStreamFrame,
+        WindowFocusRequest, WindowFocusResponse,
     };
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,30 +760,32 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         commit_diff_requests: Vec<DiffRequest>,
         commit_diff_responses: Vec<DiffResponse>,
         invalid_track_upstream_start_points: Vec<Option<String>>,
+        open_in_editor_requests: Vec<OpenInEditorRequest>,
+        open_in_editor_results: Vec<OpenInEditorResult>,
     }
 
-    // 1. 校验 m11-golden.json 全量 38 个顶层键反序列化（含 commitDiffRequests 与 commitDiffResponses）
+    // 1. 校验 m11-golden.json 全量 41 个顶层键反序列化（含 commitDiffRequests/Responses 与 openInEditorRequests/Results）
     let raw_value = load_fixture(M11_GOLDEN_FIXTURE);
     let raw_obj = raw_value
         .as_object()
         .expect("m11-golden.json root must be a JSON object");
     assert_eq!(
         raw_obj.len(),
-        39,
-        "m11-golden.json must contain strictly 39 top-level keys"
+        41,
+        "m11-golden.json must contain strictly 41 top-level keys"
     );
 
     let parsed: M11GoldenContractFixture =
         serde_json::from_value(raw_value.clone()).expect("deserialize full m11-golden.json");
     assert_eq!(parsed.version, "v11P-1");
 
-    // 2. 除 commitDiffRequests / commitDiffResponses 外，其余 36 个顶层键执行原始 JSON Value 无损往返校验
+    // 2. 除 commitDiffRequests / commitDiffResponses 外，其余 39 个顶层键执行原始 JSON Value 无损往返校验
     let reserialized_value =
         serde_json::to_value(&parsed).expect("re-serialize M11GoldenContractFixture");
     let reserialized_obj = reserialized_value
         .as_object()
         .expect("re-serialized M11GoldenContractFixture must be a JSON object");
-    assert_eq!(reserialized_obj.len(), 39);
+    assert_eq!(reserialized_obj.len(), 41);
     for (key, orig_val) in raw_obj {
         if key == "commitDiffRequests" || key == "commitDiffResponses" {
             continue;
@@ -893,6 +896,41 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
             .expect("all golden commitDiffRequests must pass validate_commit_diff_request");
     }
 
+    // 校验共享金样中的 openInEditorRequests / openInEditorResults（含首尾空白、gitraw:、gitraw:lit: 与 POSIX 反斜杠样本）
+    assert_eq!(parsed.open_in_editor_requests.len(), 4);
+    assert_eq!(parsed.open_in_editor_results.len(), 4);
+    for (req, res) in parsed
+        .open_in_editor_requests
+        .iter()
+        .zip(parsed.open_in_editor_results.iter())
+    {
+        turret_lib::commands::validate_open_in_editor_request_path(&req.path).unwrap_or_else(
+            |err| {
+                panic!(
+                    "golden openInEditorRequest '{}' must validate: {err}",
+                    req.path
+                )
+            },
+        );
+        assert_eq!(req.repo_id, res.repo_id);
+        assert_eq!(req.path, res.path);
+    }
+    assert_eq!(
+        parsed.open_in_editor_requests[0].path,
+        " src/冲突 文件 .ts "
+    );
+    assert_eq!(parsed.open_in_editor_requests[1].path, "gitraw:20");
+    assert_eq!(
+        parsed.open_in_editor_requests[2].path,
+        "gitraw:lit:gitraw:conflict.txt"
+    );
+    assert_eq!(
+        parsed.open_in_editor_requests[3].path,
+        r"docs/file\\name.txt"
+    );
+    assert!(parsed.open_in_editor_results[0].opened);
+    assert!(!parsed.open_in_editor_results[3].opened);
+
     // 4. 校验关键 M1.1 跨消息不变量、严格白名单与生产校验器全通过
     validate_repo_identity_update_request(&parsed.repo_identity_update_request)
         .expect("golden repoIdentityUpdateRequest must validate");
@@ -983,13 +1021,13 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         RepoIdentityPatchOp::Clear
     );
 
-    // 5. 校验共享 ipc-commands.json（35 命令，含全部 M1.1 命令参数键）与 REGISTERED_IPC_COMMANDS 严格一致
+    // 5. 校验共享 ipc-commands.json（36 命令，含全部 M1.1 命令及 repo_open_in_editor 参数键）与 REGISTERED_IPC_COMMANDS 严格一致
     let commands_doc = load_fixture(IPC_COMMANDS_FIXTURE);
     let commands_arr = commands_doc["commands"]
         .as_array()
         .expect("ipc-commands.json commands array");
-    assert_eq!(commands_arr.len(), 35);
-    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 35);
+    assert_eq!(commands_arr.len(), 36);
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 36);
 
     let fixture_names: BTreeSet<&str> = commands_arr
         .iter()
@@ -1562,7 +1600,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         .await
         .expect("execute_ipc_smoke_report must succeed");
         assert!(report.passed);
-        assert_eq!(report.registered_command_count, 35);
+        assert_eq!(report.registered_command_count, 36);
         assert_eq!(report.main_window_label.as_deref(), Some("main"));
         assert_eq!(report.ping.pong, "pong");
         assert_eq!(report.bootstrap.app_name, "Turret");

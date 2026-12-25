@@ -109,6 +109,8 @@ import {
   type IpcChannelLike,
   type ListRefsRequest,
   type MergeBranchRequest,
+  type OpenInEditorRequest,
+  type OpenInEditorResult,
   type OperationIpcChannel,
   type PullRequest,
   type PushRequest,
@@ -175,6 +177,8 @@ interface M11GoldenBundle {
   commitDiffRequests: DiffRequest[];
   commitDiffResponses: DiffResponse[];
   invalidTrackUpstreamStartPoints: (string | null)[];
+  openInEditorRequests: OpenInEditorRequest[];
+  openInEditorResults: OpenInEditorResult[];
 }
 
 const M11_GOLDEN: M11GoldenBundle = JSON.parse(

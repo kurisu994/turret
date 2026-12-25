@@ -47,7 +47,8 @@ macro_rules! with_ipc_commands {
             commands::repo_merge_branch => repo_merge_branch,
             commands::repo_rebase_branch => repo_rebase_branch,
             commands::repo_get_identity => repo_get_identity,
-            commands::repo_set_identity => repo_set_identity
+            commands::repo_set_identity => repo_set_identity,
+            commands::repo_open_in_editor => repo_open_in_editor
         }
     };
 }
@@ -71,7 +72,7 @@ pub mod commands;
 mod desktop;
 mod tauri_commands;
 
-// 按函数名显式重导出全部 35 个已注册命令及测试辅助入口以保持 crate root 调用兼容，避免通配重导出命令宏引发冲突
+// 按函数名显式重导出全部 36 个已注册命令及测试辅助入口以保持 crate root 调用兼容，避免通配重导出命令宏引发冲突
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message,
     ai_generate_commit_message_production_with_keychain,
@@ -82,9 +83,10 @@ pub use commands::{
     repo_clone_cancel, repo_clone_with_sink, repo_close, repo_commit, repo_commit_with_hook_sink,
     repo_fetch, repo_fetch_with_sink, repo_get_amend_baseline, repo_get_commit_detail,
     repo_get_diff, repo_get_identity, repo_get_snapshot, repo_init, repo_list_history,
-    repo_list_refs, repo_merge_branch, repo_open, repo_pull, repo_pull_with_sink, repo_push,
-    repo_push_with_sink, repo_rebase_branch, repo_set_identity, repo_stage_paths,
-    repo_unstage_paths, window_focus_or_open_repo,
+    repo_list_refs, repo_merge_branch, repo_open, repo_open_in_editor,
+    repo_open_in_editor_in_state, repo_open_in_editor_with_launcher, repo_pull,
+    repo_pull_with_sink, repo_push, repo_push_with_sink, repo_rebase_branch, repo_set_identity,
+    repo_stage_paths, repo_unstage_paths, window_focus_or_open_repo, EditorLaunchOutcome,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 pub use watcher::RepoWatcherRegistry;

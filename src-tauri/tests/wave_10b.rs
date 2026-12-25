@@ -1237,7 +1237,7 @@ fn wave_10b_lib_ipc_wiring_external_write_invalidation_and_smoke_report() {
         .await
         .expect("execute_ipc_smoke_report must stay green");
         assert!(report.passed);
-        assert_eq!(report.registered_command_count, 35);
+        assert_eq!(report.registered_command_count, 36);
         assert_eq!(report.repo_commit_error_code, AppErrorCode::InvalidInput);
         assert_eq!(report.ai_generate_error_code, AppErrorCode::InvalidInput);
     });

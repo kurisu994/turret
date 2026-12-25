@@ -28,7 +28,16 @@ import {
   unregisterTauriCallback,
 } from './ipc/channels';
 import type { RawChannelHandle } from './ipc/channels';
-import { buildRepoOperationExitDispatchArgs } from './ipc/validation';
+import {
+  parseOpenInEditorResult,
+  validateOpenInEditorRequest,
+  type OpenInEditorRequest,
+  type OpenInEditorResult,
+} from './ipc/editor';
+import {
+  assertM11Validation,
+  buildRepoOperationExitDispatchArgs,
+} from './ipc/validation';
 import type { RepoOperationExitActionKind } from './ipc/validation';
 
 export type { CommandError, CommandErrorCode } from './ipc/errors';
@@ -81,6 +90,11 @@ export {
   parseWindowBoundRepoSnapshotResponse,
 } from './ipc/window';
 export { getActiveIpcChannelCount } from './ipc/channels';
+export type { OpenInEditorRequest, OpenInEditorResult } from './ipc/editor';
+export {
+  parseOpenInEditorResult,
+  validateOpenInEditorRequest,
+} from './ipc/editor';
 export type { RepoOperationExitActionKind } from './ipc/validation';
 
 let customTransportAdapter: IpcTransportAdapter | null = null;
@@ -288,6 +302,23 @@ export function aiGenerateCommitMessage(
     request,
     onEvent: onEvent.rawChannel,
   });
+}
+
+/** 高层封装：调用 repo_open_in_editor 使用系统外部编辑器打开工作区文件（严禁裁剪 path 首尾空白，严格校验输入与响应） */
+export async function repoOpenInEditor(
+  request: OpenInEditorRequest,
+): Promise<OpenInEditorResult> {
+  assertM11Validation(
+    validateOpenInEditorRequest(request),
+    IPC_COMMANDS.REPO_OPEN_IN_EDITOR,
+  );
+  const raw = await invokeCommand(IPC_COMMANDS.REPO_OPEN_IN_EDITOR, {
+    request: {
+      repoId: request.repoId,
+      path: request.path,
+    },
+  });
+  return parseOpenInEditorResult(raw, request);
 }
 
 /** 通过冻结 action_dispatch 命令触发后端 git::cli_writer::execute_operation_exit */

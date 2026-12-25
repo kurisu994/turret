@@ -41,12 +41,12 @@ fn run_test_git(cwd: &Path, args: &[&str]) {
 }
 
 #[test]
-fn tauri_builder_compiles_with_all_35_registered_commands() {
-    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 35);
+fn tauri_builder_compiles_with_all_36_registered_commands() {
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 36);
     let unique: HashSet<&str> = REGISTERED_IPC_COMMANDS.iter().copied().collect();
     assert_eq!(
         unique.len(),
-        35,
+        36,
         "REGISTERED_IPC_COMMANDS must not contain duplicates"
     );
     for expected in [
@@ -85,6 +85,7 @@ fn tauri_builder_compiles_with_all_35_registered_commands() {
         "repo_rebase_branch",
         "repo_get_identity",
         "repo_set_identity",
+        "repo_open_in_editor",
     ] {
         assert!(
             unique.contains(expected),

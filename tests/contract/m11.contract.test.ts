@@ -40,6 +40,7 @@ import {
   isValidExpectedStateVersion,
   isValidU32,
   isWindowFocusOutcome,
+  parseOpenInEditorResult,
   validateBookmarkStoreSnapshot as validateBookmarkStoreSnapshotContract,
   validateBranchCreateRequest,
   validateCheckoutRefRequest,
@@ -48,6 +49,7 @@ import {
   validateCommitDiffRequest,
   validateCommitHistoryRequest,
   validateFetchRequest,
+  validateOpenInEditorRequest,
   validatePullRequest,
   validatePushRequest,
   validateRepoIdentityUpdateRequest,
@@ -171,6 +173,8 @@ const EXPECTED_M11_GOLDEN_KEYS = [
   'commitDiffRequests',
   'commitDiffResponses',
   'invalidTrackUpstreamStartPoints',
+  'openInEditorRequests',
+  'openInEditorResults',
 ] as const;
 
 const ROOT_COMMIT_OID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -1325,7 +1329,7 @@ function validateSyncStreamFrame(raw: unknown, label: string): SyncStreamFrame {
 }
 
 describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('locks all 39 top-level keys of m11-golden.json with version v11P-1 and integer bounds parity', () => {
+  it('locks all 41 top-level keys of m11-golden.json with version v11P-1 and integer bounds parity', () => {
     expect(MAX_JS_SAFE_INT).toBe(9_007_199_254_740_991);
     expect(MAX_U32).toBe(4_294_967_295);
     expect(MAX_HISTORY_PAGE_LIMIT).toBe(1000);
@@ -1350,7 +1354,7 @@ describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)'
     const expectedSet = new Set<string>(EXPECTED_M11_GOLDEN_KEYS);
     const actualSet = new Set<string>(actualKeys);
 
-    expect(actualKeys).toHaveLength(39);
+    expect(actualKeys).toHaveLength(41);
     expect([...expectedSet].filter((key) => !actualSet.has(key))).toEqual([]);
     expect([...actualSet].filter((key) => !expectedSet.has(key))).toEqual([]);
 
@@ -2663,5 +2667,54 @@ describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)'
       expect(line.oldLineNumber).toBeNull();
       expect(line.newLineNumber).not.toBeNull();
     }
+  });
+
+  it('validates openInEditorRequests and openInEditorResults from shared m11-golden.json without trimming whitespace or breaking gitraw/POSIX paths', () => {
+    const rawGolden = expectRecord(loadM11GoldenUnknown(), 'm11-golden.json');
+    const requestsRaw = expectArray(
+      rawGolden.openInEditorRequests,
+      'm11-golden.openInEditorRequests',
+    );
+    const resultsRaw = expectArray(
+      rawGolden.openInEditorResults,
+      'm11-golden.openInEditorResults',
+    );
+
+    expect(requestsRaw).toHaveLength(4);
+    expect(resultsRaw).toHaveLength(4);
+
+    for (let i = 0; i < requestsRaw.length; i += 1) {
+      const reqObj = expectRecord(
+        requestsRaw[i],
+        `m11-golden.openInEditorRequests[${i}]`,
+      );
+      expect(validateOpenInEditorRequest(reqObj)).toEqual({
+        ok: true,
+        errors: [],
+      });
+
+      const req = {
+        repoId: expectNonEmptyString(
+          reqObj.repoId,
+          `m11-golden.openInEditorRequests[${i}].repoId`,
+        ),
+        path: expectNonEmptyString(
+          reqObj.path,
+          `m11-golden.openInEditorRequests[${i}].path`,
+        ),
+      };
+      const parsedRes = parseOpenInEditorResult(resultsRaw[i], req);
+      expect(parsedRes.repoId).toBe(req.repoId);
+      expect(parsedRes.path).toBe(req.path);
+    }
+
+    const firstReq = expectRecord(requestsRaw[0], 'openInEditorRequests[0]');
+    expect(firstReq.path).toBe(' src/冲突 文件 .ts ');
+    const secondReq = expectRecord(requestsRaw[1], 'openInEditorRequests[1]');
+    expect(secondReq.path).toBe('gitraw:20');
+    const thirdReq = expectRecord(requestsRaw[2], 'openInEditorRequests[2]');
+    expect(thirdReq.path).toBe('gitraw:lit:gitraw:conflict.txt');
+    const fourthReq = expectRecord(requestsRaw[3], 'openInEditorRequests[3]');
+    expect(fourthReq.path).toBe('docs/file\\\\name.txt');
   });
 });

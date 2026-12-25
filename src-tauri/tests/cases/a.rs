@@ -4068,7 +4068,7 @@ fn q0_q10_pure_tool_audit_invariants() {
         let _ = release_image_previews_for_repo(&snap.repo_id);
     });
 
-    // 4. 跨边界数据流严格遵循 35 个冻结 IPC 命令契约（M1.0 13 + M1.1 22，与 ipc-commands.json 双向差集为空）
+    // 4. 跨边界数据流严格遵循 36 个注册 IPC 命令契约（与 ipc-commands.json 双向差集为空）
     let contract_doc: Value =
         serde_json::from_str(IPC_COMMANDS_CONTRACT_JSON).expect("parse ipc-commands.json");
     let contract_cmds: BTreeSet<String> = contract_doc["commands"]
@@ -4081,10 +4081,10 @@ fn q0_q10_pure_tool_audit_invariants() {
         .iter()
         .map(|cmd| (*cmd).to_string())
         .collect();
-    assert_eq!(contract_cmds.len(), 35);
+    assert_eq!(contract_cmds.len(), 36);
     assert_eq!(
         registered_cmds, contract_cmds,
-        "REGISTERED_IPC_COMMANDS must match frozen 35 IPC commands in ipc-commands.json"
+        "REGISTERED_IPC_COMMANDS must match registered 36 IPC commands in ipc-commands.json"
     );
 }
 

@@ -20,6 +20,8 @@ pub(super) mod ai_secret;
 pub(super) mod ai_sessions;
 mod branches;
 mod clone;
+mod editor;
+mod editor_path;
 mod history;
 mod network;
 pub(super) mod operations;
@@ -50,6 +52,11 @@ pub use clone::{
     repo_clone_for_window_in_state, repo_clone_in_state, repo_clone_with_sink,
     repo_clone_with_sink_for_window_in_state, repo_clone_with_sink_in_state,
     repo_clone_with_test_hooks_for_window_in_state, repo_clone_with_test_hooks_in_state,
+};
+pub use editor::{
+    launch_editor_with_spec, repo_open_in_editor_in_state, repo_open_in_editor_with_launcher,
+    resolve_safe_editor_target_path, validate_open_in_editor_request_path, EditorLaunchOutcome,
+    EDITOR_LAUNCH_TIMEOUT,
 };
 pub use history::{
     repo_get_amend_baseline_in_state, repo_get_commit_detail_in_state, repo_init_in_state,
@@ -338,4 +345,12 @@ pub async fn repo_set_identity(
     request: ipc::RepoIdentityUpdateRequest,
 ) -> Result<ipc::RepoIdentityUpdateResponse, ipc::AppError> {
     repo_set_identity_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 使用系统外部编辑器安全打开已打开仓库工作区内的普通文件（11B.2 冲突文件外部编辑器打开）
+#[tauri::command]
+pub async fn repo_open_in_editor(
+    request: ipc::OpenInEditorRequest,
+) -> Result<ipc::OpenInEditorResult, ipc::AppError> {
+    repo_open_in_editor_in_state(&crate::AppState::shared(), request).await
 }

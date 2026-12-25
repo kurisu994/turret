@@ -20,8 +20,11 @@ import {
   isCommandError,
   parseAiConfigMutationResponse,
   parseAiSecretStatusResponse,
+  parseOpenInEditorResult,
+  repoOpenInEditor,
   resolveLayoutColumnWidths,
   setIpcTransportAdapter,
+  validateOpenInEditorRequest,
   type ActionDispatchReturnValue,
   type AiCommitMode,
   type AiConfigAuthorityState,
@@ -106,7 +109,7 @@ const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
 ];
 const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
 
-// 全量 35 个冻结 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 22 个）
+// 全量 36 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个）
 const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   ping: ['request'],
   app_bootstrap: [],
@@ -143,9 +146,10 @@ const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   repo_rebase_branch: ['request'],
   repo_get_identity: ['request'],
   repo_set_identity: ['request'],
+  repo_open_in_editor: ['request'],
 };
 
-// 全量 35 个冻结 IPC 命令的计划实现波次映射
+// 全量 36 个注册 IPC 命令的计划实现波次映射
 const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   ping: '10P',
   app_bootstrap: '10P',
@@ -182,6 +186,7 @@ const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   repo_rebase_branch: '11C.1',
   repo_get_identity: '11D.3',
   repo_set_identity: '11D.3',
+  repo_open_in_editor: '11B.2',
 };
 
 function loadJsonUnknown(fileName: string): unknown {
@@ -808,7 +813,7 @@ function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
 }
 
 describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 35 commands', () => {
+  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 36 commands', () => {
     const rawFixture = expectRecord(
       loadJsonUnknown('ipc-commands.json'),
       'ipc-commands.json',
@@ -820,7 +825,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       rawFixture.commands,
       'ipc-commands.commands',
     );
-    expect(commandsRaw).toHaveLength(35);
+    expect(commandsRaw).toHaveLength(36);
 
     const parsedCommands = commandsRaw.map((entry, idx) => {
       const obj = expectRecord(entry, `commands[${idx}]`);
@@ -838,7 +843,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
     const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
 
-    expect(fixtureNames.size).toBe(35);
+    expect(fixtureNames.size).toBe(36);
     expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
     expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
     expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
@@ -1733,5 +1738,136 @@ describe('R2-NEW-P2-02 / P0-07 / P0-10 IPC Contract Extensions', () => {
     expect(expectSafeInt(wire.expectedBaseSequence, 'layout.expectedBaseSequence', 1)).toBe(
       1,
     );
+  });
+
+  it('validates repo_open_in_editor positive/negative contract rules against shared m11-golden.json without trimming path whitespace', async () => {
+    const m11Golden = expectRecord(
+      loadJsonUnknown('m11-golden.json'),
+      'm11-golden.json',
+    );
+    const goldenRequests = expectArray(
+      m11Golden.openInEditorRequests,
+      'm11-golden.openInEditorRequests',
+    );
+    const goldenResults = expectArray(
+      m11Golden.openInEditorResults,
+      'm11-golden.openInEditorResults',
+    );
+    expect(goldenRequests.length).toBeGreaterThanOrEqual(4);
+    expect(goldenResults).toHaveLength(goldenRequests.length);
+
+    for (let i = 0; i < goldenRequests.length; i += 1) {
+      const reqObj = expectRecord(
+        goldenRequests[i],
+        `openInEditorRequests[${i}]`,
+      );
+      expect(validateOpenInEditorRequest(reqObj)).toEqual({
+        ok: true,
+        errors: [],
+      });
+      const expectedReq = {
+        repoId: expectNonEmptyString(reqObj.repoId, 'repoId'),
+        path: expectNonEmptyString(reqObj.path, 'path'),
+      };
+      const parsed = parseOpenInEditorResult(goldenResults[i], expectedReq);
+      expect(parsed.repoId).toBe(expectedReq.repoId);
+      expect(parsed.path).toBe(expectedReq.path);
+    }
+
+    // 额外覆盖合法 POSIX 含反斜杠冲突文件名与 gitraw 编码路径（绝不误杀）
+    for (const validPath of [
+      ' src/冲突 文件 .txt ',
+      'gitraw:20',
+      'gitraw:lit:gitraw:conflict.txt',
+      'gitraw:636f6e666c6963742dff2e747874',
+      'doc\\\\conflict.md',
+      'foo\\',
+      'a\\b.txt',
+    ]) {
+      expect(
+        validateOpenInEditorRequest({ repoId: 'repo-f2b', path: validPath }),
+        `path ${JSON.stringify(validPath)} should pass`,
+      ).toEqual({ ok: true, errors: [] });
+    }
+
+    // 反向输入校验：空路径、控制字符、绝对路径、盘符、UNC、.. 穿越、.git 变体、畸形/恶意 gitraw 编码与未知字段均应被拦截
+    const invalidInputs: unknown[] = [
+      null,
+      { repoId: '', path: 'a.txt' },
+      { repoId: 'repo-f2b', path: '' },
+      { repoId: 'repo-f2b', path: 'a\0b.txt' },
+      { repoId: 'repo-f2b', path: 'a\nb.txt' },
+      { repoId: 'repo-f2b', path: '/etc/passwd' },
+      { repoId: 'repo-f2b', path: '\\\\server\\share\\a.txt' },
+      { repoId: 'repo-f2b', path: 'C:\\Windows\\win.ini' },
+      { repoId: 'repo-f2b', path: '../outside.txt' },
+      { repoId: 'repo-f2b', path: 'a\\..\\outside.txt' },
+      { repoId: 'repo-f2b', path: './a.txt' },
+      { repoId: 'repo-f2b', path: 'src//a.txt' },
+      { repoId: 'repo-f2b', path: '.git/config' },
+      { repoId: 'repo-f2b', path: 'sub/.GIT/HEAD' },
+      { repoId: 'repo-f2b', path: 'sub/GIT~1/config' },
+      { repoId: 'repo-f2b', path: 'gitraw:' },
+      { repoId: 'repo-f2b', path: 'gitraw:lit:' },
+      { repoId: 'repo-f2b', path: 'gitraw:zz' },
+      { repoId: 'repo-f2b', path: 'gitraw:123' },
+      // 经 gitraw 十六进制伪装的 NUL / 换行 / ../ / .git/config
+      { repoId: 'repo-f2b', path: 'gitraw:610062' },
+      { repoId: 'repo-f2b', path: 'gitraw:610a62' },
+      { repoId: 'repo-f2b', path: 'gitraw:2e2e2f736563726574' },
+      { repoId: 'repo-f2b', path: 'gitraw:2e6769742f636f6e666967' },
+      { repoId: 'repo-f2b', path: 'a.txt', extra: true },
+    ];
+    for (const sample of invalidInputs) {
+      expect(validateOpenInEditorRequest(sample).ok).toBe(false);
+    }
+
+    const validPath = ' src/冲突 文件 .ts ';
+    let capturedCommand: string | null = null;
+    let capturedArgs: Record<string, unknown> | undefined;
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        capturedCommand = command;
+        capturedArgs = args;
+        const payload: unknown = {
+          repoId: 'repo-f2b',
+          path: validPath,
+          opened: true,
+        };
+        return payload as T;
+      },
+    });
+
+    const result = await repoOpenInEditor({
+      repoId: 'repo-f2b',
+      path: validPath,
+    });
+    expect(capturedCommand).toBe(IPC_COMMANDS.REPO_OPEN_IN_EDITOR);
+    expect(capturedArgs).toEqual({
+      request: {
+        repoId: 'repo-f2b',
+        path: validPath,
+      },
+    });
+    expect(result).toEqual({
+      repoId: 'repo-f2b',
+      path: validPath,
+      opened: true,
+    });
+
+    // 响应结构反向校验：缺字段、未知字段或路径不匹配一律抛出 SerializationError
+    expect(() =>
+      parseOpenInEditorResult(
+        { repoId: 'repo-f2b', path: validPath.trim(), opened: true },
+        { repoId: 'repo-f2b', path: validPath },
+      ),
+    ).toThrow();
+    expect(() =>
+      parseOpenInEditorResult({
+        repoId: 'repo-f2b',
+        path: validPath,
+        opened: 'yes',
+      }),
+    ).toThrow();
   });
 });

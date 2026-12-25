@@ -2,6 +2,7 @@
 
 import type { CommandError } from './errors';
 import type { DiffRequest, DiffResponse, DiffThresholds } from './diff';
+import type { OpenInEditorRequest, OpenInEditorResult } from './editor';
 import type {
   LayoutSnapshot,
   PlatformTarget,
@@ -218,6 +219,7 @@ export const IPC_COMMANDS = {
   REPO_REBASE_BRANCH: 'repo_rebase_branch',
   REPO_GET_IDENTITY: 'repo_get_identity',
   REPO_SET_IDENTITY: 'repo_set_identity',
+  REPO_OPEN_IN_EDITOR: 'repo_open_in_editor',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -260,6 +262,7 @@ export interface IpcCommandArgs {
   repo_rebase_branch: { request: RebaseBranchRequest };
   repo_get_identity: { request: RepoIdentityRequest };
   repo_set_identity: { request: RepoIdentityUpdateRequest };
+  repo_open_in_editor: { request: OpenInEditorRequest };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -312,6 +315,7 @@ export interface IpcCommandResult {
   repo_rebase_branch: BranchOperationResponse;
   repo_get_identity: RepoIdentitySnapshot;
   repo_set_identity: RepoIdentityUpdateResponse;
+  repo_open_in_editor: OpenInEditorResult;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */
