@@ -244,3 +244,43 @@ export interface BookmarksProps extends BookmarksIpcDeps {
   /** 点击 Clone 仓库入口时的回调（为 11D.1 CloneDialog 预留接点） */
   onRequestClone?: (request: BookmarksCloneRequest) => void;
 }
+
+/** 书签控制器内部子模块共享的最小状态与版本协调接口（仅用于 bookmarks 目录内部拆分协作） */
+export interface BookmarksControllerKernel {
+  isDisposed(): boolean;
+  getSnapshot(): BookmarkStoreSnapshot;
+  getMutationVersion(): number;
+  bumpMutationVersion(): number;
+  nextReadOrderSeq(): number;
+  getLastCommittedReadSeq(): number;
+  setLastCommittedReadSeq(seq: number): void;
+  nextLoadBookmarksToken(): number;
+  isActiveLoadBookmarksToken(token: number): boolean;
+  setActiveLoadBookmarksToken(token: number | null): void;
+  nextSummaryRefreshToken(): number;
+  isActiveSummaryRefreshToken(token: number): boolean;
+  setActiveSummaryRefreshToken(token: number | null): void;
+  setLoading(value: boolean): void;
+  setRefreshingSummaries(value: boolean): void;
+  beginMutationCount(): void;
+  endMutationCount(): void;
+  setOpeningPath(path: string | null): void;
+  getOpeningPath(): string | null;
+  setInitializing(value: boolean): void;
+  setLastError(error: CommandError | null): void;
+  setLastNotice(notice: string | null): void;
+  setLastFocusedResult(result: BookmarksOpenRepoResult | null): void;
+  recordConfirmedOpenWindow(input: {
+    repoId: string;
+    windowLabel: string;
+    canonicalWorktreePath: string;
+    canonicalGitDirPath: string;
+  }): void;
+  hasInFlightOpenKey(key: string): boolean;
+  addInFlightOpenKey(key: string): void;
+  deleteInFlightOpenKey(key: string): void;
+  invalidateInFlightRefreshes(): void;
+  nextRequestId(prefix: string): string;
+  commitSnapshot(next: BookmarkStoreSnapshot): void;
+  emit(): void;
+}

@@ -1,17 +1,5 @@
 <script module lang="ts">
-  import { createOperationIpcChannel, normalizeCommandError } from '$lib/ipc';
-  import {
-    isCloneStreamFrame,
-    isSyncAuthMode,
-    repoClone,
-    repoCloneCancel,
-    type BookmarkFolder,
-    type CloneCleanupStatus,
-    type ClonePhase,
-    type CloneRepoRequest,
-    type CloneStreamFrame,
-    type SyncAuthMode,
-  } from '$lib/ipc_m11';
+  import type { BookmarkFolder } from '$lib/ipc_m11';
   import {
     redactCloneText,
     sanitizeCloneError,
@@ -42,8 +30,13 @@
 </script>
 
 <script lang="ts">
-  // 仓库克隆对话框：支持远程地址/目标路径自动拼接、前置安全校验、流式进度过滤、幂等取消等待清理终态与严格单次 onCloned 回调
+  // 仓库克隆对话框壳层：协调弹窗生命周期、焦点恢复、Escape 拦截与原生窗口关闭协调器，并将表单与进度视图委托给子组件
   import { untrack } from 'svelte';
+  import {
+    createCloneDialogController,
+    type CloneDialogControllerState,
+  } from './CloneDialog.controller';
+  import CloneDialogForm from './CloneDialogForm.svelte';
   import CloneProgress from './CloneProgress.svelte';
 
   let {
@@ -61,51 +54,42 @@
     checkTargetPath = undefined,
   }: CloneDialogProps = $props();
 
-  let remoteUrl = $state<string>('');
-  let targetPath = $state<string>(untrack(() => suggestedTargetPath ?? ''));
-  let targetPathEditedByUser = $state<boolean>(false);
-  let branch = $state<string>('');
-  let authMode = $state<SyncAuthMode>('foregroundInteractive');
-  let selectedFolderId = $state<string>(untrack(() => folderId?.trim() ?? ''));
+  const controller = createCloneDialogController({
+    initialSuggestedTargetPath: untrack(() => suggestedTargetPath),
+    initialFolderId: untrack(() => folderId),
+    isOpen: () => open,
+    getSuggestedTargetPath: () => suggestedTargetPath,
+    getCloneRepo: () => cloneRepo,
+    getCancelClone: () => cancelClone,
+    getCreateChannel: () => createChannel,
+    getGenerateOperationId: () => generateOperationId,
+    getCheckTargetPath: () => checkTargetPath,
+    onCloned: (result) => onCloned(result),
+  });
 
-  let status = $state<CloneDialogStatus>('idle');
-  let showProgressView = $state<boolean>(false);
-  let phase = $state<ClonePhase>('Preparing');
-  let percent = $state<number | null>(null);
-  let received = $state<number | null>(null);
-  let total = $state<number | null>(null);
-  let progressMessage = $state<string | null>(null);
-  let cancelling = $state<boolean>(false);
-  let cancelHint = $state<string | null>(null);
-  let cleanupStatus = $state<CloneCleanupStatus | null>(null);
-  let retainedTempPath = $state<string | null>(null);
-  let errorMessage = $state<string | null>(null);
-
+  let stateTick = $state<number>(0);
   let remoteUrlInputEl = $state<HTMLInputElement | null>(null);
-
   let wasOpen = false;
-  let disposed = false;
-  let sessionToken = 0;
-  let activeOperationId: string | null = null;
-  let activeChannel: CloneDialogChannelLike | null = null;
-  let lastAppliedSeq = 0;
-  let terminalApplied = false;
-  let emittedClonedOperationId: string | null = null;
-  let capturedFolderId: string | null = null;
   let previousFocusTarget: CloneDialogFocusableTarget | null = null;
-  let terminalWaitResolvers: Array<(result: CloneDialogCloseWaitResult) => void> = [];
+
+  const dialogState = $derived.by<CloneDialogControllerState>(() => {
+    void stateTick;
+    return controller.getState();
+  });
 
   const isRunning = $derived<boolean>(
-    status === 'running' || status === 'cancelling',
+    dialogState.status === 'running' || dialogState.status === 'cancelling',
   );
   const redactedRemoteUrl = $derived<string | null>(
-    remoteUrl.trim().length > 0 ? redactCloneText(remoteUrl.trim()) : null,
+    dialogState.remoteUrl.trim().length > 0
+      ? redactCloneText(dialogState.remoteUrl.trim())
+      : null,
   );
   const sortedFolders = $derived<BookmarkFolder[]>(
     [...folders].sort((a, b) => a.sortOrder - b.sortOrder),
   );
   const showFolderSelector = $derived<boolean>(
-    sortedFolders.length > 0 || selectedFolderId.length > 0,
+    sortedFolders.length > 0 || dialogState.selectedFolderId.length > 0,
   );
 
   const titleId = 'clone-dialog-title';
@@ -116,63 +100,6 @@
   const authModeSelectId = 'clone-dialog-auth-mode';
   const folderSelectId = 'clone-dialog-folder-select';
 
-  /** 唤醒所有等待在途克隆到达终态的协调方（如原生窗口关闭流程） */
-  function notifyTerminalWaiters(result: CloneDialogCloseWaitResult): void {
-    if (terminalWaitResolvers.length === 0) {
-      return;
-    }
-    const pending = terminalWaitResolvers;
-    terminalWaitResolvers = [];
-    for (const resolve of pending) {
-      resolve(result);
-    }
-  }
-
-  /** 构建当前状态快照结果 */
-  function snapshotCloseWaitResult(): CloneDialogCloseWaitResult {
-    return {
-      status,
-      cleanupStatus,
-      retainedTempPath,
-    };
-  }
-
-  /** 等待当前在途克隆进入终态（用于原生窗口关闭前确保进程退出与临时目录清理结算完毕） */
-  async function cancelAndWaitForTerminal(): Promise<CloneDialogCloseWaitResult> {
-    if (!isRunning || terminalApplied) {
-      return snapshotCloseWaitResult();
-    }
-    const waitPromise = new Promise<CloneDialogCloseWaitResult>((resolve) => {
-      terminalWaitResolvers.push(resolve);
-    });
-    if (!cancelling) {
-      void handleCancelClone();
-    } else {
-      cancelHint =
-        '窗口即将关闭：已请求取消克隆，正在等待进程退出与临时目录清理完成…';
-    }
-    return await waitPromise;
-  }
-
-  /** 幂等关闭并释放当前持有的流式通道，防止通道计数泄漏 */
-  function closeChannelHandle(channel: CloneDialogChannelLike | null): void {
-    if (channel === null) {
-      return;
-    }
-    if (typeof channel.close === 'function') {
-      channel.close();
-    } else if (typeof channel.dispose === 'function') {
-      channel.dispose();
-    }
-  }
-
-  /** 关闭当前对话活跃通道并清零引用 */
-  function closeActiveChannel(): void {
-    const current = activeChannel;
-    activeChannel = null;
-    closeChannelHandle(current);
-  }
-
   /** 归还打开对话框前的焦点目标 */
   function restorePreviousFocus(): void {
     const target = previousFocusTarget;
@@ -182,501 +109,37 @@
     }
   }
 
-  /** 重置一次全新的对话框打开会话状态 */
-  function resetForOpen(
-    nextSuggestedTargetPath: string | null,
-    nextFolderId: string | null,
-  ): void {
-    sessionToken += 1;
-    closeActiveChannel();
-    notifyTerminalWaiters(snapshotCloseWaitResult());
-    activeOperationId = null;
-    lastAppliedSeq = 0;
-    terminalApplied = false;
-    emittedClonedOperationId = null;
-    capturedFolderId = null;
-
-    remoteUrl = '';
-    targetPath = nextSuggestedTargetPath ?? '';
-    targetPathEditedByUser = false;
-    branch = '';
-    authMode = 'foregroundInteractive';
-    selectedFolderId = nextFolderId?.trim() ?? '';
-
-    status = 'idle';
-    showProgressView = false;
-    phase = 'Preparing';
-    percent = null;
-    received = null;
-    total = null;
-    progressMessage = null;
-    cancelling = false;
-    cancelHint = null;
-    cleanupStatus = null;
-    retainedTempPath = null;
-    errorMessage = null;
-  }
-
-  /** 保证对同一次克隆操作至多调用一次 onCloned，仅允许在确认 completed 终态后触发 */
-  function emitClonedOnce(
-    operationId: string,
-    repoId: string,
-    worktreePath: string,
-  ): void {
-    if (disposed || activeOperationId !== operationId) {
-      return;
-    }
-    if (emittedClonedOperationId === operationId) {
-      return;
-    }
-    if (repoId.trim().length === 0 || worktreePath.trim().length === 0) {
-      return;
-    }
-    emittedClonedOperationId = operationId;
-    onCloned({
-      repoId,
-      worktreePath,
-      folderId: capturedFolderId,
-    });
-  }
-
-  /**
-   * 严格过滤并应用后端流式 CloneStreamFrame：
-   * - 校验帧结构（isCloneStreamFrame）、会话代次、operationId 匹配、seq 严格递增；
-   * - 进入终态后立即锁定并释放通道，一切终态后追帧一律丢弃。
-   */
-  function applyStreamFrame(
-    capturedSession: number,
-    expectedOperationId: string,
-    rawFrame: unknown,
-  ): void {
-    if (
-      disposed ||
-      capturedSession !== sessionToken ||
-      activeOperationId !== expectedOperationId ||
-      terminalApplied
-    ) {
-      return;
-    }
-
-    if (!isCloneStreamFrame(rawFrame)) {
-      return;
-    }
-
-    if (rawFrame.operationId !== expectedOperationId) {
-      return;
-    }
-
-    if (rawFrame.seq <= lastAppliedSeq) {
-      return;
-    }
-
-    lastAppliedSeq = rawFrame.seq;
-
-    switch (rawFrame.kind) {
-      case 'progress': {
-        phase = rawFrame.phase;
-        percent = rawFrame.percent;
-        received = rawFrame.received;
-        total = rawFrame.total;
-        progressMessage =
-          rawFrame.message !== null ? redactCloneText(rawFrame.message) : null;
-        break;
-      }
-      case 'completed': {
-        terminalApplied = true;
-        status = 'completed';
-        cancelling = false;
-        cancelHint = null;
-        phase = 'Delivering';
-        percent = 100;
-        cleanupStatus = 'NotNeeded';
-        retainedTempPath = null;
-        errorMessage = null;
-        progressMessage = '克隆完成，正在打开仓库…';
-        closeActiveChannel();
-        notifyTerminalWaiters(snapshotCloseWaitResult());
-        emitClonedOnce(
-          expectedOperationId,
-          rawFrame.repoId,
-          rawFrame.worktreePath,
-        );
-        break;
-      }
-      case 'failed': {
-        terminalApplied = true;
-        status = 'failed';
-        cancelling = false;
-        cancelHint = null;
-        cleanupStatus = rawFrame.cleanupStatus;
-        retainedTempPath = rawFrame.retainedTempPath;
-        errorMessage = formatCloneError(rawFrame.error);
-        progressMessage = null;
-        closeActiveChannel();
-        notifyTerminalWaiters(snapshotCloseWaitResult());
-        break;
-      }
-      case 'cancelled': {
-        terminalApplied = true;
-        status = 'cancelled';
-        cancelling = false;
-        cancelHint = null;
-        phase = 'CleaningUp';
-        cleanupStatus = rawFrame.cleanupStatus;
-        retainedTempPath = rawFrame.retainedTempPath;
-        progressMessage = '克隆已取消。';
-        closeActiveChannel();
-        notifyTerminalWaiters(snapshotCloseWaitResult());
-        break;
-      }
-    }
-  }
-
-  /** 校验表单并启动克隆流式任务（进行中禁止重复提交） */
-  async function submitClone(): Promise<void> {
-    if (disposed || !open || isRunning) {
-      return;
-    }
-
-    const opIdFactory = generateOperationId ?? defaultGenerateOperationId;
-    const operationId = opIdFactory();
-
-    const validationError = validateCloneFormInput({
-      remoteUrl,
-      targetPath,
-      branch,
-      authMode,
-      operationId,
-      checkTargetPath,
-    });
-    if (validationError !== null) {
-      errorMessage = validationError;
-      return;
-    }
-
-    const trimmedRemoteUrl = remoteUrl.trim();
-    const rawTargetPath = targetPath;
-    const trimmedBranch = branch.trim();
-    const request: CloneRepoRequest = {
-      remoteUrl: trimmedRemoteUrl,
-      targetPath: rawTargetPath,
-      branch: trimmedBranch.length > 0 ? trimmedBranch : null,
-      authMode,
-      operationId,
-    };
-
-    const capturedSession = sessionToken;
-    capturedFolderId =
-      selectedFolderId.trim().length > 0 ? selectedFolderId.trim() : null;
-    activeOperationId = operationId;
-    lastAppliedSeq = 0;
-    terminalApplied = false;
-    emittedClonedOperationId = null;
-
-    status = 'running';
-    showProgressView = true;
-    phase = 'Preparing';
-    percent = null;
-    received = null;
-    total = null;
-    progressMessage = '正在准备克隆工作区…';
-    cancelling = false;
-    cancelHint = null;
-    cleanupStatus = null;
-    retainedTempPath = null;
-    errorMessage = null;
-
-    let channel: CloneDialogChannelLike | null = null;
-    try {
-      const channelFactory =
-        createChannel ??
-        ((opId: string, onFrame: (frame: CloneStreamFrame) => void) =>
-          createOperationIpcChannel<CloneStreamFrame>(opId, onFrame));
-
-      channel = await channelFactory(operationId, (frame) => {
-        applyStreamFrame(capturedSession, operationId, frame);
-      });
-
-      if (
-        disposed ||
-        capturedSession !== sessionToken ||
-        activeOperationId !== operationId
-      ) {
-        closeChannelHandle(channel);
-        return;
-      }
-
-      activeChannel = channel;
-      const cloneRepoFn = cloneRepo ?? repoClone;
-      const response = await cloneRepoFn(request, channel);
-
-      if (
-        disposed ||
-        capturedSession !== sessionToken ||
-        activeOperationId !== operationId
-      ) {
-        return;
-      }
-
-      if (response.operationId !== operationId) {
-        return;
-      }
-
-      if (!terminalApplied) {
-        if (response.terminalKind === 'completed') {
-          if (
-            response.repoId !== null &&
-            response.repoId.trim().length > 0 &&
-            response.worktreePath !== null &&
-            response.worktreePath.trim().length > 0
-          ) {
-            terminalApplied = true;
-            status = 'completed';
-            cancelling = false;
-            cancelHint = null;
-            phase = 'Delivering';
-            percent = 100;
-            cleanupStatus = response.cleanupStatus;
-            retainedTempPath = response.retainedTempPath;
-            errorMessage = null;
-            progressMessage = '克隆完成，正在打开仓库…';
-            closeActiveChannel();
-            notifyTerminalWaiters(snapshotCloseWaitResult());
-            emitClonedOnce(
-              operationId,
-              response.repoId,
-              response.worktreePath,
-            );
-          } else {
-            terminalApplied = true;
-            status = 'failed';
-            cancelling = false;
-            cancelHint = null;
-            cleanupStatus = response.cleanupStatus;
-            retainedTempPath = response.retainedTempPath;
-            errorMessage =
-              '[Internal] 克隆响应缺少有效的仓库标识或工作区路径，已中止打开。';
-            closeActiveChannel();
-            notifyTerminalWaiters(snapshotCloseWaitResult());
-          }
-        } else if (response.terminalKind === 'cancelled') {
-          terminalApplied = true;
-          status = 'cancelled';
-          cancelling = false;
-          cancelHint = null;
-          phase = 'CleaningUp';
-          cleanupStatus = response.cleanupStatus;
-          retainedTempPath = response.retainedTempPath;
-          progressMessage = '克隆已取消。';
-          closeActiveChannel();
-          notifyTerminalWaiters(snapshotCloseWaitResult());
-        } else {
-          terminalApplied = true;
-          status = 'failed';
-          cancelling = false;
-          cancelHint = null;
-          cleanupStatus = response.cleanupStatus;
-          retainedTempPath = response.retainedTempPath;
-          if (errorMessage === null) {
-            errorMessage = '克隆失败，请检查远程地址、认证配置或目标目录后重试。';
-          }
-          progressMessage = null;
-          closeActiveChannel();
-          notifyTerminalWaiters(snapshotCloseWaitResult());
-        }
-      }
-    } catch (err) {
-      if (
-        disposed ||
-        capturedSession !== sessionToken ||
-        activeOperationId !== operationId
-      ) {
-        return;
-      }
-
-      const normalized = sanitizeCloneError(normalizeCommandError(err));
-      if (!terminalApplied) {
-        terminalApplied = true;
-        cancelling = false;
-        cancelHint = null;
-        if (normalized.code === 'Cancelled') {
-          status = 'cancelled';
-          phase = 'CleaningUp';
-          cleanupStatus = cleanupStatus ?? 'NotNeeded';
-          progressMessage = '克隆已取消。';
-        } else {
-          status = 'failed';
-          errorMessage = formatCloneError(normalized);
-          progressMessage = null;
-          // 若在收到任何流式进度与清理结果前即被入口拒绝（如已有目录），直接回到表单便于修改路径重试
-          if (lastAppliedSeq === 0 && cleanupStatus === null) {
-            showProgressView = false;
-          }
-        }
-        notifyTerminalWaiters(snapshotCloseWaitResult());
-      }
-    } finally {
-      if (channel !== null && activeChannel === channel) {
-        closeActiveChannel();
-      } else {
-        closeChannelHandle(channel);
-      }
-    }
-  }
-
-  /** 请求取消进行中的克隆（重复点击严格幂等；必须等待流式或响应终态才结束） */
-  async function handleCancelClone(): Promise<void> {
-    const operationId = activeOperationId;
-    if (
-      disposed ||
-      operationId === null ||
-      terminalApplied ||
-      status !== 'running' ||
-      cancelling
-    ) {
-      return;
-    }
-
-    const capturedSession = sessionToken;
-    cancelling = true;
-    status = 'cancelling';
-    cancelHint = '正在取消，等待进程退出与临时目录清理…';
-    errorMessage = null;
-
-    const cancelCloneFn = cancelClone ?? repoCloneCancel;
-    try {
-      const resp = await cancelCloneFn({ operationId });
-      if (
-        disposed ||
-        capturedSession !== sessionToken ||
-        activeOperationId !== operationId ||
-        terminalApplied
-      ) {
-        return;
-      }
-
-      if (resp.accepted) {
-        cancelHint = '正在取消，等待进程退出与临时目录清理…';
-      } else if (resp.alreadyTerminal) {
-        cancelHint = '克隆已进入最终交付或即将结束，正在等待终态结果…';
-      } else {
-        cancelling = false;
-        status = 'running';
-        cancelHint = null;
-        errorMessage = '未能提交取消请求，请稍后重试。';
-      }
-    } catch (err) {
-      if (
-        disposed ||
-        capturedSession !== sessionToken ||
-        activeOperationId !== operationId ||
-        terminalApplied
-      ) {
-        return;
-      }
-      const normalized = sanitizeCloneError(normalizeCommandError(err));
-      cancelling = false;
-      status = 'running';
-      cancelHint = null;
-      errorMessage = `取消克隆请求失败：${formatCloneError(normalized)}`;
-    }
-  }
-
   /** 处理关闭请求（按钮 / 遮罩 / Escape）：克隆中拦截关闭并触发取消，非进行中安全关闭并恢复焦点 */
   function handleCloseRequest(): void {
-    if (disposed || !open) {
+    if (!controller.requestClose()) {
       return;
     }
-
-    if (isRunning) {
-      if (!cancelling) {
-        void handleCancelClone();
-      }
-      cancelHint =
-        '已请求取消克隆，请等待进程退出与临时目录清理完成后再关闭对话框…';
-      return;
-    }
-
-    sessionToken += 1;
-    closeActiveChannel();
     restorePreviousFocus();
     onClose();
   }
 
-  /** 失败或取消终态下允许返回表单修改参数重试 */
-  function handleBackToForm(): void {
-    if (isRunning) {
-      return;
-    }
-    showProgressView = false;
-    status = 'idle';
-    cleanupStatus = null;
-    retainedTempPath = null;
-    progressMessage = null;
-    cancelHint = null;
-  }
-
-  function handleFormSubmit(event: SubmitEvent): void {
-    event.preventDefault();
-    void submitClone();
-  }
-
-  function handleSubmitButtonClick(event: MouseEvent): void {
-    event.preventDefault();
-    void submitClone();
-  }
-
-  function handleRemoteUrlInput(nextValue: string): void {
-    remoteUrl = nextValue;
-    if (
-      !targetPathEditedByUser &&
-      suggestedTargetPath !== null &&
-      suggestedTargetPath.trim().length > 0
-    ) {
-      targetPath = buildAutoTargetPath(suggestedTargetPath, nextValue);
-    }
-    if (errorMessage !== null) {
-      errorMessage = null;
-    }
-  }
-
-  function handleTargetPathInput(nextValue: string): void {
-    targetPath = nextValue;
-    targetPathEditedByUser = true;
-    if (errorMessage !== null) {
-      errorMessage = null;
-    }
-  }
-
-  function handleBranchInput(nextValue: string): void {
-    branch = nextValue;
-    if (errorMessage !== null) {
-      errorMessage = null;
-    }
-  }
-
-  function handleAuthModeChange(nextValue: string): void {
-    if (isSyncAuthMode(nextValue)) {
-      authMode = nextValue;
-      if (errorMessage !== null) {
-        errorMessage = null;
-      }
-    }
-  }
-
-  // 组件卸载时彻底释放流式通道、通知关闭协调等待方并作废在途会话
+  // 订阅无头控制器状态变化
   $effect(() => {
-    disposed = false;
+    const unsubscribe = controller.subscribe(() => {
+      untrack(() => {
+        stateTick += 1;
+      });
+    });
+    return () => {
+      unsubscribe();
+    };
+  });
+
+  // 挂载时注册原生窗口关闭协调器，卸载时释放流式通道并唤醒等待方
+  $effect(() => {
+    controller.markActive();
     const coordinator: CloneDialogCloseCoordinator = {
-      isActive: () => open && isRunning && !terminalApplied,
-      cancelAndWaitForTerminal,
+      isActive: () => controller.isActive(),
+      cancelAndWaitForTerminal: () => controller.cancelAndWaitForTerminal(),
     };
     onCloseCoordinatorReady?.(coordinator);
     return () => {
-      disposed = true;
-      sessionToken += 1;
-      closeActiveChannel();
-      notifyTerminalWaiters(snapshotCloseWaitResult());
+      controller.dispose();
       onCloseCoordinatorReady?.(null);
     };
   });
@@ -688,16 +151,16 @@
       wasOpen = true;
       untrack(() => {
         if (typeof document !== 'undefined' && previousFocusTarget === null) {
-          previousFocusTarget = captureRestoreFocusTarget(document.activeElement);
+          previousFocusTarget = captureRestoreFocusTarget(
+            document.activeElement,
+          );
         }
-        resetForOpen(suggestedTargetPath, folderId);
+        controller.resetForOpen(suggestedTargetPath, folderId);
       });
     } else if (!isNowOpen && wasOpen) {
       wasOpen = false;
       untrack(() => {
-        sessionToken += 1;
-        closeActiveChannel();
-        notifyTerminalWaiters(snapshotCloseWaitResult());
+        controller.handleClosed();
         restorePreviousFocus();
       });
     }
@@ -706,7 +169,7 @@
   // 弹窗打开且处于表单态时聚焦远程地址输入框
   $effect(() => {
     const el = remoteUrlInputEl;
-    if (open && !showProgressView && el !== null) {
+    if (open && !dialogState.showProgressView && el !== null) {
       untrack(() => {
         el.focus();
       });
@@ -752,7 +215,7 @@
       aria-labelledby={titleId}
       aria-describedby={descriptionId}
       data-testid="clone-dialog"
-      data-status={status}
+      data-status={dialogState.status}
       data-focus-scope="global"
     >
       <header class="clone-dialog-header">
@@ -774,178 +237,66 @@
       </header>
 
       <div class="clone-dialog-body">
-        {#if errorMessage !== null}
+        {#if dialogState.errorMessage !== null}
           <div
             class="clone-dialog-error"
             role="alert"
             data-testid="clone-dialog-error"
           >
-            {errorMessage}
+            {dialogState.errorMessage}
           </div>
         {/if}
 
-        {#if !showProgressView}
-          <form class="clone-dialog-form" onsubmit={handleFormSubmit}>
-            <div class="clone-field">
-              <label class="clone-label" for={remoteUrlInputId}>
-                远程地址
-              </label>
-              <input
-                id={remoteUrlInputId}
-                type="text"
-                class="clone-input clone-input-mono"
-                data-testid="clone-remote-url-input"
-                placeholder="https://github.com/org/repo.git、git@host:org/repo.git 或本地路径"
-                value={remoteUrl}
-                disabled={isRunning}
-                {@attach (node) => {
-                  remoteUrlInputEl = node;
-                  return () => {
-                    remoteUrlInputEl = null;
-                  };
-                }}
-                oninput={(event) => handleRemoteUrlInput(event.currentTarget.value)}
-              />
-            </div>
-
-            <div class="clone-field">
-              <label class="clone-label" for={targetPathInputId}>
-                目标目录路径
-              </label>
-              <input
-                id={targetPathInputId}
-                type="text"
-                class="clone-input clone-input-mono"
-                data-testid="clone-target-path-input"
-                placeholder="/Users/dev/projects/my-repo"
-                value={targetPath}
-                title={targetPath}
-                disabled={isRunning}
-                oninput={(event) => handleTargetPathInput(event.currentTarget.value)}
-              />
-              <span class="clone-field-hint">
-                目标目录必须尚不存在；任何已存在的目录或文件（含空目录）都会被安全拒绝且不做任何覆盖。
-              </span>
-            </div>
-
-            {#if showFolderSelector}
-              <div class="clone-field">
-                <label class="clone-label" for={folderSelectId}>
-                  归属书签分组（可选）
-                </label>
-                <select
-                  id={folderSelectId}
-                  class="clone-select"
-                  data-testid="clone-folder-select"
-                  value={selectedFolderId}
-                  disabled={isRunning}
-                  onchange={(event) => {
-                    selectedFolderId = event.currentTarget.value;
-                  }}
-                >
-                  <option value="">不加入分组（仅记录最近仓库）</option>
-                  {#each sortedFolders as folder (folder.id)}
-                    <option value={folder.id} selected={selectedFolderId === folder.id}>
-                      {folder.name}
-                    </option>
-                  {/each}
-                  {#if selectedFolderId.length > 0 && !sortedFolders.some((f) => f.id === selectedFolderId)}
-                    <option value={selectedFolderId} selected={true}>
-                      指定分组（{selectedFolderId}）
-                    </option>
-                  {/if}
-                </select>
-              </div>
-            {/if}
-
-            <div class="clone-field-grid">
-              <div class="clone-field">
-                <label class="clone-label" for={branchInputId}>
-                  分支（可选）
-                </label>
-                <input
-                  id={branchInputId}
-                  type="text"
-                  class="clone-input clone-input-mono"
-                  data-testid="clone-branch-input"
-                  placeholder="留空则使用远端默认分支"
-                  value={branch}
-                  disabled={isRunning}
-                  oninput={(event) => handleBranchInput(event.currentTarget.value)}
-                />
-              </div>
-
-              <div class="clone-field">
-                <label class="clone-label" for={authModeSelectId}>
-                  认证模式
-                </label>
-                <select
-                  id={authModeSelectId}
-                  class="clone-select"
-                  data-testid="clone-auth-mode-select"
-                  value={authMode}
-                  disabled={isRunning}
-                  onchange={(event) => handleAuthModeChange(event.currentTarget.value)}
-                >
-                  <option
-                    value="foregroundInteractive"
-                    selected={authMode === 'foregroundInteractive'}
-                  >
-                    前台交互认证（允许凭据与 SSH 提示）
-                  </option>
-                  <option
-                    value="nonInteractive"
-                    selected={authMode === 'nonInteractive'}
-                  >
-                    非交互认证（禁用认证提示）
-                  </option>
-                </select>
-              </div>
-            </div>
-
-            <footer class="clone-dialog-footer">
-              <button
-                type="button"
-                class="clone-btn"
-                data-testid="clone-close-btn"
-                onclick={handleCloseRequest}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                class="clone-btn clone-btn-primary"
-                data-testid="clone-submit-btn"
-                disabled={isRunning}
-                onclick={handleSubmitButtonClick}
-              >
-                开始克隆
-              </button>
-            </footer>
-          </form>
+        {#if !dialogState.showProgressView}
+          <CloneDialogForm
+            remoteUrl={dialogState.remoteUrl}
+            targetPath={dialogState.targetPath}
+            branch={dialogState.branch}
+            authMode={dialogState.authMode}
+            selectedFolderId={dialogState.selectedFolderId}
+            {sortedFolders}
+            {showFolderSelector}
+            {isRunning}
+            {remoteUrlInputId}
+            {targetPathInputId}
+            {folderSelectId}
+            {branchInputId}
+            {authModeSelectId}
+            onRemoteUrlInput={(value) => controller.setRemoteUrl(value)}
+            onTargetPathInput={(value) => controller.setTargetPath(value)}
+            onSelectedFolderChange={(value) =>
+              controller.setSelectedFolderId(value)}
+            onBranchInput={(value) => controller.setBranch(value)}
+            onAuthModeChange={(value) => controller.setAuthMode(value)}
+            onRemoteUrlInputMount={(node) => {
+              remoteUrlInputEl = node;
+            }}
+            onSubmit={() => void controller.submitClone()}
+            onClose={handleCloseRequest}
+          />
         {:else}
           <CloneProgress
-            status={status === 'idle' ? 'running' : status}
-            {phase}
-            {percent}
-            {received}
-            {total}
-            message={progressMessage}
-            targetPath={targetPath}
+            status={dialogState.status === 'idle' ? 'running' : dialogState.status}
+            phase={dialogState.phase}
+            percent={dialogState.percent}
+            received={dialogState.received}
+            total={dialogState.total}
+            message={dialogState.progressMessage}
+            targetPath={dialogState.targetPath}
             remoteUrl={redactedRemoteUrl}
-            {cancelling}
-            {cancelHint}
-            {cleanupStatus}
-            {retainedTempPath}
-            onCancel={() => void handleCancelClone()}
+            cancelling={dialogState.cancelling}
+            cancelHint={dialogState.cancelHint}
+            cleanupStatus={dialogState.cleanupStatus}
+            retainedTempPath={dialogState.retainedTempPath}
+            onCancel={() => void controller.cancelClone()}
           />
 
           <footer class="clone-dialog-footer">
-            {#if !isRunning && status !== 'completed'}
+            {#if !isRunning && dialogState.status !== 'completed'}
               <button
                 type="button"
                 class="clone-btn"
-                onclick={handleBackToForm}
+                onclick={() => controller.backToForm()}
               >
                 返回修改
               </button>
@@ -1074,68 +425,6 @@
     word-break: break-word;
   }
 
-  .clone-dialog-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-
-  .clone-field-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
-    gap: var(--space-2);
-  }
-
-  .clone-field {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    min-width: 0;
-  }
-
-  .clone-label {
-    font-size: var(--font-size-xs);
-    font-weight: 500;
-    color: var(--text-secondary);
-  }
-
-  .clone-field-hint {
-    font-size: var(--font-size-xs);
-    color: var(--text-muted);
-  }
-
-  .clone-input,
-  .clone-select {
-    width: 100%;
-    box-sizing: border-box;
-    padding: var(--space-2);
-    border: var(--space-hairline) solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-family: var(--font-sans);
-    font-size: var(--font-size-xs);
-  }
-
-  .clone-input-mono {
-    font-family: var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .clone-input:focus,
-  .clone-select:focus {
-    outline: none;
-    border-color: var(--accent-primary);
-    box-shadow: var(--focus-ring);
-  }
-
-  .clone-input:disabled,
-  .clone-select:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
   .clone-dialog-footer {
     display: flex;
     align-items: center;
@@ -1170,16 +459,5 @@
   .clone-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
-  }
-
-  .clone-btn-primary {
-    background: var(--accent-primary);
-    border-color: var(--accent-primary);
-    color: var(--accent-contrast);
-  }
-
-  .clone-btn-primary:hover:not(:disabled) {
-    background: var(--accent-primary);
-    opacity: 0.92;
   }
 </style>
