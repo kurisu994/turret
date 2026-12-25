@@ -46,6 +46,7 @@ import * as layoutStoreModule from '$stores/layout.svelte';
 import * as repoStoreModule from '$stores/repo.svelte';
 import * as settingsStoreModule from '$stores/settings.svelte';
 import * as shikiWorkerModule from '../../src/components/diff-viewer/shiki.worker';
+import { PRODUCTION_SOURCE_TS_MODULES } from './source-modules';
 import * as AppModule from '../../src/App.svelte';
 import * as SidebarModule from '../../src/components/sidebar/Sidebar.svelte';
 import * as ToolbarModule from '../../src/components/toolbar/Toolbar.svelte';
@@ -4290,11 +4291,18 @@ export async function compileClientSvelteComponent<
       if (spec.startsWith('./') || spec.startsWith('../')) {
         const resolvedAbs = path.resolve(path.dirname(absPath), spec);
         const resolvedRel = path.relative(REPO_ROOT, resolvedAbs).split(path.sep).join('/');
-        if (resolvedRel.endsWith('.svelte')) {
-          return compileRecursive(resolvedRel);
-        }
         if (resolvedRel === 'src/components/diff-viewer/shiki.worker') {
           return shikiWorkerModule;
+        }
+        // 先解析真实生产 TS 模块（含 .svelte.ts，须在 .svelte 组件判断前匹配）
+        const sourceTsModule =
+          PRODUCTION_SOURCE_TS_MODULES[resolvedRel] ??
+          PRODUCTION_SOURCE_TS_MODULES[`${resolvedRel}.ts`];
+        if (sourceTsModule !== undefined) {
+          return sourceTsModule;
+        }
+        if (resolvedRel.endsWith('.svelte')) {
+          return compileRecursive(resolvedRel);
         }
       }
       throw new Error(`Missing test dependency "${spec}" while compiling "${normalizedRel}"`);
