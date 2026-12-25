@@ -41,6 +41,7 @@ import {
   isValidU32,
   isWindowFocusOutcome,
   validateBookmarkStoreSnapshot as validateBookmarkStoreSnapshotContract,
+  validateBranchCreateRequest,
   validateCheckoutRefRequest,
   validateCloneRequest,
   validateCloneStreamSequence,
@@ -97,6 +98,7 @@ import {
   type InitRepoRequest,
   type InitRepoResponse,
   type ListRefsRequest,
+  type M11ValidationResult,
   type MergeBranchRequest,
   type PullRequest,
   type PushRequest,
@@ -128,7 +130,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const FIXTURES_DIR = path.resolve(__dirname, '../fixtures/contracts');
 
-// 与 Rust wave_11p.rs M11GoldenFixture 100% 锁定的全部 38 个顶层键
+// 与 Rust wave_11p.rs M11GoldenFixture 100% 锁定的全部 39 个顶层键
 const EXPECTED_M11_GOLDEN_KEYS = [
   'version',
   'bookmarkStore',
@@ -168,6 +170,7 @@ const EXPECTED_M11_GOLDEN_KEYS = [
   'syncOperationResponse',
   'commitDiffRequests',
   'commitDiffResponses',
+  'invalidTrackUpstreamStartPoints',
 ] as const;
 
 const ROOT_COMMIT_OID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -970,6 +973,13 @@ function validateRefEntry(raw: unknown, label: string): RefEntry {
   const obj = expectRecord(raw, label);
   const kind = expectEnum(obj.kind, REF_KINDS, `${label}.kind`);
   expect(isRefKind(kind)).toBe(true);
+  const trackableBranchName =
+    obj.trackableBranchName === undefined
+      ? undefined
+      : expectNullableString(
+          obj.trackableBranchName,
+          `${label}.trackableBranchName`,
+        );
   return {
     fullName: expectNonEmptyString(obj.fullName, `${label}.fullName`),
     shortName: expectNonEmptyString(obj.shortName, `${label}.shortName`),
@@ -982,6 +992,7 @@ function validateRefEntry(raw: unknown, label: string): RefEntry {
     ),
     aheadBehind: validateRefAheadBehind(obj.aheadBehind, `${label}.aheadBehind`),
     remoteName: expectNullableString(obj.remoteName, `${label}.remoteName`),
+    ...(trackableBranchName !== undefined ? { trackableBranchName } : {}),
   };
 }
 
@@ -1314,7 +1325,7 @@ function validateSyncStreamFrame(raw: unknown, label: string): SyncStreamFrame {
 }
 
 describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('locks all 38 top-level keys of m11-golden.json with version v11P-1 and integer bounds parity', () => {
+  it('locks all 39 top-level keys of m11-golden.json with version v11P-1 and integer bounds parity', () => {
     expect(MAX_JS_SAFE_INT).toBe(9_007_199_254_740_991);
     expect(MAX_U32).toBe(4_294_967_295);
     expect(MAX_HISTORY_PAGE_LIMIT).toBe(1000);
@@ -1339,7 +1350,7 @@ describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)'
     const expectedSet = new Set<string>(EXPECTED_M11_GOLDEN_KEYS);
     const actualSet = new Set<string>(actualKeys);
 
-    expect(actualKeys).toHaveLength(38);
+    expect(actualKeys).toHaveLength(39);
     expect([...expectedSet].filter((key) => !actualSet.has(key))).toEqual([]);
     expect([...actualSet].filter((key) => !expectedSet.has(key))).toEqual([]);
 
@@ -1812,6 +1823,13 @@ describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)'
         branchCreateObj.checkoutAfterCreate,
         'branchCreateRequest.checkoutAfterCreate',
       ),
+      trackUpstream:
+        branchCreateObj.trackUpstream === undefined
+          ? undefined
+          : expectBoolean(
+              branchCreateObj.trackUpstream,
+              'branchCreateRequest.trackUpstream',
+            ),
       operationId: expectNonEmptyString(
         branchCreateObj.operationId,
         'branchCreateRequest.operationId',
@@ -1823,6 +1841,98 @@ describe('11P Shared M1.1 Golden Contract Fixtures Parity (Rust <-> TypeScript)'
       ),
     };
     expect(branchCreateRequest.name.length).toBeGreaterThan(0);
+    expect(branchCreateRequest.trackUpstream).toBe(false);
+    expect(validateBranchCreateRequest(branchCreateRequest)).toEqual({
+      ok: true,
+      errors: [],
+    });
+
+    // F1 契约正反向校验：trackUpstream 缺省按 false 放行，true 需携带远端起点，非 boolean 必须报错
+    const legacyBranchCreate: BranchCreateRequest = {
+      repoId: branchCreateRequest.repoId,
+      name: branchCreateRequest.name,
+      startPoint: branchCreateRequest.startPoint,
+      checkoutAfterCreate: branchCreateRequest.checkoutAfterCreate,
+      operationId: branchCreateRequest.operationId,
+      expectedStateVersion: branchCreateRequest.expectedStateVersion,
+    };
+    expect(validateBranchCreateRequest(legacyBranchCreate)).toEqual({
+      ok: true,
+      errors: [],
+    });
+    expect(
+      validateBranchCreateRequest({
+        ...legacyBranchCreate,
+        startPoint: 'refs/remotes/origin/feature/login',
+        trackUpstream: true,
+      }),
+    ).toEqual({
+      ok: true,
+      errors: [],
+    });
+    // P2-01 & P2-03：词法合法的远端起点（含嵌套 HEAD 与含斜杠远端）须放行
+    for (const validRemoteStart of [
+      'refs/remotes/origin/main',
+      'origin/feature/login',
+      'refs/remotes/origin/feature/HEAD',
+      'origin/feature/HEAD',
+      'refs/remotes/team/sub/release/v2',
+    ]) {
+      expect(
+        validateBranchCreateRequest({
+          ...legacyBranchCreate,
+          startPoint: validRemoteStart,
+          trackUpstream: true,
+        }),
+        `valid trackUpstream startPoint "${validRemoteStart}" must pass`,
+      ).toEqual({
+        ok: true,
+        errors: [],
+      });
+    }
+    // R2-P2-01：直接读取共享金样 m11-golden.json.invalidTrackUpstreamStartPoints（含 Unicode C1 控制字符与 Unicode 空白），
+    // 确保 TS 与 Rust 校验共享唯一真值集合且逐条一致拒绝
+    const sharedInvalidStartsRaw = expectArray(
+      rawGolden.invalidTrackUpstreamStartPoints,
+      'm11-golden.invalidTrackUpstreamStartPoints',
+    );
+    const sharedInvalidStarts = sharedInvalidStartsRaw.map((item, idx) =>
+      expectNullableString(
+        item,
+        `m11-golden.invalidTrackUpstreamStartPoints[${idx}]`,
+      ),
+    );
+    expect(sharedInvalidStarts.length).toBeGreaterThanOrEqual(37);
+    expect(sharedInvalidStarts).toContain('origin/a\u0080b');
+    expect(sharedInvalidStarts).toContain('origin/a\u0085b');
+    expect(sharedInvalidStarts).toContain('origin/a\u009fb');
+    expect(sharedInvalidStarts).toContain('origin/a\u00a0b');
+    expect(sharedInvalidStarts).toContain('origin/a\u3000b');
+    for (const badStart of sharedInvalidStarts) {
+      const res = validateBranchCreateRequest({
+        ...legacyBranchCreate,
+        startPoint: badStart,
+        trackUpstream: true,
+      });
+      expect(
+        res.ok,
+        `invalid trackUpstream startPoint ${JSON.stringify(badStart)} must be rejected`,
+      ).toBe(false);
+    }
+    for (const invalidTrackUpstream of ['yes', 1, null, {}]) {
+      const invalidPayload: Record<string, unknown> = {
+        ...legacyBranchCreate,
+        startPoint: 'refs/remotes/origin/feature/login',
+        trackUpstream: invalidTrackUpstream,
+      };
+      const res: M11ValidationResult = Reflect.apply(
+        validateBranchCreateRequest,
+        undefined,
+        [invalidPayload],
+      );
+      expect(res.ok).toBe(false);
+      expect(res.errors.some((msg: string) => msg.includes('trackUpstream'))).toBe(true);
+    }
 
     const branchRenameObj = expectRecord(
       rawGolden.branchRenameRequest,

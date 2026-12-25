@@ -174,6 +174,7 @@ interface M11GoldenBundle {
   syncOperationResponse: SyncOperationResponse;
   commitDiffRequests: DiffRequest[];
   commitDiffResponses: DiffResponse[];
+  invalidTrackUpstreamStartPoints: (string | null)[];
 }
 
 const M11_GOLDEN: M11GoldenBundle = JSON.parse(

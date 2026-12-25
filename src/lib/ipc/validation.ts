@@ -18,15 +18,15 @@ export const MAX_HISTORY_PAGE_LIMIT = 1000;
 
 /** 写操作期望状态版本号最小合法值（与 Rust `MIN_EXPECTED_STATE_VERSION` 严格一致） */
 export const MIN_EXPECTED_STATE_VERSION = 1;
-/** 检查单操作通道标识是否包含 ASCII 控制字符（0x00..=0x1F 与 0x7F） */
+/** 匹配任意 Unicode 控制字符（General Category Cc：C0 0x00..=0x1F、DEL 0x7F 及 C1 U+0080..=U+009F，与 Rust `char::is_control()` 严格等价） */
+const UNICODE_CONTROL_CHAR_PATTERN = /\p{Cc}/u;
+
+/** 匹配任意 Unicode 空白字符或零宽不换行空格/BOM（与 Rust `branch_validate` 严格一致，R2-P2-01 / R3-P1-06） */
+const UNICODE_WHITESPACE_PATTERN = /[\p{White_Space}\uFEFF]/u;
+
+/** 检查单操作通道标识是否包含 Unicode 控制字符（含 C0/DEL/C1） */
 export function hasOperationIdControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
+  return UNICODE_CONTROL_CHAR_PATTERN.test(value);
 }
 
 /** 判断未知值是否为普通非数组对象 */
@@ -34,20 +34,17 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** 检查字符串是否包含 NUL、换行符或其他 ASCII 控制字符（0x00..=0x1F 与 0x7F） */
+/** 检查字符串是否包含 NUL、换行符或其他 Unicode 控制字符（与 Rust `char::is_control()` 严格一致，R2-P2-01） */
 export function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
+  return UNICODE_CONTROL_CHAR_PATTERN.test(value);
 }
 
-/** 检查字符串是否包含任意空白字符或 ASCII 控制字符 */
+/** 检查字符串是否包含任意 Unicode 空白字符或 Unicode 控制字符（与 Rust `char::is_control() || char::is_whitespace()` 严格一致，R2-P2-01） */
 export function hasWhitespaceOrControlChar(value: string): boolean {
-  return hasControlChar(value) || /\s/.test(value);
+  return (
+    UNICODE_CONTROL_CHAR_PATTERN.test(value) ||
+    UNICODE_WHITESPACE_PATTERN.test(value)
+  );
 }
 
 /** 校验非空且不含控制字符的字符串 */

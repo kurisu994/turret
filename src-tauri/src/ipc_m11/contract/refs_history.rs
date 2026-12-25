@@ -44,6 +44,10 @@ pub struct RefEntry {
     pub upstream_full_name: Option<String>,
     pub ahead_behind: Option<RefAheadBehind>,
     pub remote_name: Option<String>,
+    /// 远端直接引用由有效 fetch refspec 唯一映射出的可跟踪远端源分支短名（如 `release/HEAD`）；
+    /// 仅由后端核实非符号直接引用且存在唯一合法映射时填充，向后兼容旧契约缺省为 `None`（R3-P2-01）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackable_branch_name: Option<String>,
 }
 
 /// 列出仓库完整引用树请求
@@ -76,6 +80,9 @@ pub struct BranchCreateRequest {
     pub name: String,
     pub start_point: Option<String>,
     pub checkout_after_create: bool,
+    /// 是否将 `start_point` 作为远端跟踪分支并建立本地 upstream 跟踪关系（缺省为 `false`）
+    #[serde(default)]
+    pub track_upstream: bool,
     pub operation_id: String,
     pub expected_state_version: u64,
 }

@@ -3,6 +3,7 @@
 import type { RepoSnapshot } from './models';
 import type { M11ValidationResult } from './validation';
 import {
+  hasWhitespaceOrControlChar,
   isPlainObject,
   validateExpectedStateVersionField,
   validateOptionalGitArgField,
@@ -39,6 +40,8 @@ export interface RefEntry {
   upstreamFullName: string | null;
   aheadBehind: RefAheadBehind | null;
   remoteName: string | null;
+  /** 远端直接引用经有效 fetch refspec 唯一映射出的可跟踪远端源分支短名（如 release/HEAD，向后兼容可选字段，R3-P2-01） */
+  trackableBranchName?: string | null;
 }
 
 /** 查询仓库引用树请求 */
@@ -65,6 +68,8 @@ export interface BranchCreateRequest {
   name: string;
   startPoint: string | null;
   checkoutAfterCreate: boolean;
+  /** 是否将 startPoint 作为远端跟踪分支并建立本地 upstream 跟踪关系（可选，缺省按 false 处理） */
+  trackUpstream?: boolean;
   operationId: string;
   expectedStateVersion: number;
 }
@@ -171,6 +176,96 @@ export function validateCheckoutRefRequest(
   return { ok: errors.length === 0, errors };
 }
 
+const BARE_COMMIT_OID_PATTERN = /^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$/;
+const FORBIDDEN_TRACK_UPSTREAM_CHAR_PATTERN = /[~^?*[\\\x7f]/;
+
+/**
+ * 校验启用 `trackUpstream` 时的远端跟踪分支起点纯词法规则（与 Rust `validate_track_upstream_start_point_lexical` 严格同源）：
+ * - 拒绝空值/空白/控制字符、以 `-` 开头选项注入、`refs/heads/...`、`refs/tags/...` 及其他非 `refs/remotes/` 命名空间；
+ * - 拒绝裸 40/64 位十六进制 OID、单段无斜杠短名、修订表达式（`:` / `..` / `@{` / `~` / `^` / `?` / `*` / `[` / `\` 等）及非法路径段；
+ * - 仅拒绝顶层两段 `<remote>/HEAD` 形式；含三段及以上的嵌套 `HEAD`（如 `origin/feature/HEAD`）放行至 Rust 仓库语义层结合真实远端名与 `symbolic-ref` 核验。
+ */
+export function validateTrackUpstreamStartPointLexical(
+  raw: unknown,
+  errors: string[],
+): void {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    errors.push('启用 trackUpstream 时必须提供非空的远端分支 startPoint。');
+    return;
+  }
+  if (hasWhitespaceOrControlChar(raw)) {
+    errors.push('startPoint 不得包含空白或控制字符。');
+    return;
+  }
+  if (raw.startsWith('-')) {
+    errors.push("startPoint 不得以 '-' 开头（防止 Git CLI 选项注入）。");
+    return;
+  }
+  if (raw.startsWith('refs/heads/')) {
+    errors.push(`创建本地跟踪分支仅支持远端跟踪分支，拒绝本地分支引用 "${raw}"。`);
+    return;
+  }
+  if (raw.startsWith('refs/tags/')) {
+    errors.push(`创建本地跟踪分支仅支持远端跟踪分支，拒绝标签引用 "${raw}"。`);
+    return;
+  }
+  if (raw.startsWith('refs/') && !raw.startsWith('refs/remotes/')) {
+    errors.push(
+      `创建本地跟踪分支仅支持 refs/remotes/<remote>/<branch> 远端引用，拒绝 "${raw}"。`,
+    );
+    return;
+  }
+  if (BARE_COMMIT_OID_PATTERN.test(raw)) {
+    errors.push(`创建本地跟踪分支不接受裸提交 OID "${raw}"，请指定具体的远端跟踪分支引用。`);
+    return;
+  }
+  if (
+    raw === 'HEAD' ||
+    raw === '@' ||
+    raw.includes(':') ||
+    raw.includes('..') ||
+    raw.includes('@{') ||
+    raw.includes('//') ||
+    raw.startsWith('/') ||
+    raw.endsWith('/') ||
+    raw.endsWith('.') ||
+    FORBIDDEN_TRACK_UPSTREAM_CHAR_PATTERN.test(raw)
+  ) {
+    errors.push(`创建本地跟踪分支的起点 "${raw}" 不是合法的远端跟踪分支引用。`);
+    return;
+  }
+
+  const rel = raw.startsWith('refs/remotes/')
+    ? raw.slice('refs/remotes/'.length)
+    : raw;
+  if (!rel.includes('/')) {
+    errors.push(
+      `创建本地跟踪分支需要合法的远端跟踪分支（如 refs/remotes/origin/main），不接受无远端前缀的引用 "${raw}"。`,
+    );
+    return;
+  }
+
+  const segments = rel.split('/');
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === '.' ||
+      segment === '..' ||
+      segment.startsWith('.') ||
+      segment.endsWith('.lock')
+    ) {
+      errors.push(`远端跟踪分支引用 "${raw}" 包含非法路径段 "${segment}"。`);
+      return;
+    }
+  }
+
+  if (segments.length === 2 && segments[1] === 'HEAD') {
+    errors.push(
+      `不允许基于远端 HEAD 符号引用 "${raw}" 创建本地跟踪分支，请选择具体的远端分支。`,
+    );
+  }
+}
+
 /** 校验创建分支请求参数 */
 export function validateBranchCreateRequest(
   request: BranchCreateRequest,
@@ -182,9 +277,20 @@ export function validateBranchCreateRequest(
 
   validateRequiredNonEmptyField(request.repoId, 'repoId', errors);
   validateRequiredGitArgField(request.name, 'name', errors);
-  validateOptionalGitArgField(request.startPoint, 'startPoint', errors);
   if (typeof request.checkoutAfterCreate !== 'boolean') {
     errors.push('checkoutAfterCreate 必须为布尔值。');
+  }
+  if (
+    request.trackUpstream !== undefined &&
+    typeof request.trackUpstream !== 'boolean'
+  ) {
+    errors.push('trackUpstream 若指定则必须为布尔值。');
+  }
+  const trackUpstream = request.trackUpstream === true;
+  if (trackUpstream) {
+    validateTrackUpstreamStartPointLexical(request.startPoint, errors);
+  } else {
+    validateOptionalGitArgField(request.startPoint, 'startPoint', errors);
   }
   validateRequiredNonEmptyField(request.operationId, 'operationId', errors);
   validateExpectedStateVersionField(

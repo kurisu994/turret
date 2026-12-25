@@ -1,5 +1,5 @@
 //! 波次 11P 端到端集成测试：
-//! 1. `m11-golden.json` 38 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`）往返校验与辅助函数验证；
+//! 1. `m11-golden.json` 39 项顶层契约（含 `commitDiffRequests`/`commitDiffResponses`/`invalidTrackUpstreamStartPoints`）往返校验与辅助函数验证；
 //! 2. `ipc-commands.json`（35 命令）与 `REGISTERED_IPC_COMMANDS` 严格双向空差集校验；
 //! 3. 10 个已接入 11A 命令的真实行为/合法性验证、其余 11 个 11B.4/11C.1/11D.3 桩命令 `NotImplemented` 行为、`repo_close` 与全部 R2 P1/P2 契约加固回归测试；
 //! 4. 5 类 M1.1 测试夹具（多仓窗口桩、裸远端、双克隆、真实慢速限速整树取消与目录保护、隔离 Git 配置与宿主审计）端到端真跑与干净回收。
@@ -502,7 +502,7 @@ fn assert_cmd_env_path(cmd: &std::process::Command, key: &str, expected: &Path) 
     );
 }
 
-/// 对应 `tests/fixtures/contracts/m11-golden.json` 全部 38 个顶层契约字段
+/// 对应 `tests/fixtures/contracts/m11-golden.json` 全部 39 个顶层契约字段
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct M11GoldenFixture {
@@ -544,6 +544,7 @@ struct M11GoldenFixture {
     sync_operation_response: SyncOperationResponse,
     commit_diff_requests: Vec<DiffRequest>,
     commit_diff_responses: Vec<DiffResponse>,
+    invalid_track_upstream_start_points: Vec<Option<String>>,
 }
 
 /// 对应 `tests/fixtures/contracts/ipc-commands.json` 单条命令清单项
@@ -576,8 +577,8 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
         .expect("m11-golden.json root must be a JSON object");
     assert_eq!(
         top_obj.len(),
-        38,
-        "m11-golden.json must contain strictly 38 top-level keys"
+        39,
+        "m11-golden.json must contain strictly 39 top-level keys"
     );
 
     // 1. 反序列化为 Rust 强类型 DTO，前 36 键做原始 Value 无损往返，commitDiffRequests/Responses 做强类型往返
@@ -590,7 +591,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
     let roundtrip_obj = roundtrip_value
         .as_object()
         .expect("re-serialized M11GoldenFixture must be an object");
-    assert_eq!(roundtrip_obj.len(), 38);
+    assert_eq!(roundtrip_obj.len(), 39);
     for (key, orig_val) in top_obj {
         if key == "commitDiffRequests" || key == "commitDiffResponses" {
             continue;
@@ -1390,6 +1391,7 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             name: "feat/11p".to_string(),
             start_point: None,
             checkout_after_create: true,
+            track_upstream: false,
             operation_id: "op-br-create-11p".to_string(),
             expected_state_version: 1,
         })

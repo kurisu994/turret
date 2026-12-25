@@ -758,6 +758,7 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         sync_operation_response: SyncOperationResponse,
         commit_diff_requests: Vec<DiffRequest>,
         commit_diff_responses: Vec<DiffResponse>,
+        invalid_track_upstream_start_points: Vec<Option<String>>,
     }
 
     // 1. 校验 m11-golden.json 全量 38 个顶层键反序列化（含 commitDiffRequests 与 commitDiffResponses）
@@ -767,8 +768,8 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         .expect("m11-golden.json root must be a JSON object");
     assert_eq!(
         raw_obj.len(),
-        38,
-        "m11-golden.json must contain strictly 38 top-level keys"
+        39,
+        "m11-golden.json must contain strictly 39 top-level keys"
     );
 
     let parsed: M11GoldenContractFixture =
@@ -781,7 +782,7 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
     let reserialized_obj = reserialized_value
         .as_object()
         .expect("re-serialized M11GoldenContractFixture must be a JSON object");
-    assert_eq!(reserialized_obj.len(), 38);
+    assert_eq!(reserialized_obj.len(), 39);
     for (key, orig_val) in raw_obj {
         if key == "commitDiffRequests" || key == "commitDiffResponses" {
             continue;

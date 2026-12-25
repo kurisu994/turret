@@ -759,3 +759,155 @@ fn sync_operation_response_refresh_failed_fields_preserve_golden_compatibility()
         serde_json::from_value(encoded_err).expect("roundtrip refresh failed response");
     assert_eq!(decoded_err, with_refresh_err);
 }
+
+#[test]
+fn branch_create_request_track_upstream_is_backward_compatible_and_camel_case() {
+    // 旧版请求省略 trackUpstream 字段时，必须向后兼容默认反序列化为 false
+    let legacy_json = serde_json::json!({
+        "repoId": "repo-1",
+        "name": "feat/legacy",
+        "startPoint": "refs/heads/main",
+        "checkoutAfterCreate": true,
+        "operationId": "op-branch-legacy",
+        "expectedStateVersion": 3
+    });
+    let legacy_decoded: BranchCreateRequest = serde_json::from_value(legacy_json)
+        .expect("legacy BranchCreateRequest without trackUpstream must deserialize");
+    assert!(!legacy_decoded.track_upstream);
+    assert_eq!(legacy_decoded.name, "feat/legacy");
+
+    // 显式 trackUpstream: true 时应按 camelCase 无损往返序列化
+    let tracking = BranchCreateRequest {
+        repo_id: "repo-1".to_string(),
+        name: "feature/login".to_string(),
+        start_point: Some("refs/remotes/origin/feature/login".to_string()),
+        checkout_after_create: true,
+        track_upstream: true,
+        operation_id: "op-branch-track".to_string(),
+        expected_state_version: 4,
+    };
+    let encoded = serde_json::to_value(&tracking).expect("serialize tracking BranchCreateRequest");
+    assert_eq!(encoded["trackUpstream"], serde_json::json!(true));
+    assert!(encoded.get("track_upstream").is_none());
+    let decoded: BranchCreateRequest =
+        serde_json::from_value(encoded).expect("roundtrip tracking BranchCreateRequest");
+    assert_eq!(decoded, tracking);
+
+    // 非布尔类型的 trackUpstream 必须反序列化失败
+    let non_bool_json = serde_json::json!({
+        "repoId": "repo-1",
+        "name": "feature/login",
+        "startPoint": "refs/remotes/origin/feature/login",
+        "checkoutAfterCreate": true,
+        "trackUpstream": "true",
+        "operationId": "op-branch-bad-bool",
+        "expectedStateVersion": 4
+    });
+    assert!(
+        serde_json::from_value::<BranchCreateRequest>(non_bool_json).is_err(),
+        "non-boolean trackUpstream must fail deserialization"
+    );
+
+    // P2-01 & P2-03：与前端 m11.contract.test.ts 严格对齐的共享合法/非法远端起点词法契约用例
+    for valid_remote_start in [
+        "refs/remotes/origin/main",
+        "origin/feature/login",
+        "refs/remotes/origin/feature/HEAD",
+        "origin/feature/HEAD",
+        "refs/remotes/team/sub/release/v2",
+    ] {
+        let req = BranchCreateRequest {
+            repo_id: "repo-1".to_string(),
+            name: "feat/track-ok".to_string(),
+            start_point: Some(valid_remote_start.to_string()),
+            checkout_after_create: true,
+            track_upstream: true,
+            operation_id: "op-contract-valid".to_string(),
+            expected_state_version: 2,
+        };
+        crate::git::cli_writer::validate_branch_create_request(&req).unwrap_or_else(|err| {
+            panic!("valid trackUpstream startPoint '{valid_remote_start}' must pass: {err:?}")
+        });
+    }
+
+    // R2-P2-01：直接读取共享金样 tests/fixtures/contracts/m11-golden.json 中的 invalidTrackUpstreamStartPoints，
+    // 确保 Rust 与 TS 校验消费唯一共享真值集合（包含 Unicode C1 控制字符 U+0080/U+009F 与 Unicode 空白 U+0085/U+00A0/U+3000）
+    let golden_raw = include_str!("../../../tests/fixtures/contracts/m11-golden.json");
+    let golden_json: serde_json::Value =
+        serde_json::from_str(golden_raw).expect("parse shared m11-golden.json");
+    let shared_invalid_starts: Vec<Option<String>> = serde_json::from_value(
+        golden_json
+            .get("invalidTrackUpstreamStartPoints")
+            .cloned()
+            .expect("m11-golden.json must contain invalidTrackUpstreamStartPoints"),
+    )
+    .expect("deserialize invalidTrackUpstreamStartPoints");
+    assert!(
+        shared_invalid_starts.len() >= 37,
+        "shared invalidTrackUpstreamStartPoints must include all baseline and Unicode cases"
+    );
+    assert!(shared_invalid_starts.contains(&Some("origin/a\u{0080}b".to_string())));
+    assert!(shared_invalid_starts.contains(&Some("origin/a\u{0085}b".to_string())));
+    assert!(shared_invalid_starts.contains(&Some("origin/a\u{009f}b".to_string())));
+    assert!(shared_invalid_starts.contains(&Some("origin/a\u{00a0}b".to_string())));
+    assert!(shared_invalid_starts.contains(&Some("origin/a\u{3000}b".to_string())));
+
+    // R3-P2-01：RefEntry.trackableBranchName 向后兼容缺省省略与显式序列化往返
+    let custom_ref = RefEntry {
+        full_name: "refs/remotes/origin/feature/HEAD".to_string(),
+        short_name: "origin/feature/HEAD".to_string(),
+        kind: RefKind::RemoteBranch,
+        target_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        is_head: false,
+        upstream_full_name: None,
+        ahead_behind: None,
+        remote_name: Some("origin/feature".to_string()),
+        trackable_branch_name: Some("release/HEAD".to_string()),
+    };
+    let custom_ref_val = serde_json::to_value(&custom_ref).expect("serialize custom RefEntry");
+    assert_eq!(
+        custom_ref_val["trackableBranchName"],
+        serde_json::json!("release/HEAD")
+    );
+    let custom_ref_rt: RefEntry =
+        serde_json::from_value(custom_ref_val).expect("roundtrip custom RefEntry");
+    assert_eq!(custom_ref_rt, custom_ref);
+
+    // R3-P1-06：含 BOM（U+FEFF）与尾部 Unicode 空白的起点必须被词法校验拒绝
+    for bom_or_trailing_ws in [
+        "refs/remotes/origin/feature/login\u{00a0}",
+        "refs/remotes/origin/feature/login\u{3000}",
+        "refs/remotes/origin/feature/login\u{feff}",
+        "\u{feff}refs/remotes/origin/feature/login",
+    ] {
+        let req = BranchCreateRequest {
+            repo_id: "repo-1".to_string(),
+            name: "feat/track-bom".to_string(),
+            start_point: Some(bom_or_trailing_ws.to_string()),
+            checkout_after_create: true,
+            track_upstream: true,
+            operation_id: "op-contract-bom".to_string(),
+            expected_state_version: 2,
+        };
+        let err = crate::git::cli_writer::validate_branch_create_request(&req).expect_err(
+            &format!("BOM/trailing-ws startPoint {bom_or_trailing_ws:?} must be rejected"),
+        );
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+    }
+
+    for bad_start in shared_invalid_starts {
+        let req = BranchCreateRequest {
+            repo_id: "repo-1".to_string(),
+            name: "feat/track-bad".to_string(),
+            start_point: bad_start.clone(),
+            checkout_after_create: true,
+            track_upstream: true,
+            operation_id: "op-contract-bad".to_string(),
+            expected_state_version: 2,
+        };
+        let err = crate::git::cli_writer::validate_branch_create_request(&req).expect_err(
+            &format!("invalid trackUpstream startPoint {bad_start:?} must be rejected"),
+        );
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+    }
+}
