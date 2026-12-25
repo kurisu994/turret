@@ -1,3 +1,4 @@
+import type { Snippet } from 'svelte';
 import type { FocusScope } from '$lib/actions';
 import type { RepoSnapshot, WindowFocusResponse } from '$lib/ipc';
 import type {
@@ -170,4 +171,6 @@ export interface ToolbarProps {
   onSnapshotUpdated?: (snapshot: RepoSnapshot) => void;
   /** 切换活动输出面板展开/收起回调 */
   onToggleActivity?: (nextOpen: boolean) => void;
+  /** 可选嵌入单条主工具栏的主视图切换导航插槽（收拢原独立 ShellViewBar，保持单层主工具栏结构） */
+  viewNavigation?: Snippet;
 }

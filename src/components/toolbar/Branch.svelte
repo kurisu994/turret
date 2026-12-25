@@ -313,9 +313,12 @@
     data-testid="toolbar-branch-trigger"
     aria-haspopup="menu"
     aria-expanded={dropdownOpen}
+    aria-label={currentSummary.hasRepo
+      ? `切换或新建分支，当前分支：${currentSummary.displayLabel}${currentSummary.dirty ? '（有未提交改动）' : ''}`
+      : '切换或新建分支（请先打开本地仓库）'}
     disabled={!currentSummary.hasRepo}
     title={currentSummary.hasRepo
-      ? `当前分支：${currentSummary.displayLabel}${currentSummary.dirty ? '（工作区有未提交改动）' : ''}`
+      ? `当前分支：${currentSummary.displayLabel}${currentSummary.dirty ? '（工作区有未提交改动）' : ''}（点击切换或新建分支）`
       : '请先打开本地仓库'}
     {@attach (node) => {
       triggerBtnEl = node;
@@ -331,7 +334,22 @@
       dropdownOpen = !dropdownOpen;
     }}
   >
-    <span class="branch-trigger-prefix" aria-hidden="true">⎇</span>
+    <svg
+      class="branch-trigger-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="4.5" cy="3.75" r="1.5" />
+      <circle cx="4.5" cy="12.25" r="1.5" />
+      <circle cx="11.5" cy="6" r="1.5" />
+      <path d="M4.5 5.25v5.5" />
+      <path d="M11.5 7.5c0 2-1.2 2.75-3.5 2.75H4.5" />
+    </svg>
     <span
       class="branch-trigger-label"
       data-testid="toolbar-branch-current-label"
@@ -345,7 +363,7 @@
         title="工作区存在未提交改动"
         aria-label="工作区存在未提交改动"
       >
-        ●
+        *
       </span>
     {/if}
     {#if currentSummary.ahead > 0 || currentSummary.behind > 0}
@@ -361,7 +379,18 @@
         {/if}
       </span>
     {/if}
-    <span class="branch-trigger-caret" aria-hidden="true">▾</span>
+    <svg
+      class="branch-trigger-caret"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+    </svg>
   </button>
 
   {#if dropdownOpen}
@@ -420,8 +449,9 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    max-width: 240px;
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    max-width: var(--toolbar-branch-max-width);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -460,15 +490,23 @@
     border-color: var(--status-warning-text);
   }
 
-  .branch-trigger-prefix,
+  .branch-trigger-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
   .branch-trigger-caret {
+    width: var(--toolbar-badge-icon-size);
+    height: var(--toolbar-badge-icon-size);
     flex-shrink: 0;
     color: var(--text-muted);
   }
 
   .branch-trigger-label {
     font-family: var(--font-mono);
-    font-weight: 600;
+    font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -476,6 +514,8 @@
 
   .branch-dirty-dot {
     color: var(--status-warning-text);
+    font-family: var(--font-mono);
+    font-weight: 700;
     font-size: var(--font-size-xs);
     flex-shrink: 0;
   }

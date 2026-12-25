@@ -1,58 +1,80 @@
 <script lang="ts">
-  // 同步区当前分支与上游跟踪状态摘要条：展示分支名、上游三态（configured/none/unknown）及 ahead/behind/分叉徽标
-  import type { SyncBranchTrackingInfo } from './Sync.types';
+  // 同步区当前分支与上游跟踪状态摘要条：
+  // - full 模式（默认）：展示本地分支名、上游三态（configured/none/unknown）及 ahead/behind/分叉徽标；
+  // - compact 模式（主工具栏）：移除重复的本地分支名与冗长上游文本，仅在有 ahead/behind/分叉时展示紧凑计数徽标。
+  import type {
+    SyncBranchTrackingInfo,
+    SyncTrackingSummaryMode,
+  } from './Sync.types';
 
   interface SyncTrackingSummaryProps {
     tracking: SyncBranchTrackingInfo;
+    mode?: SyncTrackingSummaryMode;
   }
 
-  let { tracking }: SyncTrackingSummaryProps = $props();
+  let { tracking, mode = 'full' }: SyncTrackingSummaryProps = $props();
+
+  const isCompact = $derived<boolean>(mode === 'compact');
+  const hasDeltaBadges = $derived<boolean>(
+    tracking.hasRepo &&
+      (tracking.hasAheadBehind || tracking.ahead > 0 || tracking.behind > 0),
+  );
+  const shouldRender = $derived<boolean>(!isCompact || hasDeltaBadges);
+
+  const summaryTitle = $derived<string>(
+    tracking.upstreamDisplayName
+      ? `${tracking.headDisplayLabel} ⇄ ${tracking.upstreamDisplayName}`
+      : tracking.headDisplayLabel,
+  );
 </script>
 
-<div
-  class="sync-tracking-summary"
-  data-testid="sync-tracking-summary"
-  title={tracking.upstreamDisplayName
-    ? `${tracking.headDisplayLabel} ⇄ ${tracking.upstreamDisplayName}`
-    : tracking.headDisplayLabel}
->
-  <span
-    class={[
-      'sync-branch-label',
-      tracking.headKind === 'Detached' && 'sync-branch-detached',
-    ]}
-    data-testid="sync-current-branch"
+{#if shouldRender}
+  <div
+    class={['sync-tracking-summary', isCompact && 'sync-tracking-summary-compact']}
+    data-testid="sync-tracking-summary"
+    data-summary-mode={mode}
+    title={summaryTitle}
   >
-    {tracking.headDisplayLabel}
-  </span>
+    {#if !isCompact}
+      <span
+        class={[
+          'sync-branch-label',
+          tracking.headKind === 'Detached' && 'sync-branch-detached',
+        ]}
+        data-testid="sync-current-branch"
+      >
+        {tracking.headDisplayLabel}
+      </span>
 
-  {#if tracking.hasRepo}
-    <span class="sync-tracking-arrow" aria-hidden="true">⇄</span>
-    {#if tracking.upstreamStatus === 'configured' && tracking.upstreamDisplayName}
-      <span
-        class="sync-upstream-label"
-        data-testid="sync-upstream-name"
-        title={tracking.upstreamFullName ?? tracking.upstreamDisplayName}
-      >
-        {tracking.upstreamDisplayName}
-      </span>
-    {:else if tracking.upstreamStatus === 'none'}
-      <span
-        class="sync-upstream-label sync-upstream-none"
-        data-testid="sync-upstream-name"
-      >
-        未配置上游
-      </span>
-    {:else}
-      <span
-        class="sync-upstream-label sync-upstream-unknown"
-        data-testid="sync-upstream-name"
-      >
-        上游待确认
-      </span>
+      {#if tracking.hasRepo}
+        <span class="sync-tracking-arrow" aria-hidden="true">⇄</span>
+        {#if tracking.upstreamStatus === 'configured' && tracking.upstreamDisplayName}
+          <span
+            class="sync-upstream-label"
+            data-testid="sync-upstream-name"
+            title={tracking.upstreamFullName ?? tracking.upstreamDisplayName}
+          >
+            {tracking.upstreamDisplayName}
+          </span>
+        {:else if tracking.upstreamStatus === 'none'}
+          <span
+            class="sync-upstream-label sync-upstream-none"
+            data-testid="sync-upstream-name"
+          >
+            未配置上游
+          </span>
+        {:else}
+          <span
+            class="sync-upstream-label sync-upstream-unknown"
+            data-testid="sync-upstream-name"
+          >
+            上游待确认
+          </span>
+        {/if}
+      {/if}
     {/if}
 
-    {#if tracking.hasAheadBehind || tracking.ahead > 0 || tracking.behind > 0}
+    {#if hasDeltaBadges}
       <span
         class="sync-ahead-behind"
         data-testid="sync-ahead-behind"
@@ -83,24 +105,32 @@
         {/if}
       </span>
     {/if}
-  {/if}
-</div>
+  </div>
+{/if}
 
 <style>
   .sync-tracking-summary {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    max-width: 320px;
+    max-width: var(--toolbar-tracking-max-width);
     min-width: 0;
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-pill);
     background: var(--bg-surface);
+    flex-shrink: 1;
+  }
+
+  .sync-tracking-summary-compact {
+    max-width: var(--toolbar-tracking-compact-max-width);
+    padding: var(--space-half) var(--space-1-5);
+    flex-shrink: 0;
   }
 
   .sync-branch-label,
   .sync-upstream-label {
+    min-width: 0;
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     overflow: hidden;

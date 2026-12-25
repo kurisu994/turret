@@ -145,6 +145,7 @@
     onWindowFocusRepoResult,
     onSnapshotUpdated,
     onToggleActivity,
+    viewNavigation = undefined,
   }: ToolbarProps = $props();
 
   let stateTick = $state<number>(0);
@@ -481,10 +482,20 @@
   data-busy={isBusy ? 'true' : 'false'}
   data-focus-scope={runtimeContext.focusScope}
 >
-  <!-- 左侧：应用标识与当前仓库/分支摘要 -->
+  <!-- 左区：当前仓库与分支/状态常驻摘要 -->
   <ToolbarRepoSummaryView {repoSummary} />
 
-  <!-- 中间：同源动作工具栏按钮组（11C 模式下挂接 Branch / Sync / Push 组合控件，保持 10E.3 按钮兼容） -->
+  <!-- 中左区：收拢至主工具栏内的主视图切换（Working Copy / History / Bookmarks） -->
+  {#if viewNavigation}
+    <span class="toolbar-divider" aria-hidden="true"></span>
+    <div class="toolbar-view-nav-slot" data-testid="toolbar-view-nav-slot">
+      {@render viewNavigation()}
+    </div>
+  {/if}
+
+  <span class="toolbar-divider" aria-hidden="true"></span>
+
+  <!-- 中右区：同源动作工具栏按钮组（11C 模式下挂接 Branch / Sync / Push 组合控件，保持 10E.3 按钮兼容） -->
   <ToolbarActionGroup
     {useM11cControls}
     {buttonDescriptors}
@@ -580,15 +591,34 @@
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: var(--space-3);
+    row-gap: var(--space-1);
+    column-gap: var(--toolbar-gap);
     min-height: var(--toolbar-height);
-    padding: var(--space-1) var(--space-3);
+    min-width: 0;
+    max-width: 100%;
+    padding: var(--space-1) var(--toolbar-pad-x);
     background: var(--bg-toolbar);
     color: var(--text-primary);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     font-family: var(--font-sans);
     font-size: var(--font-size-sm);
     line-height: var(--line-height-base);
+    box-sizing: border-box;
+    flex-shrink: 0;
+  }
+
+  .toolbar-divider {
+    display: var(--toolbar-divider-display);
+    width: var(--space-hairline);
+    height: var(--toolbar-divider-height);
+    background: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .toolbar-view-nav-slot {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
     flex-shrink: 0;
   }
 </style>

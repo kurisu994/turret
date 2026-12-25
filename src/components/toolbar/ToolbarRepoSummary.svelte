@@ -1,5 +1,5 @@
 <script lang="ts">
-  // 工具栏左侧仓库摘要区：应用标识、仓库名、HEAD 分支/分离头、进行中操作与冲突数徽标
+  // 工具栏左侧仓库与当前分支常驻摘要区：仓库名、HEAD 分支/分离头/未提交分支、进行中操作与冲突数徽标
   import type { ToolbarRepoSummary } from './Toolbar.types';
 
   interface ToolbarRepoSummaryProps {
@@ -7,39 +7,172 @@
   }
 
   let { repoSummary }: ToolbarRepoSummaryProps = $props();
+
+  /** 依据 HEAD 类型生成非颜色依赖的中文语义前缀 */
+  const headKindPrefix = $derived.by<string>(() => {
+    switch (repoSummary.headKind) {
+      case 'Detached':
+        return '分离头';
+      case 'Unborn':
+        return '初始';
+      case 'Normal':
+        return '分支';
+      default:
+        return '';
+    }
+  });
+
+  /** 依据 HEAD 类型生成完整的可访问说明与悬停提示 */
+  const headStatusTooltip = $derived.by<string>(() => {
+    if (!repoSummary.headLabel) {
+      return '';
+    }
+    switch (repoSummary.headKind) {
+      case 'Detached':
+        return `当前处于分离头状态（Detached HEAD）：${repoSummary.headLabel}`;
+      case 'Unborn':
+        return `当前为尚未创建首个提交的初始分支：${repoSummary.headLabel}`;
+      default:
+        return `当前分支：${repoSummary.headLabel}`;
+    }
+  });
+
+  /** 仓库名称悬停与辅助技术说明 */
+  const repoTooltip = $derived<string>(
+    repoSummary.hasRepo
+      ? `当前仓库：${repoSummary.repoName}${repoSummary.worktreePath ? `（${repoSummary.worktreePath}）` : ''}`
+      : '未打开本地仓库，请点击 Open Repo 或切换到 Bookmarks 打开仓库',
+  );
 </script>
 
-<div class="toolbar-repo-summary" data-testid="toolbar-repo-summary">
-  <span class="toolbar-brand">Turret</span>
+<div
+  class="toolbar-repo-summary"
+  data-testid="toolbar-repo-summary"
+  data-repo-state={repoSummary.hasRepo ? 'open' : 'empty'}
+>
   <span
-    class="repo-name"
-    data-testid="toolbar-repo-name"
-    title={repoSummary.worktreePath ?? '未打开本地仓库'}
+    class={['repo-identity', !repoSummary.hasRepo && 'repo-identity-empty']}
+    title={repoTooltip}
   >
-    {repoSummary.repoName}
+    <svg
+      class="summary-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+    </svg>
+    <span
+      class="repo-name"
+      data-testid="toolbar-repo-name"
+      title={repoTooltip}
+      aria-label={repoSummary.hasRepo ? `当前仓库：${repoSummary.repoName}` : '当前未打开本地仓库'}
+    >
+      {repoSummary.repoName}
+    </span>
   </span>
+
+  {#if !repoSummary.hasRepo}
+    <span
+      class="repo-empty-badge"
+      data-testid="toolbar-empty-badge"
+      title="当前尚未打开本地 Git 仓库"
+      aria-label="空仓状态：未打开仓库"
+    >
+      未打开
+    </span>
+  {/if}
 
   {#if repoSummary.headLabel}
     <span
       class={[
         'repo-head-badge',
         repoSummary.headKind === 'Detached' && 'repo-head-badge-warning',
+        repoSummary.headKind === 'Unborn' && 'repo-head-badge-unborn',
       ]}
       data-testid="toolbar-head-badge"
+      data-head-kind={repoSummary.headKind ?? 'Normal'}
+      title={headStatusTooltip}
+      aria-label={headStatusTooltip}
     >
-      {repoSummary.headLabel}
+      {#if repoSummary.headKind === 'Detached'}
+        <svg
+          class="badge-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M8 2.25 14 13H2L8 2.25Z" />
+          <path d="M8 6.25v3" />
+          <circle cx="8" cy="11.2" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+      {:else}
+        <svg
+          class="badge-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="4.5" cy="3.75" r="1.5" />
+          <circle cx="4.5" cy="12.25" r="1.5" />
+          <circle cx="11.5" cy="6" r="1.5" />
+          <path d="M4.5 5.25v5.5" />
+          <path d="M11.5 7.5c0 2-1.2 2.75-3.5 2.75H4.5" />
+        </svg>
+      {/if}
+      <span class="badge-prefix">{headKindPrefix}</span>
+      <span class="badge-value">{repoSummary.headLabel}</span>
     </span>
   {/if}
 
   {#if repoSummary.operationLabel}
-    <span class="repo-op-badge" data-testid="toolbar-operation-badge">
-      {repoSummary.operationLabel}
+    <span
+      class="repo-op-badge"
+      data-testid="toolbar-operation-badge"
+      role="status"
+      title={`仓库存在进行中的操作：${repoSummary.operationLabel}`}
+      aria-label={`进行中的操作：${repoSummary.operationLabel}`}
+    >
+      <span class="badge-prefix">进行中</span>
+      <span class="badge-value">{repoSummary.operationLabel}</span>
     </span>
   {/if}
 
   {#if repoSummary.conflictCount > 0}
-    <span class="repo-conflict-badge" data-testid="toolbar-conflict-badge">
-      冲突 {repoSummary.conflictCount}
+    <span
+      class="repo-conflict-badge"
+      data-testid="toolbar-conflict-badge"
+      role="status"
+      title={`当前存在 ${repoSummary.conflictCount} 个冲突文件，请解决并暂存后继续`}
+      aria-label={`存在 ${repoSummary.conflictCount} 个冲突文件`}
+    >
+      <svg
+        class="badge-icon"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="6" />
+        <path d="M8 5v3.25" />
+        <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none" />
+      </svg>
+      <span>冲突 {repoSummary.conflictCount}</span>
     </span>
   {/if}
 </div>
@@ -48,52 +181,126 @@
   .toolbar-repo-summary {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    flex: 1;
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+    column-gap: var(--toolbar-group-gap);
+    min-width: min(var(--toolbar-summary-min-width), 100%);
+    max-width: 100%;
+    flex: 1 1 var(--toolbar-summary-basis);
   }
 
-  .toolbar-brand {
-    font-size: var(--font-size-md);
-    font-weight: 600;
-    white-space: nowrap;
+  .repo-identity {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: min(var(--toolbar-repo-min-width), 100%);
+    max-width: var(--toolbar-repo-max-width);
+    flex: 0 1 auto;
+    color: var(--text-primary);
+  }
+
+  .repo-identity-empty {
+    color: var(--text-muted);
+  }
+
+  .summary-icon {
+    width: var(--toolbar-summary-icon-size);
+    height: var(--toolbar-summary-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
+  .repo-identity-empty .summary-icon {
+    color: var(--text-muted);
   }
 
   .repo-name {
-    color: var(--text-secondary);
-    font-size: var(--font-size-sm);
+    min-width: 0;
+    font-family: var(--font-sans);
+    font-size: var(--font-size-md);
+    font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .repo-empty-badge,
   .repo-head-badge,
   .repo-op-badge,
   .repo-conflict-badge {
     display: inline-flex;
     align-items: center;
-    padding: 0 var(--space-2);
-    border-radius: var(--radius-pill);
-    font-family: var(--font-mono);
+    gap: var(--space-1);
+    height: var(--control-height-sm);
+    padding: 0 var(--space-1-5);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
     font-size: var(--font-size-xs);
-    font-weight: 600;
+    font-weight: 500;
     white-space: nowrap;
+  }
+
+  .repo-empty-badge {
+    display: var(--toolbar-decorative-display);
+    background: var(--bg-segment);
+    color: var(--text-secondary);
+    flex-shrink: 0;
   }
 
   .repo-head-badge {
     background: var(--bg-surface);
     color: var(--text-primary);
     border: var(--space-hairline) solid var(--border-subtle);
+    min-width: min(var(--toolbar-head-min-width), 100%);
+    max-width: var(--toolbar-head-max-width);
+    flex: 0 1 auto;
   }
 
   .repo-head-badge-warning,
   .repo-op-badge {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
+    border: var(--space-hairline) solid transparent;
+  }
+
+  .repo-op-badge {
+    flex-shrink: 0;
+  }
+
+  .repo-head-badge-unborn {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
+    border-color: transparent;
   }
 
   .repo-conflict-badge {
     background: var(--status-error-bg);
     color: var(--status-error-text);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .badge-icon {
+    width: var(--toolbar-badge-icon-size);
+    height: var(--toolbar-badge-icon-size);
+    flex-shrink: 0;
+  }
+
+  .badge-prefix {
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+
+  .badge-value {
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

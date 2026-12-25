@@ -79,6 +79,8 @@
         type="button"
         class="sync-cancel-btn"
         data-testid="sync-cancel-btn"
+        title="取消当前同步操作"
+        aria-label="取消当前同步操作"
         disabled={isCancelling}
         aria-busy={isCancelling ? 'true' : undefined}
         onclick={onCancel}
@@ -106,6 +108,7 @@
       type="button"
       class="sync-error-dismiss"
       data-testid="sync-error-dismiss"
+      title="关闭同步错误提示"
       aria-label="关闭同步错误提示"
       onclick={onDismissError}
     >
@@ -120,7 +123,7 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    max-width: 380px;
+    max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
@@ -189,7 +192,7 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    max-width: 380px;
+    max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--status-error-text);
     border-radius: var(--radius-sm);

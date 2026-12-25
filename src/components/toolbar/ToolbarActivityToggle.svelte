@@ -15,6 +15,17 @@
     effectiveActivity,
     onToggle,
   }: ToolbarActivityToggleProps = $props();
+
+  const toggleAccessibleLabel = $derived.by<string>(() => {
+    const actionText = activityOpen ? '收起活动输出面板' : '展开活动输出面板';
+    if (effectiveActivity.hasRunning) {
+      return `${actionText}（运行中 ${effectiveActivity.runningCount} 项）`;
+    }
+    if (effectiveActivity.hasFailure) {
+      return `${actionText}（失败 ${effectiveActivity.failedCount} 项）`;
+    }
+    return `${actionText}（当前空闲）`;
+  });
 </script>
 
 <div class="toolbar-activity-area">
@@ -32,9 +43,22 @@
     aria-expanded={activityOpen}
     aria-pressed={activityOpen}
     aria-controls={activityControlsId}
-    title={activityOpen ? '收起活动输出面板' : '展开活动输出面板'}
+    aria-label={toggleAccessibleLabel}
+    title={toggleAccessibleLabel}
     onclick={onToggle}
   >
+    <svg
+      class="activity-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M1.75 8h2.5l1.75-4.25 2.5 8.5 1.75-4.25h4" />
+    </svg>
     <span class="activity-toggle-label">Activity</span>
     {#if effectiveActivity.hasRunning}
       <span
@@ -72,9 +96,10 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-primary);
     font-family: var(--font-sans);
@@ -86,6 +111,7 @@
 
   .activity-toggle-btn:hover {
     background: var(--bg-surface-hover);
+    border-color: var(--border-strong);
   }
 
   .activity-toggle-btn:focus-visible {
@@ -106,16 +132,23 @@
     border-color: var(--status-error-text);
   }
 
+  .activity-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
   .activity-toggle-label {
-    font-weight: 600;
+    font-weight: 500;
   }
 
   .activity-count-badge {
     display: inline-flex;
     align-items: center;
-    padding: 0 var(--space-2);
-    border-radius: var(--radius-pill);
-    font-family: var(--font-mono);
+    padding: 0 var(--space-1-5);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     font-weight: 600;
   }
@@ -131,8 +164,9 @@
   }
 
   .activity-idle-label {
+    display: var(--toolbar-decorative-display);
     color: var(--text-muted);
-    font-family: var(--font-mono);
+    font-family: var(--font-sans);
     font-size: var(--font-size-xs);
   }
 </style>

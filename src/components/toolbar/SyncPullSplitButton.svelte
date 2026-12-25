@@ -102,9 +102,23 @@
     disabled={!pullCapability.enabled}
     aria-disabled={!pullCapability.enabled ? 'true' : undefined}
     aria-busy={isRunning && activeKind === 'pull' ? 'true' : undefined}
+    aria-label={`${pullCapability.title}（当前策略：${activePullOption.shortLabel}）`}
     title={`${pullCapability.title}（当前策略：${activePullOption.shortLabel}）`}
     onclick={onPullClick}
   >
+    <svg
+      class="sync-btn-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.5v9" />
+      <path d="M4.75 8.25 8 11.5l3.25-3.25" />
+    </svg>
     <span class="sync-btn-label">Pull</span>
     <span
       class="sync-strategy-chip"
@@ -145,7 +159,18 @@
       onMenuOpenChange(!menuOpen);
     }}
   >
-    <span aria-hidden="true">▾</span>
+    <svg
+      class="sync-caret-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+    </svg>
   </button>
 
   {#if menuOpen}
@@ -194,7 +219,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -205,6 +231,20 @@
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .sync-btn-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
+  .sync-caret-icon {
+    width: var(--toolbar-badge-icon-size);
+    height: var(--toolbar-badge-icon-size);
+    flex-shrink: 0;
+    color: var(--text-muted);
   }
 
   .sync-btn:hover:not(:disabled) {
@@ -246,6 +286,7 @@
   }
 
   .sync-strategy-chip {
+    display: var(--toolbar-decorative-display);
     padding: 0 var(--space-1);
     border-radius: var(--radius-sm);
     background: var(--bg-panel);

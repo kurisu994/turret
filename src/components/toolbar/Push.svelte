@@ -414,9 +414,23 @@
     disabled={!pushCapability.enabled}
     aria-disabled={!pushCapability.enabled ? 'true' : undefined}
     aria-busy={isRunning ? 'true' : undefined}
+    aria-label={pushCapability.title}
     title={pushCapability.title}
     onclick={() => void handlePushClick()}
   >
+    <svg
+      class="push-btn-icon"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 13.5v-9" />
+      <path d="M4.75 7.75 8 4.5l3.25 3.25" />
+    </svg>
     <span class="push-btn-label" data-testid="push-btn-label">
       {upstreamInfo.isPublishMode ? 'Publish' : 'Push'}
     </span>
@@ -476,6 +490,8 @@
           type="button"
           class="push-cancel-btn"
           data-testid="push-cancel-btn"
+          title="取消当前推送操作"
+          aria-label="取消当前推送操作"
           disabled={isCancelling}
           aria-busy={isCancelling ? 'true' : undefined}
           onclick={() => void handleCancelClick()}
@@ -504,6 +520,8 @@
           type="button"
           class="push-nff-action-btn"
           data-testid="push-pull-first-btn"
+          title="先执行 Pull 整合远端提交"
+          aria-label="先执行 Pull 整合远端提交"
           onclick={() => void onRequestPull?.()}
         >
           先 Pull 整合
@@ -513,6 +531,7 @@
         type="button"
         class="push-dismiss-btn"
         data-testid="push-nff-dismiss-btn"
+        title="关闭非快进拒推提示"
         aria-label="关闭非快进拒推提示"
         onclick={handleDismissNonFastForward}
       >
@@ -538,6 +557,7 @@
         type="button"
         class="push-dismiss-btn"
         data-testid="push-error-dismiss"
+        title="关闭推送错误提示"
         aria-label="关闭推送错误提示"
         onclick={handleDismissError}
       >
@@ -551,7 +571,7 @@
   .toolbar-push-root {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--toolbar-group-gap);
     min-width: 0;
     flex-shrink: 0;
     font-family: var(--font-sans);
@@ -564,7 +584,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -575,6 +596,13 @@
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .push-btn-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
   }
 
   .push-btn:hover:not(:disabled) {
@@ -625,7 +653,7 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    max-width: 360px;
+    max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
@@ -664,7 +692,7 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    max-width: 440px;
+    max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--status-warning-text);
     border-radius: var(--radius-sm);
@@ -685,7 +713,7 @@
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    max-width: 380px;
+    max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
     border: var(--space-hairline) solid var(--status-error-text);
     border-radius: var(--radius-sm);

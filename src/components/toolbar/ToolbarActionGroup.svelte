@@ -127,28 +127,41 @@
 
 <div class="toolbar-action-group" role="toolbar" aria-label="仓库操作工具栏">
   {#if useM11cControls}
-    {#each leadingButtonDescriptors as btn (btn.actionId)}
-      <button
-        type="button"
-        class={[
-          'toolbar-btn',
-          btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO && 'toolbar-btn-primary',
-        ]}
-        data-testid={btn.testId}
-        data-action-id={btn.actionId}
-        data-disabled-reason={btn.disabledReason ?? ''}
-        disabled={!btn.enabled}
-        aria-disabled={!btn.enabled ? 'true' : undefined}
-        aria-busy={btn.inFlight ? 'true' : undefined}
-        title={btn.title}
-        onclick={() => onButtonClick(btn.actionId)}
-      >
-        <span>{btn.label}</span>
-        {#if btn.inFlight}
-          <span class="btn-busy-dot" aria-hidden="true">…</span>
-        {/if}
-      </button>
-    {/each}
+    <div class="toolbar-btn-cluster" role="group" aria-label="仓库与刷新操作">
+      {#each leadingButtonDescriptors as btn (btn.actionId)}
+        <button
+          type="button"
+          class={[
+            'toolbar-btn',
+            btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO && 'toolbar-btn-primary',
+          ]}
+          data-testid={btn.testId}
+          data-action-id={btn.actionId}
+          data-disabled-reason={btn.disabledReason ?? ''}
+          disabled={!btn.enabled}
+          aria-disabled={!btn.enabled ? 'true' : undefined}
+          aria-busy={btn.inFlight ? 'true' : undefined}
+          aria-label={btn.title}
+          title={btn.title}
+          onclick={() => onButtonClick(btn.actionId)}
+        >
+          {#if btn.actionId === TOOLBAR_ACTION_IDS.OPEN_REPO}
+            <svg class="toolbar-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+            </svg>
+          {:else if btn.actionId === TOOLBAR_ACTION_IDS.REFRESH}
+            <svg class="toolbar-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 8a5 5 0 1 1-1.28-3.35" />
+              <path d="M13 2.75v2.75h-2.75" />
+            </svg>
+          {/if}
+          <span class="toolbar-btn-label">{btn.label}</span>
+          {#if btn.inFlight}
+            <span class="btn-busy-dot" aria-hidden="true">…</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
 
     {#key snapshot?.repoId ?? '__no_repo__'}
       <div class="toolbar-m11c-controls" data-testid="toolbar-m11c-controls">
@@ -175,6 +188,8 @@
           onCreateDialogOpenChange={onBranchCreateDialogOpenChange}
         />
 
+        <span class="toolbar-sub-divider" aria-hidden="true"></span>
+
         <Sync
           {snapshot}
           {refs}
@@ -189,6 +204,7 @@
           {isBusy}
           {canFetch}
           {canPull}
+          trackingSummaryMode="compact"
           {platform}
           onFetch={onSyncFetch}
           onPull={onSyncPull}
@@ -230,10 +246,11 @@
         disabled={!btn.enabled}
         aria-disabled={!btn.enabled ? 'true' : undefined}
         aria-busy={btn.inFlight ? 'true' : undefined}
+        aria-label={btn.title}
         title={btn.title}
         onclick={() => onButtonClick(btn.actionId)}
       >
-        <span>{btn.label}</span>
+        <span class="toolbar-btn-label">{btn.label}</span>
         {#if btn.inFlight}
           <span class="btn-busy-dot" aria-hidden="true">…</span>
         {/if}
@@ -253,10 +270,11 @@
         disabled={!btn.enabled}
         aria-disabled={!btn.enabled ? 'true' : undefined}
         aria-busy={btn.inFlight ? 'true' : undefined}
+        aria-label={btn.title}
         title={btn.title}
         onclick={() => onButtonClick(btn.actionId)}
       >
-        <span>{btn.label}</span>
+        <span class="toolbar-btn-label">{btn.label}</span>
         {#if btn.inFlight}
           <span class="btn-busy-dot" aria-hidden="true">…</span>
         {/if}
@@ -270,7 +288,23 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
+    gap: var(--toolbar-group-gap);
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .toolbar-btn-cluster {
+    display: inline-flex;
+    align-items: center;
     gap: var(--space-1);
+    flex-shrink: 0;
+  }
+
+  .toolbar-sub-divider {
+    display: var(--toolbar-divider-display);
+    width: var(--space-hairline);
+    height: var(--toolbar-sub-divider-height);
+    background: var(--border-subtle);
     flex-shrink: 0;
   }
 
@@ -278,7 +312,7 @@
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: var(--space-2);
+    gap: var(--toolbar-group-gap);
     min-width: 0;
   }
 
@@ -286,7 +320,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -315,6 +350,17 @@
 
   .toolbar-btn-primary {
     border-color: var(--accent-primary);
+  }
+
+  .toolbar-btn-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
+  .toolbar-btn-label {
+    white-space: nowrap;
   }
 
   .btn-busy-dot {

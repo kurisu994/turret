@@ -42,6 +42,8 @@
       type="submit"
       class="toolbar-btn toolbar-btn-primary"
       data-testid="toolbar-open-repo-confirm"
+      title="打开输入的本地仓库路径"
+      aria-label="确认打开本地仓库"
       disabled={repoPathDraft.trim().length === 0}
     >
       打开
@@ -50,6 +52,8 @@
       type="button"
       class="toolbar-btn"
       data-testid="toolbar-open-repo-cancel"
+      title="取消输入仓库路径"
+      aria-label="取消打开本地仓库"
       onclick={onPromptCancel}
     >
       取消
@@ -69,6 +73,8 @@
       type="button"
       class="toolbar-btn"
       data-testid="toolbar-error-dismiss"
+      title="关闭工具栏错误提示"
+      aria-label="关闭工具栏错误提示"
       onclick={onClearError}
     >
       关闭

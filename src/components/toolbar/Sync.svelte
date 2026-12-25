@@ -13,6 +13,7 @@
     type PullStrategyOption,
     type SyncUpstreamStatus,
     type SyncOperationKind,
+    type SyncTrackingSummaryMode,
     type SyncProgressState,
     type SyncBranchTrackingInfo,
     type SyncFetchTriggerPayload,
@@ -38,7 +39,8 @@
     applySyncStreamFrame, formatUpstreamDisplayName, deriveSyncBranchTrackingInfo,
     buildFetchTriggerPayload, buildPullTriggerPayload, formatSyncErrorMessage,
     formatSyncPhaseLabel, evaluateSyncActionCapability, type PullStrategyOption,
-    type SyncUpstreamStatus, type SyncOperationKind, type SyncProgressState,
+    type SyncUpstreamStatus, type SyncOperationKind, type SyncTrackingSummaryMode,
+    type SyncProgressState,
     type SyncBranchTrackingInfo, type SyncFetchTriggerPayload, type SyncPullTriggerPayload,
     type SyncActionCapability, type SyncProps,
   };
@@ -72,6 +74,7 @@
     canPull = undefined,
     canCancel = true,
     showBranchSummary = true,
+    trackingSummaryMode = 'full',
     platform = detectKeyboardPlatform(),
     onFetch = undefined,
     onPull = undefined,
@@ -335,7 +338,7 @@
   data-upstream-status={tracking.upstreamStatus}
 >
   {#if showBranchSummary}
-    <SyncTrackingSummary {tracking} />
+    <SyncTrackingSummary {tracking} mode={trackingSummaryMode} />
   {/if}
 
   <div class="sync-controls" role="group" aria-label="远端拉取操作">
@@ -348,9 +351,24 @@
       disabled={!fetchCapability.enabled}
       aria-disabled={!fetchCapability.enabled ? 'true' : undefined}
       aria-busy={viewState.isRunning && viewState.activeKind === 'fetch' ? 'true' : undefined}
+      aria-label={fetchCapability.title}
       title={fetchCapability.title}
       onclick={() => void handleFetchClick()}
     >
+      <svg
+        class="sync-btn-icon"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M8 2.5v8.25" />
+        <path d="M4.75 7.75 8 11l3.25-3.25" />
+        <path d="M3 13.25h10" />
+      </svg>
       <span class="sync-btn-label">Fetch</span>
     </button>
 
@@ -391,7 +409,7 @@
   .toolbar-sync-root {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--toolbar-group-gap);
     min-width: 0;
     flex-shrink: 0;
     font-family: var(--font-sans);
@@ -411,7 +429,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: var(--space-1) var(--space-2);
+    height: var(--control-height);
+    padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -422,6 +441,13 @@
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .sync-btn-icon {
+    width: var(--toolbar-icon-size);
+    height: var(--toolbar-icon-size);
+    flex-shrink: 0;
+    color: var(--text-secondary);
   }
 
   .sync-btn:hover:not(:disabled) {

@@ -56,6 +56,9 @@ export type SyncUpstreamStatus = 'unknown' | 'configured' | 'none';
 /** 同步操作类别（与 App.svelte SyncOperationKind 同源） */
 export type SyncOperationKind = 'fetch' | 'pull' | 'push';
 
+/** 同步跟踪摘要展示模式：full 展示完整本地分支/上游/差值；compact 仅在存在 ahead/behind/分叉时展示紧凑计数徽标 */
+export type SyncTrackingSummaryMode = 'full' | 'compact';
+
 /** 同步进行态与错误状态快照（与 App.svelte SyncActivityState 字段完全兼容） */
 export interface SyncProgressState {
   active: boolean;
@@ -155,6 +158,8 @@ export interface SyncProps {
   canCancel?: boolean;
   /** 是否展示当前分支/上游/差值摘要条（默认 true） */
   showBranchSummary?: boolean;
+  /** 同步跟踪摘要展示模式：默认 'full'（兼容独立挂载）；主工具栏传 'compact' 以消除重复的本地分支名 */
+  trackingSummaryMode?: SyncTrackingSummaryMode;
   /** 快捷键展示平台（默认按宿主自动检测） */
   platform?: KeyboardPlatform;
   /** Fetch 触发回调（普通 Fetch 保证 payload.prune === false） */
