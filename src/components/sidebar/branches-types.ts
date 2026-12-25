@@ -1,5 +1,6 @@
 
 // 侧边栏分支区块与右键菜单公共类型契约（纯类型模块，不依赖组件）
+import type { HeadKind } from '$lib/ipc';
 import type { RefEntry, RefSelectionIntent, RefTreeSnapshot } from '$lib/ipc_m11';
 import type { RefTreeMode } from './ref-tree-types';
 
@@ -58,14 +59,19 @@ export const BRANCH_CONTEXT_MENU_LABELS: Readonly<
   rebase_current_onto: 'Rebase current onto…',
 };
 
-/** 单条分支上下文菜单项描述（含禁用状态与中文禁用原因） */
+/** 单条分支上下文菜单项描述（含禁用状态、方向/作用副说明与中文禁用原因） */
 export interface BranchContextMenuItem {
   id: BranchContextMenuActionId;
   label: string;
+  /** 可选方向或作用副说明（如合并/变基目标方向，帮助用户无歧义判断影响对象） */
+  description?: string | null;
   disabled: boolean;
   disabledReason: string | null;
   destructive: boolean;
 }
+
+/** 分支右键菜单角色标签 */
+export type BranchContextMenuRole = 'local' | 'remote' | 'tag' | 'detached';
 
 /** 分支右键菜单打开态快照 */
 export interface BranchContextMenuState {
@@ -73,6 +79,8 @@ export interface BranchContextMenuState {
   triggerNodeId: string;
   clientX: number;
   clientY: number;
+  /** 是否针对分离头（Detached HEAD）触发的上下文菜单 */
+  isDetachedHead?: boolean;
 }
 
 /** 分支选择回调载荷（严格区分 BrowseHistory 与 Checkout 两类意图） */
@@ -102,6 +110,12 @@ export interface BranchContextActionEvent {
 export interface BuildBranchContextMenuOptions {
   isBusy?: boolean;
   disabled?: boolean;
+  /** 当前检出的本地分支短名（用于生成清晰的合并/变基方向说明） */
+  currentHeadBranch?: string | null;
+  /** 当前仓库 HEAD 类型（Normal / Detached / Unborn） */
+  currentHeadKind?: HeadKind | null;
+  /** 当前仓库 HEAD 提交 OID（分离头下用于展示短 SHA） */
+  currentHeadOid?: string | null;
 }
 
 /** Branches.svelte 对外公开的 Svelte 5 $props() 接口 */
@@ -112,6 +126,16 @@ export interface BranchesProps {
   branches?: readonly RefEntry[];
   /** 透传给 RefTree 的模式（默认 'local'） */
   mode?: RefTreeMode;
+  /** 当前仓库权威 HEAD 类型（用于严格展示分离头与合并/变基方向提示） */
+  headKind?: HeadKind | null;
+  /** 当前仓库权威 HEAD 提交 OID（用于分离头展示与原地建分支） */
+  headOid?: string | null;
+  /** 当前仓库检出的本地分支短名（用于右键菜单方向说明） */
+  headBranch?: string | null;
+  /** 是否允许在当前分离头提交处原地创建分支 */
+  canCreateBranchAtHead?: boolean;
+  /** 当前是否正在浏览分离头 HEAD 的提交历史（用于高亮分离头卡片） */
+  isDetachedHeadSelected?: boolean;
   /** 工作区脏标记覆盖（省略时取 snapshot.dirty） */
   dirty?: boolean;
   /** 上次 Fetch 时间戳毫秒数覆盖（省略时取 snapshot.lastFetchTimestampMs） */
@@ -170,4 +194,6 @@ export interface BranchesProps {
   onMergeIntoCurrent?: (entry: RefEntry) => void;
   /** 右键菜单专项回调：将当前分支变基到该分支（Rebase current onto…） */
   onRebaseCurrentOnto?: (entry: RefEntry) => void;
+  /** 分离头状态条/右键菜单回调：基于当前分离头提交创建新本地分支 */
+  onCreateBranchAtHead?: (headOid: string) => void;
 }

@@ -39,27 +39,219 @@ export function releaseActiveBranchContextMenu(instanceId: symbol): void {
   }
 }
 
-/** 计算分支上下文菜单的固定定位样式，窗口边缘自动钳位 */
-export function computeBranchContextMenuPositionStyle(
+/** 分支上下文菜单视口钳位配置 */
+export interface BranchContextMenuPositionOptions {
+  /** 菜单当前条目列表（在 DOM 实测前用于更准确估算多行菜单高度） */
+  items?: readonly BranchContextMenuItem[];
+  /** 实测菜单宽度（来自 getBoundingClientRect().width） */
+  measuredWidth?: number | null;
+  /** 实测菜单高度（来自 getBoundingClientRect().height） */
+  measuredHeight?: number | null;
+  /** 视口宽度覆盖（省略时读取 window.innerWidth） */
+  viewportWidth?: number;
+  /** 视口高度覆盖（省略时读取 window.innerHeight） */
+  viewportHeight?: number;
+  /** 距视口四边的最小安全边距（默认 8px） */
+  margin?: number;
+}
+
+/** 分支上下文菜单计算后的视口定位坐标与尺寸 */
+export interface BranchContextMenuPosition {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  flippedX: boolean;
+  flippedY: boolean;
+}
+
+/** 与 src/app.css 对齐的窄窗阈值及默认菜单最大宽度、保守高度估算 */
+const NARROW_VIEWPORT_BREAKPOINT = 960;
+const DEFAULT_MENU_WIDTH_REGULAR = 280;
+const DEFAULT_MENU_WIDTH_NARROW = 244;
+const DEFAULT_MENU_HEIGHT_FALLBACK = 380;
+const DEFAULT_VIEWPORT_MARGIN = 8;
+
+/** 估算分支上下文菜单的渲染宽高（优先采用实测宽高，否则按视口自适应宽度与菜单项多行说明保守估算） */
+export function estimateBranchContextMenuSize(
+  options: BranchContextMenuPositionOptions = {},
+  viewportWidth?: number,
+): { width: number; height: number } {
+  const isNarrow =
+    typeof viewportWidth === 'number' &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth <= NARROW_VIEWPORT_BREAKPOINT;
+
+  const fallbackWidth = isNarrow
+    ? DEFAULT_MENU_WIDTH_NARROW
+    : DEFAULT_MENU_WIDTH_REGULAR;
+
+  const width =
+    typeof options.measuredWidth === 'number' &&
+    Number.isFinite(options.measuredWidth) &&
+    options.measuredWidth > 0
+      ? Math.ceil(options.measuredWidth)
+      : fallbackWidth;
+
+  if (
+    typeof options.measuredHeight === 'number' &&
+    Number.isFinite(options.measuredHeight) &&
+    options.measuredHeight > 0
+  ) {
+    return {
+      width,
+      height: Math.ceil(options.measuredHeight),
+    };
+  }
+
+  const items = options.items;
+  if (!items || items.length === 0) {
+    return {
+      width,
+      height: DEFAULT_MENU_HEIGHT_FALLBACK,
+    };
+  }
+
+  // 外层 padding/border(10) + 菜单头部(28) + 可选分隔线(6)
+  let estimatedHeight = 38;
+  const charsPerLine = width <= DEFAULT_MENU_WIDTH_NARROW ? 14 : 18;
+  for (const item of items) {
+    if (item.id === 'merge_into_current') {
+      estimatedHeight += 6;
+    }
+    // 单项基础高度（label + padding + gap）
+    estimatedHeight += 28;
+    const subText =
+      item.disabled && item.disabledReason
+        ? item.disabledReason
+        : !item.disabled && item.description
+          ? item.description
+          : null;
+    if (subText && subText.trim().length > 0) {
+      const lines = Math.max(1, Math.ceil(subText.trim().length / charsPerLine));
+      estimatedHeight += lines * 16 + 2;
+    }
+  }
+
+  return {
+    width,
+    height: estimatedHeight,
+  };
+}
+
+/**
+ * 计算分支上下文菜单的视口定位结果：
+ * - 右侧/下方空间不足时优先向左/向上翻转，若翻转后越界则钳位至安全边距内；
+ * - 严格保障 left >= margin、top >= margin，且当视口可容纳时满足 left + width <= vw - margin、top + height <= vh - margin。
+ */
+export function computeBranchContextMenuPosition(
   contextMenu: BranchContextMenuState | null,
-): string | undefined {
+  options: BranchContextMenuPositionOptions = {},
+): BranchContextMenuPosition | null {
   if (contextMenu === null) {
-    return undefined;
+    return null;
   }
   if (contextMenu.clientX <= 0 && contextMenu.clientY <= 0) {
+    return null;
+  }
+
+  const margin =
+    typeof options.margin === 'number' &&
+    Number.isFinite(options.margin) &&
+    options.margin >= 0
+      ? Math.round(options.margin)
+      : DEFAULT_VIEWPORT_MARGIN;
+
+  const viewportWidth =
+    typeof options.viewportWidth === 'number' &&
+    Number.isFinite(options.viewportWidth) &&
+    options.viewportWidth > 0
+      ? options.viewportWidth
+      : typeof window !== 'undefined' &&
+          Number.isFinite(window.innerWidth) &&
+          window.innerWidth > 0
+        ? window.innerWidth
+        : null;
+
+  const viewportHeight =
+    typeof options.viewportHeight === 'number' &&
+    Number.isFinite(options.viewportHeight) &&
+    options.viewportHeight > 0
+      ? options.viewportHeight
+      : typeof window !== 'undefined' &&
+          Number.isFinite(window.innerHeight) &&
+          window.innerHeight > 0
+        ? window.innerHeight
+        : null;
+
+  const estimated = estimateBranchContextMenuSize(
+    options,
+    viewportWidth ?? undefined,
+  );
+
+  const effectiveWidth =
+    viewportWidth !== null
+      ? Math.min(estimated.width, Math.max(0, viewportWidth - margin * 2))
+      : estimated.width;
+  const effectiveHeight =
+    viewportHeight !== null
+      ? Math.min(estimated.height, Math.max(0, viewportHeight - margin * 2))
+      : estimated.height;
+
+  let left = contextMenu.clientX;
+  let flippedX = false;
+  if (viewportWidth !== null) {
+    const maxLeft = Math.max(margin, viewportWidth - margin - effectiveWidth);
+    if (contextMenu.clientX + effectiveWidth > viewportWidth - margin) {
+      flippedX = true;
+      const flippedLeft = contextMenu.clientX - effectiveWidth;
+      left =
+        flippedLeft >= margin
+          ? Math.min(flippedLeft, maxLeft)
+          : maxLeft;
+    }
+    left = Math.max(margin, Math.min(left, maxLeft));
+  } else {
+    left = Math.max(margin, left);
+  }
+
+  let top = contextMenu.clientY;
+  let flippedY = false;
+  if (viewportHeight !== null) {
+    const maxTop = Math.max(margin, viewportHeight - margin - effectiveHeight);
+    if (contextMenu.clientY + effectiveHeight > viewportHeight - margin) {
+      flippedY = true;
+      const flippedTop = contextMenu.clientY - effectiveHeight;
+      top =
+        flippedTop >= margin
+          ? Math.min(flippedTop, maxTop)
+          : maxTop;
+    }
+    top = Math.max(margin, Math.min(top, maxTop));
+  } else {
+    top = Math.max(margin, top);
+  }
+
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    width: Math.round(effectiveWidth),
+    height: Math.round(effectiveHeight),
+    flippedX,
+    flippedY,
+  };
+}
+
+/** 计算分支上下文菜单的固定定位样式，窗口边缘自动翻转并钳位 */
+export function computeBranchContextMenuPositionStyle(
+  contextMenu: BranchContextMenuState | null,
+  options: BranchContextMenuPositionOptions = {},
+): string | undefined {
+  const pos = computeBranchContextMenuPosition(contextMenu, options);
+  if (pos === null) {
     return undefined;
   }
-  const maxX =
-    typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
-      ? Math.max(8, window.innerWidth - 220)
-      : contextMenu.clientX;
-  const maxY =
-    typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
-      ? Math.max(8, window.innerHeight - 260)
-      : contextMenu.clientY;
-  const x = Math.max(8, Math.min(contextMenu.clientX, maxX));
-  const y = Math.max(8, Math.min(contextMenu.clientY, maxY));
-  return `left: ${x}px; top: ${y}px;`;
+  return `left: ${pos.left}px; top: ${pos.top}px;`;
 }
 
 /** 判断窗口事件的目标是否位于当前分支上下文菜单内部（兼容真实 DOM 与无头测试渲染器） */

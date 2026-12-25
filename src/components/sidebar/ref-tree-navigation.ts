@@ -78,7 +78,7 @@ export function resolveRefTreeKeyAction(
     return { type: 'none' };
   }
 
-  if (event.key === 'Enter') {
+  if (event.key === 'Enter' || event.key === ' ' || event.code === 'Space') {
     if (currentNode.kind === 'ref' && currentNode.entry) {
       return {
         type: 'select',

@@ -1,6 +1,7 @@
 
 // 侧边栏分支区块纯逻辑：Checkout 规则、右键菜单（含远端分支创建本地跟踪分支）、Fetch 时间与模式默认文案
 import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
+import { formatDetachedShortOid } from './detached-head-model';
 import { resolveRemoteBranchParts } from './ref-tree-build';
 import type { RefTreeMode } from './ref-tree-types';
 import {
@@ -8,6 +9,7 @@ import {
   BRANCH_CONTEXT_MENU_LABELS,
   REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER,
   type BranchContextMenuItem,
+  type BranchContextMenuRole,
   type BuildBranchContextMenuOptions,
 } from './branches-types';
 
@@ -110,6 +112,23 @@ export function buildBranchContextMenuItems(
     ? REMOTE_BRANCH_CONTEXT_MENU_ACTION_ORDER
     : BRANCH_CONTEXT_MENU_ACTION_ORDER;
 
+  const isDetachedHead = options.currentHeadKind === 'Detached';
+  const isUnbornHead = options.currentHeadKind === 'Unborn';
+  const trimmedHeadBranch = options.currentHeadBranch?.trim() ?? '';
+  const detachedShortOid = formatDetachedShortOid(options.currentHeadOid);
+  const currentTargetLabel = isDetachedHead
+    ? detachedShortOid
+      ? `当前分离头（detached @ ${detachedShortOid}）`
+      : '当前分离头'
+    : trimmedHeadBranch.length > 0
+      ? `当前分支 ${trimmedHeadBranch}`
+      : '当前分支';
+  const rebaseSourcePhrase = isDetachedHead
+    ? `${currentTargetLabel}的提交`
+    : trimmedHeadBranch.length > 0
+      ? `当前分支 ${trimmedHeadBranch} 的提交`
+      : '当前分支的提交';
+
   return actionOrder.map((actionId): BranchContextMenuItem => {
     const label =
       actionId === 'checkout' && isRemote
@@ -119,9 +138,17 @@ export function buildBranchContextMenuItems(
 
     if (actionId === 'checkout') {
       const check = isBranchCheckoutAllowed(entry, options);
+      const description = check.allowed
+        ? isRemote
+          ? `检出 ${entry.shortName} 的提交（进入分离头状态，不创建本地分支）`
+          : entry.kind === 'Tag'
+            ? `检出标签 ${entry.shortName}（进入分离头状态）`
+            : `切换到本地分支 ${entry.shortName}`
+        : null;
       return {
         id: actionId,
         label,
+        description,
         disabled: !check.allowed,
         disabledReason: check.reason,
         destructive,
@@ -132,6 +159,10 @@ export function buildBranchContextMenuItems(
       return {
         id: actionId,
         label,
+        description:
+          busyOrDisabledReason === null
+            ? `基于 ${entry.shortName} 新建本地分支并建立上游跟踪`
+            : null,
         disabled: busyOrDisabledReason !== null,
         disabledReason: busyOrDisabledReason,
         destructive,
@@ -142,6 +173,7 @@ export function buildBranchContextMenuItems(
       return {
         id: actionId,
         label,
+        description: null,
         disabled: busyOrDisabledReason !== null,
         disabledReason: busyOrDisabledReason,
         destructive,
@@ -153,6 +185,7 @@ export function buildBranchContextMenuItems(
         return {
           id: actionId,
           label,
+          description: null,
           disabled: true,
           disabledReason: '仅支持重命名本地分支',
           destructive,
@@ -161,6 +194,7 @@ export function buildBranchContextMenuItems(
       return {
         id: actionId,
         label,
+        description: null,
         disabled: busyOrDisabledReason !== null,
         disabledReason: busyOrDisabledReason,
         destructive,
@@ -172,6 +206,7 @@ export function buildBranchContextMenuItems(
         return {
           id: actionId,
           label,
+          description: null,
           disabled: true,
           disabledReason: '无法删除当前检出的分支（HEAD），请先切换到其他分支',
           destructive,
@@ -181,6 +216,7 @@ export function buildBranchContextMenuItems(
         return {
           id: actionId,
           label,
+          description: null,
           disabled: true,
           disabledReason: '当前分支菜单仅支持删除本地分支',
           destructive,
@@ -189,6 +225,7 @@ export function buildBranchContextMenuItems(
       return {
         id: actionId,
         label,
+        description: null,
         disabled: busyOrDisabledReason !== null,
         disabledReason: busyOrDisabledReason,
         destructive,
@@ -200,14 +237,29 @@ export function buildBranchContextMenuItems(
         return {
           id: actionId,
           label,
+          description: null,
           disabled: true,
           disabledReason: '当前分支即合并目标，无法合并到自身',
+          destructive,
+        };
+      }
+      if (isUnbornHead) {
+        return {
+          id: actionId,
+          label,
+          description: null,
+          disabled: true,
+          disabledReason: '当前仓库尚未创建首个提交，无法执行合并',
           destructive,
         };
       }
       return {
         id: actionId,
         label,
+        description:
+          busyOrDisabledReason === null
+            ? `将 ${entry.shortName} 合入${currentTargetLabel}`
+            : null,
         disabled: busyOrDisabledReason !== null,
         disabledReason: busyOrDisabledReason,
         destructive,
@@ -219,14 +271,29 @@ export function buildBranchContextMenuItems(
       return {
         id: actionId,
         label,
+        description: null,
         disabled: true,
         disabledReason: '当前分支即变基目标，无法变基到自身',
+        destructive,
+      };
+    }
+    if (isUnbornHead) {
+      return {
+        id: actionId,
+        label,
+        description: null,
+        disabled: true,
+        disabledReason: '当前仓库尚未创建首个提交，无法执行变基',
         destructive,
       };
     }
     return {
       id: actionId,
       label,
+      description:
+        busyOrDisabledReason === null
+          ? `将${rebaseSourcePhrase}重放到 ${entry.shortName} 上`
+          : null,
       disabled: busyOrDisabledReason !== null,
       disabledReason: busyOrDisabledReason,
       destructive,
@@ -359,8 +426,31 @@ export function resolveBranchesEmptyText(
   return 'No local branches';
 }
 
+/** 按目标引用类型解析右键菜单头部角色标识与中文标签 */
+export function resolveContextMenuRoleBadge(
+  entry: RefEntry,
+  isDetachedHead = false,
+): { role: BranchContextMenuRole; label: string } {
+  if (isDetachedHead) {
+    return { role: 'detached', label: '分离头' };
+  }
+  if (entry.kind === 'RemoteBranch') {
+    return { role: 'remote', label: '远端' };
+  }
+  if (entry.kind === 'Tag') {
+    return { role: 'tag', label: '标签' };
+  }
+  return { role: 'local', label: '本地' };
+}
+
 /** 按目标引用类型构建上下文菜单的无障碍标签 */
-export function resolveContextMenuAriaLabel(entry: RefEntry): string {
+export function resolveContextMenuAriaLabel(
+  entry: RefEntry,
+  isDetachedHead = false,
+): string {
+  if (isDetachedHead) {
+    return `分离头 ${entry.shortName} 操作菜单`;
+  }
   if (entry.kind === 'Tag') {
     return `标签 ${entry.shortName} 操作菜单`;
   }

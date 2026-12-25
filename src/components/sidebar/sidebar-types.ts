@@ -1,4 +1,5 @@
 // 侧边栏组件 Props 与分区展示模型类型（纯类型模块，不依赖组件）
+import type { HeadKind } from '$lib/ipc';
 import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
 import type {
   DeliveredWavesOption,
@@ -20,6 +21,14 @@ import type {
 export interface SidebarSectionEntry {
   sectionId: import('$stores/focus.svelte').SidebarSectionId;
   title: string;
+  /** 分区语义无障碍标签（区分工作区、本地分支、远端分支、标签与子模块） */
+  ariaLabel: string;
+  /** 分区真实展示计数（启用 refTree 时同步回填真实条目数） */
+  displayCount: number;
+  /** 分区内是否包含当前 HEAD（含本地 HEAD 分支或分离头） */
+  containsHead: boolean;
+  /** 分区内当前是否处于分离头状态 */
+  containsDetachedHead: boolean;
   header: SidebarVisibleNode | undefined;
   items: SidebarVisibleNode[];
 }
@@ -37,6 +46,14 @@ export interface SidebarProps {
   submodules?: readonly SidebarSubmoduleInput[];
   /** 完整仓库引用树快照（传入非 undefined 值时在 BRANCHES / REMOTES / TAGS 启用 Branches.svelte / RefTree.svelte，缺省兼容既有 10B.3 单测） */
   refTree?: RefTreeSnapshot | null;
+  /** 当前仓库权威 HEAD 类型（Normal / Detached / Unborn） */
+  headKind?: HeadKind | null;
+  /** 当前仓库权威 HEAD 提交 OID（用于分离头展示与建分支） */
+  headOid?: string | null;
+  /** 当前仓库检出的本地分支短名（用于右键菜单合并/变基方向提示） */
+  headBranch?: string | null;
+  /** 是否允许在当前分离头提交处原地创建分支 */
+  canCreateBranchAtHead?: boolean;
   /** 受控引用树选中标识（支持 fullName 或 shortName，供 Branches / RefTree 高亮当前浏览引用） */
   selectedRef?: string | null;
   /** BRANCHES 区块工作区脏标记覆盖（省略时遵循 refTree.dirty） */
@@ -89,4 +106,6 @@ export interface SidebarProps {
   onMergeIntoCurrent?: (entry: RefEntry) => void;
   /** 分支右键菜单：将当前分支变基到该分支（Rebase current onto…） */
   onRebaseCurrentOnto?: (entry: RefEntry) => void;
+  /** 分离头状态条/右键菜单回调：基于当前分离头提交创建新本地分支 */
+  onCreateBranchAtHead?: (headOid: string) => void;
 }

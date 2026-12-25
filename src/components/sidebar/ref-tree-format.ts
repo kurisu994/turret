@@ -3,17 +3,21 @@
 import type { RefAheadBehind } from '$lib/ipc_m11';
 import type { RefSyncDeltaView, RefTreeVisibleNode } from './ref-tree-types';
 
-/** 解析当前选中引用标识对应的可见节点 ID（同时支持 fullName、shortName 与节点 ID 匹配） */
+/** 解析当前选中引用标识对应的可见节点 ID（同时支持 fullName、shortName 与节点 ID 匹配；完整 refs/ 引用跳过 shortName 回退防同名碰撞） */
 export function resolveEffectiveRefTreeSelectedId(params: {
   controlledSelectedRef: string | null | undefined;
   uncontrolledSelectedRef: string | null;
   visibleNodes: readonly RefTreeVisibleNode[];
 }): string | null {
-  const candidate =
+  const rawCandidate =
     params.controlledSelectedRef !== undefined
       ? params.controlledSelectedRef
       : params.uncontrolledSelectedRef;
-  if (candidate === null || candidate.length === 0 || candidate.trim().length === 0) {
+  if (rawCandidate === null) {
+    return null;
+  }
+  const candidate = rawCandidate.trim();
+  if (candidate.length === 0) {
     return null;
   }
 
@@ -26,12 +30,78 @@ export function resolveEffectiveRefTreeSelectedId(params: {
     return exact.id;
   }
 
-  const byShortName = params.visibleNodes.find(
-    (node) =>
-      node.selectable &&
-      (node.displayPath === candidate || node.entry?.shortName === candidate),
-  );
+  // 规范化后的完整引用（refs/...）若未命中精确索引，直接返回 null，杜绝同名本地/远端分支（如 origin/main）回退碰撞
+  if (candidate.startsWith('refs/')) {
+    return null;
+  }
+
+  const byShortName = params.visibleNodes.find((node) => {
+    if (!node.selectable) {
+      return false;
+    }
+    if (node.displayPath === candidate) {
+      return true;
+    }
+    // 远端分支禁止以未带远端前缀的裸分支短名（如 "main"）误命中，防止与本地 main 混淆
+    if (node.group === 'remote') {
+      return false;
+    }
+    return node.entry?.shortName === candidate;
+  });
   return byShortName?.id ?? null;
+}
+
+/** 为引用树单行节点生成清晰、非颜色依赖的中文无障碍标签 */
+export function formatRefRowAriaLabel(
+  node: RefTreeVisibleNode,
+  options: {
+    isSelected: boolean;
+    effectiveDirty: boolean;
+    delta: RefSyncDeltaView | null;
+  },
+): string {
+  if (node.kind === 'remote_group') {
+    return `远端仓库 ${node.label}，${node.refCount ?? 0} 个分支，${node.expanded ? '已展开' : '已折叠'}`;
+  }
+  if (node.kind === 'folder') {
+    const parts = [
+      node.group === 'remote'
+        ? `远端分支目录 ${node.displayPath}`
+        : node.group === 'tag'
+          ? `标签目录 ${node.displayPath}`
+          : `本地分支目录 ${node.displayPath}`,
+      `${node.refCount ?? 0} 项`,
+      node.expanded ? '已展开' : '已折叠',
+    ];
+    if (!node.expanded && node.hasHead) {
+      parts.push('包含当前 HEAD 分支');
+    }
+    return parts.join('，');
+  }
+  if (node.kind === 'section') {
+    return `${node.label} 分区，${node.refCount ?? 0} 项，${node.expanded ? '已展开' : '已折叠'}`;
+  }
+
+  const rolePrefix =
+    node.group === 'remote'
+      ? '远端分支'
+      : node.group === 'tag'
+        ? '标签'
+        : '本地分支';
+  const parts = [`${rolePrefix} ${node.displayPath}`];
+  if (node.group === 'local' && node.entry?.isHead) {
+    parts.push('当前检出 HEAD');
+    if (options.effectiveDirty) {
+      parts.push('工作区有未提交改动');
+    }
+  }
+  if (options.isSelected) {
+    parts.push('正在浏览');
+  }
+  if (node.group === 'local' && options.delta?.hasDelta) {
+    parts.push(options.delta.ariaLabel);
+  }
+  return parts.join('，');
 }
 /** 计算单个引用条目的领先/落后/分叉差值展示摘要 */
 export function formatRefAheadBehind(

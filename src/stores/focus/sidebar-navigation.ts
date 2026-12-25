@@ -75,7 +75,7 @@ export function toSidebarSelectionItem(node: SidebarVisibleNode): SidebarSelecti
 }
 
 /**
- * 裁决侧边栏树内的键盘操作（方向键移动/展开收起、Enter 确认选中或折叠）。
+ * 裁决侧边栏树内的键盘操作（方向键移动/展开收起、Enter / Space 确认选中或折叠）。
  * 严禁在侧边栏拦截 Cmd/Ctrl+C（遵守 edit.copy 冻结作用域）或允许选中未交付的禁用项。
  */
 export function resolveSidebarKeyAction(
@@ -146,7 +146,9 @@ export function resolveSidebarKeyAction(
       }
       return { type: 'none' };
     }
-    case 'Enter': {
+    case 'Enter':
+    case ' ':
+    case 'Spacebar': {
       if (currentNode.disabled) {
         return { type: 'none' };
       }
@@ -158,7 +160,19 @@ export function resolveSidebarKeyAction(
       }
       return { type: 'none' };
     }
-    default:
+    default: {
+      if (event.code === 'Space') {
+        if (currentNode.disabled) {
+          return { type: 'none' };
+        }
+        if (currentNode.kind === 'section' || currentNode.kind === 'branch_folder') {
+          return { type: 'toggle', nodeId: currentNode.id };
+        }
+        if (currentNode.selectable) {
+          return { type: 'select', node: currentNode };
+        }
+      }
       return { type: 'none' };
+    }
   }
 }

@@ -144,6 +144,8 @@ export interface SidebarBranchFolderNode {
   depth: number;
   children: SidebarBranchTreeNode[];
   branchCount: number;
+  /** 该文件夹子树中是否包含当前 HEAD 分支 */
+  hasHead?: boolean;
 }
 
 /** 分支层级树中的叶子分支节点 */
@@ -190,6 +192,8 @@ export interface SidebarVisibleNode {
   plannedWave?: string;
   badgeCount?: number;
   isHead?: boolean;
+  /** 分支文件夹或分组子树中是否包含当前 HEAD 分支 */
+  hasHead?: boolean;
   ahead?: number;
   behind?: number;
 }

@@ -30,10 +30,26 @@ export function mergeCollapsedToggleMap(
   return next;
 }
 
-/** 将可见节点列表按五分区归类为标题栏与条目组 */
+/** 侧边栏五分区中文无障碍分组名 */
+const SIDEBAR_SECTION_ARIA_LABELS: Readonly<Record<SidebarSectionId, string>> = {
+  workspace: '工作区（Workspace）',
+  branches: '本地分支（Local Branches）',
+  remotes: '远端分支（Remotes）',
+  tags: '标签（Tags）',
+  submodules: '子模块（Submodules）',
+};
+
+/** 将可见节点列表按五分区归类为标题栏与条目组（支持融合 refTree 计数与 HEAD 状态） */
 export function buildSidebarSectionEntries(
   visibleNodes: readonly SidebarVisibleNode[],
+  options?: {
+    refTree?: RefTreeSnapshot | null;
+    isDetachedHead?: boolean;
+    hasLocalHead?: boolean;
+  },
 ): SidebarSectionEntry[] {
+  const refTree = options?.refTree ?? null;
+  const isDetachedHead = options?.isDetachedHead === true;
   return SIDEBAR_SECTION_ORDER.map((sectionId) => {
     const header = visibleNodes.find(
       (node) => node.kind === 'section' && node.section === sectionId,
@@ -41,9 +57,47 @@ export function buildSidebarSectionEntries(
     const items = visibleNodes.filter(
       (node) => node.kind !== 'section' && node.section === sectionId,
     );
+
+    let displayCount = header?.badgeCount ?? 0;
+    if (refTree !== null) {
+      if (sectionId === 'branches') {
+        displayCount = refTree.localBranches.length;
+      } else if (sectionId === 'remotes') {
+        const remoteNames = new Set<string>();
+        for (const entry of refTree.remoteBranches) {
+          const inferred =
+            entry.remoteName?.trim() ||
+            (entry.shortName.includes('/') ? entry.shortName.split('/')[0] : 'origin');
+          if (inferred.length > 0) {
+            remoteNames.add(inferred);
+          }
+        }
+        displayCount = remoteNames.size;
+      } else if (sectionId === 'tags') {
+        displayCount = refTree.tags.length;
+      }
+    }
+
+    // 当权威 refTree 已加载时严格以 refTree.localBranches 为准，禁止外部回退分支列表短路覆盖
+    const hasLocalHeadFromTree =
+      !isDetachedHead &&
+      (refTree !== null
+        ? refTree.localBranches.some((entry) => entry.isHead)
+        : options?.hasLocalHead !== undefined
+          ? options.hasLocalHead === true
+          : items.some((item) => item.isHead === true || item.hasHead === true));
+
+    const containsDetachedHead = sectionId === 'branches' && isDetachedHead;
+    const containsHead =
+      sectionId === 'branches' && (containsDetachedHead || hasLocalHeadFromTree);
+
     return {
       sectionId,
       title: SIDEBAR_SECTION_TITLES[sectionId],
+      ariaLabel: SIDEBAR_SECTION_ARIA_LABELS[sectionId],
+      displayCount,
+      containsHead,
+      containsDetachedHead,
       header,
       items,
     };
@@ -62,6 +116,7 @@ export function shouldUseRefTreeView(input: {
 export function buildFallbackLocalBranchEntries(
   refTree: RefTreeSnapshot | null | undefined,
   branches: readonly SidebarBranchInput[],
+  isDetachedHead = false,
 ): RefEntry[] {
   if (refTree !== null && refTree !== undefined) {
     return [];
@@ -79,7 +134,7 @@ export function buildFallbackLocalBranchEntries(
       shortName,
       kind: 'LocalBranch',
       targetOid: '',
-      isHead: branch.isHead === true,
+      isHead: !isDetachedHead && branch.isHead === true,
       upstreamFullName: null,
       aheadBehind:
         branch.ahead !== undefined || branch.behind !== undefined
@@ -270,7 +325,7 @@ export function applySidebarKeyAction(params: {
   onSelect: (node: SidebarVisibleNode) => void;
 }): void {
   const { event } = params;
-  // 嵌入的 Branches / RefTree 已处理的方向键与 Enter 事件不再重复冒泡至外层导航树
+  // 嵌入的 Branches / RefTree 已处理的方向键、Enter 与 Space 事件不再重复冒泡至外层导航树
   if (event.defaultPrevented) {
     return;
   }
@@ -282,23 +337,25 @@ export function applySidebarKeyAction(params: {
   );
   switch (keyAction.type) {
     case 'focus':
-      event.preventDefault();
+      event.preventDefault?.();
       params.onFocusNode(keyAction.nodeId);
       break;
     case 'expand':
-      event.preventDefault();
+      event.preventDefault?.();
       params.onExpand(keyAction.nodeId);
       break;
     case 'collapse':
-      event.preventDefault();
+      event.preventDefault?.();
       params.onCollapse(keyAction.nodeId);
       break;
     case 'toggle':
-      event.preventDefault();
+      event.preventDefault?.();
+      event.stopPropagation?.();
       params.onToggle(keyAction.nodeId);
       break;
     case 'select':
-      event.preventDefault();
+      event.preventDefault?.();
+      event.stopPropagation?.();
       params.onSelect(keyAction.node);
       break;
     case 'none':

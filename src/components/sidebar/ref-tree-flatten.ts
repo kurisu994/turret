@@ -13,6 +13,10 @@ import {
   buildRemoteBranchRefTree,
   buildTagRefTree,
 } from './ref-tree-build';
+import {
+  resolveSidebarDetachedHeadInfo,
+  sanitizeRefEntriesForDisplay,
+} from './detached-head-model';
 
 /** 按模式与折叠状态展平全部可见引用树节点 */
 export function flattenVisibleRefTreeNodes(
@@ -21,6 +25,10 @@ export function flattenVisibleRefTreeNodes(
   const mode: RefTreeMode = input.mode ?? 'local';
   const collapsed = new Set<string>(input.collapsedIds ?? []);
   const collapseTagPaths = input.collapseTagPaths ?? true;
+  const isDetachedHead =
+    input.isDetachedHead !== undefined
+      ? input.isDetachedHead
+      : resolveSidebarDetachedHeadInfo({ snapshot: input.snapshot ?? null }) !== null;
   const visible: RefTreeVisibleNode[] = [];
   const seenIds = new Set<string>();
 
@@ -63,6 +71,10 @@ export function flattenVisibleRefTreeNodes(
         const expanded = !collapsed.has(node.id);
         const fullFolderDisplay =
           node.remoteName !== null ? `${node.remoteName}/${node.path}` : node.path;
+        const folderTitle =
+          !expanded && node.hasHead
+            ? `${fullFolderDisplay} · 包含当前 HEAD 分支`
+            : fullFolderDisplay;
         pushUnique({
           id: node.id,
           kind: 'folder',
@@ -70,7 +82,7 @@ export function flattenVisibleRefTreeNodes(
           label: node.name,
           displayPath: fullFolderDisplay,
           fullName: fullFolderDisplay,
-          title: fullFolderDisplay,
+          title: folderTitle,
           depth: node.depth,
           parentId,
           expandable: node.children.length > 0,
@@ -84,11 +96,18 @@ export function flattenVisibleRefTreeNodes(
           appendNodes(node.children, node.id);
         }
       } else {
-        const titleParts = [node.displayPath];
-        if (node.entry.isHead) {
+        const titleParts: string[] = [];
+        if (node.group === 'remote') {
+          titleParts.push(`远端分支 · ${node.displayPath}`);
+        } else if (node.group === 'tag') {
+          titleParts.push(`标签 · ${node.displayPath}`);
+        } else {
+          titleParts.push(node.displayPath);
+        }
+        if (node.group === 'local' && node.entry.isHead) {
           titleParts.push('当前 HEAD');
         }
-        if (node.entry.upstreamFullName) {
+        if (node.group === 'local' && node.entry.upstreamFullName) {
           titleParts.push(`上游: ${node.entry.upstreamFullName}`);
         }
         pushUnique({
@@ -104,7 +123,7 @@ export function flattenVisibleRefTreeNodes(
           expandable: false,
           expanded: false,
           selectable: true,
-          hasHead: node.entry.isHead,
+          hasHead: node.group === 'local' && node.entry.isHead,
           remoteName: node.remoteName,
           entry: node.entry,
         });
@@ -113,16 +132,18 @@ export function flattenVisibleRefTreeNodes(
   };
 
   if (mode === 'all') {
-    const allEntries = input.entries;
+    const allEntries = input.entries
+      ? sanitizeRefEntriesForDisplay(input.entries, isDetachedHead)
+      : null;
     const localEntries = allEntries
       ? allEntries.filter((entry) => entry.kind === 'LocalBranch')
-      : (input.snapshot?.localBranches ?? []);
+      : sanitizeRefEntriesForDisplay(input.snapshot?.localBranches ?? [], isDetachedHead);
     const remoteEntries = allEntries
       ? allEntries.filter((entry) => entry.kind === 'RemoteBranch')
-      : (input.snapshot?.remoteBranches ?? []);
+      : sanitizeRefEntriesForDisplay(input.snapshot?.remoteBranches ?? [], isDetachedHead);
     const tagEntries = allEntries
       ? allEntries.filter((entry) => entry.kind === 'Tag')
-      : (input.snapshot?.tags ?? []);
+      : sanitizeRefEntriesForDisplay(input.snapshot?.tags ?? [], isDetachedHead);
 
     const groups: {
       group: RefTreeGroupKind;
@@ -176,18 +197,27 @@ export function flattenVisibleRefTreeNodes(
   }
 
   if (mode === 'local') {
-    const localEntries = input.entries ?? input.snapshot?.localBranches ?? [];
+    const localEntries = sanitizeRefEntriesForDisplay(
+      input.entries ?? input.snapshot?.localBranches ?? [],
+      isDetachedHead,
+    );
     appendNodes(buildLocalBranchRefTree(localEntries, 0), null);
     return visible;
   }
 
   if (mode === 'remote') {
-    const remoteEntries = input.entries ?? input.snapshot?.remoteBranches ?? [];
+    const remoteEntries = sanitizeRefEntriesForDisplay(
+      input.entries ?? input.snapshot?.remoteBranches ?? [],
+      isDetachedHead,
+    );
     appendNodes(buildRemoteBranchRefTree(remoteEntries, 0), null);
     return visible;
   }
 
-  const tagEntries = input.entries ?? input.snapshot?.tags ?? [];
+  const tagEntries = sanitizeRefEntriesForDisplay(
+    input.entries ?? input.snapshot?.tags ?? [],
+    isDetachedHead,
+  );
   appendNodes(
     buildTagRefTree(tagEntries, {
       collapsePaths: collapseTagPaths,

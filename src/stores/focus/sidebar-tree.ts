@@ -93,7 +93,7 @@ export function buildBranchTree(
   function finalize(
     node: InternalBranchBuilderNode,
     depth: number,
-  ): { items: SidebarBranchTreeNode[]; count: number } {
+  ): { items: SidebarBranchTreeNode[]; count: number; hasHead: boolean } {
     const leafItems: SidebarBranchLeafNode[] = [...node.leaves.values()]
       .sort((left, right) => {
         const leftSeg = left.name.split('/').at(-1) ?? left.name;
@@ -120,10 +120,14 @@ export function buildBranchTree(
 
     const folderItems: SidebarBranchFolderNode[] = [];
     let nestedCount = 0;
+    let hasHead = leafItems.some((item) => item.isHead);
 
     for (const folder of folderEntries) {
       const childResult = finalize(folder, depth + 1);
       nestedCount += childResult.count;
+      if (childResult.hasHead) {
+        hasHead = true;
+      }
       folderItems.push({
         kind: 'folder',
         id: `branch-folder:${folder.path}`,
@@ -132,12 +136,14 @@ export function buildBranchTree(
         depth,
         children: childResult.items,
         branchCount: childResult.count,
+        hasHead: childResult.hasHead,
       });
     }
 
     return {
       items: [...leafItems, ...folderItems],
       count: leafItems.length + nestedCount,
+      hasHead,
     };
   }
 
@@ -293,6 +299,7 @@ export function flattenVisibleSidebarNodes(input: SidebarTreeInput): SidebarVisi
             selectable: false,
             disabled: false,
             badgeCount: treeNode.branchCount,
+            hasHead: treeNode.hasHead === true,
           });
           if (folderExpanded) {
             appendBranchNodes(treeNode.children, treeNode.id);

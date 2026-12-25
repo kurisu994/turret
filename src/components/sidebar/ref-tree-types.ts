@@ -1,5 +1,6 @@
 
 // 引用树公共类型与标题契约（纯类型/常量模块，不依赖组件）
+import type { HeadKind } from '$lib/ipc';
 import type { RefEntry, RefSelectionIntent, RefTreeSnapshot } from '$lib/ipc_m11';
 
 export type RefTreeMode = 'local' | 'remote' | 'tags' | 'all';
@@ -137,6 +138,8 @@ export interface BuildVisibleRefTreeInput {
   entries?: readonly RefEntry[];
   collapsedIds?: ReadonlySet<string> | readonly string[];
   collapseTagPaths?: boolean;
+  /** 是否处于分离头态（为 true 时禁止把任何本地或远端分支标为当前 HEAD） */
+  isDetachedHead?: boolean;
 }
 
 /** RefTree.svelte 对外公开的 Svelte 5 $props() 接口 */
@@ -147,6 +150,10 @@ export interface RefTreeProps {
   snapshot?: RefTreeSnapshot | null;
   /** 可选直接传入的引用条目列表（传入时优先于 snapshot 内对应列表） */
   entries?: readonly RefEntry[];
+  /** 当前仓库权威 HEAD 类型（用于严格识别分离头并防误标本地分支） */
+  headKind?: HeadKind | null;
+  /** 当前仓库权威 HEAD 提交 OID（供分离头提示展示） */
+  headOid?: string | null;
   /** 工作区脏标记覆盖（省略时取 snapshot.dirty） */
   dirty?: boolean;
   /** 上次 Fetch 时间戳毫秒数覆盖（省略时取 snapshot.lastFetchTimestampMs） */
