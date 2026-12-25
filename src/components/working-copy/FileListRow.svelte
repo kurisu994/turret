@@ -24,6 +24,8 @@
     showOpenInEditor: boolean;
     /** 外部编辑器按钮当前是否允许点击 */
     canOpenInEditor: boolean;
+    /** 当前正在外部编辑器中打开的目标文件路径（用于展示加载态与防重入） */
+    pendingEditorPath?: string | null;
     /** 点击目录行回调 */
     onSelectDir: (row: FileListVisibleDirRow) => void;
     /** 点击文件行回调 */
@@ -44,6 +46,7 @@
     isFocused,
     showOpenInEditor,
     canOpenInEditor,
+    pendingEditorPath = null,
     onSelectDir,
     onSelectFile,
     onToggleFileStage,
@@ -218,6 +221,14 @@
           disabled={!canOpenInEditor || row.rowPending}
           aria-disabled={!canOpenInEditor || row.rowPending ? 'true' : undefined}
           data-testid="file-list-open-editor"
+          data-editor-path={row.repoPath}
+          title={
+            pendingEditorPath === row.repoPath
+              ? `正在外部编辑器中打开 ${row.repoPath}...`
+              : !canOpenInEditor || row.rowPending
+                ? '当前正在执行操作，请稍候'
+                : `在外部编辑器中打开 ${row.repoPath}`
+          }
           onclick={(event) => {
             event.stopPropagation();
             onOpenConflictInEditor(row.repoPath);
@@ -228,7 +239,11 @@
             }
           }}
         >
-          编辑器
+          {#if pendingEditorPath === row.repoPath}
+            打开中...
+          {:else}
+            编辑器
+          {/if}
         </button>
       {/if}
     {/if}

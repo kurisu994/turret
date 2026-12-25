@@ -16,6 +16,8 @@
     pendingAction: StatusBannerActionKind | null;
     /** 当前在途动作绑定的目标文件路径（用于外部编辑器按钮忙碌态） */
     pendingTargetPath: string | null;
+    /** 跨入口共享的外部编辑器在途文件路径（同步展示打开中状态） */
+    pendingEditorPath?: string | null;
     /** 点击 Continue / Skip / Abort 出口按钮回调 */
     onOperationButtonClick: (button: OperationButtonDescriptor) => void;
     /** 点击在外部编辑器打开冲突文件回调 */
@@ -27,6 +29,7 @@
     conflicts,
     pendingAction,
     pendingTargetPath,
+    pendingEditorPath = null,
     onOperationButtonClick,
     onOpenConflictInEditor,
   }: StatusBannerOperationCardsProps = $props();
@@ -60,7 +63,7 @@
             title={openEditorDisabledReason ?? `在外部编辑器中打开 ${conflictPath}`}
             onclick={() => onOpenConflictInEditor(conflictPath)}
           >
-            {#if pendingAction === 'open_editor' && pendingTargetPath === conflictPath}
+            {#if (pendingAction === 'open_editor' && pendingTargetPath === conflictPath) || pendingEditorPath === conflictPath}
               打开中...
             {:else}
               用外部编辑器打开

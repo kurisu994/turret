@@ -1,7 +1,13 @@
 // 顶层核心插槽（Toolbar / Sidebar / Working Copy / DiffViewer）声明式 Props 适配器：
 // - 动态响应式字段采用 getter 访问器直连 Svelte 5 Runes 状态，保留细粒度追踪；
 // - 全部事件回调在工厂创建时一次性固化为稳定引用，避免子组件 $effect 因回调重建而重复卸载重绑。
-import type { DiffBasis, RefEntry } from '$lib/ipc';
+import {
+  normalizeCommandError,
+  repoOpenInEditor,
+  type CommandError,
+  type DiffBasis,
+  type RefEntry,
+} from '$lib/ipc';
 import { actionsStore } from '$stores/actions.svelte';
 import { draftStore } from '$stores/draft.svelte';
 import type { FocusStore } from '$stores/focus.svelte';
@@ -16,6 +22,7 @@ import {
   APP_SHELL_DELIVERED_WAVES,
   APP_SHELL_NATIVE_MENU_ACTION_IDS,
 } from './shell-constants';
+import type { RepoOperationState } from './repo-operation-state.svelte';
 import type { ShellDerivedState } from './shell-derived.svelte';
 import type { ShellRepoPipeline } from './shell-repo-pipeline';
 import type { ShellViewState } from './shell-view-state.svelte';
@@ -29,6 +36,7 @@ import type { ShellSyncOperations } from './sync-operations-bundle';
 export interface ShellSlotBindingsDeps {
   ui: ShellViewState;
   shellDerived: ShellDerivedState;
+  repoOperationState: RepoOperationState;
   appFocusStore: FocusStore;
   repoPipeline: ShellRepoPipeline;
   viewNav: ShellNavigation;
@@ -42,6 +50,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   const {
     ui,
     shellDerived,
+    repoOperationState,
     appFocusStore,
     repoPipeline,
     viewNav,
@@ -130,6 +139,50 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     repoPipeline.runStageOrUnstagePaths('stage', paths);
   const onUnstagePaths = (paths: string[]): Promise<void> =>
     repoPipeline.runStageOrUnstagePaths('unstage', paths);
+  /** 在系统外部编辑器中打开冲突文件：共享按仓在途态严格防跨入口并发重入，切仓/关仓后自动忽略过期结果与错误 */
+  const onOpenInEditor = async (repoPath: string): Promise<void> => {
+    const targetRepoId = repoStore.snapshot?.repoId ?? repoStore.activeRepoId;
+    if (targetRepoId === null) {
+      return;
+    }
+    const capturedGen = repoStore.selectionGeneration;
+    if (!repoPipeline.isSameActiveRepoSession(targetRepoId, capturedGen)) {
+      return;
+    }
+    const launchToken = repoOperationState.tryBeginEditorLaunch(
+      targetRepoId,
+      capturedGen,
+      repoPath,
+    );
+    if (launchToken === null) {
+      return;
+    }
+    try {
+      const result = await repoOpenInEditor({
+        repoId: targetRepoId,
+        path: repoPath,
+      });
+      if (!repoPipeline.isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        return;
+      }
+      if (!result.opened) {
+        const notOpenedError: CommandError = {
+          code: 'IoError',
+          message: '外部编辑器未能成功打开目标文件，请重试',
+          retryable: true,
+          details: { repoId: targetRepoId, path: repoPath },
+        };
+        throw notOpenedError;
+      }
+    } catch (err) {
+      if (!repoPipeline.isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        return;
+      }
+      throw normalizeCommandError(err);
+    } finally {
+      repoOperationState.finishEditorLaunch(targetRepoId, launchToken);
+    }
+  };
   const onBasisChange = (nextBasis: DiffBasis): void => {
     ui.diffBasis = nextBasis;
   };
@@ -324,10 +377,14 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get isBusy() {
       return shellDerived.isAnyOperationBusy;
     },
+    get pendingEditorPath() {
+      return shellDerived.activePendingEditorPath;
+    },
     onCreateBranchAtHead,
     onContinueOperation,
     onSkipOperation,
     onAbortOperation,
+    onOpenInEditor,
     onRetryError: repoPipeline.handleStatusBannerRetryError,
     onDismissError,
   };
@@ -391,6 +448,9 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get isBusy() {
       return shellDerived.isAnyOperationBusy;
     },
+    get pendingEditorPath() {
+      return shellDerived.activePendingEditorPath;
+    },
     get selectedPath() {
       return ui.selectedFilePath;
     },
@@ -400,6 +460,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onUnstagePaths,
     onStageAll: onStagePaths,
     onUnstageAll: onUnstagePaths,
+    onOpenInEditor,
   };
 
   /** Working Copy 右栏 DiffViewer Props 适配器 */

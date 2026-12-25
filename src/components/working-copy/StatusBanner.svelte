@@ -70,6 +70,8 @@
     lastError?: CommandError | null;
     /** 仓库当前是否处于全局忙碌状态 */
     isBusy?: boolean;
+    /** 共享的外部编辑器在途目标路径（由应用壳在 StatusBanner 与 FileList 间同步以阻止跨入口并发重入） */
+    pendingEditorPath?: string | null;
     /** 在分离头当前提交处创建分支回调 */
     onCreateBranchAtHead?: (headOid: string) => void | Promise<void>;
     /** 继续进行中操作回调 */
@@ -90,6 +92,7 @@
     snapshot,
     lastError = null,
     isBusy = false,
+    pendingEditorPath = null,
     onCreateBranchAtHead,
     onContinueOperation,
     onSkipOperation,
@@ -130,11 +133,19 @@
     coordinator.syncContext(currentOperationContext);
   });
 
+  const effectivePendingEditorPath = $derived<string | null>(
+    pendingEditorPath ??
+      (actionState.pendingAction === 'open_editor'
+        ? actionState.pendingTargetPath
+        : null),
+  );
   const effectiveError = $derived<CommandError | null>(
     actionState.actionError ?? lastError,
   );
   const effectiveBusy = $derived<boolean>(
-    isBusy || actionState.pendingAction !== null,
+    isBusy ||
+      actionState.pendingAction !== null ||
+      effectivePendingEditorPath !== null,
   );
 
   const retryHandlers = $derived<StatusBannerRetryHandlers>({
@@ -343,6 +354,7 @@
       conflicts={bannerModel.conflicts}
       pendingAction={actionState.pendingAction}
       pendingTargetPath={actionState.pendingTargetPath}
+      pendingEditorPath={effectivePendingEditorPath}
       onOperationButtonClick={handleOperationButtonClick}
       onOpenConflictInEditor={handleOpenConflictInEditor}
     />

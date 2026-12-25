@@ -32,6 +32,14 @@ export interface SyncTaskBinding {
   taskId: string;
 }
 
+/** 正在通过外部编辑器打开冲突文件的按仓会话记录（绑定 repoId 与 selectionGeneration，供 StatusBanner 与 FileList 共享防重入） */
+export interface InFlightEditorLaunch {
+  repoId: string;
+  generation: number;
+  path: string;
+  token: number;
+}
+
 /** 仓库操作状态控制器选项 */
 export interface RepoOperationStateOptions {
   /** 同步焦点 Store 的忙碌态（由应用壳注入 appFocusStore.setBusy） */
@@ -47,6 +55,8 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   let branchRecoveryRequiredByRepo = $state<Record<string, string>>({});
   let pullStrategyByRepoId = $state<Record<string, PullStrategy>>({});
   let nffNoticeByRepoId = $state<Record<string, RepoNonFastForwardNotice>>({});
+  let inFlightEditorByRepo = $state<Record<string, InFlightEditorLaunch>>({});
+  let nextEditorLaunchToken = 0;
 
   const activeSyncChannelByRepo = new Map<string, SyncChannelBinding>();
   const activeSyncTaskIdByRepo = new Map<string, SyncTaskBinding>();
@@ -262,6 +272,55 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     }
   }
 
+  /** 尝试为指定仓库会话登记在途外部编辑器打开请求（同仓同代次已有在途请求时返回 null 以阻止跨入口并发重入） */
+  function tryBeginEditorLaunch(
+    repoId: string,
+    generation: number,
+    path: string,
+  ): number | null {
+    const existing = inFlightEditorByRepo[repoId];
+    if (existing !== undefined && existing.generation === generation) {
+      return null;
+    }
+    const token = ++nextEditorLaunchToken;
+    inFlightEditorByRepo = {
+      ...inFlightEditorByRepo,
+      [repoId]: {
+        repoId,
+        generation,
+        path,
+        token,
+      },
+    };
+    return token;
+  }
+
+  /** 按请求令牌精准清理已结束的外部编辑器在途记录（绝不误清后续新会话的在途请求） */
+  function finishEditorLaunch(repoId: string, token: number): void {
+    const existing = inFlightEditorByRepo[repoId];
+    if (existing === undefined || existing.token !== token) {
+      return;
+    }
+    const next = { ...inFlightEditorByRepo };
+    delete next[repoId];
+    inFlightEditorByRepo = next;
+  }
+
+  /** 查询指定仓库会话当前正在打开外部编辑器的冲突文件路径（切仓或代次变更后立即归零） */
+  function getPendingEditorPath(
+    repoId: string | null,
+    generation: number,
+  ): string | null {
+    if (repoId === null) {
+      return null;
+    }
+    const entry = inFlightEditorByRepo[repoId];
+    if (entry === undefined || entry.generation !== generation) {
+      return null;
+    }
+    return entry.path;
+  }
+
   /** 关闭并清空所有仓库的活跃同步通道（卸载清理） */
   function closeAllSyncChannels(): void {
     for (const entry of activeSyncChannelByRepo.values()) {
@@ -297,6 +356,9 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     setSyncTaskBinding,
     getSyncTaskBinding,
     deleteSyncTaskBinding,
+    tryBeginEditorLaunch,
+    finishEditorLaunch,
+    getPendingEditorPath,
     closeAllSyncChannels,
   };
 }

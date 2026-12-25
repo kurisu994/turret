@@ -208,6 +208,14 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
       : repoStore.isBusy,
   );
 
+  /** 当前活跃仓库会话正在通过外部编辑器打开的冲突文件路径（供 StatusBanner 与 FileList 共享在途态与跨入口防重入） */
+  const activePendingEditorPath = $derived<string | null>(
+    repoOperationState.getPendingEditorPath(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
   const activePullStrategy = $derived<PullStrategy>(
     repoOperationState.getPullStrategy(repoStore.activeRepoId),
   );
@@ -391,6 +399,9 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     },
     get isAnyOperationBusy() {
       return isAnyOperationBusy;
+    },
+    get activePendingEditorPath() {
+      return activePendingEditorPath;
     },
     get activePullStrategy() {
       return activePullStrategy;

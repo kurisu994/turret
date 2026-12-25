@@ -232,7 +232,7 @@ export function evaluateRetryTargetEligibility(
       ) {
         return { allowed: false, reason: '目标冲突文件已不存在，无需重试打开' };
       }
-      if (handlers && !hasCustomRetryHandler && !handlers.onOpenInEditor) {
+      if (handlers && !handlers.onOpenInEditor) {
         return { allowed: false, reason: '未绑定外部编辑器处理器' };
       }
       return { allowed: true, reason: null };

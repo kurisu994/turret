@@ -101,6 +101,7 @@
     createFileListKeyboardDispatcher,
     createFileListSnapshotTracker,
     queryFileListRowElement,
+    type ConflictEditorLaunchState,
   } from './fileListSession';
   import FileListToolbar from './FileListToolbar.svelte';
   import FileListRow from './FileListRow.svelte';
@@ -114,6 +115,8 @@
     allowedActions?: AllowedActions;
     /** 仓库是否处于全局忙碌态 */
     isBusy?: boolean;
+    /** 跨入口共享的外部编辑器在途目标路径（由应用壳在 StatusBanner 与 FileList 间同步以防并发重入） */
+    pendingEditorPath?: string | null;
     /** 外部受控视图模式（'tree' | 'flat'） */
     viewMode?: FileListViewMode;
     /** 非受控模式下的初始视图模式（默认 'tree'） */
@@ -151,6 +154,7 @@
     files,
     allowedActions = undefined,
     isBusy = false,
+    pendingEditorPath = null,
     viewMode = undefined,
     defaultViewMode = 'tree',
     selectedPath = undefined,
@@ -173,7 +177,11 @@
   let focusedRowId = $state<string | null>(null);
   let toggledCollapsedDirs = $state<Record<string, boolean>>({});
   let listElement = $state<HTMLDivElement | null>(null);
-  let editorError = $state<CommandError | null>(null);
+  let editorState = $state<ConflictEditorLaunchState>({
+    pendingPath: null,
+    error: null,
+    lastFailedPath: null,
+  });
 
   let actionState = $state<FileListActionState>({
     generation: 1,
@@ -236,8 +244,27 @@
     }),
   );
 
+  const effectivePendingEditorPath = $derived<string | null>(
+    pendingEditorPath ?? editorState.pendingPath,
+  );
+  const isEditorOpening = $derived<boolean>(effectivePendingEditorPath !== null);
   const effectiveError = $derived<CommandError | null>(
-    actionState.lastActionError ?? editorError ?? lastError,
+    actionState.lastActionError ?? editorState.error ?? lastError,
+  );
+  const canRetryEditorError = $derived<boolean>(
+    actionState.lastActionError === null &&
+      editorState.error !== null &&
+      editorState.error.retryable &&
+      editorState.lastFailedPath !== null &&
+      hasActiveRepo &&
+      !effectiveBusy &&
+      !isEditorOpening &&
+      Boolean(onOpenInEditor) &&
+      files.some(
+        (file) =>
+          file.repoPath === editorState.lastFailedPath &&
+          isConflictedEntry(file),
+      ),
   );
   const summaryCounts = $derived<FileListSummaryCounts>(
     computeFileListSummaryCounts(files),
@@ -288,8 +315,8 @@
   );
 
   const snapshotTracker = createFileListSnapshotTracker();
-  const editorLauncher = createConflictEditorLauncher((nextError) => {
-    editorError = nextError;
+  const editorLauncher = createConflictEditorLauncher((nextState) => {
+    editorState = nextState;
   });
 
   // 同步当前文件选中路径到三栏焦点 Store
@@ -333,6 +360,20 @@
     if (outcome.selectionChanged) {
       const selectHandler = untrack(() => onSelectFile);
       selectHandler?.(outcome.nextSelectedEntry);
+    }
+
+    // 同仓快照刷新后若目标冲突文件已不存在（冲突消除或合并中止），自动清理过期的外部编辑器错误与重试目标
+    const failedEditorPath = untrack(() => editorState.lastFailedPath);
+    const hasEditorError = untrack(() => editorState.error !== null);
+    if (
+      hasEditorError &&
+      failedEditorPath !== null &&
+      !currentFiles.some(
+        (file) =>
+          file.repoPath === failedEditorPath && isConflictedEntry(file),
+      )
+    ) {
+      editorLauncher.clearError();
     }
   });
 
@@ -435,6 +476,8 @@
     if (!eligibility.allowed) {
       return;
     }
+    // 发起暂存/取消暂存前清理旧外部编辑器错误，防止异源错误残留或遮蔽最新结果
+    editorLauncher.clearError();
     ensureCoordinatorRepoSynced();
     void actionCoordinator.runStageToggle(
       entry,
@@ -457,6 +500,7 @@
     if (!bulkActions.canStageAll) {
       return;
     }
+    editorLauncher.clearError();
     ensureCoordinatorRepoSynced();
     void actionCoordinator.runStageAll(files, allowedActions, onStageAll, {
       repoId,
@@ -469,6 +513,7 @@
     if (!bulkActions.canUnstageAll) {
       return;
     }
+    editorLauncher.clearError();
     ensureCoordinatorRepoSynced();
     void actionCoordinator.runUnstageAll(files, allowedActions, onUnstageAll, {
       repoId,
@@ -478,13 +523,26 @@
   }
 
   function handleOpenConflictInEditor(repoPath: string): void {
-    editorLauncher.open(repoPath, {
+    if (!hasActiveRepo || effectiveBusy || isEditorOpening || !onOpenInEditor) {
+      return;
+    }
+    // 发起外部编辑器打开前清理旧暂存/取消暂存错误，避免旧暂存错误吞没后续外部编辑器失败提示与重试入口
+    actionCoordinator.clearError();
+    void editorLauncher.open(repoPath, {
       repoId,
       hasActiveRepo,
-      isBusy: effectiveBusy,
+      isBusy: effectiveBusy || isEditorOpening,
       handler: onOpenInEditor,
       getCurrentRepoId: () => repoId,
     });
+  }
+
+  function handleRetryEditorError(): void {
+    const targetPath = editorState.lastFailedPath;
+    if (!canRetryEditorError || targetPath === null) {
+      return;
+    }
+    handleOpenConflictInEditor(targetPath);
   }
 
   function handleDismissError(): void {
@@ -538,10 +596,14 @@
     unstageAllDisabledReason={bulkActions.unstageAllDisabledReason}
     pendingBulkAction={actionState.pendingBulkAction}
     {effectiveError}
-    canDismissError={actionState.lastActionError !== null || editorError !== null}
+    canRetryError={canRetryEditorError}
+    canDismissError={
+      actionState.lastActionError !== null || editorState.error !== null
+    }
     onSwitchViewMode={handleSwitchViewMode}
     onStageAll={handleStageAllClick}
     onUnstageAll={handleUnstageAllClick}
+    onRetryError={handleRetryEditorError}
     onDismissError={handleDismissError}
   />
 
@@ -566,7 +628,8 @@
           {activeViewMode}
           isFocused={effectiveFocusedRowId === row.id}
           showOpenInEditor={Boolean(onOpenInEditor)}
-          canOpenInEditor={hasActiveRepo && !effectiveBusy}
+          canOpenInEditor={hasActiveRepo && !effectiveBusy && !isEditorOpening}
+          pendingEditorPath={effectivePendingEditorPath}
           onSelectDir={selectDirRow}
           onSelectFile={selectFileRow}
           onToggleFileStage={(entry) => triggerToggleFile(entry, false)}

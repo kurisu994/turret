@@ -347,6 +347,23 @@ export function createStatusBannerActionCoordinator(
         };
       }
 
+      // open_editor 重试优先直接复发外部编辑器打开，而非回落到通用仓库快照重扫回调
+      if (target.action === 'open_editor') {
+        const targetPath = target.targetPath;
+        const handler = handlers.onOpenInEditor;
+        if (!targetPath || !handler) {
+          return { ok: false, skipped: true, stale: false, error: null };
+        }
+        return await coordinatorApi.execute(
+          'open_editor',
+          () => handler(targetPath),
+          {
+            targetPath,
+            context: currentContext,
+          },
+        );
+      }
+
       const customRetryHandler = handlers.onRetryError;
       if (customRetryHandler && state.actionError !== null) {
         const targetErr = state.actionError;
@@ -397,21 +414,6 @@ export function createStatusBannerActionCoordinator(
           return await coordinatorApi.execute('create_branch', () => handler(oid), {
             context: currentContext,
           });
-        }
-        case 'open_editor': {
-          const targetPath = target.targetPath;
-          const handler = handlers.onOpenInEditor;
-          if (!targetPath || !handler) {
-            return { ok: false, skipped: true, stale: false, error: null };
-          }
-          return await coordinatorApi.execute(
-            'open_editor',
-            () => handler(targetPath),
-            {
-              targetPath,
-              context: currentContext,
-            },
-          );
         }
         case 'retry': {
           return { ok: false, skipped: true, stale: false, error: null };

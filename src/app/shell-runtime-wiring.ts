@@ -173,6 +173,7 @@ export function createShellRuntimeWiring(deps: ShellRuntimeWiringDeps) {
   const slotBindings = createShellSlotBindings({
     ui,
     shellDerived: derived,
+    repoOperationState,
     appFocusStore,
     repoPipeline,
     viewNav,

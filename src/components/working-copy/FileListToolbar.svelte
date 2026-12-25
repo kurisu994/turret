@@ -29,6 +29,8 @@
     pendingBulkAction: FileListBulkActionKind | null;
     /** 当前生效的列表结构化错误 */
     effectiveError: CommandError | null;
+    /** 当前内联错误是否允许直接重试（例如冲突文件外部编辑器打开失败后重试） */
+    canRetryError?: boolean;
     /** 是否展示关闭错误按钮（仅组件内部动作/编辑器错误可本地关闭） */
     canDismissError: boolean;
     /** 切换树形/扁平视图回调 */
@@ -37,6 +39,8 @@
     onStageAll: () => void;
     /** 触发全部取消暂存回调 */
     onUnstageAll: () => void;
+    /** 重试当前可重试内联错误回调 */
+    onRetryError?: () => void;
     /** 关闭当前内联错误回调 */
     onDismissError: () => void;
   }
@@ -53,10 +57,12 @@
     unstageAllDisabledReason,
     pendingBulkAction,
     effectiveError,
+    canRetryError = false,
     canDismissError,
     onSwitchViewMode,
     onStageAll,
     onUnstageAll,
+    onRetryError,
     onDismissError,
   }: FileListToolbarProps = $props();
 </script>
@@ -138,9 +144,26 @@
     role="alert"
     data-testid="file-list-error"
     data-error-code={effectiveError.code}
+    data-error-retryable={effectiveError.retryable ? 'true' : 'false'}
   >
     <span class="error-code-badge">{effectiveError.code}</span>
-    <span class="error-text">{effectiveError.message}</span>
+    <span
+      class="error-text"
+      data-testid="file-list-error-message"
+      title={effectiveError.message}
+    >
+      {effectiveError.message}
+    </span>
+    {#if canRetryError && onRetryError}
+      <button
+        type="button"
+        class="tool-btn"
+        data-testid="file-list-error-retry"
+        onclick={onRetryError}
+      >
+        重试
+      </button>
+    {/if}
     {#if canDismissError}
       <button
         type="button"
@@ -282,9 +305,7 @@
   .error-text {
     flex: 1;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    word-break: break-word;
   }
 
   .column-header {

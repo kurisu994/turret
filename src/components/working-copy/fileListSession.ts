@@ -131,13 +131,30 @@ export function createFileListSnapshotTracker(): FileListSnapshotTracker {
   };
 }
 
-/** 外部冲突编辑器打开器（按代际与令牌隔离跨仓/迟到异常，避免污染新仓库） */
+/** 外部冲突编辑器打开状态快照（含防重入加载路径、最近错误与可重试目标路径） */
+export interface ConflictEditorLaunchState {
+  pendingPath: string | null;
+  error: CommandError | null;
+  lastFailedPath: string | null;
+}
+
+/** 外部冲突编辑器单次触发结果 */
+export interface ConflictEditorLaunchResult {
+  ok: boolean;
+  skipped: boolean;
+  stale: boolean;
+  error: CommandError | null;
+}
+
+/** 外部冲突编辑器打开器（按代际与令牌隔离跨仓/迟到异常，提供加载态防重入与失败重试支持） */
 export interface ConflictEditorLauncher {
-  /** 切仓时递增代际并清空残留错误 */
+  /** 读取当前外部编辑器打开状态快照 */
+  getState: () => ConflictEditorLaunchState;
+  /** 切仓时递增代际并清空残留加载态、失败路径与错误 */
   reset: () => void;
-  /** 手动关闭当前编辑器错误 */
+  /** 手动关闭当前编辑器错误并清理重试目标 */
   clearError: () => void;
-  /** 触发外部编辑器打开冲突文件 */
+  /** 触发外部编辑器打开冲突文件（在途期间严格防重入） */
   open: (
     repoPath: string,
     options: {
@@ -147,47 +164,117 @@ export interface ConflictEditorLauncher {
       handler: ((repoPath: string) => void | Promise<void>) | undefined;
       getCurrentRepoId: () => string | null;
     },
-  ) => void;
+  ) => Promise<ConflictEditorLaunchResult>;
 }
 
-/** 创建带跨仓代际隔离的冲突外部编辑器调度器 */
+/** 创建带跨仓代际隔离与加载防重入的冲突外部编辑器调度器 */
 export function createConflictEditorLauncher(
-  onErrorChange: (error: CommandError | null) => void,
+  onStateChange: (state: ConflictEditorLaunchState) => void,
 ): ConflictEditorLauncher {
   let generation = 1;
   let requestToken = 0;
+  let state: ConflictEditorLaunchState = {
+    pendingPath: null,
+    error: null,
+    lastFailedPath: null,
+  };
+
+  const emit = (next: ConflictEditorLaunchState): void => {
+    state = next;
+    onStateChange({ ...state });
+  };
 
   return {
+    getState(): ConflictEditorLaunchState {
+      return { ...state };
+    },
+
     reset(): void {
       generation += 1;
-      onErrorChange(null);
+      emit({
+        pendingPath: null,
+        error: null,
+        lastFailedPath: null,
+      });
     },
 
     clearError(): void {
-      onErrorChange(null);
+      emit({
+        ...state,
+        error: null,
+        lastFailedPath: null,
+      });
     },
 
-    open(repoPath, options): void {
+    async open(repoPath, options): Promise<ConflictEditorLaunchResult> {
       const { repoId, hasActiveRepo, isBusy, handler, getCurrentRepoId } = options;
-      if (!hasActiveRepo || isBusy || !handler) {
-        return;
+      if (!hasActiveRepo || isBusy || !handler || state.pendingPath !== null) {
+        return {
+          ok: false,
+          skipped: true,
+          stale: false,
+          error: null,
+        };
       }
       const reqGen = generation;
       const reqRepoId = repoId;
       const reqToken = ++requestToken;
-      onErrorChange(null);
-      void Promise.resolve()
-        .then(() => handler(repoPath))
-        .catch((err: unknown) => {
-          if (
-            reqGen !== generation ||
-            reqRepoId !== getCurrentRepoId() ||
-            reqToken !== requestToken
-          ) {
-            return;
-          }
-          onErrorChange(normalizeCommandError(err));
+      emit({
+        pendingPath: repoPath,
+        error: null,
+        lastFailedPath: null,
+      });
+      try {
+        await handler(repoPath);
+        if (
+          reqGen !== generation ||
+          reqRepoId !== getCurrentRepoId() ||
+          reqToken !== requestToken
+        ) {
+          return {
+            ok: false,
+            skipped: false,
+            stale: true,
+            error: null,
+          };
+        }
+        emit({
+          pendingPath: null,
+          error: null,
+          lastFailedPath: null,
         });
+        return {
+          ok: true,
+          skipped: false,
+          stale: false,
+          error: null,
+        };
+      } catch (err: unknown) {
+        const normalized = normalizeCommandError(err);
+        if (
+          reqGen !== generation ||
+          reqRepoId !== getCurrentRepoId() ||
+          reqToken !== requestToken
+        ) {
+          return {
+            ok: false,
+            skipped: false,
+            stale: true,
+            error: normalized,
+          };
+        }
+        emit({
+          pendingPath: null,
+          error: normalized,
+          lastFailedPath: repoPath,
+        });
+        return {
+          ok: false,
+          skipped: false,
+          stale: false,
+          error: normalized,
+        };
+      }
     },
   };
 }
