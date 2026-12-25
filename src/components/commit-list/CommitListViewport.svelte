@@ -1,6 +1,10 @@
 <script lang="ts">
   // 提交历史虚拟滚动视口与底部分页组合：保留原 attach 滚动容器 DOM 与 scoped 样式
   import type { CommitSummaryEntry, RefTreeSnapshot } from '$lib/ipc_m11';
+  import {
+    COMMIT_GRAPH_MAX_COLUMN_WIDTH,
+    type CommitGraphLayout,
+  } from './commit-graph-layout';
   import type { CommitVirtualWindowItem } from './commit-list-types';
   import CommitListRow from './CommitListRow.svelte';
   import CommitListFooter from './CommitListFooter.svelte';
@@ -8,6 +12,8 @@
   let {
     activeEntries,
     renderedItems,
+    graphLayout,
+    graphMaxColumnWidth = COMMIT_GRAPH_MAX_COLUMN_WIDTH,
     activeSelectedOid,
     refs,
     activeDescendantId,
@@ -28,6 +34,8 @@
   }: {
     activeEntries: readonly CommitSummaryEntry[];
     renderedItems: readonly CommitVirtualWindowItem<CommitSummaryEntry>[];
+    graphLayout: CommitGraphLayout;
+    graphMaxColumnWidth?: number;
     activeSelectedOid: string | null;
     refs: RefTreeSnapshot | null;
     activeDescendantId: string | undefined;
@@ -66,6 +74,9 @@
   data-rendered-rows={renderedItems.length}
   data-start-index={renderedStartIndex}
   data-end-index={renderedEndIndex}
+  data-graph-max-lanes={graphLayout.maxLanes}
+  data-graph-max-column-width={graphMaxColumnWidth}
+  data-graph-unresolved-count={graphLayout.unresolvedRowCount}
   role="listbox"
   tabindex="0"
   aria-label="提交历史虚拟列表"
@@ -83,6 +94,9 @@
         size={vItem.size}
         {activeSelectedOid}
         {refs}
+        graphRow={graphLayout.rows[vItem.index]}
+        graphMaxLanes={graphLayout.maxLanes}
+        {graphMaxColumnWidth}
         onMouseDown={onRowMouseDown}
         onActivate={onSelectEntry}
         onListKeyDown={onListKeyDown}

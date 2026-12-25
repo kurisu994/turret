@@ -1,6 +1,12 @@
 <script lang="ts">
-  // 提交历史单行：保留原虚拟定位 DOM、合并/根提交/ref 徽标与 scoped 样式
+  // 提交历史单行：左侧精确对齐行高的 SVG 提交图 + 右侧引用徽标、标题、本地确定性头像、作者、短 SHA 与日期
   import type { CommitSummaryEntry, RefTreeSnapshot } from '$lib/ipc_m11';
+  import CommitAuthorAvatar from './CommitAuthorAvatar.svelte';
+  import CommitGraphCell from './CommitGraphCell.svelte';
+  import {
+    computeCommitGraphLayout,
+    type CommitGraphRow,
+  } from './commit-graph-layout';
   import {
     formatCommitIsoTimestamp,
     formatCommitTimestamp,
@@ -15,6 +21,9 @@
     size,
     activeSelectedOid,
     refs,
+    graphRow = undefined,
+    graphMaxLanes = undefined,
+    graphMaxColumnWidth = undefined,
     onMouseDown,
     onActivate,
     onListKeyDown,
@@ -25,6 +34,9 @@
     size: number;
     activeSelectedOid: string | null;
     refs: RefTreeSnapshot | null | undefined;
+    graphRow?: CommitGraphRow;
+    graphMaxLanes?: number;
+    graphMaxColumnWidth?: number;
     onMouseDown: (event: MouseEvent) => void;
     onActivate: (
       entry: CommitSummaryEntry,
@@ -45,8 +57,18 @@
       refs,
     }),
   );
-  const isMergeCommit = $derived(entry.isMerge || entry.parentOids.length >= 2);
-  const isRootCommit = $derived(entry.isRoot || entry.parentOids.length === 0);
+  const resolvedGraphRow = $derived<CommitGraphRow>(
+    graphRow ?? computeCommitGraphLayout([entry]).rows[0],
+  );
+  const effectiveMaxLanes = $derived<number>(
+    graphMaxLanes ?? resolvedGraphRow.maxLanes,
+  );
+  // 严格以真实拓扑父节点为准，快进单父提交绝不渲染虚假 Merge 徽标
+  const isMergeCommit = $derived(resolvedGraphRow.isMerge);
+  const isRootCommit = $derived(resolvedGraphRow.isRoot);
+  const displayAuthorName = $derived(
+    entry.authorName.trim().length > 0 ? entry.authorName : '未知作者',
+  );
 </script>
 
 <div
@@ -60,31 +82,23 @@
   data-is-head={entry.isHead ? 'true' : 'false'}
   data-is-merge={isMergeCommit ? 'true' : 'false'}
   data-is-root={isRootCommit ? 'true' : 'false'}
+  data-graph-lane={resolvedGraphRow.lane}
+  data-graph-node-kind={resolvedGraphRow.nodeKind}
+  data-continues-below={resolvedGraphRow.continuesBelow ? 'true' : 'false'}
   style={`transform: translateY(${top}px); height: ${size}px;`}
   onmousedown={onMouseDown}
   onclick={() => onActivate(entry, virtualIndex, false, true)}
   onkeydown={onListKeyDown}
 >
+  <CommitGraphCell
+    graphRow={resolvedGraphRow}
+    rowHeight={size}
+    maxLanes={effectiveMaxLanes}
+    maxColumnWidth={graphMaxColumnWidth}
+  />
+
   <div class="commit-row-main">
     <div class="commit-subject-line">
-      {#if isMergeCommit}
-        <span
-          class="commit-kind-tag commit-kind-merge"
-          data-testid="commit-merge-badge"
-          title={`合并提交（${entry.parentOids.length} 个父节点）`}
-        >
-          Merge
-        </span>
-      {:else if isRootCommit}
-        <span
-          class="commit-kind-tag commit-kind-root"
-          data-testid="commit-root-badge"
-          title="根提交（无父提交）"
-        >
-          Root
-        </span>
-      {/if}
-
       {#if badges.length > 0}
         <span class="ref-badge-group" data-testid="commit-ref-badges">
           {#each badges as badge (`${badge.kind}:${badge.label}`)}
@@ -106,18 +120,37 @@
         </span>
       {/if}
 
+      {#if isMergeCommit}
+        <span
+          class="commit-kind-tag commit-kind-merge"
+          data-testid="commit-merge-badge"
+          title={`合并提交（${resolvedGraphRow.parentOids.length} 个父节点）`}
+        >
+          Merge
+        </span>
+      {:else if isRootCommit}
+        <span
+          class="commit-kind-tag commit-kind-root"
+          data-testid="commit-root-badge"
+          title="根提交（无父提交）"
+        >
+          Root
+        </span>
+      {/if}
+
       <span class="commit-subject" data-testid="commit-row-subject" title={entry.subject}>
         {entry.subject.length > 0 ? entry.subject : '(无提交说明)'}
       </span>
     </div>
 
     <div class="commit-meta-line">
+      <CommitAuthorAvatar authorName={entry.authorName} />
       <span
         class="commit-author"
         data-testid="commit-row-author"
-        title={entry.authorEmail ? `${entry.authorName} <${entry.authorEmail}>` : entry.authorName}
+        title={displayAuthorName}
       >
-        {entry.authorName}
+        {displayAuthorName}
       </span>
       <span class="meta-sep" aria-hidden="true">·</span>
       <code class="commit-short-sha" data-testid="commit-row-sha">
@@ -131,40 +164,55 @@
       >
         {formatCommitTimestamp(entry.authorTimestampSec)}
       </time>
+      {#if resolvedGraphRow.continuesBelow}
+        <span
+          class="commit-unresolved-pill"
+          data-testid="commit-unresolved-badge"
+          title={`存在 ${resolvedGraphRow.unresolvedParentOids.length} 个尚未加载的跨页父提交`}
+        >
+          跨页
+        </span>
+      {/if}
     </div>
   </div>
 </div>
 
 <style>
   .commit-row {
+    --commit-row-bg: var(--bg-panel);
     position: absolute;
     top: 0;
     left: 0;
     width: 100%;
     box-sizing: border-box;
     display: flex;
-    align-items: center;
-    padding: var(--space-1) var(--space-3);
-    border-bottom: var(--space-hairline) solid var(--border-subtle);
-    background: var(--bg-panel);
+    align-items: stretch;
+    gap: var(--commit-row-gap);
+    padding: 0 var(--commit-row-pad-right) 0 var(--commit-row-pad-left);
+    background: var(--commit-row-bg);
     cursor: pointer;
+    overflow: hidden;
   }
 
   .commit-row:hover {
-    background: var(--bg-surface-hover);
+    --commit-row-bg: var(--bg-surface-hover);
   }
 
   .commit-row-selected,
   .commit-row-selected:hover {
-    background: var(--bg-selected);
+    --commit-row-bg: var(--bg-selected);
   }
 
   .commit-row-main {
     display: flex;
     flex-direction: column;
+    justify-content: center;
     gap: var(--space-half);
     min-width: 0;
-    width: 100%;
+    flex: 1;
+    padding: var(--space-half) 0;
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    box-sizing: border-box;
   }
 
   .commit-subject-line {
@@ -172,6 +220,7 @@
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
+    flex-shrink: 0;
   }
 
   .commit-subject {
@@ -190,6 +239,7 @@
     border-radius: var(--radius-sm);
     font-size: var(--font-size-xs);
     font-weight: 600;
+    line-height: 1.25;
     flex-shrink: 0;
   }
 
@@ -209,7 +259,7 @@
     align-items: center;
     gap: var(--space-1);
     flex-shrink: 0;
-    max-width: 45%;
+    max-width: var(--commit-ref-group-max-width);
     overflow: hidden;
   }
 
@@ -219,6 +269,8 @@
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     font-weight: 600;
+    line-height: 1.25;
+    max-width: var(--commit-ref-badge-max-width);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -249,16 +301,21 @@
     display: flex;
     align-items: center;
     gap: var(--space-1);
+    min-height: var(--commit-avatar-size);
     font-size: var(--font-size-xs);
+    line-height: 1.25;
     color: var(--text-muted);
     min-width: 0;
+    flex-shrink: 0;
+    overflow: hidden;
   }
 
   .commit-author {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 45%;
+    max-width: var(--commit-author-max-width);
+    min-width: 0;
     color: var(--text-secondary);
   }
 
@@ -270,6 +327,19 @@
 
   .commit-time {
     font-family: var(--font-mono);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .commit-unresolved-pill {
+    margin-left: auto;
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-sm);
+    border: var(--space-hairline) dashed var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    line-height: 1.2;
     white-space: nowrap;
     flex-shrink: 0;
   }

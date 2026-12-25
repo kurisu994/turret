@@ -182,6 +182,8 @@ export interface CommitListProps {
   viewportHeight?: number;
   /** 单行固定高度（逻辑像素，默认 44） */
   rowHeight?: number;
+  /** 可选覆盖提交图列最大宽度（逻辑像素；未传时按视口断点自动在 124px 与 96px 间同步） */
+  graphMaxColumnWidth?: number;
   /** 上下预渲染缓冲区行数（默认 8） */
   overscan?: number;
   /** 初始滚动偏移（逻辑像素，默认 0） */

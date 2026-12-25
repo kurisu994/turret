@@ -127,6 +127,7 @@ export function applyCommitListKeyDown(params: {
   hasMore: boolean;
   loadingInitial: boolean;
   loadingMore: boolean;
+  pageStep?: number;
   onSelectEntry: (
     entry: CommitSummaryEntry,
     index: number,
@@ -138,6 +139,7 @@ export function applyCommitListKeyDown(params: {
     params.entries,
     params.activeSelectedOid,
     params.event,
+    params.pageStep !== undefined ? { pageStep: params.pageStep } : undefined,
   );
   if (action.type !== 'select') {
     return;

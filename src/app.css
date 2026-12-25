@@ -133,6 +133,59 @@
   --sidebar-menu-min-width: 196px;
   --sidebar-menu-max-width: 280px;
   --sidebar-menu-max-height: calc(100vh - 16px);
+
+  /* UI-3 基础提交图、泳道语义色与本地确定性头像 Token */
+  --commit-graph-lane-0: #2563eb;
+  --commit-graph-lane-1: #059669;
+  --commit-graph-lane-2: #d97706;
+  --commit-graph-lane-3: #9333ea;
+  --commit-graph-lane-4: #e11d48;
+  --commit-graph-lane-5: #0891b2;
+  --commit-graph-lane-6: #4f46e5;
+  --commit-graph-lane-7: #65a30d;
+  --commit-graph-head-ring: rgba(37, 99, 235, 0.24);
+  --commit-graph-unresolved-stroke: #64748b;
+  --commit-graph-root-cap: #475467;
+  --commit-graph-stroke-width: 2px;
+  --commit-graph-node-stroke-width: 1.5px;
+  --commit-graph-col-max-width: 124px;
+  --commit-row-pad-left: 6px;
+  --commit-row-pad-right: 12px;
+  --commit-row-gap: 8px;
+  --commit-ref-group-max-width: 44%;
+  --commit-ref-badge-max-width: 140px;
+  --commit-author-max-width: 160px;
+
+  --commit-avatar-size: 18px;
+  --commit-avatar-font-size: 9px;
+  --commit-avatar-letter-spacing: -0.02em;
+  --commit-avatar-fallback-bg: #e5e7eb;
+  --commit-avatar-fallback-text: #374151;
+  --commit-avatar-fallback-border: #cbd5e1;
+  --commit-avatar-bg-0: #dbeafe;
+  --commit-avatar-text-0: #1e40af;
+  --commit-avatar-border-0: #93c5fd;
+  --commit-avatar-bg-1: #d1fae5;
+  --commit-avatar-text-1: #065f46;
+  --commit-avatar-border-1: #6ee7b7;
+  --commit-avatar-bg-2: #fef3c7;
+  --commit-avatar-text-2: #92400e;
+  --commit-avatar-border-2: #fcd34d;
+  --commit-avatar-bg-3: #f3e8ff;
+  --commit-avatar-text-3: #6b21a8;
+  --commit-avatar-border-3: #d8b4fe;
+  --commit-avatar-bg-4: #ffe4e6;
+  --commit-avatar-text-4: #9f1239;
+  --commit-avatar-border-4: #fda4af;
+  --commit-avatar-bg-5: #cffafe;
+  --commit-avatar-text-5: #155e75;
+  --commit-avatar-border-5: #67e8f9;
+  --commit-avatar-bg-6: #e0e7ff;
+  --commit-avatar-text-6: #3730a3;
+  --commit-avatar-border-6: #a5b4fc;
+  --commit-avatar-bg-7: #ecfccb;
+  --commit-avatar-text-7: #3f6212;
+  --commit-avatar-border-7: #bef264;
 }
 
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
@@ -163,6 +216,15 @@
     --sidebar-badge-gap: 2px;
     --sidebar-menu-min-width: 176px;
     --sidebar-menu-max-width: 244px;
+    --commit-graph-col-max-width: 96px;
+    --commit-row-pad-left: 4px;
+    --commit-row-pad-right: 8px;
+    --commit-row-gap: 6px;
+    --commit-ref-group-max-width: 32%;
+    --commit-ref-badge-max-width: 88px;
+    --commit-author-max-width: 92px;
+    --commit-avatar-size: 16px;
+    --commit-avatar-font-size: 8px;
   }
 }
 
@@ -219,6 +281,46 @@
     --sidebar-detached-bg: rgba(146, 64, 14, 0.32);
     --sidebar-detached-border: rgba(252, 211, 77, 0.45);
     --sidebar-detached-text: #fcd34d;
+
+    --commit-graph-lane-0: #60a5fa;
+    --commit-graph-lane-1: #34d399;
+    --commit-graph-lane-2: #fbbf24;
+    --commit-graph-lane-3: #c084fc;
+    --commit-graph-lane-4: #fb7185;
+    --commit-graph-lane-5: #22d3ee;
+    --commit-graph-lane-6: #818cf8;
+    --commit-graph-lane-7: #a3e635;
+    --commit-graph-head-ring: rgba(96, 165, 250, 0.32);
+    --commit-graph-unresolved-stroke: #94a3b8;
+    --commit-graph-root-cap: #9ca3af;
+
+    --commit-avatar-fallback-bg: #2b313d;
+    --commit-avatar-fallback-text: #d1d5db;
+    --commit-avatar-fallback-border: #4b5563;
+    --commit-avatar-bg-0: rgba(37, 99, 235, 0.28);
+    --commit-avatar-text-0: #bfdbfe;
+    --commit-avatar-border-0: rgba(96, 165, 250, 0.45);
+    --commit-avatar-bg-1: rgba(5, 150, 105, 0.28);
+    --commit-avatar-text-1: #a7f3d0;
+    --commit-avatar-border-1: rgba(52, 211, 153, 0.45);
+    --commit-avatar-bg-2: rgba(217, 119, 6, 0.3);
+    --commit-avatar-text-2: #fde68a;
+    --commit-avatar-border-2: rgba(251, 191, 36, 0.45);
+    --commit-avatar-bg-3: rgba(147, 51, 234, 0.3);
+    --commit-avatar-text-3: #e9d5ff;
+    --commit-avatar-border-3: rgba(192, 132, 252, 0.45);
+    --commit-avatar-bg-4: rgba(225, 29, 72, 0.3);
+    --commit-avatar-text-4: #fecdd3;
+    --commit-avatar-border-4: rgba(251, 113, 133, 0.45);
+    --commit-avatar-bg-5: rgba(8, 145, 178, 0.3);
+    --commit-avatar-text-5: #a5f3fc;
+    --commit-avatar-border-5: rgba(34, 211, 238, 0.45);
+    --commit-avatar-bg-6: rgba(79, 70, 229, 0.32);
+    --commit-avatar-text-6: #c7d2fe;
+    --commit-avatar-border-6: rgba(129, 140, 248, 0.45);
+    --commit-avatar-bg-7: rgba(101, 163, 13, 0.3);
+    --commit-avatar-text-7: #d9f99d;
+    --commit-avatar-border-7: rgba(163, 230, 53, 0.45);
   }
 }
 
@@ -276,6 +378,46 @@
   --sidebar-detached-bg: rgba(146, 64, 14, 0.32);
   --sidebar-detached-border: rgba(252, 211, 77, 0.45);
   --sidebar-detached-text: #fcd34d;
+
+  --commit-graph-lane-0: #60a5fa;
+  --commit-graph-lane-1: #34d399;
+  --commit-graph-lane-2: #fbbf24;
+  --commit-graph-lane-3: #c084fc;
+  --commit-graph-lane-4: #fb7185;
+  --commit-graph-lane-5: #22d3ee;
+  --commit-graph-lane-6: #818cf8;
+  --commit-graph-lane-7: #a3e635;
+  --commit-graph-head-ring: rgba(96, 165, 250, 0.32);
+  --commit-graph-unresolved-stroke: #94a3b8;
+  --commit-graph-root-cap: #9ca3af;
+
+  --commit-avatar-fallback-bg: #2b313d;
+  --commit-avatar-fallback-text: #d1d5db;
+  --commit-avatar-fallback-border: #4b5563;
+  --commit-avatar-bg-0: rgba(37, 99, 235, 0.28);
+  --commit-avatar-text-0: #bfdbfe;
+  --commit-avatar-border-0: rgba(96, 165, 250, 0.45);
+  --commit-avatar-bg-1: rgba(5, 150, 105, 0.28);
+  --commit-avatar-text-1: #a7f3d0;
+  --commit-avatar-border-1: rgba(52, 211, 153, 0.45);
+  --commit-avatar-bg-2: rgba(217, 119, 6, 0.3);
+  --commit-avatar-text-2: #fde68a;
+  --commit-avatar-border-2: rgba(251, 191, 36, 0.45);
+  --commit-avatar-bg-3: rgba(147, 51, 234, 0.3);
+  --commit-avatar-text-3: #e9d5ff;
+  --commit-avatar-border-3: rgba(192, 132, 252, 0.45);
+  --commit-avatar-bg-4: rgba(225, 29, 72, 0.3);
+  --commit-avatar-text-4: #fecdd3;
+  --commit-avatar-border-4: rgba(251, 113, 133, 0.45);
+  --commit-avatar-bg-5: rgba(8, 145, 178, 0.3);
+  --commit-avatar-text-5: #a5f3fc;
+  --commit-avatar-border-5: rgba(34, 211, 238, 0.45);
+  --commit-avatar-bg-6: rgba(79, 70, 229, 0.32);
+  --commit-avatar-text-6: #c7d2fe;
+  --commit-avatar-border-6: rgba(129, 140, 248, 0.45);
+  --commit-avatar-bg-7: rgba(101, 163, 13, 0.3);
+  --commit-avatar-text-7: #d9f99d;
+  --commit-avatar-border-7: rgba(163, 230, 53, 0.45);
 }
 
 /* 显式强制亮色主题 */

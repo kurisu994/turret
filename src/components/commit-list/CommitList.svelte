@@ -38,7 +38,52 @@
     resolveCommitListKeyAction,
     validateCommitHistoryPageResponse,
     defaultCommitHistoryFetcher,
+    type CommitListKeyActionOptions,
   } from './commit-list-virtual';
+  export {
+    COMMIT_GRAPH_PALETTE_SIZE,
+    COMMIT_GRAPH_LANE_SPACING,
+    COMMIT_GRAPH_MIN_LANE_SPACING,
+    COMMIT_GRAPH_PADDING_X,
+    COMMIT_GRAPH_MAX_NODE_OUTER_RADIUS,
+    COMMIT_GRAPH_COMFORT_LANES,
+    COMMIT_GRAPH_MAX_COLUMN_WIDTH,
+    COMMIT_GRAPH_COMPACT_MAX_COLUMN_WIDTH,
+    COMMIT_GRAPH_COMPACT_BREAKPOINT_PX,
+    COMMIT_GRAPH_COMPACT_MEDIA_QUERY,
+    sanitizeCommitParentOids,
+    computeCommitGraphLayout,
+    parseCssPixelWidth,
+    resolveCommitGraphMaxColumnWidth,
+    readDocumentCommitGraphMaxColumnWidth,
+    detectCommitGraphMaxColumnWidth,
+    subscribeCommitGraphMaxColumnWidth,
+    computeCommitGraphGeometry,
+    getCommitGraphLaneX,
+    buildPassThroughLanePath,
+    buildIncomingSegmentPath,
+    buildOutgoingSegmentPath,
+    getUnresolvedSegmentCapPoint,
+    describeCommitGraphRow,
+    type CommitGraphNodeKind,
+    type CommitGraphIncomingKind,
+    type CommitGraphOutgoingKind,
+    type CommitGraphPassThroughLane,
+    type CommitGraphIncomingSegment,
+    type CommitGraphOutgoingSegment,
+    type CommitGraphUnresolvedParent,
+    type CommitGraphRow,
+    type CommitGraphLayout,
+    type CommitGraphLayoutOptions,
+    type CommitGraphGeometry,
+  } from './commit-graph-layout';
+  export {
+    COMMIT_AUTHOR_AVATAR_PALETTE_SIZE,
+    extractAuthorInitials,
+    hashAuthorNameToPaletteIndex,
+    buildAuthorAvatarModel,
+    type CommitAuthorAvatarModel,
+  } from './commit-author-avatar';
   export { createCommitListController } from './commit-list-controller';
 </script>
 
@@ -72,6 +117,13 @@
     buildRefFilterOptions,
     normalizeCommitOid,
   } from './commit-list-refs';
+  import {
+    computeCommitGraphLayout,
+    detectCommitGraphMaxColumnWidth,
+    resolveCommitGraphMaxColumnWidth,
+    subscribeCommitGraphMaxColumnWidth,
+    type CommitGraphLayout,
+  } from './commit-graph-layout';
   import {
     computeCommitVirtualWindow,
     mapVirtualItemsToCommitRows,
@@ -118,6 +170,7 @@
     pageLimit = DEFAULT_HISTORY_PAGE_LIMIT,
     viewportHeight = DEFAULT_COMMIT_VIEWPORT_HEIGHT,
     rowHeight = DEFAULT_COMMIT_ROW_HEIGHT,
+    graphMaxColumnWidth = undefined,
     overscan = DEFAULT_COMMIT_OVERSCAN,
     initialScrollTop = 0,
     loadMoreThresholdPx = DEFAULT_LOAD_MORE_THRESHOLD_PX,
@@ -132,6 +185,7 @@
 
   let localRefName = $state<string | null>(null);
   let localSelectedOid = $state<string | null>(null);
+  let responsiveGraphMaxColumnWidth = $state<number>(detectCommitGraphMaxColumnWidth());
 
   let scrollContainerEl = $state<HTMLDivElement | null>(null);
   let userScrollTop = $state<number | null>(null);
@@ -163,6 +217,28 @@
   const safeOverscan = $derived<number>(
     Number.isFinite(overscan) && overscan >= 0 ? Math.floor(overscan) : DEFAULT_COMMIT_OVERSCAN,
   );
+  const hasExplicitGraphMaxColumnWidth = $derived<boolean>(
+    typeof graphMaxColumnWidth === 'number' &&
+      Number.isFinite(graphMaxColumnWidth) &&
+      graphMaxColumnWidth > 0,
+  );
+  const effectiveGraphMaxColumnWidth = $derived<number>(
+    hasExplicitGraphMaxColumnWidth
+      ? resolveCommitGraphMaxColumnWidth({
+          explicitMaxColumnWidth: graphMaxColumnWidth,
+        })
+      : responsiveGraphMaxColumnWidth,
+  );
+
+  // 监听 <= 960px 窄窗断点变化，实时同步提交图最大列宽（96px / 124px），卸载时自动清理监听
+  $effect(() => {
+    if (hasExplicitGraphMaxColumnWidth) {
+      return;
+    }
+    return subscribeCommitGraphMaxColumnWidth((nextWidth) => {
+      responsiveGraphMaxColumnWidth = nextWidth;
+    });
+  });
 
   // 客户端按需自建内部控制器，并在依赖实例变化或组件卸载时释放
   $effect(() => {
@@ -284,6 +360,16 @@
 
   const activeEntries = $derived<readonly CommitSummaryEntry[]>(
     resolveCommitListActiveEntries(entries, controllerState),
+  );
+
+  // 基于完整已加载提交列表全量计算确定性提交图拓扑：
+  // 翻页追加、切换分支、切换仓库或刷新时自动重算，供虚拟滚动行 O(1) 读取且零缓存残留
+  const graphLayout = $derived<CommitGraphLayout>(
+    computeCommitGraphLayout(activeEntries),
+  );
+
+  const keyboardPageStep = $derived<number>(
+    Math.max(1, Math.floor(safeViewportHeight / safeRowHeight)),
   );
 
   const activeRefName = $derived<string | null>(
@@ -490,6 +576,7 @@
       hasMore,
       loadingInitial: isLoadingInitial,
       loadingMore: isLoadingMore,
+      pageStep: keyboardPageStep,
       onSelectEntry: handleSelectEntry,
     });
   }
@@ -543,6 +630,8 @@
       <CommitListViewport
         {activeEntries}
         {renderedItems}
+        {graphLayout}
+        graphMaxColumnWidth={effectiveGraphMaxColumnWidth}
         {activeSelectedOid}
         {refs}
         {activeDescendantId}

@@ -165,14 +165,23 @@ export function shouldTriggerLoadMoreOnScroll(params: {
   return params.scrollTop + params.clientHeight >= params.scrollHeight - threshold;
 }
 
+/** 提交历史键盘导航可选配置 */
+export interface CommitListKeyActionOptions {
+  /** PageUp / PageDown 单次翻页步长（默认 10 条） */
+  pageStep?: number;
+}
+
+const DEFAULT_KEYBOARD_PAGE_STEP = 10;
+
 /**
- * 裁决提交历史列表键盘导航（支持 ArrowUp / ArrowDown / Home / End 连续按键翻选），
+ * 裁决提交历史列表键盘导航（支持 ArrowUp / ArrowDown / PageUp / PageDown / Home / End 连续按键翻选），
  * 严禁劫持带 Cmd/Ctrl/Alt 修饰键的全局快捷组合。
  */
 export function resolveCommitListKeyAction(
   entries: readonly CommitSummaryEntry[],
   currentSelectedOid: string | null,
   event: KeyboardEventLike,
+  options?: CommitListKeyActionOptions,
 ): CommitListKeyAction {
   if (entries.length === 0 || event.defaultPrevented === true) {
     return { type: 'none' };
@@ -187,6 +196,10 @@ export function resolveCommitListKeyAction(
     normalizedSelected !== null
       ? entries.findIndex((entry) => normalizeCommitOid(entry.oid) === normalizedSelected)
       : -1;
+  const pageStep =
+    typeof options?.pageStep === 'number' && Number.isFinite(options.pageStep)
+      ? Math.max(1, Math.floor(options.pageStep))
+      : DEFAULT_KEYBOARD_PAGE_STEP;
 
   switch (event.key) {
     case 'ArrowDown': {
@@ -195,6 +208,16 @@ export function resolveCommitListKeyAction(
     }
     case 'ArrowUp': {
       const prevIndex = currentIndex < 0 ? entries.length - 1 : Math.max(0, currentIndex - 1);
+      return { type: 'select', index: prevIndex, entry: entries[prevIndex] };
+    }
+    case 'PageDown': {
+      const baseIndex = currentIndex < 0 ? 0 : currentIndex;
+      const nextIndex = Math.min(entries.length - 1, baseIndex + pageStep);
+      return { type: 'select', index: nextIndex, entry: entries[nextIndex] };
+    }
+    case 'PageUp': {
+      const baseIndex = currentIndex < 0 ? 0 : currentIndex;
+      const prevIndex = Math.max(0, baseIndex - pageStep);
       return { type: 'select', index: prevIndex, entry: entries[prevIndex] };
     }
     case 'Home': {
