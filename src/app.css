@@ -186,6 +186,35 @@
   --commit-avatar-bg-7: #ecfccb;
   --commit-avatar-text-7: #3f6212;
   --commit-avatar-border-7: #bef264;
+
+  /* UI-4 提交详情与 Diff 分层语义 Token（浅色/深色与常规/900px 窄窗严格对称） */
+  --details-pad-x: 14px;
+  --details-pad-y: 10px;
+  --details-section-gap: 10px;
+  --details-avatar-size: 28px;
+  --details-avatar-font-size: 11px;
+  --details-committer-avatar-size: 18px;
+  --details-committer-avatar-font-size: 9px;
+  --details-body-collapsed-max-height: 92px;
+  --details-body-expanded-max-height: 220px;
+  --details-parent-subject-max-width: 24ch;
+  --details-files-max-height: 36%;
+  --details-file-row-min-height: 26px;
+  --details-icon-size: 12px;
+  --details-toolbar-identity-min-width: 148px;
+
+  --details-divider-color: #e4e7ec;
+  --details-header-bg: #fafbfc;
+  --details-sha-bg: rgba(17, 24, 39, 0.045);
+  --details-copy-success-bg: #dcfce7;
+  --details-copy-success-text: #166534;
+  --details-copy-error-bg: #fee2e2;
+  --details-copy-error-text: #991b1b;
+  --details-large-diff-bg: #fffbeb;
+  --details-large-diff-border: #f59e0b;
+  --details-large-diff-accent: #b45309;
+  --details-hint-pill-bg: #eef2ff;
+  --details-hint-pill-text: #3730a3;
 }
 
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
@@ -225,6 +254,20 @@
     --commit-author-max-width: 92px;
     --commit-avatar-size: 16px;
     --commit-avatar-font-size: 8px;
+    --details-pad-x: 10px;
+    --details-pad-y: 8px;
+    --details-section-gap: 6px;
+    --details-avatar-size: 22px;
+    --details-avatar-font-size: 9px;
+    --details-committer-avatar-size: 16px;
+    --details-committer-avatar-font-size: 8px;
+    --details-body-collapsed-max-height: 68px;
+    --details-body-expanded-max-height: 160px;
+    --details-parent-subject-max-width: 14ch;
+    --details-files-max-height: 32%;
+    --details-file-row-min-height: 24px;
+    --details-icon-size: 11px;
+    --details-toolbar-identity-min-width: 116px;
   }
 }
 
@@ -321,6 +364,19 @@
     --commit-avatar-bg-7: rgba(101, 163, 13, 0.3);
     --commit-avatar-text-7: #d9f99d;
     --commit-avatar-border-7: rgba(163, 230, 53, 0.45);
+
+    --details-divider-color: #272d38;
+    --details-header-bg: #181c23;
+    --details-sha-bg: rgba(255, 255, 255, 0.06);
+    --details-copy-success-bg: rgba(22, 101, 52, 0.34);
+    --details-copy-success-text: #86efac;
+    --details-copy-error-bg: rgba(153, 27, 27, 0.34);
+    --details-copy-error-text: #fca5a5;
+    --details-large-diff-bg: rgba(146, 64, 14, 0.22);
+    --details-large-diff-border: rgba(251, 191, 36, 0.45);
+    --details-large-diff-accent: #fcd34d;
+    --details-hint-pill-bg: rgba(79, 70, 229, 0.28);
+    --details-hint-pill-text: #c7d2fe;
   }
 }
 
@@ -418,6 +474,19 @@
   --commit-avatar-bg-7: rgba(101, 163, 13, 0.3);
   --commit-avatar-text-7: #d9f99d;
   --commit-avatar-border-7: rgba(163, 230, 53, 0.45);
+
+  --details-divider-color: #272d38;
+  --details-header-bg: #181c23;
+  --details-sha-bg: rgba(255, 255, 255, 0.06);
+  --details-copy-success-bg: rgba(22, 101, 52, 0.34);
+  --details-copy-success-text: #86efac;
+  --details-copy-error-bg: rgba(153, 27, 27, 0.34);
+  --details-copy-error-text: #fca5a5;
+  --details-large-diff-bg: rgba(146, 64, 14, 0.22);
+  --details-large-diff-border: rgba(251, 191, 36, 0.45);
+  --details-large-diff-accent: #fcd34d;
+  --details-hint-pill-bg: rgba(79, 70, 229, 0.28);
+  --details-hint-pill-text: #c7d2fe;
 }
 
 /* 显式强制亮色主题 */
