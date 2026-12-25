@@ -783,6 +783,13 @@ async function compileClientDiffViewerForMount(
     },
   });
 
+  const diffPreviewHandlesModule: unknown = await import(
+    '../../src/components/diff-viewer/diffPreviewHandles'
+  );
+  const diffViewerPropSyncModule: unknown = await import(
+    '../../src/components/diff-viewer/diffViewerPropSync'
+  );
+
   const sharedDeps: Record<string, unknown> = {
     [CUSTOM_RENDERER_SPEC]: { default: renderer },
     'svelte/internal/client': svelteInternalClient,
@@ -794,6 +801,8 @@ async function compileClientDiffViewerForMount(
     './unifiedDiffRows': UnifiedDiffRowsModule,
     './diffViewerModel': DiffViewerModelModule,
     './diffViewerController': DiffViewerControllerModule,
+    './diffPreviewHandles': diffPreviewHandlesModule,
+    './diffViewerPropSync': diffViewerPropSyncModule,
   };
 
   const resolveDep = (deps: Record<string, unknown>, specifier: string): unknown => {
@@ -803,11 +812,51 @@ async function compileClientDiffViewerForMount(
     return deps[specifier];
   };
 
+  const compileLocalClientComponent = (
+    filename: string,
+    deps: Record<string, unknown>,
+  ): unknown => {
+    const source = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/diff-viewer', filename),
+      'utf8',
+    );
+    const compiled = compile(source, {
+      filename,
+      generate: 'client',
+      dev: false,
+      discloseVersion: false,
+      experimental: {
+        customRenderer: CUSTOM_RENDERER_SPEC,
+      },
+    });
+    const factory = new Function(
+      '__require',
+      rewriteCompiledClientModuleToFactory(compiled.js.code),
+    ) as (req: (spec: string) => unknown) => unknown;
+    return factory((spec) => resolveDep(deps, spec));
+  };
+
   const unifiedFactory = new Function(
     '__require',
     rewriteCompiledClientModuleToFactory(unifiedCompiled.js.code),
   ) as (req: (spec: string) => unknown) => unknown;
   const clientUnifiedDiff = unifiedFactory((spec) => resolveDep(sharedDeps, spec));
+
+  const bodyDeps: Record<string, unknown> = {
+    ...sharedDeps,
+    './UnifiedDiff.svelte': {
+      ...UnifiedDiffModule,
+      default: clientUnifiedDiff,
+    },
+  };
+  const clientDiffViewerToolbar = compileLocalClientComponent(
+    'DiffViewerToolbar.svelte',
+    sharedDeps,
+  );
+  const clientDiffViewerBody = compileLocalClientComponent(
+    'DiffViewerBody.svelte',
+    bodyDeps,
+  );
 
   const diffViewerSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/components/diff-viewer/DiffViewer.svelte'),
@@ -824,11 +873,9 @@ async function compileClientDiffViewerForMount(
   });
 
   const viewerDeps: Record<string, unknown> = {
-    ...sharedDeps,
-    './UnifiedDiff.svelte': {
-      ...UnifiedDiffModule,
-      default: clientUnifiedDiff,
-    },
+    ...bodyDeps,
+    './DiffViewerToolbar.svelte': { default: clientDiffViewerToolbar },
+    './DiffViewerBody.svelte': { default: clientDiffViewerBody },
   };
 
   const viewerFactory = new Function(

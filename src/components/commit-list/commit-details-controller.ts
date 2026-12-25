@@ -1,68 +1,38 @@
-
-// 提交详情与文件 Diff 控制器（Parent 切换、分片展开与多维度竞态保护）
+// 提交详情与父节点切换控制器：管理详情请求竞态保护、Parent 原子切换并组合文件 Diff 会话
 import { normalizeCommandError, type CommandError } from '$lib/ipc';
 import type {
-  DiffChunkSlice,
-  DiffLine,
-  DiffRequest,
-  DiffResponse,
-} from '$lib/ipc';
-import {
-  type CommitDetailRequest,
-  type CommitDetailResponse,
-  type CommitParentSummary,
+  CommitDetailRequest,
+  CommitDetailResponse,
+  CommitParentSummary,
 } from '$lib/ipc_m11';
-import {
-  defaultCommitDetailFetcher,
-  defaultCommitDiffFetcher,
-  defaultReleaseCommitPreview,
-  extractDiffPreviewHandles,
-  makeChunkKey,
-  mergeCommitDiffChunkResponse,
-} from './commit-details-diff';
+import { defaultCommitDetailFetcher } from './commit-details-diff';
 import {
   normalizeOptionalOid,
   normalizeVersion,
   validateCommitDetailResponse,
-  validateCommitDiffResponse,
 } from './commit-details-validation';
 import { resolveCommitParents } from './commit-details-format';
+import { createCommitDetailsDiffSession } from './commit-details-diff-session';
 import type {
   CommitDetailFetcher,
   CommitDetailValidationFailureReason,
   CommitDetailsController,
   CommitDetailsControllerOptions,
   CommitDetailsState,
-  CommitDiffFetcher,
-  CommitDiffValidationFailureReason,
   ExpectedCommitDetailContext,
-  ExpectedCommitDiffContext,
-  ImagePreviewReleaser,
 } from './commit-details-types';
 
 /**
  * 创建提交详情与文件 Diff 控制器：
- * - 统一管理详情请求序号 (`detailSeq`)、Diff 请求序号 (`diffSeq`) 与上下文代数 (`generation`)；
- * - 任何迟到的旧提交、旧 Parent、旧文件或跨仓响应一律丢弃并回收其图片预览句柄；
- * - 切换 Parent 后按新 parentOid 重算变更文件列表并重新拉取所选文件的 `basis:'Commit'` Diff；
- * - 切仓或 commitOid 为空时立即清空全部状态。
- */
-/**
- * 创建提交详情与文件 Diff 控制器：
- * - 统一管理详情请求序号 (detailSeq)、Diff 请求序号 (diffSeq) 与上下文代数 (generation)；
- * - 任何迟到的旧提交、旧 Parent、旧文件或跨仓响应一律丢弃并回收其图片预览句柄；
- * - 切换 Parent 后按新 parentOid 重算变更文件列表并重新拉取所选文件的 basis:'Commit' Diff；
- * - 切仓或 commitOid 为空时立即清空全部状态。
+ * - 统一管理详情请求序号 (`detailSeq`)、上下文代数 (`generation`) 与父节点切换原子性（R1-P1-13）；
+ * - 委托文件 Diff 会话管理 `basis:'Commit'` Diff、单分片增量展开（R1-P1-14）与图片句柄回收；
+ * - 切仓或 commitOid 为空时立即清空全部状态，迟到的旧提交/旧父节点/旧仓响应一律丢弃。
  */
 export function createCommitDetailsController(
   options: CommitDetailsControllerOptions = {},
 ): CommitDetailsController {
   const detailFetcher: CommitDetailFetcher =
     options.detailFetcher ?? defaultCommitDetailFetcher;
-  const diffFetcher: CommitDiffFetcher =
-    options.diffFetcher ?? defaultCommitDiffFetcher;
-  const releasePreviewFn: ImagePreviewReleaser =
-    options.releasePreview ?? defaultReleaseCommitPreview;
 
   let repoId: string | null = null;
   let commitOid: string | null = null;
@@ -76,30 +46,11 @@ export function createCommitDetailsController(
   let requestedParentOid: string | null = null;
   let selectedParentOid: string | null = null;
 
-  let selectedFilePath: string | null = null;
-  let ignoreWhitespace = options.initialIgnoreWhitespace ?? false;
-  let baseDiff: DiffResponse | null = null;
-  let activeDiff: DiffResponse | null = null;
-  let expandedChunks: ReadonlyMap<string, readonly DiffLine[]> = new Map();
-  let expandingChunkKeys: ReadonlySet<string> = new Set();
-  let chunkErrors: ReadonlyMap<string, CommandError> = new Map();
-  let diffLoading = false;
-  let diffError: CommandError | null = null;
-
   let generation = 1;
   let detailSeq = 0;
-  let diffSeq = 0;
-  let chunkRequestSeq = 0;
   let activeDetailPending: ExpectedCommitDetailContext | null = null;
-  let activeDiffPending: ExpectedCommitDiffContext | null = null;
-
   let droppedStaleDetailCount = 0;
   let lastDroppedDetailReason: CommitDetailValidationFailureReason | null = null;
-  let droppedStaleDiffCount = 0;
-  let lastDroppedDiffReason: CommitDiffValidationFailureReason | null = null;
-
-  const releasedPreviewHandleSet = new Set<string>();
-  const releasedPreviewHandles: string[] = [];
   let disposed = false;
 
   const listeners = new Set<(state: CommitDetailsState) => void>();
@@ -107,39 +58,26 @@ export function createCommitDetailsController(
     listeners.add(options.onChange);
   }
 
-  async function releaseHandleOnce(
-    handle: string,
-    ctx?: { repoId?: string },
-  ): Promise<void> {
-    const normalized = handle.trim();
-    if (normalized.length === 0 || releasedPreviewHandleSet.has(normalized)) {
-      return;
-    }
-    releasedPreviewHandleSet.add(normalized);
-    releasedPreviewHandles.push(normalized);
-    try {
-      await releasePreviewFn(normalized, ctx);
-    } catch {
-      // 忽略释放回调异常
-    }
-  }
-
-  function releaseDiffHandles(
-    targetDiff: DiffResponse | null,
-    keepDiff: DiffResponse | null,
-  ): void {
-    if (targetDiff === null) {
-      return;
-    }
-    const keepSet = new Set<string>(extractDiffPreviewHandles(keepDiff));
-    for (const handle of extractDiffPreviewHandles(targetDiff)) {
-      if (!keepSet.has(handle)) {
-        void releaseHandleOnce(handle, { repoId: targetDiff.repoId });
-      }
-    }
-  }
+  const diffSession = createCommitDetailsDiffSession({
+    diffFetcher: options.diffFetcher,
+    releasePreview: options.releasePreview,
+    initialIgnoreWhitespace: options.initialIgnoreWhitespace,
+    isDisposed: () => disposed,
+    getHostContext: () => ({
+      repoId,
+      commitOid,
+      selectedParentOid,
+      stateVersion,
+      indexVersion,
+      generation,
+    }),
+    onStateChange: () => {
+      emitChange();
+    },
+  });
 
   function snapshotState(): CommitDetailsState {
+    const diffSnapshot = diffSession.getSnapshot();
     return {
       repoId,
       commitOid,
@@ -151,24 +89,24 @@ export function createCommitDetailsController(
       availableParents: [...availableParents],
       requestedParentOid,
       selectedParentOid,
-      selectedFilePath,
-      ignoreWhitespace,
-      activeDiff,
-      expandedChunks,
-      expandingChunkKeys,
-      chunkErrors,
-      diffLoading,
-      diffError,
+      selectedFilePath: diffSnapshot.selectedFilePath,
+      ignoreWhitespace: diffSnapshot.ignoreWhitespace,
+      activeDiff: diffSnapshot.activeDiff,
+      expandedChunks: diffSnapshot.expandedChunks,
+      expandingChunkKeys: diffSnapshot.expandingChunkKeys,
+      chunkErrors: diffSnapshot.chunkErrors,
+      diffLoading: diffSnapshot.diffLoading,
+      diffError: diffSnapshot.diffError,
       generation,
       detailSeq,
-      diffSeq,
+      diffSeq: diffSnapshot.diffSeq,
       activeDetailRequestId: activeDetailPending?.requestId ?? null,
-      activeDiffRequestId: activeDiffPending?.requestId ?? null,
+      activeDiffRequestId: diffSnapshot.activeDiffRequestId,
       droppedStaleDetailCount,
       lastDroppedDetailReason,
-      droppedStaleDiffCount,
-      lastDroppedDiffReason,
-      releasedPreviewHandles: [...releasedPreviewHandles],
+      droppedStaleDiffCount: diffSnapshot.droppedStaleDiffCount,
+      lastDroppedDiffReason: diffSnapshot.lastDroppedDiffReason,
+      releasedPreviewHandles: diffSnapshot.releasedPreviewHandles,
     };
   }
 
@@ -179,176 +117,36 @@ export function createCommitDetailsController(
     }
   }
 
-  function resetChunkState(): void {
-    expandedChunks = new Map();
-    expandingChunkKeys = new Set();
-    chunkErrors = new Map();
-  }
-
-  function clearDiffStateOnly(): void {
-    diffSeq += 1;
-    activeDiffPending = null;
-    releaseDiffHandles(activeDiff, null);
-    baseDiff = null;
-    activeDiff = null;
-    resetChunkState();
-    diffLoading = false;
-    diffError = null;
-  }
-
   function resetAllContent(): void {
     detailSeq += 1;
-    diffSeq += 1;
     activeDetailPending = null;
-    activeDiffPending = null;
-    releaseDiffHandles(activeDiff, null);
     detail = null;
     detailLoading = false;
     detailError = null;
     availableParents = [];
     requestedParentOid = null;
     selectedParentOid = null;
-    selectedFilePath = null;
-    baseDiff = null;
-    activeDiff = null;
-    resetChunkState();
-    diffLoading = false;
-    diffError = null;
+    diffSession.resetForNewCommit();
   }
 
-  async function fetchFileDiff(params: {
-    repoPath: string;
-  }): Promise<DiffResponse | null> {
-    if (disposed || repoId === null || commitOid === null || params.repoPath.length === 0) {
-      return null;
+  /**
+   * 原子重置当前父节点视图但保留已知父节点候选列表（供切父或重试加载中使用，R1-P1-13），
+   * 返回重置前已选中的文件路径以供新父节点文件集合沿用。
+   */
+  function resetForParentReload(): string | null {
+    const previousSelectedFilePath = diffSession.getSelectedFilePath();
+    if (detail !== null) {
+      availableParents = resolveCommitParents(detail);
     }
-
-    const capturedGeneration = generation;
-    diffSeq += 1;
-    const capturedDiffSeq = diffSeq;
-    const capturedRepoId = repoId;
-    const capturedCommitOid = commitOid;
-    const capturedParentOid = selectedParentOid;
-    const capturedIgnoreWhitespace = ignoreWhitespace;
-    const capturedStateVersion = stateVersion;
-    const capturedIndexVersion = indexVersion;
-    const requestId = `commit-diff-${capturedGeneration}-${capturedDiffSeq}`;
-
-    const expected: ExpectedCommitDiffContext = {
-      repoId: capturedRepoId,
-      commitOid: capturedCommitOid,
-      parentOid: capturedParentOid,
-      repoPath: params.repoPath,
-      ignoreWhitespace: capturedIgnoreWhitespace,
-      stateVersion: capturedStateVersion,
-      indexVersion: capturedIndexVersion,
-      requestId,
-      diffSeq: capturedDiffSeq,
-      generation: capturedGeneration,
-      hunkIndex: null,
-      chunkIndex: 0,
-    };
-
-    activeDiffPending = expected;
-    releaseDiffHandles(activeDiff, null);
-    baseDiff = null;
-    activeDiff = null;
-    resetChunkState();
-    diffLoading = true;
-    diffError = null;
-    emitChange();
-
-    const requestPayload: DiffRequest = {
-      repoId: capturedRepoId,
-      repoPath: params.repoPath,
-      basis: 'Commit',
-      ignoreWhitespace: capturedIgnoreWhitespace,
-      stateVersion: capturedStateVersion,
-      indexVersion: capturedIndexVersion,
-      requestId,
-      commitOid: capturedCommitOid,
-      parentOid: capturedParentOid,
-    };
-
-    try {
-      const response = await diffFetcher(requestPayload);
-
-      // 竞态检查 1：组件销毁、上下文切走、或已有更新的 Diff 请求覆盖
-      if (disposed) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'disposed';
-        return null;
-      }
-      if (capturedGeneration !== generation) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'generation_mismatch';
-        emitChange();
-        return null;
-      }
-      if (
-        capturedDiffSeq !== diffSeq ||
-        activeDiffPending === null ||
-        activeDiffPending.requestId !== requestId
-      ) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'superseded_request';
-        emitChange();
-        return null;
-      }
-
-      // 竞态检查 2：严格校验响应体 (repoId, basis:'Commit', commitOid, parentOid, repoPath, requestId)
-      const validation = validateCommitDiffResponse(response, expected);
-      if (!validation.valid) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = validation.reason;
-        diffLoading = false;
-        activeDiffPending = null;
-        emitChange();
-        return null;
-      }
-
-      releaseDiffHandles(activeDiff, response);
-      baseDiff = response;
-      activeDiff = response;
-      resetChunkState();
-      diffLoading = false;
-      diffError = null;
-      activeDiffPending = null;
-      emitChange();
-      return response;
-    } catch (err) {
-      if (disposed) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'disposed';
-        return null;
-      }
-      if (capturedGeneration !== generation) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'generation_mismatch';
-        emitChange();
-        return null;
-      }
-      if (
-        capturedDiffSeq !== diffSeq ||
-        activeDiffPending === null ||
-        activeDiffPending.requestId !== requestId
-      ) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'superseded_request';
-        emitChange();
-        return null;
-      }
-
-      diffLoading = false;
-      activeDiffPending = null;
-      diffError = normalizeCommandError(err);
-      emitChange();
-      return null;
-    }
+    generation += 1;
+    detailSeq += 1;
+    activeDetailPending = null;
+    diffSession.clearDiffStateOnly();
+    diffSession.setSelectedFilePath(null);
+    detail = null;
+    selectedParentOid = null;
+    detailError = null;
+    return previousSelectedFilePath;
   }
 
   async function fetchDetail(
@@ -437,7 +235,7 @@ export function createCommitDetailsController(
       activeDetailPending = null;
 
       // 保留新文件列表中仍存在的原选中路径，否则默认选中首文件以展示 Diff
-      const candidatePath = preferredFilePath ?? selectedFilePath;
+      const candidatePath = preferredFilePath ?? diffSession.getSelectedFilePath();
       const nextFilePath =
         candidatePath !== null &&
         response.files.some((file) => file.repoPath === candidatePath)
@@ -445,16 +243,16 @@ export function createCommitDetailsController(
           : response.files.length > 0
             ? response.files[0].repoPath
             : null;
-      selectedFilePath = nextFilePath;
+      diffSession.setSelectedFilePath(nextFilePath);
 
       if (nextFilePath === null) {
-        clearDiffStateOnly();
+        diffSession.clearDiffStateOnly();
         emitChange();
         return response;
       }
 
       emitChange();
-      void fetchFileDiff({ repoPath: nextFilePath });
+      void diffSession.fetchFileDiff({ repoPath: nextFilePath });
       return response;
     } catch (err) {
       if (disposed) {
@@ -498,13 +296,19 @@ export function createCommitDetailsController(
     setOptions: { autoFetch?: boolean } = {},
   ): Promise<CommitDetailResponse | null> {
     const nextRepoId =
-      params !== null && typeof params.repoId === 'string' && params.repoId.trim().length > 0
+      params !== null &&
+      typeof params.repoId === 'string' &&
+      params.repoId.trim().length > 0
         ? params.repoId.trim()
         : null;
     const nextCommitOid =
-      nextRepoId !== null && params !== null ? normalizeOptionalOid(params.commitOid) : null;
+      nextRepoId !== null && params !== null
+        ? normalizeOptionalOid(params.commitOid)
+        : null;
     const hasExplicitParent = params !== null && params.parentOid !== undefined;
-    const nextParentOid = hasExplicitParent ? normalizeOptionalOid(params.parentOid) : null;
+    const nextParentOid = hasExplicitParent
+      ? normalizeOptionalOid(params.parentOid)
+      : null;
 
     if (params !== null) {
       if (params.stateVersion !== undefined) {
@@ -521,11 +325,9 @@ export function createCommitDetailsController(
         repoId === nextRepoId &&
         commitOid === null &&
         detail === null &&
-        activeDiff === null &&
+        diffSession.isEmptyIdle() &&
         !detailLoading &&
-        !diffLoading &&
-        detailError === null &&
-        diffError === null;
+        detailError === null;
       if (alreadyEmpty) {
         return null;
       }
@@ -584,225 +386,11 @@ export function createCommitDetailsController(
     }
 
     // 切换 Parent 原子清空旧父节点的详情、文件集合与 Diff，防止请求中或失败时出现“新 Parent 配旧文件列表”（R1-P1-13）
-    const previousSelectedFilePath = selectedFilePath;
-    if (detail !== null) {
-      availableParents = resolveCommitParents(detail);
-    }
-    generation += 1;
-    detailSeq += 1;
-    activeDetailPending = null;
-    clearDiffStateOnly();
-    detail = null;
-    selectedParentOid = null;
-    selectedFilePath = null;
+    const previousSelectedFilePath = resetForParentReload();
     requestedParentOid = normalizedNext;
-    detailError = null;
     emitChange();
 
     return await fetchDetail(normalizedNext, previousSelectedFilePath);
-  }
-
-  async function selectFile(repoPath: string | null): Promise<DiffResponse | null> {
-    if (disposed || repoId === null || commitOid === null) {
-      return null;
-    }
-    const nextPath =
-      typeof repoPath === 'string' && repoPath.length > 0 ? repoPath : null;
-    if (nextPath === null) {
-      selectedFilePath = null;
-      clearDiffStateOnly();
-      emitChange();
-      return null;
-    }
-    if (
-      selectedFilePath === nextPath &&
-      (diffLoading || (activeDiff !== null && activeDiff.repoPath === nextPath))
-    ) {
-      return activeDiff;
-    }
-    selectedFilePath = nextPath;
-    clearDiffStateOnly();
-    emitChange();
-    return await fetchFileDiff({ repoPath: nextPath });
-  }
-
-  async function setIgnoreWhitespace(nextValue: boolean): Promise<DiffResponse | null> {
-    if (ignoreWhitespace === nextValue) {
-      return activeDiff;
-    }
-    ignoreWhitespace = nextValue;
-    if (selectedFilePath === null || repoId === null || commitOid === null) {
-      emitChange();
-      return null;
-    }
-    clearDiffStateOnly();
-    emitChange();
-    return await fetchFileDiff({ repoPath: selectedFilePath });
-  }
-
-  async function expandChunk(slice: DiffChunkSlice): Promise<DiffResponse | null> {
-    if (
-      disposed ||
-      repoId === null ||
-      commitOid === null ||
-      selectedFilePath === null ||
-      baseDiff === null
-    ) {
-      return null;
-    }
-
-    const chunkKey = makeChunkKey(slice.hunkIndex, slice.chunkIndex);
-    if (expandedChunks.has(chunkKey) || expandingChunkKeys.has(chunkKey)) {
-      return activeDiff;
-    }
-
-    const capturedGeneration = generation;
-    const capturedDiffSeq = diffSeq;
-    const capturedBaseDiff = baseDiff;
-    const capturedRepoId = capturedBaseDiff.repoId;
-    const capturedCommitOid = normalizeOptionalOid(capturedBaseDiff.commitOid) ?? commitOid;
-    const capturedParentOid = normalizeOptionalOid(capturedBaseDiff.parentOid);
-    const capturedRepoPath = capturedBaseDiff.repoPath;
-    const capturedIgnoreWhitespace = capturedBaseDiff.ignoreWhitespace;
-    const capturedStateVersion = capturedBaseDiff.stateVersion;
-    const capturedIndexVersion = capturedBaseDiff.indexVersion;
-
-    chunkRequestSeq += 1;
-    const requestId = `commit-diff-chunk-${capturedGeneration}-${capturedDiffSeq}-${chunkRequestSeq}`;
-
-    const expected: ExpectedCommitDiffContext = {
-      repoId: capturedRepoId,
-      commitOid: capturedCommitOid,
-      parentOid: capturedParentOid,
-      repoPath: capturedRepoPath,
-      ignoreWhitespace: capturedIgnoreWhitespace,
-      stateVersion: capturedStateVersion,
-      indexVersion: capturedIndexVersion,
-      requestId,
-      diffSeq: capturedDiffSeq,
-      generation: capturedGeneration,
-      hunkIndex: slice.hunkIndex,
-      chunkIndex: slice.chunkIndex,
-      expectedSourceFingerprint: capturedBaseDiff.sourceFingerprint,
-    };
-
-    const nextExpanding = new Set(expandingChunkKeys);
-    nextExpanding.add(chunkKey);
-    expandingChunkKeys = nextExpanding;
-
-    if (chunkErrors.has(chunkKey)) {
-      const nextErrors = new Map(chunkErrors);
-      nextErrors.delete(chunkKey);
-      chunkErrors = nextErrors;
-    }
-    emitChange();
-
-    const requestPayload: DiffRequest = {
-      repoId: capturedRepoId,
-      repoPath: capturedRepoPath,
-      basis: 'Commit',
-      ignoreWhitespace: capturedIgnoreWhitespace,
-      stateVersion: capturedStateVersion,
-      indexVersion: capturedIndexVersion,
-      requestId,
-      commitOid: capturedCommitOid,
-      parentOid: capturedParentOid,
-      hunkIndex: slice.hunkIndex,
-      chunkIndex: slice.chunkIndex,
-    };
-
-    try {
-      const response = await diffFetcher(requestPayload);
-
-      if (disposed) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'disposed';
-        return null;
-      }
-      if (capturedGeneration !== generation) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'generation_mismatch';
-        emitChange();
-        return null;
-      }
-      if (capturedDiffSeq !== diffSeq) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'superseded_request';
-        emitChange();
-        return null;
-      }
-      if (
-        baseDiff === null ||
-        baseDiff.sourceFingerprint !== capturedBaseDiff.sourceFingerprint ||
-        baseDiff.repoPath !== capturedRepoPath ||
-        normalizeOptionalOid(baseDiff.parentOid) !== capturedParentOid
-      ) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'source_fingerprint_mismatch';
-        const cleanedExpanding = new Set(expandingChunkKeys);
-        cleanedExpanding.delete(chunkKey);
-        expandingChunkKeys = cleanedExpanding;
-        emitChange();
-        return null;
-      }
-
-      const validation = validateCommitDiffResponse(response, expected);
-      if (!validation.valid) {
-        releaseDiffHandles(response, activeDiff);
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = validation.reason;
-        const cleanedExpanding = new Set(expandingChunkKeys);
-        cleanedExpanding.delete(chunkKey);
-        expandingChunkKeys = cleanedExpanding;
-        emitChange();
-        return null;
-      }
-
-      // 增量合并单分片响应到初始大 Diff 基准目录，绝不覆盖其余 Hunk（R1-P1-14）
-      const nextExpanded = new Map(expandedChunks);
-      nextExpanded.set(chunkKey, response.lines);
-      expandedChunks = nextExpanded;
-
-      const cleanedExpanding = new Set(expandingChunkKeys);
-      cleanedExpanding.delete(chunkKey);
-      expandingChunkKeys = cleanedExpanding;
-
-      activeDiff = mergeCommitDiffChunkResponse(baseDiff, response, expandedChunks);
-      emitChange();
-      return activeDiff;
-    } catch (err) {
-      if (disposed) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'disposed';
-        return null;
-      }
-      if (capturedGeneration !== generation) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'generation_mismatch';
-        emitChange();
-        return null;
-      }
-      if (capturedDiffSeq !== diffSeq) {
-        droppedStaleDiffCount += 1;
-        lastDroppedDiffReason = 'superseded_request';
-        emitChange();
-        return null;
-      }
-
-      const cleanedExpanding = new Set(expandingChunkKeys);
-      cleanedExpanding.delete(chunkKey);
-      expandingChunkKeys = cleanedExpanding;
-
-      const nextErrors = new Map(chunkErrors);
-      nextErrors.set(chunkKey, normalizeCommandError(err));
-      chunkErrors = nextErrors;
-      emitChange();
-      return null;
-    }
   }
 
   async function reloadDetail(): Promise<CommitDetailResponse | null> {
@@ -810,27 +398,9 @@ export function createCommitDetailsController(
       return null;
     }
     const targetParent = requestedParentOid ?? selectedParentOid;
-    const previousSelectedFilePath = selectedFilePath;
-    if (detail !== null) {
-      availableParents = resolveCommitParents(detail);
-    }
-    generation += 1;
-    detailSeq += 1;
-    activeDetailPending = null;
-    clearDiffStateOnly();
-    detail = null;
-    selectedParentOid = null;
-    selectedFilePath = null;
-    detailError = null;
+    const previousSelectedFilePath = resetForParentReload();
     emitChange();
     return await fetchDetail(targetParent, previousSelectedFilePath);
-  }
-
-  async function reloadDiff(): Promise<DiffResponse | null> {
-    if (disposed || repoId === null || commitOid === null || selectedFilePath === null) {
-      return null;
-    }
-    return await fetchFileDiff({ repoPath: selectedFilePath });
   }
 
   function clear(): void {
@@ -855,13 +425,8 @@ export function createCommitDetailsController(
     disposed = true;
     generation += 1;
     detailSeq += 1;
-    diffSeq += 1;
     activeDetailPending = null;
-    activeDiffPending = null;
-    releaseDiffHandles(activeDiff, null);
-    baseDiff = null;
-    activeDiff = null;
-    resetChunkState();
+    diffSession.dispose();
     listeners.clear();
   }
 
@@ -871,12 +436,12 @@ export function createCommitDetailsController(
     setCommit,
     syncVersions,
     selectParent,
-    selectFile,
-    setIgnoreWhitespace,
-    expandChunk,
+    selectFile: diffSession.selectFile,
+    setIgnoreWhitespace: diffSession.setIgnoreWhitespace,
+    expandChunk: diffSession.expandChunk,
     reloadDetail,
-    reloadDiff,
-    releasePreviewHandle: releaseHandleOnce,
+    reloadDiff: diffSession.reloadDiff,
+    releasePreviewHandle: diffSession.releasePreviewHandle,
     clear,
     dispose,
   };
