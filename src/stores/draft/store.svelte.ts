@@ -302,6 +302,12 @@ export function createDraftStore(
     get lastErrorStderr() {
       return commitCtrl.lastErrorStderr;
     },
+    get lastFailedSubmittedIndexVersion() {
+      return commitCtrl.lastFailedSubmittedIndexVersion;
+    },
+    get lastFailedLatestIndexVersion() {
+      return commitCtrl.lastFailedLatestIndexVersion;
+    },
     get knownHeadOid() {
       return editor.knownHeadOid;
     },

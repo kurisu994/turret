@@ -10,6 +10,10 @@ import {
   type AmendBaselineState,
   type DraftStore,
 } from '$stores/draft.svelte';
+import {
+  extractHookStageDiagnostic,
+  type HookStageDiagnosticInfo,
+} from './composerInputSync';
 
 /** 跨仓失配防护后的草稿与预览展示快照 */
 export interface ComposerDraftDisplay {
@@ -140,6 +144,10 @@ export interface ComposerDiagnosticsInput {
   lastError: CommandError | null;
   lastErrorStderr: string | null;
   hookLogs: readonly string[];
+  /** 发起本次失败提交时的 expectedIndexVersion 基准 */
+  submittedIndexVersion?: number | null;
+  /** 失败后从错误载荷或写后重扫快照观测到的最新 indexVersion */
+  latestIndexVersion?: number | null;
 }
 
 /** 诊断面板与错误脱敏推导结果 */
@@ -149,6 +157,7 @@ export interface ComposerDiagnosticsModel {
   sanitizedLastError: CommandError | null;
   sanitizedLastErrorStderr: string | null;
   sanitizedHookLogs: readonly string[];
+  hookStage: HookStageDiagnosticInfo | null;
   hasOutputDetails: boolean;
   showHookPanel: boolean;
   errorGuidance: string | null;
@@ -425,6 +434,7 @@ export function buildComposerDiagnostics(
       sanitizedLastError: null,
       sanitizedLastErrorStderr: null,
       sanitizedHookLogs: [],
+      hookStage: null,
       hasOutputDetails: false,
       showHookPanel: false,
       errorGuidance: null,
@@ -441,6 +451,13 @@ export function buildComposerDiagnostics(
   const sanitizedHookLogs = input.hookLogs.map((line) =>
     sanitizeAiErrorMessage(line),
   );
+  const hookStage = extractHookStageDiagnostic({
+    error: sanitizedLastError,
+    stderr: sanitizedLastErrorStderr,
+    hookLogs: sanitizedHookLogs,
+    submittedIndexVersion: input.submittedIndexVersion,
+    latestIndexVersion: input.latestIndexVersion,
+  });
   const hasOutputDetails =
     sanitizedLastErrorStderr !== null || sanitizedHookLogs.length > 0;
   const showHookPanel =
@@ -458,6 +475,7 @@ export function buildComposerDiagnostics(
     sanitizedLastError,
     sanitizedLastErrorStderr,
     sanitizedHookLogs,
+    hookStage,
     hasOutputDetails,
     showHookPanel,
     errorGuidance,

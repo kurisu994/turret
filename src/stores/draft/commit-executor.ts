@@ -80,6 +80,10 @@ export interface CommitExecutionPort {
     stderrText: string | null,
     nextLogs: string[],
   ) => void;
+  readonly recordCommitFailureIndexVersions: (
+    submittedIndexVersion: number,
+    latestIndexVersion: number | null,
+  ) => void;
   readonly bumpMinRequiredVersions: (
     stateVersion: number | null,
     indexVersion: number | null,
@@ -308,6 +312,8 @@ export async function executeCommitTransaction(
       ? normalized.latestIndexVersion
       : null;
 
+    port.recordCommitFailureIndexVersions(params.indexVersion, latestIndex);
+
     if (latestIndex !== null) {
       port.onIndexVersionChanged(latestIndex);
     }
@@ -360,6 +366,12 @@ export async function executeCommitTransaction(
             const snapAdvanced =
               fetched.stateVersion > params.stateVersion ||
               fetched.indexVersion > params.indexVersion;
+
+            const observedIndex =
+              latestIndex !== null
+                ? Math.max(fetched.indexVersion, latestIndex)
+                : fetched.indexVersion;
+            port.recordCommitFailureIndexVersions(params.indexVersion, observedIndex);
 
             port.bumpMinRequiredVersions(fetched.stateVersion, fetched.indexVersion);
             port.syncRepoMetadata(fetched);

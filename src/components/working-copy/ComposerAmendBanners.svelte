@@ -211,9 +211,9 @@
   }
 
   .amend-banner-info {
-    border-color: var(--accent-primary);
-    background: var(--bg-selected);
-    color: var(--text-primary);
+    border-color: var(--wc-amend-banner-border);
+    background: var(--wc-amend-banner-bg);
+    color: var(--wc-amend-banner-text);
   }
 
   .amend-banner-error {

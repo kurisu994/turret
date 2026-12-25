@@ -293,10 +293,13 @@
   });
 
   const showUnconfiguredHint = $derived<boolean>(!aiConfigured);
+  const isDegradedOptional = $derived<boolean>(
+    !aiConfigured && !isGenerating && uiState !== 'completed',
+  );
   const unconfiguredHintText = $derived<string>(
     aiUnconfiguredReason && aiUnconfiguredReason.trim().length > 0
       ? aiUnconfiguredReason.trim()
-      : '尚未配置 AI 接口或 API Key，请先在设置中完成配置',
+      : 'AI 提交说明为可选功能，尚未配置接口或 API Key，不影响常规手工输入与提交',
   );
   const showDisabledHint = $derived<boolean>(
     aiConfigured && !isGenerating && disabledReason !== null,
@@ -325,22 +328,26 @@
 
 <section
   {@attach (node) => { controlsRootEl = node; return () => { controlsRootEl = null; }; }}
-  class="ai-controls"
+  class={['ai-controls', isDegradedOptional && 'ai-controls-degraded']}
   data-focus-scope="composer"
   data-testid="ai-controls-root"
   data-ui-state={uiState}
   data-generating={isGenerating ? 'true' : 'false'}
   data-ai-configured={aiConfigured ? 'true' : 'false'}
+  data-ai-degraded={isDegradedOptional ? 'true' : 'false'}
   data-commit-mode={activeStore.commitMode}
   data-cancel-phase={activeCancelLifecycle?.phase ?? 'none'}
   aria-label="AI 提交信息生成控制条"
 >
   <div class="ai-controls-bar">
     <div class="ai-controls-actions" role="group" aria-label="AI 生成操作">
+      <span class="ai-optional-badge" data-testid="ai-controls-optional-badge">
+        AI 草稿（可选）
+      </span>
       {#if uiState === 'idle'}
         <button
           type="button"
-          class="ai-btn ai-btn-primary"
+          class={['ai-btn', aiConfigured && 'ai-btn-primary']}
           data-testid="ai-controls-generate-button"
           disabled={!canStartGenerate}
           aria-disabled={!canStartGenerate ? 'true' : undefined}
@@ -438,7 +445,7 @@
   {/if}
 
   {#if showUnconfiguredHint}
-    <div class="ai-hint-row ai-hint-warning" role="status" data-testid="ai-controls-unconfigured-hint">
+    <div class="ai-hint-row ai-hint-degraded" role="status" data-testid="ai-controls-unconfigured-hint">
       <span>{unconfiguredHintText}</span>
       {#if onOpenAiSettings}
         <button
@@ -470,20 +477,19 @@
   {/if}
 
   {#if !isRepoMismatch && sanitizedCancelError !== null}
-    {@const retryRequestId = failedCancelRequestId}
     <div
       class="ai-hint-row ai-hint-warning"
       role="status"
       data-testid="ai-controls-cancel-error"
       data-error-code={sanitizedCancelError.code}
-      data-cancel-request-id={retryRequestId ?? ''}
+      data-cancel-request-id={failedCancelRequestId ?? ''}
     >
       <span>底层取消失败（[{sanitizedCancelError.code}] {sanitizedCancelError.message}）</span>
       <button
         type="button"
         class="ai-btn ai-btn-compact"
         data-testid="ai-controls-retry-cancel-button"
-        onclick={() => handleRetryCancelClick(retryRequestId)}
+        onclick={() => handleRetryCancelClick(failedCancelRequestId)}
       >
         重试取消
       </button>
@@ -522,7 +528,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
-    padding: var(--space-2);
+    min-width: 0;
+    padding: var(--wc-ai-bar-pad-y) var(--wc-ai-bar-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-surface);
@@ -532,6 +539,23 @@
     line-height: var(--line-height-base);
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  .ai-controls-degraded {
+    background: var(--wc-ai-degraded-bg);
+    border-color: var(--wc-ai-degraded-border);
+    color: var(--wc-ai-degraded-text);
+  }
+
+  .ai-optional-badge {
+    padding: 0 var(--space-1-5);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    white-space: nowrap;
   }
 
   .ai-controls-bar {
@@ -677,6 +701,11 @@
   .ai-hint-warning {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
+  }
+
+  .ai-hint-degraded {
+    background: transparent;
+    color: var(--wc-ai-degraded-text);
   }
 
   .ai-hint-row {

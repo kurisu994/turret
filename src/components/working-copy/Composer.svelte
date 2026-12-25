@@ -11,6 +11,26 @@
     DraftStore,
     SnapshotRefresher,
   } from '$stores/draft.svelte';
+  import {
+    countCommitIncludedStagedFiles,
+    extractHookStageDiagnostic,
+    summarizeCollapsedBody,
+    syncTextInputDomValue,
+    type ComposerBodyCollapsedSummary,
+    type ExtractHookStageDiagnosticParams,
+    type HookStageDiagnosticInfo,
+    type TextInputValueTarget,
+  } from './composerInputSync';
+  export {
+    countCommitIncludedStagedFiles,
+    extractHookStageDiagnostic,
+    summarizeCollapsedBody,
+    syncTextInputDomValue,
+    type ComposerBodyCollapsedSummary,
+    type ExtractHookStageDiagnosticParams,
+    type HookStageDiagnosticInfo,
+    type TextInputValueTarget,
+  };
 
   export interface ComposerProps {
     /** 可注入独立 DraftStore 实例，缺省使用全局单例 */
@@ -43,6 +63,8 @@
     onAmendChange?: (result: AmendToggleResult) => void;
     /** 初始详细输出面板展开状态（缺省在存在日志或 stderr 时默认展开） */
     defaultDetailsExpanded?: boolean;
+    /** 详细说明框初始展开状态（默认展开，可点击收起） */
+    defaultBodyExpanded?: boolean;
   }
 </script>
 
@@ -85,6 +107,7 @@
     onSnapshotRefreshed,
     onAmendChange,
     defaultDetailsExpanded,
+    defaultBodyExpanded = true,
   }: ComposerProps = $props();
 
   const activeStore = $derived<DraftStore>(store ?? draftStore);
@@ -273,6 +296,27 @@
 
   const canSubmit = $derived<boolean>(submitDisabledReason === null);
 
+  const commitScopeSummary = $derived.by<string | null>(() => {
+    if (isRepoBindingMismatch || effectiveSnapshot === undefined || effectiveSnapshot === null) {
+      return null;
+    }
+    if (amendVm.isMessageOnlyAmend) {
+      return 'Amend 仅更新提交说明，文件树内容保持不变';
+    }
+    const stagedCount = countCommitIncludedStagedFiles(effectiveSnapshot.files);
+    if (draftDisplay.amend) {
+      return stagedCount > 0
+        ? `Amend 将合并 ${stagedCount} 个已暂存文件变更并更新上次提交`
+        : 'Amend 模式就绪';
+    }
+    if (stagedCount > 0) {
+      return `本次将提交 ${stagedCount} 个已暂存文件变更`;
+    }
+    return effectiveSnapshot.allowedActions.hasStagedChanges
+      ? '本次将提交当前已暂存变更'
+      : null;
+  });
+
   const streamStatusLabel = $derived<string>(
     resolveAiStreamStatusLabel(
       activeStore.streamPhase,
@@ -302,6 +346,8 @@
       lastError: activeStore.lastError,
       lastErrorStderr: activeStore.lastErrorStderr,
       hookLogs: activeStore.hookLogs,
+      submittedIndexVersion: activeStore.lastFailedSubmittedIndexVersion,
+      latestIndexVersion: activeStore.lastFailedLatestIndexVersion,
     }),
   );
 
@@ -370,12 +416,14 @@
 >
   <form class="composer-form" onsubmit={handleFormSubmit}>
     <ComposerFormFields
+      repoKey={activeStore.repoId}
       displaySubject={draftDisplay.subject}
       displayBody={draftDisplay.body}
       displaySubjectLength={draftDisplay.subjectLength}
       displaySubjectOverLimit={draftDisplay.subjectOverLimit}
       displayBodyMaxLineLength={draftDisplay.bodyMaxLineLength}
       displayBodyOverLimit={draftDisplay.bodyOverLimit}
+      {defaultBodyExpanded}
       inputsDisabled={effectiveBusy || isRepoBindingMismatch}
       displayAmend={draftDisplay.amend}
       displayAmendLoading={draftDisplay.amendLoading}
@@ -385,6 +433,7 @@
       submitting={activeStore.submitting}
       {canSubmit}
       {submitDisabledReason}
+      {commitScopeSummary}
       {commitButtonLabel}
       onSubjectInput={(value) => activeStore.setSubject(value)}
       onBodyInput={(value) => activeStore.setBody(value)}
@@ -444,6 +493,7 @@
       snapshotAppliedForReview={activeStore.snapshotAppliedForReview}
       pendingLatestVersions={activeStore.pendingLatestVersions}
       sanitizedLastError={diagnostics.sanitizedLastError}
+      hookStage={diagnostics.hookStage}
       errorGuidance={diagnostics.errorGuidance}
       hasOutputDetails={diagnostics.hasOutputDetails}
       {detailsExpanded}
@@ -461,9 +511,10 @@
   .composer-root {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--wc-composer-gap);
     min-height: var(--composer-min-height);
-    padding: var(--space-3);
+    min-width: 0;
+    padding: var(--wc-composer-pad-y) var(--wc-composer-pad-x);
     background: var(--bg-panel);
     color: var(--text-primary);
     font-family: var(--font-sans);
@@ -476,6 +527,7 @@
   .composer-form {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--wc-composer-gap);
+    min-width: 0;
   }
 </style>

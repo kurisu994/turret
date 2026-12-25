@@ -2,6 +2,7 @@
   // Working Copy 提交诊断面板：Hook 实时运行条、快照刷新确认横幅、提交失败保稿错误卡与折叠输出详情
   import type { CommandError } from '$lib/ipc';
   import type { PendingLatestVersions } from '$stores/draft.svelte';
+  import type { HookStageDiagnosticInfo } from './composerInputSync';
 
   interface ComposerDiagnosticsPanelProps {
     /** 当前是否正在执行提交与 Hooks */
@@ -16,6 +17,8 @@
     pendingLatestVersions: PendingLatestVersions | null;
     /** 已脱敏的最近一次提交错误 */
     sanitizedLastError: CommandError | null;
+    /** 识别到的 Git Hook 拒绝阶段结构化摘要 */
+    hookStage?: HookStageDiagnosticInfo | null;
     /** 面向用户的中文错误指引 */
     errorGuidance: string | null;
     /** 是否存在可展开的 stderr 或 Hook 日志 */
@@ -43,6 +46,7 @@
     snapshotAppliedForReview,
     pendingLatestVersions,
     sanitizedLastError,
+    hookStage = null,
     errorGuidance,
     hasOutputDetails,
     detailsExpanded,
@@ -126,6 +130,23 @@
           <span class="status-pill status-pill-error" data-testid="composer-error-code">
             {sanitizedLastError.code}
           </span>
+          {#if hookStage !== null}
+            <span
+              class="status-pill status-pill-hook-stage"
+              data-testid="composer-hook-stage-badge"
+              data-hook-stage={hookStage.stage}
+            >
+              {hookStage.label}
+            </span>
+          {/if}
+          {#if hookStage?.modifiedIndex}
+            <span
+              class="status-pill status-pill-warning"
+              data-testid="composer-hook-index-changed-badge"
+            >
+              Hook 已修改暂存区/状态
+            </span>
+          {/if}
         </div>
         <button
           type="button"
@@ -258,6 +279,11 @@
   .status-pill-error {
     background: var(--status-error-bg);
     color: var(--status-error-text);
+  }
+
+  .status-pill-hook-stage {
+    background: var(--wc-hook-stage-bg);
+    color: var(--wc-hook-stage-text);
   }
 
   .composer-btn {

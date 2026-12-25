@@ -37,6 +37,10 @@ interface CommitRepoSlot {
   hookLogs: string[];
   lastError: AppError | null;
   lastErrorStderr: string | null;
+  /** 最近一次失败提交发起时的 expectedIndexVersion 基准 */
+  lastFailedSubmittedIndexVersion: number | null;
+  /** 最近一次失败提交经错误载荷或写后重扫快照观测到的最新 indexVersion */
+  lastFailedLatestIndexVersion: number | null;
   requiresRefreshReview: boolean;
   pendingLatestVersions: PendingLatestVersions | null;
   refreshedSnapshot: RepoSnapshot | null;
@@ -50,6 +54,8 @@ function createEmptyCommitRepoSlot(): CommitRepoSlot {
     hookLogs: [],
     lastError: null,
     lastErrorStderr: null,
+    lastFailedSubmittedIndexVersion: null,
+    lastFailedLatestIndexVersion: null,
     requiresRefreshReview: false,
     pendingLatestVersions: null,
     refreshedSnapshot: null,
@@ -105,6 +111,8 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
   let hookLogs = $state<string[]>([]);
   let lastError = $state<AppError | null>(null);
   let lastErrorStderr = $state<string | null>(null);
+  let lastFailedSubmittedIndexVersion = $state<number | null>(null);
+  let lastFailedLatestIndexVersion = $state<number | null>(null);
   let requiresRefreshReview = $state<boolean>(false);
   let pendingLatestVersions = $state<PendingLatestVersions | null>(null);
   let refreshedSnapshot = $state<RepoSnapshot | null>(null);
@@ -128,6 +136,8 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
       hookLogs: [...hookLogs],
       lastError,
       lastErrorStderr,
+      lastFailedSubmittedIndexVersion,
+      lastFailedLatestIndexVersion,
       requiresRefreshReview,
       pendingLatestVersions:
         pendingLatestVersions === null ? null : { ...pendingLatestVersions },
@@ -147,6 +157,8 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
     hookLogs = [...slot.hookLogs];
     lastError = slot.lastError;
     lastErrorStderr = slot.lastErrorStderr;
+    lastFailedSubmittedIndexVersion = slot.lastFailedSubmittedIndexVersion;
+    lastFailedLatestIndexVersion = slot.lastFailedLatestIndexVersion;
     requiresRefreshReview = slot.requiresRefreshReview;
     pendingLatestVersions =
       slot.pendingLatestVersions === null ? null : { ...slot.pendingLatestVersions };
@@ -227,6 +239,8 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
   function clearError(): void {
     lastError = null;
     lastErrorStderr = null;
+    lastFailedSubmittedIndexVersion = null;
+    lastFailedLatestIndexVersion = null;
     host.persistAllSlots();
   }
 
@@ -235,6 +249,19 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
     const currentRepoId = host.getRepoId();
     if (currentRepoId === null || nextSnapshot.repoId !== currentRepoId) {
       return false;
+    }
+
+    // 仅在失败后首次待复核快照尚未应用前补齐观测到的最新 indexVersion，避免后续用户手工暂存反写旧错误语义
+    if (
+      lastError !== null &&
+      lastFailedSubmittedIndexVersion !== null &&
+      requiresRefreshReview &&
+      !snapshotAppliedForReview
+    ) {
+      lastFailedLatestIndexVersion =
+        lastFailedLatestIndexVersion !== null
+          ? Math.max(lastFailedLatestIndexVersion, nextSnapshot.indexVersion)
+          : nextSnapshot.indexVersion;
     }
 
     refreshedSnapshot = nextSnapshot;
@@ -349,12 +376,16 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
       if (clearStderr) {
         lastErrorStderr = null;
       }
+      lastFailedSubmittedIndexVersion = null;
+      lastFailedLatestIndexVersion = null;
       host.persistAllSlots();
     },
     beginSubmitting: (operationId) => {
       submitting = true;
       lastError = null;
       lastErrorStderr = null;
+      lastFailedSubmittedIndexVersion = null;
+      lastFailedLatestIndexVersion = null;
       hookLogs = [];
       activeCommitOperationId = operationId;
       lastHookEventSeq = 0;
@@ -365,6 +396,8 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
       submitting = false;
       lastError = null;
       lastErrorStderr = null;
+      lastFailedSubmittedIndexVersion = null;
+      lastFailedLatestIndexVersion = null;
       requiresRefreshReview = false;
       pendingLatestVersions = null;
       snapshotAppliedForReview = false;
@@ -375,6 +408,15 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
       lastError = error;
       lastErrorStderr = stderrText;
       hookLogs = nextLogs;
+    },
+    recordCommitFailureIndexVersions: (submittedIndexVersion, latestIndexVersion) => {
+      lastFailedSubmittedIndexVersion = submittedIndexVersion;
+      if (latestIndexVersion !== null) {
+        lastFailedLatestIndexVersion =
+          lastFailedLatestIndexVersion !== null
+            ? Math.max(lastFailedLatestIndexVersion, latestIndexVersion)
+            : latestIndexVersion;
+      }
     },
     bumpMinRequiredVersions,
     setRefreshReviewState: (requiresReview, appliedForReview, pendingVersions) => {
@@ -455,6 +497,12 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
     },
     get lastErrorStderr() {
       return lastErrorStderr;
+    },
+    get lastFailedSubmittedIndexVersion() {
+      return lastFailedSubmittedIndexVersion;
+    },
+    get lastFailedLatestIndexVersion() {
+      return lastFailedLatestIndexVersion;
     },
     get requiresRefreshReview() {
       return requiresRefreshReview;
