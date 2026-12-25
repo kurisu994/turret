@@ -33,10 +33,19 @@
     defaultCommitDiffFetcher,
   } from './commit-details-diff';
   export { createCommitDetailsController } from './commit-details-controller';
+  export {
+    resolveCommitFileKindHint,
+    resolveCommitFileListKeyAction,
+    transitionCommitFileExpandOnClick,
+    transitionCommitFileExpandOnKeyAction,
+    resolveVisibleShaCopyFeedback,
+    shouldCollapseCommitBody,
+  } from './commit-details-view-model';
+  export { evaluateLargeDiffSummary } from '../diff-viewer/diffViewerModel';
 </script>
 
 <script lang="ts">
-  // 提交详情检视器组件：展示作者/提交者、完整 SHA（含复制）、完整说明、ref 徽标、Parent 切换与变更文件 Diff
+  // 提交详情检视器组件：分层展示身份/引用/可复制 SHA、完整说明、父节点切换、按需展开文件清单与大 Diff 保护视图
   import { onDestroy, untrack } from 'svelte';
   import CommitDetailsHeader from './CommitDetailsHeader.svelte';
   import CommitDetailsStatePanels from './CommitDetailsStatePanels.svelte';
@@ -53,6 +62,10 @@
     CommitParentSummary,
   } from '$lib/ipc_m11';
   import type { HighlightedToken } from '../diff-viewer/shiki.worker';
+  import {
+    evaluateLargeDiffSummary,
+    type LargeDiffSummaryEvaluation,
+  } from '../diff-viewer/diffViewerModel';
   import type {
     CommitDetailsController,
     CommitDetailsProps,
@@ -67,7 +80,7 @@
     getCommitParentMode,
     resolveCommitParents,
   } from './commit-details-format';
-  import { defaultReleaseCommitPreview } from './commit-details-diff';
+  import { defaultReleaseCommitPreview, makeChunkKey } from './commit-details-diff';
   import { createCommitDetailsController } from './commit-details-controller';
   import { createCommitDetailsDiffViewerBridge } from './commit-details-bridge';
   import {
@@ -76,14 +89,20 @@
     syncCommitDetailsTargetProps,
   } from './commit-details-sync';
   import {
+    createCopiedShaFeedback,
+    createFailedShaCopyFeedback,
+    createIdleShaCopyFeedback,
     hasDistinctCommitCommitter,
     resolveCommitDetailsIgnoreWhitespace,
     resolveCommitDetailsSelectedFilePath,
     resolveCommitDetailsSelectedParentOid,
     resolveCommitDetailsViewMode,
-    resolveCommitFileListKeyboardTarget,
+    resolveCommitFileListKeyAction,
+    resolveVisibleShaCopyFeedback,
+    transitionCommitFileExpandOnClick,
+    type CommitShaCopyFeedback,
   } from './commit-details-view-model';
-  import { parseCommitRefBadges } from './commit-list-refs';
+  import { normalizeCommitOid, parseCommitRefBadges } from './commit-list-refs';
 
   let {
     controller,
@@ -122,8 +141,14 @@
   let localViewMode = $state<DiffViewMode>('unified');
   let localIgnoreWhitespace = $state<boolean>(false);
   let localSelectedFilePath = $state<string | null>(null);
-  let copiedSha = $state<string | null>(null);
+  let isSelectedFileExpanded = $state<boolean>(true);
+  let releasedCollapsedImageDiff = $state.raw<DiffResponse | null>(null);
+  let isBodyExpanded = $state<boolean>(false);
+  let revealedLargeDiffKeys = $state<ReadonlySet<string>>(new Set());
+  let copyFeedback = $state<CommitShaCopyFeedback>(createIdleShaCopyFeedback());
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let copySeq = 0;
+  let componentAlive = true;
 
   const propSyncState = createCommitDetailsPropSyncState();
 
@@ -137,7 +162,18 @@
     controller === undefined && detail === undefined,
   );
 
+  function clearCopyFeedbackState(): void {
+    copySeq += 1;
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+    copyFeedback = createIdleShaCopyFeedback();
+  }
+
   onDestroy(() => {
+    componentAlive = false;
+    copySeq += 1;
     if (copyResetTimer !== null) {
       clearTimeout(copyResetTimer);
       copyResetTimer = null;
@@ -278,6 +314,82 @@
     }),
   );
 
+  const activeSelectedFile = $derived<CommitFileEntry | null>(
+    activeDetail !== null && activeSelectedFilePath !== null
+      ? (activeDetail.files.find((file) => file.repoPath === activeSelectedFilePath) ?? null)
+      : null,
+  );
+
+  const activeCommitIdentityKey = $derived<string>(
+    `${activeDetail?.repoId ?? controllerState?.repoId ?? repoId ?? ''}|${activeDetail?.commitOid ?? controllerState?.commitOid ?? commitOid ?? ''}`,
+  );
+
+  const activeParentIdentityKey = $derived<string>(
+    `${activeCommitIdentityKey}|${activeSelectedParentOid ?? ''}`,
+  );
+
+  // 切换提交时彻底重置复制反馈、长正文展开态、文件展开态与大 Diff 解锁态，杜绝旧提交状态残留
+  $effect(() => {
+    const _commitKey = activeCommitIdentityKey;
+    void _commitKey;
+    untrack(() => {
+      clearCopyFeedbackState();
+      isBodyExpanded = false;
+      isSelectedFileExpanded = true;
+      releasedCollapsedImageDiff = null;
+      localSelectedFilePath = null;
+      if (revealedLargeDiffKeys.size > 0) {
+        revealedLargeDiffKeys = new Set();
+      }
+    });
+  });
+
+  // 切换合并提交父节点时重置文件展开态与大 Diff 解锁态，避免沿用旧父节点的展开/折叠视图态
+  $effect(() => {
+    const _parentKey = activeParentIdentityKey;
+    void _parentKey;
+    untrack(() => {
+      isSelectedFileExpanded = true;
+      releasedCollapsedImageDiff = null;
+      if (revealedLargeDiffKeys.size > 0) {
+        revealedLargeDiffKeys = new Set();
+      }
+    });
+  });
+
+  // 收起图片文件时其预览租约句柄已随 ImageDiff 卸载释放，重新展开前阻断旧死句柄传入子视图
+  const paneActiveDiff = $derived<DiffResponse | null>(
+    diff === undefined &&
+      activeDiff !== null &&
+      activeDiff === releasedCollapsedImageDiff
+      ? null
+      : activeDiff,
+  );
+
+  const visibleCopyFeedback = $derived<CommitShaCopyFeedback>(
+    resolveVisibleShaCopyFeedback(copyFeedback, activeDetail?.commitOid ?? null),
+  );
+
+  const largeDiffSummary = $derived<LargeDiffSummaryEvaluation>(
+    evaluateLargeDiffSummary(paneActiveDiff, controllerState?.expandedChunks),
+  );
+
+  const isLargeDiffRevealed = $derived<boolean>(
+    largeDiffSummary.diffKey.length > 0 &&
+      revealedLargeDiffKeys.has(largeDiffSummary.diffKey),
+  );
+
+  const isExpandingNextChunk = $derived<boolean>(
+    largeDiffSummary.nextUnloadedSlice !== null &&
+      (controllerState?.expandingChunkKeys.has(
+        makeChunkKey(
+          largeDiffSummary.nextUnloadedSlice.hunkIndex,
+          largeDiffSummary.nextUnloadedSlice.chunkIndex,
+        ),
+      ) ??
+        false),
+  );
+
   // 与控制器共享去重释放表，避免控制器与内置 DiffViewer 重复释放同一图片预览句柄
   const coordinatedReleasePreview: ImagePreviewReleaser = (
     previewHandle: string,
@@ -369,7 +481,65 @@
     }
   }
 
-  function handleSelectFile(file: CommitFileEntry): void {
+  function collapseSelectedFileDiff(): void {
+    if (
+      activeController !== null &&
+      diff === undefined &&
+      activeDiff !== null &&
+      activeDiff.kind === 'Image'
+    ) {
+      releasedCollapsedImageDiff = activeDiff;
+    }
+    isSelectedFileExpanded = false;
+  }
+
+  /**
+   * 展开当前已选文件差异：
+   * 非外部受控且当前为图片文件时，因收起卸载已释放旧 previewHandle，须先拦截旧 diff 并调用 reloadDiff 重新签发句柄。
+   */
+  function expandSelectedFileDiff(repoPath: string): void {
+    const canReloadViaController = activeController !== null && diff === undefined;
+    const isStaleImageDiff =
+      canReloadViaController &&
+      activeDiff !== null &&
+      activeDiff.kind === 'Image' &&
+      activeDiff.repoPath === repoPath;
+
+    if (isStaleImageDiff && activeController !== null) {
+      releasedCollapsedImageDiff = activeDiff;
+      isSelectedFileExpanded = true;
+      if (controllerState?.selectedFilePath === repoPath) {
+        void activeController.reloadDiff();
+      } else {
+        void activeController.selectFile(repoPath);
+      }
+      return;
+    }
+
+    isSelectedFileExpanded = true;
+    if (
+      canReloadViaController &&
+      activeController !== null &&
+      activeDiff === null &&
+      !isDiffLoading
+    ) {
+      if (controllerState?.selectedFilePath === repoPath) {
+        void activeController.reloadDiff();
+      } else {
+        void activeController.selectFile(repoPath);
+      }
+    }
+  }
+
+  function applySelectAndExpandFile(file: CommitFileEntry): void {
+    if (activeSelectedFilePath === file.repoPath) {
+      if (!isSelectedFileExpanded) {
+        expandSelectedFileDiff(file.repoPath);
+      }
+      return;
+    }
+    releasedCollapsedImageDiff = null;
+    isSelectedFileExpanded = true;
     onSelectFile?.(file);
     if (activeController !== null) {
       void activeController.selectFile(file.repoPath);
@@ -378,19 +548,90 @@
     }
   }
 
+  function handleSelectFile(file: CommitFileEntry): void {
+    const nextState = transitionCommitFileExpandOnClick(
+      {
+        selectedFilePath: activeSelectedFilePath,
+        isExpanded: isSelectedFileExpanded,
+      },
+      file.repoPath,
+    );
+    if (activeSelectedFilePath === file.repoPath) {
+      if (nextState.isExpanded) {
+        expandSelectedFileDiff(file.repoPath);
+      } else {
+        collapseSelectedFileDiff();
+      }
+      return;
+    }
+    releasedCollapsedImageDiff = null;
+    isSelectedFileExpanded = true;
+    onSelectFile?.(file);
+    if (activeController !== null) {
+      void activeController.selectFile(file.repoPath);
+    } else {
+      localSelectedFilePath = file.repoPath;
+    }
+  }
+
+  function handleToggleSelectedFileExpand(): void {
+    if (activeSelectedFile === null) {
+      return;
+    }
+    if (isSelectedFileExpanded) {
+      collapseSelectedFileDiff();
+    } else {
+      expandSelectedFileDiff(activeSelectedFile.repoPath);
+    }
+  }
+
+  function handleExpandSelectedFile(): void {
+    if (activeSelectedFile === null) {
+      return;
+    }
+    expandSelectedFileDiff(activeSelectedFile.repoPath);
+  }
+
   function handleFileListKeyDown(event: KeyboardEvent): void {
     if (activeDetail === null) {
       return;
     }
-    const targetFile = resolveCommitFileListKeyboardTarget(
+    const action = resolveCommitFileListKeyAction(
       activeDetail.files,
       activeSelectedFilePath,
       event,
     );
-    if (targetFile !== null) {
-      event.preventDefault();
-      handleSelectFile(targetFile);
+    if (action.type === 'none') {
+      return;
     }
+    event.preventDefault();
+    if (action.type === 'select') {
+      applySelectAndExpandFile(action.file);
+    } else {
+      handleSelectFile(action.file);
+    }
+  }
+
+  function handleRevealLargeDiff(): void {
+    if (largeDiffSummary.diffKey.length === 0) {
+      return;
+    }
+    const next = new Set(revealedLargeDiffKeys);
+    next.add(largeDiffSummary.diffKey);
+    revealedLargeDiffKeys = next;
+  }
+
+  function handleCollapseLargeDiff(): void {
+    if (largeDiffSummary.diffKey.length === 0) {
+      return;
+    }
+    const next = new Set(revealedLargeDiffKeys);
+    next.delete(largeDiffSummary.diffKey);
+    revealedLargeDiffKeys = next;
+  }
+
+  function handleToggleBodyExpand(): void {
+    isBodyExpanded = !isBodyExpanded;
   }
 
   function handleViewModeChange(nextMode: DiffViewMode): void {
@@ -418,11 +659,34 @@
     }
   }
 
+  function scheduleCopyFeedbackReset(
+    expectedSha: string,
+    expectedSeq: number,
+    delayMs: number,
+  ): void {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+    }
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = null;
+      if (
+        componentAlive &&
+        expectedSeq === copySeq &&
+        copyFeedback.sha !== null &&
+        normalizeCommitOid(copyFeedback.sha) === normalizeCommitOid(expectedSha)
+      ) {
+        copyFeedback = createIdleShaCopyFeedback();
+      }
+    }, delayMs);
+  }
+
   async function handleCopySha(): Promise<void> {
     if (activeDetail === null) {
       return;
     }
     const sha = activeDetail.commitOid;
+    copySeq += 1;
+    const capturedSeq = copySeq;
     try {
       if (copyText) {
         await copyText(sha);
@@ -432,18 +696,34 @@
         typeof navigator.clipboard.writeText === 'function'
       ) {
         await navigator.clipboard.writeText(sha);
+      } else {
+        throw new Error('剪贴板接口不可用');
       }
-      copiedSha = sha;
+
+      // 异步复制完成前若已卸载、被新复制/切提交作废，或切换至另一提交，严禁回填旧结果
+      if (
+        !componentAlive ||
+        capturedSeq !== copySeq ||
+        activeDetail === null ||
+        normalizeCommitOid(activeDetail.commitOid) !== normalizeCommitOid(sha)
+      ) {
+        return;
+      }
+
+      copyFeedback = createCopiedShaFeedback(sha);
       onCopySha?.(sha);
-      if (copyResetTimer !== null) {
-        clearTimeout(copyResetTimer);
-      }
-      copyResetTimer = setTimeout(() => {
-        copiedSha = null;
-        copyResetTimer = null;
-      }, 1500);
+      scheduleCopyFeedbackReset(sha, capturedSeq, 1500);
     } catch {
-      // 剪贴板权限受限时静默降级，不中断详情查看
+      if (
+        !componentAlive ||
+        capturedSeq !== copySeq ||
+        activeDetail === null ||
+        normalizeCommitOid(activeDetail.commitOid) !== normalizeCommitOid(sha)
+      ) {
+        return;
+      }
+      copyFeedback = createFailedShaCopyFeedback(sha);
+      scheduleCopyFeedbackReset(sha, capturedSeq, 2500);
     }
   }
 
@@ -488,36 +768,46 @@
   {:else if activeDetail === null}
     <CommitDetailsStatePanels kind="empty" />
   {:else}
-    <!-- 提交头信息：完整 SHA、复制按钮、ref 徽标、完整提交说明、作者/提交者与 Parent 选择器 -->
+    <!-- 提交头信息：身份与引用 → 完整说明 → 父节点对比基准 -->
     <CommitDetailsHeader
       {activeDetail}
-      {copiedSha}
+      copyFeedback={visibleCopyFeedback}
       {detailBadges}
       {hasDistinctCommitter}
       {parentMode}
       {resolvedParents}
       {activeSelectedParentOid}
+      {isBodyExpanded}
       {isDetailLoading}
       {detailError}
       {activeController}
       {handleSelectParent}
       {handleCopySha}
+      {handleToggleBodyExpand}
       {handleRetryDetail}
     />
 
-    <!-- 提交变更文件列表与所选文件 Diff 主体区 -->
+    <!-- 提交变更文件列表与按需展开 Diff 主体区 -->
     <div class="commit-content-split">
       <CommitDetailsFilesPane
         {activeDetail}
+        {activeDiff}
         {activeSelectedFilePath}
+        {isSelectedFileExpanded}
         {handleFileListKeyDown}
         {handleSelectFile}
+        {handleToggleSelectedFileExpand}
       />
 
       <CommitDetailsDiffPane
+        selectedFile={activeSelectedFile}
+        {isSelectedFileExpanded}
         {isDiffLoading}
-        {activeDiff}
+        activeDiff={paneActiveDiff}
         {diffError}
+        {largeDiffSummary}
+        {isLargeDiffRevealed}
+        {isExpandingNextChunk}
         {activeController}
         {diffViewerBridge}
         {activeViewMode}
@@ -527,6 +817,9 @@
         {handleIgnoreWhitespaceChange}
         {handleExpandChunk}
         {handleRetryDiff}
+        onExpandSelectedFile={handleExpandSelectedFile}
+        onRevealLargeDiff={handleRevealLargeDiff}
+        onCollapseLargeDiff={handleCollapseLargeDiff}
         {resolvePreview}
         {coordinatedReleasePreview}
         {previewSources}
@@ -540,7 +833,6 @@
 </section>
 
 <style>
-
   .commit-details-root {
     display: flex;
     flex-direction: column;
@@ -554,6 +846,7 @@
     line-height: var(--line-height-base);
     user-select: none;
     -webkit-user-select: none;
+    overflow: hidden;
   }
 
   .commit-content-split {
@@ -561,6 +854,7 @@
     flex-direction: column;
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow: hidden;
   }
 </style>

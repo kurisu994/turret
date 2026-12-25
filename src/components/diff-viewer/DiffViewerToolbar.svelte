@@ -140,24 +140,26 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
+    gap: var(--space-1-5) var(--space-2);
     min-height: var(--toolbar-height);
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-1-5) var(--details-pad-x);
     background: var(--bg-toolbar);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .diff-file-identity {
     display: flex;
     flex-direction: column;
     gap: var(--space-half);
-    min-width: 0;
-    flex: 1;
+    min-width: min(100%, var(--details-toolbar-identity-min-width));
+    flex: 1 1 var(--details-toolbar-identity-min-width);
   }
 
   .file-title-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
@@ -235,7 +237,9 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--space-1-5);
+    min-width: 0;
+    max-width: 100%;
     flex-shrink: 0;
   }
 
@@ -246,6 +250,7 @@
     border-radius: var(--radius-sm);
     overflow: hidden;
     background: var(--bg-surface);
+    max-width: 100%;
   }
 
   .segmented-btn {
