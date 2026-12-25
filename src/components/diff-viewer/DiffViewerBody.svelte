@@ -27,10 +27,13 @@
     DiffViewerSplitSlotContext,
     DiffViewerState,
   } from './diffViewerModel';
+  import type { DiffBasisAvailability } from './diffBasisModel';
 
   interface DiffViewerBodyProps {
     isLoading: boolean;
     activeBasis: DiffBasis;
+    isBasisSwitchable?: boolean;
+    basisAvailability?: DiffBasisAvailability;
     activeError: CommandError | null;
     hasController: boolean;
     activeDiff: DiffResponse | null;
@@ -50,6 +53,7 @@
     overscan: number;
     initialScrollTop: number;
     onRetryLoad: () => void;
+    onSelectBasis?: (nextBasis: DiffBasis) => void;
     onSelectViewMode: (nextMode: DiffViewMode) => void;
     onExpandChunk: (slice: DiffChunkSlice) => Promise<void>;
   }
@@ -57,6 +61,8 @@
   let {
     isLoading,
     activeBasis,
+    isBasisSwitchable = activeBasis !== 'Commit',
+    basisAvailability,
     activeError,
     hasController,
     activeDiff,
@@ -76,6 +82,7 @@
     overscan,
     initialScrollTop,
     onRetryLoad,
+    onSelectBasis,
     onSelectViewMode,
     onExpandChunk,
   }: DiffViewerBodyProps = $props();
@@ -323,6 +330,8 @@
       expandingChunkKeys={controllerState?.expandingChunkKeys}
       chunkErrors={controllerState?.chunkErrors}
       {onExpandChunk}
+      {basisAvailability}
+      onSwitchBasis={isBasisSwitchable ? onSelectBasis : undefined}
       {viewportHeight}
       {rowHeight}
       {overscan}

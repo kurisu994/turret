@@ -503,6 +503,9 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get target() {
       return shellDerived.diffTarget;
     },
+    get fileStatus() {
+      return shellDerived.selectedFileEntry;
+    },
     get basis() {
       return ui.diffBasis;
     },

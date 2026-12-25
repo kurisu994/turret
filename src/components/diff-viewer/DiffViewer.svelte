@@ -15,6 +15,12 @@
     DiffViewerController,
   } from './diffViewerModel';
   import * as __mod_diffViewerController from './diffViewerController';
+  import * as __mod_diffBasisModel from './diffBasisModel';
+  import type {
+    DiffBasisAvailability,
+    DiffBasisDescriptor,
+    EmptyDiffBasisGuidance,
+  } from './diffBasisModel';
   import type { DiffBasis, DiffChunkSlice, DiffResponse } from '$lib/ipc';
   import type { ImagePreviewReleaser } from './imagePreviewModel';
   import {
@@ -32,8 +38,14 @@
   export const getDiffKindLabel = __mod_diffViewerModel.getDiffKindLabel;
   export const buildDiffHeaderMeta = __mod_diffViewerModel.buildDiffHeaderMeta;
   export const formatImageSideSummary = __mod_diffViewerModel.formatImageSideSummary;
+  export const evaluateDiffBasisAvailability = __mod_diffBasisModel.evaluateDiffBasisAvailability;
+  export const describeDiffBasis = __mod_diffBasisModel.describeDiffBasis;
+  export const buildEmptyDiffBasisGuidance = __mod_diffBasisModel.buildEmptyDiffBasisGuidance;
   export const createDiffViewerController = __mod_diffViewerController.createDiffViewerController;
   export type {
+    DiffBasisAvailability,
+    DiffBasisDescriptor,
+    EmptyDiffBasisGuidance,
     DiffViewMode,
     DiffFetcher,
     DiffSelectionTarget,
@@ -68,6 +80,7 @@
   let {
     controller,
     target,
+    fileStatus = null,
     diff,
     initialBasis,
     initialIgnoreWhitespace,
@@ -360,6 +373,10 @@
 
   const isBasisSwitchable = $derived<boolean>(activeBasis !== 'Commit');
 
+  const basisAvailability = $derived<DiffBasisAvailability>(
+    evaluateDiffBasisAvailability(fileStatus),
+  );
+
   const handleChunkExpand = async (slice: DiffChunkSlice): Promise<void> => {
     if (onExpandChunk) {
       await onExpandChunk(slice);
@@ -455,6 +472,7 @@
     {fallbackPathTitle}
     {activeBasis}
     {isBasisSwitchable}
+    {basisAvailability}
     {activeViewMode}
     {activeIgnoreWhitespace}
     onSelectBasis={selectBasis}
@@ -465,6 +483,8 @@
   <DiffViewerBody
     {isLoading}
     {activeBasis}
+    {isBasisSwitchable}
+    {basisAvailability}
     {activeError}
     hasController={activeController !== null}
     {activeDiff}
@@ -484,6 +504,7 @@
     {overscan}
     {initialScrollTop}
     onRetryLoad={retryLoad}
+    onSelectBasis={selectBasis}
     onSelectViewMode={selectViewMode}
     onExpandChunk={handleChunkExpand}
   />

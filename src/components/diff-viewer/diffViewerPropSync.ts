@@ -1,6 +1,6 @@
 // DiffViewer 组件外部 Props 类型、受控/非受控同步状态机与视图态派生纯逻辑（P0-01 / P1-12）
 import type { Snippet } from 'svelte';
-import type { DiffBasis, DiffChunkSlice, DiffResponse } from '$lib/ipc';
+import type { DiffBasis, DiffChunkSlice, DiffResponse, FileStatusEntry } from '$lib/ipc';
 import type {
   ImagePreviewReleaser,
   ImagePreviewResolver,
@@ -22,6 +22,8 @@ export interface DiffViewerProps {
   controller?: DiffViewerController;
   /** 当前选中目标文件与快照版本，变化时自动拉取并作废旧请求 */
   target?: DiffSelectionTarget | null;
+  /** 可选当前选中工作区文件的实时状态（用于双基准 Staged/Unstaged 语义标识与半选双侧提示） */
+  fileStatus?: FileStatusEntry | null;
   /** 受控直传 DiffResponse（用于 SSR 或纯展示模式） */
   diff?: DiffResponse | null;
   /** 非受控初始对比基准（默认 Unstaged；受控模式请配合 basis + onBasisChange） */

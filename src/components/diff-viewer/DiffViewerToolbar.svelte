@@ -1,7 +1,12 @@
 <script lang="ts">
-  // Diff 检视器顶部工具条子组件：展示文件标题/类型/语言/重命名/权限元信息与基准/视图/忽略空白控制
+  // Diff 检视器顶部工具条子组件：展示文件标题/类型/语言/重命名/权限元信息、双基准语义标识与视图/忽略空白控制
   import type { DiffBasis, DiffResponse } from '$lib/ipc';
   import type { DiffHeaderMetaSummary, DiffViewMode } from './diffViewerModel';
+  import {
+    describeDiffBasis,
+    type DiffBasisAvailability,
+    type DiffBasisDescriptor,
+  } from './diffBasisModel';
 
   interface DiffViewerToolbarProps {
     headerMeta: DiffHeaderMetaSummary | null;
@@ -10,6 +15,7 @@
     fallbackPathTitle: string | null;
     activeBasis: DiffBasis;
     isBasisSwitchable: boolean;
+    basisAvailability?: DiffBasisAvailability;
     activeViewMode: DiffViewMode;
     activeIgnoreWhitespace: boolean;
     onSelectBasis: (nextBasis: DiffBasis) => void;
@@ -24,12 +30,22 @@
     fallbackPathTitle,
     activeBasis,
     isBasisSwitchable,
+    basisAvailability = {
+      hasStaged: false,
+      hasUnstaged: false,
+      isConflicted: false,
+      isPartiallyStaged: false,
+    },
     activeViewMode,
     activeIgnoreWhitespace,
     onSelectBasis,
     onSelectViewMode,
     onToggleIgnoreWhitespace,
   }: DiffViewerToolbarProps = $props();
+
+  const unstagedDesc = describeDiffBasis('Unstaged');
+  const stagedDesc = describeDiffBasis('Staged');
+  const activeBasisDesc = $derived<DiffBasisDescriptor>(describeDiffBasis(activeBasis));
 </script>
 
 <!-- 顶部 Diff 工具条：文件标题、元信息、双基准切换、视图模式与忽略空白开关 -->
@@ -72,26 +88,38 @@
   </div>
 
   <div class="diff-toolbar-controls">
-    <!-- 双基准切换（Unstaged: Index -> Working Tree / Staged: HEAD -> Index） -->
+    <!-- 双基准切换（Unstaged: Worktree vs Index / Staged: Index vs HEAD） -->
     {#if isBasisSwitchable}
       <div class="segmented-group" role="group" aria-label="Diff 对比基准">
         <button
           type="button"
           class={['segmented-btn', activeBasis === 'Unstaged' && 'segmented-btn-active']}
           data-testid="diff-basis-unstaged"
+          data-has-changes={basisAvailability.hasUnstaged ? 'true' : 'false'}
           aria-pressed={activeBasis === 'Unstaged'}
+          title={unstagedDesc.tooltip}
           onclick={() => onSelectBasis('Unstaged')}
         >
-          Unstaged
+          {#if basisAvailability.hasUnstaged}
+            <span class="basis-dot basis-dot-unstaged" aria-hidden="true"></span>
+          {/if}
+          <span>{unstagedDesc.shortLabel}</span>
+          <span class="basis-code-hint">{unstagedDesc.codeLabel}</span>
         </button>
         <button
           type="button"
           class={['segmented-btn', activeBasis === 'Staged' && 'segmented-btn-active']}
           data-testid="diff-basis-staged"
+          data-has-changes={basisAvailability.hasStaged ? 'true' : 'false'}
           aria-pressed={activeBasis === 'Staged'}
+          title={stagedDesc.tooltip}
           onclick={() => onSelectBasis('Staged')}
         >
-          Staged
+          {#if basisAvailability.hasStaged}
+            <span class="basis-dot basis-dot-staged" aria-hidden="true"></span>
+          {/if}
+          <span>{stagedDesc.shortLabel}</span>
+          <span class="basis-code-hint">{stagedDesc.codeLabel}</span>
         </button>
       </div>
     {:else}
@@ -133,6 +161,34 @@
     </button>
   </div>
 </header>
+
+{#if isBasisSwitchable}
+  <div
+    class={[
+      'diff-basis-context-bar',
+      activeBasis === 'Staged' ? 'diff-basis-bar-staged' : 'diff-basis-bar-unstaged',
+    ]}
+    data-testid="diff-basis-context-bar"
+    data-active-basis={activeBasis}
+    data-partial-staged={basisAvailability.isPartiallyStaged ? 'true' : 'false'}
+  >
+    <span class="basis-context-primary" data-testid="diff-basis-context-label">
+      {activeBasisDesc.shortLabel} ({activeBasisDesc.rangeLabel})
+    </span>
+    <span class="basis-context-scope" data-testid="diff-basis-context-scope">
+      {activeBasisDesc.commitScopeLabel}
+    </span>
+    {#if basisAvailability.isPartiallyStaged}
+      <span
+        class="dual-basis-badge"
+        data-testid="diff-dual-basis-badge"
+        title="该文件同时包含已暂存（Index vs HEAD）与未暂存（Worktree vs Index）更改，可切换双基准分别核对"
+      >
+        双侧变更 · 可切换核对
+      </span>
+    {/if}
+  </div>
+{/if}
 
 <style>
   .diff-toolbar {
@@ -254,12 +310,85 @@
   }
 
   .segmented-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
     padding: var(--space-1) var(--space-2);
     border: none;
     background: transparent;
     color: var(--text-secondary);
     font-size: var(--font-size-xs);
     cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .basis-code-hint {
+    opacity: 0.78;
+    font-family: var(--font-mono);
+  }
+
+  .basis-dot {
+    width: var(--space-1-5);
+    height: var(--space-1-5);
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
+  }
+
+  .basis-dot-staged {
+    background: var(--wc-staged-text);
+  }
+
+  .basis-dot-unstaged {
+    background: var(--wc-partial-border);
+  }
+
+  .segmented-btn-active .basis-dot-staged,
+  .segmented-btn-active .basis-dot-unstaged {
+    background: var(--accent-contrast);
+  }
+
+  .diff-basis-context-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1-5) var(--space-2);
+    padding: var(--wc-diff-basis-bar-pad-y) var(--wc-diff-basis-bar-pad-x);
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    font-size: var(--font-size-xs);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .diff-basis-bar-staged {
+    background: var(--wc-basis-staged-bg);
+    border-bottom-color: var(--wc-basis-staged-border);
+    color: var(--wc-basis-staged-text);
+  }
+
+  .diff-basis-bar-unstaged {
+    background: var(--wc-basis-unstaged-bg);
+    border-bottom-color: var(--wc-basis-unstaged-border);
+    color: var(--wc-basis-unstaged-text);
+  }
+
+  .basis-context-primary {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .basis-context-scope {
+    opacity: 0.9;
+  }
+
+  .dual-basis-badge {
+    margin-left: auto;
+    padding: 0 var(--space-1-5);
+    border: var(--space-hairline) solid var(--wc-partial-border);
+    border-radius: var(--radius-pill);
+    background: var(--wc-partial-bg);
+    color: var(--wc-partial-text);
+    font-weight: 600;
+    white-space: nowrap;
   }
 
   .segmented-btn + .segmented-btn {

@@ -13,7 +13,7 @@
     HighlightedLinesSource,
   } from './unifiedDiffFormat';
   import * as __mod_unifiedDiffRows from './unifiedDiffRows';
-  import type { CommandError, DiffChunkSlice, DiffLine, DiffResponse } from '$lib/ipc';
+  import type { CommandError, DiffBasis, DiffChunkSlice, DiffLine, DiffResponse } from '$lib/ipc';
   export const DEFAULT_DIFF_ROW_HEIGHT = __mod_unifiedDiffFormat.DEFAULT_DIFF_ROW_HEIGHT;
   export const DEFAULT_DIFF_VIEWPORT_HEIGHT = __mod_unifiedDiffFormat.DEFAULT_DIFF_VIEWPORT_HEIGHT;
   export const DEFAULT_DIFF_OVERSCAN = __mod_unifiedDiffFormat.DEFAULT_DIFF_OVERSCAN;
@@ -48,6 +48,11 @@
     type SvelteVirtualizer,
     type VirtualItem,
   } from '@tanstack/svelte-virtual';
+  import {
+    buildEmptyDiffBasisGuidance,
+    type DiffBasisAvailability,
+    type EmptyDiffBasisGuidance,
+  } from './diffBasisModel';
 
   interface UnifiedDiffProps {
     /** 当前渲染的文本 Diff 响应 */
@@ -62,6 +67,10 @@
     chunkErrors?: ReadonlyMap<string, CommandError>;
     /** 点击展开单个 Hunk/Chunk 分片回调 */
     onExpandChunk?: (slice: DiffChunkSlice) => void | Promise<void>;
+    /** 当前选中文件在 Staged / Unstaged 双侧的存在性（用于精准空态指引） */
+    basisAvailability?: DiffBasisAvailability;
+    /** 空态下推荐切换到另一对比基准的回调 */
+    onSwitchBasis?: (nextBasis: DiffBasis) => void;
     /** 滚动容器高度（逻辑像素，缺省使用默认值或实测高度） */
     viewportHeight?: number;
     /** 单行固定高度（逻辑像素） */
@@ -85,6 +94,13 @@
     expandingChunkKeys,
     chunkErrors,
     onExpandChunk,
+    basisAvailability = {
+      hasStaged: false,
+      hasUnstaged: false,
+      isConflicted: false,
+      isPartiallyStaged: false,
+    },
+    onSwitchBasis,
     viewportHeight = DEFAULT_DIFF_VIEWPORT_HEIGHT,
     rowHeight = DEFAULT_DIFF_ROW_HEIGHT,
     overscan = DEFAULT_DIFF_OVERSCAN,
@@ -186,6 +202,10 @@
 
   const effectiveIgnoreWhitespace = $derived<boolean>(
     diff.ignoreWhitespace || ignoreWhitespace,
+  );
+
+  const emptyBasisGuidance = $derived<EmptyDiffBasisGuidance>(
+    buildEmptyDiffBasisGuidance(diff.basis, basisAvailability),
   );
 
   // 切换文件/基准/源指纹时重置滚动偏移，避免新文件沿用旧文件的深处滚位
@@ -332,7 +352,23 @@
       {#if diff.summaryOnly && diff.contentText}
         <span>此文件超出按片索引上限，仅提供上方统计摘要。</span>
       {:else}
-        <span>当前对比基准（{diff.basis}）下无文本差异内容。</span>
+        <strong class="empty-diff-headline">{emptyBasisGuidance.headline}</strong>
+        <p class="empty-diff-detail">{emptyBasisGuidance.detail}</p>
+        {#if emptyBasisGuidance.recommendedBasis !== null && emptyBasisGuidance.recommendedActionLabel !== null && onSwitchBasis}
+          <button
+            type="button"
+            class="diff-inline-btn empty-diff-switch-btn"
+            data-testid="diff-empty-switch-basis-btn"
+            data-target-basis={emptyBasisGuidance.recommendedBasis}
+            onclick={() => {
+              if (emptyBasisGuidance.recommendedBasis !== null) {
+                onSwitchBasis(emptyBasisGuidance.recommendedBasis);
+              }
+            }}
+          >
+            {emptyBasisGuidance.recommendedActionLabel}
+          </button>
+        {/if}
       {/if}
     </div>
   {:else}
@@ -545,9 +581,29 @@
   }
 
   .empty-diff-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-1-5);
     padding: var(--space-3);
     color: var(--text-muted);
     font-size: var(--font-size-sm);
+  }
+
+  .empty-diff-headline {
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+  }
+
+  .empty-diff-detail {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+  }
+
+  .empty-diff-switch-btn {
+    margin-left: 0;
   }
 
   .diff-viewport {
