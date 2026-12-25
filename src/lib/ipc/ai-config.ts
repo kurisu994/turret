@@ -1,5 +1,6 @@
 // AI 配置/凭据响应的严格解析、冲突分类与动作标识构造
 
+import { normalizeCommandError } from './errors';
 import type { CommandError } from './errors';
 
 /**
@@ -411,5 +412,38 @@ export function parseAiSecretStatusResponse(raw: unknown): AiSecretStatusProbeRe
     hasBoundEndpoint,
     endpointBindingRequired,
     error: null,
+  };
+}
+
+/**
+ * 将 `ai.secret.status` 调用抛出的错误转换为结构化 `AiSecretStatusProbeResult`：
+ * - 兼容旧桩 `Err(AuthFailed)` 且 `keychain_missing`/`NotFound`：返回 `configured: false`、`error: null`；
+ * - 其他异常：原样保留归一化错误并同步提取 `confirmedConfigVersion`/`activeConfigVersion` 与端点绑定元数据，避免版本水位丢失。
+ */
+export function buildAiSecretStatusFallbackFromError(
+  err: unknown,
+): AiSecretStatusProbeResult {
+  const normalized = normalizeCommandError(err);
+  const confirmedConfigVersion = extractConfirmedAiConfigVersion(normalized);
+  const activeConfigVersion = extractActiveAiConfigVersion(normalized);
+  const boundEndpointFingerprint = extractBoundEndpointFingerprint(normalized);
+  const hasBoundEndpoint = extractHasBoundEndpoint(
+    normalized,
+    boundEndpointFingerprint,
+  );
+  const isMissing =
+    normalized.code === 'AuthFailed' &&
+    normalized.details !== null &&
+    typeof normalized.details === 'object' &&
+    (Reflect.get(normalized.details, 'reason') === 'keychain_missing' ||
+      Reflect.get(normalized.details, 'category') === 'NotFound');
+  return {
+    configured: false,
+    confirmedConfigVersion,
+    activeConfigVersion,
+    boundEndpointFingerprint,
+    hasBoundEndpoint,
+    endpointBindingRequired: false,
+    error: isMissing ? null : normalized,
   };
 }

@@ -1,6 +1,5 @@
-// IPC 运行时适配器、事件/Channel 封装与原生窗口桥接（唯一引用 Tauri SDK 的入口）
-// 类型契约按领域拆分至 ./ipc 子模块；因单入口 SDK 边界与运行时状态必须留在本文件，
-// 且需显式保留全部公开具名导出，本入口行数略超常规子模块上限。
+// IPC 运行时适配器、事件/Channel 入口与原生窗口桥接（全仓唯一引用 @tauri-apps/api 的单入口）
+// 纯类型契约、通道状态机、AI 配置解析与参数校验已分别下沉至 ./ipc/* 子模块。
 
 import { normalizeCommandError } from './ipc/errors';
 import type { CommandError } from './ipc/errors';
@@ -14,9 +13,7 @@ import type {
   WindowBoundRepoSnapshot,
 } from './ipc/window';
 import {
-  extractActiveAiConfigVersion, extractBoundEndpointFingerprint,
-  extractConfirmedAiConfigVersion, extractHasBoundEndpoint,
-  parseAiSecretStatusResponse,
+  buildAiSecretStatusFallbackFromError, parseAiSecretStatusResponse,
 } from './ipc/ai-config';
 import type { AiSecretStatusProbeResult } from './ipc/ai-config';
 import { IPC_COMMANDS } from './ipc/protocol';
@@ -26,7 +23,13 @@ import type {
   IpcStreamFrame, IpcTransportAdapter, OperationIpcChannel, PingRequest, PingResponse,
   UnlistenFn,
 } from './ipc/protocol';
-import { hasOperationIdControlChar } from './ipc/validation';
+import {
+  NOOP_CHANNEL_HANDLER, buildIpcChannel, buildOperationIpcChannel,
+  unregisterTauriCallback,
+} from './ipc/channels';
+import type { RawChannelHandle } from './ipc/channels';
+import { buildRepoOperationExitDispatchArgs } from './ipc/validation';
+import type { RepoOperationExitActionKind } from './ipc/validation';
 
 export type { CommandError, CommandErrorCode } from './ipc/errors';
 export { isCommandError, normalizeCommandError } from './ipc/errors';
@@ -77,6 +80,8 @@ export {
   WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX, buildWindowBoundRepoSnapshotActionId,
   parseWindowBoundRepoSnapshotResponse,
 } from './ipc/window';
+export { getActiveIpcChannelCount } from './ipc/channels';
+export type { RepoOperationExitActionKind } from './ipc/validation';
 
 let customTransportAdapter: IpcTransportAdapter | null = null;
 
@@ -141,29 +146,7 @@ export async function invokeAiSecretStatus(): Promise<AiSecretStatusProbeResult>
     });
     return parseAiSecretStatusResponse(raw);
   } catch (err) {
-    const normalized = normalizeCommandError(err);
-    const confirmedConfigVersion = extractConfirmedAiConfigVersion(normalized);
-    const activeConfigVersion = extractActiveAiConfigVersion(normalized);
-    const boundEndpointFingerprint = extractBoundEndpointFingerprint(normalized);
-    const hasBoundEndpoint = extractHasBoundEndpoint(
-      normalized,
-      boundEndpointFingerprint,
-    );
-    const isMissing =
-      normalized.code === 'AuthFailed' &&
-      normalized.details !== null &&
-      typeof normalized.details === 'object' &&
-      (Reflect.get(normalized.details, 'reason') === 'keychain_missing' ||
-        Reflect.get(normalized.details, 'category') === 'NotFound');
-    return {
-      configured: false,
-      confirmedConfigVersion,
-      activeConfigVersion,
-      boundEndpointFingerprint,
-      hasBoundEndpoint,
-      endpointBindingRequired: false,
-      error: isMissing ? null : normalized,
-    };
+    return buildAiSecretStatusFallbackFromError(err);
   }
 }
 
@@ -243,48 +226,21 @@ export async function listenCurrentWindowIpcEvent<T = unknown>(
   return await listenIpcEvent<T>(eventName, handler);
 }
 
-const NOOP_CHANNEL_HANDLER = (): void => {};
-
-interface TauriInternalsCallbackRegistry {
-  unregisterCallback?: (id: number) => void;
-}
-
-const activeIpcChannelTokens = new Set<symbol>();
-
-/** 获取当前尚未释放的活跃 IpcChannel 数量 */
-export function getActiveIpcChannelCount(): number {
-  return activeIpcChannelTokens.size;
-}
-
-function getTauriCallbackRegistry(): TauriInternalsCallbackRegistry | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  const internals: unknown = Reflect.get(window, '__TAURI_INTERNALS__');
-  if (internals === null || typeof internals !== 'object') {
-    return null;
-  }
-  const unregisterFn: unknown = Reflect.get(internals, 'unregisterCallback');
+/** 构造真实 Tauri Channel 并绑定回调反注册清理逻辑（唯一 Channel SDK 接入点） */
+async function createTauriRawChannel<T>(
+  deliver: (message: T) => void,
+): Promise<RawChannelHandle> {
+  const { Channel } = await import('@tauri-apps/api/core');
+  const channel = new Channel<T>(deliver);
   return {
-    unregisterCallback:
-      typeof unregisterFn === 'function'
-        ? (id: number) => {
-            Reflect.apply(unregisterFn, internals, [id]);
-          }
-        : undefined,
+    rawChannel: channel,
+    detach: () => {
+      channel.onmessage = NOOP_CHANNEL_HANDLER;
+      if (typeof channel.id === 'number') {
+        unregisterTauriCallback(channel.id);
+      }
+    },
   };
-}
-
-function isStreamFrameRecord(value: unknown): value is IpcStreamFrame {
-  if (value === null || typeof value !== 'object') {
-    return false;
-  }
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.kind === 'string' &&
-    typeof candidate.seq === 'number' &&
-    Number.isFinite(candidate.seq)
-  );
 }
 
 /** 创建 Tauri Channel 的安全包装器（构造强制绑定双 ID、解绑清理底层回调注册表、忽略乱序/缺 ID/重复终态帧） */
@@ -292,323 +248,25 @@ export async function createIpcChannel<T = IpcStreamFrame>(
   onMessage: ((message: T) => void) | undefined,
   binding: IpcChannelBinding,
 ): Promise<IpcChannelLike<T>> {
-  if (
-    binding === null ||
-    binding === undefined ||
-    typeof binding !== 'object' ||
-    typeof binding.requestId !== 'string' ||
-    binding.requestId.trim().length === 0 ||
-    typeof binding.operationId !== 'string' ||
-    binding.operationId.trim().length === 0
-  ) {
-    const err: CommandError = {
-      code: 'InvalidInput',
-      message:
-        'createIpcChannel requires non-empty binding.requestId and binding.operationId.',
-      retryable: false,
-      details: {
-        hasRequestId:
-          typeof binding?.requestId === 'string' && binding.requestId.trim().length > 0,
-        hasOperationId:
-          typeof binding?.operationId === 'string' &&
-          binding.operationId.trim().length > 0,
-      },
-    };
-    throw err;
-  }
-
-  const boundRequestId = binding.requestId;
-  const boundOperationId = binding.operationId;
-  const channelToken = Symbol('ipc-channel');
-
-  let disposed = false;
-  let cancelled = false;
-  let terminalSeen = false;
-  let lastSeq = 0;
-  let detachRawHandler: (() => void) | null = null;
-
-  const deliver = (message: T): void => {
-    if (disposed || cancelled || terminalSeen) {
-      return;
-    }
-
-    if (!isStreamFrameRecord(message)) {
-      return;
-    }
-
-    const candidate = message as Record<string, unknown>;
-    const frameRequestId =
-      typeof candidate.requestId === 'string' ? candidate.requestId : null;
-    const frameOperationId =
-      typeof candidate.operationId === 'string' ? candidate.operationId : null;
-
-    // 任何帧（含 cancelled/failed/completed/delta/progress）均必须同时匹配绑定的双 ID
-    if (frameRequestId !== boundRequestId || frameOperationId !== boundOperationId) {
-      return;
-    }
-
-    if (message.seq <= lastSeq) {
-      return;
-    }
-
-    lastSeq = message.seq;
-
-    if (
-      message.kind === 'completed' ||
-      message.kind === 'failed' ||
-      message.kind === 'cancelled'
-    ) {
-      terminalSeen = true;
-    }
-
-    onMessage?.(message);
-  };
-
-  const dispose = (): void => {
-    if (disposed) {
-      return;
-    }
-    disposed = true;
-    activeIpcChannelTokens.delete(channelToken);
-    detachRawHandler?.();
-    detachRawHandler = null;
-  };
-
-  const cancel = (): void => {
-    if (cancelled) {
-      return;
-    }
-    cancelled = true;
-    dispose();
-  };
-
-  if (isTauriRuntime()) {
-    const { Channel } = await import('@tauri-apps/api/core');
-    const channel = new Channel<T>(deliver);
-    activeIpcChannelTokens.add(channelToken);
-    detachRawHandler = () => {
-      channel.onmessage = NOOP_CHANNEL_HANDLER;
-      if (typeof channel.id === 'number') {
-        getTauriCallbackRegistry()?.unregisterCallback?.(channel.id);
-      }
-    };
-
-    return {
-      get isDisposed() {
-        return disposed;
-      },
-      get isCancelled() {
-        return cancelled;
-      },
-      rawChannel: channel,
-      cancel,
-      dispose,
-    };
-  }
-
-  activeIpcChannelTokens.add(channelToken);
-
-  return {
-    get isDisposed() {
-      return disposed;
-    },
-    get isCancelled() {
-      return cancelled;
-    },
-    rawChannel: null,
-    cancel,
-    dispose,
-    emitLocal(message: T) {
-      deliver(message);
-    },
-  };
+  return await buildIpcChannel(
+    onMessage,
+    binding,
+    isTauriRuntime() ? createTauriRawChannel<T> : undefined,
+  );
 }
 
-
-/**
- * 创建仅绑定单个 `operationId` 的 M1.1 流式通道安全包装器（P1-01）：
- * - 构造强制校验 `boundOperationId` 为非空且无控制字符的字符串、`onFrame` 为函数；
- * - 严格按 `frame.operationId === boundOperationId` 过滤，忽略异 ID 帧；
- * - 严格校验 `frame.seq` 为 `>= 1` 的安全整数且严格递增（`frame.seq > lastSeq`），丢弃乱序/重复/非法 `seq`；
- * - 收到终态帧（`completed` / `failed` / `cancelled`）交付一次 `onFrame` 后立即锁定终止态，拒绝后续任何重复终态或迟到进度帧；
- * - 沿用 `activeIpcChannelTokens` 活跃通道计数，支持幂等 `close()`（与 `dispose()` / `cancel()` 等价释放计数并解绑底层回调）。
- */
+/** 创建仅绑定单个 `operationId` 的 M1.1 流式通道安全包装器（P1-01） */
 export async function createOperationIpcChannel<
   TFrame extends { operationId: string; seq: number },
 >(
   boundOperationId: string,
   onFrame: (frame: TFrame) => void,
 ): Promise<OperationIpcChannel<TFrame>> {
-  if (
-    typeof boundOperationId !== 'string' ||
-    boundOperationId.trim().length === 0 ||
-    hasOperationIdControlChar(boundOperationId)
-  ) {
-    const err: CommandError = {
-      code: 'InvalidInput',
-      message: 'createOperationIpcChannel 要求非空且不含控制字符的 boundOperationId。',
-      retryable: false,
-      details: {
-        reason: 'invalid_bound_operation_id',
-        hasOperationId:
-          typeof boundOperationId === 'string' && boundOperationId.trim().length > 0,
-      },
-    };
-    throw err;
-  }
-
-  if (typeof onFrame !== 'function') {
-    const err: CommandError = {
-      code: 'InvalidInput',
-      message: 'createOperationIpcChannel 要求提供有效的 onFrame 回调函数。',
-      retryable: false,
-      details: {
-        reason: 'invalid_on_frame_callback',
-        onFrameType: typeof onFrame,
-      },
-    };
-    throw err;
-  }
-
-  const channelToken = Symbol('operation-ipc-channel');
-
-  let closed = false;
-  let cancelled = false;
-  let terminalSeen = false;
-  let lastSeq = 0;
-  let detachRawHandler: (() => void) | null = null;
-
-  const deliver = (frame: TFrame): void => {
-    if (closed || cancelled || terminalSeen) {
-      return;
-    }
-
-    if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) {
-      return;
-    }
-
-    const frameOperationId: unknown = Reflect.get(frame, 'operationId');
-    if (typeof frameOperationId !== 'string' || frameOperationId !== boundOperationId) {
-      return;
-    }
-
-    const frameSeq: unknown = Reflect.get(frame, 'seq');
-    if (
-      typeof frameSeq !== 'number' ||
-      !Number.isSafeInteger(frameSeq) ||
-      frameSeq < 1 ||
-      frameSeq <= lastSeq
-    ) {
-      return;
-    }
-
-    lastSeq = frameSeq;
-
-    const frameKind: unknown = Reflect.get(frame, 'kind');
-    if (
-      frameKind === 'completed' ||
-      frameKind === 'failed' ||
-      frameKind === 'cancelled'
-    ) {
-      terminalSeen = true;
-    }
-
-    onFrame(frame);
-  };
-
-  const close = (): void => {
-    if (closed) {
-      return;
-    }
-    closed = true;
-    activeIpcChannelTokens.delete(channelToken);
-    detachRawHandler?.();
-    detachRawHandler = null;
-  };
-
-  const cancel = (): void => {
-    if (cancelled) {
-      return;
-    }
-    cancelled = true;
-    close();
-  };
-
-  if (isTauriRuntime()) {
-    const { Channel } = await import('@tauri-apps/api/core');
-    const channel = new Channel<TFrame>(deliver);
-    activeIpcChannelTokens.add(channelToken);
-    detachRawHandler = () => {
-      channel.onmessage = NOOP_CHANNEL_HANDLER;
-      if (typeof channel.id === 'number') {
-        getTauriCallbackRegistry()?.unregisterCallback?.(channel.id);
-      }
-    };
-
-    return {
-      boundOperationId,
-      get isClosed() {
-        return closed;
-      },
-      get isDisposed() {
-        return closed;
-      },
-      get isCancelled() {
-        return cancelled;
-      },
-      get isTerminal() {
-        return terminalSeen;
-      },
-      rawChannel: channel,
-      get onmessage() {
-        return closed ? NOOP_CHANNEL_HANDLER : deliver;
-      },
-      close,
-      dispose: close,
-      cancel,
-      emitLocal(frame: TFrame) {
-        deliver(frame);
-      },
-    };
-  }
-
-  const localRawChannel: {
-    readonly operationId: string;
-    onmessage: (frame: TFrame) => void;
-  } = {
-    operationId: boundOperationId,
-    onmessage: deliver,
-  };
-  activeIpcChannelTokens.add(channelToken);
-  detachRawHandler = () => {
-    localRawChannel.onmessage = NOOP_CHANNEL_HANDLER;
-  };
-
-  return {
+  return await buildOperationIpcChannel(
     boundOperationId,
-    get isClosed() {
-      return closed;
-    },
-    get isDisposed() {
-      return closed;
-    },
-    get isCancelled() {
-      return cancelled;
-    },
-    get isTerminal() {
-      return terminalSeen;
-    },
-    rawChannel: localRawChannel,
-    get onmessage() {
-      return closed ? NOOP_CHANNEL_HANDLER : deliver;
-    },
-    close,
-    dispose: close,
-    cancel,
-    emitLocal(frame: TFrame) {
-      deliver(frame);
-    },
-  };
+    onFrame,
+    isTauriRuntime() ? createTauriRawChannel<TFrame> : undefined,
+  );
 }
 
 /** 高层封装：调用 ping 探测双向 IPC 连通性 */
@@ -632,9 +290,6 @@ export function aiGenerateCommitMessage(
   });
 }
 
-/** 进行中仓库操作出口动作标识 */
-export type RepoOperationExitActionKind = 'continue' | 'skip' | 'abort';
-
 /** 通过冻结 action_dispatch 命令触发后端 git::cli_writer::execute_operation_exit */
 export async function invokeRepoOperationExit(params: {
   repoId: string;
@@ -643,32 +298,8 @@ export async function invokeRepoOperationExit(params: {
   expectedStateVersion?: number;
   expectedIndexVersion?: number;
 }): Promise<void> {
-  const trimmedRepoId = params.repoId.trim();
-  const trimmedOpId = params.operationId.trim();
-  if (trimmedRepoId.length === 0 || trimmedOpId.length === 0) {
-    const err: CommandError = {
-      code: 'InvalidInput',
-      message: 'invokeRepoOperationExit requires non-empty repoId and operationId.',
-      retryable: false,
-      details: { action: params.action },
-    };
-    throw err;
-  }
-
-  const hasExpectedVersions =
-    typeof params.expectedStateVersion === 'number' &&
-    Number.isSafeInteger(params.expectedStateVersion) &&
-    typeof params.expectedIndexVersion === 'number' &&
-    Number.isSafeInteger(params.expectedIndexVersion);
-
-  const actionId = hasExpectedVersions
-    ? `operation.exit:${params.action}:${trimmedOpId}:${params.expectedStateVersion}:${params.expectedIndexVersion}`
-    : `operation.exit:${params.action}:${trimmedOpId}`;
-
-  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
-    actionId,
-    repoId: trimmedRepoId,
-  });
+  const dispatchArgs = buildRepoOperationExitDispatchArgs(params);
+  await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, dispatchArgs);
 }
 
 let customNativeWindowBridge: NativeWindowBridge | null = null;

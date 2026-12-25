@@ -267,3 +267,42 @@ export function validateAllowedKeys(
     }
   }
 }
+
+/** 进行中仓库操作出口动作标识 */
+export type RepoOperationExitActionKind = 'continue' | 'skip' | 'abort';
+
+/** 校验并构造通过冻结 `action_dispatch` 触发仓库操作出口（continue / skip / abort）的载荷 */
+export function buildRepoOperationExitDispatchArgs(params: {
+  repoId: string;
+  action: RepoOperationExitActionKind;
+  operationId: string;
+  expectedStateVersion?: number;
+  expectedIndexVersion?: number;
+}): { actionId: string; repoId: string } {
+  const trimmedRepoId = params.repoId.trim();
+  const trimmedOpId = params.operationId.trim();
+  if (trimmedRepoId.length === 0 || trimmedOpId.length === 0) {
+    const err: CommandError = {
+      code: 'InvalidInput',
+      message: 'invokeRepoOperationExit requires non-empty repoId and operationId.',
+      retryable: false,
+      details: { action: params.action },
+    };
+    throw err;
+  }
+
+  const hasExpectedVersions =
+    typeof params.expectedStateVersion === 'number' &&
+    Number.isSafeInteger(params.expectedStateVersion) &&
+    typeof params.expectedIndexVersion === 'number' &&
+    Number.isSafeInteger(params.expectedIndexVersion);
+
+  const actionId = hasExpectedVersions
+    ? `operation.exit:${params.action}:${trimmedOpId}:${params.expectedStateVersion}:${params.expectedIndexVersion}`
+    : `operation.exit:${params.action}:${trimmedOpId}`;
+
+  return {
+    actionId,
+    repoId: trimmedRepoId,
+  };
+}
