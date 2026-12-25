@@ -1,0 +1,183 @@
+//! 只读 Git 命令构造与执行。
+
+use super::{FrozenRepoIdentity, RepoConsistencyAnchor};
+use crate::env_fix::CancellationToken;
+use crate::env_fix::CommandOutput;
+use crate::env_fix::ProcessRunner;
+use crate::ipc::AppError;
+use crate::platform;
+use crate::platform::AuthMode;
+use crate::platform::PathResolutionMode;
+use crate::repo_manager::RepoHandle;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// 全只读 Git 命令固定全局参数（严禁写可选锁、禁用隐式刷新 Index、强制字面量 pathspec、禁色、禁用 fsmonitor/C 转义/自动 GC）
+pub(super) const READONLY_GIT_GLOBAL_ARGS: &[&str] = &[
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "color.ui=false",
+];
+
+/// 已确认的规范仓库身份绑定（用于将只读 Git 子进程显式锁定至 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GitRepoBinding {
+    pub(super) worktree_root: PathBuf,
+    pub(super) git_dir: PathBuf,
+    pub(super) common_dir: PathBuf,
+    pub(super) is_linked_worktree: bool,
+}
+
+impl GitRepoBinding {
+    pub(super) fn from_handle(handle: &RepoHandle) -> Self {
+        Self {
+            worktree_root: handle.worktree_root().to_path_buf(),
+            git_dir: handle.git_dir().to_path_buf(),
+            common_dir: handle.common_dir().to_path_buf(),
+            is_linked_worktree: handle.is_linked_worktree(),
+        }
+    }
+
+    pub(super) fn from_anchor(anchor: &RepoConsistencyAnchor) -> Self {
+        Self {
+            worktree_root: anchor.canonical_worktree_root.clone(),
+            git_dir: anchor.canonical_git_dir.clone(),
+            common_dir: anchor.canonical_common_dir.clone(),
+            is_linked_worktree: anchor.is_linked_worktree,
+        }
+    }
+
+    pub(super) fn from_frozen(frozen: &FrozenRepoIdentity) -> Self {
+        Self {
+            worktree_root: frozen.worktree_root.clone(),
+            git_dir: frozen.git_dir.clone(),
+            common_dir: frozen.common_dir.clone(),
+            is_linked_worktree: frozen.is_linked_worktree,
+        }
+    }
+}
+
+/// 为 Git CLI 环境变量准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
+pub(super) fn path_for_git_env(path: &Path) -> OsString {
+    if platform::current_platform() == platform::PlatformTarget::Windows {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return OsString::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return OsString::from(rest);
+                }
+            }
+        }
+    }
+    path.as_os_str().to_os_string()
+}
+
+/// 构造显式绑定仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 适用时 `GIT_COMMON_DIR`）并清理外部干扰 `GIT_*` 的只读 Git 命令
+pub(super) fn build_readonly_git_command(
+    runner: &ProcessRunner,
+    cwd: &Path,
+    binding: Option<&GitRepoBinding>,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+) -> std::process::Command {
+    let mut full_args: Vec<OsString> = Vec::with_capacity(
+        READONLY_GIT_GLOBAL_ARGS.len() + extra_global_args.len() + subcommand_args.len(),
+    );
+    for arg in READONLY_GIT_GLOBAL_ARGS {
+        full_args.push(OsString::from(arg));
+    }
+    full_args.extend(extra_global_args.iter().cloned());
+    full_args.extend(subcommand_args.iter().cloned());
+
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(cwd),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(repo_binding) = binding {
+        cmd.env("GIT_DIR", path_for_git_env(&repo_binding.git_dir));
+        cmd.env(
+            "GIT_WORK_TREE",
+            path_for_git_env(&repo_binding.worktree_root),
+        );
+        if repo_binding.common_dir != repo_binding.git_dir {
+            cmd.env("GIT_COMMON_DIR", path_for_git_env(&repo_binding.common_dir));
+        } else {
+            cmd.env_remove("GIT_COMMON_DIR");
+        }
+    }
+    platform::strip_unconfigured_inherited_git_env(&mut cmd);
+    cmd
+}
+
+/// 组装显式绑定仓库规范身份并带全套防写入与防颜色污染参数的只读 Git 子进程并异步执行
+pub(super) async fn run_readonly_git(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let cmd = build_readonly_git_command(
+        runner,
+        &binding.worktree_root,
+        Some(binding),
+        extra_global_args,
+        subcommand_args,
+    );
+    runner.run_command(cmd, cancel, Some(timeout)).await
+}
+
+/// 在排他临时目录内执行无仓库上下文的只读 Git 命令（仅供 `git diff --no-index` 使用，不绑定仓库 `GIT_DIR`）
+pub(super) async fn run_readonly_git_no_repo(
+    runner: &ProcessRunner,
+    cwd: &Path,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let cmd = build_readonly_git_command(runner, cwd, None, extra_global_args, subcommand_args);
+    runner.run_command(cmd, cancel, Some(timeout)).await
+}
+
+/// 强制 `LC_ALL=C` / `LANG=C` 运行绑定仓库规范身份的只读 Git 子进程（保证 `%(upstream:track)` 等格式输出不受宿主语言影响）
+pub(super) async fn run_readonly_git_c_locale(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    extra_global_args: &[OsString],
+    subcommand_args: &[OsString],
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let mut cmd = build_readonly_git_command(
+        runner,
+        &binding.worktree_root,
+        Some(binding),
+        extra_global_args,
+        subcommand_args,
+    );
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    runner.run_command(cmd, cancel, Some(timeout)).await
+}
