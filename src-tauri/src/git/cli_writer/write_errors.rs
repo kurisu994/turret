@@ -5,14 +5,68 @@ use super::commit_oid::{
 };
 use crate::env_fix::CommandOutput;
 use crate::ipc::AppError;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-pub(super) fn detect_external_lock_from_stderr(
+/// 从 `git_dir/commondir` 解析 linked worktree 对应的共享 `common_dir`（普通仓直接返回 `git_dir`）
+fn resolve_git_common_dir_for_lock(git_dir: &Path) -> PathBuf {
+    let commondir_file = git_dir.join("commondir");
+    let Ok(raw) = fs::read_to_string(&commondir_file) else {
+        return git_dir.to_path_buf();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return git_dir.to_path_buf();
+    }
+    let rel_or_abs = PathBuf::from(trimmed);
+    let candidate = if rel_or_abs.is_absolute() {
+        rel_or_abs
+    } else {
+        git_dir.join(rel_or_abs)
+    };
+    fs::canonicalize(&candidate).unwrap_or(candidate)
+}
+
+/// 从 `could not lock config file <path>: ...` 错误输出中提取绝对配置文件路径并转为 `.lock` 路径
+fn extract_config_lock_path_from_stderr(stderr: &str) -> Option<String> {
+    const MARKER: &str = "could not lock config file ";
+    let lower = stderr.to_ascii_lowercase();
+    let idx = lower.find(MARKER)?;
+    let tail = &stderr[idx + MARKER.len()..];
+    let first_line = tail.lines().next()?.trim();
+    let raw_target = first_line
+        .rsplit_once(':')
+        .map(|(lhs, _)| lhs.trim())
+        .unwrap_or(first_line)
+        .trim_matches(|ch| ch == '\'' || ch == '"');
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target_path = Path::new(raw_target);
+    if !target_path.is_absolute() {
+        return None;
+    }
+    let lock_str = if raw_target.to_ascii_lowercase().ends_with(".lock") {
+        raw_target.to_string()
+    } else {
+        format!("{raw_target}.lock")
+    };
+    Some(sanitize_hook_diagnostic(&lock_str))
+}
+
+/// 识别外部 Git 锁（兼容普通仓、linked worktree 共享 `common_dir/config.lock` 与 `extensions.worktreeConfig`）
+pub(super) fn detect_external_lock_from_stderr_with_common_dir(
     stderr: &str,
     git_dir: &Path,
+    common_dir: Option<&Path>,
 ) -> Option<Option<String>> {
     let lower = stderr.to_ascii_lowercase();
-    let is_lock = lower.contains("another git process seems to be running")
+    let is_config_lock = lower.contains("could not lock config file")
+        && (lower.contains("file exists")
+            || lower.contains("already exists")
+            || lower.contains("unable to lock"));
+    let is_lock = is_config_lock
+        || lower.contains("another git process seems to be running")
         || (lower.contains("unable to create")
             && lower.contains(".lock")
             && (lower.contains("file exists") || lower.contains("already exists")))
@@ -29,12 +83,44 @@ pub(super) fn detect_external_lock_from_stderr(
     if let Some(quoted_lock) = extract_quoted_lock_path(stderr) {
         return Some(Some(quoted_lock));
     }
+    if is_config_lock {
+        if let Some(abs_config_lock) = extract_config_lock_path_from_stderr(stderr) {
+            return Some(Some(abs_config_lock));
+        }
+        let resolved_common = common_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_git_common_dir_for_lock(git_dir));
+        let worktree_cfg_lock = git_dir.join("config.worktree.lock");
+        let common_cfg_lock = resolved_common.join("config.lock");
+        let git_cfg_lock = git_dir.join("config.lock");
+        let chosen = if lower.contains("config.worktree")
+            || (resolved_common != git_dir
+                && fs::symlink_metadata(&worktree_cfg_lock).is_ok()
+                && fs::symlink_metadata(&common_cfg_lock).is_err())
+        {
+            worktree_cfg_lock
+        } else if fs::symlink_metadata(&common_cfg_lock).is_ok() || resolved_common != git_dir {
+            common_cfg_lock
+        } else if fs::symlink_metadata(&git_cfg_lock).is_ok() {
+            git_cfg_lock
+        } else {
+            common_cfg_lock
+        };
+        return Some(Some(sanitize_hook_diagnostic(&chosen.to_string_lossy())));
+    }
     if lower.contains("index.lock") {
         return Some(Some(sanitize_hook_diagnostic(
             &git_dir.join("index.lock").to_string_lossy(),
         )));
     }
     Some(None)
+}
+
+pub(super) fn detect_external_lock_from_stderr(
+    stderr: &str,
+    git_dir: &Path,
+) -> Option<Option<String>> {
+    detect_external_lock_from_stderr_with_common_dir(stderr, git_dir, None)
 }
 
 pub(super) fn extract_quoted_lock_path(stderr: &str) -> Option<String> {
@@ -107,9 +193,10 @@ fn is_non_hook_commit_failure(lower_stderr: &str, lower_stdout: &str) -> bool {
             .any(|p| lower_stderr.contains(p) || lower_stdout.contains(p))
 }
 
-pub(super) fn classify_git_write_error(
+pub(super) fn classify_git_write_error_with_common_dir(
     output: &CommandOutput,
     git_dir: &Path,
+    common_dir: Option<&Path>,
     operation_id: &str,
     context: &str,
 ) -> AppError {
@@ -123,7 +210,9 @@ pub(super) fn classify_git_write_error(
     }
     if !output.timed_out {
         let raw_stderr = output.stderr_lossy();
-        if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
+        if let Some(lock_path) =
+            detect_external_lock_from_stderr_with_common_dir(&raw_stderr, git_dir, common_dir)
+        {
             let detail = sanitize_hook_diagnostic(raw_stderr.trim());
             let msg = if detail.is_empty() {
                 format!("{context}: blocked by external Git lock")
@@ -136,6 +225,15 @@ pub(super) fn classify_git_write_error(
         }
     }
     output.to_git_error(context, Some(operation_id.to_string()))
+}
+
+pub(super) fn classify_git_write_error(
+    output: &CommandOutput,
+    git_dir: &Path,
+    operation_id: &str,
+    context: &str,
+) -> AppError {
+    classify_git_write_error_with_common_dir(output, git_dir, None, operation_id, context)
 }
 
 pub(super) fn classify_commit_error(

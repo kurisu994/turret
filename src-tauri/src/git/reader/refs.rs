@@ -3,11 +3,11 @@
 use super::{
     compute_rev_list_ahead_behind, is_valid_oid_bytes, make_stale_state_error,
     parse_porcelain_v1_z_entries, parse_upstream_track_c_locale, probe_head_state_readonly,
-    read_configured_remotes_readonly, read_fetch_head_timestamp_ms,
-    resolve_remote_name_for_tracking_ref, run_readonly_git_c_locale,
-    run_readonly_git_with_filter_recovery, trim_ascii_bytes, validate_handle_repo_id,
-    verify_active_repo_session, verify_live_handle_paths_and_binding, RawDiffBasis,
-    UpstreamTrackParse, MAX_SCAN_CONSISTENCY_RETRIES, READONLY_GIT_TIMEOUT,
+    read_configured_remotes_readonly, read_effective_remote_fetch_refspecs_readonly,
+    read_fetch_head_timestamp_ms, resolve_remote_tracking_metadata_for_ref,
+    run_readonly_git_c_locale, run_readonly_git_with_filter_recovery, trim_ascii_bytes,
+    validate_handle_repo_id, verify_active_repo_session, verify_live_handle_paths_and_binding,
+    RawDiffBasis, UpstreamTrackParse, MAX_SCAN_CONSISTENCY_RETRIES, READONLY_GIT_TIMEOUT,
 };
 use crate::env_fix::EnvFixState;
 use crate::env_fix::ProcessRunner;
@@ -203,8 +203,10 @@ pub(super) async fn list_refs_with_env_internal(
             AppError::internal_error(format!("Failed joining FETCH_HEAD mtime read: {err}"))
         })?;
 
-        // 4. 读取已配置远端名并执行 `git for-each-ref`（C locale）枚举全部本地分支、远端分支与标签
+        // 4. 读取已配置远端名、有效 fetch refspec 并执行 `git for-each-ref`（C locale）枚举全部本地分支、远端分支与标签
         let configured_remotes = read_configured_remotes_readonly(&runner, &binding).await?;
+        let fetch_refspecs_by_remote =
+            read_effective_remote_fetch_refspecs_readonly(&runner, &binding).await?;
         let ref_args = [
             OsString::from("for-each-ref"),
             OsString::from("--sort=refname"),
@@ -317,6 +319,7 @@ pub(super) async fn list_refs_with_env_internal(
                     upstream_full_name,
                     ahead_behind,
                     remote_name: None,
+                    trackable_branch_name: None,
                 });
             } else if let Some(short) = rec.full_name.strip_prefix("refs/remotes/") {
                 // 跳过远端符号引用（例如 `refs/remotes/origin/HEAD`）
@@ -324,8 +327,12 @@ pub(super) async fn list_refs_with_env_internal(
                     continue;
                 }
                 let short_name = short.to_string();
-                let remote_name =
-                    resolve_remote_name_for_tracking_ref(&short_name, &configured_remotes);
+                let (remote_name, trackable_branch_name) = resolve_remote_tracking_metadata_for_ref(
+                    &rec.full_name,
+                    &short_name,
+                    &configured_remotes,
+                    &fetch_refspecs_by_remote,
+                );
                 remote_branches.push(RefEntry {
                     full_name: rec.full_name,
                     short_name,
@@ -335,6 +342,7 @@ pub(super) async fn list_refs_with_env_internal(
                     upstream_full_name: None,
                     ahead_behind: None,
                     remote_name,
+                    trackable_branch_name,
                 });
             } else if let Some(short) = rec.full_name.strip_prefix("refs/tags/") {
                 let short_name = short.to_string();
@@ -347,6 +355,7 @@ pub(super) async fn list_refs_with_env_internal(
                     upstream_full_name: None,
                     ahead_behind: None,
                     remote_name: None,
+                    trackable_branch_name: None,
                 });
             }
         }

@@ -64,7 +64,7 @@ fn validate_branch_expected_state_version(value: u64) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 校验分支写请求中的 Git 引用或提交参数（非空、无空白或控制字符、拒绝以 `'-'` 开头防选项注入）
+/// 校验分支写请求中的 Git 引用或提交参数（非空、无空白/BOM/控制字符、拒绝以 `'-'` 开头防选项注入，R3-P1-06）
 fn validate_branch_ref_arg(field_name: &str, raw: &str) -> Result<(), AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -72,7 +72,10 @@ fn validate_branch_ref_arg(field_name: &str, raw: &str) -> Result<(), AppError> 
             "{field_name} must not be empty"
         )));
     }
-    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\u{FEFF}')
+    {
         return Err(AppError::invalid_input(format!(
             "{field_name} must not contain whitespace or control characters"
         )));
@@ -118,13 +121,94 @@ pub(super) fn normalize_local_branch_name(field_name: &str, raw: &str) -> Result
     Ok(raw.to_string())
 }
 
-/// 校验创建本地分支请求参数（防空值、控制字符、非法分支名、版本号越界与 `'-'` 选项注入）
+/// 校验启用 `track_upstream` 时的远端跟踪分支起点词法规则（与前端 `m11-refs.ts` 保持 100% 一致）：
+/// - 拒绝空值/空白/控制字符、以 `'-'` 开头选项注入、本地分支（`refs/heads/...`）、标签（`refs/tags/...`）及其他非 `refs/remotes/` 命名空间；
+/// - 拒绝裸 40/64 位十六进制 OID、单段无斜杠短名、修订表达式（`:` / `..` / `@{` / `~` / `^` 等）；
+/// - 仅在词法层拒绝顶层两段 `<remote>/HEAD` 形式；含三段及以上的嵌套 `HEAD`（如 `origin/feature/HEAD`）放行至仓库语义层结合真实远端与 `symbolic-ref` 核验。
+pub(crate) fn validate_track_upstream_start_point_lexical(raw: &str) -> Result<(), AppError> {
+    validate_branch_ref_arg("startPoint", raw)?;
+
+    if raw.starts_with("refs/heads/") {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支仅支持远端跟踪分支，拒绝本地分支引用 '{raw}'"
+        )));
+    }
+    if raw.starts_with("refs/tags/") {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支仅支持远端跟踪分支，拒绝标签引用 '{raw}'"
+        )));
+    }
+    if raw.starts_with("refs/") && !raw.starts_with("refs/remotes/") {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支仅支持 refs/remotes/<remote>/<branch> 远端引用，拒绝 '{raw}'"
+        )));
+    }
+    if matches!(raw.len(), 40 | 64) && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支不接受裸提交 OID '{raw}'，请指定具体的远端跟踪分支引用"
+        )));
+    }
+    if raw == "HEAD"
+        || raw == "@"
+        || raw.contains(':')
+        || raw.contains("..")
+        || raw.contains("@{")
+        || raw.contains("//")
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.ends_with('.')
+        || raw
+            .chars()
+            .any(|ch| matches!(ch, '~' | '^' | '?' | '*' | '[' | '\\' | '\x7f'))
+    {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支的起点 '{raw}' 不是合法的远端跟踪分支引用"
+        )));
+    }
+
+    let rel = raw.strip_prefix("refs/remotes/").unwrap_or(raw);
+    if !rel.contains('/') {
+        return Err(AppError::invalid_input(format!(
+            "创建本地跟踪分支需要合法的远端跟踪分支（如 refs/remotes/origin/main），不接受裸提交 OID 或无远端前缀的引用 '{raw}'"
+        )));
+    }
+
+    let segments: Vec<&str> = rel.split('/').collect();
+    for segment in &segments {
+        if segment.is_empty()
+            || *segment == "."
+            || *segment == ".."
+            || segment.starts_with('.')
+            || segment.ends_with(".lock")
+        {
+            return Err(AppError::invalid_input(format!(
+                "远端跟踪分支引用 '{raw}' 包含非法路径段 '{segment}'"
+            )));
+        }
+    }
+    if segments.len() == 2 && segments[1] == "HEAD" {
+        return Err(AppError::invalid_input(format!(
+            "不允许基于远端 HEAD 符号引用 '{raw}' 创建本地跟踪分支，请选择具体的远端分支"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验创建本地分支请求参数（防空值、控制字符、非法分支名、版本号越界与 `'-'` 选项注入；
+/// 当 `track_upstream == true` 时强制校验 `startPoint` 必须为合法远端跟踪分支引用）
 pub(crate) fn validate_branch_create_request(req: &BranchCreateRequest) -> Result<(), AppError> {
     validate_branch_required_token("repoId", &req.repo_id)?;
     validate_branch_required_token("operationId", &req.operation_id)?;
     validate_branch_expected_state_version(req.expected_state_version)?;
     validate_plain_branch_name("name", &req.name, true)?;
-    if let Some(ref start_point) = req.start_point {
+    if req.track_upstream {
+        let Some(ref start_point) = req.start_point else {
+            return Err(AppError::invalid_input(
+                "创建本地跟踪分支时必须指定合法的远端跟踪分支起点（startPoint）",
+            ));
+        };
+        validate_track_upstream_start_point_lexical(start_point)?;
+    } else if let Some(ref start_point) = req.start_point {
         validate_branch_ref_arg("startPoint", start_point)?;
     }
     Ok(())
@@ -301,6 +385,7 @@ pub(super) async fn exact_ref_exists(
         OsString::from("show-ref"),
         OsString::from("--verify"),
         OsString::from("--quiet"),
+        OsString::from("--"),
         OsString::from(full_ref),
     ];
     let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);

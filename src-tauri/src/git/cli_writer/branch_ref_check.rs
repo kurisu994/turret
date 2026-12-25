@@ -3,10 +3,12 @@
 use super::commit_oid::{
     assemble_sanitized_hook_failure_detail, extract_path_basename, is_shell_program_basename,
 };
-use super::write_errors::{classify_git_write_error, detect_external_lock_from_stderr};
+use super::write_errors::{
+    classify_git_write_error_with_common_dir, detect_external_lock_from_stderr_with_common_dir,
+};
 use super::write_support::{build_readonly_aux_git_command, probe_state_async};
 use super::AUX_GIT_TIMEOUT;
-use crate::env_fix::{CommandOutput, ProcessRunner};
+use crate::env_fix::{CancellationToken, CommandOutput, ProcessRunner};
 use crate::git::state;
 use crate::ipc::{AppError, HeadKind};
 use crate::platform::ExclusiveTempDir;
@@ -24,22 +26,24 @@ pub(super) enum LocalBranchRefState {
     Direct(String),
 }
 
-/// 纯只读探测 `refs/heads/<short>` 是缺失、符号引用还是直接提交引用（显式禁用可选锁，C-R2-P0-01）
-pub(super) async fn probe_local_branch_ref_state(
+/// 纯只读探测指定完整引用是缺失、符号引用还是直接对象引用（显式禁用可选锁，支持指定独立取消令牌）
+pub(super) async fn probe_local_branch_ref_state_with_cancel(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     full_ref: &str,
+    cancel: Option<&CancellationToken>,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<LocalBranchRefState, AppError> {
     let sym_args = [
         OsString::from("--no-optional-locks"),
         OsString::from("symbolic-ref"),
         OsString::from("-q"),
+        OsString::from("--"),
         OsString::from(full_ref),
     ];
     let sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs);
     let sym_out = runner
-        .run_command(sym_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command(sym_cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
     if sym_out.cancelled {
         return Err(AppError::cancelled(
@@ -55,36 +59,109 @@ pub(super) async fn probe_local_branch_ref_state(
     }
     // 退出码 1 表示该引用不是符号引用（或不存在）；其他非 1 错误上报失败以防静默跳过
     if sym_out.status_code != Some(1) {
-        return Err(classify_git_write_error(
+        return Err(classify_git_write_error_with_common_dir(
             &sym_out,
             &ctx.git_dir,
+            Some(&ctx.common_dir),
             &ctx.operation_id,
             "git symbolic-ref",
         ));
     }
 
-    match read_exact_ref_oid(runner, ctx, full_ref, extra_envs).await? {
+    match read_exact_ref_oid_with_cancel(runner, ctx, full_ref, cancel, extra_envs).await? {
         Some(oid) => Ok(LocalBranchRefState::Direct(oid)),
         None => Ok(LocalBranchRefState::Missing),
     }
 }
 
-/// 纯只读精确读取指定完整引用（如 `refs/heads/<short>`）当前指向的对象 OID（不存在返回 `Ok(None)`）
-pub(super) async fn read_exact_ref_oid(
+/// 纯只读探测指定完整引用是缺失、符号引用还是直接对象引用（显式禁用可选锁，C-R2-P0-01）
+pub(super) async fn probe_local_branch_ref_state(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<LocalBranchRefState, AppError> {
+    probe_local_branch_ref_state_with_cancel(runner, ctx, full_ref, ctx.cancel.as_ref(), extra_envs)
+        .await
+}
+
+/// 严格校验 `git show-ref --verify -- <full_ref>` 在非零退出时是否确凿表示引用不存在（R3-P1-05）：
+/// - 仅在退出码为 1 且 stderr 为空，或 Git 2.54+ 在 C locale 下退出码为 128 且 stderr 精确匹配
+///   `fatal: '<full_ref>' - not a valid ref` 时返回 `true`；其他非零退出一律按探测异常处理。
+pub(super) fn is_show_ref_verify_confirmed_absent(
+    status_code: Option<i32>,
+    stderr: &str,
+    full_ref: &str,
+) -> bool {
+    let trimmed_err = stderr.trim();
+    if status_code == Some(1) && trimmed_err.is_empty() {
+        return true;
+    }
+    if status_code == Some(128) && trimmed_err == format!("fatal: '{full_ref}' - not a valid ref") {
+        return true;
+    }
+    false
+}
+
+/// 严格解析 `git show-ref --verify -- <full_ref>` 退出码为 0 时的标准输出（R3-P1-05）：
+/// - 必须恰有一行非空输出 `<40/64位十六进制OID> <full_ref>`；
+/// - 任何空输出、多行输出、缺失分隔符、引用名不匹配或非法 OID 均返回 `Err`，绝不误判为引用不存在。
+pub(super) fn parse_show_ref_verify_output(stdout: &str, full_ref: &str) -> Result<String, String> {
+    let mut non_empty_lines = stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty());
+    let Some(first_line) = non_empty_lines.next() else {
+        return Err(format!(
+            "git show-ref --verify 对 '{full_ref}' 返回退出码 0，但输出为空"
+        ));
+    };
+    if non_empty_lines.next().is_some() {
+        return Err(format!(
+            "git show-ref --verify 对 '{full_ref}' 返回了多行异常输出"
+        ));
+    }
+    let Some((oid_str, ref_name)) = first_line.split_once(' ') else {
+        return Err(format!(
+            "git show-ref --verify 对 '{full_ref}' 输出格式损坏（缺少 OID 与引用分隔符）"
+        ));
+    };
+    if ref_name != full_ref {
+        return Err(format!(
+            "git show-ref --verify 返回引用名 '{ref_name}' 与目标 '{full_ref}' 不一致"
+        ));
+    }
+    if matches!(oid_str.len(), 40 | 64) && oid_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(oid_str.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "git show-ref --verify 对 '{full_ref}' 返回非法对象 OID（长度 {}）",
+            oid_str.len()
+        ))
+    }
+}
+
+/// 纯只读精确读取指定完整引用（如 `refs/heads/<short>`）当前指向的对象 OID（支持指定独立取消令牌，R3-P1-05）
+pub(super) async fn read_exact_ref_oid_with_cancel(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    cancel: Option<&CancellationToken>,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<Option<String>, AppError> {
     let args = [
         OsString::from("--no-optional-locks"),
         OsString::from("show-ref"),
         OsString::from("--verify"),
+        OsString::from("--"),
         OsString::from(full_ref),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let mut cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    cmd.env("LANGUAGE", "C");
     let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
     if output.cancelled {
         return Err(AppError::cancelled(
@@ -95,60 +172,84 @@ pub(super) async fn read_exact_ref_oid(
         ));
     }
     if !output.success {
-        if output.status_code == Some(1) {
+        let stderr = output.stderr_lossy();
+        if is_show_ref_verify_confirmed_absent(output.status_code, &stderr, full_ref) {
             return Ok(None);
         }
-        // 新版 Git（如 2.54）对不存在的引用执行 show-ref --verify（未加 --quiet）时
-        // 以 128 退出并提示 "not a valid ref"；此处按"引用不存在"处理，交由调用方继续解析标签/提交。
-        if output.status_code == Some(128) && output.stderr_lossy().contains("not a valid ref") {
-            return Ok(None);
-        }
-        return Err(classify_git_write_error(
+        return Err(classify_git_write_error_with_common_dir(
             &output,
             &ctx.git_dir,
+            Some(&ctx.common_dir),
             &ctx.operation_id,
             "git show-ref",
         ));
     }
     let stdout = output.stdout_lossy();
-    let Some(first_line) = stdout.lines().next() else {
-        return Ok(None);
-    };
-    let Some((oid_str, _)) = first_line.trim_end_matches('\r').split_once(' ') else {
-        return Ok(None);
-    };
-    let oid = oid_str.trim();
-    if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(Some(oid.to_ascii_lowercase()))
-    } else {
-        Ok(None)
+    match parse_show_ref_verify_output(&stdout, full_ref) {
+        Ok(oid) => Ok(Some(oid)),
+        Err(reason) => Err(AppError::git_error(
+            reason,
+            output.status_code,
+            Some(output.sanitized_stderr()),
+            Some(ctx.operation_id.clone()),
+            None,
+            None,
+        )),
     }
 }
 
-/// 检查单个工作树对应的 per-worktree `git_dir` 是否正通过 HEAD、Rebase（含 Detached HEAD 阶段）或 Bisect 占用目标分支（RES-R1-P1-10）
-fn worktree_git_dir_occupies_branch(wt_git_dir: &Path, full_ref: &str, short_name: &str) -> bool {
-    if let Ok(head_raw) = fs::read_to_string(wt_git_dir.join("HEAD")) {
+/// 纯只读精确读取指定完整引用（如 `refs/heads/<short>`）当前指向的对象 OID（不存在返回 `Ok(None)`）
+pub(super) async fn read_exact_ref_oid(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    read_exact_ref_oid_with_cancel(runner, ctx, full_ref, ctx.cancel.as_ref(), extra_envs).await
+}
+
+/// 读取可选工作树元数据文件：仅在 `ErrorKind::NotFound` 时返回 `Ok(None)`，
+/// 遇到权限拒绝、非 UTF-8、目标为目录等其他 IO 错误时必须向上报错，绝不静默跳过（R3-P1-03）。
+fn read_optional_worktree_metadata_file(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "读取工作树元数据文件 '{}' 失败（{:?}）：{err}",
+            path.display(),
+            err.kind()
+        )),
+    }
+}
+
+/// 检查单个工作树对应的 per-worktree `git_dir` 是否正通过 HEAD、Rebase（含 Detached HEAD 阶段）或 Bisect 占用目标分支（RES-R1-P1-10 / R3-P1-03）
+pub(super) fn worktree_git_dir_occupies_branch(
+    wt_git_dir: &Path,
+    full_ref: &str,
+    short_name: &str,
+) -> Result<bool, String> {
+    if let Some(head_raw) = read_optional_worktree_metadata_file(&wt_git_dir.join("HEAD"))? {
         if let Some(sym) = head_raw.trim().strip_prefix("ref:") {
             if sym.trim() == full_ref {
-                return true;
+                return Ok(true);
             }
         }
     }
     for rel in ["rebase-merge/head-name", "rebase-apply/head-name"] {
-        if let Ok(raw) = fs::read_to_string(wt_git_dir.join(rel)) {
+        if let Some(raw) = read_optional_worktree_metadata_file(&wt_git_dir.join(rel))? {
             let val = raw.trim();
             if val == full_ref || val == short_name {
-                return true;
+                return Ok(true);
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string(wt_git_dir.join("BISECT_START")) {
+    if let Some(raw) = read_optional_worktree_metadata_file(&wt_git_dir.join("BISECT_START"))? {
         let val = raw.trim();
         if val == short_name || val == full_ref {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// 从 `git worktree list --porcelain` 输出中查找直接检出目标分支的工作树路径（供单测与历史调用方兼容）
@@ -193,11 +294,12 @@ fn parse_worktree_porcelain_entries(stdout: &str, full_ref: &str) -> (Option<Str
     (owner, all_worktrees)
 }
 
-/// 只读检查目标本地分支是否正被主工作树或任一 linked worktree 占用（涵盖检出、Detached 阶段 Rebase 与 Bisect，对齐 Git `branch.c` 保护，RES-R1-P1-10）
-pub(super) async fn find_worktree_using_branch(
+/// 只读检查目标本地分支是否正被主工作树或任一 linked worktree 占用（支持指定独立取消令牌，R2-P1-05 / R2-P1-06）
+pub(super) async fn find_worktree_using_branch_with_cancel(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     full_ref: &str,
+    cancel: Option<&CancellationToken>,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<Option<String>, AppError> {
     let short_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
@@ -209,7 +311,7 @@ pub(super) async fn find_worktree_using_branch(
     ];
     let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
     if output.cancelled {
         return Err(AppError::cancelled(
@@ -220,9 +322,10 @@ pub(super) async fn find_worktree_using_branch(
         ));
     }
     if !output.success {
-        return Err(classify_git_write_error(
+        return Err(classify_git_write_error_with_common_dir(
             &output,
             &ctx.git_dir,
+            Some(&ctx.common_dir),
             &ctx.operation_id,
             "git worktree list",
         ));
@@ -233,66 +336,98 @@ pub(super) async fn find_worktree_using_branch(
         return Ok(direct_owner);
     }
 
-    // 扫描主仓 common_dir、全部 common_dir/worktrees/* 与各工作树 git_dir 的进行中操作（Rebase / Bisect Detached 态）
+    // 扫描主仓 common_dir、全部 common_dir/worktrees/* 与各工作树 git_dir 的进行中操作（Rebase / Bisect Detached 态）；
+    // R3-P1-03：仅允许 ErrorKind::NotFound 视为不存在，遇到权限错误、目录枚举错误或路径解析失败必须显式返回 Err。
     let common_dir = ctx.common_dir.clone();
     let git_dir = ctx.git_dir.clone();
     let full_ref_owned = full_ref.to_string();
     let short_owned = short_name.to_string();
-    let occupied = tokio::task::spawn_blocking(move || {
-        if worktree_git_dir_occupies_branch(&common_dir, &full_ref_owned, &short_owned) {
-            return Some(common_dir.to_string_lossy().into_owned());
+    let occupied = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        if worktree_git_dir_occupies_branch(&common_dir, &full_ref_owned, &short_owned)? {
+            return Ok(Some(common_dir.to_string_lossy().into_owned()));
         }
         if git_dir != common_dir
-            && worktree_git_dir_occupies_branch(&git_dir, &full_ref_owned, &short_owned)
+            && worktree_git_dir_occupies_branch(&git_dir, &full_ref_owned, &short_owned)?
         {
-            return Some(git_dir.to_string_lossy().into_owned());
+            return Ok(Some(git_dir.to_string_lossy().into_owned()));
         }
         let worktrees_meta_dir = common_dir.join("worktrees");
-        if let Ok(entries) = fs::read_dir(&worktrees_meta_dir) {
-            for entry in entries.flatten() {
-                let wt_gd = entry.path();
-                if worktree_git_dir_occupies_branch(&wt_gd, &full_ref_owned, &short_owned) {
-                    let display = fs::read_to_string(wt_gd.join("gitdir"))
-                        .ok()
-                        .and_then(|s| {
-                            let p = PathBuf::from(s.trim());
-                            p.parent()
-                                .map(|parent| parent.to_string_lossy().into_owned())
-                        })
-                        .unwrap_or_else(|| wt_gd.to_string_lossy().into_owned());
-                    return Some(display);
+        match fs::read_dir(&worktrees_meta_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|err| {
+                        format!(
+                            "枚举工作树元数据目录 '{}' 失败（{:?}）：{err}",
+                            worktrees_meta_dir.display(),
+                            err.kind()
+                        )
+                    })?;
+                    let wt_gd = entry.path();
+                    if worktree_git_dir_occupies_branch(&wt_gd, &full_ref_owned, &short_owned)? {
+                        let display = fs::read_to_string(wt_gd.join("gitdir"))
+                            .ok()
+                            .and_then(|s| {
+                                let p = PathBuf::from(s.trim());
+                                p.parent()
+                                    .map(|parent| parent.to_string_lossy().into_owned())
+                            })
+                            .unwrap_or_else(|| wt_gd.to_string_lossy().into_owned());
+                        return Ok(Some(display));
+                    }
                 }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "读取工作树元数据目录 '{}' 失败（{:?}）：{err}",
+                    worktrees_meta_dir.display(),
+                    err.kind()
+                ));
             }
         }
         for wt_str in all_worktrees {
             let wt_path = PathBuf::from(&wt_str);
-            if let Ok(resolved) = state::resolve_git_paths(&wt_path) {
-                if worktree_git_dir_occupies_branch(
-                    &resolved.git_dir,
-                    &full_ref_owned,
-                    &short_owned,
-                ) {
-                    return Some(wt_str);
-                }
+            let resolved = state::resolve_git_paths(&wt_path).map_err(|err| {
+                format!(
+                    "解析工作树 '{}' 的 Git 元数据路径失败：{}",
+                    wt_path.display(),
+                    err.message
+                )
+            })?;
+            if worktree_git_dir_occupies_branch(&resolved.git_dir, &full_ref_owned, &short_owned)? {
+                return Ok(Some(wt_str));
             }
         }
-        None
+        Ok(None)
     })
     .await
     .map_err(|err| {
         AppError::internal_error(format!(
             "Failed joining worktree branch occupation check: {err}"
         ))
-    })?;
+    })?
+    .map_err(AppError::io_error)?;
 
     Ok(occupied)
 }
 
-/// 只读读取指定本地分支（`refs/heads/<short>`）配置的上游跟踪完整引用名（避免短名 `@{upstream}` 与标签冲突）
-pub(super) async fn read_branch_upstream_ref(
+/// 只读检查目标本地分支是否正被主工作树或任一 linked worktree 占用（涵盖检出、Detached 阶段 Rebase 与 Bisect，对齐 Git `branch.c` 保护，RES-R1-P1-10）
+pub(super) async fn find_worktree_using_branch(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    find_worktree_using_branch_with_cancel(runner, ctx, full_ref, ctx.cancel.as_ref(), extra_envs)
+        .await
+}
+
+/// 只读读取指定本地分支（`refs/heads/<short>`）配置的上游跟踪完整引用名（支持指定独立取消令牌）
+pub(super) async fn read_branch_upstream_ref_with_cancel(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    cancel: Option<&CancellationToken>,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<Option<String>, AppError> {
     let args = [
@@ -303,7 +438,7 @@ pub(super) async fn read_branch_upstream_ref(
     ];
     let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
     if output.cancelled {
         return Err(AppError::cancelled(
@@ -314,9 +449,10 @@ pub(super) async fn read_branch_upstream_ref(
         ));
     }
     if !output.success {
-        return Err(classify_git_write_error(
+        return Err(classify_git_write_error_with_common_dir(
             &output,
             &ctx.git_dir,
+            Some(&ctx.common_dir),
             &ctx.operation_id,
             "git for-each-ref",
         ));
@@ -327,6 +463,17 @@ pub(super) async fn read_branch_upstream_ref(
     } else {
         Ok(Some(trimmed))
     }
+}
+
+/// 只读读取指定本地分支（`refs/heads/<short>`）配置的上游跟踪完整引用名（避免短名 `@{upstream}` 与标签冲突）
+pub(super) async fn read_branch_upstream_ref(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    read_branch_upstream_ref_with_cancel(runner, ctx, full_ref, ctx.cancel.as_ref(), extra_envs)
+        .await
 }
 
 /// 只读检查 `ancestor_oid` 是否为 `descendant_rev` 的祖先提交（等价于 `git branch -d` 合并安全判定）
@@ -362,19 +509,21 @@ pub(super) async fn is_commit_ancestor(
     if output.status_code == Some(1) {
         return Ok(false);
     }
-    Err(classify_git_write_error(
+    Err(classify_git_write_error_with_common_dir(
         &output,
         &ctx.git_dir,
+        Some(&ctx.common_dir),
         &ctx.operation_id,
         "git merge-base --is-ancestor",
     ))
 }
 
-/// 可取消地将任意分支、标签、远端引用或提交 OID 解析为完整提交 OID（自动剥离附注标签，拒绝范围表达式与非提交对象）
-pub(super) async fn resolve_commit_oid_cancellable(
+/// 将任意分支、标签、远端引用或提交 OID 解析为完整提交 OID（支持指定独立取消令牌，自动剥离附注标签，拒绝非提交对象）
+pub(super) async fn resolve_commit_oid_with_cancel(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     rev: &str,
+    cancel: Option<&CancellationToken>,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<Option<String>, AppError> {
     let spec = format!("{rev}^{{commit}}");
@@ -390,7 +539,7 @@ pub(super) async fn resolve_commit_oid_cancellable(
     ];
     let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
     let output = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
     if output.cancelled {
         return Err(AppError::cancelled(
@@ -410,6 +559,16 @@ pub(super) async fn resolve_commit_oid_cancellable(
     } else {
         Ok(None)
     }
+}
+
+/// 可取消地将任意分支、标签、远端引用或提交 OID 解析为完整提交 OID（自动剥离附注标签，拒绝范围表达式与非提交对象）
+pub(super) async fn resolve_commit_oid_cancellable(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    rev: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<String>, AppError> {
+    resolve_commit_oid_with_cancel(runner, ctx, rev, ctx.cancel.as_ref(), extra_envs).await
 }
 
 /// 为分支检出类命令分配独立排他临时目录与 `trace2.jsonl` 路径（用于可靠检测 `post-checkout` Hook 失败）
@@ -526,7 +685,13 @@ pub(super) async fn classify_post_checkout_hook_failure_if_applicable(
         return None;
     }
     let raw_stderr = output.stderr_lossy();
-    if detect_external_lock_from_stderr(&raw_stderr, &ctx.git_dir).is_some() {
+    if detect_external_lock_from_stderr_with_common_dir(
+        &raw_stderr,
+        &ctx.git_dir,
+        Some(&ctx.common_dir),
+    )
+    .is_some()
+    {
         return None;
     }
 

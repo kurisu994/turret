@@ -229,14 +229,39 @@ mod ignored_worktree;
 #[cfg(test)]
 use ignored_worktree::IgnoredWorktreePaths;
 mod branch_ref_check;
+mod branch_remote_config;
+mod branch_remote_refspec;
+mod branch_remote_rollback;
+mod branch_remote_track;
 mod ignored_tree_check;
 #[cfg(test)]
-use branch_ref_check::{parse_worktree_porcelain_branch_owner, trace2_post_checkout_hook_failure};
+use branch_ref_check::{
+    is_show_ref_verify_confirmed_absent, parse_show_ref_verify_output,
+    parse_worktree_porcelain_branch_owner, trace2_post_checkout_hook_failure,
+    worktree_git_dir_occupies_branch,
+};
+#[cfg(test)]
+use branch_remote_refspec::resolve_forward_tracking_ref;
+pub(crate) use branch_remote_refspec::{
+    parse_remote_fetch_refspecs_from_config_null,
+    resolve_unique_tracking_target_from_fetch_refspecs,
+};
+#[cfg(test)]
+use branch_remote_track::{
+    classify_final_tracking_failure, classify_tracked_create_cancellation,
+    evaluate_post_write_tracking_verification, parse_git_config_get_all_null_output,
+    resolve_unique_fetch_mapping, FinalProbeState,
+};
 mod branch_errors;
 #[cfg(test)]
 use branch_errors::assemble_branch_response_in_write_lock;
 mod branch_create_rename;
 pub use branch_create_rename::{branch_create, branch_rename};
+#[cfg(test)]
+use branch_create_rename::{
+    branch_create_internal, branch_create_with_hooks, BranchCreatePreWriteHook,
+    BranchCreateTestHooks,
+};
 mod branch_delete;
 pub use branch_delete::branch_delete;
 #[cfg(test)]

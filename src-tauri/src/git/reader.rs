@@ -228,7 +228,8 @@ pub use types::{
 };
 use upstream::{
     compute_rev_list_ahead_behind, parse_upstream_track_c_locale, read_configured_remotes_readonly,
-    read_fetch_head_timestamp_ms, resolve_remote_name_for_tracking_ref, UpstreamTrackParse,
+    read_effective_remote_fetch_refspecs_readonly, read_fetch_head_timestamp_ms,
+    resolve_remote_tracking_metadata_for_ref, UpstreamTrackParse,
 };
 use worktree_file::{open_regular_worktree_file_safely, verify_opened_worktree_file_identity};
 

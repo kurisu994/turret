@@ -2,7 +2,9 @@
 
 use super::branch_ref_check::is_dirty_worktree_overwrite_diagnostic;
 use super::commit_oid::{assemble_sanitized_hook_failure_detail, sanitize_hook_diagnostic};
-use super::write_errors::{detect_external_lock_from_stderr, is_conflict_diagnostic};
+use super::write_errors::{
+    detect_external_lock_from_stderr_with_common_dir, is_conflict_diagnostic,
+};
 use crate::env_fix::CommandOutput;
 use crate::git::reader;
 use crate::git::state::RepoStateProbe;
@@ -33,11 +35,11 @@ fn merge_error_details(
     sanitize_json_value(serde_json::Value::Object(map))
 }
 
-/// 统一分类分支写操作（create/rename/delete/checkout/merge/rebase）的失败结果：
-/// 优先识别取消、超时、外部锁、Merge/Rebase 冲突态与本地脏改动/忽略文件防覆盖拒绝，所有诊断严格脱敏
-pub(super) fn classify_branch_write_error(
+/// 统一分类分支写操作（create/rename/delete/checkout/merge/rebase）的失败结果（支持显式传入 `common_dir` 以兼容 linked worktree 配置锁）
+pub(super) fn classify_branch_write_error_with_common_dir(
     output: &CommandOutput,
     git_dir: &Path,
+    common_dir: Option<&Path>,
     operation_id: &str,
     context: &str,
     post_conflict_probe: Option<&RepoStateProbe>,
@@ -57,7 +59,9 @@ pub(super) fn classify_branch_write_error(
     let raw_stderr = output.stderr_lossy();
     let raw_stdout = output.stdout_lossy();
 
-    if let Some(lock_path) = detect_external_lock_from_stderr(&raw_stderr, git_dir) {
+    if let Some(lock_path) =
+        detect_external_lock_from_stderr_with_common_dir(&raw_stderr, git_dir, common_dir)
+    {
         let detail = sanitize_hook_diagnostic(raw_stderr.trim());
         let msg = if detail.is_empty() {
             format!("{context}: blocked by external Git lock")
@@ -131,6 +135,24 @@ pub(super) fn classify_branch_write_error(
     }
 
     output.to_git_error(context, Some(operation_id.to_string()))
+}
+
+/// 统一分类分支写操作失败结果（未显式传 `common_dir` 时自动按 `git_dir/commondir` 解析）
+pub(super) fn classify_branch_write_error(
+    output: &CommandOutput,
+    git_dir: &Path,
+    operation_id: &str,
+    context: &str,
+    post_conflict_probe: Option<&RepoStateProbe>,
+) -> AppError {
+    classify_branch_write_error_with_common_dir(
+        output,
+        git_dir,
+        None,
+        operation_id,
+        context,
+        post_conflict_probe,
+    )
 }
 
 /// 在单仓写锁仍持有的区间内，将写后发布的 `RepoSnapshot` 与只读 `reader::list_refs_with_env` 组装为同版本 `BranchOperationResponse`；

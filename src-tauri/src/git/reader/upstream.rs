@@ -2,9 +2,14 @@
 
 use super::{run_readonly_git, GitRepoBinding, READONLY_GIT_TIMEOUT};
 use crate::env_fix::ProcessRunner;
+use crate::git::cli_writer::{
+    parse_remote_fetch_refspecs_from_config_null,
+    resolve_unique_tracking_target_from_fetch_refspecs,
+};
 use crate::ipc::AppError;
 use crate::ipc::RefAheadBehind;
 use crate::ipc::MAX_JS_SAFE_INT;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -76,22 +81,69 @@ pub(super) async fn read_configured_remotes_readonly(
     Ok(remotes)
 }
 
-/// 从 `refs/remotes/` 去除前缀后的短名（如 `origin/feature/diverged`）提取所属远端名
-pub(super) fn resolve_remote_name_for_tracking_ref(
+/// 纯只读读取当前仓库生效的全部 `remote.<name>.fetch` refspec 配置（与写端共用解析逻辑，R2-P2-02）
+pub(super) async fn read_effective_remote_fetch_refspecs_readonly(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+) -> Result<HashMap<String, Vec<String>>, AppError> {
+    let args = [
+        OsString::from("config"),
+        OsString::from("--list"),
+        OsString::from("--null"),
+    ];
+    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            None,
+            "Remote fetch refspec lookup cancelled",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(output.to_git_error(
+            &format!(
+                "git config --list failed in {}",
+                binding.worktree_root.display()
+            ),
+            None,
+        ));
+    }
+    Ok(parse_remote_fetch_refspecs_from_config_null(&output.stdout))
+}
+
+/// 从 `refs/remotes/` 去除前缀后的短名提取所属远端名及唯一可跟踪远端源分支短名（R2-P2-02 / R3-P2-01）：
+/// - 优先结合有效 `remote.<name>.fetch` refspec 推导唯一归属与源分支短名（例如自定义 refspec 下的 `release/HEAD`）；
+/// - 若无唯一有效 refspec 映射，则 `trackable_branch_name` 为 `None`，远端名退回最长远端名前缀兜底。
+pub(super) fn resolve_remote_tracking_metadata_for_ref(
+    full_remote_ref: &str,
     short_name: &str,
     configured_remotes: &[String],
-) -> Option<String> {
+    fetch_refspecs_by_remote: &HashMap<String, Vec<String>>,
+) -> (Option<String>, Option<String>) {
+    if let Some((mapped_remote, trackable_branch)) =
+        resolve_unique_tracking_target_from_fetch_refspecs(
+            full_remote_ref,
+            configured_remotes,
+            fetch_refspecs_by_remote,
+        )
+    {
+        return (Some(mapped_remote), Some(trackable_branch));
+    }
     for remote in configured_remotes {
         if short_name
             .strip_prefix(remote.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
         {
-            return Some(remote.clone());
+            return (Some(remote.clone()), None);
         }
     }
-    short_name
-        .split_once('/')
-        .map(|(prefix, _)| prefix.to_string())
+    (
+        short_name
+            .split_once('/')
+            .map(|(prefix, _)| prefix.to_string()),
+        None,
+    )
 }
 
 /// `git for-each-ref %(upstream:track)` 在 C locale 下的解析结果
