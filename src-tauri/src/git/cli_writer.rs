@@ -181,6 +181,10 @@ impl OperationExitRequest {
 
 mod write_support;
 #[cfg(test)]
+pub(crate) use sync_command::build_sync_git_command as build_sync_git_command_for_test;
+#[cfg(test)]
+pub(crate) use write_support::build_write_git_command_with_auth_and_envs as build_write_git_command_with_auth_and_envs_for_test;
+#[cfg(test)]
 use write_support::{
     build_readonly_aux_git_command, build_write_git_command, build_write_git_command_with_auth,
     build_write_git_command_with_auth_and_envs, path_for_git_env,

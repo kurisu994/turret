@@ -258,8 +258,89 @@ pub(super) fn build_write_git_command_with_auth(
     )
 }
 
-/// 构造绑定已验证仓库规范身份、可选隔离环境变量且可显式指定前后台认证/签名策略的写引擎 Git 命令（C-R1-P1-05 / P1-10）
-pub(super) fn build_write_git_command_with_auth_and_envs(
+/// 为 D0 隔离模式解析安全受控的 `core.hooksPath` 路径（P1-08）：
+/// - 若样仓默认 `<common_dir>/hooks` 不存在，或为安全常规目录且内部直接条目均非符号链接/重解析点、规范路径严格位于 `common_dir` 内，
+///   则锁定到 `<common_dir>/hooks`（保留样仓内受控默认 Hook，同时覆盖仓库 `.git/config` 或 `[include]` 的外部 `core.hooksPath`）；
+/// - 若 `<common_dir>/hooks` 或其中条目存在符号链接/重解析点逃逸风险，则指向不存在的内部哨兵路径以显式禁用外部 Hook。
+pub(super) fn resolve_d0_safe_hooks_path(common_dir: &Path) -> OsString {
+    let default_hooks = common_dir.join("hooks");
+    let default_safe = match fs::symlink_metadata(&default_hooks) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) => {
+            let dir_ok = !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && platform::is_symlink_or_reparse_point(&default_hooks)
+                    .is_ok_and(|is_link| !is_link)
+                && fs::canonicalize(&default_hooks)
+                    .ok()
+                    .zip(fs::canonicalize(common_dir).ok())
+                    .is_some_and(|(canon_hooks, canon_common)| {
+                        canon_hooks.starts_with(&canon_common)
+                    });
+            if dir_ok {
+                match fs::read_dir(&default_hooks) {
+                    Ok(entries) => entries.into_iter().all(|entry_res| {
+                        entry_res.is_ok_and(|entry| {
+                            let entry_path = entry.path();
+                            fs::symlink_metadata(&entry_path)
+                                .is_ok_and(|m| !m.file_type().is_symlink())
+                                && platform::is_symlink_or_reparse_point(&entry_path)
+                                    .is_ok_and(|is_link| !is_link)
+                        })
+                    }),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+
+    if default_safe {
+        path_for_git_env(&default_hooks)
+    } else {
+        path_for_git_env(&common_dir.join(".turret-d0-disabled-hooks"))
+    }
+}
+
+/// 为 D0 隔离模式下的 Git 命令前置受控 `-c` 配置覆盖（阻断仓库本地或 `[include]` 引入的外部 Hook、Askpass、凭据助手、fsmonitor 与 SSH 命令）
+pub(super) fn prepend_d0_isolation_git_config_args(
+    args: &[OsString],
+    safe_hooks_path: OsString,
+) -> Vec<OsString> {
+    let mut hooks_kv = OsString::from("core.hooksPath=");
+    hooks_kv.push(safe_hooks_path);
+
+    let mut prefixed = Vec::with_capacity(args.len() + 10);
+    prefixed.push(OsString::from("-c"));
+    prefixed.push(OsString::from("core.askPass="));
+    prefixed.push(OsString::from("-c"));
+    prefixed.push(OsString::from("credential.helper="));
+    prefixed.push(OsString::from("-c"));
+    prefixed.push(OsString::from("core.fsmonitor=false"));
+    prefixed.push(OsString::from("-c"));
+    prefixed.push(OsString::from("core.sshCommand=ssh -o BatchMode=yes"));
+    prefixed.push(OsString::from("-c"));
+    prefixed.push(hooks_kv);
+    prefixed.extend(args.iter().cloned());
+    prefixed
+}
+
+/// 为 D0 隔离模式下的 Git 子进程锁死非交互认证环境（禁止恢复宿主 Askpass/SSH/GPG 代理，绝不污染非隔离生产模式）
+pub(super) fn apply_d0_isolation_auth_env_lockdown(cmd: &mut std::process::Command) {
+    cmd.env_remove("SSH_AUTH_SOCK");
+    cmd.env_remove("GPG_AGENT_INFO");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GCM_INTERACTIVE", "never");
+    cmd.env("GIT_ASKPASS", "");
+    cmd.env("SSH_ASKPASS", "");
+    cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+}
+
+/// 构造绑定已验证仓库规范身份、可选隔离环境变量且可显式指定前后台认证/签名策略的写引擎 Git 命令（C-R1-P1-05 / P1-10 / D0 P1-08）
+pub(crate) fn build_write_git_command_with_auth_and_envs(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],
@@ -267,18 +348,34 @@ pub(super) fn build_write_git_command_with_auth_and_envs(
     auth_mode: AuthMode,
     extra_envs: &[(OsString, OsString)],
 ) -> std::process::Command {
-    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let d0_isolated = runner.is_d0_isolated();
+    let effective_auth = if d0_isolated {
+        AuthMode::BackgroundNonInteractive
+    } else {
+        auth_mode
+    };
+    let effective_args_owned = if d0_isolated {
+        Some(prepend_d0_isolation_git_config_args(
+            args,
+            resolve_d0_safe_hooks_path(&ctx.common_dir),
+        ))
+    } else {
+        None
+    };
+    let effective_args = effective_args_owned.as_deref().unwrap_or(args);
+
+    let arg_refs: Vec<&OsStr> = effective_args.iter().map(OsString::as_os_str).collect();
     let mut cmd = runner.build_git_std_command(
         None,
         &arg_refs,
         Some(&ctx.worktree_root),
-        auth_mode,
+        effective_auth,
         PathResolutionMode::BuiltinFastPaths,
     );
 
-    match auth_mode {
+    match effective_auth {
         AuthMode::ForegroundInteractive => {
-            // `build_std_command_os` 先剥离了所有继承 `GIT_*`；用户主动前台操作显式恢复安全凭据/SSH 助手白名单
+            // `build_std_command_os` 先剥离了所有继承 `GIT_*`；非隔离生产模式的前台操作显式恢复安全凭据/SSH 助手白名单
             for &key in FOREGROUND_AUTH_PRESERVED_GIT_ENVS {
                 if let Some(val) = std::env::var_os(key) {
                     if !val.is_empty() {
@@ -301,6 +398,10 @@ pub(super) fn build_write_git_command_with_auth_and_envs(
                 }
             }
         }
+    }
+
+    if d0_isolated {
+        apply_d0_isolation_auth_env_lockdown(&mut cmd);
     }
 
     cmd.env("GIT_DIR", path_for_git_env(&ctx.git_dir));

@@ -19,11 +19,37 @@ pub(super) const MAX_READONLY_DIFF_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// 测试钩子类型：允许在最后一次异步读取完成与最终身份复核之间注入确定性并发变更
 pub(super) type PostReadHook = Box<dyn FnOnce() + Send>;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read_raw_diff_for_fixed_snapshot_internal(
     fixed: &FixedIndexSnapshot,
     basis: RawDiffBasis,
     repo_path: Option<&str>,
     env_state: &EnvFixState,
+    cancel: Option<&CancellationToken>,
+    expected_override: Option<GitRepoBinding>,
+    after_read_hook: Option<PostReadHook>,
+) -> Result<RawDiffOutput, AppError> {
+    read_raw_diff_for_fixed_snapshot_with_envs_internal(
+        fixed,
+        basis,
+        repo_path,
+        env_state,
+        &[],
+        cancel,
+        expected_override,
+        after_read_hook,
+    )
+    .await
+}
+
+/// 带受控 Git 隔离环境变量覆盖的固定快照原始 Diff 内部实现（供 `RepoHandle` 入口透传 `git_env_overrides`）
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_raw_diff_for_fixed_snapshot_with_envs_internal(
+    fixed: &FixedIndexSnapshot,
+    basis: RawDiffBasis,
+    repo_path: Option<&str>,
+    env_state: &EnvFixState,
+    extra_envs: &[(std::ffi::OsString, std::ffi::OsString)],
     cancel: Option<&CancellationToken>,
     expected_override: Option<GitRepoBinding>,
     mut after_read_hook: Option<PostReadHook>,
@@ -105,7 +131,7 @@ pub(super) async fn read_raw_diff_for_fixed_snapshot_internal(
         None => None,
     };
 
-    let runner = ProcessRunner::new(env_state.clone());
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(extra_envs.to_vec());
     let index_unchanged = current_index_fp.content_equals(&fixed.index_fingerprint);
 
     match basis {

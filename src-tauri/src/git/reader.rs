@@ -113,7 +113,8 @@ use fingerprint::{
     hash_regular_file_bounded, read_up_to,
 };
 use fixed_diff::{
-    read_raw_diff_for_fixed_snapshot_internal, PostReadHook, MAX_READONLY_DIFF_FILE_BYTES,
+    read_raw_diff_for_fixed_snapshot_internal, read_raw_diff_for_fixed_snapshot_with_envs_internal,
+    PostReadHook, MAX_READONLY_DIFF_FILE_BYTES,
 };
 pub use history::{list_history, list_history_with_env};
 use history_cursor::{
@@ -193,7 +194,7 @@ pub use raw_diff::{
 use reconstruct::{reconstruct_fixed_single_unstaged_diff, reconstruct_fixed_staged_diff};
 use refs::MidReadAttemptHook;
 pub use refs::{list_refs, list_refs_with_env};
-use sha256::Sha256;
+pub(crate) use sha256::Sha256;
 pub use snapshot::scan_repo_snapshot;
 use snapshot::RepoConsistencyAnchor;
 pub(crate) use snapshot::{

@@ -1,7 +1,7 @@
 //! 纯 Rust SHA-256 摘要实现。
 
 /// 纯 Rust 标准库流式 SHA-256 实现（严格遵循 FIPS 180-4，无外部 crate 依赖）
-pub(super) struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
     buffer_len: usize,
@@ -87,7 +87,7 @@ impl Sha256 {
         0xc671_78f2,
     ];
 
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Self::H0,
             buffer: [0u8; 64],
@@ -96,7 +96,7 @@ impl Sha256 {
         }
     }
 
-    pub(super) fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
 
         if self.buffer_len > 0 {
@@ -152,7 +152,7 @@ impl Sha256 {
         digest
     }
 
-    pub(super) fn finalize_hex(self) -> String {
+    pub(crate) fn finalize_hex(self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let digest = self.finalize();
         let mut out = String::with_capacity(64);

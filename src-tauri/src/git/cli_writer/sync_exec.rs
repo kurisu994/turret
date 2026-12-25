@@ -119,9 +119,11 @@ pub(super) async fn run_sync_git_command(
         MAX_SYNC_DIAGNOSTIC_TAIL_BYTES,
     )));
     let extract_closed = Arc::new(AtomicBool::new(false));
+    let effective_auth_mode =
+        super::sync_progress::effective_sync_auth_mode(auth_mode, env_state.is_d0_isolated());
     let stderr_consumer = Arc::new(StdMutex::new(SyncStderrIncrementalConsumer::new(
         Arc::clone(&emitter),
-        auth_mode,
+        effective_auth_mode,
         Arc::clone(&extract_closed),
         MAX_SYNC_DIAGNOSTIC_TAIL_BYTES,
     )));

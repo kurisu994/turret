@@ -274,10 +274,20 @@ pub(super) async fn resolve_fresh_git_template_sha256_map_async(
     let tmp = ExclusiveTempDir::new("turret-git-tpl-probe").ok()?;
     let bare_dir = tmp.path().join("probe.git");
     let empty_cfg = tmp.path().join("empty.gitconfig");
-    let _ = fs::write(&empty_cfg, b"");
     let env_state = probe_env_override
         .cloned()
         .unwrap_or_else(|| EnvFixState::shared().clone());
+    let d0_isolated = env_state.is_d0_isolated();
+    let isolated_gnupg_dir = if d0_isolated {
+        let dir = tmp.path().join("gnupg");
+        fs::create_dir_all(&dir).ok()?;
+        fs::write(&empty_cfg, b"").ok()?;
+        Some(dir)
+    } else {
+        // 非隔离生产模式保持既有探针行为（P2-01）
+        let _ = fs::write(&empty_cfg, b"");
+        None
+    };
     let runner = ProcessRunner::new(env_state);
     let args = [
         OsString::from("init"),
@@ -301,6 +311,10 @@ pub(super) async fn resolve_fresh_git_template_sha256_map_async(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("LANG", "C");
+    if let Some(ref gnupg_dir) = isolated_gnupg_dir {
+        cmd.env("GNUPGHOME", path_for_git_env(gnupg_dir))
+            .env("GIT_CONFIG_SYSTEM", path_for_git_env(&empty_cfg));
+    }
 
     let output = runner
         .run_command(cmd, None, Some(probe_timeout))

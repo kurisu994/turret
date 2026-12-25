@@ -1,9 +1,13 @@
 //! 同步 Git 命令构造、认证与非交互环境参数装配及清理结果类型。
 
 use super::sync_progress::{
-    is_non_interactive_blocked_auth_env_key, FOREGROUND_AUTH_PRESERVED_GIT_ENVS,
+    effective_sync_auth_mode, is_non_interactive_blocked_auth_env_key,
+    FOREGROUND_AUTH_PRESERVED_GIT_ENVS,
 };
-use super::write_support::{is_protected_repo_identity_env_key, path_for_git_env};
+use super::write_support::{
+    apply_d0_isolation_auth_env_lockdown, is_protected_repo_identity_env_key, path_for_git_env,
+    prepend_d0_isolation_git_config_args, resolve_d0_safe_hooks_path,
+};
 use crate::env_fix::{CommandOutput, ProcessRunner};
 use crate::ipc::SyncAuthMode;
 use crate::platform::{AuthMode, PathResolutionMode};
@@ -12,9 +16,9 @@ use std::ffi::{OsStr, OsString};
 
 /// 构造远程同步（Fetch / Pull / Push）Git 子进程命令：
 /// - 绑定经校验的仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 可选 `GIT_COMMON_DIR`）与 `LC_ALL=C`；
-/// - `ForegroundInteractive`：保留系统 `SSH_AUTH_SOCK`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GCM_*` 等凭据助手，严禁强塞 `GIT_TERMINAL_PROMPT=0`；
-/// - `NonInteractive`：强制注入 `-c core.askPass=`、`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GIT_ASKPASS=""`、`SSH_ASKPASS=""` 与 SSH `BatchMode=yes`（仅作用于本次子进程，绝不污染用户 gitconfig）。
-pub(super) fn build_sync_git_command(
+/// - 非隔离生产模式 `ForegroundInteractive`：保留系统 `SSH_AUTH_SOCK`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GCM_*` 等凭据助手，严禁强塞 `GIT_TERMINAL_PROMPT=0`；
+/// - `NonInteractive` 或 D0 隔离模式：强制阻断宿主 Askpass/SSH 认证助手；D0 隔离模式额外约束 `core.hooksPath`、`credential.helper` 与 `core.fsmonitor`（P1-08）。
+pub(crate) fn build_sync_git_command(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],
@@ -22,7 +26,9 @@ pub(super) fn build_sync_git_command(
     non_interactive_editor: bool,
     extra_envs: &[(OsString, OsString)],
 ) -> std::process::Command {
-    let platform_auth = match auth_mode {
+    let d0_isolated = runner.is_d0_isolated();
+    let effective_mode = effective_sync_auth_mode(auth_mode, d0_isolated);
+    let platform_auth = match effective_mode {
         SyncAuthMode::ForegroundInteractive => AuthMode::ForegroundInteractive,
         SyncAuthMode::NonInteractive => AuthMode::BackgroundNonInteractive,
     };
@@ -36,14 +42,23 @@ pub(super) fn build_sync_git_command(
         full_args.push(OsString::from("-c"));
         full_args.push(OsString::from("core.editor=true"));
     }
-    if auth_mode == SyncAuthMode::NonInteractive {
+    if effective_mode == SyncAuthMode::NonInteractive && !d0_isolated {
         // 仅作用于本次子进程，阻断仓库/全局 core.askPass 弹出交互提示，绝不修改任何 gitconfig 文件
         full_args.push(OsString::from("-c"));
         full_args.push(OsString::from("core.askPass="));
     }
     full_args.extend(args.iter().cloned());
 
-    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let final_args = if d0_isolated {
+        prepend_d0_isolation_git_config_args(
+            &full_args,
+            resolve_d0_safe_hooks_path(&ctx.common_dir),
+        )
+    } else {
+        full_args
+    };
+
+    let arg_refs: Vec<&OsStr> = final_args.iter().map(OsString::as_os_str).collect();
     let mut cmd = runner.build_git_std_command(
         None,
         &arg_refs,
@@ -62,9 +77,9 @@ pub(super) fn build_sync_git_command(
         cmd.env("EDITOR", "true");
     }
 
-    match auth_mode {
+    match effective_mode {
         SyncAuthMode::ForegroundInteractive => {
-            // `build_std_command_os` 先统一剥离了所有继承 `GIT_*` 变量；前台模式显式恢复安全凭据/SSH 助手白名单
+            // `build_std_command_os` 先统一剥离了所有继承 `GIT_*` 变量；非隔离前台模式显式恢复安全凭据/SSH 助手白名单
             for &key in FOREGROUND_AUTH_PRESERVED_GIT_ENVS {
                 if let Some(val) = std::env::var_os(key) {
                     if !val.is_empty() {
@@ -84,8 +99,9 @@ pub(super) fn build_sync_git_command(
                 if is_protected_repo_identity_env_key(k) {
                     continue;
                 }
-                if k.as_encoded_bytes()
-                    .eq_ignore_ascii_case(b"GIT_SSH_COMMAND")
+                if !d0_isolated
+                    && k.as_encoded_bytes()
+                        .eq_ignore_ascii_case(b"GIT_SSH_COMMAND")
                 {
                     custom_ssh_cmd = Some(v.clone());
                     continue;
@@ -95,26 +111,30 @@ pub(super) fn build_sync_git_command(
                 }
                 cmd.env(k, v);
             }
-            // 无论宿主环境或测试注入了何种凭据助手，NonInteractive 均强制阻断交互认证
-            cmd.env("GIT_TERMINAL_PROMPT", "0");
-            cmd.env("GCM_INTERACTIVE", "never");
-            cmd.env("GIT_ASKPASS", "");
-            cmd.env("SSH_ASKPASS", "");
-            cmd.env("SSH_ASKPASS_REQUIRE", "never");
-            let effective_ssh = match custom_ssh_cmd {
-                Some(raw) if !raw.is_empty() => {
-                    let text = raw.to_string_lossy();
-                    if text.to_ascii_lowercase().contains("batchmode=yes") {
-                        raw
-                    } else {
-                        let mut merged = raw;
-                        merged.push(" -o BatchMode=yes");
-                        merged
+            if d0_isolated {
+                apply_d0_isolation_auth_env_lockdown(&mut cmd);
+            } else {
+                // 无论宿主环境或测试注入了何种凭据助手，NonInteractive 均强制阻断交互认证
+                cmd.env("GIT_TERMINAL_PROMPT", "0");
+                cmd.env("GCM_INTERACTIVE", "never");
+                cmd.env("GIT_ASKPASS", "");
+                cmd.env("SSH_ASKPASS", "");
+                cmd.env("SSH_ASKPASS_REQUIRE", "never");
+                let effective_ssh = match custom_ssh_cmd {
+                    Some(raw) if !raw.is_empty() => {
+                        let text = raw.to_string_lossy();
+                        if text.to_ascii_lowercase().contains("batchmode=yes") {
+                            raw
+                        } else {
+                            let mut merged = raw;
+                            merged.push(" -o BatchMode=yes");
+                            merged
+                        }
                     }
-                }
-                _ => OsString::from("ssh -o BatchMode=yes"),
-            };
-            cmd.env("GIT_SSH_COMMAND", effective_ssh);
+                    _ => OsString::from("ssh -o BatchMode=yes"),
+                };
+                cmd.env("GIT_SSH_COMMAND", effective_ssh);
+            }
         }
     }
 

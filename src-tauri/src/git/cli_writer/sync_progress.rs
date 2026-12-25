@@ -479,6 +479,17 @@ pub(super) const FOREGROUND_AUTH_PRESERVED_GIT_ENVS: &[&str] = &[
     "GIT_ALLOW_PROTOCOL",
 ];
 
+/// 按 D0 隔离开关计算同步子进程实际生效的认证模式：
+/// - D0 隔离模式下强制收敛为 `NonInteractive`（禁止宿主 Askpass/SSH 认证助手）；
+/// - 非隔离生产模式 100% 保留请求指定的 `ForegroundInteractive` / `NonInteractive` 策略。
+pub(super) fn effective_sync_auth_mode(requested: SyncAuthMode, d0_isolated: bool) -> SyncAuthMode {
+    if d0_isolated {
+        SyncAuthMode::NonInteractive
+    } else {
+        requested
+    }
+}
+
 /// 非交互模式下强制接管、绝不允许外部环境变量绕过的认证拦截键名集合（大小写不敏感匹配）
 pub(super) fn is_non_interactive_blocked_auth_env_key(key: &OsStr) -> bool {
     let bytes = key.as_encoded_bytes();

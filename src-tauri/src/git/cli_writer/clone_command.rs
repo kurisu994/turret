@@ -1,7 +1,10 @@
 //! `git clone --progress` 命令参数构造、错误分类与有界 stderr 增量消费。
 
 use super::clone_frames::CloneFrameEmitter;
-use super::write_support::path_for_git_env;
+use super::sync_progress::is_non_interactive_blocked_auth_env_key;
+use super::write_support::{
+    apply_d0_isolation_auth_env_lockdown, path_for_git_env, prepend_d0_isolation_git_config_args,
+};
 use super::MAX_CLONE_UNBROKEN_PROGRESS_LINE_BYTES;
 use crate::env_fix::{CommandOutput, ProcessRunner};
 use crate::ipc::{AppError, CloneProgressStreamAccumulator, SyncAuthMode};
@@ -23,14 +26,19 @@ pub(super) struct CloneGitCommandParams<'a> {
     pub(super) extra_envs: &'a [(OsString, OsString)],
 }
 
-/// 构造 `git clone --progress` 命令（强制 `LC_ALL=C`/`LANG=C`，并按 `SyncAuthMode` 精确配置前后台认证策略）
+/// 构造 `git clone --progress` 命令（强制 `LC_ALL=C`/`LANG=C`，并按 `SyncAuthMode` 与 D0 隔离开关精确配置前后台认证与 Hook 策略）
 pub(super) fn build_clone_git_command(
     runner: &ProcessRunner,
     params: &CloneGitCommandParams<'_>,
 ) -> std::process::Command {
-    let platform_auth = match params.auth_mode {
-        SyncAuthMode::ForegroundInteractive => AuthMode::ForegroundInteractive,
-        SyncAuthMode::NonInteractive => AuthMode::BackgroundNonInteractive,
+    let d0_isolated = runner.is_d0_isolated();
+    let platform_auth = if d0_isolated {
+        AuthMode::BackgroundNonInteractive
+    } else {
+        match params.auth_mode {
+            SyncAuthMode::ForegroundInteractive => AuthMode::ForegroundInteractive,
+            SyncAuthMode::NonInteractive => AuthMode::BackgroundNonInteractive,
+        }
     };
 
     let mut args = vec![
@@ -52,7 +60,16 @@ pub(super) fn build_clone_git_command(
     args.push(OsString::from(params.remote_url));
     args.push(path_for_git_env(params.clone_work_dir));
 
-    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let final_args = if d0_isolated {
+        prepend_d0_isolation_git_config_args(
+            &args,
+            path_for_git_env(&params.staging_dir.join(".turret-d0-disabled-hooks")),
+        )
+    } else {
+        args
+    };
+
+    let arg_refs: Vec<&OsStr> = final_args.iter().map(OsString::as_os_str).collect();
     let mut cmd = runner.build_git_std_command(
         None,
         &arg_refs,
@@ -62,7 +79,13 @@ pub(super) fn build_clone_git_command(
     );
     cmd.env("LC_ALL", "C").env("LANG", "C");
     for (key, val) in params.extra_envs {
+        if d0_isolated && is_non_interactive_blocked_auth_env_key(key) {
+            continue;
+        }
         cmd.env(key, val);
+    }
+    if d0_isolated {
+        apply_d0_isolation_auth_env_lockdown(&mut cmd);
     }
     cmd
 }

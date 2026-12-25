@@ -3,10 +3,11 @@
 use super::{
     build_raw_diff_args, canonicalize_path, check_cancelled, detect_lfs_pointer_for_basis,
     discover_attributes_filters, is_path_tracked_in_index, make_stale_state_error,
-    read_raw_diff_for_fixed_snapshot_internal, read_untracked_file_raw_diff,
-    run_readonly_git_with_filter_recovery, select_empty_tree_oid, validate_and_resolve_repo_path,
-    verify_live_binding_matches_async, FixedIndexSnapshot, GitRepoBinding, RawDiffBasis,
-    RawDiffFallback, RawDiffOutput, ValidatedRepoPath, READONLY_GIT_TIMEOUT,
+    read_raw_diff_for_fixed_snapshot_internal, read_raw_diff_for_fixed_snapshot_with_envs_internal,
+    read_untracked_file_raw_diff, run_readonly_git_with_filter_recovery, select_empty_tree_oid,
+    validate_and_resolve_repo_path, verify_live_binding_matches_async, FixedIndexSnapshot,
+    GitRepoBinding, RawDiffBasis, RawDiffFallback, RawDiffOutput, ValidatedRepoPath,
+    READONLY_GIT_TIMEOUT,
 };
 use crate::env_fix::CancellationToken;
 use crate::env_fix::EnvFixState;
@@ -120,11 +121,13 @@ pub async fn read_raw_diff_for_handle_fixed_snapshot(
             ),
         ));
     }
-    read_raw_diff_for_fixed_snapshot_internal(
+    let extra_envs = handle.git_env_overrides();
+    read_raw_diff_for_fixed_snapshot_with_envs_internal(
         fixed,
         basis,
         repo_path,
         env_state,
+        &extra_envs,
         cancel,
         Some(handle_binding),
         None,
