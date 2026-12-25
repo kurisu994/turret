@@ -9,6 +9,7 @@ paths:
   - "src/components/**"
   - "src/stores/**"
   - "src/lib/actions.ts"
+  - "src/lib/actions/**"
   - "index.html"
   - "svelte.config.js"
   - "vite.config.ts"
@@ -34,7 +35,7 @@ paths:
 
 ## 交互约定
 
-- `lib/actions.ts` 定义动作，`actions.svelte.ts` 和 `focus.svelte.ts` 管理分发与焦点。菜单、键盘、工具栏共用启用条件和唯一处理器。`actionId` 中的点不能带入 `eventId`。文本输入获得焦点时优先系统撤销。
+- `lib/actions.ts` 与 `lib/actions/` 定义动作目录及菜单/快捷键策略，`actions.svelte.ts` 和 `focus.svelte.ts` 管理分发与焦点。菜单、键盘、工具栏共用启用条件和唯一处理器。`actionId` 中的点不能带入 `eventId`。文本输入获得焦点时优先系统撤销。
 - macOS / Windows 的 Open Quickly 分别为 `Cmd+Shift+O` / `Ctrl+O`，Stage All 为 `Cmd+Shift+E` / `Ctrl+Shift+A`。书签搜索优先精确匹配，别名重开应聚焦现有窗口。单击引用只浏览历史，明确检出才改变 HEAD。
 - `commit-list/CommitList.svelte` 使用游标分页，默认每页 100 条。历史与 `diff-viewer/UnifiedDiff.svelte` 采用等高虚拟行，导航和刷新要保留选中项与滚动锚点。Shiki 交给 `shiki.worker.ts`，图片切换及时释放预览句柄。
 
