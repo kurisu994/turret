@@ -40,10 +40,15 @@
     type FocusablePaneTarget,
     type SidebarVisibleNode,
   } from '$stores/focus.svelte';
+  import SidebarDetachedHead from './SidebarDetachedHead.svelte';
   import SidebarNodeRow from './SidebarNodeRow.svelte';
   import SidebarSectionHeader from './SidebarSectionHeader.svelte';
   import SidebarEmbeddedRefTree from './SidebarEmbeddedRefTree.svelte';
   import type { BranchSelectionEvent } from './branches-types';
+  import {
+    buildDetachedHeadMenuEntry,
+    resolveSidebarDetachedHeadInfo,
+  } from './detached-head-model';
   import type { SidebarProps } from './sidebar-types';
   import {
     applySidebarKeyAction,
@@ -66,6 +71,10 @@
     tags = [],
     submodules = [],
     refTree = undefined,
+    headKind = undefined,
+    headOid = undefined,
+    headBranch = undefined,
+    canCreateBranchAtHead = undefined,
     selectedRef = undefined,
     branchesDirty = undefined,
     branchesLastFetchTimestampMs = undefined,
@@ -92,6 +101,7 @@
     onDeleteBranch = undefined,
     onMergeIntoCurrent = undefined,
     onRebaseCurrentOnto = undefined,
+    onCreateBranchAtHead = undefined,
   }: SidebarProps = $props();
 
   // 仅在非受控模式下保存用户本地点击选择，绝不覆盖外部受控 selectedId
@@ -109,10 +119,33 @@
     mergeCollapsedToggleMap(initialCollapsedIds, toggledCollapseMap),
   );
 
+  const detachedHeadInfo = $derived(
+    resolveSidebarDetachedHeadInfo({
+      headKind,
+      headOid,
+      snapshot: refTree ?? null,
+      canCreateBranchAtHead,
+      isBusy,
+      disabled: branchesDisabled,
+    }),
+  );
+
+  const sanitizedBranchesForTree = $derived(
+    detachedHeadInfo !== null
+      ? branches.map((branch) => ({ ...branch, isHead: false }))
+      : branches,
+  );
+
+  const effectiveWorkingCopyDirty = $derived<boolean>(
+    branchesDirty !== undefined
+      ? branchesDirty
+      : (refTree?.dirty ?? false) || workingCopyChangeCount > 0,
+  );
+
   const visibleNodes = $derived<SidebarVisibleNode[]>(
     flattenVisibleSidebarNodes({
       workingCopyChangeCount,
-      branches,
+      branches: sanitizedBranchesForTree,
       remotes,
       tags,
       submodules,
@@ -129,7 +162,25 @@
     }),
   );
 
-  const sectionEntries = $derived(buildSidebarSectionEntries(visibleNodes));
+  const isDetachedHeadSelected = $derived<boolean>(
+    detachedHeadInfo !== null &&
+      (selectedRef === 'HEAD' ||
+        ((selectedRef === null || selectedRef === undefined) &&
+          activeSelectedId === 'workspace:history')),
+  );
+
+  const sectionEntries = $derived(
+    buildSidebarSectionEntries(visibleNodes, {
+      refTree: refTree ?? null,
+      isDetachedHead: detachedHeadInfo !== null,
+      hasLocalHead:
+        detachedHeadInfo === null &&
+        (refTree !== null && refTree !== undefined
+          ? refTree.localBranches.some((entry) => entry.isHead)
+          : headKind !== 'Unborn' &&
+            sanitizedBranchesForTree.some((branch) => branch.isHead === true)),
+    }),
+  );
 
   const useRefTreeView = $derived<boolean>(
     shouldUseRefTreeView({
@@ -149,7 +200,7 @@
 
   // 当父级启用 11C 引用树视图但权威 refTree 尚未返回时，从轻量 branches/remotes/tags 构造降级 RefEntry 列表
   const fallbackLocalBranchEntries = $derived(
-    buildFallbackLocalBranchEntries(refTree, branches),
+    buildFallbackLocalBranchEntries(refTree, branches, detachedHeadInfo !== null),
   );
   const fallbackRemoteBranchEntries = $derived(
     buildFallbackRemoteBranchEntries(refTree, remotes),
@@ -282,6 +333,29 @@
     onBrowseRef?.(event);
   }
 
+  function handleFallbackDetachedHeadBrowse(source: 'click' | 'keyboard'): void {
+    if (detachedHeadInfo === null) {
+      return;
+    }
+    focus.setScope('sidebar', { isTextInputFocused: false });
+    if (onBrowseRef !== undefined) {
+      onBrowseRef({
+        entry: buildDetachedHeadMenuEntry(detachedHeadInfo),
+        refName: 'HEAD',
+        shortName: detachedHeadInfo.label,
+        intent: 'BrowseHistory',
+        source,
+      });
+      return;
+    }
+    const historyNode = visibleNodes.find(
+      (node) => node.id === 'workspace:history',
+    );
+    if (historyNode && !historyNode.disabled) {
+      selectNode(historyNode);
+    }
+  }
+
   function handleEmbeddedCheckoutRef(event: BranchSelectionEvent): void {
     focus.setScope('sidebar', { isTextInputFocused: false });
     if (isBusy || branchesDisabled) {
@@ -393,6 +467,11 @@
                 <SidebarEmbeddedRefTree
                   sectionId={entry.sectionId}
                   {refTree}
+                  {headKind}
+                  {headOid}
+                  {headBranch}
+                  {canCreateBranchAtHead}
+                  {isDetachedHeadSelected}
                   {fallbackLocalBranchEntries}
                   {fallbackRemoteBranchEntries}
                   {fallbackTagEntries}
@@ -412,29 +491,43 @@
                   {onDeleteBranch}
                   {onMergeIntoCurrent}
                   {onRebaseCurrentOnto}
+                  {onCreateBranchAtHead}
                 />
-              {:else if entry.items.length > 0}
-                {#each entry.items as node (node.id)}
-                  <SidebarNodeRow
-                    {node}
-                    {activeSelectedId}
-                    {effectiveFocusedId}
-                    {workingCopyChangeCount}
-                    onActivate={handleItemClick}
-                    onFocus={(focusedNode) => {
-                      if (!focusedNode.disabled) {
-                        userFocusedId = focusedNode.id;
-                      }
-                    }}
-                  />
-                {/each}
               {:else}
-                <p
-                  class="sidebar-empty"
-                  data-testid={`sidebar-empty-${entry.sectionId}`}
-                >
-                  {getSidebarEmptySectionText(entry.sectionId)}
-                </p>
+                {#if entry.sectionId === 'branches' && detachedHeadInfo !== null}
+                  <SidebarDetachedHead
+                    info={detachedHeadInfo}
+                    dirty={effectiveWorkingCopyDirty}
+                    isSelected={isDetachedHeadSelected}
+                    testId="sidebar-detached-head"
+                    onBrowse={handleFallbackDetachedHeadBrowse}
+                    {onCreateBranchAtHead}
+                  />
+                {/if}
+                {#if entry.items.length > 0}
+                  {#each entry.items as node (node.id)}
+                    <SidebarNodeRow
+                      {node}
+                      {activeSelectedId}
+                      {effectiveFocusedId}
+                      {workingCopyChangeCount}
+                      workingCopyDirty={effectiveWorkingCopyDirty}
+                      onActivate={handleItemClick}
+                      onFocus={(focusedNode) => {
+                        if (!focusedNode.disabled) {
+                          userFocusedId = focusedNode.id;
+                        }
+                      }}
+                    />
+                  {/each}
+                {:else if !(entry.sectionId === 'branches' && detachedHeadInfo !== null)}
+                  <p
+                    class="sidebar-empty"
+                    data-testid={`sidebar-empty-${entry.sectionId}`}
+                  >
+                    {getSidebarEmptySectionText(entry.sectionId)}
+                  </p>
+                {/if}
               {/if}
             </div>
           {/if}
@@ -455,7 +548,9 @@
     font-family: var(--font-sans);
     font-size: var(--font-size-sm);
     line-height: var(--line-height-base);
+    overflow-x: hidden;
     overflow-y: auto;
+    box-sizing: border-box;
     user-select: none;
     -webkit-user-select: none;
   }
@@ -505,21 +600,25 @@
   .sidebar-tree {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--sidebar-section-gap);
     padding: var(--space-2);
+    min-width: 0;
+    box-sizing: border-box;
     outline: none;
   }
 
   .sidebar-section {
     display: flex;
     flex-direction: column;
-    gap: var(--space-half);
+    gap: var(--sidebar-row-gap);
+    min-width: 0;
   }
 
   .sidebar-group {
     display: flex;
     flex-direction: column;
-    gap: var(--space-half);
+    gap: var(--sidebar-row-gap);
+    min-width: 0;
   }
 
   .node-icon {

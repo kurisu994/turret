@@ -29,6 +29,7 @@
   export {
     resolveEffectiveRefTreeSelectedId,
     formatRefAheadBehind,
+    formatRefRowAriaLabel,
     formatRefTreeLastFetchTime,
     getRefTreeNodeTestId,
   } from './ref-tree-format';
@@ -42,6 +43,7 @@
 <script lang="ts">
   // 通用 Git 引用树组件：消费 src/app.css Token，提供 `/` 路径折叠、HEAD/差值/分叉/脏状态/Fetch 时间展示与完整键盘导航
   import RefTreeRow from './RefTreeRow.svelte';
+  import { resolveSidebarDetachedHeadInfo } from './detached-head-model';
   import { flattenVisibleRefTreeNodes } from './ref-tree-flatten';
   import type { RefTreeProps, RefTreeVisibleNode } from './ref-tree-types';
   import {
@@ -71,6 +73,8 @@
     mode = 'local',
     snapshot = null,
     entries = undefined,
+    headKind = undefined,
+    headOid = undefined,
     dirty = undefined,
     lastFetchTimestampMs = undefined,
     nowMs = undefined,
@@ -133,6 +137,14 @@
     buildRefTreeCollapsedSet(initialCollapsedIds, toggledCollapseMap),
   );
 
+  const isDetachedHead = $derived<boolean>(
+    resolveSidebarDetachedHeadInfo({
+      headKind,
+      headOid,
+      snapshot,
+    }) !== null,
+  );
+
   const visibleNodes = $derived<RefTreeVisibleNode[]>(
     flattenVisibleRefTreeNodes({
       mode,
@@ -140,6 +152,7 @@
       entries,
       collapsedIds: collapsedSet,
       collapseTagPaths,
+      isDetachedHead,
     }),
   );
 

@@ -110,6 +110,29 @@
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-pill: 999px;
+
+  /* UI-2 侧栏与分支树语义视觉 Token（严格区分当前 HEAD、正在浏览、远端与分离头） */
+  --sidebar-indent-step: 12px;
+  --sidebar-indicator-width: 2px;
+  --sidebar-section-gap: 8px;
+  --sidebar-row-gap: 2px;
+  --sidebar-row-min-height: 24px;
+  --sidebar-label-min-width: 48px;
+  --sidebar-main-min-width: 84px;
+  --sidebar-badge-pad-x: 4px;
+  --sidebar-badge-gap: 4px;
+  --sidebar-head-bg: #dcfce7;
+  --sidebar-head-border: #86efac;
+  --sidebar-head-text: #166534;
+  --sidebar-head-accent: #15803d;
+  --sidebar-selected-border: rgba(37, 99, 235, 0.28);
+  --sidebar-remote-accent: #0284c7;
+  --sidebar-detached-bg: #fef3c7;
+  --sidebar-detached-border: #f59e0b;
+  --sidebar-detached-text: #92400e;
+  --sidebar-menu-min-width: 196px;
+  --sidebar-menu-max-width: 280px;
+  --sidebar-menu-max-height: calc(100vh - 16px);
 }
 
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
@@ -132,6 +155,14 @@
     --toolbar-tracking-compact-max-width: 112px;
     --toolbar-pill-max-width: 92px;
     --toolbar-feedback-max-width: 220px;
+    --sidebar-indent-step: 8px;
+    --sidebar-section-gap: 6px;
+    --sidebar-label-min-width: 40px;
+    --sidebar-main-min-width: 74px;
+    --sidebar-badge-pad-x: 3px;
+    --sidebar-badge-gap: 2px;
+    --sidebar-menu-min-width: 176px;
+    --sidebar-menu-max-width: 244px;
   }
 }
 
@@ -178,6 +209,16 @@
     --shadow-segment: 0 1px 2px rgba(0, 0, 0, 0.36);
     --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
     --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
+
+    --sidebar-head-bg: rgba(22, 101, 52, 0.34);
+    --sidebar-head-border: rgba(134, 239, 172, 0.42);
+    --sidebar-head-text: #86efac;
+    --sidebar-head-accent: #4ade80;
+    --sidebar-selected-border: rgba(96, 165, 250, 0.45);
+    --sidebar-remote-accent: #38bdf8;
+    --sidebar-detached-bg: rgba(146, 64, 14, 0.32);
+    --sidebar-detached-border: rgba(252, 211, 77, 0.45);
+    --sidebar-detached-text: #fcd34d;
   }
 }
 
@@ -225,6 +266,16 @@
   --shadow-segment: 0 1px 2px rgba(0, 0, 0, 0.36);
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
   --focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.45);
+
+  --sidebar-head-bg: rgba(22, 101, 52, 0.34);
+  --sidebar-head-border: rgba(134, 239, 172, 0.42);
+  --sidebar-head-text: #86efac;
+  --sidebar-head-accent: #4ade80;
+  --sidebar-selected-border: rgba(96, 165, 250, 0.45);
+  --sidebar-remote-accent: #38bdf8;
+  --sidebar-detached-bg: rgba(146, 64, 14, 0.32);
+  --sidebar-detached-border: rgba(252, 211, 77, 0.45);
+  --sidebar-detached-text: #fcd34d;
 }
 
 /* 显式强制亮色主题 */

@@ -1,11 +1,16 @@
 <script lang="ts">
-  // 分支右键上下文菜单浮层：保留原菜单 DOM、禁用原因与键盘事件接线，scoped 样式随视图迁移
+  // 分支右键上下文菜单浮层：保留原菜单 DOM、禁用原因与键盘事件接线，挂载后结合实测宽高动态重钳位并启用视口最大高度滚动兜底
+  import { tick } from 'svelte';
   import type {
     BranchContextMenuItem,
     BranchContextMenuState,
   } from './branches-types';
   import type { RefTreeMode } from './ref-tree-types';
-  import { resolveContextMenuAriaLabel } from './branches-model';
+  import {
+    resolveContextMenuAriaLabel,
+    resolveContextMenuRoleBadge,
+  } from './branches-model';
+  import { computeBranchContextMenuPositionStyle } from './branches-menu';
 
   let {
     contextMenu,
@@ -24,24 +29,142 @@
     onKeyDown: (event: KeyboardEvent) => void;
     onMenuElementChange: (element: HTMLDivElement | null) => void;
   } = $props();
+
+  let localMenuElement = $state<HTMLDivElement | null>(null);
+  let measuredSize = $state<{ width: number; height: number } | null>(null);
+  let viewportTick = $state<number>(0);
+
+  const isDetachedMenu = $derived<boolean>(contextMenu.isDetachedHead === true);
+  const roleBadge = $derived(
+    resolveContextMenuRoleBadge(contextMenu.entry, isDetachedMenu),
+  );
+
+  /** 读取当前菜单真实渲染宽高，用于在多行副说明换行后精确重钳位 */
+  function readMeasuredMenuSize(
+    element: HTMLDivElement | null,
+  ): { width: number; height: number } | null {
+    if (
+      element === null ||
+      typeof element.getBoundingClientRect !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const rect = element.getBoundingClientRect();
+      const width = Number.isFinite(rect.width) ? Math.ceil(rect.width) : 0;
+      const height = Number.isFinite(rect.height) ? Math.ceil(rect.height) : 0;
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  // 菜单挂载、坐标变化、菜单项变化或视口缩放后，通过 tick() 读取真实渲染宽高重新钳位
+  $effect(() => {
+    const el = localMenuElement;
+    void contextMenu.clientX;
+    void contextMenu.clientY;
+    void contextMenu.entry.fullName;
+    void items.length;
+    void viewportTick;
+
+    if (!el) {
+      measuredSize = null;
+      return;
+    }
+
+    const syncMeasured = (): void => {
+      const next = readMeasuredMenuSize(el);
+      if (next === null) {
+        if (measuredSize !== null) {
+          measuredSize = null;
+        }
+        return;
+      }
+      if (
+        measuredSize === null ||
+        measuredSize.width !== next.width ||
+        measuredSize.height !== next.height
+      ) {
+        measuredSize = next;
+      }
+    };
+
+    syncMeasured();
+    let cancelled = false;
+    void tick().then(() => {
+      if (!cancelled && localMenuElement === el) {
+        syncMeasured();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // 监听窗口尺寸变化以在缩放时重新钳位菜单，防止浮层掉出视口
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+    const handleResize = (): void => {
+      viewportTick += 1;
+    };
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+    };
+  });
+
+  const effectivePositionStyle = $derived.by<string | undefined>(() => {
+    void viewportTick;
+    if (contextMenu.clientX <= 0 && contextMenu.clientY <= 0) {
+      return positionStyle;
+    }
+    if (measuredSize !== null) {
+      return computeBranchContextMenuPositionStyle(contextMenu, {
+        items,
+        measuredWidth: measuredSize.width,
+        measuredHeight: measuredSize.height,
+      });
+    }
+    return (
+      computeBranchContextMenuPositionStyle(contextMenu, { items }) ??
+      positionStyle
+    );
+  });
 </script>
 
 <div
-  {@attach (node) => { onMenuElementChange(node); return () => { onMenuElementChange(null); }; }}
+  {@attach (node) => {
+    localMenuElement = node;
+    onMenuElementChange(node);
+    return () => {
+      localMenuElement = null;
+      onMenuElementChange(null);
+    };
+  }}
   class={[
     'branch-context-menu',
-    positionStyle !== undefined && 'branch-context-menu-floating',
+    effectivePositionStyle !== undefined && 'branch-context-menu-floating',
   ]}
-  style={positionStyle}
+  style={effectivePositionStyle}
   role="menu"
   tabindex={-1}
   data-testid="branch-context-menu"
   data-branch-context-menu="true"
-  data-menu-mode={mode}
+  data-menu-mode={isDetachedMenu ? 'detached' : mode}
+  data-menu-role={roleBadge.role}
   data-target-ref={contextMenu.entry.fullName}
   data-target-short-name={contextMenu.entry.shortName}
   data-target-is-head={contextMenu.entry.isHead ? 'true' : 'false'}
-  aria-label={resolveContextMenuAriaLabel(contextMenu.entry)}
+  aria-label={resolveContextMenuAriaLabel(contextMenu.entry, isDetachedMenu)}
   onkeydown={onKeyDown}
 >
   <div
@@ -49,12 +172,21 @@
     data-testid="branch-context-menu-header"
   >
     <span
+      class={[
+        'branch-context-role-tag',
+        `branch-context-role-tag-${roleBadge.role}`,
+      ]}
+      data-testid="branch-context-role-badge"
+    >
+      {roleBadge.label}
+    </span>
+    <span
       class="branch-context-menu-target"
       title={contextMenu.entry.shortName}
     >
       {contextMenu.entry.shortName}
     </span>
-    {#if contextMenu.entry.isHead}
+    {#if contextMenu.entry.isHead && !isDetachedMenu}
       <span class="branch-context-head-tag">HEAD</span>
     {/if}
   </div>
@@ -76,11 +208,21 @@
         aria-disabled={item.disabled ? 'true' : undefined}
         data-testid={`branch-context-action-${item.id}`}
         data-action={item.id}
-        title={item.disabled && item.disabledReason ? item.disabledReason : item.label}
+        title={item.disabled && item.disabledReason
+          ? item.disabledReason
+          : (item.description ?? item.label)}
         onclick={() => onAction(item)}
         onkeydown={onKeyDown}
       >
         <span class="branch-context-item-label">{item.label}</span>
+        {#if !item.disabled && item.description}
+          <span
+            class="branch-context-hint"
+            data-testid={`branch-context-hint-${item.id}`}
+          >
+            {item.description}
+          </span>
+        {/if}
         {#if item.disabled && item.disabledReason}
           <span
             class="branch-context-reason"
@@ -100,14 +242,18 @@
     top: var(--space-3);
     inset-inline-end: var(--space-1);
     z-index: 40;
-    min-width: var(--sidebar-min-width);
-    max-width: calc(var(--sidebar-width) + var(--space-3));
+    min-width: var(--sidebar-menu-min-width);
+    max-width: var(--sidebar-menu-max-width);
+    max-height: var(--sidebar-menu-max-height);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     padding: var(--space-1);
     border: var(--space-hairline) solid var(--border-strong);
     border-radius: var(--radius-md);
     background: var(--bg-panel);
     color: var(--text-primary);
-    box-shadow: 0 var(--space-1) var(--space-3) rgba(0, 0, 0, 0.18);
+    box-shadow: var(--shadow-popover);
     outline: none;
   }
 
@@ -127,6 +273,27 @@
     min-width: 0;
   }
 
+  .branch-context-role-tag {
+    flex-shrink: 0;
+    padding: 0 var(--space-1);
+    border-radius: var(--radius-sm);
+    background: var(--bg-segment);
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .branch-context-role-tag-remote {
+    color: var(--sidebar-remote-accent);
+  }
+
+  .branch-context-role-tag-detached {
+    background: var(--sidebar-detached-bg);
+    color: var(--sidebar-detached-text);
+  }
+
   .branch-context-menu-target {
     flex: 1;
     min-width: 0;
@@ -142,9 +309,10 @@
   .branch-context-head-tag {
     flex-shrink: 0;
     padding: 0 var(--space-1);
+    border: var(--space-hairline) solid var(--sidebar-head-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-selected);
-    color: var(--accent-primary);
+    background: var(--sidebar-head-bg);
+    color: var(--sidebar-head-text);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     font-weight: 600;
@@ -206,6 +374,13 @@
 
   .branch-context-item-label {
     white-space: nowrap;
+  }
+
+  .branch-context-hint {
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    line-height: var(--line-height-base);
+    white-space: normal;
   }
 
   .branch-context-reason {

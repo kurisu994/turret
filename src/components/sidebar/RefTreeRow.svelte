@@ -1,6 +1,10 @@
 <script lang="ts">
-  // 引用树单行节点：保留原按钮 DOM、缩进/差值/HEAD 徽标与 scoped 样式，事件交由父级处理
-  import { formatRefAheadBehind, getRefTreeNodeTestId } from './ref-tree-format';
+  // 引用树单行节点：清晰区分正在浏览（Selected）、当前检出（HEAD）、本地/远端/标签角色、紧贴分支名的上下游差值与折叠含 HEAD 提示
+  import {
+    formatRefAheadBehind,
+    formatRefRowAriaLabel,
+    getRefTreeNodeTestId,
+  } from './ref-tree-format';
   import type { RefTreeVisibleNode } from './ref-tree-types';
 
   let {
@@ -27,10 +31,35 @@
     onFocus: (node: RefTreeVisibleNode) => void;
   } = $props();
 
+  const isLocalHead = $derived<boolean>(
+    node.kind === 'ref' && node.group === 'local' && node.entry?.isHead === true,
+  );
   const delta = $derived(
-    node.entry ? formatRefAheadBehind(node.entry.aheadBehind) : null,
+    node.kind === 'ref' && node.group === 'local' && node.entry
+      ? formatRefAheadBehind(node.entry.aheadBehind)
+      : null,
   );
   const isSelected = $derived(node.selectable && activeSelectedId === node.id);
+  const showDivergedMark = $derived<boolean>(
+    delta !== null &&
+      delta.diverged &&
+      !(delta.ahead > 0 && delta.behind > 0),
+  );
+  const hasTrailing = $derived<boolean>(
+    isLocalHead ||
+      (delta !== null && delta.hasDelta) ||
+      ((node.kind === 'folder' ||
+        node.kind === 'remote_group' ||
+        node.kind === 'section') &&
+        (node.refCount ?? 0) > 0),
+  );
+  const rowAriaLabel = $derived<string>(
+    formatRefRowAriaLabel(node, {
+      isSelected,
+      effectiveDirty,
+      delta,
+    }),
+  );
 
   function handleNodeClick(target: RefTreeVisibleNode): void {
     onActivate(target);
@@ -63,20 +92,27 @@
     node.kind === 'section' && 'ref-row-section',
     node.kind === 'remote_group' && 'ref-row-remote-group',
     node.kind === 'folder' && 'ref-row-folder',
-    node.entry?.isHead && 'ref-row-head',
+    node.kind === 'ref' && node.group === 'local' && 'ref-row-local',
+    node.kind === 'ref' && node.group === 'remote' && 'ref-row-remote',
+    node.kind === 'ref' && node.group === 'tag' && 'ref-row-tag',
+    isLocalHead && 'ref-row-head',
   ]}
   style={`--tree-depth: ${node.depth}`}
   role="treeitem"
   aria-level={node.depth + 1}
   aria-selected={isSelected}
   aria-expanded={node.expandable ? node.expanded : undefined}
+  aria-label={rowAriaLabel}
   data-node-id={node.id}
   data-node-kind={node.kind}
   data-ref-group={node.group}
+  data-ref-kind={node.entry?.kind}
   data-full-name={node.fullName}
   data-short-name={node.entry?.shortName}
   data-depth={node.depth}
-  data-head={node.entry?.isHead ? 'true' : undefined}
+  data-head={isLocalHead ? 'true' : undefined}
+  data-browsing={isSelected ? 'true' : undefined}
+  data-dirty={isLocalHead && effectiveDirty ? 'true' : undefined}
   data-contains-head={node.kind !== 'ref' && node.hasHead ? 'true' : undefined}
   data-testid={getRefTreeNodeTestId(node, testIdPrefix)}
   title={node.title}
@@ -87,184 +123,219 @@
   onkeydown={(event) => handleNodeKeyDown(node, event)}
   onfocus={() => onFocus(node)}
 >
-  <span class="ref-prefix">
-    {#if node.expandable}
-      <svg
-        class={['chevron-icon', node.expanded && 'chevron-icon-expanded']}
-        width="12"
-        height="12"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.6"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M6 4l4 4-4 4" />
-      </svg>
-    {:else}
-      <span class="chevron-spacer" aria-hidden="true"></span>
-    {/if}
+  <span class="ref-main">
+    <span class="ref-prefix">
+      {#if node.expandable}
+        <svg
+          class={['chevron-icon', node.expanded && 'chevron-icon-expanded']}
+          width="12"
+          height="12"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 4l4 4-4 4" />
+        </svg>
+      {:else}
+        <span class="chevron-spacer" aria-hidden="true"></span>
+      {/if}
 
-    {#if node.kind === 'folder'}
-      <svg
-        class="ref-icon"
-        width="13"
-        height="13"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.4"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z" />
-      </svg>
-    {:else if node.kind === 'remote_group'}
-      <svg
-        class="ref-icon"
-        width="13"
-        height="13"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.4"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <circle cx="8" cy="8" r="5.5" />
-        <path d="M2.5 8h11" />
-        <path d="M8 2.5c1.7 1.6 1.7 9.4 0 11" />
-        <path d="M8 2.5c-1.7 1.6-1.7 9.4 0 11" />
-      </svg>
-    {:else if node.kind === 'ref' && node.group === 'tag'}
-      <svg
-        class="ref-icon"
-        width="13"
-        height="13"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.4"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M3 3h4.5l5.5 5.5-4.5 4.5L3 7.5z" />
-        <circle cx="5.7" cy="5.7" r="0.8" fill="currentColor" />
-      </svg>
-    {:else if node.kind === 'ref'}
-      <svg
-        class="ref-icon"
-        width="13"
-        height="13"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.4"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <circle cx="5" cy="4" r="1.5" />
-        <circle cx="5" cy="12" r="1.5" />
-        <circle cx="11" cy="6.5" r="1.5" />
-        <path d="M5 5.5v5" />
-        <path d="M5 10.5c0-2 6-1.5 6-2.5" />
-      </svg>
-    {/if}
+      {#if node.kind === 'folder'}
+        <svg
+          class="ref-icon"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M2.5 4.5h4l1.2 1.5h5.8v6.5h-11z" />
+        </svg>
+      {:else if node.kind === 'remote_group'}
+        <svg
+          class="ref-icon ref-icon-remote"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M2.5 8h11" />
+          <path d="M8 2.5c1.7 1.6 1.7 9.4 0 11" />
+          <path d="M8 2.5c-1.7 1.6-1.7 9.4 0 11" />
+        </svg>
+      {:else if node.kind === 'ref' && node.group === 'tag'}
+        <svg
+          class="ref-icon ref-icon-tag"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3 3h4.5l5.5 5.5-4.5 4.5L3 7.5z" />
+          <circle cx="5.7" cy="5.7" r="0.8" fill="currentColor" />
+        </svg>
+      {:else if node.kind === 'ref' && node.group === 'remote'}
+        <svg
+          class="ref-icon ref-icon-remote"
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4.5 11.5h7a2.5 2.5 0 0 0 .3-4.98A3.75 3.75 0 0 0 4.6 5.6a2.5 2.5 0 0 0-.1 5.9Z" />
+        </svg>
+      {:else if node.kind === 'ref'}
+        <svg
+          class={['ref-icon ref-icon-local', isLocalHead && 'ref-icon-head']}
+          width="13"
+          height="13"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="5" cy="4" r="1.5" />
+          <circle cx="5" cy="12" r="1.5" />
+          <circle cx="11" cy="6.5" r="1.5" />
+          <path d="M5 5.5v5" />
+          <path d="M5 10.5c0-2 6-1.5 6-2.5" />
+        </svg>
+      {/if}
+    </span>
+
+    <span class="ref-label" title={node.title}>{node.label}</span>
   </span>
 
-  <span class="ref-label" title={node.title}>{node.label}</span>
-
-  <span class="ref-trailing">
-    {#if node.kind === 'ref' && node.entry?.isHead}
-      <span
-        class="head-pill"
-        data-testid={`${testIdPrefix}-head-indicator`}
-        title="当前检出分支 (HEAD)"
-      >
-        HEAD
-      </span>
-      {#if effectiveDirty}
+  {#if hasTrailing}
+    <span
+      class={[
+        'ref-trailing',
+        (node.kind === 'folder' ||
+          node.kind === 'remote_group' ||
+          node.kind === 'section') &&
+          'ref-trailing-end',
+      ]}
+    >
+      {#if isLocalHead}
         <span
-          class="dirty-dot"
-          data-testid={`${testIdPrefix}-dirty-indicator`}
-          title="当前工作区存在未提交改动"
-          aria-label="当前工作区存在未提交改动"
+          class="head-pill"
+          data-testid={`${testIdPrefix}-head-indicator`}
+          title="当前检出分支 (HEAD)"
         >
-          *
+          HEAD
+        </span>
+        {#if effectiveDirty}
+          <span
+            class="dirty-dot"
+            data-testid={`${testIdPrefix}-dirty-indicator`}
+            title="当前工作区存在未提交改动"
+            aria-label="当前工作区存在未提交改动"
+          >
+            *
+          </span>
+        {/if}
+      {/if}
+
+      {#if delta && delta.hasDelta}
+        <span
+          class={['ref-sync-badge', delta.diverged && 'ref-sync-badge-diverged']}
+          data-testid={`${testIdPrefix}-sync-badge`}
+          data-ahead={delta.ahead}
+          data-behind={delta.behind}
+          data-diverged={delta.diverged ? 'true' : 'false'}
+          title={delta.ariaLabel}
+          aria-label={delta.ariaLabel}
+        >
+          {#if showDivergedMark}
+            <span
+              class="sync-diverged-mark"
+              data-testid={`${testIdPrefix}-diverged-badge`}
+            >
+              ⇅
+            </span>
+          {/if}
+          {#if delta.ahead > 0}
+            <span
+              class="sync-ahead"
+              data-testid={`${testIdPrefix}-ahead-badge`}
+            >
+              ↑{delta.ahead}
+            </span>
+          {/if}
+          {#if delta.behind > 0}
+            <span
+              class="sync-behind"
+              data-testid={`${testIdPrefix}-behind-badge`}
+            >
+              ↓{delta.behind}
+            </span>
+          {/if}
         </span>
       {/if}
-    {/if}
 
-    {#if delta && delta.hasDelta}
-      <span
-        class={['ref-sync-badge', delta.diverged && 'ref-sync-badge-diverged']}
-        data-testid={`${testIdPrefix}-sync-badge`}
-        data-ahead={delta.ahead}
-        data-behind={delta.behind}
-        data-diverged={delta.diverged ? 'true' : 'false'}
-        title={delta.ariaLabel}
-        aria-label={delta.ariaLabel}
-      >
-        {#if delta.diverged}
+      {#if (node.kind === 'folder' || node.kind === 'remote_group' || node.kind === 'section') && (node.refCount ?? 0) > 0}
+        {#if node.kind !== 'section' && node.hasHead && !node.expanded}
           <span
-            class="sync-diverged-mark"
-            data-testid={`${testIdPrefix}-diverged-badge`}
+            class="folder-head-badge"
+            data-testid={`${testIdPrefix}-folder-head-indicator`}
+            title="此折叠目录包含当前 HEAD 分支"
+            aria-label="包含当前 HEAD 分支"
           >
-            ⇅
+            <span class="folder-head-dot" aria-hidden="true"></span>
+            <span>HEAD</span>
           </span>
         {/if}
-        {#if delta.ahead > 0}
-          <span
-            class="sync-ahead"
-            data-testid={`${testIdPrefix}-ahead-badge`}
-          >
-            ↑{delta.ahead}
-          </span>
-        {/if}
-        {#if delta.behind > 0}
-          <span
-            class="sync-behind"
-            data-testid={`${testIdPrefix}-behind-badge`}
-          >
-            ↓{delta.behind}
-          </span>
-        {/if}
-      </span>
-    {/if}
-
-    {#if (node.kind === 'folder' || node.kind === 'remote_group' || node.kind === 'section') && (node.refCount ?? 0) > 0}
-      {#if node.kind !== 'section' && node.hasHead && !node.expanded}
         <span
-          class="folder-head-dot"
-          title="此折叠目录包含当前 HEAD 分支"
-          aria-hidden="true"
-        ></span>
+          class="folder-count"
+          data-testid={`${testIdPrefix}-folder-count`}
+        >
+          {node.refCount}
+        </span>
       {/if}
-      <span
-        class="folder-count"
-        data-testid={`${testIdPrefix}-folder-count`}
-      >
-        {node.refCount}
-      </span>
-    {/if}
-  </span>
+    </span>
+  {/if}
 </button>
 
 <style>
   .ref-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1);
+    column-gap: var(--space-1);
+    row-gap: var(--space-half);
     width: 100%;
+    max-width: 100%;
     min-width: 0;
+    min-height: var(--sidebar-row-min-height);
     padding-block: var(--space-1);
-    padding-inline-start: calc(var(--space-1) + var(--tree-depth, 0) * var(--space-3));
+    padding-inline-start: calc(var(--space-1) + min(var(--tree-depth, 0), 5) * var(--sidebar-indent-step));
     padding-inline-end: var(--space-2);
     border: none;
     border-radius: var(--radius-sm);
@@ -288,11 +359,21 @@
 
   .ref-row-selected {
     background: var(--bg-selected);
+    box-shadow:
+      inset var(--sidebar-indicator-width) 0 0 var(--accent-primary),
+      inset 0 0 0 var(--space-hairline) var(--sidebar-selected-border);
     font-weight: 500;
   }
 
   .ref-row-selected:hover {
     background: var(--bg-selected);
+  }
+
+  .ref-row-selected:focus-visible {
+    box-shadow:
+      inset var(--sidebar-indicator-width) 0 0 var(--accent-primary),
+      inset 0 0 0 var(--space-hairline) var(--sidebar-selected-border),
+      var(--focus-ring);
   }
 
   .ref-row-section {
@@ -311,6 +392,15 @@
     font-weight: 600;
   }
 
+  .ref-main {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex: 1 1 var(--sidebar-main-min-width);
+    min-width: min(100%, var(--sidebar-main-min-width));
+    max-width: 100%;
+  }
+
   .ref-prefix {
     display: inline-flex;
     align-items: center;
@@ -319,8 +409,19 @@
     color: var(--text-muted);
   }
 
-  .ref-row-selected .ref-prefix,
+  .ref-row-selected .ref-prefix {
+    color: var(--accent-primary);
+  }
+
   .ref-row-head .ref-prefix {
+    color: var(--sidebar-head-accent);
+  }
+
+  .ref-icon-remote {
+    color: var(--sidebar-remote-accent);
+  }
+
+  .ref-row-selected .ref-icon-remote {
     color: var(--accent-primary);
   }
 
@@ -344,8 +445,8 @@
   }
 
   .ref-label {
-    flex: 1;
-    min-width: 0;
+    flex: 0 1 auto;
+    min-width: min(var(--sidebar-label-min-width), calc(100% - var(--space-4) - var(--space-4)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -354,26 +455,34 @@
   .ref-trailing {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: var(--sidebar-badge-gap);
     flex-shrink: 0;
+    max-width: 100%;
+    margin-inline-start: auto;
+  }
+
+  .ref-trailing-end {
+    margin-inline-start: auto;
   }
 
   .head-pill {
     flex-shrink: 0;
-    padding: 0 var(--space-1);
-    border: var(--space-hairline) solid var(--border-subtle);
+    padding: 0 var(--sidebar-badge-pad-x);
+    border: var(--space-hairline) solid var(--sidebar-head-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--accent-primary);
+    background: var(--sidebar-head-bg);
+    color: var(--sidebar-head-text);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
-    font-weight: 600;
+    font-weight: 700;
     white-space: nowrap;
   }
 
   .dirty-dot {
     flex-shrink: 0;
-    padding: 0 var(--space-1);
+    padding: 0 var(--sidebar-badge-pad-x);
     border-radius: var(--radius-pill);
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
@@ -388,7 +497,7 @@
     align-items: center;
     gap: var(--space-half);
     flex-shrink: 0;
-    padding: 0 var(--space-1);
+    padding: 0 var(--sidebar-badge-pad-x);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-secondary);
@@ -409,12 +518,28 @@
     white-space: nowrap;
   }
 
+  .folder-head-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-half);
+    flex-shrink: 0;
+    padding: 0 var(--sidebar-badge-pad-x);
+    border: var(--space-hairline) solid var(--sidebar-head-border);
+    border-radius: var(--radius-sm);
+    background: var(--sidebar-head-bg);
+    color: var(--sidebar-head-text);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
   .folder-head-dot {
     display: inline-block;
     width: var(--space-1);
     height: var(--space-1);
     border-radius: var(--radius-pill);
-    background: var(--accent-primary);
+    background: var(--sidebar-head-accent);
     flex-shrink: 0;
   }
 

@@ -1,5 +1,6 @@
 <script lang="ts">
-  // 侧边栏嵌入的 local/remote/tags 引用树槽：保留原 keyed Branches 挂载 DOM 与 scoped 样式
+  // 侧边栏嵌入的 local/remote/tags 引用树槽：透传权威 HEAD 角色、分离头与右键方向上下文
+  import type { HeadKind } from '$lib/ipc';
   import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
   import type { SidebarSectionId } from '$stores/focus.svelte';
   import Branches from './Branches.svelte';
@@ -11,6 +12,11 @@
   let {
     sectionId,
     refTree,
+    headKind,
+    headOid,
+    headBranch,
+    canCreateBranchAtHead,
+    isDetachedHeadSelected = false,
     fallbackLocalBranchEntries,
     fallbackRemoteBranchEntries,
     fallbackTagEntries,
@@ -30,9 +36,15 @@
     onDeleteBranch,
     onMergeIntoCurrent,
     onRebaseCurrentOnto,
+    onCreateBranchAtHead,
   }: {
     sectionId: SidebarSectionId;
     refTree: RefTreeSnapshot | null | undefined;
+    headKind: HeadKind | null | undefined;
+    headOid: string | null | undefined;
+    headBranch: string | null | undefined;
+    canCreateBranchAtHead: boolean | undefined;
+    isDetachedHeadSelected?: boolean;
     fallbackLocalBranchEntries: readonly RefEntry[];
     fallbackRemoteBranchEntries: readonly RefEntry[];
     fallbackTagEntries: readonly RefEntry[];
@@ -52,6 +64,7 @@
     onDeleteBranch: ((entry: RefEntry) => void) | undefined;
     onMergeIntoCurrent: ((entry: RefEntry) => void) | undefined;
     onRebaseCurrentOnto: ((entry: RefEntry) => void) | undefined;
+    onCreateBranchAtHead: ((headOid: string) => void) | undefined;
   } = $props();
 </script>
 
@@ -62,6 +75,11 @@
         snapshot={refTree ?? null}
         branches={refTree !== null && refTree !== undefined ? undefined : fallbackLocalBranchEntries}
         mode="local"
+        {headKind}
+        {headOid}
+        {headBranch}
+        {canCreateBranchAtHead}
+        {isDetachedHeadSelected}
         dirty={branchesDirty}
         lastFetchTimestampMs={branchesLastFetchTimestampMs}
         {selectedRef}
@@ -81,6 +99,7 @@
         {onDeleteBranch}
         {onMergeIntoCurrent}
         {onRebaseCurrentOnto}
+        {onCreateBranchAtHead}
       />
     {/key}
   </div>
@@ -91,6 +110,9 @@
         snapshot={refTree ?? null}
         branches={refTree !== null && refTree !== undefined ? undefined : fallbackRemoteBranchEntries}
         mode="remote"
+        {headKind}
+        {headOid}
+        {headBranch}
         {selectedRef}
         showSectionHeader={false}
         showStatusMeta={false}
@@ -118,6 +140,9 @@
         snapshot={refTree ?? null}
         branches={refTree !== null && refTree !== undefined ? undefined : fallbackTagEntries}
         mode="tags"
+        {headKind}
+        {headOid}
+        {headBranch}
         {selectedRef}
         showSectionHeader={false}
         showStatusMeta={false}

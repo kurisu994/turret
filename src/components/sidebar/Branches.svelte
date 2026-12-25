@@ -38,9 +38,16 @@
 <script lang="ts">
   // 侧边栏 BRANCHES 区块组件：基于 RefTree.svelte 展示分支层级树、状态摘要，并通过 props 回调派发 BrowseHistory / Checkout 与 6 项右键菜单动作
   import { untrack } from 'svelte';
+  import type { HeadKind } from '$lib/ipc';
   import type { RefEntry } from '$lib/ipc_m11';
   import RefTree from './RefTree.svelte';
   import BranchContextMenu from './BranchContextMenu.svelte';
+  import SidebarDetachedHead from './SidebarDetachedHead.svelte';
+  import {
+    buildDetachedHeadContextMenuItems,
+    buildDetachedHeadMenuEntry,
+    resolveSidebarDetachedHeadInfo,
+  } from './detached-head-model';
   import type {
     BranchContextMenuItem,
     BranchContextMenuState,
@@ -76,6 +83,11 @@
     snapshot = null,
     branches = undefined,
     mode = 'local',
+    headKind = undefined,
+    headOid = undefined,
+    headBranch = undefined,
+    canCreateBranchAtHead = undefined,
+    isDetachedHeadSelected = undefined,
     dirty = undefined,
     lastFetchTimestampMs = undefined,
     nowMs = undefined,
@@ -105,6 +117,7 @@
     onDeleteBranch = undefined,
     onMergeIntoCurrent = undefined,
     onRebaseCurrentOnto = undefined,
+    onCreateBranchAtHead = undefined,
   }: BranchesProps = $props();
 
   const menuInstanceId = Symbol('branches-context-menu');
@@ -170,14 +183,80 @@
     return `上次 Fetch 时间：${new Date(effectiveLastFetchMs).toISOString()}`;
   });
 
+  const detachedHeadInfo = $derived(
+    resolveSidebarDetachedHeadInfo({
+      headKind,
+      headOid,
+      snapshot,
+      canCreateBranchAtHead,
+      isBusy,
+      disabled,
+    }),
+  );
+
+  const effectiveHeadKind = $derived<HeadKind | null>(
+    headKind !== undefined
+      ? headKind
+      : detachedHeadInfo !== null
+        ? 'Detached'
+        : snapshot !== null &&
+            snapshot.headRef !== null &&
+            snapshot.headOid === null
+          ? 'Unborn'
+          : snapshot !== null && snapshot.headRef !== null
+            ? 'Normal'
+            : null,
+  );
+
+  const effectiveHeadBranch = $derived.by<string | null>(() => {
+    if (detachedHeadInfo !== null) {
+      return null;
+    }
+    if (headBranch !== undefined) {
+      return headBranch;
+    }
+    const localHead = snapshot?.localBranches.find((entry) => entry.isHead);
+    if (localHead) {
+      return localHead.shortName;
+    }
+    const rawHeadRef = snapshot?.headRef?.trim() ?? '';
+    if (rawHeadRef.startsWith('refs/heads/')) {
+      return rawHeadRef.slice('refs/heads/'.length);
+    }
+    return null;
+  });
+
+  const effectiveHeadOid = $derived<string | null>(
+    headOid !== undefined ? headOid : (snapshot?.headOid ?? null),
+  );
+
   const contextMenuItems = $derived<BranchContextMenuItem[]>(
-    contextMenu !== null
-      ? buildBranchContextMenuItems(contextMenu.entry, { isBusy, disabled })
-      : [],
+    contextMenu === null
+      ? []
+      : contextMenu.isDetachedHead === true && detachedHeadInfo !== null
+        ? buildDetachedHeadContextMenuItems(detachedHeadInfo, {
+            hasCreateBranchHandler: onCreateBranchAtHead !== undefined,
+            isBusy,
+            disabled,
+          })
+        : buildBranchContextMenuItems(contextMenu.entry, {
+            isBusy,
+            disabled,
+            currentHeadBranch: effectiveHeadBranch,
+            currentHeadKind: effectiveHeadKind,
+            currentHeadOid: effectiveHeadOid,
+          }),
   );
 
   const contextMenuPositionStyle = $derived<string | undefined>(
-    computeBranchContextMenuPositionStyle(contextMenu),
+    computeBranchContextMenuPositionStyle(contextMenu, {
+      items: contextMenuItems,
+    }),
+  );
+
+  const isDetachedHeadBrowsing = $derived<boolean>(
+    detachedHeadInfo !== null &&
+      (isDetachedHeadSelected === true || selectedRef === 'HEAD'),
   );
 
   function closeContextMenu(restoreFocus = false): void {
@@ -214,6 +293,13 @@
     if (!expandedNow) {
       releaseActiveBranchContextMenu(menuInstanceId);
       contextMenu = null;
+      return;
+    }
+    if (currentMenu.isDetachedHead === true) {
+      if (detachedHeadInfo === null) {
+        releaseActiveBranchContextMenu(menuInstanceId);
+        contextMenu = null;
+      }
       return;
     }
     const matched = entriesNow.find(
@@ -341,6 +427,43 @@
       triggerNodeId: payload.node.id,
       clientX: payload.clientX,
       clientY: payload.clientY,
+      isDetachedHead: false,
+    };
+  }
+
+  function handleDetachedHeadBrowse(source: 'click' | 'keyboard'): void {
+    if (detachedHeadInfo === null) {
+      return;
+    }
+    closeContextMenu(false);
+    const event = {
+      entry: buildDetachedHeadMenuEntry(detachedHeadInfo),
+      refName: 'HEAD',
+      shortName: detachedHeadInfo.label,
+      intent: 'BrowseHistory' as const,
+      source,
+    };
+    onBrowseRef?.(event);
+    onSelectRef?.(event);
+  }
+
+  function handleDetachedHeadContextMenu(anchor: {
+    clientX: number;
+    clientY: number;
+  }): void {
+    if (detachedHeadInfo === null) {
+      return;
+    }
+    claimActiveBranchContextMenu(menuInstanceId, () => {
+      contextMenu = null;
+    });
+    contextMenuSessionSeq += 1;
+    contextMenu = {
+      entry: buildDetachedHeadMenuEntry(detachedHeadInfo),
+      triggerNodeId: 'detached:HEAD',
+      clientX: anchor.clientX,
+      clientY: anchor.clientY,
+      isDetachedHead: true,
     };
   }
 
@@ -349,7 +472,16 @@
       return;
     }
     const targetEntry = contextMenu.entry;
+    const isDetachedAction = contextMenu.isDetachedHead === true;
     closeContextMenu(false);
+
+    if (isDetachedAction) {
+      if (item.id === 'new_branch_from' && detachedHeadInfo?.fullOid) {
+        onCreateBranchAtHead?.(detachedHeadInfo.fullOid);
+      }
+      onContextAction?.(buildBranchContextActionEvent(item.id, targetEntry));
+      return;
+    }
 
     if (item.id === 'checkout') {
       const selectionEvent = buildBranchContextCheckoutEvent(targetEntry);
@@ -463,11 +595,25 @@
       </div>
     {/if}
 
+    {#if (mode === 'local' || mode === 'all') && detachedHeadInfo !== null}
+      <SidebarDetachedHead
+        info={detachedHeadInfo}
+        dirty={effectiveDirty}
+        isSelected={isDetachedHeadBrowsing}
+        testId="sidebar-detached-head"
+        onBrowse={handleDetachedHeadBrowse}
+        {onCreateBranchAtHead}
+        onContextMenu={handleDetachedHeadContextMenu}
+      />
+    {/if}
+
     <div class="branches-tree-host" data-testid="branches-tree-host">
       <RefTree
         {mode}
         {snapshot}
         entries={branches}
+        {headKind}
+        {headOid}
         dirty={effectiveDirty}
         lastFetchTimestampMs={effectiveLastFetchMs}
         {nowMs}
@@ -574,6 +720,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: var(--space-1);
     padding: 0 var(--space-2) var(--space-half);
     color: var(--text-muted);
