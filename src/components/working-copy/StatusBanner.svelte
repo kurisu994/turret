@@ -4,6 +4,10 @@
     OperationExitActionKind,
     StatusBannerTone,
     OperationButtonDescriptor,
+    ConflictRecoveryKind,
+    ConflictRecoveryStepStatus,
+    ConflictRecoveryStep,
+    ConflictRecoveryGuide,
     UnbornBannerModel,
     DetachedBannerModel,
     ActiveOperationBannerModel,
@@ -32,6 +36,7 @@
   export const isRetryTargetMatchingContext = __mod_statusBannerModel.isRetryTargetMatchingContext;
   export const evaluateRetryTargetEligibility = __mod_statusBannerModel.evaluateRetryTargetEligibility;
   export const getAllowedOperationButtons = __mod_statusBannerModel.getAllowedOperationButtons;
+  export const buildConflictRecoveryGuide = __mod_statusBannerModel.buildConflictRecoveryGuide;
   export const getErrorGuidance = __mod_statusBannerModel.getErrorGuidance;
   export const buildStatusBannerModel = __mod_statusBannerModel.buildStatusBannerModel;
   export const createStatusBannerActionCoordinator = __mod_statusBannerActions.createStatusBannerActionCoordinator;
@@ -39,6 +44,10 @@
     OperationExitActionKind,
     StatusBannerTone,
     OperationButtonDescriptor,
+    ConflictRecoveryKind,
+    ConflictRecoveryStepStatus,
+    ConflictRecoveryStep,
+    ConflictRecoveryGuide,
     UnbornBannerModel,
     DetachedBannerModel,
     ActiveOperationBannerModel,
@@ -60,6 +69,7 @@
 
 <script lang="ts">
   // Working Copy 顶部状态横幅：呈现 Unborn、Detached、进行中操作进度/冲突与结构化错误区
+  import { untrack } from 'svelte';
   import StatusBannerOperationCards from './StatusBannerOperationCards.svelte';
   import StatusBannerErrorCard from './StatusBannerErrorCard.svelte';
 
@@ -128,9 +138,23 @@
     coordinator.setRepoId(nextRepoId);
   });
 
-  // 操作类型、操作令牌、版本或 HEAD 变化后立即失效旧的重试目标
+  // 操作类型、操作令牌、版本或 HEAD 变化后立即失效旧的重试目标；
+  // 快照恢复为干净态（operationKind === 'None' && conflictCount === 0）时自动清理残留的 RepoConflict 本地动作错误（P1-2）
   $effect(() => {
+    const snap = snapshot;
     coordinator.syncContext(currentOperationContext);
+    if (
+      snap !== null &&
+      snap.operationKind === 'None' &&
+      snap.conflictCount === 0 &&
+      snap.conflictedPaths.length === 0
+    ) {
+      untrack(() => {
+        if (actionState.actionError?.code === 'RepoConflict') {
+          coordinator.clearError();
+        }
+      });
+    }
   });
 
   const effectivePendingEditorPath = $derived<string | null>(
@@ -269,8 +293,18 @@
   }
 
   function handleDismissErrorClick(): void {
-    if (actionState.actionError !== null) {
+    const currentActionError = actionState.actionError;
+    if (currentActionError !== null) {
       coordinator.clearError();
+      // 若外部 lastError 与刚关闭的本地 actionError 属于同一错误，同步通知外部一并清理，防止同一错误卡片需连点两次关闭
+      if (
+        lastError !== null &&
+        lastError.code === currentActionError.code &&
+        lastError.message === currentActionError.message &&
+        (lastError.operationId ?? null) === (currentActionError.operationId ?? null)
+      ) {
+        onDismissError?.();
+      }
       return;
     }
     onDismissError?.();
@@ -374,8 +408,11 @@
   .status-banner-stack {
     display: flex;
     flex-direction: column;
-    gap: var(--space-1);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--branch-recovery-gap);
+    max-height: var(--branch-recovery-max-height);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--branch-recovery-pad-y) var(--branch-recovery-pad-x);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-primary);
@@ -387,28 +424,31 @@
   }
 
   .banner-card {
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--branch-recovery-gap);
+    padding: var(--branch-recovery-pad-y) var(--branch-recovery-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-panel);
   }
 
   .banner-info {
-    background: var(--bg-selected);
-    border-color: var(--accent-primary);
+    background: var(--branch-notice-info-bg);
+    border-color: var(--branch-notice-info-border);
+    color: var(--branch-notice-info-text);
   }
 
   .banner-warning {
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
-    border-color: var(--border-strong);
+    background: var(--branch-notice-warning-bg);
+    color: var(--branch-notice-warning-text);
+    border-color: var(--branch-notice-warning-border);
   }
 
   .banner-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: var(--space-2);
   }

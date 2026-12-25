@@ -99,23 +99,25 @@
 
 <style>
   .banner-card {
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--branch-recovery-gap);
+    padding: var(--branch-recovery-pad-y) var(--branch-recovery-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-panel);
   }
 
   .banner-danger {
-    background: var(--status-error-bg);
-    color: var(--status-error-text);
-    border-color: var(--border-strong);
+    background: var(--branch-notice-error-bg);
+    color: var(--branch-notice-error-text);
+    border-color: var(--branch-notice-error-border);
   }
 
   .banner-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: var(--space-2);
   }

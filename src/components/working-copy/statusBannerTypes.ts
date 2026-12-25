@@ -13,6 +13,35 @@ export interface OperationButtonDescriptor {
   enabled: boolean;
   visible: boolean;
   disabledReason: string | null;
+  /** 可用状态下的悬停说明（明确解释 Continue / Skip / Abort 对仓库的实际影响） */
+  tooltip?: string;
+}
+
+/** 冲突恢复状态类别（覆盖五类：Merge / Rebase / Cherry-pick / Revert / 独立冲突） */
+export type ConflictRecoveryKind =
+  | Exclude<RepoOperationKind, 'None'>
+  | 'StandaloneConflict';
+
+/** 冲突解决引导单个步骤的状态 */
+export type ConflictRecoveryStepStatus = 'done' | 'current' | 'pending';
+
+/** 冲突解决引导步骤条目 */
+export interface ConflictRecoveryStep {
+  index: 1 | 2 | 3;
+  label: string;
+  detail: string;
+  status: ConflictRecoveryStepStatus;
+}
+
+/** 冲突解决步骤指引与恢复出口说明模型 */
+export interface ConflictRecoveryGuide {
+  kind: ConflictRecoveryKind;
+  kindLabel: string;
+  readyToContinue: boolean;
+  summaryText: string;
+  abortImpactNote: string;
+  skipHint: string | null;
+  steps: readonly ConflictRecoveryStep[];
 }
 
 /** Unborn HEAD（空仓首提）横幅模型 */
@@ -48,6 +77,7 @@ export interface ActiveOperationBannerModel {
   canOpenInEditor: boolean;
   openEditorDisabledReason: string | null;
   buttons: OperationButtonDescriptor[];
+  recoveryGuide: ConflictRecoveryGuide;
 }
 
 /** 无进行中流程（operationKind === 'None'）时的独立冲突提示横幅模型（如 stash apply 冲突） */
@@ -59,6 +89,7 @@ export interface StandaloneConflictBannerModel {
   conflictedPaths: string[];
   canOpenInEditor: boolean;
   openEditorDisabledReason: string | null;
+  recoveryGuide: ConflictRecoveryGuide;
 }
 
 /** 结构化错误展示区模型 */

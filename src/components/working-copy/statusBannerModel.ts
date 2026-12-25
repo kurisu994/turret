@@ -3,6 +3,8 @@ import { normalizeOptionalCommitOid } from '../../app/branch-input';
 import type {
   StatusBannerTone,
   OperationButtonDescriptor,
+  ConflictRecoveryGuide,
+  ConflictRecoveryKind,
   UnbornBannerModel,
   DetachedBannerModel,
   ActiveOperationBannerModel,
@@ -247,6 +249,133 @@ export function evaluateRetryTargetEligibility(
   }
 }
 
+/** 构建五类冲突恢复状态（Merging / Rebasing / CherryPicking / Reverting / StandaloneConflict）的步骤指引与出口说明 */
+export function buildConflictRecoveryGuide(params: {
+  kind: ConflictRecoveryKind;
+  conflictCount: number;
+  canSkip?: boolean;
+}): ConflictRecoveryGuide {
+  const { kind, conflictCount, canSkip = false } = params;
+  const hasConflicts = conflictCount > 0;
+
+  if (kind === 'StandaloneConflict') {
+    return {
+      kind,
+      kindLabel: '独立冲突（如 Stash Apply）',
+      readyToContinue: false,
+      summaryText: `当前工作区存在 ${conflictCount} 个独立冲突文件（无进行中的 Merge/Rebase 流程），解决并暂存全部冲突文件后即可继续常规工作与提交。`,
+      abortImpactNote:
+        '当前无进行中的 Git 流程标记，不提供 Continue/Abort 流程出口；解决冲突标记并暂存文件即可清除冲突态。',
+      skipHint: null,
+      steps: [
+        {
+          index: 1,
+          label: '用外部编辑器解决冲突',
+          detail: '点击冲突文件的「用外部编辑器打开」，清理冲突标记并保存文件。',
+          status: 'current',
+        },
+        {
+          index: 2,
+          label: '在工作区暂存已解决文件',
+          detail: '回到下方文件列表勾选暂存，将已解决的冲突文件标记为已合并。',
+          status: 'pending',
+        },
+        {
+          index: 3,
+          label: '核对 Diff 后正常提交',
+          detail: '冲突清零后核对已暂存与未暂存差异，再按需提交改动。',
+          status: 'pending',
+        },
+      ],
+    };
+  }
+
+  const kindLabel = getOperationDisplayTitle(kind);
+  const shortNameMap: Record<Exclude<RepoOperationKind, 'None'>, string> = {
+    Merging: '合并',
+    Rebasing: '变基',
+    CherryPicking: '拣选',
+    Reverting: '回退',
+  };
+  const shortName = shortNameMap[kind];
+
+  const abortImpactMap: Record<Exclude<RepoOperationKind, 'None'>, string> = {
+    Merging: '点击「中止 (Abort)」会安全中止当前合并，并将分支指针与工作区恢复至合并前状态。',
+    Rebasing: '点击「中止 (Abort)」会安全中止当前变基，并把原分支 HEAD 与工作区恢复至变基前状态。',
+    CherryPicking: '点击「中止 (Abort)」会安全中止当前拣选，并将仓库恢复至拣选前状态。',
+    Reverting: '点击「中止 (Abort)」会安全中止当前回退，并将仓库恢复至回退前状态。',
+  };
+
+  // Merge 永不支持 Skip；其余仅在支持跳过时给出清晰说明
+  const skipHint =
+    kind !== 'Merging' && canSkip
+      ? `如当前提交改动已无需保留，可点击「跳过当前步 (Skip)」略过本步并继续${shortName}。`
+      : null;
+
+  if (hasConflicts) {
+    return {
+      kind,
+      kindLabel,
+      readyToContinue: false,
+      summaryText: `剩余 ${conflictCount} 个未解决冲突文件。请先用外部编辑器解决冲突并在工作区暂存，冲突清零后才可点击 Continue；也可随时点击 Abort 安全中止。`,
+      abortImpactNote: abortImpactMap[kind],
+      skipHint,
+      steps: [
+        {
+          index: 1,
+          label: '用外部编辑器解决冲突标记',
+          detail: '逐个点击下方冲突文件的「用外部编辑器打开」解决冲突并保存。',
+          status: 'current',
+        },
+        {
+          index: 2,
+          label: '在工作区暂存已解决文件',
+          detail: '保存后在下方文件列表勾选暂存，以标记冲突已解决。',
+          status: 'pending',
+        },
+        {
+          index: 3,
+          label: `全部暂存后点击 Continue`,
+          detail:
+            kind === 'Merging'
+              ? '全部冲突清零后点击 Continue 完成合并，或随时点击 Abort 安全中止。'
+              : `全部冲突清零后点击 Continue 继续${shortName}，或按需 Skip / Abort。`,
+          status: 'pending',
+        },
+      ],
+    };
+  }
+
+  return {
+    kind,
+    kindLabel,
+    readyToContinue: true,
+    summaryText: `所有冲突均已解决并清零，已就绪：点击「继续 (Continue)」完成${shortName}，或点击「中止 (Abort)」安全恢复至操作前状态。`,
+    abortImpactNote: abortImpactMap[kind],
+    skipHint,
+    steps: [
+      {
+        index: 1,
+        label: '冲突标记已处理',
+        detail: '工作区已无剩余冲突标记文件。',
+        status: 'done',
+      },
+      {
+        index: 2,
+        label: '已解决文件已暂存',
+        detail: '所有冲突条目均已完成暂存清零。',
+        status: 'done',
+      },
+      {
+        index: 3,
+        label: `点击 Continue 完成${shortName}`,
+        detail: `现在可点击「继续 (Continue)」完成${shortName}，或随时点击「中止 (Abort)」还原。`,
+        status: 'current',
+      },
+    ],
+  };
+}
+
 /** 按快照 allowedActions、操作类型与处理器可用性计算合法出口按钮（Merging 绝不展示或启用 Skip） */
 export function getAllowedOperationButtons(
   snapshot: RepoSnapshot | null,
@@ -289,6 +418,7 @@ export function getAllowedOperationButtons(
     enabled: continueEnabled,
     visible: true,
     disabledReason: continueDisabledReason,
+    tooltip: '冲突已全部暂存清零，继续推进并完成当前流程',
   });
 
   // Git Merge 永不支持 Skip；仅在非 Merge 且后端显式允许 canSkipOperation 时展示 Skip
@@ -307,6 +437,7 @@ export function getAllowedOperationButtons(
       enabled: skipEnabled,
       visible: true,
       disabledReason: skipDisabledReason,
+      tooltip: '跳过当前冲突提交并继续后续步骤',
     });
   }
 
@@ -327,6 +458,7 @@ export function getAllowedOperationButtons(
     enabled: abortEnabled,
     visible: true,
     disabledReason: abortDisabledReason,
+    tooltip: '安全中止当前进行中流程并恢复至操作前状态',
   });
 
   return buttons;
@@ -443,6 +575,12 @@ export function buildStatusBannerModel(
 
     if (snapshot.operationKind !== 'None') {
       const buttons = getAllowedOperationButtons(snapshot, isBusy, handlers);
+      const canSkipInModel = buttons.some((b) => b.action === 'skip');
+      const recoveryGuide = buildConflictRecoveryGuide({
+        kind: snapshot.operationKind,
+        conflictCount,
+        canSkip: canSkipInModel,
+      });
       operation = {
         visible: true,
         kind: snapshot.operationKind,
@@ -459,8 +597,14 @@ export function buildStatusBannerModel(
         canOpenInEditor,
         openEditorDisabledReason,
         buttons,
+        recoveryGuide,
       };
     } else if (conflictCount > 0) {
+      const recoveryGuide = buildConflictRecoveryGuide({
+        kind: 'StandaloneConflict',
+        conflictCount,
+        canSkip: false,
+      });
       conflicts = {
         visible: true,
         title: '存在未解决的合并冲突',
@@ -470,6 +614,7 @@ export function buildStatusBannerModel(
         conflictedPaths,
         canOpenInEditor,
         openEditorDisabledReason,
+        recoveryGuide,
       };
     }
   }

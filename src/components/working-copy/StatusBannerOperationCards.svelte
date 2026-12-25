@@ -1,7 +1,9 @@
 <script lang="ts">
-  // Working Copy 进行中操作（Merge/Rebase/Cherry-pick/Revert）与独立冲突状态横幅卡片
+  // Working Copy 进行中操作（Merge/Rebase/Cherry-pick/Revert）与独立冲突状态横幅卡片：
+  // 清晰呈现五类冲突状态、步骤进度、紧凑 3 步冲突解决指引、F2b 外部编辑器入口、Abort 影响说明与合法出口门控。
   import type {
     ActiveOperationBannerModel,
+    ConflictRecoveryGuide,
     OperationButtonDescriptor,
     StandaloneConflictBannerModel,
     StatusBannerActionKind,
@@ -35,43 +37,99 @@
   }: StatusBannerOperationCardsProps = $props();
 </script>
 
+{#snippet recoveryStepStrip(guide: ConflictRecoveryGuide)}
+  <div
+    class="recovery-guide-box"
+    data-testid="status-banner-recovery-guide"
+    data-recovery-kind={guide.kind}
+    data-ready-to-continue={guide.readyToContinue ? 'true' : 'false'}
+  >
+    <ol
+      class="recovery-steps"
+      aria-label="冲突解决步骤指引"
+      data-testid="status-banner-recovery-steps"
+    >
+      {#each guide.steps as step (step.index)}
+        <li
+          class={[
+            'recovery-step',
+            step.status === 'current' && 'recovery-step-current',
+            step.status === 'done' && 'recovery-step-done',
+          ]}
+          data-testid="status-banner-recovery-step"
+          data-step-index={step.index}
+          data-step-status={step.status}
+        >
+          <span class="recovery-step-index" aria-hidden="true">{step.index}</span>
+          <div class="recovery-step-copy">
+            <strong class="recovery-step-label">{step.label}</strong>
+            <span class="recovery-step-detail">{step.detail}</span>
+          </div>
+        </li>
+      {/each}
+    </ol>
+
+    <div class="recovery-notes">
+      <p class="recovery-note" data-testid="status-banner-abort-impact">
+        {guide.abortImpactNote}
+      </p>
+      {#if guide.skipHint}
+        <p class="recovery-note" data-testid="status-banner-skip-hint">
+          {guide.skipHint}
+        </p>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 {#snippet conflictFileList(
   conflictedPaths: readonly string[],
+  conflictCount: number,
   canOpenInEditor: boolean,
   openEditorDisabledReason: string | null,
 )}
   {#if conflictedPaths.length > 0}
-    <ul
-      class="conflict-list"
-      data-testid="status-banner-conflict-list"
-      aria-label="冲突文件列表"
-    >
-      {#each conflictedPaths as conflictPath (conflictPath)}
-        <li
-          class="conflict-item"
-          data-testid="status-banner-conflict-item"
-          data-conflict-path={conflictPath}
-        >
-          <span class="conflict-path" title={conflictPath}>{conflictPath}</span>
-          <button
-            type="button"
-            class="banner-btn banner-btn-compact"
-            data-testid="status-banner-open-editor"
-            data-editor-path={conflictPath}
-            disabled={!canOpenInEditor}
-            aria-disabled={!canOpenInEditor ? 'true' : undefined}
-            title={openEditorDisabledReason ?? `在外部编辑器中打开 ${conflictPath}`}
-            onclick={() => onOpenConflictInEditor(conflictPath)}
+    <div class="conflict-list-section" data-testid="status-banner-conflict-section">
+      <div class="conflict-list-header">
+        <span class="conflict-list-heading">
+          剩余未解决冲突文件（{conflictCount}）
+        </span>
+        <span class="conflict-list-tip">
+          解决冲突标记并保存后，请于下方文件列表勾选暂存
+        </span>
+      </div>
+      <ul
+        class="conflict-list"
+        data-testid="status-banner-conflict-list"
+        aria-label="冲突文件列表"
+      >
+        {#each conflictedPaths as conflictPath (conflictPath)}
+          <li
+            class="conflict-item"
+            data-testid="status-banner-conflict-item"
+            data-conflict-path={conflictPath}
           >
-            {#if (pendingAction === 'open_editor' && pendingTargetPath === conflictPath) || pendingEditorPath === conflictPath}
-              打开中...
-            {:else}
-              用外部编辑器打开
-            {/if}
-          </button>
-        </li>
-      {/each}
-    </ul>
+            <span class="conflict-path" title={conflictPath}>{conflictPath}</span>
+            <button
+              type="button"
+              class="banner-btn banner-btn-compact"
+              data-testid="status-banner-open-editor"
+              data-editor-path={conflictPath}
+              disabled={!canOpenInEditor}
+              aria-disabled={!canOpenInEditor ? 'true' : undefined}
+              title={openEditorDisabledReason ?? `在外部编辑器中打开 ${conflictPath}`}
+              onclick={() => onOpenConflictInEditor(conflictPath)}
+            >
+              {#if (pendingAction === 'open_editor' && pendingTargetPath === conflictPath) || pendingEditorPath === conflictPath}
+                打开中...
+              {:else}
+                用外部编辑器打开
+              {/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
   {/if}
 {/snippet}
 
@@ -86,6 +144,7 @@
     data-testid="status-banner-operation"
     data-operation-kind={operation.kind}
     data-conflict-count={operation.conflictCount}
+    data-ready-to-continue={operation.recoveryGuide.readyToContinue ? 'true' : 'false'}
   >
     <div class="banner-header">
       <span class="banner-icon" aria-hidden="true">
@@ -132,12 +191,12 @@
             </span>
           {/if}
         </div>
-        <p class="banner-description">
-          {#if operation.hasConflicts}
-            请先在外部编辑器中解决下列冲突文件并暂存，随后可继续操作；也可按需中止当前流程。
-          {:else}
-            所有冲突均已解决，你可以继续完成当前流程或中止回退。
-          {/if}
+        <p
+          class="banner-description"
+          aria-live="polite"
+          data-testid="status-banner-operation-summary"
+        >
+          {operation.recoveryGuide.summaryText}
         </p>
       </div>
 
@@ -154,7 +213,7 @@
             data-operation-action={button.action}
             disabled={!button.enabled}
             aria-disabled={!button.enabled ? 'true' : undefined}
-            title={button.disabledReason ?? button.label}
+            title={button.disabledReason ?? button.tooltip ?? button.label}
             onclick={() => onOperationButtonClick(button)}
           >
             {#if pendingAction === button.action}
@@ -167,8 +226,11 @@
       </div>
     </div>
 
+    {@render recoveryStepStrip(operation.recoveryGuide)}
+
     {@render conflictFileList(
       operation.conflictedPaths,
+      operation.conflictCount,
       operation.canOpenInEditor,
       operation.openEditorDisabledReason,
     )}
@@ -215,8 +277,11 @@
       </div>
     </div>
 
+    {@render recoveryStepStrip(conflicts.recoveryGuide)}
+
     {@render conflictFileList(
       conflicts.conflictedPaths,
+      conflicts.conflictCount,
       conflicts.canOpenInEditor,
       conflicts.openEditorDisabledReason,
     )}
@@ -225,29 +290,31 @@
 
 <style>
   .banner-card {
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    gap: var(--branch-recovery-gap);
+    padding: var(--branch-recovery-pad-y) var(--branch-recovery-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-panel);
   }
 
   .banner-warning {
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
-    border-color: var(--border-strong);
+    background: var(--branch-notice-warning-bg);
+    color: var(--branch-notice-warning-text);
+    border-color: var(--branch-notice-warning-border);
   }
 
   .banner-danger {
-    background: var(--status-error-bg);
-    color: var(--status-error-text);
-    border-color: var(--border-strong);
+    background: var(--branch-notice-error-bg);
+    color: var(--branch-notice-error-text);
+    border-color: var(--branch-notice-error-border);
   }
 
   .banner-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: var(--space-2);
   }
@@ -261,7 +328,7 @@
   }
 
   .banner-copy {
-    flex: 1;
+    flex: 1 1 var(--branch-recovery-step-min-width);
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -283,7 +350,8 @@
   .banner-description {
     margin: 0;
     font-size: var(--font-size-xs);
-    opacity: 0.9;
+    line-height: var(--line-height-base);
+    word-break: break-word;
   }
 
   .meta-pill {
@@ -297,6 +365,7 @@
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .meta-pill-danger {
@@ -366,29 +435,151 @@
     padding: var(--space-half) var(--space-2);
   }
 
-  .conflict-list {
+  .recovery-guide-box {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1-5);
+    padding-top: var(--space-1);
+    border-top: var(--space-hairline) solid var(--border-subtle);
+  }
+
+  .recovery-steps {
     list-style: none;
     margin: 0;
-    padding: var(--space-1) 0 0 0;
-    border-top: var(--space-hairline) solid var(--border-subtle);
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--branch-recovery-gap);
+  }
+
+  .recovery-step {
+    flex: 1 1 var(--branch-recovery-step-min-width);
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-1-5);
+    padding: var(--branch-recovery-step-pad-y) var(--branch-recovery-step-pad-x);
+    border: var(--space-hairline) solid var(--branch-recovery-step-border);
+    border-radius: var(--radius-sm);
+    background: var(--branch-recovery-step-bg);
+    color: var(--text-secondary);
+  }
+
+  .recovery-step-current {
+    background: var(--branch-recovery-step-active-bg);
+    border-color: var(--branch-recovery-step-active-border);
+    color: var(--branch-recovery-step-active-text);
+  }
+
+  .recovery-step-done {
+    background: var(--branch-recovery-step-done-bg);
+    border-color: var(--branch-recovery-step-done-border);
+    color: var(--branch-recovery-step-done-text);
+  }
+
+  .recovery-step-index {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--wc-status-col-width);
+    padding: 0 var(--space-half);
+    border: var(--space-hairline) solid currentColor;
+    border-radius: var(--radius-pill);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .recovery-step-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-half);
+  }
+
+  .recovery-step-label {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    line-height: var(--line-height-base);
+  }
+
+  .recovery-step-detail {
+    font-size: var(--font-size-xs);
+    line-height: var(--line-height-base);
+    opacity: 0.9;
+    word-break: break-word;
+  }
+
+  .recovery-notes {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-half);
+  }
+
+  .recovery-note {
+    margin: 0;
+    font-size: var(--font-size-xs);
+    line-height: var(--line-height-base);
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .conflict-list-section {
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
+    padding-top: var(--space-1);
+    border-top: var(--space-hairline) solid var(--border-subtle);
+  }
+
+  .conflict-list-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-1);
+    font-size: var(--font-size-xs);
+  }
+
+  .conflict-list-heading {
+    font-weight: 600;
+  }
+
+  .conflict-list-tip {
+    color: var(--text-secondary);
+  }
+
+  .conflict-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    max-height: var(--branch-conflict-list-max-height);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .conflict-item {
+    flex-shrink: 0;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    padding: var(--space-half) var(--space-1);
+    gap: var(--space-1-5);
+    padding: var(--space-half) var(--space-1-5);
+    border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
     background: var(--bg-panel);
     color: var(--text-primary);
+    min-width: 0;
   }
 
   .conflict-path {
-    flex: 1;
+    flex: 1 1 var(--branch-recovery-step-min-width);
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

@@ -264,6 +264,63 @@
   --wc-submit-reason-bg: #f8fafc;
   --wc-submit-reason-border: #d8dce4;
   --wc-submit-reason-text: #475467;
+
+  /* UI-6 分支确认对话框、分级操作通知与冲突恢复横幅语义 Token（三段主题与 900px 窄窗严格对称） */
+  --branch-dialog-max-width: 480px;
+  --branch-dialog-max-height: 88vh;
+  --branch-dialog-pad-x: 14px;
+  --branch-dialog-pad-y: 12px;
+  --branch-dialog-gap: 10px;
+  --branch-summary-pad-x: 12px;
+  --branch-summary-pad-y: 10px;
+  --branch-summary-label-width: 84px;
+  --branch-notice-pad-x: 12px;
+  --branch-notice-pad-y: 6px;
+  --branch-recovery-pad-x: 12px;
+  --branch-recovery-pad-y: 8px;
+  --branch-recovery-gap: 8px;
+  --branch-recovery-max-height: 44vh;
+  --branch-conflict-list-max-height: 156px;
+  --branch-recovery-step-pad-x: 8px;
+  --branch-recovery-step-pad-y: 5px;
+  --branch-recovery-step-min-width: 148px;
+
+  --branch-dialog-backdrop: rgba(15, 23, 42, 0.42);
+  --branch-dialog-shadow: 0 16px 40px rgba(15, 23, 42, 0.22);
+  --branch-summary-bg: #f8fafc;
+  --branch-summary-border: #d8dce4;
+  --branch-direction-bg: #eff6ff;
+  --branch-direction-border: #93c5fd;
+  --branch-direction-text: #1e3a8a;
+  --branch-risk-low-bg: #ecfdf3;
+  --branch-risk-low-border: #86efac;
+  --branch-risk-low-text: #166534;
+  --branch-risk-medium-bg: #fffbeb;
+  --branch-risk-medium-border: #f59e0b;
+  --branch-risk-medium-text: #92400e;
+  --branch-risk-high-bg: #fef2f2;
+  --branch-risk-high-border: #f87171;
+  --branch-risk-high-text: #991b1b;
+  --branch-notice-info-bg: #eff6ff;
+  --branch-notice-info-border: #93c5fd;
+  --branch-notice-info-text: #1e40af;
+  --branch-notice-success-bg: #ecfdf3;
+  --branch-notice-success-border: #86efac;
+  --branch-notice-success-text: #166534;
+  --branch-notice-warning-bg: #fffbeb;
+  --branch-notice-warning-border: #f59e0b;
+  --branch-notice-warning-text: #92400e;
+  --branch-notice-error-bg: #fef2f2;
+  --branch-notice-error-border: #f87171;
+  --branch-notice-error-text: #991b1b;
+  --branch-recovery-step-bg: #ffffff;
+  --branch-recovery-step-border: #d8dce4;
+  --branch-recovery-step-active-bg: #eff6ff;
+  --branch-recovery-step-active-border: #60a5fa;
+  --branch-recovery-step-active-text: #1e40af;
+  --branch-recovery-step-done-bg: #ecfdf3;
+  --branch-recovery-step-done-border: #86efac;
+  --branch-recovery-step-done-text: #166534;
 }
 
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
@@ -335,6 +392,24 @@
     --wc-ai-bar-pad-y: 4px;
     --wc-diff-basis-bar-pad-x: 10px;
     --wc-diff-basis-bar-pad-y: 4px;
+    --branch-dialog-max-width: 420px;
+    --branch-dialog-max-height: 92vh;
+    --branch-dialog-pad-x: 10px;
+    --branch-dialog-pad-y: 8px;
+    --branch-dialog-gap: 8px;
+    --branch-summary-pad-x: 8px;
+    --branch-summary-pad-y: 8px;
+    --branch-summary-label-width: 70px;
+    --branch-notice-pad-x: 8px;
+    --branch-notice-pad-y: 5px;
+    --branch-recovery-pad-x: 8px;
+    --branch-recovery-pad-y: 6px;
+    --branch-recovery-gap: 6px;
+    --branch-recovery-max-height: 38vh;
+    --branch-conflict-list-max-height: 112px;
+    --branch-recovery-step-pad-x: 6px;
+    --branch-recovery-step-pad-y: 4px;
+    --branch-recovery-step-min-width: 120px;
   }
 }
 
@@ -473,6 +548,43 @@
     --wc-submit-reason-bg: #181c23;
     --wc-submit-reason-border: #2b313d;
     --wc-submit-reason-text: #b8c0cc;
+
+    --branch-dialog-backdrop: rgba(0, 0, 0, 0.58);
+    --branch-dialog-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+    --branch-summary-bg: #181c23;
+    --branch-summary-border: #2b313d;
+    --branch-direction-bg: rgba(30, 58, 95, 0.42);
+    --branch-direction-border: rgba(96, 165, 250, 0.45);
+    --branch-direction-text: #bfdbfe;
+    --branch-risk-low-bg: rgba(22, 101, 52, 0.28);
+    --branch-risk-low-border: rgba(134, 239, 172, 0.4);
+    --branch-risk-low-text: #86efac;
+    --branch-risk-medium-bg: rgba(146, 64, 14, 0.3);
+    --branch-risk-medium-border: rgba(252, 211, 77, 0.45);
+    --branch-risk-medium-text: #fcd34d;
+    --branch-risk-high-bg: rgba(153, 27, 27, 0.32);
+    --branch-risk-high-border: rgba(252, 165, 165, 0.48);
+    --branch-risk-high-text: #fca5a5;
+    --branch-notice-info-bg: rgba(30, 58, 95, 0.45);
+    --branch-notice-info-border: rgba(96, 165, 250, 0.45);
+    --branch-notice-info-text: #bfdbfe;
+    --branch-notice-success-bg: rgba(22, 101, 52, 0.3);
+    --branch-notice-success-border: rgba(134, 239, 172, 0.42);
+    --branch-notice-success-text: #86efac;
+    --branch-notice-warning-bg: rgba(146, 64, 14, 0.32);
+    --branch-notice-warning-border: rgba(252, 211, 77, 0.45);
+    --branch-notice-warning-text: #fcd34d;
+    --branch-notice-error-bg: rgba(153, 27, 27, 0.34);
+    --branch-notice-error-border: rgba(252, 165, 165, 0.48);
+    --branch-notice-error-text: #fca5a5;
+    --branch-recovery-step-bg: #181c23;
+    --branch-recovery-step-border: #2b313d;
+    --branch-recovery-step-active-bg: rgba(37, 99, 235, 0.24);
+    --branch-recovery-step-active-border: rgba(96, 165, 250, 0.5);
+    --branch-recovery-step-active-text: #bfdbfe;
+    --branch-recovery-step-done-bg: rgba(22, 101, 52, 0.28);
+    --branch-recovery-step-done-border: rgba(134, 239, 172, 0.42);
+    --branch-recovery-step-done-text: #86efac;
   }
 }
 
@@ -612,6 +724,43 @@
   --wc-submit-reason-bg: #181c23;
   --wc-submit-reason-border: #2b313d;
   --wc-submit-reason-text: #b8c0cc;
+
+  --branch-dialog-backdrop: rgba(0, 0, 0, 0.58);
+  --branch-dialog-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  --branch-summary-bg: #181c23;
+  --branch-summary-border: #2b313d;
+  --branch-direction-bg: rgba(30, 58, 95, 0.42);
+  --branch-direction-border: rgba(96, 165, 250, 0.45);
+  --branch-direction-text: #bfdbfe;
+  --branch-risk-low-bg: rgba(22, 101, 52, 0.28);
+  --branch-risk-low-border: rgba(134, 239, 172, 0.4);
+  --branch-risk-low-text: #86efac;
+  --branch-risk-medium-bg: rgba(146, 64, 14, 0.3);
+  --branch-risk-medium-border: rgba(252, 211, 77, 0.45);
+  --branch-risk-medium-text: #fcd34d;
+  --branch-risk-high-bg: rgba(153, 27, 27, 0.32);
+  --branch-risk-high-border: rgba(252, 165, 165, 0.48);
+  --branch-risk-high-text: #fca5a5;
+  --branch-notice-info-bg: rgba(30, 58, 95, 0.45);
+  --branch-notice-info-border: rgba(96, 165, 250, 0.45);
+  --branch-notice-info-text: #bfdbfe;
+  --branch-notice-success-bg: rgba(22, 101, 52, 0.3);
+  --branch-notice-success-border: rgba(134, 239, 172, 0.42);
+  --branch-notice-success-text: #86efac;
+  --branch-notice-warning-bg: rgba(146, 64, 14, 0.32);
+  --branch-notice-warning-border: rgba(252, 211, 77, 0.45);
+  --branch-notice-warning-text: #fcd34d;
+  --branch-notice-error-bg: rgba(153, 27, 27, 0.34);
+  --branch-notice-error-border: rgba(252, 165, 165, 0.48);
+  --branch-notice-error-text: #fca5a5;
+  --branch-recovery-step-bg: #181c23;
+  --branch-recovery-step-border: #2b313d;
+  --branch-recovery-step-active-bg: rgba(37, 99, 235, 0.24);
+  --branch-recovery-step-active-border: rgba(96, 165, 250, 0.5);
+  --branch-recovery-step-active-text: #bfdbfe;
+  --branch-recovery-step-done-bg: rgba(22, 101, 52, 0.28);
+  --branch-recovery-step-done-border: rgba(134, 239, 172, 0.42);
+  --branch-recovery-step-done-text: #86efac;
 }
 
 /* 显式强制亮色主题 */
