@@ -1199,11 +1199,30 @@ function runFaultInjectionSelfChecks(rustFiles, platformSource) {
       'let _ = flags;',
     );
     assertMutated(platformSource, mutatedPolicy, 'A2');
+    // platform.rs 的子模块位于同级 platform/ 目录，按原样装配到临时故障目录以保证真实编译
+    const sourcePlatformDir = path.join(path.dirname(platformRsPath), 'platform');
+    if (fs.existsSync(sourcePlatformDir)) {
+      fs.cpSync(sourcePlatformDir, path.join(tempFaultDir, 'platform'), { recursive: true });
+    }
     fs.writeFileSync(mutatedPlatformPath, mutatedPolicy, 'utf8');
     const harnessRes = executeSameSourceDualAdapterHarness(mutatedPlatformPath);
     if (harnessRes.ok) {
       throw new Error(
         'Fault-injection A2 failed: dual-adapter harness passed even when apply_windows_os_policy_to skipped set_windows_creation_flags!',
+      );
+    }
+    if (harnessRes.stage !== 'run') {
+      throw new Error(
+        `Fault-injection A2 failed: mutated platform must compile and fail at runtime via expected assertion, got ${harnessRes.stage}: ${harnessRes.output}`,
+      );
+    }
+    if (
+      !harnessRes.output.includes(
+        'test dual_adapter_same_source_production_pipeline ... FAILED',
+      )
+    ) {
+      throw new Error(
+        `Fault-injection A2 failed: runtime failure was not the expected dual-adapter assertion: ${harnessRes.output}`,
       );
     }
   } finally {
