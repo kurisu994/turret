@@ -1,6 +1,5 @@
 <script module lang="ts">
   // 纯逻辑已按职责拆分至同级 .ts 模块，此处保留原具名导出与模块作用域绑定
-  import * as __mod_statusBannerTypes from './statusBannerTypes';
   import type {
     OperationExitActionKind,
     StatusBannerTone,
@@ -61,6 +60,9 @@
 
 <script lang="ts">
   // Working Copy 顶部状态横幅：呈现 Unborn、Detached、进行中操作进度/冲突与结构化错误区
+  import StatusBannerOperationCards from './StatusBannerOperationCards.svelte';
+  import StatusBannerErrorCard from './StatusBannerErrorCard.svelte';
+
   interface StatusBannerProps {
     /** 当前仓库快照（为 null 时仅在存在错误时渲染错误区） */
     snapshot: RepoSnapshot | null;
@@ -202,32 +204,20 @@
       return;
     }
     ensureCoordinatorRepoSynced();
-    if (button.action === 'continue') {
-      const handler = onContinueOperation;
-      if (!handler) {
-        return;
-      }
-      void coordinator.execute('continue', () => handler(), {
-        context: currentOperationContext,
-      });
+    // 双重守卫：Merging 绝不执行 Skip
+    if (button.action === 'skip' && snapshot?.operationKind === 'Merging') {
       return;
     }
-    if (button.action === 'skip') {
-      // 双重守卫：Merging 绝不执行 Skip
-      const handler = onSkipOperation;
-      if (snapshot?.operationKind === 'Merging' || !handler) {
-        return;
-      }
-      void coordinator.execute('skip', () => handler(), {
-        context: currentOperationContext,
-      });
+    const handler =
+      button.action === 'continue'
+        ? onContinueOperation
+        : button.action === 'skip'
+          ? onSkipOperation
+          : onAbortOperation;
+    if (!handler) {
       return;
     }
-    const abortHandler = onAbortOperation;
-    if (!abortHandler) {
-      return;
-    }
-    void coordinator.execute('abort', () => abortHandler(), {
+    void coordinator.execute(button.action, () => handler(), {
       context: currentOperationContext,
     });
   }
@@ -293,16 +283,7 @@
       >
         <div class="banner-header">
           <span class="banner-icon" aria-hidden="true">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="8" cy="8" r="6" />
               <path d="M8 7v4" />
               <circle cx="8" cy="4.7" r="0.6" fill="currentColor" />
@@ -326,16 +307,7 @@
       >
         <div class="banner-header">
           <span class="banner-icon" aria-hidden="true">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="5" cy="4" r="1.6" />
               <circle cx="11" cy="12" r="1.6" />
               <path d="M5 5.6v2.2c0 1.4 1.1 2.2 2.5 2.2h1.9" />
@@ -366,286 +338,22 @@
       </div>
     {/if}
 
-    {#if bannerModel.operation}
-      <div
-        class={[
-          'banner-card',
-          bannerModel.operation.hasConflicts ? 'banner-danger' : 'banner-warning',
-        ]}
-        role="region"
-        aria-label={bannerModel.operation.title}
-        data-testid="status-banner-operation"
-        data-operation-kind={bannerModel.operation.kind}
-        data-conflict-count={bannerModel.operation.conflictCount}
-      >
-        <div class="banner-header">
-          <span class="banner-icon" aria-hidden="true">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M8 2.2l6 11H2z" />
-              <path d="M8 6.2v3.3" />
-              <circle cx="8" cy="11.5" r="0.6" fill="currentColor" />
-            </svg>
-          </span>
-
-          <div class="banner-copy">
-            <div class="banner-title-row">
-              <strong class="banner-title">{bannerModel.operation.title}</strong>
-              {#if bannerModel.operation.progressText}
-                <span
-                  class="meta-pill"
-                  data-testid="status-banner-progress"
-                >
-                  {bannerModel.operation.progressText}
-                </span>
-              {/if}
-              {#if bannerModel.operation.hasConflicts}
-                <span
-                  class="meta-pill meta-pill-danger"
-                  data-testid="status-banner-conflict-count"
-                >
-                  {bannerModel.operation.conflictCount} 个冲突文件
-                </span>
-              {:else}
-                <span
-                  class="meta-pill meta-pill-ready"
-                  data-testid="status-banner-conflicts-resolved"
-                >
-                  冲突已全部解决
-                </span>
-              {/if}
-            </div>
-            <p class="banner-description">
-              {#if bannerModel.operation.hasConflicts}
-                请先在外部编辑器中解决下列冲突文件并暂存，随后可继续操作；也可按需中止当前流程。
-              {:else}
-                所有冲突均已解决，你可以继续完成当前流程或中止回退。
-              {/if}
-            </p>
-          </div>
-
-          <div class="banner-actions" role="group" aria-label="进行中操作出口">
-            {#each bannerModel.operation.buttons as button (button.action)}
-              <button
-                type="button"
-                class={[
-                  'banner-btn',
-                  button.action === 'continue' && 'banner-btn-primary',
-                  button.action === 'abort' && 'banner-btn-danger',
-                ]}
-                data-testid={`status-banner-action-${button.action}`}
-                data-operation-action={button.action}
-                disabled={!button.enabled}
-                aria-disabled={!button.enabled ? 'true' : undefined}
-                title={button.disabledReason ?? button.label}
-                onclick={() => handleOperationButtonClick(button)}
-              >
-                {#if actionState.pendingAction === button.action}
-                  处理中...
-                {:else}
-                  {button.label}
-                {/if}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        {#if bannerModel.operation.conflictedPaths.length > 0}
-          <ul
-            class="conflict-list"
-            data-testid="status-banner-conflict-list"
-            aria-label="冲突文件列表"
-          >
-            {#each bannerModel.operation.conflictedPaths as conflictPath (conflictPath)}
-              <li
-                class="conflict-item"
-                data-testid="status-banner-conflict-item"
-                data-conflict-path={conflictPath}
-              >
-                <span class="conflict-path" title={conflictPath}>{conflictPath}</span>
-                <button
-                  type="button"
-                  class="banner-btn banner-btn-compact"
-                  data-testid="status-banner-open-editor"
-                  data-editor-path={conflictPath}
-                  disabled={!bannerModel.operation.canOpenInEditor}
-                  aria-disabled={!bannerModel.operation.canOpenInEditor ? 'true' : undefined}
-                  title={bannerModel.operation.openEditorDisabledReason ?? `在外部编辑器中打开 ${conflictPath}`}
-                  onclick={() => handleOpenConflictInEditor(conflictPath)}
-                >
-                  {#if actionState.pendingAction === 'open_editor' && actionState.pendingTargetPath === conflictPath}
-                    打开中...
-                  {:else}
-                    用外部编辑器打开
-                  {/if}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    {/if}
-
-    {#if bannerModel.conflicts}
-      <div
-        class="banner-card banner-danger"
-        role="region"
-        aria-label={bannerModel.conflicts.title}
-        data-testid="status-banner-conflicts"
-        data-conflict-count={bannerModel.conflicts.conflictCount}
-      >
-        <div class="banner-header">
-          <span class="banner-icon" aria-hidden="true">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M8 2.2l6 11H2z" />
-              <path d="M8 6.2v3.3" />
-              <circle cx="8" cy="11.5" r="0.6" fill="currentColor" />
-            </svg>
-          </span>
-
-          <div class="banner-copy">
-            <div class="banner-title-row">
-              <strong class="banner-title">{bannerModel.conflicts.title}</strong>
-              <span
-                class="meta-pill meta-pill-danger"
-                data-testid="status-banner-conflict-count"
-              >
-                {bannerModel.conflicts.conflictCount} 个冲突文件
-              </span>
-            </div>
-            <p class="banner-description">{bannerModel.conflicts.description}</p>
-          </div>
-        </div>
-
-        {#if bannerModel.conflicts.conflictedPaths.length > 0}
-          <ul
-            class="conflict-list"
-            data-testid="status-banner-conflict-list"
-            aria-label="冲突文件列表"
-          >
-            {#each bannerModel.conflicts.conflictedPaths as conflictPath (conflictPath)}
-              <li
-                class="conflict-item"
-                data-testid="status-banner-conflict-item"
-                data-conflict-path={conflictPath}
-              >
-                <span class="conflict-path" title={conflictPath}>{conflictPath}</span>
-                <button
-                  type="button"
-                  class="banner-btn banner-btn-compact"
-                  data-testid="status-banner-open-editor"
-                  data-editor-path={conflictPath}
-                  disabled={!bannerModel.conflicts.canOpenInEditor}
-                  aria-disabled={!bannerModel.conflicts.canOpenInEditor ? 'true' : undefined}
-                  title={bannerModel.conflicts.openEditorDisabledReason ?? `在外部编辑器中打开 ${conflictPath}`}
-                  onclick={() => handleOpenConflictInEditor(conflictPath)}
-                >
-                  {#if actionState.pendingAction === 'open_editor' && actionState.pendingTargetPath === conflictPath}
-                    打开中...
-                  {:else}
-                    用外部编辑器打开
-                  {/if}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    {/if}
+    <StatusBannerOperationCards
+      operation={bannerModel.operation}
+      conflicts={bannerModel.conflicts}
+      pendingAction={actionState.pendingAction}
+      pendingTargetPath={actionState.pendingTargetPath}
+      onOperationButtonClick={handleOperationButtonClick}
+      onOpenConflictInEditor={handleOpenConflictInEditor}
+    />
 
     {#if bannerModel.error}
-      <div
-        class="banner-card banner-danger"
-        role="alert"
-        aria-live="assertive"
-        data-testid="status-banner-error"
-        data-error-code={bannerModel.error.code}
-        data-error-retryable={bannerModel.error.retryable ? 'true' : 'false'}
-      >
-        <div class="banner-header">
-          <span class="banner-icon" aria-hidden="true">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <circle cx="8" cy="8" r="6" />
-              <path d="M5.7 5.7l4.6 4.6" />
-              <path d="M10.3 5.7l-4.6 4.6" />
-            </svg>
-          </span>
-
-          <div class="banner-copy">
-            <div class="banner-title-row">
-              <strong class="banner-title">操作失败</strong>
-              <span class="meta-pill meta-pill-danger" data-testid="status-banner-error-code">
-                {bannerModel.error.code}
-              </span>
-              {#if bannerModel.error.latestStateVersion !== null}
-                <span class="meta-pill" data-testid="status-banner-error-version">
-                  state v{bannerModel.error.latestStateVersion}
-                </span>
-              {/if}
-            </div>
-            <p class="banner-description" data-testid="status-banner-error-guidance">
-              {bannerModel.error.guidance}
-            </p>
-            <p class="error-detail" data-testid="status-banner-error-message">
-              {bannerModel.error.message}
-            </p>
-          </div>
-
-          <div class="banner-actions">
-            {#if bannerModel.error.retryable}
-              <button
-                type="button"
-                class="banner-btn banner-btn-primary"
-                data-testid="status-banner-error-retry"
-                disabled={!bannerModel.error.canRetry}
-                aria-disabled={!bannerModel.error.canRetry ? 'true' : undefined}
-                title={bannerModel.error.retryDisabledReason ?? '重试当前失败操作'}
-                onclick={handleRetryClick}
-              >
-                {#if actionState.pendingAction === 'retry'}
-                  重试中...
-                {:else}
-                  重试
-                {/if}
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="banner-btn banner-btn-compact"
-              data-testid="status-banner-error-dismiss"
-              onclick={handleDismissErrorClick}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      </div>
+      <StatusBannerErrorCard
+        error={bannerModel.error}
+        pendingAction={actionState.pendingAction}
+        onRetryClick={handleRetryClick}
+        onDismissClick={handleDismissErrorClick}
+      />
     {/if}
   </section>
 {/if}
@@ -687,12 +395,6 @@
     border-color: var(--border-strong);
   }
 
-  .banner-danger {
-    background: var(--status-error-bg);
-    color: var(--status-error-text);
-    border-color: var(--border-strong);
-  }
-
   .banner-header {
     display: flex;
     align-items: flex-start;
@@ -715,13 +417,6 @@
     gap: var(--space-half);
   }
 
-  .banner-title-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-1);
-  }
-
   .banner-title {
     font-size: var(--font-size-sm);
     font-weight: 600;
@@ -731,42 +426,6 @@
     margin: 0;
     font-size: var(--font-size-xs);
     opacity: 0.9;
-  }
-
-  .error-detail {
-    margin: 0;
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-sm);
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    font-family: var(--font-mono);
-    font-size: var(--font-size-xs);
-    word-break: break-word;
-    user-select: text;
-    -webkit-user-select: text;
-  }
-
-  .meta-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 var(--space-2);
-    border: var(--space-hairline) solid var(--border-subtle);
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    font-family: var(--font-mono);
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-  }
-
-  .meta-pill-danger {
-    background: var(--bg-panel);
-    color: var(--status-error-text);
-  }
-
-  .meta-pill-ready {
-    background: var(--status-success-bg);
-    color: var(--status-success-text);
   }
 
   .banner-actions {
@@ -814,46 +473,5 @@
   .banner-btn-primary:hover:not(:disabled) {
     background: var(--accent-primary);
     opacity: 0.92;
-  }
-
-  .banner-btn-danger {
-    background: var(--bg-panel);
-    border-color: var(--status-error-text);
-    color: var(--status-error-text);
-  }
-
-  .banner-btn-compact {
-    padding: var(--space-half) var(--space-2);
-  }
-
-  .conflict-list {
-    list-style: none;
-    margin: 0;
-    padding: var(--space-1) 0 0 0;
-    border-top: var(--space-hairline) solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-
-  .conflict-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    padding: var(--space-half) var(--space-1);
-    border-radius: var(--radius-sm);
-    background: var(--bg-panel);
-    color: var(--text-primary);
-  }
-
-  .conflict-path {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-family: var(--font-mono);
-    font-size: var(--font-size-xs);
   }
 </style>
