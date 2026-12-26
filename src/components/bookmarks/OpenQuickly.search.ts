@@ -22,9 +22,9 @@ export function detectOpenQuicklyPlatform(): 'macos' | 'windows' | 'linux' {
   return 'linux';
 }
 
-/** 判断路径是否明确呈 Windows 盘符或 UNC 形态（盘符与 UNC 跨平台均按 Windows 分隔符语义归一化） */
+/** 判断路径是否明确呈 Windows 盘符绝对路径（C:\... 或 C:/...）或 UNC 形态（盘符相对路径仅在 Windows 宿主下解析，P2-03） */
 function isExplicitWindowsPath(rawPath: string): boolean {
-  return /^[A-Za-z]:(?:[\\/]|$)/.test(rawPath) || rawPath.startsWith('\\\\');
+  return /^[A-Za-z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\');
 }
 
 /**

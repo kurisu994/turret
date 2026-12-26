@@ -178,6 +178,7 @@ interface BookmarksControllerOptions {
   openRepoPaths?: readonly string[] | ReadonlySet<string>;
   openWindowsByRepoId?: Readonly<Record<string, string>>;
   preferredWindowLabel?: string | null;
+  platform?: 'macos' | 'windows' | 'linux';
   now?: () => number;
   listBookmarks?: () => Promise<BookmarkStoreSnapshot>;
   mutateBookmarks?: (
@@ -354,6 +355,7 @@ const isRepoMarkedOpen = readModuleExport<
       openRepoPaths?: readonly string[] | ReadonlySet<string>;
       openWindowsByRepoId?: Readonly<Record<string, string>>;
     },
+    platform?: 'macos' | 'windows' | 'linux',
   ) => { isOpen: boolean; windowLabel: string | null }
 >(BookmarksModule, 'isRepoMarkedOpen');
 
@@ -1225,10 +1227,18 @@ describe('11B.1 书签差值刷新、迟到响应拦截与单仓聚焦防重（b
       focusOrOpenRepo: focusMock,
     });
 
-    // 并发双击同一仓库路径：第二次调用自动合并，不发重复 IPC
+    // 并发双击同一仓库路径：第二次调用共享同一个在途 Promise，绝不提前返回空响应也不发重复 IPC（P2-01）
     const firstPromise = ctrl.openRepo('/tmp/turret-isolated/alpha');
-    const duplicateClick = await ctrl.openRepo('/tmp/turret-isolated/alpha');
-    expect(duplicateClick.reservedConcurrent).toBe(true);
+    let duplicateSettled = false;
+    const duplicatePromise = ctrl
+      .openRepo('/tmp/turret-isolated/alpha')
+      .then((res) => {
+        duplicateSettled = true;
+        return res;
+      });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(duplicateSettled).toBe(false);
     expect(focusMock).toHaveBeenCalledTimes(1);
 
     releaseFirstOpen({
@@ -1239,10 +1249,18 @@ describe('11B.1 书签差值刷新、迟到响应拦截与单仓聚焦防重（b
       canonicalGitDirPath: '/tmp/turret-isolated/alpha/.git',
       snapshot: makeRepoSnapshot(),
     });
-    const firstRes = await firstPromise;
+    const [firstRes, duplicateClick] = await Promise.all([
+      firstPromise,
+      duplicatePromise,
+    ]);
     expect(firstRes.ok).toBe(true);
     expect(firstRes.openedNewWindow).toBe(true);
     expect(firstRes.focusedExistingWindow).toBe(false);
+    expect(duplicateClick.ok).toBe(true);
+    expect(duplicateClick.openedNewWindow).toBe(true);
+    expect(duplicateClick.reservedConcurrent).toBe(false);
+    expect(duplicateClick.response?.windowLabel).toBe('repo-window-alpha');
+    expect(focusMock).toHaveBeenCalledTimes(1);
     expect(ctrl.getState().knownWindowsByRepoId['repo-alpha']).toBe(
       'repo-window-alpha',
     );
@@ -1257,7 +1275,7 @@ describe('11B.1 书签差值刷新、迟到响应拦截与单仓聚焦防重（b
     expect(invokedRequests).toHaveLength(2);
     expect(invokedRequests[0]?.requestId).not.toBe(invokedRequests[1]?.requestId);
 
-    // 验证 isRepoMarkedOpen 同时支持 repoId 与规范路径（含反斜杠路径归一化）
+    // 验证 isRepoMarkedOpen 同时支持 repoId 与宿主感知规范路径（Windows 盘符/盘根路径归一反斜杠，POSIX 不误合并单前导反斜杠，P2-R4-03）
     expect(
       isRepoMarkedOpen(
         {
@@ -1273,13 +1291,37 @@ describe('11B.1 书签差值刷新、迟到响应拦截与单仓聚焦防重（b
       isRepoMarkedOpen(
         {
           repoId: null,
+          worktreePath: 'C:\\tmp\\turret-isolated\\alpha\\',
+        },
+        {
+          openRepoPaths: ['C:/tmp/turret-isolated/alpha'],
+        },
+      ),
+    ).toEqual({ isOpen: true, windowLabel: null });
+    expect(
+      isRepoMarkedOpen(
+        {
+          repoId: null,
           worktreePath: '\\tmp\\turret-isolated\\alpha\\',
         },
         {
           openRepoPaths: ['/tmp/turret-isolated/alpha'],
         },
+        'windows',
       ),
     ).toEqual({ isOpen: true, windowLabel: null });
+    expect(
+      isRepoMarkedOpen(
+        {
+          repoId: null,
+          worktreePath: '\\tmp\\turret-isolated\\alpha\\',
+        },
+        {
+          openRepoPaths: ['/tmp/turret-isolated/alpha'],
+        },
+        'macos',
+      ),
+    ).toEqual({ isOpen: false, windowLabel: null });
 
     ctrl.dispose();
   });
@@ -2791,20 +2833,26 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
 
       // 先发起同路径普通开窗请求并保持在途
       const inFlightOpenPromise = concurrentCtrl.openRepo(initTargetPath);
-      // 在途期间触发同路径初始化并自动开窗 -> 命中本地并发去重，但将默认分支 trunk 合并附着到在途请求
-      const concurrentInitRes = await concurrentCtrl.initRepo({
-        targetPath: initTargetPath,
-        defaultBranch: 'trunk',
-        addToBookmarks: false,
-        openAfterInit: true,
-      });
+      // 在途期间触发同路径初始化并自动开窗 -> 命中本地并发去重并真正等待在途共享 Promise，绝不提前返回空响应（P2-01）
+      let concurrentInitSettled = false;
+      const concurrentInitPromise = concurrentCtrl
+        .initRepo({
+          targetPath: initTargetPath,
+          defaultBranch: 'trunk',
+          addToBookmarks: false,
+          openAfterInit: true,
+        })
+        .then((res) => {
+          concurrentInitSettled = true;
+          return res;
+        });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
       expect(openCallCount).toBe(1);
-      expect(concurrentInitRes.ok).toBe(true);
-      expect(concurrentInitRes.openResult?.reservedConcurrent).toBe(true);
-      expect(concurrentInitRes.openResult?.response).toBeNull();
-      expect(concurrentInitRes.openResult?.initializedDefaultBranch).toBe('trunk');
+      expect(concurrentInitSettled).toBe(false);
 
-      // 放行在途开窗请求 -> 完成时必须携带合并后的默认分支 trunk 与目标窗口 other-window
+      // 放行在途开窗请求 -> 完成时双方均拿到真实结果且携带合并后的默认分支 trunk 与目标窗口 other-window
       resolveInFlightOpen({
         outcome: 'OpenedNew',
         windowLabel: 'other-window',
@@ -2813,7 +2861,23 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
         canonicalGitDirPath: `${initTargetPath}/.git`,
         snapshot: null,
       });
-      const completedOpenRes = await inFlightOpenPromise;
+      const [concurrentInitRes, completedOpenRes] = await Promise.all([
+        concurrentInitPromise,
+        inFlightOpenPromise,
+      ]);
+      expect(openCallCount).toBe(1);
+      expect(concurrentInitRes.ok).toBe(true);
+      expect(concurrentInitRes.openError).toBeNull();
+      expect(concurrentInitRes.partialSuccess).toBe(false);
+      expect(concurrentInitRes.openResult?.ok).toBe(true);
+      expect(concurrentInitRes.openResult?.openedNewWindow).toBe(true);
+      expect(concurrentInitRes.openResult?.reservedConcurrent).toBe(false);
+      expect(concurrentInitRes.openResult?.response?.repoId).toBe(
+        'repo-init-concurrent',
+      );
+      expect(concurrentInitRes.openResult?.initializedDefaultBranch).toBe(
+        'trunk',
+      );
       expect(completedOpenRes.ok).toBe(true);
       expect(completedOpenRes.initializedDefaultBranch).toBe('trunk');
       expect(concurrentCtrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
@@ -3124,6 +3188,7 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
       let focusCallCount = 0;
 
       const ctrl = createBookmarksController({
+        platform: 'macos',
         initialSnapshot: baseSnap,
         initRepo: async () => ({
           repoId: 'repo-symlink-canonical',
@@ -3156,18 +3221,24 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
         onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
       });
 
-      const initPromise = ctrl.initRepo({
-        targetPath: '/tmp/repo',
-        defaultBranch: 'trunk',
-        addToBookmarks: true,
-        openAfterInit: true,
-      });
+      let initSettled = false;
+      const initPromise = ctrl
+        .initRepo({
+          targetPath: '/tmp/repo',
+          defaultBranch: 'trunk',
+          addToBookmarks: true,
+          openAfterInit: true,
+        })
+        .then((res) => {
+          initSettled = true;
+          return res;
+        });
       await addBookmarkStartedPromise;
 
       // 添加书签暂停期间，普通开窗以等价路径 /tmp/repo 进入在途状态
       const ordinaryOpenPromise = ctrl.openRepo('/tmp/repo');
 
-      // 恢复添加书签，初始化流程以规范路径 /private/tmp/repo 自动开窗（命中等价路径去重且携带 repoId 校验上下文）
+      // 恢复添加书签，初始化流程以规范路径 /private/tmp/repo 自动开窗，必须真正等待唯一在途 Promise 而非提前完成（P2-01）
       resolveAddBookmark({
         ...baseSnap,
         bookmarks: [
@@ -3183,10 +3254,10 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
           },
         ],
       });
-      const initRes = await initPromise;
-      expect(initRes.ok).toBe(true);
-      expect(initRes.bookmarkAdded).toBe(true);
-      expect(initRes.openResult?.reservedConcurrent).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(initSettled).toBe(false);
       expect(focusCallCount).toBe(1);
 
       // 放行普通开窗请求，后端返回规范路径与相同 repoId
@@ -3198,7 +3269,21 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
         canonicalGitDirPath: '/private/tmp/repo/.git',
         snapshot: null,
       });
-      const openRes = await ordinaryOpenPromise;
+      const [initRes, openRes] = await Promise.all([
+        initPromise,
+        ordinaryOpenPromise,
+      ]);
+      expect(initRes.ok).toBe(true);
+      expect(initRes.bookmarkAdded).toBe(true);
+      expect(initRes.openError).toBeNull();
+      expect(initRes.partialSuccess).toBe(false);
+      expect(initRes.openResult?.ok).toBe(true);
+      expect(initRes.openResult?.openedNewWindow).toBe(true);
+      expect(initRes.openResult?.reservedConcurrent).toBe(false);
+      expect(initRes.openResult?.response?.repoId).toBe(
+        'repo-symlink-canonical',
+      );
+      expect(focusCallCount).toBe(1);
       expect(openRes.ok).toBe(true);
       expect(openRes.initializedDefaultBranch).toBe('trunk');
       expect(ctrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
@@ -3209,15 +3294,21 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
       ctrl.dispose();
     }
 
-    // 2. P2-06b：POSIX/macOS 反斜杠合法目录名隔离与按 repoId 校验防误串默认分支
+    // 2. P2-06b & P2-04：POSIX/macOS 反斜杠合法目录名隔离与按 repoId 校验防误串默认分支（显式指定平台，避免受运行宿主影响）
     {
-      expect(normalizeBookmarkPathKey('/tmp/dir\\repo')).toBe('/tmp/dir\\repo');
-      expect(normalizeBookmarkPathKey('/tmp/dir/repo')).toBe('/tmp/dir/repo');
-      expect(normalizeBookmarkPathKey('/tmp/dir\\repo')).not.toBe(
-        normalizeBookmarkPathKey('/tmp/dir/repo'),
+      expect(normalizeBookmarkPathKey('/tmp/dir\\repo', 'macos')).toBe(
+        '/tmp/dir\\repo',
       );
-      // Windows 盘符路径仍正常归一分隔符
-      expect(normalizeBookmarkPathKey('C:\\work\\repo\\')).toBe('C:/work/repo');
+      expect(normalizeBookmarkPathKey('/tmp/dir/repo', 'macos')).toBe(
+        '/tmp/dir/repo',
+      );
+      expect(normalizeBookmarkPathKey('/tmp/dir\\repo', 'macos')).not.toBe(
+        normalizeBookmarkPathKey('/tmp/dir/repo', 'macos'),
+      );
+      // Windows 宿主下盘符路径正常归一分隔符
+      expect(normalizeBookmarkPathKey('C:\\work\\repo\\', 'windows')).toBe(
+        'C:/work/repo',
+      );
 
       const { ui, workflow } = createWorkflowWithShellState();
       let resolveSlashOpen!: (res: WindowFocusResponse) => void;
@@ -3225,6 +3316,7 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
       const requestedPaths: string[] = [];
 
       const ctrl = createBookmarksController({
+        platform: 'macos',
         initialSnapshot: baseSnap,
         initRepo: async () => ({
           repoId: 'repo-backslash-dir',
@@ -3506,6 +3598,928 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
         }
         restoreGlobals();
       }
+    }
+  });
+
+  it('P2-R4-01 / P2-R4-02 / P2-R4-03：自动开窗身份不匹配拒绝误报、初始化别名共享唯一开窗且防迟到倒退、POSIX 宿主不误归一前导反斜杠', async () => {
+    const { createShellViewState } = await import(
+      '../../src/app/shell-view-state.svelte'
+    );
+    const { createBookmarkCloneWorkflow } = await import(
+      '../../src/app/bookmark-clone-workflow'
+    );
+    const { normalizeBookmarkPathKey } = await import(
+      '../../src/components/bookmarks/Bookmarks.helpers'
+    );
+
+    const createWorkflowWithShellState = () => {
+      const ui = createShellViewState();
+      let extRegistry: {
+        windowsByRepoId: Readonly<Record<string, string>>;
+        pathsByRepoId: Readonly<Record<string, readonly string[]>>;
+      } = {
+        windowsByRepoId: {},
+        pathsByRepoId: {},
+      };
+      const workflow = createBookmarkCloneWorkflow({
+        isShellMounted: () => true,
+        getWindowLabel: () => 'main',
+        getActiveView: () => 'bookmarks',
+        getExternalOpenWindowRegistry: () => extRegistry,
+        setExternalOpenWindowRegistry: (next) => {
+          extRegistry = {
+            windowsByRepoId: { ...next.windowsByRepoId },
+            pathsByRepoId: { ...next.pathsByRepoId },
+          };
+        },
+        setBookmarksSnapshot: () => {},
+        setExternalBookmarksSnapshot: () => {},
+        getOpenQuicklyGeneration: () => 1,
+        setOpenQuicklyGeneration: () => {},
+        setOpenQuicklyOpen: () => {},
+        getPendingCloneRequest: () => null,
+        setPendingCloneRequest: () => {},
+        getActiveCloneCloseCoordinator: () => null,
+        setActiveCloneCloseCoordinator: () => {},
+        setNotice: (notice) => {
+          ui.setShellNotice(notice);
+        },
+        sanitizeToolbarError: (err) => err,
+        nextOperationId: (prefix) => `${prefix}-r4-test`,
+        deriveDefaultBookmarkName: () => 'r4-repo',
+        switchToWorkingCopyView: () => {},
+        handleIncomingSnapshot: () => {},
+        getActiveRepoLabel: () => null,
+      });
+      return {
+        ui,
+        workflow,
+        getExtRegistry: () => extRegistry,
+        setExtRegistry: (next: {
+          windowsByRepoId: Readonly<Record<string, string>>;
+          pathsByRepoId: Readonly<Record<string, readonly string[]>>;
+        }) => {
+          extRegistry = {
+            windowsByRepoId: { ...next.windowsByRepoId },
+            pathsByRepoId: { ...next.pathsByRepoId },
+          };
+        },
+      };
+    };
+
+    const baseSnap: BookmarkStoreSnapshot = {
+      schemaVersion: 1,
+      folders: [],
+      bookmarks: [],
+      recents: [],
+    };
+
+    // 1. P2-R4-01a：自动开窗返回不同 repoId（repo-B != repo-A）时，保留初始化成功事实但将开窗阶段标记为失败，绝不拼出已在对方窗口打开的成功通知
+    {
+      const { ui, workflow } = createWorkflowWithShellState();
+      const ctrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-A',
+          worktreePath: '/tmp/turret-r4/repo-a',
+          gitDirPath: '/tmp/turret-r4/repo-a/.git',
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-A',
+            worktreePath: '/tmp/turret-r4/repo-a',
+            gitDirPath: '/tmp/turret-r4/repo-a/.git',
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-B',
+          repoId: 'repo-B',
+          canonicalWorktreePath: '/tmp/turret-r4/repo-b',
+          canonicalGitDirPath: '/tmp/turret-r4/repo-b/.git',
+          snapshot: null,
+        }),
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const initRes = await ctrl.initRepo({
+        targetPath: '/tmp/turret-r4/repo-a',
+        defaultBranch: 'trunk',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+
+      expect(initRes.ok).toBe(true);
+      expect(initRes.initResponse?.repoId).toBe('repo-A');
+      expect(initRes.partialSuccess).toBe(true);
+      expect(initRes.openError).not.toBeNull();
+      expect(initRes.openError?.code).toBe('RepoConflict');
+      expect(initRes.openError?.message).toContain('repo-A');
+      expect(initRes.openError?.message).toContain('repo-B');
+      expect(initRes.openResult?.ok).toBe(false);
+      expect(initRes.error).toEqual(initRes.openError);
+
+      const state = ctrl.getState();
+      expect(state.lastNotice).toBeNull();
+      expect(state.lastError).not.toBeNull();
+      expect(state.lastError?.message).not.toContain('并在新窗口（win-B）打开');
+      expect(ui.activeShellNotice ?? '').not.toContain('win-B');
+      ctrl.dispose();
+    }
+
+    // 2. P2-R4-01b：自动开窗身份不匹配 + 同时书签添加失败 -> 保留书签失败告警与开窗失败，绝不被普通开窗通知覆盖，也不声称已在对方窗口打开
+    {
+      const { ui, workflow } = createWorkflowWithShellState();
+      const ctrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-A-bm-fail',
+          worktreePath: '/tmp/turret-r4/repo-a-bm-fail',
+          gitDirPath: '/tmp/turret-r4/repo-a-bm-fail/.git',
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-A-bm-fail',
+            worktreePath: '/tmp/turret-r4/repo-a-bm-fail',
+            gitDirPath: '/tmp/turret-r4/repo-a-bm-fail/.git',
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => {
+          throw {
+            code: 'InvalidInput',
+            message: '书签分组不存在',
+            retryable: false,
+            details: { field: 'folderId' },
+          };
+        },
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-B-wrong',
+          repoId: 'repo-B-wrong',
+          canonicalWorktreePath: '/tmp/turret-r4/repo-b-wrong',
+          canonicalGitDirPath: '/tmp/turret-r4/repo-b-wrong/.git',
+          snapshot: null,
+        }),
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const initRes = await ctrl.initRepo({
+        targetPath: '/tmp/turret-r4/repo-a-bm-fail',
+        defaultBranch: 'trunk',
+        folderId: 'missing-folder',
+        addToBookmarks: true,
+        openAfterInit: true,
+      });
+
+      expect(initRes.ok).toBe(true);
+      expect(initRes.bookmarkAdded).toBe(false);
+      expect(initRes.bookmarkError?.message).toBe('书签分组不存在');
+      expect(initRes.partialSuccess).toBe(true);
+      expect(initRes.openError).not.toBeNull();
+      expect(initRes.openError?.code).toBe('RepoConflict');
+      expect(initRes.openResult?.ok).toBe(false);
+
+      const state = ctrl.getState();
+      expect(state.lastNotice).toBeNull();
+      expect(state.lastError?.message).toContain('添加到书签失败');
+      expect(state.lastError?.message).toContain('书签分组不存在');
+      expect(state.lastError?.message).toContain('打开仓库失败');
+      expect(state.lastError?.message).not.toContain('win-B-wrong');
+
+      // 主壳告警必须完整保留书签保存失败提示，绝不被普通开窗 info 通知覆盖
+      expect(ui.activeShellNoticeMeta?.level).toBe('warning');
+      expect(ui.activeShellNoticeMeta?.category).toBe('partial');
+      expect(ui.activeShellNotice ?? '').toContain('书签分组不存在');
+      expect(ui.activeShellNotice ?? '').not.toContain('win-B-wrong');
+      ctrl.dispose();
+    }
+
+    // 3. P2-01（第五轮复现全套矩阵）：初始化 /tmp/repo 返回仓库 A 与 /private/tmp/repo -> 暂停添加书签 ->
+    //    分别普通开窗原始路径、规范路径、/tmp/repo/.、尾斜杠路径与规范 gitdir -> 恢复添加书签且保持首个 IPC 未完成 ->
+    //    明确断言初始化与其余 4 个普通请求均尚未完成 -> 分别返回同仓 A、异仓 B（含书签成功与书签失败）及开窗拒绝（含书签失败）
+    for (const scenario of [
+      { name: '同仓成功', bookmarkFails: false, openMode: 'same' as const },
+      { name: '异仓失败', bookmarkFails: false, openMode: 'wrong' as const },
+      { name: '异仓且书签失败', bookmarkFails: true, openMode: 'wrong' as const },
+      { name: '开窗拒绝且书签失败', bookmarkFails: true, openMode: 'reject' as const },
+    ]) {
+      const { ui, workflow } = createWorkflowWithShellState();
+      let notifyAddBookmarkStarted!: () => void;
+      const addBookmarkStartedPromise = new Promise<void>((resolve) => {
+        notifyAddBookmarkStarted = resolve;
+      });
+      let resolveAddBookmark!: (snap: BookmarkStoreSnapshot) => void;
+      let rejectAddBookmark!: (err: unknown) => void;
+      let resolveOnlyOpen!: (res: WindowFocusResponse) => void;
+      let rejectOnlyOpen!: (err: unknown) => void;
+      let focusCallCount = 0;
+      let openedCallbackCount = 0;
+
+      const ctrl = createBookmarksController({
+        platform: 'macos',
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-A-alias-r6',
+          worktreePath: '/private/tmp/repo',
+          gitDirPath: '/private/tmp/repo/.git',
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-A-alias-r6',
+            worktreePath: '/private/tmp/repo',
+            gitDirPath: '/private/tmp/repo/.git',
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => {
+          notifyAddBookmarkStarted();
+          return await new Promise<BookmarkStoreSnapshot>((resolve, reject) => {
+            resolveAddBookmark = resolve;
+            rejectAddBookmark = reject;
+          });
+        },
+        focusOrOpenRepo: async () => {
+          focusCallCount += 1;
+          return await new Promise<WindowFocusResponse>((resolve, reject) => {
+            resolveOnlyOpen = resolve;
+            rejectOnlyOpen = reject;
+          });
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => {
+          openedCallbackCount += 1;
+          workflow.handleBookmarksOpenRepoResult(res);
+        },
+      });
+
+      let initSettled = false;
+      const initPromise = ctrl
+        .initRepo({
+          targetPath: '/tmp/repo',
+          defaultBranch: 'trunk',
+          folderId: scenario.bookmarkFails ? 'missing-folder-r6' : null,
+          addToBookmarks: true,
+          openAfterInit: true,
+        })
+        .then((res) => {
+          initSettled = true;
+          return res;
+        });
+      await addBookmarkStartedPromise;
+
+      // 五种等价路径/别名依次发起普通开窗，全部合流到同一个在途共享 Promise，仅发 1 次 IPC
+      let followerSettledCount = 0;
+      const trackFollower = (p: Promise<BookmarksOpenRepoResult>) =>
+        p.then((res) => {
+          followerSettledCount += 1;
+          return res;
+        });
+      const openOriginalPromise = ctrl.openRepo('/tmp/repo');
+      const openCanonicalPromise = trackFollower(
+        ctrl.openRepo('/private/tmp/repo'),
+      );
+      const openDotAliasPromise = trackFollower(ctrl.openRepo('/tmp/repo/.'));
+      const openTrailingSlashPromise = trackFollower(
+        ctrl.openRepo('/private/tmp/repo/'),
+      );
+      const openGitDirPromise = trackFollower(
+        ctrl.openRepo('/private/tmp/repo/.git'),
+      );
+      expect(focusCallCount, `${scenario.name}：应仅发 1 次开窗 IPC`).toBe(1);
+
+      // 恢复添加书签（成功或失败），但保持首个开窗 IPC 仍未完成
+      if (scenario.bookmarkFails) {
+        rejectAddBookmark({
+          code: 'InvalidInput',
+          message: '书签分组不存在',
+          retryable: false,
+          details: { field: 'folderId' },
+        });
+      } else {
+        resolveAddBookmark({
+          ...baseSnap,
+          bookmarks: [
+            {
+              id: 'bm-r6-alias',
+              name: 'repo',
+              worktreePath: '/private/tmp/repo',
+              canonicalGitDirPath: '/private/tmp/repo/.git',
+              folderId: null,
+              sortOrder: 0,
+              addedAtMs: 1_766_000_000_000,
+              summary: null,
+            },
+          ],
+        });
+      }
+      // 推进多轮微任务，明确断言释放首个 IPC 前初始化与其余 4 个别名普通请求均尚未完成（绝不提前返回）
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(initSettled, `${scenario.name}：释放 IPC 前初始化绝不能提前完成`).toBe(
+        false,
+      );
+      expect(
+        followerSettledCount,
+        `${scenario.name}：释放 IPC 前合流别名普通请求绝不能提前返回`,
+      ).toBe(0);
+      expect(focusCallCount).toBe(1);
+
+      // 释放首个开窗 IPC
+      if (scenario.openMode === 'same') {
+        resolveOnlyOpen({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-A',
+          repoId: 'repo-A-alias-r6',
+          canonicalWorktreePath: '/private/tmp/repo',
+          canonicalGitDirPath: '/private/tmp/repo/.git',
+          snapshot: null,
+        });
+      } else if (scenario.openMode === 'wrong') {
+        resolveOnlyOpen({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-B-wrong',
+          repoId: 'repo-B-wrong-r6',
+          canonicalWorktreePath: '/private/tmp/other-repo',
+          canonicalGitDirPath: '/private/tmp/other-repo/.git',
+          snapshot: null,
+        });
+      } else {
+        rejectOnlyOpen({
+          code: 'IoError',
+          message: '无法打开目标窗口：句柄不可用',
+          retryable: true,
+          details: null,
+        });
+      }
+
+      const [initRes, resOrig, resCanon, resDot, resSlash, resGitDir] =
+        await Promise.all([
+          initPromise,
+          openOriginalPromise,
+          openCanonicalPromise,
+          openDotAliasPromise,
+          openTrailingSlashPromise,
+          openGitDirPromise,
+        ]);
+
+      expect(focusCallCount, `${scenario.name}：全程仅 1 次 IPC`).toBe(1);
+      expect(initRes.ok).toBe(true);
+      expect(initRes.initResponse?.repoId).toBe('repo-A-alias-r6');
+
+      if (scenario.openMode === 'same') {
+        expect(openedCallbackCount).toBe(1);
+        expect(initRes.bookmarkAdded).toBe(true);
+        expect(initRes.openError).toBeNull();
+        expect(initRes.partialSuccess).toBe(false);
+        for (const r of [
+          initRes.openResult!,
+          resOrig,
+          resCanon,
+          resDot,
+          resSlash,
+          resGitDir,
+        ]) {
+          expect(r.ok).toBe(true);
+          expect(r.openedNewWindow).toBe(true);
+          expect(r.reservedConcurrent).toBe(false);
+          expect(r.response?.repoId).toBe('repo-A-alias-r6');
+          expect(r.response?.windowLabel).toBe('win-A');
+          expect(r.initializedDefaultBranch).toBe('trunk');
+        }
+        expect(ctrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
+        expect(ctrl.getState().lastNotice ?? '').toContain('win-A');
+        expect(ctrl.getState().lastNotice ?? '').not.toContain('正在窗口');
+        expect(ui.activeShellNotice ?? '').toContain('默认分支 trunk');
+        expect(ui.activeShellNotice ?? '').toContain('win-A');
+        expect(ui.activeShellNotice ?? '').not.toContain('请稍候');
+        expect(ui.activeShellNoticeMeta?.level).toBe('success');
+      } else if (scenario.openMode === 'wrong') {
+        // 异仓 B：强制校验失败，绝不触发 B 的普通通知覆盖主壳告警
+        expect(openedCallbackCount).toBe(0);
+        expect(initRes.openError).not.toBeNull();
+        expect(initRes.openError?.code).toBe('RepoConflict');
+        expect(initRes.partialSuccess).toBe(true);
+        expect(initRes.openResult?.ok).toBe(false);
+        expect(initRes.openResult?.response).toBeNull();
+        for (const r of [resOrig, resCanon, resDot, resSlash, resGitDir]) {
+          expect(r.ok).toBe(false);
+          expect(r.error?.code).toBe('RepoConflict');
+        }
+        expect(ctrl.getState().lastNotice).toBeNull();
+        expect(ctrl.getState().lastError).not.toBeNull();
+        expect(ctrl.getState().lastError?.message).not.toContain('win-B-wrong');
+        if (scenario.bookmarkFails) {
+          expect(initRes.bookmarkAdded).toBe(false);
+          expect(initRes.bookmarkError?.message).toBe('书签分组不存在');
+          expect(ctrl.getState().lastError?.message).toContain('添加到书签失败');
+          expect(ctrl.getState().lastError?.message).toContain('书签分组不存在');
+          expect(ctrl.getState().lastError?.message).toContain('打开仓库失败');
+          // 主壳 warning/partial 告警完好保留，绝不被 B 的普通 info 通知覆盖
+          expect(ui.activeShellNoticeMeta?.level).toBe('warning');
+          expect(ui.activeShellNoticeMeta?.category).toBe('partial');
+          expect(ui.activeShellNotice ?? '').toContain('书签分组不存在');
+          expect(ui.activeShellNotice ?? '').not.toContain('win-B-wrong');
+        } else {
+          expect(ui.activeShellNotice ?? '').not.toContain('win-B-wrong');
+        }
+      } else {
+        // 开窗拒绝 + 书签失败：初始化可靠拿到开窗错误，控制器同时保留书签失败与打开失败
+        expect(openedCallbackCount).toBe(0);
+        expect(initRes.bookmarkAdded).toBe(false);
+        expect(initRes.bookmarkError?.message).toBe('书签分组不存在');
+        expect(initRes.openError).not.toBeNull();
+        expect(initRes.openError?.code).toBe('IoError');
+        expect(initRes.openError?.message).toContain('无法打开目标窗口');
+        expect(initRes.partialSuccess).toBe(true);
+        expect(initRes.openResult?.ok).toBe(false);
+        for (const r of [resOrig, resCanon, resDot, resSlash, resGitDir]) {
+          expect(r.ok).toBe(false);
+          expect(r.error?.code).toBe('IoError');
+        }
+        expect(ctrl.getState().lastNotice).toBeNull();
+        expect(ctrl.getState().lastError?.message).toContain('添加到书签失败');
+        expect(ctrl.getState().lastError?.message).toContain('书签分组不存在');
+        expect(ctrl.getState().lastError?.message).toContain('打开仓库失败');
+        expect(ctrl.getState().lastError?.message).toContain('无法打开目标窗口');
+        expect(ui.activeShellNoticeMeta?.level).toBe('warning');
+        expect(ui.activeShellNoticeMeta?.category).toBe('partial');
+      }
+      ctrl.dispose();
+    }
+
+    // 3b. P2-01（普通开窗在书签恢复前已完成）：活跃初始化上下文保留并复核先期结果，随后的自动开窗绝不再发第 2 次 IPC、不重复触发已打开回调
+    {
+      const { workflow } = createWorkflowWithShellState();
+      let notifyAddBookmarkStarted!: () => void;
+      const addBookmarkStartedPromise = new Promise<void>((resolve) => {
+        notifyAddBookmarkStarted = resolve;
+      });
+      let resolveAddBookmark!: (snap: BookmarkStoreSnapshot) => void;
+      let focusCallCount = 0;
+      let openedCallbackCount = 0;
+
+      const ctrl = createBookmarksController({
+        platform: 'macos',
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-A-early-open',
+          worktreePath: '/private/tmp/early-repo',
+          gitDirPath: '/private/tmp/early-repo/.git',
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-A-early-open',
+            worktreePath: '/private/tmp/early-repo',
+            gitDirPath: '/private/tmp/early-repo/.git',
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => {
+          notifyAddBookmarkStarted();
+          return await new Promise<BookmarkStoreSnapshot>((resolve) => {
+            resolveAddBookmark = resolve;
+          });
+        },
+        focusOrOpenRepo: async () => {
+          focusCallCount += 1;
+          return {
+            outcome: 'OpenedNew',
+            windowLabel: 'win-early-A',
+            repoId: 'repo-A-early-open',
+            canonicalWorktreePath: '/private/tmp/early-repo',
+            canonicalGitDirPath: '/private/tmp/early-repo/.git',
+            snapshot: null,
+          };
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => {
+          openedCallbackCount += 1;
+          workflow.handleBookmarksOpenRepoResult(res);
+        },
+      });
+
+      const initPromise = ctrl.initRepo({
+        targetPath: '/tmp/early-repo',
+        defaultBranch: 'trunk',
+        addToBookmarks: true,
+        openAfterInit: true,
+      });
+      await addBookmarkStartedPromise;
+
+      // 普通开窗在 addBookmark 暂停期间发起并立即完成（此时在途记录已被删除）
+      const earlyOpenRes = await ctrl.openRepo('/tmp/early-repo/.');
+      expect(earlyOpenRes.ok).toBe(true);
+      expect(earlyOpenRes.openedNewWindow).toBe(true);
+      expect(earlyOpenRes.response?.windowLabel).toBe('win-early-A');
+      expect(focusCallCount).toBe(1);
+      expect(openedCallbackCount).toBe(1);
+
+      // 恢复添加书签，随后的自动开窗直接复核活跃初始化上下文中保留的结果
+      resolveAddBookmark({
+        ...baseSnap,
+        bookmarks: [
+          {
+            id: 'bm-early-open',
+            name: 'early-repo',
+            worktreePath: '/private/tmp/early-repo',
+            canonicalGitDirPath: '/private/tmp/early-repo/.git',
+            folderId: null,
+            sortOrder: 0,
+            addedAtMs: 1_766_000_000_000,
+            summary: null,
+          },
+        ],
+      });
+      const initRes = await initPromise;
+      expect(initRes.ok).toBe(true);
+      expect(initRes.bookmarkAdded).toBe(true);
+      expect(initRes.openError).toBeNull();
+      expect(initRes.partialSuccess).toBe(false);
+      expect(initRes.openResult?.ok).toBe(true);
+      expect(initRes.openResult?.response?.repoId).toBe('repo-A-early-open');
+      expect(initRes.openResult?.response?.windowLabel).toBe('win-early-A');
+      expect(focusCallCount).toBe(1);
+      expect(openedCallbackCount).toBe(1);
+      expect(ctrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
+      expect(ctrl.getState().lastNotice ?? '').toContain('win-early-A');
+      ctrl.dispose();
+    }
+
+    // 4. P2-R4-02b：同仓库已确认 OpenedNew / FocusedExisting 后，迟到的 ReservedConcurrent 绝不允许将通知倒退覆盖为「正在打开中，请稍候」
+    {
+      const { ui, workflow } = createWorkflowWithShellState();
+      let resolveFirst!: (res: WindowFocusResponse) => void;
+      let resolveLate!: (res: WindowFocusResponse) => void;
+      let openSeq = 0;
+
+      const ctrl = createBookmarksController({
+        platform: 'macos',
+        initialSnapshot: baseSnap,
+        focusOrOpenRepo: async () => {
+          openSeq += 1;
+          if (openSeq === 1) {
+            return await new Promise<WindowFocusResponse>((resolve) => {
+              resolveFirst = resolve;
+            });
+          }
+          return await new Promise<WindowFocusResponse>((resolve) => {
+            resolveLate = resolve;
+          });
+        },
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      // 两条尚未预先建立别名映射的不同软链接路径并发开窗，指向同一 repoId
+      const p1 = ctrl.openRepo('/tmp/unknown-link-1');
+      const p2 = ctrl.openRepo('/tmp/unknown-link-2');
+
+      // 请求 1 先确认 OpenedNew @ win-A
+      resolveFirst({
+        outcome: 'OpenedNew',
+        windowLabel: 'win-A',
+        repoId: 'repo-late-reserved',
+        canonicalWorktreePath: '/private/tmp/real-repo',
+        canonicalGitDirPath: '/private/tmp/real-repo/.git',
+        snapshot: null,
+      });
+      await p1;
+      const noticeAfterConfirm = ctrl.getState().lastNotice ?? '';
+      const shellNoticeAfterConfirm = ui.activeShellNotice ?? '';
+      expect(noticeAfterConfirm).toContain('win-A');
+      expect(shellNoticeAfterConfirm).toContain('已在窗口 win-A 打开仓库');
+
+      // 请求 2 随后迟到返回 ReservedConcurrent -> 严禁倒退为「正在打开中，请稍候」
+      resolveLate({
+        outcome: 'ReservedConcurrent',
+        windowLabel: 'win-A',
+        repoId: 'repo-late-reserved',
+        canonicalWorktreePath: '/private/tmp/real-repo',
+        canonicalGitDirPath: '/private/tmp/real-repo/.git',
+        snapshot: null,
+      });
+      await p2;
+
+      expect(ctrl.getState().lastNotice).toBe(noticeAfterConfirm);
+      expect(ctrl.getState().lastNotice ?? '').not.toContain('正在窗口');
+      expect(ui.activeShellNotice).toBe(shellNoticeAfterConfirm);
+      expect(ui.activeShellNotice ?? '').not.toContain('请稍候');
+      ctrl.dispose();
+    }
+
+    // 4b. P2-02：已确认窗口缓存按窗口身份与请求代次隔离——首次开窗 OpenedNew@win-A -> 外部权威窗口更新为 win-B ->
+    //     后续开窗真实响应 ReservedConcurrent@win-B，断言主壳回调与最终主壳映射均为 win-B，与控制器完全一致，绝不复用历史 win-A
+    {
+      const { ui, workflow, getExtRegistry, setExtRegistry } =
+        createWorkflowWithShellState();
+      const shellCallbacks: BookmarksOpenRepoResult[] = [];
+      let callIndex = 0;
+
+      const ctrl = createBookmarksController({
+        platform: 'macos',
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-window-migrate',
+          worktreePath: '/tmp/turret-p202/repo-a',
+          gitDirPath: '/tmp/turret-p202/repo-a/.git',
+          defaultBranch: 'main',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-window-migrate',
+            worktreePath: '/tmp/turret-p202/repo-a',
+            gitDirPath: '/tmp/turret-p202/repo-a/.git',
+            headKind: 'Unborn',
+            headBranch: 'main',
+            headOid: null,
+          }),
+        }),
+        focusOrOpenRepo: async () => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return {
+              outcome: 'OpenedNew',
+              windowLabel: 'win-A',
+              repoId: 'repo-window-migrate',
+              canonicalWorktreePath: '/tmp/turret-p202/repo-a',
+              canonicalGitDirPath: '/tmp/turret-p202/repo-a/.git',
+              snapshot: null,
+            };
+          }
+          return {
+            outcome: 'ReservedConcurrent',
+            windowLabel: 'win-B',
+            repoId: 'repo-window-migrate',
+            canonicalWorktreePath: '/tmp/turret-p202/repo-a',
+            canonicalGitDirPath: '/tmp/turret-p202/repo-a/.git',
+            snapshot: null,
+          };
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => {
+          shellCallbacks.push(res);
+          workflow.handleBookmarksOpenRepoResult(res);
+        },
+      });
+
+      // 阶段 1：首次开窗 OpenedNew@win-A
+      const firstRes = await ctrl.openRepo('/tmp/turret-p202/repo-a');
+      expect(firstRes.ok).toBe(true);
+      expect(firstRes.openedNewWindow).toBe(true);
+      expect(firstRes.response?.windowLabel).toBe('win-A');
+      expect(ctrl.getState().knownWindowsByRepoId['repo-window-migrate']).toBe(
+        'win-A',
+      );
+      expect(getExtRegistry().windowsByRepoId['repo-window-migrate']).toBe(
+        'win-A',
+      );
+
+      // 阶段 2：外部权威窗口映射迁移为 win-B（同步主壳与控制器）
+      setExtRegistry({
+        windowsByRepoId: { 'repo-window-migrate': 'win-B' },
+        pathsByRepoId: {
+          'repo-window-migrate': [
+            '/tmp/turret-p202/repo-a',
+            '/tmp/turret-p202/repo-a/.git',
+          ],
+        },
+      });
+      ctrl.setOpenWindowInfo({
+        openRepoIds: ['repo-window-migrate'],
+        openRepoPaths: ['/tmp/turret-p202/repo-a'],
+        openWindowsByRepoId: { 'repo-window-migrate': 'win-B' },
+      });
+      expect(ctrl.getState().knownWindowsByRepoId['repo-window-migrate']).toBe(
+        'win-B',
+      );
+
+      // 阶段 3a：后续普通开窗收到真实响应 ReservedConcurrent@win-B -> 绝不复用旧 win-A
+      const secondRes = await ctrl.openRepo('/tmp/turret-p202/repo-a');
+      expect(secondRes.ok).toBe(true);
+      expect(secondRes.reservedConcurrent).toBe(true);
+      expect(secondRes.response?.outcome).toBe('ReservedConcurrent');
+      expect(secondRes.response?.windowLabel).toBe('win-B');
+      expect(shellCallbacks).toHaveLength(2);
+      expect(shellCallbacks[1]?.response?.outcome).toBe('ReservedConcurrent');
+      expect(shellCallbacks[1]?.response?.windowLabel).toBe('win-B');
+      expect(ctrl.getState().knownWindowsByRepoId['repo-window-migrate']).toBe(
+        'win-B',
+      );
+      expect(getExtRegistry().windowsByRepoId['repo-window-migrate']).toBe(
+        'win-B',
+      );
+      expect(ui.activeShellNotice ?? '').toContain('win-B');
+      expect(ui.activeShellNotice ?? '').not.toContain('win-A');
+
+      // 阶段 3b：后续 initRepo 自动开窗收到真实响应 ReservedConcurrent@win-B -> 同样绝不复用旧 OpenedNew@win-A 重写回调与主壳映射
+      const initAfterMigrate = await ctrl.initRepo({
+        targetPath: '/tmp/turret-p202/repo-a',
+        defaultBranch: 'main',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+      expect(initAfterMigrate.ok).toBe(true);
+      expect(initAfterMigrate.openResult?.reservedConcurrent).toBe(true);
+      expect(initAfterMigrate.openResult?.response?.windowLabel).toBe('win-B');
+      expect(shellCallbacks).toHaveLength(3);
+      expect(shellCallbacks[2]?.response?.outcome).toBe('ReservedConcurrent');
+      expect(shellCallbacks[2]?.response?.windowLabel).toBe('win-B');
+      expect(ctrl.getState().knownWindowsByRepoId['repo-window-migrate']).toBe(
+        'win-B',
+      );
+      expect(getExtRegistry().windowsByRepoId['repo-window-migrate']).toBe(
+        'win-B',
+      );
+      expect(ui.activeShellNotice ?? '').toContain('win-B');
+      expect(ui.activeShellNotice ?? '').not.toContain('win-A');
+      ctrl.dispose();
+    }
+
+    // 5. P2-R4-03：POSIX 与 Windows 宿主路径归一化语义测试，及 POSIX 宿主下 \tmp\repo 与 /tmp/repo 并发开窗隔离测试
+    {
+      // POSIX（macOS / Linux）下单个前导反斜杠与中间反斜杠均为合法文件名字符，绝不误归一为斜杠
+      expect(normalizeBookmarkPathKey('\\tmp\\repo', 'macos')).toBe('\\tmp\\repo');
+      expect(normalizeBookmarkPathKey('\\tmp\\repo', 'linux')).toBe('\\tmp\\repo');
+      expect(normalizeBookmarkPathKey('/tmp/repo', 'macos')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('\\tmp\\repo', 'macos')).not.toBe(
+        normalizeBookmarkPathKey('/tmp/repo', 'macos'),
+      );
+      expect(normalizeBookmarkPathKey('/tmp/dir\\repo', 'macos')).toBe('/tmp/dir\\repo');
+      // 词法规范化 . 与冗余斜杠，同时严格保留尾随空格
+      expect(normalizeBookmarkPathKey('/tmp/repo/.', 'macos')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('/tmp/repo/./', 'macos')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('/tmp/./repo//', 'macos')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('/tmp/repo ', 'macos')).toBe('/tmp/repo ');
+      // 跨平台显式盘符与 UNC 路径仍正常按 Windows 语义归一
+      expect(normalizeBookmarkPathKey('c:\\work\\./repo\\', 'macos')).toBe('C:/work/repo');
+      expect(normalizeBookmarkPathKey('\\\\server\\share\\./repo\\', 'macos')).toBe(
+        '//server/share/repo',
+      );
+
+      // Windows 宿主下支持盘符、UNC 与单前导反斜杠的盘根相对路径
+      expect(normalizeBookmarkPathKey('\\tmp\\repo', 'windows')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('\\tmp\\repo\\.', 'windows')).toBe('/tmp/repo');
+      expect(normalizeBookmarkPathKey('c:\\work\\./repo\\', 'windows')).toBe('C:/work/repo');
+      expect(normalizeBookmarkPathKey('C:\\', 'windows')).toBe('C:/');
+      expect(normalizeBookmarkPathKey('\\\\server\\share\\repo\\.', 'windows')).toBe(
+        '//server/share/repo',
+      );
+
+      // P2-03：POSIX 下仅 Windows 宿主解析盘符相对路径；macOS/Linux 保留 C:./repo 与 C:repo 为不同路径键，且并发打开各自独立发 IPC
+      expect(normalizeBookmarkPathKey('C:./repo', 'macos')).toBe('C:./repo');
+      expect(normalizeBookmarkPathKey('C:repo', 'macos')).toBe('C:repo');
+      expect(normalizeBookmarkPathKey('C:./repo', 'macos')).not.toBe(
+        normalizeBookmarkPathKey('C:repo', 'macos'),
+      );
+      expect(normalizeBookmarkPathKey('C:./repo', 'linux')).toBe('C:./repo');
+      expect(normalizeBookmarkPathKey('C:repo', 'linux')).toBe('C:repo');
+      expect(normalizeBookmarkPathKey('C:./repo', 'linux')).not.toBe(
+        normalizeBookmarkPathKey('C:repo', 'linux'),
+      );
+      // Windows 宿主下盘符相对路径仍按 Windows 语义归一
+      expect(normalizeBookmarkPathKey('C:./repo', 'windows')).toBe('C:repo');
+      expect(normalizeBookmarkPathKey('C:repo', 'windows')).toBe('C:repo');
+      expect(normalizeBookmarkPathKey('c:.\\repo\\', 'windows')).toBe('C:repo');
+
+      {
+        const posixColonPaths: string[] = [];
+        let resolveColonDot!: (res: WindowFocusResponse) => void;
+        let resolveColonPlain!: (res: WindowFocusResponse) => void;
+        const posixColonCtrl = createBookmarksController({
+          platform: 'macos',
+          initialSnapshot: baseSnap,
+          focusOrOpenRepo: async (req) => {
+            posixColonPaths.push(req.path);
+            if (req.path === 'C:./repo') {
+              return await new Promise<WindowFocusResponse>((resolve) => {
+                resolveColonDot = resolve;
+              });
+            }
+            return await new Promise<WindowFocusResponse>((resolve) => {
+              resolveColonPlain = resolve;
+            });
+          },
+        });
+
+        const colonDotPromise = posixColonCtrl.openRepo('C:./repo');
+        const colonPlainPromise = posixColonCtrl.openRepo('C:repo');
+        expect(posixColonPaths).toEqual(['C:./repo', 'C:repo']);
+
+        resolveColonDot({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-colon-dot',
+          repoId: 'repo-colon-dot',
+          canonicalWorktreePath: '/tmp/cwd/C:./repo',
+          canonicalGitDirPath: '/tmp/cwd/C:./repo/.git',
+          snapshot: null,
+        });
+        resolveColonPlain({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-colon-plain',
+          repoId: 'repo-colon-plain',
+          canonicalWorktreePath: '/tmp/cwd/C:repo',
+          canonicalGitDirPath: '/tmp/cwd/C:repo/.git',
+          snapshot: null,
+        });
+        const [colonDotRes, colonPlainRes] = await Promise.all([
+          colonDotPromise,
+          colonPlainPromise,
+        ]);
+        expect(colonDotRes.ok).toBe(true);
+        expect(colonDotRes.response?.repoId).toBe('repo-colon-dot');
+        expect(colonPlainRes.ok).toBe(true);
+        expect(colonPlainRes.response?.repoId).toBe('repo-colon-plain');
+        posixColonCtrl.dispose();
+      }
+
+      // POSIX 宿主下并发隔离：在途普通开窗 /tmp/repo 绝不会错误合并初始化目标 \tmp\repo 的自动开窗
+      const { ui, workflow } = createWorkflowWithShellState();
+      const requestedPaths: string[] = [];
+      let resolveSlash!: (res: WindowFocusResponse) => void;
+      let resolveLeadingBackslash!: (res: WindowFocusResponse) => void;
+
+      const ctrl = createBookmarksController({
+        platform: 'macos',
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-leading-backslash',
+          worktreePath: '\\tmp\\repo',
+          gitDirPath: '\\tmp\\repo/.git',
+          defaultBranch: 'posix-bs',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-leading-backslash',
+            worktreePath: '\\tmp\\repo',
+            gitDirPath: '\\tmp\\repo/.git',
+            headKind: 'Unborn',
+            headBranch: 'posix-bs',
+            headOid: null,
+          }),
+        }),
+        focusOrOpenRepo: async (req) => {
+          requestedPaths.push(req.path);
+          if (req.path === '/tmp/repo') {
+            return await new Promise<WindowFocusResponse>((resolve) => {
+              resolveSlash = resolve;
+            });
+          }
+          return await new Promise<WindowFocusResponse>((resolve) => {
+            resolveLeadingBackslash = resolve;
+          });
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const slashOpenPromise = ctrl.openRepo('/tmp/repo');
+      const initBsPromise = ctrl.initRepo({
+        targetPath: '\\tmp\\repo',
+        defaultBranch: 'posix-bs',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(requestedPaths).toEqual(['/tmp/repo', '\\tmp\\repo']);
+
+      resolveLeadingBackslash({
+        outcome: 'OpenedNew',
+        windowLabel: 'win-bs',
+        repoId: 'repo-leading-backslash',
+        canonicalWorktreePath: '\\tmp\\repo',
+        canonicalGitDirPath: '\\tmp\\repo/.git',
+        snapshot: null,
+      });
+      const initBsRes = await initBsPromise;
+      expect(initBsRes.ok).toBe(true);
+      expect(initBsRes.partialSuccess).toBe(false);
+      expect(initBsRes.openResult?.initializedDefaultBranch).toBe('posix-bs');
+
+      resolveSlash({
+        outcome: 'OpenedNew',
+        windowLabel: 'win-slash-only',
+        repoId: 'repo-posix-slash',
+        canonicalWorktreePath: '/tmp/repo',
+        canonicalGitDirPath: '/tmp/repo/.git',
+        snapshot: null,
+      });
+      const slashRes = await slashOpenPromise;
+      expect(slashRes.initializedDefaultBranch).toBeUndefined();
+      expect(ui.activeShellNotice ?? '').not.toContain('posix-bs');
+      expect(ui.activeShellNoticeMeta?.level).toBe('info');
+      ctrl.dispose();
     }
   });
 });

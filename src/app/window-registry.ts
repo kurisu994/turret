@@ -66,8 +66,13 @@ import type { BookmarkStoreSnapshot, WindowFocusResponse } from '$lib/ipc';
       return registry;
     }
 
-    // 并发保留位尚未完成真实开窗提交，严禁计入已打开窗口集合，并顺带清理可能残留的旧映射
+    // 并发保留位尚未完成真实开窗提交，严禁新增写入已打开窗口集合；
+    // 若权威映射已精确指向同一窗口则保留，仅当原映射指向过期旧窗口时清理（R1-P2-03 / P2-02）
     if (response.outcome === 'ReservedConcurrent') {
+      const existingOwner = registry.windowsByRepoId[targetRepoId]?.trim();
+      if (existingOwner && existingOwner === targetLabel) {
+        return registry;
+      }
       return removeRepoFromExternalWindowRegistry(registry, targetRepoId);
     }
 

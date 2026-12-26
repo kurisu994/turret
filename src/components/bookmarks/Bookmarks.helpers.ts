@@ -6,12 +6,19 @@ import type {
   BookmarkStoreSnapshot,
   RefTreeSnapshot,
 } from '$lib/ipc_m11';
+import {
+  detectOpenQuicklyPlatform,
+  normalizeOpenQuicklyPathKey,
+} from './OpenQuickly.search';
 import type {
   BookmarksGroupedView,
   BookmarkFolderTreeGroup,
   OpenWindowMatchState,
   RepoOpenWindowStatus,
 } from './Bookmarks.types';
+
+/** 书签路径归一化使用的宿主平台标识（与 OpenQuickly 宿主语义同源） */
+export type BookmarkHostPlatform = 'macos' | 'windows' | 'linux';
 
 /** 克隆一份独立的书签存储快照，避免外部对象引用被意外就地修改 */
 export function cloneBookmarkStoreSnapshot(
@@ -28,33 +35,82 @@ export function cloneBookmarkStoreSnapshot(
   };
 }
 
-/** 判断路径是否为 Windows 风格（盘符路径、UNC 路径或以 `\` 开头的盘根路径），避免在 POSIX/macOS 路径中将合法目录名反斜杠误替换为斜杠（P2-06） */
-function isWindowsStylePath(rawPath: string): boolean {
-  return (
-    /^[A-Za-z]:[\\/]/.test(rawPath) ||
-    /^[A-Za-z]:$/.test(rawPath) ||
-    rawPath.startsWith('\\')
-  );
-}
+/**
+ * 按宿主路径语义归一化比较用的路径键（复用 OpenQuickly 宿主语义，并执行 `.` 与冗余斜杠词法规范化，P2-06 / P2-R4-02 / P2-R4-03）：
+ * - POSIX（macOS / Linux）下反斜杠 `\` 为合法文件名字符，绝不将单个前导反斜杠（如 `\tmp\repo`）或中间反斜杠误归一为 `/`；
+ * - 仅在 Windows 宿主或明确 Windows 路径形态（盘符 `C:\...` / UNC `\\server\share`）下将 `\` 规范为 `/`；
+ * - 对目录分隔符折叠冗余 `/` 与 `.` 当前目录段（如 `/tmp/repo/.` -> `/tmp/repo`），不词法折叠 `..`（避免符号链接语义偏差），亦不盲目 trim 尾随空格。
+ */
+export function normalizeBookmarkPathKey(
+  rawPath: string,
+  platform?: BookmarkHostPlatform,
+): string {
+  const resolvedPlatform = platform ?? detectOpenQuicklyPlatform();
+  const hostNormalized = normalizeOpenQuicklyPathKey(rawPath, resolvedPlatform);
+  if (hostNormalized.length === 0) {
+    return '';
+  }
 
-/** 统一归一化比较用的路径键（仅在 Windows 路径上归一反斜杠并剥除非根目录尾随斜杠；POSIX/macOS 完整保留反斜杠与尾随空格，绝不改动传给后端的原始路径） */
-export function normalizeBookmarkPathKey(rawPath: string): string {
-  if (isWindowsStylePath(rawPath)) {
-    const replaced = rawPath.replace(/\\/g, '/');
-    if (/^[A-Za-z]:\/$/.test(replaced)) {
-      return replaced;
+  // 1. UNC 路径（Windows 宿主下 //server/... 或跨平台显式 \\server\...）
+  const isUnc =
+    hostNormalized.startsWith('//') &&
+    (resolvedPlatform === 'windows' || rawPath.startsWith('\\\\'));
+  if (isUnc) {
+    const segments = hostNormalized
+      .slice(2)
+      .split('/')
+      .filter((part) => part.length > 0 && part !== '.');
+    return segments.length === 0 ? '//' : `//${segments.join('/')}`;
+  }
+
+  // 2. Windows 盘符绝对路径（C:/... 跨平台按 Windows 语义归一）与 Windows 宿主盘符相对路径（C: / C:rel/... 仅在 Windows 宿主下解析，POSIX 保留冒号相对路径，P2-03）
+  const isExplicitWindowsDriveAbs = /^[A-Z]:\//.test(hostNormalized);
+  const isWindowsHostDrivePath =
+    resolvedPlatform === 'windows' && /^[A-Z]:/.test(hostNormalized);
+  if (isExplicitWindowsDriveAbs || isWindowsHostDrivePath) {
+    const drive = hostNormalized.slice(0, 2);
+    const rest = hostNormalized.slice(2);
+    if (rest.length === 0) {
+      return drive;
     }
-    return replaced.replace(/\/+$/, '');
+    if (rest.startsWith('/')) {
+      const segments = rest
+        .split('/')
+        .filter((part) => part.length > 0 && part !== '.');
+      return segments.length === 0
+        ? `${drive}/`
+        : `${drive}/${segments.join('/')}`;
+    }
+    const segments = rest
+      .split('/')
+      .filter((part) => part.length > 0 && part !== '.');
+    return segments.length === 0 ? `${drive}.` : `${drive}${segments.join('/')}`;
   }
-  if (rawPath === '/') {
-    return rawPath;
+
+  // 3. 根绝对路径（POSIX `/` 或 Windows 宿主下的盘根相对路径 `\tmp\repo` -> `/tmp/repo`）
+  if (hostNormalized.startsWith('/')) {
+    const segments = hostNormalized
+      .split('/')
+      .filter((part) => part.length > 0 && part !== '.');
+    return segments.length === 0 ? '/' : `/${segments.join('/')}`;
   }
-  return rawPath.replace(/\/+$/, '');
+
+  // 4. 相对路径（POSIX 下单个前导反斜杠如 `\tmp\repo` 不含 `/` 时保持原样，不与 `/tmp/repo` 碰撞）
+  if (!hostNormalized.includes('/')) {
+    return hostNormalized;
+  }
+  const segments = hostNormalized
+    .split('/')
+    .filter((part) => part.length > 0 && part !== '.');
+  return segments.length === 0 ? '.' : segments.join('/');
 }
 
 /** 从本地仓库工作区路径提取默认展示名称 */
-export function deriveDefaultBookmarkName(worktreePath: string): string {
-  const normalized = normalizeBookmarkPathKey(worktreePath.trim());
+export function deriveDefaultBookmarkName(
+  worktreePath: string,
+  platform?: BookmarkHostPlatform,
+): string {
+  const normalized = normalizeBookmarkPathKey(worktreePath.trim(), platform);
   if (normalized.length === 0) {
     return 'Repository';
   }
@@ -402,6 +458,7 @@ export function isRepoMarkedOpen(
     canonicalGitDirPath?: string | null;
   },
   openState: OpenWindowMatchState,
+  platform?: BookmarkHostPlatform,
 ): RepoOpenWindowStatus {
   const repoId = target.repoId?.trim() ?? '';
   const windowMap = openState.openWindowsByRepoId;
@@ -431,13 +488,15 @@ export function isRepoMarkedOpen(
 
   const candidateKeys: string[] = [];
   if (target.worktreePath && target.worktreePath.trim().length > 0) {
-    candidateKeys.push(normalizeBookmarkPathKey(target.worktreePath));
+    candidateKeys.push(normalizeBookmarkPathKey(target.worktreePath, platform));
   }
   if (
     target.canonicalGitDirPath &&
     target.canonicalGitDirPath.trim().length > 0
   ) {
-    candidateKeys.push(normalizeBookmarkPathKey(target.canonicalGitDirPath));
+    candidateKeys.push(
+      normalizeBookmarkPathKey(target.canonicalGitDirPath, platform),
+    );
   }
 
   if (candidateKeys.length > 0) {
@@ -445,7 +504,10 @@ export function isRepoMarkedOpen(
       openState.activeWorktreePath &&
       openState.activeWorktreePath.trim().length > 0
     ) {
-      const activeKey = normalizeBookmarkPathKey(openState.activeWorktreePath);
+      const activeKey = normalizeBookmarkPathKey(
+        openState.activeWorktreePath,
+        platform,
+      );
       if (candidateKeys.includes(activeKey)) {
         return { isOpen: true, windowLabel: null };
       }
@@ -454,7 +516,7 @@ export function isRepoMarkedOpen(
       const pathKeys = new Set<string>();
       for (const p of openState.openRepoPaths) {
         if (p.trim().length > 0) {
-          pathKeys.add(normalizeBookmarkPathKey(p));
+          pathKeys.add(normalizeBookmarkPathKey(p, platform));
         }
       }
       for (const key of candidateKeys) {

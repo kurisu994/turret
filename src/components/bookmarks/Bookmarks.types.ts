@@ -50,11 +50,31 @@ export interface BookmarksInitRepoCallbackMeta {
   bookmarkError: CommandError | null;
 }
 
-/** 并发在途开窗可合并的初始化上下文（严格按 repoId 校验匹配，绝不凭路径字符串误转移，P2-06 / P2-12） */
+/** 并发在途开窗可合并的初始化上下文（严格按 repoId 校验匹配，并携带已登记的路径别名键集合，绝不凭路径字符串误转移，P2-06 / P2-12 / P2-R4-02 / P2-01） */
 export interface BookmarksInFlightInitContext {
+  /** 活跃初始化流程的内部唯一令牌（用于回写已确认开窗结果与防重） */
+  initToken?: number;
   repoId: string;
   defaultBranch: string;
+  worktreePath?: string;
   bookmarkError: CommandError | null;
+  /** 初始化响应返回时登记的词法规范化路径别名键（原始路径、canonicalWorktreePath、canonicalGitDirPath） */
+  aliasKeys?: readonly string[];
+}
+
+/** 已确认的仓库开窗结果快照（仅限 OpenedNew / FocusedExisting，按窗口身份与并发请求代次严格隔离，防止迟到的 ReservedConcurrent 倒退覆盖通知状态，P2-R4-02 / P2-02） */
+export interface BookmarksConfirmedOpenOutcome {
+  repoId: string;
+  outcome: 'OpenedNew' | 'FocusedExisting';
+  windowLabel: string;
+  canonicalWorktreePath: string;
+  canonicalGitDirPath: string;
+  /** 已确认通知是否已经融合了本次初始化默认分支文案 */
+  includesInitNotice: boolean;
+  /** 记录该确认态时的外部权威窗口映射代次（外部权威窗口迁移/变更时立即废弃旧确认） */
+  windowStateEpoch: number;
+  /** 记录该确认态瞬间已发出的最大开窗请求序号（仅同一批并发请求内的迟到响应受防倒退保护） */
+  confirmedAtLaunchSeq: number;
 }
 
 /** 初始化新仓库表单入参 */
@@ -176,6 +196,8 @@ export interface BookmarksControllerOptions extends BookmarksIpcDeps {
   openRepoPaths?: readonly string[] | ReadonlySet<string>;
   openWindowsByRepoId?: Readonly<Record<string, string>>;
   preferredWindowLabel?: string | null;
+  /** 可选显式宿主平台标识（缺省按运行环境自动检测，供跨平台路径语义测试使用） */
+  platform?: 'macos' | 'windows' | 'linux';
   now?: () => number;
   onSnapshotChange?: (snapshot: BookmarkStoreSnapshot) => void;
   onRepoOpened?: (result: BookmarksOpenRepoResult) => void;
@@ -306,36 +328,73 @@ export interface BookmarksControllerKernel {
   setLastError(error: CommandError | null): void;
   getLastError(): CommandError | null;
   setLastNotice(notice: string | null, category?: BookmarksNoticeCategory): void;
+  getLastNotice(): string | null;
   setLastFocusedResult(result: BookmarksOpenRepoResult | null): void;
+  /** 按控制器宿主平台语义归一化路径键（含 `.` 与尾斜杠词法规范化，POSIX 保留反斜杠） */
+  normalizePathKey(rawPath: string): string;
+  /** 依据当前活跃初始化上下文与在途开窗条目中已登记的别名组，展开等价路径键集合 */
+  expandKnownAliasKeys(keys: readonly string[]): string[];
+  /** 递增并返回一次真实开窗 IPC 请求的启动序号（用于限定同批并发防倒退窗口，P2-02） */
+  nextOpenLaunchSeq(): number;
+  /** 读取当前外部权威窗口映射代次（窗口迁移或关闭时递增以隔离历史确认记录，P2-02） */
+  getWindowStateEpoch(): number;
   recordConfirmedOpenWindow(input: {
     repoId: string;
+    outcome: 'OpenedNew' | 'FocusedExisting';
     windowLabel: string;
     canonicalWorktreePath: string;
     canonicalGitDirPath: string;
+    includesInitNotice?: boolean;
   }): void;
-  /** 按一组等价路径键查找已存在的在途开窗请求令牌 */
-  findInFlightOpenByKeys(keys: readonly string[]): number | null;
-  /** 登记新的在途开窗请求并自动继承当前进行中的初始化上下文（用于并发按 repoId 校验合并，P2-06） */
+  /** 按窗口身份与并发请求代次严格匹配同仓已确认开窗状态（仅同窗口、同批并发请求有效，权威窗口迁移后立即失效，P2-02） */
+  getMatchingConfirmedOpenOutcome(params: {
+    repoId: string;
+    windowLabel: string;
+    requestLaunchSeq: number;
+    requestWindowEpoch: number;
+  }): BookmarksConfirmedOpenOutcome | null;
+  /** 标记指定仓库在当前窗口上的已确认打开通知已包含初始化默认分支上下文 */
+  markConfirmedOpenIncludesInitNotice(repoId: string, windowLabel?: string): void;
+  /** 按一组等价路径键查找已存在的在途开窗条目（返回令牌与真实共享结果 Promise，P2-01） */
+  findInFlightOpenByKeys(keys: readonly string[]): {
+    token: number;
+    promise: Promise<BookmarksOpenRepoResult>;
+  } | null;
+  /** 登记新的在途开窗请求及其共享 Promise，并自动关联路径别名命中的活跃初始化上下文（P2-06 / P2-01） */
   beginInFlightOpen(
     keys: readonly string[],
+    promise: Promise<BookmarksOpenRepoResult>,
     initContext?: BookmarksInFlightInitContext | null,
   ): number;
-  /** 将额外等价路径键与初始化上下文附着到既有在途开窗请求 */
+  /** 将额外等价路径键与强绑定初始化上下文附着到既有在途开窗请求（P2-01） */
   attachInFlightOpenInitContext(
     openToken: number,
     keys: readonly string[],
     context: BookmarksInFlightInitContext,
   ): void;
+  /** 获取强绑定到当前在途开窗条目的全部活跃初始化上下文（按最新书签错误实时同步，用于强制核验 repoId，P2-01） */
+  getBoundInitContexts(openToken: number): BookmarksInFlightInitContext[];
   /** 按实际响应的 repoId 解析本次在途开窗命中的初始化上下文（校验 repoId 严格一致） */
   resolveInFlightOpenInitContext(
     openToken: number,
     actualRepoId: string,
   ): BookmarksInFlightInitContext | null;
+  /** 将强绑定初始化上下文的已完成开窗结果写回活跃初始化条目，避免书签恢复后重复发第 2 次 IPC（P2-01） */
+  recordSettledInitOpenResult(
+    openToken: number,
+    result: BookmarksOpenRepoResult,
+    callbackDispatched: boolean,
+  ): void;
+  /** 读取指定活跃初始化流程已由别名普通开窗先期完成的开窗结果（若存在则直接复核而不再发第 2 次 IPC，P2-01） */
+  getActiveInitSettledOpenResult(initToken: number): {
+    result: BookmarksOpenRepoResult;
+    callbackDispatched: boolean;
+  } | null;
   /** 结束并清理指定在途开窗请求 */
   finishInFlightOpen(openToken: number): void;
-  /** 登记一次正在进行中的初始化流程上下文并同步广播给此刻已在途的开窗请求（仅绑定 repoId） */
+  /** 登记一次正在进行中的初始化流程上下文并同步广播给此刻已在途的开窗请求（仅绑定 repoId，别名命中时强绑定，P2-01） */
   beginActiveInitContext(context: BookmarksInFlightInitContext): number;
-  /** 更新进行中初始化上下文的书签保存失败状态，同步刷新所有已关联的在途开窗请求（P2-12） */
+  /** 更新进行中初始化上下文的书签保存失败状态，同步刷新所有已关联的在途开窗请求（P2-12 / P2-01） */
   updateActiveInitContextBookmarkError(
     initToken: number,
     bookmarkError: CommandError | null,

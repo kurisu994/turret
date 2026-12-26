@@ -17,6 +17,7 @@ import { createBookmarksRefreshActions } from './Bookmarks.refresh';
 import { createBookmarksRepoActions } from './Bookmarks.repo-actions';
 import {
   EMPTY_BOOKMARK_STORE_SNAPSHOT,
+  type BookmarksConfirmedOpenOutcome,
   type BookmarksController,
   type BookmarksControllerKernel,
   type BookmarksControllerOptions,
@@ -44,6 +45,9 @@ export function createBookmarksController(
   const listRefsFn = options.listRefs ?? repoListRefs;
   const nowFn = options.now ?? (() => Date.now());
   const defaultPreferredWindowLabel = options.preferredWindowLabel ?? null;
+  const hostPlatform = options.platform;
+  const normalizePathKey = (rawPath: string): string =>
+    normalizeBookmarkPathKey(rawPath, hostPlatform);
 
   let snapshot: BookmarkStoreSnapshot = options.initialSnapshot
     ? cloneBookmarkStoreSnapshot(options.initialSnapshot)
@@ -68,24 +72,43 @@ export function createBookmarksController(
   const knownOpenPaths = new Set<string>();
   for (const p of options.openRepoPaths ?? []) {
     if (p.trim().length > 0) {
-      knownOpenPaths.add(normalizeBookmarkPathKey(p));
+      knownOpenPaths.add(normalizePathKey(p));
     }
   }
   const knownWindowsByRepoId = new Map<string, string>(
     Object.entries(options.openWindowsByRepoId ?? {}),
   );
+  /** 已确认打开（OpenedNew / FocusedExisting）的仓库状态，按窗口身份与并发请求代次严格隔离（P2-R4-02 / P2-02） */
+  const confirmedOpenOutcomes = new Map<string, BookmarksConfirmedOpenOutcome>();
+  /** 外部权威窗口状态代次：窗口移除或迁移时递增，立即隔离历史窗口确认缓存（P2-02） */
+  let windowStateEpoch = 0;
+  /** 真实发起开窗 IPC 请求的单调序号：仅同批并发请求受防倒退保护（P2-02） */
+  let openLaunchSeq = 0;
 
   interface InFlightOpenEntry {
     keys: Set<string>;
-    /** 按目标 repoId 索引的候选初始化上下文，合并前必须与实际响应 repoId 严格相等（P2-06） */
-    initContextsByRepoId: Map<string, BookmarksInFlightInitContext>;
+    /** 真实在途开窗共享 Promise：所有命中等价路径/别名的请求均 await 此 Promise 获取真实结果（P2-01） */
+    promise: Promise<BookmarksOpenRepoResult>;
+    /** 强绑定到本次在途开窗的活跃初始化令牌集合（别名命中或 initRepo 显式附着时加入，强制校验 repoId 一致） */
+    boundInitTokens: Set<number>;
+    /** 未带活跃令牌时通过 initRepo 显式附着的强绑定初始化上下文（兜底支持） */
+    explicitBoundInitContexts: Map<string, BookmarksInFlightInitContext>;
+    /** 按目标 repoId 索引的弱候选初始化上下文（用于未知软链接按 repoId 事后合并默认分支，绝不误报无关路径错仓） */
+    candidateInitContextsByRepoId: Map<string, BookmarksInFlightInitContext>;
+  }
+
+  interface ActiveInitEntry {
+    context: BookmarksInFlightInitContext;
+    /** 若别名普通开窗在 addBookmark 暂停期间已先完成，保留其结果供随后的自动开窗直接复核，绝不重发第 2 次 IPC（P2-01） */
+    settledOpenResult: BookmarksOpenRepoResult | null;
+    openCallbackDispatched: boolean;
   }
 
   let inFlightOpenSeq = 0;
   let activeInitSeq = 0;
   const inFlightOpens = new Map<number, InFlightOpenEntry>();
-  /** 当前仍在执行 addBookmark / openAfterInit 阶段的初始化上下文（按令牌隔离，结束立即清理） */
-  const activeInitContexts = new Map<number, BookmarksInFlightInitContext>();
+  /** 当前仍在执行 addBookmark / openAfterInit 阶段的初始化上下文（含已登记路径别名键与先期完成的别名开窗结果，结束立即清理） */
+  const activeInitContexts = new Map<number, ActiveInitEntry>();
   const listeners = new Set<(state: BookmarksControllerState) => void>();
 
   let mutationVersion = 0;
@@ -185,6 +208,8 @@ export function createBookmarksController(
     if (disposed) {
       return;
     }
+    const prevOpenRepoIds = new Set<string>(knownOpenRepoIds);
+    const prevWindowsByRepoId = new Map<string, string>(knownWindowsByRepoId);
     const hasExternalIds = info.openRepoIds !== undefined;
     const hasExternalWindows = info.openWindowsByRepoId !== undefined;
     if (hasExternalIds || hasExternalWindows) {
@@ -213,12 +238,54 @@ export function createBookmarksController(
       knownOpenPaths.clear();
       for (const p of info.openRepoPaths) {
         if (p.trim().length > 0) {
-          knownOpenPaths.add(normalizeBookmarkPathKey(p));
+          knownOpenPaths.add(normalizePathKey(p));
         }
       }
     }
     if (info.activeWorktreePath && info.activeWorktreePath.trim().length > 0) {
-      knownOpenPaths.add(normalizeBookmarkPathKey(info.activeWorktreePath));
+      knownOpenPaths.add(normalizePathKey(info.activeWorktreePath));
+    }
+    if (hasExternalIds || hasExternalWindows) {
+      let authorityChanged = false;
+      for (const prevId of prevOpenRepoIds) {
+        if (!knownOpenRepoIds.has(prevId)) {
+          authorityChanged = true;
+          break;
+        }
+      }
+      if (!authorityChanged && hasExternalWindows) {
+        for (const [prevRepoId, prevLabel] of prevWindowsByRepoId.entries()) {
+          if (knownWindowsByRepoId.get(prevRepoId) !== prevLabel) {
+            authorityChanged = true;
+            break;
+          }
+        }
+        if (!authorityChanged) {
+          for (const [nextRepoId, nextLabel] of knownWindowsByRepoId.entries()) {
+            if (prevWindowsByRepoId.get(nextRepoId) !== nextLabel) {
+              authorityChanged = true;
+              break;
+            }
+          }
+        }
+      }
+      // 外部权威窗口迁移（如 win-A -> win-B）或关闭时，立即废弃旧窗口确认缓存并推进代次（P2-02）
+      for (const [confirmedRepoId, confirmed] of Array.from(
+        confirmedOpenOutcomes.entries(),
+      )) {
+        const repoClosed = !knownOpenRepoIds.has(confirmedRepoId);
+        const windowMoved =
+          hasExternalWindows &&
+          (knownWindowsByRepoId.get(confirmedRepoId) ?? '') !==
+            confirmed.windowLabel;
+        if (repoClosed || windowMoved) {
+          confirmedOpenOutcomes.delete(confirmedRepoId);
+          authorityChanged = true;
+        }
+      }
+      if (authorityChanged) {
+        windowStateEpoch += 1;
+      }
     }
     emit();
   }
@@ -265,6 +332,7 @@ export function createBookmarksController(
     listeners.clear();
     inFlightOpens.clear();
     activeInitContexts.clear();
+    confirmedOpenOutcomes.clear();
   }
 
   const kernel: BookmarksControllerKernel = {
@@ -328,39 +396,149 @@ export function createBookmarksController(
       lastNotice = notice;
       lastNoticeCategory = notice === null ? null : category;
     },
+    getLastNotice: () => lastNotice,
     setLastFocusedResult: (result) => {
       lastFocusedResult = result;
     },
-    recordConfirmedOpenWindow: (info) => {
-      if (info.repoId.trim().length > 0) {
-        knownOpenRepoIds.add(info.repoId.trim());
-        if (info.windowLabel.trim().length > 0) {
-          knownWindowsByRepoId.set(
-            info.repoId.trim(),
-            info.windowLabel.trim(),
-          );
+    normalizePathKey,
+    expandKnownAliasKeys: (keys) => {
+      const expanded = new Set<string>();
+      for (const key of keys) {
+        if (key.length > 0) {
+          expanded.add(key);
         }
       }
+      if (expanded.size === 0) {
+        return [];
+      }
+      // 在活跃初始化别名组与当前在途开窗键组上做固定点扩散，确保原始路径、规范路径与 gitdir 全部合流到同一去重集合（P2-R4-02）
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const activeEntry of activeInitContexts.values()) {
+          const ctxAliases = activeEntry.context.aliasKeys ?? [];
+          if (ctxAliases.some((alias) => expanded.has(alias))) {
+            for (const alias of ctxAliases) {
+              if (alias.length > 0 && !expanded.has(alias)) {
+                expanded.add(alias);
+                grew = true;
+              }
+            }
+          }
+        }
+        for (const entry of inFlightOpens.values()) {
+          let intersects = false;
+          for (const key of entry.keys) {
+            if (expanded.has(key)) {
+              intersects = true;
+              break;
+            }
+          }
+          if (intersects) {
+            for (const key of entry.keys) {
+              if (key.length > 0 && !expanded.has(key)) {
+                expanded.add(key);
+                grew = true;
+              }
+            }
+          }
+        }
+      }
+      return Array.from(expanded);
+    },
+    nextOpenLaunchSeq: () => {
+      openLaunchSeq += 1;
+      return openLaunchSeq;
+    },
+    getWindowStateEpoch: () => windowStateEpoch,
+    recordConfirmedOpenWindow: (info) => {
+      const trimmedRepoId = info.repoId.trim();
+      const trimmedWindowLabel = info.windowLabel.trim();
+      if (trimmedRepoId.length > 0) {
+        knownOpenRepoIds.add(trimmedRepoId);
+        if (trimmedWindowLabel.length > 0) {
+          knownWindowsByRepoId.set(trimmedRepoId, trimmedWindowLabel);
+        }
+        const prev = confirmedOpenOutcomes.get(trimmedRepoId);
+        const sameWindowAndEpoch =
+          prev !== undefined &&
+          prev.windowLabel === trimmedWindowLabel &&
+          prev.windowStateEpoch === windowStateEpoch;
+        confirmedOpenOutcomes.set(trimmedRepoId, {
+          repoId: trimmedRepoId,
+          outcome: info.outcome,
+          windowLabel: trimmedWindowLabel,
+          canonicalWorktreePath: info.canonicalWorktreePath,
+          canonicalGitDirPath: info.canonicalGitDirPath,
+          includesInitNotice:
+            info.includesInitNotice === true ||
+            (sameWindowAndEpoch && prev.includesInitNotice === true),
+          windowStateEpoch,
+          confirmedAtLaunchSeq: openLaunchSeq,
+        });
+      }
       if (info.canonicalWorktreePath.trim().length > 0) {
-        knownOpenPaths.add(
-          normalizeBookmarkPathKey(info.canonicalWorktreePath),
-        );
+        knownOpenPaths.add(normalizePathKey(info.canonicalWorktreePath));
       }
       if (info.canonicalGitDirPath.trim().length > 0) {
-        knownOpenPaths.add(normalizeBookmarkPathKey(info.canonicalGitDirPath));
+        knownOpenPaths.add(normalizePathKey(info.canonicalGitDirPath));
+      }
+    },
+    getMatchingConfirmedOpenOutcome: (params) => {
+      const trimmedRepoId = params.repoId.trim();
+      const trimmedWindowLabel = params.windowLabel.trim();
+      if (trimmedRepoId.length === 0 || trimmedWindowLabel.length === 0) {
+        return null;
+      }
+      const existing = confirmedOpenOutcomes.get(trimmedRepoId);
+      if (!existing) {
+        return null;
+      }
+      // 权威窗口代次变化或窗口身份已迁移时立即废弃旧确认记录，绝不用旧窗口重写新响应（P2-02）
+      if (
+        existing.windowStateEpoch !== windowStateEpoch ||
+        params.requestWindowEpoch !== windowStateEpoch ||
+        existing.windowLabel !== trimmedWindowLabel
+      ) {
+        if (
+          existing.windowStateEpoch !== windowStateEpoch ||
+          existing.windowLabel !== trimmedWindowLabel
+        ) {
+          confirmedOpenOutcomes.delete(trimmedRepoId);
+        }
+        return null;
+      }
+      // 仅对在本次确认之前即已发出的同批并发迟到请求启用防倒退保护（P2-02）
+      if (params.requestLaunchSeq > existing.confirmedAtLaunchSeq) {
+        return null;
+      }
+      return { ...existing };
+    },
+    markConfirmedOpenIncludesInitNotice: (repoId, windowLabel) => {
+      const trimmed = repoId.trim();
+      const existing = confirmedOpenOutcomes.get(trimmed);
+      if (
+        existing &&
+        existing.windowStateEpoch === windowStateEpoch &&
+        (windowLabel === undefined || existing.windowLabel === windowLabel.trim())
+      ) {
+        confirmedOpenOutcomes.set(trimmed, {
+          ...existing,
+          includesInitNotice: true,
+        });
       }
     },
     findInFlightOpenByKeys: (keys) => {
       for (const [token, entry] of inFlightOpens.entries()) {
         for (const key of keys) {
           if (key.length > 0 && entry.keys.has(key)) {
-            return token;
+            return { token, promise: entry.promise };
           }
         }
       }
       return null;
     },
-    beginInFlightOpen: (keys, initContext = null) => {
+    beginInFlightOpen: (keys, promise, initContext = null) => {
       inFlightOpenSeq += 1;
       const token = inFlightOpenSeq;
       const keySet = new Set<string>();
@@ -369,19 +547,60 @@ export function createBookmarksController(
           keySet.add(key);
         }
       }
-      const contextMap = new Map<string, BookmarksInFlightInitContext>();
-      // 继承此刻所有正在执行中的初始化上下文，最终仅在响应 repoId 严格匹配时才会消费（P2-06）
-      for (const activeCtx of activeInitContexts.values()) {
+      const boundInitTokens = new Set<number>();
+      const explicitBoundInitContexts = new Map<
+        string,
+        BookmarksInFlightInitContext
+      >();
+      const candidateInitContextsByRepoId = new Map<
+        string,
+        BookmarksInFlightInitContext
+      >();
+
+      // 检查当前全部活跃初始化上下文：
+      // 1. 弱候选表按 repoId 继承（支持未知软链接事后按 repoId 合并默认分支）；
+      // 2. 路径别名键与本开窗键集相交者建立强绑定，强制校验响应 repoId 并回写先期完成结果（P2-01）。
+      for (const [initToken, activeEntry] of activeInitContexts.entries()) {
+        const activeCtx = activeEntry.context;
         if (activeCtx.repoId.trim().length > 0) {
-          contextMap.set(activeCtx.repoId.trim(), { ...activeCtx });
+          candidateInitContextsByRepoId.set(activeCtx.repoId.trim(), {
+            ...activeCtx,
+          });
+        }
+        const aliases = activeCtx.aliasKeys ?? [];
+        if (aliases.some((alias) => keySet.has(alias))) {
+          boundInitTokens.add(initToken);
+          for (const alias of aliases) {
+            if (alias.length > 0) {
+              keySet.add(alias);
+            }
+          }
         }
       }
+
       if (initContext && initContext.repoId.trim().length > 0) {
-        contextMap.set(initContext.repoId.trim(), { ...initContext });
+        const normalizedCtx: BookmarksInFlightInitContext = {
+          ...initContext,
+          repoId: initContext.repoId.trim(),
+          defaultBranch: initContext.defaultBranch.trim(),
+        };
+        candidateInitContextsByRepoId.set(normalizedCtx.repoId, normalizedCtx);
+        if (
+          normalizedCtx.initToken !== undefined &&
+          activeInitContexts.has(normalizedCtx.initToken)
+        ) {
+          boundInitTokens.add(normalizedCtx.initToken);
+        } else {
+          explicitBoundInitContexts.set(normalizedCtx.repoId, normalizedCtx);
+        }
       }
+
       inFlightOpens.set(token, {
         keys: keySet,
-        initContextsByRepoId: contextMap,
+        promise,
+        boundInitTokens,
+        explicitBoundInitContexts,
+        candidateInitContextsByRepoId,
       });
       return token;
     },
@@ -398,12 +617,46 @@ export function createBookmarksController(
       const repoId = context.repoId.trim();
       const defaultBranch = context.defaultBranch.trim();
       if (repoId.length > 0 && defaultBranch.length > 0) {
-        entry.initContextsByRepoId.set(repoId, {
+        const normalizedCtx: BookmarksInFlightInitContext = {
+          initToken: context.initToken,
           repoId,
           defaultBranch,
+          worktreePath: context.worktreePath,
           bookmarkError: context.bookmarkError,
-        });
+          aliasKeys: context.aliasKeys ? [...context.aliasKeys] : undefined,
+        };
+        entry.candidateInitContextsByRepoId.set(repoId, normalizedCtx);
+        if (
+          context.initToken !== undefined &&
+          activeInitContexts.has(context.initToken)
+        ) {
+          entry.boundInitTokens.add(context.initToken);
+        } else {
+          entry.explicitBoundInitContexts.set(repoId, normalizedCtx);
+        }
       }
+    },
+    getBoundInitContexts: (openToken) => {
+      const entry = inFlightOpens.get(openToken);
+      if (!entry) {
+        return [];
+      }
+      const result: BookmarksInFlightInitContext[] = [];
+      const seenRepoIds = new Set<string>();
+      for (const initToken of entry.boundInitTokens) {
+        const activeEntry = activeInitContexts.get(initToken);
+        if (activeEntry) {
+          seenRepoIds.add(activeEntry.context.repoId);
+          result.push({ ...activeEntry.context });
+        }
+      }
+      for (const [repoId, ctx] of entry.explicitBoundInitContexts.entries()) {
+        if (!seenRepoIds.has(repoId)) {
+          seenRepoIds.add(repoId);
+          result.push({ ...ctx });
+        }
+      }
+      return result;
     },
     resolveInFlightOpenInitContext: (openToken, actualRepoId) => {
       const entry = inFlightOpens.get(openToken);
@@ -411,8 +664,48 @@ export function createBookmarksController(
       if (!entry || repoId.length === 0) {
         return null;
       }
-      const matched = entry.initContextsByRepoId.get(repoId);
+      // 优先读取强绑定活跃初始化上下文的最新快照（实时包含最新 bookmarkError）
+      for (const initToken of entry.boundInitTokens) {
+        const activeEntry = activeInitContexts.get(initToken);
+        if (activeEntry && activeEntry.context.repoId === repoId) {
+          return { ...activeEntry.context };
+        }
+      }
+      const explicit = entry.explicitBoundInitContexts.get(repoId);
+      if (explicit) {
+        return { ...explicit };
+      }
+      for (const activeEntry of activeInitContexts.values()) {
+        if (activeEntry.context.repoId === repoId) {
+          return { ...activeEntry.context };
+        }
+      }
+      const matched = entry.candidateInitContextsByRepoId.get(repoId);
       return matched ? { ...matched } : null;
+    },
+    recordSettledInitOpenResult: (openToken, result, callbackDispatched) => {
+      const entry = inFlightOpens.get(openToken);
+      if (!entry) {
+        return;
+      }
+      for (const initToken of entry.boundInitTokens) {
+        const activeEntry = activeInitContexts.get(initToken);
+        if (activeEntry) {
+          activeEntry.settledOpenResult = { ...result };
+          activeEntry.openCallbackDispatched =
+            activeEntry.openCallbackDispatched || callbackDispatched;
+        }
+      }
+    },
+    getActiveInitSettledOpenResult: (initToken) => {
+      const activeEntry = activeInitContexts.get(initToken);
+      if (!activeEntry || activeEntry.settledOpenResult === null) {
+        return null;
+      }
+      return {
+        result: { ...activeEntry.settledOpenResult },
+        callbackDispatched: activeEntry.openCallbackDispatched,
+      };
     },
     finishInFlightOpen: (openToken) => {
       inFlightOpens.delete(openToken);
@@ -420,33 +713,61 @@ export function createBookmarksController(
     beginActiveInitContext: (context) => {
       activeInitSeq += 1;
       const initToken = activeInitSeq;
+      const dedupAliases: string[] = [];
+      const seenAlias = new Set<string>();
+      for (const alias of context.aliasKeys ?? []) {
+        if (alias.length > 0 && !seenAlias.has(alias)) {
+          seenAlias.add(alias);
+          dedupAliases.push(alias);
+        }
+      }
       const normalized: BookmarksInFlightInitContext = {
+        initToken,
         repoId: context.repoId.trim(),
         defaultBranch: context.defaultBranch.trim(),
+        worktreePath: context.worktreePath,
         bookmarkError: context.bookmarkError,
+        aliasKeys: dedupAliases,
       };
       if (normalized.repoId.length > 0 && normalized.defaultBranch.length > 0) {
-        activeInitContexts.set(initToken, normalized);
-        // 同步广播给此刻已在途的开窗请求，仅在其响应 repoId 与本次初始化一致时生效
+        activeInitContexts.set(initToken, {
+          context: normalized,
+          settledOpenResult: null,
+          openCallbackDispatched: false,
+        });
+        // 同步广播给此刻已在途的开窗请求（弱候选按 repoId 匹配；命中任一已知别名的在途条目立即补齐别名键并建立强绑定，P2-R4-02 / P2-01）
         for (const entry of inFlightOpens.values()) {
-          entry.initContextsByRepoId.set(normalized.repoId, { ...normalized });
+          entry.candidateInitContextsByRepoId.set(normalized.repoId, {
+            ...normalized,
+          });
+          if (dedupAliases.some((alias) => entry.keys.has(alias))) {
+            entry.boundInitTokens.add(initToken);
+            for (const alias of dedupAliases) {
+              entry.keys.add(alias);
+            }
+          }
         }
       }
       return initToken;
     },
     updateActiveInitContextBookmarkError: (initToken, bookmarkError) => {
-      const current = activeInitContexts.get(initToken);
-      if (!current) {
+      const currentEntry = activeInitContexts.get(initToken);
+      if (!currentEntry) {
         return;
       }
       const updated: BookmarksInFlightInitContext = {
-        ...current,
+        ...currentEntry.context,
         bookmarkError,
       };
-      activeInitContexts.set(initToken, updated);
+      currentEntry.context = updated;
       for (const entry of inFlightOpens.values()) {
-        if (entry.initContextsByRepoId.has(updated.repoId)) {
-          entry.initContextsByRepoId.set(updated.repoId, { ...updated });
+        if (entry.candidateInitContextsByRepoId.has(updated.repoId)) {
+          entry.candidateInitContextsByRepoId.set(updated.repoId, {
+            ...updated,
+          });
+        }
+        if (entry.explicitBoundInitContexts.has(updated.repoId)) {
+          entry.explicitBoundInitContexts.set(updated.repoId, { ...updated });
         }
       }
     },
@@ -454,8 +775,8 @@ export function createBookmarksController(
       activeInitContexts.delete(initToken);
     },
     hasActiveInitBookmarkError: () => {
-      for (const ctx of activeInitContexts.values()) {
-        if (ctx.bookmarkError !== null) {
+      for (const activeEntry of activeInitContexts.values()) {
+        if (activeEntry.context.bookmarkError !== null) {
           return true;
         }
       }
