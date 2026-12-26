@@ -34,7 +34,7 @@ pub(crate) fn setup_tauri_app_core(app: &tauri::App) -> Result<(), Box<dyn std::
 /// 构造挂载完整 IPC 命令路由器、受限图片预览协议、原生菜单栏、应用状态与版本广播桥接的 Tauri Builder
 pub fn create_tauri_builder() -> tauri::Builder<tauri::Wry> {
     let app_state = AppState::shared();
-    tauri::Builder::default()
+    crate::platform::os_adapter::with_system_icons(tauri::Builder::default())
         .manage(app_state.env_fix.clone())
         .manage(Arc::clone(&app_state.repo_manager))
         .manage(Arc::clone(&app_state.watcher_registry))

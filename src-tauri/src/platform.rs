@@ -219,6 +219,11 @@ pub fn apply_posix_os_policy<C: ProcessCommandAdapter>(_cmd: &mut C, _policy: &P
 pub mod os_adapter {
     #![path = "platform/windows"]
 
+    #[cfg(not(platform_branch_harness))]
+    mod app_icon;
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) use app_icon::with_system_icons;
+
     mod ffi;
     mod file_identity;
     mod filesystem;
@@ -299,6 +304,11 @@ pub use os_adapter::CurrentOsAdapter as WindowsOsAdapter;
 pub mod os_adapter {
     #![path = "platform/macos"]
 
+    #[cfg(not(platform_branch_harness))]
+    mod app_icon;
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) use app_icon::with_system_icons;
+
     mod ffi;
     mod filesystem;
     mod keychain;
@@ -374,6 +384,14 @@ pub use os_adapter::CurrentOsAdapter as MacOsAdapter;
 #[cfg(target_os = "linux")]
 pub mod os_adapter {
     #![path = "platform/linux"]
+
+    /// Linux 仅用于本地编译检查，沿用 Tauri 默认图标。
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) fn with_system_icons(
+        builder: tauri::Builder<tauri::Wry>,
+    ) -> tauri::Builder<tauri::Wry> {
+        builder
+    }
 
     mod ffi;
     mod filesystem;

@@ -29,6 +29,8 @@
     "active": false,
     "icon": [
       "icons/icon.png",
+      "icons/icon.icns",
+      "icons/Turret.icon",
       "icons/icon.ico"
     ]
   }
