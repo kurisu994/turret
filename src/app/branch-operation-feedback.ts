@@ -13,7 +13,7 @@ import {
   normalizeOptionalCommitOid,
 } from './branch-input';
 import {
-  isLocalChangesOverwrittenConflict,
+  classifyRepoConflictError,
   isSnapshotInConflictOrOperation,
 } from './sync-outcome';
 
@@ -125,10 +125,15 @@ export function classifyBranchCommandError(
     };
   }
 
-  // 2. 脏工作区覆盖保护被拒绝
+  // 2. 脏工作区覆盖保护与写前保守保护性拒绝（优先按结构化与标准拒绝诊断识别，不被文件名误导）
+  const repoConflictKind =
+    error.code === 'RepoConflict'
+      ? classifyRepoConflictError(error)
+      : null;
+
   if (
-    isLocalChangesOverwrittenConflict(error) ||
-    /local changes.*would be overwritten|please commit your changes or stash them|uncommitted changes|会被覆盖|未提交改动/.test(
+    repoConflictKind === 'dirty_worktree_overwrite' ||
+    /your local changes to the following files would be overwritten|the following untracked working tree files would be overwritten|please commit your changes or stash them|uncommitted changes|会被覆盖|未提交改动/.test(
       lowerMsg,
     )
   ) {
@@ -137,7 +142,20 @@ export function classifyBranchCommandError(
       category: 'rejected',
       title: '工作区改动保护（操作被拒绝）',
       message: `${prefix}工作区存在会被覆盖的未提交改动，操作已安全中止且原有改动已完整保留。`,
-      nextStep: '请先前往 Working Copy 提交、暂存或处理当前未提交改动，再重新执行该操作。',
+      nextStep:
+        '前往 Working Copy 查看未提交改动，请先提交相关改动，或将改动安全保存到其他位置后重试。',
+      errorCode: error.code,
+    };
+  }
+
+  if (repoConflictKind === 'protective_rejection') {
+    return {
+      level: 'error',
+      category: 'rejected',
+      title: '写前安全保护（操作已中止）',
+      message: `${prefix}${msg}`,
+      nextStep:
+        '为保护工作区本地改动或被忽略文件，操作已保守中止且未修改仓库状态；请核对详细信息并妥善处理相关文件后重试。',
       errorCode: error.code,
     };
   }
@@ -203,14 +221,24 @@ export function classifyBranchCommandError(
     };
   }
 
-  // 7. 冲突（RepoConflict）
+  // 7. 冲突（RepoConflict：仅明确属于真实可恢复冲突时才提示未解决冲突，避免普通失败或保护拒绝误导）
   if (error.code === 'RepoConflict') {
+    if (repoConflictKind === 'recoverable_conflict') {
+      return {
+        level: 'error',
+        category: 'conflict',
+        title: '存在未解决冲突（无法直接完成）',
+        message: `${prefix}${msg}`,
+        nextStep: '请前往 Working Copy 状态横幅打开冲突文件解决冲突标记并暂存，随后点击 Continue 或随时 Abort 中止。',
+        errorCode: error.code,
+      };
+    }
     return {
       level: 'error',
-      category: 'conflict',
-      title: '存在未解决冲突（无法直接完成）',
+      category: 'rejected',
+      title: '操作被拒绝（仓库状态受限）',
       message: `${prefix}${msg}`,
-      nextStep: '请前往 Working Copy 状态横幅打开冲突文件解决冲突标记并暂存，随后点击 Continue 或随时 Abort 中止。',
+      nextStep: '请核对详细错误信息与当前仓库状态后再重试。',
       errorCode: error.code,
     };
   }

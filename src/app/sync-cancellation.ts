@@ -2,7 +2,14 @@
 import { normalizeCommandError, type CommandError } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
 import type { ActivityController } from './activity-types';
+import { generateUniqueOperationId } from './operation-id';
 import type { RepoOperationState } from './repo-operation-state.svelte';
+
+/** 取消协调可选作用域校验参数 */
+export interface CancelActiveSyncOptions {
+  /** 显式期望的仓库选择代次（传入时必须与当前活跃会话及目标操作发起代次一致） */
+  expectedGeneration?: number | null;
+}
 
 /** 取消协调显式依赖 */
 export interface SyncCancellationDeps {
@@ -38,13 +45,16 @@ export function createSyncCancellation(deps: SyncCancellationDeps) {
   }
 
   /**
-   * 取消当前进行中的远端同步操作（R1-P1-03 / C-R1-P1-09 / P2-02）：
-   * 经既有 `operation.cancel:<operationId>` 通知后端取消；按仓库隔离定位目标操作，
-   * 绝不提前伪造已取消终态，拒绝或异常时复位 `cancelling` 并明确返回 `false`。
+   * 取消当前进行中的远端同步操作（R1-P1-03 / C-R1-P1-09 / P2-02 / r2d）：
+   * - 取消前无条件核对发起仓库、当前活跃仓库、选择代次与操作 ID，任何入口（工具栏、底栏或 Activity 抽屉）
+   *   均不得向非当前仓或旧代次操作派发取消 IPC；
+   * - 取消回执返回后再次核对当前活跃仓库、选择代次与操作 ID：切仓或 A→B→A 回切后迟到的取消失败
+   *   绝不向新代次底栏或外置反馈条写入 lastError，仅复位原操作 cancelling 并将诊断追加至 Activity。
    */
   async function cancelActiveSyncOperation(
     requestedOperationId?: string | null,
     explicitRepoId?: string | null,
+    options?: CancelActiveSyncOptions,
   ): Promise<boolean> {
     const targetRepoId = explicitRepoId ?? repoStore.activeRepoId;
     if (targetRepoId === null) {
@@ -62,6 +72,35 @@ export function createSyncCancellation(deps: SyncCancellationDeps) {
     ) {
       return false;
     }
+
+    const opGeneration =
+      typeof currentSync.selectionGeneration === 'number'
+        ? currentSync.selectionGeneration
+        : null;
+    const expectedGeneration =
+      typeof options?.expectedGeneration === 'number'
+        ? options.expectedGeneration
+        : null;
+
+    // 取消前无条件严格校验当前活跃仓库与选择代次一致，杜绝后台绕过向旧代次操作发取消 IPC
+    if (repoStore.activeRepoId !== targetRepoId) {
+      return false;
+    }
+    const activeGen = repoStore.selectionGeneration;
+    if (opGeneration !== null && opGeneration !== activeGen) {
+      return false;
+    }
+    if (expectedGeneration !== null && expectedGeneration !== activeGen) {
+      return false;
+    }
+    if (
+      expectedGeneration !== null &&
+      opGeneration !== null &&
+      opGeneration !== expectedGeneration
+    ) {
+      return false;
+    }
+
     const taskBinding = repoOperationState.getSyncTaskBinding(targetRepoId);
     const targetTaskId =
       taskBinding !== undefined && taskBinding.operationId === targetOpId
@@ -69,7 +108,8 @@ export function createSyncCancellation(deps: SyncCancellationDeps) {
         : null;
 
     repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
-      prev.operationId === targetOpId
+      prev.operationId === targetOpId &&
+      (opGeneration === null || prev.selectionGeneration === opGeneration)
         ? {
             ...prev,
             cancelling: true,
@@ -96,13 +136,27 @@ export function createSyncCancellation(deps: SyncCancellationDeps) {
       retryable: true,
       details: null,
     };
+    const isStillCurrentSession =
+      repoStore.activeRepoId === targetRepoId &&
+      (opGeneration === null || repoStore.selectionGeneration === opGeneration);
+    const cancelErrorToken = isStillCurrentSession
+      ? generateUniqueOperationId('sync-cancel-err')
+      : null;
+
     repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
-      prev.operationId === targetOpId
-        ? {
-            ...prev,
-            cancelling: false,
-            lastError: normalized,
-          }
+      prev.operationId === targetOpId &&
+      (opGeneration === null || prev.selectionGeneration === opGeneration)
+        ? isStillCurrentSession
+          ? {
+              ...prev,
+              cancelling: false,
+              lastError: normalized,
+              lastErrorToken: cancelErrorToken,
+            }
+          : {
+              ...prev,
+              cancelling: false,
+            }
         : prev,
     );
     if (targetTaskId !== null) {

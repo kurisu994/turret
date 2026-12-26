@@ -3,7 +3,7 @@
   import { normalizeCommandError, type CommandError } from '$lib/ipc';
   import { actionsStore, type ActionsStore } from '$stores/actions.svelte';
   import { detectKeyboardPlatform } from '$stores/focus.svelte';
-  import { redactActivityText, redactCommandError } from './Activity.redact';
+  import { redactCommandError } from './Activity.redact';
   import {
     PUSH_ACTION_IDS,
     PUSH_DEFAULT_DELIVERED_WAVES,
@@ -35,10 +35,19 @@
 
 <script lang="ts">
   // 工具栏 Push / 显式 Publish 控件实现（严格三态上游守卫 + 非快进拒推指引 + AuthWaiting + 取消与恢复）
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { readSyncErrorIdentity } from '../../app/sync-outcome';
+  import PushStatusFeedback from './PushStatusFeedback.svelte';
+  import {
+    derivePushViewState,
+    type PushDerivedViewState,
+    type PushLocalNonFastForwardRecord,
+  } from './Push.viewState';
+  import type { SyncFeedbackDismissContext } from './Sync.types';
 
   let {
     snapshot = null,
+    selectionGeneration = 0,
     refs = null,
     upstreamStatus = undefined,
     pushState = null,
@@ -53,6 +62,8 @@
     isBusy = false,
     canPush = undefined,
     canCancel = true,
+    inlineFeedback = true,
+    onLocalFeedbackChange = undefined,
     platform = detectKeyboardPlatform(),
     onPush = undefined,
     onCancel = undefined,
@@ -69,20 +80,111 @@
         deliveredActionIds === undefined),
   );
 
-  /** 本地非快进拒推记录（绑定仓库、分支与 HEAD OID，防止切分支/Pull 后残留旧提示） */
-  interface LocalNonFastForwardRecord {
-    repoId: string;
-    branchName: string | null;
-    headOid: string | null;
-    detail: string | null;
-  }
-
   let pendingPush = $state<boolean>(false);
   let localCancelling = $state<boolean>(false);
   let localError = $state<CommandError | null>(null);
-  let localNonFastForwardRecord = $state<LocalNonFastForwardRecord | null>(null);
+  let localErrorOperationId = $state<string | null>(null);
+  let localErrorToken = $state<string | null>(null);
+  let localNonFastForwardRecord = $state<PushLocalNonFastForwardRecord | null>(null);
   let dismissedExternalErrorRef = $state<CommandError | null>(null);
+  let dismissedExternalErrorToken = $state<string | null>(null);
   let dismissedExternalNff = $state<boolean>(false);
+  let componentDisposed = false;
+  let localOpSeq = 0;
+  let activeLocalOpToken: string | null = null;
+  let lastObservedScope: { repoId: string | null; generation: number } | null = null;
+
+  onDestroy(() => {
+    componentDisposed = true;
+  });
+
+  /** 校验异步回调恢复时当前组件是否仍处于发起操作时的同一仓库、选择代次与操作令牌 */
+  function isSameCurrentScope(
+    capturedRepoId: string | null,
+    capturedGen: number,
+    capturedOpToken?: string | null,
+  ): boolean {
+    if (componentDisposed) {
+      return false;
+    }
+    if ((snapshot?.repoId ?? null) !== capturedRepoId) {
+      return false;
+    }
+    if (selectionGeneration !== capturedGen) {
+      return false;
+    }
+    if (capturedOpToken !== undefined && activeLocalOpToken !== capturedOpToken) {
+      return false;
+    }
+    return true;
+  }
+
+  /** 向父级外置反馈条同步带仓库、选择代次与操作令牌的本地推送反馈快照（旧会话与已卸载组件静默忽略） */
+  function emitLocalFeedbackState(scope: {
+    repoId: string | null;
+    generation: number;
+    operationToken: string | null;
+  }): void {
+    if (!isSameCurrentScope(scope.repoId, scope.generation, scope.operationToken)) {
+      return;
+    }
+    onLocalFeedbackChange?.({
+      repoId: scope.repoId,
+      selectionGeneration: scope.generation,
+      operationToken: scope.operationToken,
+      pendingPush,
+      localCancelling,
+      localError,
+      localErrorOperationId,
+      localErrorToken,
+      localNonFastForwardRecord,
+    });
+  }
+
+  // 切仓或选择代次变化时立即复位本地推送反馈并递增操作序号，阻断旧会话迟到回写
+  $effect(() => {
+    const nextRepoId = snapshot?.repoId ?? null;
+    const nextGen = selectionGeneration;
+    const prev = lastObservedScope;
+    if (prev === null) {
+      lastObservedScope = { repoId: nextRepoId, generation: nextGen };
+      return;
+    }
+    if (prev.repoId !== nextRepoId || prev.generation !== nextGen) {
+      lastObservedScope = { repoId: nextRepoId, generation: nextGen };
+      untrack(() => {
+        localOpSeq += 1;
+        activeLocalOpToken = null;
+        pendingPush = false;
+        localCancelling = false;
+        localError = null;
+        localErrorOperationId = null;
+        localErrorToken = null;
+        localNonFastForwardRecord = null;
+        dismissedExternalErrorRef = null;
+        dismissedExternalErrorToken = null;
+        dismissedExternalNff = false;
+      });
+    }
+  });
+
+  // 过滤不属于当前仓库或属于旧选择代次的外部推送状态：A→B→A 回切后绝不保留旧代次进度、取消按钮或错误
+  const scopedPushState = $derived.by<PushProgressState | null>(() => {
+    if (pushState === null) {
+      return null;
+    }
+    const activeRepoId = snapshot?.repoId ?? null;
+    if (pushState.repoId !== null && pushState.repoId !== activeRepoId) {
+      return null;
+    }
+    if (
+      typeof pushState.selectionGeneration === 'number' &&
+      pushState.selectionGeneration !== selectionGeneration
+    ) {
+      return null;
+    }
+    return pushState;
+  });
 
   const currentNffBinding = $derived<{
     repoId: string | null;
@@ -143,82 +245,58 @@
   });
 
   $effect(() => {
-    const extErr = pushState?.lastError ?? null;
-    if (extErr === null && dismissedExternalErrorRef !== null) {
-      untrack(() => {
+    const ext = scopedPushState;
+    const extErr = ext?.lastError ?? null;
+    const extErrToken = ext?.lastErrorToken ?? null;
+    const extOpId = ext?.operationId ?? ext?.lastOperationId ?? null;
+    const extMatchesChannel = ext !== null && (ext.kind === 'push' || ext.kind === null);
+    untrack(() => {
+      if (extErr === null && (dismissedExternalErrorRef !== null || dismissedExternalErrorToken !== null)) {
         dismissedExternalErrorRef = null;
-      });
-    }
+        dismissedExternalErrorToken = null;
+      }
+      if (
+        extMatchesChannel &&
+        !pendingPush &&
+        localError !== null &&
+        (ext.active ||
+          (extErrToken !== null && extErrToken !== localErrorToken) ||
+          (extOpId !== null && extOpId !== localErrorOperationId))
+      ) {
+        localError = null;
+        localErrorOperationId = null;
+        localErrorToken = null;
+      }
+    });
   });
 
   const upstreamInfo = $derived<PushUpstreamInfo>(
     derivePushUpstreamInfo(snapshot, refs, upstreamStatus),
   );
 
-  const externalPushActive = $derived<boolean>(
-    pushState !== null &&
-      pushState.active &&
-      (pushState.kind === 'push' || pushState.kind === null),
-  );
-
-  const anyExternalSyncActive = $derived<boolean>(
-    pushState !== null && pushState.active,
-  );
-
-  const isRunning = $derived<boolean>(externalPushActive || pendingPush);
-
-  const activeOperationId = $derived<string | null>(
-    externalPushActive ? (pushState?.operationId ?? null) : null,
-  );
-
-  const activePhase = $derived<string | null>(
-    externalPushActive
-      ? (pushState?.phase ?? 'Pushing')
-      : pendingPush
-        ? 'Pushing'
-        : null,
-  );
-
-  const activePercent = $derived<number | null>(
-    externalPushActive &&
-      typeof pushState?.percent === 'number' &&
-      Number.isFinite(pushState.percent)
-      ? Math.max(0, Math.min(100, Math.round(pushState.percent)))
-      : null,
-  );
-
-  const isAuthWaiting = $derived<boolean>(
-    externalPushActive &&
-      (pushState?.authWaiting === true ||
-        isPushAuthWaitingPhase(pushState?.phase)),
-  );
-
-  const authWaitingHint = $derived<string>(
-    redactActivityText(
-      pushState?.authPromptHint && pushState.authPromptHint.trim().length > 0
-        ? pushState.authPromptHint
-        : '正在等待系统凭据助手或 SSH 交互认证完成…',
-    ),
-  );
-
-  const activeProgressMessage = $derived<string | null>(
-    externalPushActive &&
-      pushState?.message !== null &&
-      pushState?.message !== undefined &&
-      pushState.message.trim().length > 0
-      ? redactActivityText(pushState.message.trim())
-      : null,
-  );
-
-  const isCancelling = $derived<boolean>(
-    (externalPushActive && pushState?.cancelling === true) || localCancelling,
+  const viewState = $derived<PushDerivedViewState>(
+    derivePushViewState({
+      pushState: scopedPushState,
+      rejectedNonFastForward,
+      nonFastForwardDetail,
+      currentNffBinding,
+      pendingPush,
+      localCancelling,
+      localError,
+      localErrorOperationId,
+      localErrorToken,
+      localNonFastForwardRecord,
+      dismissedExternalErrorRef,
+      dismissedExternalErrorToken,
+      dismissedExternalNff,
+    }),
   );
 
   let lastTrackedPushOperationId: string | null = null;
   // 外部推送结束或切换至新 operationId 时复位本地取消中标志，避免影响下一次推送取消按钮
   $effect(() => {
-    const running = isRunning;
-    const currentOpId = activeOperationId;
+    const running = viewState.isRunning;
+    const currentOpId = viewState.activeOperationId;
     if (!running || currentOpId !== lastTrackedPushOperationId) {
       lastTrackedPushOperationId = currentOpId;
       untrack(() => {
@@ -226,43 +304,6 @@
       });
     }
   });
-
-  const activeLocalNonFastForward = $derived<LocalNonFastForwardRecord | null>(
-    localNonFastForwardRecord !== null &&
-      currentNffBinding.repoId !== null &&
-      localNonFastForwardRecord.repoId === currentNffBinding.repoId &&
-      localNonFastForwardRecord.branchName === currentNffBinding.branchName &&
-      localNonFastForwardRecord.headOid === currentNffBinding.headOid
-      ? localNonFastForwardRecord
-      : null,
-  );
-
-  const showNonFastForward = $derived<boolean>(
-    activeLocalNonFastForward !== null ||
-      (rejectedNonFastForward && !dismissedExternalNff),
-  );
-
-  const effectiveNonFastForwardDetail = $derived<string | null>(
-    activeLocalNonFastForward !== null && activeLocalNonFastForward.detail !== null
-      ? redactActivityText(activeLocalNonFastForward.detail)
-      : rejectedNonFastForward &&
-          !dismissedExternalNff &&
-          nonFastForwardDetail !== null &&
-          nonFastForwardDetail.trim().length > 0
-        ? redactActivityText(nonFastForwardDetail.trim())
-        : null,
-  );
-
-  const effectiveError = $derived<CommandError | null>(
-    localError !== null
-      ? localError
-      : pushState?.lastError !== null &&
-          pushState?.lastError !== undefined &&
-          pushState.lastError !== dismissedExternalErrorRef &&
-          (pushState.kind === 'push' || pushState.kind === null)
-        ? redactCommandError(pushState.lastError)
-        : null,
-  );
 
   const runtimeContext = $derived.by<ActionRuntimeContext>(() => {
     const snap = snapshot;
@@ -276,7 +317,7 @@
       hasUnstagedChanges: snap !== null && snap.allowedActions.canStage,
       hasActiveOperation: snap !== null && snap.operationKind !== 'None',
       hasUpstream: upstreamInfo.upstreamStatus === 'configured',
-      isBusy: isBusy || anyExternalSyncActive || pendingPush,
+      isBusy: isBusy || viewState.anyExternalSyncActive || pendingPush,
     };
   });
 
@@ -284,7 +325,7 @@
     evaluatePushActionCapability(runtimeContext, {
       snapshot,
       upstreamInfo,
-      syncActive: anyExternalSyncActive || pendingPush,
+      syncActive: viewState.anyExternalSyncActive || pendingPush,
       actions: resolvedActions,
       syncWithStore: shouldSyncWithActionsStore,
       deliveredWaves,
@@ -314,14 +355,26 @@
     }
 
     const capturedRepoId = snapshot.repoId;
+    const capturedGen = selectionGeneration;
     const capturedBranchName =
       snapshot.headKind === 'Normal' ? snapshot.headBranch : null;
     const capturedHeadOid = snapshot.headOid;
+    localOpSeq += 1;
+    const opToken = `push-${capturedRepoId}-${capturedGen}-${localOpSeq}`;
+    activeLocalOpToken = opToken;
+    const scope = {
+      repoId: capturedRepoId,
+      generation: capturedGen,
+      operationToken: opToken,
+    };
 
     localError = null;
+    localErrorOperationId = null;
+    localErrorToken = null;
     localNonFastForwardRecord = null;
     localCancelling = false;
     pendingPush = true;
+    emitLocalFeedbackState(scope);
 
     // 修复 C-R1-P0-03：普通 Push 未指定显式远端，由后端按 pushRemote -> pushDefault -> branch.remote -> origin 解析
     const payload = buildPushTriggerPayload({
@@ -333,8 +386,11 @@
     try {
       if (onPush !== undefined) {
         const result = await onPush(payload);
+        if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+          return;
+        }
         if (result !== undefined && result !== null && result.rejectedNonFastForward) {
-          // 仅当仓库、当前分支与 HEAD OID 未发生切换时才绑定并展示本地非快进拒推状态（P2-03）
+          // 仅当仓库、选择代次、当前分支与 HEAD OID 未发生切换时才绑定并展示本地非快进拒推状态（P2-03 / R2-P1-01）
           const latestBinding = currentNffBinding;
           if (
             latestBinding.repoId === capturedRepoId &&
@@ -355,53 +411,163 @@
           PUSH_ACTION_IDS.PUSH,
           runtimeContext,
         );
+        if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+          return;
+        }
         if (!res.executed && res.error) {
+          const identity = readSyncErrorIdentity(res.error);
           localError = redactCommandError(res.error);
+          localErrorOperationId = identity?.operationId ?? null;
+          localErrorToken = identity?.errorToken ?? opToken;
         }
       }
     } catch (err) {
+      if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        return;
+      }
+      const identity = readSyncErrorIdentity(err);
       const normalized = redactCommandError(normalizeCommandError(err));
       if (normalized.code !== 'Cancelled') {
         localError = normalized;
+        localErrorOperationId = identity?.operationId ?? null;
+        localErrorToken = identity?.errorToken ?? opToken;
       }
     } finally {
-      pendingPush = false;
-      localCancelling = false;
+      if (isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        pendingPush = false;
+        localCancelling = false;
+        emitLocalFeedbackState(scope);
+      }
     }
   }
 
   async function handleCancelClick(): Promise<void> {
-    if (!isRunning || isCancelling || !canCancel || onCancel === undefined) {
+    if (
+      !viewState.isRunning ||
+      viewState.isCancelling ||
+      !canCancel ||
+      onCancel === undefined
+    ) {
       return;
     }
-    const targetOpId = activeOperationId;
+    const capturedRepoId = snapshot?.repoId ?? null;
+    const capturedGen = selectionGeneration;
+    const capturedOpToken = activeLocalOpToken;
+    const scope = {
+      repoId: capturedRepoId,
+      generation: capturedGen,
+      operationToken: capturedOpToken,
+    };
+    const targetOpId = viewState.activeOperationId;
     localCancelling = true;
+    emitLocalFeedbackState(scope);
     try {
       const accepted = await onCancel(targetOpId);
+      if (!isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken)) {
+        return;
+      }
       // 修复 P2-02：取消回调返回 false 时立即复位 localCancelling，允许用户在同一次操作中重新点击取消
-      if (accepted === false && activeOperationId === targetOpId) {
+      if (accepted === false && viewState.activeOperationId === targetOpId) {
         localCancelling = false;
       }
     } catch (err) {
+      if (
+        !isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken) ||
+        (targetOpId !== null && scopedPushState?.operationId !== targetOpId)
+      ) {
+        return;
+      }
+      localOpSeq += 1;
       localError = redactCommandError(normalizeCommandError(err));
-      if (activeOperationId === targetOpId) {
+      localErrorOperationId = targetOpId;
+      localErrorToken = `push-cancel-err-${capturedRepoId ?? 'none'}-${capturedGen}-${localOpSeq}`;
+      if (viewState.activeOperationId === targetOpId) {
         localCancelling = false;
+      }
+    } finally {
+      if (isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken)) {
+        emitLocalFeedbackState(scope);
       }
     }
   }
 
   function handleDismissError(): void {
-    localError = null;
-    if (pushState?.lastError) {
-      dismissedExternalErrorRef = pushState.lastError;
+    const visibleError = viewState.effectiveError;
+    if (visibleError === null) {
+      return;
     }
-    onDismissError?.();
+    const currentRepoId = snapshot?.repoId ?? null;
+    const currentGen = selectionGeneration;
+    const currentOpToken = activeLocalOpToken;
+    const visibleSource = viewState.effectiveErrorSource;
+    const visibleErrorOpId = viewState.effectiveErrorOperationId;
+    const visibleErrorToken = viewState.effectiveErrorToken;
+    if (
+      visibleSource === 'local' ||
+      (localError !== null && localErrorToken === visibleErrorToken)
+    ) {
+      localError = null;
+      localErrorOperationId = null;
+      localErrorToken = null;
+    }
+    const ext = scopedPushState;
+    const extMatchesPushChannel =
+      ext !== null &&
+      ext.lastError !== null &&
+      (ext.kind === 'push' || ext.kind === null);
+    const shouldDismissExternal =
+      extMatchesPushChannel &&
+      (visibleSource === 'external' ||
+        (ext.lastErrorToken != null &&
+          ext.lastErrorToken === visibleErrorToken) ||
+        (ext.lastErrorToken == null &&
+          visibleErrorToken === null &&
+          ext.lastError === visibleError));
+    if (shouldDismissExternal && ext !== null && ext.lastError !== null) {
+      dismissedExternalErrorRef = ext.lastError;
+      dismissedExternalErrorToken = ext.lastErrorToken ?? null;
+    }
+    emitLocalFeedbackState({
+      repoId: currentRepoId,
+      generation: currentGen,
+      operationToken: currentOpToken,
+    });
+    const dismissContext: SyncFeedbackDismissContext = {
+      repoId: currentRepoId,
+      selectionGeneration: currentGen,
+      channel: 'push',
+      operationId: visibleErrorOpId,
+      operationToken: currentOpToken,
+      errorToken: visibleErrorToken,
+      errorSource: visibleSource,
+      error: visibleError,
+    };
+    onDismissError?.(dismissContext);
   }
 
   function handleDismissNonFastForward(): void {
+    if (!viewState.showNonFastForward) {
+      return;
+    }
+    const currentRepoId = snapshot?.repoId ?? null;
+    const currentGen = selectionGeneration;
+    const currentOpToken = activeLocalOpToken;
     localNonFastForwardRecord = null;
     dismissedExternalNff = true;
-    onDismissError?.();
+    emitLocalFeedbackState({
+      repoId: currentRepoId,
+      generation: currentGen,
+      operationToken: currentOpToken,
+    });
+    const dismissContext: SyncFeedbackDismissContext = {
+      repoId: currentRepoId,
+      selectionGeneration: currentGen,
+      channel: 'push_nff',
+      operationId: scopedPushState?.operationId ?? null,
+      operationToken: currentOpToken,
+      error: null,
+    };
+    onDismissError?.(dismissContext);
   }
 </script>
 
@@ -410,7 +576,7 @@
   data-testid="toolbar-push-root"
   data-push-mode={upstreamInfo.isPublishMode ? 'publish' : 'push'}
   data-upstream-status={upstreamInfo.upstreamStatus}
-  data-push-active={isRunning ? 'true' : 'false'}
+  data-push-active={viewState.isRunning ? 'true' : 'false'}
 >
   <button
     type="button"
@@ -424,7 +590,7 @@
     data-upstream-status={upstreamInfo.upstreamStatus}
     disabled={!pushCapability.enabled}
     aria-disabled={!pushCapability.enabled ? 'true' : undefined}
-    aria-busy={isRunning ? 'true' : undefined}
+    aria-busy={viewState.isRunning ? 'true' : undefined}
     aria-label={pushAccessibleTitle}
     title={pushAccessibleTitle}
     onclick={() => void handlePushClick()}
@@ -458,124 +624,24 @@
     {/if}
   </button>
 
-  {#if isRunning}
-    <div
-      class={[
-        'push-progress-region',
-        isAuthWaiting && 'push-progress-auth-waiting',
-      ]}
-      role="status"
-      aria-live="polite"
-      data-testid="push-progress-region"
-      data-auth-waiting={isAuthWaiting ? 'true' : 'false'}
-    >
-      <span class="push-progress-phase" data-testid="push-progress-phase">
-        {formatPushPhaseLabel(activePhase)}
-      </span>
-
-      {#if activePercent !== null}
-        <span class="push-progress-percent" data-testid="push-progress-percent">
-          {activePercent}%
-        </span>
-      {/if}
-
-      {#if isAuthWaiting}
-        <span
-          class="push-auth-waiting-badge"
-          data-testid="push-auth-waiting"
-          title={authWaitingHint}
-        >
-          等待系统认证：{authWaitingHint}
-        </span>
-      {:else if activeProgressMessage}
-        <span
-          class="push-progress-message"
-          data-testid="push-progress-message"
-          title={activeProgressMessage}
-        >
-          {activeProgressMessage}
-        </span>
-      {/if}
-
-      {#if canCancel}
-        <button
-          type="button"
-          class="push-cancel-btn"
-          data-testid="push-cancel-btn"
-          title="取消当前推送操作"
-          aria-label="取消当前推送操作"
-          disabled={isCancelling}
-          aria-busy={isCancelling ? 'true' : undefined}
-          onclick={() => void handleCancelClick()}
-        >
-          {isCancelling ? '取消中…' : '取消'}
-        </button>
-      {/if}
-    </div>
-  {/if}
-
-  {#if showNonFastForward}
-    <div
-      class="push-nff-banner"
-      role="alert"
-      data-testid="push-non-fast-forward-notice"
-    >
-      <span
-        class="push-nff-text"
-        title={effectiveNonFastForwardDetail ??
-          '远端包含本地尚未同步的提交，推送被非快进拒绝'}
-      >
-        推送被远端拒绝（非快进）：远端分支存在本地未同步的提交，已中止推送且绝不自动强推。请先执行 Pull 整合远端提交后再推送。
-      </span>
-      {#if onRequestPull !== undefined}
-        <button
-          type="button"
-          class="push-nff-action-btn"
-          data-testid="push-pull-first-btn"
-          title="先执行 Pull 整合远端提交"
-          aria-label="先执行 Pull 整合远端提交"
-          onclick={() => void onRequestPull?.()}
-        >
-          先 Pull 整合
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="push-dismiss-btn"
-        data-testid="push-nff-dismiss-btn"
-        title="关闭非快进拒推提示"
-        aria-label="关闭非快进拒推提示"
-        onclick={handleDismissNonFastForward}
-      >
-        关闭
-      </button>
-    </div>
-  {/if}
-
-  {#if effectiveError !== null}
-    <div
-      class="push-error-banner"
-      role="alert"
-      data-testid="push-error-banner"
-      data-error-code={effectiveError.code}
-    >
-      <span
-        class="push-error-text"
-        title={formatPushErrorMessage(effectiveError)}
-      >
-        {formatPushErrorMessage(effectiveError)}
-      </span>
-      <button
-        type="button"
-        class="push-dismiss-btn"
-        data-testid="push-error-dismiss"
-        title="关闭推送错误提示"
-        aria-label="关闭推送错误提示"
-        onclick={handleDismissError}
-      >
-        关闭
-      </button>
-    </div>
+  {#if inlineFeedback}
+    <PushStatusFeedback
+      isRunning={viewState.isRunning}
+      activePhase={viewState.activePhase}
+      activePercent={viewState.activePercent}
+      isAuthWaiting={viewState.isAuthWaiting}
+      authWaitingHint={viewState.authWaitingHint}
+      activeProgressMessage={viewState.activeProgressMessage}
+      {canCancel}
+      isCancelling={viewState.isCancelling}
+      showNonFastForward={viewState.showNonFastForward}
+      effectiveNonFastForwardDetail={viewState.effectiveNonFastForwardDetail}
+      effectiveError={viewState.effectiveError}
+      onCancel={() => void handleCancelClick()}
+      {onRequestPull}
+      onDismissNonFastForward={handleDismissNonFastForward}
+      onDismissError={handleDismissError}
+    />
   {/if}
 </div>
 
@@ -585,7 +651,7 @@
     align-items: center;
     gap: var(--toolbar-group-gap);
     min-width: 0;
-    flex-shrink: 0;
+    flex: 0 1 auto;
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     line-height: var(--line-height-base);
@@ -622,10 +688,7 @@
     border-color: var(--border-strong);
   }
 
-  .push-btn:focus-visible,
-  .push-cancel-btn:focus-visible,
-  .push-nff-action-btn:focus-visible,
-  .push-dismiss-btn:focus-visible {
+  .push-btn:focus-visible {
     outline: none;
     box-shadow: var(--focus-ring);
   }
@@ -658,110 +721,5 @@
     font-weight: 600;
     white-space: nowrap;
     flex-shrink: 0;
-  }
-
-  .push-progress-region {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    max-width: var(--toolbar-feedback-max-width);
-    padding: var(--space-half) var(--space-2);
-    border: var(--space-hairline) solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-  }
-
-  .push-progress-auth-waiting {
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
-    border-color: var(--status-warning-text);
-  }
-
-  .push-progress-phase,
-  .push-progress-percent {
-    font-family: var(--font-mono);
-    font-weight: 600;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .push-auth-waiting-badge,
-  .push-progress-message {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .push-auth-waiting-badge {
-    font-weight: 600;
-  }
-
-  .push-nff-banner {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    max-width: var(--toolbar-feedback-max-width);
-    padding: var(--space-half) var(--space-2);
-    border: var(--space-hairline) solid var(--status-warning-text);
-    border-radius: var(--radius-sm);
-    background: var(--status-warning-bg);
-    color: var(--status-warning-text);
-  }
-
-  .push-nff-text,
-  .push-error-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .push-error-banner {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-    max-width: var(--toolbar-feedback-max-width);
-    padding: var(--space-half) var(--space-2);
-    border: var(--space-hairline) solid var(--status-error-text);
-    border-radius: var(--radius-sm);
-    background: var(--status-error-bg);
-    color: var(--status-error-text);
-  }
-
-  .push-cancel-btn,
-  .push-nff-action-btn,
-  .push-dismiss-btn {
-    padding: var(--space-half) var(--space-2);
-    border: var(--space-hairline) solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    font-family: var(--font-sans);
-    font-size: var(--font-size-xs);
-    cursor: pointer;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .push-nff-action-btn {
-    border-color: var(--accent-primary);
-    color: var(--accent-primary);
-    font-weight: 600;
-  }
-
-  .push-cancel-btn:hover:not(:disabled),
-  .push-nff-action-btn:hover,
-  .push-dismiss-btn:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .push-cancel-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
   }
 </style>

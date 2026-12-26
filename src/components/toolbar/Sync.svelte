@@ -15,6 +15,8 @@
     type SyncOperationKind,
     type SyncTrackingSummaryMode,
     type SyncProgressState,
+    type SyncLocalFeedbackState,
+    type SyncFeedbackDismissContext,
     type SyncBranchTrackingInfo,
     type SyncFetchTriggerPayload,
     type SyncPullTriggerPayload,
@@ -40,7 +42,7 @@
     buildFetchTriggerPayload, buildPullTriggerPayload, formatSyncErrorMessage,
     formatSyncPhaseLabel, evaluateSyncActionCapability, type PullStrategyOption,
     type SyncUpstreamStatus, type SyncOperationKind, type SyncTrackingSummaryMode,
-    type SyncProgressState,
+    type SyncProgressState, type SyncLocalFeedbackState, type SyncFeedbackDismissContext,
     type SyncBranchTrackingInfo, type SyncFetchTriggerPayload, type SyncPullTriggerPayload,
     type SyncActionCapability, type SyncProps,
   };
@@ -48,7 +50,8 @@
 
 <script lang="ts">
   // 工具栏同步控件实现：Fetch（默认 prune: false）、Pull（Merge / Rebase 下拉）、分支与上游差值、AuthWaiting 提示、进度与取消
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { readSyncErrorIdentity } from '../../app/sync-outcome';
   import {
     deriveSyncViewState,
     type SyncDerivedViewState,
@@ -59,6 +62,7 @@
 
   let {
     snapshot = null,
+    selectionGeneration = 0,
     refs = null,
     upstreamStatus = undefined,
     syncState = null,
@@ -74,6 +78,8 @@
     canPull = undefined,
     canCancel = true,
     showBranchSummary = true,
+    inlineFeedback = true,
+    onLocalFeedbackChange = undefined,
     trackingSummaryMode = 'full',
     platform = detectKeyboardPlatform(),
     onFetch = undefined,
@@ -99,7 +105,104 @@
   let pendingKind = $state<'fetch' | 'pull' | null>(null);
   let localCancelling = $state<boolean>(false);
   let localError = $state<CommandError | null>(null);
+  let localErrorOperationId = $state<string | null>(null);
+  let localErrorToken = $state<string | null>(null);
   let dismissedExternalErrorRef = $state<CommandError | null>(null);
+  let dismissedExternalErrorToken = $state<string | null>(null);
+  let componentDisposed = false;
+  let localOpSeq = 0;
+  let activeLocalOpToken: string | null = null;
+  let lastObservedScope: { repoId: string | null; generation: number } | null = null;
+
+  onDestroy(() => {
+    componentDisposed = true;
+  });
+
+  /** 校验异步回调恢复时当前组件是否仍处于发起操作时的同一仓库、选择代次与操作令牌 */
+  function isSameCurrentScope(
+    capturedRepoId: string | null,
+    capturedGen: number,
+    capturedOpToken?: string | null,
+  ): boolean {
+    if (componentDisposed) {
+      return false;
+    }
+    if ((snapshot?.repoId ?? null) !== capturedRepoId) {
+      return false;
+    }
+    if (selectionGeneration !== capturedGen) {
+      return false;
+    }
+    if (capturedOpToken !== undefined && activeLocalOpToken !== capturedOpToken) {
+      return false;
+    }
+    return true;
+  }
+
+  /** 向父级外置反馈条同步带仓库、选择代次与操作令牌的本地反馈快照（旧会话与已卸载组件静默忽略） */
+  function emitLocalFeedbackState(scope: {
+    repoId: string | null;
+    generation: number;
+    operationToken: string | null;
+  }): void {
+    if (!isSameCurrentScope(scope.repoId, scope.generation, scope.operationToken)) {
+      return;
+    }
+    onLocalFeedbackChange?.({
+      repoId: scope.repoId,
+      selectionGeneration: scope.generation,
+      operationToken: scope.operationToken,
+      pendingKind,
+      localCancelling,
+      localError,
+      localErrorOperationId,
+      localErrorToken,
+    });
+  }
+
+  // 切仓或选择代次变化时立即复位本地反馈并递增操作序号，阻断旧会话迟到异步回写
+  $effect(() => {
+    const nextRepoId = snapshot?.repoId ?? null;
+    const nextGen = selectionGeneration;
+    const prev = lastObservedScope;
+    if (prev === null) {
+      lastObservedScope = { repoId: nextRepoId, generation: nextGen };
+      return;
+    }
+    if (prev.repoId !== nextRepoId || prev.generation !== nextGen) {
+      lastObservedScope = { repoId: nextRepoId, generation: nextGen };
+      untrack(() => {
+        localOpSeq += 1;
+        activeLocalOpToken = null;
+        pullMenuOpen = false;
+        pendingKind = null;
+        localCancelling = false;
+        localError = null;
+        localErrorOperationId = null;
+        localErrorToken = null;
+        dismissedExternalErrorRef = null;
+        dismissedExternalErrorToken = null;
+      });
+    }
+  });
+
+  // 过滤不属于当前仓库或属于旧选择代次的外部同步状态：A→B→A 回切后绝不保留旧代次进度、取消按钮或错误
+  const scopedSyncState = $derived.by<SyncProgressState | null>(() => {
+    if (syncState === null) {
+      return null;
+    }
+    const activeRepoId = snapshot?.repoId ?? null;
+    if (syncState.repoId !== null && syncState.repoId !== activeRepoId) {
+      return null;
+    }
+    if (
+      typeof syncState.selectionGeneration === 'number' &&
+      syncState.selectionGeneration !== selectionGeneration
+    ) {
+      return null;
+    }
+    return syncState;
+  });
 
   // 受控 pullStrategy 变化时同步内部状态
   $effect(() => {
@@ -111,14 +214,32 @@
     }
   });
 
-  // 外部错误变更时清除旧的忽略标记
+  // 外部错误清空时复位忽略标记；外部新同步操作启动或新错误到达时清除过期本地按钮错误
   $effect(() => {
-    const extErr = syncState?.lastError ?? null;
-    if (extErr !== dismissedExternalErrorRef && extErr === null) {
-      untrack(() => {
+    const ext = scopedSyncState;
+    const extErr = ext?.lastError ?? null;
+    const extErrToken = ext?.lastErrorToken ?? null;
+    const extOpId = ext?.operationId ?? ext?.lastOperationId ?? null;
+    const extMatchesChannel =
+      ext !== null && (ext.kind === null || ext.kind === 'fetch' || ext.kind === 'pull');
+    untrack(() => {
+      if (extErr === null && (dismissedExternalErrorRef !== null || dismissedExternalErrorToken !== null)) {
         dismissedExternalErrorRef = null;
-      });
-    }
+        dismissedExternalErrorToken = null;
+      }
+      if (
+        extMatchesChannel &&
+        pendingKind === null &&
+        localError !== null &&
+        (ext.active ||
+          (extErrToken !== null && extErrToken !== localErrorToken) ||
+          (extOpId !== null && extOpId !== localErrorOperationId))
+      ) {
+        localError = null;
+        localErrorOperationId = null;
+        localErrorToken = null;
+      }
+    });
   });
 
   const activePullStrategy = $derived<PullStrategy>(
@@ -136,11 +257,14 @@
 
   const viewState = $derived<SyncDerivedViewState>(
     deriveSyncViewState({
-      syncState,
+      syncState: scopedSyncState,
       pendingKind,
       localCancelling,
       localError,
+      localErrorOperationId,
+      localErrorToken,
       dismissedExternalErrorRef,
+      dismissedExternalErrorToken,
     }),
   );
 
@@ -205,14 +329,28 @@
     if (!fetchCapability.enabled || snapshot === null) {
       return;
     }
+    const capturedRepoId = snapshot.repoId;
+    const capturedGen = selectionGeneration;
+    localOpSeq += 1;
+    const opToken = `sync-fetch-${capturedRepoId}-${capturedGen}-${localOpSeq}`;
+    activeLocalOpToken = opToken;
+    const scope = {
+      repoId: capturedRepoId,
+      generation: capturedGen,
+      operationToken: opToken,
+    };
+
     pullMenuOpen = false;
     localError = null;
+    localErrorOperationId = null;
+    localErrorToken = null;
     localCancelling = false;
     pendingKind = 'fetch';
+    emitLocalFeedbackState(scope);
 
     // 修复 R2-P0-01：普通 Fetch 严禁默认强制 prune: true，显式传入 prune: DEFAULT_FETCH_PRUNE (false)
     const payload = buildFetchTriggerPayload({
-      repoId: snapshot.repoId,
+      repoId: capturedRepoId,
       remoteName: tracking.remoteName,
       prune: DEFAULT_FETCH_PRUNE,
       authMode: 'foregroundInteractive',
@@ -227,18 +365,33 @@
           SYNC_ACTION_IDS.FETCH,
           runtimeContext,
         );
+        if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+          return;
+        }
         if (!res.executed && res.error) {
+          const identity = readSyncErrorIdentity(res.error);
           localError = redactCommandError(res.error);
+          localErrorOperationId = identity?.operationId ?? null;
+          localErrorToken = identity?.errorToken ?? opToken;
         }
       }
     } catch (err) {
+      if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        return;
+      }
+      const identity = readSyncErrorIdentity(err);
       const normalized = redactCommandError(normalizeCommandError(err));
       if (normalized.code !== 'Cancelled') {
         localError = normalized;
+        localErrorOperationId = identity?.operationId ?? null;
+        localErrorToken = identity?.errorToken ?? opToken;
       }
     } finally {
-      pendingKind = null;
-      localCancelling = false;
+      if (isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        pendingKind = null;
+        localCancelling = false;
+        emitLocalFeedbackState(scope);
+      }
     }
   }
 
@@ -248,16 +401,30 @@
     if (!pullCapability.enabled || snapshot === null) {
       return;
     }
+    const capturedRepoId = snapshot.repoId;
+    const capturedGen = selectionGeneration;
+    localOpSeq += 1;
+    const opToken = `sync-pull-${capturedRepoId}-${capturedGen}-${localOpSeq}`;
+    activeLocalOpToken = opToken;
+    const scope = {
+      repoId: capturedRepoId,
+      generation: capturedGen,
+      operationToken: opToken,
+    };
+
     const strategyToUse = strategyOverride ?? activePullStrategy;
     pullMenuOpen = false;
     localError = null;
+    localErrorOperationId = null;
+    localErrorToken = null;
     localCancelling = false;
     pendingKind = 'pull';
+    emitLocalFeedbackState(scope);
 
     // 修复 C-R1-P1-01：普通 Pull 不传 remoteName 与 branchName，绝不拼接本地分支短名，
     // 让 Git 完整尊重当前分支配置的上游跟踪关系（如本地 work 跟踪 upstream/main）。
     const payload = buildPullTriggerPayload({
-      repoId: snapshot.repoId,
+      repoId: capturedRepoId,
       remoteName: null,
       branchName: null,
       strategy: strategyToUse,
@@ -273,18 +440,33 @@
           SYNC_ACTION_IDS.PULL,
           runtimeContext,
         );
+        if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+          return;
+        }
         if (!res.executed && res.error) {
+          const identity = readSyncErrorIdentity(res.error);
           localError = redactCommandError(res.error);
+          localErrorOperationId = identity?.operationId ?? null;
+          localErrorToken = identity?.errorToken ?? opToken;
         }
       }
     } catch (err) {
+      if (!isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        return;
+      }
+      const identity = readSyncErrorIdentity(err);
       const normalized = redactCommandError(normalizeCommandError(err));
       if (normalized.code !== 'Cancelled') {
         localError = normalized;
+        localErrorOperationId = identity?.operationId ?? null;
+        localErrorToken = identity?.errorToken ?? opToken;
       }
     } finally {
-      pendingKind = null;
-      localCancelling = false;
+      if (isSameCurrentScope(capturedRepoId, capturedGen, opToken)) {
+        pendingKind = null;
+        localCancelling = false;
+        emitLocalFeedbackState(scope);
+      }
     }
   }
 
@@ -302,30 +484,99 @@
     ) {
       return;
     }
+    const capturedRepoId = snapshot?.repoId ?? null;
+    const capturedGen = selectionGeneration;
+    const capturedOpToken = activeLocalOpToken;
+    const scope = {
+      repoId: capturedRepoId,
+      generation: capturedGen,
+      operationToken: capturedOpToken,
+    };
     const targetOpId = viewState.activeOperationId;
     localCancelling = true;
+    emitLocalFeedbackState(scope);
     try {
       const accepted = await onCancel(targetOpId);
+      if (!isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken)) {
+        return;
+      }
       // 修复 P2-02：取消回调返回 false 时立即复位 localCancelling，允许用户在同一次操作中重新点击取消
       if (accepted === false && viewState.activeOperationId === targetOpId) {
         localCancelling = false;
       }
     } catch (err) {
+      if (
+        !isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken) ||
+        (targetOpId !== null && scopedSyncState?.operationId !== targetOpId)
+      ) {
+        return;
+      }
+      localOpSeq += 1;
       localError = redactCommandError(normalizeCommandError(err));
+      localErrorOperationId = targetOpId;
+      localErrorToken = `sync-cancel-err-${capturedRepoId ?? 'none'}-${capturedGen}-${localOpSeq}`;
       if (viewState.activeOperationId === targetOpId) {
         localCancelling = false;
+      }
+    } finally {
+      if (isSameCurrentScope(capturedRepoId, capturedGen, capturedOpToken)) {
+        emitLocalFeedbackState(scope);
       }
     }
   }
 
   function handleDismissError(): void {
-    if (localError !== null) {
+    const visibleError = viewState.effectiveError;
+    if (visibleError === null) {
+      return;
+    }
+    const currentRepoId = snapshot?.repoId ?? null;
+    const currentGen = selectionGeneration;
+    const currentOpToken = activeLocalOpToken;
+    const visibleSource = viewState.effectiveErrorSource;
+    const visibleErrorOpId = viewState.effectiveErrorOperationId;
+    const visibleErrorToken = viewState.effectiveErrorToken;
+    if (
+      visibleSource === 'local' ||
+      (localError !== null && localErrorToken === visibleErrorToken)
+    ) {
       localError = null;
+      localErrorOperationId = null;
+      localErrorToken = null;
     }
-    if (syncState?.lastError) {
-      dismissedExternalErrorRef = syncState.lastError;
+    const ext = scopedSyncState;
+    const extMatchesSyncChannel =
+      ext !== null &&
+      ext.lastError !== null &&
+      (ext.kind === null || ext.kind === 'fetch' || ext.kind === 'pull');
+    const shouldDismissExternal =
+      extMatchesSyncChannel &&
+      (visibleSource === 'external' ||
+        (ext.lastErrorToken != null &&
+          ext.lastErrorToken === visibleErrorToken) ||
+        (ext.lastErrorToken == null &&
+          visibleErrorToken === null &&
+          ext.lastError === visibleError));
+    if (shouldDismissExternal && ext !== null && ext.lastError !== null) {
+      dismissedExternalErrorRef = ext.lastError;
+      dismissedExternalErrorToken = ext.lastErrorToken ?? null;
     }
-    onDismissError?.();
+    emitLocalFeedbackState({
+      repoId: currentRepoId,
+      generation: currentGen,
+      operationToken: currentOpToken,
+    });
+    const dismissContext: SyncFeedbackDismissContext = {
+      repoId: currentRepoId,
+      selectionGeneration: currentGen,
+      channel: 'sync',
+      operationId: visibleErrorOpId,
+      operationToken: currentOpToken,
+      errorToken: visibleErrorToken,
+      errorSource: visibleSource,
+      error: visibleError,
+    };
+    onDismissError?.(dismissContext);
   }
 </script>
 
@@ -389,20 +640,22 @@
     />
   </div>
 
-  <SyncStatusFeedback
-    isRunning={viewState.isRunning}
-    activePhase={viewState.activePhase}
-    activeKind={viewState.activeKind}
-    activePercent={viewState.activePercent}
-    isAuthWaiting={viewState.isAuthWaiting}
-    authWaitingHint={viewState.authWaitingHint}
-    activeProgressMessage={viewState.activeProgressMessage}
-    {canCancel}
-    isCancelling={viewState.isCancelling}
-    effectiveError={viewState.effectiveError}
-    onCancel={() => void handleCancelClick()}
-    onDismissError={handleDismissError}
-  />
+  {#if inlineFeedback}
+    <SyncStatusFeedback
+      isRunning={viewState.isRunning}
+      activePhase={viewState.activePhase}
+      activeKind={viewState.activeKind}
+      activePercent={viewState.activePercent}
+      isAuthWaiting={viewState.isAuthWaiting}
+      authWaitingHint={viewState.authWaitingHint}
+      activeProgressMessage={viewState.activeProgressMessage}
+      {canCancel}
+      isCancelling={viewState.isCancelling}
+      effectiveError={viewState.effectiveError}
+      onCancel={() => void handleCancelClick()}
+      onDismissError={handleDismissError}
+    />
+  {/if}
 </div>
 
 <style>
@@ -411,7 +664,7 @@
     align-items: center;
     gap: var(--toolbar-group-gap);
     min-width: 0;
-    flex-shrink: 0;
+    flex: 0 1 auto;
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     line-height: var(--line-height-base);

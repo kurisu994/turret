@@ -16,6 +16,11 @@
     onToggle,
   }: ToolbarActivityToggleProps = $props();
 
+  const conflictCount = $derived<number>(effectiveActivity.conflictCount ?? 0);
+  const hasConflict = $derived<boolean>(
+    effectiveActivity.hasConflict === true || conflictCount > 0,
+  );
+
   const toggleAccessibleLabel = $derived.by<string>(() => {
     const actionText = activityOpen ? '收起活动输出面板' : '展开活动输出面板';
     if (effectiveActivity.hasRunning) {
@@ -23,6 +28,9 @@
     }
     if (effectiveActivity.hasFailure) {
       return `${actionText}（失败 ${effectiveActivity.failedCount} 项）`;
+    }
+    if (hasConflict) {
+      return `${actionText}（冲突待解决 ${conflictCount} 项）`;
     }
     return `${actionText}（当前空闲）`;
   });
@@ -38,6 +46,10 @@
       !effectiveActivity.hasRunning &&
         effectiveActivity.hasFailure &&
         'activity-toggle-btn-failed',
+      !effectiveActivity.hasRunning &&
+        !effectiveActivity.hasFailure &&
+        hasConflict &&
+        'activity-toggle-btn-conflict',
     ]}
     data-testid="toolbar-activity-toggle"
     aria-expanded={activityOpen}
@@ -75,6 +87,14 @@
         aria-live="polite"
       >
         失败 {effectiveActivity.failedCount}
+      </span>
+    {:else if hasConflict}
+      <span
+        class="activity-count-badge activity-count-conflict"
+        data-testid="toolbar-activity-conflict-badge"
+        aria-live="polite"
+      >
+        冲突 {conflictCount}
       </span>
     {:else}
       <span class="activity-idle-label" data-testid="toolbar-activity-idle">
@@ -124,7 +144,8 @@
     border-color: var(--accent-primary);
   }
 
-  .activity-toggle-btn-running {
+  .activity-toggle-btn-running,
+  .activity-toggle-btn-conflict {
     border-color: var(--status-warning-text);
   }
 
@@ -153,7 +174,8 @@
     font-weight: 600;
   }
 
-  .activity-count-running {
+  .activity-count-running,
+  .activity-count-conflict {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
   }

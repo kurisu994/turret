@@ -3,6 +3,8 @@ import type { CommandError, HeadKind, RepoSnapshot } from '$lib/ipc';
 import type { RefTreeSnapshot, SyncAuthMode, SyncOperationResponse } from '$lib/ipc_m11';
 import type { ActionsStore } from '$stores/actions.svelte';
 import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelte';
+import type { PushLocalFeedbackState } from './Push.viewState';
+import type { SyncFeedbackDismissContext } from './Sync.types';
 
 /** Push.svelte 消费的冻结动作 ID（严格对齐 src/lib/actions.ts） */
 export const PUSH_ACTION_IDS = {
@@ -28,7 +30,9 @@ export type PushUpstreamStatus = 'unknown' | 'configured' | 'none';
 export interface PushProgressState {
   active: boolean;
   operationId: string | null;
+  lastOperationId?: string | null;
   repoId: string | null;
+  selectionGeneration?: number | null;
   kind: 'fetch' | 'pull' | 'push' | null;
   phase: string | null;
   percent: number | null;
@@ -39,6 +43,7 @@ export interface PushProgressState {
   refreshFailed?: boolean;
   refreshError?: string | null;
   lastError: CommandError | null;
+  lastErrorToken?: string | null;
   lastNotice?: string | null;
 }
 
@@ -82,6 +87,8 @@ export interface PushActionCapability {
 export interface PushProps {
   /** 当前活动仓库快照 */
   snapshot?: RepoSnapshot | null;
+  /** 当前仓库选择代次（用于跨仓与 A→B→A 同名仓回切时隔离异步反馈回写） */
+  selectionGeneration?: number;
   /** 当前仓库引用树快照（用于精确推导上游三态与 ahead 提交数） */
   refs?: RefTreeSnapshot | null;
   /** 显式上游三态（优先于 refs 自动推导，严格区分 'unknown' | 'configured' | 'none'） */
@@ -110,6 +117,10 @@ export interface PushProps {
   canPush?: boolean;
   /** 可选外层附加取消能力开关（默认 true） */
   canCancel?: boolean;
+  /** 是否在控件行内渲染进度、非快进拒推与错误反馈条（默认 true；主工具栏传 false 将反馈移至独立反馈区防单行挤压） */
+  inlineFeedback?: boolean;
+  /** 外置反馈模式下向父级同步本地推送反馈状态变化 */
+  onLocalFeedbackChange?: (state: PushLocalFeedbackState) => void;
   /** 快捷键展示平台 */
   platform?: KeyboardPlatform;
   /** 点击 Push 或显式 Publish 时触发的回调 */
@@ -120,6 +131,6 @@ export interface PushProps {
   onCancel?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
   /** 非快进拒推提示中点击「先 Pull 整合」指引按钮的可选回调 */
   onRequestPull?: () => void | Promise<void>;
-  /** 关闭错误或非快进提示时的回调 */
-  onDismissError?: () => void;
+  /** 关闭错误或非快进提示时的回调（携带当前反馈条归属上下文以防误清其他仓库或非同源错误） */
+  onDismissError?: (context?: SyncFeedbackDismissContext) => void;
 }

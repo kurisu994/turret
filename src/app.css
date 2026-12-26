@@ -54,6 +54,7 @@
   --toolbar-divider-height: 18px;
   --toolbar-sub-divider-height: 16px;
   --toolbar-divider-display: block;
+  --toolbar-wrap: wrap;
   --toolbar-decorative-display: inline-flex;
   --toolbar-icon-size: 13px;
   --toolbar-summary-icon-size: 14px;
@@ -63,13 +64,13 @@
   --toolbar-repo-min-width: 72px;
   --toolbar-repo-max-width: 108px;
   --toolbar-head-min-width: 104px;
-  --toolbar-head-max-width: 116px;
-  --toolbar-branch-max-width: 100px;
-  --toolbar-branch-with-delta-max-width: 196px;
+  --toolbar-head-max-width: 184px;
+  --toolbar-branch-max-width: 172px;
+  --toolbar-branch-with-delta-max-width: 216px;
   --toolbar-branch-label-min-width: 32px;
   --toolbar-tracking-max-width: 280px;
   --toolbar-tracking-compact-max-width: 124px;
-  --toolbar-pill-max-width: 88px;
+  --toolbar-pill-max-width: 176px;
   --toolbar-feedback-max-width: 360px;
   --control-height: 26px;
   --control-height-sm: 22px;
@@ -355,13 +356,13 @@
     --toolbar-repo-min-width: 68px;
     --toolbar-repo-max-width: 108px;
     --toolbar-head-min-width: 98px;
-    --toolbar-head-max-width: 116px;
-    --toolbar-branch-max-width: 100px;
-    --toolbar-branch-with-delta-max-width: 176px;
+    --toolbar-head-max-width: 160px;
+    --toolbar-branch-max-width: 152px;
+    --toolbar-branch-with-delta-max-width: 196px;
     --toolbar-branch-label-min-width: 28px;
     --toolbar-tracking-max-width: 180px;
     --toolbar-tracking-compact-max-width: 124px;
-    --toolbar-pill-max-width: 88px;
+    --toolbar-pill-max-width: 156px;
     --toolbar-feedback-max-width: 220px;
     --sidebar-indent-step: 8px;
     --sidebar-section-gap: 6px;
@@ -862,5 +863,12 @@ textarea,
     --sidebar-detached-trigger-basis: 100%;
     --sidebar-detached-pill-pad-x: var(--space-half);
     --sidebar-detached-card-pad-end: var(--space-1);
+  }
+}
+
+/* 1280px 及以上常规宽窗主工具栏严格保持单行不折行，900px–1219px 窄窗允许优雅折行 */
+@media (min-width: 1220px) {
+  :root {
+    --toolbar-wrap: nowrap;
   }
 }

@@ -4,12 +4,16 @@ import {
   type CommandErrorCode,
   type IpcEventEnvelope,
   type IpcStreamFrame,
+  type RepoSnapshot,
 } from '$lib/ipc';
 import { REPO_COMMIT_HOOK_OUTPUT_EVENT } from '$stores/draft.svelte';
+import { isSnapshotInConflictOrOperation } from '../../app/sync-outcome';
 import {
   canCancelActivityTaskEntry,
   hasRealActivityCancelPath,
+  isActivityTaskCancelAllowedInSession,
   requestActivityTaskCancel,
+  type ActivityActiveSessionScope,
   type ActivityCancelHost,
 } from './Activity.cancel';
 import {
@@ -27,6 +31,7 @@ import {
   extractStderrFromError,
   pushSanitizedActivityLines,
   releaseActivityEntrySubscriptions,
+  resolveConflictLogOutputs,
   toPublicActivityTaskRecord,
   type InternalActivityTaskEntry,
 } from './Activity.taskModel';
@@ -34,12 +39,14 @@ import {
   DEFAULT_MAX_LINES_PER_TASK,
   DEFAULT_MAX_TASKS,
   isTerminalActivityStatus,
+  type ActivityCancelContext,
   type ActivityCancelHandler,
   type ActivityController,
   type ActivityControllerOptions,
   type ActivityControllerState,
   type ActivityHookOutputPayload,
   type ActivityOutputStream,
+  type ActivitySummaryContext,
   type ActivityTaskRecord,
   type ActivityTaskStatus,
   type ActivityTaskSummary,
@@ -70,8 +77,13 @@ export function createActivityController(
   const tasksMap = new Map<string, InternalActivityTaskEntry>();
   const taskOrder: string[] = [];
   const operationIndex = new Map<string, string>();
+  const repoConflictStates = new Map<string, boolean>();
   const listeners = new Set<(state: ActivityControllerState) => void>();
 
+  let hasActiveRepoScope = options.activeRepoId !== undefined;
+  let activeRepoId: string | null = options.activeRepoId ?? null;
+  let hasActiveSelectionGenerationScope = false;
+  let activeSelectionGeneration: number | null = null;
   let selectedTaskId: string | null = null;
   let taskCounter = 0;
   let instanceCounter = 0;
@@ -85,12 +97,55 @@ export function createActivityController(
     notify,
   });
 
+  /** 合并显式调用上下文与控制器已同步的活跃会话，用于严格核对任务所属仓库与选择代次 */
+  function resolveCancelSessionScope(
+    context?: ActivityCancelContext,
+  ): ActivityActiveSessionScope {
+    const contextHasRepo =
+      context !== undefined && context.activeRepoId !== undefined;
+    const contextHasGen =
+      context !== undefined && context.activeSelectionGeneration !== undefined;
+    const contextGen =
+      contextHasGen &&
+      typeof context.activeSelectionGeneration === 'number' &&
+      Number.isFinite(context.activeSelectionGeneration)
+        ? context.activeSelectionGeneration
+        : null;
+    return {
+      hasActiveRepoScope: contextHasRepo || hasActiveRepoScope,
+      activeRepoId: contextHasRepo ? (context.activeRepoId ?? null) : activeRepoId,
+      hasActiveSelectionGenerationScope:
+        contextHasGen || hasActiveSelectionGenerationScope,
+      activeSelectionGeneration: contextHasGen
+        ? contextGen
+        : activeSelectionGeneration,
+    };
+  }
+
   function toPublicRecord(entry: InternalActivityTaskEntry): ActivityTaskRecord {
     return toPublicActivityTaskRecord(
       entry,
       now(),
-      hasRealActivityCancelPath(entry, defaultCancelHandler, false),
+      hasRealActivityCancelPath(entry, defaultCancelHandler, false) &&
+        isActivityTaskCancelAllowedInSession(entry, resolveCancelSessionScope()),
     );
+  }
+
+  function buildSummaryContext(
+    override?: ActivitySummaryContext,
+  ): ActivitySummaryContext {
+    const base: ActivitySummaryContext = {
+      repoConflictStates,
+      ...(hasActiveRepoScope ? { activeRepoId } : {}),
+    };
+    if (!override) {
+      return base;
+    }
+    return {
+      ...base,
+      ...override,
+      repoConflictStates: override.repoConflictStates ?? repoConflictStates,
+    };
   }
 
   function buildState(): ActivityControllerState {
@@ -104,7 +159,7 @@ export function createActivityController(
     return {
       tasks,
       selectedTaskId,
-      summary: computeActivitySummary(tasks),
+      summary: computeActivitySummary(tasks, buildSummaryContext()),
       activeSubscriptionCount: subscriptions.countActiveSubscriptions(),
       disposed,
     };
@@ -383,6 +438,103 @@ export function createActivityController(
     });
   }
 
+  function setActiveRepo(
+    repoId: string | null,
+    selectionGeneration?: number | null,
+  ): void {
+    if (disposed) {
+      return;
+    }
+    const nextRepoId =
+      typeof repoId === 'string' && repoId.trim().length > 0 ? repoId : null;
+    const hasGenArg = selectionGeneration !== undefined;
+    const nextGen =
+      typeof selectionGeneration === 'number' &&
+      Number.isFinite(selectionGeneration)
+        ? selectionGeneration
+        : null;
+    const repoUnchanged = hasActiveRepoScope && activeRepoId === nextRepoId;
+    const genUnchanged =
+      !hasGenArg ||
+      (hasActiveSelectionGenerationScope && activeSelectionGeneration === nextGen);
+    if (repoUnchanged && genUnchanged) {
+      return;
+    }
+    hasActiveRepoScope = true;
+    activeRepoId = nextRepoId;
+    if (hasGenArg) {
+      hasActiveSelectionGenerationScope = true;
+      activeSelectionGeneration = nextGen;
+    }
+    notify();
+  }
+
+  function syncRepoSnapshot(
+    snapshot: RepoSnapshot | null,
+    syncOptions?: { setActive?: boolean },
+  ): void {
+    if (disposed) {
+      return;
+    }
+    const shouldSetActive = syncOptions?.setActive !== false;
+    let changed = false;
+
+    if (snapshot === null) {
+      if (shouldSetActive && (!hasActiveRepoScope || activeRepoId !== null)) {
+        hasActiveRepoScope = true;
+        activeRepoId = null;
+        changed = true;
+      }
+    } else {
+      const nextConflict = isSnapshotInConflictOrOperation(snapshot);
+      if (repoConflictStates.get(snapshot.repoId) !== nextConflict) {
+        repoConflictStates.set(snapshot.repoId, nextConflict);
+        changed = true;
+      }
+      if (
+        shouldSetActive &&
+        (!hasActiveRepoScope || activeRepoId !== snapshot.repoId)
+      ) {
+        hasActiveRepoScope = true;
+        activeRepoId = snapshot.repoId;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      notify();
+    }
+  }
+
+  function markConflict(
+    taskId: string,
+    error: CommandError | string | unknown,
+    opts?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+  ): boolean {
+    const entry = tasksMap.get(taskId);
+    if (!entry) {
+      return false;
+    }
+    const normalized = redactCommandError(normalizeCommandError(error));
+    const effectiveCode: CommandErrorCode =
+      typeof error === 'string' ? 'RepoConflict' : normalized.code;
+    const { stderrText, systemMessage } = resolveConflictLogOutputs(
+      normalized,
+      opts?.message,
+    );
+    if (entry.repoId !== null) {
+      repoConflictStates.set(entry.repoId, true);
+    }
+    return finalizeTask(entry, 'conflict', {
+      errorCode: effectiveCode,
+      errorSummary: normalized.message,
+      exitCode: opts?.exitCode ?? extractExitCodeFromError(normalized),
+      stderrText,
+      systemMessage,
+      finishedAtMs: opts?.finishedAtMs,
+    });
+  }
+
   function failTask(
     taskId: string,
     error: CommandError | string | unknown,
@@ -432,6 +584,11 @@ export function createActivityController(
     pushLine: pushSanitizedLine,
     appendOutputForEntry,
     finalizeTask,
+    markRepoConflictActive: (repoId: string | null) => {
+      if (repoId !== null) {
+        repoConflictStates.set(repoId, true);
+      }
+    },
     bindTaskCleanupForInstance: subscriptions.bindTaskCleanupForInstance,
     notify,
   };
@@ -504,16 +661,39 @@ export function createActivityController(
       const entry = tasksMap.get(selectedTaskId);
       return entry ? toPublicRecord(entry) : null;
     },
-    getSummary(): ActivityTaskSummary {
-      return buildState().summary;
+    getSummary(context?: ActivitySummaryContext): ActivityTaskSummary {
+      if (!context) {
+        return buildState().summary;
+      }
+      const tasks: ActivityTaskRecord[] = [];
+      for (const id of taskOrder) {
+        const entry = tasksMap.get(id);
+        if (entry) {
+          tasks.push(toPublicRecord(entry));
+        }
+      }
+      return computeActivitySummary(tasks, buildSummaryContext(context));
     },
+    getActiveRepoId(): string | null {
+      return activeRepoId;
+    },
+    getActiveSelectionGeneration(): number | null {
+      return activeSelectionGeneration;
+    },
+    setActiveRepo,
+    syncRepoSnapshot,
     getActiveSubscriptionCount: subscriptions.countActiveSubscriptions,
-    canCancel(taskId: string, hasOverrideHandler = false): boolean {
+    canCancel(
+      taskId: string,
+      hasOverrideHandler = false,
+      context?: ActivityCancelContext,
+    ): boolean {
       return canCancelActivityTaskEntry(
         disposed,
         tasksMap.get(taskId),
         defaultCancelHandler,
         hasOverrideHandler,
+        resolveCancelSessionScope(context),
       );
     },
     subscribe(listener: (state: ActivityControllerState) => void): () => void {
@@ -540,10 +720,20 @@ export function createActivityController(
       handler: (envelope: IpcEventEnvelope<T>) => void,
     ) => subscribeActivityTaskIpcEvent(ingestionHost, taskId, eventName, handler),
     completeTask,
+    markConflict,
     failTask,
     markCancelled,
-    requestCancel: (taskId: string, overrideHandler?: ActivityCancelHandler) =>
-      requestActivityTaskCancel(cancelHost, taskId, overrideHandler),
+    requestCancel: (
+      taskId: string,
+      overrideHandler?: ActivityCancelHandler,
+      context?: ActivityCancelContext,
+    ) =>
+      requestActivityTaskCancel(
+        cancelHost,
+        taskId,
+        overrideHandler,
+        resolveCancelSessionScope(context),
+      ),
     clearFinishedTasks,
     dispose,
   };

@@ -9,6 +9,14 @@ import {
   type ActivityTaskRecord,
 } from './Activity.types';
 
+/** 当前活跃仓库会话快照（用于按仓库与选择代次校验绑定代次任务的取消权限） */
+export interface ActivityActiveSessionScope {
+  hasActiveRepoScope: boolean;
+  activeRepoId: string | null;
+  hasActiveSelectionGenerationScope: boolean;
+  activeSelectionGeneration: number | null;
+}
+
 /** 取消子流程所需的最小控制器访问接口 */
 export interface ActivityCancelHost {
   isDisposed(): boolean;
@@ -48,12 +56,41 @@ export function hasRealActivityCancelPath(
   return false;
 }
 
-/** 判断任务当前是否允许发起取消请求（需未销毁、非终态、显式 cancellable、未在取消中且存在真实取消路径） */
+/**
+ * 校验任务是否允许在当前活跃会话中发起取消：
+ * - 仅对显式绑定 selectionGeneration 的任务生效（例如远端同步任务），严禁跨仓或 A→B→A 回切后取消旧代次任务；
+ * - 未绑定 selectionGeneration 的非同步任务恒返回 true，完整保留其既有取消语义。
+ */
+export function isActivityTaskCancelAllowedInSession(
+  entry: InternalActivityTaskEntry,
+  sessionScope?: ActivityActiveSessionScope,
+): boolean {
+  if (entry.selectionGeneration === null || sessionScope === undefined) {
+    return true;
+  }
+  if (
+    sessionScope.hasActiveRepoScope &&
+    entry.repoId !== null &&
+    sessionScope.activeRepoId !== entry.repoId
+  ) {
+    return false;
+  }
+  if (
+    sessionScope.hasActiveSelectionGenerationScope &&
+    sessionScope.activeSelectionGeneration !== entry.selectionGeneration
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** 判断任务当前是否允许发起取消请求（需未销毁、非终态、显式 cancellable、会话代次匹配、未在取消中且存在真实取消路径） */
 export function canCancelActivityTaskEntry(
   disposed: boolean,
   entry: InternalActivityTaskEntry | undefined,
   defaultCancelHandler: ActivityCancelHandler | null,
   hasOverrideHandler: boolean,
+  sessionScope?: ActivityActiveSessionScope,
 ): boolean {
   if (disposed || !entry || isTerminalActivityStatus(entry.status)) {
     return false;
@@ -61,12 +98,15 @@ export function canCancelActivityTaskEntry(
   if (!entry.cancellableFlag || entry.cancelling) {
     return false;
   }
+  if (!isActivityTaskCancelAllowedInSession(entry, sessionScope)) {
+    return false;
+  }
   return hasRealActivityCancelPath(entry, defaultCancelHandler, hasOverrideHandler);
 }
 
 /**
  * 发起真实任务取消请求：
- * - 无真实取消路径时严禁进入 cancelling 或制造虚假取消；
+ * - 无真实取消路径或任务所属仓库/选择代次已过期时严禁进入 cancelling 或派发取消 IPC；
  * - 成功后保持 cancelling 中间态与订阅句柄，等待底层真实终态及仓库状态重扫后由终态事件收口；
  * - 失败时仅针对同一 instanceId 且仍未终结的任务复位 cancelling 并记录脱敏错误行，允许重试。
  */
@@ -74,6 +114,7 @@ export async function requestActivityTaskCancel(
   host: ActivityCancelHost,
   taskId: string,
   overrideHandler?: ActivityCancelHandler,
+  sessionScope?: ActivityActiveSessionScope,
 ): Promise<boolean> {
   if (host.isDisposed()) {
     return false;
@@ -86,6 +127,7 @@ export async function requestActivityTaskCancel(
       entry,
       defaultCancelHandler,
       overrideHandler !== undefined,
+      sessionScope,
     ) ||
     !entry
   ) {

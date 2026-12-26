@@ -11,11 +11,13 @@ import {
   type SyncStreamFrame,
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
+import type { SyncFeedbackDismissContext } from '../components/toolbar/Sync.types';
 import type { ActivityController } from './activity-types';
 import { generateUniqueOperationId } from './operation-id';
 import {
   classifySyncOperationOutcome,
   createIdleSyncActivityState,
+  tagSyncErrorIdentity,
   type SyncOperationKind,
 } from './sync-outcome';
 import {
@@ -53,6 +55,9 @@ export interface SyncOperationDeps {
   cancelActiveSyncOperation: (
     requestedOperationId?: string | null,
     explicitRepoId?: string | null,
+    options?: {
+      expectedGeneration?: number | null;
+    },
   ) => Promise<boolean>;
 }
 
@@ -127,14 +132,42 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     const task = activityController.startTask({
       operationId,
       repoId: targetRepoId,
+      selectionGeneration: capturedGen,
       title: titleMap[kind],
       operationType: `sync_${kind}`,
       cancellable: true,
       backendCancellable: true,
       phase: initialPhaseMap[kind],
       onCancel: async () => {
-        const accepted = await cancelActiveSyncOperation(operationId, targetRepoId);
+        // 严格校验当前活跃仓库与发起时的选择代次，禁止跨仓或 A→B→A 回切后通过 Activity 取消旧代次同步任务
+        if (!isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          throw {
+            code: 'StaleState',
+            message: '当前仓库会话或选择代次已变更，已阻止取消旧代次同步操作。',
+            retryable: false,
+            details: {
+              reason: 'stale_selection_generation',
+              repoId: targetRepoId,
+              operationId,
+            },
+          } satisfies CommandError;
+        }
+        const accepted = await cancelActiveSyncOperation(operationId, targetRepoId, {
+          expectedGeneration: capturedGen,
+        });
         if (!accepted) {
+          if (!isSameActiveRepoSession(targetRepoId, capturedGen)) {
+            throw {
+              code: 'StaleState',
+              message: '当前仓库会话或选择代次已变更，已阻止取消旧代次同步操作。',
+              retryable: false,
+              details: {
+                reason: 'stale_selection_generation',
+                repoId: targetRepoId,
+                operationId,
+              },
+            } satisfies CommandError;
+          }
           const latestErr = repoOperationState.getStoredSyncActivity(targetRepoId)?.lastError;
           if (latestErr !== null && latestErr !== undefined) {
             throw latestErr;
@@ -159,7 +192,9 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     repoOperationState.updateRepoSyncActivity(targetRepoId, () => ({
       active: true,
       operationId,
+      lastOperationId: operationId,
       repoId: targetRepoId,
+      selectionGeneration: capturedGen,
       kind,
       phase: initialPhaseMap[kind],
       percent: null,
@@ -170,6 +205,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       refreshFailed: false,
       refreshError: null,
       lastError: null,
+      lastErrorToken: null,
       lastNotice: null,
     }));
 
@@ -276,8 +312,16 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
       }
 
+      const sameSessionAfterResponse = isSameActiveRepoSession(
+        targetRepoId,
+        capturedGen,
+      );
+      activityController.syncRepoSnapshot?.(response.snapshot, {
+        setActive: sameSessionAfterResponse,
+      });
+
       // C-R1-P1-09：在 await 返回后实时重验当前活跃仓与代次，切仓后迟到结果绝不接管新仓视图或写通知
-      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+      if (sameSessionAfterResponse) {
         // 同步正常返回终态（成功/冲突/非快进）后清理历史同步错误，防止底栏与横幅残留旧错
         repoStore.clearErrorForSource(targetRepoId, 'sync');
         // R2-P1-06 & C-R1-P1-14：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用
@@ -332,12 +376,29 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         }
       }
 
-      if (outcome.markActivityAsFailed) {
+      if (outcome.businessOutcome === 'conflict') {
+        const conflictErr: CommandError = {
+          code: 'RepoConflict',
+          message: outcome.activityMessage,
+          retryable: false,
+          details: {
+            reason:
+              response.snapshot.operationKind === 'Rebasing'
+                ? 'rebase_conflict'
+                : 'merge_conflict',
+            refreshFailed: hasRefreshFailure,
+            operationKind: response.snapshot.operationKind,
+            conflictCount: Math.max(
+              response.snapshot.conflictCount,
+              response.snapshot.conflictedPaths.length,
+            ),
+            conflictedPaths: response.snapshot.conflictedPaths,
+          },
+        };
+        activityController.markConflict(task.taskId, conflictErr);
+      } else if (outcome.markActivityAsFailed) {
         const failErr: CommandError = {
-          code:
-            outcome.businessOutcome === 'conflict'
-              ? 'RepoConflict'
-              : 'GitCliFailed',
+          code: 'GitCliFailed',
           message: outcome.activityMessage,
           retryable: false,
           details: {
@@ -353,10 +414,12 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       }
 
       repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
-        prev.operationId === operationId || prev.operationId === null
+        prev.operationId === operationId
           ? {
               ...createIdleSyncActivityState(),
+              lastOperationId: operationId,
               repoId: targetRepoId,
+              selectionGeneration: capturedGen,
               kind,
               refreshFailed: hasRefreshFailure,
               refreshError: safeRefreshError,
@@ -390,10 +453,12 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           stateVersion: rescannedVersion,
         });
         repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
-          prev.operationId === operationId || prev.operationId === null
+          prev.operationId === operationId
             ? {
                 ...createIdleSyncActivityState(),
+                lastOperationId: operationId,
                 repoId: targetRepoId,
+                selectionGeneration: capturedGen,
                 kind,
                 lastNotice: `${titleMap[kind]} 已取消`,
               }
@@ -408,10 +473,23 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         typeof normalized.details === 'object' &&
         Reflect.get(normalized.details, 'reason') === 'process_exit_unconfirmed';
 
-      if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+      // 为本次失败生成独立前端错误实例令牌并登记 WeakMap，确保同 code+message 且无后端 operationId 时可精确区分身份
+      const errorToken = nextOperationId(`sync-err-${kind}`);
+      tagSyncErrorIdentity(normalized, {
+        repoId: targetRepoId,
+        selectionGeneration: capturedGen,
+        operationId,
+        errorToken,
+        kind,
+      });
+
+      const sameSessionOnError = isSameActiveRepoSession(targetRepoId, capturedGen);
+      if (sameSessionOnError) {
         repoStore.setError(normalized, {
           repoId: targetRepoId,
           source: 'sync',
+          operationId,
+          errorToken,
         });
         deps.setNotice(
           isExitUnconfirmed
@@ -420,14 +498,27 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         );
       }
       activityController.failTask(task.taskId, normalized);
+      // 仅当仍处于发起时的同一仓库与同一选择代次时才写入当前会话可见的 syncActivity.lastError；
+      // 跨仓或 A→B→A 换代次后只收口旧在途态，绝不把旧代次错误写入新代次底栏或外置反馈区。
       repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
-        prev.operationId === operationId || prev.operationId === null
-          ? {
-              ...createIdleSyncActivityState(),
-              repoId: targetRepoId,
-              kind,
-              lastError: normalized,
-            }
+        prev.operationId === operationId
+          ? sameSessionOnError
+            ? {
+                ...createIdleSyncActivityState(),
+                lastOperationId: operationId,
+                repoId: targetRepoId,
+                selectionGeneration: capturedGen,
+                kind,
+                lastError: normalized,
+                lastErrorToken: errorToken,
+              }
+            : {
+                ...createIdleSyncActivityState(),
+                lastOperationId: operationId,
+                repoId: targetRepoId,
+                selectionGeneration: capturedGen,
+                kind,
+              }
           : prev,
       );
       throw normalized;
@@ -501,17 +592,178 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     repoOperationState.setPullStrategy(repoId, strategy);
   }
 
-  /** 关闭当前仓库的同步错误或非快进拒推横幅（同步清理 repoStore 中归属 sync 的错误与 syncActivity.lastError） */
-  function handleDismissSyncError(): void {
-    const repoId = repoStore.activeRepoId;
-    if (repoId !== null) {
-      repoStore.clearErrorForSource(repoId, 'sync');
-      repoOperationState.setRepoNonFastForwardState(repoId, false);
-      repoOperationState.updateRepoSyncActivity(repoId, (prev) => ({
-        ...prev,
-        lastError: null,
-      }));
+  /** 读取非空字符串标识，空串与空白统一归一为 null */
+  function normalizeIdentityToken(value: string | null | undefined): string | null {
+    if (typeof value !== 'string') {
+      return null;
     }
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  /**
+   * 严格判定两个 CommandError 是否属于同一错误实例（绝不依赖相同 code+message 且均无 operationId 推定同一操作）：
+   * - 首选前端错误实例令牌 errorToken 精确匹配；
+   * - 次选前端或后端明确携带的非空 operationId 精确匹配；
+   * - 无任何令牌与操作 ID 时，仅接受严格对象引用一致（actual === expected），无法确认归属一律返回 false。
+   */
+  function matchesDismissTargetError(params: {
+    actual: CommandError | null | undefined;
+    actualRaw?: CommandError | null;
+    actualErrorToken?: string | null;
+    actualOperationId?: string | null;
+    expected: CommandError | null | undefined;
+    expectedErrorToken?: string | null;
+    expectedOperationId?: string | null;
+  }): boolean {
+    const { actual, actualRaw = null, expected } = params;
+    if (actual === null || actual === undefined) {
+      return false;
+    }
+
+    const actualErrToken = normalizeIdentityToken(params.actualErrorToken);
+    const expectedErrToken = normalizeIdentityToken(params.expectedErrorToken);
+    if (actualErrToken !== null || expectedErrToken !== null) {
+      return actualErrToken !== null && actualErrToken === expectedErrToken;
+    }
+
+    const actualOpId =
+      normalizeIdentityToken(params.actualOperationId) ??
+      normalizeIdentityToken(actual.operationId);
+    const expectedOpId =
+      normalizeIdentityToken(params.expectedOperationId) ??
+      normalizeIdentityToken(expected?.operationId);
+    if (actualOpId !== null || expectedOpId !== null) {
+      if (actualOpId === null || actualOpId !== expectedOpId) {
+        return false;
+      }
+      if (expected === null || expected === undefined) {
+        return true;
+      }
+      if (actual === expected || (actualRaw !== null && actualRaw === expected)) {
+        return true;
+      }
+      const safeActual = sanitizeToolbarError(actual);
+      const safeExpected = sanitizeToolbarError(expected);
+      return (
+        safeActual.code === safeExpected.code &&
+        safeActual.message === safeExpected.message
+      );
+    }
+
+    // 双方均缺少前端错误令牌与非空操作 ID 时，只认严格对象引用一致，严禁凭相同 code+message 猜测归属
+    return (
+      expected !== null &&
+      expected !== undefined &&
+      (actual === expected || (actualRaw !== null && actualRaw === expected))
+    );
+  }
+
+  /**
+   * 关闭当前仓库的同步错误或非快进拒推横幅（R2-P1-01 / r2c）：
+   * - 传入归属上下文时严格核对 repoId、selectionGeneration、通道（sync / push / push_nff）、
+   *   前端错误实例令牌 errorToken 与操作 ID，拒绝任何旧仓库、旧选择代次、旧操作或归属不明的清理请求，
+   *   绝不误清当前活跃仓库自身的 repoStore.lastError。
+   */
+  function handleDismissSyncError(context?: SyncFeedbackDismissContext): void {
+    const activeRepoId = repoStore.activeRepoId;
+    if (activeRepoId === null) {
+      return;
+    }
+    const activeGen = repoStore.selectionGeneration;
+    if (context !== undefined) {
+      if (
+        context.repoId === null ||
+        context.repoId !== activeRepoId ||
+        context.selectionGeneration !== activeGen
+      ) {
+        return;
+      }
+      if (context.channel === 'push_nff') {
+        repoOperationState.setRepoNonFastForwardState(activeRepoId, false);
+        return;
+      }
+
+      const storedSync = repoOperationState.getStoredSyncActivity(activeRepoId);
+      const storedGen = storedSync?.selectionGeneration;
+      const storedGenerationMatches =
+        storedGen === undefined || storedGen === null || storedGen === activeGen;
+      const channelMatchesStoredKind =
+        storedSync !== undefined &&
+        storedGenerationMatches &&
+        (context.channel === 'push'
+          ? storedSync.kind === 'push' || storedSync.kind === null
+          : storedSync.kind === 'fetch' ||
+            storedSync.kind === 'pull' ||
+            storedSync.kind === null);
+
+      const storedOpId =
+        storedSync?.operationId ?? storedSync?.lastOperationId ?? null;
+      const storedRawError = repoOperationState.getRawSyncLastError(activeRepoId);
+      const matchesStoredError =
+        channelMatchesStoredKind &&
+        storedSync.lastError !== null &&
+        matchesDismissTargetError({
+          actual: storedSync.lastError,
+          actualRaw: storedRawError,
+          actualErrorToken: storedSync.lastErrorToken ?? null,
+          actualOperationId: storedOpId,
+          expected: context.error,
+          expectedErrorToken: context.errorToken ?? null,
+          expectedOperationId: context.operationId ?? null,
+        });
+
+      if (matchesStoredError) {
+        repoOperationState.updateRepoSyncActivity(activeRepoId, (prev) =>
+          prev.lastError !== null &&
+          matchesDismissTargetError({
+            actual: prev.lastError,
+            actualRaw: storedRawError,
+            actualErrorToken: prev.lastErrorToken ?? null,
+            actualOperationId: prev.operationId ?? prev.lastOperationId ?? null,
+            expected: context.error,
+            expectedErrorToken: context.errorToken ?? null,
+            expectedOperationId: context.operationId ?? null,
+          })
+            ? { ...prev, lastError: null, lastErrorToken: null }
+            : prev,
+        );
+      }
+
+      const currentRepoError = repoStore.lastError;
+      const attr = repoStore.lastErrorAttribution;
+      const repoErrorBelongsToCurrentSync =
+        currentRepoError !== null &&
+        attr !== null &&
+        attr.repoId === activeRepoId &&
+        attr.source === 'sync';
+      const matchesRepoError =
+        channelMatchesStoredKind &&
+        repoErrorBelongsToCurrentSync &&
+        matchesDismissTargetError({
+          actual: currentRepoError,
+          actualRaw: attr.rawError ?? null,
+          actualErrorToken: attr.errorToken ?? null,
+          actualOperationId: attr.operationId ?? null,
+          expected: context.error,
+          expectedErrorToken: context.errorToken ?? null,
+          expectedOperationId: context.operationId ?? null,
+        });
+
+      if (matchesRepoError) {
+        repoStore.clearErrorForSource(activeRepoId, 'sync');
+      }
+      return;
+    }
+
+    // 兼容无上下文的既有调用路径：仅清理当前活跃仓库归属 sync 的错误与非快进状态
+    repoStore.clearErrorForSource(activeRepoId, 'sync');
+    repoOperationState.setRepoNonFastForwardState(activeRepoId, false);
+    repoOperationState.updateRepoSyncActivity(activeRepoId, (prev) => ({
+      ...prev,
+      lastError: null,
+      lastErrorToken: null,
+    }));
   }
 
   /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口 */

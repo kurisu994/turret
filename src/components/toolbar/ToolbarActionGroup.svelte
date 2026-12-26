@@ -18,9 +18,12 @@
   } from './Branch.types';
   import Push from './Push.svelte';
   import type { PushTriggerPayload, PushUpstreamStatus } from './Push.types';
+  import type { PushLocalFeedbackState } from './Push.viewState';
   import Sync from './Sync.svelte';
   import type {
+    SyncFeedbackDismissContext,
     SyncFetchTriggerPayload,
+    SyncLocalFeedbackState,
     SyncProgressState,
     SyncPullTriggerPayload,
     SyncUpstreamStatus,
@@ -71,7 +74,7 @@
       payload: PushTriggerPayload,
     ) => Promise<SyncOperationResponse | null | void>;
     onCancelSync?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
-    onDismissSyncError?: () => void;
+    onDismissSyncError?: (context?: SyncFeedbackDismissContext) => void;
     onRequestPullAfterNff?: () => void | Promise<void>;
     onCheckoutBranch?: (
       payload: BranchCheckoutTriggerPayload,
@@ -80,6 +83,8 @@
       payload: BranchCreateTriggerPayload,
     ) => void | BranchOperationResponse | null | Promise<void | BranchOperationResponse | null>;
     onBranchCreateDialogOpenChange?: (open: boolean, expectedToken?: number) => void;
+    onSyncLocalFeedbackChange?: (state: SyncLocalFeedbackState) => void;
+    onPushLocalFeedbackChange?: (state: PushLocalFeedbackState) => void;
   }
 
   let {
@@ -122,6 +127,8 @@
     onCheckoutBranch = undefined,
     onCreateBranch = undefined,
     onBranchCreateDialogOpenChange = undefined,
+    onSyncLocalFeedbackChange = undefined,
+    onPushLocalFeedbackChange = undefined,
   }: ToolbarActionGroupProps = $props();
 </script>
 
@@ -163,7 +170,7 @@
       {/each}
     </div>
 
-    {#key snapshot?.repoId ?? '__no_repo__'}
+    {#key `${snapshot?.repoId ?? '__no_repo__'}:${selectionGeneration}`}
       <div class="toolbar-m11c-controls" data-testid="toolbar-m11c-controls">
         <Branch
           {snapshot}
@@ -193,6 +200,7 @@
 
         <Sync
           {snapshot}
+          {selectionGeneration}
           {refs}
           {upstreamStatus}
           {syncState}
@@ -205,6 +213,8 @@
           {isBusy}
           {canFetch}
           {canPull}
+          inlineFeedback={false}
+          onLocalFeedbackChange={onSyncLocalFeedbackChange}
           trackingSummaryMode="compact"
           {platform}
           onFetch={onSyncFetch}
@@ -216,6 +226,7 @@
 
         <Push
           {snapshot}
+          {selectionGeneration}
           {refs}
           {upstreamStatus}
           pushState={syncState}
@@ -228,6 +239,8 @@
           {deliveredActionIds}
           {isBusy}
           canPush={pushCanOverrideForChild}
+          inlineFeedback={false}
+          onLocalFeedbackChange={onPushLocalFeedbackChange}
           {platform}
           onPush={onSyncPush}
           onCancel={onCancelSync}
@@ -288,7 +301,7 @@
   .toolbar-action-group {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: var(--toolbar-wrap);
     gap: var(--toolbar-group-gap);
     min-width: 0;
     margin-left: auto;
@@ -319,9 +332,11 @@
   .toolbar-m11c-controls {
     display: inline-flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex: 0 1 auto;
+    flex-wrap: var(--toolbar-wrap);
     gap: var(--toolbar-group-gap);
     min-width: 0;
+    max-width: 100%;
   }
 
   .toolbar-btn {

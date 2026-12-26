@@ -16,6 +16,7 @@
     shouldAcceptAsyncRepoSnapshot,
     extractRepoNameFromPath,
     buildToolbarRepoSummary,
+    splitSlashedBranchDisplay,
     formatToolbarShortcutLabel,
     type ToolbarActionSource,
     type ToolbarActionSkipReason,
@@ -49,7 +50,7 @@
     TOOLBAR_ACTION_IDS, TOOLBAR_DISPLAY_ACTION_ORDER, TOOLBAR_DELIVERED_WAVES,
     TOOLBAR_M11C_DELIVERED_WAVES, DEFAULT_DEDUP_WINDOW_MS, sanitizeToolbarError,
     redactToolbarText, shouldAcceptAsyncRepoSnapshot, extractRepoNameFromPath,
-    buildToolbarRepoSummary, formatToolbarShortcutLabel, evaluateToolbarActionEnablement,
+    buildToolbarRepoSummary, splitSlashedBranchDisplay, formatToolbarShortcutLabel, evaluateToolbarActionEnablement,
     describeToolbarDisableReason, buildToolbarButtonDescriptors, parseNativeMenuActionPayload,
     createToolbarController, invokeOpenRepo, invokeFocusOrOpenRepo,
     isWindowFocusFallbackError, shouldConsumeWindowFocusSnapshot, invokeRefreshRepoSnapshot,
@@ -68,6 +69,7 @@
   import ToolbarActivityToggle from './ToolbarActivityToggle.svelte';
   import ToolbarFeedbackBars from './ToolbarFeedbackBars.svelte';
   import ToolbarRepoSummaryView from './ToolbarRepoSummary.svelte';
+  import { createToolbarDockedFeedbackState } from './Toolbar.feedbackState.svelte';
   import {
     executeToolbarOpenRepo,
     executeToolbarRefreshRepo,
@@ -153,6 +155,7 @@
   let repoPathDraft = $state<string>('');
   let internalRepoGeneration = $state<number>(1);
   let lastObservedRepoId: string | null | undefined = undefined;
+  let lastObservedFeedbackScope: { repoId: string | null; generation: number } | null = null;
   let windowFocused = $state<boolean>(
     typeof document !== 'undefined' && typeof document.hasFocus === 'function'
       ? document.hasFocus()
@@ -161,7 +164,31 @@
   let componentDisposed = false;
   let openRepoRequestSeq = 0;
 
+  const effectiveRepoGeneration = $derived<number>(
+    selectionEpoch !== undefined
+      ? selectionEpoch
+      : repoGeneration !== undefined
+        ? repoGeneration
+        : internalRepoGeneration,
+  );
+
   const m11cSyncBridge = createToolbarM11cSyncBridge();
+
+  const dockedFeedback = createToolbarDockedFeedbackState({
+    getEnabled: () => useM11cControls,
+    getSnapshot: () => snapshot,
+    getSelectionGeneration: () => effectiveRepoGeneration,
+    getSyncState: () => syncState ?? null,
+    getRejectedNonFastForward: () => rejectedNonFastForward,
+    getNonFastForwardDetail: () => nonFastForwardDetail,
+    getOnCancelSync: () => onCancelSync,
+    getOnDismissSyncError: () => onDismissSyncError,
+  });
+
+  // 客户端响应外部同步/拒推/错误状态变化，收敛外置反馈条的关闭与取消中标记（SSR 自动跳过）
+  $effect(() => {
+    dockedFeedback.syncExternalState();
+  });
 
   // 每次活动仓库 repoId 切换（含 A->B、A->null、null->A）递增内部切换代数，作废旧仓在途刷新与迟到菜单事件
   $effect(() => {
@@ -174,6 +201,30 @@
       lastObservedRepoId = nextRepoId;
       untrack(() => {
         internalRepoGeneration += 1;
+      });
+    }
+  });
+
+  // 仓库 ID 或有效选择代次（含 A→B→A 回到同名仓但代次递增）任一变化时，立即重置外置本地反馈并作废旧会话回写
+  $effect(() => {
+    const nextRepoId = snapshot?.repoId ?? null;
+    const nextGen = effectiveRepoGeneration;
+    if (lastObservedFeedbackScope === null) {
+      lastObservedFeedbackScope = { repoId: nextRepoId, generation: nextGen };
+      return;
+    }
+    if (
+      lastObservedFeedbackScope.repoId !== nextRepoId ||
+      lastObservedFeedbackScope.generation !== nextGen
+    ) {
+      lastObservedFeedbackScope = { repoId: nextRepoId, generation: nextGen };
+      untrack(() => {
+        dockedFeedback.resetOnRepoSwitch();
+        if (controller === undefined) {
+          fallbackController.clearError();
+        } else {
+          stateTick += 1;
+        }
       });
     }
   });
@@ -196,14 +247,6 @@
       window.removeEventListener('blur', handleBlur);
     };
   });
-
-  const effectiveRepoGeneration = $derived<number>(
-    selectionEpoch !== undefined
-      ? selectionEpoch
-      : repoGeneration !== undefined
-        ? repoGeneration
-        : internalRepoGeneration,
-  );
 
   const effectiveWindowActive = $derived<boolean>(
     isWindowActive !== undefined ? isWindowActive : windowFocused,
@@ -273,6 +316,22 @@
         canNewBranch,
         canCheckoutBranch,
       }),
+    isErrorOperationIdValid: (actionId, errorOperationId) => {
+      if (
+        actionId !== TOOLBAR_ACTION_IDS.FETCH &&
+        actionId !== TOOLBAR_ACTION_IDS.PULL &&
+        actionId !== TOOLBAR_ACTION_IDS.PUSH
+      ) {
+        return true;
+      }
+      const currentSync = syncState ?? null;
+      if (currentSync === null) {
+        return true;
+      }
+      const currentOpId =
+        currentSync.operationId ?? currentSync.lastOperationId ?? null;
+      return currentOpId === null || currentOpId === errorOperationId;
+    },
     bindStoreImmediately: false,
     onOpenRepo: () =>
       executeToolbarOpenRepo({
@@ -428,9 +487,11 @@
   const effectiveActivity = $derived<ToolbarActivitySummary>(
     activitySummary ?? {
       runningCount: isBusy ? 1 : 0,
+      conflictCount: 0,
       failedCount: controllerState.lastError ? 1 : 0,
       activeTitle: isBusy ? 'Working...' : null,
       hasRunning: isBusy,
+      hasConflict: false,
       hasFailure: controllerState.lastError !== null,
     },
   );
@@ -560,6 +621,8 @@
     {onCheckoutBranch}
     {onCreateBranch}
     {onBranchCreateDialogOpenChange}
+    onSyncLocalFeedbackChange={dockedFeedback.setLocalSyncFeedback}
+    onPushLocalFeedbackChange={dockedFeedback.setLocalPushFeedback}
   />
 
   <!-- 右侧：非阻塞活动输出面板开关与运行状态徽章 -->
@@ -575,6 +638,8 @@
   {repoPathPromptOpen}
   {repoPathDraft}
   lastError={controllerState.lastError}
+  syncFeedback={dockedFeedback.syncFeedback}
+  pushFeedback={dockedFeedback.pushFeedback}
   onDraftInput={(next) => {
     repoPathDraft = next;
   }}
@@ -583,6 +648,12 @@
     repoPathPromptOpen = false;
   }}
   onClearError={() => activeController.clearError()}
+  onCancelSync={() => void dockedFeedback.cancelSync()}
+  onDismissSyncError={dockedFeedback.dismissSyncError}
+  onCancelPush={() => void dockedFeedback.cancelPush()}
+  {onRequestPullAfterNff}
+  onDismissPushNff={dockedFeedback.dismissPushNff}
+  onDismissPushError={dockedFeedback.dismissPushError}
 />
 
 <style>
@@ -590,7 +661,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
+    flex-wrap: var(--toolbar-wrap);
     row-gap: var(--space-1);
     column-gap: var(--toolbar-gap);
     min-height: var(--toolbar-height);
@@ -619,6 +690,6 @@
     display: inline-flex;
     align-items: center;
     min-width: 0;
-    flex-shrink: 0;
+    flex: 0 1 auto;
   }
 </style>

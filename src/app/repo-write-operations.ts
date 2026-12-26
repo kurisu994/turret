@@ -19,6 +19,10 @@ import {
   type ShellNoticeInput,
 } from './branch-operation-feedback';
 import type { RepoOperationState } from './repo-operation-state.svelte';
+import {
+  isProtectiveRejectionError,
+  isSnapshotWithUnresolvedConflicts,
+} from './sync-outcome';
 
 /** 仓库写操作控制器显式依赖 */
 export interface RepoWriteOperationsDeps {
@@ -116,6 +120,13 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
         expectedIndexVersion: snap.indexVersion,
       });
       const rescanned = await rescanRepoSnapshot(targetRepoId);
+      const sameSessionAfterRescan = isSameActiveRepoSession(
+        targetRepoId,
+        capturedGen,
+      );
+      activityController.syncRepoSnapshot?.(rescanned, {
+        setActive: sameSessionAfterRescan,
+      });
       const outcome = classifyOperationExitOutcome({
         previousOperationKind,
         action,
@@ -127,11 +138,17 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
           deps.setNotice?.(outcome.notice);
         }
-        activityController.failTask(task.taskId, {
+        activityController.markConflict(task.taskId, {
           code: 'RepoConflict',
           message: outcome.activityMessage,
           retryable: false,
           details: {
+            reason:
+              rescanned.operationKind === 'Rebasing'
+                ? 'rebase_conflict'
+                : rescanned.operationKind === 'Merging'
+                  ? 'merge_conflict'
+                  : 'conflict',
             operationKind: rescanned.operationKind,
             conflictCount: rescanned.conflictCount,
             conflictedPaths: rescanned.conflictedPaths,
@@ -160,6 +177,9 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           try {
             const rescanned = await rescanRepoSnapshot(targetRepoId);
             rescannedVersion = rescanned.stateVersion;
+            activityController.syncRepoSnapshot?.(rescanned, {
+              setActive: isSameActiveRepoSession(targetRepoId, capturedGen),
+            });
           } catch {
             // 重扫失败不阻断已取消终态收口
           }
@@ -186,15 +206,18 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
       ) {
         try {
           rescannedConflictSnap = await rescanRepoSnapshot(targetRepoId);
+          activityController.syncRepoSnapshot?.(rescannedConflictSnap, {
+            setActive: isSameActiveRepoSession(targetRepoId, capturedGen),
+          });
         } catch {
           // 重扫失败时回落为常规错误反馈
         }
       }
       const advancedToNextConflict =
         normalized.code === 'RepoConflict' &&
+        !isProtectiveRejectionError(normalized) &&
         rescannedConflictSnap !== null &&
-        (rescannedConflictSnap.conflictCount > 0 ||
-          rescannedConflictSnap.conflictedPaths.length > 0);
+        isSnapshotWithUnresolvedConflicts(rescannedConflictSnap);
 
       if (advancedToNextConflict && rescannedConflictSnap !== null) {
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
@@ -206,7 +229,7 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           });
           deps.setNotice?.(conflictOutcome.notice);
         }
-        activityController.failTask(task.taskId, normalized);
+        activityController.markConflict(task.taskId, normalized);
         // P1-2：多步操作推进命中下一步冲突时，由冲突恢复横幅与 warning 通知接管，不写入 repoStore.lastError 也不抛给 StatusBanner 叠加红卡
         return;
       }
@@ -269,12 +292,15 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           expectedIndexVersion: snap.indexVersion,
         },
       });
-      if (
+      const sameSession =
         isSameActiveRepoSession(targetRepoId, capturedGen) &&
-        repoStore.applySnapshot(nextSnap, { generation: capturedGen })
-      ) {
+        repoStore.applySnapshot(nextSnap, { generation: capturedGen });
+      if (sameSession) {
         syncStoresAfterSnapshotApplied(nextSnap, false);
       }
+      activityController.syncRepoSnapshot?.(nextSnap, {
+        setActive: sameSession,
+      });
       activityController.completeTask(task.taskId, {
         message: `${kind === 'stage' ? '暂存' : '取消暂存'}完成 (state v${nextSnap.stateVersion})`,
       });
@@ -320,6 +346,9 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     repoOperationState.setInFlightWriteOp(request.repoId, request.operationId);
     try {
       const committedSnap = await invokeCommand(IPC_COMMANDS.REPO_COMMIT, { request });
+      activityController.syncRepoSnapshot?.(committedSnap, {
+        setActive: isSameActiveRepoSession(request.repoId, capturedGen),
+      });
       activityController.completeTask(task.taskId, {
         message: `提交成功 (state v${committedSnap.stateVersion})`,
       });

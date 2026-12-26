@@ -253,7 +253,13 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         refs: response.refs,
         invalidateHistory: true,
       });
-      if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
+      const sameSessionAfterApply =
+        applied.snapshotApplied &&
+        isSameActiveRepoSession(targetRepoId, capturedGen);
+      activityController.syncRepoSnapshot?.(response.snapshot, {
+        setActive: sameSessionAfterApply,
+      });
+      if (sameSessionAfterApply) {
         repoStore.clearErrorForSource(targetRepoId, 'branch_checkout');
         repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
         const enteredDetached = response.snapshot.headKind === 'Detached';

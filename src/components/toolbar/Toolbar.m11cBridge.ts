@@ -187,8 +187,10 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         },
       );
       if (!outcome.executed && outcome.error !== undefined) {
-        // 错误交由 Sync.svelte 专属脱敏横幅展示，避免工具栏底部重复渲染双条错误
-        params.activeController.clearError();
+        // 错误交由 Sync.svelte 专属脱敏横幅展示，避免工具栏底部重复渲染双条错误；仅清除与本次失败同源的控制器错误，绝不误清其他仓库错误
+        if (params.activeController.getState().lastError === outcome.error) {
+          params.activeController.clearError();
+        }
         throw outcome.error;
       }
       return lastSyncFetchResult;
@@ -220,7 +222,9 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         },
       );
       if (!outcome.executed && outcome.error !== undefined) {
-        params.activeController.clearError();
+        if (params.activeController.getState().lastError === outcome.error) {
+          params.activeController.clearError();
+        }
         throw outcome.error;
       }
       return lastSyncPullResult;
@@ -257,7 +261,9 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         },
       );
       if (!outcome.executed && outcome.error !== undefined) {
-        params.activeController.clearError();
+        if (params.activeController.getState().lastError === outcome.error) {
+          params.activeController.clearError();
+        }
         throw outcome.error;
       }
       return lastSyncPushResult;

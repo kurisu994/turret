@@ -27,6 +27,7 @@
   aria-live="assertive"
   data-testid="status-banner-error"
   data-error-code={error.code}
+  data-error-kind={error.kind}
   data-error-retryable={error.retryable ? 'true' : 'false'}
 >
   <div class="banner-header">
@@ -49,9 +50,19 @@
 
     <div class="banner-copy">
       <div class="banner-title-row">
-        <strong class="banner-title">操作失败</strong>
-        <span class="meta-pill meta-pill-danger" data-testid="status-banner-error-code">
-          {error.code}
+        <strong class="banner-title" data-testid="status-banner-error-title">
+          {error.title}
+        </strong>
+        <span
+          class="meta-pill meta-pill-danger"
+          data-testid="status-banner-error-code"
+          title={error.kind === 'local_changes_overwritten'
+            ? `工作区改动保护（后端错误码：${error.code}）`
+            : error.kind === 'protective_rejection'
+              ? `写前安全保护拒绝（后端错误码：${error.code}）`
+              : undefined}
+        >
+          {error.codeLabel}
         </span>
         {#if error.latestStateVersion !== null}
           <span class="meta-pill" data-testid="status-banner-error-version">

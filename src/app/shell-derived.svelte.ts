@@ -54,7 +54,10 @@ import {
   resolveSidebarSelectedId,
 } from './shell-projections';
 import type { ShellViewState } from './shell-view-state.svelte';
-import type { SyncActivityState } from './sync-outcome';
+import {
+  deriveScopedSyncActivity,
+  type SyncActivityState,
+} from './sync-outcome';
 import { resolveCurrentWindowLabel } from './app-props';
 
 /** 派生投影所需的最小只读依赖 */
@@ -144,7 +147,10 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   });
 
   const toolbarActivitySummary = $derived<ToolbarActivitySummary>(
-    buildToolbarActivitySummary(activityState),
+    buildToolbarActivitySummary(activityState, {
+      activeRepoId: repoStore.activeRepoId,
+      activeSnapshot: repoStore.snapshot,
+    }),
   );
 
   const openWindowsByRepoId = $derived.by<Readonly<Record<string, string>>>(() =>
@@ -233,7 +239,11 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   );
 
   const activeSyncActivityForCurrentRepo = $derived<SyncActivityState>(
-    repoOperationState.getSyncActivity(repoStore.activeRepoId),
+    deriveScopedSyncActivity(
+      repoOperationState.getSyncActivity(repoStore.activeRepoId),
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
   );
 
   const syncAndBranchCapabilities = $derived.by(() =>

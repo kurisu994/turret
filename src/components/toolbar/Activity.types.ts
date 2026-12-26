@@ -7,6 +7,7 @@ import {
   type IpcChannelLike,
   type IpcEventEnvelope,
   type IpcStreamFrame,
+  type RepoSnapshot,
 } from '$lib/ipc';
 import type { CommitHookOutputEvent } from '$stores/draft.svelte';
 
@@ -16,8 +17,13 @@ export const DEFAULT_MAX_LINES_PER_TASK = 1000;
 /** 活动历史默认最大保留任务数量 */
 export const DEFAULT_MAX_TASKS = 50;
 
-/** 活动任务生命周期状态 */
-export type ActivityTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+/** 活动任务生命周期状态（conflict 表示合并/变基/同步进入可恢复冲突中间态，非失败） */
+export type ActivityTaskStatus =
+  | 'running'
+  | 'completed'
+  | 'conflict'
+  | 'failed'
+  | 'cancelled';
 
 /** 后端通过 action_dispatch 取消在途操作的动作前缀（与 Rust lib.rs 契约对齐） */
 export const BACKEND_OPERATION_CANCEL_PREFIX = 'operation.cancel:';
@@ -30,6 +36,7 @@ export type ActivityHookOutputPayload = CommitHookOutputEvent & {
 /** 活动流终态集合（进入终态后立即自动解绑全部监听并拒绝迟到输出） */
 export const TERMINAL_ACTIVITY_STATUSES: ReadonlySet<ActivityTaskStatus> = new Set([
   'completed',
+  'conflict',
   'failed',
   'cancelled',
 ]);
@@ -52,6 +59,8 @@ export interface ActivityTaskRecord {
   operationId: string;
   requestId: string | null;
   repoId: string | null;
+  /** 任务发起时绑定的仓库选择代次（同步任务显式绑定用于防跨代次取消；非同步任务为 null 或省略） */
+  selectionGeneration?: number | null;
   title: string;
   operationType: string;
   status: ActivityTaskStatus;
@@ -71,16 +80,36 @@ export interface ActivityTaskRecord {
   subscriptionActive: boolean;
 }
 
-/** 面向工具栏与状态区展示的活动聚合摘要 */
+/** 面向工具栏与状态区展示的活动聚合摘要（conflictCount 仅反映当前活跃仓库仍未解决的冲突状态，不累加历史冲突） */
 export interface ActivityTaskSummary {
   runningCount: number;
+  conflictCount: number;
   failedCount: number;
   completedCount: number;
   cancelledCount: number;
   totalCount: number;
   activeTitle: string | null;
   hasRunning: boolean;
+  hasConflict: boolean;
   hasFailure: boolean;
+}
+
+/** 计算活动摘要时的按仓库上下文（用于切仓隔离与按最新权威快照收敛当前待解决冲突计数） */
+export interface ActivitySummaryContext {
+  /** 当前活跃仓库 ID；显式传入时仅统计该仓库当前仍未解决的冲突 */
+  activeRepoId?: string | null;
+  /** 当前活跃仓库最新快照；提供时以该快照是否仍处于冲突/进行中中间态为准 */
+  activeSnapshot?: RepoSnapshot | null;
+  /** 按 repoId 缓存的各仓最新可恢复冲突中间态表 */
+  repoConflictStates?: ReadonlyMap<string, boolean>;
+}
+
+/** 活动任务取消能力校验所需的活跃会话上下文 */
+export interface ActivityCancelContext {
+  /** 当前活跃仓库 ID（显式传入时优先于控制器内记录值） */
+  activeRepoId?: string | null;
+  /** 当前活跃仓库选择代次（显式传入时优先于控制器内记录值） */
+  activeSelectionGeneration?: number | null;
 }
 
 /** 启动新活动任务的入参 */
@@ -89,6 +118,8 @@ export interface StartActivityTaskInput {
   operationId?: string;
   requestId?: string | null;
   repoId?: string | null;
+  /** 可选任务发起时的仓库选择代次（传入时仅允许在同一仓库与同一代次会话中取消） */
+  selectionGeneration?: number | null;
   title: string;
   operationType: string;
   /** 是否允许取消（默认严格为 false；即使传 true 也必须同时绑定真实取消回调或后端取消路径） */
@@ -129,6 +160,8 @@ export interface ActivityControllerState {
 export interface ActivityControllerOptions {
   maxLinesPerTask?: number;
   maxTasks?: number;
+  /** 可选初始活跃仓库 ID */
+  activeRepoId?: string | null;
   /** 可注入时钟函数，便于单元测试确定性验证耗时计算 */
   now?: () => number;
   /** 控制器级默认取消处理器 */
@@ -141,9 +174,23 @@ export interface ActivityController {
   getTask(taskId: string): ActivityTaskRecord | null;
   getTaskByOperationId(operationId: string): ActivityTaskRecord | null;
   getSelectedTask(): ActivityTaskRecord | null;
-  getSummary(): ActivityTaskSummary;
+  getSummary(context?: ActivitySummaryContext): ActivityTaskSummary;
+  getActiveRepoId?(): string | null;
+  getActiveSelectionGeneration?(): number | null;
+  setActiveRepo?(
+    repoId: string | null,
+    selectionGeneration?: number | null,
+  ): void;
+  syncRepoSnapshot?(
+    snapshot: RepoSnapshot | null,
+    options?: { setActive?: boolean },
+  ): void;
   getActiveSubscriptionCount(taskId?: string): number;
-  canCancel(taskId: string, hasOverrideHandler?: boolean): boolean;
+  canCancel(
+    taskId: string,
+    hasOverrideHandler?: boolean,
+    context?: ActivityCancelContext,
+  ): boolean;
   subscribe(listener: (state: ActivityControllerState) => void): () => void;
   startTask(input: StartActivityTaskInput): ActivityTaskRecord;
   selectTask(taskId: string | null): boolean;
@@ -173,6 +220,11 @@ export interface ActivityController {
     taskId: string,
     options?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
   ): boolean;
+  markConflict(
+    taskId: string,
+    error: CommandError | string | unknown,
+    options?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+  ): boolean;
   failTask(
     taskId: string,
     error: CommandError | string | unknown,
@@ -189,6 +241,7 @@ export interface ActivityController {
   requestCancel(
     taskId: string,
     overrideHandler?: ActivityCancelHandler,
+    context?: ActivityCancelContext,
   ): Promise<boolean>;
   clearFinishedTasks(): number;
   dispose(): void;
@@ -226,6 +279,8 @@ export function getActivityStatusLabel(status: ActivityTaskStatus): string {
       return '运行中';
     case 'completed':
       return '已完成';
+    case 'conflict':
+      return '冲突待解决';
     case 'failed':
       return '失败';
     case 'cancelled':

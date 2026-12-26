@@ -1,26 +1,64 @@
 <script lang="ts">
-  // 工具栏下方辅助交互条：无文件对话框环境下的本地仓库路径输入条与脱敏错误横幅
+  // 工具栏下方辅助交互条：无文件对话框环境下的本地仓库路径输入条、脱敏错误横幅，以及外置的同步/推送状态反馈区（避免挤压 1280px 单行主工具栏）
   import type { CommandError } from '$lib/ipc';
+  import PushStatusFeedback from './PushStatusFeedback.svelte';
+  import type { PushDerivedViewState } from './Push.viewState';
+  import SyncStatusFeedback from './SyncStatusFeedback.svelte';
+  import type { SyncDerivedViewState } from './Sync.viewState';
 
   interface ToolbarFeedbackBarsProps {
     repoPathPromptOpen: boolean;
     repoPathDraft: string;
     lastError: CommandError | null;
+    /** 11C 外置同步状态反馈视图模型（Fetch/Pull 进度、AuthWaiting、错误） */
+    syncFeedback?: SyncDerivedViewState | null;
+    /** 11C 外置推送状态反馈视图模型（Push 进度、AuthWaiting、非快进拒推、错误） */
+    pushFeedback?: PushDerivedViewState | null;
     onDraftInput: (nextValue: string) => void;
     onPromptSubmit: (event: SubmitEvent) => void;
     onPromptCancel: () => void;
     onClearError: () => void;
+    onCancelSync?: () => void;
+    onDismissSyncError?: () => void;
+    onCancelPush?: () => void;
+    onRequestPullAfterNff?: () => void | Promise<void>;
+    onDismissPushNff?: () => void;
+    onDismissPushError?: () => void;
   }
 
   let {
     repoPathPromptOpen,
     repoPathDraft,
     lastError,
+    syncFeedback = null,
+    pushFeedback = null,
     onDraftInput,
     onPromptSubmit,
     onPromptCancel,
     onClearError,
+    onCancelSync = () => {},
+    onDismissSyncError = () => {},
+    onCancelPush = () => {},
+    onRequestPullAfterNff = undefined,
+    onDismissPushNff = () => {},
+    onDismissPushError = () => {},
   }: ToolbarFeedbackBarsProps = $props();
+
+  const hasSyncStatusFeedback = $derived<boolean>(
+    syncFeedback !== null &&
+      (syncFeedback.isRunning || syncFeedback.effectiveError !== null),
+  );
+
+  const hasPushStatusFeedback = $derived<boolean>(
+    pushFeedback !== null &&
+      (pushFeedback.isRunning ||
+        pushFeedback.showNonFastForward ||
+        pushFeedback.effectiveError !== null),
+  );
+
+  const hasCombinedSyncPushFeedback = $derived<boolean>(
+    hasSyncStatusFeedback || hasPushStatusFeedback,
+  );
 </script>
 
 {#if repoPathPromptOpen}
@@ -59,6 +97,54 @@
       取消
     </button>
   </form>
+{/if}
+
+{#if hasCombinedSyncPushFeedback}
+  <div
+    class="toolbar-sync-feedback-bar"
+    role="region"
+    aria-label="同步与推送状态反馈"
+    data-testid="toolbar-sync-feedback-bar"
+  >
+    {#if syncFeedback !== null && hasSyncStatusFeedback}
+      <SyncStatusFeedback
+        layout="docked"
+        isRunning={syncFeedback.isRunning}
+        activePhase={syncFeedback.activePhase}
+        activeKind={syncFeedback.activeKind}
+        activePercent={syncFeedback.activePercent}
+        isAuthWaiting={syncFeedback.isAuthWaiting}
+        authWaitingHint={syncFeedback.authWaitingHint}
+        activeProgressMessage={syncFeedback.activeProgressMessage}
+        canCancel={true}
+        isCancelling={syncFeedback.isCancelling}
+        effectiveError={syncFeedback.effectiveError}
+        onCancel={onCancelSync}
+        onDismissError={onDismissSyncError}
+      />
+    {/if}
+
+    {#if pushFeedback !== null && hasPushStatusFeedback}
+      <PushStatusFeedback
+        layout="docked"
+        isRunning={pushFeedback.isRunning}
+        activePhase={pushFeedback.activePhase}
+        activePercent={pushFeedback.activePercent}
+        isAuthWaiting={pushFeedback.isAuthWaiting}
+        authWaitingHint={pushFeedback.authWaitingHint}
+        activeProgressMessage={pushFeedback.activeProgressMessage}
+        canCancel={true}
+        isCancelling={pushFeedback.isCancelling}
+        showNonFastForward={pushFeedback.showNonFastForward}
+        effectiveNonFastForwardDetail={pushFeedback.effectiveNonFastForwardDetail}
+        effectiveError={pushFeedback.effectiveError}
+        onCancel={onCancelPush}
+        onRequestPull={onRequestPullAfterNff}
+        onDismissNonFastForward={onDismissPushNff}
+        onDismissError={onDismissPushError}
+      />
+    {/if}
+  </div>
 {/if}
 
 {#if lastError}
@@ -110,6 +196,19 @@
     outline: none;
     border-color: var(--accent-primary);
     box-shadow: var(--focus-ring);
+  }
+
+  .toolbar-sync-feedback-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    max-width: 100%;
+    padding: var(--space-1) var(--toolbar-pad-x);
+    background: var(--bg-surface);
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    box-sizing: border-box;
+    flex-shrink: 0;
   }
 
   .toolbar-error-strip {

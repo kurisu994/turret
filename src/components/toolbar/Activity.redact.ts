@@ -1,4 +1,5 @@
 import type { CommandError } from '$lib/ipc';
+import { inheritSyncErrorIdentity } from '../../app/sync-outcome';
 
 const URL_USERINFO_TERMINATORS = new Set([
   '/',
@@ -546,9 +547,11 @@ export function redactCommandError(error: CommandError): CommandError {
     error.details === null || error.details === undefined
       ? error.details
       : redactUnknownValue(error.details);
-  return {
+  const redacted: CommandError = {
     ...error,
     message: sanitizedMessage,
     details: sanitizedDetails,
   };
+  inheritSyncErrorIdentity(error, redacted);
+  return redacted;
 }

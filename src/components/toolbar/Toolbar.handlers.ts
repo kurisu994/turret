@@ -24,15 +24,15 @@ export interface ToolbarHandlerRegistry {
  * - 外部直接调用 actionsStore.dispatchAction 时共用同一防重/互斥守卫；
  * - 本控制器 dispatch 进入时通过一次性同步交接令牌直达核心处理器，不增加额外微任务跳数。
  */
-export function createToolbarHandlerRegistry(params: {
+export function createToolbarHandlerRegistry<TScope = unknown>(params: {
   initialActions: ActionsStore;
   bindStoreImmediately: boolean;
   executionGuard: ToolbarExecutionGuard;
   isDisposed(): boolean;
   now(): number;
-  onDirectStart(): void;
-  onDirectSuccess(actionId: string, outcome: ToolbarDispatchOutcome): void;
-  onDirectError(error: CommandError, outcome: ToolbarDispatchOutcome): void;
+  onDirectStart(actionId: string): TScope;
+  onDirectSuccess(actionId: string, outcome: ToolbarDispatchOutcome, scope: TScope): void;
+  onDirectError(error: CommandError, outcome: ToolbarDispatchOutcome, scope: TScope): void;
   onStateChange(): void;
 }): ToolbarHandlerRegistry {
   let linkedActions: ActionsStore = params.initialActions;
@@ -73,27 +73,35 @@ export function createToolbarHandlerRegistry(params: {
       }
 
       params.executionGuard.markStarted(actionId, null, currentMs, 'programmatic');
-      params.onDirectStart();
+      const directScope = params.onDirectStart(actionId);
       params.onStateChange();
 
       try {
         await handler(ctx);
-        params.onDirectSuccess(actionId, {
+        params.onDirectSuccess(
           actionId,
-          source: 'programmatic',
-          executed: true,
-          deduplicated: false,
-        });
+          {
+            actionId,
+            source: 'programmatic',
+            executed: true,
+            deduplicated: false,
+          },
+          directScope,
+        );
       } catch (err) {
         const sanitized = sanitizeToolbarError(normalizeCommandError(err));
-        params.onDirectError(sanitized, {
-          actionId,
-          source: 'programmatic',
-          executed: false,
-          deduplicated: false,
-          reason: 'handler_error',
-          error: sanitized,
-        });
+        params.onDirectError(
+          sanitized,
+          {
+            actionId,
+            source: 'programmatic',
+            executed: false,
+            deduplicated: false,
+            reason: 'handler_error',
+            error: sanitized,
+          },
+          directScope,
+        );
         throw err;
       } finally {
         params.executionGuard.markFinished(actionId);

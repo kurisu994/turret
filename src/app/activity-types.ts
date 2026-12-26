@@ -1,8 +1,13 @@
 // 应用壳工作流所需的最小 Activity 控制器结构化契约（与 Activity.svelte 公开接口兼容）。
-import type { CommandErrorCode } from '$lib/ipc';
+import type { CommandErrorCode, RepoSnapshot } from '$lib/ipc';
 
-/** 活动任务状态 */
-export type ActivityTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+/** 活动任务状态（conflict 表示操作进入可恢复冲突中间态，非失败） */
+export type ActivityTaskStatus =
+  | 'running'
+  | 'completed'
+  | 'conflict'
+  | 'failed'
+  | 'cancelled';
 
 /** 单个活动任务只读快照（与 ActivityTaskRecord 字段兼容） */
 export interface ActivityTaskRecord {
@@ -10,6 +15,7 @@ export interface ActivityTaskRecord {
   operationId: string;
   requestId: string | null;
   repoId: string | null;
+  selectionGeneration?: number | null;
   title: string;
   operationType: string;
   status: ActivityTaskStatus;
@@ -31,6 +37,7 @@ export interface StartActivityTaskInput {
   operationId?: string;
   requestId?: string | null;
   repoId?: string | null;
+  selectionGeneration?: number | null;
   title: string;
   operationType: string;
   cancellable?: boolean;
@@ -46,6 +53,11 @@ export interface ActivityController {
   subscribe(listener: (state: unknown) => void): () => void;
   startTask(input: StartActivityTaskInput): ActivityTaskRecord;
   completeTask(taskId: string, input?: { message?: string | null }): boolean;
+  markConflict(
+    taskId: string,
+    error: unknown,
+    input?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+  ): boolean;
   failTask(taskId: string, error: unknown): boolean;
   markCancelled(
     taskId: string,
@@ -65,4 +77,14 @@ export interface ActivityController {
     input: { stream: 'stdout' | 'stderr' | 'system'; text: string },
   ): boolean;
   bindTaskCleanup(taskId: string, cleanup: () => void): () => void;
+  /** 同步某仓库的最新快照状态，用于按仓与最新快照独立收敛当前待解决冲突计数（P2-01） */
+  syncRepoSnapshot?: (
+    snapshot: RepoSnapshot | null,
+    options?: { setActive?: boolean },
+  ) => void;
+  /** 切换当前活跃仓库 ID 及可选选择代次，确保旧仓历史冲突不串入且旧代次同步任务不可取消（P2-01 / r2d） */
+  setActiveRepo?: (
+    repoId: string | null,
+    selectionGeneration?: number | null,
+  ) => void;
 }

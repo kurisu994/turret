@@ -1,5 +1,9 @@
 import type { CommandError, RepoOperationKind, RepoSnapshot } from '$lib/ipc';
 import { normalizeOptionalCommitOid } from '../../app/branch-input';
+import {
+  classifyRepoConflictError,
+  isSnapshotWithUnresolvedConflicts,
+} from '../../app/sync-outcome';
 import type {
   StatusBannerTone,
   OperationButtonDescriptor,
@@ -9,6 +13,7 @@ import type {
   DetachedBannerModel,
   ActiveOperationBannerModel,
   StandaloneConflictBannerModel,
+  BannerErrorKind,
   BannerErrorModel,
   StatusBannerHandlerAvailability,
   StatusBannerModel,
@@ -464,15 +469,63 @@ export function getAllowedOperationButtons(
   return buttons;
 }
 
-/** 为结构化 CommandError 生成客观、简洁的中文指引文案 */
-export function getErrorGuidance(error: CommandError): string {
+/**
+ * 判定工作区错误卡片的语义类别：
+ * - 独立裁决本次错误自身与仓库状态：明确保护性拒绝（脏工作区覆盖 / ignored_protection_output_paths_unverifiable 等）
+ *   即使快照里存在其他冲突也绝不误判为真实冲突；
+ * - 仅当错误本身属于真实冲突，或无保护性拒绝证据且快照实际存在未解决冲突文件时才归类为 conflict；
+ * - 合并提交被拒且快照冲突文件为 0（即便处于 Merging）或普通未知 RepoConflict 均按 error 处理，不得提示「未解决冲突」。
+ */
+export function classifyBannerErrorKind(
+  error: CommandError,
+  snapshot?: RepoSnapshot | null,
+): BannerErrorKind {
+  if (error.code === 'RepoConflict') {
+    const conflictKind = classifyRepoConflictError(error);
+    if (conflictKind === 'dirty_worktree_overwrite') {
+      return 'local_changes_overwritten';
+    }
+    if (conflictKind === 'protective_rejection') {
+      return 'protective_rejection';
+    }
+    if (conflictKind === 'recoverable_conflict') {
+      return 'conflict';
+    }
+    if (
+      snapshot !== null &&
+      snapshot !== undefined &&
+      isSnapshotWithUnresolvedConflicts(snapshot)
+    ) {
+      return 'conflict';
+    }
+    return 'error';
+  }
+  return 'error';
+}
+
+/** 为结构化 CommandError 生成客观、简洁的中文指引文案（严格区分脏工作区覆盖保护、写前保护性拒绝、真实冲突与普通失败） */
+export function getErrorGuidance(
+  error: CommandError,
+  snapshot?: RepoSnapshot | null,
+): string {
   switch (error.code) {
     case 'ExternalLock':
       return '检测到外部 Git 进程持有锁文件（如 index.lock），未删除锁文件；请等待外部操作结束后重试。';
     case 'StaleState':
       return '仓库状态已在外部发生变化，请刷新快照后重新执行操作。';
-    case 'RepoConflict':
-      return '工作区仍存在未解决冲突，请先完成冲突解决并暂存。';
+    case 'RepoConflict': {
+      const errorKind = classifyBannerErrorKind(error, snapshot);
+      if (errorKind === 'local_changes_overwritten') {
+        return '工作区存在会被覆盖的本地改动，操作已安全拒绝且原有改动已完整保留。请先提交相关改动，或将改动安全保存到其他位置后重试。';
+      }
+      if (errorKind === 'protective_rejection') {
+        return '为保护工作区本地改动或被忽略文件，本次操作已保守中止且未修改仓库状态。请核对下方详细信息并妥善处理相关文件后重试。';
+      }
+      if (errorKind === 'conflict') {
+        return '工作区仍存在未解决冲突，请先完成冲突解决并暂存。';
+      }
+      return '本次仓库操作被拒绝或未能完成，请查看下方详细诊断信息并核对当前仓库状态后重试。';
+    }
     case 'HookFailed':
       return '本地 Git Hook 拒绝了本次操作，请查看错误输出并按需修复。';
     case 'AuthFailed':
@@ -621,29 +674,45 @@ export function buildStatusBannerModel(
 
   const error: BannerErrorModel | null =
     lastError !== null
-      ? {
-          code: lastError.code,
-          message: lastError.message,
-          retryable: lastError.retryable,
-          canRetry: lastError.retryable && !isBusy && hasRetryHandler,
-          retryDisabledReason: !lastError.retryable
-            ? '当前错误不支持重试'
-            : isBusy
-              ? '当前正在执行仓库操作，请稍候'
-              : !hasRetryHandler
-                ? '当前操作上下文已变化或未绑定重试处理器'
+      ? (() => {
+          const errorKind = classifyBannerErrorKind(lastError, snapshot);
+          const isDirtyOverwrite = errorKind === 'local_changes_overwritten';
+          const isProtectiveRejection = errorKind === 'protective_rejection';
+          return {
+            code: lastError.code,
+            kind: errorKind,
+            title: isDirtyOverwrite
+              ? '工作区改动保护（操作被拒绝）'
+              : isProtectiveRejection
+                ? '写前安全保护（操作已中止）'
+                : '操作失败',
+            codeLabel: isDirtyOverwrite
+              ? '本地改动保护'
+              : isProtectiveRejection
+                ? '写前保护拒绝'
+                : lastError.code,
+            message: lastError.message,
+            retryable: lastError.retryable,
+            canRetry: lastError.retryable && !isBusy && hasRetryHandler,
+            retryDisabledReason: !lastError.retryable
+              ? '当前错误不支持重试'
+              : isBusy
+                ? '当前正在执行仓库操作，请稍候'
+                : !hasRetryHandler
+                  ? '当前操作上下文已变化或未绑定重试处理器'
+                  : null,
+            operationId: lastError.operationId ?? null,
+            latestStateVersion:
+              typeof lastError.latestStateVersion === 'number'
+                ? lastError.latestStateVersion
                 : null,
-          operationId: lastError.operationId ?? null,
-          latestStateVersion:
-            typeof lastError.latestStateVersion === 'number'
-              ? lastError.latestStateVersion
-              : null,
-          latestIndexVersion:
-            typeof lastError.latestIndexVersion === 'number'
-              ? lastError.latestIndexVersion
-              : null,
-          guidance: getErrorGuidance(lastError),
-        }
+            latestIndexVersion:
+              typeof lastError.latestIndexVersion === 'number'
+                ? lastError.latestIndexVersion
+                : null,
+            guidance: getErrorGuidance(lastError, snapshot),
+          };
+        })()
       : null;
 
   const hasVisibleBanner =

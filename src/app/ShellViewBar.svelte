@@ -207,6 +207,8 @@
     background: transparent;
     border-bottom: none;
     gap: var(--toolbar-group-gap);
+    flex: 0 1 auto;
+    max-width: 100%;
   }
 
   .shell-view-tabs {
@@ -264,12 +266,15 @@
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
+    flex: 0 1 auto;
+    max-width: 100%;
   }
 
   .shell-view-pill {
-    display: inline-flex;
-    align-items: center;
+    display: block;
+    min-width: 0;
     height: var(--control-height-sm);
+    line-height: calc(var(--control-height-sm) - 2px);
     max-width: var(--toolbar-pill-max-width);
     padding: 0 var(--space-1-5);
     border: var(--space-hairline) solid var(--border-subtle);
@@ -281,6 +286,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    box-sizing: border-box;
   }
 
   .shell-view-pill-accent {

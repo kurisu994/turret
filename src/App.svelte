@@ -36,17 +36,22 @@
   } from './app/window-close';
   export { createNativeWindowCloseController } from './app/window-close';
   export type {
+    RepoConflictErrorKind,
     SyncActivityState,
     SyncBusinessOutcomeKind,
     SyncOutcomeResolution,
     SyncOperationKind,
   } from './app/sync-outcome';
   export {
+    classifyRepoConflictError,
     classifySyncOperationOutcome,
     createIdleSyncActivityState,
     isBranchConflictError,
+    isDirtyWorktreeOverwriteError,
     isLocalChangesOverwrittenConflict,
+    isProtectiveRejectionError,
     isSnapshotInConflictOrOperation,
+    isSnapshotWithUnresolvedConflicts,
     isSyncAuthWaitingPhaseName,
   } from './app/sync-outcome';
   export { generateUniqueOperationId } from './app/operation-id';
@@ -174,6 +179,21 @@
       untrack(() => { ui.activityStateTick += 1; });
     });
     return () => { unsubscribe(); };
+  });
+
+  // 同步当前活跃仓库 ID、选择代次与权威快照至 ActivityController，保证按仓隔离切仓、收敛待解决冲突并阻断旧代次同步取消（P2-01 / r2d）
+  $effect(() => {
+    const activeRepoId = repoStore.activeRepoId;
+    const activeSelectionGeneration = repoStore.selectionGeneration;
+    const snap = repoStore.snapshot;
+    untrack(() => {
+      activityController.setActiveRepo?.(activeRepoId, activeSelectionGeneration);
+      if (snap !== null) {
+        activityController.syncRepoSnapshot?.(snap, {
+          setActive: snap.repoId === activeRepoId,
+        });
+      }
+    });
   });
 
   // 同步 AI 生成真实终态与底层取消确认状态到对应 Activity 任务（10E P0-06 / 10I P0-09）
@@ -446,6 +466,9 @@
     <Activity
       controller={activityController}
       open={ui.activityOpen}
+      activeRepoId={repoStore.activeRepoId}
+      activeSelectionGeneration={repoStore.selectionGeneration}
+      activeSnapshot={repoStore.snapshot}
       listenCommitHookEvents={true}
       disposeOnUnmount={false}
       onClose={() => { ui.activityOpen = false; }}

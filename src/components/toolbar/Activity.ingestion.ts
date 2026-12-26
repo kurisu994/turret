@@ -9,8 +9,9 @@ import {
 import { redactActivityText, redactCommandError } from './Activity.redact';
 import {
   extractExitCodeFromError,
-  extractStderrFromError,
   inferFallbackHookStream,
+  isRecoverableConflictError,
+  resolveConflictLogOutputs,
   type InternalActivityTaskEntry,
 } from './Activity.taskModel';
 import {
@@ -53,6 +54,7 @@ export interface ActivityIngestionHost {
     entry: InternalActivityTaskEntry,
     cleanup: () => void,
   ): () => void;
+  markRepoConflictActive?: (repoId: string | null) => void;
   notify(): void;
 }
 
@@ -125,11 +127,32 @@ export function ingestActivityStreamFrame(
 
     case 'failed': {
       const normalized = redactCommandError(normalizeCommandError(frame.error));
+      const recoverableConflict = isRecoverableConflictError(normalized);
+      if (recoverableConflict) {
+        const { stderrText, systemMessage } = resolveConflictLogOutputs(normalized);
+        host.markRepoConflictActive?.(entry.repoId);
+        return host.finalizeTask(entry, 'conflict', {
+          errorCode: normalized.code,
+          errorSummary: normalized.message,
+          exitCode: extractExitCodeFromError(normalized),
+          stderrText,
+          systemMessage,
+        });
+      }
+      const rawStderr =
+        normalized.details !== null && typeof normalized.details === 'object'
+          ? Reflect.get(normalized.details, 'stderr')
+          : null;
+      const stderrText =
+        typeof rawStderr === 'string' && rawStderr.trim().length > 0
+          ? rawStderr
+          : null;
       return host.finalizeTask(entry, 'failed', {
         errorCode: normalized.code,
         errorSummary: normalized.message,
         exitCode: extractExitCodeFromError(normalized),
-        stderrText: extractStderrFromError(normalized),
+        stderrText,
+        systemMessage: null,
       });
     }
 

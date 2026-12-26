@@ -49,6 +49,7 @@
   import BranchCreateDialog from './BranchCreateDialog.svelte';
   import BranchDropdownMenu from './BranchDropdownMenu.svelte';
   import { formatCompactSyncDeltaCount } from './Sync.helpers';
+  import { splitSlashedBranchDisplay } from './Toolbar.types';
 
   let {
     snapshot = null,
@@ -108,6 +109,13 @@
 
   const currentSummary = $derived<BranchCurrentSummary>(
     buildBranchCurrentSummary(snapshot, refs, localBranchItems),
+  );
+
+  /** 对常规带斜杠分支名按最后斜杠拆段，受限时优先压缩前缀并保留末段（如 /login、/browse）可见 */
+  const slashedBranchSegments = $derived<{ prefix: string; leaf: string } | null>(
+    currentSummary.headKind === 'Normal'
+      ? splitSlashedBranchDisplay(currentSummary.displayLabel)
+      : null,
   );
 
   const hasSyncDelta = $derived<boolean>(
@@ -392,12 +400,20 @@
       <path d="M4.5 5.25v5.5" />
       <path d="M11.5 7.5c0 2-1.2 2.75-3.5 2.75H4.5" />
     </svg>
-    <span
-      class="branch-trigger-label"
-      data-testid="toolbar-branch-current-label"
-    >
-      {currentSummary.displayLabel}
-    </span>
+    {#if slashedBranchSegments}
+      <span
+        class="branch-trigger-label branch-trigger-label-slashed"
+        data-testid="toolbar-branch-current-label"
+        data-slashed="true"
+      ><span class="branch-segment-prefix">{slashedBranchSegments.prefix}</span><span class="branch-segment-leaf">{slashedBranchSegments.leaf}</span></span>
+    {:else}
+      <span
+        class="branch-trigger-label"
+        data-testid="toolbar-branch-current-label"
+      >
+        {currentSummary.displayLabel}
+      </span>
+    {/if}
     {#if currentSummary.dirty}
       <span
         class="branch-dirty-dot"
@@ -494,7 +510,9 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     line-height: var(--line-height-base);
@@ -506,7 +524,8 @@
     align-items: center;
     gap: var(--space-1);
     height: var(--control-height);
-    max-width: var(--toolbar-branch-max-width);
+    min-width: 0;
+    max-width: min(var(--toolbar-branch-max-width), 100%);
     padding: 0 var(--toolbar-btn-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
@@ -519,11 +538,11 @@
     white-space: nowrap;
     box-sizing: border-box;
     overflow: hidden;
-    flex-shrink: 0;
+    flex: 0 1 auto;
   }
 
   .branch-trigger-btn-with-delta {
-    max-width: var(--toolbar-branch-with-delta-max-width);
+    max-width: min(var(--toolbar-branch-with-delta-max-width), 100%);
   }
 
   .branch-trigger-btn:hover:not(:disabled) {
@@ -575,6 +594,29 @@
     min-width: var(--toolbar-branch-label-min-width);
     font-family: var(--font-mono);
     font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .branch-trigger-label-slashed {
+    display: inline-flex;
+    align-items: baseline;
+    text-overflow: clip;
+  }
+
+  .branch-segment-prefix {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .branch-segment-leaf {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

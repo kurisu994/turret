@@ -12,7 +12,7 @@ export interface ActivityTaskRecord {
   repoId: string | null;
   title: string;
   operationType: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'running' | 'completed' | 'conflict' | 'failed' | 'cancelled';
   cancellable: boolean;
   cancelling: boolean;
   phase: string | null;

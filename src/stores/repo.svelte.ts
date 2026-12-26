@@ -50,6 +50,12 @@ export interface ApplyDiffOptions {
 export interface RepoErrorAttribution {
   repoId: string | null;
   source: string;
+  /** 前端生成的独立操作标识，用于区分不同同步/写操作产生的错误 */
+  operationId?: string | null;
+  /** 前端生成的独立错误实例令牌，用于区分同 code+message 且无后端 operationId 的不同错误 */
+  errorToken?: string | null;
+  /** 未经 Svelte $state Proxy 包装的原始错误对象引用，用于无令牌场景的严格对象引用身份核验 */
+  rawError?: CommandError | null;
 }
 
 /** 创建响应式仓库状态 Store 实例 */
@@ -330,7 +336,10 @@ export function createRepoStore() {
     lastErrorAttribution =
       error === null
         ? null
-        : (attribution ?? { repoId: activeRepoId, source: 'unknown' });
+        : {
+            ...(attribution ?? { repoId: activeRepoId, source: 'unknown' }),
+            rawError: error,
+          };
   }
 
   /** 仅当当前错误归属指定仓库且来源于同一操作类别时才清除，避免误清其他并发操作或跨仓错误 */
@@ -464,6 +473,9 @@ export function createRepoStore() {
     },
     get lastError() {
       return lastError;
+    },
+    get lastErrorAttribution() {
+      return lastErrorAttribution;
     },
     get isBusy() {
       return isBusy;

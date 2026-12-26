@@ -6,6 +6,7 @@ import {
   type SyncStreamFrame,
 } from '$lib/ipc';
 import type { ActivityController } from './activity-types';
+import { generateUniqueOperationId } from './operation-id';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 import { isSyncAuthWaitingPhaseName } from './sync-outcome';
 
@@ -102,6 +103,7 @@ export async function createSyncOperationChannel(
         }
         case 'failed': {
           const safeErr = sanitizeToolbarError(frame.error);
+          const streamErrorToken = generateUniqueOperationId('sync-stream-err');
           repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
             prev.operationId === operationId
               ? {
@@ -109,6 +111,7 @@ export async function createSyncOperationChannel(
                   authWaiting: false,
                   authPromptHint: null,
                   lastError: safeErr,
+                  lastErrorToken: streamErrorToken,
                 }
               : prev,
           );

@@ -15,6 +15,8 @@
     canCancel: boolean;
     isCancelling: boolean;
     effectiveError: CommandError | null;
+    /** 渲染模式：inline 用于独立挂载 Sync 控件，docked 用于主工具栏下方独立反馈条，避免挤压单行主工具栏 */
+    layout?: 'inline' | 'docked';
     onCancel: () => void;
     onDismissError: () => void;
   }
@@ -30,9 +32,12 @@
     canCancel,
     isCancelling,
     effectiveError,
+    layout = 'inline',
     onCancel,
     onDismissError,
   }: SyncStatusFeedbackProps = $props();
+
+  const isDocked = $derived<boolean>(layout === 'docked');
 </script>
 
 {#if isRunning}
@@ -40,11 +45,13 @@
     class={[
       'sync-progress-region',
       isAuthWaiting && 'sync-progress-auth-waiting',
+      isDocked && 'sync-feedback-docked',
     ]}
     role="status"
     aria-live="polite"
     data-testid="sync-progress-region"
     data-auth-waiting={isAuthWaiting ? 'true' : 'false'}
+    data-feedback-layout={layout}
   >
     <span class="sync-progress-phase" data-testid="sync-progress-phase">
       {formatSyncPhaseLabel(activePhase, activeKind)}
@@ -93,10 +100,11 @@
 
 {#if effectiveError !== null}
   <div
-    class="sync-error-banner"
+    class={['sync-error-banner', isDocked && 'sync-feedback-docked']}
     role="alert"
     data-testid="sync-error-banner"
     data-error-code={effectiveError.code}
+    data-feedback-layout={layout}
   >
     <span
       class="sync-error-text"
@@ -122,6 +130,7 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
+    flex: 0 1 auto;
     min-width: 0;
     max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
@@ -129,6 +138,10 @@
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    line-height: var(--line-height-base);
+    box-sizing: border-box;
   }
 
   .sync-progress-auth-waiting {
@@ -191,6 +204,7 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
+    flex: 0 1 auto;
     min-width: 0;
     max-width: var(--toolbar-feedback-max-width);
     padding: var(--space-half) var(--space-2);
@@ -198,9 +212,20 @@
     border-radius: var(--radius-sm);
     background: var(--status-error-bg);
     color: var(--status-error-text);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    line-height: var(--line-height-base);
+    box-sizing: border-box;
+  }
+
+  /* 独立停靠反馈条模式：共享视口整行并按剩余空间弹性分配，绝不占用单行主工具栏宽度 */
+  .sync-feedback-docked {
+    flex: 1 1 280px;
+    max-width: 100%;
   }
 
   .sync-error-text {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

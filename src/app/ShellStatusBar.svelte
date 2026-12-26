@@ -5,6 +5,7 @@
   import type { ThemeMode } from './shell-constants';
   import type { ShellDerivedState } from './shell-derived.svelte';
   import { deriveStatusBarSummary } from './shell-projections';
+  import { deriveScopedSyncActivity } from './sync-outcome';
   import type { ShellViewState } from './shell-view-state.svelte';
 
   let {
@@ -33,7 +34,14 @@
     { mode: 'dark', label: '深色', title: '主题：切换为深色外观（dark）' },
   ];
 
-  const syncActivity = $derived(shellDerived.activeSyncActivityForCurrentRepo);
+  // 双重按活跃仓库与选择代次过滤同步活动态，防止旧代次进度、取消按钮或迟到错误进入底栏
+  const syncActivity = $derived(
+    deriveScopedSyncActivity(
+      shellDerived.activeSyncActivityForCurrentRepo,
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
   const activitySummary = $derived(shellDerived.toolbarActivitySummary);
 
   const syncProgressLabel = $derived.by<string | null>(() => {
@@ -131,7 +139,7 @@
     </button>
   {/if}
 
-  {#if (activitySummary.hasRunning || activitySummary.hasFailure) && onOpenActivity !== undefined}
+  {#if (activitySummary.hasRunning || activitySummary.hasFailure || activitySummary.hasConflict) && onOpenActivity !== undefined}
     <button
       type="button"
       class="statusbar-action-btn"

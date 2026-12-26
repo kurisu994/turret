@@ -12,6 +12,7 @@
     DetachedBannerModel,
     ActiveOperationBannerModel,
     StandaloneConflictBannerModel,
+    BannerErrorKind,
     BannerErrorModel,
     StatusBannerHandlerAvailability,
     StatusBannerModel,
@@ -37,6 +38,7 @@
   export const evaluateRetryTargetEligibility = __mod_statusBannerModel.evaluateRetryTargetEligibility;
   export const getAllowedOperationButtons = __mod_statusBannerModel.getAllowedOperationButtons;
   export const buildConflictRecoveryGuide = __mod_statusBannerModel.buildConflictRecoveryGuide;
+  export const classifyBannerErrorKind = __mod_statusBannerModel.classifyBannerErrorKind;
   export const getErrorGuidance = __mod_statusBannerModel.getErrorGuidance;
   export const buildStatusBannerModel = __mod_statusBannerModel.buildStatusBannerModel;
   export const createStatusBannerActionCoordinator = __mod_statusBannerActions.createStatusBannerActionCoordinator;
@@ -52,6 +54,7 @@
     DetachedBannerModel,
     ActiveOperationBannerModel,
     StandaloneConflictBannerModel,
+    BannerErrorKind,
     BannerErrorModel,
     StatusBannerHandlerAvailability,
     StatusBannerModel,
@@ -70,6 +73,7 @@
 <script lang="ts">
   // Working Copy 顶部状态横幅：呈现 Unborn、Detached、进行中操作进度/冲突与结构化错误区
   import { untrack } from 'svelte';
+  import { isProtectiveRejectionError } from '../../app/sync-outcome';
   import StatusBannerOperationCards from './StatusBannerOperationCards.svelte';
   import StatusBannerErrorCard from './StatusBannerErrorCard.svelte';
 
@@ -150,7 +154,10 @@
       snap.conflictedPaths.length === 0
     ) {
       untrack(() => {
-        if (actionState.actionError?.code === 'RepoConflict') {
+        if (
+          actionState.actionError?.code === 'RepoConflict' &&
+          !isProtectiveRejectionError(actionState.actionError)
+        ) {
           coordinator.clearError();
         }
       });

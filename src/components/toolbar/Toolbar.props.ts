@@ -16,6 +16,7 @@ import type {
 } from './Branch.types';
 import type { PushTriggerPayload, PushUpstreamStatus } from './Push.types';
 import type {
+  SyncFeedbackDismissContext,
   SyncFetchTriggerPayload,
   SyncProgressState,
   SyncPullTriggerPayload,
@@ -149,8 +150,8 @@ export interface ToolbarProps {
   ) => void | SyncOperationResponse | null | Promise<void | SyncOperationResponse | null>;
   /** 11C 同步/推送取消回调 */
   onCancelSync?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
-  /** 11C 同步/推送错误或非快进提示关闭回调 */
-  onDismissSyncError?: () => void;
+  /** 11C 同步/推送错误或非快进提示关闭回调（携带归属上下文以防误清其他仓库或非同源错误） */
+  onDismissSyncError?: (context?: SyncFeedbackDismissContext) => void;
   /** 11C 非快进拒推提示内「先 Pull 整合」快捷回调 */
   onRequestPullAfterNff?: () => void | Promise<void>;
   /** 11C Branch 下拉 Checkout 回调 */

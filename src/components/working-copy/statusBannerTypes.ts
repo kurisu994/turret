@@ -92,9 +92,19 @@ export interface StandaloneConflictBannerModel {
   recoveryGuide: ConflictRecoveryGuide;
 }
 
+/** 错误展示卡片语义分类（区分常规失败、真实冲突、脏工作区覆盖保护拒绝与其他写前保护性拒绝） */
+export type BannerErrorKind =
+  | 'error'
+  | 'conflict'
+  | 'local_changes_overwritten'
+  | 'protective_rejection';
+
 /** 结构化错误展示区模型 */
 export interface BannerErrorModel {
   code: CommandErrorCode;
+  kind: BannerErrorKind;
+  title: string;
+  codeLabel: string;
   message: string;
   retryable: boolean;
   canRetry: boolean;

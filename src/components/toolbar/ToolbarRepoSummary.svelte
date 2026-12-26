@@ -1,6 +1,9 @@
 <script lang="ts">
   // 工具栏左侧仓库与当前分支常驻摘要区：仓库名、HEAD 分支/分离头/未提交分支、进行中操作与冲突数徽标
-  import type { ToolbarRepoSummary } from './Toolbar.types';
+  import {
+    splitSlashedBranchDisplay,
+    type ToolbarRepoSummary,
+  } from './Toolbar.types';
 
   interface ToolbarRepoSummaryProps {
     repoSummary: ToolbarRepoSummary;
@@ -38,6 +41,13 @@
     }
     return trimmed;
   });
+
+  /** 对常规带斜杠分支名按最后斜杠拆段，受限时优先保留末段名称可辨认 */
+  const slashedHeadSegments = $derived<{ prefix: string; leaf: string } | null>(
+    repoSummary.headKind === 'Normal'
+      ? splitSlashedBranchDisplay(displayHeadValue)
+      : null,
+  );
 
   /** 依据 HEAD 类型生成完整的可访问说明与悬停提示 */
   const headStatusTooltip = $derived.by<string>(() => {
@@ -150,7 +160,14 @@
         </svg>
       {/if}
       <span class="badge-prefix">{headKindPrefix}</span>
-      <span class="badge-value">{displayHeadValue}</span>
+      {#if slashedHeadSegments}
+        <span
+          class="badge-value badge-value-slashed"
+          data-slashed="true"
+        ><span class="badge-segment-prefix">{slashedHeadSegments.prefix}</span><span class="badge-segment-leaf">{slashedHeadSegments.leaf}</span></span>
+      {:else}
+        <span class="badge-value">{displayHeadValue}</span>
+      {/if}
     </span>
   {/if}
 
@@ -326,5 +343,37 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .badge-value-slashed {
+    display: inline-flex;
+    align-items: baseline;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: clip;
+  }
+
+  .badge-segment-prefix {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .badge-segment-leaf {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 常规宽窗遵循 --toolbar-wrap 保持单行不折行，窄窗回退 wrap */
+  .toolbar-repo-summary {
+    flex-wrap: var(--toolbar-wrap);
   }
 </style>

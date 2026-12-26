@@ -63,7 +63,9 @@ export type SyncTrackingSummaryMode = 'full' | 'compact';
 export interface SyncProgressState {
   active: boolean;
   operationId: string | null;
+  lastOperationId?: string | null;
   repoId: string | null;
+  selectionGeneration?: number | null;
   kind: SyncOperationKind | null;
   phase: string | null;
   percent: number | null;
@@ -74,6 +76,7 @@ export interface SyncProgressState {
   refreshFailed?: boolean;
   refreshError?: string | null;
   lastError: CommandError | null;
+  lastErrorToken?: string | null;
   lastNotice?: string | null;
 }
 
@@ -124,10 +127,40 @@ export interface SyncActionCapability {
   title: string;
 }
 
+/** Sync 控件本地交互产生的反馈状态切片（绑定仓库、选择代次与操作标识，供 Toolbar 外置反馈区严格校验消费） */
+export interface SyncLocalFeedbackState {
+  repoId: string | null;
+  selectionGeneration: number;
+  operationToken: string | null;
+  pendingKind: 'fetch' | 'pull' | null;
+  localCancelling: boolean;
+  localError: CommandError | null;
+  /** 本地错误关联的前端操作 ID（来自同步控制器或空值） */
+  localErrorOperationId?: string | null;
+  /** 本地错误关联的前端唯一错误实例令牌（区分同 code+message 且无后端 operationId 的错误） */
+  localErrorToken?: string | null;
+}
+
+/** 关闭同步/推送错误或非快进反馈条时的归属上下文，用于拒绝旧仓库、旧代次或不归属该反馈条的误清 */
+export interface SyncFeedbackDismissContext {
+  repoId: string | null;
+  selectionGeneration: number;
+  channel: 'sync' | 'push' | 'push_nff';
+  operationId?: string | null;
+  operationToken?: string | null;
+  /** 前端唯一错误实例令牌，用于精确区分同 code+message 且无后端 operationId 的不同同步错误 */
+  errorToken?: string | null;
+  /** 被关闭的错误来源（本地按钮错误或外部同步状态错误） */
+  errorSource?: 'local' | 'external' | null;
+  error?: CommandError | null;
+}
+
 /** Sync.svelte 对外公开的 Props 接口（供 Toolbar.svelte / App.svelte 直接接入） */
 export interface SyncProps {
   /** 当前活动仓库快照（无仓库时为 null） */
   snapshot?: RepoSnapshot | null;
+  /** 当前仓库选择代次（用于跨仓与 A→B→A 同名仓回切时隔离异步反馈回写） */
+  selectionGeneration?: number;
   /** 当前仓库引用树快照（用于推导上游与 ahead/behind 差值） */
   refs?: RefTreeSnapshot | null;
   /** 可选显式覆盖当前上游三态（缺省由 snapshot + refs 自动推导） */
@@ -158,6 +191,10 @@ export interface SyncProps {
   canCancel?: boolean;
   /** 是否展示当前分支/上游/差值摘要条（默认 true） */
   showBranchSummary?: boolean;
+  /** 是否在控件行内渲染进度与错误反馈条（默认 true；主工具栏传 false 将反馈移至独立反馈区防单行挤压） */
+  inlineFeedback?: boolean;
+  /** 外置反馈模式下向父级同步本地 pendingKind / localError / localCancelling 变化 */
+  onLocalFeedbackChange?: (state: SyncLocalFeedbackState) => void;
   /** 同步跟踪摘要展示模式：默认 'full'（兼容独立挂载）；主工具栏传 'compact' 以消除重复的本地分支名 */
   trackingSummaryMode?: SyncTrackingSummaryMode;
   /** 快捷键展示平台（默认按宿主自动检测） */
@@ -174,6 +211,6 @@ export interface SyncProps {
   onPullStrategyChange?: (strategy: PullStrategy) => void;
   /** 点击取消同步按钮时的回调（交由父级触发真实后端取消） */
   onCancel?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
-  /** 用户手动关闭错误提示时的回调 */
-  onDismissError?: () => void;
+  /** 用户手动关闭错误提示时的回调（携带当前反馈条归属上下文以防误清其他仓库或非同源错误） */
+  onDismissError?: (context?: SyncFeedbackDismissContext) => void;
 }

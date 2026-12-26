@@ -8,7 +8,11 @@ import {
   type RefTreeSnapshot,
   type RepoSnapshot,
 } from '$lib/ipc';
-import type { ActivityControllerState } from '../components/toolbar/Activity.types';
+import { computeActivitySummary } from '../components/toolbar/Activity.taskModel';
+import type {
+  ActivityControllerState,
+  ActivitySummaryContext,
+} from '../components/toolbar/Activity.types';
 import type { ToolbarActivitySummary } from '../components/toolbar/Toolbar.types';
 import type { RepoUpstreamStatus } from './ref-tree';
 
@@ -61,19 +65,25 @@ export function computeShellLayoutStyle(
   return `--sidebar-ratio: ${sidebarRatio}; --middle-ratio: ${middleRatio}; --right-ratio: ${rightRatio}; --sidebar-width: ${sidebarWidth}px; --right-panel-width: ${rightPanelWidth}px; --working-copy-composer-ratio: ${layout.workingCopyComposerRatio};`;
 }
 
-/** 从 ActivityController 状态快照投影工具栏活动徽章摘要 */
+/** 从 ActivityController 状态快照按当前活跃仓库与最新快照投影工具栏活动徽章摘要 */
 export function buildToolbarActivitySummary(
   activityState: ActivityControllerState,
+  context?: ActivitySummaryContext,
 ): ToolbarActivitySummary {
+  const effectiveSummary = context
+    ? computeActivitySummary(activityState.tasks, context)
+    : activityState.summary;
   return {
-    runningCount: activityState.summary.runningCount,
-    failedCount: activityState.summary.failedCount,
-    completedCount: activityState.summary.completedCount,
-    cancelledCount: activityState.summary.cancelledCount,
-    totalCount: activityState.summary.totalCount,
-    activeTitle: activityState.summary.activeTitle,
-    hasRunning: activityState.summary.hasRunning,
-    hasFailure: activityState.summary.hasFailure,
+    runningCount: effectiveSummary.runningCount,
+    conflictCount: effectiveSummary.conflictCount,
+    failedCount: effectiveSummary.failedCount,
+    completedCount: effectiveSummary.completedCount,
+    cancelledCount: effectiveSummary.cancelledCount,
+    totalCount: effectiveSummary.totalCount,
+    activeTitle: effectiveSummary.activeTitle,
+    hasRunning: effectiveSummary.hasRunning,
+    hasConflict: effectiveSummary.hasConflict,
+    hasFailure: effectiveSummary.hasFailure,
   };
 }
 

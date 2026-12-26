@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import { listenIpcEvent, type UnlistenFn } from '$lib/ipc';
+  import { listenIpcEvent, type RepoSnapshot, type UnlistenFn } from '$lib/ipc';
   import {
     DEFAULT_MAX_LINES_PER_TASK,
     DEFAULT_MAX_TASKS,
@@ -15,8 +15,10 @@
     type ActivityOutputLine,
     type ActivityTaskRecord,
     type ActivityTaskSummary,
+    type ActivitySummaryContext,
     type StartActivityTaskInput,
     type AppendActivityOutputInput,
+    type ActivityCancelContext,
     type ActivityCancelHandler,
     type ActivityControllerState,
     type ActivityControllerOptions,
@@ -33,16 +35,19 @@
     createActivityController,
     ACTIVITY_COMMIT_HOOK_EVENT,
   } from './Activity.controller';
+  import { isRecoverableConflictError } from './Activity.taskModel';
   export {
     DEFAULT_MAX_LINES_PER_TASK, DEFAULT_MAX_TASKS, BACKEND_OPERATION_CANCEL_PREFIX,
     TERMINAL_ACTIVITY_STATUSES, invokeCancelBackendOperation, isTerminalActivityStatus,
     getActivityStatusLabel, formatActivityDuration, isSensitiveKeyName,
     redactActivityText, redactUnknownValue, redactCommandError,
-    computeActivitySummary, createActivityController, ACTIVITY_COMMIT_HOOK_EVENT,
+    computeActivitySummary, createActivityController, isRecoverableConflictError,
+    ACTIVITY_COMMIT_HOOK_EVENT,
     type ActivityTaskStatus, type ActivityHookOutputPayload, type ActivityOutputStream,
     type ActivityOutputLine, type ActivityTaskRecord, type ActivityTaskSummary,
-    type StartActivityTaskInput, type AppendActivityOutputInput, type ActivityCancelHandler,
-    type ActivityControllerState, type ActivityControllerOptions, type ActivityController,
+    type ActivitySummaryContext, type StartActivityTaskInput, type AppendActivityOutputInput,
+    type ActivityCancelContext, type ActivityCancelHandler, type ActivityControllerState, type ActivityControllerOptions,
+    type ActivityController,
   };
 </script>
 
@@ -59,6 +64,12 @@
     panelId?: string;
     /** 可选受控当前查看任务 ID */
     selectedTaskId?: string | null;
+    /** 可选当前活跃仓库 ID（用于按仓隔离当前待解决冲突徽标与同步任务取消权限） */
+    activeRepoId?: string | null;
+    /** 可选当前活跃仓库选择代次（用于阻止 A→B→A 回切后取消旧代次同步任务） */
+    activeSelectionGeneration?: number | null;
+    /** 可选当前活跃仓库最新快照（用于结合仓库状态计算当前待解决冲突计数） */
+    activeSnapshot?: RepoSnapshot | null;
     /** 是否自动订阅后端提交 Hook 实时输出事件（默认 true，组件卸载时立即解绑） */
     listenCommitHookEvents?: boolean;
     /** 卸载时是否销毁控制器（外部传入控制器默认 false，内部自建默认 true） */
@@ -76,6 +87,9 @@
     open = true,
     panelId = 'turret-activity-panel',
     selectedTaskId = undefined,
+    activeRepoId = undefined,
+    activeSelectionGeneration = undefined,
+    activeSnapshot = undefined,
     listenCommitHookEvents = true,
     disposeOnUnmount,
     onClose,
@@ -146,6 +160,17 @@
     return activeController.getState();
   });
 
+  const displaySummary = $derived.by<ActivityTaskSummary>(() => {
+    void stateVersionTick;
+    if (activeRepoId !== undefined || activeSnapshot !== undefined) {
+      return activeController.getSummary({
+        ...(activeRepoId !== undefined ? { activeRepoId } : {}),
+        ...(activeSnapshot !== undefined ? { activeSnapshot } : {}),
+      });
+    }
+    return controllerState.summary;
+  });
+
   const effectiveSelectedTask = $derived.by<ActivityTaskRecord | null>(() => {
     const tasks = controllerState.tasks;
     if (tasks.length === 0) {
@@ -166,17 +191,70 @@
     controllerState.tasks.some((task) => isTerminalActivityStatus(task.status)),
   );
 
+  const cancelContext = $derived<ActivityCancelContext | undefined>(
+    activeRepoId !== undefined || activeSelectionGeneration !== undefined
+      ? {
+          ...(activeRepoId !== undefined ? { activeRepoId } : {}),
+          ...(activeSelectionGeneration !== undefined
+            ? { activeSelectionGeneration }
+            : {}),
+        }
+      : undefined,
+  );
+
+  // 仅对显式绑定 selectionGeneration 的任务（如远端同步）校验活跃会话归属，非同步任务保持既有交互语义
+  const isSelectedTaskStaleSyncSession = $derived.by<boolean>(() => {
+    void stateVersionTick;
+    const task = effectiveSelectedTask;
+    if (
+      task === null ||
+      task.selectionGeneration === null ||
+      task.selectionGeneration === undefined
+    ) {
+      return false;
+    }
+    const effectiveActiveRepoId =
+      activeRepoId !== undefined
+        ? activeRepoId
+        : activeController.getActiveRepoId?.();
+    if (
+      effectiveActiveRepoId !== undefined &&
+      task.repoId !== null &&
+      effectiveActiveRepoId !== task.repoId
+    ) {
+      return true;
+    }
+    const effectiveActiveGen =
+      activeSelectionGeneration !== undefined
+        ? activeSelectionGeneration
+        : (activeController.getActiveSelectionGeneration?.() ?? undefined);
+    if (
+      effectiveActiveGen !== undefined &&
+      effectiveActiveGen !== null &&
+      effectiveActiveGen !== task.selectionGeneration
+    ) {
+      return true;
+    }
+    if (activeSelectionGeneration === null) {
+      return true;
+    }
+    return false;
+  });
+
   const canCancelSelected = $derived<boolean>(
     effectiveSelectedTask !== null &&
+      !isSelectedTaskStaleSyncSession &&
       activeController.canCancel(
         effectiveSelectedTask.taskId,
         Boolean(onCancelTask),
+        cancelContext,
       ),
   );
 
   const showCancelSelectedButton = $derived<boolean>(
     effectiveSelectedTask !== null &&
       effectiveSelectedTask.status === 'running' &&
+      !isSelectedTaskStaleSyncSession &&
       (canCancelSelected || effectiveSelectedTask.cancelling),
   );
 
@@ -189,7 +267,11 @@
     if (!effectiveSelectedTask || !canCancelSelected) {
       return;
     }
-    void activeController.requestCancel(effectiveSelectedTask.taskId, onCancelTask);
+    void activeController.requestCancel(
+      effectiveSelectedTask.taskId,
+      onCancelTask,
+      cancelContext,
+    );
   }
 
   function handleClearFinished(): void {
@@ -206,8 +288,9 @@
     data-testid="activity-panel"
     data-non-modal="true"
     data-modal="false"
-    data-running-count={controllerState.summary.runningCount}
-    data-failed-count={controllerState.summary.failedCount}
+    data-running-count={displaySummary.runningCount}
+    data-conflict-count={displaySummary.conflictCount}
+    data-failed-count={displaySummary.failedCount}
     data-active-subscriptions={controllerState.activeSubscriptionCount}
   >
     <header class="activity-header">
@@ -216,18 +299,24 @@
         <span
           class={[
             'activity-badge',
-            controllerState.summary.hasRunning && 'activity-badge-running',
-            !controllerState.summary.hasRunning &&
-              controllerState.summary.hasFailure &&
+            displaySummary.hasRunning && 'activity-badge-running',
+            !displaySummary.hasRunning &&
+              displaySummary.hasFailure &&
               'activity-badge-failed',
+            !displaySummary.hasRunning &&
+              !displaySummary.hasFailure &&
+              displaySummary.hasConflict &&
+              'activity-badge-conflict',
           ]}
           data-testid="activity-summary-badge"
           aria-live="polite"
         >
-          {#if controllerState.summary.hasRunning}
-            运行中 {controllerState.summary.runningCount}
-          {:else if controllerState.summary.hasFailure}
-            失败 {controllerState.summary.failedCount}
+          {#if displaySummary.hasRunning}
+            运行中 {displaySummary.runningCount}
+          {:else if displaySummary.hasFailure}
+            失败 {displaySummary.failedCount}
+          {:else if displaySummary.hasConflict}
+            冲突待解决 {displaySummary.conflictCount}
           {:else}
             空闲
           {/if}
@@ -367,12 +456,19 @@
 
             {#if effectiveSelectedTask.errorSummary}
               <div
-                class="activity-error-banner"
-                role="alert"
+                class={[
+                  'activity-error-banner',
+                  effectiveSelectedTask.status === 'conflict' &&
+                    'activity-conflict-banner',
+                ]}
+                role={effectiveSelectedTask.status === 'conflict' ? 'status' : 'alert'}
                 data-testid="activity-error-summary"
                 data-error-code={effectiveSelectedTask.errorCode ?? ''}
+                data-task-status={effectiveSelectedTask.status}
               >
-                {#if effectiveSelectedTask.errorCode}
+                {#if effectiveSelectedTask.status === 'conflict'}
+                  <strong class="error-code">[冲突待解决]</strong>
+                {:else if effectiveSelectedTask.errorCode}
                   <strong class="error-code">[{effectiveSelectedTask.errorCode}]</strong>
                 {/if}
                 <span>{effectiveSelectedTask.errorSummary}</span>
@@ -478,6 +574,11 @@
   .activity-badge-failed {
     background: var(--status-error-bg);
     color: var(--status-error-text);
+  }
+
+  .activity-badge-conflict {
+    background: var(--status-warning-bg);
+    color: var(--status-warning-text);
   }
 
   .activity-non-modal-hint {
@@ -671,6 +772,11 @@
     color: var(--status-success-text);
   }
 
+  .status-pill-conflict {
+    background: var(--status-warning-bg);
+    color: var(--status-warning-text);
+  }
+
   .status-pill-failed {
     background: var(--status-error-bg);
     color: var(--status-error-text);
@@ -690,6 +796,11 @@
     color: var(--status-error-text);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
     font-size: var(--font-size-xs);
+  }
+
+  .activity-conflict-banner {
+    background: var(--status-warning-bg);
+    color: var(--status-warning-text);
   }
 
   .error-code {

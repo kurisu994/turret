@@ -72,16 +72,112 @@ export function createToolbarController(
 
   let lastDispatch: ToolbarDispatchOutcome | null = null;
   let lastError: CommandError | null = null;
+  let lastErrorScope: {
+    repoId: string | null | undefined;
+    generation: number | undefined;
+    operationId: string | null;
+  } | null = null;
+  let dispatchSeq = 0;
+  let clearErrorEpoch = 0;
+  const latestDispatchSeqByAction = new Map<string, number>();
   let disposed = false;
 
-  const handlerRegistry = createToolbarHandlerRegistry({
+  interface DispatchExecutionScope {
+    actionId: string;
+    repoId: string | null | undefined;
+    generation: number | undefined;
+    seq: number;
+    startClearEpoch: number;
+  }
+
+  function getCurrentRepoId(): string | null | undefined {
+    return options.getActiveRepoId ? options.getActiveRepoId() : undefined;
+  }
+
+  function getCurrentGeneration(): number | undefined {
+    const getter = options.getSelectionEpoch ?? options.getRepoGeneration;
+    return getter ? getter() : undefined;
+  }
+
+  function captureDispatchScope(actionId: string): DispatchExecutionScope {
+    dispatchSeq += 1;
+    const seq = dispatchSeq;
+    latestDispatchSeqByAction.set(actionId, seq);
+    return {
+      actionId,
+      repoId: getCurrentRepoId(),
+      generation: getCurrentGeneration(),
+      seq,
+      startClearEpoch: clearErrorEpoch,
+    };
+  }
+
+  /**
+   * 统一校验异步动作失败回写是否仍归属当前活跃仓库、选择代次与有效操作：
+   * 覆盖按钮、快捷键、原生菜单与 actionsStore 直调四类入口，防止旧仓/旧代次迟到失败污染当前通用错误条。
+   */
+  function canAcceptAsyncError(
+    scope: DispatchExecutionScope,
+    error: CommandError,
+  ): boolean {
+    if (disposed) {
+      return false;
+    }
+    if (scope.repoId !== undefined && getCurrentRepoId() !== scope.repoId) {
+      return false;
+    }
+    if (
+      scope.generation !== undefined &&
+      getCurrentGeneration() !== scope.generation
+    ) {
+      return false;
+    }
+    if (scope.startClearEpoch !== clearErrorEpoch) {
+      return false;
+    }
+    if (latestDispatchSeqByAction.get(scope.actionId) !== scope.seq) {
+      return false;
+    }
+    const rawOpId =
+      typeof error.operationId === 'string' && error.operationId.trim().length > 0
+        ? error.operationId.trim()
+        : null;
+    if (
+      rawOpId !== null &&
+      options.isErrorOperationIdValid !== undefined &&
+      !options.isErrorOperationIdValid(scope.actionId, rawOpId)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function recordScopedError(
+    scope: DispatchExecutionScope,
+    error: CommandError,
+  ): void {
+    if (!canAcceptAsyncError(scope, error)) {
+      return;
+    }
+    lastError = error;
+    lastErrorScope = {
+      repoId: scope.repoId,
+      generation: scope.generation,
+      operationId: error.operationId ?? null,
+    };
+  }
+
+  const handlerRegistry = createToolbarHandlerRegistry<DispatchExecutionScope>({
     initialActions: options.actions ?? actionsStore,
     bindStoreImmediately: options.bindStoreImmediately ?? true,
     executionGuard,
     isDisposed: () => disposed,
     now,
-    onDirectStart: () => {
+    onDirectStart: (actionId) => {
+      const scope = captureDispatchScope(actionId);
       lastError = null;
+      lastErrorScope = null;
+      return scope;
     },
     onDirectSuccess: (actionId, outcome) => {
       dispatchCountByAction.set(
@@ -90,8 +186,8 @@ export function createToolbarController(
       );
       lastDispatch = outcome;
     },
-    onDirectError: (error, outcome) => {
-      lastError = error;
+    onDirectError: (error, outcome, scope) => {
+      recordScopedError(scope, error);
       lastDispatch = outcome;
     },
     onStateChange: () => {
@@ -109,6 +205,7 @@ export function createToolbarController(
     },
     onError: (error) => {
       lastError = error;
+      lastErrorScope = null;
     },
     onStateChange: () => {
       notify();
@@ -138,10 +235,23 @@ export function createToolbarController(
     for (const [id, count] of dispatchCountByAction.entries()) {
       counts[id] = count;
     }
+    let visibleLastError = lastError;
+    if (visibleLastError !== null && lastErrorScope !== null) {
+      const currentRepoId = getCurrentRepoId();
+      const currentGen = getCurrentGeneration();
+      if (
+        (lastErrorScope.repoId !== undefined &&
+          currentRepoId !== lastErrorScope.repoId) ||
+        (lastErrorScope.generation !== undefined &&
+          currentGen !== lastErrorScope.generation)
+      ) {
+        visibleLastError = null;
+      }
+    }
     return {
       inFlightActionIds: executionGuard.getInFlightActionIds(),
       lastDispatch,
-      lastError,
+      lastError: visibleLastError,
       dispatchCountByAction: counts,
       nativeMenuBound: nativeMenuManager.isBound(),
       disposed,
@@ -307,8 +417,10 @@ export function createToolbarController(
       return skippedOutcome;
     }
 
+    const executionScope = captureDispatchScope(actionId);
     executionGuard.markStarted(actionId, invocationToken, currentMs, source);
     lastError = null;
+    lastErrorScope = null;
     notify();
 
     const linkedActions = handlerRegistry.getLinkedActions();
@@ -323,7 +435,7 @@ export function createToolbarController(
               ? sanitizeToolbarError(storeResult.error)
               : undefined;
             if (failedError) {
-              lastError = failedError;
+              recordScopedError(executionScope, failedError);
             }
             const failedOutcome: ToolbarDispatchOutcome = {
               actionId,
@@ -385,7 +497,7 @@ export function createToolbarController(
       return okOutcome;
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
-      lastError = normalized;
+      recordScopedError(executionScope, normalized);
       const errOutcome: ToolbarDispatchOutcome = {
         actionId,
         source,
@@ -462,10 +574,12 @@ export function createToolbarController(
   }
 
   function clearError(): void {
-    if (lastError === null) {
+    clearErrorEpoch += 1;
+    if (lastError === null && lastErrorScope === null) {
       return;
     }
     lastError = null;
+    lastErrorScope = null;
     notify();
   }
 

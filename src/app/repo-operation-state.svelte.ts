@@ -60,6 +60,7 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
 
   const activeSyncChannelByRepo = new Map<string, SyncChannelBinding>();
   const activeSyncTaskIdByRepo = new Map<string, SyncTaskBinding>();
+  const rawSyncLastErrorByRepo = new Map<string, import('$lib/ipc').CommandError | null>();
 
   /** 判断指定仓库当前是否有任意在途写/同步操作（按仓隔离，绝不跨仓互斥） */
   function isRepoBusyNow(repoId: string): boolean {
@@ -150,7 +151,15 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   ): void {
     const current = syncActivityByRepo[repoId] ?? createIdleSyncActivityState();
     const updated = updater(current);
+    rawSyncLastErrorByRepo.set(repoId, updated.lastError);
     syncActivityByRepo = { ...syncActivityByRepo, [repoId]: updated };
+  }
+
+  /** 读取未经 $state Proxy 包装的原始同步错误对象引用，用于无令牌场景的严格对象引用核验 */
+  function getRawSyncLastError(
+    repoId: string,
+  ): import('$lib/ipc').CommandError | null {
+    return rawSyncLastErrorByRepo.get(repoId) ?? null;
   }
 
   /** 读取指定仓库的同步活动状态（缺省返回空闲态） */
@@ -345,6 +354,7 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     updateRepoSyncActivity,
     getSyncActivity,
     getStoredSyncActivity,
+    getRawSyncLastError,
     markRepoNeedsRecovery,
     clearRepoNeedsRecovery,
     getPullStrategy,

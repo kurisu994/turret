@@ -129,12 +129,14 @@ export interface ToolbarRepoSummary {
 /** 与 Activity.svelte 摘要结构对齐的工具栏活动指示器数据 */
 export interface ToolbarActivitySummary {
   runningCount: number;
+  conflictCount?: number;
   failedCount: number;
   completedCount?: number;
   cancelledCount?: number;
   totalCount?: number;
   activeTitle: string | null;
   hasRunning: boolean;
+  hasConflict?: boolean;
   hasFailure: boolean;
 }
 
@@ -247,6 +249,8 @@ export interface ToolbarControllerOptions {
   onCheckoutBranch?: LocalActionHandler;
   /** 可选宿主补充能力守卫（用于将 Pull 冲突/Detached、Push/NewBranch Unborn 等额外禁用态同步至菜单与快捷键） */
   isActionAllowedByHost?: (actionId: string) => boolean;
+  /** 可选错误操作 ID 有效性校验（返回 false 时拒绝将过期的异步错误写入通用工具栏错误条） */
+  isErrorOperationIdValid?: (actionId: string, operationId: string) => boolean;
 }
 
 /** 原生菜单事件处理附加校验选项 */
@@ -454,6 +458,23 @@ export function buildToolbarRepoSummary(
     operationKind: snapshot.operationKind,
     operationLabel,
     conflictCount: Math.max(0, snapshot.conflictCount),
+  };
+}
+
+/**
+ * 将含斜杠的分支或引用名按最后一个 `/` 拆分为前缀与末段（末段保留前导 `/`）：
+ * 在顶栏宽度受限时优先压缩前缀并尽量保留末段（如 feature/login、feature/browse）清晰可辨。
+ */
+export function splitSlashedBranchDisplay(
+  raw: string,
+): { prefix: string; leaf: string } | null {
+  const lastSlash = raw.lastIndexOf('/');
+  if (lastSlash <= 0 || lastSlash >= raw.length - 1) {
+    return null;
+  }
+  return {
+    prefix: raw.slice(0, lastSlash),
+    leaf: raw.slice(lastSlash),
   };
 }
 
