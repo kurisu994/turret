@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { render } from 'svelte/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_MAIN_LAYOUT,
@@ -33,6 +34,7 @@ import {
   deriveBootstrapHealthText,
   deriveStatusBarSummary,
 } from '../../src/app/shell-projections';
+import { evaluateToolbarRowLayout } from './layout-css-verifier';
 
 function makeInMemoryLayoutAdapter(
   initial: ReadonlyArray<LayoutSnapshot> = [],
@@ -431,7 +433,7 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     const readPxToken = (cssBlock: string, token: string): number => {
       const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const m = new RegExp(`${escaped}:\\s*(\\d+)px`).exec(cssBlock);
-      expect(m, `Missing pixel token ${token}`).not.toBeNull();
+      expect(m, `缺少像素变量 ${token}`).not.toBeNull();
       return Number(m![1]);
     };
 
@@ -456,5 +458,510 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     expect(narrowSummaryMin).toBeGreaterThanOrEqual(
       narrowRepoMin + narrowHeadMin + narrowGroupGap,
     );
+  });
+
+  it('P1-2：1280px 常规宽窗下主工具栏在 Working Copy 与 History（含远端分叉与 Ref 徽章）均满足单行宽度预算不折行', () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    const actionGroupSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActionGroup.svelte'),
+      'utf8',
+    );
+    const activityToggleSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActivityToggle.svelte'),
+      'utf8',
+    );
+    const pullSplitSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
+      'utf8',
+    );
+
+    // 精确提取单个 CSS 规则块（按大括号配对深度截取，绝不跨 `}` 匹配其他规则）
+    const extractCssRuleBlock = (source: string, selector: string): string => {
+      const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/.exec(source);
+      const css = styleMatch ? styleMatch[1] : source;
+      const escaped = selector
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s+/g, '\\s+');
+      const pattern = new RegExp(`(?:^|[};*/\\s])${escaped}\\s*\\{`, 'g');
+      const match = pattern.exec(css);
+      expect(match, `未找到 CSS 规则块：${selector}`).not.toBeNull();
+      const openBraceIdx = css.indexOf('{', match!.index);
+      let depth = 0;
+      for (let i = openBraceIdx; i < css.length; i += 1) {
+        const ch = css[i];
+        if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return css.slice(openBraceIdx + 1, i);
+          }
+        }
+      }
+      throw new Error(`CSS 规则块大括号未闭合：${selector}`);
+    };
+
+    // 1. 左侧摘要不再贪婪占满剩余空间导致右侧动作组折行，动作组宽窗靠右、窄窗复原（严格限定在对应规则块内，绝不跨规则误匹配）
+    const repoSummaryRule = extractCssRuleBlock(repoSummarySrc, '.toolbar-repo-summary');
+    expect(repoSummaryRule).toContain('flex: 0 1 auto;');
+    expect(repoSummaryRule).not.toContain('flex: 1 1 auto;');
+    // 反向故障样本验证（P2-07）：若将 .toolbar-repo-summary 改回 flex: 1 1 auto，规则块断言必定失效
+    const brokenRepoSummarySrc = repoSummarySrc.replace(
+      /(\.toolbar-repo-summary\s*\{[^}]*?)flex:\s*0 1 auto;/,
+      '$1flex: 1 1 auto;',
+    );
+    expect(extractCssRuleBlock(brokenRepoSummarySrc, '.toolbar-repo-summary')).not.toContain(
+      'flex: 0 1 auto;',
+    );
+
+    const actionGroupRule = extractCssRuleBlock(actionGroupSrc, '.toolbar-action-group');
+    expect(actionGroupRule).toContain('margin-left: auto;');
+    const actionGroupNarrowMedia = extractCssRuleBlock(
+      actionGroupSrc,
+      '@media (max-width: 960px)',
+    );
+    expect(
+      extractCssRuleBlock(actionGroupNarrowMedia, '.toolbar-action-group'),
+    ).toContain('margin-left: 0;');
+
+    // 2. ≤1320px 宽窗下将次高频图标按钮与装饰文本紧凑化（Open Repo / Refresh 紧凑图标态、隐藏 Activity Idle 与 Pull 策略徽标），保留完整 title/aria 与下拉能力
+    const actionGroupCompactMedia = extractCssRuleBlock(
+      actionGroupSrc,
+      '@media (max-width: 1320px)',
+    );
+    expect(
+      extractCssRuleBlock(actionGroupCompactMedia, '.toolbar-btn-label-collapsible'),
+    ).toContain('display: none;');
+
+    const activityCompactMedia = extractCssRuleBlock(
+      activityToggleSrc,
+      '@media (max-width: 1320px)',
+    );
+    expect(
+      extractCssRuleBlock(activityCompactMedia, '.activity-idle-label'),
+    ).toContain('display: none;');
+
+    const pullSplitCompactMedia = extractCssRuleBlock(
+      pullSplitSrc,
+      '@media (max-width: 1320px)',
+    );
+    expect(
+      extractCssRuleBlock(pullSplitCompactMedia, '.sync-strategy-chip'),
+    ).toContain('display: none;');
+
+    // 3. 1280px 像素宽度预算与最坏多位差值（↑999+ ↓999+）单行验证（P2-03 & P2-07）
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const pushSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Push.svelte'),
+      'utf8',
+    );
+    const toolbarRowEval = evaluateToolbarRowLayout({
+      appCss,
+      toolbarSrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+      pullBadgeText: '↓999+',
+      pushBadgeText: '↑999+',
+      hasHistoryRefPill: true,
+    });
+    expect(toolbarRowEval.totalRowWidth).toBeLessThanOrEqual(toolbarRowEval.availableWidth);
+    expect(toolbarRowEval.scrollWidth).toBeLessThanOrEqual(toolbarRowEval.clientWidth);
+    expect(toolbarRowEval.fitsSingleRow).toBe(true);
+
+    // P2-07 故障样本 2（内存注入）：将工具栏动作组强制设置为 1400px 宽度，断言 1280px 工具栏单行校验必定失败
+    const brokenWideActionGroupSrc = actionGroupSrc.replace(
+      /(\.toolbar-action-group\s*\{)/,
+      '$1\n    width: 1400px;',
+    );
+    const brokenToolbarEval = evaluateToolbarRowLayout({
+      appCss,
+      toolbarSrc,
+      actionGroupSrc: brokenWideActionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+      pullBadgeText: '↓999+',
+      pushBadgeText: '↑999+',
+      hasHistoryRefPill: true,
+    });
+    expect(brokenToolbarEval.actionGroupWidth).toBeGreaterThanOrEqual(1400);
+    expect(brokenToolbarEval.scrollWidth).toBeGreaterThan(brokenToolbarEval.clientWidth);
+    expect(brokenToolbarEval.fitsSingleRow).toBe(false);
+  });
+
+  it('P2-03 & P2-04：工具栏多位同步差值紧凑展示不溢出且保留完整无障碍数值，分支选择器同步压缩差值，顶栏分离头直接显示 7 位短哈希', async () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const desktopCss = appCss.slice(0, appCss.indexOf('@media (max-width: 960px)'));
+    const actionGroupSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActionGroup.svelte'),
+      'utf8',
+    );
+    const branchSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+    const { default: SyncTrackingSummary } = await import(
+      '../../src/components/toolbar/SyncTrackingSummary.svelte'
+    );
+    const { default: Branch } = await import(
+      '../../src/components/toolbar/Branch.svelte'
+    );
+    const { formatCompactSyncDeltaCount } = await import(
+      '../../src/components/toolbar/Sync.helpers'
+    );
+    const { default: ToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/ToolbarRepoSummary.svelte'
+    );
+    const { buildToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/Toolbar.types'
+    );
+
+    const extractCssRuleBlock = (source: string, selector: string): string => {
+      const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/.exec(source);
+      const css = styleMatch ? styleMatch[1] : source;
+      const escaped = selector
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s+/g, '\\s+');
+      const pattern = new RegExp(`(?:^|[};*/\\s])${escaped}\\s*\\{`, 'g');
+      const match = pattern.exec(css);
+      expect(match, `未找到 CSS 规则块：${selector}`).not.toBeNull();
+      const openBraceIdx = css.indexOf('{', match!.index);
+      let depth = 0;
+      for (let i = openBraceIdx; i < css.length; i += 1) {
+        const ch = css[i];
+        if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return css.slice(openBraceIdx + 1, i);
+          }
+        }
+      }
+      throw new Error(`CSS 规则块大括号未闭合：${selector}`);
+    };
+
+    // 1. P2-03：紧凑差值格式化与多位数字（1234）防溢出验证
+    expect(formatCompactSyncDeltaCount(0)).toBe('0');
+    expect(formatCompactSyncDeltaCount(3)).toBe('3');
+    expect(formatCompactSyncDeltaCount(999)).toBe('999');
+    expect(formatCompactSyncDeltaCount(1234)).toBe('999+');
+
+    const compactLargeHtml = render(SyncTrackingSummary, {
+      props: {
+        mode: 'compact',
+        tracking: {
+          hasRepo: true,
+          repoId: 'repo-large-delta',
+          headKind: 'Normal',
+          branchName: 'main',
+          headDisplayLabel: 'main',
+          upstreamStatus: 'configured',
+          upstreamFullName: 'refs/remotes/origin/main',
+          upstreamDisplayName: 'origin/main',
+          remoteName: 'origin',
+          ahead: 1234,
+          behind: 1234,
+          diverged: true,
+          hasAheadBehind: true,
+          lastFetchTimestampMs: null,
+        },
+      },
+    }).body;
+    expect(compactLargeHtml).toContain('↑999+');
+    expect(compactLargeHtml).toContain('↓999+');
+    expect(compactLargeHtml).toContain('分叉');
+    expect(compactLargeHtml).toContain('data-ahead-count="1234"');
+    expect(compactLargeHtml).toContain('data-behind-count="1234"');
+    expect(compactLargeHtml).toContain('领先上游 1234 个提交');
+    expect(compactLargeHtml).toContain('落后上游 1234 个提交');
+    expect(compactLargeHtml).toContain('aria-label="领先 1234 个提交，落后 1234 个提交"');
+
+    // full 模式下保留完整数值，不折叠
+    const fullLargeHtml = render(SyncTrackingSummary, {
+      props: {
+        mode: 'full',
+        tracking: {
+          hasRepo: true,
+          repoId: 'repo-large-delta',
+          headKind: 'Normal',
+          branchName: 'main',
+          headDisplayLabel: 'main',
+          upstreamStatus: 'configured',
+          upstreamFullName: 'refs/remotes/origin/main',
+          upstreamDisplayName: 'origin/main',
+          remoteName: 'origin',
+          ahead: 1234,
+          behind: 1234,
+          diverged: true,
+          hasAheadBehind: true,
+          lastFetchTimestampMs: null,
+        },
+      },
+    }).body;
+    expect(fullLargeHtml).toContain('↑1234');
+    expect(fullLargeHtml).toContain('↓1234');
+
+    // P2-03 分支选择器多位差值（↑1234 ↓1234）回归：独立渲染统一压缩为 ↑999+ / ↓999+ 并保留完整 title/aria-label，主工具栏模式不重复渲染差值
+    const largeDeltaSnapshot = {
+      repoId: 'repo-branch-large-delta',
+      worktreePath: '/tmp/repo-branch-large-delta',
+      gitDirPath: '/tmp/repo-branch-large-delta/.git',
+      stateVersion: 5,
+      indexVersion: 2,
+      headKind: 'Normal' as const,
+      headBranch: 'main',
+      headOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      operationKind: 'None' as const,
+      operationStep: null,
+      operationTotal: null,
+      conflictCount: 0,
+      conflictedPaths: [],
+      files: [
+        {
+          repoPath: 'src/index.ts',
+          displayPath: 'src/index.ts',
+          indexStatus: 'Modified' as const,
+          worktreeStatus: 'Unmodified' as const,
+          oldPath: null,
+          isConflicted: false,
+        },
+      ],
+      allowedActions: {
+        hasStagedChanges: true,
+        canCommit: true,
+        canStage: true,
+        canUnstage: true,
+        canContinueOperation: false,
+        canSkipOperation: false,
+        canAbortOperation: false,
+        canCreateBranchAtHead: true,
+      },
+    };
+    const largeDeltaRefs = {
+      repoId: 'repo-branch-large-delta',
+      stateVersion: 5,
+      headRef: 'refs/heads/main',
+      headOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      dirty: true,
+      lastFetchTimestampMs: null,
+      localBranches: [
+        {
+          fullName: 'refs/heads/main',
+          shortName: 'main',
+          kind: 'LocalBranch' as const,
+          targetOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          isHead: true,
+          upstreamFullName: 'refs/remotes/origin/main',
+          aheadBehind: { ahead: 1234, behind: 1234, diverged: true },
+          remoteName: 'origin',
+        },
+      ],
+      remoteBranches: [],
+      tags: [],
+    };
+
+    const standaloneBranchHtml = render(Branch, {
+      props: {
+        snapshot: largeDeltaSnapshot,
+        refs: largeDeltaRefs,
+      },
+    }).body;
+    expect(standaloneBranchHtml).toContain('branch-trigger-btn-with-delta');
+    expect(standaloneBranchHtml).toContain('↑999+');
+    expect(standaloneBranchHtml).toContain('↓999+');
+    expect(standaloneBranchHtml).not.toContain('↑1234');
+    expect(standaloneBranchHtml).not.toContain('↓1234');
+    expect(standaloneBranchHtml).toContain('data-ahead-count="1234"');
+    expect(standaloneBranchHtml).toContain('data-behind-count="1234"');
+    expect(standaloneBranchHtml).toContain('领先 1234 个提交，落后 1234 个提交');
+    expect(standaloneBranchHtml).toContain('领先上游 1234 个提交');
+    expect(standaloneBranchHtml).toContain('落后上游 1234 个提交');
+
+    // 主工具栏模式（hideTriggerDelta=true）下不重复渲染内嵌差值，完整差值仍保留在按钮 title / aria-label 中
+    const compactToolbarBranchHtml = render(Branch, {
+      props: {
+        snapshot: largeDeltaSnapshot,
+        refs: largeDeltaRefs,
+        hideTriggerDelta: true,
+      },
+    }).body;
+    expect(compactToolbarBranchHtml).not.toContain('data-testid="toolbar-branch-ahead-behind"');
+    expect(compactToolbarBranchHtml).not.toContain('branch-trigger-btn-with-delta');
+    expect(compactToolbarBranchHtml).toContain('领先 1234 个提交，落后 1234 个提交');
+    expect(actionGroupSrc).toContain('hideTriggerDelta={true}');
+
+    // 精确校验 Branch.svelte 触发按钮防溢出与分支名最小可读宽度样式
+    const branchBtnRule = extractCssRuleBlock(branchSrc, '.branch-trigger-btn');
+    expect(branchBtnRule).toContain('overflow: hidden;');
+    expect(branchBtnRule).toContain('box-sizing: border-box;');
+    const branchBtnWithDeltaRule = extractCssRuleBlock(branchSrc, '.branch-trigger-btn-with-delta');
+    expect(branchBtnWithDeltaRule).toContain('var(--toolbar-branch-with-delta-max-width)');
+    const branchLabelRule = extractCssRuleBlock(branchSrc, '.branch-trigger-label');
+    expect(branchLabelRule).toContain('min-width: var(--toolbar-branch-label-min-width);');
+
+    // 核算含多位差值的分支按钮安全上限与分支名可读宽度预算：图标(13) + 分支名最小宽(32) + 脏标记(7) + ↑999+↓999+(75) + 箭头(12) + 边距/间距(30) <= 上限
+    const branchWithDeltaMax = /--toolbar-branch-with-delta-max-width:\s*(\d+)px/.exec(desktopCss);
+    const branchLabelMin = /--toolbar-branch-label-min-width:\s*(\d+)px/.exec(desktopCss);
+    expect(branchWithDeltaMax, '缺少像素变量 --toolbar-branch-with-delta-max-width').not.toBeNull();
+    expect(branchLabelMin, '缺少像素变量 --toolbar-branch-label-min-width').not.toBeNull();
+    expect(Number(branchLabelMin![1])).toBeGreaterThanOrEqual(28);
+    expect(Number(branchWithDeltaMax![1])).toBeGreaterThanOrEqual(
+      13 + Number(branchLabelMin![1]) + 7 + 75 + 12 + 30,
+    );
+
+    // 紧凑同步胶囊最大宽度足以完整容纳 ↑999+ ↓999+ 分叉（约 114px）而不溢出至相邻 Fetch 按钮
+    const trackingCompactMatch = /--toolbar-tracking-compact-max-width:\s*(\d+)px/.exec(desktopCss);
+    expect(trackingCompactMatch, '缺少像素变量 --toolbar-tracking-compact-max-width').not.toBeNull();
+    expect(Number(trackingCompactMatch![1])).toBeGreaterThanOrEqual(116);
+
+    // 1b. P2-03 整条工具栏统一渲染回归：双向八位同步差值（12345678）+ 超长引用同时存在，断言 Pull / Push 均紧凑展示 999+ 且无障碍文案完整保留 12345678，整行不超 1280px
+    const { default: Toolbar } = await import('../../src/components/toolbar/Toolbar.svelte');
+    const longRefName = 'feature/very-long-release-branch-identifier-2026-q4';
+    const eightDigitSnapshot = {
+      ...largeDeltaSnapshot,
+      repoId: 'repo-eight-digit-toolbar',
+      headBranch: longRefName,
+    };
+    const eightDigitRefs = {
+      ...largeDeltaRefs,
+      repoId: 'repo-eight-digit-toolbar',
+      headRef: `refs/heads/${longRefName}`,
+      localBranches: [
+        {
+          ...largeDeltaRefs.localBranches[0],
+          fullName: `refs/heads/${longRefName}`,
+          shortName: longRefName,
+          aheadBehind: { ahead: 12345678, behind: 12345678, diverged: true },
+        },
+      ],
+    };
+
+    const fullToolbarHtml = render(Toolbar, {
+      props: {
+        snapshot: eightDigitSnapshot,
+        refs: eightDigitRefs,
+        enableM11cControls: true,
+        bindNativeMenu: false,
+      },
+    }).body;
+    // 同步摘要、Pull 与 Push 按钮全部以紧凑 999+ 显示，绝不把八位数字直接塞进按钮正文
+    expect(fullToolbarHtml).not.toContain('↓12345678');
+    expect(fullToolbarHtml).not.toContain('↑12345678');
+    expect(fullToolbarHtml).toMatch(/data-testid="sync-pull-behind-badge"[^>]*>↓999\+<\/span>/);
+    expect(fullToolbarHtml).toMatch(/data-testid="push-ahead-badge"[^>]*>↑999\+<\/span>/);
+    expect(fullToolbarHtml).toContain('data-behind-count="12345678"');
+    expect(fullToolbarHtml).toContain('data-ahead-count="12345678"');
+    // Pull 与 Push 按钮及徽标的 title / aria-label 均保留完整八位数值
+    expect(fullToolbarHtml).toContain('落后上游 12345678 个提交');
+    expect(fullToolbarHtml).toContain('待推送 12345678 个提交');
+    expect(fullToolbarHtml).toContain('领先 12345678 个提交，落后 12345678 个提交');
+    expect(fullToolbarHtml).not.toContain('data-testid="toolbar-branch-ahead-behind"');
+
+    // 从真实渲染 HTML 提取 Pull / Push 徽标文本并送入 1280px 单行布局校验
+    const pullBadgeMatch = /data-testid="sync-pull-behind-badge"[^>]*>([^<]+)<\/span>/.exec(
+      fullToolbarHtml,
+    );
+    const pushBadgeMatch = /data-testid="push-ahead-badge"[^>]*>([^<]+)<\/span>/.exec(
+      fullToolbarHtml,
+    );
+    expect(pullBadgeMatch?.[1].trim()).toBe('↓999+');
+    expect(pushBadgeMatch?.[1].trim()).toBe('↑999+');
+
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const pullSplitSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
+      'utf8',
+    );
+    const pushSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Push.svelte'),
+      'utf8',
+    );
+    const activityToggleSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActivityToggle.svelte'),
+      'utf8',
+    );
+    const fullRowEval = evaluateToolbarRowLayout({
+      appCss,
+      toolbarSrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+      pullBadgeText: pullBadgeMatch![1].trim(),
+      pushBadgeText: pushBadgeMatch![1].trim(),
+      hasHistoryRefPill: true,
+    });
+    expect(fullRowEval.fitsSingleRow).toBe(true);
+    expect(fullRowEval.scrollWidth).toBeLessThanOrEqual(fullRowEval.clientWidth);
+
+    // 反向校验：若 Pull / Push 仍渲染未压缩八位差值，1280px 整行宽度必然超限并检出折行风险
+    const uncompressedRowEval = evaluateToolbarRowLayout({
+      appCss,
+      toolbarSrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+      pullBadgeText: '↓12345678',
+      pushBadgeText: '↑12345678',
+      hasHistoryRefPill: true,
+    });
+    expect(uncompressedRowEval.totalRowWidth).toBeGreaterThan(fullRowEval.totalRowWidth + 30);
+    expect(uncompressedRowEval.fitsSingleRow).toBe(false);
+
+    // 2. P2-04：顶栏分离头去除冗余 Detached @ 前缀，直接展示 7 位短哈希并保留完整 title/aria-label
+    const detachedSummary = buildToolbarRepoSummary({
+      repoId: 'repo-detached-p24',
+      worktreePath: '/tmp/repo-detached-p24',
+      gitDirPath: '/tmp/repo-detached-p24/.git',
+      stateVersion: 1,
+      indexVersion: 1,
+      headKind: 'Detached',
+      headBranch: null,
+      headOid: '37f69d51234567890abcdef1234567890abcdef1',
+      operationKind: 'None',
+      operationStep: null,
+      operationTotal: null,
+      conflictCount: 0,
+      conflictedPaths: [],
+      files: [],
+      allowedActions: {
+        hasStagedChanges: false,
+        canCommit: false,
+        canStage: false,
+        canUnstage: false,
+        canContinueOperation: false,
+        canSkipOperation: false,
+        canAbortOperation: false,
+        canCreateBranchAtHead: true,
+      },
+    });
+    const summaryHtml = render(ToolbarRepoSummary, {
+      props: { repoSummary: detachedSummary },
+    }).body;
+    expect(summaryHtml).toMatch(/<span class="badge-prefix[^"]*">分离头<\/span>/);
+    expect(summaryHtml).toMatch(/<span class="badge-value[^"]*">37f69d5<\/span>/);
+    expect(summaryHtml).not.toMatch(/<span class="badge-value[^"]*">Detached @ 37f69d5<\/span>/);
+    expect(summaryHtml).toContain('title="当前处于分离头状态（Detached HEAD）：Detached @ 37f69d5"');
+    expect(summaryHtml).toContain('aria-label="当前处于分离头状态（Detached HEAD）：Detached @ 37f69d5"');
   });
 });

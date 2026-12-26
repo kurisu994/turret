@@ -1007,8 +1007,8 @@ describe('UI-6 · 分支确认对话框、分级通知条与冲突恢复端到�
       expect(appCss).toContain('@media (max-width: 960px)');
       expect(appCss).toContain('--branch-dialog-max-width: 420px;');
       expect(appCss).toContain('--branch-recovery-step-min-width: 120px;');
-      expect(appCss).toContain('--branch-recovery-max-height: 38vh;');
-      expect(appCss).toContain('--branch-conflict-list-max-height: 112px;');
+      expect(appCss).toContain('--branch-recovery-max-height: 30vh;');
+      expect(appCss).toContain('--branch-conflict-list-max-height: 96px;');
     } finally {
       if (mounted !== null) {
         await unmount(mounted);

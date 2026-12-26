@@ -714,8 +714,10 @@ describe('UI-2 · 侧栏与分支树端到端 UI 回归验收', () => {
       const detachedCard = host.findByTestId(root, 'sidebar-detached-head')!;
       expect(detachedCard).not.toBeNull();
       expect(detachedCard.getAttribute('data-has-upstream')).toBe('false');
-      expect(host.getTextContent(detachedCard)).toContain('HEAD (detached @ cafebab)');
+      expect(host.getTextContent(detachedCard)).toContain('cafebab');
       expect(host.getTextContent(detachedCard)).toContain('分离头');
+      expect(detachedCard.getAttribute('title')).toContain('HEAD (detached @ cafebab)');
+      expect(detachedCard.getAttribute('aria-label')).toContain('Detached HEAD @ cafebab');
       expect(detachedCard.querySelector('[data-testid*="sync-badge"]')).toBeNull();
       expect(host.findByTestId(root, 'branches-tree-head-indicator')).toBeNull();
       expect(

@@ -602,7 +602,10 @@ describe('UI-1 · 窗口与视觉基础专项验收', () => {
       const detachedHead = host.findByTestId(root, 'toolbar-head-badge')!;
       expect(detachedHead.getAttribute('data-head-kind')).toBe('Detached');
       expect(host.getTextContent(detachedHead)).toContain('分离头');
-      expect(host.getTextContent(detachedHead)).toContain('Detached @ deadbee');
+      expect(host.getTextContent(detachedHead)).toContain('deadbee');
+      expect(host.getTextContent(detachedHead)).not.toContain('Detached @');
+      expect(detachedHead.getAttribute('title')).toContain('Detached @ deadbee');
+      expect(detachedHead.getAttribute('aria-label')).toContain('Detached @ deadbee');
       const opBadge = host.findByTestId(root, 'toolbar-operation-badge')!;
       expect(host.getTextContent(opBadge)).toContain('进行中');
       expect(host.getTextContent(opBadge)).toContain('Rebasing');

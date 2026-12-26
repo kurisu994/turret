@@ -3267,7 +3267,9 @@ export interface TestElementNode {
   readOnly: boolean;
   disabled: boolean;
   scrollTop: number;
+  scrollLeft: number;
   scrollHeight: number;
+  scrollWidth: number;
   clientHeight: number;
   clientWidth: number;
   offsetHeight: number;
@@ -3557,7 +3559,9 @@ export function createInMemorySvelteRenderer(options?: {
       readOnly: false,
       disabled: false,
       scrollTop: 0,
+      scrollLeft: 0,
       scrollHeight: 400,
+      scrollWidth: 1280,
       clientHeight: 400,
       clientWidth: 1280,
       offsetHeight: 400,
@@ -3594,13 +3598,45 @@ export function createInMemorySvelteRenderer(options?: {
         el.listeners.get(type)?.delete(handler);
       },
       getBoundingClientRect() {
+        // 感知显式 display: none 与内联像素尺寸，避免隐藏或显式尺寸节点仍返回虚假固定 1280×400 矩形（P2-07）
+        const inlineStyleAttr = el.attributes.get('style') ?? '';
+        const isHiddenInline =
+          el.style.display === 'none' ||
+          /(?:^|;)\s*display\s*:\s*none\b/i.test(inlineStyleAttr);
+        if (isHiddenInline) {
+          return {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: 0,
+            height: 0,
+          };
+        }
+        const parseStyleNum = (propName: string, cssProp: string, fallback: number): number => {
+          const direct = el.style[propName];
+          if (typeof direct === 'string') {
+            const m = /^(\d+(?:\.\d+)?)px$/i.exec(direct.trim());
+            if (m) {
+              return Number(m[1]);
+            }
+          }
+          const attrMatch = new RegExp(`(?:^|;)\\s*${cssProp}\\s*:\\s*(\\d+(?:\\.\\d+)?)px`, 'i').exec(
+            inlineStyleAttr,
+          );
+          return attrMatch ? Number(attrMatch[1]) : fallback;
+        };
+        const left = parseStyleNum('left', 'left', 0);
+        const top = parseStyleNum('top', 'top', 0);
+        const width = parseStyleNum('width', 'width', el.clientWidth);
+        const height = parseStyleNum('height', 'height', el.clientHeight);
         return {
-          left: 0,
-          top: 0,
-          right: el.clientWidth,
-          bottom: el.clientHeight,
-          width: el.clientWidth,
-          height: el.clientHeight,
+          left,
+          top,
+          right: left + width,
+          bottom: top + height,
+          width,
+          height,
         };
       },
       closest(selector: string): TestElementNode | null {
