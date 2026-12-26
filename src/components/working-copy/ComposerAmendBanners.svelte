@@ -197,6 +197,7 @@
   .amend-banner {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     gap: var(--space-half);
     padding: var(--space-2);
     border: var(--space-hairline) solid var(--border-subtle);

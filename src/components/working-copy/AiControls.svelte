@@ -296,6 +296,13 @@
   const isDegradedOptional = $derived<boolean>(
     !aiConfigured && !isGenerating && uiState !== 'completed',
   );
+  const isCompactUnconfigured = $derived<boolean>(
+    isDegradedOptional && showUnconfiguredHint,
+  );
+  // 紧凑未配置态下若处于取消或失败终态，将状态胶囊移至独立行，避免在 280px 窄栏中与操作按钮及「前往 AI 设置」横向互挤或覆盖
+  const hasCompactSecondaryStatus = $derived<boolean>(
+    isCompactUnconfigured && (uiState === 'cancelled' || uiState === 'error'),
+  );
   const unconfiguredHintText = $derived<string>(
     aiUnconfiguredReason && aiUnconfiguredReason.trim().length > 0
       ? aiUnconfiguredReason.trim()
@@ -328,18 +335,23 @@
 
 <section
   {@attach (node) => { controlsRootEl = node; return () => { controlsRootEl = null; }; }}
-  class={['ai-controls', isDegradedOptional && 'ai-controls-degraded']}
+  class={[
+    'ai-controls',
+    isDegradedOptional && 'ai-controls-degraded',
+    isCompactUnconfigured && 'ai-controls-compact',
+  ]}
   data-focus-scope="composer"
   data-testid="ai-controls-root"
   data-ui-state={uiState}
   data-generating={isGenerating ? 'true' : 'false'}
   data-ai-configured={aiConfigured ? 'true' : 'false'}
   data-ai-degraded={isDegradedOptional ? 'true' : 'false'}
+  data-ai-compact={isCompactUnconfigured ? 'true' : 'false'}
   data-commit-mode={activeStore.commitMode}
   data-cancel-phase={activeCancelLifecycle?.phase ?? 'none'}
   aria-label="AI 提交信息生成控制条"
 >
-  <div class="ai-controls-bar">
+  <div class={['ai-controls-bar', isCompactUnconfigured && 'ai-controls-bar-compact']}>
     <div class="ai-controls-actions" role="group" aria-label="AI 生成操作">
       <span class="ai-optional-badge" data-testid="ai-controls-optional-badge">
         AI 草稿（可选）
@@ -347,7 +359,11 @@
       {#if uiState === 'idle'}
         <button
           type="button"
-          class={['ai-btn', aiConfigured && 'ai-btn-primary']}
+          class={[
+            'ai-btn',
+            aiConfigured && 'ai-btn-primary',
+            isCompactUnconfigured && 'ai-btn-compact',
+          ]}
           data-testid="ai-controls-generate-button"
           disabled={!canStartGenerate}
           aria-disabled={!canStartGenerate ? 'true' : undefined}
@@ -396,29 +412,78 @@
       {/if}
     </div>
 
-    <div class="ai-controls-status" aria-live="polite">
-      {#if isGenerating}
-        <span
-          class="status-pill status-pill-info"
-          role="status"
-          aria-busy="true"
-          data-testid="ai-controls-streaming-indicator"
-        >
-          <span class="streaming-dot" aria-hidden="true"></span>
-          <span>{statusText}</span>
-        </span>
-      {:else if uiState === 'completed'}
-        <span
-          class={[
-            'status-pill',
-            activeStore.previewInvalidated ? 'status-pill-warning' : 'status-pill-success',
-          ]}
-          role="status"
-          data-testid="ai-controls-status-badge"
-        >
-          {statusText}
-        </span>
-      {:else if uiState === 'cancelled'}
+    {#if isCompactUnconfigured}
+      <div
+        class="ai-inline-unconfigured"
+        role="status"
+        data-testid="ai-controls-unconfigured-hint"
+        title={unconfiguredHintText}
+      >
+        <span class="ai-inline-unconfigured-text">{unconfiguredHintText}</span>
+        {#if onOpenAiSettings}
+          <button
+            type="button"
+            class="ai-btn ai-btn-compact"
+            data-testid="ai-controls-open-settings-button"
+            onclick={() => onOpenAiSettings?.()}
+          >
+            前往 AI 设置
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if !isCompactUnconfigured}
+      <div class="ai-controls-status" aria-live="polite">
+        {#if isGenerating}
+          <span
+            class="status-pill status-pill-info"
+            role="status"
+            aria-busy="true"
+            data-testid="ai-controls-streaming-indicator"
+          >
+            <span class="streaming-dot" aria-hidden="true"></span>
+            <span>{statusText}</span>
+          </span>
+        {:else if uiState === 'completed'}
+          <span
+            class={[
+              'status-pill',
+              activeStore.previewInvalidated ? 'status-pill-warning' : 'status-pill-success',
+            ]}
+            role="status"
+            data-testid="ai-controls-status-badge"
+          >
+            {statusText}
+          </span>
+        {:else if uiState === 'cancelled'}
+          <span
+            class="status-pill status-pill-warning"
+            role="status"
+            data-testid="ai-controls-status-badge"
+          >
+            {statusText}
+          </span>
+        {:else if uiState === 'error'}
+          <span
+            class="status-pill status-pill-error"
+            role="status"
+            data-testid="ai-controls-status-badge"
+          >
+            {statusText}
+          </span>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if hasCompactSecondaryStatus}
+    <div
+      class="ai-controls-status ai-controls-status-row"
+      aria-live="polite"
+      data-testid="ai-controls-compact-status-row"
+    >
+      {#if uiState === 'cancelled'}
         <span
           class="status-pill status-pill-warning"
           role="status"
@@ -436,7 +501,7 @@
         </span>
       {/if}
     </div>
-  </div>
+  {/if}
 
   {#if isGenerating}
     <p class="ai-hint ai-hint-info" data-testid="ai-controls-nonblocking-hint">
@@ -444,7 +509,7 @@
     </p>
   {/if}
 
-  {#if showUnconfiguredHint}
+  {#if showUnconfiguredHint && !isCompactUnconfigured}
     <div class="ai-hint-row ai-hint-degraded" role="status" data-testid="ai-controls-unconfigured-hint">
       <span>{unconfiguredHintText}</span>
       {#if onOpenAiSettings}
@@ -525,10 +590,17 @@
 
 <style>
   .ai-controls {
+    container-type: inline-size;
+    container-name: wc-ai-controls;
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
     min-width: 0;
+    max-height: var(--wc-ai-slot-max-height);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     padding: var(--wc-ai-bar-pad-y) var(--wc-ai-bar-pad-x);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-md);
@@ -563,7 +635,14 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
+    gap: var(--space-1-5);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .ai-controls-bar-compact {
+    flex-wrap: nowrap;
+    gap: var(--space-1-5);
   }
 
   .ai-controls-actions,
@@ -572,6 +651,39 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-1);
+    flex-shrink: 0;
+  }
+
+  .ai-controls-status-row {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .ai-controls-compact .ai-controls-actions {
+    flex-wrap: nowrap;
+  }
+
+  .ai-inline-unconfigured {
+    flex: 1 1 0%;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-1-5);
+    color: var(--wc-ai-degraded-text);
+    font-size: var(--font-size-xs);
+  }
+
+  .ai-inline-unconfigured .ai-btn {
+    flex-shrink: 0;
+  }
+
+  .ai-inline-unconfigured-text {
+    flex: 1 1 0%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ai-btn {
@@ -686,6 +798,7 @@
 
   .ai-hint {
     margin: 0;
+    flex-shrink: 0;
     padding: var(--space-1) var(--space-2);
     border-radius: var(--radius-sm);
     background: var(--bg-panel);
@@ -708,22 +821,31 @@
     color: var(--wc-ai-degraded-text);
   }
 
+  /* 禁止包含操作按钮的提示行与错误横幅被 Flex 压缩，统一由外层 .ai-controls 承担限高滚动（P1-03 / P2-11） */
   .ai-hint-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-height: var(--control-height-sm);
     padding: var(--space-1) var(--space-2);
     border-radius: var(--radius-sm);
     font-size: var(--font-size-xs);
+    word-break: break-word;
+    box-sizing: border-box;
   }
 
   .ai-error-banner {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
+    align-items: center;
     gap: var(--space-1);
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-height: var(--control-height-sm);
     padding: var(--space-1) var(--space-2);
     border: var(--space-hairline) solid var(--status-error-text);
     border-radius: var(--radius-sm);
@@ -731,6 +853,12 @@
     color: var(--status-error-text);
     font-size: var(--font-size-xs);
     word-break: break-word;
+    box-sizing: border-box;
+  }
+
+  .ai-hint-row .ai-btn,
+  .ai-error-banner .ai-btn {
+    flex-shrink: 0;
   }
 
   .ai-error-code {

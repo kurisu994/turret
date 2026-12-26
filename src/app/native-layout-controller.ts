@@ -25,6 +25,7 @@ export type WorkingCopyDragCancelReason =
   | 'repo_switch'
   | 'blur'
   | 'pointercancel'
+  | 'escape'
   | 'dispose';
 
 /** 原生窗口布局控制器显式依赖 */
@@ -313,7 +314,7 @@ export function createNativeLayoutController(deps: NativeLayoutControllerDeps) {
     void layoutStore.resetColumnRatios({ commit: true });
   }
 
-  /** Working Copy 上下分隔条拖动更新回调（双重校验 repoStore 与 layoutStore 作用域匹配） */
+  /** Working Copy 上下分隔条拖动更新回调（活跃指针拖动仅由分隔容器内部实时预览，避免提前写脏持久化状态导致取消后误保存） */
   function handleWorkingCopyRatioChange(
     nextRatio: number,
     session?: WorkingCopyDragSessionMeta,
@@ -322,6 +323,11 @@ export function createNativeLayoutController(deps: NativeLayoutControllerDeps) {
       session !== undefined &&
       !isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration)
     ) {
+      return;
+    }
+    // 活跃指针拖拽（pointerId >= 0）的实时渲染由 WorkingCopySplit 本地 overrideRatio 驱动；
+    // 仅松手提交、键盘调节（pointerId === -1）或双击重置才写入持久化布局，确保取消拖拽零脏标记
+    if (session !== undefined && session.pointerId >= 0) {
       return;
     }
     layoutStore.setWorkingCopyComposerRatio(nextRatio, { commit: false });
@@ -341,21 +347,18 @@ export function createNativeLayoutController(deps: NativeLayoutControllerDeps) {
     layoutStore.setWorkingCopyComposerRatio(finalRatio, { commit: true });
   }
 
-  /** Working Copy 拖动被失焦/pointercancel/切仓取消时清理未提交临时偏移，绝不触发跨仓写盘 */
+  /**
+   * Working Copy 拖动被失焦/pointercancel/Escape/切仓取消时的回调（P2-01）：
+   * - 活跃指针拖拽预览完全由 WorkingCopySplit 本地 overrideRatio 驱动，拖拽期间从未写脏 layoutStore；
+   * - 因此取消时仅由组件清理本地 overrideRatio，绝不向 layoutStore 回写旧 startRatio，
+   *   避免在仓库布局异步恢复完成后按 Escape/blur/pointercancel 覆盖最新持久化比例。
+   */
   function handleWorkingCopyCancelDrag(
-    reason: WorkingCopyDragCancelReason,
-    session?: WorkingCopyDragSessionMeta,
-    startRatio?: number,
+    _reason: WorkingCopyDragCancelReason,
+    _session?: WorkingCopyDragSessionMeta,
+    _startRatio?: number,
   ): void {
-    if (
-      (reason === 'blur' || reason === 'pointercancel') &&
-      startRatio !== undefined &&
-      session !== undefined &&
-      isCurrentRepoAndLayoutScope(session.repoId, session.selectionGeneration) &&
-      Math.abs(layoutStore.layout.workingCopyComposerRatio - startRatio) > 1e-6
-    ) {
-      layoutStore.setWorkingCopyComposerRatio(startRatio, { commit: false });
-    }
+    // 保留空实现以兼容组件契约，禁止向 layoutStore 回写旧比例
   }
 
   return {

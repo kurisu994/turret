@@ -34,6 +34,7 @@ export type WorkingCopyDragCancelReason =
   | 'repo_switch'
   | 'blur'
   | 'pointercancel'
+  | 'escape'
   | 'dispose';
 
 /** 基于实测容器高度扣除分隔条后的比例约束边界 */
@@ -99,7 +100,10 @@ export interface SplitterElementCaptureLike {
 
 /** 指针拖拽会话控制器配置 */
 export interface WorkingCopySplitDragControllerOptions {
+  /** 读取当前实际渲染比例（用于基于当前视觉位置平滑计算拖拽位移） */
   getCurrentRatio: () => number;
+  /** 读取拖拽前的原始持久化比例（缺省回退 getCurrentRatio；取消拖拽时严格还原此值，避免写回高度钳位值） */
+  getPersistedRatio?: () => number;
   getContainerHeight: () => number;
   getSplitterHeight?: () => number;
   getMinComposerHeight: () => number;

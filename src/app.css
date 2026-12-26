@@ -47,10 +47,10 @@
 
   /* 统一桌面布局与间距 Token */
   --toolbar-height: 44px;
-  --toolbar-pad-x: 12px;
-  --toolbar-gap: 6px;
-  --toolbar-group-gap: 6px;
-  --toolbar-btn-pad-x: 7px;
+  --toolbar-pad-x: 8px;
+  --toolbar-gap: 4px;
+  --toolbar-group-gap: 4px;
+  --toolbar-btn-pad-x: 6px;
   --toolbar-divider-height: 18px;
   --toolbar-sub-divider-height: 16px;
   --toolbar-divider-display: block;
@@ -58,16 +58,18 @@
   --toolbar-icon-size: 13px;
   --toolbar-summary-icon-size: 14px;
   --toolbar-badge-icon-size: 12px;
-  --toolbar-summary-basis: 210px;
-  --toolbar-summary-min-width: 210px;
-  --toolbar-repo-min-width: 88px;
-  --toolbar-repo-max-width: 184px;
-  --toolbar-head-min-width: 116px;
-  --toolbar-head-max-width: 190px;
-  --toolbar-branch-max-width: 148px;
+  --toolbar-summary-basis: 184px;
+  --toolbar-summary-min-width: 184px;
+  --toolbar-repo-min-width: 72px;
+  --toolbar-repo-max-width: 108px;
+  --toolbar-head-min-width: 104px;
+  --toolbar-head-max-width: 116px;
+  --toolbar-branch-max-width: 100px;
+  --toolbar-branch-with-delta-max-width: 196px;
+  --toolbar-branch-label-min-width: 32px;
   --toolbar-tracking-max-width: 280px;
-  --toolbar-tracking-compact-max-width: 140px;
-  --toolbar-pill-max-width: 140px;
+  --toolbar-tracking-compact-max-width: 124px;
+  --toolbar-pill-max-width: 88px;
   --toolbar-feedback-max-width: 360px;
   --control-height: 26px;
   --control-height-sm: 22px;
@@ -115,12 +117,22 @@
   --sidebar-indent-step: 12px;
   --sidebar-indicator-width: 2px;
   --sidebar-section-gap: 8px;
+  --sidebar-tree-pad-x: 8px;
   --sidebar-row-gap: 2px;
+  --sidebar-row-pad-end: 8px;
+  --sidebar-row-inner-gap: 4px;
   --sidebar-row-min-height: 24px;
   --sidebar-label-min-width: 48px;
   --sidebar-main-min-width: 84px;
+  --sidebar-workspace-main-min-width: 98px;
+  --sidebar-meta-min-width: 88px;
   --sidebar-badge-pad-x: 4px;
   --sidebar-badge-gap: 4px;
+  --sidebar-detached-icon-display: block;
+  --sidebar-detached-card-wrap: nowrap;
+  --sidebar-detached-trigger-basis: 0%;
+  --sidebar-detached-pill-pad-x: var(--sidebar-badge-pad-x);
+  --sidebar-detached-card-pad-end: var(--sidebar-row-pad-end);
   --sidebar-head-bg: #dcfce7;
   --sidebar-head-border: #86efac;
   --sidebar-head-text: #166534;
@@ -226,13 +238,19 @@
   --wc-checkbox-size: 14px;
   --wc-checkbox-col-width: 28px;
   --wc-status-col-width: 18px;
-  --wc-composer-pad-x: 12px;
-  --wc-composer-pad-y: 10px;
-  --wc-composer-gap: 8px;
-  --wc-composer-options-min-width: 240px;
-  --wc-composer-body-min-height: 76px;
+  --wc-composer-pad-x: 10px;
+  --wc-composer-pad-y: 6px;
+  --wc-composer-gap: 6px;
+  --wc-composer-options-min-width: 220px;
+  --wc-composer-body-min-height: 44px;
+  --wc-composer-subject-min-height: 48px;
+  --wc-composer-form-min-height: 156px;
+  --wc-composer-root-min-height: 132px;
+  --wc-composer-aux-min-height: 72px;
+  --wc-composer-aux-max-height: 36%;
+  --wc-ai-slot-max-height: 96px;
   --wc-ai-bar-pad-x: 8px;
-  --wc-ai-bar-pad-y: 6px;
+  --wc-ai-bar-pad-y: 4px;
   --wc-diff-basis-bar-pad-x: 14px;
   --wc-diff-basis-bar-pad-y: 5px;
 
@@ -279,8 +297,8 @@
   --branch-recovery-pad-x: 12px;
   --branch-recovery-pad-y: 8px;
   --branch-recovery-gap: 8px;
-  --branch-recovery-max-height: 44vh;
-  --branch-conflict-list-max-height: 156px;
+  --branch-recovery-max-height: 34vh;
+  --branch-conflict-list-max-height: 120px;
   --branch-recovery-step-pad-x: 8px;
   --branch-recovery-step-pad-y: 5px;
   --branch-recovery-step-min-width: 148px;
@@ -326,29 +344,37 @@
 /* 900px 窄窗响应：收敛工具栏水平留白、控件内边距与非关键装饰，保持全部关键操作不遮挡、不溢出 */
 @media (max-width: 960px) {
   :root {
-    --toolbar-pad-x: 8px;
+    --toolbar-pad-x: 6px;
     --toolbar-gap: 4px;
     --toolbar-group-gap: 4px;
-    --toolbar-btn-pad-x: 6px;
+    --toolbar-btn-pad-x: 5px;
     --toolbar-divider-display: none;
     --toolbar-decorative-display: none;
-    --toolbar-summary-basis: 184px;
-    --toolbar-summary-min-width: 184px;
-    --toolbar-repo-min-width: 72px;
-    --toolbar-repo-max-width: 128px;
-    --toolbar-head-min-width: 104px;
-    --toolbar-head-max-width: 140px;
-    --toolbar-branch-max-width: 112px;
+    --toolbar-summary-basis: 172px;
+    --toolbar-summary-min-width: 172px;
+    --toolbar-repo-min-width: 68px;
+    --toolbar-repo-max-width: 108px;
+    --toolbar-head-min-width: 98px;
+    --toolbar-head-max-width: 116px;
+    --toolbar-branch-max-width: 100px;
+    --toolbar-branch-with-delta-max-width: 176px;
+    --toolbar-branch-label-min-width: 28px;
     --toolbar-tracking-max-width: 180px;
-    --toolbar-tracking-compact-max-width: 112px;
-    --toolbar-pill-max-width: 92px;
+    --toolbar-tracking-compact-max-width: 124px;
+    --toolbar-pill-max-width: 88px;
     --toolbar-feedback-max-width: 220px;
     --sidebar-indent-step: 8px;
     --sidebar-section-gap: 6px;
+    --sidebar-tree-pad-x: 4px;
+    --sidebar-row-pad-end: 4px;
+    --sidebar-row-inner-gap: 3px;
     --sidebar-label-min-width: 40px;
     --sidebar-main-min-width: 74px;
+    --sidebar-workspace-main-min-width: 98px;
+    --sidebar-meta-min-width: 84px;
     --sidebar-badge-pad-x: 3px;
     --sidebar-badge-gap: 2px;
+    --sidebar-detached-icon-display: none;
     --sidebar-menu-min-width: 176px;
     --sidebar-menu-max-width: 244px;
     --commit-graph-col-max-width: 96px;
@@ -384,12 +410,18 @@
     --wc-checkbox-col-width: 26px;
     --wc-status-col-width: 16px;
     --wc-composer-pad-x: 8px;
-    --wc-composer-pad-y: 8px;
-    --wc-composer-gap: 6px;
-    --wc-composer-options-min-width: 228px;
-    --wc-composer-body-min-height: 58px;
+    --wc-composer-pad-y: 6px;
+    --wc-composer-gap: 4px;
+    --wc-composer-options-min-width: 196px;
+    --wc-composer-body-min-height: 38px;
+    --wc-composer-subject-min-height: 46px;
+    --wc-composer-form-min-height: 148px;
+    --wc-composer-root-min-height: 128px;
+    --wc-composer-aux-min-height: 72px;
+    --wc-composer-aux-max-height: 34%;
+    --wc-ai-slot-max-height: 84px;
     --wc-ai-bar-pad-x: 6px;
-    --wc-ai-bar-pad-y: 4px;
+    --wc-ai-bar-pad-y: 3px;
     --wc-diff-basis-bar-pad-x: 10px;
     --wc-diff-basis-bar-pad-y: 4px;
     --branch-dialog-max-width: 420px;
@@ -405,8 +437,8 @@
     --branch-recovery-pad-x: 8px;
     --branch-recovery-pad-y: 6px;
     --branch-recovery-gap: 6px;
-    --branch-recovery-max-height: 38vh;
-    --branch-conflict-list-max-height: 112px;
+    --branch-recovery-max-height: 30vh;
+    --branch-conflict-list-max-height: 96px;
     --branch-recovery-step-pad-x: 6px;
     --branch-recovery-step-pad-y: 4px;
     --branch-recovery-step-min-width: 120px;
@@ -797,4 +829,38 @@ textarea,
 .commit-details-selectable {
   user-select: text;
   -webkit-user-select: text;
+}
+
+/* 未配置 AI 紧凑控制条容器查询：中栏缩窄（含 280px 最小宽）时优先隐藏快捷键与次要可选徽标，始终完整保留「前往 AI 设置」入口 */
+@container wc-ai-controls (max-width: 380px) {
+  [data-testid="ai-controls-root"][data-ai-compact="true"] [data-testid="ai-controls-shortcut-hint"] {
+    display: none;
+  }
+}
+
+@container wc-ai-controls (max-width: 300px) {
+  [data-testid="ai-controls-root"][data-ai-compact="true"] [data-testid="ai-controls-optional-badge"] {
+    display: none;
+  }
+
+  [data-testid="ai-controls-root"][data-ai-compact="true"] [data-testid="ai-controls-open-settings-button"] {
+    flex-shrink: 0;
+  }
+}
+
+@container wc-ai-controls (max-width: 240px) {
+  [data-testid="ai-controls-root"][data-ai-compact="true"] .ai-inline-unconfigured-text {
+    display: none;
+  }
+}
+
+/* 侧栏分离头容器查询：无论 900px 窄窗还是 1280px 宽窗手动拖窄侧栏至 160px，均隐藏装饰图标、收紧徽标与内边距并让「建分支」按钮优雅换行，确保 7 位短哈希始终完整可见 */
+@container sidebar-detached-head (max-width: 188px) {
+  [data-detached-head="true"] {
+    --sidebar-detached-icon-display: none;
+    --sidebar-detached-card-wrap: wrap;
+    --sidebar-detached-trigger-basis: 100%;
+    --sidebar-detached-pill-pad-x: var(--space-half);
+    --sidebar-detached-card-pad-end: var(--space-1);
+  }
 }

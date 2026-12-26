@@ -449,7 +449,7 @@
   .banner-header {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--space-2);
   }
 
@@ -457,7 +457,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    margin-top: var(--space-half);
     flex-shrink: 0;
   }
 

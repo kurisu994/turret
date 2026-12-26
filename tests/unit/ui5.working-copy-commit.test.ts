@@ -1082,4 +1082,789 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
     expect(toolbarSource).toContain('width: var(--wc-checkbox-col-width);');
     expect(toolbarSource).toContain('white-space: nowrap;');
   });
+
+  it('P1-1：未配置 AI Key 压缩为单行极简条，Composer 固定贴底操作栏且在默认/冲突/分离头高度下保底不裁切', async () => {
+    const { default: AiControls } = await import('../../src/components/working-copy/AiControls.svelte');
+    const { clampComposerRatio, DEFAULT_COMPOSER_RATIO } = await import(
+      '../../src/components/working-copy/workingCopySplitModel'
+    );
+
+    const store = createDraftStore({ repoId: 'repo-p11', indexVersion: 1 });
+    const snap = makeRepoSnapshot({ repoId: 'repo-p11' });
+
+    // 1. 未配置 AI Key 时进入紧凑单行内联态，保留 unconfigured-hint 与前往 AI 设置按钮
+    const unconfiguredAiHtml = render(AiControls, {
+      props: {
+        store,
+        actions: null,
+        snapshot: snap,
+        aiConfigured: false,
+        onOpenAiSettings: () => {},
+      },
+    }).body;
+    expect(unconfiguredAiHtml).toContain('data-ai-compact="true"');
+    expect(unconfiguredAiHtml).toContain('ai-controls-bar-compact');
+    expect(unconfiguredAiHtml).toContain('data-testid="ai-controls-unconfigured-hint"');
+    expect(unconfiguredAiHtml).toContain('data-testid="ai-controls-open-settings-button"');
+
+    // 已配置 AI Key 时退出单行未配置态
+    const configuredAiHtml = render(AiControls, {
+      props: {
+        store,
+        actions: null,
+        snapshot: snap,
+        aiConfigured: true,
+      },
+    }).body;
+    expect(configuredAiHtml).toContain('data-ai-compact="false"');
+    expect(configuredAiHtml).not.toContain('data-testid="ai-controls-unconfigured-hint"');
+
+    // 2. Composer 采用上部可滚动草稿区 + 底部固定操作栏，且默认未勾选 --no-verify 时不展开多行说明占高
+    const composerHtml = render(Composer, {
+      props: { store, snapshot: snap },
+    }).body;
+    expect(composerHtml).toContain('data-testid="composer-scroll-body"');
+    expect(composerHtml).toContain('data-testid="composer-action-dock"');
+    expect(composerHtml).toContain('rows="2"');
+    expect(composerHtml).not.toContain('data-testid="composer-no-verify-note"');
+
+    // 3. 保留 DEFAULT_COMPOSER_RATIO = 0.28 兼容持久化契约，同时 App 传入 minComposerHeight=216 保底不裁切
+    expect(DEFAULT_COMPOSER_RATIO).toBe(0.28);
+    const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/App.svelte'), 'utf8');
+    expect(appSrc).toContain('const WORKING_COPY_MIN_COMPOSER_HEIGHT = 216;');
+    expect(appSrc).toContain('minComposerHeight={WORKING_COPY_MIN_COMPOSER_HEIGHT}');
+
+    // 1280×800 默认（split-body ~702px）、分离头（~650px）、合并冲突（~440px）三种高度下，扣除真实 8px 分隔条热区后 Composer 始终 >= 216px 且 FileList >= 120px
+    const REAL_SPLITTER_HEIGHT = 8;
+    for (const containerHeight of [702, 650, 440]) {
+      const clamped = clampComposerRatio(
+        DEFAULT_COMPOSER_RATIO,
+        containerHeight,
+        216,
+        120,
+        REAL_SPLITTER_HEIGHT,
+      );
+      const available = containerHeight - REAL_SPLITTER_HEIGHT;
+      const composerPx = clamped * available;
+      const filesPx = available - composerPx;
+      expect(composerPx).toBeGreaterThanOrEqual(215.5);
+      expect(filesPx).toBeGreaterThanOrEqual(119.5);
+    }
+
+    store.dispose();
+  });
+
+  it('P1-01 & P1-02 & P1-03 & P2-02 & P2-07：双辅助面板非零保底高度、AI 错误限高、Amend 防重叠、未配置 AI 异常态独立状态行及单块 CSS 精确校验', async () => {
+    const appCss = fs.readFileSync(path.join(REPO_ROOT, 'src/app.css'), 'utf8');
+    const appSvelteSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/App.svelte'), 'utf8');
+    const splitSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/working-copy/WorkingCopySplit.svelte'),
+      'utf8',
+    );
+    const composerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/working-copy/Composer.svelte'),
+      'utf8',
+    );
+    const formFieldsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/working-copy/ComposerFormFields.svelte'),
+      'utf8',
+    );
+    const amendBannersSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/working-copy/ComposerAmendBanners.svelte'),
+      'utf8',
+    );
+    const aiControlsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/working-copy/AiControls.svelte'),
+      'utf8',
+    );
+    const { default: AiControls } = await import(
+      '../../src/components/working-copy/AiControls.svelte'
+    );
+
+    // P2-07：精确提取单个 CSS 规则块（大括号配对截取，绝不跨 `}` 匹配其他规则）
+    const extractCssRuleBlock = (source: string, selector: string): string => {
+      const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/.exec(source);
+      const css = styleMatch ? styleMatch[1] : source;
+      const escaped = selector
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s+/g, '\\s+');
+      const pattern = new RegExp(`(?:^|[};*/\\s])${escaped}\\s*\\{`, 'g');
+      const match = pattern.exec(css);
+      expect(match, `未找到 CSS 规则块：${selector}`).not.toBeNull();
+      const openBraceIdx = css.indexOf('{', match!.index);
+      let depth = 0;
+      for (let i = openBraceIdx; i < css.length; i += 1) {
+        const ch = css[i];
+        if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return css.slice(openBraceIdx + 1, i);
+          }
+        }
+      }
+      throw new Error(`CSS 规则块大括号未闭合：${selector}`);
+    };
+
+    const {
+      evaluateAiControlsVerticalLayout,
+      evaluateComposerVerticalLayout,
+    } = await import('./layout-css-verifier');
+
+    // 1. P1-01 & P2-07：共享辅助面板在 1280px 与 900px 视口均受 >=72px 非零最小高度与限高滚动保护；
+    // 表单 .composer-form 具备自身 overflow-y: auto 与合理最小高度，绝不与兄弟 .composer-aux-panels 重叠
+    expect(composerSrc).toContain('data-testid="composer-aux-panels"');
+    const auxPanelsRule = extractCssRuleBlock(composerSrc, '.composer-aux-panels');
+    expect(auxPanelsRule).toContain('flex: 0 0 auto;');
+    expect(auxPanelsRule).toContain('min-height: var(--wc-composer-aux-min-height);');
+    expect(auxPanelsRule).toContain('max-height: var(--wc-composer-aux-max-height);');
+    expect(auxPanelsRule).toContain('overflow-y: auto;');
+    expect(auxPanelsRule).not.toContain('min-height: 0;');
+
+    const composerRootRule = extractCssRuleBlock(composerSrc, '.composer-root');
+    expect(composerRootRule).toContain('min-height: var(--wc-composer-root-min-height);');
+    expect(composerRootRule).toContain('overflow-y: auto;');
+
+    const composerFormRule = extractCssRuleBlock(composerSrc, '.composer-form');
+    expect(composerFormRule).toContain('flex: 1 1 0%;');
+    expect(composerFormRule).toContain('min-height: var(--wc-composer-form-min-height);');
+    expect(composerFormRule).toContain('overflow-y: auto;');
+    expect(composerFormRule).not.toContain('overflow: hidden;');
+
+    const scrollBodyRule = extractCssRuleBlock(formFieldsSrc, '.composer-scroll-body');
+    expect(scrollBodyRule).toContain('min-height: var(--wc-composer-subject-min-height);');
+    expect(scrollBodyRule).toContain('overflow-y: auto;');
+
+    const splitComposerSlotRule = extractCssRuleBlock(splitSrc, '.working-copy-composer-slot');
+    expect(splitComposerSlotRule).toContain('overflow-y: auto;');
+    expect(splitComposerSlotRule).not.toContain('overflow: hidden;');
+
+    const appComposerSlotRule = extractCssRuleBlock(appSvelteSrc, '.composer-slot');
+    expect(appComposerSlotRule).toContain('overflow-y: auto;');
+    expect(appComposerSlotRule).not.toContain('overflow: hidden;');
+
+    // P1-01 真实垂直几何核算：216px 最小提交区 + 280px 中栏 + AI 预览 + Hook 提示 + --no-verify 共存
+    for (const viewportWidth of [1280, 900]) {
+      const composerEval = evaluateComposerVerticalLayout({
+        appCss,
+        composerSrc,
+        formFieldsSrc,
+        viewportWidth,
+        composerSlotHeight: 216,
+        hasAiPreview: true,
+        hasHookPanel: true,
+        hasNoVerifyNote: true,
+        hasStatusNote: true,
+      });
+      expect(composerEval.formCreatesScrollBoundary).toBe(true);
+      expect(composerEval.formMinHeightPx).toBeGreaterThanOrEqual(
+        viewportWidth <= 960 ? 144 : 148,
+      );
+      expect(composerEval.overlapsAuxPanel).toBe(false);
+      expect(composerEval.actionDockReachable).toBe(true);
+      expect(composerEval.commitButtonHitsSelf).toBe(true);
+      expect(composerEval.auxHasValidHeight).toBe(true);
+      expect(composerEval.auxEffectiveHeight).toBeGreaterThanOrEqual(72);
+    }
+
+    // P2-07 故障样本 1（内存注入）：将 900px 窄窗下辅助区最小与最大高度均改为 0，断言 900px 布局检验必定失败
+    const narrowMediaIdx = appCss.indexOf('@media (max-width: 960px)');
+    expect(narrowMediaIdx).toBeGreaterThan(0);
+    const brokenNarrowAuxCss =
+      appCss.slice(0, narrowMediaIdx) +
+      appCss
+        .slice(narrowMediaIdx)
+        .replace(/--wc-composer-aux-min-height:\s*[^;]+;/, '--wc-composer-aux-min-height: 0px;')
+        .replace(/--wc-composer-aux-max-height:\s*[^;]+;/, '--wc-composer-aux-max-height: 0px;');
+    const brokenNarrowAuxEval = evaluateComposerVerticalLayout({
+      appCss: brokenNarrowAuxCss,
+      composerSrc,
+      formFieldsSrc,
+      viewportWidth: 900,
+      composerSlotHeight: 216,
+      hasAiPreview: true,
+      hasHookPanel: true,
+      hasNoVerifyNote: true,
+      hasStatusNote: true,
+    });
+    expect(brokenNarrowAuxEval.auxEffectiveHeight).toBe(0);
+    expect(brokenNarrowAuxEval.auxHasValidHeight).toBe(false);
+
+    // P1-01 反向故障样本（内存注入）：移除 .composer-form 独立滚动并将最小高降回 120px，断言必定检出与辅助面板重叠
+    const brokenOverlapComposerSrc = composerSrc.replace(
+      /(\.composer-form\s*\{[\s\S]*?)overflow-y:\s*auto;/,
+      '$1overflow-y: visible;',
+    );
+    const brokenOverlapCss = appCss.replace(
+      /--wc-composer-form-min-height:\s*\d+px;/,
+      '--wc-composer-form-min-height: 120px;',
+    );
+    const brokenOverlapEval = evaluateComposerVerticalLayout({
+      appCss: brokenOverlapCss,
+      composerSrc: brokenOverlapComposerSrc,
+      formFieldsSrc,
+      viewportWidth: 1280,
+      composerSlotHeight: 216,
+      hasAiPreview: true,
+      hasHookPanel: true,
+      hasNoVerifyNote: true,
+      hasStatusNote: true,
+    });
+    expect(brokenOverlapEval.overlapsAuxPanel).toBe(true);
+    expect(brokenOverlapEval.commitButtonHitsSelf).toBe(false);
+
+    // 2. P1-03 & P2-11：外层 AI 控制槽与 .ai-controls 承担统一限高滚动（96px/84px），
+    // 禁止包含操作按钮的 .ai-hint-row 与 .ai-error-banner 被 Flex 压扁到只剩内边距
+    const appAiSlotRule = extractCssRuleBlock(appSvelteSrc, '.composer-ai-slot');
+    expect(appAiSlotRule).toContain('max-height: var(--wc-ai-slot-max-height);');
+    expect(appAiSlotRule).toContain('overflow-y: auto;');
+
+    const aiControlsRootRule = extractCssRuleBlock(aiControlsSrc, '.ai-controls');
+    expect(aiControlsRootRule).toContain('max-height: var(--wc-ai-slot-max-height);');
+    expect(aiControlsRootRule).toContain('overflow-y: auto;');
+
+    const aiErrorBannerRule = extractCssRuleBlock(aiControlsSrc, '.ai-error-banner');
+    expect(aiErrorBannerRule).toContain('flex-shrink: 0;');
+
+    const aiHintRowRule = extractCssRuleBlock(aiControlsSrc, '.ai-hint-row');
+    expect(aiHintRowRule).toContain('flex-shrink: 0;');
+
+    for (const viewportWidth of [900, 1280]) {
+      const aiEval = evaluateAiControlsVerticalLayout({
+        appCss,
+        aiControlsSrc,
+        appSvelteSrc,
+        viewportWidth,
+      });
+      expect(aiEval.preservesManualComposerQuota).toBe(true);
+      expect(aiEval.retryRowFlexShrink).toBe(0);
+      expect(aiEval.errorBannerFlexShrink).toBe(0);
+      expect(aiEval.retryRowFinalHeightPx).toBeGreaterThanOrEqual(22);
+      expect(aiEval.errorBannerFinalHeightPx).toBeGreaterThanOrEqual(22);
+      expect(aiEval.retryButtonReachableViaScroll).toBe(true);
+    }
+
+    // P2-11 反向故障样本（内存注入）：将 .ai-hint-row 退化回可收缩内滚动行，断言 900px 窄窗下必定检出被压扁
+    const brokenAiControlsSrc = aiControlsSrc.replace(
+      /\.ai-hint-row\s*\{[^}]*\}/,
+      '.ai-hint-row { display: flex; flex-wrap: wrap; max-height: 64px; overflow-y: auto; padding: 4px 8px; }',
+    );
+    const brokenAiEval = evaluateAiControlsVerticalLayout({
+      appCss,
+      aiControlsSrc: brokenAiControlsSrc,
+      appSvelteSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenAiEval.retryRowFinalHeightPx).toBeLessThan(22);
+    expect(brokenAiEval.retryButtonReachableViaScroll).toBe(false);
+
+    // 3. P1-02 + P2-07：严格单块校验草稿区与展开正文区禁止 Flex 收缩，并用故障样本反向验证绝不跨块虚假匹配
+    const draftSectionRule = extractCssRuleBlock(formFieldsSrc, '.draft-section');
+    expect(draftSectionRule).toContain('flex: 1 0 auto;');
+    expect(draftSectionRule).not.toContain('min-height: 0;');
+
+    const brokenFormFieldsSrc = formFieldsSrc.replace(
+      /(\.draft-section\s*\{[^}]*?)flex:\s*1 0 auto;/,
+      '$1flex: 1 1 auto;',
+    );
+    expect(extractCssRuleBlock(brokenFormFieldsSrc, '.draft-section')).not.toContain(
+      'flex: 1 0 auto;',
+    );
+
+    const bodyExpandedRule = extractCssRuleBlock(formFieldsSrc, '.field-group-body-expanded');
+    expect(bodyExpandedRule).toContain('flex: 1 0 auto;');
+    expect(bodyExpandedRule).not.toContain('min-height: 0;');
+
+    const amendBannerRule = extractCssRuleBlock(amendBannersSrc, '.amend-banner');
+    expect(amendBannerRule).toContain('flex-shrink: 0;');
+
+    // 真实渲染验证（P1-01）：同时激活 AI 预览、Hook 诊断、--no-verify 多行说明、可用 Commit 按钮与提交范围提示，均完整共存
+    const dualAuxStore = createDraftStore({ repoId: 'repo-dual-aux', indexVersion: 2 });
+    const dualSnap = makeRepoSnapshot({ repoId: 'repo-dual-aux', indexVersion: 2 });
+    dualAuxStore.setSubject('feat: 验证双辅助面板与 --no-verify 共存');
+    dualAuxStore.setNoVerify(true);
+    dualAuxStore.appendHookLog('pre-commit: lint 检查失败');
+    dualAuxStore.beginAiStream({
+      requestId: 'req-dual-aux',
+      operationId: 'op-dual-aux',
+      repoId: 'repo-dual-aux',
+      indexVersion: 2,
+      draftRevision: dualAuxStore.draftRevision,
+    });
+    dualAuxStore.applyStreamFrame({
+      kind: 'delta',
+      requestId: 'req-dual-aux',
+      operationId: 'op-dual-aux',
+      seq: 1,
+      chunk: 'feat: AI 建议标题\n\n详细说明内容',
+    });
+
+    const dualAuxHtml = render(Composer, {
+      props: { store: dualAuxStore, snapshot: dualSnap },
+    }).body;
+    expect(dualAuxHtml).toContain('data-testid="composer-aux-panels"');
+    expect(dualAuxHtml).toContain('data-testid="composer-ai-preview"');
+    expect(dualAuxHtml).toContain('data-testid="composer-hook-panel"');
+    expect(dualAuxHtml).toContain('data-testid="composer-no-verify-note"');
+    expect(dualAuxHtml).toContain('data-testid="composer-subject-input"');
+    expect(dualAuxHtml).toContain('data-testid="composer-action-dock"');
+    expect(dualAuxHtml).toContain('data-testid="composer-commit-button"');
+    expect(dualAuxHtml).toContain('data-testid="composer-commit-scope-summary"');
+    dualAuxStore.dispose();
+
+    // 真实渲染验证：Amend 已推送上游风险提示 + 仅修改说明提示双提示并存，且均位于 composer-scroll-body 内
+    const amendStore = createDraftStore({ repoId: 'repo-amend-dual', indexVersion: 1 });
+    const headOid = '1234567890abcdef1234567890abcdef12345678';
+    const messageOnlySnap = makeRepoSnapshot({
+      repoId: 'repo-amend-dual',
+      indexVersion: 1,
+      headOid,
+      files: [],
+      allowedActions: {
+        hasStagedChanges: false,
+        canCommit: false,
+        canStage: false,
+        canUnstage: false,
+        canContinueOperation: false,
+        canSkipOperation: false,
+        canAbortOperation: false,
+        canCreateBranchAtHead: true,
+      },
+    });
+    amendStore.syncRepoMetadata(messageOnlySnap);
+    await amendStore.setAmend(true, {
+      baselineLoader: async () => ({
+        repoId: 'repo-amend-dual',
+        stateVersion: 1,
+        indexVersion: 1,
+        headOid,
+        subject: 'feat: 已推送至上游的旧提交',
+        body: '旧正文说明',
+        parentOids: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'],
+        isRootCommit: false,
+        isMergeCommit: false,
+        isPushedToUpstream: true,
+        upstreamRef: 'refs/remotes/origin/main',
+        canAmendMessageOnly: true,
+      }),
+    });
+    const amendDualHtml = render(Composer, {
+      props: { store: amendStore, snapshot: messageOnlySnap },
+    }).body;
+    expect(amendDualHtml).toContain('data-testid="composer-scroll-body"');
+    expect(amendDualHtml).toContain('data-testid="composer-body-input"');
+    expect(amendDualHtml).toContain('data-testid="composer-amend-pushed-warning"');
+    expect(amendDualHtml).toContain('data-testid="composer-amend-message-only-note"');
+    expect(amendDualHtml).toContain('data-testid="composer-action-dock"');
+    amendStore.dispose();
+
+    // 4. P2-02：窄提交区容器查询与未配置 AI 下 error / cancelled 终态独立状态行回归，确保「前往 AI 设置」绝不被挤压覆盖
+    expect(aiControlsRootRule).toContain('container-type: inline-size;');
+    expect(aiControlsRootRule).toContain('container-name: wc-ai-controls;');
+    expect(extractCssRuleBlock(aiControlsSrc, '.ai-inline-unconfigured .ai-btn')).toContain(
+      'flex-shrink: 0;',
+    );
+    const aiContainer380 = extractCssRuleBlock(appCss, '@container wc-ai-controls (max-width: 380px)');
+    expect(
+      extractCssRuleBlock(
+        aiContainer380,
+        '[data-testid="ai-controls-root"][data-ai-compact="true"] [data-testid="ai-controls-shortcut-hint"]',
+      ),
+    ).toContain('display: none;');
+    const aiContainer300 = extractCssRuleBlock(appCss, '@container wc-ai-controls (max-width: 300px)');
+    expect(
+      extractCssRuleBlock(
+        aiContainer300,
+        '[data-testid="ai-controls-root"][data-ai-compact="true"] [data-testid="ai-controls-optional-badge"]',
+      ),
+    ).toContain('display: none;');
+
+    // 4a. 未配置 AI + error 终态（含超长错误详情）：状态胶囊渲染于独立行，不挤入 ai-controls-bar-compact 横向覆盖「前往 AI 设置」
+    const errorUnconfiguredStore = createDraftStore({ repoId: 'repo-ai-err', indexVersion: 1 });
+    const aiSnap = makeRepoSnapshot({ repoId: 'repo-ai-err', indexVersion: 1 });
+    errorUnconfiguredStore.beginAiStream({
+      requestId: 'req-ai-err',
+      operationId: 'op-ai-err',
+      repoId: 'repo-ai-err',
+      indexVersion: 1,
+      draftRevision: errorUnconfiguredStore.draftRevision,
+    });
+    const longErrMsg = `远端 AI 服务返回超长错误详情：${'网络网关超时并伴随上游诊断堆栈信息。'.repeat(24)}`;
+    errorUnconfiguredStore.applyStreamFrame({
+      kind: 'failed',
+      requestId: 'req-ai-err',
+      operationId: 'op-ai-err',
+      seq: 1,
+      error: {
+        code: 'Internal',
+        message: longErrMsg,
+        retryable: true,
+        details: null,
+      },
+    });
+    const errorUnconfiguredHtml = render(AiControls, {
+      props: {
+        store: errorUnconfiguredStore,
+        snapshot: aiSnap,
+        aiConfigured: false,
+        onOpenAiSettings: () => {},
+      },
+    }).body;
+    expect(errorUnconfiguredHtml).toContain('data-ui-state="error"');
+    expect(errorUnconfiguredHtml).toContain('data-ai-compact="true"');
+    expect(errorUnconfiguredHtml).toContain('data-testid="ai-controls-open-settings-button"');
+    expect(errorUnconfiguredHtml).toContain('data-testid="ai-controls-compact-status-row"');
+    expect(errorUnconfiguredHtml).toContain('data-testid="ai-controls-error"');
+    // 断言紧凑顶部控制条本身不再内嵌 ai-controls-status-badge（已移至独立行）
+    const errorBarIdx = errorUnconfiguredHtml.indexOf('ai-controls-bar-compact');
+    const errorCompactStatusRowIdx = errorUnconfiguredHtml.indexOf(
+      'data-testid="ai-controls-compact-status-row"',
+    );
+    const errorStatusBadgeIdx = errorUnconfiguredHtml.indexOf(
+      'data-testid="ai-controls-status-badge"',
+    );
+    expect(errorBarIdx).toBeGreaterThanOrEqual(0);
+    expect(errorCompactStatusRowIdx).toBeGreaterThan(errorBarIdx);
+    expect(errorStatusBadgeIdx).toBeGreaterThan(errorCompactStatusRowIdx);
+    errorUnconfiguredStore.dispose();
+
+    // 4b. 未配置 AI + cancelled 终态：状态胶囊同样渲染于独立行，完整保留「前往 AI 设置」
+    const cancelledUnconfiguredStore = createDraftStore({ repoId: 'repo-ai-cancel', indexVersion: 1 });
+    const cancelSnap = makeRepoSnapshot({ repoId: 'repo-ai-cancel', indexVersion: 1 });
+    cancelledUnconfiguredStore.beginAiStream({
+      requestId: 'req-ai-cancel',
+      operationId: 'op-ai-cancel',
+      repoId: 'repo-ai-cancel',
+      indexVersion: 1,
+      draftRevision: cancelledUnconfiguredStore.draftRevision,
+    });
+    cancelledUnconfiguredStore.cancelAiStream('user_cancel');
+    const cancelledUnconfiguredHtml = render(AiControls, {
+      props: {
+        store: cancelledUnconfiguredStore,
+        snapshot: cancelSnap,
+        aiConfigured: false,
+        onOpenAiSettings: () => {},
+      },
+    }).body;
+    expect(cancelledUnconfiguredHtml).toContain('data-ui-state="cancelled"');
+    expect(cancelledUnconfiguredHtml).toContain('data-ai-compact="true"');
+    expect(cancelledUnconfiguredHtml).toContain('data-testid="ai-controls-open-settings-button"');
+    expect(cancelledUnconfiguredHtml).toContain('data-testid="ai-controls-compact-status-row"');
+    const cancelCompactStatusRowIdx = cancelledUnconfiguredHtml.indexOf(
+      'data-testid="ai-controls-compact-status-row"',
+    );
+    const cancelStatusBadgeIdx = cancelledUnconfiguredHtml.indexOf(
+      'data-testid="ai-controls-status-badge"',
+    );
+    expect(cancelCompactStatusRowIdx).toBeGreaterThan(0);
+    expect(cancelStatusBadgeIdx).toBeGreaterThan(cancelCompactStatusRowIdx);
+    cancelledUnconfiguredStore.dispose();
+
+    // 4c. P2-11：取消请求被后端拒绝后进入 cancel_failed 状态，按钮栏、独立状态行、取消说明与含「重试取消」按钮的错误行同时渲染且按钮完整可见
+    let notifyGenerateDispatched!: () => void;
+    const generateDispatchedPromise = new Promise<void>((resolve) => {
+      notifyGenerateDispatched = resolve;
+    });
+    const cancelFailedStore = createDraftStore({
+      repoId: 'repo-ai-cancel-fail',
+      indexVersion: 1,
+      aiTransport: {
+        generateCommitMessage: () => {
+          notifyGenerateDispatched();
+          return new Promise<void>(() => {});
+        },
+        cancelGeneration: async () => {
+          throw {
+            code: 'Internal',
+            message: '后端拒绝取消请求：通道暂时繁忙',
+            retryable: true,
+            details: null,
+          };
+        },
+      },
+    });
+    const cancelFailSnap = makeRepoSnapshot({ repoId: 'repo-ai-cancel-fail', indexVersion: 1 });
+    const startHandle = cancelFailedStore.startAiGeneration({
+      repoId: 'repo-ai-cancel-fail',
+      indexVersion: 1,
+    });
+    expect(startHandle.started).toBe(true);
+    await generateDispatchedPromise;
+    const stopRes = await cancelFailedStore.stopAiGeneration('user_cancel');
+    expect(stopRes.phase).toBe('cancel_failed');
+    const cancelFailedHtml = render(AiControls, {
+      props: {
+        store: cancelFailedStore,
+        snapshot: cancelFailSnap,
+        aiConfigured: false,
+        onOpenAiSettings: () => {},
+      },
+    }).body;
+    expect(cancelFailedHtml).toContain('data-cancel-phase="cancel_failed"');
+    expect(cancelFailedHtml).toContain('data-testid="ai-controls-open-settings-button"');
+    expect(cancelFailedHtml).toContain('data-testid="ai-controls-compact-status-row"');
+    expect(cancelFailedHtml).toContain('data-testid="ai-controls-cancelled-note"');
+    expect(cancelFailedHtml).toContain('data-testid="ai-controls-cancel-error"');
+    expect(cancelFailedHtml).toContain('data-testid="ai-controls-retry-cancel-button"');
+    expect(cancelFailedHtml).toContain('重试取消');
+    cancelFailedStore.dispose();
+  });
+
+  it('P2-01 & P2-09：取消拖拽（含异步布局恢复竞态）与无实际位移松手（撞下限/拖回原点/松手回起点）均绝不误改持久化比例', async () => {
+    const {
+      DEFAULT_MAIN_LAYOUT,
+      IPC_COMMANDS,
+      setIpcTransportAdapter,
+    } = await import('$lib/ipc');
+    const { layoutStore } = await import('$stores/layout.svelte');
+    const { repoStore } = await import('$stores/repo.svelte');
+    const { createNativeLayoutController } = await import(
+      '../../src/app/native-layout-controller'
+    );
+    const { createWorkingCopySplitDragController } = await import(
+      '../../src/components/working-copy/workingCopySplitDrag'
+    );
+    const { clampComposerRatio } = await import(
+      '../../src/components/working-copy/workingCopySplitModel'
+    );
+
+    const savedLayouts: Array<{ workingCopyComposerRatio: number }> = [];
+    const repoId = 'repo-p201-cancel-drag';
+    const persistedRatio = 0.28;
+    const containerHeight = 500;
+    const splitterHeight = 8;
+    const minComposerHeight = 216;
+    const minFilesHeight = 120;
+
+    // 模拟审查报告复现条件：原始持久化 0.28，但 500px 容器下经 216px 最小高钳位后的渲染比例约为 0.439024
+    const renderedEffectiveRatio = clampComposerRatio(
+      persistedRatio,
+      containerHeight,
+      minComposerHeight,
+      minFilesHeight,
+      splitterHeight,
+    );
+    expect(renderedEffectiveRatio).toBeCloseTo(216 / 492, 6);
+
+    let pendingLoadResolver: ((value: unknown) => void) | null = null;
+    let loadRatioResponse = persistedRatio;
+    let deferNextLayoutLoad = false;
+
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === IPC_COMMANDS.LAYOUT_LOAD) {
+          const reqRepoId = args ? Reflect.get(args, 'repoId') : repoId;
+          const makeLoaded = () => ({
+            ...structuredClone(DEFAULT_MAIN_LAYOUT),
+            repoId: typeof reqRepoId === 'string' ? reqRepoId : repoId,
+            workingCopyComposerRatio: loadRatioResponse,
+          });
+          if (deferNextLayoutLoad) {
+            deferNextLayoutLoad = false;
+            return (await new Promise<unknown>((resolve) => {
+              pendingLoadResolver = resolve;
+            }).then(() => makeLoaded())) as T;
+          }
+          return makeLoaded() as T;
+        }
+        if (command === IPC_COMMANDS.LAYOUT_SAVE) {
+          const payload = args ? Reflect.get(args, 'layout') : null;
+          if (payload && typeof payload === 'object') {
+            const ratioVal = Reflect.get(payload, 'workingCopyComposerRatio');
+            if (typeof ratioVal === 'number') {
+              savedLayouts.push({ workingCopyComposerRatio: ratioVal });
+            }
+          }
+          return undefined as T;
+        }
+        throw new Error(`未预期的 IPC 命令：${command}`);
+      },
+    });
+
+    try {
+      repoStore.reset();
+      layoutStore.reset();
+      const snap = makeRepoSnapshot({ repoId });
+      const gen = repoStore.selectRepo(repoId);
+      expect(repoStore.applySnapshot(snap, { generation: gen })).toBe(true);
+      await layoutStore.loadForRepo(repoId, { selectionEpoch: gen });
+      expect(repoStore.activeRepoId).toBe(repoId);
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(persistedRatio, 6);
+      expect(layoutStore.isDirty).toBe(false);
+
+      const nativeLayout = createNativeLayoutController({
+        getWindowBridge: () => null,
+        isShellMounted: () => true,
+        getWorkspaceColumnsEl: () => null,
+        setActiveVerticalSplitter: () => {},
+      });
+
+      const listeners = new Map<string, Set<(event: unknown) => void>>();
+      const mockWindow = {
+        addEventListener(type: string, listener: (event: unknown) => void) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(listener);
+        },
+        removeEventListener(type: string, listener: (event: unknown) => void) {
+          listeners.get(type)?.delete(listener);
+        },
+      };
+      const emitWindow = (type: string, event: unknown): void => {
+        for (const fn of [...(listeners.get(type) ?? [])]) {
+          fn(event);
+        }
+      };
+
+      let previewOverride: number | null = null;
+      const cancelCallbacks: Array<{ reason: string; restoredRatio: number | undefined }> = [];
+      const dragCtrl = createWorkingCopySplitDragController({
+        getCurrentRatio: () =>
+          clampComposerRatio(
+            previewOverride ?? layoutStore.layout.workingCopyComposerRatio,
+            containerHeight,
+            minComposerHeight,
+            minFilesHeight,
+            splitterHeight,
+          ),
+        getPersistedRatio: () => layoutStore.layout.workingCopyComposerRatio,
+        getContainerHeight: () => containerHeight,
+        getSplitterHeight: () => splitterHeight,
+        getMinComposerHeight: () => minComposerHeight,
+        getMinFilesHeight: () => minFilesHeight,
+        getScope: () => ({
+          repoId: repoStore.activeRepoId,
+          selectionGeneration: repoStore.selectionGeneration,
+        }),
+        getWindowTarget: () => mockWindow,
+        onDraggingChange: (dragging) => {
+          if (!dragging) {
+            previewOverride = null;
+          }
+        },
+        onRatioChange: (nextRatio, session) => {
+          previewOverride = nextRatio;
+          nativeLayout.handleWorkingCopyRatioChange(nextRatio, session);
+        },
+        onCommitRatio: (finalRatio, session) => {
+          previewOverride = finalRatio;
+          nativeLayout.handleWorkingCopyCommitRatio(finalRatio, session);
+        },
+        onCancelDrag: (reason, session, initialPersistedRatio) => {
+          previewOverride = null;
+          cancelCallbacks.push({ reason, restoredRatio: initialPersistedRatio });
+          nativeLayout.handleWorkingCopyCancelDrag(reason, session, initialPersistedRatio);
+        },
+      });
+
+      // 1. 按下不移动，依次触发 pointercancel 与 blur -> 严禁篡改 0.28，严禁产生脏标记，flush() 零写入
+      expect(dragCtrl.start({ pointerId: 1, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointercancel', { pointerId: 1, clientY: 220 });
+      expect(dragCtrl.start({ pointerId: 2, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('blur', {});
+
+      // 2. 按下并拖动位移后按 Escape 取消 -> 同样恢复原始 0.28 且零脏标记、flush() 零写入
+      expect(dragCtrl.start({ pointerId: 3, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 3, clientY: 270 });
+      expect(previewOverride).not.toBeNull();
+      expect(previewOverride!).toBeGreaterThan(renderedEffectiveRatio);
+      dragCtrl.cancel('escape');
+
+      expect(previewOverride).toBeNull();
+      expect(cancelCallbacks).toEqual([
+        { reason: 'pointercancel', restoredRatio: persistedRatio },
+        { reason: 'blur', restoredRatio: persistedRatio },
+        { reason: 'escape', restoredRatio: persistedRatio },
+      ]);
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(persistedRatio, 6);
+      expect(layoutStore.isDirty).toBe(false);
+      await layoutStore.flush();
+      expect(savedLayouts).toHaveLength(0);
+
+      // 3. P2-09 三种无实际渲染位移松手场景 -> 仅清理预览，严禁误改持久化 0.28
+      // 3a. 向上拖动 1px 触碰最小高度下限后松手
+      expect(dragCtrl.start({ pointerId: 11, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 11, clientY: 219 });
+      emitWindow('pointerup', { pointerId: 11, clientY: 219 });
+      expect(previewOverride).toBeNull();
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(persistedRatio, 6);
+      expect(layoutStore.isDirty).toBe(false);
+
+      // 3b. 向下拖远后又拖回原点再松手
+      expect(dragCtrl.start({ pointerId: 12, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 12, clientY: 270 });
+      expect(previewOverride).not.toBeNull();
+      emitWindow('pointermove', { pointerId: 12, clientY: 220 });
+      emitWindow('pointerup', { pointerId: 12, clientY: 220 });
+      expect(previewOverride).toBeNull();
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(persistedRatio, 6);
+      expect(layoutStore.isDirty).toBe(false);
+
+      // 3c. 最后一次 pointermove 停在 270px，但 pointerup 坐标回到起点 220px
+      expect(dragCtrl.start({ pointerId: 13, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 13, clientY: 270 });
+      expect(previewOverride).toBeGreaterThan(renderedEffectiveRatio);
+      emitWindow('pointerup', { pointerId: 13, clientY: 220 });
+      expect(previewOverride).toBeNull();
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(persistedRatio, 6);
+      expect(layoutStore.isDirty).toBe(false);
+      await layoutStore.flush();
+      expect(savedLayouts).toHaveLength(0);
+
+      // 4. P2-01 异步布局恢复竞态回归：异步加载期间按下分隔条 -> 异步加载恢复 0.50 -> Escape 取消 -> 持久化保持 0.50 且零脏零写入
+      const asyncRepoId = 'repo-p201-async-restore';
+      const asyncSnap = makeRepoSnapshot({ repoId: asyncRepoId });
+      const asyncGen = repoStore.selectRepo(asyncRepoId);
+      expect(repoStore.applySnapshot(asyncSnap, { generation: asyncGen })).toBe(true);
+      loadRatioResponse = 0.5;
+      deferNextLayoutLoad = true;
+      const asyncLoadPromise = nativeLayout.loadAndRestoreRepoLayout(asyncRepoId, asyncGen);
+      // 此时异步加载尚未返回，layoutStore 仍处于默认 0.28
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.28, 6);
+      expect(dragCtrl.start({ pointerId: 14, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 14, clientY: 260 });
+      // 放行异步布局恢复 -> 持久化比例更新为 0.50
+      expect(pendingLoadResolver).not.toBeNull();
+      pendingLoadResolver!(undefined);
+      pendingLoadResolver = null;
+      await asyncLoadPromise;
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.5, 6);
+      expect(layoutStore.isDirty).toBe(false);
+      // 按 Escape 取消拖拽 -> 仅清理本地预览，绝不将刚恢复的 0.50 覆写回 0.28
+      dragCtrl.cancel('escape');
+      expect(previewOverride).toBeNull();
+      expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.5, 6);
+      expect(layoutStore.isDirty).toBe(false);
+      await layoutStore.flush();
+      expect(savedLayouts).toHaveLength(0);
+
+      // 5. 正常拖动并松手确认 -> 基于渲染比例平稳增减并正确持久化
+      const restoredRenderedRatio = clampComposerRatio(
+        0.5,
+        containerHeight,
+        minComposerHeight,
+        minFilesHeight,
+        splitterHeight,
+      );
+      expect(dragCtrl.start({ pointerId: 15, clientY: 220, button: 0 })).toBe(true);
+      emitWindow('pointermove', { pointerId: 15, clientY: 269.2 });
+      emitWindow('pointerup', { pointerId: 15, clientY: 269.2 });
+      await layoutStore.flush();
+      expect(savedLayouts).toHaveLength(1);
+      expect(savedLayouts[0].workingCopyComposerRatio).toBeCloseTo(
+        restoredRenderedRatio + 49.2 / 492,
+        4,
+      );
+      dragCtrl.dispose();
+    } finally {
+      setIpcTransportAdapter(null);
+      layoutStore.reset();
+      repoStore.reset();
+    }
+  });
 });

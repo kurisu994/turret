@@ -464,46 +464,53 @@
     </ComposerFormFields>
   </form>
 
-  <!-- AI 流式预览隔离区（独立展示，不自动覆写用户草稿；失效后禁用采纳） -->
-  {#if draftDisplay.showAiPreview}
-    <ComposerAiPreview
-      streamPhase={activeStore.streamPhase}
-      previewInvalidated={activeStore.previewInvalidated}
-      {streamStatusLabel}
-      cancelledByManualEdit={activeStore.cancelledByManualEdit}
-      {previewInvalidationNote}
-      sanitizedStreamError={diagnostics.sanitizedStreamError}
-      hasPreviewContent={draftDisplay.hasPreviewContent}
-      previewSubject={activeStore.previewSubject}
-      previewBody={activeStore.previewBody}
-      streamBuffer={activeStore.streamBuffer}
-      canAdoptCurrentPreview={draftDisplay.canAdoptCurrentPreview}
-      onStop={() => activeStore.cancelAiStream('user_cancel')}
-      onAdopt={() => activeStore.adoptAiPreview()}
-      onDismiss={() => activeStore.dismissAiPreview()}
-    />
-  {/if}
+  <!-- AI 流式预览与 Hook 诊断共享限高滚动容器：双面板同时出现时统一受最大高度限制并内部滚动，严防挤压提交标题与贴底操作栏 -->
+  {#if draftDisplay.showAiPreview || diagnostics.showHookPanel}
+    <div class="composer-aux-panels" data-testid="composer-aux-panels">
+      {#if draftDisplay.showAiPreview}
+        <div class="composer-aux-panel" data-testid="composer-aux-ai-panel">
+          <ComposerAiPreview
+            streamPhase={activeStore.streamPhase}
+            previewInvalidated={activeStore.previewInvalidated}
+            {streamStatusLabel}
+            cancelledByManualEdit={activeStore.cancelledByManualEdit}
+            {previewInvalidationNote}
+            sanitizedStreamError={diagnostics.sanitizedStreamError}
+            hasPreviewContent={draftDisplay.hasPreviewContent}
+            previewSubject={activeStore.previewSubject}
+            previewBody={activeStore.previewBody}
+            streamBuffer={activeStore.streamBuffer}
+            canAdoptCurrentPreview={draftDisplay.canAdoptCurrentPreview}
+            onStop={() => activeStore.cancelAiStream('user_cancel')}
+            onAdopt={() => activeStore.adoptAiPreview()}
+            onDismiss={() => activeStore.dismissAiPreview()}
+          />
+        </div>
+      {/if}
 
-  <!-- Hook 实时活动输出、快照刷新确认横幅与结构化 stderr 错误诊断面板 -->
-  {#if diagnostics.showHookPanel}
-    <ComposerDiagnosticsPanel
-      submitting={activeStore.submitting}
-      {effectiveBusy}
-      requiresRefreshReview={activeStore.requiresRefreshReview}
-      snapshotAppliedForReview={activeStore.snapshotAppliedForReview}
-      pendingLatestVersions={activeStore.pendingLatestVersions}
-      sanitizedLastError={diagnostics.sanitizedLastError}
-      hookStage={diagnostics.hookStage}
-      errorGuidance={diagnostics.errorGuidance}
-      hasOutputDetails={diagnostics.hasOutputDetails}
-      {detailsExpanded}
-      sanitizedLastErrorStderr={diagnostics.sanitizedLastErrorStderr}
-      sanitizedHookLogs={diagnostics.sanitizedHookLogs}
-      onManualRefreshSnapshot={() => void actionRunner.manualRefreshSnapshot()}
-      onAcknowledgeSnapshotRefresh={() => activeStore.acknowledgeSnapshotRefresh()}
-      onDismissError={() => activeStore.clearError()}
-      onToggleDetails={toggleDetails}
-    />
+      {#if diagnostics.showHookPanel}
+        <div class="composer-aux-panel" data-testid="composer-aux-hook-panel">
+          <ComposerDiagnosticsPanel
+            submitting={activeStore.submitting}
+            {effectiveBusy}
+            requiresRefreshReview={activeStore.requiresRefreshReview}
+            snapshotAppliedForReview={activeStore.snapshotAppliedForReview}
+            pendingLatestVersions={activeStore.pendingLatestVersions}
+            sanitizedLastError={diagnostics.sanitizedLastError}
+            hookStage={diagnostics.hookStage}
+            errorGuidance={diagnostics.errorGuidance}
+            hasOutputDetails={diagnostics.hasOutputDetails}
+            {detailsExpanded}
+            sanitizedLastErrorStderr={diagnostics.sanitizedLastErrorStderr}
+            sanitizedHookLogs={diagnostics.sanitizedHookLogs}
+            onManualRefreshSnapshot={() => void actionRunner.manualRefreshSnapshot()}
+            onAcknowledgeSnapshotRefresh={() => activeStore.acknowledgeSnapshotRefresh()}
+            onDismissError={() => activeStore.clearError()}
+            onToggleDetails={toggleDetails}
+          />
+        </div>
+      {/if}
+    </div>
   {/if}
 </section>
 
@@ -511,8 +518,9 @@
   .composer-root {
     display: flex;
     flex-direction: column;
+    flex: 1 1 0%;
     gap: var(--wc-composer-gap);
-    min-height: var(--composer-min-height);
+    min-height: var(--wc-composer-root-min-height);
     min-width: 0;
     padding: var(--wc-composer-pad-y) var(--wc-composer-pad-x);
     background: var(--bg-panel);
@@ -520,6 +528,10 @@
     font-family: var(--font-sans);
     font-size: var(--font-size-sm);
     line-height: var(--line-height-base);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
     user-select: none;
     -webkit-user-select: none;
   }
@@ -527,7 +539,30 @@
   .composer-form {
     display: flex;
     flex-direction: column;
+    flex: 1 1 0%;
+    min-height: var(--wc-composer-form-min-height);
     gap: var(--wc-composer-gap);
+    min-width: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+  }
+
+  .composer-aux-panels {
+    display: flex;
+    flex-direction: column;
+    gap: var(--wc-composer-gap);
+    flex: 0 0 auto;
+    min-height: var(--wc-composer-aux-min-height);
+    max-height: var(--wc-composer-aux-max-height);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-width: 0;
+  }
+
+  .composer-aux-panel {
+    flex-shrink: 0;
     min-width: 0;
   }
 </style>

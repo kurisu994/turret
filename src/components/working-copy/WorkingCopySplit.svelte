@@ -224,8 +224,27 @@
     });
   });
 
+  // 指针拖拽期间监听全局 Escape 键，允许用户随时取消拖拽并严格恢复拖拽前的原始持久化比例
+  $effect(() => {
+    if (!isDragging || typeof window === 'undefined') {
+      return;
+    }
+    const handleEscapeKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') {
+        return;
+      }
+      event.preventDefault();
+      dragController.cancel('escape');
+    };
+    window.addEventListener('keydown', handleEscapeKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleEscapeKeyDown);
+    };
+  });
+
   const dragController = createWorkingCopySplitDragController({
     getCurrentRatio: () => effectiveRatio,
+    getPersistedRatio: () => ratio,
     getContainerHeight: () => readSplitBodyHeight(),
     getSplitterHeight: () => readSplitterHeight(),
     getMinComposerHeight: () => resolvedMinComposerHeight,
@@ -234,6 +253,10 @@
     getCaptureElement: () => splitterEl,
     onDraggingChange: (dragging) => {
       isDragging = dragging;
+      if (!dragging) {
+        // 拖拽结束先清零本地预览；若发生真实位移，随后的 onCommitRatio 会写入新比例；无实际位移或取消则自然回落受控比例
+        overrideRatio = null;
+      }
     },
     onRatioChange: (nextRatio, session) => {
       overrideRatio = nextRatio;
@@ -255,6 +278,11 @@
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
+    if (isDragging && event.key === 'Escape') {
+      event.preventDefault();
+      dragController.cancel('escape');
+      return;
+    }
     syncMeasuredHeights();
     const nextRatio = resolveSplitterKeyRatio(effectiveRatio, event, {
       step: keyboardStep,
@@ -382,7 +410,9 @@
     min-height: var(--working-copy-composer-min-height, var(--composer-min-height));
     display: flex;
     flex-direction: column;
+    overflow-x: hidden;
     overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--bg-panel);
   }
 

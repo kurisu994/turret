@@ -39,11 +39,14 @@ export function isPointerEventPayload(value: unknown): value is SplitterPointerE
   );
 }
 
+/** 判定拖拽前后实际渲染比例是否发生真实位移的浮点容差（P2-09） */
+const RATIO_CHANGE_EPSILON = 1e-6;
+
 /**
  * 创建可复用、绑定仓库/代次/指针作用域且保证监听释放的水平分隔条指针拖拽控制器：
  * - 仅响应主鼠标按键或触控/手写笔；
  * - 每次拖动绑定 `{ repoId, selectionGeneration, pointerId }`，切仓、失焦、pointercancel 或卸载时立即取消且绝不提交跨仓脏写；
- * - 松手提交前二次核对当前作用域匹配，彻底杜绝跨仓拖动污染。
+ * - 松手提交前始终依据最终坐标重算目标比例，并与起始渲染比例比较；无实际位移时仅清理预览并跳过持久化。
  */
 export function createWorkingCopySplitDragController(
   options: WorkingCopySplitDragControllerOptions,
@@ -51,11 +54,13 @@ export function createWorkingCopySplitDragController(
   let dragging = false;
   let activeSession: WorkingCopyDragSessionMeta | null = null;
   let startY = 0;
-  let startRatio = DEFAULT_COMPOSER_RATIO;
+  /** 拖拽开始时的实际渲染比例（受容器最小高度钳位），用于平滑计算位移增量与判定是否有真实变化 */
+  let startEffectiveRatio = DEFAULT_COMPOSER_RATIO;
+  /** 拖拽开始前的原始持久化比例（未经容器高度钳位），取消拖拽时严格回传此值 */
+  let startPersistedRatio = DEFAULT_COMPOSER_RATIO;
   let latestRatio = DEFAULT_COMPOSER_RATIO;
   let activeContainerHeight = 0;
   let activeSplitterHeight = 0;
-  let moved = false;
   let detachListeners: (() => void) | null = null;
 
   function readScope(): WorkingCopyDragScope {
@@ -92,10 +97,9 @@ export function createWorkingCopySplitDragController(
       return;
     }
     const cancelledSession = activeSession ? { ...activeSession } : undefined;
-    const initialRatio = startRatio;
-    moved = false;
+    const initialPersistedRatio = startPersistedRatio;
     releaseCaptureAndListeners();
-    options.onCancelDrag?.(reason, cancelledSession, initialRatio);
+    options.onCancelDrag?.(reason, cancelledSession, initialPersistedRatio);
   }
 
   function finishDrag(finalEvent: SplitterPointerEventLike): void {
@@ -111,27 +115,38 @@ export function createWorkingCopySplitDragController(
 
     const sessionSnapshot: WorkingCopyDragSessionMeta = { ...activeSession };
 
-    if (finalEvent.clientY !== startY) {
-      moved = true;
-      latestRatio = computeComposerRatioFromPointerDelta(
-        startRatio,
-        finalEvent.clientY - startY,
-        activeContainerHeight,
-        options.getMinComposerHeight(),
-        options.getMinFilesHeight(),
-        activeSplitterHeight,
-      );
-      options.onRatioChange?.(latestRatio, sessionSnapshot);
+    // 始终依据松手时的最终 clientY 重新计算目标渲染比例，并与拖拽起始实际渲染比例比较（P2-09）
+    const finalRatio = computeComposerRatioFromPointerDelta(
+      startEffectiveRatio,
+      finalEvent.clientY - startY,
+      activeContainerHeight,
+      options.getMinComposerHeight(),
+      options.getMinFilesHeight(),
+      activeSplitterHeight,
+    );
+    const hasActualRatioChange =
+      Math.abs(finalRatio - startEffectiveRatio) > RATIO_CHANGE_EPSILON;
+
+    if (
+      hasActualRatioChange &&
+      Math.abs(finalRatio - latestRatio) > RATIO_CHANGE_EPSILON
+    ) {
+      latestRatio = finalRatio;
+      options.onRatioChange?.(finalRatio, sessionSnapshot);
+    } else {
+      latestRatio = finalRatio;
     }
 
-    const shouldCommit = moved;
-    const committed = latestRatio;
-    moved = false;
     releaseCaptureAndListeners();
 
+    // 最终渲染比例与起始渲染比例无实际变化（撞下限、拖回原点或松手坐标回到起点）时，仅清理预览并跳过持久化写入
+    if (!hasActualRatioChange) {
+      return;
+    }
+
     // 提交持久化前二次校验作用域匹配，防止 onRatioChange 期间发生同步切仓
-    if (shouldCommit && isDragScopeMatching(sessionSnapshot, readScope())) {
-      options.onCommitRatio?.(committed, sessionSnapshot);
+    if (isDragScopeMatching(sessionSnapshot, readScope())) {
+      options.onCommitRatio?.(finalRatio, sessionSnapshot);
     }
   }
 
@@ -154,14 +169,21 @@ export function createWorkingCopySplitDragController(
     const minFilesHeight = options.getMinFilesHeight();
     const scope = readScope();
 
-    startRatio = clampComposerRatio(
+    const rawPersisted = options.getPersistedRatio
+      ? options.getPersistedRatio()
+      : options.getCurrentRatio();
+    startPersistedRatio =
+      typeof rawPersisted === 'number' && Number.isFinite(rawPersisted)
+        ? rawPersisted
+        : DEFAULT_COMPOSER_RATIO;
+    startEffectiveRatio = clampComposerRatio(
       options.getCurrentRatio(),
       containerHeight,
       minComposerHeight,
       minFilesHeight,
       splitterHeight,
     );
-    latestRatio = startRatio;
+    latestRatio = startEffectiveRatio;
     startY = event.clientY;
     activeContainerHeight = containerHeight;
     activeSplitterHeight = splitterHeight;
@@ -170,7 +192,6 @@ export function createWorkingCopySplitDragController(
       selectionGeneration: scope.selectionGeneration,
       pointerId: event.pointerId,
     };
-    moved = false;
     dragging = true;
     options.onDraggingChange?.(true);
 
@@ -200,11 +221,8 @@ export function createWorkingCopySplitDragController(
           cancel('repo_switch');
           return;
         }
-        if (rawEvent.clientY !== startY) {
-          moved = true;
-        }
         latestRatio = computeComposerRatioFromPointerDelta(
-          startRatio,
+          startEffectiveRatio,
           rawEvent.clientY - startY,
           activeContainerHeight,
           options.getMinComposerHeight(),
