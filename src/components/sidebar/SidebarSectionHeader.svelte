@@ -104,10 +104,10 @@
   .sidebar-section-header {
     display: flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--sidebar-row-inner-gap);
     width: 100%;
     min-width: 0;
-    padding: var(--space-1);
+    padding: var(--space-1) var(--sidebar-row-pad-end) var(--space-1) var(--space-1);
     border: none;
     border-radius: var(--radius-sm);
     background: transparent;

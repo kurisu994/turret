@@ -328,7 +328,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    column-gap: var(--space-1);
+    column-gap: var(--sidebar-row-inner-gap);
     row-gap: var(--space-half);
     width: 100%;
     max-width: 100%;
@@ -336,7 +336,7 @@
     min-height: var(--sidebar-row-min-height);
     padding-block: var(--space-1);
     padding-inline-start: calc(var(--space-1) + min(var(--tree-depth, 0), 5) * var(--sidebar-indent-step));
-    padding-inline-end: var(--space-2);
+    padding-inline-end: var(--sidebar-row-pad-end);
     border: none;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -395,7 +395,7 @@
   .ref-main {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--sidebar-row-inner-gap);
     flex: 1 1 var(--sidebar-main-min-width);
     min-width: min(100%, var(--sidebar-main-min-width));
     max-width: 100%;
@@ -404,7 +404,7 @@
   .ref-prefix {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--sidebar-row-inner-gap);
     flex-shrink: 0;
     color: var(--text-muted);
   }

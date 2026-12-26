@@ -596,15 +596,17 @@
     {/if}
 
     {#if (mode === 'local' || mode === 'all') && detachedHeadInfo !== null}
-      <SidebarDetachedHead
-        info={detachedHeadInfo}
-        dirty={effectiveDirty}
-        isSelected={isDetachedHeadBrowsing}
-        testId="sidebar-detached-head"
-        onBrowse={handleDetachedHeadBrowse}
-        {onCreateBranchAtHead}
-        onContextMenu={handleDetachedHeadContextMenu}
-      />
+      <div class="branches-detached-slot" data-testid="branches-detached-slot">
+        <SidebarDetachedHead
+          info={detachedHeadInfo}
+          dirty={effectiveDirty}
+          isSelected={isDetachedHeadBrowsing}
+          testId="sidebar-detached-head"
+          onBrowse={handleDetachedHeadBrowse}
+          {onCreateBranchAtHead}
+          onContextMenu={handleDetachedHeadContextMenu}
+        />
+      </div>
     {/if}
 
     <div class="branches-tree-host" data-testid="branches-tree-host">
@@ -721,16 +723,18 @@
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: var(--space-1);
-    padding: 0 var(--space-2) var(--space-half);
+    row-gap: var(--space-half);
+    column-gap: var(--space-1);
+    padding: 0 var(--sidebar-row-pad-end) var(--space-half) var(--space-1);
     color: var(--text-muted);
     font-size: var(--font-size-xs);
     min-width: 0;
   }
 
   .branches-last-fetch {
-    flex: 1;
-    min-width: 0;
+    flex: 1 0 auto;
+    min-width: min(100%, var(--sidebar-meta-min-width));
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -745,6 +749,11 @@
     font-size: var(--font-size-xs);
     font-weight: 600;
     white-space: nowrap;
+  }
+
+  .branches-detached-slot {
+    width: 100%;
+    min-width: 0;
   }
 
   .branches-tree-host {

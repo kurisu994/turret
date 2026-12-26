@@ -282,6 +282,19 @@ export function getSidebarEmptySectionText(sectionId: SidebarSectionId): string 
   return 'Empty';
 }
 
+/**
+ * 格式化侧栏 Working Copy 变更计数徽标文本：
+ * - 0..999 原样显示，保持小数量精确直观；
+ * - 超过 999 折叠为 `999+`，防止 5 位数等大计数在 900px 窄窗挤占 Working Copy 核心导航标签（完整精确数值保留于 title/aria-label/data-change-count）。
+ */
+export function formatWorkingCopyBadgeCount(count: number): string {
+  if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
+    return '0';
+  }
+  const normalized = Math.floor(count);
+  return normalized > 999 ? '999+' : String(normalized);
+}
+
 /** 为侧边栏节点生成稳定 data-testid */
 export function getSidebarNodeTestId(node: SidebarVisibleNode): string {
   if (node.id === 'workspace:working_copy') {

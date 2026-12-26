@@ -523,8 +523,11 @@ describe('UI-2 · 本地 main vs 远端 origin/main vs 分离头（Detached HEAD
       expect(detachedCard).not.toBeNull();
       expect(detachedCard.getAttribute('data-detached-head')).toBe('true');
       expect(detachedCard.getAttribute('data-has-upstream')).toBe('false');
-      expect(host.getTextContent(detachedCard)).toContain('HEAD (detached @ deadbee)');
+      const detachedLabel = host.findByTestId(root, 'sidebar-detached-head-label')!;
+      expect(host.getTextContent(detachedLabel).trim()).toBe('deadbee');
       expect(host.getTextContent(detachedCard)).toContain('分离头');
+      expect(detachedCard.getAttribute('aria-label')).toContain('Detached HEAD @ deadbee');
+      expect(detachedCard.getAttribute('title')).toContain('HEAD (detached @ deadbee)');
       // 分离头卡片内部绝不渲染任何同步差值徽标
       expect(detachedCard.querySelector('[data-testid*="sync-badge"]')).toBeNull();
       expect(detachedCard.querySelector('[data-testid*="ahead-badge"]')).toBeNull();
@@ -1392,5 +1395,227 @@ describe('UI-2 · 右键菜单方向文案、边缘钳位、键盘 Space/Esc 与
     expect(ssrDetached.body).toContain('HEAD (detached @ deadbee)');
     expect(ssrDetached.body).not.toContain('data-testid="branch-head-indicator"');
     expect(ssrDetached.body).not.toContain('data-testid="sidebar-bookmarks-bar"');
+  });
+
+  it('P1-3 & P2-2 & P2-04 & P2-05：900px 窄窗侧栏多位变更计数不截断 Working Copy，分离头直接显示短哈希且「建分支」单行不折行', async () => {
+    const appCss = fs.readFileSync(path.join(REPO_ROOT, 'src/app.css'), 'utf8');
+    const mediaNarrowIdx = appCss.indexOf('@media (max-width: 960px)');
+    const mediaDarkIdx = appCss.indexOf('@media (prefers-color-scheme: dark)');
+    const narrowBlock = appCss.slice(mediaNarrowIdx, mediaDarkIdx);
+
+    const readPxToken = (block: string, token: string): number => {
+      const m = new RegExp(`${token}:\\s*(\\d+(?:\\.\\d+)?)px;`).exec(block);
+      expect(m, `缺少像素变量 ${token}`).not.toBeNull();
+      return Number(m?.[1]);
+    };
+
+    const { formatWorkingCopyBadgeCount } = await import(
+      '../../src/components/sidebar/sidebar-model'
+    );
+
+    // 1. P1-3 & P2-05：WORKSPACE 顶层扁平项无冗余 chevron-spacer，且大计数（如 12345）紧凑折叠为 999+ 同时保留完整数值
+    expect(formatWorkingCopyBadgeCount(4)).toBe('4');
+    expect(formatWorkingCopyBadgeCount(999)).toBe('999');
+    expect(formatWorkingCopyBadgeCount(12345)).toBe('999+');
+
+    const ssrWorkspace = render(Sidebar, {
+      props: {
+        workingCopyChangeCount: 4,
+        branchesDirty: true,
+        branches: [{ name: 'main', isHead: true }],
+      },
+    });
+    const wcButtonMatch = /<button[^>]*data-testid="sidebar-item-working-copy"[^>]*>[\s\S]*?<\/button>/.exec(
+      ssrWorkspace.body,
+    );
+    expect(wcButtonMatch).not.toBeNull();
+    expect(wcButtonMatch?.[0]).not.toContain('chevron-spacer');
+
+    // 五位数变更计数回归：徽标展示 999+，title / aria-label / data-change-count 保留完整 12345
+    const ssrHugeCount = render(Sidebar, {
+      props: {
+        workingCopyChangeCount: 12345,
+        branchesDirty: true,
+        branches: [{ name: 'main', isHead: true }],
+      },
+    });
+    const hugeWcMatch = /<button[^>]*data-testid="sidebar-item-working-copy"[^>]*>[\s\S]*?<\/button>/.exec(
+      ssrHugeCount.body,
+    );
+    expect(hugeWcMatch).not.toBeNull();
+    expect(hugeWcMatch?.[0]).toContain('sidebar-row-workspace');
+    expect(hugeWcMatch?.[0]).toContain('data-change-count="12345"');
+    expect(hugeWcMatch?.[0]).toContain('Working Copy 未提交变更 12345 项');
+    expect(hugeWcMatch?.[0]).toContain('>999+</span>');
+
+    // 按 900px 窄窗 160px 最小侧栏真实 Token 核算 Working Copy 宽度预算：
+    // - 普通数量单行保有 >= 85px 文本宽度；
+    // - 多位数量（999+）因 workspace-main-min-width >= 96px 保护，要么完整单行展示要么自动将尾部徽标换行，Working Copy 绝不被截断
+    const treePadX = readPxToken(narrowBlock, '--sidebar-tree-pad-x');
+    const rowPadEnd = readPxToken(narrowBlock, '--sidebar-row-pad-end');
+    const rowInnerGap = readPxToken(narrowBlock, '--sidebar-row-inner-gap');
+    const badgePadX = readPxToken(narrowBlock, '--sidebar-badge-pad-x');
+    const badgeGap = readPxToken(narrowBlock, '--sidebar-badge-gap');
+    const metaMinWidth = readPxToken(narrowBlock, '--sidebar-meta-min-width');
+    const workspaceMainMinWidth = readPxToken(narrowBlock, '--sidebar-workspace-main-min-width');
+
+    const wcRowContentWidth = 160 - treePadX * 2 - 4 - rowPadEnd;
+    const wcPrefixWidth = 13 + rowInnerGap; // 仅图标 + gap，无冗余 chevron-spacer
+    const wcTrailingSingleDigitWidth = (7 + badgePadX * 2) + badgeGap + (7 + badgePadX * 2) + rowInnerGap;
+    const wcLabelAvailableSingle = wcRowContentWidth - wcPrefixWidth - wcTrailingSingleDigitWidth;
+    expect(wcLabelAvailableSingle).toBeGreaterThanOrEqual(85);
+    // workspace 主区保护宽度减去图标与间距后足以完整容纳 Working Copy（本地测量约 79px）
+    expect(workspaceMainMinWidth - wcPrefixWidth).toBeGreaterThanOrEqual(80);
+    expect(metaMinWidth).toBeGreaterThanOrEqual(80);
+
+    const nodeRowSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/sidebar/SidebarNodeRow.svelte'),
+      'utf8',
+    );
+    expect(nodeRowSrc).toContain('.sidebar-row-workspace .row-main');
+    expect(nodeRowSrc).toContain('var(--sidebar-workspace-main-min-width)');
+
+    // Fetch 元信息栏支持在窄窗下自动把「工作区有改动」换行，保留完整 Fetch 时间不被截断
+    const branchesSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/sidebar/Branches.svelte'),
+      'utf8',
+    );
+    expect(branchesSrc).toContain('flex: 1 0 auto;');
+    expect(branchesSrc).toContain('min-width: min(100%, var(--sidebar-meta-min-width));');
+
+    // 精确提取单个 CSS 规则块（按大括号配对截取，绝不跨规则误匹配）
+    const extractCssRuleBlock = (source: string, selector: string): string => {
+      const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/.exec(source);
+      const css = styleMatch ? styleMatch[1] : source;
+      const escaped = selector
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s+/g, '\\s+');
+      const pattern = new RegExp(`(?:^|[};*/\\s])${escaped}\\s*\\{`, 'g');
+      const match = pattern.exec(css);
+      expect(match, `未找到 CSS 规则块：${selector}`).not.toBeNull();
+      const openBraceIdx = css.indexOf('{', match!.index);
+      let depth = 0;
+      for (let i = openBraceIdx; i < css.length; i += 1) {
+        const ch = css[i];
+        if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return css.slice(openBraceIdx + 1, i);
+          }
+        }
+      }
+      throw new Error(`CSS 规则块大括号未闭合：${selector}`);
+    };
+
+    // 2. P2-2 & P2-04：分离头侧栏卡片通过容器查询在 160px 窄侧栏（含 1280px 宽窗手动拖窄）自动隐藏图标并让「建分支」换行，7 位短哈希禁止收缩绝不截断
+    const detachedCardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/sidebar/SidebarDetachedHead.svelte'),
+      'utf8',
+    );
+    const detachedHostRule = extractCssRuleBlock(detachedCardSrc, '.detached-head-host');
+    expect(detachedHostRule).toContain('container-type: inline-size;');
+    expect(detachedHostRule).toContain('container-name: sidebar-detached-head;');
+
+    const detachedCardRule = extractCssRuleBlock(detachedCardSrc, '.detached-head-card');
+    expect(detachedCardRule).toContain('flex-wrap: var(--sidebar-detached-card-wrap);');
+    expect(detachedCardRule).toContain('background: var(--bg-surface);');
+
+    const detachedLabelRule = extractCssRuleBlock(detachedCardSrc, '.detached-head-label');
+    expect(detachedLabelRule).toContain('flex-shrink: 0;');
+    expect(detachedLabelRule).toContain('white-space: nowrap;');
+
+    const detachedCreateBtnRule = extractCssRuleBlock(detachedCardSrc, '.detached-create-btn');
+    expect(detachedCreateBtnRule).toContain('flex-shrink: 0;');
+    expect(detachedCreateBtnRule).toContain('white-space: nowrap;');
+
+    // 验证 app.css 基于容器宽度的 @container sidebar-detached-head 规则（覆盖 1280px 宽窗拖窄至 160px 与 900px 窄窗）
+    const detachedContainerBlock = extractCssRuleBlock(
+      appCss,
+      '@container sidebar-detached-head (max-width: 188px)',
+    );
+    const detachedContainerTarget = extractCssRuleBlock(
+      detachedContainerBlock,
+      '[data-detached-head="true"]',
+    );
+    expect(detachedContainerTarget).toContain('--sidebar-detached-icon-display: none;');
+    expect(detachedContainerTarget).toContain('--sidebar-detached-card-wrap: wrap;');
+    expect(detachedContainerTarget).toContain('--sidebar-detached-trigger-basis: 100%;');
+
+    // 160px 窄侧栏（1280px 宽窗拖窄与 900px 窄窗）真实可见性与第一行空间预算校验（P2-04 & P2-07）
+    const { evaluateDetachedHeadLayout } = await import('./layout-css-verifier');
+    for (const viewportWidth of [1280, 900]) {
+      const detachedEval = evaluateDetachedHeadLayout({
+        appCss,
+        detachedHeadSrc: detachedCardSrc,
+        viewportWidth,
+        sidebarWidth: 160,
+        shortHash: '37f69d5',
+        isDirty: true,
+      });
+      expect(detachedEval.hashVisible).toBe(true);
+      expect(detachedEval.hiddenBySelector).toBeNull();
+      expect(detachedEval.labelFlexShrink).toBe(0);
+      expect(detachedEval.labelNoWrap).toBe(true);
+      expect(detachedEval.iconHidden).toBe(true);
+      expect(detachedEval.createBtnWraps).toBe(true);
+      expect(detachedEval.firstRowWidth).toBeLessThanOrEqual(detachedEval.cardInnerWidth);
+      expect(detachedEval.shortHashFitsWithoutTruncation).toBe(true);
+    }
+
+    // P2-07 故障样本 3（内存注入）：将侧栏短哈希容器设置 display: none，断言布局可见性校验必定失败
+    const brokenHiddenHashSrc = detachedCardSrc.replace(
+      /(\.detached-head-label\s*\{)/,
+      '$1\n    display: none;',
+    );
+    const brokenHiddenHashEval = evaluateDetachedHeadLayout({
+      appCss,
+      detachedHeadSrc: brokenHiddenHashSrc,
+      viewportWidth: 1280,
+      sidebarWidth: 160,
+      shortHash: '37f69d5',
+      isDirty: true,
+    });
+    expect(brokenHiddenHashEval.hashVisible).toBe(false);
+    expect(brokenHiddenHashEval.hiddenBySelector).toBe('.detached-head-label');
+    expect(brokenHiddenHashEval.shortHashFitsWithoutTruncation).toBe(false);
+
+    // 真实渲染回归：同时传入脏状态（branchesDirty=true）与「建分支」回调（onCreateBranchAtHead），确认 7 位短哈希、脏标记与建分支按钮共存
+    const ssrDetachedShort = render(Sidebar, {
+      props: {
+        headKind: 'Detached',
+        headOid: '37f69d51234567890abcdef1234567890abcdef1',
+        branchesDirty: true,
+        canCreateBranchAtHead: true,
+        branches: [{ name: 'main', isHead: true }],
+        onCreateBranchAtHead: () => {},
+      },
+    });
+    expect(ssrDetachedShort.body).toContain('detached-head-host');
+    expect(ssrDetachedShort.body).toContain('data-dirty="true"');
+    expect(ssrDetachedShort.body).toContain('data-testid="sidebar-detached-head-label"');
+    expect(ssrDetachedShort.body).toMatch(
+      /data-testid="sidebar-detached-head-label"[^>]*>37f69d5<\/span>/,
+    );
+    expect(ssrDetachedShort.body).toContain('data-testid="sidebar-detached-head-dirty"');
+    expect(ssrDetachedShort.body).toContain('data-testid="sidebar-detached-head-create-branch"');
+    expect(ssrDetachedShort.body).toContain('HEAD (detached @ 37f69d5)');
+
+    const repoSummarySrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    expect(
+      extractCssRuleBlock(repoSummarySrc, '.repo-head-badge-warning'),
+    ).toContain('background: var(--bg-surface);');
+
+    const branchToolbarSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+    expect(
+      extractCssRuleBlock(branchToolbarSrc, '.branch-trigger-btn-detached'),
+    ).toContain('background: var(--bg-surface);');
   });
 });

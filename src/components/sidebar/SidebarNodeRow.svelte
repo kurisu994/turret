@@ -1,7 +1,11 @@
 <script lang="ts">
   // 侧边栏普通树节点行：工作区脏标记、本地/远端图标区分、折叠含 HEAD 指示与紧贴分支名的差值展示
   import type { SidebarVisibleNode } from '$stores/focus.svelte';
-  import { getSidebarDisabledTitle, getSidebarNodeTestId } from './sidebar-model';
+  import {
+    formatWorkingCopyBadgeCount,
+    getSidebarDisabledTitle,
+    getSidebarNodeTestId,
+  } from './sidebar-model';
 
   let {
     node,
@@ -30,6 +34,9 @@
   const isWorkingCopyDirty = $derived<boolean>(
     isWorkingCopyNode &&
       (workingCopyDirty === true || workingCopyChangeCount > 0),
+  );
+  const workingCopyBadgeText = $derived<string>(
+    formatWorkingCopyBadgeCount(workingCopyChangeCount),
   );
   const isBranchRow = $derived<boolean>(
     node.kind === 'branch' || node.kind === 'remote_branch',
@@ -80,6 +87,7 @@
     class={[
       'sidebar-row',
       isSelected && 'sidebar-row-selected',
+      node.kind === 'workspace' && 'sidebar-row-workspace',
       node.kind === 'branch_folder' && 'sidebar-row-folder',
       node.kind === 'remote_branch' && 'sidebar-row-remote',
       node.isHead && 'sidebar-row-head',
@@ -132,7 +140,7 @@
           >
             <path d="M6 4l4 4-4 4" />
           </svg>
-        {:else}
+        {:else if node.kind !== 'workspace'}
           <span class="chevron-spacer" aria-hidden="true"></span>
         {/if}
 
@@ -308,10 +316,11 @@
           <span
             class="change-badge"
             data-testid="working-copy-badge"
+            data-change-count={workingCopyChangeCount}
             title={`Working Copy 未提交变更 ${workingCopyChangeCount} 项`}
             aria-label={`Working Copy 未提交变更 ${workingCopyChangeCount} 项`}
           >
-            {workingCopyChangeCount}
+            {workingCopyBadgeText}
           </span>
         {/if}
 
@@ -359,7 +368,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    column-gap: var(--space-1);
+    column-gap: var(--sidebar-row-inner-gap);
     row-gap: var(--space-half);
     width: 100%;
     max-width: 100%;
@@ -367,7 +376,7 @@
     min-height: var(--sidebar-row-min-height);
     padding-block: var(--space-1);
     padding-inline-start: calc(var(--space-1) + min(var(--tree-depth, 0), 5) * var(--sidebar-indent-step));
-    padding-inline-end: var(--space-2);
+    padding-inline-end: var(--sidebar-row-pad-end);
     border: none;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -430,16 +439,21 @@
   .row-main {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--sidebar-row-inner-gap);
     flex: 1 1 var(--sidebar-main-min-width);
     min-width: min(100%, var(--sidebar-main-min-width));
     max-width: 100%;
   }
 
+  .sidebar-row-workspace .row-main {
+    flex: 1 1 var(--sidebar-workspace-main-min-width);
+    min-width: min(100%, var(--sidebar-workspace-main-min-width));
+  }
+
   .row-prefix {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: var(--sidebar-row-inner-gap);
     flex-shrink: 0;
     color: var(--text-muted);
   }
@@ -518,13 +532,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 0 var(--space-1-5);
+    padding: 0 var(--sidebar-badge-pad-x);
     border-radius: var(--radius-pill);
     background: var(--accent-primary);
     color: var(--accent-contrast);
     font-family: var(--font-mono);
     font-size: var(--font-size-xs);
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .head-pill,

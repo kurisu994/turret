@@ -601,7 +601,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--sidebar-section-gap);
-    padding: var(--space-2);
+    padding: var(--space-2) var(--sidebar-tree-pad-x);
     min-width: 0;
     box-sizing: border-box;
     outline: none;

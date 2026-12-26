@@ -36,6 +36,9 @@
     return parts.join('，');
   });
 
+  /** 侧栏视觉展示文本：紧邻轻量「分离头」状态标识直接展示 7 位短哈希，完整说明保留在 title 与 aria-label 中 */
+  const displayShortLabel = $derived<string>(info.shortOid ?? 'HEAD');
+
   const triggerTitle = $derived<string>(
     onBrowse
       ? `点击查看当前分离头提交历史 · ${info.label}`
@@ -139,6 +142,7 @@
   }
 </script>
 
+<div class="detached-head-host">
 <div
   class={['detached-head-card', isSelected && 'detached-head-card-selected']}
   role="status"
@@ -191,14 +195,6 @@
       <circle cx="8" cy="11.2" r="0.6" fill="currentColor" stroke="none" />
     </svg>
 
-    <span
-      class="detached-head-label"
-      data-testid={`${testId}-label`}
-      title={info.ariaLabel}
-    >
-      {info.label}
-    </span>
-
     <span class="detached-head-badges">
       <span
         class="detached-head-pill"
@@ -207,17 +203,26 @@
       >
         分离头
       </span>
-      {#if dirty}
-        <span
-          class="detached-dirty-mark"
-          data-testid={`${testId}-dirty`}
-          title="当前工作区存在未提交改动"
-          aria-label="当前工作区存在未提交改动"
-        >
-          *
-        </span>
-      {/if}
     </span>
+
+    <span
+      class="detached-head-label"
+      data-testid={`${testId}-label`}
+      title={info.ariaLabel}
+    >
+      {displayShortLabel}
+    </span>
+
+    {#if dirty}
+      <span
+        class="detached-dirty-mark"
+        data-testid={`${testId}-dirty`}
+        title="当前工作区存在未提交改动"
+        aria-label="当前工作区存在未提交改动"
+      >
+        *
+      </span>
+    {/if}
   </button>
 
   {#if onCreateBranchAtHead && info.fullOid !== null}
@@ -239,21 +244,30 @@
     </button>
   {/if}
 </div>
+</div>
 
 <style>
+  .detached-head-host {
+    container-type: inline-size;
+    container-name: sidebar-detached-head;
+    width: 100%;
+    min-width: 0;
+  }
+
   .detached-head-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
-    gap: var(--space-1);
+    flex-wrap: var(--sidebar-detached-card-wrap);
+    gap: var(--sidebar-row-inner-gap);
     min-width: 0;
-    padding: var(--space-half) var(--space-1);
+    padding: var(--space-half) var(--sidebar-detached-card-pad-end) var(--space-half) var(--space-1);
     margin-bottom: var(--space-half);
-    border: var(--space-hairline) solid var(--sidebar-detached-border);
+    border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
-    background: var(--sidebar-detached-bg);
-    color: var(--sidebar-detached-text);
+    background: var(--bg-surface);
+    box-shadow: inset var(--sidebar-indicator-width) 0 0 var(--sidebar-detached-border);
+    color: var(--text-primary);
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     line-height: var(--line-height-base);
@@ -261,6 +275,7 @@
   }
 
   .detached-head-card-selected {
+    background: var(--bg-selected);
     box-shadow:
       inset var(--sidebar-indicator-width) 0 0 var(--accent-primary),
       inset 0 0 0 var(--space-hairline) var(--sidebar-selected-border);
@@ -269,9 +284,10 @@
   .detached-head-trigger {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
-    flex: 1 1 auto;
+    gap: var(--sidebar-row-inner-gap);
+    flex: 1 1 var(--sidebar-detached-trigger-basis);
     min-width: 0;
+    overflow: hidden;
     padding: var(--space-hairline) var(--space-half);
     border: none;
     border-radius: var(--radius-sm);
@@ -307,15 +323,14 @@
   }
 
   .detached-head-icon {
+    display: var(--sidebar-detached-icon-display);
     flex-shrink: 0;
     color: var(--sidebar-detached-text);
   }
 
   .detached-head-label {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 0 auto;
+    flex-shrink: 0;
     white-space: nowrap;
     font-family: var(--font-mono);
     font-weight: 600;
@@ -324,16 +339,16 @@
   .detached-head-badges {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-half);
+    gap: var(--sidebar-badge-gap);
     flex-shrink: 0;
   }
 
   .detached-head-pill {
     flex-shrink: 0;
-    padding: 0 var(--space-1);
+    padding: 0 var(--sidebar-detached-pill-pad-x);
     border: var(--space-hairline) solid var(--sidebar-detached-border);
     border-radius: var(--radius-sm);
-    background: var(--bg-panel);
+    background: var(--sidebar-detached-bg);
     color: var(--sidebar-detached-text);
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
@@ -343,9 +358,9 @@
 
   .detached-dirty-mark {
     flex-shrink: 0;
-    padding: 0 var(--space-1);
+    padding: 0 var(--sidebar-badge-pad-x);
     border-radius: var(--radius-pill);
-    background: var(--bg-panel);
+    background: var(--sidebar-detached-bg);
     color: var(--sidebar-detached-text);
     font-family: var(--font-mono);
     font-weight: 700;
@@ -354,20 +369,21 @@
 
   .detached-create-btn {
     flex-shrink: 0;
-    padding: var(--space-hairline) var(--space-1-5);
-    border: var(--space-hairline) solid var(--sidebar-detached-border);
+    padding: var(--space-hairline) var(--space-1);
+    border: var(--space-hairline) solid var(--border-strong);
     border-radius: var(--radius-sm);
     background: var(--bg-panel);
-    color: var(--sidebar-detached-text);
+    color: var(--text-primary);
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
   }
 
   .detached-create-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
+    border-color: var(--sidebar-detached-border);
   }
 
   .detached-create-btn:focus-visible {
