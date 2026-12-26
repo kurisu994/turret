@@ -48,6 +48,7 @@
   // 工具栏分支控件入口：当前分支触发按钮、下拉切换本地分支与新建分支对话框编排
   import BranchCreateDialog from './BranchCreateDialog.svelte';
   import BranchDropdownMenu from './BranchDropdownMenu.svelte';
+  import { formatCompactSyncDeltaCount } from './Sync.helpers';
 
   let {
     snapshot = null,
@@ -68,6 +69,7 @@
     defaultTrackUpstream = false,
     defaultUpstreamLabel = null,
     platform = detectKeyboardPlatform(),
+    hideTriggerDelta = false,
     onCheckoutBranch = undefined,
     onCreateBranch = undefined,
     onCreateDialogOpenChange = undefined,
@@ -107,6 +109,49 @@
   const currentSummary = $derived<BranchCurrentSummary>(
     buildBranchCurrentSummary(snapshot, refs, localBranchItems),
   );
+
+  const hasSyncDelta = $derived<boolean>(
+    currentSummary.ahead > 0 || currentSummary.behind > 0,
+  );
+  const showTriggerDelta = $derived<boolean>(!hideTriggerDelta && hasSyncDelta);
+  const aheadDisplayText = $derived<string>(
+    formatCompactSyncDeltaCount(currentSummary.ahead),
+  );
+  const behindDisplayText = $derived<string>(
+    formatCompactSyncDeltaCount(currentSummary.behind),
+  );
+  const deltaAccessibleSummary = $derived.by<string>(() => {
+    const parts: string[] = [];
+    if (currentSummary.ahead > 0) {
+      parts.push(`领先 ${currentSummary.ahead} 个提交`);
+    }
+    if (currentSummary.behind > 0) {
+      parts.push(`落后 ${currentSummary.behind} 个提交`);
+    }
+    return parts.join('，');
+  });
+  const triggerAriaLabel = $derived.by<string>(() => {
+    if (!currentSummary.hasRepo) {
+      return '切换或新建分支（请先打开本地仓库）';
+    }
+    const parts = [`切换或新建分支，当前分支：${currentSummary.displayLabel}`];
+    if (currentSummary.dirty) {
+      parts.push('有未提交改动');
+    }
+    if (deltaAccessibleSummary.length > 0) {
+      parts.push(deltaAccessibleSummary);
+    }
+    return parts.join('，');
+  });
+  const triggerTitle = $derived.by<string>(() => {
+    if (!currentSummary.hasRepo) {
+      return '请先打开本地仓库';
+    }
+    const dirtySuffix = currentSummary.dirty ? '（工作区有未提交改动）' : '';
+    const deltaSuffix =
+      deltaAccessibleSummary.length > 0 ? `（${deltaAccessibleSummary}）` : '';
+    return `当前分支：${currentSummary.displayLabel}${dirtySuffix}${deltaSuffix}（点击切换或新建分支）`;
+  });
 
   const runtimeContext = $derived.by<ActionRuntimeContext>(() => {
     const snap = snapshot;
@@ -309,17 +354,14 @@
       'branch-trigger-btn',
       dropdownOpen && 'branch-trigger-btn-open',
       currentSummary.headKind === 'Detached' && 'branch-trigger-btn-detached',
+      showTriggerDelta && 'branch-trigger-btn-with-delta',
     ]}
     data-testid="toolbar-branch-trigger"
     aria-haspopup="menu"
     aria-expanded={dropdownOpen}
-    aria-label={currentSummary.hasRepo
-      ? `切换或新建分支，当前分支：${currentSummary.displayLabel}${currentSummary.dirty ? '（有未提交改动）' : ''}`
-      : '切换或新建分支（请先打开本地仓库）'}
+    aria-label={triggerAriaLabel}
     disabled={!currentSummary.hasRepo}
-    title={currentSummary.hasRepo
-      ? `当前分支：${currentSummary.displayLabel}${currentSummary.dirty ? '（工作区有未提交改动）' : ''}（点击切换或新建分支）`
-      : '请先打开本地仓库'}
+    title={triggerTitle}
     {@attach (node) => {
       triggerBtnEl = node;
       return () => {
@@ -366,16 +408,30 @@
         *
       </span>
     {/if}
-    {#if currentSummary.ahead > 0 || currentSummary.behind > 0}
+    {#if showTriggerDelta}
       <span
         class="branch-trigger-delta"
         data-testid="toolbar-branch-ahead-behind"
+        data-ahead-count={currentSummary.ahead}
+        data-behind-count={currentSummary.behind}
+        title={deltaAccessibleSummary}
+        aria-label={deltaAccessibleSummary}
       >
         {#if currentSummary.ahead > 0}
-          <span>↑{currentSummary.ahead}</span>
+          <span
+            data-testid="toolbar-branch-ahead-count"
+            title={`领先上游 ${currentSummary.ahead} 个提交`}
+          >
+            ↑{aheadDisplayText}
+          </span>
         {/if}
         {#if currentSummary.behind > 0}
-          <span>↓{currentSummary.behind}</span>
+          <span
+            data-testid="toolbar-branch-behind-count"
+            title={`落后上游 ${currentSummary.behind} 个提交`}
+          >
+            ↓{behindDisplayText}
+          </span>
         {/if}
       </span>
     {/if}
@@ -461,7 +517,13 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+    box-sizing: border-box;
+    overflow: hidden;
     flex-shrink: 0;
+  }
+
+  .branch-trigger-btn-with-delta {
+    max-width: var(--toolbar-branch-with-delta-max-width);
   }
 
   .branch-trigger-btn:hover:not(:disabled) {
@@ -485,9 +547,13 @@
   }
 
   .branch-trigger-btn-detached {
-    background: var(--status-warning-bg);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border-color: var(--sidebar-detached-border);
+  }
+
+  .branch-trigger-btn-detached .branch-trigger-icon {
     color: var(--status-warning-text);
-    border-color: var(--status-warning-text);
   }
 
   .branch-trigger-icon {
@@ -505,6 +571,8 @@
   }
 
   .branch-trigger-label {
+    flex: 1 1 auto;
+    min-width: var(--toolbar-branch-label-min-width);
     font-family: var(--font-mono);
     font-weight: 500;
     overflow: hidden;

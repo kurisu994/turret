@@ -161,6 +161,8 @@ export interface BranchProps {
   defaultUpstreamLabel?: string | null;
   /** 快捷键展示平台 */
   platform?: KeyboardPlatform;
+  /** 是否在触发按钮中隐藏重复的同步差值徽标（主工具栏已有独立 SyncTrackingSummary 时设为 true，完整数值仍保留在 title/aria-label） */
+  hideTriggerDelta?: boolean;
   /** 点击本地分支执行 Checkout 回调 */
   onCheckoutBranch?: (
     payload: BranchCheckoutTriggerPayload,

@@ -6,6 +6,7 @@
     SyncBranchTrackingInfo,
     SyncTrackingSummaryMode,
   } from './Sync.types';
+  import { formatCompactSyncDeltaCount } from './Sync.helpers';
 
   interface SyncTrackingSummaryProps {
     tracking: SyncBranchTrackingInfo;
@@ -21,11 +22,25 @@
   );
   const shouldRender = $derived<boolean>(!isCompact || hasDeltaBadges);
 
-  const summaryTitle = $derived<string>(
-    tracking.upstreamDisplayName
-      ? `${tracking.headDisplayLabel} ⇄ ${tracking.upstreamDisplayName}`
-      : tracking.headDisplayLabel,
+  const aheadDisplayText = $derived<string>(
+    isCompact ? formatCompactSyncDeltaCount(tracking.ahead) : String(tracking.ahead),
   );
+  const behindDisplayText = $derived<string>(
+    isCompact ? formatCompactSyncDeltaCount(tracking.behind) : String(tracking.behind),
+  );
+
+  const summaryTitle = $derived.by<string>(() => {
+    const base = tracking.upstreamDisplayName
+      ? `${tracking.headDisplayLabel} ⇄ ${tracking.upstreamDisplayName}`
+      : tracking.headDisplayLabel;
+    if (!hasDeltaBadges) {
+      return base;
+    }
+    const deltaDesc = tracking.diverged
+      ? `领先 ${tracking.ahead}，落后 ${tracking.behind}，已分叉`
+      : `领先 ${tracking.ahead}，落后 ${tracking.behind}`;
+    return `${base}（${deltaDesc}）`;
+  });
 </script>
 
 {#if shouldRender}
@@ -83,16 +98,18 @@
         <span
           class="sync-delta-badge sync-delta-ahead"
           data-testid="sync-ahead-count"
+          data-ahead-count={tracking.ahead}
           title={`领先上游 ${tracking.ahead} 个提交`}
         >
-          ↑{tracking.ahead}
+          ↑{aheadDisplayText}
         </span>
         <span
           class="sync-delta-badge sync-delta-behind"
           data-testid="sync-behind-count"
+          data-behind-count={tracking.behind}
           title={`落后上游 ${tracking.behind} 个提交`}
         >
-          ↓{tracking.behind}
+          ↓{behindDisplayText}
         </span>
         {#if tracking.diverged}
           <span
@@ -123,9 +140,16 @@
   }
 
   .sync-tracking-summary-compact {
+    width: max-content;
     max-width: var(--toolbar-tracking-compact-max-width);
-    padding: var(--space-half) var(--space-1-5);
+    padding: var(--space-half) var(--space-1);
+    box-sizing: border-box;
+    overflow: hidden;
     flex-shrink: 0;
+  }
+
+  .sync-tracking-summary-compact .sync-delta-badge {
+    padding: 0 var(--space-half);
   }
 
   .sync-branch-label,

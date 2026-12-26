@@ -169,4 +169,11 @@
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
   }
+
+  /* 1280px 常规宽窗下隐藏空闲态装饰文字，确保单行主工具栏不折行 */
+  @media (max-width: 1320px) {
+    .activity-idle-label {
+      display: none;
+    }
+  }
 </style>

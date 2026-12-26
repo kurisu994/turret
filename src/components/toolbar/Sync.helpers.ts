@@ -234,6 +234,19 @@ function resolveTransactionalHeadLocalBranchEntry(
   return { consistent: true, headEntry: matched };
 }
 
+/**
+ * 将紧凑工具栏同步差值计数格式化为固定宽度上限的紧凑文本：
+ * - 0..999 原样返回；
+ * - 超过 999 折叠为 `999+`，防止 4 位及以上差值撑破紧凑工具栏并侵入相邻 Fetch 按钮（完整精确数值保留在 title 与 aria-label 中）。
+ */
+export function formatCompactSyncDeltaCount(count: number): string {
+  if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
+    return '0';
+  }
+  const normalized = Math.floor(count);
+  return normalized > 999 ? '999+' : String(normalized);
+}
+
 /** 从 RepoSnapshot 与 RefTreeSnapshot 派生当前分支、上游三态与 ahead/behind 差值 */
 export function deriveSyncBranchTrackingInfo(
   snapshot: RepoSnapshot | null,

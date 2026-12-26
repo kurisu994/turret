@@ -155,7 +155,7 @@
               <path d="M13 2.75v2.75h-2.75" />
             </svg>
           {/if}
-          <span class="toolbar-btn-label">{btn.label}</span>
+          <span class="toolbar-btn-label toolbar-btn-label-collapsible">{btn.label}</span>
           {#if btn.inFlight}
             <span class="btn-busy-dot" aria-hidden="true">…</span>
           {/if}
@@ -183,6 +183,7 @@
           defaultTrackUpstream={branchDefaultTrackUpstream}
           defaultUpstreamLabel={branchDefaultUpstreamLabel}
           {platform}
+          hideTriggerDelta={true}
           {onCheckoutBranch}
           {onCreateBranch}
           onCreateDialogOpenChange={onBranchCreateDialogOpenChange}
@@ -290,7 +291,14 @@
     flex-wrap: wrap;
     gap: var(--toolbar-group-gap);
     min-width: 0;
+    margin-left: auto;
     flex-shrink: 1;
+  }
+
+  @media (max-width: 960px) {
+    .toolbar-action-group {
+      margin-left: 0;
+    }
   }
 
   .toolbar-btn-cluster {
@@ -361,6 +369,13 @@
 
   .toolbar-btn-label {
     white-space: nowrap;
+  }
+
+  /* 1280px 常规宽窗下将带清晰图标的次高频按钮（Open Repo / Refresh）收敛为紧凑图标态，保障主工具栏单行不折行 */
+  @media (max-width: 1320px) {
+    .toolbar-btn-label-collapsible {
+      display: none;
+    }
   }
 
   .btn-busy-dot {

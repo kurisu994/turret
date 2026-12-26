@@ -22,6 +22,23 @@
     }
   });
 
+  /** 视觉展示值：分离头场景去掉与中文「分离头」前缀重复的 Detached @ 冗余文本，直接展示 7 位短哈希 */
+  const displayHeadValue = $derived.by<string>(() => {
+    const raw = repoSummary.headLabel ?? '';
+    if (repoSummary.headKind !== 'Detached') {
+      return raw;
+    }
+    const trimmed = raw.trim();
+    const match = /^Detached\s*@\s*(\S+)/i.exec(trimmed);
+    if (match && match[1]) {
+      return match[1];
+    }
+    if (/^Detached\s+HEAD$/i.test(trimmed)) {
+      return 'HEAD';
+    }
+    return trimmed;
+  });
+
   /** 依据 HEAD 类型生成完整的可访问说明与悬停提示 */
   const headStatusTooltip = $derived.by<string>(() => {
     if (!repoSummary.headLabel) {
@@ -133,7 +150,7 @@
         </svg>
       {/if}
       <span class="badge-prefix">{headKindPrefix}</span>
-      <span class="badge-value">{repoSummary.headLabel}</span>
+      <span class="badge-value">{displayHeadValue}</span>
     </span>
   {/if}
 
@@ -186,7 +203,7 @@
     column-gap: var(--toolbar-group-gap);
     min-width: min(var(--toolbar-summary-min-width), 100%);
     max-width: 100%;
-    flex: 1 1 var(--toolbar-summary-basis);
+    flex: 0 1 auto;
   }
 
   .repo-identity {
@@ -256,14 +273,21 @@
     flex: 0 1 auto;
   }
 
-  .repo-head-badge-warning,
+  .repo-head-badge-warning {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: var(--space-hairline) solid var(--sidebar-detached-border);
+  }
+
+  .repo-head-badge-warning .badge-icon,
+  .repo-head-badge-warning .badge-prefix {
+    color: var(--status-warning-text);
+  }
+
   .repo-op-badge {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
     border: var(--space-hairline) solid transparent;
-  }
-
-  .repo-op-badge {
     flex-shrink: 0;
   }
 

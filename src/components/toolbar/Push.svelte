@@ -23,6 +23,7 @@
     formatPushErrorMessage,
   } from './Push.helpers';
   import { evaluatePushActionCapability } from './Push.capability';
+  import { formatCompactSyncDeltaCount } from './Sync.helpers';
   export {
     PUSH_ACTION_IDS, PUSH_DEFAULT_DELIVERED_WAVES, isPushAuthWaitingPhase,
     applyPushStreamFrame, derivePushUpstreamInfo, buildPushTriggerPayload,
@@ -293,6 +294,16 @@
     }),
   );
 
+  // Push 按钮紧凑展示待推送差值（超 999 折叠为 999+），完整精确数值保留在按钮与徽标的 title / aria-label 中（P2-03）
+  const aheadDisplayText = $derived<string>(
+    formatCompactSyncDeltaCount(upstreamInfo.ahead),
+  );
+  const pushAccessibleTitle = $derived<string>(
+    upstreamInfo.ahead > 0
+      ? `${pushCapability.title}（待推送 ${upstreamInfo.ahead} 个提交）`
+      : pushCapability.title,
+  );
+
   async function handlePushClick(): Promise<void> {
     if (
       !pushCapability.enabled ||
@@ -414,8 +425,8 @@
     disabled={!pushCapability.enabled}
     aria-disabled={!pushCapability.enabled ? 'true' : undefined}
     aria-busy={isRunning ? 'true' : undefined}
-    aria-label={pushCapability.title}
-    title={pushCapability.title}
+    aria-label={pushAccessibleTitle}
+    title={pushAccessibleTitle}
     onclick={() => void handlePushClick()}
   >
     <svg
@@ -438,10 +449,11 @@
       <span
         class="push-ahead-badge"
         data-testid="push-ahead-badge"
+        data-ahead-count={upstreamInfo.ahead}
         aria-label={`待推送 ${upstreamInfo.ahead} 个提交`}
         title={`待推送 ${upstreamInfo.ahead} 个提交`}
       >
-        ↑{upstreamInfo.ahead}
+        ↑{aheadDisplayText}
       </span>
     {/if}
   </button>
@@ -637,7 +649,7 @@
   .push-ahead-badge {
     display: inline-flex;
     align-items: center;
-    padding: 0 var(--space-1);
+    padding: 0 var(--space-half);
     border-radius: var(--radius-pill);
     background: var(--bg-selected);
     color: var(--accent-primary);

@@ -2,6 +2,7 @@
   // Pull 组合操作按钮与策略下拉菜单：主按钮按当前策略执行 Pull，下拉切换 Merge / Rebase 并处理 Escape 与外部点击关闭
   import type { PullStrategy } from '$lib/ipc_m11';
   import { isEventTargetInside } from './Sync.capability';
+  import { formatCompactSyncDeltaCount } from './Sync.helpers';
   import {
     PULL_STRATEGY_OPTIONS,
     SYNC_ACTION_IDS,
@@ -39,6 +40,16 @@
 
   let pullDropdownRootEl = $state<HTMLDivElement | null>(null);
   let pullToggleBtnEl = $state<HTMLButtonElement | null>(null);
+
+  // Pull 按钮紧凑展示同步落后差值（超 999 折叠为 999+），完整精确数值保留在按钮与徽标的 title / aria-label 中（P2-03）
+  const behindDisplayText = $derived<string>(
+    formatCompactSyncDeltaCount(tracking.behind),
+  );
+  const pullAccessibleTitle = $derived<string>(
+    tracking.behind > 0
+      ? `${pullCapability.title}（当前策略：${activePullOption.shortLabel}，落后上游 ${tracking.behind} 个提交）`
+      : `${pullCapability.title}（当前策略：${activePullOption.shortLabel}）`,
+  );
 
   function closeMenu(restoreFocus = false): void {
     if (!menuOpen) {
@@ -102,8 +113,8 @@
     disabled={!pullCapability.enabled}
     aria-disabled={!pullCapability.enabled ? 'true' : undefined}
     aria-busy={isRunning && activeKind === 'pull' ? 'true' : undefined}
-    aria-label={`${pullCapability.title}（当前策略：${activePullOption.shortLabel}）`}
-    title={`${pullCapability.title}（当前策略：${activePullOption.shortLabel}）`}
+    aria-label={pullAccessibleTitle}
+    title={pullAccessibleTitle}
     onclick={onPullClick}
   >
     <svg
@@ -130,8 +141,11 @@
       <span
         class="sync-btn-count"
         data-testid="sync-pull-behind-badge"
+        data-behind-count={tracking.behind}
+        aria-label={`落后上游 ${tracking.behind} 个提交`}
+        title={`落后上游 ${tracking.behind} 个提交`}
       >
-        ↓{tracking.behind}
+        ↓{behindDisplayText}
       </span>
     {/if}
   </button>
@@ -295,6 +309,13 @@
     font-size: var(--font-size-xs);
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  /* 1280px 常规宽窗下收拢 Pull 策略装饰徽标，通过 title 与右侧策略下拉保持完整可达性 */
+  @media (max-width: 1320px) {
+    .sync-strategy-chip {
+      display: none;
+    }
   }
 
   .sync-btn-count {
