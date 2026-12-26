@@ -16,6 +16,12 @@ import {
   type RepoIdentityUpdateResponse,
 } from '$lib/ipc_m11';
 import { repoStore } from '$stores/repo.svelte';
+import type {
+  BranchOutcomeCategory,
+  ShellNoticeInput,
+  ShellNoticeLevel,
+  ShellNoticePayload,
+} from './branch-operation-feedback';
 import {
   applyWindowFocusToExternalRegistry,
   pruneExternalRegistryWithBookmarks,
@@ -23,6 +29,27 @@ import {
   removeWindowFromExternalWindowRegistry,
   type ExternalOpenWindowRegistry,
 } from './window-registry';
+
+/** 构造显式语义分级的结构化主壳通知，严禁依赖纯文本关键词猜测导致默认分支名/路径触发误判（P2-10 / P2-12） */
+function buildShellNotice(
+  level: ShellNoticeLevel,
+  message: string,
+  category?: BranchOutcomeCategory,
+  options?: {
+    title?: string | null;
+    nextStep?: string | null;
+    errorCode?: CommandError['code'] | null;
+  },
+): ShellNoticePayload {
+  return {
+    level,
+    title: options?.title ?? null,
+    message,
+    nextStep: options?.nextStep ?? null,
+    ...(category !== undefined ? { category } : {}),
+    ...(options?.errorCode !== undefined ? { errorCode: options.errorCode } : {}),
+  };
+}
 
 /** 触发 Clone 入口的上下文载荷（与 Bookmarks.svelte 公开契约结构一致） */
 export interface BookmarkCloneRequest {
@@ -37,6 +64,8 @@ export interface BookmarkOpenRepoResult {
   focusedExistingWindow: boolean;
   openedNewWindow: boolean;
   reservedConcurrent: boolean;
+  initializedDefaultBranch?: string | null;
+  initBookmarkError?: CommandError | null;
   error: CommandError | null;
 }
 
@@ -77,7 +106,7 @@ export interface BookmarkCloneWorkflowDeps {
   setPendingCloneRequest: (next: BookmarkCloneRequest | null) => void;
   getActiveCloneCloseCoordinator: () => CloneCloseCoordinator | null;
   setActiveCloneCloseCoordinator: (next: CloneCloseCoordinator | null) => void;
-  setNotice: (notice: string | null) => void;
+  setNotice: (notice: ShellNoticeInput) => void;
   sanitizeToolbarError: (error: CommandError) => CommandError;
   nextOperationId: (prefix: string) => string;
   deriveDefaultBookmarkName: (worktreePath: string) => string;
@@ -140,12 +169,59 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
       focusedExistingWindow: boolean;
       openedNewWindow: boolean;
       reservedConcurrent: boolean;
+      initializedDefaultBranch?: string | null;
+      initBookmarkError?: CommandError | null;
     },
   ): void {
     recordWindowFocusMapping(response);
+    const initBranch =
+      typeof flags.initializedDefaultBranch === 'string' &&
+      flags.initializedDefaultBranch.trim().length > 0
+        ? flags.initializedDefaultBranch.trim()
+        : null;
+    const initBookmarkError =
+      flags.initBookmarkError !== undefined && flags.initBookmarkError !== null
+        ? deps.sanitizeToolbarError(flags.initBookmarkError)
+        : null;
+
+    const buildInitOpenNotice = (openDesc: string): ShellNoticePayload => {
+      if (initBookmarkError !== null) {
+        return buildShellNotice(
+          'warning',
+          `已初始化本地仓库（默认分支 ${initBranch}）${openDesc}：${response.canonicalWorktreePath}，但添加到书签失败 [${initBookmarkError.code}]：${initBookmarkError.message}`,
+          'partial',
+          {
+            errorCode: initBookmarkError.code,
+            nextStep: '仓库已初始化并打开，请检查书签分组或稍后手动添加至书签。',
+          },
+        );
+      }
+      return buildShellNotice(
+        'success',
+        `已初始化本地仓库（默认分支 ${initBranch}）${openDesc}：${response.canonicalWorktreePath}`,
+        'success',
+      );
+    };
 
     if (flags.reservedConcurrent || response.outcome === 'ReservedConcurrent') {
-      deps.setNotice(`仓库正在窗口 ${response.windowLabel} 打开中，请稍候。`);
+      deps.setNotice(
+        initBranch !== null && initBookmarkError !== null
+          ? buildShellNotice(
+              'warning',
+              `已初始化本地仓库（默认分支 ${initBranch}），仓库正在窗口 ${response.windowLabel} 打开中，但添加到书签失败 [${initBookmarkError.code}]：${initBookmarkError.message}`,
+              'partial',
+              {
+                errorCode: initBookmarkError.code,
+                nextStep: '请待窗口打开后检查书签分组或手动添加书签。',
+              },
+            )
+          : buildShellNotice(
+              'info',
+              initBranch !== null
+                ? `已初始化本地仓库（默认分支 ${initBranch}），仓库正在窗口 ${response.windowLabel} 打开中，请稍候。`
+                : `仓库正在窗口 ${response.windowLabel} 打开中，请稍候。`,
+            ),
+      );
       return;
     }
 
@@ -157,10 +233,22 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
         if (deps.getActiveView() === 'bookmarks') {
           deps.switchToWorkingCopyView();
         }
-        deps.setNotice(`当前窗口已打开该仓库：${response.canonicalWorktreePath}`);
+        deps.setNotice(
+          initBranch !== null
+            ? buildInitOpenNotice('并在当前窗口打开')
+            : buildShellNotice(
+                'info',
+                `当前窗口已打开该仓库：${response.canonicalWorktreePath}`,
+              ),
+        );
       } else {
         deps.setNotice(
-          `已聚焦已有仓库窗口 ${response.windowLabel}：${response.canonicalWorktreePath}`,
+          initBranch !== null
+            ? buildInitOpenNotice(`并聚焦已有窗口 ${response.windowLabel}`)
+            : buildShellNotice(
+                'info',
+                `已聚焦已有仓库窗口 ${response.windowLabel}：${response.canonicalWorktreePath}`,
+              ),
         );
       }
       return;
@@ -172,12 +260,20 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
     ) {
       deps.handleIncomingSnapshot(response.snapshot, { verifiedCurrentWindowOwner: true });
       deps.switchToWorkingCopyView();
+      if (initBranch !== null) {
+        deps.setNotice(buildInitOpenNotice('并在当前窗口打开'));
+      }
       return;
     }
 
     if (flags.openedNewWindow || response.outcome === 'OpenedNew') {
       deps.setNotice(
-        `已在窗口 ${response.windowLabel} 打开仓库：${response.canonicalWorktreePath}`,
+        initBranch !== null
+          ? buildInitOpenNotice(`并在窗口 ${response.windowLabel} 打开`)
+          : buildShellNotice(
+              'info',
+              `已在窗口 ${response.windowLabel} 打开仓库：${response.canonicalWorktreePath}`,
+            ),
       );
     }
   }
@@ -222,7 +318,7 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
     });
   }
 
-  /** Bookmarks 面板打开或聚焦仓库完成后的主壳回调（R1-P2-03：失败或保留位绝不计入已打开集合） */
+  /** Bookmarks 面板打开或聚焦仓库完成后的主壳回调（R1-P2-03：失败或保留位绝不计入已打开集合；透传部分失败书签错误，P2-12） */
   function handleBookmarksOpenRepoResult(result: BookmarkOpenRepoResult): void {
     if (!result.ok || result.response === null) {
       return;
@@ -231,13 +327,40 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
       focusedExistingWindow: result.focusedExistingWindow,
       openedNewWindow: result.openedNewWindow,
       reservedConcurrent: result.reservedConcurrent,
+      initializedDefaultBranch: result.initializedDefaultBranch,
+      initBookmarkError: result.initBookmarkError ?? null,
     });
   }
 
-  /** Bookmarks 面板初始化新本地仓库完成后的回调 */
-  function handleBookmarksRepoInitialized(response: InitRepoResponse): void {
+  /** Bookmarks 面板初始化新本地仓库完成后的回调（支持区分纯成功与添加书签失败的部分成功，P2-12） */
+  function handleBookmarksRepoInitialized(
+    response: InitRepoResponse,
+    meta?: { bookmarkAdded?: boolean; bookmarkError?: CommandError | null },
+  ): void {
+    const bookmarkErr =
+      meta?.bookmarkError !== undefined && meta.bookmarkError !== null
+        ? deps.sanitizeToolbarError(meta.bookmarkError)
+        : null;
+    if (bookmarkErr !== null) {
+      deps.setNotice(
+        buildShellNotice(
+          'warning',
+          `已初始化本地仓库：${response.worktreePath}（默认分支 ${response.defaultBranch}），但添加到书签失败 [${bookmarkErr.code}]：${bookmarkErr.message}`,
+          'partial',
+          {
+            errorCode: bookmarkErr.code,
+            nextStep: '仓库已创建，请检查书签分组或稍后手动添加至书签。',
+          },
+        ),
+      );
+      return;
+    }
     deps.setNotice(
-      `已初始化本地仓库：${response.worktreePath}（默认分支 ${response.defaultBranch}）`,
+      buildShellNotice(
+        'success',
+        `已初始化本地仓库：${response.worktreePath}（默认分支 ${response.defaultBranch}）`,
+        'success',
+      ),
     );
   }
 
@@ -273,9 +396,13 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
       waitResult.cleanupStatus === 'CleanupFailed'
     ) {
       deps.setNotice(
-        waitResult.retainedTempPath !== null
-          ? `克隆已取消，但临时目录保留在 ${waitResult.retainedTempPath}，已暂缓关闭窗口以便核查。`
-          : '克隆已取消，但临时目录清理状态需人工核查，已暂缓关闭窗口。',
+        buildShellNotice(
+          'warning',
+          waitResult.retainedTempPath !== null
+            ? `克隆已取消，但临时目录保留在 ${waitResult.retainedTempPath}，已暂缓关闭窗口以便核查。`
+            : '克隆已取消，但临时目录清理状态需人工核查，已暂缓关闭窗口。',
+          'cancelled',
+        ),
       );
       return false;
     }
@@ -308,7 +435,9 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
     const canDispatchIpc =
       isTauriRuntime() || getIpcTransportAdapter() !== null;
     if (!canDispatchIpc) {
-      deps.setNotice(`已完成仓库克隆：${worktreePath}`);
+      deps.setNotice(
+        buildShellNotice('success', `已完成仓库克隆：${worktreePath}`, 'success'),
+      );
       return;
     }
 
@@ -332,7 +461,11 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
       }
       if (response.repoId !== result.repoId) {
         deps.setNotice(
-          `克隆已完成（预期仓库 ${result.repoId}），但目标路径打开时返回了不同仓库（${response.repoId}），已中止自动打开与书签分组登记以防误操作。`,
+          buildShellNotice(
+            'error',
+            `克隆已完成（预期仓库 ${result.repoId}），但目标路径打开时返回了不同仓库（${response.repoId}），已中止自动打开与书签分组登记以防误操作。`,
+            'error',
+          ),
         );
         return;
       }
@@ -371,14 +504,22 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
             ? actualRepoId
             : '未知仓库';
         deps.setNotice(
-          physicalIdentityDrifted && actualLabel === result.repoId
-            ? `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径底层物理目录已发生替换漂移（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`
-            : `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径已漂移为不同仓库（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`,
+          buildShellNotice(
+            'error',
+            physicalIdentityDrifted && actualLabel === result.repoId
+              ? `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径底层物理目录已发生替换漂移（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`
+              : `克隆已完成（预期仓库 ${result.repoId}），但开窗前检测到目标路径已漂移为不同仓库（${actualLabel}），已中止原生开窗与书签分组登记以防误操作。`,
+            'error',
+          ),
         );
         return;
       }
       deps.setNotice(
-        `克隆已完成，但打开仓库失败 [${normalized.code}]：${normalized.message}`,
+        buildShellNotice(
+          'error',
+          `克隆已完成，但打开仓库失败 [${normalized.code}]：${normalized.message}`,
+          'error',
+        ),
       );
     }
 
@@ -413,7 +554,7 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
       deps.setExternalBookmarksSnapshot(updatedBookmarks);
     }
     if (folderSaveErrorMessage !== null) {
-      deps.setNotice(folderSaveErrorMessage);
+      deps.setNotice(buildShellNotice('error', folderSaveErrorMessage, 'error'));
     }
   }
 
@@ -452,16 +593,26 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
     }
     if (response.allSucceeded) {
       const label = currentActiveRepoLabel() ?? response.repoId;
-      deps.setNotice(`已保存仓库「${label}」的本地 Git 身份配置。`);
+      deps.setNotice(
+        buildShellNotice(
+          'success',
+          `已保存仓库「${label}」的本地 Git 身份配置。`,
+          'success',
+        ),
+      );
       return;
     }
     const failedKeys = response.results
       .filter((item) => !item.succeeded)
       .map((item) => item.gitConfigKey);
     deps.setNotice(
-      failedKeys.length > 0
-        ? `仓库本地身份配置部分保存失败（${failedKeys.join('、')}），请查看设置面板逐项结果。`
-        : '仓库本地身份配置存在部分失败项，请查看设置面板逐项结果。',
+      buildShellNotice(
+        'warning',
+        failedKeys.length > 0
+          ? `仓库本地身份配置部分保存失败（${failedKeys.join('、')}），请查看设置面板逐项结果。`
+          : '仓库本地身份配置存在部分失败项，请查看设置面板逐项结果。',
+        'partial',
+      ),
     );
   }
 

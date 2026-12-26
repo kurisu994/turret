@@ -15,6 +15,7 @@
     EMPTY_BOOKMARK_STORE_SNAPSHOT,
     type BookmarksCloneRequest,
     type BookmarksOpenRepoResult,
+    type BookmarksInitRepoCallbackMeta,
     type BookmarksInitRepoInput,
     type BookmarksInitRepoResult,
     type BookmarksActionResult,
@@ -27,6 +28,7 @@
     type BookmarksControllerState,
     type BookmarksControllerOptions,
     type BookmarksController,
+    type BookmarksNoticeCategory,
     type BookmarksProps,
   } from './Bookmarks.types';
   import {
@@ -50,11 +52,11 @@
     formatLastFetchTime, formatLastOpenedTime, formatSyncDeltaSummary,
     buildBookmarkSummaryFromRefTree, buildPinnedBookmarkOrder, groupBookmarksByFolder,
     isRepoMarkedOpen, createBookmarksController, type BookmarksCloneRequest,
-    type BookmarksOpenRepoResult, type BookmarksInitRepoInput, type BookmarksInitRepoResult,
+    type BookmarksOpenRepoResult, type BookmarksInitRepoCallbackMeta, type BookmarksInitRepoInput, type BookmarksInitRepoResult,
     type BookmarksActionResult, type BookmarkFolderTreeGroup, type BookmarksGroupedView,
     type BookmarksRefreshSummaryOptions, type BookmarksIpcDeps, type OpenWindowMatchState,
     type RepoOpenWindowStatus, type BookmarksControllerState, type BookmarksControllerOptions,
-    type BookmarksController, type BookmarksProps,
+    type BookmarksController, type BookmarksNoticeCategory, type BookmarksProps,
   };
 </script>
 
@@ -79,6 +81,7 @@
     openWindowsByRepoId = undefined,
     preferredWindowLabel = null,
     initialCollapsedFolderIds = [],
+    suppressHostHandledNotices = false,
     listBookmarks = undefined,
     mutateBookmarks = undefined,
     focusOrOpenRepo = undefined,
@@ -104,7 +107,8 @@
     listRefs: (req) => (listRefs ?? repoListRefs)(req),
     onSnapshotChange: (next) => onSnapshotChange?.(next),
     onRepoOpened: (res) => onOpenRepo?.(res),
-    onRepoInitialized: (res) => onRepoInitialized?.(res),
+    onRepoInitialized: (res, meta) =>
+      meta ? onRepoInitialized?.(res, meta) : onRepoInitialized?.(res),
     onRequestClone: (req) => onRequestClone?.(req),
   });
 
@@ -314,6 +318,20 @@
 
   const filterInputId = $derived(`${idPrefix}-filter-input`);
 
+  // 仅抑制确实已由宿主壳通过 ShellNotices 接管展示且无残余错误的重复提示横幅：
+  // - 存在 lastError（如初始化成功但添加书签失败）时，bookmarks-error-banner 始终完整可见；
+  // - repo_open 在宿主托管模式下由主壳统一展示；
+  // - repo_init 仅当宿主同时绑定了 onRepoInitialized 接管初始化提示时才抑制。
+  const displayedNotice = $derived<string | null>(
+    suppressHostHandledNotices &&
+      controllerState.lastError === null &&
+      (controllerState.lastNoticeCategory === 'repo_open' ||
+        (controllerState.lastNoticeCategory === 'repo_init' &&
+          onRepoInitialized !== undefined))
+      ? null
+      : controllerState.lastNotice,
+  );
+
   function togglePanel(panel: 'add' | 'init' | 'folder'): void {
     activePanel = activePanel === panel ? 'none' : panel;
     activeController.clearFeedback();
@@ -394,7 +412,7 @@
     {filterInputId}
     {filterQuery}
     lastError={controllerState.lastError}
-    lastNotice={controllerState.lastNotice}
+    lastNotice={displayedNotice}
     onTogglePanel={togglePanel}
     onRequestClone={handleRequestCloneClick}
     onRefreshSummaries={() => void activeController.refreshSummaries()}

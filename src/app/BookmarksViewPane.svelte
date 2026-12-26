@@ -34,6 +34,7 @@
     openRepoPaths={shellDerived.openRepoPaths}
     openWindowsByRepoId={shellDerived.openWindowsByRepoId}
     preferredWindowLabel={null}
+    suppressHostHandledNotices={true}
     onSnapshotChange={bookmarkClone.handleBookmarksSnapshotUpdated}
     onOpenRepo={bookmarkClone.handleBookmarksOpenRepoResult}
     onRepoInitialized={bookmarkClone.handleBookmarksRepoInitialized}

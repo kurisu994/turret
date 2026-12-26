@@ -142,6 +142,9 @@
   /** 后端仓库快照版本广播事件名（与 Rust REPO_SNAPSHOT_UPDATED_EVENT 对齐） */
   const REPO_SNAPSHOT_UPDATED_EVENT = 'turret:repo-snapshot-updated';
 
+  /** Working Copy 提交面板最小可读逻辑高度（保证默认、冲突横幅与分离头横幅下标题与提交按钮始终清晰可见） */
+  const WORKING_COPY_MIN_COMPOSER_HEIGHT = 216;
+
   const activityController = createActivityController();
   const defaultProductionPreviewResolver = createProductionImagePreviewResolver();
 
@@ -335,6 +338,7 @@
         <div class="working-copy-split" data-testid="working-copy-split">
           <WorkingCopySplit
             ratio={shellDerived.activeLayout.workingCopyComposerRatio}
+            minComposerHeight={WORKING_COPY_MIN_COMPOSER_HEIGHT}
             repoId={repoStore.activeRepoId}
             selectionGeneration={repoStore.selectionGeneration}
             onRatioChange={nativeLayout.handleWorkingCopyRatioChange}
@@ -346,7 +350,7 @@
                 {#if repoStore.snapshot || repoStore.lastError}
                   <StatusBanner {...slotBindings.statusBannerProps} />
                 {:else}
-                  <span class="muted-text">工作区 — 打开本地仓库以查看变更状态。</span>
+                  <span class="muted-text status-banner-empty">工作区 — 打开本地仓库以查看变更状态。</span>
                 {/if}
               </section>
             {/snippet}
@@ -358,7 +362,9 @@
                 data-focus-scope="composer"
                 aria-label="提交信息与 AI 生成面板"
               >
-                <AiControls {...slotBindings.aiControlsProps} />
+                <div class="composer-ai-slot">
+                  <AiControls {...slotBindings.aiControlsProps} />
+                </div>
                 <Composer {...slotBindings.composerProps} />
               </section>
             {/snippet}
@@ -545,23 +551,40 @@
   }
 
   .status-banner-slot {
-    padding: var(--space-1) var(--space-2);
-    border-bottom: var(--space-hairline) solid var(--border-subtle);
+    padding: 0;
     background: var(--bg-surface);
     font-size: var(--font-size-sm);
     flex-shrink: 0;
   }
 
+  .status-banner-empty {
+    display: block;
+    padding: var(--space-1) var(--space-2);
+    border-bottom: var(--space-hairline) solid var(--border-subtle);
+  }
+
   .composer-slot {
-    flex: 1;
+    flex: 1 1 auto;
     height: 100%;
     min-height: 0;
-    padding: var(--space-2);
+    padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: 0;
     background: var(--bg-panel);
+    overflow-x: hidden;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+  }
+
+  .composer-ai-slot {
+    flex: 0 0 auto;
+    max-height: var(--wc-ai-slot-max-height);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--wc-composer-pad-y) var(--wc-composer-pad-x) 0;
     box-sizing: border-box;
   }
 

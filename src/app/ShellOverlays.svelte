@@ -106,7 +106,7 @@
 <ShellNotices
   showRecovery={shellDerived.activeRepoNeedsRecovery && repoStore.activeRepoId !== null}
   recoveryReason={shellDerived.activeRepoRecoveryReason}
-  notice={ui.activeShellNotice}
+  notice={ui.activeShellNoticeMeta ?? ui.activeShellNotice}
   noticeMeta={ui.activeShellNoticeMeta}
   onRecover={() => {
     if (repoStore.activeRepoId !== null) {

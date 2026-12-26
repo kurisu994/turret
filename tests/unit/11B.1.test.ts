@@ -96,7 +96,14 @@ interface BookmarksOpenRepoResult {
   focusedExistingWindow: boolean;
   openedNewWindow: boolean;
   reservedConcurrent: boolean;
+  initializedDefaultBranch?: string | null;
+  initBookmarkError?: CommandError | null;
   error: CommandError | null;
+}
+
+interface BookmarksInitRepoCallbackMeta {
+  bookmarkAdded: boolean;
+  bookmarkError: CommandError | null;
 }
 
 interface BookmarksInitRepoInput {
@@ -112,7 +119,10 @@ interface BookmarksInitRepoResult {
   ok: boolean;
   initResponse: InitRepoResponse | null;
   bookmarkAdded: boolean;
+  bookmarkError?: CommandError | null;
   openResult: BookmarksOpenRepoResult | null;
+  openError?: CommandError | null;
+  partialSuccess?: boolean;
   snapshot: BookmarkStoreSnapshot | null;
   error: CommandError | null;
 }
@@ -153,6 +163,7 @@ interface BookmarksControllerState {
   collapsedFolderIds: readonly string[];
   lastError: CommandError | null;
   lastNotice: string | null;
+  lastNoticeCategory?: 'general' | 'repo_open' | 'repo_init' | null;
   lastFocusedResult: BookmarksOpenRepoResult | null;
   knownOpenRepoIds: readonly string[];
   knownOpenPaths: readonly string[];
@@ -179,7 +190,10 @@ interface BookmarksControllerOptions {
   listRefs?: (request: ListRefsRequest) => Promise<RefTreeSnapshot>;
   onSnapshotChange?: (snapshot: BookmarkStoreSnapshot) => void;
   onRepoOpened?: (result: BookmarksOpenRepoResult) => void;
-  onRepoInitialized?: (response: InitRepoResponse) => void;
+  onRepoInitialized?: (
+    response: InitRepoResponse,
+    meta?: BookmarksInitRepoCallbackMeta,
+  ) => void;
   onRequestClone?: (request: BookmarksCloneRequest) => void;
 }
 
@@ -2448,6 +2462,1050 @@ describe('11B.1 R2 回归测试（R1-P1-16 / R1-P2-01 / R1-P2-02 / R1-P2-03）',
         await unmount(mountedOq);
       }
       restoreGlobals();
+    }
+  });
+
+  it('P2-3：Bookmarks 控制器区分通知来源分类，suppressHostHandledNotices 去重宿主已接管提示且不影响独立渲染与内部反馈', async () => {
+    const initialSnap: BookmarkStoreSnapshot = {
+      schemaVersion: 1,
+      folders: [],
+      bookmarks: [
+        {
+          id: 'bm-dedup',
+          name: 'Dedup Repo',
+          worktreePath: '/tmp/turret-isolated/dedup',
+          canonicalGitDirPath: '/tmp/turret-isolated/dedup/.git',
+          folderId: null,
+          sortOrder: 0,
+          addedAtMs: 1_766_000_000_000,
+          summary: {
+            repoId: 'repo-dedup',
+            headRef: 'refs/heads/main',
+            ahead: 0,
+            behind: 0,
+            diverged: false,
+            dirty: false,
+            lastFetchTimestampMs: null,
+          },
+        },
+      ],
+      recents: [],
+    };
+    const afterFolderSnap: BookmarkStoreSnapshot = {
+      ...initialSnap,
+      folders: [
+        {
+          id: 'fld-1',
+          name: 'Workspace',
+          parentId: null,
+          sortOrder: 0,
+        },
+      ],
+    };
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    let mountedStandalone: Record<string, unknown> | null = null;
+    let mountedHosted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientBookmarks = await compileClientSvelteComponent<{
+        controller?: BookmarksController;
+        autoLoad?: boolean;
+        suppressHostHandledNotices?: boolean;
+      }>('src/components/bookmarks/Bookmarks.svelte', host.renderer);
+
+      // 1. 独立渲染（默认 suppressHostHandledNotices=false）：打开新窗口正常展示面板内提示横幅
+      const standaloneCtrl = createBookmarksController({
+        initialSnapshot: initialSnap,
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'repo-window-standalone',
+          repoId: 'repo-dedup',
+          canonicalWorktreePath: '/tmp/turret-isolated/dedup',
+          canonicalGitDirPath: '/tmp/turret-isolated/dedup/.git',
+          snapshot: makeRepoSnapshot({ repoId: 'repo-dedup' }),
+        }),
+      });
+      const standaloneRoot = host.createHostRoot();
+      mountedStandalone = mount(ClientBookmarks, {
+        target: standaloneRoot,
+        renderer: host.renderer,
+        props: { controller: standaloneCtrl, autoLoad: false },
+      });
+      flushSync();
+
+      await standaloneCtrl.openRepo('/tmp/turret-isolated/dedup');
+      flushSync();
+      expect(standaloneCtrl.getState().lastNoticeCategory).toBe('repo_open');
+      const standaloneBanner = host.findByTestId(standaloneRoot, 'bookmarks-notice-banner');
+      expect(standaloneBanner).not.toBeNull();
+      expect(host.getTextContent(standaloneBanner!)).toContain('repo-window-standalone');
+
+      // 2. 宿主托管模式（suppressHostHandledNotices=true）：打开新窗抑制面板重复横幅，但新建文件夹等内部操作仍正常显示横幅
+      const hostedCtrl = createBookmarksController({
+        initialSnapshot: initialSnap,
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'repo-window-hosted',
+          repoId: 'repo-dedup',
+          canonicalWorktreePath: '/tmp/turret-isolated/dedup',
+          canonicalGitDirPath: '/tmp/turret-isolated/dedup/.git',
+          snapshot: makeRepoSnapshot({ repoId: 'repo-dedup' }),
+        }),
+        mutateBookmarks: async () => afterFolderSnap,
+      });
+      const hostedRoot = host.createHostRoot();
+      mountedHosted = mount(ClientBookmarks, {
+        target: hostedRoot,
+        renderer: host.renderer,
+        props: {
+          controller: hostedCtrl,
+          autoLoad: false,
+          suppressHostHandledNotices: true,
+        },
+      });
+      flushSync();
+
+      await hostedCtrl.openRepo('/tmp/turret-isolated/dedup');
+      flushSync();
+      expect(hostedCtrl.getState().lastNoticeCategory).toBe('repo_open');
+      expect(hostedCtrl.getState().lastNotice).toContain('repo-window-hosted');
+      expect(host.findByTestId(hostedRoot, 'bookmarks-notice-banner')).toBeNull();
+
+      // 书签面板内部操作（新建文件夹）归类为 'general'，面板横幅正常展示
+      await hostedCtrl.createFolder('Workspace', null);
+      flushSync();
+      expect(hostedCtrl.getState().lastNoticeCategory).toBe('general');
+      const internalBanner = host.findByTestId(hostedRoot, 'bookmarks-notice-banner');
+      expect(internalBanner).not.toBeNull();
+      expect(host.getTextContent(internalBanner!)).toContain('Workspace');
+
+      standaloneCtrl.dispose();
+      hostedCtrl.dispose();
+    } finally {
+      if (mountedHosted !== null) {
+        await unmount(mountedHosted);
+      }
+      if (mountedStandalone !== null) {
+        await unmount(mountedStandalone);
+      }
+      restoreGlobals();
+    }
+  });
+
+  it('P2-06 & P2-10：初始化自动开窗（含同路径前端并发去重）保留默认分支，且含「错误」「冲突」分支名绝不被误判为失败或冲突', async () => {
+    const { createBookmarkCloneWorkflow } = await import(
+      '../../src/app/bookmark-clone-workflow'
+    );
+    const { createShellViewState } = await import(
+      '../../src/app/shell-view-state.svelte'
+    );
+    const { formatShellNoticePlainText } = await import(
+      '../../src/app/branch-operation-feedback'
+    );
+    const { default: ShellNotices } = await import(
+      '../../src/app/ShellNotices.svelte'
+    );
+    const baseSnap: BookmarkStoreSnapshot = {
+      schemaVersion: 1,
+      folders: [],
+      bookmarks: [],
+      recents: [],
+    };
+    const initTargetPath = '/tmp/turret-isolated/init-auto-open';
+    const afterAddSnap: BookmarkStoreSnapshot = {
+      schemaVersion: 1,
+      folders: [],
+      bookmarks: [
+        {
+          id: 'bm-init-1',
+          name: 'init-auto-open',
+          worktreePath: initTargetPath,
+          canonicalGitDirPath: `${initTargetPath}/.git`,
+          folderId: null,
+          sortOrder: 0,
+          addedAtMs: 1_766_000_000_000,
+          summary: null,
+        },
+      ],
+      recents: [],
+    };
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    let mountedStandalone: Record<string, unknown> | null = null;
+    let mountedHosted: Record<string, unknown> | null = null;
+    let mountedNoInitHandler: Record<string, unknown> | null = null;
+
+    try {
+      const ClientBookmarks = await compileClientSvelteComponent<{
+        controller?: BookmarksController;
+        autoLoad?: boolean;
+        suppressHostHandledNotices?: boolean;
+        onRepoInitialized?: (response: InitRepoResponse) => void;
+      }>('src/components/bookmarks/Bookmarks.svelte', host.renderer);
+
+      const createWorkflowWithShellState = () => {
+        const ui = createShellViewState();
+        let extRegistry: {
+          windowsByRepoId: Readonly<Record<string, string>>;
+          pathsByRepoId: Readonly<Record<string, readonly string[]>>;
+        } = {
+          windowsByRepoId: {},
+          pathsByRepoId: {},
+        };
+        const workflow = createBookmarkCloneWorkflow({
+          isShellMounted: () => true,
+          getWindowLabel: () => 'main',
+          getActiveView: () => 'bookmarks',
+          getExternalOpenWindowRegistry: () => extRegistry,
+          setExternalOpenWindowRegistry: (next) => {
+            extRegistry = {
+              windowsByRepoId: { ...next.windowsByRepoId },
+              pathsByRepoId: { ...next.pathsByRepoId },
+            };
+          },
+          setBookmarksSnapshot: () => {},
+          setExternalBookmarksSnapshot: () => {},
+          getOpenQuicklyGeneration: () => 0,
+          setOpenQuicklyGeneration: () => {},
+          setOpenQuicklyOpen: () => {},
+          getPendingCloneRequest: () => null,
+          setPendingCloneRequest: () => {},
+          getActiveCloneCloseCoordinator: () => null,
+          setActiveCloneCloseCoordinator: () => {},
+          setNotice: (notice) => {
+            ui.setShellNotice(notice);
+          },
+          sanitizeToolbarError: (err) => err,
+          nextOperationId: (prefix) => `${prefix}-1`,
+          deriveDefaultBookmarkName: () => 'init-auto-open',
+          switchToWorkingCopyView: () => {},
+          handleIncomingSnapshot: () => {},
+          getActiveRepoLabel: () => null,
+        });
+        return { ui, workflow };
+      };
+
+      // 1. 宿主托管模式（同时绑定 onRepoInitialized 与 onOpenRepo）：初始化后自动开窗合并默认分支与窗口信息至单条 Shell 提示，面板不重复弹双横幅
+      const { ui: hostedUi, workflow } = createWorkflowWithShellState();
+
+      const hostedCtrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-init-1',
+          worktreePath: initTargetPath,
+          gitDirPath: `${initTargetPath}/.git`,
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-init-1',
+            worktreePath: initTargetPath,
+            gitDirPath: `${initTargetPath}/.git`,
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => afterAddSnap,
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'repo-window-init',
+          repoId: 'repo-init-1',
+          canonicalWorktreePath: initTargetPath,
+          canonicalGitDirPath: `${initTargetPath}/.git`,
+          snapshot: null,
+        }),
+        onRepoInitialized: (res) => workflow.handleBookmarksRepoInitialized(res),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const hostedRoot = host.createHostRoot();
+      mountedHosted = mount(ClientBookmarks, {
+        target: hostedRoot,
+        renderer: host.renderer,
+        props: {
+          controller: hostedCtrl,
+          autoLoad: false,
+          suppressHostHandledNotices: true,
+          onRepoInitialized: (res) => workflow.handleBookmarksRepoInitialized(res),
+        },
+      });
+      flushSync();
+
+      const initRes = await hostedCtrl.initRepo({
+        targetPath: initTargetPath,
+        defaultBranch: 'trunk',
+        addToBookmarks: true,
+        openAfterInit: true,
+      });
+      flushSync();
+
+      expect(initRes.ok).toBe(true);
+      expect(initRes.openResult?.initializedDefaultBranch).toBe('trunk');
+      expect(hostedUi.activeShellNotice ?? '').toContain('默认分支 trunk');
+      expect(hostedUi.activeShellNotice ?? '').toContain('repo-window-init');
+      expect(hostedUi.activeShellNoticeMeta?.level).toBe('success');
+      expect(host.findByTestId(hostedRoot, 'bookmarks-notice-banner')).toBeNull();
+
+      // 2. P2-06 同路径前端并发开窗去重回归：已有在途 openRepo 时触发 initRepo(openAfterInit=true)，默认分支合并至在途请求且最终提示不丢失默认分支
+      const { ui: concurrentUi, workflow: concurrentWorkflow } = createWorkflowWithShellState();
+      let resolveInFlightOpen!: (response: WindowFocusResponse) => void;
+      let openCallCount = 0;
+      const concurrentCtrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-init-concurrent',
+          worktreePath: initTargetPath,
+          gitDirPath: `${initTargetPath}/.git`,
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-init-concurrent',
+            worktreePath: initTargetPath,
+            gitDirPath: `${initTargetPath}/.git`,
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => afterAddSnap,
+        focusOrOpenRepo: async () => {
+          openCallCount += 1;
+          if (openCallCount === 1) {
+            return await new Promise<WindowFocusResponse>((resolve) => {
+              resolveInFlightOpen = resolve;
+            });
+          }
+          return {
+            outcome: 'FocusedExisting',
+            windowLabel: 'other-window',
+            repoId: 'repo-init-concurrent',
+            canonicalWorktreePath: initTargetPath,
+            canonicalGitDirPath: `${initTargetPath}/.git`,
+            snapshot: null,
+          };
+        },
+        onRepoInitialized: (res) => concurrentWorkflow.handleBookmarksRepoInitialized(res),
+        onRepoOpened: (res) => concurrentWorkflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      // 先发起同路径普通开窗请求并保持在途
+      const inFlightOpenPromise = concurrentCtrl.openRepo(initTargetPath);
+      // 在途期间触发同路径初始化并自动开窗 -> 命中本地并发去重，但将默认分支 trunk 合并附着到在途请求
+      const concurrentInitRes = await concurrentCtrl.initRepo({
+        targetPath: initTargetPath,
+        defaultBranch: 'trunk',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+      expect(openCallCount).toBe(1);
+      expect(concurrentInitRes.ok).toBe(true);
+      expect(concurrentInitRes.openResult?.reservedConcurrent).toBe(true);
+      expect(concurrentInitRes.openResult?.response).toBeNull();
+      expect(concurrentInitRes.openResult?.initializedDefaultBranch).toBe('trunk');
+
+      // 放行在途开窗请求 -> 完成时必须携带合并后的默认分支 trunk 与目标窗口 other-window
+      resolveInFlightOpen({
+        outcome: 'OpenedNew',
+        windowLabel: 'other-window',
+        repoId: 'repo-init-concurrent',
+        canonicalWorktreePath: initTargetPath,
+        canonicalGitDirPath: `${initTargetPath}/.git`,
+        snapshot: null,
+      });
+      const completedOpenRes = await inFlightOpenPromise;
+      expect(completedOpenRes.ok).toBe(true);
+      expect(completedOpenRes.initializedDefaultBranch).toBe('trunk');
+      expect(concurrentCtrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
+      expect(concurrentCtrl.getState().lastNotice ?? '').toContain('other-window');
+      expect(concurrentCtrl.getState().lastNoticeCategory).toBe('repo_init');
+      expect(concurrentUi.activeShellNotice ?? '').toContain('默认分支 trunk');
+      expect(concurrentUi.activeShellNotice ?? '').toContain('other-window');
+      expect(concurrentUi.activeShellNoticeMeta?.level).toBe('success');
+
+      // 随后的下一次普通 openRepo 绝不残留上一次并发合并的默认分支
+      const followupOpenRes = await concurrentCtrl.openRepo(initTargetPath);
+      expect(followupOpenRes.initializedDefaultBranch).toBeUndefined();
+      expect(concurrentUi.activeShellNotice ?? '').not.toContain('默认分支 trunk');
+      expect(concurrentUi.activeShellNoticeMeta?.level).toBe('info');
+      concurrentCtrl.dispose();
+
+      // 3. P2-10 默认分支名含「错误」与「冲突」关键词时，结构化通知级别绝不被 ShellNotices 误判为 error 或 conflict
+      for (const keywordBranch of ['修复错误', '解决冲突']) {
+        const { ui: kwUi, workflow: kwWorkflow } = createWorkflowWithShellState();
+        const kwCtrl = createBookmarksController({
+          initialSnapshot: baseSnap,
+          initRepo: async () => ({
+            repoId: `repo-kw-${keywordBranch}`,
+            worktreePath: initTargetPath,
+            gitDirPath: `${initTargetPath}/.git`,
+            defaultBranch: keywordBranch,
+            snapshot: makeRepoSnapshot({
+              repoId: `repo-kw-${keywordBranch}`,
+              worktreePath: initTargetPath,
+              gitDirPath: `${initTargetPath}/.git`,
+              headKind: 'Unborn',
+              headBranch: keywordBranch,
+              headOid: null,
+            }),
+          }),
+          focusOrOpenRepo: async () => ({
+            outcome: 'OpenedNew',
+            windowLabel: 'repo-window-kw',
+            repoId: `repo-kw-${keywordBranch}`,
+            canonicalWorktreePath: initTargetPath,
+            canonicalGitDirPath: `${initTargetPath}/.git`,
+            snapshot: null,
+          }),
+          onRepoInitialized: (res) => kwWorkflow.handleBookmarksRepoInitialized(res),
+          onRepoOpened: (res) => kwWorkflow.handleBookmarksOpenRepoResult(res),
+        });
+
+        await kwCtrl.initRepo({
+          targetPath: initTargetPath,
+          defaultBranch: keywordBranch,
+          addToBookmarks: false,
+          openAfterInit: true,
+        });
+
+        expect(kwUi.activeShellNoticeMeta).not.toBeNull();
+        expect(kwUi.activeShellNoticeMeta?.level).toBe('success');
+        expect(kwUi.activeShellNoticeMeta?.category).toBe('success');
+        expect(formatShellNoticePlainText(kwUi.activeShellNoticeMeta!)).toContain(
+          `默认分支 ${keywordBranch}`,
+        );
+
+        const renderedNoticeHtml = render(ShellNotices, {
+          props: {
+            showRecovery: false,
+            recoveryReason: null,
+            notice: kwUi.activeShellNotice,
+            noticeMeta: kwUi.activeShellNoticeMeta,
+            onRecover: () => {},
+            onDismissNotice: () => {},
+          },
+        }).body;
+        expect(renderedNoticeHtml).toContain('data-notice-level="success"');
+        expect(renderedNoticeHtml).not.toContain('data-notice-level="error"');
+        expect(renderedNoticeHtml).not.toContain('data-notice-category="conflict"');
+        expect(renderedNoticeHtml).not.toContain('>失败</span>');
+        expect(renderedNoticeHtml).not.toContain('>冲突待处理</span>');
+        expect(renderedNoticeHtml).toContain(`默认分支 ${keywordBranch}`);
+
+        // ReservedConcurrent 场景下同样绝不被关键词误判为错误或冲突
+        kwWorkflow.applyWindowFocusRepoResult(
+          {
+            outcome: 'ReservedConcurrent',
+            windowLabel: 'repo-window-kw',
+            repoId: `repo-kw-${keywordBranch}`,
+            canonicalWorktreePath: initTargetPath,
+            canonicalGitDirPath: `${initTargetPath}/.git`,
+            snapshot: null,
+          },
+          {
+            focusedExistingWindow: false,
+            openedNewWindow: false,
+            reservedConcurrent: true,
+            initializedDefaultBranch: keywordBranch,
+          },
+        );
+        expect(kwUi.activeShellNoticeMeta?.level).toBe('info');
+        expect(kwUi.activeShellNoticeMeta?.category).toBeUndefined();
+        const reservedHtml = render(ShellNotices, {
+          props: {
+            showRecovery: false,
+            recoveryReason: null,
+            notice: kwUi.activeShellNotice,
+            noticeMeta: kwUi.activeShellNoticeMeta,
+            onRecover: () => {},
+            onDismissNotice: () => {},
+          },
+        }).body;
+        expect(reservedHtml).toContain('data-notice-level="info"');
+        expect(reservedHtml).not.toContain('data-notice-level="error"');
+        expect(reservedHtml).not.toContain('data-notice-category="conflict"');
+        kwCtrl.dispose();
+      }
+
+      // 4. 独立渲染模式（suppressHostHandledNotices=false）：面板内横幅同样合并默认分支与窗口名
+      const standaloneCtrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-init-2',
+          worktreePath: initTargetPath,
+          gitDirPath: `${initTargetPath}/.git`,
+          defaultBranch: 'develop',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-init-2',
+            worktreePath: initTargetPath,
+            gitDirPath: `${initTargetPath}/.git`,
+            headKind: 'Unborn',
+            headBranch: 'develop',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => afterAddSnap,
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'repo-window-standalone-init',
+          repoId: 'repo-init-2',
+          canonicalWorktreePath: initTargetPath,
+          canonicalGitDirPath: `${initTargetPath}/.git`,
+          snapshot: null,
+        }),
+      });
+      const standaloneRoot = host.createHostRoot();
+      mountedStandalone = mount(ClientBookmarks, {
+        target: standaloneRoot,
+        renderer: host.renderer,
+        props: {
+          controller: standaloneCtrl,
+          autoLoad: false,
+          suppressHostHandledNotices: false,
+        },
+      });
+      flushSync();
+
+      await standaloneCtrl.initRepo({
+        targetPath: initTargetPath,
+        defaultBranch: 'develop',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+      flushSync();
+      const standaloneNotice = host.findByTestId(standaloneRoot, 'bookmarks-notice-banner');
+      expect(standaloneNotice).not.toBeNull();
+      expect(host.getTextContent(standaloneNotice!)).toContain('默认分支 develop');
+      expect(host.getTextContent(standaloneNotice!)).toContain('repo-window-standalone-init');
+
+      // 5. 宿主仅开启 suppressHostHandledNotices=true 但未传入 onRepoInitialized 时，绝不误吞面板内初始化默认分支提示
+      const noInitHandlerCtrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-init-3',
+          worktreePath: initTargetPath,
+          gitDirPath: `${initTargetPath}/.git`,
+          defaultBranch: 'release',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-init-3',
+            worktreePath: initTargetPath,
+            gitDirPath: `${initTargetPath}/.git`,
+            headKind: 'Unborn',
+            headBranch: 'release',
+            headOid: null,
+          }),
+        }),
+      });
+      const noInitRoot = host.createHostRoot();
+      mountedNoInitHandler = mount(ClientBookmarks, {
+        target: noInitRoot,
+        renderer: host.renderer,
+        props: {
+          controller: noInitHandlerCtrl,
+          autoLoad: false,
+          suppressHostHandledNotices: true,
+        },
+      });
+      flushSync();
+
+      await noInitHandlerCtrl.initRepo({
+        targetPath: initTargetPath,
+        defaultBranch: 'release',
+        addToBookmarks: false,
+        openAfterInit: false,
+      });
+      flushSync();
+      const preservedBanner = host.findByTestId(noInitRoot, 'bookmarks-notice-banner');
+      expect(preservedBanner).not.toBeNull();
+      expect(host.getTextContent(preservedBanner!)).toContain('默认分支 release');
+
+      hostedCtrl.dispose();
+      standaloneCtrl.dispose();
+      noInitHandlerCtrl.dispose();
+    } finally {
+      if (mountedNoInitHandler !== null) {
+        await unmount(mountedNoInitHandler);
+      }
+      if (mountedHosted !== null) {
+        await unmount(mountedHosted);
+      }
+      if (mountedStandalone !== null) {
+        await unmount(mountedStandalone);
+      }
+      restoreGlobals();
+    }
+  });
+
+  it('P2-06 / P2-10 / P2-12：等价路径并发保留默认分支、macOS 反斜杠路径隔离、尾随空格路径通知不误判、书签失败不被开窗成功清除', async () => {
+    const { default: ShellNotices } = await import(
+      '../../src/app/ShellNotices.svelte'
+    );
+    const {
+      formatShellNoticePlainText,
+      resolveShellNoticeViewModel,
+    } = await import('../../src/app/branch-operation-feedback');
+    const { createBookmarkCloneWorkflow } = await import(
+      '../../src/app/bookmark-clone-workflow'
+    );
+    const { createShellViewState } = await import(
+      '../../src/app/shell-view-state.svelte'
+    );
+    const { normalizeBookmarkPathKey } = await import(
+      '../../src/components/bookmarks/Bookmarks.helpers'
+    );
+    const {
+      compileClientSvelteComponent,
+      createInMemorySvelteRenderer,
+      flushSync,
+      mount,
+      unmount,
+    } = await import('../ui/a-shared');
+
+    const createWorkflowWithShellState = () => {
+      const ui = createShellViewState();
+      const workflow = createBookmarkCloneWorkflow({
+        isShellMounted: () => true,
+        getWindowLabel: () => 'main',
+        getActiveView: () => 'bookmarks',
+        getExternalOpenWindowRegistry: () => ui.externalOpenWindowRegistry,
+        setExternalOpenWindowRegistry: (next) => {
+          ui.externalOpenWindowRegistry = next;
+        },
+        setBookmarksSnapshot: (next) => {
+          ui.bookmarksSnapshot = next;
+        },
+        setExternalBookmarksSnapshot: (next) => {
+          ui.externalBookmarksSnapshot = next;
+        },
+        getOpenQuicklyGeneration: () => ui.openQuicklyGeneration,
+        setOpenQuicklyGeneration: (next) => {
+          ui.openQuicklyGeneration = next;
+        },
+        setOpenQuicklyOpen: (open) => {
+          ui.openQuicklyOpen = open;
+        },
+        getPendingCloneRequest: () => ui.pendingCloneRequest,
+        setPendingCloneRequest: (next) => {
+          ui.pendingCloneRequest = next;
+        },
+        getActiveCloneCloseCoordinator: () => ui.activeCloneCloseCoordinator,
+        setActiveCloneCloseCoordinator: (next) => {
+          ui.activeCloneCloseCoordinator = next;
+        },
+        setNotice: (notice) => {
+          ui.setShellNotice(notice);
+        },
+        sanitizeToolbarError: (err) => err,
+        nextOperationId: (prefix) => `${prefix}-op-1`,
+        deriveDefaultBookmarkName: () => 'init-repo',
+        switchToWorkingCopyView: () => {},
+        handleIncomingSnapshot: () => {},
+        getActiveRepoLabel: () => null,
+      });
+      return { ui, workflow };
+    };
+
+    const baseSnap: BookmarkStoreSnapshot = {
+      schemaVersion: 1,
+      folders: [],
+      bookmarks: [],
+      recents: [],
+    };
+
+    // 1. P2-06a：等价路径并发复现——初始化 /tmp/repo 返回 /private/tmp/repo -> 暂停添加书签 -> 普通开窗以 /tmp/repo 进入在途 -> 恢复后自动开窗 -> 最终通知保留默认分支
+    {
+      const { ui, workflow } = createWorkflowWithShellState();
+      let resolveAddBookmark!: (snap: BookmarkStoreSnapshot) => void;
+      let addBookmarkStarted!: () => void;
+      const addBookmarkStartedPromise = new Promise<void>((resolve) => {
+        addBookmarkStarted = resolve;
+      });
+      let resolveOrdinaryOpen!: (res: WindowFocusResponse) => void;
+      let focusCallCount = 0;
+
+      const ctrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-symlink-canonical',
+          worktreePath: '/private/tmp/repo',
+          gitDirPath: '/private/tmp/repo/.git',
+          defaultBranch: 'trunk',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-symlink-canonical',
+            worktreePath: '/private/tmp/repo',
+            gitDirPath: '/private/tmp/repo/.git',
+            headKind: 'Unborn',
+            headBranch: 'trunk',
+            headOid: null,
+          }),
+        }),
+        mutateBookmarks: async () => {
+          addBookmarkStarted();
+          return await new Promise<BookmarkStoreSnapshot>((resolve) => {
+            resolveAddBookmark = resolve;
+          });
+        },
+        focusOrOpenRepo: async () => {
+          focusCallCount += 1;
+          return await new Promise<WindowFocusResponse>((resolve) => {
+            resolveOrdinaryOpen = resolve;
+          });
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const initPromise = ctrl.initRepo({
+        targetPath: '/tmp/repo',
+        defaultBranch: 'trunk',
+        addToBookmarks: true,
+        openAfterInit: true,
+      });
+      await addBookmarkStartedPromise;
+
+      // 添加书签暂停期间，普通开窗以等价路径 /tmp/repo 进入在途状态
+      const ordinaryOpenPromise = ctrl.openRepo('/tmp/repo');
+
+      // 恢复添加书签，初始化流程以规范路径 /private/tmp/repo 自动开窗（命中等价路径去重且携带 repoId 校验上下文）
+      resolveAddBookmark({
+        ...baseSnap,
+        bookmarks: [
+          {
+            id: 'bm-symlink-1',
+            name: 'repo',
+            worktreePath: '/private/tmp/repo',
+            canonicalGitDirPath: '/private/tmp/repo/.git',
+            folderId: null,
+            sortOrder: 0,
+            addedAtMs: 1_766_000_000_000,
+            summary: null,
+          },
+        ],
+      });
+      const initRes = await initPromise;
+      expect(initRes.ok).toBe(true);
+      expect(initRes.bookmarkAdded).toBe(true);
+      expect(initRes.openResult?.reservedConcurrent).toBe(true);
+      expect(focusCallCount).toBe(1);
+
+      // 放行普通开窗请求，后端返回规范路径与相同 repoId
+      resolveOrdinaryOpen({
+        outcome: 'OpenedNew',
+        windowLabel: 'other',
+        repoId: 'repo-symlink-canonical',
+        canonicalWorktreePath: '/private/tmp/repo',
+        canonicalGitDirPath: '/private/tmp/repo/.git',
+        snapshot: null,
+      });
+      const openRes = await ordinaryOpenPromise;
+      expect(openRes.ok).toBe(true);
+      expect(openRes.initializedDefaultBranch).toBe('trunk');
+      expect(ctrl.getState().lastNotice ?? '').toContain('默认分支 trunk');
+      expect(ctrl.getState().lastNotice ?? '').toContain('other');
+      expect(ui.activeShellNotice ?? '').toContain('默认分支 trunk');
+      expect(ui.activeShellNotice ?? '').toContain('other');
+      expect(ui.activeShellNoticeMeta?.level).toBe('success');
+      ctrl.dispose();
+    }
+
+    // 2. P2-06b：POSIX/macOS 反斜杠合法目录名隔离与按 repoId 校验防误串默认分支
+    {
+      expect(normalizeBookmarkPathKey('/tmp/dir\\repo')).toBe('/tmp/dir\\repo');
+      expect(normalizeBookmarkPathKey('/tmp/dir/repo')).toBe('/tmp/dir/repo');
+      expect(normalizeBookmarkPathKey('/tmp/dir\\repo')).not.toBe(
+        normalizeBookmarkPathKey('/tmp/dir/repo'),
+      );
+      // Windows 盘符路径仍正常归一分隔符
+      expect(normalizeBookmarkPathKey('C:\\work\\repo\\')).toBe('C:/work/repo');
+
+      const { ui, workflow } = createWorkflowWithShellState();
+      let resolveSlashOpen!: (res: WindowFocusResponse) => void;
+      let resolveBackslashOpen!: (res: WindowFocusResponse) => void;
+      const requestedPaths: string[] = [];
+
+      const ctrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: 'repo-backslash-dir',
+          worktreePath: '/tmp/dir\\repo',
+          gitDirPath: '/tmp/dir\\repo/.git',
+          defaultBranch: 'bs-main',
+          snapshot: makeRepoSnapshot({
+            repoId: 'repo-backslash-dir',
+            worktreePath: '/tmp/dir\\repo',
+            gitDirPath: '/tmp/dir\\repo/.git',
+            headKind: 'Unborn',
+            headBranch: 'bs-main',
+            headOid: null,
+          }),
+        }),
+        focusOrOpenRepo: async (req) => {
+          requestedPaths.push(req.path);
+          if (req.path === '/tmp/dir/repo') {
+            return await new Promise<WindowFocusResponse>((resolve) => {
+              resolveSlashOpen = resolve;
+            });
+          }
+          return await new Promise<WindowFocusResponse>((resolve) => {
+            resolveBackslashOpen = resolve;
+          });
+        },
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      const slashOpenPromise = ctrl.openRepo('/tmp/dir/repo');
+      const initBackslashPromise = ctrl.initRepo({
+        targetPath: '/tmp/dir\\repo',
+        defaultBranch: 'bs-main',
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+
+      // 两个不同目录均发起真实开窗，绝不因错误替换反斜杠而合并去重
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(requestedPaths).toEqual(['/tmp/dir/repo', '/tmp/dir\\repo']);
+
+      resolveBackslashOpen({
+        outcome: 'OpenedNew',
+        windowLabel: 'win-backslash',
+        repoId: 'repo-backslash-dir',
+        canonicalWorktreePath: '/tmp/dir\\repo',
+        canonicalGitDirPath: '/tmp/dir\\repo/.git',
+        snapshot: null,
+      });
+      const initBackslashRes = await initBackslashPromise;
+      expect(initBackslashRes.openResult?.initializedDefaultBranch).toBe('bs-main');
+
+      // /tmp/dir/repo 返回不同 repoId，绝不继承 /tmp/dir\repo 的初始化默认分支
+      resolveSlashOpen({
+        outcome: 'OpenedNew',
+        windowLabel: 'win-slash',
+        repoId: 'repo-slash-dir',
+        canonicalWorktreePath: '/tmp/dir/repo',
+        canonicalGitDirPath: '/tmp/dir/repo/.git',
+        snapshot: null,
+      });
+      const slashOpenRes = await slashOpenPromise;
+      expect(slashOpenRes.initializedDefaultBranch).toBeUndefined();
+      expect(ui.activeShellNotice ?? '').not.toContain('bs-main');
+      expect(ui.activeShellNoticeMeta?.level).toBe('info');
+      ctrl.dispose();
+    }
+
+    // 3. P2-10：默认分支「修复错误」「解决冲突」且仓库路径带尾随空格 "/tmp/repo " 时，结构化通知与兼容路径均保持 success 不退回关键词推断
+    for (const branchName of ['修复错误', '解决冲突']) {
+      const trailingSpacePath = '/tmp/repo ';
+      const { ui, workflow } = createWorkflowWithShellState();
+      const ctrl = createBookmarksController({
+        initialSnapshot: baseSnap,
+        initRepo: async () => ({
+          repoId: `repo-space-${branchName}`,
+          worktreePath: trailingSpacePath,
+          gitDirPath: `${trailingSpacePath}/.git`,
+          defaultBranch: branchName,
+          snapshot: makeRepoSnapshot({
+            repoId: `repo-space-${branchName}`,
+            worktreePath: trailingSpacePath,
+            gitDirPath: `${trailingSpacePath}/.git`,
+            headKind: 'Unborn',
+            headBranch: branchName,
+            headOid: null,
+          }),
+        }),
+        focusOrOpenRepo: async () => ({
+          outcome: 'OpenedNew',
+          windowLabel: 'win-space',
+          repoId: `repo-space-${branchName}`,
+          canonicalWorktreePath: trailingSpacePath,
+          canonicalGitDirPath: `${trailingSpacePath}/.git`,
+          snapshot: null,
+        }),
+        onRepoInitialized: (res, meta) =>
+          workflow.handleBookmarksRepoInitialized(res, meta),
+        onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+      });
+
+      await ctrl.initRepo({
+        targetPath: trailingSpacePath,
+        defaultBranch: branchName,
+        addToBookmarks: false,
+        openAfterInit: true,
+      });
+
+      expect(ui.activeShellNoticeMeta).not.toBeNull();
+      expect(ui.activeShellNoticeMeta?.id).toBeGreaterThan(0);
+      expect(ui.activeShellNoticeMeta?.level).toBe('success');
+      expect(ui.activeShellNoticeMeta?.category).toBe('success');
+      expect(ui.activeShellNotice).toBe(
+        formatShellNoticePlainText(ui.activeShellNoticeMeta!),
+      );
+      expect(ui.activeShellNotice?.endsWith(trailingSpacePath)).toBe(true);
+
+      // 兼容模式（传入 string + noticeMeta）与直传结构化对象模式均保持 success，绝不误判为 error 或 conflict
+      const resolvedFromString = resolveShellNoticeViewModel(
+        ui.activeShellNotice,
+        ui.activeShellNoticeMeta,
+      );
+      expect(resolvedFromString?.level).toBe('success');
+      expect(resolvedFromString?.category).toBe('success');
+      expect(resolvedFromString?.message.endsWith(trailingSpacePath)).toBe(true);
+
+      for (const noticeProp of [ui.activeShellNoticeMeta, ui.activeShellNotice]) {
+        const html = render(ShellNotices, {
+          props: {
+            showRecovery: false,
+            recoveryReason: null,
+            notice: noticeProp,
+            noticeMeta: ui.activeShellNoticeMeta,
+            onRecover: () => {},
+            onDismissNotice: () => {},
+          },
+        }).body;
+        expect(html).toContain('data-notice-level="success"');
+        expect(html).toContain('data-notice-category="success"');
+        expect(html).not.toContain('data-notice-level="error"');
+        expect(html).not.toContain('data-notice-category="conflict"');
+      }
+      ctrl.dispose();
+    }
+
+    // 4. P2-12：初始化成功 + 添加书签返回「书签分组不存在」+ 自动开窗成功 -> 控制器与界面完整保留并呈现书签未保存告警/错误，绝不被开窗成功清除
+    {
+      const host = createInMemorySvelteRenderer();
+      const restoreGlobals = host.installDomGlobals();
+      let mountedPanel: Record<string, unknown> | null = null;
+      try {
+        const ClientBookmarks = await compileClientSvelteComponent<{
+          controller?: BookmarksController;
+          autoLoad?: boolean;
+          suppressHostHandledNotices?: boolean;
+          onRepoInitialized?: (
+            response: InitRepoResponse,
+            meta?: { bookmarkAdded: boolean; bookmarkError: CommandError | null },
+          ) => void;
+          onOpenRepo?: (result: BookmarksOpenRepoResult) => void;
+        }>('src/components/bookmarks/Bookmarks.svelte', host.renderer);
+
+        const { ui, workflow } = createWorkflowWithShellState();
+        const ctrl = createBookmarksController({
+          initialSnapshot: baseSnap,
+          initRepo: async () => ({
+            repoId: 'repo-init-partial-p212',
+            worktreePath: '/tmp/turret-isolated/init-partial-p212',
+            gitDirPath: '/tmp/turret-isolated/init-partial-p212/.git',
+            defaultBranch: 'main',
+            snapshot: makeRepoSnapshot({
+              repoId: 'repo-init-partial-p212',
+              worktreePath: '/tmp/turret-isolated/init-partial-p212',
+              gitDirPath: '/tmp/turret-isolated/init-partial-p212/.git',
+              headKind: 'Unborn',
+              headBranch: 'main',
+              headOid: null,
+            }),
+          }),
+          mutateBookmarks: async () => {
+            throw {
+              code: 'InvalidInput',
+              message: '书签分组不存在',
+              retryable: false,
+              details: { field: 'folderId' },
+            };
+          },
+          focusOrOpenRepo: async () => ({
+            outcome: 'OpenedNew',
+            windowLabel: 'repo-window-p212',
+            repoId: 'repo-init-partial-p212',
+            canonicalWorktreePath: '/tmp/turret-isolated/init-partial-p212',
+            canonicalGitDirPath: '/tmp/turret-isolated/init-partial-p212/.git',
+            snapshot: null,
+          }),
+          onRepoInitialized: (res, meta) =>
+            workflow.handleBookmarksRepoInitialized(res, meta),
+          onRepoOpened: (res) => workflow.handleBookmarksOpenRepoResult(res),
+        });
+
+        const panelRoot = host.createHostRoot();
+        mountedPanel = mount(ClientBookmarks, {
+          target: panelRoot,
+          renderer: host.renderer,
+          props: {
+            controller: ctrl,
+            autoLoad: false,
+            suppressHostHandledNotices: true,
+            onRepoInitialized: (res, meta) =>
+              workflow.handleBookmarksRepoInitialized(res, meta),
+            onOpenRepo: (res) => workflow.handleBookmarksOpenRepoResult(res),
+          },
+        });
+        flushSync();
+
+        const initRes = await ctrl.initRepo({
+          targetPath: '/tmp/turret-isolated/init-partial-p212',
+          defaultBranch: 'main',
+          folderId: 'missing-folder-id',
+          addToBookmarks: true,
+          openAfterInit: true,
+        });
+        flushSync();
+
+        // 三步结果分别保留，控制器 lastError 完整保留不被开窗成功清除
+        expect(initRes.ok).toBe(true);
+        expect(initRes.initResponse?.repoId).toBe('repo-init-partial-p212');
+        expect(initRes.bookmarkAdded).toBe(false);
+        expect(initRes.bookmarkError?.message).toBe('书签分组不存在');
+        expect(initRes.openResult?.ok).toBe(true);
+        expect(initRes.openResult?.openedNewWindow).toBe(true);
+        expect(initRes.openResult?.initBookmarkError?.message).toBe('书签分组不存在');
+        expect(initRes.partialSuccess).toBe(true);
+        expect(initRes.error?.message).toBe('书签分组不存在');
+
+        const ctrlState = ctrl.getState();
+        expect(ctrlState.lastError).not.toBeNull();
+        expect(ctrlState.lastError?.code).toBe('InvalidInput');
+        expect(ctrlState.lastError?.message).toContain('已初始化新仓库');
+        expect(ctrlState.lastError?.message).toContain('repo-window-p212');
+        expect(ctrlState.lastError?.message).toContain('添加到书签失败');
+        expect(ctrlState.lastError?.message).toContain('书签分组不存在');
+        expect(ctrlState.lastNotice).toBeNull();
+
+        // Bookmarks 面板内清晰呈现错误横幅
+        const errorBanner = host.findByTestId(panelRoot, 'bookmarks-error-banner');
+        expect(errorBanner).not.toBeNull();
+        expect(host.getTextContent(errorBanner!)).toContain('书签分组不存在');
+        expect(host.getTextContent(errorBanner!)).toContain('添加到书签失败');
+        expect(host.findByTestId(panelRoot, 'bookmarks-notice-banner')).toBeNull();
+
+        // 宿主 ShellNotices 渲染为 warning / partial 告警而非绿色「已完成」
+        expect(ui.activeShellNoticeMeta?.level).toBe('warning');
+        expect(ui.activeShellNoticeMeta?.category).toBe('partial');
+        expect(ui.activeShellNotice ?? '').toContain('repo-window-p212');
+        expect(ui.activeShellNotice ?? '').toContain('书签分组不存在');
+
+        const shellHtml = render(ShellNotices, {
+          props: {
+            showRecovery: false,
+            recoveryReason: null,
+            notice: ui.activeShellNoticeMeta,
+            noticeMeta: ui.activeShellNoticeMeta,
+            onRecover: () => {},
+            onDismissNotice: () => {},
+          },
+        }).body;
+        expect(shellHtml).toContain('data-notice-level="warning"');
+        expect(shellHtml).toContain('data-notice-category="partial"');
+        expect(shellHtml).not.toContain('data-notice-level="success"');
+        expect(shellHtml).toContain('书签分组不存在');
+        ctrl.dispose();
+      } finally {
+        if (mountedPanel !== null) {
+          await unmount(mountedPanel);
+        }
+        restoreGlobals();
+      }
     }
   });
 });

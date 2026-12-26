@@ -42,6 +42,8 @@ export type BranchFeedbackOperation =
 
 /** 结构化主壳通知载荷 */
 export interface ShellNoticePayload {
+  /** 可选单调递增唯一标识，用于直接传递结构化通知而免于依赖文本反查（P2-10） */
+  id?: number;
   level: ShellNoticeLevel;
   title: string | null;
   message: string;
@@ -690,14 +692,14 @@ export function classifyOperationExitOutcome(params: {
   };
 }
 
-/** 从纯文本通知中安全推断语义级别（兼容未升级为结构化对象的既有调用方） */
+/** 从纯文本通知中安全推断语义级别（兼容未升级为结构化对象的既有调用方，完整保留原始仓库路径中的尾随空格） */
 export function inferShellNoticeFromText(text: string): ShellNoticePayload {
   const trimmed = text.trim();
   if (/失败|被拒绝|无法|错误|冲突保护|被安全拒绝|拒绝/.test(trimmed)) {
     return {
       level: 'error',
       title: null,
-      message: trimmed,
+      message: text,
       nextStep: null,
       category: 'error',
     };
@@ -706,7 +708,7 @@ export function inferShellNoticeFromText(text: string): ShellNoticePayload {
     return {
       level: 'warning',
       title: null,
-      message: trimmed,
+      message: text,
       nextStep: null,
       category: /已取消/.test(trimmed)
         ? 'cancelled'
@@ -721,7 +723,7 @@ export function inferShellNoticeFromText(text: string): ShellNoticePayload {
     return {
       level: 'success',
       title: null,
-      message: trimmed,
+      message: text,
       nextStep: null,
       category: 'success',
     };
@@ -729,12 +731,12 @@ export function inferShellNoticeFromText(text: string): ShellNoticePayload {
   return {
     level: 'info',
     title: null,
-    message: trimmed,
+    message: text,
     nextStep: null,
   };
 }
 
-/** 解析 ShellNotices 最终渲染模型（同时兼容 string | ShellNoticePayload | null 与独立 noticeMeta） */
+/** 解析 ShellNotices 最终渲染模型（优先消费结构化对象；兼容字符串入参时统一原始与 trim 比较规则并完整保留带尾随空格的仓库路径，P2-10） */
 export function resolveShellNoticeViewModel(
   notice: ShellNoticeInput,
   noticeMeta?: ShellNoticePayload | null,
@@ -752,13 +754,16 @@ export function resolveShellNoticeViewModel(
   if (trimmed.length === 0) {
     return null;
   }
-  if (
-    noticeMeta !== null &&
-    noticeMeta !== undefined &&
-    (noticeMeta.message === trimmed ||
-      formatShellNoticePlainText(noticeMeta) === trimmed)
-  ) {
-    return noticeMeta;
+  if (noticeMeta !== null && noticeMeta !== undefined) {
+    const metaPlainText = formatShellNoticePlainText(noticeMeta);
+    if (
+      noticeMeta.message === notice ||
+      metaPlainText === notice ||
+      noticeMeta.message.trim() === trimmed ||
+      metaPlainText.trim() === trimmed
+    ) {
+      return noticeMeta;
+    }
   }
-  return inferShellNoticeFromText(trimmed);
+  return inferShellNoticeFromText(notice);
 }

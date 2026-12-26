@@ -21,6 +21,8 @@ import {
   type BookmarksControllerKernel,
   type BookmarksControllerOptions,
   type BookmarksControllerState,
+  type BookmarksInFlightInitContext,
+  type BookmarksNoticeCategory,
   type BookmarksOpenRepoResult,
   type OpenWindowMatchState,
 } from './Bookmarks.types';
@@ -55,6 +57,7 @@ export function createBookmarksController(
   let initializing = false;
   let lastError: CommandError | null = null;
   let lastNotice: string | null = null;
+  let lastNoticeCategory: BookmarksNoticeCategory | null = null;
   let lastFocusedResult: BookmarksOpenRepoResult | null = null;
   let disposed = false;
 
@@ -72,7 +75,17 @@ export function createBookmarksController(
     Object.entries(options.openWindowsByRepoId ?? {}),
   );
 
-  const inFlightOpenKeys = new Set<string>();
+  interface InFlightOpenEntry {
+    keys: Set<string>;
+    /** 按目标 repoId 索引的候选初始化上下文，合并前必须与实际响应 repoId 严格相等（P2-06） */
+    initContextsByRepoId: Map<string, BookmarksInFlightInitContext>;
+  }
+
+  let inFlightOpenSeq = 0;
+  let activeInitSeq = 0;
+  const inFlightOpens = new Map<number, InFlightOpenEntry>();
+  /** 当前仍在执行 addBookmark / openAfterInit 阶段的初始化上下文（按令牌隔离，结束立即清理） */
+  const activeInitContexts = new Map<number, BookmarksInFlightInitContext>();
   const listeners = new Set<(state: BookmarksControllerState) => void>();
 
   let mutationVersion = 0;
@@ -114,6 +127,7 @@ export function createBookmarksController(
       collapsedFolderIds: Array.from(collapsedFolderIds),
       lastError,
       lastNotice,
+      lastNoticeCategory,
       lastFocusedResult,
       knownOpenRepoIds: Array.from(knownOpenRepoIds),
       knownOpenPaths: Array.from(knownOpenPaths),
@@ -237,6 +251,7 @@ export function createBookmarksController(
     }
     lastError = null;
     lastNotice = null;
+    lastNoticeCategory = null;
     emit();
   }
 
@@ -248,7 +263,8 @@ export function createBookmarksController(
     initializing = false;
     openingPath = null;
     listeners.clear();
-    inFlightOpenKeys.clear();
+    inFlightOpens.clear();
+    activeInitContexts.clear();
   }
 
   const kernel: BookmarksControllerKernel = {
@@ -307,8 +323,10 @@ export function createBookmarksController(
     setLastError: (error) => {
       lastError = error;
     },
-    setLastNotice: (notice) => {
+    getLastError: () => lastError,
+    setLastNotice: (notice, category = 'general') => {
       lastNotice = notice;
+      lastNoticeCategory = notice === null ? null : category;
     },
     setLastFocusedResult: (result) => {
       lastFocusedResult = result;
@@ -332,12 +350,116 @@ export function createBookmarksController(
         knownOpenPaths.add(normalizeBookmarkPathKey(info.canonicalGitDirPath));
       }
     },
-    hasInFlightOpenKey: (key) => inFlightOpenKeys.has(key),
-    addInFlightOpenKey: (key) => {
-      inFlightOpenKeys.add(key);
+    findInFlightOpenByKeys: (keys) => {
+      for (const [token, entry] of inFlightOpens.entries()) {
+        for (const key of keys) {
+          if (key.length > 0 && entry.keys.has(key)) {
+            return token;
+          }
+        }
+      }
+      return null;
     },
-    deleteInFlightOpenKey: (key) => {
-      inFlightOpenKeys.delete(key);
+    beginInFlightOpen: (keys, initContext = null) => {
+      inFlightOpenSeq += 1;
+      const token = inFlightOpenSeq;
+      const keySet = new Set<string>();
+      for (const key of keys) {
+        if (key.length > 0) {
+          keySet.add(key);
+        }
+      }
+      const contextMap = new Map<string, BookmarksInFlightInitContext>();
+      // 继承此刻所有正在执行中的初始化上下文，最终仅在响应 repoId 严格匹配时才会消费（P2-06）
+      for (const activeCtx of activeInitContexts.values()) {
+        if (activeCtx.repoId.trim().length > 0) {
+          contextMap.set(activeCtx.repoId.trim(), { ...activeCtx });
+        }
+      }
+      if (initContext && initContext.repoId.trim().length > 0) {
+        contextMap.set(initContext.repoId.trim(), { ...initContext });
+      }
+      inFlightOpens.set(token, {
+        keys: keySet,
+        initContextsByRepoId: contextMap,
+      });
+      return token;
+    },
+    attachInFlightOpenInitContext: (openToken, keys, context) => {
+      const entry = inFlightOpens.get(openToken);
+      if (!entry) {
+        return;
+      }
+      for (const key of keys) {
+        if (key.length > 0) {
+          entry.keys.add(key);
+        }
+      }
+      const repoId = context.repoId.trim();
+      const defaultBranch = context.defaultBranch.trim();
+      if (repoId.length > 0 && defaultBranch.length > 0) {
+        entry.initContextsByRepoId.set(repoId, {
+          repoId,
+          defaultBranch,
+          bookmarkError: context.bookmarkError,
+        });
+      }
+    },
+    resolveInFlightOpenInitContext: (openToken, actualRepoId) => {
+      const entry = inFlightOpens.get(openToken);
+      const repoId = actualRepoId.trim();
+      if (!entry || repoId.length === 0) {
+        return null;
+      }
+      const matched = entry.initContextsByRepoId.get(repoId);
+      return matched ? { ...matched } : null;
+    },
+    finishInFlightOpen: (openToken) => {
+      inFlightOpens.delete(openToken);
+    },
+    beginActiveInitContext: (context) => {
+      activeInitSeq += 1;
+      const initToken = activeInitSeq;
+      const normalized: BookmarksInFlightInitContext = {
+        repoId: context.repoId.trim(),
+        defaultBranch: context.defaultBranch.trim(),
+        bookmarkError: context.bookmarkError,
+      };
+      if (normalized.repoId.length > 0 && normalized.defaultBranch.length > 0) {
+        activeInitContexts.set(initToken, normalized);
+        // 同步广播给此刻已在途的开窗请求，仅在其响应 repoId 与本次初始化一致时生效
+        for (const entry of inFlightOpens.values()) {
+          entry.initContextsByRepoId.set(normalized.repoId, { ...normalized });
+        }
+      }
+      return initToken;
+    },
+    updateActiveInitContextBookmarkError: (initToken, bookmarkError) => {
+      const current = activeInitContexts.get(initToken);
+      if (!current) {
+        return;
+      }
+      const updated: BookmarksInFlightInitContext = {
+        ...current,
+        bookmarkError,
+      };
+      activeInitContexts.set(initToken, updated);
+      for (const entry of inFlightOpens.values()) {
+        if (entry.initContextsByRepoId.has(updated.repoId)) {
+          entry.initContextsByRepoId.set(updated.repoId, { ...updated });
+        }
+      }
+    },
+    finishActiveInitContext: (initToken) => {
+      activeInitContexts.delete(initToken);
+    },
+    hasActiveInitBookmarkError: () => {
+      for (const ctx of activeInitContexts.values()) {
+        if (ctx.bookmarkError !== null) {
+          return true;
+        }
+      }
+      return false;
     },
     invalidateInFlightRefreshes,
     nextRequestId,

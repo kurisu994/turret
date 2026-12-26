@@ -109,6 +109,7 @@ export class ShellViewState {
 
   // ── 非响应式瞬态运行句柄（不驱动模板重渲染） ──
   isShellMounted = false;
+  private shellNoticeSeq = 0;
   lastAppliedRepoMeta: AppliedRepoMeta | null = null;
   activeToolbarController: ToolbarController | null = null;
   activeCloneCloseCoordinator: CloneCloseCoordinator | null = null;
@@ -164,7 +165,7 @@ export class ShellViewState {
     return token;
   }
 
-  /** 统一写入或清空主壳通知（同步维护纯文本兼容字段与结构化语义分级元信息） */
+  /** 统一写入或清空主壳通知（以结构化对象和唯一递增标识为主来源，并同步维护完整保留原路径的纯文本兼容字段，P2-10） */
   setShellNotice(notice: ShellNoticeInput): void {
     if (notice === null) {
       this.activeShellNotice = null;
@@ -172,18 +173,32 @@ export class ShellViewState {
       return;
     }
     if (typeof notice === 'string') {
-      const trimmed = notice.trim();
-      if (trimmed.length === 0) {
+      if (notice.trim().length === 0) {
         this.activeShellNotice = null;
         this.activeShellNoticeMeta = null;
         return;
       }
+      this.shellNoticeSeq += 1;
+      const inferred = inferShellNoticeFromText(notice);
       this.activeShellNotice = notice;
-      this.activeShellNoticeMeta = inferShellNoticeFromText(notice);
+      this.activeShellNoticeMeta = {
+        ...inferred,
+        id: this.shellNoticeSeq,
+      };
       return;
     }
-    this.activeShellNotice = formatShellNoticePlainText(notice);
-    this.activeShellNoticeMeta = notice;
+    if (notice.message.trim().length === 0) {
+      this.activeShellNotice = null;
+      this.activeShellNoticeMeta = null;
+      return;
+    }
+    this.shellNoticeSeq += 1;
+    const structured: ShellNoticePayload = {
+      ...notice,
+      id: notice.id ?? this.shellNoticeSeq,
+    };
+    this.activeShellNotice = formatShellNoticePlainText(structured);
+    this.activeShellNoticeMeta = structured;
   }
 
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */

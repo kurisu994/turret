@@ -28,13 +28,28 @@ export function cloneBookmarkStoreSnapshot(
   };
 }
 
-/** 统一归一化比较用的路径键（统一 `/` 分隔符并剥除非根目录尾随斜杠，绝不改动传给后端的原始路径） */
+/** 判断路径是否为 Windows 风格（盘符路径、UNC 路径或以 `\` 开头的盘根路径），避免在 POSIX/macOS 路径中将合法目录名反斜杠误替换为斜杠（P2-06） */
+function isWindowsStylePath(rawPath: string): boolean {
+  return (
+    /^[A-Za-z]:[\\/]/.test(rawPath) ||
+    /^[A-Za-z]:$/.test(rawPath) ||
+    rawPath.startsWith('\\')
+  );
+}
+
+/** 统一归一化比较用的路径键（仅在 Windows 路径上归一反斜杠并剥除非根目录尾随斜杠；POSIX/macOS 完整保留反斜杠与尾随空格，绝不改动传给后端的原始路径） */
 export function normalizeBookmarkPathKey(rawPath: string): string {
-  const replaced = rawPath.replace(/\\/g, '/');
-  if (replaced === '/' || /^[A-Za-z]:\/$/.test(replaced)) {
-    return replaced;
+  if (isWindowsStylePath(rawPath)) {
+    const replaced = rawPath.replace(/\\/g, '/');
+    if (/^[A-Za-z]:\/$/.test(replaced)) {
+      return replaced;
+    }
+    return replaced.replace(/\/+$/, '');
   }
-  return replaced.replace(/\/+$/, '');
+  if (rawPath === '/') {
+    return rawPath;
+  }
+  return rawPath.replace(/\/+$/, '');
 }
 
 /** 从本地仓库工作区路径提取默认展示名称 */
