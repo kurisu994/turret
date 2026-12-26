@@ -1543,43 +1543,86 @@ describe('UI-2 · 右键菜单方向文案、边缘钳位、键盘 Space/Esc 与
     expect(detachedContainerTarget).toContain('--sidebar-detached-card-wrap: wrap;');
     expect(detachedContainerTarget).toContain('--sidebar-detached-trigger-basis: 100%;');
 
-    // 160px 窄侧栏（1280px 宽窗拖窄与 900px 窄窗）真实可见性与第一行空间预算校验（P2-04 & P2-07）
-    const { evaluateDetachedHeadLayout } = await import('./layout-css-verifier');
+    // 160px 窄侧栏（1280px 宽窗拖窄与 900px 窄窗）静态 CSS 约束检查（基于完整选择器、容器查询与变量继承，P2-04 & P2-R4-04）
+    const { checkDetachedHeadStaticCssConstraints } = await import('./layout-css-verifier');
     for (const viewportWidth of [1280, 900]) {
-      const detachedEval = evaluateDetachedHeadLayout({
+      const detachedCheck = checkDetachedHeadStaticCssConstraints({
         appCss,
         detachedHeadSrc: detachedCardSrc,
         viewportWidth,
         sidebarWidth: 160,
-        shortHash: '37f69d5',
-        isDirty: true,
       });
-      expect(detachedEval.hashVisible).toBe(true);
-      expect(detachedEval.hiddenBySelector).toBeNull();
-      expect(detachedEval.labelFlexShrink).toBe(0);
-      expect(detachedEval.labelNoWrap).toBe(true);
-      expect(detachedEval.iconHidden).toBe(true);
-      expect(detachedEval.createBtnWraps).toBe(true);
-      expect(detachedEval.firstRowWidth).toBeLessThanOrEqual(detachedEval.cardInnerWidth);
-      expect(detachedEval.shortHashFitsWithoutTruncation).toBe(true);
+      expect(detachedCheck.violations).toEqual([]);
+      expect(detachedCheck.passed).toBe(true);
+      expect(detachedCheck.hashVisible).toBe(true);
+      expect(detachedCheck.hiddenBySelector).toBeNull();
+      expect(detachedCheck.labelFlexShrink).toBe(0);
+      expect(detachedCheck.labelNoWrap).toBe(true);
+      expect(detachedCheck.labelHasDestructiveWidthClip).toBe(false);
+      expect(detachedCheck.iconHidden).toBe(true);
+      expect(detachedCheck.createBtnWraps).toBe(true);
+      expect(detachedCheck.triggerFlexBasis).toBe('100%');
     }
 
-    // P2-07 故障样本 3（内存注入）：将侧栏短哈希容器设置 display: none，断言布局可见性校验必定失败
+    // P2-R4-04 故障样本（内存注入）：
+    // 1) 第三轮原始故障：.detached-head-label { display: none; } -> 必定失败
     const brokenHiddenHashSrc = detachedCardSrc.replace(
       /(\.detached-head-label\s*\{)/,
       '$1\n    display: none;',
     );
-    const brokenHiddenHashEval = evaluateDetachedHeadLayout({
+    const brokenHiddenHashCheck = checkDetachedHeadStaticCssConstraints({
       appCss,
       detachedHeadSrc: brokenHiddenHashSrc,
       viewportWidth: 1280,
       sidebarWidth: 160,
-      shortHash: '37f69d5',
-      isDirty: true,
     });
-    expect(brokenHiddenHashEval.hashVisible).toBe(false);
-    expect(brokenHiddenHashEval.hiddenBySelector).toBe('.detached-head-label');
-    expect(brokenHiddenHashEval.shortHashFitsWithoutTruncation).toBe(false);
+    expect(brokenHiddenHashCheck.hashVisible).toBe(false);
+    expect(brokenHiddenHashCheck.hiddenBySelector).toBe('.detached-head-label');
+    expect(brokenHiddenHashCheck.passed).toBe(false);
+
+    // 2) 第四轮等效后代选择器故障：.detached-head-trigger .detached-head-label { display: none; } -> 必定失败
+    const brokenDescendantHiddenHashSrc = detachedCardSrc.replace(
+      '</style>',
+      '\n  .detached-head-trigger .detached-head-label { display: none; }\n</style>',
+    );
+    const brokenDescendantCheck = checkDetachedHeadStaticCssConstraints({
+      appCss,
+      detachedHeadSrc: brokenDescendantHiddenHashSrc,
+      viewportWidth: 1280,
+      sidebarWidth: 160,
+    });
+    expect(brokenDescendantCheck.hashVisible).toBe(false);
+    expect(brokenDescendantCheck.hiddenBySelector).toBe('.detached-head-label');
+    expect(brokenDescendantCheck.passed).toBe(false);
+
+    // 3) 第四轮等效窄宽裁切故障：.detached-head-label { max-width: 1px; overflow: hidden; } -> 必定失败
+    const brokenClippedHashSrc = detachedCardSrc.replace(
+      '</style>',
+      '\n  .detached-head-label { max-width: 1px; overflow: hidden; }\n</style>',
+    );
+    const brokenClippedCheck = checkDetachedHeadStaticCssConstraints({
+      appCss,
+      detachedHeadSrc: brokenClippedHashSrc,
+      viewportWidth: 1280,
+      sidebarWidth: 160,
+    });
+    expect(brokenClippedCheck.labelHasDestructiveWidthClip).toBe(true);
+    expect(brokenClippedCheck.passed).toBe(false);
+
+    // 4) P2-05 扩展故障样本 1（内存注入）：相邻兄弟选择器 .detached-head-badges + .detached-head-label { display: none; } -> 必定失败
+    const brokenAdjacentSiblingHiddenHashSrc = detachedCardSrc.replace(
+      '</style>',
+      '\n  .detached-head-badges + .detached-head-label { display: none; }\n</style>',
+    );
+    const brokenAdjacentSiblingCheck = checkDetachedHeadStaticCssConstraints({
+      appCss,
+      detachedHeadSrc: brokenAdjacentSiblingHiddenHashSrc,
+      viewportWidth: 1280,
+      sidebarWidth: 160,
+    });
+    expect(brokenAdjacentSiblingCheck.hashVisible).toBe(false);
+    expect(brokenAdjacentSiblingCheck.hiddenBySelector).toBe('.detached-head-label');
+    expect(brokenAdjacentSiblingCheck.passed).toBe(false);
 
     // 真实渲染回归：同时传入脏状态（branchesDirty=true）与「建分支」回调（onCreateBranchAtHead），确认 7 位短哈希、脏标记与建分支按钮共存
     const ssrDetachedShort = render(Sidebar, {

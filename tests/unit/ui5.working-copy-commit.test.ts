@@ -1154,7 +1154,7 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
     store.dispose();
   });
 
-  it('P1-01 & P1-02 & P1-03 & P2-02 & P2-07：双辅助面板非零保底高度、AI 错误限高、Amend 防重叠、未配置 AI 异常态独立状态行及单块 CSS 精确校验', async () => {
+  it('P1-01 & P1-02 & P1-03 & P2-02 & P2-R4-04：提交区与 AI 控制区静态 CSS 约束检查（含双轴溢出规范与等效故障样本拦截）及组件 DOM 契约', async () => {
     const appCss = fs.readFileSync(path.join(REPO_ROOT, 'src/app.css'), 'utf8');
     const appSvelteSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/App.svelte'), 'utf8');
     const splitSrc = fs.readFileSync(
@@ -1208,33 +1208,15 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
     };
 
     const {
-      evaluateAiControlsVerticalLayout,
-      evaluateComposerVerticalLayout,
+      checkAiControlsStaticCssConstraints,
+      checkComposerStaticCssConstraints,
     } = await import('./layout-css-verifier');
 
-    // 1. P1-01 & P2-07：共享辅助面板在 1280px 与 900px 视口均受 >=72px 非零最小高度与限高滚动保护；
-    // 表单 .composer-form 具备自身 overflow-y: auto 与合理最小高度，绝不与兄弟 .composer-aux-panels 重叠
+    // 1. P1-01 & P2-R4-04 静态 CSS 约束检查：
+    //    校验共享辅助面板在 1280px 与 900px 视口均受 >=72px 非零最小高度与限高滚动保护，
+    //    表单 .composer-form 具备自身纵轴滚动边界与最小高度，操作栏与提交按钮始终可见可交互
+    //    （本项明确定位为静态 CSS 层叠约束检查，不替代真实桌面 WebView 像素排版与点击命中实测）
     expect(composerSrc).toContain('data-testid="composer-aux-panels"');
-    const auxPanelsRule = extractCssRuleBlock(composerSrc, '.composer-aux-panels');
-    expect(auxPanelsRule).toContain('flex: 0 0 auto;');
-    expect(auxPanelsRule).toContain('min-height: var(--wc-composer-aux-min-height);');
-    expect(auxPanelsRule).toContain('max-height: var(--wc-composer-aux-max-height);');
-    expect(auxPanelsRule).toContain('overflow-y: auto;');
-    expect(auxPanelsRule).not.toContain('min-height: 0;');
-
-    const composerRootRule = extractCssRuleBlock(composerSrc, '.composer-root');
-    expect(composerRootRule).toContain('min-height: var(--wc-composer-root-min-height);');
-    expect(composerRootRule).toContain('overflow-y: auto;');
-
-    const composerFormRule = extractCssRuleBlock(composerSrc, '.composer-form');
-    expect(composerFormRule).toContain('flex: 1 1 0%;');
-    expect(composerFormRule).toContain('min-height: var(--wc-composer-form-min-height);');
-    expect(composerFormRule).toContain('overflow-y: auto;');
-    expect(composerFormRule).not.toContain('overflow: hidden;');
-
-    const scrollBodyRule = extractCssRuleBlock(formFieldsSrc, '.composer-scroll-body');
-    expect(scrollBodyRule).toContain('min-height: var(--wc-composer-subject-min-height);');
-    expect(scrollBodyRule).toContain('overflow-y: auto;');
 
     const splitComposerSlotRule = extractCssRuleBlock(splitSrc, '.working-copy-composer-slot');
     expect(splitComposerSlotRule).toContain('overflow-y: auto;');
@@ -1244,31 +1226,143 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
     expect(appComposerSlotRule).toContain('overflow-y: auto;');
     expect(appComposerSlotRule).not.toContain('overflow: hidden;');
 
-    // P1-01 真实垂直几何核算：216px 最小提交区 + 280px 中栏 + AI 预览 + Hook 提示 + --no-verify 共存
     for (const viewportWidth of [1280, 900]) {
-      const composerEval = evaluateComposerVerticalLayout({
+      const composerCheck = checkComposerStaticCssConstraints({
         appCss,
         composerSrc,
         formFieldsSrc,
+        splitSrc,
+        appSvelteSrc,
         viewportWidth,
-        composerSlotHeight: 216,
-        hasAiPreview: true,
-        hasHookPanel: true,
-        hasNoVerifyNote: true,
-        hasStatusNote: true,
       });
-      expect(composerEval.formCreatesScrollBoundary).toBe(true);
-      expect(composerEval.formMinHeightPx).toBeGreaterThanOrEqual(
+      expect(composerCheck.violations).toEqual([]);
+      expect(composerCheck.passed).toBe(true);
+      expect(composerCheck.rootHasVerticalScrollBoundary).toBe(true);
+      expect(composerCheck.formHasVerticalScrollBoundary).toBe(true);
+      expect(composerCheck.formMinHeightPx).toBeGreaterThanOrEqual(
         viewportWidth <= 960 ? 144 : 148,
       );
-      expect(composerEval.overlapsAuxPanel).toBe(false);
-      expect(composerEval.actionDockReachable).toBe(true);
-      expect(composerEval.commitButtonHitsSelf).toBe(true);
-      expect(composerEval.auxHasValidHeight).toBe(true);
-      expect(composerEval.auxEffectiveHeight).toBeGreaterThanOrEqual(72);
+      expect(composerCheck.scrollBodyHasVerticalScrollBoundary).toBe(true);
+      expect(composerCheck.scrollBodyMinHeightPx).toBeGreaterThanOrEqual(
+        viewportWidth <= 960 ? 44 : 48,
+      );
+      expect(composerCheck.scrollBodyMaxHeightZero).toBe(false);
+      expect(composerCheck.actionDockVisible).toBe(true);
+      expect(composerCheck.actionDockInteractive).toBe(true);
+      expect(composerCheck.actionDockFlexShrink).toBe(0);
+      expect(composerCheck.commitButtonVisible).toBe(true);
+      expect(composerCheck.commitButtonInteractive).toBe(true);
+      expect(composerCheck.auxHasValidHeightConstraint).toBe(true);
+      expect(composerCheck.auxMinHeightPx).toBeGreaterThanOrEqual(72);
+      expect(composerCheck.auxMaxHeightValid).toBe(true);
+      expect(composerCheck.auxMaxHeightZero).toBe(false);
     }
 
-    // P2-07 故障样本 1（内存注入）：将 900px 窄窗下辅助区最小与最大高度均改为 0，断言 900px 布局检验必定失败
+    // P2-06 反向故障样本 1（内存注入）：常规窗口辅助区最大高度改为 none -> 必定失败
+    const brokenAuxMaxHeightNoneCss = appCss.replace(
+      /--wc-composer-aux-max-height:\s*[^;]+;/,
+      '--wc-composer-aux-max-height: none;',
+    );
+    const brokenAuxMaxHeightNoneCheck = checkComposerStaticCssConstraints({
+      appCss: brokenAuxMaxHeightNoneCss,
+      composerSrc,
+      formFieldsSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenAuxMaxHeightNoneCheck.auxMaxHeightRaw).toBe('none');
+    expect(brokenAuxMaxHeightNoneCheck.auxMaxHeightValid).toBe(false);
+    expect(brokenAuxMaxHeightNoneCheck.auxHasValidHeightConstraint).toBe(false);
+    expect(brokenAuxMaxHeightNoneCheck.passed).toBe(false);
+
+    // P2-06 反向故障样本 2（内存注入）：辅助区缺失 max-height 声明 -> 必定失败
+    const brokenAuxMissingMaxHeightSrc = composerSrc.replace(
+      /(\.composer-aux-panels\s*\{[^}]*?)max-height:\s*[^;]+;/,
+      '$1',
+    );
+    expect(brokenAuxMissingMaxHeightSrc).not.toBe(composerSrc);
+    const brokenAuxMissingMaxHeightCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc: brokenAuxMissingMaxHeightSrc,
+      formFieldsSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenAuxMissingMaxHeightCheck.auxMaxHeightRaw).toBeUndefined();
+    expect(brokenAuxMissingMaxHeightCheck.auxMaxHeightValid).toBe(false);
+    expect(brokenAuxMissingMaxHeightCheck.passed).toBe(false);
+
+    // P2-06 反向故障样本 3（内存注入）：辅助区 max-height: 0（即便 min-height 仍为 72px） -> 必定失败
+    const brokenAuxMaxHeightZeroSrc = composerSrc.replace(
+      '</style>',
+      '\n  .composer-aux-panels { max-height: 0; }\n</style>',
+    );
+    const brokenAuxMaxHeightZeroCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc: brokenAuxMaxHeightZeroSrc,
+      formFieldsSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenAuxMaxHeightZeroCheck.auxMaxHeightZero).toBe(true);
+    expect(brokenAuxMaxHeightZeroCheck.auxMaxHeightValid).toBe(false);
+    expect(brokenAuxMaxHeightZeroCheck.passed).toBe(false);
+
+    // P2-06 反向故障样本 4（内存注入）：正文滚动区 .composer-scroll-body 最小高度改为 0（及同时叠加 max-height: 0）-> 必定失败
+    const brokenScrollBodyMinZeroSrc = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-scroll-body { min-height: 0; }\n</style>',
+    );
+    const brokenScrollBodyMinZeroCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc: brokenScrollBodyMinZeroSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenScrollBodyMinZeroCheck.scrollBodyMinHeightPx).toBe(0);
+    expect(brokenScrollBodyMinZeroCheck.passed).toBe(false);
+
+    const brokenScrollBodyCollapsedSrc = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-scroll-body { min-height: 0; max-height: 0; }\n</style>',
+    );
+    const brokenScrollBodyCollapsedCheck = checkComposerStaticCssConstraints({
+      appCss: brokenAuxMaxHeightNoneCss,
+      composerSrc,
+      formFieldsSrc: brokenScrollBodyCollapsedSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenScrollBodyCollapsedCheck.scrollBodyMinHeightPx).toBe(0);
+    expect(brokenScrollBodyCollapsedCheck.scrollBodyMaxHeightZero).toBe(true);
+    expect(brokenScrollBodyCollapsedCheck.auxMaxHeightValid).toBe(false);
+    expect(brokenScrollBodyCollapsedCheck.passed).toBe(false);
+
+    // P2-05 扩展故障样本 4（内存注入）：App.svelte 提交区祖先 .composer-slot 设置 display: none -> 必定失败
+    const brokenHiddenComposerSlotAppSrc = appSvelteSrc.replace(
+      '</style>',
+      '\n  .composer-slot { display: none; }\n</style>',
+    );
+    const brokenHiddenComposerSlotCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc,
+      splitSrc,
+      appSvelteSrc: brokenHiddenComposerSlotAppSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenHiddenComposerSlotCheck.actionDockVisible).toBe(false);
+    expect(brokenHiddenComposerSlotCheck.commitButtonVisible).toBe(false);
+    expect(brokenHiddenComposerSlotCheck.auxPanelVisible).toBe(false);
+    expect(brokenHiddenComposerSlotCheck.passed).toBe(false);
+
+    // 第三轮故障样本 1（内存注入）：900px 窄窗下将辅助区最小/最大高度 Token 均改为 0 -> 必定失败
     const narrowMediaIdx = appCss.indexOf('@media (max-width: 960px)');
     expect(narrowMediaIdx).toBeGreaterThan(0);
     const brokenNarrowAuxCss =
@@ -1277,104 +1371,262 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
         .slice(narrowMediaIdx)
         .replace(/--wc-composer-aux-min-height:\s*[^;]+;/, '--wc-composer-aux-min-height: 0px;')
         .replace(/--wc-composer-aux-max-height:\s*[^;]+;/, '--wc-composer-aux-max-height: 0px;');
-    const brokenNarrowAuxEval = evaluateComposerVerticalLayout({
+    const brokenNarrowAuxCheck = checkComposerStaticCssConstraints({
       appCss: brokenNarrowAuxCss,
       composerSrc,
       formFieldsSrc,
       viewportWidth: 900,
-      composerSlotHeight: 216,
-      hasAiPreview: true,
-      hasHookPanel: true,
-      hasNoVerifyNote: true,
-      hasStatusNote: true,
     });
-    expect(brokenNarrowAuxEval.auxEffectiveHeight).toBe(0);
-    expect(brokenNarrowAuxEval.auxHasValidHeight).toBe(false);
+    expect(brokenNarrowAuxCheck.auxMinHeightPx).toBe(0);
+    expect(brokenNarrowAuxCheck.auxMaxHeightZero).toBe(true);
+    expect(brokenNarrowAuxCheck.auxHasValidHeightConstraint).toBe(false);
+    expect(brokenNarrowAuxCheck.passed).toBe(false);
 
-    // P1-01 反向故障样本（内存注入）：移除 .composer-form 独立滚动并将最小高降回 120px，断言必定检出与辅助面板重叠
-    const brokenOverlapComposerSrc = composerSrc.replace(
-      /(\.composer-form\s*\{[\s\S]*?)overflow-y:\s*auto;/,
-      '$1overflow-y: visible;',
+    // 第四轮等效故障样本 ①（内存注入）：窄窗下通过后代选择器 .composer-root .composer-aux-panels 将最小及最大高度改为 0 -> 必定失败
+    const brokenDescendantAuxComposerSrc = composerSrc.replace(
+      '</style>',
+      '\n  @media (max-width: 960px) { .composer-root .composer-aux-panels { min-height: 0; max-height: 0; } }\n</style>',
+    );
+    const brokenDescendantAuxCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc: brokenDescendantAuxComposerSrc,
+      formFieldsSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenDescendantAuxCheck.auxMinHeightPx).toBe(0);
+    expect(brokenDescendantAuxCheck.auxMaxHeightZero).toBe(true);
+    expect(brokenDescendantAuxCheck.auxHasValidHeightConstraint).toBe(false);
+    expect(brokenDescendantAuxCheck.passed).toBe(false);
+
+    // 第四轮等效故障样本 ④（内存注入）：.composer-action-dock 设置 display: none -> 必定失败
+    const brokenHiddenDockSrc = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-action-dock { display: none; }\n</style>',
+    );
+    const brokenHiddenDockCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc: brokenHiddenDockSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenHiddenDockCheck.actionDockVisible).toBe(false);
+    expect(brokenHiddenDockCheck.commitButtonVisible).toBe(false);
+    expect(brokenHiddenDockCheck.passed).toBe(false);
+
+    // 第四轮等效故障样本 ⑤（内存注入）：.composer-action-dock 设置 pointer-events: none -> 必定失败（且沿继承链影响提交按钮）
+    const brokenPointerNoneDockSrc = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-action-dock { pointer-events: none; }\n</style>',
+    );
+    const brokenPointerNoneDockCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc: brokenPointerNoneDockSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenPointerNoneDockCheck.actionDockInteractive).toBe(false);
+    expect(brokenPointerNoneDockCheck.commitButtonInteractive).toBe(false);
+    expect(brokenPointerNoneDockCheck.passed).toBe(false);
+
+    // CSS Overflow Level 3 双轴溢出规范正反向校验（P2-R4-04 / P2-07）：
+    // 严格限定在同一 .composer-form { ... } 规则块内替换声明（[^}]*?），绝不跨越右大括号误改后续 .composer-aux-panels 规则
+    const originalAuxPanelsBlock = extractCssRuleBlock(composerSrc, '.composer-aux-panels');
+    const replaceInComposerFormBlock = (
+      src: string,
+      prop: 'overflow-x' | 'overflow-y',
+      nextValue: string,
+    ): string => {
+      const pattern = new RegExp(`(\\.composer-form\\s*\\{[^}]*?)${prop}:\\s*[^;]+;`);
+      expect(
+        pattern.test(src),
+        `未在 .composer-form 同一规则块内找到 ${prop} 声明`,
+      ).toBe(true);
+      return src.replace(pattern, `$1${prop}: ${nextValue};`);
+    };
+
+    // 正向：仅把 .composer-form 的 overflow-y 改为 visible 而保留 overflow-x: hidden 时，按 CSS 规范纵轴计算为 auto，绝不误判重叠，亦绝不污染 .composer-aux-panels
+    const singleAxisVisibleComposerSrc = replaceInComposerFormBlock(
+      composerSrc,
+      'overflow-y',
+      'visible',
+    );
+    expect(extractCssRuleBlock(singleAxisVisibleComposerSrc, '.composer-form')).toContain(
+      'overflow-y: visible;',
+    );
+    expect(extractCssRuleBlock(singleAxisVisibleComposerSrc, '.composer-form')).toContain(
+      'overflow-x: hidden;',
+    );
+    expect(extractCssRuleBlock(singleAxisVisibleComposerSrc, '.composer-aux-panels')).toBe(
+      originalAuxPanelsBlock,
+    );
+    const singleAxisCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc: singleAxisVisibleComposerSrc,
+      formFieldsSrc,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(singleAxisCheck.formRawOverflowX).toBe('hidden');
+    expect(singleAxisCheck.formRawOverflowY).toBe('visible');
+    expect(singleAxisCheck.formComputedOverflowY).toBe('auto');
+    expect(singleAxisCheck.formHasVerticalScrollBoundary).toBe(true);
+    expect(singleAxisCheck.passed).toBe(true);
+
+    // P2-07 幂等性验证：当 .composer-form 原本已是 overflow-y: visible 时，再次执行块内替换绝不跨块修改 .composer-aux-panels
+    const reappliedSingleAxisSrc = replaceInComposerFormBlock(
+      singleAxisVisibleComposerSrc,
+      'overflow-y',
+      'visible',
+    );
+    expect(extractCssRuleBlock(reappliedSingleAxisSrc, '.composer-aux-panels')).toBe(
+      originalAuxPanelsBlock,
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc: reappliedSingleAxisSrc,
+        formFieldsSrc,
+        splitSrc,
+        appSvelteSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(true);
+
+    // 反向：双轴同时移除滚动/裁剪保护（overflow-x 与 overflow-y 均改为 visible，且最小高降回 120px）-> 必定检出失去纵轴滚动保护
+    const dualAxisVisibleComposerSrc = replaceInComposerFormBlock(
+      replaceInComposerFormBlock(composerSrc, 'overflow-x', 'visible'),
+      'overflow-y',
+      'visible',
+    );
+    expect(extractCssRuleBlock(dualAxisVisibleComposerSrc, '.composer-aux-panels')).toBe(
+      originalAuxPanelsBlock,
     );
     const brokenOverlapCss = appCss.replace(
       /--wc-composer-form-min-height:\s*\d+px;/,
       '--wc-composer-form-min-height: 120px;',
     );
-    const brokenOverlapEval = evaluateComposerVerticalLayout({
+    const brokenDualAxisCheck = checkComposerStaticCssConstraints({
       appCss: brokenOverlapCss,
-      composerSrc: brokenOverlapComposerSrc,
+      composerSrc: dualAxisVisibleComposerSrc,
       formFieldsSrc,
+      splitSrc,
+      appSvelteSrc,
       viewportWidth: 1280,
-      composerSlotHeight: 216,
-      hasAiPreview: true,
-      hasHookPanel: true,
-      hasNoVerifyNote: true,
-      hasStatusNote: true,
     });
-    expect(brokenOverlapEval.overlapsAuxPanel).toBe(true);
-    expect(brokenOverlapEval.commitButtonHitsSelf).toBe(false);
+    expect(brokenDualAxisCheck.formComputedOverflowX).toBe('visible');
+    expect(brokenDualAxisCheck.formComputedOverflowY).toBe('visible');
+    expect(brokenDualAxisCheck.formHasVerticalScrollBoundary).toBe(false);
+    expect(brokenDualAxisCheck.passed).toBe(false);
 
-    // 2. P1-03 & P2-11：外层 AI 控制槽与 .ai-controls 承担统一限高滚动（96px/84px），
-    // 禁止包含操作按钮的 .ai-hint-row 与 .ai-error-banner 被 Flex 压扁到只剩内边距
-    const appAiSlotRule = extractCssRuleBlock(appSvelteSrc, '.composer-ai-slot');
-    expect(appAiSlotRule).toContain('max-height: var(--wc-ai-slot-max-height);');
-    expect(appAiSlotRule).toContain('overflow-y: auto;');
-
+    // 2. P1-03 & P2-11 & P2-R4-04：AI 控制区静态 CSS 约束检查（外层限高滚动、.ai-hint-row 与 .ai-error-banner 不可隐藏/不可收缩）
     const aiControlsRootRule = extractCssRuleBlock(aiControlsSrc, '.ai-controls');
-    expect(aiControlsRootRule).toContain('max-height: var(--wc-ai-slot-max-height);');
-    expect(aiControlsRootRule).toContain('overflow-y: auto;');
-
-    const aiErrorBannerRule = extractCssRuleBlock(aiControlsSrc, '.ai-error-banner');
-    expect(aiErrorBannerRule).toContain('flex-shrink: 0;');
-
-    const aiHintRowRule = extractCssRuleBlock(aiControlsSrc, '.ai-hint-row');
-    expect(aiHintRowRule).toContain('flex-shrink: 0;');
-
     for (const viewportWidth of [900, 1280]) {
-      const aiEval = evaluateAiControlsVerticalLayout({
+      const aiCheck = checkAiControlsStaticCssConstraints({
         appCss,
         aiControlsSrc,
         appSvelteSrc,
         viewportWidth,
       });
-      expect(aiEval.preservesManualComposerQuota).toBe(true);
-      expect(aiEval.retryRowFlexShrink).toBe(0);
-      expect(aiEval.errorBannerFlexShrink).toBe(0);
-      expect(aiEval.retryRowFinalHeightPx).toBeGreaterThanOrEqual(22);
-      expect(aiEval.errorBannerFinalHeightPx).toBeGreaterThanOrEqual(22);
-      expect(aiEval.retryButtonReachableViaScroll).toBe(true);
+      expect(aiCheck.violations).toEqual([]);
+      expect(aiCheck.passed).toBe(true);
+      expect(aiCheck.appSlotHasVerticalScroll).toBe(true);
+      expect(aiCheck.aiControlsHasVerticalScroll).toBe(true);
+      expect(aiCheck.retryRowVisible).toBe(true);
+      expect(aiCheck.retryRowInteractive).toBe(true);
+      expect(aiCheck.retryRowFlexShrink).toBe(0);
+      expect(aiCheck.retryRowMinHeightPx).toBeGreaterThanOrEqual(22);
+      expect(aiCheck.retryButtonVisible).toBe(true);
+      expect(aiCheck.retryButtonInteractive).toBe(true);
+      expect(aiCheck.errorBannerVisible).toBe(true);
+      expect(aiCheck.errorBannerFlexShrink).toBe(0);
+      expect(aiCheck.errorBannerMinHeightPx).toBeGreaterThanOrEqual(22);
     }
 
-    // P2-11 反向故障样本（内存注入）：将 .ai-hint-row 退化回可收缩内滚动行，断言 900px 窄窗下必定检出被压扁
+    // P2-11 反向故障样本（内存注入）：将 .ai-hint-row 退化回可收缩内滚动行 -> 必定失败
     const brokenAiControlsSrc = aiControlsSrc.replace(
       /\.ai-hint-row\s*\{[^}]*\}/,
       '.ai-hint-row { display: flex; flex-wrap: wrap; max-height: 64px; overflow-y: auto; padding: 4px 8px; }',
     );
-    const brokenAiEval = evaluateAiControlsVerticalLayout({
+    const brokenAiCheck = checkAiControlsStaticCssConstraints({
       appCss,
       aiControlsSrc: brokenAiControlsSrc,
       appSvelteSrc,
       viewportWidth: 900,
     });
-    expect(brokenAiEval.retryRowFinalHeightPx).toBeLessThan(22);
-    expect(brokenAiEval.retryButtonReachableViaScroll).toBe(false);
+    expect(brokenAiCheck.retryRowFlexShrink).toBe(1);
+    expect(brokenAiCheck.passed).toBe(false);
 
-    // 3. P1-02 + P2-07：严格单块校验草稿区与展开正文区禁止 Flex 收缩，并用故障样本反向验证绝不跨块虚假匹配
-    const draftSectionRule = extractCssRuleBlock(formFieldsSrc, '.draft-section');
-    expect(draftSectionRule).toContain('flex: 1 0 auto;');
-    expect(draftSectionRule).not.toContain('min-height: 0;');
+    // 第四轮等效故障样本 ⑥（内存注入）：.ai-hint-row 设置 display: none -> 必定失败
+    const brokenHiddenAiHintRowSrc = aiControlsSrc.replace(
+      '</style>',
+      '\n  .ai-hint-row { display: none; }\n</style>',
+    );
+    const brokenHiddenAiHintCheck = checkAiControlsStaticCssConstraints({
+      appCss,
+      aiControlsSrc: brokenHiddenAiHintRowSrc,
+      appSvelteSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenHiddenAiHintCheck.retryRowVisible).toBe(false);
+    expect(brokenHiddenAiHintCheck.retryButtonVisible).toBe(false);
+    expect(brokenHiddenAiHintCheck.passed).toBe(false);
 
+    // P2-05 扩展故障样本 2（内存注入）：.ai-controls[data-cancel-phase="cancel_failed"] .ai-hint-row { display: none; } -> 必定失败
+    const brokenCancelPhaseAttrAiSrc = aiControlsSrc.replace(
+      '</style>',
+      '\n  .ai-controls[data-cancel-phase="cancel_failed"] .ai-hint-row { display: none; }\n</style>',
+    );
+    const brokenCancelPhaseAttrCheck = checkAiControlsStaticCssConstraints({
+      appCss,
+      aiControlsSrc: brokenCancelPhaseAttrAiSrc,
+      appSvelteSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenCancelPhaseAttrCheck.retryRowVisible).toBe(false);
+    expect(brokenCancelPhaseAttrCheck.retryButtonVisible).toBe(false);
+    expect(brokenCancelPhaseAttrCheck.passed).toBe(false);
+
+    // P2-05 扩展故障样本 5（内存注入）：@container wc-ai-controls (max-width: 380px) 内隐藏重试行（同时覆盖 app.css 与组件作用域规则）-> 必定失败
+    const brokenContainerHideRetryAppCss = `${appCss}\n@container wc-ai-controls (max-width: 380px) { [data-testid="ai-controls-root"][data-cancel-phase="cancel_failed"] [data-testid="ai-controls-cancel-error"] { display: none; } }\n`;
+    const brokenContainerHideRetryCheck = checkAiControlsStaticCssConstraints({
+      appCss: brokenContainerHideRetryAppCss,
+      aiControlsSrc,
+      appSvelteSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenContainerHideRetryCheck.aiContainerWidth).toBeLessThanOrEqual(380);
+    expect(brokenContainerHideRetryCheck.retryRowVisible).toBe(false);
+    expect(brokenContainerHideRetryCheck.retryButtonVisible).toBe(false);
+    expect(brokenContainerHideRetryCheck.passed).toBe(false);
+
+    const brokenContainerHideRetryScopedSrc = aiControlsSrc.replace(
+      '</style>',
+      '\n  @container wc-ai-controls (max-width: 380px) { .ai-hint-row { display: none; } }\n</style>',
+    );
+    const brokenContainerHideRetryScopedCheck = checkAiControlsStaticCssConstraints({
+      appCss,
+      aiControlsSrc: brokenContainerHideRetryScopedSrc,
+      appSvelteSrc,
+      viewportWidth: 900,
+    });
+    expect(brokenContainerHideRetryScopedCheck.retryRowVisible).toBe(false);
+    expect(brokenContainerHideRetryScopedCheck.retryButtonVisible).toBe(false);
+    expect(brokenContainerHideRetryScopedCheck.passed).toBe(false);
+
+    // 3. P1-02 + P2-R4-04：草稿区与展开正文区禁止 Flex 收缩，并用故障样本反向验证绝不跨块虚假匹配
     const brokenFormFieldsSrc = formFieldsSrc.replace(
       /(\.draft-section\s*\{[^}]*?)flex:\s*1 0 auto;/,
       '$1flex: 1 1 auto;',
     );
-    expect(extractCssRuleBlock(brokenFormFieldsSrc, '.draft-section')).not.toContain(
-      'flex: 1 0 auto;',
-    );
-
-    const bodyExpandedRule = extractCssRuleBlock(formFieldsSrc, '.field-group-body-expanded');
-    expect(bodyExpandedRule).toContain('flex: 1 0 auto;');
-    expect(bodyExpandedRule).not.toContain('min-height: 0;');
+    const brokenDraftShrinkCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc: brokenFormFieldsSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenDraftShrinkCheck.draftSectionFlexShrink).toBe(1);
+    expect(brokenDraftShrinkCheck.passed).toBe(false);
 
     const amendBannerRule = extractCssRuleBlock(amendBannersSrc, '.amend-banner');
     expect(amendBannerRule).toContain('flex-shrink: 0;');
@@ -1862,6 +2114,257 @@ describe('UI-5 · 静态红线、零硬编码样式与 src/app.css 三段主题 
       );
       dragCtrl.dispose();
     } finally {
+      setIpcTransportAdapter(null);
+      layoutStore.reset();
+      repoStore.reset();
+    }
+  });
+
+  it('P2-R4-05：WorkingCopySplit 键盘微调（ArrowUp / Home / ArrowDown / End）触碰上下边界零位移时绝不误写持久化比例', async () => {
+    const {
+      DEFAULT_MAIN_LAYOUT,
+      IPC_COMMANDS,
+      setIpcTransportAdapter,
+    } = await import('$lib/ipc');
+    const { layoutStore } = await import('$stores/layout.svelte');
+    const { repoStore } = await import('$stores/repo.svelte');
+    const { createNativeLayoutController } = await import(
+      '../../src/app/native-layout-controller'
+    );
+    const {
+      compileClientSvelteComponent,
+      createInMemorySvelteRenderer,
+      flushSync,
+      mount,
+      unmount,
+    } = await import('../ui/a-shared');
+    const { clampComposerRatio } = await import(
+      '../../src/components/working-copy/workingCopySplitModel'
+    );
+
+    const savedLayouts: Array<{ workingCopyComposerRatio: number }> = [];
+    let activePersistedRatio = 0.28;
+    const repoId = 'repo-p2-r4-05-keyboard-bounds';
+
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === IPC_COMMANDS.LAYOUT_LOAD) {
+          const reqRepoId = args ? Reflect.get(args, 'repoId') : repoId;
+          return {
+            ...structuredClone(DEFAULT_MAIN_LAYOUT),
+            repoId: typeof reqRepoId === 'string' ? reqRepoId : repoId,
+            workingCopyComposerRatio: activePersistedRatio,
+          } as T;
+        }
+        if (command === IPC_COMMANDS.LAYOUT_SAVE) {
+          const payload = args ? Reflect.get(args, 'layout') : null;
+          if (payload && typeof payload === 'object') {
+            const ratioVal = Reflect.get(payload, 'workingCopyComposerRatio');
+            if (typeof ratioVal === 'number') {
+              savedLayouts.push({ workingCopyComposerRatio: ratioVal });
+            }
+          }
+          return undefined as T;
+        }
+        throw new Error(`未预期的 IPC 命令：${command}`);
+      },
+    });
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    let mountedSplit: Record<string, unknown> | null = null;
+
+    // 构造与 customRenderer 对齐的空客户端 Snippet（挂载 __renderer 标记以通过 Svelte 5 渲染器校验）
+    const makeNoopClientSnippet = () => {
+      const fn: unknown = Object.assign(() => {}, { __renderer: host.renderer });
+      return fn as import('svelte').Snippet<[]>;
+    };
+
+    try {
+      const ClientWorkingCopySplit = await compileClientSvelteComponent<
+        Record<string, unknown>
+      >('src/components/working-copy/WorkingCopySplit.svelte', host.renderer);
+
+      const nativeLayout = createNativeLayoutController({
+        getWindowBridge: () => null,
+        isShellMounted: () => true,
+        getWorkspaceColumnsEl: () => null,
+        setActiveVerticalSplitter: () => {},
+      });
+
+      const mountWithScenario = async (params: {
+        persistedRatio: number;
+        containerHeight: number;
+        splitterHeight: number;
+        minComposerHeight: number;
+        minFilesHeight: number;
+      }) => {
+        if (mountedSplit !== null) {
+          await unmount(mountedSplit);
+          mountedSplit = null;
+        }
+        savedLayouts.length = 0;
+        activePersistedRatio = params.persistedRatio;
+        repoStore.reset();
+        layoutStore.reset();
+        const snap = makeRepoSnapshot({ repoId });
+        const gen = repoStore.selectRepo(repoId);
+        expect(repoStore.applySnapshot(snap, { generation: gen })).toBe(true);
+        await layoutStore.loadForRepo(repoId, { selectionEpoch: gen });
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(
+          params.persistedRatio,
+          6,
+        );
+
+        const root = host.createHostRoot();
+        mountedSplit = mount(ClientWorkingCopySplit, {
+          target: root,
+          renderer: host.renderer,
+          props: {
+            get ratio() {
+              return layoutStore.layout.workingCopyComposerRatio;
+            },
+            repoId,
+            selectionGeneration: gen,
+            minComposerHeight: params.minComposerHeight,
+            minFilesHeight: params.minFilesHeight,
+            files: makeNoopClientSnippet(),
+            composer: makeNoopClientSnippet(),
+            onRatioChange: nativeLayout.handleWorkingCopyRatioChange,
+            onCommitRatio: nativeLayout.handleWorkingCopyCommitRatio,
+            onCancelDrag: nativeLayout.handleWorkingCopyCancelDrag,
+          },
+        });
+        flushSync();
+
+        const splitBody = host.findByTestId(root, 'working-copy-split-body');
+        const splitter = host.findByTestId(root, 'working-copy-splitter');
+        expect(splitBody).not.toBeNull();
+        expect(splitter).not.toBeNull();
+
+        splitBody!.clientHeight = params.containerHeight;
+        splitter!.clientHeight = params.splitterHeight;
+        // 触发一次窗口 resize 同步实测容器与分隔条高度
+        host.dispatchWindowEvent('resize', {});
+        flushSync();
+
+        return { splitBody: splitBody!, splitter: splitter! };
+      };
+
+      const dispatchKey = (
+        splitter: { listeners: Map<string, Set<(...args: unknown[]) => unknown>> },
+        key: string,
+      ): boolean => {
+        let prevented = false;
+        const handlers = splitter.listeners.get('keydown');
+        expect(handlers && handlers.size > 0, '分隔条缺少 keydown 监听器').toBe(true);
+        const event = {
+          key,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          defaultPrevented: false,
+          preventDefault() {
+            prevented = true;
+            this.defaultPrevented = true;
+          },
+        };
+        for (const fn of [...(handlers ?? [])]) {
+          fn(event);
+        }
+        flushSync();
+        return prevented;
+      };
+
+      // 1. 下限边界复现：容器 500px、分隔条 8px、提交区最小 216px、持久化 0.28、实际渲染 ≈ 0.439024
+      //    按 ArrowUp 与 Home 均零位移，必须消费按键但绝不覆盖持久化比例 0.28，且保存请求为 0
+      {
+        const expectedEffective = clampComposerRatio(0.28, 500, 216, 120, 8);
+        expect(expectedEffective).toBeCloseTo(216 / 492, 6);
+        const { splitBody, splitter } = await mountWithScenario({
+          persistedRatio: 0.28,
+          containerHeight: 500,
+          splitterHeight: 8,
+          minComposerHeight: 216,
+          minFilesHeight: 120,
+        });
+
+        expect(splitBody.getAttribute('style') ?? '').toContain(
+          `--working-copy-composer-ratio: ${expectedEffective}`,
+        );
+
+        expect(dispatchKey(splitter, 'ArrowUp')).toBe(true);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.28, 6);
+        expect(layoutStore.isDirty).toBe(false);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(0);
+
+        expect(dispatchKey(splitter, 'Home')).toBe(true);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.28, 6);
+        expect(layoutStore.isDirty).toBe(false);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(0);
+
+        // 反向对照：在同一状态下按 ArrowDown 确实产生正向位移，此时必须更新比例并落盘 1 次
+        expect(dispatchKey(splitter, 'ArrowDown')).toBe(true);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(1);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(
+          expectedEffective + 0.02,
+          6,
+        );
+        expect(savedLayouts[0].workingCopyComposerRatio).toBeCloseTo(
+          expectedEffective + 0.02,
+          6,
+        );
+      }
+
+      // 2. 上限边界复现：容器 400px、分隔条 8px、文件区最小 120px（上限 ≈ 0.693878）、持久化 0.74
+      //    按 ArrowDown 与 End 均零位移，必须消费按键但绝不覆盖持久化比例 0.74，且保存请求为 0
+      {
+        const expectedUpperEffective = clampComposerRatio(0.74, 400, 216, 120, 8);
+        expect(expectedUpperEffective).toBeCloseTo(1 - 120 / 392, 6);
+        const { splitter } = await mountWithScenario({
+          persistedRatio: 0.74,
+          containerHeight: 400,
+          splitterHeight: 8,
+          minComposerHeight: 216,
+          minFilesHeight: 120,
+        });
+
+        expect(dispatchKey(splitter, 'ArrowDown')).toBe(true);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.74, 6);
+        expect(layoutStore.isDirty).toBe(false);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(0);
+
+        expect(dispatchKey(splitter, 'End')).toBe(true);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.74, 6);
+        expect(layoutStore.isDirty).toBe(false);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(0);
+
+        // 静态上限（0.75）下按 ArrowDown / End 同样零写入
+        const { splitter: staticMaxSplitter } = await mountWithScenario({
+          persistedRatio: 0.75,
+          containerHeight: 600,
+          splitterHeight: 8,
+          minComposerHeight: 216,
+          minFilesHeight: 120,
+        });
+        expect(dispatchKey(staticMaxSplitter, 'ArrowDown')).toBe(true);
+        expect(dispatchKey(staticMaxSplitter, 'End')).toBe(true);
+        expect(layoutStore.layout.workingCopyComposerRatio).toBeCloseTo(0.75, 6);
+        expect(layoutStore.isDirty).toBe(false);
+        await layoutStore.flush();
+        expect(savedLayouts).toHaveLength(0);
+      }
+    } finally {
+      if (mountedSplit !== null) {
+        await unmount(mountedSplit);
+      }
+      restoreGlobals();
       setIpcTransportAdapter(null);
       layoutStore.reset();
       repoStore.reset();

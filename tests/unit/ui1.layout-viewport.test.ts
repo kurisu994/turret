@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Snippet } from 'svelte';
 import { render } from 'svelte/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -34,7 +35,52 @@ import {
   deriveBootstrapHealthText,
   deriveStatusBarSummary,
 } from '../../src/app/shell-projections';
-import { evaluateToolbarRowLayout } from './layout-css-verifier';
+import { checkToolbarStaticCssConstraints } from './layout-css-verifier';
+
+interface SsrSnippetRendererLike {
+  push: (chunk: string) => void;
+}
+
+/** 构造与 Svelte 5 svelte/server RenderTag 协议兼容的无参测试 Snippet */
+function createSsrTestSnippet(html: string): Snippet<[]> {
+  const fn: unknown = (renderer: SsrSnippetRendererLike) => {
+    renderer.push(html);
+  };
+  return fn as Snippet<[]>;
+}
+
+/** 轻量还原 HTML 属性值中的常见转义实体 */
+function decodeHtmlAttrValue(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+/** 提取指定 data-testid 对应 <button> 元素的起始标签与完整节点（仅读自身属性，不混淆子元素属性） */
+function extractButtonElementByTestId(
+  html: string,
+  testId: string,
+): { openTag: string; innerHtml: string; attrs: ReadonlyMap<string, string> } {
+  const escaped = testId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `(<button\\b[^>]*data-testid="${escaped}"[^>]*>)([\\s\\S]*?)<\\/button>`,
+  );
+  const match = pattern.exec(html);
+  expect(match, `未找到目标按钮节点 data-testid="${testId}"`).not.toBeNull();
+  const openTag = match![1];
+  const innerHtml = match![2];
+  const attrs = new Map<string, string>();
+  const attrPattern = /\b([a-zA-Z0-9_:-]+)="([^"]*)"/g;
+  let attrMatch: RegExpExecArray | null = attrPattern.exec(openTag);
+  while (attrMatch !== null) {
+    attrs.set(attrMatch[1].toLowerCase(), decodeHtmlAttrValue(attrMatch[2]));
+    attrMatch = attrPattern.exec(openTag);
+  }
+  return { openTag, innerHtml, attrs };
+}
 
 function makeInMemoryLayoutAdapter(
   initial: ReadonlyArray<LayoutSnapshot> = [],
@@ -460,9 +506,13 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     );
   });
 
-  it('P1-2：1280px 常规宽窗下主工具栏在 Working Copy 与 History（含远端分叉与 Ref 徽章）均满足单行宽度预算不折行', () => {
+  it('P1-2 & P2-R4-04：主工具栏静态 CSS 约束检查（1280px 紧凑化规则、非贪婪摘要与等效超宽故障样本拦截）', () => {
     const rootDir = path.resolve(import.meta.dirname, '../..');
     const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
     const repoSummarySrc = fs.readFileSync(
       path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
       'utf8',
@@ -479,126 +529,118 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
       path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
       'utf8',
     );
-
-    // 精确提取单个 CSS 规则块（按大括号配对深度截取，绝不跨 `}` 匹配其他规则）
-    const extractCssRuleBlock = (source: string, selector: string): string => {
-      const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/.exec(source);
-      const css = styleMatch ? styleMatch[1] : source;
-      const escaped = selector
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/\s+/g, '\\s+');
-      const pattern = new RegExp(`(?:^|[};*/\\s])${escaped}\\s*\\{`, 'g');
-      const match = pattern.exec(css);
-      expect(match, `未找到 CSS 规则块：${selector}`).not.toBeNull();
-      const openBraceIdx = css.indexOf('{', match!.index);
-      let depth = 0;
-      for (let i = openBraceIdx; i < css.length; i += 1) {
-        const ch = css[i];
-        if (ch === '{') {
-          depth += 1;
-        } else if (ch === '}') {
-          depth -= 1;
-          if (depth === 0) {
-            return css.slice(openBraceIdx + 1, i);
-          }
-        }
-      }
-      throw new Error(`CSS 规则块大括号未闭合：${selector}`);
-    };
-
-    // 1. 左侧摘要不再贪婪占满剩余空间导致右侧动作组折行，动作组宽窗靠右、窄窗复原（严格限定在对应规则块内，绝不跨规则误匹配）
-    const repoSummaryRule = extractCssRuleBlock(repoSummarySrc, '.toolbar-repo-summary');
-    expect(repoSummaryRule).toContain('flex: 0 1 auto;');
-    expect(repoSummaryRule).not.toContain('flex: 1 1 auto;');
-    // 反向故障样本验证（P2-07）：若将 .toolbar-repo-summary 改回 flex: 1 1 auto，规则块断言必定失效
-    const brokenRepoSummarySrc = repoSummarySrc.replace(
-      /(\.toolbar-repo-summary\s*\{[^}]*?)flex:\s*0 1 auto;/,
-      '$1flex: 1 1 auto;',
-    );
-    expect(extractCssRuleBlock(brokenRepoSummarySrc, '.toolbar-repo-summary')).not.toContain(
-      'flex: 0 1 auto;',
-    );
-
-    const actionGroupRule = extractCssRuleBlock(actionGroupSrc, '.toolbar-action-group');
-    expect(actionGroupRule).toContain('margin-left: auto;');
-    const actionGroupNarrowMedia = extractCssRuleBlock(
-      actionGroupSrc,
-      '@media (max-width: 960px)',
-    );
-    expect(
-      extractCssRuleBlock(actionGroupNarrowMedia, '.toolbar-action-group'),
-    ).toContain('margin-left: 0;');
-
-    // 2. ≤1320px 宽窗下将次高频图标按钮与装饰文本紧凑化（Open Repo / Refresh 紧凑图标态、隐藏 Activity Idle 与 Pull 策略徽标），保留完整 title/aria 与下拉能力
-    const actionGroupCompactMedia = extractCssRuleBlock(
-      actionGroupSrc,
-      '@media (max-width: 1320px)',
-    );
-    expect(
-      extractCssRuleBlock(actionGroupCompactMedia, '.toolbar-btn-label-collapsible'),
-    ).toContain('display: none;');
-
-    const activityCompactMedia = extractCssRuleBlock(
-      activityToggleSrc,
-      '@media (max-width: 1320px)',
-    );
-    expect(
-      extractCssRuleBlock(activityCompactMedia, '.activity-idle-label'),
-    ).toContain('display: none;');
-
-    const pullSplitCompactMedia = extractCssRuleBlock(
-      pullSplitSrc,
-      '@media (max-width: 1320px)',
-    );
-    expect(
-      extractCssRuleBlock(pullSplitCompactMedia, '.sync-strategy-chip'),
-    ).toContain('display: none;');
-
-    // 3. 1280px 像素宽度预算与最坏多位差值（↑999+ ↓999+）单行验证（P2-03 & P2-07）
-    const toolbarSrc = fs.readFileSync(
-      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
-      'utf8',
-    );
     const pushSrc = fs.readFileSync(
       path.join(rootDir, 'src/components/toolbar/Push.svelte'),
       'utf8',
     );
-    const toolbarRowEval = evaluateToolbarRowLayout({
+
+    // 1. 静态 CSS 层叠约束基线（1280px 常规宽窗与 900px 窄窗）：
+    //    校验 .toolbar-repo-summary 不贪婪扩张、动作组宽窗靠右/窄窗归零、<=1320px 紧凑化媒体查询真实生效，
+    //    且不存在超出视口宽度的显式宽度声明（实际像素单行排版另由真实桌面 WebView 验收）
+    const toolbarCheck1280 = checkToolbarStaticCssConstraints({
       appCss,
       toolbarSrc,
+      repoSummarySrc,
       actionGroupSrc,
       pullSplitSrc,
       pushSrc,
       activityToggleSrc,
       viewportWidth: 1280,
-      pullBadgeText: '↓999+',
-      pushBadgeText: '↑999+',
-      hasHistoryRefPill: true,
     });
-    expect(toolbarRowEval.totalRowWidth).toBeLessThanOrEqual(toolbarRowEval.availableWidth);
-    expect(toolbarRowEval.scrollWidth).toBeLessThanOrEqual(toolbarRowEval.clientWidth);
-    expect(toolbarRowEval.fitsSingleRow).toBe(true);
+    expect(toolbarCheck1280.violations).toEqual([]);
+    expect(toolbarCheck1280.passed).toBe(true);
+    expect(toolbarCheck1280.repoSummaryFlexGrow).toBe(0);
+    expect(toolbarCheck1280.actionGroupMarginLeft).toBe('auto');
+    expect(toolbarCheck1280.collapsibleBtnLabelHidden).toBe(true);
+    expect(toolbarCheck1280.syncStrategyChipHidden).toBe(true);
+    expect(toolbarCheck1280.activityIdleLabelHidden).toBe(true);
 
-    // P2-07 故障样本 2（内存注入）：将工具栏动作组强制设置为 1400px 宽度，断言 1280px 工具栏单行校验必定失败
+    const toolbarCheck900 = checkToolbarStaticCssConstraints({
+      appCss,
+      toolbarSrc,
+      repoSummarySrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 900,
+    });
+    expect(toolbarCheck900.violations).toEqual([]);
+    expect(toolbarCheck900.passed).toBe(true);
+    expect(toolbarCheck900.actionGroupMarginLeft).toBe('0');
+
+    // 2. 反向故障样本验证（内存注入，绝不修改仓库文件）：
+    // 2a. 将 .toolbar-repo-summary 改回 flex: 1 1 auto 贪婪扩张 -> 必定失败
+    const brokenRepoSummarySrc = repoSummarySrc.replace(
+      /(\.toolbar-repo-summary\s*\{[^}]*?)flex:\s*0 1 auto;/,
+      '$1flex: 1 1 auto;',
+    );
+    const brokenSummaryCheck = checkToolbarStaticCssConstraints({
+      appCss,
+      toolbarSrc,
+      repoSummarySrc: brokenRepoSummarySrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenSummaryCheck.repoSummaryFlexGrow).toBe(1);
+    expect(brokenSummaryCheck.passed).toBe(false);
+
+    // 2b. 第三轮原始故障样本：.toolbar-action-group { width: 1400px; } -> 必定失败
     const brokenWideActionGroupSrc = actionGroupSrc.replace(
       /(\.toolbar-action-group\s*\{)/,
       '$1\n    width: 1400px;',
     );
-    const brokenToolbarEval = evaluateToolbarRowLayout({
+    const brokenToolbarCheck = checkToolbarStaticCssConstraints({
       appCss,
       toolbarSrc,
+      repoSummarySrc,
       actionGroupSrc: brokenWideActionGroupSrc,
       pullSplitSrc,
       pushSrc,
       activityToggleSrc,
       viewportWidth: 1280,
-      pullBadgeText: '↓999+',
-      pushBadgeText: '↑999+',
-      hasHistoryRefPill: true,
     });
-    expect(brokenToolbarEval.actionGroupWidth).toBeGreaterThanOrEqual(1400);
-    expect(brokenToolbarEval.scrollWidth).toBeGreaterThan(brokenToolbarEval.clientWidth);
-    expect(brokenToolbarEval.fitsSingleRow).toBe(false);
+    expect(brokenToolbarCheck.actionGroupDeclaredMaxWidthPx).toBeGreaterThanOrEqual(1400);
+    expect(brokenToolbarCheck.passed).toBe(false);
+
+    // 2c. 第四轮等效属性选择器故障样本：.toolbar-action-group[role="toolbar"] { width: 1400px; min-width: 1400px; } -> 必定失败
+    const brokenAttrActionGroupSrc = actionGroupSrc.replace(
+      '</style>',
+      '\n  .toolbar-action-group[role="toolbar"] { width: 1400px; min-width: 1400px; }\n</style>',
+    );
+    const brokenAttrToolbarCheck = checkToolbarStaticCssConstraints({
+      appCss,
+      toolbarSrc,
+      repoSummarySrc,
+      actionGroupSrc: brokenAttrActionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenAttrToolbarCheck.actionGroupDeclaredMaxWidthPx).toBeGreaterThanOrEqual(1400);
+    expect(brokenAttrToolbarCheck.passed).toBe(false);
+
+    // 2d. P2-05 扩展故障样本 3（内存注入）：真实按钮类名 .activity-toggle-btn { width: 1400px; min-width: 1400px; } -> 必定失败
+    const brokenWideActivityToggleSrc = activityToggleSrc.replace(
+      '</style>',
+      '\n  .activity-toggle-btn { width: 1400px; min-width: 1400px; }\n</style>',
+    );
+    const brokenWideActivityCheck = checkToolbarStaticCssConstraints({
+      appCss,
+      toolbarSrc,
+      repoSummarySrc,
+      actionGroupSrc,
+      pullSplitSrc,
+      pushSrc,
+      activityToggleSrc: brokenWideActivityToggleSrc,
+      viewportWidth: 1280,
+    });
+    expect(brokenWideActivityCheck.activityToggleDeclaredMaxWidthPx).toBeGreaterThanOrEqual(1400);
+    expect(brokenWideActivityCheck.passed).toBe(false);
   });
 
   it('P2-03 & P2-04：工具栏多位同步差值紧凑展示不溢出且保留完整无障碍数值，分支选择器同步压缩差值，顶栏分离头直接显示 7 位短哈希', async () => {
@@ -828,9 +870,17 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     expect(trackingCompactMatch, '缺少像素变量 --toolbar-tracking-compact-max-width').not.toBeNull();
     expect(Number(trackingCompactMatch![1])).toBeGreaterThanOrEqual(116);
 
-    // 1b. P2-03 整条工具栏统一渲染回归：双向八位同步差值（12345678）+ 超长引用同时存在，断言 Pull / Push 均紧凑展示 999+ 且无障碍文案完整保留 12345678，整行不超 1280px
+    // 1b. P2-03 & P2-R4-06 & P2-08 完整工具栏统一渲染回归：
+    //     传入完整 viewNavigation（History 视图 + 长引用 history-active-ref-pill）与非对称双向八位同步差值（behind=12345678, ahead=87654321），
+    //     对 sync-pull-btn 与 toolbar-push-btn 按钮自身的完整 title / aria-label 与紧凑展示文本做精确匹配（toBe），
+    //     并反向验证按钮属性退化、互换动作名或接反方向时断言必定失败
     const { default: Toolbar } = await import('../../src/components/toolbar/Toolbar.svelte');
+    const { default: ShellViewBar } = await import('../../src/app/ShellViewBar.svelte');
     const longRefName = 'feature/very-long-release-branch-identifier-2026-q4';
+    const pullBehindCount = 12345678;
+    const pushAheadCount = 87654321;
+    const expectedPullAccessibleTitle = `Pull... (Cmd+Shift+L)（当前策略：Merge，落后上游 ${pullBehindCount} 个提交）`;
+    const expectedPushAccessibleTitle = `Push (Cmd+Shift+P)（待推送 ${pushAheadCount} 个提交）`;
     const eightDigitSnapshot = {
       ...largeDeltaSnapshot,
       repoId: 'repo-eight-digit-toolbar',
@@ -845,88 +895,188 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
           ...largeDeltaRefs.localBranches[0],
           fullName: `refs/heads/${longRefName}`,
           shortName: longRefName,
-          aheadBehind: { ahead: 12345678, behind: 12345678, diverged: true },
+          aheadBehind: {
+            ahead: pushAheadCount,
+            behind: pullBehindCount,
+            diverged: true,
+          },
         },
       ],
     };
+
+    const embeddedHistoryNavHtml = render(ShellViewBar, {
+      props: {
+        embedded: true,
+        activeView: 'history',
+        hasRepo: true,
+        amendActive: false,
+        activeHistoryRefLabel: longRefName,
+        onSwitchWorkingCopy: () => {},
+        onSwitchHistory: () => {},
+        onSwitchBookmarks: () => {},
+      },
+    }).body;
 
     const fullToolbarHtml = render(Toolbar, {
       props: {
         snapshot: eightDigitSnapshot,
         refs: eightDigitRefs,
+        platform: 'macos',
+        pullStrategy: 'merge',
+        enableM11cControls: true,
+        bindNativeMenu: false,
+        viewNavigation: createSsrTestSnippet(embeddedHistoryNavHtml),
+      },
+    }).body;
+
+    /** 精确校验完整工具栏节点：核验 history-active-ref-pill 及 sync-pull-btn / toolbar-push-btn 完整精确属性、方向与紧凑展示文本 */
+    const assertFullToolbarAccessibilityAndCompactDisplay = (html: string): void => {
+      // 先断言完整工具栏包含 History 视图导航槽位与长引用 history-active-ref-pill
+      expect(html).toContain('data-testid="toolbar-view-nav-slot"');
+      expect(html).toContain('data-testid="shell-view-bar"');
+      const refPillMatch = /<span[^>]*data-testid="history-active-ref-pill"[^>]*>([\s\S]*?)<\/span>/.exec(
+        html,
+      );
+      expect(refPillMatch, '完整工具栏渲染结果必须包含 history-active-ref-pill').not.toBeNull();
+      expect(refPillMatch![1].trim()).toBe(`Ref: ${longRefName}`);
+      expect(refPillMatch![0]).toContain(`title="当前浏览的历史引用：${longRefName}"`);
+      expect(refPillMatch![0]).toContain(`aria-label="当前浏览的历史引用：${longRefName}"`);
+
+      // 直接定位 sync-pull-btn 节点，完整精确匹配按钮自身的 title、aria-label 与紧凑展示文本（含动作、策略、方向与非对称八位计数）
+      const pullBtn = extractButtonElementByTestId(html, 'sync-pull-btn');
+      const pullTitle = pullBtn.attrs.get('title') ?? '';
+      const pullAriaLabel = pullBtn.attrs.get('aria-label') ?? '';
+      expect(pullTitle, 'sync-pull-btn 自身 title 必须完整精确匹配 Pull 动作、策略、方向与计数').toBe(
+        expectedPullAccessibleTitle,
+      );
+      expect(
+        pullAriaLabel,
+        'sync-pull-btn 自身 aria-label 必须完整精确匹配 Pull 动作、策略、方向与计数',
+      ).toBe(expectedPullAccessibleTitle);
+      const pullBadgeMatch = /data-testid="sync-pull-behind-badge"[^>]*>([^<]+)<\/span>/.exec(
+        pullBtn.innerHtml,
+      );
+      expect(pullBadgeMatch?.[1].trim()).toBe('↓999+');
+      const pullVisibleText = pullBtn.innerHtml
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      expect(pullVisibleText).toBe('Pull Merge ↓999+');
+
+      // 直接定位 toolbar-push-btn 节点，完整精确匹配按钮自身的 title、aria-label 与紧凑展示文本（含动作、方向与非对称八位计数）
+      const pushBtn = extractButtonElementByTestId(html, 'toolbar-push-btn');
+      const pushTitle = pushBtn.attrs.get('title') ?? '';
+      const pushAriaLabel = pushBtn.attrs.get('aria-label') ?? '';
+      expect(pushTitle, 'toolbar-push-btn 自身 title 必须完整精确匹配 Push 动作、方向与计数').toBe(
+        expectedPushAccessibleTitle,
+      );
+      expect(
+        pushAriaLabel,
+        'toolbar-push-btn 自身 aria-label 必须完整精确匹配 Push 动作、方向与计数',
+      ).toBe(expectedPushAccessibleTitle);
+      const pushBadgeMatch = /data-testid="push-ahead-badge"[^>]*>([^<]+)<\/span>/.exec(
+        pushBtn.innerHtml,
+      );
+      expect(pushBadgeMatch?.[1].trim()).toBe('↑999+');
+      const pushVisibleText = pushBtn.innerHtml
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      expect(pushVisibleText).toBe('Push ↑999+');
+
+      // 分支触发器在主工具栏中不重复渲染差值，同步摘要保留非对称完整差值无障碍信息
+      expect(html).not.toContain(`↓${pullBehindCount}`);
+      expect(html).not.toContain(`↑${pushAheadCount}`);
+      expect(html).not.toContain('data-testid="toolbar-branch-ahead-behind"');
+      expect(html).toContain(`data-behind-count="${pullBehindCount}"`);
+      expect(html).toContain(`data-ahead-count="${pushAheadCount}"`);
+      expect(html).toContain(
+        `领先 ${pushAheadCount} 个提交，落后 ${pullBehindCount} 个提交`,
+      );
+    };
+
+    // 真实完整工具栏必须通过完整精确属性校验
+    assertFullToolbarAccessibilityAndCompactDisplay(fullToolbarHtml);
+
+    // P2-R4-06 内存退化反向验证 1：仅把 sync-pull-btn 按钮自身 title / aria-label 退化为纯 Pull（保留子徽标属性），校验必定失败
+    const degradedPullBtnHtml = fullToolbarHtml.replace(
+      /<button\b[^>]*data-testid="sync-pull-btn"[^>]*>/,
+      (openTag) =>
+        openTag
+          .replace(/\btitle="[^"]*"/, 'title="Pull"')
+          .replace(/\baria-label="[^"]*"/, 'aria-label="Pull"'),
+    );
+    expect(degradedPullBtnHtml).not.toBe(fullToolbarHtml);
+    expect(degradedPullBtnHtml).toContain('data-testid="sync-pull-behind-badge"');
+    expect(degradedPullBtnHtml).toContain(`落后上游 ${pullBehindCount} 个提交`);
+    expect(() => assertFullToolbarAccessibilityAndCompactDisplay(degradedPullBtnHtml)).toThrow();
+
+    // P2-R4-06 内存退化反向验证 2：仅把 toolbar-push-btn 按钮自身 title / aria-label 退化为纯 Push（保留子徽标属性），校验必定失败
+    const degradedPushBtnHtml = fullToolbarHtml.replace(
+      /<button\b[^>]*data-testid="toolbar-push-btn"[^>]*>/,
+      (openTag) =>
+        openTag
+          .replace(/\btitle="[^"]*"/, 'title="Push"')
+          .replace(/\baria-label="[^"]*"/, 'aria-label="Push"'),
+    );
+    expect(degradedPushBtnHtml).not.toBe(fullToolbarHtml);
+    expect(degradedPushBtnHtml).toContain('data-testid="push-ahead-badge"');
+    expect(degradedPushBtnHtml).toContain(`待推送 ${pushAheadCount} 个提交`);
+    expect(() => assertFullToolbarAccessibilityAndCompactDisplay(degradedPushBtnHtml)).toThrow();
+
+    // P2-08 内存退化反向验证 3：互换动作名（Pull 按钮变成「Push（落后上游 …）」、Push 按钮变成「Pull（待推送 …）」，保留计数及子徽标），校验必定失败
+    const swappedActionNamesHtml = fullToolbarHtml
+      .replace(/<button\b[^>]*data-testid="sync-pull-btn"[^>]*>/, (openTag) =>
+        openTag
+          .replace(/\btitle="[^"]*"/, `title="Push（落后上游 ${pullBehindCount} 个提交）"`)
+          .replace(/\baria-label="[^"]*"/, `aria-label="Push（落后上游 ${pullBehindCount} 个提交）"`),
+      )
+      .replace(/<button\b[^>]*data-testid="toolbar-push-btn"[^>]*>/, (openTag) =>
+        openTag
+          .replace(/\btitle="[^"]*"/, `title="Pull（待推送 ${pushAheadCount} 个提交）"`)
+          .replace(/\baria-label="[^"]*"/, `aria-label="Pull（待推送 ${pushAheadCount} 个提交）"`),
+      );
+    expect(swappedActionNamesHtml).not.toBe(fullToolbarHtml);
+    expect(() => assertFullToolbarAccessibilityAndCompactDisplay(swappedActionNamesHtml)).toThrow();
+
+    // P2-08 内存退化反向验证 4：仅把两个按钮的上下游方向与非对称计数接反，校验必定失败
+    const swappedDirectionsHtml = fullToolbarHtml
+      .replace(/<button\b[^>]*data-testid="sync-pull-btn"[^>]*>/, (openTag) =>
+        openTag
+          .replace(
+            /\btitle="[^"]*"/,
+            `title="Pull... (Cmd+Shift+L)（当前策略：Merge，落后上游 ${pushAheadCount} 个提交）"`,
+          )
+          .replace(
+            /\baria-label="[^"]*"/,
+            `aria-label="Pull... (Cmd+Shift+L)（当前策略：Merge，落后上游 ${pushAheadCount} 个提交）"`,
+          ),
+      )
+      .replace(/<button\b[^>]*data-testid="toolbar-push-btn"[^>]*>/, (openTag) =>
+        openTag
+          .replace(/\btitle="[^"]*"/, `title="Push (Cmd+Shift+P)（待推送 ${pullBehindCount} 个提交）"`)
+          .replace(
+            /\baria-label="[^"]*"/,
+            `aria-label="Push (Cmd+Shift+P)（待推送 ${pullBehindCount} 个提交）"`,
+          ),
+      );
+    expect(swappedDirectionsHtml).not.toBe(fullToolbarHtml);
+    expect(() => assertFullToolbarAccessibilityAndCompactDisplay(swappedDirectionsHtml)).toThrow();
+
+    // P2-R4-06 内存退化反向验证 5：省略 viewNavigation（缺少 history-active-ref-pill）时，完整工具栏校验必定失败
+    const missingNavToolbarHtml = render(Toolbar, {
+      props: {
+        snapshot: eightDigitSnapshot,
+        refs: eightDigitRefs,
+        platform: 'macos',
+        pullStrategy: 'merge',
         enableM11cControls: true,
         bindNativeMenu: false,
       },
     }).body;
-    // 同步摘要、Pull 与 Push 按钮全部以紧凑 999+ 显示，绝不把八位数字直接塞进按钮正文
-    expect(fullToolbarHtml).not.toContain('↓12345678');
-    expect(fullToolbarHtml).not.toContain('↑12345678');
-    expect(fullToolbarHtml).toMatch(/data-testid="sync-pull-behind-badge"[^>]*>↓999\+<\/span>/);
-    expect(fullToolbarHtml).toMatch(/data-testid="push-ahead-badge"[^>]*>↑999\+<\/span>/);
-    expect(fullToolbarHtml).toContain('data-behind-count="12345678"');
-    expect(fullToolbarHtml).toContain('data-ahead-count="12345678"');
-    // Pull 与 Push 按钮及徽标的 title / aria-label 均保留完整八位数值
-    expect(fullToolbarHtml).toContain('落后上游 12345678 个提交');
-    expect(fullToolbarHtml).toContain('待推送 12345678 个提交');
-    expect(fullToolbarHtml).toContain('领先 12345678 个提交，落后 12345678 个提交');
-    expect(fullToolbarHtml).not.toContain('data-testid="toolbar-branch-ahead-behind"');
-
-    // 从真实渲染 HTML 提取 Pull / Push 徽标文本并送入 1280px 单行布局校验
-    const pullBadgeMatch = /data-testid="sync-pull-behind-badge"[^>]*>([^<]+)<\/span>/.exec(
-      fullToolbarHtml,
-    );
-    const pushBadgeMatch = /data-testid="push-ahead-badge"[^>]*>([^<]+)<\/span>/.exec(
-      fullToolbarHtml,
-    );
-    expect(pullBadgeMatch?.[1].trim()).toBe('↓999+');
-    expect(pushBadgeMatch?.[1].trim()).toBe('↑999+');
-
-    const toolbarSrc = fs.readFileSync(
-      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
-      'utf8',
-    );
-    const pullSplitSrc = fs.readFileSync(
-      path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
-      'utf8',
-    );
-    const pushSrc = fs.readFileSync(
-      path.join(rootDir, 'src/components/toolbar/Push.svelte'),
-      'utf8',
-    );
-    const activityToggleSrc = fs.readFileSync(
-      path.join(rootDir, 'src/components/toolbar/ToolbarActivityToggle.svelte'),
-      'utf8',
-    );
-    const fullRowEval = evaluateToolbarRowLayout({
-      appCss,
-      toolbarSrc,
-      actionGroupSrc,
-      pullSplitSrc,
-      pushSrc,
-      activityToggleSrc,
-      viewportWidth: 1280,
-      pullBadgeText: pullBadgeMatch![1].trim(),
-      pushBadgeText: pushBadgeMatch![1].trim(),
-      hasHistoryRefPill: true,
-    });
-    expect(fullRowEval.fitsSingleRow).toBe(true);
-    expect(fullRowEval.scrollWidth).toBeLessThanOrEqual(fullRowEval.clientWidth);
-
-    // 反向校验：若 Pull / Push 仍渲染未压缩八位差值，1280px 整行宽度必然超限并检出折行风险
-    const uncompressedRowEval = evaluateToolbarRowLayout({
-      appCss,
-      toolbarSrc,
-      actionGroupSrc,
-      pullSplitSrc,
-      pushSrc,
-      activityToggleSrc,
-      viewportWidth: 1280,
-      pullBadgeText: '↓12345678',
-      pushBadgeText: '↑12345678',
-      hasHistoryRefPill: true,
-    });
-    expect(uncompressedRowEval.totalRowWidth).toBeGreaterThan(fullRowEval.totalRowWidth + 30);
-    expect(uncompressedRowEval.fitsSingleRow).toBe(false);
+    expect(() => assertFullToolbarAccessibilityAndCompactDisplay(missingNavToolbarHtml)).toThrow();
 
     // 2. P2-04：顶栏分离头去除冗余 Detached @ 前缀，直接展示 7 位短哈希并保留完整 title/aria-label
     const detachedSummary = buildToolbarRepoSummary({

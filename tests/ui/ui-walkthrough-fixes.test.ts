@@ -929,15 +929,21 @@ describe('2026-12-26 桌面实机走查 P1/P2 综合 UI 回归测试', () => {
     }
   }, 20_000);
 
-  it('P2-07：真实排版约束与三类内存故障注入反向校验（900px 辅助区归零、工具栏动作组 1400px、侧栏短哈希 display:none）必定拦截', async () => {
+  it('P2-R4-04 / P2-05 / P2-06：静态 CSS 约束检查与第三/四/五轮全部 15 类内存故障样本及高度约束退化反向校验', async () => {
     const {
-      evaluateComposerVerticalLayout,
-      evaluateDetachedHeadLayout,
-      evaluateToolbarRowLayout,
+      checkAiControlsStaticCssConstraints,
+      checkComposerStaticCssConstraints,
+      checkDetachedHeadStaticCssConstraints,
+      checkToolbarStaticCssConstraints,
     } = await import('../unit/layout-css-verifier');
 
     const rootDir = path.resolve(import.meta.dirname, '../..');
     const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const appSvelteSrc = fs.readFileSync(path.join(rootDir, 'src/App.svelte'), 'utf8');
+    const splitSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/working-copy/WorkingCopySplit.svelte'),
+      'utf8',
+    );
     const composerSrc = fs.readFileSync(
       path.join(rootDir, 'src/components/working-copy/Composer.svelte'),
       'utf8',
@@ -946,8 +952,16 @@ describe('2026-12-26 桌面实机走查 P1/P2 综合 UI 回归测试', () => {
       path.join(rootDir, 'src/components/working-copy/ComposerFormFields.svelte'),
       'utf8',
     );
+    const aiControlsSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/working-copy/AiControls.svelte'),
+      'utf8',
+    );
     const toolbarSrc = fs.readFileSync(
       path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
       'utf8',
     );
     const actionGroupSrc = fs.readFileSync(
@@ -971,117 +985,339 @@ describe('2026-12-26 桌面实机走查 P1/P2 综合 UI 回归测试', () => {
       'utf8',
     );
 
-    // 1. 正常基线：全部三项真实布局约束均通过
-    const baselineComposer900 = evaluateComposerVerticalLayout({
-      appCss,
-      composerSrc,
-      formFieldsSrc,
-      viewportWidth: 900,
-      composerSlotHeight: 216,
-      hasAiPreview: true,
-      hasHookPanel: true,
-      hasNoVerifyNote: true,
-      hasStatusNote: true,
-    });
-    expect(baselineComposer900.auxHasValidHeight).toBe(true);
-    expect(baselineComposer900.overlapsAuxPanel).toBe(false);
-    expect(baselineComposer900.actionDockReachable).toBe(true);
+    // 1. 静态 CSS 约束基线（明确仅校验真实样式表声明与层叠计算结果，不替代真实 WebView 像素排版与命中实测）
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc,
+        splitSrc,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(true);
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc,
+        splitSrc,
+        appSvelteSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(true);
+    expect(
+      checkToolbarStaticCssConstraints({
+        appCss,
+        toolbarSrc,
+        repoSummarySrc,
+        actionGroupSrc,
+        pullSplitSrc,
+        pushSrc,
+        activityToggleSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(true);
+    expect(
+      checkDetachedHeadStaticCssConstraints({
+        appCss,
+        detachedHeadSrc,
+        viewportWidth: 1280,
+        sidebarWidth: 160,
+      }).passed,
+    ).toBe(true);
+    expect(
+      checkAiControlsStaticCssConstraints({
+        appCss,
+        aiControlsSrc,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(true);
 
-    const baselineToolbar1280 = evaluateToolbarRowLayout({
-      appCss,
-      toolbarSrc,
-      actionGroupSrc,
-      pullSplitSrc,
-      pushSrc,
-      activityToggleSrc,
-      viewportWidth: 1280,
-      pullBadgeText: '↓999+',
-      pushBadgeText: '↑999+',
-      hasHistoryRefPill: true,
-    });
-    expect(baselineToolbar1280.fitsSingleRow).toBe(true);
-    expect(baselineToolbar1280.scrollWidth).toBeLessThanOrEqual(baselineToolbar1280.clientWidth);
-
-    const baselineDetached160 = evaluateDetachedHeadLayout({
-      appCss,
-      detachedHeadSrc,
-      viewportWidth: 1280,
-      sidebarWidth: 160,
-      shortHash: '37f69d5',
-      isDirty: true,
-    });
-    expect(baselineDetached160.hashVisible).toBe(true);
-    expect(baselineDetached160.shortHashFitsWithoutTruncation).toBe(true);
-
-    // 2. 内存故障样本 1：900px 窄窗辅助区最小/最大高度均改为 0 -> 必定失败
+    // 2. 第三轮 3 类原始故障样本（全部在内存中注入，绝不写仓库文件）
     const narrowStart = appCss.indexOf('@media (max-width: 960px)');
-    const faultCssAuxZero =
+    const faultR3AuxZero =
       appCss.slice(0, narrowStart) +
       appCss
         .slice(narrowStart)
         .replace(/--wc-composer-aux-min-height:\s*[^;]+;/, '--wc-composer-aux-min-height: 0;')
         .replace(/--wc-composer-aux-max-height:\s*[^;]+;/, '--wc-composer-aux-max-height: 0;');
-    const faultAuxEval = evaluateComposerVerticalLayout({
-      appCss: faultCssAuxZero,
-      composerSrc,
-      formFieldsSrc,
-      viewportWidth: 900,
-      composerSlotHeight: 216,
-      hasAiPreview: true,
-      hasHookPanel: true,
-      hasNoVerifyNote: true,
-      hasStatusNote: true,
-    });
-    expect(faultAuxEval.auxEffectiveHeight).toBe(0);
-    expect(faultAuxEval.auxHasValidHeight).toBe(false);
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss: faultR3AuxZero,
+        composerSrc,
+        formFieldsSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
 
-    // 3. 内存故障样本 2：工具栏动作组强制宽度 1400px -> 必定失败
-    const faultActionGroup1400 = actionGroupSrc.replace(
+    const faultR3Toolbar1400 = actionGroupSrc.replace(
       '</style>',
       '\n  .toolbar-action-group { width: 1400px; }\n</style>',
     );
-    const faultToolbarEval = evaluateToolbarRowLayout({
-      appCss,
-      toolbarSrc,
-      actionGroupSrc: faultActionGroup1400,
-      pullSplitSrc,
-      pushSrc,
-      activityToggleSrc,
-      viewportWidth: 1280,
-      pullBadgeText: '↓999+',
-      pushBadgeText: '↑999+',
-      hasHistoryRefPill: true,
-    });
-    expect(faultToolbarEval.actionGroupWidth).toBeGreaterThanOrEqual(1400);
-    expect(faultToolbarEval.scrollWidth).toBeGreaterThan(faultToolbarEval.clientWidth);
-    expect(faultToolbarEval.fitsSingleRow).toBe(false);
+    expect(
+      checkToolbarStaticCssConstraints({
+        appCss,
+        toolbarSrc,
+        repoSummarySrc,
+        actionGroupSrc: faultR3Toolbar1400,
+        pullSplitSrc,
+        pushSrc,
+        activityToggleSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
 
-    // 4. 内存故障样本 3：侧栏短哈希容器设置 display: none -> 必定失败，且内存 DOM 隐藏元素返回零矩形
-    const faultDetachedHidden = detachedHeadSrc.replace(
+    const faultR3DetachedHidden = detachedHeadSrc.replace(
       '</style>',
       '\n  .detached-head-label { display: none; }\n</style>',
     );
-    const faultDetachedEval = evaluateDetachedHeadLayout({
-      appCss,
-      detachedHeadSrc: faultDetachedHidden,
-      viewportWidth: 1280,
-      sidebarWidth: 160,
-      shortHash: '37f69d5',
-      isDirty: true,
-    });
-    expect(faultDetachedEval.hashVisible).toBe(false);
-    expect(faultDetachedEval.shortHashFitsWithoutTruncation).toBe(false);
+    expect(
+      checkDetachedHeadStaticCssConstraints({
+        appCss,
+        detachedHeadSrc: faultR3DetachedHidden,
+        viewportWidth: 1280,
+        sidebarWidth: 160,
+      }).passed,
+    ).toBe(false);
 
-    const domHost = createInMemorySvelteRenderer();
-    const restoreDom = domHost.installDomGlobals();
-    try {
-      const hiddenNode = domHost.renderer.createElement('span');
-      hiddenNode.style.display = 'none';
-      const rect = hiddenNode.getBoundingClientRect();
-      expect(rect.width).toBe(0);
-      expect(rect.height).toBe(0);
-    } finally {
-      restoreDom();
-    }
+    // 3. 第四轮 7 类等效故障样本（全部在内存中注入，验证完整选择器/特异性/属性/继承/双轴规则不可绕过）
+    // ① 窄窗下 .composer-root .composer-aux-panels 最小及最大高度均改为 0
+    const faultR4AuxDescendant = composerSrc.replace(
+      '</style>',
+      '\n  @media (max-width: 960px) { .composer-root .composer-aux-panels { min-height: 0; max-height: 0; } }\n</style>',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc: faultR4AuxDescendant,
+        formFieldsSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
+
+    // ② .toolbar-action-group[role="toolbar"] 宽度及最小宽度 1400px
+    const faultR4ToolbarAttr = actionGroupSrc.replace(
+      '</style>',
+      '\n  .toolbar-action-group[role="toolbar"] { width: 1400px; min-width: 1400px; }\n</style>',
+    );
+    expect(
+      checkToolbarStaticCssConstraints({
+        appCss,
+        toolbarSrc,
+        repoSummarySrc,
+        actionGroupSrc: faultR4ToolbarAttr,
+        pullSplitSrc,
+        pushSrc,
+        activityToggleSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // ③ .detached-head-trigger .detached-head-label 设置 display:none
+    const faultR4DetachedDescendant = detachedHeadSrc.replace(
+      '</style>',
+      '\n  .detached-head-trigger .detached-head-label { display: none; }\n</style>',
+    );
+    expect(
+      checkDetachedHeadStaticCssConstraints({
+        appCss,
+        detachedHeadSrc: faultR4DetachedDescendant,
+        viewportWidth: 1280,
+        sidebarWidth: 160,
+      }).passed,
+    ).toBe(false);
+
+    // ④ .composer-action-dock 设置 display:none
+    const faultR4DockDisplayNone = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-action-dock { display: none; }\n</style>',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc: faultR4DockDisplayNone,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // ⑤ .composer-action-dock 设置 pointer-events:none
+    const faultR4DockPointerNone = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-action-dock { pointer-events: none; }\n</style>',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc: faultR4DockPointerNone,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // ⑥ .ai-hint-row 设置 display:none
+    const faultR4AiHintDisplayNone = aiControlsSrc.replace(
+      '</style>',
+      '\n  .ai-hint-row { display: none; }\n</style>',
+    );
+    expect(
+      checkAiControlsStaticCssConstraints({
+        appCss,
+        aiControlsSrc: faultR4AiHintDisplayNone,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
+
+    // ⑦ 短哈希设置 max-width:1px; overflow:hidden
+    const faultR4DetachedClip = detachedHeadSrc.replace(
+      '</style>',
+      '\n  .detached-head-label { max-width: 1px; overflow: hidden; }\n</style>',
+    );
+    expect(
+      checkDetachedHeadStaticCssConstraints({
+        appCss,
+        detachedHeadSrc: faultR4DetachedClip,
+        viewportWidth: 1280,
+        sidebarWidth: 160,
+      }).passed,
+    ).toBe(false);
+
+    // 4. 第五轮 5 类扩展 CSS 故障样本（全部在内存中注入，核验真实 SSR DOM 节点关系、属性、命名容器宽度与完整祖先链，P2-05）
+    // (1) .detached-head-badges + .detached-head-label { display: none; }
+    const faultR5DetachedSibling = detachedHeadSrc.replace(
+      '</style>',
+      '\n  .detached-head-badges + .detached-head-label { display: none; }\n</style>',
+    );
+    expect(
+      checkDetachedHeadStaticCssConstraints({
+        appCss,
+        detachedHeadSrc: faultR5DetachedSibling,
+        viewportWidth: 1280,
+        sidebarWidth: 160,
+      }).passed,
+    ).toBe(false);
+
+    // (2) .ai-controls[data-cancel-phase="cancel_failed"] .ai-hint-row { display: none; }
+    const faultR5AiCancelPhase = aiControlsSrc.replace(
+      '</style>',
+      '\n  .ai-controls[data-cancel-phase="cancel_failed"] .ai-hint-row { display: none; }\n</style>',
+    );
+    expect(
+      checkAiControlsStaticCssConstraints({
+        appCss,
+        aiControlsSrc: faultR5AiCancelPhase,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
+
+    // (3) .activity-toggle-btn { width: 1400px; min-width: 1400px; }
+    const faultR5ActivityBtnWide = activityToggleSrc.replace(
+      '</style>',
+      '\n  .activity-toggle-btn { width: 1400px; min-width: 1400px; }\n</style>',
+    );
+    expect(
+      checkToolbarStaticCssConstraints({
+        appCss,
+        toolbarSrc,
+        repoSummarySrc,
+        actionGroupSrc,
+        pullSplitSrc,
+        pushSrc,
+        activityToggleSrc: faultR5ActivityBtnWide,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // (4) .composer-slot { display: none; }
+    const faultR5ComposerSlotHidden = appSvelteSrc.replace(
+      '</style>',
+      '\n  .composer-slot { display: none; }\n</style>',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc,
+        splitSrc,
+        appSvelteSrc: faultR5ComposerSlotHidden,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // (5) @container wc-ai-controls (max-width: 380px) 内隐藏重试行（同时覆盖 app.css 全局容器查询与 AiControls.svelte 组件内容器查询）
+    const faultR5AiContainerHideRetryCss = `${appCss}\n@container wc-ai-controls (max-width: 380px) { [data-testid="ai-controls-root"][data-cancel-phase="cancel_failed"] [data-testid="ai-controls-cancel-error"] { display: none; } }\n`;
+    expect(
+      checkAiControlsStaticCssConstraints({
+        appCss: faultR5AiContainerHideRetryCss,
+        aiControlsSrc,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
+
+    const faultR5AiContainerHideRetryScoped = aiControlsSrc.replace(
+      '</style>',
+      '\n  @container wc-ai-controls (max-width: 380px) { .ai-hint-row { display: none; } }\n</style>',
+    );
+    expect(
+      checkAiControlsStaticCssConstraints({
+        appCss,
+        aiControlsSrc: faultR5AiContainerHideRetryScoped,
+        appSvelteSrc,
+        viewportWidth: 900,
+      }).passed,
+    ).toBe(false);
+
+    // 5. P2-06 高度约束退化反向样本：辅助区 max-height: none / 0 与正文滚动区 min-height: 0 均必检出
+    const faultP206AuxNoneCss = appCss.replace(
+      /--wc-composer-aux-max-height:\s*[^;]+;/,
+      '--wc-composer-aux-max-height: none;',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss: faultP206AuxNoneCss,
+        composerSrc,
+        formFieldsSrc,
+        splitSrc,
+        appSvelteSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    const faultP206ScrollBodyZero = formFieldsSrc.replace(
+      '</style>',
+      '\n  .composer-scroll-body { min-height: 0; max-height: 0; }\n</style>',
+    );
+    expect(
+      checkComposerStaticCssConstraints({
+        appCss,
+        composerSrc,
+        formFieldsSrc: faultP206ScrollBodyZero,
+        splitSrc,
+        appSvelteSrc,
+        viewportWidth: 1280,
+      }).passed,
+    ).toBe(false);
+
+    // 6. 额外层叠能力校验：前置 !important、逗号分组选择器与 :not(...) 伪类均正确生效
+    const faultImportantAndGrouping = formFieldsSrc.replace(
+      '<style>',
+      '<style>\n  .unrelated-probe, .composer-action-dock:not(.disabled-flag) { pointer-events: none !important; }\n',
+    );
+    const importantCheck = checkComposerStaticCssConstraints({
+      appCss,
+      composerSrc,
+      formFieldsSrc: faultImportantAndGrouping,
+      splitSrc,
+      appSvelteSrc,
+      viewportWidth: 1280,
+    });
+    expect(importantCheck.actionDockInteractive).toBe(false);
+    expect(importantCheck.commitButtonInteractive).toBe(false);
+    expect(importantCheck.passed).toBe(false);
   });
 });
