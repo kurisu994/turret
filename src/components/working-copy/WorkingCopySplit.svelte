@@ -21,6 +21,8 @@
   export const DEFAULT_MIN_FILES_HEIGHT = __mod_workingCopySplitModel.DEFAULT_MIN_FILES_HEIGHT;
   export const DEFAULT_MIN_COMPOSER_HEIGHT = __mod_workingCopySplitModel.DEFAULT_MIN_COMPOSER_HEIGHT;
   export const DEFAULT_KEYBOARD_STEP = __mod_workingCopySplitModel.DEFAULT_KEYBOARD_STEP;
+  export const RATIO_CHANGE_EPSILON = __mod_workingCopySplitModel.RATIO_CHANGE_EPSILON;
+  export const hasEffectiveRatioChanged = __mod_workingCopySplitModel.hasEffectiveRatioChanged;
   const normalizeDragScope = __mod_workingCopySplitModel.normalizeDragScope;
   export const resolveComposerRatioBounds = __mod_workingCopySplitModel.resolveComposerRatioBounds;
   export const clampComposerRatio = __mod_workingCopySplitModel.clampComposerRatio;
@@ -284,10 +286,20 @@
       return;
     }
     syncMeasuredHeights();
-    const nextRatio = resolveSplitterKeyRatio(effectiveRatio, event, {
+    const containerHeight = readSplitBodyHeight();
+    const splitterHeight = readSplitterHeight();
+    // 使用与 resolveSplitterKeyRatio 相同口径的当前实测容器钳位渲染比例，消除响应式批处理滞后
+    const currentEffectiveRatio = clampComposerRatio(
+      overrideRatio ?? ratio,
+      containerHeight,
+      resolvedMinComposerHeight,
+      resolvedMinFilesHeight,
+      splitterHeight,
+    );
+    const nextRatio = resolveSplitterKeyRatio(currentEffectiveRatio, event, {
       step: keyboardStep,
-      containerHeight: readSplitBodyHeight(),
-      splitterHeight: readSplitterHeight(),
+      containerHeight,
+      splitterHeight,
       minComposerHeight: resolvedMinComposerHeight,
       minFilesHeight: resolvedMinFilesHeight,
     });
@@ -295,6 +307,10 @@
       return;
     }
     event.preventDefault();
+    // 与指针拖拽保持同一持久化语义：触碰上下边界且实际渲染比例无变化时，跳过 overrideRatio 更新与持久化提交（P2-R4-05）
+    if (!hasEffectiveRatioChanged(currentEffectiveRatio, nextRatio)) {
+      return;
+    }
     overrideRatio = nextRatio;
     const session: WorkingCopyDragSessionMeta = {
       ...currentScope,

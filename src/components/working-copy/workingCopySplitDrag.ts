@@ -1,5 +1,7 @@
 import {
   DEFAULT_COMPOSER_RATIO,
+  RATIO_CHANGE_EPSILON,
+  hasEffectiveRatioChanged,
   normalizeDragScope,
   isDragScopeMatching,
   clampComposerRatio,
@@ -38,9 +40,6 @@ export function isPointerEventPayload(value: unknown): value is SplitterPointerE
     Number.isFinite(clientY)
   );
 }
-
-/** 判定拖拽前后实际渲染比例是否发生真实位移的浮点容差（P2-09） */
-const RATIO_CHANGE_EPSILON = 1e-6;
 
 /**
  * 创建可复用、绑定仓库/代次/指针作用域且保证监听释放的水平分隔条指针拖拽控制器：
@@ -124,12 +123,15 @@ export function createWorkingCopySplitDragController(
       options.getMinFilesHeight(),
       activeSplitterHeight,
     );
-    const hasActualRatioChange =
-      Math.abs(finalRatio - startEffectiveRatio) > RATIO_CHANGE_EPSILON;
+    const hasActualRatioChange = hasEffectiveRatioChanged(
+      startEffectiveRatio,
+      finalRatio,
+      RATIO_CHANGE_EPSILON,
+    );
 
     if (
       hasActualRatioChange &&
-      Math.abs(finalRatio - latestRatio) > RATIO_CHANGE_EPSILON
+      hasEffectiveRatioChanged(latestRatio, finalRatio, RATIO_CHANGE_EPSILON)
     ) {
       latestRatio = finalRatio;
       options.onRatioChange?.(finalRatio, sessionSnapshot);

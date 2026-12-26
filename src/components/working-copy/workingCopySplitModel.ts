@@ -18,6 +18,18 @@ export const DEFAULT_MIN_COMPOSER_HEIGHT = 130;
 /** 默认键盘微调步长（占总高度比例） */
 export const DEFAULT_KEYBOARD_STEP = 0.02;
 
+/** 判定实际渲染比例是否发生真实变化的浮点容差（指针拖拽与键盘微调共用，P2-09 / P2-R4-05） */
+export const RATIO_CHANGE_EPSILON = 1e-6;
+
+/** 判断新旧实际渲染比例是否发生超出浮点容差的真实变化 */
+export function hasEffectiveRatioChanged(
+  previousRatio: number,
+  nextRatio: number,
+  epsilon: number = RATIO_CHANGE_EPSILON,
+): boolean {
+  return Math.abs(nextRatio - previousRatio) > epsilon;
+}
+
 /** 拖动会话绑定的仓库作用域身份（用于隔离跨仓拖动污染） */
 export interface WorkingCopyDragScope {
   repoId: string | null;
