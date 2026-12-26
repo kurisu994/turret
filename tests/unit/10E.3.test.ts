@@ -223,7 +223,7 @@ interface ToolbarController {
 }
 
 // ── 与 Activity.svelte <script module> 对齐的契约类型 ──
-type ActivityTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+type ActivityTaskStatus = 'running' | 'completed' | 'conflict' | 'failed' | 'cancelled';
 type ActivityOutputStream = 'stdout' | 'stderr' | 'system';
 
 interface ActivityOutputLine {
@@ -259,12 +259,14 @@ interface ActivityTaskRecord {
 
 interface ActivityTaskSummary {
   runningCount: number;
+  conflictCount: number;
   failedCount: number;
   completedCount: number;
   cancelledCount: number;
   totalCount: number;
   activeTitle: string | null;
   hasRunning: boolean;
+  hasConflict: boolean;
   hasFailure: boolean;
 }
 
@@ -341,6 +343,11 @@ interface ActivityController {
   ): Promise<() => void>;
   completeTask(
     taskId: string,
+    options?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+  ): boolean;
+  markConflict(
+    taskId: string,
+    error: CommandError | string | unknown,
     options?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
   ): boolean;
   failTask(

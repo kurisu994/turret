@@ -1114,4 +1114,652 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     expect(summaryHtml).toContain('title="当前处于分离头状态（Detached HEAD）：Detached @ 37f69d5"');
     expect(summaryHtml).toContain('aria-label="当前处于分离头状态（Detached HEAD）：Detached @ 37f69d5"');
   });
+
+  it('P2-C：1280px 常规宽度下带斜杠分支名与 History 引用胶囊可读且不破坏严格单行与 900px 窄窗折行', async () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const desktopCss = appCss.slice(0, appCss.indexOf('@media (max-width: 960px)'));
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    const actionGroupSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActionGroup.svelte'),
+      'utf8',
+    );
+    const shellViewBarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/app/ShellViewBar.svelte'),
+      'utf8',
+    );
+    const branchSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+
+    const { splitSlashedBranchDisplay, buildToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/Toolbar.types'
+    );
+    const { default: ToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/ToolbarRepoSummary.svelte'
+    );
+    const { default: Branch } = await import(
+      '../../src/components/toolbar/Branch.svelte'
+    );
+    const { default: ShellViewBar } = await import(
+      '../../src/app/ShellViewBar.svelte'
+    );
+    const { createStaticStyleEngine } = await import('./layout-css-verifier');
+    const { getToolbarSsrDomTree } = await import('./layout-ssr-dom');
+
+    // 1. 斜杠分支拆段纯函数校验：正常带斜杠保留前导 `/` 末段，无有效斜杠返回 null
+    expect(splitSlashedBranchDisplay('feature/login')).toEqual({
+      prefix: 'feature',
+      leaf: '/login',
+    });
+    expect(splitSlashedBranchDisplay('feature/browse')).toEqual({
+      prefix: 'feature',
+      leaf: '/browse',
+    });
+    expect(splitSlashedBranchDisplay('feature/team/rebase-me')).toEqual({
+      prefix: 'feature/team',
+      leaf: '/rebase-me',
+    });
+    expect(splitSlashedBranchDisplay('main')).toBeNull();
+    expect(splitSlashedBranchDisplay('37f69d5')).toBeNull();
+    expect(splitSlashedBranchDisplay('/leading')).toBeNull();
+    expect(splitSlashedBranchDisplay('trailing/')).toBeNull();
+
+    // 2. 放宽后的常规宽度上限足以完整展示常见 feature/login、feature/browse 等带斜杠分支名
+    const readDesktopPx = (token: string): number => {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = new RegExp(`${escaped}:\\s*(\\d+)px`).exec(desktopCss);
+      expect(m, `缺少常规桌面宽度变量 ${token}`).not.toBeNull();
+      return Number(m![1]);
+    };
+    expect(readDesktopPx('--toolbar-head-max-width')).toBeGreaterThanOrEqual(164);
+    expect(readDesktopPx('--toolbar-branch-max-width')).toBeGreaterThanOrEqual(156);
+    expect(readDesktopPx('--toolbar-pill-max-width')).toBeGreaterThanOrEqual(152);
+
+    // 3. 顶栏左侧摘要与右侧分支选择器均对 feature/login 与 feature/browse 启用末段保留拆段，并完整保留 title tooltip 与文本
+    for (const branchName of ['feature/login', 'feature/browse']) {
+      const snap: RepoSnapshot = {
+        repoId: `repo-p2c-${branchName}`,
+        worktreePath: '/tmp/step1-flow',
+        gitDirPath: '/tmp/step1-flow/.git',
+        stateVersion: 2,
+        indexVersion: 1,
+        headKind: 'Normal',
+        headBranch: branchName,
+        headOid: '1c568dc3fd7440b5c3a43ac8fd12dc306ee6a83b',
+        operationKind: 'None',
+        operationStep: null,
+        operationTotal: null,
+        conflictCount: 0,
+        conflictedPaths: [],
+        files: [],
+        allowedActions: {
+          hasStagedChanges: false,
+          canCommit: false,
+          canStage: false,
+          canUnstage: false,
+          canContinueOperation: false,
+          canSkipOperation: false,
+          canAbortOperation: false,
+          canCreateBranchAtHead: true,
+        },
+      };
+      const summaryHtml = render(ToolbarRepoSummary, {
+        props: { repoSummary: buildToolbarRepoSummary(snap) },
+      }).body;
+      expect(summaryHtml).toContain('data-slashed="true"');
+      expect(summaryHtml).toContain('badge-segment-prefix');
+      expect(summaryHtml).toContain('badge-segment-leaf');
+      expect(summaryHtml).toContain(`title="当前分支：${branchName}"`);
+      const leaf = branchName.slice(branchName.lastIndexOf('/'));
+      expect(summaryHtml).toContain(`>${leaf}</span>`);
+
+      const branchHtml = render(Branch, {
+        props: { snapshot: snap, hideTriggerDelta: true },
+      }).body;
+      expect(branchHtml).toContain('data-slashed="true"');
+      expect(branchHtml).toContain('branch-segment-prefix');
+      expect(branchHtml).toContain('branch-segment-leaf');
+      expect(branchHtml).toContain(`当前分支：${branchName}`);
+      expect(branchHtml).toContain(`>${leaf}</span>`);
+
+      const viewBarHtml = render(ShellViewBar, {
+        props: {
+          embedded: true,
+          activeView: 'history',
+          hasRepo: true,
+          amendActive: false,
+          activeHistoryRefLabel: branchName,
+          onSwitchWorkingCopy: () => {},
+          onSwitchHistory: () => {},
+          onSwitchBookmarks: () => {},
+        },
+      }).body;
+      expect(viewBarHtml).toContain(`Ref: ${branchName}`);
+      expect(viewBarHtml).toContain(`title="当前浏览的历史引用：${branchName}"`);
+    }
+
+    // 4. ShellViewBar 的 history-active-ref-pill 必须使用块级盒模型以保证 text-overflow: ellipsis 真实生效（避免 inline-flex 硬裁切）
+    const pillStyleMatch = /\.shell-view-pill\s*\{([^}]*)\}/.exec(shellViewBarSrc);
+    expect(pillStyleMatch, '缺少 .shell-view-pill 样式规则').not.toBeNull();
+    expect(pillStyleMatch![1]).toContain('display: block;');
+    expect(pillStyleMatch![1]).toContain('text-overflow: ellipsis;');
+    expect(pillStyleMatch![1]).toContain('var(--toolbar-pill-max-width)');
+    expect(branchSrc).toContain('.branch-segment-leaf');
+    expect(repoSummarySrc).toContain('.badge-segment-leaf');
+
+    // 5. 静态层叠验证：1280px 严格单行（flex-wrap: nowrap），900px 窄窗允许折行（flex-wrap: wrap）
+    const dom = getToolbarSsrDomTree();
+    const sources = [
+      { source: appCss },
+      { source: toolbarSrc, componentScope: 'Toolbar' },
+      { source: repoSummarySrc, componentScope: 'ToolbarRepoSummary' },
+      { source: actionGroupSrc, componentScope: 'ToolbarActionGroup' },
+    ];
+    const engine1280 = createStaticStyleEngine(sources, {
+      viewportWidth: 1280,
+      colorScheme: 'light',
+    });
+    expect(engine1280.computeStyle(dom.toolbarRootNode).get('flex-wrap')).toBe('nowrap');
+    expect(engine1280.computeStyle(dom.repoSummaryNode).get('flex-wrap')).toBe('nowrap');
+    expect(engine1280.computeStyle(dom.actionGroupNode).get('flex-wrap')).toBe('nowrap');
+    expect(engine1280.computeStyle(dom.m11cControlsNode).get('flex-wrap')).toBe('nowrap');
+
+    const engine900 = createStaticStyleEngine(sources, {
+      viewportWidth: 900,
+      colorScheme: 'light',
+    });
+    expect(engine900.computeStyle(dom.toolbarRootNode).get('flex-wrap')).toBe('wrap');
+    expect(engine900.computeStyle(dom.repoSummaryNode).get('flex-wrap')).toBe('wrap');
+    expect(engine900.computeStyle(dom.actionGroupNode).get('flex-wrap')).toBe('wrap');
+    expect(engine900.computeStyle(dom.m11cControlsNode).get('flex-wrap')).toBe('wrap');
+  });
+
+  it('P2-06：去掉斜杠末段固定 82% 限制，短前缀同名不同尾号（ui/settings-v1 与 ui/settings-v2）在空间足够时完整可区分', async () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    const branchSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+
+    const { splitSlashedBranchDisplay, buildToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/Toolbar.types'
+    );
+    const { default: ToolbarRepoSummary } = await import(
+      '../../src/components/toolbar/ToolbarRepoSummary.svelte'
+    );
+    const { default: Branch } = await import(
+      '../../src/components/toolbar/Branch.svelte'
+    );
+    const {
+      createStaticStyleEngine,
+      findStaticNodeByClass,
+      parseSsrHtmlToStaticDomTree,
+      parseCssPx,
+      readComputedFlexShrink,
+    } = await import('./css-static-cascade');
+
+    // 1. 源码与静态层叠均不再存在末段 82% 固定上限，改为按剩余空间优先压缩前缀、末段 max-width: 100%
+    expect(repoSummarySrc).not.toContain('max-width: 82%');
+    expect(branchSrc).not.toContain('max-width: 82%');
+
+    const branches = ['ui/settings-v1', 'ui/settings-v2'] as const;
+    expect(splitSlashedBranchDisplay(branches[0])).toEqual({
+      prefix: 'ui',
+      leaf: '/settings-v1',
+    });
+    expect(splitSlashedBranchDisplay(branches[1])).toEqual({
+      prefix: 'ui',
+      leaf: '/settings-v2',
+    });
+
+    const renderedLeafsSummary: string[] = [];
+    const renderedLeafsBranch: string[] = [];
+
+    for (const branchName of branches) {
+      const snap: RepoSnapshot = {
+        repoId: `repo-p206-${branchName}`,
+        worktreePath: '/tmp/repo-p206',
+        gitDirPath: '/tmp/repo-p206/.git',
+        stateVersion: 1,
+        indexVersion: 1,
+        headKind: 'Normal',
+        headBranch: branchName,
+        headOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        operationKind: 'None',
+        operationStep: null,
+        operationTotal: null,
+        conflictCount: 0,
+        conflictedPaths: [],
+        files: [],
+        allowedActions: {
+          hasStagedChanges: false,
+          canCommit: false,
+          canStage: false,
+          canUnstage: false,
+          canContinueOperation: false,
+          canSkipOperation: false,
+          canAbortOperation: false,
+          canCreateBranchAtHead: true,
+        },
+      };
+
+      const summaryHtml = render(ToolbarRepoSummary, {
+        props: { repoSummary: buildToolbarRepoSummary(snap) },
+      }).body;
+      expect(summaryHtml).toContain(`title="当前分支：${branchName}"`);
+      const summaryLeafMatch = /<span class="badge-segment-leaf[^"]*">([^<]+)<\/span>/.exec(
+        summaryHtml,
+      );
+      expect(summaryLeafMatch).not.toBeNull();
+      renderedLeafsSummary.push(summaryLeafMatch![1]);
+
+      const branchHtml = render(Branch, {
+        props: { snapshot: snap, hideTriggerDelta: true },
+      }).body;
+      expect(branchHtml).toContain(`当前分支：${branchName}`);
+      const branchLeafMatch = /<span class="branch-segment-leaf[^"]*">([^<]+)<\/span>/.exec(
+        branchHtml,
+      );
+      expect(branchLeafMatch).not.toBeNull();
+      renderedLeafsBranch.push(branchLeafMatch![1]);
+
+      // 静态 CSS 层叠核算（1280px）：末段无固定 82% 截断、不可收缩、前缀可压缩，且空间预算足够容纳 14 字符完整名称
+      const summaryRoot = { tag: 'html', children: [] };
+      parseSsrHtmlToStaticDomTree(summaryHtml, {
+        parent: summaryRoot,
+        defaultScope: 'ToolbarRepoSummary',
+      });
+      const summaryEngine = createStaticStyleEngine(
+        [
+          { source: appCss },
+          { source: repoSummarySrc, componentScope: 'ToolbarRepoSummary' },
+        ],
+        { viewportWidth: 1280, colorScheme: 'light' },
+      );
+      const summaryPrefixNode = findStaticNodeByClass(summaryRoot, 'badge-segment-prefix')!;
+      const summaryLeafNode = findStaticNodeByClass(summaryRoot, 'badge-segment-leaf')!;
+      const summaryHeadBadgeNode = findStaticNodeByClass(summaryRoot, 'repo-head-badge')!;
+      const summaryPrefixStyle = summaryEngine.computeStyle(summaryPrefixNode);
+      const summaryLeafStyle = summaryEngine.computeStyle(summaryLeafNode);
+      const summaryHeadStyle = summaryEngine.computeStyle(summaryHeadBadgeNode);
+
+      expect(readComputedFlexShrink(summaryPrefixStyle)).toBe(1);
+      expect(parseCssPx(summaryPrefixStyle.get('min-width'))).toBe(0);
+      expect(readComputedFlexShrink(summaryLeafStyle)).toBe(0);
+      expect(summaryLeafStyle.get('max-width')).toBe('100%');
+      expect(summaryLeafStyle.get('max-width')).not.toBe('82%');
+
+      // 11px 等宽字符按约 6.8px/char 计算：ui/settings-v1 共 14 字符 ≈ 96px，扣除图标(12)+前缀“分支”(24)+padding/gaps(22)=58px -> 需 154px <= --toolbar-head-max-width(184px)
+      const headMaxWidthPx = parseCssPx(summaryHeadStyle.get('max-width'))!;
+      const headAvailableTextPx = headMaxWidthPx - (12 + 24 + 22);
+      expect(headAvailableTextPx).toBeGreaterThanOrEqual(Math.ceil(branchName.length * 6.8));
+
+      const branchRoot = { tag: 'html', children: [] };
+      parseSsrHtmlToStaticDomTree(branchHtml, {
+        parent: branchRoot,
+        defaultScope: 'Branch',
+      });
+      const branchEngine = createStaticStyleEngine(
+        [
+          { source: appCss },
+          { source: branchSrc, componentScope: 'Branch' },
+        ],
+        { viewportWidth: 1280, colorScheme: 'light' },
+      );
+      const branchPrefixNode = findStaticNodeByClass(branchRoot, 'branch-segment-prefix')!;
+      const branchLeafNode = findStaticNodeByClass(branchRoot, 'branch-segment-leaf')!;
+      const branchPrefixStyle = branchEngine.computeStyle(branchPrefixNode);
+      const branchLeafStyle = branchEngine.computeStyle(branchLeafNode);
+
+      expect(readComputedFlexShrink(branchPrefixStyle)).toBe(1);
+      expect(parseCssPx(branchPrefixStyle.get('min-width'))).toBe(0);
+      expect(readComputedFlexShrink(branchLeafStyle)).toBe(0);
+      expect(branchLeafStyle.get('max-width')).toBe('100%');
+      expect(branchLeafStyle.get('max-width')).not.toBe('82%');
+    }
+
+    // 两个同名不同尾号的分支末段可完全区分
+    expect(renderedLeafsSummary).toEqual(['/settings-v1', '/settings-v2']);
+    expect(renderedLeafsBranch).toEqual(['/settings-v1', '/settings-v2']);
+  });
+
+  it('P2-07：1280px 组合反馈场景（History + 双向 8 位同步差值 + 非快进拒推 + Fetch 长错误同时存在）移至独立反馈条，主工具栏零挤压不溢出', async () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    const actionGroupSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActionGroup.svelte'),
+      'utf8',
+    );
+    const syncSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Sync.svelte'),
+      'utf8',
+    );
+    const pushSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Push.svelte'),
+      'utf8',
+    );
+    const syncFeedbackSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncStatusFeedback.svelte'),
+      'utf8',
+    );
+    const pushFeedbackSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/PushStatusFeedback.svelte'),
+      'utf8',
+    );
+    const feedbackBarsSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarFeedbackBars.svelte'),
+      'utf8',
+    );
+
+    const { default: Toolbar } = await import(
+      '../../src/components/toolbar/Toolbar.svelte'
+    );
+    const { default: ShellViewBar } = await import(
+      '../../src/app/ShellViewBar.svelte'
+    );
+    const {
+      createStaticStyleEngine,
+      findHidingAncestorForNode,
+      findStaticNodeByClass,
+      findStaticNodeByTestId,
+      isNodeInteractiveForNode,
+      parseCssPx,
+      parseSsrHtmlToStaticDomTree,
+      readComputedFlexShrink,
+    } = await import('./css-static-cascade');
+
+    const longBranch = 'feature/release-2026-q4-branch';
+    const longFetchErrorMessage =
+      'fatal: unable to access https://git.example.com/org/very-long-repository-path.git/: Recv failure: Connection reset by peer after 30000ms retry exhausted with extended diagnostic payload';
+    const nffDetail =
+      '! [rejected] main -> main (non-fast-forward) error: failed to push some refs to origin';
+
+    const snap: RepoSnapshot = {
+      repoId: 'repo-p207-combined',
+      worktreePath: '/tmp/turret-p207-combined',
+      gitDirPath: '/tmp/turret-p207-combined/.git',
+      stateVersion: 9,
+      indexVersion: 4,
+      headKind: 'Normal',
+      headBranch: longBranch,
+      headOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      operationKind: 'None',
+      operationStep: null,
+      operationTotal: null,
+      conflictCount: 0,
+      conflictedPaths: [],
+      files: [],
+      allowedActions: {
+        hasStagedChanges: false,
+        canCommit: false,
+        canStage: false,
+        canUnstage: false,
+        canContinueOperation: false,
+        canSkipOperation: false,
+        canAbortOperation: false,
+        canCreateBranchAtHead: true,
+      },
+    };
+    const refs = {
+      repoId: 'repo-p207-combined',
+      stateVersion: 9,
+      headRef: `refs/heads/${longBranch}`,
+      headOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      dirty: false,
+      lastFetchTimestampMs: null,
+      localBranches: [
+        {
+          fullName: `refs/heads/${longBranch}`,
+          shortName: longBranch,
+          kind: 'LocalBranch' as const,
+          targetOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          isHead: true,
+          upstreamFullName: `refs/remotes/origin/${longBranch}`,
+          aheadBehind: {
+            ahead: 87654321,
+            behind: 12345678,
+            diverged: true,
+          },
+          remoteName: 'origin',
+        },
+      ],
+      remoteBranches: [],
+      tags: [],
+    };
+
+    const embeddedHistoryNavHtml = render(ShellViewBar, {
+      props: {
+        embedded: true,
+        activeView: 'history',
+        hasRepo: true,
+        amendActive: false,
+        activeHistoryRefLabel: longBranch,
+        onSwitchWorkingCopy: () => {},
+        onSwitchHistory: () => {},
+        onSwitchBookmarks: () => {},
+      },
+    }).body;
+
+    // 组合场景：非快进拒推未关闭 + Fetch 发生长错误 + History 视图 + 双向 8 位差值同时存在
+    const combinedHtml = render(Toolbar, {
+      props: {
+        snapshot: snap,
+        refs,
+        upstreamStatus: 'configured',
+        platform: 'macos',
+        pullStrategy: 'merge',
+        enableM11cControls: true,
+        bindNativeMenu: false,
+        rejectedNonFastForward: true,
+        nonFastForwardDetail: nffDetail,
+        syncState: {
+          active: false,
+          operationId: null,
+          repoId: snap.repoId,
+          kind: 'fetch',
+          phase: null,
+          percent: null,
+          message: null,
+          authWaiting: false,
+          authPromptHint: null,
+          cancelling: false,
+          lastError: {
+            code: 'GitCliFailed',
+            message: longFetchErrorMessage,
+            retryable: true,
+            details: null,
+          },
+        },
+        onRequestPullAfterNff: () => {},
+        viewNavigation: createSsrTestSnippet(embeddedHistoryNavHtml),
+      },
+    }).body;
+
+    const rootNode = { tag: 'html', children: [] };
+    parseSsrHtmlToStaticDomTree(combinedHtml, {
+      parent: rootNode,
+      defaultScope: 'Toolbar',
+      scopeRules: [
+        {
+          componentScope: 'ToolbarRepoSummary',
+          match: ({ classes }) => classes.includes('toolbar-repo-summary'),
+        },
+        {
+          componentScope: 'ToolbarActionGroup',
+          match: ({ classes }) => classes.includes('toolbar-action-group'),
+        },
+        {
+          componentScope: 'Sync',
+          match: ({ classes }) => classes.includes('toolbar-sync-root'),
+        },
+        {
+          componentScope: 'Push',
+          match: ({ classes }) => classes.includes('toolbar-push-root'),
+        },
+        {
+          componentScope: 'ToolbarFeedbackBars',
+          match: ({ classes }) => classes.includes('toolbar-sync-feedback-bar'),
+        },
+        {
+          componentScope: 'SyncStatusFeedback',
+          match: ({ classes }) =>
+            classes.includes('sync-error-banner') ||
+            classes.includes('sync-progress-region'),
+        },
+        {
+          componentScope: 'PushStatusFeedback',
+          match: ({ classes }) =>
+            classes.includes('push-nff-banner') ||
+            classes.includes('push-error-banner') ||
+            classes.includes('push-progress-region'),
+        },
+      ],
+    });
+
+    // 1. 主工具栏 <header data-testid="toolbar-root"> 内部绝不再包含任何内联 Sync/Push 反馈条（主行额外宽度占用为 0）
+    const toolbarHeaderNode = findStaticNodeByTestId(rootNode, 'toolbar-root')!;
+    expect(toolbarHeaderNode).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'sync-error-banner')).toBeNull();
+    expect(
+      findStaticNodeByTestId(toolbarHeaderNode, 'push-non-fast-forward-notice'),
+    ).toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'sync-progress-region')).toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'push-progress-region')).toBeNull();
+
+    // 主工具栏仍完整保留双向 8 位同步差值、History 导航、分支名与关键按钮
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'history-active-ref-pill')).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-branch-trigger')).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'sync-fetch-btn')).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'sync-pull-btn')).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-push-btn')).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-activity-toggle')).not.toBeNull();
+    expect(combinedHtml).toContain('↓999+');
+    expect(combinedHtml).toContain('↑999+');
+    expect(combinedHtml).toContain(`Ref: ${longBranch}`);
+
+    // 2. 独立停靠反馈条位于主工具栏外部，同时完整展示 Fetch 长错误与非快进拒推，完整文本通过 title 可见，所有按钮可点击
+    const feedbackBarNode = findStaticNodeByTestId(
+      rootNode,
+      'toolbar-sync-feedback-bar',
+    )!;
+    expect(feedbackBarNode).not.toBeNull();
+    expect(findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-sync-feedback-bar')).toBeNull();
+
+    const syncErrNode = findStaticNodeByTestId(feedbackBarNode, 'sync-error-banner')!;
+    const pushNffNode = findStaticNodeByTestId(
+      feedbackBarNode,
+      'push-non-fast-forward-notice',
+    )!;
+    const syncDismissBtn = findStaticNodeByTestId(feedbackBarNode, 'sync-error-dismiss')!;
+    const pushPullFirstBtn = findStaticNodeByTestId(feedbackBarNode, 'push-pull-first-btn')!;
+    const pushNffDismissBtn = findStaticNodeByTestId(feedbackBarNode, 'push-nff-dismiss-btn')!;
+    expect(syncErrNode).not.toBeNull();
+    expect(pushNffNode).not.toBeNull();
+    expect(syncErrNode.attributes?.['data-feedback-layout']).toBe('docked');
+    expect(pushNffNode.attributes?.['data-feedback-layout']).toBe('docked');
+    expect(combinedHtml).toContain(longFetchErrorMessage);
+    expect(combinedHtml).toContain(nffDetail);
+
+    // 3. 1280px 静态 CSS 层叠约束校验：主行 nowrap，独立反馈条 wrap + max-width: 100%，两反馈卡片均可收缩且不超 100%，按钮不可压缩且可交互
+    const engine1280 = createStaticStyleEngine(
+      [
+        { source: appCss },
+        { source: toolbarSrc, componentScope: 'Toolbar' },
+        { source: repoSummarySrc, componentScope: 'ToolbarRepoSummary' },
+        { source: actionGroupSrc, componentScope: 'ToolbarActionGroup' },
+        { source: syncSrc, componentScope: 'Sync' },
+        { source: pushSrc, componentScope: 'Push' },
+        { source: feedbackBarsSrc, componentScope: 'ToolbarFeedbackBars' },
+        { source: syncFeedbackSrc, componentScope: 'SyncStatusFeedback' },
+        { source: pushFeedbackSrc, componentScope: 'PushStatusFeedback' },
+      ],
+      { viewportWidth: 1280, colorScheme: 'light' },
+    );
+
+    const headerStyle = engine1280.computeStyle(toolbarHeaderNode);
+    const feedbackBarStyle = engine1280.computeStyle(feedbackBarNode);
+    const syncErrStyle = engine1280.computeStyle(syncErrNode);
+    const pushNffStyle = engine1280.computeStyle(pushNffNode);
+    const syncRootStyle = engine1280.computeStyle(
+      findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-sync-root')!,
+    );
+    const pushRootStyle = engine1280.computeStyle(
+      findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-push-root')!,
+    );
+    const syncErrTextStyle = engine1280.computeStyle(
+      findStaticNodeByClass(syncErrNode, 'sync-error-text')!,
+    );
+    const pushNffTextStyle = engine1280.computeStyle(
+      findStaticNodeByClass(pushNffNode, 'push-nff-text')!,
+    );
+
+    expect(headerStyle.get('flex-wrap')).toBe('nowrap');
+    expect(readComputedFlexShrink(syncRootStyle)).toBe(1);
+    expect(readComputedFlexShrink(pushRootStyle)).toBe(1);
+
+    expect(feedbackBarStyle.get('flex-wrap')).toBe('wrap');
+    expect(feedbackBarStyle.get('max-width')).toBe('100%');
+    expect(readComputedFlexShrink(syncErrStyle)).toBe(1);
+    expect(readComputedFlexShrink(pushNffStyle)).toBe(1);
+    expect(syncErrStyle.get('max-width')).toBe('100%');
+    expect(pushNffStyle.get('max-width')).toBe('100%');
+    expect(syncErrTextStyle.get('text-overflow')).toBe('ellipsis');
+    expect(pushNffTextStyle.get('text-overflow')).toBe('ellipsis');
+
+    for (const btn of [syncDismissBtn, pushPullFirstBtn, pushNffDismissBtn]) {
+      expect(findHidingAncestorForNode(engine1280, btn)).toBeNull();
+      expect(isNodeInteractiveForNode(engine1280, btn)).toBe(true);
+      expect(readComputedFlexShrink(engine1280.computeStyle(btn))).toBe(0);
+    }
+
+    // 4. 1280px 主工具栏可计算水平宽度预算校验（含 History 导航 + 双向 8 位同步差值 + Activity 状态徽标）：
+    //    因反馈区已外置（+0px），主行所有不可压缩子项之和严格小于 1280 - 2 * padX = 1264px，留有充足弹性空间给摘要、引用胶囊与分支名，零溢出零重叠
+    const padX = parseCssPx(headerStyle.variables.get('--toolbar-pad-x')) ?? 8;
+    const summaryMinWidth =
+      parseCssPx(headerStyle.variables.get('--toolbar-summary-min-width')) ?? 184;
+    const trackingCompactMax =
+      parseCssPx(headerStyle.variables.get('--toolbar-tracking-compact-max-width')) ?? 124;
+    const branchLabelMin =
+      parseCssPx(headerStyle.variables.get('--toolbar-branch-label-min-width')) ?? 32;
+    const toolbarGap = parseCssPx(headerStyle.variables.get('--toolbar-gap')) ?? 4;
+
+    const availableWidth1280 = 1280 - padX * 2;
+    const minNonShrinkableBudgetPx =
+      summaryMinWidth + // 左侧仓库名+分支最小可读宽 (184px)
+      1 + // divider
+      230 + // ShellViewBar 三页签 Working Copy / History / Bookmarks
+      1 + // divider
+      58 + // Open Repo + Refresh（<=1320px 紧凑纯图标态）
+      (13 + branchLabelMin + 12 + 22) + // Branch 最小可读宽 (79px)
+      1 + // sub-divider
+      trackingCompactMax + // 双向 8 位紧凑差值胶囊 ↑999+ ↓999+ 分叉 (124px)
+      (58 + 102 + 84) + // Fetch + Pull(↓999+) + Push(↑999+) 按钮组 (244px)
+      104 + // Activity + 状态徽标 (104px)
+      toolbarGap * 10; // 主行全部间距 (40px)
+
+    expect(minNonShrinkableBudgetPx).toBeLessThan(availableWidth1280);
+    expect(availableWidth1280 - minNonShrinkableBudgetPx).toBeGreaterThanOrEqual(160);
+  });
 });
