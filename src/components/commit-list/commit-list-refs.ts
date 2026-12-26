@@ -306,20 +306,112 @@ export function buildRefFilterOptions(
   return result;
 }
 
-/** 将 Unix 秒级时间戳格式化为紧凑确定性日期时间文本（YYYY-MM-DD HH:mm） */
-export function formatCommitTimestamp(timestampSec: number): string {
+/** 提交时间格式化可选配置（默认按宿主本地时区展示；测试可注入固定偏移或 IANA 时区以实现确定性验证） */
+export interface FormatCommitTimestampOptions {
+  /**
+   * 固定时区相对 UTC 的偏移分钟数（东区为正，例如 UTC+8 为 `480`；西区为负，例如 UTC-5 为 `-300`；UTC 为 `0`）。
+   * 若同时传入 `timeZone`，优先按 `timezoneOffsetMinutes` 确定性换算。
+   */
+  timezoneOffsetMinutes?: number;
+  /** 可选 IANA 时区名（例如 `'Asia/Shanghai'`、`'UTC'`），未传 `timezoneOffsetMinutes` 时经 `Intl.DateTimeFormat` 转换 */
+  timeZone?: string;
+}
+
+/** 补零至两位十进制数字 */
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/** 使用指定 IANA 时区将日期对象格式化为 YYYY-MM-DD HH:mm（非法时区返回 null 由调用方安全回退） */
+function formatDateInIanaTimeZone(date: Date, timeZone: string): string | null {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    const parts = formatter.formatToParts(date);
+    let year = '';
+    let month = '';
+    let day = '';
+    let hour = '';
+    let minute = '';
+    for (const part of parts) {
+      if (part.type === 'year') {
+        year = part.value;
+      } else if (part.type === 'month') {
+        month = part.value;
+      } else if (part.type === 'day') {
+        day = part.value;
+      } else if (part.type === 'hour') {
+        hour = part.value === '24' ? '00' : part.value;
+      } else if (part.type === 'minute') {
+        minute = part.value;
+      }
+    }
+    if (!year || !month || !day || !hour || !minute) {
+      return null;
+    }
+    return `${year}-${month}-${day} ${hour}:${minute}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 将 Unix 秒级时间戳格式化为紧凑本地日期时间文本（`YYYY-MM-DD HH:mm`）。
+ * 默认按宿主本地时区展示；可通过 `options.timezoneOffsetMinutes` 或 `options.timeZone` 注入固定时区供确定性单测验证。
+ */
+export function formatCommitTimestamp(
+  timestampSec: number,
+  options?: FormatCommitTimestampOptions,
+): string {
   if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec)) {
     return '—';
   }
-  const date = new Date(timestampSec * 1000);
+  const timestampMs = timestampSec * 1000;
+  const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) {
     return '—';
   }
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  const hours = String(date.getUTCHours()).padStart(2, '0');
-  const minutes = String(date.getUTCMinutes()).padStart(2, '0');
+
+  // 1. 优先支持固定分钟偏移（东区为正），不依赖运行环境 ICU 数据，最适合跨机器单测
+  if (
+    typeof options?.timezoneOffsetMinutes === 'number' &&
+    Number.isFinite(options.timezoneOffsetMinutes)
+  ) {
+    const shifted = new Date(
+      timestampMs + Math.trunc(options.timezoneOffsetMinutes) * 60_000,
+    );
+    if (Number.isNaN(shifted.getTime())) {
+      return '—';
+    }
+    const year = shifted.getUTCFullYear();
+    const month = pad2(shifted.getUTCMonth() + 1);
+    const day = pad2(shifted.getUTCDate());
+    const hours = pad2(shifted.getUTCHours());
+    const minutes = pad2(shifted.getUTCMinutes());
+    return `${year}-${month}-${day} ${hours}:${minutes}`;
+  }
+
+  // 2. 可选 IANA 时区转换
+  if (typeof options?.timeZone === 'string' && options.timeZone.trim().length > 0) {
+    const formatted = formatDateInIanaTimeZone(date, options.timeZone.trim());
+    if (formatted !== null) {
+      return formatted;
+    }
+  }
+
+  // 3. 默认使用宿主本地时区
+  const year = date.getFullYear();
+  const month = pad2(date.getMonth() + 1);
+  const day = pad2(date.getDate());
+  const hours = pad2(date.getHours());
+  const minutes = pad2(date.getMinutes());
   return `${year}-${month}-${day} ${hours}:${minutes}`;
 }
 

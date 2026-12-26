@@ -6,7 +6,10 @@ import type {
   CommitFileEntry,
   CommitParentSummary,
 } from '$lib/ipc_m11';
-import { formatCommitTimestamp } from './commit-list-refs';
+import {
+  formatCommitTimestamp,
+  type FormatCommitTimestampOptions,
+} from './commit-list-refs';
 import type { CommitFileStatusBadge, CommitParentMode } from './commit-details-types';
 
 /** 解析提交详情中的全部父节点摘要（缺省 parents 时从 parentOids 自动兜底） */
@@ -71,12 +74,15 @@ export function formatCommitDiffStats(file: CommitFileEntry): string {
   return `+${adds} -${dels}`;
 }
 
-/** 组装用于 edit.copy（commit_list 作用域）的提交详情纯文本摘要 */
-export function formatCommitCopySummary(detail: CommitDetailResponse): string {
+/** 组装用于 edit.copy（commit_list 作用域）的提交详情纯文本摘要（默认使用本地时区，可注入时区选项供单测） */
+export function formatCommitCopySummary(
+  detail: CommitDetailResponse,
+  timestampOptions?: FormatCommitTimestampOptions,
+): string {
   const lines: string[] = [
     `commit ${detail.commitOid}`,
     `Author: ${detail.authorName} <${detail.authorEmail}>`,
-    `Date:   ${formatCommitTimestamp(detail.authorTimestampSec)}`,
+    `Date:   ${formatCommitTimestamp(detail.authorTimestampSec, timestampOptions)}`,
     '',
     detail.subject,
   ];

@@ -30,6 +30,7 @@
     buildRefFilterOptions,
     formatCommitTimestamp,
     formatCommitIsoTimestamp,
+    type FormatCommitTimestampOptions,
   } from './commit-list-refs';
   export {
     computeCommitVirtualWindow,

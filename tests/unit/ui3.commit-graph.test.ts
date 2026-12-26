@@ -44,6 +44,11 @@ import {
   subscribeCommitGraphMaxColumnWidth,
 } from '../../src/components/commit-list/commit-graph-layout';
 import { DEFAULT_COMMIT_ROW_HEIGHT } from '../../src/components/commit-list/commit-list-types';
+import {
+  formatCommitIsoTimestamp,
+  formatCommitTimestamp,
+} from '../../src/components/commit-list/commit-list-refs';
+import { formatCommitCopySummary } from '../../src/components/commit-list/commit-details-format';
 import { createCommitListController } from '../../src/components/commit-list/commit-list-controller';
 import { resolveCommitListKeyAction } from '../../src/components/commit-list/commit-list-virtual';
 
@@ -1064,5 +1069,69 @@ describe('UI-3 · 键盘 PageUp/PageDown 与样式 Token 红线自检', () => {
     expect(pillHeight).toBeLessThanOrEqual(compactAvatarSize);
     expect(regularNeededHeight).toBeLessThanOrEqual(netAvailableHeight);
     expect(compactNeededHeight).toBeLessThanOrEqual(netAvailableHeight);
+  });
+
+  it('P2-1：formatCommitTimestamp 与 formatCommitCopySummary 按宿主本地时区展示并支持注入固定偏移/IANA 时区确定性验证', () => {
+    // 2026-12-26T01:33:00Z -> UTC+8 本地时间应显示为 2026-12-26 09:33
+    const tsUtc0133 = Math.floor(Date.UTC(2026, 11, 26, 1, 33, 0) / 1000);
+    expect(formatCommitTimestamp(tsUtc0133, { timezoneOffsetMinutes: 480 })).toBe(
+      '2026-12-26 09:33',
+    );
+    expect(formatCommitTimestamp(tsUtc0133, { timezoneOffsetMinutes: 0 })).toBe(
+      '2026-12-26 01:33',
+    );
+    // 跨前一日（UTC-5）：2026-12-26T01:33:00Z -> 2026-12-25 20:33
+    expect(formatCommitTimestamp(tsUtc0133, { timezoneOffsetMinutes: -300 })).toBe(
+      '2026-12-25 20:33',
+    );
+    // 跨次日（UTC+8）：2026-12-26T20:15:00Z -> 2026-12-27 04:15
+    const tsUtc2015 = Math.floor(Date.UTC(2026, 11, 26, 20, 15, 0) / 1000);
+    expect(formatCommitTimestamp(tsUtc2015, { timezoneOffsetMinutes: 480 })).toBe(
+      '2026-12-27 04:15',
+    );
+
+    // IANA 时区转换与非法时区安全回退
+    expect(formatCommitTimestamp(tsUtc0133, { timeZone: 'Asia/Shanghai' })).toBe(
+      '2026-12-26 09:33',
+    );
+    expect(formatCommitTimestamp(tsUtc0133, { timeZone: 'UTC' })).toBe('2026-12-26 01:33');
+
+    // 默认调用严格等于宿主本地时区（与运行机器本地 Date.getHours/getFullYear 一致，不因 CI 时区漂移失败）
+    const hostLocal = new Date(tsUtc0133 * 1000);
+    const expectedHostLocal = `${hostLocal.getFullYear()}-${String(hostLocal.getMonth() + 1).padStart(2, '0')}-${String(hostLocal.getDate()).padStart(2, '0')} ${String(hostLocal.getHours()).padStart(2, '0')}:${String(hostLocal.getMinutes()).padStart(2, '0')}`;
+    expect(formatCommitTimestamp(tsUtc0133)).toBe(expectedHostLocal);
+    expect(formatCommitTimestamp(tsUtc0133, { timeZone: 'Invalid/Zone_Name' })).toBe(
+      expectedHostLocal,
+    );
+
+    // ISO 机器时间戳继续保持标准 UTC ISO 8601；非法值安全回退
+    expect(formatCommitIsoTimestamp(tsUtc0133)).toBe('2026-12-26T01:33:00.000Z');
+    expect(formatCommitTimestamp(Number.NaN)).toBe('—');
+    expect(formatCommitTimestamp(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(formatCommitIsoTimestamp(Number.NaN)).toBeUndefined();
+
+    // 提交详情复制摘要同样使用本地时间并支持注入确定性时区选项
+    const summaryUtc8 = formatCommitCopySummary(
+      {
+        repoId: 'repo-tz',
+        requestId: 'req-tz-1',
+        commitOid: makeOid(99),
+        subject: 'feat(time): localize commit timestamp',
+        body: '',
+        authorName: 'Tao Hu',
+        authorEmail: 'taohu@turret.local',
+        authorTimestampSec: tsUtc0133,
+        committerName: 'Tao Hu',
+        committerEmail: 'taohu@turret.local',
+        committerTimestampSec: tsUtc0133,
+        parentOids: [],
+        parents: [],
+        selectedParentOid: null,
+        refBadges: [],
+        files: [],
+      },
+      { timezoneOffsetMinutes: 480 },
+    );
+    expect(summaryUtc8).toContain('Date:   2026-12-26 09:33');
   });
 });
