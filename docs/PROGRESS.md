@@ -1,19 +1,19 @@
 # Turret 长任务进度
-运行 ID = turret-branches-001    序号 = 36    更新时间 = 2026-12-24T08:45:07Z
-工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / c6891914f8cbba80e63ee6c5ff20caa3ce687e64    存量差异摘要 = docs/M1_1_WRITE_SAFETY.md、docs/PROGRESS.md、memory-bank/active/main.md，保留 SAFE-2 证据与方向调整
+运行 ID = turret-branches-001    序号 = 40    更新时间 = 2026-12-27T00:18:00+08:00
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / c6891914f8cbba80e63ee6c5ff20caa3ce687e64    存量差异摘要 = 2026-12-26 已在 main@4a4e9cd 完成第一阶段第 1、2 步 D0 隔离桌面实测；第 1 轮修复复审 CHANGES_REQUESTED（0 P0 / 0 P1 / 8 P2）；第 2 轮闭环修复经独立复审结论 CHANGES_REQUESTED（0 P0 / 1 P1 / 6 P2）；r2b 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径）；r2c 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，4 条中已闭环 3 条，仅剩 A→B→A 回切后 Activity 抽屉旧代次取消 1 处）；用户 2026-12-27 00:07 决定只补该 1 处并补 3 条测试（本轮记为 r2d），已实施补修；其余 5 项窄边界 P2（R2-P2-01 至 R2-P2-05）归档暂缓留存；r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.1    当前重点 = 日常分支管理、合并和冲突恢复    子步骤 = 定向自动化通过，桌面待验
+当前活跃阶段 = M1.1    当前重点 = 日常分支管理、合并和冲突恢复    子步骤 = 第 1、2 步桌面实测通过（0 P0 / 0 P1）；第 2 轮独立复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 6 P2）；r2b 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径）；r2c 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，4 条中已闭环 3 条，仅剩 Activity 抽屉旧代次取消 1 处）；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（r2d），已实施补修；R2-P2-01 至 R2-P2-05 归档暂缓留存；r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收
 当前冻结契约版本 = BRANCH-1    冻结清单 SHA-256 = e774c3c45b20443f8eeda9df4826426f082e8ebea74783dd45740f42864d7d5f
 最近一次绿灯检查点本地 Git Commit SHA = b10cbfd（沿用原账本记录；后续封顶及收窄修复不是新绿灯）
-检查点事务 = TX-BRANCH-001 / 文档调整与定向验证 / c689191 / 非晋级
+检查点事务 = TX-P1-ACCEPT-001 / 第一阶段桌面验收第 1、2 步 / 4a4e9cd / 非晋级
 
 ## 第一阶段进度：分支与合并
 
-**先验[从建分支到合并、冲突恢复](IMPLEMENTATION_PLAN.md#第一阶段验收顺序)，再验远端协作和多仓。** Tower 约 80% 的常用功能是目标，尚无实测覆盖率。写入安全[专项暂停](M1_1_WRITE_SAFETY.md)，保留首败，五项 P0 不豁免；不启动 SAFE-3、G-M1.1 或 12P。
+**先验[从建分支到合并、冲突恢复](IMPLEMENTATION_PLAN.md#第一阶段验收顺序)，再验远端协作和多仓。** Tower 约 80% 的常用功能是目标，尚无实测覆盖率。写入安全[专项暂停](M1_1_WRITE_SAFETY.md)，保留首败，五项 P0 不豁免；当前不声称 G-M1.1 已通过，本轮修复独立复审并提交后，下一步按路线图第 3 步起推进 G-M1.1 同步与多仓桌面验收。SAFE-3 与 12P 仍不启动。
 
 - **已有入口**：单击浏览和显式检出分开。本地分支菜单支持新建、切换、重命名、删除、Merge 和 Rebase。合并确认框显示来源、当前目标和策略，Working Copy 提供继续与中止。
-- **当前差距**：直接检出远端引用会分离 HEAD，不等于创建跟踪分支。合并确认不是逐文件预演。冲突文件需自行在编辑器中打开，主窗口未给文件列表与状态横幅传入 `onOpenInEditor`。
-- **待桌面实测**：用独立数据区和测试仓把 `feature/login` 合入 `main`，核对提交范围、合并方向和历史；再验证冲突后继续与中止。[定向测试](#tx-branch-001--分支主流程定向验证)不能代替这一步。
+- **当前差距**：直接检出远端引用会分离 HEAD，不等于创建跟踪分支。合并确认不是逐文件预演。`onOpenInEditor` 已接线（`src/app/shell-slot-bindings.ts:422,498`、`src/App.svelte:352,384`，对接后端 `repo_open_in_editor`），实机待复核。
+- **桌面实测进展**：2026-12-26 已于 `main@4a4e9cd` 在 D0 隔离环境（`TURRET_ISOLATED_DATA_DIR=/tmp/turret-p1-accept/data`）通过第 1、2 步实机验收（[验收记录](#tx-p1-accept-001--2026-12-26--第一阶段桌面验收第-12-步分支主流程与冲突恢复)，0 P0 / 0 P1 / 3 P2 观察项；第 1 轮修复复审 `CHANGES_REQUESTED` 0 P0 / 0 P1 / 8 P2；第 2 轮闭环修复经独立复审结论 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 6 P2；r2b 定向复审 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 5 P2，`R2-P2-06` CLOSED，`R2-P1-01` PARTIAL 残留 4 条路径；r2c 定向复审 `/tmp/turret-p1-p2fix/r2c-codex-review.md` 结论 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 5 P2，`R2-P2-06` 维持 CLOSED，`R2-P1-01` 仍为 PARTIAL，4 条中已闭环 3 条、仅剩 A→B→A 回切后 Activity 抽屉旧代次取消 1 处；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（本轮记为 r2d），本轮 r2d 已对该点实施补修；其余 5 项窄边界 P2 `R2-P2-01` 至 `R2-P2-05` 继续按用户决策归档暂缓留存、不阻断本轮收口；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收；[定向测试](#tx-branch-001--分支主流程定向验证)不替代桌面实测）。路线图第 3 步起（与远端协作、换仓与复用）及 G-M1.1 同步与多仓桌面验收尚未执行，**G-M1.1 尚未通过**。
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -612,6 +612,25 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
 
 桌面端未启动。`src-tauri/src/lib.rs` 的 `resolve_trusted_app_data_dir` 由 Tauri 解析目录，启动时给书签和凭据元数据管理器使用。测试中的 `AppState::with_data_dir` 不会改变普通桌面进程的目录。不能用真实数据区做验收。未做 Tower 配对、Windows 实机、全量门禁或里程碑晋级。
 
+### TX-P1-ACCEPT-001 · 2026-12-26 · 第一阶段桌面验收第 1、2 步（分支主流程与冲突恢复）
+
+- **基线与隔离口径**：已推送基线 `main@4a4e9cd`（`origin/main` 同为 `4a4e9cd`），验收前后仓库只读干净。在 **D0 隔离环境**（`TURRET_ISOLATED_DATA_DIR=/tmp/turret-p1-accept/data`）执行，全程未访问 `~/Library/Application Support/` 等真实用户应用数据目录；测试夹具位于 `/tmp/turret-p1-accept/repos/`（本地 bare 远端 `origin.git`、双克隆与独立场景仓，`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`，固定身份 `Turret QA <qa@example.invalid>` 与固定时间）。
+- **构建与实机驱动方式（如实说明）**：清理旧 `dist/` 后干净重编前端（`pnpm run build`）与真实桌面二进制（`cd src-tauri && cargo build --release --offline --locked`，26,434,128 字节，`strings` 核验零临时验证脚本残留），真实 Tauri IPC 冒烟 `passed: true`（36 个命令，`appDataDir=/private/tmp/turret-p1-accept/data/app-data`）。通过 `1420` 端口只读代理托管干净 `dist/` 并注入 DOM 事件驱动，在真实隔离桌面进程与真实 Tauri IPC 下完成第 1、2 步实机验收（**非人工鼠标点击**），窗口真实像素截图经 `screencapture -l <WID>` 存至 `/tmp/turret-p1-accept/screenshots/`，完整报告见 `/tmp/turret-p1-accept/acceptance-report.md`。
+- **原生 git 真值核对要点（第 1、2 步全部 PASS）**：
+  - 单击侧栏 `feature/browse` 仅浏览历史，单击前后 `HEAD` 保持 `refs/heads/main` / `aa06c17` 不变；显式右键 Checkout 才切换 `HEAD`。
+  - 新建并切换 `feature/login`，工作区新增 `login.ts` 与 `notes.txt`，仅暂存并提交 `login.ts`：`git show --stat HEAD`（`1c568dc`）只含 `login.ts`，`notes.txt` 完整留于工作区；切回 `main` 后未丢失。
+  - 快进合并：`HEAD == feature/login == 1c568dc`，`rev-list --parents -n 1 HEAD` 为单父 `1c568dc aa06c17`；再次合并提示「已是最新」且历史零变化；已合并分支可通过安全删除（`-d`）删除。
+  - 分叉合并（`step1-diverge`）：创建双父合并提交 `037a0b8`（父 `eda055b 223f7c0`），History 切换 P1/P2 Diff 分别对应 `diverge.txt` 与 `main-side.txt`，与 `git diff --stat HEAD^1 HEAD` / `HEAD^2 HEAD` 一致。
+  - 分支管理与保护（`step2-branch`）：重命名保留原 OID `aa06c17`；当前分支禁用 Delete；未合并分支普通删除（`-d`）安全拒绝且分支与对象完整；带会被覆盖本地改动的 Checkout 被拒绝，`HEAD` 与 `shared.txt` 改动完整保留。
+  - 冲突 → Abort（`step2-conflict-abort`）：进入 `Merging` 冲突态（`UU shared.txt`、`.git/MERGE_HEAD`、Continue 禁用且无 Skip）；Abort 后 `.git/MERGE_HEAD` 消失，HEAD、分支引用、`status`、`ls-files -s` 与工作树文件 SHA-256 与合并前快照逐行一致。
+  - 冲突 → Continue（`step2-conflict-continue`）：解决文件但未暂存时 Continue 仍禁用；暂存 `shared.txt` 后 Continue 生成双父合并提交 `2bf292b`（父 `63032c3 8637c7c`），工作区干净。
+  - Rebase（`step2-rebase`）：`feature/rebase-me` 重放至 `main`（`1c73aa4`）形成线性历史 `442c577 → e8a7873 → 1c73aa4(main) → aa06c17`，首个重放提交父节点等于 `main`，无残留变基目录且 `main` 未移动。
+- **验收结论与 3 个 P2 观察项**：第 1、2 步功能全部通过，**0 P0 / 0 P1**；记录 **3 个 P2 观察项**（第 1 轮修复经独立复审结论为 `CHANGES_REQUESTED`，0 P0 / 0 P1 / 8 P2；第 2 轮闭环修复经独立复审结论为 `CHANGES_REQUESTED`，0 P0 / 1 P1 / 6 P2；r2b 定向独立复审报告 `/tmp/turret-p1-p2fix/r2b-codex-review.md` 结论为 `CHANGES_REQUESTED`（0 P0 / 1 P1 / 5 P2）：`R2-P2-06` 已 `CLOSED`，`R2-P1-01` 为 `PARTIAL`（3 条按钮跨仓路径通过，残留 4 条路径）；随后实施 r2c 窄修，r2c 定向独立复审报告 `/tmp/turret-p1-p2fix/r2c-codex-review.md` 结论为 `CHANGES_REQUESTED`（0 P0 / 1 P1 / 5 P2）：`R2-P2-06` 维持 `CLOSED`，`R2-P1-01` 仍为 `PARTIAL`（4 条残留路径中已闭环 3 条：快捷键跨仓通用错误条、A→B→A 回切底栏错误、同 `code+message` 无 `operationId` 错误身份；仅剩 1 处：A→B→A 回切后 Activity 抽屉仍可取消旧代次同步任务）；用户于 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（本轮记为 r2d），本轮 r2d 已对该点实施补修并补齐 3 条回归测试；其余 5 项窄边界 P2 `R2-P2-01` 至 `R2-P2-05` 继续按用户决策归档暂缓留存，记录于 `/tmp/turret-p1-p2fix/r2-residual-p2.md`、不阻断本轮收口；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收）：
+  1. `P2-A`：脏工作区覆盖保护拒绝 Checkout 时，顶部通知准确，但工作区错误卡片误显示 `RepoConflict` /「工作区仍存在未解决冲突」（截图 09）——**已实施修复且 `R2-P2-06` 维持 `CLOSED`；窄边界 `R2-P2-02`、`R2-P2-04` 按用户决策归档暂缓留存；当前工作区尚未提交**；
+  2. `P2-B`：Merge 冲突进入可恢复冲突中间态后，Activity 误标红色「失败 1」（实机观察，截图 10；Rebase 实机证据为正常线性重放，Rebase 冲突处理与恢复为自动化测试的扩展覆盖，未做 Rebase 冲突实机验收）——**已实施修复；窄边界 `R2-P2-01`、`R2-P2-03` 按用户决策归档暂缓留存；当前工作区尚未提交**；
+  3. `P2-C`：1280px 常规宽度下顶栏分支标签与 History 引用胶囊对带斜杠分支名过早截断（截图 13）——**已实施修复；r2c 定向复审裁定 `R2-P1-01` 仍为 `PARTIAL`（4 条残留中已闭环快捷键跨仓错误、A→B→A 回切底栏、同文案无 `operationId` 错误身份 3 条，仅剩 Activity 抽屉旧代次取消 1 处），本轮 r2d 已按用户 00:07 决策仅对该 Activity 抽屉取消守卫实施补修并补齐 3 条回归测试；窄边界 `R2-P2-05` 按用户决策归档暂缓留存；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收**。
+- **边界声明**：本次仅完成第一阶段验收顺序第 1、2 步；路线图第 3 步起（与远端协作、换仓与复用）及 G-M1.1 同步与多仓桌面验收尚未执行，**G-M1.1 尚未通过**，不进入 12P。
+
 ## 本地检查点与恢复
 | 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
 |---|---|---|---|---|---|---|
@@ -637,6 +656,7 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
 | TX-SAFE-002 | SAFE-1 机制验证（非绿灯） | 265153b + SAFE-I 子项 | SAFE-1 / 见上方分包证据 | BLOCKED（执行期与取消保护未满足） | NONE | 先审定保护边界，不接入原型 |
 | TX-SAFE-003 | SAFE-2 Clone 隔离试验（非绿灯） | c689191 | SAFE-2 / 见上方原始与对照证据 | BLOCKED（接收区未隔离、解析取消有余留） | NONE | 不接入原型，先审定隔离和释放机制 |
 | TX-BRANCH-001 | 第一阶段分支体验（非晋级） | f0a0e46 | BRANCH-1 | 定向 34 项通过，真实桌面待验 | NONE | 核实桌面应用数据隔离，验证前两步 |
+| TX-P1-ACCEPT-001 | 第一阶段桌面验收第 1、2 步（非晋级） | 4a4e9cd | main@4a4e9cd（D0 隔离实机验收 + 1420 只读代理 DOM 驱动） | PASS（第 1、2 步全过，0 P0 / 0 P1 / 3 P2 观察项；第 1 轮修复复审 CHANGES_REQUESTED 0 P0 / 0 P1 / 8 P2；第 2 轮复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 6 P2；r2b 定向复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 5 P2：R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径；r2c 定向复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 5 P2：R2-P2-06 维持 CLOSED，R2-P1-01 仍为 PARTIAL，4 条中已闭环 3 条、仅剩 Activity 抽屉旧代次取消 1 处；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（r2d），本轮 r2d 已对该点实施补修；R2-P2-01 至 R2-P2-05 继续暂缓留存归档于 /tmp/turret-p1-p2fix/r2-residual-p2.md；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收；G-M1.1 未通过） | NONE | r2d 定向独立复审已 PASS 并完成本地小步提交，推进路线图第 3 步起（与远端协作、换仓与复用）/ G-M1.1 同步与多仓桌面验收 |
 
 未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001 至 TX-SAFE-003 / 暂停专项，影响主流程时单独处理
-下一波次唯一启动指令 = 在独立应用数据环境验证桌面分支主流程：先建分支、提交、切回并合并，再核对冲突后继续及中止。未确认隔离不启动，不触及用户仓。
+下一波次唯一启动指令 = 本轮 r2d（R2-P1-01 残留 Activity 抽屉旧代次同步取消守卫补修与 3 条回归测试）定向独立复审已 PASS 并完成本地小步提交后（R2-P2-06 维持 CLOSED，R2-P2-01 至 R2-P2-05 继续按用户决策归档暂缓留存、不阻断本轮收口），在 D0 隔离桌面环境按路线图第 3 步起（与远端协作、换仓与复用）推进 G-M1.1 同步与多仓桌面验收；不跳过安全约束，不声称 G-M1.1 已通过，SAFE-3 与 12P 仍不启动。
