@@ -11,6 +11,7 @@ import { generateUniqueOperationId } from './operation-id';
 import {
   buildBranchCancelledNotice,
   classifyBranchCommandError,
+  tagBranchCommandErrorFeedback,
 } from './branch-operation-feedback';
 import type { BranchOperationDeps } from './branch-operation-support';
 import {
@@ -164,6 +165,21 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         });
         return null;
       }
+      const rescannedOnCreateFail = await support.ensureFailedWriteRecoveryState({
+        targetRepoId,
+        capturedGen,
+        actionLabel: `创建分支 ${payload.name}：`,
+        error: normalized,
+      });
+      tagBranchCommandErrorFeedback(
+        normalized,
+        classifyBranchCommandError(
+          'create',
+          normalized,
+          undefined,
+          rescannedOnCreateFail,
+        ),
+      );
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(normalized, {
           repoId: targetRepoId,
@@ -171,7 +187,12 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         });
         emitBranchNotice(
           deps,
-          classifyBranchCommandError('create', normalized, `创建分支 ${payload.name}`),
+          classifyBranchCommandError(
+            'create',
+            normalized,
+            `创建分支 ${payload.name}`,
+            rescannedOnCreateFail,
+          ),
         );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});
@@ -321,6 +342,24 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         return null;
       }
 
+      const rescannedOnCheckoutFail = await support.ensureFailedWriteRecoveryState({
+        targetRepoId,
+        capturedGen,
+        actionLabel: `检出 ${displayRef}：`,
+        error: normalized,
+      });
+      const checkoutActiveSnap =
+        rescannedOnCheckoutFail ??
+        (repoStore.snapshot?.repoId === targetRepoId ? repoStore.snapshot : null);
+      tagBranchCommandErrorFeedback(
+        normalized,
+        classifyBranchCommandError(
+          'checkout',
+          normalized,
+          undefined,
+          checkoutActiveSnap,
+        ),
+      );
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(normalized, {
           repoId: targetRepoId,
@@ -328,12 +367,19 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         });
         emitBranchNotice(
           deps,
-          classifyBranchCommandError('checkout', normalized, `检出 ${displayRef}`),
+          classifyBranchCommandError(
+            'checkout',
+            normalized,
+            `检出 ${displayRef}`,
+            checkoutActiveSnap,
+          ),
         );
-        void rescanRepoSnapshot(targetRepoId).catch(() => {});
-        void loadRefsForActiveRepo(targetRepoId, capturedGen, {
-          invalidateHistoryOnRefChange: false,
-        });
+        if (rescannedOnCheckoutFail === null) {
+          void rescanRepoSnapshot(targetRepoId).catch(() => {});
+          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+            invalidateHistoryOnRefChange: false,
+          });
+        }
       }
       activityController.failTask(task.taskId, normalized);
       if (options?.rethrowError === true) {
@@ -456,6 +502,21 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         });
         return null;
       }
+      const rescannedOnRenameFail = await support.ensureFailedWriteRecoveryState({
+        targetRepoId,
+        capturedGen,
+        actionLabel: `重命名分支 ${oldName}：`,
+        error: normalized,
+      });
+      tagBranchCommandErrorFeedback(
+        normalized,
+        classifyBranchCommandError(
+          'rename',
+          normalized,
+          undefined,
+          rescannedOnRenameFail,
+        ),
+      );
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(normalized, {
           repoId: targetRepoId,
@@ -463,7 +524,12 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         });
         emitBranchNotice(
           deps,
-          classifyBranchCommandError('rename', normalized, `重命名分支 ${oldName}`),
+          classifyBranchCommandError(
+            'rename',
+            normalized,
+            `重命名分支 ${oldName}`,
+            rescannedOnRenameFail,
+          ),
         );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});

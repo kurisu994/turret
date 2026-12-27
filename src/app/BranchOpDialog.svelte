@@ -2,8 +2,9 @@
   // 分支轻量操作对话框视图（Rename / Delete / Merge / Rebase / Checkout）：
   // 集成结构化确认摘要（来源/目标/策略/风险）、错误分类下一步指引、900px 窄窗滚动表单与无障碍 Escape 保护。
   import { onDestroy, untrack } from 'svelte';
-  import type { HeadKind } from '$lib/ipc';
+  import type { HeadKind, RepoSnapshot } from '$lib/ipc';
   import { captureBranchFocusTarget } from '../components/toolbar/Branch.helpers';
+  import { redactActivityText } from '../components/toolbar/Activity.redact';
   import type { BranchFocusableTarget } from '../components/toolbar/Branch.types';
   import BranchOpSummaryCard from './BranchOpSummaryCard.svelte';
   import {
@@ -18,6 +19,7 @@
     classifyBranchCommandError,
     type ShellNoticePayload,
   } from './branch-operation-feedback';
+  import { formatRawDiagnosticDetailForDisplay } from './sync-outcome';
 
   let {
     dialog,
@@ -27,6 +29,7 @@
     headKind = null,
     headOid = null,
     browsingRefName = null,
+    snapshot = null,
     onClose,
     onSubmit,
     onDialogChange,
@@ -39,6 +42,8 @@
     headOid?: string | null;
     /** 侧栏当前正在浏览的历史引用（用于 Merge/Rebase 摘要明确区分实际 HEAD） */
     browsingRefName?: string | null;
+    /** 当前仓库权威快照（用于未预绑 errorFeedback 时保持与主壳一致的零冲突分类） */
+    snapshot?: RepoSnapshot | null;
     onClose: () => void;
     onSubmit: (event: SubmitEvent) => void;
     onDialogChange: (next: BranchOpDialogState) => void;
@@ -55,11 +60,45 @@
     }),
   );
 
+  // R3-P2-07：优先复用已结合权威补扫快照得出的结构化反馈，未预绑时结合当前快照统一分类，防止脱离快照二次误判
   const errorFeedback = $derived<ShellNoticePayload | null>(
     dialog.error !== null
-      ? classifyBranchCommandError(dialog.kind, dialog.error)
+      ? (dialog.errorFeedback ??
+          classifyBranchCommandError(dialog.kind, dialog.error, undefined, snapshot))
       : null,
   );
+
+  // R3-P2-07：正文使用结构化分类后的清洗文案（覆盖保护与非冲突拒绝绝不展示误导性「发生冲突」前缀）
+  const errorDisplayMessage = $derived.by<string>(() => {
+    if (dialog.error === null) {
+      return '';
+    }
+    const rawMsg =
+      errorFeedback !== null && errorFeedback.message.trim().length > 0
+        ? errorFeedback.message
+        : dialog.error.message;
+    const sanitized = redactActivityText(rawMsg).trim();
+    const codePrefix = `[${dialog.error.code}]`;
+    return sanitized.startsWith(codePrefix)
+      ? sanitized
+      : `${codePrefix} ${sanitized}`;
+  });
+
+  // 原始脱敏诊断（已剥离后端误导性「发生冲突：」中文前缀）保留在可展开详情区供排障
+  const errorDetailText = $derived.by<string | null>(() => {
+    if (dialog.error === null) {
+      return null;
+    }
+    const rawDetail = formatRawDiagnosticDetailForDisplay(dialog.error);
+    if (rawDetail === null) {
+      return null;
+    }
+    const sanitizedDetail = redactActivityText(rawDetail).trim();
+    if (sanitizedDetail.length === 0 || errorDisplayMessage.includes(sanitizedDetail)) {
+      return null;
+    }
+    return sanitizedDetail;
+  });
 
   const checkoutTargetCategory = $derived(
     dialog.kind === 'checkout'
@@ -275,6 +314,7 @@
                     newName: e.currentTarget.value,
                     touched: true,
                     error: null,
+                    errorFeedback: null,
                   });
                 }
               }}
@@ -324,6 +364,7 @@
                     ...dialog,
                     force: e.currentTarget.checked,
                     error: null,
+                    errorFeedback: null,
                   });
                 }
               }}
@@ -350,6 +391,7 @@
                     ...dialog,
                     noFastForward: e.currentTarget.checked,
                     error: null,
+                    errorFeedback: null,
                   });
                 }
               }}
@@ -379,6 +421,7 @@
                     ...dialog,
                     targetRef: e.currentTarget.value,
                     error: null,
+                    errorFeedback: null,
                   });
                 }
               }}
@@ -413,6 +456,7 @@
                     ...dialog,
                     targetRef: e.currentTarget.value,
                     error: null,
+                    errorFeedback: null,
                   });
                 }
               }}
@@ -432,9 +476,15 @@
             {#if errorFeedback?.title}
               <strong class="error-banner-title">{errorFeedback.title}</strong>
             {/if}
-            <p class="error-banner-message">
-              [{dialog.error.code}] {dialog.error.message}
+            <p class="error-banner-message" data-testid="branch-op-dialog-error-message">
+              {errorDisplayMessage}
             </p>
+            {#if errorDetailText !== null}
+              <details class="error-banner-details" data-testid="branch-op-dialog-error-details">
+                <summary class="error-banner-details-summary">查看原始诊断详情</summary>
+                <pre class="error-banner-details-body" data-testid="branch-op-dialog-error-detail-text">{errorDetailText}</pre>
+              </details>
+            {/if}
             {#if errorFeedback?.nextStep}
               <p class="error-banner-next" data-testid="branch-op-dialog-error-next-step">
                 下一步：{errorFeedback.nextStep}
@@ -748,5 +798,29 @@
 
   .error-banner-next {
     color: var(--text-primary);
+  }
+
+  .error-banner-details {
+    margin: 0;
+    padding-top: var(--space-half);
+  }
+
+  .error-banner-details-summary {
+    cursor: pointer;
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+  }
+
+  .error-banner-details-body {
+    margin: var(--space-1) 0 0;
+    padding: var(--space-1-5);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 </style>

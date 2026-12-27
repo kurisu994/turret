@@ -23,7 +23,9 @@ import {
   type BranchOpDialogState,
 } from './branch-dialog-model';
 import {
+  classifyBranchCommandError,
   formatShellNoticePlainText,
+  readBranchCommandErrorFeedback,
   type ShellNoticePayload,
 } from './branch-operation-feedback';
 import { resolveFullRefNameForEntry } from './ref-tree';
@@ -377,8 +379,31 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       );
     };
 
+    const resolveDialogErrorFeedback = (
+      kind: BranchOpDialogState['kind'],
+      rawError: unknown,
+      normalized: CommandError,
+    ): ShellNoticePayload => {
+      const bound =
+        readBranchCommandErrorFeedback(rawError) ??
+        readBranchCommandErrorFeedback(normalized);
+      if (bound !== null) {
+        return bound;
+      }
+      const activeSnap =
+        repoStore.snapshot !== null && repoStore.snapshot.repoId === dialog.repoId
+          ? repoStore.snapshot
+          : null;
+      return classifyBranchCommandError(kind, normalized, undefined, activeSnap);
+    };
+
     if (dialog.kind === 'rename') {
-      deps.setBranchOpDialog({ ...dialog, touched: true, error: null });
+      deps.setBranchOpDialog({
+        ...dialog,
+        touched: true,
+        error: null,
+        errorFeedback: null,
+      });
       const validation = evaluateRenameDialogValidation(
         dialog,
         deps.getActiveLocalBranchNames(),
@@ -386,7 +411,13 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       if (!validation.valid) {
         return;
       }
-      deps.setBranchOpDialog({ ...dialog, touched: true, submitting: true, error: null });
+      deps.setBranchOpDialog({
+        ...dialog,
+        touched: true,
+        submitting: true,
+        error: null,
+        errorFeedback: null,
+      });
       try {
         const result = await deps.executeRenameBranch(
           dialog.entry.shortName,
@@ -405,7 +436,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
         const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
         const current = deps.getBranchOpDialog();
         if (isSameDialogSession() && current?.kind === 'rename') {
-          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+          deps.setBranchOpDialog({
+            ...current,
+            submitting: false,
+            error: normalized,
+            errorFeedback: resolveDialogErrorFeedback('rename', err, normalized),
+          });
         }
       }
       return;
@@ -415,7 +451,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       if (dialog.requiresReconfirmation) {
         return;
       }
-      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      deps.setBranchOpDialog({
+        ...dialog,
+        submitting: true,
+        error: null,
+        errorFeedback: null,
+      });
       try {
         const result = await deps.executeDeleteBranch({
           fullRefName: dialog.fullRefName,
@@ -442,6 +483,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
             submitting: false,
             requiresReconfirmation: needsReconfirm,
             error: normalized,
+            errorFeedback: resolveDialogErrorFeedback('delete', err, normalized),
           });
         }
       }
@@ -449,7 +491,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
     }
 
     if (dialog.kind === 'merge') {
-      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      deps.setBranchOpDialog({
+        ...dialog,
+        submitting: true,
+        error: null,
+        errorFeedback: null,
+      });
       // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
       const refArg = resolveFullRefNameForEntry(dialog.entry);
       try {
@@ -475,14 +522,24 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
         const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
         const current = deps.getBranchOpDialog();
         if (isSameDialogSession() && current?.kind === 'merge') {
-          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+          deps.setBranchOpDialog({
+            ...current,
+            submitting: false,
+            error: normalized,
+            errorFeedback: resolveDialogErrorFeedback('merge', err, normalized),
+          });
         }
       }
       return;
     }
 
     if (dialog.kind === 'rebase') {
-      deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+      deps.setBranchOpDialog({
+        ...dialog,
+        submitting: true,
+        error: null,
+        errorFeedback: null,
+      });
       // C-R1-P1-02：统一向后端传完整引用（refs/heads/...、refs/remotes/...、refs/tags/...），绝不降为短名
       const refArg = resolveFullRefNameForEntry(dialog.entry);
       try {
@@ -506,7 +563,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
         const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
         const current = deps.getBranchOpDialog();
         if (isSameDialogSession() && current?.kind === 'rebase') {
-          deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+          deps.setBranchOpDialog({
+            ...current,
+            submitting: false,
+            error: normalized,
+            errorFeedback: resolveDialogErrorFeedback('rebase', err, normalized),
+          });
         }
       }
       return;
@@ -523,6 +585,7 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
           retryable: false,
           details: null,
         },
+        errorFeedback: null,
       });
       return;
     }
@@ -538,7 +601,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
     if (checkoutClassification.category === 'already_head') {
       return;
     }
-    deps.setBranchOpDialog({ ...dialog, submitting: true, error: null });
+    deps.setBranchOpDialog({
+      ...dialog,
+      submitting: true,
+      error: null,
+      errorFeedback: null,
+    });
     try {
       const result = await deps.executeCheckoutRef(target, { rethrowError: true });
       if (result === null) {
@@ -554,7 +622,12 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       const normalized = deps.sanitizeToolbarError(normalizeCommandError(err));
       const current = deps.getBranchOpDialog();
       if (isSameDialogSession() && current?.kind === 'checkout') {
-        deps.setBranchOpDialog({ ...current, submitting: false, error: normalized });
+        deps.setBranchOpDialog({
+          ...current,
+          submitting: false,
+          error: normalized,
+          errorFeedback: resolveDialogErrorFeedback('checkout', err, normalized),
+        });
       }
     }
   }

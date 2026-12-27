@@ -10,6 +10,8 @@
     getActivityStatusLabel,
     formatActivityDuration,
     type ActivityTaskStatus,
+    type ActivityConflictTaskDisplayState,
+    type ActivityRepoConflictState,
     type ActivityHookOutputPayload,
     type ActivityOutputStream,
     type ActivityOutputLine,
@@ -35,15 +37,21 @@
     createActivityController,
     ACTIVITY_COMMIT_HOOK_EVENT,
   } from './Activity.controller';
-  import { isRecoverableConflictError } from './Activity.taskModel';
+  import {
+    isRecoverableConflictError,
+    resolveActivityTaskConflictDisplayState,
+    resolveErrorLogOutputs,
+  } from './Activity.taskModel';
   export {
     DEFAULT_MAX_LINES_PER_TASK, DEFAULT_MAX_TASKS, BACKEND_OPERATION_CANCEL_PREFIX,
     TERMINAL_ACTIVITY_STATUSES, invokeCancelBackendOperation, isTerminalActivityStatus,
     getActivityStatusLabel, formatActivityDuration, isSensitiveKeyName,
     redactActivityText, redactUnknownValue, redactCommandError,
     computeActivitySummary, createActivityController, isRecoverableConflictError,
+    resolveActivityTaskConflictDisplayState, resolveErrorLogOutputs,
     ACTIVITY_COMMIT_HOOK_EVENT,
-    type ActivityTaskStatus, type ActivityHookOutputPayload, type ActivityOutputStream,
+    type ActivityTaskStatus, type ActivityConflictTaskDisplayState, type ActivityRepoConflictState,
+    type ActivityHookOutputPayload, type ActivityOutputStream,
     type ActivityOutputLine, type ActivityTaskRecord, type ActivityTaskSummary,
     type ActivitySummaryContext, type StartActivityTaskInput, type AppendActivityOutputInput,
     type ActivityCancelContext, type ActivityCancelHandler, type ActivityControllerState, type ActivityControllerOptions,
@@ -160,16 +168,81 @@
     return activeController.getState();
   });
 
+  const summaryContext = $derived.by<ActivitySummaryContext>(() => {
+    void stateVersionTick;
+    return {
+      ...(activeRepoId !== undefined ? { activeRepoId } : {}),
+      ...(activeSnapshot !== undefined ? { activeSnapshot } : {}),
+      ...(controllerState.repoConflictTracking !== undefined
+        ? { repoConflictTracking: controllerState.repoConflictTracking }
+        : {}),
+    };
+  });
+
   const displaySummary = $derived.by<ActivityTaskSummary>(() => {
     void stateVersionTick;
     if (activeRepoId !== undefined || activeSnapshot !== undefined) {
-      return activeController.getSummary({
-        ...(activeRepoId !== undefined ? { activeRepoId } : {}),
-        ...(activeSnapshot !== undefined ? { activeSnapshot } : {}),
-      });
+      return activeController.getSummary(summaryContext);
     }
     return controllerState.summary;
   });
+
+  /** 获取任务在当前仓库上下文下的展示状态文案（严格区分当前未解决冲突、等待 Continue 与历史已恢复冲突） */
+  function resolveTaskStatusDisplay(task: ActivityTaskRecord): {
+    label: string;
+    pillClass: string;
+    conflictLifecycle: ActivityConflictTaskDisplayState | null;
+  } {
+    if (task.status === 'running' && task.cancelling) {
+      return {
+        label: '正在取消',
+        pillClass: 'status-pill-running',
+        conflictLifecycle: null,
+      };
+    }
+    if (task.status === 'conflict') {
+      const lifecycle = resolveActivityTaskConflictDisplayState(
+        task,
+        controllerState.tasks,
+        summaryContext,
+      );
+      if (lifecycle === 'active_conflict') {
+        return {
+          label: '冲突待解决',
+          pillClass: 'status-pill-conflict',
+          conflictLifecycle: lifecycle,
+        };
+      }
+      if (lifecycle === 'pending_continue') {
+        return {
+          label: '待继续',
+          pillClass: 'status-pill-pending-continue',
+          conflictLifecycle: lifecycle,
+        };
+      }
+      return {
+        label: '已恢复冲突',
+        pillClass: 'status-pill-resolved-conflict',
+        conflictLifecycle: lifecycle,
+      };
+    }
+    return {
+      label: getActivityStatusLabel(task.status),
+      pillClass: `status-pill-${task.status}`,
+      conflictLifecycle: null,
+    };
+  }
+
+  const selectedTaskDisplay = $derived.by(() =>
+    effectiveSelectedTask ? resolveTaskStatusDisplay(effectiveSelectedTask) : null,
+  );
+
+  const tasksWithDisplay = $derived.by(() =>
+    controllerState.tasks.map((task) => ({
+      task,
+      display: resolveTaskStatusDisplay(task),
+    })),
+  );
 
   const effectiveSelectedTask = $derived.by<ActivityTaskRecord | null>(() => {
     const tasks = controllerState.tasks;
@@ -290,6 +363,7 @@
     data-modal="false"
     data-running-count={displaySummary.runningCount}
     data-conflict-count={displaySummary.conflictCount}
+    data-pending-continue-count={displaySummary.pendingContinueCount ?? 0}
     data-failed-count={displaySummary.failedCount}
     data-active-subscriptions={controllerState.activeSubscriptionCount}
   >
@@ -307,6 +381,11 @@
               !displaySummary.hasFailure &&
               displaySummary.hasConflict &&
               'activity-badge-conflict',
+            !displaySummary.hasRunning &&
+              !displaySummary.hasFailure &&
+              !displaySummary.hasConflict &&
+              displaySummary.hasPendingContinue &&
+              'activity-badge-pending-continue',
           ]}
           data-testid="activity-summary-badge"
           aria-live="polite"
@@ -317,6 +396,8 @@
             失败 {displaySummary.failedCount}
           {:else if displaySummary.hasConflict}
             冲突待解决 {displaySummary.conflictCount}
+          {:else if displaySummary.hasPendingContinue}
+            等待继续 {displaySummary.pendingContinueCount ?? 1}
           {:else}
             空闲
           {/if}
@@ -364,7 +445,7 @@
           aria-label="活动任务列表"
           data-testid="activity-task-list"
         >
-          {#each controllerState.tasks as task (task.taskId)}
+          {#each tasksWithDisplay as { task, display: taskDisplay } (task.taskId)}
             <button
               type="button"
               class={[
@@ -374,6 +455,7 @@
               data-testid={`activity-task-item-${task.taskId}`}
               data-task-id={task.taskId}
               data-task-status={task.status}
+              data-conflict-lifecycle={taskDisplay.conflictLifecycle ?? ''}
               data-task-cancelling={task.cancelling ? 'true' : 'false'}
               aria-current={effectiveSelectedTask?.taskId === task.taskId ? 'true' : undefined}
               onclick={() => handleSelectTask(task.taskId)}
@@ -381,12 +463,11 @@
               <div class="task-item-top">
                 <span class="task-item-title">{task.title}</span>
                 <span
-                  class={['status-pill', `status-pill-${task.status}`]}
+                  class={['status-pill', taskDisplay.pillClass]}
                   data-testid={`activity-task-status-${task.taskId}`}
+                  data-conflict-lifecycle={taskDisplay.conflictLifecycle ?? ''}
                 >
-                  {task.status === 'running' && task.cancelling
-                    ? '正在取消'
-                    : getActivityStatusLabel(task.status)}
+                  {taskDisplay.label}
                 </span>
               </div>
               <div class="task-item-meta">
@@ -398,12 +479,13 @@
         </aside>
 
         <!-- 右侧选中任务详情、状态徽章、取消按钮与分色实时日志流 -->
-        {#if effectiveSelectedTask}
+        {#if effectiveSelectedTask && selectedTaskDisplay}
           <div
             class="activity-detail"
             data-testid="activity-detail"
             data-selected-task-id={effectiveSelectedTask.taskId}
             data-selected-task-status={effectiveSelectedTask.status}
+            data-conflict-lifecycle={selectedTaskDisplay.conflictLifecycle ?? ''}
             data-selected-task-cancelling={effectiveSelectedTask.cancelling ? 'true' : 'false'}
           >
             <div class="activity-detail-bar">
@@ -415,13 +497,11 @@
                   {effectiveSelectedTask.operationType}
                 </span>
                 <span
-                  class={['status-pill', `status-pill-${effectiveSelectedTask.status}`]}
+                  class={['status-pill', selectedTaskDisplay.pillClass]}
                   data-testid="activity-detail-status"
+                  data-conflict-lifecycle={selectedTaskDisplay.conflictLifecycle ?? ''}
                 >
-                  {effectiveSelectedTask.status === 'running' &&
-                  effectiveSelectedTask.cancelling
-                    ? '正在取消'
-                    : getActivityStatusLabel(effectiveSelectedTask.status)}
+                  {selectedTaskDisplay.label}
                 </span>
                 <span class="detail-duration" data-testid="activity-detail-duration">
                   耗时 {formatActivityDuration(effectiveSelectedTask.durationMs)}
@@ -459,15 +539,29 @@
                 class={[
                   'activity-error-banner',
                   effectiveSelectedTask.status === 'conflict' &&
+                    selectedTaskDisplay.conflictLifecycle === 'active_conflict' &&
                     'activity-conflict-banner',
+                  effectiveSelectedTask.status === 'conflict' &&
+                    selectedTaskDisplay.conflictLifecycle === 'pending_continue' &&
+                    'activity-pending-continue-banner',
+                  effectiveSelectedTask.status === 'conflict' &&
+                    selectedTaskDisplay.conflictLifecycle === 'resolved_history' &&
+                    'activity-resolved-conflict-banner',
                 ]}
                 role={effectiveSelectedTask.status === 'conflict' ? 'status' : 'alert'}
                 data-testid="activity-error-summary"
                 data-error-code={effectiveSelectedTask.errorCode ?? ''}
                 data-task-status={effectiveSelectedTask.status}
+                data-conflict-lifecycle={selectedTaskDisplay.conflictLifecycle ?? ''}
               >
                 {#if effectiveSelectedTask.status === 'conflict'}
-                  <strong class="error-code">[冲突待解决]</strong>
+                  {#if selectedTaskDisplay.conflictLifecycle === 'active_conflict'}
+                    <strong class="error-code">[冲突待解决]</strong>
+                  {:else if selectedTaskDisplay.conflictLifecycle === 'pending_continue'}
+                    <strong class="error-code">[冲突已解决·待继续]</strong>
+                  {:else}
+                    <strong class="error-code">[历史冲突·已恢复]</strong>
+                  {/if}
                 {:else if effectiveSelectedTask.errorCode}
                   <strong class="error-code">[{effectiveSelectedTask.errorCode}]</strong>
                 {/if}
@@ -579,6 +673,11 @@
   .activity-badge-conflict {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
+  }
+
+  .activity-badge-pending-continue {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
   }
 
   .activity-non-modal-hint {
@@ -777,6 +876,16 @@
     color: var(--status-warning-text);
   }
 
+  .status-pill-pending-continue {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
+  }
+
+  .status-pill-resolved-conflict {
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
   .status-pill-failed {
     background: var(--status-error-bg);
     color: var(--status-error-text);
@@ -801,6 +910,16 @@
   .activity-conflict-banner {
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
+  }
+
+  .activity-pending-continue-banner {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
+  }
+
+  .activity-resolved-conflict-banner {
+    background: var(--bg-surface);
+    color: var(--text-secondary);
   }
 
   .error-code {

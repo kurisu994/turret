@@ -15,6 +15,7 @@ import {
   classifyRebaseOutcome,
   formatShellNoticePlainText,
   resolveLatestRefTargetOid,
+  tagBranchCommandErrorFeedback,
 } from './branch-operation-feedback';
 import { isRecoverableConflictError } from '../components/toolbar/Activity.taskModel';
 import { isBranchConflictError } from './sync-outcome';
@@ -117,6 +118,20 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
             expectedStateVersion: snap.stateVersion,
           });
 
+      // R3-P2-06：核对响应快照版本是否已严格落后于当前已确认版本水位，避免过期响应重新激活冲突
+      const currentStoreSnap =
+        repoStore.snapshot !== null && repoStore.snapshot.repoId === targetRepoId
+          ? repoStore.snapshot
+          : null;
+      const isOlderThanStore =
+        currentStoreSnap !== null &&
+        (response.snapshot.stateVersion < currentStoreSnap.stateVersion ||
+          (response.snapshot.stateVersion === currentStoreSnap.stateVersion &&
+            response.snapshot.indexVersion < currentStoreSnap.indexVersion));
+      const isOlderThanActivity =
+        activityController.isRepoSnapshotStale?.(response.snapshot) === true;
+      const isStaleResponseSnapshot = isOlderThanStore || isOlderThanActivity;
+
       const applied = applyTransactionalRepoAndRefs({
         targetRepoId,
         capturedGen,
@@ -126,6 +141,7 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
       });
       const sameSessionAfterApply =
         applied.snapshotApplied &&
+        !isStaleResponseSnapshot &&
         isSameActiveRepoSession(targetRepoId, capturedGen);
       activityController.syncRepoSnapshot?.(response.snapshot, {
         setActive: sameSessionAfterApply,
@@ -162,22 +178,49 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
           response.snapshot.conflictCount,
           response.snapshot.conflictedPaths.length,
         );
+        if (sameSessionAfterApply) {
+          switchToWorkingCopyView();
+          emitBranchNotice(deps, outcome.notice);
+        }
+        const resolvedOpKind =
+          response.snapshot.operationKind !== 'None'
+            ? response.snapshot.operationKind
+            : isMerge
+              ? 'Merging'
+              : 'Rebasing';
+        activityController.markConflict(
+          task.taskId,
+          {
+            code: 'RepoConflict',
+            message: formatShellNoticePlainText(outcome.notice),
+            retryable: false,
+            details: {
+              reason: isMerge ? 'merge_conflict' : 'rebase_conflict',
+              operationKind: response.snapshot.operationKind,
+              conflictCount,
+              conflictedPaths: response.snapshot.conflictedPaths,
+            },
+          },
+          {
+            snapshotStateVersion: response.snapshot.stateVersion,
+            snapshotIndexVersion: response.snapshot.indexVersion,
+            operationKind: resolvedOpKind,
+            stale: isStaleResponseSnapshot,
+          },
+        );
+        return { ok: false, conflictTakeover: !isStaleResponseSnapshot };
+      }
+
+      // 形态 A1：响应返回 Ok(BranchOperationResponse) 且快照无冲突但停留在进行中操作（待 Continue）-> 切回 Working Copy 提示待继续，不误标冲突
+      if (outcome.resultKind === 'pending_continue') {
         if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
           switchToWorkingCopyView();
           emitBranchNotice(deps, outcome.notice);
         }
-        activityController.markConflict(task.taskId, {
-          code: 'RepoConflict',
-          message: formatShellNoticePlainText(outcome.notice),
-          retryable: false,
-          details: {
-            reason: isMerge ? 'merge_conflict' : 'rebase_conflict',
-            operationKind: response.snapshot.operationKind,
-            conflictCount,
-            conflictedPaths: response.snapshot.conflictedPaths,
-          },
+        activityController.completeTask(task.taskId, {
+          message: outcome.activityMessage,
         });
-        return { ok: false, conflictTakeover: true };
+        return { ok: true, conflictTakeover: false };
       }
 
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
@@ -248,7 +291,11 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
                 code: 'RepoConflict',
               };
         let rescannedSnap: RepoSnapshot | null = null;
-        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+        const activeBeforeRescan = isSameActiveRepoSession(
+          targetRepoId,
+          capturedGen,
+        );
+        if (activeBeforeRescan) {
           try {
             rescannedSnap = await rescanRepoSnapshot(targetRepoId);
             activityController.syncRepoSnapshot?.(rescannedSnap, {
@@ -267,7 +314,7 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
 
         // 严格分开裁决「明确保护性拒绝」「真实可恢复冲突」「普通失败」：
         // - 保护性拒绝（脏工作区覆盖 / ignored_protection_output_paths_unverifiable 等）绝不进入冲突态；
-        // - 缺少重扫快照时要求错误自身携带明确冲突证据；
+        // - 缺少重扫快照时要求错误自身携带明确冲突证据（不凭通用 reason: "conflict" 接管）；
         // - 合并提交被拒且快照冲突文件为 0（即便处于 Merging）时不得标为冲突待解决。
         const enteredConflictState = isRecoverableConflictError(
           conflictErr,
@@ -275,8 +322,22 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
         );
 
         if (enteredConflictState) {
-          activityController.markConflict(task.taskId, conflictErr);
-          if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          const resolvedConflictOpKind =
+            rescannedSnap !== null && rescannedSnap.operationKind !== 'None'
+              ? rescannedSnap.operationKind
+              : isMerge
+                ? 'Merging'
+                : 'Rebasing';
+          const isStaleRescan =
+            rescannedSnap !== null &&
+            activityController.isRepoSnapshotStale?.(rescannedSnap) === true;
+          activityController.markConflict(task.taskId, conflictErr, {
+            snapshotStateVersion: rescannedSnap?.stateVersion ?? null,
+            snapshotIndexVersion: rescannedSnap?.indexVersion ?? null,
+            operationKind: resolvedConflictOpKind,
+            stale: isStaleRescan,
+          });
+          if (!isStaleRescan && isSameActiveRepoSession(targetRepoId, capturedGen)) {
             switchToWorkingCopyView();
             const count = rescannedSnap
               ? Math.max(
@@ -300,12 +361,31 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
               errorCode: 'RepoConflict',
             });
           }
-          return { ok: false, conflictTakeover: true };
+          return { ok: false, conflictTakeover: !isStaleRescan };
         }
+
+        // R4-P2-03：解耦 needsRecovery 与 writeSucceeded；即使主操作失败，只要顶层 needsRecovery: true 且补扫未恢复即登记恢复态
+        rescannedSnap = await support.ensureFailedWriteRecoveryState({
+          targetRepoId,
+          capturedGen,
+          actionLabel: `${actionLabel}：`,
+          error: conflictErr,
+          rescannedSnapshot: rescannedSnap,
+          rescanAlreadyAttempted: activeBeforeRescan,
+        });
 
         activityController.failTask(task.taskId, conflictErr);
 
-        // 脏工作区会被覆盖：原字节已完整保留，未进入冲突态，留在本对话框与提示区反馈
+        // R3-P2-07：统一将已结合权威补扫快照算出的分类与清洗后正文绑定给分支对话框，防止对话框脱离快照二次误判
+        const dialogFeedback = classifyBranchCommandError(
+          params.mode,
+          conflictErr,
+          undefined,
+          rescannedSnap,
+        );
+        tagBranchCommandErrorFeedback(conflictErr, dialogFeedback);
+
+        // 脏工作区会被覆盖或合并提交被拒零冲突：原字节已保留，未进入冲突态，留在本对话框与提示区反馈
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
           repoStore.setError(conflictErr, {
             repoId: targetRepoId,
@@ -313,11 +393,32 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
           });
           emitBranchNotice(
             deps,
-            classifyBranchCommandError(params.mode, conflictErr, actionLabel),
+            classifyBranchCommandError(
+              params.mode,
+              conflictErr,
+              actionLabel,
+              rescannedSnap,
+            ),
           );
         }
         throw conflictErr;
       }
+
+      const rescannedOnFail = await support.ensureFailedWriteRecoveryState({
+        targetRepoId,
+        capturedGen,
+        actionLabel: `${actionLabel}：`,
+        error: normalized,
+      });
+      tagBranchCommandErrorFeedback(
+        normalized,
+        classifyBranchCommandError(
+          params.mode,
+          normalized,
+          undefined,
+          rescannedOnFail,
+        ),
+      );
 
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(normalized, {
@@ -326,7 +427,12 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
         });
         emitBranchNotice(
           deps,
-          classifyBranchCommandError(params.mode, normalized, actionLabel),
+          classifyBranchCommandError(
+            params.mode,
+            normalized,
+            actionLabel,
+            rescannedOnFail,
+          ),
         );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});

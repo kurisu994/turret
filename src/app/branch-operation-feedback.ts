@@ -13,8 +13,15 @@ import {
   normalizeOptionalCommitOid,
 } from './branch-input';
 import {
+  appendNeedsRecoveryHint,
   classifyRepoConflictError,
-  isSnapshotInConflictOrOperation,
+  extractPrimaryCommandErrorDetails,
+  extractRecoveryDetailsFromError,
+  formatProtectiveRejectionDisplayMessage,
+  isSnapshotWithActiveOperation,
+  isSnapshotWithUnresolvedConflicts,
+  matchesExplicitExecutionFailureDiagnostic,
+  matchesStrictGitConflictDiagnosticText,
 } from './sync-outcome';
 
 /** 主壳通知与操作反馈的语义级别 */
@@ -61,6 +68,7 @@ export type MergeResultKind =
   | 'merge_commit'
   | 'already_up_to_date'
   | 'conflict'
+  | 'pending_continue'
   | 'completed';
 
 /** 格式化结构化通知为可读纯文本（供兼容只接收 string 的测试/回调使用） */
@@ -96,15 +104,94 @@ export function buildBranchCancelledNotice(params: {
   };
 }
 
-/** 分类分支或恢复操作遇到的命令错误/拒绝，并生成具体原因与可执行下一步指引 */
+/** 分支操作错误与已结合权威快照算出的结构化反馈弱引用关联表（避免弹窗脱离快照二次误判，绝不改动冻结 CommandError 契约） */
+const branchCommandErrorFeedbackRegistry = new WeakMap<
+  CommandError,
+  ShellNoticePayload
+>();
+
+/** 将结合权威快照得出的结构化错误反馈关联至指定命令错误实例，供分支对话框与主壳保持一致分类与清洗后正文（R3-P2-07） */
+export function tagBranchCommandErrorFeedback(
+  error: CommandError,
+  feedback: ShellNoticePayload,
+): void {
+  branchCommandErrorFeedbackRegistry.set(error, feedback);
+}
+
+/** 读取命令错误实例已绑定的结构化分支操作反馈（未绑定时返回 null） */
+export function readBranchCommandErrorFeedback(
+  error: unknown,
+): ShellNoticePayload | null {
+  if (error === null || typeof error !== 'object') {
+    return null;
+  }
+  return branchCommandErrorFeedbackRegistry.get(error as CommandError) ?? null;
+}
+
+/** 在错误脱敏克隆时透传已绑定的结构化分支反馈，避免 redactCommandError 后丢失权威快照分类结果 */
+export function inheritBranchCommandErrorFeedback(
+  source: unknown,
+  target: CommandError,
+): void {
+  const feedback = readBranchCommandErrorFeedback(source);
+  if (feedback !== null) {
+    branchCommandErrorFeedbackRegistry.set(target, feedback);
+  }
+}
+
+/** 若双重错误携带顶层 needsRecovery 标记（即使 writeSucceeded: false），在通知正文与下一步指引中统一保留刷新恢复提示（R4-P2-03） */
+function enhanceBranchNoticeWithRecoveryRequirement(
+  payload: ShellNoticePayload,
+  error: CommandError,
+): ShellNoticePayload {
+  const recovery = extractRecoveryDetailsFromError(error);
+  if (!recovery.needsRecovery || payload.category === 'cancelled') {
+    return payload;
+  }
+  const message = appendNeedsRecoveryHint(payload.message, recovery);
+  const existingNextStep = payload.nextStep?.trim() ?? '';
+  const recoveryStep =
+    '写后状态重扫失败，请先点击顶部恢复横幅中的「刷新恢复」同步最新仓库状态。';
+  const nextStep = /刷新恢复/.test(existingNextStep)
+    ? existingNextStep
+    : existingNextStep.length > 0
+      ? `${recoveryStep} ${existingNextStep}`
+      : recoveryStep;
+  return {
+    ...payload,
+    message,
+    nextStep,
+  };
+}
+
+/** 分类分支或恢复操作遇到的命令错误/拒绝，并生成具体原因与可执行下一步指引（支持结合权威快照统一判定零冲突被拒） */
 export function classifyBranchCommandError(
   operation: BranchFeedbackOperation,
   error: CommandError,
   actionLabel?: string,
+  snapshot?: RepoSnapshot | null,
+): ShellNoticePayload {
+  const basePayload = classifyBaseBranchCommandError(
+    operation,
+    error,
+    actionLabel,
+    snapshot,
+  );
+  return enhanceBranchNoticeWithRecoveryRequirement(basePayload, error);
+}
+
+/** 分支或恢复命令错误的基础分类纯逻辑（外层统一叠加 needsRecovery 恢复提示） */
+function classifyBaseBranchCommandError(
+  operation: BranchFeedbackOperation,
+  error: CommandError,
+  actionLabel?: string,
+  snapshot?: RepoSnapshot | null,
 ): ShellNoticePayload {
   const prefix = actionLabel ? `${actionLabel}：` : '';
   const msg = error.message || '';
   const lowerMsg = msg.toLowerCase();
+  const primaryDetails = extractPrimaryCommandErrorDetails(error);
+  const recovery = extractRecoveryDetailsFromError(error);
 
   if (error.code === 'Cancelled') {
     return buildBranchCancelledNotice({
@@ -125,10 +212,29 @@ export function classifyBranchCommandError(
     };
   }
 
+  // 1b. Continue / Skip 等操作出口遇到权限不足、无法删除文件或索引重置失败等明确执行失败（R4-P2-04）：
+  // 即使仓库快照仍保留原有冲突，也不得误报为冲突待解决或已推进到后续冲突
+  if (
+    operation === 'operation_exit' &&
+    matchesExplicitExecutionFailureDiagnostic(primaryDetails.rawGitDiagnosticText) &&
+    !matchesStrictGitConflictDiagnosticText(primaryDetails.rawGitDiagnosticText)
+  ) {
+    const cleanMsg = formatProtectiveRejectionDisplayMessage(error);
+    return {
+      level: 'error',
+      category: 'error',
+      title: '操作执行失败（原冲突状态已保留）',
+      message: `${prefix}${cleanMsg}`,
+      nextStep:
+        '操作本身执行失败，未推进到后续步骤，原有未解决冲突状态已保留；请检查文件权限、进程占用或详细诊断后重试。',
+      errorCode: error.code,
+    };
+  }
+
   // 2. 脏工作区覆盖保护与写前保守保护性拒绝（优先按结构化与标准拒绝诊断识别，不被文件名误导）
   const repoConflictKind =
     error.code === 'RepoConflict'
-      ? classifyRepoConflictError(error)
+      ? classifyRepoConflictError(error, snapshot)
       : null;
 
   if (
@@ -149,11 +255,12 @@ export function classifyBranchCommandError(
   }
 
   if (repoConflictKind === 'protective_rejection') {
+    const cleanMsg = formatProtectiveRejectionDisplayMessage(error);
     return {
       level: 'error',
       category: 'rejected',
       title: '写前安全保护（操作已中止）',
-      message: `${prefix}${msg}`,
+      message: `${prefix}${cleanMsg}`,
       nextStep:
         '为保护工作区本地改动或被忽略文件，操作已保守中止且未修改仓库状态；请核对详细信息并妥善处理相关文件后重试。',
       errorCode: error.code,
@@ -233,11 +340,12 @@ export function classifyBranchCommandError(
         errorCode: error.code,
       };
     }
+    const cleanMsg = formatProtectiveRejectionDisplayMessage(error);
     return {
       level: 'error',
       category: 'rejected',
       title: '操作被拒绝（仓库状态受限）',
-      message: `${prefix}${msg}`,
+      message: `${prefix}${cleanMsg}`,
       nextStep: '请核对详细错误信息与当前仓库状态后再重试。',
       errorCode: error.code,
     };
@@ -269,11 +377,14 @@ export function classifyBranchCommandError(
 
   // 10. Hook 拒绝
   if (error.code === 'HookFailed') {
+    const displayMsg = recovery.needsRecovery
+      ? formatProtectiveRejectionDisplayMessage(error)
+      : msg;
     return {
       level: 'error',
       category: 'rejected',
       title: 'Git Hook 拒绝了本次操作',
-      message: `${prefix}${msg}`,
+      message: `${prefix}${displayMsg}`,
       nextStep: '请查看 Hook 输出并修复校验问题后重试。',
       errorCode: error.code,
     };
@@ -304,11 +415,14 @@ export function classifyBranchCommandError(
   }
 
   // 兜底：GitCliFailed / IoError / Internal / SerializationError / NotImplemented
+  const fallbackMsg = recovery.needsRecovery
+    ? formatProtectiveRejectionDisplayMessage(error)
+    : msg;
   return {
     level: 'error',
     category: 'error',
     title: '操作执行失败',
-    message: `${prefix}[${error.code}] ${msg}`,
+    message: `${prefix}[${error.code}] ${fallbackMsg}`,
     nextStep: '请核对详细错误信息与活动抽屉输出，排除问题后再重试。',
     errorCode: error.code,
   };
@@ -408,7 +522,7 @@ export function classifyMergeOutcome(params: {
   } = params;
   const v = afterSnapshot.stateVersion;
 
-  if (isSnapshotInConflictOrOperation(afterSnapshot)) {
+  if (isSnapshotWithUnresolvedConflicts(afterSnapshot)) {
     const count = Math.max(
       afterSnapshot.conflictCount,
       afterSnapshot.conflictedPaths.length,
@@ -427,6 +541,22 @@ export function classifyMergeOutcome(params: {
         nextStep:
           '请在状态横幅中点击「用外部编辑器打开」解决冲突并在工作区暂存，全部暂存后点击 Continue，或随时点击 Abort 安全中止。',
         errorCode: 'RepoConflict',
+      },
+      activityMessage: msg,
+    };
+  }
+
+  if (isSnapshotWithActiveOperation(afterSnapshot)) {
+    const msg = `合并 ${sourceDisplayRef} 到 ${targetHeadLabel} 已进入合并待继续状态（当前无未解决冲突文件），请前往 Working Copy 继续或中止。`;
+    return {
+      resultKind: 'pending_continue',
+      notice: {
+        level: 'warning',
+        category: 'partial',
+        title: '合并尚未最终提交（待继续）',
+        message: msg,
+        nextStep:
+          '当前工作区无未解决冲突文件，请前往 Working Copy 核对状态后点击 Continue 完成合并或点击 Abort 中止。',
       },
       activityMessage: msg,
     };
@@ -510,21 +640,21 @@ export function classifyMergeOutcome(params: {
   };
 }
 
-/** 精确判定 Rebase 执行完成后的真实结果类型（变基完成 / 已是最新 / 存在冲突） */
+/** 精确判定 Rebase 执行完成后的真实结果类型（变基完成 / 已是最新 / 存在冲突 / 待继续） */
 export function classifyRebaseOutcome(params: {
   ontoDisplayRef: string;
   targetHeadLabel: string;
   beforeHeadOid: string | null;
   afterSnapshot: RepoSnapshot;
 }): {
-  resultKind: 'rebased' | 'already_up_to_date' | 'conflict';
+  resultKind: 'rebased' | 'already_up_to_date' | 'conflict' | 'pending_continue';
   notice: ShellNoticePayload;
   activityMessage: string;
 } {
   const { ontoDisplayRef, targetHeadLabel, beforeHeadOid, afterSnapshot } = params;
   const v = afterSnapshot.stateVersion;
 
-  if (isSnapshotInConflictOrOperation(afterSnapshot)) {
+  if (isSnapshotWithUnresolvedConflicts(afterSnapshot)) {
     const count = Math.max(
       afterSnapshot.conflictCount,
       afterSnapshot.conflictedPaths.length,
@@ -543,6 +673,22 @@ export function classifyRebaseOutcome(params: {
         nextStep:
           '请在状态横幅解决冲突文件并暂存后点击 Continue；如需跳过当前提交可点击 Skip，或随时点击 Abort 恢复至变基前状态。',
         errorCode: 'RepoConflict',
+      },
+      activityMessage: msg,
+    };
+  }
+
+  if (isSnapshotWithActiveOperation(afterSnapshot)) {
+    const msg = `将 ${targetHeadLabel} 变基至 ${ontoDisplayRef} 已暂停在待继续步骤（当前无未解决冲突文件），请前往 Working Copy 继续或中止。`;
+    return {
+      resultKind: 'pending_continue',
+      notice: {
+        level: 'warning',
+        category: 'partial',
+        title: '变基尚未全部结束（待继续）',
+        message: msg,
+        nextStep:
+          '当前工作区无未解决冲突文件，请前往 Working Copy 核对进度后点击 Continue、Skip 或 Abort。',
       },
       activityMessage: msg,
     };
@@ -720,10 +866,17 @@ export function classifyOperationExitOutcome(params: {
   };
 }
 
-/** 从纯文本通知中安全推断语义级别（兼容未升级为结构化对象的既有调用方，完整保留原始仓库路径中的尾随空格） */
+/** 从纯文本通知中安全推断语义级别（兼容未升级为结构化对象的既有调用方，完整保留原始仓库路径中的尾随空格，并排除否定语境误判冲突） */
 export function inferShellNoticeFromText(text: string): ShellNoticePayload {
   const trimmed = text.trim();
-  if (/失败|被拒绝|无法|错误|冲突保护|被安全拒绝|拒绝/.test(trimmed)) {
+  // 先剔除「无未解决冲突文件」「零冲突」「无冲突」等否定冲突表达，避免把零冲突失败或待继续误判为 conflict
+  const withoutNegatedConflict = trimmed.replace(
+    /(?:无|没有|零|不存在|非)(?:未解决)?冲突(?:文件)?/g,
+    '',
+  );
+  if (
+    /失败|未能完成|被拒绝|无法|错误|冲突保护|被安全拒绝|拒绝/.test(trimmed)
+  ) {
     return {
       level: 'error',
       title: null,
@@ -732,7 +885,13 @@ export function inferShellNoticeFromText(text: string): ShellNoticePayload {
       category: 'error',
     };
   }
-  if (/已取消|冲突|已是最新|尚未同步|请先|手动刷新|部分写入|Hook 执行失败/.test(trimmed)) {
+  const hasPositiveConflictWord = /冲突/.test(withoutNegatedConflict);
+  if (
+    hasPositiveConflictWord ||
+    /已取消|已是最新|尚未同步|等待继续|待继续|请先|手动刷新|部分写入|Hook 执行失败/.test(
+      trimmed,
+    )
+  ) {
     return {
       level: 'warning',
       title: null,
@@ -740,7 +899,7 @@ export function inferShellNoticeFromText(text: string): ShellNoticePayload {
       nextStep: null,
       category: /已取消/.test(trimmed)
         ? 'cancelled'
-        : /冲突/.test(trimmed)
+        : hasPositiveConflictWord
           ? 'conflict'
           : /已是最新/.test(trimmed)
             ? 'already_up_to_date'

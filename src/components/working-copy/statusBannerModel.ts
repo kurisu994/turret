@@ -2,8 +2,14 @@ import type { CommandError, RepoOperationKind, RepoSnapshot } from '$lib/ipc';
 import { normalizeOptionalCommitOid } from '../../app/branch-input';
 import {
   classifyRepoConflictError,
+  extractPrimaryCommandErrorDetails,
+  extractRecoveryDetailsFromError,
+  formatProtectiveRejectionDisplayMessage,
   isSnapshotWithUnresolvedConflicts,
+  matchesExplicitExecutionFailureDiagnostic,
+  matchesStrictGitConflictDiagnosticText,
 } from '../../app/sync-outcome';
+import { redactActivityText } from '../toolbar/Activity.redact';
 import type {
   StatusBannerTone,
   OperationButtonDescriptor,
@@ -481,7 +487,7 @@ export function classifyBannerErrorKind(
   snapshot?: RepoSnapshot | null,
 ): BannerErrorKind {
   if (error.code === 'RepoConflict') {
-    const conflictKind = classifyRepoConflictError(error);
+    const conflictKind = classifyRepoConflictError(error, snapshot);
     if (conflictKind === 'dirty_worktree_overwrite') {
       return 'local_changes_overwritten';
     }
@@ -490,6 +496,23 @@ export function classifyBannerErrorKind(
     }
     if (conflictKind === 'recoverable_conflict') {
       return 'conflict';
+    }
+    // R2-P2-02 & R3-P2-02 & R4-P2-04：递归解包 primaryDetails 核对明确零冲突证据与非冲突执行失败诊断，
+    // 若错误自身已证实零冲突或明确属于权限/锁/索引重置失败则不被滞后或既有冲突快照误导；
+    // 仅当错误无零冲突/执行失败反证且快照确实存在未解决冲突文件时回退 conflict
+    const primaryDetails = extractPrimaryCommandErrorDetails(error);
+    if (primaryDetails.hasExplicitZeroConflictDetails) {
+      return 'error';
+    }
+    if (
+      matchesExplicitExecutionFailureDiagnostic(
+        primaryDetails.rawGitDiagnosticText,
+      ) &&
+      !matchesStrictGitConflictDiagnosticText(
+        primaryDetails.rawGitDiagnosticText,
+      )
+    ) {
+      return 'error';
     }
     if (
       snapshot !== null &&
@@ -503,8 +526,21 @@ export function classifyBannerErrorKind(
   return 'error';
 }
 
-/** 为结构化 CommandError 生成客观、简洁的中文指引文案（严格区分脏工作区覆盖保护、写前保护性拒绝、真实冲突与普通失败） */
+/** 为结构化 CommandError 生成客观、简洁的中文指引文案（严格区分脏工作区覆盖保护、写前保护性拒绝、真实冲突、普通失败与需刷新恢复） */
 export function getErrorGuidance(
+  error: CommandError,
+  snapshot?: RepoSnapshot | null,
+): string {
+  const baseGuidance = getBaseErrorGuidance(error, snapshot);
+  const recovery = extractRecoveryDetailsFromError(error);
+  if (recovery.needsRecovery && error.code !== 'Cancelled') {
+    return `写后状态重扫失败，请先点击顶部恢复横幅中的「刷新恢复」同步最新仓库状态。${baseGuidance}`;
+  }
+  return baseGuidance;
+}
+
+/** 根据错误码与冲突语义生成基础中文指引（外层按 needsRecovery 叠加刷新恢复要求） */
+function getBaseErrorGuidance(
   error: CommandError,
   snapshot?: RepoSnapshot | null,
 ): string {
@@ -678,6 +714,16 @@ export function buildStatusBannerModel(
           const errorKind = classifyBannerErrorKind(lastError, snapshot);
           const isDirtyOverwrite = errorKind === 'local_changes_overwritten';
           const isProtectiveRejection = errorKind === 'protective_rejection';
+          const recovery = extractRecoveryDetailsFromError(lastError);
+          // R3-P2-07 & R4-P2-03：已确认的覆盖保护、写前保护、非冲突 RepoConflict 或携带 needsRecovery 的双重错误：
+          // 剥离误导性「发生冲突：/进入冲突状态：」前缀，保留脱敏原始诊断并完整保留刷新恢复提示
+          const displayMessage =
+            isDirtyOverwrite ||
+            isProtectiveRejection ||
+            (lastError.code === 'RepoConflict' && errorKind === 'error') ||
+            recovery.needsRecovery
+              ? redactActivityText(formatProtectiveRejectionDisplayMessage(lastError))
+              : lastError.message;
           return {
             code: lastError.code,
             kind: errorKind,
@@ -691,7 +737,7 @@ export function buildStatusBannerModel(
               : isProtectiveRejection
                 ? '写前保护拒绝'
                 : lastError.code,
-            message: lastError.message,
+            message: displayMessage,
             retryable: lastError.retryable,
             canRetry: lastError.retryable && !isBusy && hasRetryHandler,
             retryDisabledReason: !lastError.retryable

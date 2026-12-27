@@ -7,6 +7,7 @@ import {
   type IpcChannelLike,
   type IpcEventEnvelope,
   type IpcStreamFrame,
+  type RepoOperationKind,
   type RepoSnapshot,
 } from '$lib/ipc';
 import type { CommitHookOutputEvent } from '$stores/draft.svelte';
@@ -76,14 +77,50 @@ export interface ActivityTaskRecord {
   errorSummary: string | null;
   errorCode: CommandErrorCode | null;
   exitCode: number | null;
+  /** 冲突任务对应的进行中操作类型（Merging / Rebasing / CherryPicking / Reverting），用于隔离跨操作类型的新冲突（R3-P2-06） */
+  conflictOperationKind?: RepoOperationKind | null;
   /** 标识该任务是否仍持有活跃流订阅句柄；终态时强制为 false */
   subscriptionActive: boolean;
 }
 
-/** 面向工具栏与状态区展示的活动聚合摘要（conflictCount 仅反映当前活跃仓库仍未解决的冲突状态，不累加历史冲突） */
+/** 单个仓库在活动控制器中追踪的冲突周期与快照新鲜度状态（R2-P2-01） */
+export interface ActivityRepoConflictState {
+  /** 最近同步的权威快照是否包含未解决冲突文件 */
+  hasUnresolvedConflicts: boolean;
+  /** 最近同步的权威快照是否处于进行中操作（Merging/Rebasing/CherryPicking/Reverting） */
+  hasActiveOperation: boolean;
+  /** 最近同步的权威快照对应的进行中操作类型（无进行中操作时为 None） */
+  activeOperationKind?: RepoOperationKind | null;
+  /** 最近同步的快照 stateVersion（无快照时为 null） */
+  snapshotStateVersion: number | null;
+  /** 最近同步的快照 indexVersion（无快照时为 null） */
+  snapshotIndexVersion: number | null;
+  /** 发生真实冲突但写后重扫失败、尚未收到更新快照时的待决冲突标记 */
+  pendingRescanConflict: boolean;
+  /** 记录该次冲突时已知的快照 stateVersion（用于识别外部传入的旧干净快照） */
+  conflictRecordedAtStateVersion: number | null;
+  /** 记录该次冲突时已知的快照 indexVersion */
+  conflictRecordedAtIndexVersion: number | null;
+  /** 当前尚未恢复的最新冲突任务 ID；恢复干净或完成 operation_exit 后清空为 null */
+  activeConflictTaskId: string | null;
+  /** 当前活跃冲突任务对应的操作类型（与新快照进行中操作类型不匹配时禁止沿用或复活旧任务，R3-P2-06） */
+  activeConflictOperationKind?: RepoOperationKind | null;
+  /** 已确认恢复干净或经操作退出完结的历史冲突任务 ID 列表（禁止跨越恢复边界重新激活历史冲突任务，R3-P2-06） */
+  recoveredConflictTaskIds?: readonly string[];
+}
+
+/** 冲突任务在活动面板列表与详情中的展示生命周期状态 */
+export type ActivityConflictTaskDisplayState =
+  | 'active_conflict'
+  | 'pending_continue'
+  | 'resolved_history';
+
+/** 面向工具栏与状态区展示的活动聚合摘要（严格区分当前未解决冲突、等待 Continue 的进行中操作与历史冲突） */
 export interface ActivityTaskSummary {
   runningCount: number;
   conflictCount: number;
+  /** 冲突已清零（或无冲突）但当前仓库仍处于等待 Continue 的进行中操作计数 */
+  pendingContinueCount?: number;
   failedCount: number;
   completedCount: number;
   cancelledCount: number;
@@ -91,17 +128,21 @@ export interface ActivityTaskSummary {
   activeTitle: string | null;
   hasRunning: boolean;
   hasConflict: boolean;
+  /** 是否存在冲突已清零、等待 Continue 的进行中操作 */
+  hasPendingContinue?: boolean;
   hasFailure: boolean;
 }
 
-/** 计算活动摘要时的按仓库上下文（用于切仓隔离与按最新权威快照收敛当前待解决冲突计数） */
+/** 计算活动摘要时的按仓库上下文（用于切仓隔离、快照新鲜度校验与三态冲突收敛） */
 export interface ActivitySummaryContext {
   /** 当前活跃仓库 ID；显式传入时仅统计该仓库当前仍未解决的冲突 */
   activeRepoId?: string | null;
-  /** 当前活跃仓库最新快照；提供时以该快照是否仍处于冲突/进行中中间态为准 */
+  /** 当前活跃仓库最新快照；提供时结合快照新鲜度与控制器冲突周期状态综合裁决 */
   activeSnapshot?: RepoSnapshot | null;
-  /** 按 repoId 缓存的各仓最新可恢复冲突中间态表 */
+  /** 兼容旧按 repoId 缓存的布尔冲突表 */
   repoConflictStates?: ReadonlyMap<string, boolean>;
+  /** 按 repoId 缓存的完整冲突周期与快照新鲜度追踪表 */
+  repoConflictTracking?: ReadonlyMap<string, ActivityRepoConflictState>;
 }
 
 /** 活动任务取消能力校验所需的活跃会话上下文 */
@@ -152,6 +193,8 @@ export interface ActivityControllerState {
   tasks: readonly ActivityTaskRecord[];
   selectedTaskId: string | null;
   summary: ActivityTaskSummary;
+  /** 按 repoId 只读暴露当前冲突周期与快照新鲜度追踪表，确保工具栏与控制器摘要严格一致 */
+  repoConflictTracking?: ReadonlyMap<string, ActivityRepoConflictState>;
   activeSubscriptionCount: number;
   disposed: boolean;
 }
@@ -185,6 +228,8 @@ export interface ActivityController {
     snapshot: RepoSnapshot | null,
     options?: { setActive?: boolean },
   ): void;
+  /** 判断给定快照是否严格落后于控制器中该仓库已记录的最新版本水位（R3-P2-06） */
+  isRepoSnapshotStale?(snapshot: RepoSnapshot): boolean;
   getActiveSubscriptionCount(taskId?: string): number;
   canCancel(
     taskId: string,
@@ -223,7 +268,15 @@ export interface ActivityController {
   markConflict(
     taskId: string,
     error: CommandError | string | unknown,
-    options?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+    options?: {
+      message?: string | null;
+      exitCode?: number | null;
+      finishedAtMs?: number;
+      snapshotStateVersion?: number | null;
+      snapshotIndexVersion?: number | null;
+      operationKind?: RepoOperationKind | null;
+      stale?: boolean;
+    },
   ): boolean;
   failTask(
     taskId: string,

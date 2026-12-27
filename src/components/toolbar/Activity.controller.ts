@@ -4,10 +4,14 @@ import {
   type CommandErrorCode,
   type IpcEventEnvelope,
   type IpcStreamFrame,
+  type RepoOperationKind,
   type RepoSnapshot,
 } from '$lib/ipc';
 import { REPO_COMMIT_HOOK_OUTPUT_EVENT } from '$stores/draft.svelte';
-import { isSnapshotInConflictOrOperation } from '../../app/sync-outcome';
+import {
+  isSnapshotWithActiveOperation,
+  isSnapshotWithUnresolvedConflicts,
+} from '../../app/sync-outcome';
 import {
   canCancelActivityTaskEntry,
   hasRealActivityCancelPath,
@@ -28,10 +32,13 @@ import {
   computeActivitySummary,
   createInternalActivityTaskEntry,
   extractExitCodeFromError,
-  extractStderrFromError,
+  inferConflictOperationKind,
+  isConflictOperationKindCompatible,
+  isSnapshotStaleForPendingConflict,
+  normalizeActiveOperationKind,
   pushSanitizedActivityLines,
   releaseActivityEntrySubscriptions,
-  resolveConflictLogOutputs,
+  resolveErrorLogOutputs,
   toPublicActivityTaskRecord,
   type InternalActivityTaskEntry,
 } from './Activity.taskModel';
@@ -46,6 +53,7 @@ import {
   type ActivityControllerState,
   type ActivityHookOutputPayload,
   type ActivityOutputStream,
+  type ActivityRepoConflictState,
   type ActivitySummaryContext,
   type ActivityTaskRecord,
   type ActivityTaskStatus,
@@ -78,6 +86,7 @@ export function createActivityController(
   const taskOrder: string[] = [];
   const operationIndex = new Map<string, string>();
   const repoConflictStates = new Map<string, boolean>();
+  const repoConflictTracking = new Map<string, ActivityRepoConflictState>();
   const listeners = new Set<(state: ActivityControllerState) => void>();
 
   let hasActiveRepoScope = options.activeRepoId !== undefined;
@@ -131,11 +140,171 @@ export function createActivityController(
     );
   }
 
+  function cloneRepoConflictTracking(): Map<string, ActivityRepoConflictState> {
+    const copy = new Map<string, ActivityRepoConflictState>();
+    for (const [repoId, state] of repoConflictTracking.entries()) {
+      copy.set(repoId, {
+        ...state,
+        recoveredConflictTaskIds: state.recoveredConflictTaskIds
+          ? [...state.recoveredConflictTaskIds]
+          : [],
+      });
+    }
+    return copy;
+  }
+
+  /** 判断两个已恢复冲突任务 ID 数组内容是否一致 */
+  function areTaskIdListsEqual(
+    a: readonly string[] | undefined,
+    b: readonly string[] | undefined,
+  ): boolean {
+    const listA = a ?? [];
+    const listB = b ?? [];
+    if (listA.length !== listB.length) {
+      return false;
+    }
+    for (let i = 0; i < listA.length; i += 1) {
+      if (listA[i] !== listB[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** 将指定仓库当前全部已存在冲突任务归入「已确认恢复」历史边界（禁止后续外部新冲突跨越边界复活旧任务，R3-P2-06） */
+  function collectRecoveredConflictTaskIds(
+    repoId: string,
+    prev?: ActivityRepoConflictState,
+  ): string[] {
+    const merged = new Set<string>(prev?.recoveredConflictTaskIds ?? []);
+    if (prev?.activeConflictTaskId !== null && prev?.activeConflictTaskId !== undefined) {
+      merged.add(prev.activeConflictTaskId);
+    }
+    for (const id of taskOrder) {
+      const entry = tasksMap.get(id);
+      if (entry && entry.repoId === repoId && entry.status === 'conflict') {
+        merged.add(entry.taskId);
+      }
+    }
+    return [...merged];
+  }
+
+  /** 判断传入仓库快照相较于该仓库已记录的最新版本水位是否为乱序迟到的过期旧快照（R3-P2-06） */
+  function isStaleRepoSnapshot(
+    snapshot: RepoSnapshot,
+    prev?: ActivityRepoConflictState,
+  ): boolean {
+    if (prev === undefined || prev.snapshotStateVersion === null) {
+      return false;
+    }
+    if (snapshot.stateVersion < prev.snapshotStateVersion) {
+      return true;
+    }
+    if (
+      snapshot.stateVersion === prev.snapshotStateVersion &&
+      prev.snapshotIndexVersion !== null &&
+      snapshot.indexVersion < prev.snapshotIndexVersion
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function recordRepoConflictMarked(
+    repoId: string | null,
+    taskId: string,
+    conflictOperationKind?: RepoOperationKind | null,
+  ): void {
+    if (repoId === null) {
+      return;
+    }
+    const prev = repoConflictTracking.get(repoId);
+    const alreadyUnresolved = prev?.hasUnresolvedConflicts === true;
+    const nextRecoveredIds = (prev?.recoveredConflictTaskIds ?? []).filter(
+      (id) => id !== taskId,
+    );
+    const resolvedConflictOpKind =
+      normalizeActiveOperationKind(conflictOperationKind) ??
+      normalizeActiveOperationKind(prev?.activeOperationKind) ??
+      null;
+    const nextState: ActivityRepoConflictState = {
+      hasUnresolvedConflicts: alreadyUnresolved,
+      hasActiveOperation: prev?.hasActiveOperation ?? false,
+      activeOperationKind: prev?.activeOperationKind ?? null,
+      snapshotStateVersion: prev?.snapshotStateVersion ?? null,
+      snapshotIndexVersion: prev?.snapshotIndexVersion ?? null,
+      // 尚未收到显示未解决冲突的权威快照（例如写后重扫失败）时，置位 pendingRescanConflict 并锚定冲突前快照版本
+      pendingRescanConflict: !alreadyUnresolved,
+      conflictRecordedAtStateVersion: prev?.snapshotStateVersion ?? null,
+      conflictRecordedAtIndexVersion: prev?.snapshotIndexVersion ?? null,
+      activeConflictTaskId: taskId,
+      activeConflictOperationKind: resolvedConflictOpKind,
+      recoveredConflictTaskIds: nextRecoveredIds,
+    };
+    repoConflictTracking.set(repoId, nextState);
+    repoConflictStates.set(repoId, true);
+  }
+
+  /** 将已确认过期的历史冲突任务写入恢复边界但不激活当前冲突或 pendingRescanConflict（R3-P2-06） */
+  function recordStaleConflictTaskAsRecovered(
+    repoId: string | null,
+    taskId: string,
+  ): void {
+    if (repoId === null) {
+      return;
+    }
+    const prev = repoConflictTracking.get(repoId);
+    if (prev === undefined) {
+      return;
+    }
+    const prevIds = prev.recoveredConflictTaskIds ?? [];
+    if (prevIds.includes(taskId)) {
+      return;
+    }
+    repoConflictTracking.set(repoId, {
+      ...prev,
+      recoveredConflictTaskIds: [...prevIds, taskId],
+    });
+  }
+
+  /** 判断给定快照版本号是否严格落后于控制器已确认的仓库版本水位（R3-P2-06） */
+  function isConflictVersionStaleAgainstTracking(
+    repoId: string | null,
+    snapshotStateVersion: number | null | undefined,
+    snapshotIndexVersion: number | null | undefined,
+  ): boolean {
+    if (
+      repoId === null ||
+      typeof snapshotStateVersion !== 'number' ||
+      !Number.isFinite(snapshotStateVersion)
+    ) {
+      return false;
+    }
+    const prev = repoConflictTracking.get(repoId);
+    if (prev === undefined || prev.snapshotStateVersion === null) {
+      return false;
+    }
+    if (snapshotStateVersion < prev.snapshotStateVersion) {
+      return true;
+    }
+    if (
+      snapshotStateVersion === prev.snapshotStateVersion &&
+      typeof snapshotIndexVersion === 'number' &&
+      Number.isFinite(snapshotIndexVersion) &&
+      prev.snapshotIndexVersion !== null &&
+      snapshotIndexVersion < prev.snapshotIndexVersion
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function buildSummaryContext(
     override?: ActivitySummaryContext,
   ): ActivitySummaryContext {
     const base: ActivitySummaryContext = {
       repoConflictStates,
+      repoConflictTracking,
       ...(hasActiveRepoScope ? { activeRepoId } : {}),
     };
     if (!override) {
@@ -145,6 +314,7 @@ export function createActivityController(
       ...base,
       ...override,
       repoConflictStates: override.repoConflictStates ?? repoConflictStates,
+      repoConflictTracking: override.repoConflictTracking ?? repoConflictTracking,
     };
   }
 
@@ -156,10 +326,15 @@ export function createActivityController(
         tasks.push(toPublicRecord(entry));
       }
     }
+    const trackingSnapshot = cloneRepoConflictTracking();
     return {
       tasks,
       selectedTaskId,
-      summary: computeActivitySummary(tasks, buildSummaryContext()),
+      summary: computeActivitySummary(tasks, {
+        ...buildSummaryContext(),
+        repoConflictTracking: trackingSnapshot,
+      }),
+      repoConflictTracking: trackingSnapshot,
       activeSubscriptionCount: subscriptions.countActiveSubscriptions(),
       disposed,
     };
@@ -250,6 +425,22 @@ export function createActivityController(
       { instanceId, taskId, operationId },
       input.startedAtMs ?? now(),
     );
+
+    // 若同 taskId 被重启，同步解除该 taskId 此前在恢复边界中的历史标记，避免新实例被误判
+    if (entry.repoId !== null) {
+      const prevTracking = repoConflictTracking.get(entry.repoId);
+      if (
+        prevTracking?.recoveredConflictTaskIds !== undefined &&
+        prevTracking.recoveredConflictTaskIds.includes(taskId)
+      ) {
+        repoConflictTracking.set(entry.repoId, {
+          ...prevTracking,
+          recoveredConflictTaskIds: prevTracking.recoveredConflictTaskIds.filter(
+            (id) => id !== taskId,
+          ),
+        });
+      }
+    }
 
     tasksMap.set(taskId, entry);
     taskOrder.unshift(taskId);
@@ -431,6 +622,24 @@ export function createActivityController(
     if (!entry) {
       return false;
     }
+    if (entry.operationType === 'operation_exit' && entry.repoId !== null) {
+      const prev = repoConflictTracking.get(entry.repoId);
+      if (prev !== undefined && !prev.hasUnresolvedConflicts) {
+        repoConflictTracking.set(entry.repoId, {
+          ...prev,
+          pendingRescanConflict: false,
+          conflictRecordedAtStateVersion: null,
+          conflictRecordedAtIndexVersion: null,
+          activeConflictTaskId: null,
+          activeConflictOperationKind: null,
+          recoveredConflictTaskIds: collectRecoveredConflictTaskIds(
+            entry.repoId,
+            prev,
+          ),
+        });
+        repoConflictStates.set(entry.repoId, false);
+      }
+    }
     return finalizeTask(entry, 'completed', {
       exitCode: opts?.exitCode ?? 0,
       systemMessage: opts?.message ?? null,
@@ -486,9 +695,165 @@ export function createActivityController(
         changed = true;
       }
     } else {
-      const nextConflict = isSnapshotInConflictOrOperation(snapshot);
-      if (repoConflictStates.get(snapshot.repoId) !== nextConflict) {
-        repoConflictStates.set(snapshot.repoId, nextConflict);
+      const prev = repoConflictTracking.get(snapshot.repoId);
+
+      // R3-P2-06：严格按仓库与快照版本号拒收过期旧快照，防止乱序迟到快照使缓存版本和状态回退
+      if (isStaleRepoSnapshot(snapshot, prev)) {
+        if (
+          shouldSetActive &&
+          (!hasActiveRepoScope || activeRepoId !== snapshot.repoId)
+        ) {
+          hasActiveRepoScope = true;
+          activeRepoId = snapshot.repoId;
+          changed = true;
+        }
+        if (changed) {
+          notify();
+        }
+        return;
+      }
+
+      const nextUnresolved = isSnapshotWithUnresolvedConflicts(snapshot);
+      const nextActiveOp = isSnapshotWithActiveOperation(snapshot);
+
+      // 若之前因重扫失败置位 pendingRescanConflict 且此次收到的仍是旧版本干净快照，绝不误清待决冲突态
+      const keepPendingConflict = isSnapshotStaleForPendingConflict(
+        snapshot,
+        prev,
+      );
+
+      let nextRecoveredIds = prev?.recoveredConflictTaskIds
+        ? [...prev.recoveredConflictTaskIds]
+        : [];
+      let nextActiveConflictTaskId =
+        prev?.activeConflictTaskId !== undefined &&
+        prev.activeConflictTaskId !== null &&
+        tasksMap.has(prev.activeConflictTaskId) &&
+        !nextRecoveredIds.includes(prev.activeConflictTaskId)
+          ? prev.activeConflictTaskId
+          : null;
+      let nextActiveConflictOpKind: RepoOperationKind | null =
+        nextActiveConflictTaskId !== null
+          ? (prev?.activeConflictOperationKind ??
+            tasksMap.get(nextActiveConflictTaskId)?.conflictOperationKind ??
+            null)
+          : null;
+
+      // R3-P2-06：当新快照的进行中操作类型与历史活跃冲突任务不匹配（如外部中止 Merge 后产生新 Rebase 冲突，未观察到中间干净快照）时，
+      // 将原冲突任务不可逆地归入已恢复历史边界，严禁跨操作类型沿用或复活旧冲突任务。
+      if (nextActiveConflictTaskId !== null) {
+        const activeEntry = tasksMap.get(nextActiveConflictTaskId);
+        const resolvedActiveTaskOpKind =
+          normalizeActiveOperationKind(nextActiveConflictOpKind) ??
+          inferConflictOperationKind({
+            explicitOperationKind: activeEntry?.conflictOperationKind ?? null,
+            operationType: activeEntry?.operationType ?? null,
+            title: activeEntry?.title ?? null,
+          });
+        if (
+          !isConflictOperationKindCompatible(
+            resolvedActiveTaskOpKind,
+            snapshot.operationKind,
+          )
+        ) {
+          if (!nextRecoveredIds.includes(nextActiveConflictTaskId)) {
+            nextRecoveredIds.push(nextActiveConflictTaskId);
+          }
+          nextActiveConflictTaskId = null;
+          nextActiveConflictOpKind = null;
+        }
+      }
+
+      if (nextUnresolved) {
+        if (nextActiveConflictTaskId === null) {
+          for (const id of taskOrder) {
+            const candidate = tasksMap.get(id);
+            if (!candidate || candidate.repoId !== snapshot.repoId) {
+              continue;
+            }
+            if (
+              candidate.status === 'completed' &&
+              candidate.operationType === 'operation_exit'
+            ) {
+              break;
+            }
+            if (candidate.status === 'conflict') {
+              // R3-P2-06：禁止跨越已确认恢复的边界重新激活历史冲突任务
+              if (nextRecoveredIds.includes(candidate.taskId)) {
+                break;
+              }
+              const candidateOpKind = inferConflictOperationKind({
+                explicitOperationKind: candidate.conflictOperationKind,
+                operationType: candidate.operationType,
+                title: candidate.title,
+              });
+              // R3-P2-06：操作类型与新快照不匹配的旧冲突任务同样归入历史边界，绝不跨操作沿用
+              if (
+                !isConflictOperationKindCompatible(
+                  candidateOpKind,
+                  snapshot.operationKind,
+                )
+              ) {
+                nextRecoveredIds.push(candidate.taskId);
+                continue;
+              }
+              nextActiveConflictTaskId = candidate.taskId;
+              nextActiveConflictOpKind = candidateOpKind;
+              break;
+            }
+          }
+        }
+      } else if (!keepPendingConflict && !nextActiveOp) {
+        // 仓库已彻底退出冲突与进行中操作：收敛当前冲突任务为历史态，并记录已确认恢复边界
+        nextActiveConflictTaskId = null;
+        nextActiveConflictOpKind = null;
+        nextRecoveredIds = collectRecoveredConflictTaskIds(snapshot.repoId, prev);
+      }
+
+      const nextTracking: ActivityRepoConflictState = {
+        hasUnresolvedConflicts: nextUnresolved,
+        hasActiveOperation: nextActiveOp,
+        activeOperationKind: snapshot.operationKind,
+        snapshotStateVersion: snapshot.stateVersion,
+        snapshotIndexVersion: snapshot.indexVersion,
+        pendingRescanConflict: keepPendingConflict,
+        conflictRecordedAtStateVersion: keepPendingConflict
+          ? (prev?.conflictRecordedAtStateVersion ?? null)
+          : null,
+        conflictRecordedAtIndexVersion: keepPendingConflict
+          ? (prev?.conflictRecordedAtIndexVersion ?? null)
+          : null,
+        activeConflictTaskId: nextActiveConflictTaskId,
+        activeConflictOperationKind: nextActiveConflictOpKind,
+        recoveredConflictTaskIds: nextRecoveredIds,
+      };
+
+      const trackingChanged =
+        prev === undefined ||
+        prev.hasUnresolvedConflicts !== nextTracking.hasUnresolvedConflicts ||
+        prev.hasActiveOperation !== nextTracking.hasActiveOperation ||
+        prev.activeOperationKind !== nextTracking.activeOperationKind ||
+        prev.snapshotStateVersion !== nextTracking.snapshotStateVersion ||
+        prev.snapshotIndexVersion !== nextTracking.snapshotIndexVersion ||
+        prev.pendingRescanConflict !== nextTracking.pendingRescanConflict ||
+        prev.conflictRecordedAtStateVersion !==
+          nextTracking.conflictRecordedAtStateVersion ||
+        prev.conflictRecordedAtIndexVersion !==
+          nextTracking.conflictRecordedAtIndexVersion ||
+        prev.activeConflictTaskId !== nextTracking.activeConflictTaskId ||
+        prev.activeConflictOperationKind !==
+          nextTracking.activeConflictOperationKind ||
+        !areTaskIdListsEqual(
+          prev.recoveredConflictTaskIds,
+          nextTracking.recoveredConflictTaskIds,
+        );
+
+      if (trackingChanged) {
+        repoConflictTracking.set(snapshot.repoId, nextTracking);
+        repoConflictStates.set(
+          snapshot.repoId,
+          nextTracking.hasUnresolvedConflicts || nextTracking.pendingRescanConflict,
+        );
         changed = true;
       }
       if (
@@ -509,7 +874,15 @@ export function createActivityController(
   function markConflict(
     taskId: string,
     error: CommandError | string | unknown,
-    opts?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+    opts?: {
+      message?: string | null;
+      exitCode?: number | null;
+      finishedAtMs?: number;
+      snapshotStateVersion?: number | null;
+      snapshotIndexVersion?: number | null;
+      operationKind?: RepoOperationKind | null;
+      stale?: boolean;
+    },
   ): boolean {
     const entry = tasksMap.get(taskId);
     if (!entry) {
@@ -518,12 +891,34 @@ export function createActivityController(
     const normalized = redactCommandError(normalizeCommandError(error));
     const effectiveCode: CommandErrorCode =
       typeof error === 'string' ? 'RepoConflict' : normalized.code;
-    const { stderrText, systemMessage } = resolveConflictLogOutputs(
+    const { stderrText, systemMessage } = resolveErrorLogOutputs(
       normalized,
       opts?.message,
     );
-    if (entry.repoId !== null) {
-      repoConflictStates.set(entry.repoId, true);
+    const prevTracking =
+      entry.repoId !== null ? repoConflictTracking.get(entry.repoId) : undefined;
+    const inferredOpKind = inferConflictOperationKind({
+      explicitOperationKind: opts?.operationKind ?? null,
+      error: normalized,
+      operationType: entry.operationType,
+      title: entry.title,
+      fallbackOperationKind: prevTracking?.activeOperationKind ?? null,
+    });
+    entry.conflictOperationKind = inferredOpKind;
+
+    // R3-P2-06：已确认过期的旧快照冲突终态（如先收到 v12 干净快照、后收到旧操作 v10 冲突响应）
+    // 仅将对应历史任务落定为终态并归入恢复边界，严禁重新激活当前冲突计数或置位 pendingRescanConflict。
+    const isStaleConflictOutcome =
+      opts?.stale === true ||
+      isConflictVersionStaleAgainstTracking(
+        entry.repoId,
+        opts?.snapshotStateVersion,
+        opts?.snapshotIndexVersion,
+      );
+    if (isStaleConflictOutcome) {
+      recordStaleConflictTaskAsRecovered(entry.repoId, entry.taskId);
+    } else {
+      recordRepoConflictMarked(entry.repoId, entry.taskId, inferredOpKind);
     }
     return finalizeTask(entry, 'conflict', {
       errorCode: effectiveCode,
@@ -545,11 +940,14 @@ export function createActivityController(
       return false;
     }
     const normalized = redactCommandError(normalizeCommandError(error));
+    // R2-P2-03：与冲突路径共享脱敏、去重后的诊断提取逻辑，防止 details 缺失时终端日志为空
+    const { stderrText, systemMessage } = resolveErrorLogOutputs(normalized);
     return finalizeTask(entry, 'failed', {
       errorCode: normalized.code,
       errorSummary: normalized.message,
       exitCode: opts?.exitCode ?? extractExitCodeFromError(normalized),
-      stderrText: extractStderrFromError(normalized),
+      stderrText,
+      systemMessage,
       finishedAtMs: opts?.finishedAtMs,
     });
   }
@@ -584,8 +982,14 @@ export function createActivityController(
     pushLine: pushSanitizedLine,
     appendOutputForEntry,
     finalizeTask,
-    markRepoConflictActive: (repoId: string | null) => {
-      if (repoId !== null) {
+    markRepoConflictActive: (
+      repoId: string | null,
+      taskId?: string,
+      conflictOperationKind?: RepoOperationKind | null,
+    ) => {
+      if (repoId !== null && taskId !== undefined) {
+        recordRepoConflictMarked(repoId, taskId, conflictOperationKind);
+      } else if (repoId !== null) {
         repoConflictStates.set(repoId, true);
       }
     },
@@ -604,6 +1008,7 @@ export function createActivityController(
 
   function clearFinishedTasks(): number {
     let removedCount = 0;
+    const removedIds = new Set<string>();
     for (let i = taskOrder.length - 1; i >= 0; i -= 1) {
       const id = taskOrder[i];
       const entry = tasksMap.get(id);
@@ -614,7 +1019,25 @@ export function createActivityController(
         }
         tasksMap.delete(id);
         taskOrder.splice(i, 1);
+        removedIds.add(id);
         removedCount += 1;
+      }
+    }
+
+    // R3-P2-05：清理已完成任务时仅解除已删除任务 ID 的展示关联，
+    // 完整保留各仓库未恢复冲突状态与 pendingRescanConflict 待补扫证据
+    if (removedIds.size > 0) {
+      for (const [repoId, tracking] of repoConflictTracking.entries()) {
+        if (
+          tracking.activeConflictTaskId !== null &&
+          removedIds.has(tracking.activeConflictTaskId)
+        ) {
+          repoConflictTracking.set(repoId, {
+            ...tracking,
+            activeConflictTaskId: null,
+            activeConflictOperationKind: null,
+          });
+        }
       }
     }
 
@@ -682,6 +1105,9 @@ export function createActivityController(
     },
     setActiveRepo,
     syncRepoSnapshot,
+    isRepoSnapshotStale(snapshot: RepoSnapshot): boolean {
+      return isStaleRepoSnapshot(snapshot, repoConflictTracking.get(snapshot.repoId));
+    },
     getActiveSubscriptionCount: subscriptions.countActiveSubscriptions,
     canCancel(
       taskId: string,

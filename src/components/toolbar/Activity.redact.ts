@@ -1,4 +1,5 @@
 import type { CommandError } from '$lib/ipc';
+import { inheritBranchCommandErrorFeedback } from '../../app/branch-operation-feedback';
 import { inheritSyncErrorIdentity } from '../../app/sync-outcome';
 
 const URL_USERINFO_TERMINATORS = new Set([
@@ -553,5 +554,6 @@ export function redactCommandError(error: CommandError): CommandError {
     details: sanitizedDetails,
   };
   inheritSyncErrorIdentity(error, redacted);
+  inheritBranchCommandErrorFeedback(error, redacted);
   return redacted;
 }

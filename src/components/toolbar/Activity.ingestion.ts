@@ -4,14 +4,16 @@ import {
   type CommandErrorCode,
   type IpcEventEnvelope,
   type IpcStreamFrame,
+  type RepoOperationKind,
   type UnlistenFn,
 } from '$lib/ipc';
 import { redactActivityText, redactCommandError } from './Activity.redact';
 import {
   extractExitCodeFromError,
+  inferConflictOperationKind,
   inferFallbackHookStream,
   isRecoverableConflictError,
-  resolveConflictLogOutputs,
+  resolveErrorLogOutputs,
   type InternalActivityTaskEntry,
 } from './Activity.taskModel';
 import {
@@ -54,7 +56,11 @@ export interface ActivityIngestionHost {
     entry: InternalActivityTaskEntry,
     cleanup: () => void,
   ): () => void;
-  markRepoConflictActive?: (repoId: string | null) => void;
+  markRepoConflictActive?: (
+    repoId: string | null,
+    taskId?: string,
+    conflictOperationKind?: RepoOperationKind | null,
+  ) => void;
   notify(): void;
 }
 
@@ -127,10 +133,16 @@ export function ingestActivityStreamFrame(
 
     case 'failed': {
       const normalized = redactCommandError(normalizeCommandError(frame.error));
+      const { stderrText, systemMessage } = resolveErrorLogOutputs(normalized);
       const recoverableConflict = isRecoverableConflictError(normalized);
       if (recoverableConflict) {
-        const { stderrText, systemMessage } = resolveConflictLogOutputs(normalized);
-        host.markRepoConflictActive?.(entry.repoId);
+        const inferredOpKind = inferConflictOperationKind({
+          error: normalized,
+          operationType: entry.operationType,
+          title: entry.title,
+        });
+        entry.conflictOperationKind = inferredOpKind;
+        host.markRepoConflictActive?.(entry.repoId, entry.taskId, inferredOpKind);
         return host.finalizeTask(entry, 'conflict', {
           errorCode: normalized.code,
           errorSummary: normalized.message,
@@ -139,20 +151,12 @@ export function ingestActivityStreamFrame(
           systemMessage,
         });
       }
-      const rawStderr =
-        normalized.details !== null && typeof normalized.details === 'object'
-          ? Reflect.get(normalized.details, 'stderr')
-          : null;
-      const stderrText =
-        typeof rawStderr === 'string' && rawStderr.trim().length > 0
-          ? rawStderr
-          : null;
       return host.finalizeTask(entry, 'failed', {
         errorCode: normalized.code,
         errorSummary: normalized.message,
         exitCode: extractExitCodeFromError(normalized),
         stderrText,
-        systemMessage: null,
+        systemMessage,
       });
     }
 

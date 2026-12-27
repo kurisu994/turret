@@ -10,6 +10,7 @@ import { isBranchTargetOidChangedError } from './branch-input';
 import {
   buildBranchCancelledNotice,
   classifyBranchCommandError,
+  tagBranchCommandErrorFeedback,
 } from './branch-operation-feedback';
 import type { BranchOperationDeps } from './branch-operation-support';
 import {
@@ -174,6 +175,12 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
         });
         return null;
       }
+      const rescannedOnDeleteFail = await support.ensureFailedWriteRecoveryState({
+        targetRepoId,
+        capturedGen,
+        actionLabel: `删除分支 ${shortName}：`,
+        error: normalized,
+      });
       const oidChanged = isBranchTargetOidChangedError(normalized);
       const surfacedError: CommandError = oidChanged
         ? {
@@ -181,6 +188,15 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
             message: `${normalized.message}（分支指向的提交已变化，已刷新仓库状态，请核对最新提交后重新确认删除，绝不自动重试。）`,
           }
         : normalized;
+      tagBranchCommandErrorFeedback(
+        surfacedError,
+        classifyBranchCommandError(
+          'delete',
+          surfacedError,
+          undefined,
+          rescannedOnDeleteFail,
+        ),
+      );
       if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.setError(surfacedError, {
           repoId: targetRepoId,
@@ -188,7 +204,12 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
         });
         emitBranchNotice(
           deps,
-          classifyBranchCommandError('delete', surfacedError, `删除分支 ${shortName}`),
+          classifyBranchCommandError(
+            'delete',
+            surfacedError,
+            `删除分支 ${shortName}`,
+            rescannedOnDeleteFail,
+          ),
         );
         if (normalized.code === 'StaleState') {
           void rescanRepoSnapshot(targetRepoId).catch(() => {});

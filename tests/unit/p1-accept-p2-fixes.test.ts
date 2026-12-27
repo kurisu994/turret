@@ -1030,8 +1030,10 @@ describe('第 2 轮闭环回归：P2-01 至 P2-05', () => {
     const readyMerge = mergingReadySnapA(5);
     repoStore.applySnapshot(readyMerge, { generation: genA1 });
     activityController.syncRepoSnapshot?.(readyMerge, { setActive: true });
-    // 仍在 Merging 流程中（等待 Continue），待解决仍为 1
-    expect(activityController.getSummary().conflictCount).toBe(1);
+    // R2-P2-01：冲突文件已清零、仍在 Merging 等待 Continue 时，归为「等待继续」而非「未解决冲突」
+    expect(activityController.getSummary().conflictCount).toBe(0);
+    expect(activityController.getSummary().pendingContinueCount).toBe(1);
+    expect(activityController.getSummary().hasPendingContinue).toBe(true);
 
     exitBehavior = 'ok';
     rescanTarget = cleanSnapA(6);
@@ -1343,13 +1345,15 @@ describe('第 2 轮闭环回归：P2-01 至 P2-05', () => {
       ).rejects.toMatchObject({ code: 'RepoConflict' });
 
       const summary = activity.getSummary();
-      const taskStatus = activity.getState().tasks[0]?.status;
+      const tasks = activity.getState().tasks;
+      const taskStatus = tasks[0]?.status;
+      const conflictTaskCount = tasks.filter((t) => t.status === 'conflict').length;
       const bannerModel = buildStatusBannerModel(
         repoStore.snapshot,
         repoStore.lastError,
       );
       activity.dispose();
-      return { summary, taskStatus, bannerModel };
+      return { summary, taskStatus, conflictTaskCount, bannerModel };
     };
 
     // 场景 1：保护性拒绝，重扫成功且无冲突
@@ -1378,11 +1382,14 @@ describe('第 2 轮闭环回归：P2-01 至 P2-05', () => {
     expect(s2.bannerModel.error?.guidance).toBe(expectedProtectiveGuidance);
     expect(s2.bannerModel.error?.guidance).not.toContain('未解决冲突');
 
-    // 场景 3：本地覆盖拒绝，重扫出现其他冲突
+    // 场景 3：本地覆盖拒绝，重扫出现其他外部冲突：
+    // 本次覆盖拒绝任务本身必须为 failed（绝不产生 conflict 任务），同时按 R3-P2-05 语义，
+    // 仓库级摘要 conflictCount 独立于任务列表准确反映权威快照 otherConflictSnap 中已存在的外部真实冲突（1）
     const s3 = await runScenario(localOverwriteErr, 'other_conflict');
     expect(s3.taskStatus).toBe('failed');
+    expect(s3.conflictTaskCount).toBe(0);
     expect(s3.summary.failedCount).toBe(1);
-    expect(s3.summary.conflictCount).toBe(0);
+    expect(s3.summary.conflictCount).toBe(1);
     expect(s3.bannerModel.error).not.toBeNull();
     expect(s3.bannerModel.error?.code).toBe('RepoConflict');
     expect(s3.bannerModel.error?.kind).toBe('local_changes_overwritten');

@@ -11,6 +11,7 @@ import {
 } from '$lib/ipc';
 import { repoStore } from '$stores/repo.svelte';
 import { redactCommandError } from '../components/toolbar/Activity.redact';
+import { didOperationExitAdvanceToNextConflict } from '../components/toolbar/Activity.taskModel';
 import type { ActivityController } from './activity-types';
 import {
   buildBranchCancelledNotice,
@@ -19,10 +20,6 @@ import {
   type ShellNoticeInput,
 } from './branch-operation-feedback';
 import type { RepoOperationState } from './repo-operation-state.svelte';
-import {
-  isProtectiveRejectionError,
-  isSnapshotWithUnresolvedConflicts,
-} from './sync-outcome';
 
 /** 仓库写操作控制器显式依赖 */
 export interface RepoWriteOperationsDeps {
@@ -138,22 +135,33 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
           deps.setNotice?.(outcome.notice);
         }
-        activityController.markConflict(task.taskId, {
-          code: 'RepoConflict',
-          message: outcome.activityMessage,
-          retryable: false,
-          details: {
-            reason:
-              rescanned.operationKind === 'Rebasing'
-                ? 'rebase_conflict'
-                : rescanned.operationKind === 'Merging'
-                  ? 'merge_conflict'
-                  : 'conflict',
-            operationKind: rescanned.operationKind,
-            conflictCount: rescanned.conflictCount,
-            conflictedPaths: rescanned.conflictedPaths,
+        activityController.markConflict(
+          task.taskId,
+          {
+            code: 'RepoConflict',
+            message: outcome.activityMessage,
+            retryable: false,
+            details: {
+              reason:
+                rescanned.operationKind === 'Rebasing'
+                  ? 'rebase_conflict'
+                  : rescanned.operationKind === 'Merging'
+                    ? 'merge_conflict'
+                    : 'conflict',
+              operationKind: rescanned.operationKind,
+              conflictCount: rescanned.conflictCount,
+              conflictedPaths: rescanned.conflictedPaths,
+            },
           },
-        });
+          {
+            snapshotStateVersion: rescanned.stateVersion,
+            snapshotIndexVersion: rescanned.indexVersion,
+            operationKind:
+              rescanned.operationKind !== 'None'
+                ? rescanned.operationKind
+                : previousOperationKind,
+          },
+        );
         return;
       }
 
@@ -213,23 +221,51 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
           // 重扫失败时回落为常规错误反馈
         }
       }
+      // R2-P2-03 & R3-P2-04 & R4-P2-04：在 Continue / Skip 路径中严格区分「推进到下一步并触发新冲突」
+      // 与「Skip/Continue 自身执行失败未推进（原有冲突仍存在）」：
+      // - 结合操作前后的步数、操作类型、HEAD、Index 版本与冲突路径集合，以及明确的非冲突执行失败诊断裁决；
+      // - 无法证明操作已推进到下一步时，按失败处理：保留原冲突任务为 active_conflict，绝不归入 resolved_history，
+      //   并将实际失败诊断写入错误卡片与主壳反馈。
       const advancedToNextConflict =
-        normalized.code === 'RepoConflict' &&
-        !isProtectiveRejectionError(normalized) &&
-        rescannedConflictSnap !== null &&
-        isSnapshotWithUnresolvedConflicts(rescannedConflictSnap);
+        (action === 'continue' || action === 'skip') &&
+        didOperationExitAdvanceToNextConflict({
+          action,
+          beforeSnapshot: snap,
+          afterSnapshot: rescannedConflictSnap,
+          error: normalized,
+        });
 
-      if (advancedToNextConflict && rescannedConflictSnap !== null) {
+      if (advancedToNextConflict) {
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
           repoStore.clearErrorForSource(targetRepoId, 'operation_exit');
-          const conflictOutcome = classifyOperationExitOutcome({
-            previousOperationKind,
-            action,
-            afterSnapshot: rescannedConflictSnap,
-          });
-          deps.setNotice?.(conflictOutcome.notice);
+          if (rescannedConflictSnap !== null) {
+            const conflictOutcome = classifyOperationExitOutcome({
+              previousOperationKind,
+              action,
+              afterSnapshot: rescannedConflictSnap,
+            });
+            deps.setNotice?.(conflictOutcome.notice);
+          } else {
+            deps.setNotice?.({
+              level: 'warning',
+              category: 'conflict',
+              title: `${actionZhMap[action]}遇到新冲突（状态重扫失败）`,
+              message: `${actionZhMap[action]}推进后再次遇到冲突，但后续状态重扫失败，请手动刷新快照以核对最新冲突文件。`,
+              nextStep:
+                '请先点击 Refresh 刷新仓库状态，随后在状态横幅中解决剩余冲突并暂存，或随时点击 Abort 中止操作。',
+              errorCode: 'RepoConflict',
+            });
+          }
         }
-        activityController.markConflict(task.taskId, normalized);
+        activityController.markConflict(task.taskId, normalized, {
+          snapshotStateVersion: rescannedConflictSnap?.stateVersion ?? null,
+          snapshotIndexVersion: rescannedConflictSnap?.indexVersion ?? null,
+          operationKind:
+            rescannedConflictSnap !== null &&
+            rescannedConflictSnap.operationKind !== 'None'
+              ? rescannedConflictSnap.operationKind
+              : previousOperationKind,
+        });
         // P1-2：多步操作推进命中下一步冲突时，由冲突恢复横幅与 warning 通知接管，不写入 repoStore.lastError 也不抛给 StatusBanner 叠加红卡
         return;
       }
@@ -244,6 +280,7 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
             'operation_exit',
             normalized,
             actionZhMap[action],
+            rescannedConflictSnap,
           ),
         );
       }

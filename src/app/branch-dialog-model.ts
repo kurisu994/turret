@@ -1,6 +1,7 @@
 // 分支操作对话框数据模型、选项投影与实时校验纯函数。
 import type { CommandError, RefEntry, RefTreeSnapshot } from '$lib/ipc';
 import { validatePlainBranchNameInput } from './branch-input';
+import type { ShellNoticePayload } from './branch-operation-feedback';
 
 /** 分支操作对话框联合态（严格绑定 repoId + generation，切仓自动清空） */
 export type BranchOpDialogState =
@@ -13,6 +14,8 @@ export type BranchOpDialogState =
       touched: boolean;
       submitting: boolean;
       error: CommandError | null;
+      /** 已结合权威快照算出的结构化错误反馈，避免弹窗脱离快照二次误判（R3-P2-07） */
+      errorFeedback?: ShellNoticePayload | null;
     }
   | {
       kind: 'delete';
@@ -28,6 +31,7 @@ export type BranchOpDialogState =
       force: boolean;
       submitting: boolean;
       error: CommandError | null;
+      errorFeedback?: ShellNoticePayload | null;
     }
   | {
       kind: 'merge';
@@ -37,6 +41,7 @@ export type BranchOpDialogState =
       noFastForward: boolean;
       submitting: boolean;
       error: CommandError | null;
+      errorFeedback?: ShellNoticePayload | null;
     }
   | {
       kind: 'rebase';
@@ -45,6 +50,7 @@ export type BranchOpDialogState =
       entry: RefEntry;
       submitting: boolean;
       error: CommandError | null;
+      errorFeedback?: ShellNoticePayload | null;
     }
   | {
       kind: 'checkout';
@@ -53,6 +59,7 @@ export type BranchOpDialogState =
       targetRef: string;
       submitting: boolean;
       error: CommandError | null;
+      errorFeedback?: ShellNoticePayload | null;
     };
 
 /** Checkout 对话框可选引用项 */

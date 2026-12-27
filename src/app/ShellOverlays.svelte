@@ -80,6 +80,7 @@
     headKind={repoStore.snapshot?.headKind ?? null}
     headOid={repoStore.snapshot?.headOid ?? null}
     browsingRefName={shellDerived.sidebarSelectedRef}
+    snapshot={repoStore.snapshot}
     onClose={branchOps.closeBranchOpDialog}
     onSubmit={branchOps.handleBranchOpDialogSubmit}
     onDialogChange={(next) => {

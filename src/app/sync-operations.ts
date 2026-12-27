@@ -17,6 +17,7 @@ import { generateUniqueOperationId } from './operation-id';
 import {
   classifySyncOperationOutcome,
   createIdleSyncActivityState,
+  isSnapshotWithUnresolvedConflicts,
   tagSyncErrorIdentity,
   type SyncOperationKind,
 } from './sync-outcome';
@@ -26,6 +27,7 @@ import {
 } from './sync-preflight';
 import { createSyncOperationChannel } from './sync-stream-channel';
 import type { RepoOperationState } from './repo-operation-state.svelte';
+import type { ShellNoticeInput } from './branch-operation-feedback';
 import type {
   LoadRefsOptions,
   TransactionalApplyParams,
@@ -41,7 +43,7 @@ export interface SyncOperationDeps {
   getActiveRepoRefs: () => RefTreeSnapshot | null;
   getActivePullStrategy: () => PullStrategy;
   repoOperationState: RepoOperationState;
-  setNotice: (notice: string | null) => void;
+  setNotice: (notice: ShellNoticeInput) => void;
   switchToWorkingCopyView: () => void;
   loadRefsForActiveRepo: (
     repoId: string,
@@ -299,7 +301,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           ? redactActivityText(response.refreshError.trim())
           : null;
 
-      // R2-P1-03 & C-R1-P1-15：先裁定业务终态（非快进拒推 / 本次同步冲突 / 成功），再叠加刷新失败告警
+      // R2-P1-03 & C-R1-P1-15 & R4-P2-01/02：先裁定业务终态（非快进拒推 / 本次同步冲突 / 成功），再叠加刷新失败告警
       const outcome = classifySyncOperationOutcome({
         kind,
         title: titleMap[kind],
@@ -307,25 +309,57 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         safeRefreshError,
       });
 
-      // P2-03：Pull 成功时立即清除该仓的非快进拒推标记
-      if (kind === 'pull' && outcome.businessOutcome === 'success') {
-        repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
-      }
-
       const sameSessionAfterResponse = isSameActiveRepoSession(
         targetRepoId,
         capturedGen,
       );
-      activityController.syncRepoSnapshot?.(response.snapshot, {
-        setActive: sameSessionAfterResponse,
-      });
 
-      // C-R1-P1-09：在 await 返回后实时重验当前活跃仓与代次，切仓后迟到结果绝不接管新仓视图或写通知
+      // R3-P2-06：在应用快照与处理终态前检查响应快照版本是否已严格落后于当前已确认版本水位
+      // （例如仓库先收到 v12 干净快照、后收到旧 Pull 的 v10 Merging 冲突响应），过期结果绝不重新激活冲突、发冲突通知或切视图。
+      const currentStoreSnap =
+        repoStore.snapshot !== null && repoStore.snapshot.repoId === targetRepoId
+          ? repoStore.snapshot
+          : null;
+      const isOlderThanStore =
+        currentStoreSnap !== null &&
+        (response.snapshot.stateVersion < currentStoreSnap.stateVersion ||
+          (response.snapshot.stateVersion === currentStoreSnap.stateVersion &&
+            response.snapshot.indexVersion < currentStoreSnap.indexVersion));
+      const isOlderThanActivity =
+        activityController.isRepoSnapshotStale?.(response.snapshot) === true;
+      const isStaleResponseSnapshot = isOlderThanStore || isOlderThanActivity;
+
+      const resolvedConflictOpKind =
+        response.snapshot.operationKind !== 'None'
+          ? response.snapshot.operationKind
+          : kind === 'pull'
+            ? effectivePullStrategy === 'rebase'
+              ? 'Rebasing'
+              : 'Merging'
+            : null;
+
+      // P2-03：仅当非过期响应且 Pull 成功时清除该仓的非快进拒推标记
+      if (
+        !isStaleResponseSnapshot &&
+        kind === 'pull' &&
+        outcome.businessOutcome === 'success'
+      ) {
+        repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
+      }
+
+      const displayRefreshError =
+        outcome.safeRefreshErrorDisplay ?? safeRefreshError;
+
+      // C-R1-P1-09 & R3-P2-06：在 await 返回后实时重验当前活跃仓、代次与快照单调版本，
+      // 切仓或过期旧响应绝不接管新仓视图、改写通知或重新激活冲突；
+      let confirmedConflictSnapshotAfterRescan:
+        | import('$lib/ipc').RepoSnapshot
+        | null = null;
+      let rescanConfirmedFailed = false;
+
       if (sameSessionAfterResponse) {
-        // 同步正常返回终态（成功/冲突/非快进）后清理历史同步错误，防止底栏与横幅残留旧错
-        repoStore.clearErrorForSource(targetRepoId, 'sync');
         // R2-P1-06 & C-R1-P1-14：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用
-        applyTransactionalRepoAndRefs({
+        const applied = applyTransactionalRepoAndRefs({
           targetRepoId,
           capturedGen,
           snapshot: response.snapshot,
@@ -333,57 +367,139 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           refreshFailed: hasRefreshFailure,
           invalidateHistory: true,
         });
-
-        if (outcome.businessOutcome === 'rejected_non_fast_forward') {
-          repoOperationState.setRepoNonFastForwardState(
-            targetRepoId,
-            true,
-            safeDiagnostic.length > 0 ? safeDiagnostic : null,
-            {
-              branchName: response.snapshot.headBranch,
-              headOid: response.snapshot.headOid,
-            },
-          );
-          deps.setNotice(outcome.noticeText);
-          activityController.appendOutput(task.taskId, {
-            stream: 'stderr',
-            text: outcome.noticeText,
-          });
-        } else if (outcome.shouldSwitchToWorkingCopy) {
-          // C-R1-P1-15：Pull 产生冲突时必须先切回 Working Copy，再设置 activeShellNotice，避免切视图清空冲突通知
-          switchToWorkingCopyView();
-          deps.setNotice(outcome.noticeText);
-          activityController.appendOutput(task.taskId, {
-            stream: 'stderr',
-            text: outcome.noticeText,
-          });
-        } else {
-          deps.setNotice(outcome.noticeText);
-        }
-
-        if (hasRefreshFailure) {
-          activityController.appendOutput(task.taskId, {
-            stream: 'stderr',
-            text:
-              safeRefreshError !== null
-                ? `写后状态刷新失败（${safeRefreshError}），正在尝试补偿刷新。`
-                : '写后状态刷新失败，正在尝试补偿刷新。',
-          });
-          void rescanRepoSnapshot(targetRepoId).catch(() => {});
-          void loadRefsForActiveRepo(targetRepoId, capturedGen, {
-            invalidateHistoryOnRefChange: true,
+        if (applied.snapshotApplied) {
+          activityController.syncRepoSnapshot?.(response.snapshot, {
+            setActive: true,
           });
         }
+
+        if (!isStaleResponseSnapshot) {
+          // 同步正常返回非过期终态后清理历史同步错误，防止底栏与横幅残留旧错
+          repoStore.clearErrorForSource(targetRepoId, 'sync');
+
+          if (outcome.businessOutcome === 'rejected_non_fast_forward') {
+            repoOperationState.setRepoNonFastForwardState(
+              targetRepoId,
+              true,
+              safeDiagnostic.length > 0 ? safeDiagnostic : null,
+              {
+                branchName: response.snapshot.headBranch,
+                headOid: response.snapshot.headOid,
+              },
+            );
+            deps.setNotice(outcome.notice);
+            activityController.appendOutput(task.taskId, {
+              stream: 'stderr',
+              text: outcome.noticeText,
+            });
+          } else if (outcome.shouldSwitchToWorkingCopy) {
+            // C-R1-P1-15 & R3-P2-01：先切回 Working Copy，再透传结构化通知对象，避免主壳由自然语言误判冲突
+            switchToWorkingCopyView();
+            deps.setNotice(outcome.notice);
+            activityController.appendOutput(task.taskId, {
+              stream: 'stderr',
+              text: outcome.noticeText,
+            });
+          } else {
+            deps.setNotice(outcome.notice);
+          }
+
+          if (hasRefreshFailure) {
+            activityController.appendOutput(task.taskId, {
+              stream: 'stderr',
+              text:
+                displayRefreshError !== null
+                  ? `写后状态刷新失败（${displayRefreshError}），正在尝试补偿刷新。`
+                  : '写后状态刷新失败，正在尝试补偿刷新。',
+            });
+            if (outcome.needsPostWriteRescanConfirmation === true) {
+              // R4-P2-02：整合未完成且写后重扫失败导致状态未知时，等待补偿重扫结果再决定终态，严禁直接落入 completeTask(exitCode: 0)
+              try {
+                const rescanned = await rescanRepoSnapshot(targetRepoId);
+                activityController.syncRepoSnapshot?.(rescanned, {
+                  setActive: isSameActiveRepoSession(targetRepoId, capturedGen),
+                });
+                if (isSnapshotWithUnresolvedConflicts(rescanned)) {
+                  confirmedConflictSnapshotAfterRescan = rescanned;
+                }
+              } catch {
+                rescanConfirmedFailed = true;
+                activityController.appendOutput(task.taskId, {
+                  stream: 'stderr',
+                  text: '补偿扫描仓库状态再次失败，无法确认整合状态，请手动刷新核对。',
+                });
+              }
+              if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+                void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+                  invalidateHistoryOnRefChange: true,
+                });
+              }
+            } else {
+              void rescanRepoSnapshot(targetRepoId).catch(() => {});
+              void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+                invalidateHistoryOnRefChange: true,
+              });
+            }
+          }
+        }
+      } else {
+        activityController.syncRepoSnapshot?.(response.snapshot, {
+          setActive: false,
+        });
       }
 
-      if (outcome.businessOutcome === 'conflict') {
+      if (confirmedConflictSnapshotAfterRescan !== null) {
+        const rescanConflictCount = Math.max(
+          confirmedConflictSnapshotAfterRescan.conflictCount,
+          confirmedConflictSnapshotAfterRescan.conflictedPaths.length,
+        );
+        const conflictMsg =
+          rescanConflictCount > 0
+            ? `${titleMap[kind]} 补偿扫描确认存在 ${rescanConflictCount} 处未解决冲突，已交由状态横幅接管。`
+            : `${titleMap[kind]} 补偿扫描确认存在未解决冲突，已交由状态横幅接管。`;
+        if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+          switchToWorkingCopyView();
+          deps.setNotice({
+            level: 'warning',
+            category: 'conflict',
+            title: null,
+            message: conflictMsg,
+            nextStep: null,
+            errorCode: 'RepoConflict',
+          });
+        }
+        const conflictErr: CommandError = {
+          code: 'RepoConflict',
+          message: conflictMsg,
+          retryable: false,
+          details: {
+            reason:
+              confirmedConflictSnapshotAfterRescan.operationKind === 'Rebasing'
+                ? 'rebase_conflict'
+                : 'merge_conflict',
+            refreshFailed: hasRefreshFailure,
+            operationKind: confirmedConflictSnapshotAfterRescan.operationKind,
+            conflictCount: rescanConflictCount,
+            conflictedPaths: confirmedConflictSnapshotAfterRescan.conflictedPaths,
+          },
+        };
+        activityController.markConflict(task.taskId, conflictErr, {
+          snapshotStateVersion: confirmedConflictSnapshotAfterRescan.stateVersion,
+          snapshotIndexVersion: confirmedConflictSnapshotAfterRescan.indexVersion,
+          operationKind:
+            confirmedConflictSnapshotAfterRescan.operationKind !== 'None'
+              ? confirmedConflictSnapshotAfterRescan.operationKind
+              : resolvedConflictOpKind,
+          stale: false,
+        });
+      } else if (outcome.businessOutcome === 'conflict') {
         const conflictErr: CommandError = {
           code: 'RepoConflict',
           message: outcome.activityMessage,
           retryable: false,
           details: {
             reason:
-              response.snapshot.operationKind === 'Rebasing'
+              resolvedConflictOpKind === 'Rebasing'
                 ? 'rebase_conflict'
                 : 'merge_conflict',
             refreshFailed: hasRefreshFailure,
@@ -395,14 +511,28 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             conflictedPaths: response.snapshot.conflictedPaths,
           },
         };
-        activityController.markConflict(task.taskId, conflictErr);
-      } else if (outcome.markActivityAsFailed) {
+        activityController.markConflict(task.taskId, conflictErr, {
+          snapshotStateVersion: response.snapshot.stateVersion,
+          snapshotIndexVersion: response.snapshot.indexVersion,
+          operationKind: resolvedConflictOpKind,
+          stale: isStaleResponseSnapshot,
+        });
+      } else if (
+        outcome.markActivityAsFailed ||
+        outcome.needsPostWriteRescanConfirmation === true ||
+        rescanConfirmedFailed
+      ) {
+        const failMessage = rescanConfirmedFailed
+          ? `${titleMap[kind]} 整合未完成且补偿状态扫描再次失败，请手动刷新确认仓库状态`
+          : outcome.activityMessage;
         const failErr: CommandError = {
           code: 'GitCliFailed',
-          message: outcome.activityMessage,
-          retryable: false,
+          message: failMessage,
+          retryable: rescanConfirmedFailed,
           details: {
-            reason: outcome.businessOutcome,
+            reason: rescanConfirmedFailed
+              ? 'post_write_rescan_failed'
+              : outcome.businessOutcome,
             refreshFailed: hasRefreshFailure,
           },
         };
@@ -445,7 +575,14 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
-            deps.setNotice(`${titleMap[kind]} 已取消。`);
+            deps.setNotice({
+              level: 'warning',
+              category: 'cancelled',
+              title: null,
+              message: `${titleMap[kind]} 已取消。`,
+              nextStep: null,
+              errorCode: 'Cancelled',
+            });
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -491,11 +628,16 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           operationId,
           errorToken,
         });
-        deps.setNotice(
-          isExitUnconfirmed
+        deps.setNotice({
+          level: 'error',
+          category: 'error',
+          title: null,
+          message: isExitUnconfirmed
             ? `${titleMap[kind]} 进程树退出尚未确认 [${normalized.code}]：${normalized.message}`
             : `${titleMap[kind]} 失败 [${normalized.code}]：${normalized.message}`,
-        );
+          nextStep: null,
+          errorCode: normalized.code,
+        });
       }
       activityController.failTask(task.taskId, normalized);
       // 仅当仍处于发起时的同一仓库与同一选择代次时才写入当前会话可见的 syncActivity.lastError；

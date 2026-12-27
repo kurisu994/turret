@@ -5,6 +5,7 @@ import {
   deriveRepoUpstreamStatus,
   isRefTreeConsistentWithSnapshot,
 } from './ref-tree';
+import type { ShellNoticeInput } from './branch-operation-feedback';
 import type { SyncOperationKind } from './sync-outcome';
 import type { LoadRefsOptions } from './branch-operation-support';
 
@@ -23,7 +24,7 @@ export interface SyncOperationOptions {
 export interface SyncPreflightDeps {
   getActiveRepoRefs: () => RefTreeSnapshot | null;
   getActivePullStrategy: () => PullStrategy;
-  setNotice: (notice: string | null) => void;
+  setNotice: (notice: ShellNoticeInput) => void;
   switchToWorkingCopyView: () => void;
   loadRefsForActiveRepo: (
     repoId: string,

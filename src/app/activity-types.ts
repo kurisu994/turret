@@ -1,5 +1,5 @@
 // 应用壳工作流所需的最小 Activity 控制器结构化契约（与 Activity.svelte 公开接口兼容）。
-import type { CommandErrorCode, RepoSnapshot } from '$lib/ipc';
+import type { CommandErrorCode, RepoOperationKind, RepoSnapshot } from '$lib/ipc';
 
 /** 活动任务状态（conflict 表示操作进入可恢复冲突中间态，非失败） */
 export type ActivityTaskStatus =
@@ -29,6 +29,8 @@ export interface ActivityTaskRecord {
   errorSummary: string | null;
   errorCode: CommandErrorCode | null;
   exitCode: number | null;
+  /** 冲突任务对应的进行中操作类型（如 Merging / Rebasing），用于防止跨操作类型复活旧冲突任务（R3-P2-06） */
+  conflictOperationKind?: RepoOperationKind | null;
   subscriptionActive: boolean;
 }
 
@@ -56,13 +58,27 @@ export interface ActivityController {
   markConflict(
     taskId: string,
     error: unknown,
-    input?: { message?: string | null; exitCode?: number | null; finishedAtMs?: number },
+    input?: {
+      message?: string | null;
+      exitCode?: number | null;
+      finishedAtMs?: number;
+      snapshotStateVersion?: number | null;
+      snapshotIndexVersion?: number | null;
+      operationKind?: RepoOperationKind | null;
+      stale?: boolean;
+    },
   ): boolean;
-  failTask(taskId: string, error: unknown): boolean;
+  failTask(
+    taskId: string,
+    error: unknown,
+    input?: { exitCode?: number | null; finishedAtMs?: number },
+  ): boolean;
   markCancelled(
     taskId: string,
     input?: { message?: string | null; stateVersion?: number | null },
   ): boolean;
+  /** 判断某仓库快照是否已严格落后于控制器已确认的最新快照版本（R3-P2-06） */
+  isRepoSnapshotStale?: (snapshot: RepoSnapshot) => boolean;
   updateProgress(
     taskId: string,
     progress: {

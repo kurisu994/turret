@@ -11,6 +11,10 @@ import {
   formatShellNoticePlainText,
   type ShellNoticePayload,
 } from './branch-operation-feedback';
+import {
+  extractRecoveryDetailsFromError,
+  formatProtectiveRejectionDisplayMessage,
+} from './sync-outcome';
 import { isRefTreeConsistentWithSnapshot } from './ref-tree';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 
@@ -224,6 +228,76 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
     return false;
   }
 
+  /**
+   * 解耦处理「主操作失败（writeSucceeded: false）但写后重扫也失败（needsRecovery: true）」的双重错误（R4-P2-03）：
+   * - 不假装为部分成功，也不关闭弹窗或丢弃原始失败诊断；
+   * - 若尚未尝试补偿重扫，在当前活跃会话内尝试一次补偿重扫与引用树对齐；
+   * - 只要补偿重扫失败、引用树未能同步一致或因切仓未能完成恢复，立即按仓库登记 `markRepoNeedsRecovery`，
+   *   同时在恢复原因中保留清洗后的原始失败诊断，确保 `isRepoNeedsRecovery === true`。
+   */
+  async function ensureFailedWriteRecoveryState(params: {
+    targetRepoId: string;
+    capturedGen: number;
+    actionLabel: string;
+    error: CommandError;
+    rescannedSnapshot?: RepoSnapshot | null;
+    rescanAlreadyAttempted?: boolean;
+  }): Promise<RepoSnapshot | null> {
+    const recovery = extractRecoveryDetailsFromError(params.error);
+    if (!recovery.needsRecovery || recovery.writeSucceeded) {
+      return params.rescannedSnapshot ?? null;
+    }
+
+    let effectiveRescanned: RepoSnapshot | null = params.rescannedSnapshot ?? null;
+    let refreshedRefs: RefTreeSnapshot | null = null;
+    const activeBeforeRescan = deps.isSameActiveRepoSession(
+      params.targetRepoId,
+      params.capturedGen,
+    );
+
+    if (!params.rescanAlreadyAttempted && activeBeforeRescan) {
+      try {
+        effectiveRescanned = await deps.rescanRepoSnapshot(params.targetRepoId);
+      } catch {
+        effectiveRescanned = null;
+      }
+    }
+
+    if (
+      effectiveRescanned !== null &&
+      deps.isSameActiveRepoSession(params.targetRepoId, params.capturedGen)
+    ) {
+      try {
+        refreshedRefs = await deps.loadRefsForActiveRepo(
+          params.targetRepoId,
+          params.capturedGen,
+          {
+            invalidateHistoryOnRefChange: true,
+            snapshotOverride: effectiveRescanned,
+          },
+        );
+      } catch {
+        refreshedRefs = null;
+      }
+    }
+
+    const fullyRecovered =
+      effectiveRescanned !== null &&
+      refreshedRefs !== null &&
+      isRefTreeConsistentWithSnapshot(effectiveRescanned, refreshedRefs);
+
+    if (!fullyRecovered) {
+      const detailSummary = formatProtectiveRejectionDisplayMessage(params.error);
+      const recoveryReason = `${params.actionLabel}操作失败且写后状态重扫失败，请先点击「刷新恢复」同步最新仓库状态（${detailSummary}）。`;
+      deps.repoOperationState.markRepoNeedsRecovery(
+        params.targetRepoId,
+        recoveryReason,
+      );
+    }
+
+    return effectiveRescanned;
+  }
+
   /** 若当前仓库因写后刷新失败处于恢复阻断态，拦截重复分支写操作并提示用户先刷新恢复（C-R1-P1-04） */
   function guardBranchRecoveryBlocked(repoId: string): boolean {
     const reason = deps.repoOperationState.getRecoveryReason(repoId);
@@ -244,6 +318,7 @@ export function createBranchOperationSupport(deps: BranchOperationDeps) {
 
   return {
     handleBranchWritePartialOutcomeError,
+    ensureFailedWriteRecoveryState,
     guardBranchRecoveryBlocked,
   };
 }
