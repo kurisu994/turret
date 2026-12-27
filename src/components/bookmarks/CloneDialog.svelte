@@ -32,6 +32,7 @@
 <script lang="ts">
   // 仓库克隆对话框壳层：协调弹窗生命周期、焦点恢复、Escape 拦截与原生窗口关闭协调器，并将表单与进度视图委托给子组件
   import { untrack } from 'svelte';
+  import { pickDirectoryDialog } from '$lib/ipc';
   import {
     createCloneDialogController,
     type CloneDialogControllerState,
@@ -52,6 +53,7 @@
     createChannel = undefined,
     generateOperationId = undefined,
     checkTargetPath = undefined,
+    pickDirectory = undefined,
   }: CloneDialogProps = $props();
 
   const controller = createCloneDialogController({
@@ -68,6 +70,7 @@
   });
 
   let stateTick = $state<number>(0);
+  let browsingDirectory = $state<boolean>(false);
   let remoteUrlInputEl = $state<HTMLInputElement | null>(null);
   let wasOpen = false;
   let previousFocusTarget: CloneDialogFocusableTarget | null = null;
@@ -116,6 +119,30 @@
     }
     restorePreviousFocus();
     onClose();
+  }
+
+  /** 打开系统目录选择器选择克隆父目录，并结合远程地址自动拼接目标仓库子目录 */
+  async function handleBrowseTargetDirectory(): Promise<void> {
+    if (!open || isRunning || browsingDirectory) {
+      return;
+    }
+    browsingDirectory = true;
+    try {
+      const picker = pickDirectory ?? pickDirectoryDialog;
+      const outcome = await picker({
+        title: '选择克隆存放的父目录',
+        prompt: '选择文件夹',
+        defaultPath: dialogState.targetPath.trim() || suggestedTargetPath,
+        canCreateDirectories: true,
+      });
+      if (open && !isRunning && outcome.status === 'selected') {
+        controller.setPickedBaseDirectory(outcome.path);
+      }
+    } catch {
+      // 忽略目录选择器异常，保留当前输入
+    } finally {
+      browsingDirectory = false;
+    }
   }
 
   // 订阅无头控制器状态变化
@@ -257,6 +284,7 @@
             {sortedFolders}
             {showFolderSelector}
             {isRunning}
+            {browsingDirectory}
             {remoteUrlInputId}
             {targetPathInputId}
             {folderSelectId}
@@ -264,6 +292,7 @@
             {authModeSelectId}
             onRemoteUrlInput={(value) => controller.setRemoteUrl(value)}
             onTargetPathInput={(value) => controller.setTargetPath(value)}
+            onBrowseTargetDirectory={() => void handleBrowseTargetDirectory()}
             onSelectedFolderChange={(value) =>
               controller.setSelectedFolderId(value)}
             onBranchInput={(value) => controller.setBranch(value)}

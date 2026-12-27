@@ -443,11 +443,12 @@ describe('UI-1 · 窗口与视觉基础专项验收', () => {
       expect(tabWc?.getAttribute('role')).toBe('tab');
       expect(tabHistory?.getAttribute('role')).toBe('tab');
       expect(tabBookmarks?.getAttribute('role')).toBe('tab');
-      expect(tabWc?.getAttribute('aria-selected')).toBe('true');
+      expect(tabBookmarks?.getAttribute('aria-selected')).toBe('true');
       expect(tabHistory?.disabled).toBe(true);
 
-      // 打开仓库后验证 History 视图元信息徽标与 Working Copy Amend 徽标完整保留
+      // 打开仓库后自动切入 Working Copy，验证 History 视图元信息徽标与 Working Copy Amend 徽标完整保留
       await openRepoViaToolbar(host, root, repoPath);
+      expect(tabWc?.getAttribute('aria-selected')).toBe('true');
       expect(tabHistory?.disabled).toBe(false);
 
       host.dispatchEvent(tabHistory!, 'click');

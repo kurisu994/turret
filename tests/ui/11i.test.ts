@@ -384,6 +384,14 @@ function create11ITransport(
       if (command === IPC_COMMANDS.LAYOUT_SAVE) {
         return asIpcResult<T>(undefined);
       }
+      if (command === IPC_COMMANDS.BOOKMARKS_LIST) {
+        return asIpcResult<T>({
+          schemaVersion: 1,
+          folders: [],
+          bookmarks: [],
+          recents: [],
+        });
+      }
       if (command === IPC_COMMANDS.REPO_GET_DIFF) {
         return asIpcResult<T>(makeSimpleDiff(readRequestArg<DiffRequest>(args)));
       }

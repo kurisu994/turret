@@ -1270,7 +1270,14 @@ describe('Wave 11A R2 P1-24: repo.open_quickly 真实动作接线与轻量面板
         latestMenuSync.items.find((item) => item.id === 'repo.open_quickly')?.enabled,
       ).toBe(true);
 
-      // 1. 先聚焦 file-list-slot，再由原生菜单触发 repo.open_quickly
+      // 1. 空仓冷启动默认呈现 Bookmarks 启动台；切换到 Working Copy 后聚焦 file-list-slot，再由原生菜单触发 repo.open_quickly
+      expect(host.findByTestId(root, 'bookmarks-slot')).not.toBeNull();
+      const wcTab = host.findByTestId(root, 'shell-view-tab-working-copy');
+      expect(wcTab).not.toBeNull();
+      host.dispatchEvent(wcTab!, 'click');
+      flushSync();
+      await flushAsyncTicks(4);
+
       const fileListSlot = host.findByTestId(root, 'file-list-slot');
       expect(fileListSlot).not.toBeNull();
       host.setActiveElement(fileListSlot!);
@@ -1334,7 +1341,7 @@ describe('Wave 11A R2 P1-24: repo.open_quickly 真实动作接线与轻量面板
 
       expect(focusRequests).toHaveLength(1);
       expect(focusRequests[0].path).toBe(targetPath);
-      expect(focusRequests[0].preferredWindowLabel).toBeNull();
+      expect(focusRequests[0].preferredWindowLabel).toBe('main');
       expect(focusRequests[0].requestId).toMatch(/^open-quickly-/);
       expect(host.findByTestId(root, 'open-quickly-panel')).toBeNull();
       expect(document.activeElement).toBe(fileListSlot);

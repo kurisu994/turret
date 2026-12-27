@@ -1,4 +1,8 @@
-import { normalizeCommandError, type RepoSnapshot } from '$lib/ipc';
+import {
+  normalizeCommandError,
+  pickDirectoryDialog,
+  type RepoSnapshot,
+} from '$lib/ipc';
 import {
   invokeFocusOrOpenRepo,
   invokeOpenRepo,
@@ -168,9 +172,25 @@ export async function executeToolbarOpenRepo(params: {
     return;
   }
 
-  if (candidatePath.length === 0) {
-    params.setRepoPathPromptOpen(true);
-    return;
+  let resolvedPath = candidatePath;
+  if (resolvedPath.length === 0) {
+    const picked = await pickDirectoryDialog({
+      title: '打开本地 Git 仓库',
+      prompt: '打开',
+      defaultPath: params.getSnapshot()?.worktreePath ?? null,
+      canCreateDirectories: false,
+    });
+    if (params.isDisposed()) {
+      return;
+    }
+    if (picked.status === 'cancelled') {
+      return;
+    }
+    if (picked.status === 'unsupported') {
+      params.setRepoPathPromptOpen(true);
+      return;
+    }
+    resolvedPath = picked.path;
   }
 
   const rawWindowLabel = params.getWindowLabel();
@@ -183,7 +203,7 @@ export async function executeToolbarOpenRepo(params: {
   // 5.3 节修复：普通打开入口优先经 windowFocusOrOpenRepo 检查目标窗口归属，已归属他窗时仅聚焦原窗绝不串仓
   try {
     const response = await invokeFocusOrOpenRepo({
-      path: candidatePath,
+      path: resolvedPath,
       preferredWindowLabel: params.getSnapshot() === null ? normalizedWindowLabel : null,
       requestId,
     });
@@ -211,7 +231,7 @@ export async function executeToolbarOpenRepo(params: {
   }
 
   // 仅在未实现 window_focus_or_open_repo 的 M1.0 历史测试桩环境回退至 repo_open，并仍校验外部窗口归属防串仓
-  const opened = await invokeOpenRepo(candidatePath);
+  const opened = await invokeOpenRepo(resolvedPath);
   if (params.isDisposed() || params.getRepoGeneration() !== capturedGeneration) {
     return;
   }

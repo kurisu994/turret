@@ -1,4 +1,8 @@
-import type { CommandError } from '$lib/ipc';
+import type {
+  CommandError,
+  DirectoryPickerOptions,
+  DirectoryPickerOutcome,
+} from '$lib/ipc';
 import type {
   BookmarkEntry,
   BookmarkFolder,
@@ -196,6 +200,8 @@ export interface BookmarksControllerOptions extends BookmarksIpcDeps {
   openRepoPaths?: readonly string[] | ReadonlySet<string>;
   openWindowsByRepoId?: Readonly<Record<string, string>>;
   preferredWindowLabel?: string | null;
+  /** 可选动态读取当前偏好窗口标签（随空仓/有仓状态变化实时生效） */
+  getPreferredWindowLabel?: () => string | null;
   /** 可选显式宿主平台标识（缺省按运行环境自动检测，供跨平台路径语义测试使用） */
   platform?: 'macos' | 'windows' | 'linux';
   now?: () => number;
@@ -301,6 +307,8 @@ export interface BookmarksProps extends BookmarksIpcDeps {
   ) => void;
   /** 点击 Clone 仓库入口时的回调（为 11D.1 CloneDialog 预留接点） */
   onRequestClone?: (request: BookmarksCloneRequest) => void;
+  /** 可选注入系统原生文件夹选择器（供独立组件测试覆盖） */
+  pickDirectory?: (options?: DirectoryPickerOptions) => Promise<DirectoryPickerOutcome>;
 }
 
 /** 书签控制器内部子模块共享的最小状态与版本协调接口（仅用于 bookmarks 目录内部拆分协作） */

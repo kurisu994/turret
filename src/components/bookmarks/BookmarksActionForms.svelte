@@ -17,6 +17,8 @@
     }) => Promise<boolean>;
     onInitRepo: (input: BookmarksInitRepoInput) => Promise<boolean>;
     onCreateFolder: (name: string, parentId: string | null) => Promise<boolean>;
+    onBrowseAddPath?: (currentPath: string) => Promise<string | null>;
+    onBrowseInitPath?: (currentPath: string) => Promise<string | null>;
     onClosePanel: () => void;
   }
 
@@ -29,8 +31,13 @@
     onAddBookmark,
     onInitRepo,
     onCreateFolder,
+    onBrowseAddPath = undefined,
+    onBrowseInitPath = undefined,
     onClosePanel,
   }: BookmarksActionFormsProps = $props();
+
+  let browsingAddPath = $state<boolean>(false);
+  let browsingInitPath = $state<boolean>(false);
 
   // 添加已有仓库表单状态
   let addPath = $state<string>('');
@@ -82,6 +89,36 @@
   function handleCancelPanel(): void {
     clearAddForm();
     onClosePanel();
+  }
+
+  async function handleBrowseAddPathClick(): Promise<void> {
+    if (!onBrowseAddPath || mutating || browsingAddPath) {
+      return;
+    }
+    browsingAddPath = true;
+    try {
+      const selected = await onBrowseAddPath(addPath);
+      if (selected !== null) {
+        addPath = selected;
+      }
+    } finally {
+      browsingAddPath = false;
+    }
+  }
+
+  async function handleBrowseInitPathClick(): Promise<void> {
+    if (!onBrowseInitPath || initializing || browsingInitPath) {
+      return;
+    }
+    browsingInitPath = true;
+    try {
+      const selected = await onBrowseInitPath(initPath);
+      if (selected !== null) {
+        initPath = selected;
+      }
+    } finally {
+      browsingInitPath = false;
+    }
   }
 
   async function handleAddBookmarkSubmit(event: SubmitEvent): Promise<void> {
@@ -140,18 +177,32 @@
     <div class="form-grid">
       <div class="form-field">
         <label class="form-label" for={addPathInputId}>本地仓库路径</label>
-        <input
-          id={addPathInputId}
-          type="text"
-          class="bm-input bm-input-mono"
-          data-testid="bookmarks-add-path-input"
-          placeholder="/path/to/local/repo"
-          value={addPath}
-          disabled={mutating}
-          oninput={(event) => {
-            addPath = event.currentTarget.value;
-          }}
-        />
+        <div class="path-input-row">
+          <input
+            id={addPathInputId}
+            type="text"
+            class="bm-input bm-input-mono"
+            data-testid="bookmarks-add-path-input"
+            placeholder="/path/to/local/repo"
+            value={addPath}
+            disabled={mutating}
+            oninput={(event) => {
+              addPath = event.currentTarget.value;
+            }}
+          />
+          {#if onBrowseAddPath}
+            <button
+              type="button"
+              class="bm-btn bm-btn-browse"
+              data-testid="bookmarks-add-browse-btn"
+              title="通过系统文件夹选择器选择已有本地 Git 仓库目录"
+              disabled={mutating || browsingAddPath}
+              onclick={() => void handleBrowseAddPathClick()}
+            >
+              {browsingAddPath ? '选择中…' : '浏览…'}
+            </button>
+          {/if}
+        </div>
       </div>
       <div class="form-field">
         <label class="form-label" for={addNameInputId}>显示别名（可选）</label>
@@ -211,18 +262,32 @@
     <div class="form-grid">
       <div class="form-field">
         <label class="form-label" for={initPathInputId}>目标目录路径</label>
-        <input
-          id={initPathInputId}
-          type="text"
-          class="bm-input bm-input-mono"
-          data-testid="bookmarks-init-path-input"
-          placeholder="/path/to/new-repo"
-          value={initPath}
-          disabled={initializing}
-          oninput={(event) => {
-            initPath = event.currentTarget.value;
-          }}
-        />
+        <div class="path-input-row">
+          <input
+            id={initPathInputId}
+            type="text"
+            class="bm-input bm-input-mono"
+            data-testid="bookmarks-init-path-input"
+            placeholder="/path/to/new-repo"
+            value={initPath}
+            disabled={initializing}
+            oninput={(event) => {
+              initPath = event.currentTarget.value;
+            }}
+          />
+          {#if onBrowseInitPath}
+            <button
+              type="button"
+              class="bm-btn bm-btn-browse"
+              data-testid="bookmarks-init-browse-btn"
+              title="通过系统文件夹选择器选择或新建初始化目录"
+              disabled={initializing || browsingInitPath}
+              onclick={() => void handleBrowseInitPathClick()}
+            >
+              {browsingInitPath ? '选择中…' : '浏览…'}
+            </button>
+          {/if}
+        </div>
       </div>
       <div class="form-field">
         <label class="form-label" for={initBranchInputId}>默认分支名（可选）</label>
@@ -402,6 +467,22 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
+  }
+
+  .path-input-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .path-input-row .bm-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .bm-btn-browse {
+    flex-shrink: 0;
   }
 
   .form-label {

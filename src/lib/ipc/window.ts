@@ -68,6 +68,13 @@ export interface NativeWindowCloseEvent {
   preventDefault(): void;
 }
 
+/** 原生桌面窗口文件拖放事件抽象（统一收口 Tauri onDragDropEvent 与测试注入） */
+export type NativeFileDropEvent =
+  | { type: 'enter'; paths: readonly string[] }
+  | { type: 'over' }
+  | { type: 'drop'; paths: readonly string[] }
+  | { type: 'leave' };
+
 /** 原生桌面窗口几何与生命周期桥接接口（集中封装 Tauri 窗口与 DPI 能力，非 Tauri 环境降级为 null） */
 export interface NativeWindowBridge {
   readGeometry(): Promise<NativeWindowGeometry | null>;
@@ -93,6 +100,10 @@ export interface NativeWindowBridge {
   onCloseRequested(
     handler: (event: NativeWindowCloseEvent) => void | Promise<void>,
   ): Promise<UnlistenFn>;
+  /** 可选：订阅系统文件/文件夹拖放事件（非拖放测试桩可省略） */
+  onDragDrop?: (
+    handler: (event: NativeFileDropEvent) => void,
+  ) => Promise<UnlistenFn>;
 }
 
 interface PhysicalPointLike {

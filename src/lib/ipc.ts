@@ -13,6 +13,12 @@ import type {
   WindowBoundRepoSnapshot,
 } from './ipc/window';
 import {
+  buildPickDirectoryActionId,
+  parsePickDirectoryResponse,
+  type DirectoryPickerOptions,
+  type DirectoryPickerOutcome,
+} from './ipc/dialog';
+import {
   buildAiSecretStatusFallbackFromError, parseAiSecretStatusResponse,
 } from './ipc/ai-config';
 import type { AiSecretStatusProbeResult } from './ipc/ai-config';
@@ -82,13 +88,22 @@ export {
   buildTurretPreviewUrl, fetchTurretPreviewBytes,
 } from './ipc/preview';
 export type {
-  NativeMonitorInfo, NativeWindowBridge, NativeWindowCloseEvent, NativeWindowGeometry,
-  WindowBoundRepoSnapshot,
+  NativeFileDropEvent, NativeMonitorInfo, NativeWindowBridge, NativeWindowCloseEvent,
+  NativeWindowGeometry, WindowBoundRepoSnapshot,
 } from './ipc/window';
 export {
   WINDOW_BOUND_REPO_SNAPSHOT_ACTION_PREFIX, buildWindowBoundRepoSnapshotActionId,
   parseWindowBoundRepoSnapshotResponse,
 } from './ipc/window';
+export type {
+  DirectoryPickerOptions,
+  DirectoryPickerOutcome,
+} from './ipc/dialog';
+export {
+  PICK_DIRECTORY_ACTION_PREFIX,
+  buildPickDirectoryActionId,
+  parsePickDirectoryResponse,
+} from './ipc/dialog';
 export { getActiveIpcChannelCount } from './ipc/channels';
 export type { OpenInEditorRequest, OpenInEditorResult } from './ipc/editor';
 export {
@@ -482,7 +497,52 @@ function createTauriNativeWindowBridge(): NativeWindowBridge {
       const win = getCurrentWindow();
       return await win.onCloseRequested((event) => handler(event));
     },
+
+    async onDragDrop(handler): Promise<UnlistenFn> {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      if (typeof win.onDragDropEvent !== 'function') {
+        return () => {};
+      }
+      return await win.onDragDropEvent(({ payload }) => {
+        if (payload.type === 'enter') {
+          handler({ type: 'enter', paths: payload.paths });
+        } else if (payload.type === 'over') {
+          handler({ type: 'over' });
+        } else if (payload.type === 'drop') {
+          handler({ type: 'drop', paths: payload.paths });
+        } else if (payload.type === 'leave') {
+          handler({ type: 'leave' });
+        }
+      });
+    },
   };
+}
+
+/**
+ * 唤起系统原生单目录选择对话框（macOS NSOpenPanel / Windows IFileOpenDialog）：
+ * - 复用冻结 `action_dispatch` 命令（`dialog.pick_directory`），不新增 IPC 命令；
+ * - 在非 Tauri 预览环境或未实现原生弹窗的测试桩中安全返回 `{ status: 'unsupported' }`，供调用方优雅回退路径输入。
+ */
+export async function pickDirectoryDialog(
+  options?: DirectoryPickerOptions,
+): Promise<DirectoryPickerOutcome> {
+  if (!isTauriRuntime() && customTransportAdapter === null) {
+    return { status: 'unsupported' };
+  }
+  try {
+    const raw = await invokeCommand(IPC_COMMANDS.ACTION_DISPATCH, {
+      actionId: buildPickDirectoryActionId(options),
+      repoId: null,
+    });
+    return parsePickDirectoryResponse(raw);
+  } catch (err) {
+    const normalized = normalizeCommandError(err);
+    if (normalized.code === 'NotImplemented') {
+      return { status: 'unsupported' };
+    }
+    throw normalized;
+  }
 }
 
 /**

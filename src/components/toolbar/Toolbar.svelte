@@ -540,6 +540,18 @@
     resolvePushCanOverrideForChild(canPush, snapshot),
   );
 
+  const openQuicklyShortcutLabel = $derived<string>(
+    platform === 'macos' ? 'Cmd+Shift+O' : 'Ctrl+O',
+  );
+
+  const canTriggerQuickSwitch = $derived.by<boolean>(() => {
+    void stateTick;
+    return (
+      onOpenQuickly !== undefined ||
+      activeController.hasHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY)
+    );
+  });
+
   function handleButtonClick(actionId: string): void {
     void activeController.triggerFromButton(actionId, {
       contextOverride: runtimeContext,
@@ -566,8 +578,14 @@
   data-busy={isBusy ? 'true' : 'false'}
   data-focus-scope={runtimeContext.focusScope}
 >
-  <!-- 左区：当前仓库与分支/状态常驻摘要 -->
-  <ToolbarRepoSummaryView {repoSummary} />
+  <!-- 左区：当前仓库与分支/状态常驻摘要（点击仓库名称唤起快速切换面板） -->
+  <ToolbarRepoSummaryView
+    {repoSummary}
+    quickSwitchShortcutLabel={openQuicklyShortcutLabel}
+    onTriggerQuickSwitch={canTriggerQuickSwitch
+      ? () => handleButtonClick(TOOLBAR_ACTION_IDS.OPEN_QUICKLY)
+      : undefined}
+  />
 
   <!-- 中左区：收拢至主工具栏内的主视图切换（Working Copy / History / Bookmarks） -->
   {#if viewNavigation}

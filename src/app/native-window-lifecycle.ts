@@ -1,5 +1,6 @@
 // 原生桌面窗口生命周期接线：关闭协调、几何读取、resize/move/scale 监听与布局落盘（10F P0-02 / 11A P1-06 / 11D P1-07）。
 import {
+  type NativeFileDropEvent,
   type NativeMonitorInfo,
   type NativeWindowBridge,
   type UnlistenFn,
@@ -21,6 +22,7 @@ export interface NativeWindowLifecycleDeps {
   ) => boolean;
   isApplyingRestoredBounds: () => boolean;
   scheduleNativeBoundsCommit: () => void;
+  onFileDropEvent?: (event: NativeFileDropEvent) => void;
 }
 
 /** 挂载原生窗口监听与程序化关闭流程 */
@@ -196,6 +198,19 @@ export function attachNativeWindowLifecycle(deps: NativeWindowLifecycleDeps) {
       })
       .then(registerNativeUnlisten)
       .catch(() => {});
+
+    if (typeof activeBridge.onDragDrop === 'function' && deps.onFileDropEvent !== undefined) {
+      const handleFileDrop = deps.onFileDropEvent;
+      void activeBridge
+        .onDragDrop((event) => {
+          if (!isMounted()) {
+            return;
+          }
+          handleFileDrop(event);
+        })
+        .then(registerNativeUnlisten)
+        .catch(() => {});
+    }
   }
 
   const flushAndCloseNativeWindow = async (forceDestroy: boolean): Promise<void> => {

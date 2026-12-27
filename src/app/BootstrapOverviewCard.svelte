@@ -22,7 +22,7 @@
 <div class="bootstrap-card" data-testid="empty-repo-guide-card">
   <h2 class="panel-heading">开始使用 Turret</h2>
   <p class="guide-lead">
-    在顶部工具栏点击「Open Repo」或切换到「Bookmarks」，打开、初始化或克隆本地 Git 仓库。
+    点击「打开本地仓库」、将仓库文件夹直接拖入窗口，或点击左上角仓库栏（Cmd+Shift+O / Ctrl+O）快速打开、初始化与克隆本地 Git 仓库。
   </p>
 
   {#if bootstrap}

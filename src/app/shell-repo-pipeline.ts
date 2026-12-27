@@ -98,6 +98,9 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
       ui.branchOpDialog = dialog;
     },
     getActiveView: () => ui.activeView,
+    setActiveView: (view) => {
+      ui.activeView = view;
+    },
     setBookmarksSnapshot: (snapshot) => {
       ui.bookmarksSnapshot = snapshot;
     },

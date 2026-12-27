@@ -63,6 +63,7 @@
 <script lang="ts">
   // 仓库书签启动台协调入口：维护控制器生命周期、筛选分组与窗口打开态同步，并装配顶栏/表单/树视图/最近仓库子组件
   import { untrack } from 'svelte';
+  import { pickDirectoryDialog } from '$lib/ipc';
   import BookmarkRecentList from './BookmarkRecentList.svelte';
   import BookmarksActionForms from './BookmarksActionForms.svelte';
   import BookmarksHeaderBar from './BookmarksHeaderBar.svelte';
@@ -91,6 +92,7 @@
     onOpenRepo = undefined,
     onRepoInitialized = undefined,
     onRequestClone = undefined,
+    pickDirectory = undefined,
   }: BookmarksProps = $props();
 
   const internalController = createBookmarksController({
@@ -100,6 +102,7 @@
     openRepoPaths: untrack(() => openRepoPaths),
     openWindowsByRepoId: untrack(() => openWindowsByRepoId),
     preferredWindowLabel: untrack(() => preferredWindowLabel),
+    getPreferredWindowLabel: () => preferredWindowLabel,
     listBookmarks: () => (listBookmarks ?? bookmarksList)(),
     mutateBookmarks: (req) => (mutateBookmarks ?? bookmarksMutate)(req),
     focusOrOpenRepo: (req) => (focusOrOpenRepo ?? windowFocusOrOpenRepo)(req),
@@ -119,6 +122,7 @@
   let stateTick = $state<number>(0);
   let filterQuery = $state<string>('');
   let activePanel = $state<'none' | 'add' | 'init' | 'folder'>('none');
+  let browsingLocalDirectory = $state<boolean>(false);
 
   // 订阅控制器状态变化以驱动视图同步，并在组件卸载时回收内部控制器
   $effect(() => {
@@ -349,6 +353,64 @@
     void activeController.openRepo(worktreePath, preferredWindowLabel);
   }
 
+  /** 启动台顶栏「打开本地仓库」：优先系统文件夹选择器直开，无原生弹窗环境自动展开添加面板 */
+  async function handleOpenLocalDirectory(): Promise<void> {
+    if (browsingLocalDirectory) {
+      return;
+    }
+    browsingLocalDirectory = true;
+    try {
+      const picker = pickDirectory ?? pickDirectoryDialog;
+      const outcome = await picker({
+        title: '打开本地 Git 仓库',
+        prompt: '打开',
+        defaultPath: activeWorktreePath,
+        canCreateDirectories: false,
+      });
+      if (outcome.status === 'selected') {
+        void activeController.openRepo(outcome.path, preferredWindowLabel);
+        return;
+      }
+      if (outcome.status === 'unsupported') {
+        activePanel = 'add';
+      }
+    } catch {
+      activePanel = 'add';
+    } finally {
+      browsingLocalDirectory = false;
+    }
+  }
+
+  async function handleBrowseAddPath(currentPath: string): Promise<string | null> {
+    const picker = pickDirectory ?? pickDirectoryDialog;
+    try {
+      const outcome = await picker({
+        title: '选择已有本地 Git 仓库目录',
+        prompt: '选择',
+        defaultPath: currentPath.trim() || activeWorktreePath,
+        canCreateDirectories: false,
+      });
+      return outcome.status === 'selected' ? outcome.path : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleBrowseInitPath(currentPath: string): Promise<string | null> {
+    const picker = pickDirectory ?? pickDirectoryDialog;
+    try {
+      const outcome = await picker({
+        title: '选择或新建初始化仓库目录',
+        prompt: '选择',
+        defaultPath: currentPath.trim() || activeWorktreePath,
+        canCreateDirectories: true,
+      });
+      return outcome.status === 'selected' ? outcome.path : null;
+    } catch {
+      return null;
+    }
+  }
+
   function handleRefreshBookmark(bookmarkId: string): void {
     void activeController.refreshSummaries({
       bookmarkIds: [bookmarkId],
@@ -408,11 +470,13 @@
     recentCount={currentSnapshot.recents.length}
     {activePanel}
     loading={controllerState.loading}
+    browsingDirectory={browsingLocalDirectory}
     refreshingSummaries={controllerState.refreshingSummaries}
     {filterInputId}
     {filterQuery}
     lastError={controllerState.lastError}
     lastNotice={displayedNotice}
+    onOpenLocalDirectory={() => void handleOpenLocalDirectory()}
     onTogglePanel={togglePanel}
     onRequestClone={handleRequestCloneClick}
     onRefreshSummaries={() => void activeController.refreshSummaries()}
@@ -432,6 +496,8 @@
     onInitRepo={async (input) => (await activeController.initRepo(input)).ok}
     onCreateFolder={async (name, parentId) =>
       (await activeController.createFolder(name, parentId)).ok}
+    onBrowseAddPath={handleBrowseAddPath}
+    onBrowseInitPath={handleBrowseInitPath}
     onClosePanel={() => {
       activePanel = 'none';
     }}

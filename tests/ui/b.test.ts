@@ -833,12 +833,13 @@ describe('M1.1 UI Acceptance Suite (b01–b07 + Multi-Repo Isolation + Unified A
       });
       await flushAsyncTicks(12);
 
-      // 默认视图保持 Working Copy
+      // 未绑定仓库时默认进入 Bookmarks 启动台，打开仓库后自动切入 Working Copy
       const shellRoot = findShellRoot(root);
-      expect(shellRoot.getAttribute('data-active-view')).toBe('working_copy');
+      expect(shellRoot.getAttribute('data-active-view')).toBe('bookmarks');
 
       // 1) 在当前窗口打开仓库 A
       await openRepoThroughToolbar(host, root, `/tmp/${repoAId}`);
+      expect(shellRoot.getAttribute('data-active-view')).toBe('working_copy');
       expect(repoStore.activeRepoId).toBe(repoAId);
       expect(repoAListRefsCount).toBeGreaterThanOrEqual(1);
       expect(host.findByTestId(root, 'branches-tree-branch-feat/alpha/only-a')).not.toBeNull();

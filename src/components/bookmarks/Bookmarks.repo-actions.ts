@@ -29,7 +29,7 @@ import type {
 export interface BookmarksRepoActionDeps {
   focusOrOpenRepo: (request: WindowFocusRequest) => Promise<WindowFocusResponse>;
   initRepo: (request: InitRepoRequest) => Promise<InitRepoResponse>;
-  defaultPreferredWindowLabel: string | null;
+  getDefaultPreferredWindowLabel: () => string | null;
   addBookmark: (input: {
     name?: string;
     worktreePath: string;
@@ -133,7 +133,7 @@ export function createBookmarksRepoActions(
   /** 聚焦已有同仓窗口或新开仓库窗口，并对等价路径并发点击去重防抖（合并初始化上下文前严格校验响应 repoId，P2-06 / P2-12） */
   async function openRepoInternal(
     path: string,
-    preferredWindowLabel: string | null = deps.defaultPreferredWindowLabel,
+    preferredWindowLabel: string | null = deps.getDefaultPreferredWindowLabel(),
     openContext?: {
       aliasPaths?: readonly string[];
       initContext?: BookmarksInFlightInitContext | null;
@@ -558,7 +558,7 @@ export function createBookmarksRepoActions(
   /** 对外公开的打开/聚焦仓库动作（普通打开不携带初始化默认分支上下文） */
   function openRepo(
     path: string,
-    preferredWindowLabel: string | null = deps.defaultPreferredWindowLabel,
+    preferredWindowLabel: string | null = deps.getDefaultPreferredWindowLabel(),
   ): Promise<BookmarksOpenRepoResult> {
     return openRepoInternal(path, preferredWindowLabel);
   }
@@ -750,7 +750,7 @@ export function createBookmarksRepoActions(
         initOpenWindowEpoch = kernel.getWindowStateEpoch();
         openResult = await openRepoInternal(
           initResponse.worktreePath,
-          deps.defaultPreferredWindowLabel,
+          deps.getDefaultPreferredWindowLabel(),
           {
             aliasPaths: initAliasPaths,
             initContext: {

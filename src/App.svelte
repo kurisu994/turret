@@ -308,7 +308,7 @@
     data-sidebar-visible={ui.sidebarVisible ? 'true' : 'false'}
     {@attach (node) => { ui.workspaceColumnsEl = node; return () => { ui.workspaceColumnsEl = null; }; }}
   >
-    {#if ui.sidebarVisible}
+    {#if ui.sidebarVisible && (repoStore.hasRepo || ui.activeView !== 'bookmarks')}
       <!-- 左栏：严格按 Tower 五分区顺序组织（WORKSPACE / BRANCHES / REMOTES / TAGS / SUBMODULES） -->
       <div
         class="sidebar-column"

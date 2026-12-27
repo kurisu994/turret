@@ -40,5 +40,6 @@ paths:
 - `commit-list/CommitList.svelte` 使用游标分页，默认每页 100 条。历史与 `diff-viewer/UnifiedDiff.svelte` 采用等高虚拟行，导航和刷新要保留选中项与滚动锚点。Shiki 交给 `shiki.worker.ts`，图片切换及时释放预览句柄。
 
 - `sidebar/Branches.svelte` 与 `RefTree.svelte` 区分单击浏览与明确检出；`bookmarks/CloneDialog.svelte`、`CloneProgress.svelte` 须脱敏 URL 凭据与错误；`settings/RepoIdentity.svelte` 仅编辑本地三键白名单。
+- 未绑定仓库时默认进入 `Bookmarks` 启动台（隐藏空侧栏、保留环境卡），绑定仓库后自动切入 `Working Copy`；左上角仓库摘要唤起 `Open Quickly`；打开与浏览目录优先经 `action_dispatch` 的 `dialog.pick_directory` 调用原生目录选择器（无原生弹窗宿主安全回退路径输入条），并支持通过 `NativeWindowBridge.onDragDrop` 拖入本地目录打开仓库。
 
 覆盖焦点、重复打开与失败恢复。`tests/ui/a-shared.ts` 与 `tests/ui/b.test.ts` 的内存宿主均不覆盖原生窗口和菜单。

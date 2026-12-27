@@ -11,6 +11,7 @@
     sortedFolders: readonly BookmarkFolder[];
     showFolderSelector: boolean;
     isRunning: boolean;
+    browsingDirectory?: boolean;
     remoteUrlInputId: string;
     targetPathInputId: string;
     folderSelectId: string;
@@ -18,6 +19,7 @@
     authModeSelectId: string;
     onRemoteUrlInput: (value: string) => void;
     onTargetPathInput: (value: string) => void;
+    onBrowseTargetDirectory?: () => void;
     onSelectedFolderChange: (value: string) => void;
     onBranchInput: (value: string) => void;
     onAuthModeChange: (value: string) => void;
@@ -35,6 +37,7 @@
     sortedFolders,
     showFolderSelector,
     isRunning,
+    browsingDirectory = false,
     remoteUrlInputId,
     targetPathInputId,
     folderSelectId,
@@ -42,6 +45,7 @@
     authModeSelectId,
     onRemoteUrlInput,
     onTargetPathInput,
+    onBrowseTargetDirectory = undefined,
     onSelectedFolderChange,
     onBranchInput,
     onAuthModeChange,
@@ -85,19 +89,33 @@
 
   <div class="clone-field">
     <label class="clone-label" for={targetPathInputId}>目标目录路径</label>
-    <input
-      id={targetPathInputId}
-      type="text"
-      class="clone-input clone-input-mono"
-      data-testid="clone-target-path-input"
-      placeholder="/Users/dev/projects/my-repo"
-      value={targetPath}
-      title={targetPath}
-      disabled={isRunning}
-      oninput={(event) => onTargetPathInput(event.currentTarget.value)}
-    />
+    <div class="clone-path-row">
+      <input
+        id={targetPathInputId}
+        type="text"
+        class="clone-input clone-input-mono"
+        data-testid="clone-target-path-input"
+        placeholder="/Users/dev/projects/my-repo"
+        value={targetPath}
+        title={targetPath}
+        disabled={isRunning}
+        oninput={(event) => onTargetPathInput(event.currentTarget.value)}
+      />
+      {#if onBrowseTargetDirectory}
+        <button
+          type="button"
+          class="clone-btn clone-browse-btn"
+          data-testid="clone-target-browse-btn"
+          title="浏览并选择存放克隆仓库的父目录（将自动拼接仓库名）"
+          disabled={isRunning || browsingDirectory}
+          onclick={onBrowseTargetDirectory}
+        >
+          {browsingDirectory ? '选择中…' : '浏览…'}
+        </button>
+      {/if}
+    </div>
     <span class="clone-field-hint">
-      目标目录必须尚不存在；任何已存在的目录或文件（含空目录）都会被安全拒绝且不做任何覆盖。
+      点击「浏览…」选择父目录后将按远程地址自动拼接新仓库目录名；目标路径必须尚不存在，绝不覆盖已有目录或文件。
     </span>
   </div>
 
@@ -204,6 +222,22 @@
     flex-direction: column;
     gap: var(--space-1);
     min-width: 0;
+  }
+
+  .clone-path-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .clone-path-row .clone-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .clone-browse-btn {
+    flex-shrink: 0;
   }
 
   .clone-label {

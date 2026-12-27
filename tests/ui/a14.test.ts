@@ -385,6 +385,14 @@ describe('M1.0 UI Acceptance a14 (10F P0-08 / P0-09)', () => {
         if (command === IPC_COMMANDS.LAYOUT_SAVE) {
           return asIpcResult<T>(undefined);
         }
+        if (command === IPC_COMMANDS.BOOKMARKS_LIST) {
+          return asIpcResult<T>({
+            schemaVersion: 1,
+            folders: [],
+            bookmarks: [],
+            recents: [],
+          });
+        }
         if (command === IPC_COMMANDS.REPO_OPEN) {
           return asIpcResult<T>(
             makeRebasingRenamedSnapshot(repoId, currentStateVersion, currentIndexVersion),
@@ -824,6 +832,14 @@ describe('M1.0 UI Acceptance a14 (10F P0-08 / P0-09)', () => {
         if (command === IPC_COMMANDS.LAYOUT_SAVE) {
           return asIpcResult<T>(undefined);
         }
+        if (command === IPC_COMMANDS.BOOKMARKS_LIST) {
+          return asIpcResult<T>({
+            schemaVersion: 1,
+            folders: [],
+            bookmarks: [],
+            recents: [],
+          });
+        }
         if (command === IPC_COMMANDS.REPO_OPEN) {
           return asIpcResult<T>(
             makePartiallyStagedRenamedSnapshot(
@@ -879,6 +895,14 @@ describe('M1.0 UI Acceptance a14 (10F P0-08 / P0-09)', () => {
         }
         if (command === IPC_COMMANDS.ACTION_DISPATCH) {
           return asIpcResult<T>(undefined);
+        }
+        if (command === IPC_COMMANDS.BOOKMARKS_LIST) {
+          return asIpcResult<T>({
+            schemaVersion: 1,
+            folders: [],
+            bookmarks: [],
+            recents: [],
+          });
         }
 
         throw new Error(`Unexpected IPC command in a14 P0-12 test: ${command}`);

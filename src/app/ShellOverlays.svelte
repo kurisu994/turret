@@ -9,6 +9,7 @@
   import type { AppAiConfigController } from './ai-config';
   import BranchOpDialog from './BranchOpDialog.svelte';
   import type { ShellBranchOperations } from './branch-operations-bundle';
+  import RepoDropOverlay from './RepoDropOverlay.svelte';
   import SettingsDrawer from './SettingsDrawer.svelte';
   import type { ShellDerivedState } from './shell-derived.svelte';
   import type { ShellRepoPipeline } from './shell-repo-pipeline';
@@ -49,7 +50,13 @@
       bookmarkClone.handleOpenQuicklyRepoResult(result, capturedGen);
     };
   });
+  /** 空仓窗口在快速打开面板打开仓库时原地复用当前窗口，已有仓库时交由后端按单仓单窗模型打开或聚焦 */
+  const openQuicklyPreferredWindowLabel = $derived<string | null>(
+    repoStore.hasRepo ? null : shellDerived.currentWindowLabel,
+  );
 </script>
+
+<RepoDropOverlay visible={ui.fileDragHovering} />
 
 <!-- 正式接入 OpenQuickly.svelte（listenGlobalShortcut=false 避免与 actionsStore 的 repo.open_quickly 双触发，每次激活均拉取权威快照） -->
 <OpenQuickly
@@ -60,7 +67,7 @@
   openRepoIds={shellDerived.openRepoIds}
   openRepoPaths={shellDerived.openRepoPaths}
   openWindowsByRepoId={shellDerived.openWindowsByRepoId}
-  preferredWindowLabel={null}
+  preferredWindowLabel={openQuicklyPreferredWindowLabel}
   autoLoadOnOpen={true}
   listenGlobalShortcut={false}
   platform={shellDerived.keyboardPlatform}

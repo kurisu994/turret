@@ -48,6 +48,8 @@
 <script lang="ts">
   // 模态快速切换仓库面板壳层：协调会话代次、焦点捕获与恢复、全局快捷键与键盘导航，并装配搜索头部与候选列表子组件
   import { untrack } from 'svelte';
+  import { pickDirectoryDialog } from '$lib/ipc';
+  import { derivePathTitle } from './OpenQuickly.search';
   import {
     createOpenQuicklySessionController,
     mergeOpenQuicklyWindowState,
@@ -79,11 +81,13 @@
     onClose = undefined,
     onSnapshotChange = undefined,
     onOpenRepo = undefined,
+    pickDirectory = undefined,
   }: OpenQuicklyProps = $props();
 
   let query = $state<string>(untrack(() => initialQuery));
   let activeIndex = $state<number>(0);
   let stateTick = $state<number>(0);
+  let browsingDirectory = $state<boolean>(false);
   let inputEl = $state<HTMLInputElement | null>(null);
 
   let previousFocusTarget: OpenQuicklyFocusableTarget | null = null;
@@ -241,6 +245,56 @@
     }
   }
 
+  /** 在快速打开面板内唤起系统原生目录选择器并直接打开选中的仓库 */
+  async function handleBrowseDirectory(): Promise<void> {
+    if (!open || browsingDirectory || sessionState.submitting) {
+      return;
+    }
+    browsingDirectory = true;
+    try {
+      const picker = pickDirectory ?? pickDirectoryDialog;
+      const outcome = await picker({
+        title: '选择本地 Git 仓库目录',
+        prompt: '打开',
+        defaultPath: activeWorktreePath,
+        canCreateDirectories: false,
+      });
+      if (!open) {
+        return;
+      }
+      if (outcome.status === 'selected') {
+        const directCandidate: OpenQuicklyCandidate = {
+          id: `direct:${normalizeOpenQuicklyPathKey(outcome.path, resolvedPlatform)}`,
+          kind: 'direct_path',
+          title: derivePathTitle(outcome.path, resolvedPlatform),
+          worktreePath: outcome.path,
+          canonicalGitDirPath: null,
+          repoId: null,
+          branchLabel: null,
+          folderName: null,
+          dirty: false,
+          ahead: 0,
+          behind: 0,
+          diverged: false,
+          isOpen: false,
+          openWindowLabel: null,
+          lastOpenedAtMs: null,
+          score: 2000,
+          matchedFields: ['direct'],
+        };
+        await sessionController.openCandidate(directCandidate);
+        return;
+      }
+      inputEl?.focus();
+    } catch {
+      if (open) {
+        inputEl?.focus();
+      }
+    } finally {
+      browsingDirectory = false;
+    }
+  }
+
   function handleDialogKeyDown(event: KeyboardEvent): void {
     const action = resolveOpenQuicklyKeyAction(
       candidates,
@@ -379,6 +433,7 @@
           {shortcutBadgeText}
           {query}
           submitting={sessionState.submitting}
+          {browsingDirectory}
           errorMessage={sessionState.errorMessage}
           onClose={() => closePanel(true)}
           onSubmit={handleFormSubmit}
@@ -388,6 +443,7 @@
             activeIndex = 0;
             sessionController.clearError();
           }}
+          onBrowseDirectory={() => void handleBrowseDirectory()}
           onInputMount={(node) => {
             inputEl = node;
           }}

@@ -42,6 +42,7 @@ export interface SnapshotSyncControllerDeps {
   resetBranchCreateDialogState: () => void;
   setBranchOpDialog: (dialog: null) => void;
   getActiveView: () => ShellActiveView;
+  setActiveView?: (view: ShellActiveView) => void;
   setBookmarksSnapshot: (snapshot: null) => void;
   setExternalBookmarksSnapshot: (snapshot: null) => void;
   getExternalOpenWindowRegistry: () => ExternalOpenWindowRegistry;
@@ -125,6 +126,10 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       deps.bumpHistoryRefreshSeq();
       deps.resetBranchCreateDialogState();
       deps.setBranchOpDialog(null);
+      if (deps.getActiveView() === 'bookmarks') {
+        deps.setActiveView?.('working_copy');
+        actionsStore.setChecked('view.working_copy', true);
+      }
       if (deps.getActiveView() !== 'bookmarks') {
         deps.setBookmarksSnapshot(null);
         deps.setExternalBookmarksSnapshot(null);

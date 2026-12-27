@@ -8,11 +8,13 @@
     shortcutBadgeText: string;
     query: string;
     submitting: boolean;
+    browsingDirectory?: boolean;
     errorMessage: string | null;
     onClose: () => void;
     onSubmit: (event: SubmitEvent) => void;
     onKeyDown: (event: KeyboardEvent) => void;
     onQueryInput: (value: string) => void;
+    onBrowseDirectory?: () => void;
     onInputMount: (el: HTMLInputElement | null) => void;
   }
 
@@ -24,11 +26,13 @@
     shortcutBadgeText,
     query,
     submitting,
+    browsingDirectory = false,
     errorMessage,
     onClose,
     onSubmit,
     onKeyDown,
     onQueryInput,
+    onBrowseDirectory = undefined,
     onInputMount,
   }: OpenQuicklySearchHeaderProps = $props();
 </script>
@@ -88,6 +92,31 @@
       onkeydown={onKeyDown}
       oninput={(event) => onQueryInput(event.currentTarget.value)}
     />
+    {#if onBrowseDirectory}
+      <button
+        type="button"
+        class="oq-browse-btn"
+        data-testid="open-quickly-browse-btn"
+        title="打开系统文件夹选择器浏览本地 Git 仓库"
+        aria-label="浏览本地文件夹并打开仓库"
+        disabled={submitting || browsingDirectory}
+        onclick={onBrowseDirectory}
+      >
+        <svg
+          class="oq-browse-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+        </svg>
+        <span>{browsingDirectory ? '打开中…' : '浏览文件夹…'}</span>
+      </button>
+    {/if}
   </div>
 </form>
 
@@ -174,6 +203,45 @@
 
   .oq-input:focus {
     outline: none;
+  }
+
+  .oq-browse-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex-shrink: 0;
+    padding: var(--space-1) var(--space-2);
+    border: var(--space-hairline) solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .oq-browse-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .oq-browse-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  .oq-browse-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .oq-browse-icon {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    color: var(--text-secondary);
   }
 
   .oq-error {

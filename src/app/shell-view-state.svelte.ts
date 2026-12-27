@@ -58,7 +58,10 @@ export class ShellViewState {
   // ── 视图、主题与布局 UI 态 ──
   themeMode = $state<ThemeMode>('auto');
   systemPrefersDark = $state<boolean>(false);
-  activeView = $state<ShellActiveView>('working_copy');
+  activeView = $state<ShellActiveView>(
+    repoStore.hasRepo ? 'working_copy' : 'bookmarks',
+  );
+  fileDragHovering = $state<boolean>(false);
   activeShellNotice = $state<string | null>(null);
   activeShellNoticeMeta = $state<ShellNoticePayload | null>(null);
   sidebarVisible = $state<boolean>(true);

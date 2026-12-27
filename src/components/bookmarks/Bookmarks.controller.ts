@@ -800,7 +800,10 @@ export function createBookmarksController(
   const repoActions = createBookmarksRepoActions(kernel, {
     focusOrOpenRepo: focusOrOpenRepoFn,
     initRepo: initRepoFn,
-    defaultPreferredWindowLabel,
+    getDefaultPreferredWindowLabel: () =>
+      options.getPreferredWindowLabel !== undefined
+        ? options.getPreferredWindowLabel()
+        : defaultPreferredWindowLabel,
     addBookmark: mutationActions.addBookmark,
     onRepoOpened: options.onRepoOpened,
     onRepoInitialized: options.onRepoInitialized,

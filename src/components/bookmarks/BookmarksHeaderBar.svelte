@@ -7,11 +7,13 @@
     recentCount: number;
     activePanel: 'none' | 'add' | 'init' | 'folder';
     loading: boolean;
+    browsingDirectory?: boolean;
     refreshingSummaries: boolean;
     filterInputId: string;
     filterQuery: string;
     lastError: CommandError | null;
     lastNotice: string | null;
+    onOpenLocalDirectory?: () => void;
     onTogglePanel: (panel: 'add' | 'init' | 'folder') => void;
     onRequestClone: () => void;
     onRefreshSummaries: () => void;
@@ -24,11 +26,13 @@
     recentCount,
     activePanel,
     loading,
+    browsingDirectory = false,
     refreshingSummaries,
     filterInputId,
     filterQuery,
     lastError,
     lastNotice,
+    onOpenLocalDirectory = undefined,
     onTogglePanel,
     onRequestClone,
     onRefreshSummaries,
@@ -46,6 +50,30 @@
   </div>
 
   <div class="header-actions" role="toolbar" aria-label="仓库书签操作">
+    {#if onOpenLocalDirectory}
+      <button
+        type="button"
+        class="bm-btn bm-btn-open-local"
+        data-testid="bookmarks-open-local-btn"
+        title="通过系统文件夹选择器打开本地 Git 仓库"
+        disabled={loading || browsingDirectory}
+        onclick={onOpenLocalDirectory}
+      >
+        <svg
+          class="bm-btn-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+        </svg>
+        <span>{browsingDirectory ? '打开中…' : '打开本地仓库'}</span>
+      </button>
+    {/if}
     <button
       type="button"
       class={['bm-btn', activePanel === 'add' && 'bm-btn-active']}
@@ -231,6 +259,9 @@
   }
 
   .bm-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
     padding: var(--space-1) var(--space-2);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);
@@ -241,6 +272,16 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+  }
+
+  .bm-btn-open-local {
+    border-color: var(--accent-primary);
+  }
+
+  .bm-btn-icon {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
   }
 
   .bm-btn:hover:not(:disabled) {

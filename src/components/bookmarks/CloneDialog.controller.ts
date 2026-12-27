@@ -96,6 +96,8 @@ export interface CloneDialogController {
   handleClosed(): void;
   setRemoteUrl(nextValue: string): void;
   setTargetPath(nextValue: string): void;
+  /** 设置通过系统目录选择器选定的父目录，自动按当前或后续远程地址拼接不存在的仓库子目录名 */
+  setPickedBaseDirectory(baseDir: string): void;
   setBranch(nextValue: string): void;
   setAuthMode(nextValue: string): void;
   setSelectedFolderId(nextValue: string): void;
@@ -114,6 +116,7 @@ export function createCloneDialogController(
 ): CloneDialogController {
   let remoteUrl = '';
   let targetPath = deps.initialSuggestedTargetPath ?? '';
+  let pickedBasePath: string | null = null;
   let targetPathEditedByUser = false;
   let branch = '';
   let authMode: SyncAuthMode = 'foregroundInteractive';
@@ -333,6 +336,7 @@ export function createCloneDialogController(
 
     remoteUrl = '';
     targetPath = nextSuggestedTargetPath ?? '';
+    pickedBasePath = null;
     targetPathEditedByUser = false;
     branch = '';
     authMode = 'foregroundInteractive';
@@ -361,13 +365,13 @@ export function createCloneDialogController(
 
   function setRemoteUrl(nextValue: string): void {
     remoteUrl = nextValue;
-    const suggested = deps.getSuggestedTargetPath();
+    const baseForAuto = pickedBasePath ?? deps.getSuggestedTargetPath();
     if (
       !targetPathEditedByUser &&
-      suggested !== null &&
-      suggested.trim().length > 0
+      baseForAuto !== null &&
+      baseForAuto.trim().length > 0
     ) {
-      targetPath = buildAutoTargetPath(suggested, nextValue);
+      targetPath = buildAutoTargetPath(baseForAuto, nextValue);
     }
     if (errorMessage !== null) {
       errorMessage = null;
@@ -378,6 +382,16 @@ export function createCloneDialogController(
   function setTargetPath(nextValue: string): void {
     targetPath = nextValue;
     targetPathEditedByUser = true;
+    if (errorMessage !== null) {
+      errorMessage = null;
+    }
+    emit();
+  }
+
+  function setPickedBaseDirectory(baseDir: string): void {
+    pickedBasePath = baseDir;
+    targetPathEditedByUser = false;
+    targetPath = buildAutoTargetPath(baseDir, remoteUrl);
     if (errorMessage !== null) {
       errorMessage = null;
     }
@@ -647,6 +661,7 @@ export function createCloneDialogController(
     handleClosed,
     setRemoteUrl,
     setTargetPath,
+    setPickedBaseDirectory,
     setBranch,
     setAuthMode,
     setSelectedFolderId,

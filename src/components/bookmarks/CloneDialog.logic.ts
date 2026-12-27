@@ -1,5 +1,10 @@
 // Clone 对话框纯逻辑辅助：仓库名推导、路径自动拼接、凭据脱敏、表单前置校验与焦点恢复（供 CloneDialog.svelte 与单元测试共用）
-import type { CommandError, IpcChannelLike } from '$lib/ipc';
+import type {
+  CommandError,
+  DirectoryPickerOptions,
+  DirectoryPickerOutcome,
+  IpcChannelLike,
+} from '$lib/ipc';
 import {
   isSyncAuthMode,
   validateCloneRequest,
@@ -76,6 +81,8 @@ export interface CloneDialogProps {
   ) => CloneDialogChannelLike | Promise<CloneDialogChannelLike>;
   generateOperationId?: () => string;
   checkTargetPath?: (targetPath: string) => string | null;
+  /** 可选注入系统原生文件夹选择器（供独立组件测试覆盖） */
+  pickDirectory?: (options?: DirectoryPickerOptions) => Promise<DirectoryPickerOutcome>;
 }
 
 /** Clone 对话框运行期状态机枚举 */

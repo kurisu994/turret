@@ -7,9 +7,17 @@
 
   interface ToolbarRepoSummaryProps {
     repoSummary: ToolbarRepoSummary;
+    /** 点击仓库摘要胶囊时唤起快速切换面板（Open Quickly）的可选回调 */
+    onTriggerQuickSwitch?: () => void;
+    /** 快速切换快捷键展示文案（例如 Cmd+Shift+O / Ctrl+O） */
+    quickSwitchShortcutLabel?: string;
   }
 
-  let { repoSummary }: ToolbarRepoSummaryProps = $props();
+  let {
+    repoSummary,
+    onTriggerQuickSwitch = undefined,
+    quickSwitchShortcutLabel = undefined,
+  }: ToolbarRepoSummaryProps = $props();
 
   /** 依据 HEAD 类型生成非颜色依赖的中文语义前缀 */
   const headKindPrefix = $derived.by<string>(() => {
@@ -68,7 +76,22 @@
   const repoTooltip = $derived<string>(
     repoSummary.hasRepo
       ? `当前仓库：${repoSummary.repoName}${repoSummary.worktreePath ? `（${repoSummary.worktreePath}）` : ''}`
-      : '未打开本地仓库，请点击 Open Repo 或切换到 Bookmarks 打开仓库',
+      : '未打开本地仓库，请点击打开仓库或切换到 Bookmarks 打开仓库',
+  );
+
+  /** 快速切换按钮的无障碍名称与完整悬停说明 */
+  const quickSwitchHint = $derived<string>(
+    quickSwitchShortcutLabel ? ` (${quickSwitchShortcutLabel})` : '',
+  );
+  const switcherAriaLabel = $derived<string>(
+    repoSummary.hasRepo
+      ? `当前仓库：${repoSummary.repoName}，点击快速切换或打开仓库${quickSwitchHint}`
+      : `未打开本地仓库，点击快速打开最近仓库、书签或浏览文件夹${quickSwitchHint}`,
+  );
+  const switcherTooltip = $derived<string>(
+    repoSummary.hasRepo
+      ? `${repoTooltip} — 点击快速切换或打开仓库${quickSwitchHint}`
+      : `未打开本地仓库 — 点击快速打开最近仓库、书签或浏览本地文件夹${quickSwitchHint}`,
   );
 </script>
 
@@ -77,31 +100,80 @@
   data-testid="toolbar-repo-summary"
   data-repo-state={repoSummary.hasRepo ? 'open' : 'empty'}
 >
-  <span
-    class={['repo-identity', !repoSummary.hasRepo && 'repo-identity-empty']}
-    title={repoTooltip}
-  >
-    <svg
-      class="summary-icon"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.5"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
+  {#if onTriggerQuickSwitch}
+    <button
+      type="button"
+      class={[
+        'repo-identity',
+        'repo-identity-trigger',
+        !repoSummary.hasRepo && 'repo-identity-empty',
+      ]}
+      data-testid="toolbar-repo-switcher"
+      aria-haspopup="dialog"
+      aria-label={switcherAriaLabel}
+      title={switcherTooltip}
+      onclick={onTriggerQuickSwitch}
     >
-      <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
-    </svg>
+      <svg
+        class="summary-icon"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+      </svg>
+      <span
+        class="repo-name"
+        data-testid="toolbar-repo-name"
+        title={switcherTooltip}
+        aria-label={repoSummary.hasRepo ? `当前仓库：${repoSummary.repoName}` : '当前未打开本地仓库'}
+      >
+        {repoSummary.repoName}
+      </span>
+      <svg
+        class="summary-chevron"
+        viewBox="0 0 12 12"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3 4.5 6 7.5 9 4.5" />
+      </svg>
+    </button>
+  {:else}
     <span
-      class="repo-name"
-      data-testid="toolbar-repo-name"
+      class={['repo-identity', !repoSummary.hasRepo && 'repo-identity-empty']}
       title={repoTooltip}
-      aria-label={repoSummary.hasRepo ? `当前仓库：${repoSummary.repoName}` : '当前未打开本地仓库'}
     >
-      {repoSummary.repoName}
+      <svg
+        class="summary-icon"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M2.5 4.25A1.25 1.25 0 0 1 3.75 3h2.6l1.3 1.5h4.6a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-8.5A1.25 1.25 0 0 1 2.5 11.75v-7.5Z" />
+      </svg>
+      <span
+        class="repo-name"
+        data-testid="toolbar-repo-name"
+        title={repoTooltip}
+        aria-label={repoSummary.hasRepo ? `当前仓库：${repoSummary.repoName}` : '当前未打开本地仓库'}
+      >
+        {repoSummary.repoName}
+      </span>
     </span>
-  </span>
+  {/if}
 
   {#if !repoSummary.hasRepo}
     <span
@@ -234,6 +306,35 @@
   }
 
   .repo-identity-empty {
+    color: var(--text-muted);
+  }
+
+  .repo-identity-trigger {
+    height: var(--control-height);
+    padding: 0 var(--space-1-5);
+    border: var(--space-hairline) solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+
+  .repo-identity-trigger:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .repo-identity-trigger:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  .summary-chevron {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
     color: var(--text-muted);
   }
 

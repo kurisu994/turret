@@ -15,11 +15,14 @@ import {
   computeAiSyncFingerprint,
   type AppAiConfigController,
 } from './ai-config';
+import { createNativeFileDropHandler } from './native-file-drop';
 import type { NativeLayoutController } from './native-layout-controller';
 import { buildNativeMenuSyncPayload } from './native-menu-sync';
 import { attachNativeWindowLifecycle } from './native-window-lifecycle';
+import { generateUniqueOperationId } from './operation-id';
 import { bootstrapWindowRepositoryOnStartup } from './repo-bootstrap';
 import type { RepoOperationState } from './repo-operation-state.svelte';
+import { sanitizeToolbarError } from '../components/toolbar/Toolbar.types';
 import {
   registerShellFallbackHandlers,
   type ShellActionRegistrationDeps,
@@ -262,6 +265,21 @@ export function mountShellRuntimeServices(deps: {
   });
 
   let mounted = true;
+  const fileDropHandler = createNativeFileDropHandler({
+    isMounted: () => mounted,
+    isCloneInFlight: () => ui.activeCloneCloseCoordinator?.isActive() === true,
+    getWindowLabel: () => derived.currentWindowLabel,
+    setHovering: (hovering) => {
+      ui.fileDragHovering = hovering;
+    },
+    nextOperationId: (prefix) => generateUniqueOperationId(prefix),
+    handleWindowFocusResult: interactions.bookmarkClone.handleToolbarWindowFocusResult,
+    setNotice: (notice) => {
+      ui.setShellNotice(notice);
+    },
+    sanitizeError: sanitizeToolbarError,
+  });
+
   const nativeWindowLifecycle = attachNativeWindowLifecycle({
     activeBridge: nativeLayout.resolveActiveWindowBridge(),
     isMounted: () => mounted,
@@ -275,6 +293,7 @@ export function mountShellRuntimeServices(deps: {
     isCurrentRepoAndLayoutScope: nativeLayout.isCurrentRepoAndLayoutScope,
     isApplyingRestoredBounds: nativeLayout.isApplyingRestoredBounds,
     scheduleNativeBoundsCommit: nativeLayout.scheduleNativeBoundsCommit,
+    onFileDropEvent: fileDropHandler.handleDropEvent,
   });
 
   const shellActionDeps = interactions.buildActionRegistrationDeps(
@@ -311,6 +330,7 @@ export function mountShellRuntimeServices(deps: {
   return () => {
     mounted = false;
     ui.isShellMounted = false;
+    fileDropHandler.reset();
     clearDocumentThemeDataset();
     nativeWindowLifecycle.cleanup();
     ipcSubscriptions.cleanup();

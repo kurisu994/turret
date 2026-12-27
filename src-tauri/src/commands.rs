@@ -22,6 +22,7 @@ mod branches;
 mod clone;
 mod editor;
 mod editor_path;
+mod folder_dialog;
 mod history;
 mod network;
 pub(super) mod operations;

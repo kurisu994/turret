@@ -7,6 +7,8 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod env;
 #[path = "platform/filesystem.rs"]
 mod filesystem;
+#[path = "platform/folder_dialog.rs"]
+mod folder_dialog;
 #[path = "platform/policy_types.rs"]
 mod policy_types;
 #[path = "platform/process_io.rs"]
@@ -50,6 +52,9 @@ pub use filesystem::{
 pub use filesystem::{is_process_group_alive_async, terminate_process_tree_step_async};
 pub(crate) use filesystem::{
     os_keychain_delete_secret, os_keychain_get_secret, os_keychain_set_secret, NativeKeychainError,
+};
+pub use folder_dialog::{
+    resolve_existing_default_dir, sanitize_dialog_label, FolderDialogOutcome, FolderDialogRequest,
 };
 pub use policy_types::{
     AuthMode, CancellationPolicy, CommandSpec, EditorLaunchSpec, PathResolutionMode,
@@ -223,6 +228,10 @@ pub mod os_adapter {
     mod app_icon;
     #[cfg(not(platform_branch_harness))]
     pub(crate) use app_icon::with_system_icons;
+    #[cfg(not(platform_branch_harness))]
+    mod folder_dialog;
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) use folder_dialog::pick_folder_with_tauri_app;
 
     mod ffi;
     mod file_identity;
@@ -308,6 +317,10 @@ pub mod os_adapter {
     mod app_icon;
     #[cfg(not(platform_branch_harness))]
     pub(crate) use app_icon::with_system_icons;
+    #[cfg(not(platform_branch_harness))]
+    mod folder_dialog;
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) use folder_dialog::pick_folder_with_tauri_app;
 
     mod ffi;
     mod filesystem;
@@ -392,6 +405,10 @@ pub mod os_adapter {
     ) -> tauri::Builder<tauri::Wry> {
         builder
     }
+    #[cfg(not(platform_branch_harness))]
+    mod folder_dialog;
+    #[cfg(not(platform_branch_harness))]
+    pub(crate) use folder_dialog::pick_folder_with_tauri_app;
 
     mod ffi;
     mod filesystem;

@@ -1,4 +1,8 @@
-import type { CommandError } from '$lib/ipc';
+import type {
+  CommandError,
+  DirectoryPickerOptions,
+  DirectoryPickerOutcome,
+} from '$lib/ipc';
 import type {
   BookmarkEntry,
   BookmarkFolder,
@@ -146,6 +150,8 @@ export interface OpenQuicklyProps {
   onSnapshotChange?: (snapshot: BookmarkStoreSnapshot) => void;
   /** 完成 windowFocusOrOpenRepo 打开或聚焦后的回调 */
   onOpenRepo?: (result: OpenQuicklyOpenResult) => void;
+  /** 可选注入系统原生文件夹选择器（供独立组件测试覆盖） */
+  pickDirectory?: (options?: DirectoryPickerOptions) => Promise<DirectoryPickerOutcome>;
 }
 
 /** Open Quickly 执行器配置（供无头单测与组件内部共享调用） */

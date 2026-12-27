@@ -68,6 +68,14 @@ pub async fn action_dispatch_in_state(
         };
     }
 
+    // 0.5 系统原生文件夹选择对话框路径：`dialog.pick_directory` / `dialog.pick_directory:<json>`（复用冻结 action_dispatch）
+    if trimmed == folder_dialog::PICK_DIRECTORY_ACTION_PREFIX
+        || trimmed.starts_with("dialog.pick_directory:")
+    {
+        return folder_dialog::handle_pick_directory_action(trimmed, normalized_caller_label, app)
+            .await;
+    }
+
     // 1. 真实操作取消路径：`operation.cancel:<operationId>`（绑定当前活跃仓库与会话代次，防跨仓/跨会话误消费）
     if let Some(raw_op_id) = trimmed.strip_prefix("operation.cancel:") {
         let op_id = raw_op_id.trim();
