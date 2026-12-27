@@ -1,11 +1,11 @@
 # Turret 长任务进度
-运行 ID = turret-branches-001    序号 = 40    更新时间 = 2026-12-27T00:18:00+08:00
-工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / c6891914f8cbba80e63ee6c5ff20caa3ce687e64    存量差异摘要 = 2026-12-26 已在 main@4a4e9cd 完成第一阶段第 1、2 步 D0 隔离桌面实测；第 1 轮修复复审 CHANGES_REQUESTED（0 P0 / 0 P1 / 8 P2）；第 2 轮闭环修复经独立复审结论 CHANGES_REQUESTED（0 P0 / 1 P1 / 6 P2）；r2b 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径）；r2c 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，4 条中已闭环 3 条，仅剩 A→B→A 回切后 Activity 抽屉旧代次取消 1 处）；用户 2026-12-27 00:07 决定只补该 1 处并补 3 条测试（本轮记为 r2d），已实施补修；其余 5 项窄边界 P2（R2-P2-01 至 R2-P2-05）归档暂缓留存；r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收
+运行 ID = turret-branches-001    序号 = 42    更新时间 = 2026-12-27T15:30:00+08:00
+工作区 / 分支 / 初始 HEAD = /Users/kurisu/develop/workspace/turret / main / c6891914f8cbba80e63ee6c5ff20caa3ce687e64    存量差异摘要 = 2026-12-26 于 main@4a4e9cd 通过第 1、2 步 D0 隔离桌面实测；经 r1/r2/r2b/r2c/r2d 收敛并独立复审 PASS 后于 main@7406d25 提交；2026-12-27 在 main@7406d25（未提交前端修改前）完成第 3/4 步 D0 隔离锁屏实机验收（0 P0 / 0 P1 / 1 P2：History 引用胶囊溢出，已改样式但尚缺修复后实机像素验证）及 step3b 补测（0 P0 / 0 P1 / 0 P2：b01 linked worktree 与软链别名先后去重聚焦、b08 非空目录拒绝/无效 URL 清理/进度、b09 本地身份修改与清除均 PASS；b01 未覆盖真正并发别名打开与 Init 失败无假书签）；随后在 main@7406d25 上推进纯前端非冻结修改（未触碰 src-tauri/ 及冻结文件，尚未提交），经 R3/R4 独立只读复审（C-R1-P1-09 与 R3-P2-01～05/08/11 已 CLOSED，R3-P2-09 保留至周一实机验证）后，本轮完成 R5 定点修改与定向自动化验证（覆盖 R4 剩余 7 项 P2：R3-P2-06/07/10、R4-P2-01～04；R5 独立只读复审 0 P0 / 0 P1 / 7 P2，11/11 本地门禁全过）；因桌面实测全程锁屏黑屏且为 1420 代理注入 DOM 事件驱动，仍待周一解锁补齐 R3-P2-09（History 胶囊与 1280px 实机像素/点击验证）、b01（真正并发别名打开、Init 失败无假书签）、b06、b08/b09 剩余子项、旧代次 Activity 取消慢传输复现、真实非黑屏截图与人工目视签收，G-M1.1 尚未通过，SAFE-3 与 12P 仍不启动
 宿主 / 架构 / 屏幕档位 / 工具链 = macOS 27.3 (26C62) arm64 / 主屏 5120x2880 (UI 2560x1440 @ 60.00Hz) + 副屏 1920x1200 @ 60.00Hz / Git 2.54.0 (Apple Git-157), Node v24.12.0, pnpm 12.30.1, rustc/cargo 1.100.1, Tower 18.6 (573)
-当前活跃阶段 = M1.1    当前重点 = 日常分支管理、合并和冲突恢复    子步骤 = 第 1、2 步桌面实测通过（0 P0 / 0 P1）；第 2 轮独立复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 6 P2）；r2b 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径）；r2c 定向复审 CHANGES_REQUESTED（0 P0 / 1 P1 / 5 P2，4 条中已闭环 3 条，仅剩 Activity 抽屉旧代次取消 1 处）；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（r2d），已实施补修；R2-P2-01 至 R2-P2-05 归档暂缓留存；r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收
+当前活跃阶段 = M1.1    当前重点 = 日常分支管理、合并、同步与多仓验收收敛    子步骤 = 第 1、2 步实机通过；main@7406d25（修复前）完成第 3/4 步 D0 隔离锁屏验收（0 P0 / 0 P1 / 1 P2）与 step3b 补测（0 P0 / 0 P1 / 0 P2）；工作区未提交纯前端修改经 R4 独立复审（C-R1-P1-09 与 7 项 R3 P2 已 CLOSED）后，本轮完成 R5 7 项剩余 P2（R3-P2-06/07/10、R4-P2-01～04）定点代码修改与定向自动化验证（待再次独立复审）；仍待周一解锁补齐 R3-P2-09（History 胶囊及 1280px 实机像素/点击验证）、b01（真正并发别名打开、Init 失败无假书签）、b06、b08/b09 剩余子项、旧代次 Activity 取消慢传输复现、真实非黑屏截图与人工目视签收，G-M1.1 尚未通过，SAFE-3 与 12P 仍不启动
 当前冻结契约版本 = BRANCH-1    冻结清单 SHA-256 = e774c3c45b20443f8eeda9df4826426f082e8ebea74783dd45740f42864d7d5f
-最近一次绿灯检查点本地 Git Commit SHA = b10cbfd（沿用原账本记录；后续封顶及收窄修复不是新绿灯）
-检查点事务 = TX-P1-ACCEPT-001 / 第一阶段桌面验收第 1、2 步 / 4a4e9cd / 非晋级
+最近一次绿灯检查点本地 Git Commit SHA = b10cbfd（沿用原账本记录；后续封顶、收窄修复与阶段验收不是新绿灯）
+检查点事务 = TX-P1-ACCEPT-002 / 第一阶段桌面验收第 3/4 步、step3b 补测与纯前端修复 / 7406d25 / 非晋级
 
 ## 第一阶段进度：分支与合并
 
@@ -13,7 +13,11 @@
 
 - **已有入口**：单击浏览和显式检出分开。本地分支菜单支持新建、切换、重命名、删除、Merge 和 Rebase。合并确认框显示来源、当前目标和策略，Working Copy 提供继续与中止。
 - **当前差距**：直接检出远端引用会分离 HEAD，不等于创建跟踪分支。合并确认不是逐文件预演。`onOpenInEditor` 已接线（`src/app/shell-slot-bindings.ts:422,498`、`src/App.svelte:352,384`，对接后端 `repo_open_in_editor`），实机待复核。
-- **桌面实测进展**：2026-12-26 已于 `main@4a4e9cd` 在 D0 隔离环境（`TURRET_ISOLATED_DATA_DIR=/tmp/turret-p1-accept/data`）通过第 1、2 步实机验收（[验收记录](#tx-p1-accept-001--2026-12-26--第一阶段桌面验收第-12-步分支主流程与冲突恢复)，0 P0 / 0 P1 / 3 P2 观察项；第 1 轮修复复审 `CHANGES_REQUESTED` 0 P0 / 0 P1 / 8 P2；第 2 轮闭环修复经独立复审结论 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 6 P2；r2b 定向复审 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 5 P2，`R2-P2-06` CLOSED，`R2-P1-01` PARTIAL 残留 4 条路径；r2c 定向复审 `/tmp/turret-p1-p2fix/r2c-codex-review.md` 结论 `CHANGES_REQUESTED` 0 P0 / 1 P1 / 5 P2，`R2-P2-06` 维持 CLOSED，`R2-P1-01` 仍为 PARTIAL，4 条中已闭环 3 条、仅剩 A→B→A 回切后 Activity 抽屉旧代次取消 1 处；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（本轮记为 r2d），本轮 r2d 已对该点实施补修；其余 5 项窄边界 P2 `R2-P2-01` 至 `R2-P2-05` 继续按用户决策归档暂缓留存、不阻断本轮收口；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收；[定向测试](#tx-branch-001--分支主流程定向验证)不替代桌面实测）。路线图第 3 步起（与远端协作、换仓与复用）及 G-M1.1 同步与多仓桌面验收尚未执行，**G-M1.1 尚未通过**。
+- **桌面实测进展**：
+  - 2026-12-26 于 `main@4a4e9cd` 在 D0 隔离环境通过第 1、2 步实机验收（[TX-P1-ACCEPT-001](#tx-p1-accept-001--2026-12-26--第一阶段桌面验收第-12-步分支主流程与冲突恢复)，0 P0 / 0 P1 / 3 P2 观察项），经 r1→r2→r2b→r2c→r2d 收敛且 r2d 独立复审 PASS 后于 `main@7406d25` 完成本地提交。
+  - 2026-12-27 于 `main@7406d25`（当前未提交前端修改之前）在 D0 隔离环境完成第 3/4 步锁屏实机验收（0 P0 / 0 P1 / 1 P2：History 引用胶囊 `Ref: feature/remote-only` 约 10px 省略溢出，当前仅完成样式修改与内存/静态验证，真实 WebView 像素验证按 `R3-P2-09` 留待周一补齐）与 `step3b` 补测（0 P0 / 0 P1 / 0 P2：`b01` linked worktree 与软链别名先后去重聚焦、`b08` 非空目录拒绝/无效 URL 清理/实时进度、`b09` 本地身份修改与清除均 PASS；`b01` 未覆盖真正同时并发发起的路径别名打开及 `Init` 失败无假书签）；详见 [TX-P1-ACCEPT-002](#tx-p1-accept-002--2026-12-27--第一阶段桌面验收第-34-步step3b-补测与本轮纯前端修复)。
+  - 随后在 `main@7406d25` 推进纯前端非冻结修改与针对性回归测试补齐（工作区未提交，未触碰 `src-tauri/` 与冻结文件）：经 R3/R4 独立只读复审（`/tmp/turret-p1-p2fix/r4-codex-review.md` 裁决 `C-R1-P1-09` 与 `R3-P2-01`～`05`/`08`/`11` 已 CLOSED，余 7 项 P2 + 周一延期项 `R3-P2-09`）后，本轮完成 R5 7 项剩余 P2（`R3-P2-06`/`07`/`10`、`R4-P2-01`～`04`）的定点代码修改与定向单元/内存 UI 回归验证，待再次独立复审与周一实机复核；History 胶囊及 1280px 布局保护仅完成代码修改与内存/静态检查，不宣称实机像素已闭环。
+  - **诚实限制与未完项**：第 3/4 步及 `step3b` 桌面实测均发生在当前未提交前端修改之前，且全程 macOS 处于锁屏态（黑屏、无可用窗口像素截图，且单次拉起约 6s 窗口），交互为 `1420` 只读代理注入 DOM 事件驱动（非人工鼠标点击）；仍待周一解锁补齐 `R3-P2-09`（History 胶囊真实 `scrollWidth <= clientWidth` 及 1280px 实机像素/几何/`elementFromPoint`/Push 点击验证）、`b01` 真正并发别名打开与 `Init` 失败无假书签、`b06` 认证/签名/LFS、`b08`/`b09` 剩余子项、旧代次 Activity 取消慢传输桌面复现、真实非黑屏窗口像素截图与人工目视签收。**G-M1.1 尚未通过**，SAFE-3 与 12P 仍不启动。
 
 ## 冻结清单
 | 相对路径 | 类型与版本 | 文件 SHA-256 | 样例或接口定位 |
@@ -629,7 +633,50 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
   1. `P2-A`：脏工作区覆盖保护拒绝 Checkout 时，顶部通知准确，但工作区错误卡片误显示 `RepoConflict` /「工作区仍存在未解决冲突」（截图 09）——**已实施修复且 `R2-P2-06` 维持 `CLOSED`；窄边界 `R2-P2-02`、`R2-P2-04` 按用户决策归档暂缓留存；当前工作区尚未提交**；
   2. `P2-B`：Merge 冲突进入可恢复冲突中间态后，Activity 误标红色「失败 1」（实机观察，截图 10；Rebase 实机证据为正常线性重放，Rebase 冲突处理与恢复为自动化测试的扩展覆盖，未做 Rebase 冲突实机验收）——**已实施修复；窄边界 `R2-P2-01`、`R2-P2-03` 按用户决策归档暂缓留存；当前工作区尚未提交**；
   3. `P2-C`：1280px 常规宽度下顶栏分支标签与 History 引用胶囊对带斜杠分支名过早截断（截图 13）——**已实施修复；r2c 定向复审裁定 `R2-P1-01` 仍为 `PARTIAL`（4 条残留中已闭环快捷键跨仓错误、A→B→A 回切底栏、同文案无 `operationId` 错误身份 3 条，仅剩 Activity 抽屉旧代次取消 1 处），本轮 r2d 已按用户 00:07 决策仅对该 Activity 抽屉取消守卫实施补修并补齐 3 条回归测试；窄边界 `R2-P2-05` 按用户决策归档暂缓留存；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收**。
-- **边界声明**：本次仅完成第一阶段验收顺序第 1、2 步；路线图第 3 步起（与远端协作、换仓与复用）及 G-M1.1 同步与多仓桌面验收尚未执行，**G-M1.1 尚未通过**，不进入 12P。
+- **边界声明**：本次仅完成第一阶段验收顺序第 1、2 步；路线图第 3 步起（与远端协作、换仓与复用）及 G-M1.1 同步与多仓桌面验收移交后续波次执行，**G-M1.1 尚未通过**，不进入 12P。
+
+### TX-P1-ACCEPT-002 · 2026-12-27 · 第一阶段桌面验收第 3/4 步、step3b 补测与本轮纯前端修复
+
+- **基线、隔离口径与驱动方式（如实披露限制）**：
+  - 基线：`main@7406d25`（r2d 收口提交）。全程在 D0 隔离目录执行（第 3/4 步 `TURRET_ISOLATED_DATA_DIR=/tmp/turret-p1-step3/data`；`step3b` `TURRET_ISOLATED_DATA_DIR=/tmp/turret-p1-step3b/data`），未触碰真实 `~/Library/Application Support/`、`~/.gitconfig` 或用户仓；远端均采用本地 bare 仓与双克隆，`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`。
+  - 构建核验：第 3/4 步干净重编 `dist/` 与 release 二进制（26,434,128 字节，零临时验证脚本残留），真实 Tauri IPC 冒烟 36 命令 PASS；`step3b` 复用同一 `7406d25` release 二进制。
+  - **诚实限制**：两轮实机验收期间 macOS 始终处于锁屏态（`CGSSessionScreenIsLocked=Yes/true`），导致 `screencapture` 产物全黑、**无可用窗口像素截图**，且单次拉起存在约 6s 执行窗口；交互通过 `1420` 只读代理注入 DOM 事件驱动（**非人工鼠标点击**或无障碍点击；Git 读写均走 Turret 真实 Tauri IPC）。
+- **第 3/4 步实机验收结果（2026-12-27 00:43–01:06 CST，报告 `/tmp/turret-p1-step3/acceptance-report.md`）**：
+  - **结论**：**0 P0 / 0 P1 / 1 P2**。
+  - **第 3 步远端同步 PASS**：Fetch、FF Pull、Merge Pull、Rebase Pull、脏工作区覆盖拒绝 Pull（P2-A 未复现，错误卡片展示原始 Git stderr）、Push、non-FF 拒推（无自动强推）及 NFF 恢复 Pull+Push、Publish、Detached HEAD、从远端建本地跟踪分支、Pull 冲突（P2-B 未复现，徽标显「冲突 1」）、顶栏斜杠分支标签不截断（`125=125`）。
+  - **第 4 步多仓与复用 PASS**：书签 A/B 建仓与切换、A→B→A 跨窗聚焦（`repo-window-1`/`repo-window-2`）、跨仓同步错误隔离、重启后书签/布局持久化、双父合并 P1/P2 Diff、根提交 Amend（仅改消息）、Clone 成功与取消清理、单仓身份读取与展示。
+  - **唯一 P2**：History 视图引用胶囊 `history-active-ref-pill`（`Ref: feature/remote-only`）在约 165px `clientWidth` 下出现 `scrollWidth 175 > clientWidth 165`（约 10px 省略溢出）——**代码已修改（放宽上限至 216px / 184px），但缺少修复后真实 WebView `scrollWidth <= clientWidth` 像素证据，按 `R3-P2-09` 保留为周一解锁后实机待补项，不宣称已像素级闭环**。
+  - **G-M1.1 映射（第 3/4 步后，均对应 `main@7406d25` 未提交修复前实测）**：`b02`/`b03`/`b04`/`b05` 已在锁屏 DOM 驱动下覆盖；`b07` 已于第 1/2 步覆盖；`b01`/`b08`/`b09` 部分覆盖；`b06` 未测。
+- **`step3b` 补测结果（2026-12-27 08:37–08:43 CST，`main@7406d25` 未提交修复前，报告 `/tmp/turret-p1-step3b/acceptance-report.md`）**：
+  - **结论**：**0 P0 / 0 P1 / 0 P2**（锁屏 DOM 驱动，无像素截图）。
+  - **`b01` 锁屏可测剩余子项 PASS**：linked worktree（`wt-feature`）与主仓（`wt-main`）独立书签/独立窗口/独立 Diff 与 History；软链别名（`alias-main`/`alias-wt`）先后操作按规范路径去重并聚焦已有窗口（轻微观察：经别名重复添加既有书签提示「已添加书签」并更新显示名，未计为缺陷）。未覆盖：真正同时并发发起的路径别名打开、`Init` 失败无假书签（须保留待补或关联既有桌面证据）。
+  - **`b08` 剩余子项 PASS**：非空目标目录拒绝且原文件 SHA-256 保持一致；无效远端 URL 报错且临时目录已清理；`file://` Clone 阶段进度可观测（309 次更新，0%–100% 覆盖 1502 个对象）。
+  - **`b09` 剩余子项 PASS**：UI 修改与清除 `user.name`/`user.email` 经 `git config --local` 落地并跨重启生效，另一仓库 `id-b` 的 `.git/config` SHA-256 零变动。
+- **本轮纯前端非冻结修复与 R3 定点收口（基于 `main@7406d25`，严守零触碰 `src-tauri/` 与冻结文件，工作区未提交；严格区分「代码已修改 / 定向自动化已验证 / 桌面实测已通过 / 周一解锁待补」四类状态）**：
+  1. **`C-R1-P1-09`（切仓同快捷键/工具栏去重隔离，代码已修改 + 定向自动化已验证 + R3 独立复审 CLOSED，待周一实机复核）**：在 `Toolbar.dedup.ts`、`Toolbar.handlers.ts`、`Toolbar.types.ts`、`Toolbar.controller.ts`、`Toolbar.svelte`、`Toolbar.m11cBridge.ts` 引入仓库作用域 `scopeKey`（不改冻结 `src/lib/actions.ts`），隔离 `inFlightActions`、`recentExecutions`、`pendingControllerHandoff`、`invocationToken` 与跨仓同步回调；仓 A 在途同步时切仓 B 触发同快捷键/按钮不被拦截且不误显仓 A 在途态，同仓与切回仓 A 仍严格防重，无 `repoId` 全局动作维持全局防重，并兼容旧单测签名。
+  2. **第 3 步唯一 P2（History 引用胶囊溢出，代码已修改 + 内存 UI/静态预算测试已验证，实机像素验证按 `R3-P2-09` 保留周一待补）**：调整 `src/app.css`（`--toolbar-pill-max-width: 216px`、窄屏 `184px`，协同 `--toolbar-tracking-compact-max-width: 132px`）与 `src/app/ShellViewBar.svelte`，放宽胶囊上限并保留超长省略与完整 `title`/`aria-label`；因当前缺真实 WebView 布局测量与 `clientWidth` 实拍，暂不宣称已实机像素闭环。
+  3. **原暂缓 5 项 P2（`R2-P2-01` 至 `R2-P2-05`）与 R3/R4 独立复审定点收口（R4 报告 `/tmp/turret-p1-p2fix/r4-codex-review.md`：历史 P1 `C-R1-P1-09` 与 `R3-P2-01`～`05`/`08`/`11` 共 7 项 R3 P2 已 CLOSED，`R3-P2-09` 保留周一实机像素验证；本轮 R5 对剩余 7 项 P2 完成「代码已修改 + 定向自动化已验证」，待再次独立复审与周一实机复核）**：
+     - **已由 R4 独立复审 CLOSED 的 7 项 R3 P2**：`R3-P2-01`（零冲突 Pull 通知经结构化类别直达主壳）、`R3-P2-02`（递归解包 `details.primaryDetails` 零冲突证据）、`R3-P2-03`（区分可信零冲突快照/明确失败诊断与仅引用刷新失败）、`R3-P2-04`（Continue/Skip 正向冲突快照兼容短提交摘要与本地化诊断）、`R3-P2-05`（`clearFinishedTasks` 保留 `pendingRescanConflict` 且外部冲突仓无历史任务计数一致）、`R3-P2-08`（工具栏原生菜单订阅经 `isNativeMenuBound()` + `untrack()` 解耦快照响应式追踪）、`R3-P2-11`（人工异常文案中文化，保留真实 Git 英文诊断样本）。
+     - **本轮 R5 定点收口的 7 项剩余 P2（代码已修改 + 定向自动化已验证，待 R5 独立复审）**：
+       1. **`R3-P2-06`（迟到终态与跨操作复活）**：在 `sync-operations.ts`、`branch-merge-operations.ts`、`Activity.controller.ts`、`Activity.taskModel.ts`、`Activity.types.ts`、`Activity.ingestion.ts` 将快照单调版本守卫延伸至操作终态、通知、视图切换与 `markConflict`（已确认过期的旧快照冲突仅记录历史任务并纳入恢复边界，绝不置位 `pendingRescanConflict`、不切视图、不发冲突通知）；同时记录冲突操作类型（`Merging`/`Rebasing`/`CherryPicking`/`Reverting`），切仓外部切换操作类型且未观测中间干净快照时禁止沿用/复活旧冲突任务。
+       2. **`R3-P2-07`（分支弹窗分类与误导正文）**：在 `sync-outcome.ts`、`branch-operation-feedback.ts`、`branch-merge-operations.ts`、`branch-write-operations.ts`、`branch-dialog-model.ts`、`branch-dialog-controller.ts`、`BranchOpDialog.svelte`、`ShellOverlays.svelte` 移出宽泛通用 `reason: "conflict"` 的无条件冲突判定并排除后端包装前缀自命中，统一经 WeakMap / `dialog.errorFeedback` 将结合权威补扫快照算出的分类与清洗后正文传入分支弹窗（Checkout 覆盖保护正文剥离「发生冲突」前缀，脱敏原始 Git 诊断保留在详情区）。
+       3. **`R3-P2-10`（顶部账本摘要与待补清单一致）**：统一 `docs/PROGRESS.md` 顶部摘要与详细检查点口径（移除「纯前端闭环」「本轮已修」等高估表述），顶部待补清单完整对齐 `R3-P2-09`、`b01` 真正并发别名打开与 `Init` 失败无假书签、`b06`、`b08`/`b09` 剩余子项、G-M1.1 未通过与 SAFE-3/12P 未启动；同步核对 `memory-bank/active/main.md` 与 `memory-bank/journal/kurisu.md`（相对 `HEAD` 严格只追加）。
+       4. **`R4-P2-01`（成功 FF Pull 文件名误判冲突）**：在 `sync-outcome.ts` 对已确认干净成功的 Pull（`hasConflicts: false`、无刷新失败、快照干净无进行中操作）优先采用结构化证据禁止被普通输出文本翻判冲突，同时在 `matchesStrictGitConflictDiagnosticText` 排除带前导缩进的 Git diffstat 统计行（如 ` Merge conflict in README.md | 1 +`）。
+       5. **`R4-P2-02`（Pull 整合失败且补扫失败却显示已完成）**：在 `sync-outcome.ts` 与 `sync-operations.ts` 清洗非成功终态下的刷新失败文案（绝不拼接「同步写入已成功」）；对 `refreshFailed && hasConflicts` 且缺少有效快照的状态未知分支设为 `markActivityAsFailed: true` 并在任务终态前等待补偿重扫结果，补扫再次失败时经 `failTask` 收口，严禁落入 `completeTask()` / `exitCode: 0`。
+       6. **`R4-P2-03`（双重错误丢失恢复态与恢复提示）**：在 `sync-outcome.ts`、`branch-operation-support.ts`、`branch-merge-operations.ts`、`branch-write-operations.ts`、`branch-delete-operations.ts`、`branch-operation-feedback.ts`、`statusBannerModel.ts` 将 `needsRecovery` 与 `writeSucceeded` 解耦；即便 `writeSucceeded: false`，只要顶层 `needsRecovery: true` 且补扫未恢复即登记 `markRepoNeedsRecovery`，并在主壳通知与 Working Copy 错误卡片同时保留原始失败原因与刷新恢复提示。
+       7. **`R4-P2-04`（Skip 自身执行失败误报推进到后续冲突）**：在 `sync-outcome.ts`、`Activity.taskModel.ts`、`repo-write-operations.ts`、`branch-operation-feedback.ts`、`statusBannerModel.ts` 新增 `didOperationExitAdvanceToNextConflict` 结合操作前后步数、`HEAD`、`indexVersion`、冲突路径列表及明确非冲突执行失败诊断（如 `unable to unlink` / `Permission denied` / `Could not reset index file`）裁决；未推进时按失败处理，保留原冲突任务为 `active_conflict` 不归档为 `resolved_history`，并向错误卡片与主壳展示真实失败原因。
+     - **1280px 不可压缩控件保护（`R2-P2-05`，`R3-P2-09` 保留周一实机补验）**：在 `Sync.svelte`、`Push.svelte`、`SyncTrackingSummary.svelte`、`ShellViewBar.svelte`、`Toolbar.svelte`、`ToolbarActionGroup.svelte`、`ToolbarActivityToggle.svelte`、`src/app.css` 为不可压缩操作控件保留 `flex-shrink: 0` 与最小宽度；当前仅完成静态宽度预算与内存 DOM 验证，真实几何、`elementFromPoint()` 与 Push 实机点击链路按 `R3-P2-09` 留待周一实机验证。
+  4. **定向自动化验证（最新结果）**：在 `tests/unit/p1-step3-p2-fixes.test.ts`、`tests/ui/p1-step3-p2-fixes.test.ts`、`tests/unit/p1-accept-p2-fixes.test.ts`、`tests/unit/ui1.layout-viewport.test.ts` 补齐针对性单元与内存渲染 `App.svelte`/`Toolbar.svelte` 回归测试；`pnpm run check`、`pnpm run lint`、`pnpm run test:unit`、`pnpm run test:ui` 全部通过（仅证明代码类型、静态规则、单元测试与内存 UI 逻辑正确，不替代真实桌面 WebView 布局与像素验收）。
+- **周一解锁待补齐项与边界声明**：
+  - 待补齐：
+    1. **`R3-P2-09` 实机像素与真实 WebView 布局验证**：中等引用（`Ref: feature/remote-only`）真实 `scrollWidth <= clientWidth`、超长引用省略与可读性、1280px（含上游与非零 ahead/behind）各控件矩形不重叠/不裁切、`elementFromPoint()` 命中校验、Pull/策略切换/Push 实机点击执行链路（未交付 Stash 保持禁用语义）。
+    2. **`b01` 剩余子项**：真正同时并发发起的路径别名打开；`Init` 失败无假书签（关联既有有效桌面证据或实机补测）。
+    3. **`b06`**：前台 SSH Agent / Askpass / 签名 / LFS 交互认证。
+    4. **`b08` 剩余子项**：限速传输、取消边界、符号链接调换与外来文件保护。
+    5. **`b09` 剩余子项**：`commit.gpgSign` 切换/清除、改后实际提交作者/签名核验、只读配置与部分失败。
+    6. **旧代次 Activity 取消慢传输桌面实机重放**。
+    7. **真实非黑屏窗口像素截图与人工鼠标/目视签收**（复核本轮基于 `main@7406d25` 的全部未提交纯前端修改）。
+  - **严禁宣称 G-M1.1 已全部通过**：当前 **G-M1.1 仍未通过**，SAFE-3 与 12P 仍不启动。
 
 ## 本地检查点与恢复
 | 事务 ID | 对应门 | 父 SHA | 候选摘要 | 校验结果 | 本地 Commit SHA | 下一步 |
@@ -656,7 +703,8 @@ SAFE-1 已按实现、测试、方案与账本、任务记录拆为本地提交 
 | TX-SAFE-002 | SAFE-1 机制验证（非绿灯） | 265153b + SAFE-I 子项 | SAFE-1 / 见上方分包证据 | BLOCKED（执行期与取消保护未满足） | NONE | 先审定保护边界，不接入原型 |
 | TX-SAFE-003 | SAFE-2 Clone 隔离试验（非绿灯） | c689191 | SAFE-2 / 见上方原始与对照证据 | BLOCKED（接收区未隔离、解析取消有余留） | NONE | 不接入原型，先审定隔离和释放机制 |
 | TX-BRANCH-001 | 第一阶段分支体验（非晋级） | f0a0e46 | BRANCH-1 | 定向 34 项通过，真实桌面待验 | NONE | 核实桌面应用数据隔离，验证前两步 |
-| TX-P1-ACCEPT-001 | 第一阶段桌面验收第 1、2 步（非晋级） | 4a4e9cd | main@4a4e9cd（D0 隔离实机验收 + 1420 只读代理 DOM 驱动） | PASS（第 1、2 步全过，0 P0 / 0 P1 / 3 P2 观察项；第 1 轮修复复审 CHANGES_REQUESTED 0 P0 / 0 P1 / 8 P2；第 2 轮复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 6 P2；r2b 定向复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 5 P2：R2-P2-06 CLOSED，R2-P1-01 PARTIAL 残留 4 条路径；r2c 定向复审 CHANGES_REQUESTED 0 P0 / 1 P1 / 5 P2：R2-P2-06 维持 CLOSED，R2-P1-01 仍为 PARTIAL，4 条中已闭环 3 条、仅剩 Activity 抽屉旧代次取消 1 处；用户 2026-12-27 00:07 决定只补 Activity 抽屉取消守卫这 1 处并补 3 条测试（r2d），本轮 r2d 已对该点实施补修；R2-P2-01 至 R2-P2-05 继续暂缓留存归档于 /tmp/turret-p1-p2fix/r2-residual-p2.md；当前r2d 定向独立复审 PASS（0 P0 / 0 P1，5 项窄边界 P2 暂缓留存），完成本地小步提交，下一步进入第 3 步同步与多仓桌面验收；G-M1.1 未通过） | NONE | r2d 定向独立复审已 PASS 并完成本地小步提交，推进路线图第 3 步起（与远端协作、换仓与复用）/ G-M1.1 同步与多仓桌面验收 |
+| TX-P1-ACCEPT-001 | 第一阶段桌面验收第 1、2 步（非晋级） | 4a4e9cd | main@4a4e9cd（D0 隔离实机验收 + 1420 只读代理 DOM 驱动） | PASS（第 1、2 步全过，0 P0 / 0 P1 / 3 P2 观察项；经 r1/r2/r2b/r2c/r2d 收敛后 r2d 定向独立复审 PASS：0 P0 / 0 P1，R2-P2-06 CLOSED，R2-P2-01 至 R2-P2-05 当时暂缓；G-M1.1 未通过） | 7406d25 | 已推进至第 3/4 步及 step3b 桌面验收（见 TX-P1-ACCEPT-002） |
+| TX-P1-ACCEPT-002 | 第一阶段桌面验收第 3/4 步、step3b 补测与纯前端修复（非晋级） | 7406d25 | main@7406d25（D0 隔离锁屏实机验收 + step3b 补测 + 本轮纯前端修复及 R4/R5 定点收口） | PARTIAL_LOCKSCREEN_AND_FE_FIX（桌面实测均对应未提交修复前的 7406d25：第 3/4 步 0 P0 / 0 P1 / 1 P2，step3b 0 P0 / 0 P1 / 0 P2，锁屏黑屏无像素截图、1420 代理 DOM 驱动；工作区未提交代码未触碰冻结文件与 src-tauri/，经 R4 独立复审确认 C-R1-P1-09 与 R3-P2-01～05/08/11 已 CLOSED 后，本轮 R5 已对剩余 7 项 P2（R3-P2-06/07/10、R4-P2-01～04）完成定点修改与定向单元/内存 UI 回归验证，待再次独立复审；R3-P2-09 真实 WebView/1280px 像素布局与 Push 实机点击链路、b01 并发别名打开与 Init 失败无假书签、b06、b08/b09 剩余子项、非黑屏截图与人工目视签收留待周一解锁补齐；G-M1.1 仍未通过） | NONE（工作区未提交） | 完成本轮 R5 定点收口独立复审与本地提交后，待周一屏幕解锁补齐 R3-P2-09 实机像素布局、b01/b06/b08/b09 剩余子项、非黑屏截图与人工目视签收，再评估 G-M1.1 |
 
 未交回写权限 / 待接线 ID / 失败现场 / 重试条件 = NONE / NONE / TX-SAFE-001 至 TX-SAFE-003 / 暂停专项，影响主流程时单独处理
-下一波次唯一启动指令 = 本轮 r2d（R2-P1-01 残留 Activity 抽屉旧代次同步取消守卫补修与 3 条回归测试）定向独立复审已 PASS 并完成本地小步提交后（R2-P2-06 维持 CLOSED，R2-P2-01 至 R2-P2-05 继续按用户决策归档暂缓留存、不阻断本轮收口），在 D0 隔离桌面环境按路线图第 3 步起（与远端协作、换仓与复用）推进 G-M1.1 同步与多仓桌面验收；不跳过安全约束，不声称 G-M1.1 已通过，SAFE-3 与 12P 仍不启动。
+下一波次唯一启动指令 = 本轮基于 main@7406d25 的纯前端修复与 R5 7 项剩余 P2（R3-P2-06/07/10、R4-P2-01～04）定点收口及定向自动化验证完成后，待独立复审与本地提交；并于周一屏幕解锁后在 D0 隔离桌面环境补齐 R3-P2-09（History 胶囊真实 scrollWidth<=clientWidth、1280px 渲染几何、elementFromPoint 与 Push 实机点击链路）、b01（真正并发别名打开、Init 失败无假书签）、b06（SSH Agent/Askpass/签名/LFS）、b08/b09 剩余子项、旧代次 Activity 取消慢传输复现、真实非黑屏窗口像素截图与人工目视签收；未补齐前不声称 G-M1.1 已通过，SAFE-3 与 12P 仍不启动。
