@@ -69,8 +69,9 @@
   --toolbar-branch-with-delta-max-width: 216px;
   --toolbar-branch-label-min-width: 32px;
   --toolbar-tracking-max-width: 280px;
-  --toolbar-tracking-compact-max-width: 124px;
-  --toolbar-pill-max-width: 176px;
+  --toolbar-tracking-compact-max-width: 132px;
+  --toolbar-pill-min-width: 72px;
+  --toolbar-pill-max-width: 216px;
   --toolbar-feedback-max-width: 360px;
   --control-height: 26px;
   --control-height-sm: 22px;
@@ -361,8 +362,9 @@
     --toolbar-branch-with-delta-max-width: 196px;
     --toolbar-branch-label-min-width: 28px;
     --toolbar-tracking-max-width: 180px;
-    --toolbar-tracking-compact-max-width: 124px;
-    --toolbar-pill-max-width: 156px;
+    --toolbar-tracking-compact-max-width: 132px;
+    --toolbar-pill-min-width: 64px;
+    --toolbar-pill-max-width: 184px;
     --toolbar-feedback-max-width: 220px;
     --sidebar-indent-step: 8px;
     --sidebar-section-gap: 6px;

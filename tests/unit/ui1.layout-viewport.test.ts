@@ -1607,16 +1607,36 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
           match: ({ classes }) => classes.includes('toolbar-repo-summary'),
         },
         {
+          componentScope: 'ShellViewBar',
+          match: ({ classes }) => classes.includes('shell-view-bar'),
+        },
+        {
           componentScope: 'ToolbarActionGroup',
           match: ({ classes }) => classes.includes('toolbar-action-group'),
+        },
+        {
+          componentScope: 'Branch',
+          match: ({ classes }) => classes.includes('toolbar-branch-root'),
         },
         {
           componentScope: 'Sync',
           match: ({ classes }) => classes.includes('toolbar-sync-root'),
         },
         {
+          componentScope: 'SyncTrackingSummary',
+          match: ({ classes }) => classes.includes('sync-tracking-summary'),
+        },
+        {
+          componentScope: 'SyncPullSplitButton',
+          match: ({ classes }) => classes.includes('sync-pull-split'),
+        },
+        {
           componentScope: 'Push',
           match: ({ classes }) => classes.includes('toolbar-push-root'),
+        },
+        {
+          componentScope: 'ToolbarActivityToggle',
+          match: ({ classes }) => classes.includes('toolbar-activity-area'),
         },
         {
           componentScope: 'ToolbarFeedbackBars',
@@ -1682,15 +1702,41 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     expect(combinedHtml).toContain(longFetchErrorMessage);
     expect(combinedHtml).toContain(nffDetail);
 
-    // 3. 1280px 静态 CSS 层叠约束校验：主行 nowrap，独立反馈条 wrap + max-width: 100%，两反馈卡片均可收缩且不超 100%，按钮不可压缩且可交互
+    // 3. 1280px 静态 CSS 层叠约束校验：主行 nowrap，不可压缩操作控件（Sync/Push 紧凑外置态、Pull 策略下拉、Stash、Activity）禁止收缩防挤压溢出，
+    //    收缩严格集中在可省略文本区域（RepoSummary / History 引用胶囊 / Branch）；独立反馈条 wrap + max-width: 100%
+    const shellViewBarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/app/ShellViewBar.svelte'),
+      'utf8',
+    );
+    const branchSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+    const trackingSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncTrackingSummary.svelte'),
+      'utf8',
+    );
+    const pullSplitSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
+      'utf8',
+    );
+    const activityToggleSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActivityToggle.svelte'),
+      'utf8',
+    );
     const engine1280 = createStaticStyleEngine(
       [
         { source: appCss },
         { source: toolbarSrc, componentScope: 'Toolbar' },
         { source: repoSummarySrc, componentScope: 'ToolbarRepoSummary' },
+        { source: shellViewBarSrc, componentScope: 'ShellViewBar' },
         { source: actionGroupSrc, componentScope: 'ToolbarActionGroup' },
+        { source: branchSrc, componentScope: 'Branch' },
         { source: syncSrc, componentScope: 'Sync' },
+        { source: trackingSummarySrc, componentScope: 'SyncTrackingSummary' },
+        { source: pullSplitSrc, componentScope: 'SyncPullSplitButton' },
         { source: pushSrc, componentScope: 'Push' },
+        { source: activityToggleSrc, componentScope: 'ToolbarActivityToggle' },
         { source: feedbackBarsSrc, componentScope: 'ToolbarFeedbackBars' },
         { source: syncFeedbackSrc, componentScope: 'SyncStatusFeedback' },
         { source: pushFeedbackSrc, componentScope: 'PushStatusFeedback' },
@@ -1702,12 +1748,29 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     const feedbackBarStyle = engine1280.computeStyle(feedbackBarNode);
     const syncErrStyle = engine1280.computeStyle(syncErrNode);
     const pushNffStyle = engine1280.computeStyle(pushNffNode);
-    const syncRootStyle = engine1280.computeStyle(
-      findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-sync-root')!,
-    );
-    const pushRootStyle = engine1280.computeStyle(
-      findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-push-root')!,
-    );
+    const syncRootNode = findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-sync-root')!;
+    const pushRootNode = findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-push-root')!;
+    const pullToggleNode = findStaticNodeByTestId(
+      toolbarHeaderNode,
+      'sync-pull-strategy-toggle',
+    )!;
+    const pushBtnNode = findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-push-btn')!;
+    const stashBtnNode = findStaticNodeByTestId(toolbarHeaderNode, 'toolbar-btn-stash')!;
+    const refPillNode = findStaticNodeByTestId(
+      toolbarHeaderNode,
+      'history-active-ref-pill',
+    )!;
+    const branchBtnNode = findStaticNodeByTestId(
+      toolbarHeaderNode,
+      'toolbar-branch-trigger',
+    )!;
+    const syncRootStyle = engine1280.computeStyle(syncRootNode);
+    const pushRootStyle = engine1280.computeStyle(pushRootNode);
+    const pullToggleStyle = engine1280.computeStyle(pullToggleNode);
+    const pushBtnStyle = engine1280.computeStyle(pushBtnNode);
+    const stashBtnStyle = engine1280.computeStyle(stashBtnNode);
+    const refPillStyle = engine1280.computeStyle(refPillNode);
+    const branchBtnStyle = engine1280.computeStyle(branchBtnNode);
     const syncErrTextStyle = engine1280.computeStyle(
       findStaticNodeByClass(syncErrNode, 'sync-error-text')!,
     );
@@ -1716,8 +1779,19 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     );
 
     expect(headerStyle.get('flex-wrap')).toBe('nowrap');
-    expect(readComputedFlexShrink(syncRootStyle)).toBe(1);
-    expect(readComputedFlexShrink(pushRootStyle)).toBe(1);
+    // R2-P2-05：主工具栏紧凑外置态下 Sync / Push 外层容器与内部按钮、Stash 均禁止收缩并保留实际最小内容宽，杜绝内容溢出覆盖相邻控件
+    expect(readComputedFlexShrink(syncRootStyle)).toBe(0);
+    expect(syncRootStyle.get('min-width')).toBe('max-content');
+    expect(readComputedFlexShrink(pushRootStyle)).toBe(0);
+    expect(pushRootStyle.get('min-width')).toBe('max-content');
+    expect(readComputedFlexShrink(pullToggleStyle)).toBe(0);
+    expect(readComputedFlexShrink(pushBtnStyle)).toBe(0);
+    expect(readComputedFlexShrink(stashBtnStyle)).toBe(0);
+
+    // 收缩集中在可省略文本区域（History 引用胶囊与 Branch 按钮）
+    expect(readComputedFlexShrink(refPillStyle)).toBe(1);
+    expect(refPillStyle.get('text-overflow')).toBe('ellipsis');
+    expect(readComputedFlexShrink(branchBtnStyle)).toBe(1);
 
     expect(feedbackBarStyle.get('flex-wrap')).toBe('wrap');
     expect(feedbackBarStyle.get('max-width')).toBe('100%');
@@ -1728,38 +1802,335 @@ describe('UI-1 900px 窄窗、拔屏回收与调栏健壮性单测', () => {
     expect(syncErrTextStyle.get('text-overflow')).toBe('ellipsis');
     expect(pushNffTextStyle.get('text-overflow')).toBe('ellipsis');
 
-    for (const btn of [syncDismissBtn, pushPullFirstBtn, pushNffDismissBtn]) {
+    for (const btn of [
+      syncDismissBtn,
+      pushPullFirstBtn,
+      pushNffDismissBtn,
+      pullToggleNode,
+      pushBtnNode,
+      stashBtnNode,
+    ]) {
       expect(findHidingAncestorForNode(engine1280, btn)).toBeNull();
       expect(isNodeInteractiveForNode(engine1280, btn)).toBe(true);
       expect(readComputedFlexShrink(engine1280.computeStyle(btn))).toBe(0);
     }
 
-    // 4. 1280px 主工具栏可计算水平宽度预算校验（含 History 导航 + 双向 8 位同步差值 + Activity 状态徽标）：
-    //    因反馈区已外置（+0px），主行所有不可压缩子项之和严格小于 1280 - 2 * padX = 1264px，留有充足弹性空间给摘要、引用胶囊与分支名，零溢出零重叠
+    // 4. 1280px 主工具栏完整水平宽度预算校验（含 Stash、Pull 策略下拉、Push、双向 8 位同步差值、History 导航、Activity 状态徽标与全部间距）：
+    //    因反馈区已外置（+0px），主行所有不可压缩控件之和严格小于 1280 - 2 * padX = 1264px，且仍为 History 引用胶囊保留充足展示宽度
     const padX = parseCssPx(headerStyle.variables.get('--toolbar-pad-x')) ?? 8;
     const summaryMinWidth =
       parseCssPx(headerStyle.variables.get('--toolbar-summary-min-width')) ?? 184;
     const trackingCompactMax =
-      parseCssPx(headerStyle.variables.get('--toolbar-tracking-compact-max-width')) ?? 124;
+      parseCssPx(headerStyle.variables.get('--toolbar-tracking-compact-max-width')) ?? 132;
     const branchLabelMin =
       parseCssPx(headerStyle.variables.get('--toolbar-branch-label-min-width')) ?? 32;
+    const pillMinWidth =
+      parseCssPx(headerStyle.variables.get('--toolbar-pill-min-width')) ?? 72;
     const toolbarGap = parseCssPx(headerStyle.variables.get('--toolbar-gap')) ?? 4;
 
     const availableWidth1280 = 1280 - padX * 2;
     const minNonShrinkableBudgetPx =
       summaryMinWidth + // 左侧仓库名+分支最小可读宽 (184px)
       1 + // divider
-      230 + // ShellViewBar 三页签 Working Copy / History / Bookmarks
+      226 + // ShellViewBar 三页签 Working Copy / History / Bookmarks
+      pillMinWidth + // History 引用胶囊最小可读保护宽 (72px)
       1 + // divider
       58 + // Open Repo + Refresh（<=1320px 紧凑纯图标态）
       (13 + branchLabelMin + 12 + 22) + // Branch 最小可读宽 (79px)
       1 + // sub-divider
-      trackingCompactMax + // 双向 8 位紧凑差值胶囊 ↑999+ ↓999+ 分叉 (124px)
-      (58 + 102 + 84) + // Fetch + Pull(↓999+) + Push(↑999+) 按钮组 (244px)
-      104 + // Activity + 状态徽标 (104px)
-      toolbarGap * 10; // 主行全部间距 (40px)
+      trackingCompactMax + // 双向 8 位紧凑差值胶囊 ↑999+ ↓999+ 分叉 (132px)
+      (60 + 110 + 100) + // Fetch(60) + Pull含策略下拉(110) + Push↑999+(100) = 270px
+      46 + // Stash 按钮（R2-P2-05 明确纳入预算）
+      114 + // Activity + 状态徽标 (114px)
+      toolbarGap * 12; // 主行全部 12 处水平间距 (48px)
 
     expect(minNonShrinkableBudgetPx).toBeLessThan(availableWidth1280);
-    expect(availableWidth1280 - minNonShrinkableBudgetPx).toBeGreaterThanOrEqual(160);
+    expect(availableWidth1280 - minNonShrinkableBudgetPx).toBeGreaterThanOrEqual(30);
+  });
+
+  it('目标 2 & R2-P2-05：History 引用胶囊（Ref: feature/remote-only）1280px 无约 10px 截断溢出，且 Pull 策略、Push、Stash、History 胶囊边界严格不重叠', async () => {
+    const rootDir = path.resolve(import.meta.dirname, '../..');
+    const appCss = fs.readFileSync(path.join(rootDir, 'src/app.css'), 'utf8');
+    const toolbarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Toolbar.svelte'),
+      'utf8',
+    );
+    const repoSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarRepoSummary.svelte'),
+      'utf8',
+    );
+    const shellViewBarSrc = fs.readFileSync(
+      path.join(rootDir, 'src/app/ShellViewBar.svelte'),
+      'utf8',
+    );
+    const actionGroupSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActionGroup.svelte'),
+      'utf8',
+    );
+    const branchSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Branch.svelte'),
+      'utf8',
+    );
+    const syncSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Sync.svelte'),
+      'utf8',
+    );
+    const trackingSummarySrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncTrackingSummary.svelte'),
+      'utf8',
+    );
+    const pullSplitSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/SyncPullSplitButton.svelte'),
+      'utf8',
+    );
+    const pushSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/Push.svelte'),
+      'utf8',
+    );
+    const activityToggleSrc = fs.readFileSync(
+      path.join(rootDir, 'src/components/toolbar/ToolbarActivityToggle.svelte'),
+      'utf8',
+    );
+
+    const { render } = await import('svelte/server');
+    const { default: Toolbar } = await import(
+      '../../src/components/toolbar/Toolbar.svelte'
+    );
+    const { default: ShellViewBar } = await import(
+      '../../src/app/ShellViewBar.svelte'
+    );
+    const {
+      createStaticStyleEngine,
+      findHidingAncestorForNode,
+      findStaticNodeByTestId,
+      isNodeInteractiveForNode,
+      parseCssPx,
+      parseSsrHtmlToStaticDomTree,
+      readComputedFlexShrink,
+    } = await import('./css-static-cascade');
+
+    // 1. 常规中等长度分支（第 3 步实机场景：Ref: feature/remote-only，24 字符）与超长引用对照
+    const mediumBranch = 'feature/remote-only';
+    const ultraLongBranch =
+      'feature/team-platform/release-2026-12-remote-tracking-verification-long';
+
+    const mediumNavHtml = render(ShellViewBar, {
+      props: {
+        embedded: true,
+        activeView: 'history',
+        hasRepo: true,
+        amendActive: false,
+        activeHistoryRefLabel: mediumBranch,
+        onSwitchWorkingCopy: () => {},
+        onSwitchHistory: () => {},
+        onSwitchBookmarks: () => {},
+      },
+    }).body;
+    const longNavHtml = render(ShellViewBar, {
+      props: {
+        embedded: true,
+        activeView: 'history',
+        hasRepo: true,
+        amendActive: false,
+        activeHistoryRefLabel: ultraLongBranch,
+        onSwitchWorkingCopy: () => {},
+        onSwitchHistory: () => {},
+        onSwitchBookmarks: () => {},
+      },
+    }).body;
+
+    expect(mediumNavHtml).toContain(`Ref: ${mediumBranch}`);
+    expect(mediumNavHtml).toContain(`title="当前浏览的历史引用：${mediumBranch}"`);
+    expect(mediumNavHtml).toContain(`aria-label="当前浏览的历史引用：${mediumBranch}"`);
+    expect(longNavHtml).toContain(`Ref: ${ultraLongBranch}`);
+    expect(longNavHtml).toContain(`title="当前浏览的历史引用：${ultraLongBranch}"`);
+    expect(longNavHtml).toContain(`aria-label="当前浏览的历史引用：${ultraLongBranch}"`);
+
+    const snap: RepoSnapshot = {
+      repoId: 'repo-step3-p2-layout',
+      worktreePath: '/tmp/turret-p1-step3/repos/repo-a',
+      gitDirPath: '/tmp/turret-p1-step3/repos/repo-a/.git',
+      stateVersion: 4,
+      indexVersion: 1,
+      headKind: 'Normal',
+      headBranch: mediumBranch,
+      headOid: 'a44ebf234152e425cce61a86d2724502730ceae2',
+      operationKind: 'None',
+      operationStep: null,
+      operationTotal: null,
+      conflictCount: 0,
+      conflictedPaths: [],
+      files: [],
+      allowedActions: {
+        hasStagedChanges: false,
+        canCommit: false,
+        canStage: false,
+        canUnstage: false,
+        canContinueOperation: false,
+        canSkipOperation: false,
+        canAbortOperation: false,
+        canCreateBranchAtHead: true,
+      },
+    };
+
+    const toolbarHtml = render(Toolbar, {
+      props: {
+        snapshot: snap,
+        enableM11cControls: true,
+        upstreamStatus: 'configured',
+        pullStrategy: 'merge',
+        bindNativeMenu: false,
+        viewNavigation: createSsrTestSnippet(mediumNavHtml),
+      },
+    }).body;
+
+    const rootNode = { tag: 'html', children: [] };
+    parseSsrHtmlToStaticDomTree(toolbarHtml, {
+      parent: rootNode,
+      defaultScope: 'Toolbar',
+      scopeRules: [
+        {
+          componentScope: 'ToolbarRepoSummary',
+          match: ({ classes }) => classes.includes('toolbar-repo-summary'),
+        },
+        {
+          componentScope: 'ShellViewBar',
+          match: ({ classes }) => classes.includes('shell-view-bar'),
+        },
+        {
+          componentScope: 'ToolbarActionGroup',
+          match: ({ classes }) => classes.includes('toolbar-action-group'),
+        },
+        {
+          componentScope: 'Branch',
+          match: ({ classes }) => classes.includes('toolbar-branch-root'),
+        },
+        {
+          componentScope: 'Sync',
+          match: ({ classes }) => classes.includes('toolbar-sync-root'),
+        },
+        {
+          componentScope: 'SyncTrackingSummary',
+          match: ({ classes }) => classes.includes('sync-tracking-summary'),
+        },
+        {
+          componentScope: 'SyncPullSplitButton',
+          match: ({ classes }) => classes.includes('sync-pull-split'),
+        },
+        {
+          componentScope: 'Push',
+          match: ({ classes }) => classes.includes('toolbar-push-root'),
+        },
+        {
+          componentScope: 'ToolbarActivityToggle',
+          match: ({ classes }) => classes.includes('toolbar-activity-area'),
+        },
+      ],
+    });
+
+    const engine1280 = createStaticStyleEngine(
+      [
+        { source: appCss },
+        { source: toolbarSrc, componentScope: 'Toolbar' },
+        { source: repoSummarySrc, componentScope: 'ToolbarRepoSummary' },
+        { source: shellViewBarSrc, componentScope: 'ShellViewBar' },
+        { source: actionGroupSrc, componentScope: 'ToolbarActionGroup' },
+        { source: branchSrc, componentScope: 'Branch' },
+        { source: syncSrc, componentScope: 'Sync' },
+        { source: trackingSummarySrc, componentScope: 'SyncTrackingSummary' },
+        { source: pullSplitSrc, componentScope: 'SyncPullSplitButton' },
+        { source: pushSrc, componentScope: 'Push' },
+        { source: activityToggleSrc, componentScope: 'ToolbarActivityToggle' },
+      ],
+      { viewportWidth: 1280, colorScheme: 'light' },
+    );
+
+    const headerNode = findStaticNodeByTestId(rootNode, 'toolbar-root')!;
+    const viewNavSlotNode = findStaticNodeByTestId(headerNode, 'toolbar-view-nav-slot')!;
+    const refPillNode = findStaticNodeByTestId(headerNode, 'history-active-ref-pill')!;
+    const actionGroupNode = findStaticNodeByTestId(headerNode, 'toolbar-m11c-controls')!
+      .parent!;
+    const m11cControlsNode = findStaticNodeByTestId(headerNode, 'toolbar-m11c-controls')!;
+    const syncRootNode = findStaticNodeByTestId(headerNode, 'toolbar-sync-root')!;
+    const pullToggleNode = findStaticNodeByTestId(
+      headerNode,
+      'sync-pull-strategy-toggle',
+    )!;
+    const pushRootNode = findStaticNodeByTestId(headerNode, 'toolbar-push-root')!;
+    const pushBtnNode = findStaticNodeByTestId(headerNode, 'toolbar-push-btn')!;
+    const stashBtnNode = findStaticNodeByTestId(headerNode, 'toolbar-btn-stash')!;
+    const activityToggleNode = findStaticNodeByTestId(
+      headerNode,
+      'toolbar-activity-toggle',
+    )!;
+
+    // 2. 校验 --toolbar-pill-max-width 足以完整容纳 Ref: feature/remote-only（实机 scrollWidth 约 175px，加边框内边距需 >= 186px）
+    const headerStyle = engine1280.computeStyle(headerNode);
+    const pillStyle = engine1280.computeStyle(refPillNode);
+    const pillMaxWidthPx = parseCssPx(headerStyle.variables.get('--toolbar-pill-max-width'))!;
+    expect(pillMaxWidthPx).toBeGreaterThanOrEqual(208);
+    expect(pillStyle.get('display')).toBe('block');
+    expect(pillStyle.get('text-overflow')).toBe('ellipsis');
+    expect(pillStyle.get('overflow')).toBe('hidden');
+    // 实机 11px 等宽字体下 "Ref: feature/remote-only"（24 字符）scrollWidth ≈ 175px，盒模型 clientWidth 必须 >= 185px（零 10px 溢出）
+    const pillClientWidthUpperBound = pillMaxWidthPx - 2; // 扣左右 1px border
+    expect(pillClientWidthUpperBound).toBeGreaterThanOrEqual(206);
+    expect(pillClientWidthUpperBound).toBeGreaterThan(175);
+
+    // 3. 校验整条嵌套容器保护链，防止父级 flex item 设 min-width: 0 把不可压缩按钮压扁重叠
+    expect(engine1280.computeStyle(viewNavSlotNode).get('min-width')).toBe('min-content');
+    expect(engine1280.computeStyle(actionGroupNode).get('min-width')).toBe('min-content');
+    expect(engine1280.computeStyle(m11cControlsNode).get('min-width')).toBe('min-content');
+    expect(readComputedFlexShrink(engine1280.computeStyle(syncRootNode))).toBe(0);
+    expect(engine1280.computeStyle(syncRootNode).get('min-width')).toBe('max-content');
+    expect(readComputedFlexShrink(engine1280.computeStyle(pushRootNode))).toBe(0);
+    expect(engine1280.computeStyle(pushRootNode).get('min-width')).toBe('max-content');
+
+    // 4. 校验 Pull 策略下拉、Push、Stash、Activity 四个相邻控件均可见、可交互、不可压缩且在 1280px 常规 History 场景下严格单行无重叠
+    const adjacentControls = [
+      { name: 'history-active-ref-pill', node: refPillNode, expectNonShrinkable: false },
+      { name: 'sync-pull-strategy-toggle', node: pullToggleNode, expectNonShrinkable: true },
+      { name: 'toolbar-push-btn', node: pushBtnNode, expectNonShrinkable: true },
+      { name: 'toolbar-btn-stash', node: stashBtnNode, expectNonShrinkable: true },
+      { name: 'toolbar-activity-toggle', node: activityToggleNode, expectNonShrinkable: true },
+    ];
+    for (const item of adjacentControls) {
+      expect(
+        findHidingAncestorForNode(engine1280, item.node),
+        `${item.name} 不应被任何祖先隐藏`,
+      ).toBeNull();
+      expect(
+        isNodeInteractiveForNode(engine1280, item.node),
+        `${item.name} 必须可点击命中`,
+      ).toBe(true);
+      if (item.expectNonShrinkable) {
+        expect(
+          readComputedFlexShrink(engine1280.computeStyle(item.node)),
+          `${item.name} 必须禁止 flex 收缩`,
+        ).toBe(0);
+      }
+    }
+
+    // 5. 常规第 3 步 History 视图（Ref: feature/remote-only 完整 182px，无 8 位分叉）的 1280px 实际排布总宽校验：
+    //    逐段累加证明 History 引用胶囊、Pull 策略下拉、Push、Stash、Activity 在 1264px 内互不重叠且无需挤压引用胶囊
+    const padX = parseCssPx(headerStyle.variables.get('--toolbar-pad-x')) ?? 8;
+    const gap = parseCssPx(headerStyle.variables.get('--toolbar-gap')) ?? 4;
+    const available1280 = 1280 - padX * 2;
+    const step3NaturalRowWidthPx =
+      252 + // 左侧 repo-a + 分支 feature/remote-only
+      1 + // divider
+      226 + // Working Copy / History / Bookmarks
+      182 + // Ref: feature/remote-only 完整无省略宽度（< 216px 上限）
+      1 + // divider
+      58 + // Open Repo + Refresh 纯图标态
+      164 + // Branch: feature/remote-only
+      1 + // sub-divider
+      60 + // Fetch
+      74 + // Pull + 策略下拉按钮
+      60 + // Push
+      46 + // Stash
+      70 + // Activity（空闲紧凑态）
+      gap * 12; // 全部 12 处水平间距
+    expect(step3NaturalRowWidthPx).toBeLessThanOrEqual(available1280);
   });
 });

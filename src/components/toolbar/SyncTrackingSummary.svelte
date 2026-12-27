@@ -140,7 +140,9 @@
   }
 
   .sync-tracking-summary-compact {
+    flex: 0 0 auto;
     width: max-content;
+    min-width: max-content;
     max-width: var(--toolbar-tracking-compact-max-width);
     padding: var(--space-half) var(--space-1);
     box-sizing: border-box;

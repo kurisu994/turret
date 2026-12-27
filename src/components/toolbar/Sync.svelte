@@ -581,8 +581,14 @@
 </script>
 
 <div
-  class="toolbar-sync-root"
+  class={[
+    'toolbar-sync-root',
+    !inlineFeedback &&
+      trackingSummaryMode === 'compact' &&
+      'toolbar-sync-root-compact',
+  ]}
   data-testid="toolbar-sync-root"
+  data-feedback-layout={inlineFeedback ? 'inline' : 'docked'}
   data-sync-active={viewState.isRunning ? 'true' : 'false'}
   data-sync-kind={viewState.activeKind ?? ''}
   data-pull-strategy={activePullStrategy}
@@ -663,7 +669,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--toolbar-group-gap);
-    min-width: 0;
+    min-width: min-content;
+    max-width: 100%;
     flex: 0 1 auto;
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
@@ -671,10 +678,18 @@
     color: var(--text-primary);
   }
 
+  /* 主工具栏紧凑外置反馈模式下内部全为不可压缩按钮与差值徽标，禁止外层收缩以防 Pull 策略下拉溢出覆盖相邻按钮（R2-P2-05） */
+  .toolbar-sync-root-compact {
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-width: max-content;
+  }
+
   .sync-controls {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
+    min-width: max-content;
     flex-shrink: 0;
   }
 

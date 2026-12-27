@@ -572,8 +572,9 @@
 </script>
 
 <div
-  class="toolbar-push-root"
+  class={['toolbar-push-root', !inlineFeedback && 'toolbar-push-root-docked']}
   data-testid="toolbar-push-root"
+  data-feedback-layout={inlineFeedback ? 'inline' : 'docked'}
   data-push-mode={upstreamInfo.isPublishMode ? 'publish' : 'push'}
   data-upstream-status={upstreamInfo.upstreamStatus}
   data-push-active={viewState.isRunning ? 'true' : 'false'}
@@ -650,12 +651,20 @@
     display: inline-flex;
     align-items: center;
     gap: var(--toolbar-group-gap);
-    min-width: 0;
+    min-width: min-content;
+    max-width: 100%;
     flex: 0 1 auto;
     font-family: var(--font-sans);
     font-size: var(--font-size-xs);
     line-height: var(--line-height-base);
     color: var(--text-primary);
+  }
+
+  /* 主工具栏外置反馈模式下内部仅有不可压缩的 Push/Publish 按钮，禁止外层收缩以防向右溢出覆盖 Stash（R2-P2-05） */
+  .toolbar-push-root-docked {
+    flex: 0 0 auto;
+    flex-shrink: 0;
+    min-width: max-content;
   }
 
   .push-btn {

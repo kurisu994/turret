@@ -208,6 +208,7 @@
     border-bottom: none;
     gap: var(--toolbar-group-gap);
     flex: 0 1 auto;
+    min-width: min-content;
     max-width: 100%;
   }
 
@@ -267,11 +268,12 @@
     gap: var(--space-1);
     min-width: 0;
     flex: 0 1 auto;
-    max-width: 100%;
+    max-width: var(--toolbar-pill-max-width);
   }
 
   .shell-view-pill {
     display: block;
+    flex: 0 1 auto;
     min-width: 0;
     height: var(--control-height-sm);
     line-height: calc(var(--control-height-sm) - 2px);
