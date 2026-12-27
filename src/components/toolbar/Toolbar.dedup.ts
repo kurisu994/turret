@@ -4,34 +4,60 @@ import {
   type ToolbarDispatchMeta,
 } from './Toolbar.types';
 
-/** 工具栏动作执行防重与在途互斥守卫接口 */
+/** 未绑定具体仓库（或全局动作）时的工具栏防重作用域常量 */
+export const GLOBAL_TOOLBAR_SCOPE = '__global__';
+
+/** 将可选仓库 ID 规范化为工具栏执行守卫作用域键（空值归入全局作用域，非空值隔离至对应仓库） */
+export function normalizeToolbarScopeKey(scopeKey?: string | null): string {
+  if (typeof scopeKey === 'string') {
+    const trimmed = scopeKey.trim();
+    if (trimmed.length > 0) {
+      return trimmed.startsWith('repo:') ? trimmed : `repo:${trimmed}`;
+    }
+  }
+  return GLOBAL_TOOLBAR_SCOPE;
+}
+
+function makeScopedActionKey(normalizedScope: string, actionId: string): string {
+  return `${normalizedScope}::${actionId}`;
+}
+
+/** 工具栏动作执行防重与在途互斥守卫接口（支持按仓库作用域隔离，同时兼容无作用域旧调用签名） */
 export interface ToolbarExecutionGuard {
-  buildInvocationToken(actionId: string, meta?: ToolbarDispatchMeta): string | null;
+  buildInvocationToken(
+    actionId: string,
+    meta?: ToolbarDispatchMeta,
+    scopeKey?: string | null,
+  ): string | null;
   recordInvocationToken(token: string): void;
   isDuplicate(
     actionId: string,
     invocationToken: string | null,
     timestampMs: number,
+    scopeKey?: string | null,
   ): 'in_flight' | 'deduplicated' | null;
   markStarted(
     actionId: string,
     invocationToken: string | null,
     timestampMs: number,
     source: ToolbarActionSource,
+    scopeKey?: string | null,
   ): void;
-  markFinished(actionId: string): void;
-  isInFlight(actionId: string): boolean;
-  getInFlightActionIds(): string[];
-  beginHandoff(actionId: string): symbol;
-  consumeHandoff(actionId: string): boolean;
-  endHandoff(actionId: string, token: symbol): void;
-  clearActiveLocks(): void;
+  markFinished(actionId: string, scopeKey?: string | null): void;
+  isInFlight(actionId: string, scopeKey?: string | null): boolean;
+  /** 返回当前作用域可见的在途动作集合：传具体仓库时返回该仓与全局作用域并集，传 null 仅返回全局，省略时返回全部 */
+  getInFlightActionIds(scopeKey?: string | null): string[];
+  beginHandoff(actionId: string, scopeKey?: string | null): symbol;
+  consumeHandoff(actionId: string, scopeKey?: string | null): boolean;
+  endHandoff(actionId: string, token: symbol, scopeKey?: string | null): void;
+  clearActiveLocks(scopeKey?: string | null): void;
 }
 
 /**
  * 创建工具栏防双触发与在途互斥守卫：
- * - 通过 invocationId / eventKey FIFO 队列提供跨入口幂等去重；
- * - 通过短时间窗拦截同帧键盘快捷键与原生菜单事件重复触发；
+ * - 按仓库作用域（repoId / scopeKey）隔离在途互斥、短时间窗去重、同步交接令牌与调用令牌，
+ *   防止仓 A 在途同步操作拦截切仓后仓 B 的同一快捷键或工具栏动作（C-R1-P1-09）；
+ * - 全局无仓动作（如 open_quickly / open_repo）归入 GLOBAL_TOOLBAR_SCOPE，保留全局防重语义；
  * - 通过一次性同步交接令牌允许本控制器委托 actionsStore.dispatchAction 时不被包装器自拦截，
  *   但绝不覆盖异步 await 周期，防止并发外部调用绕过 in-flight 互斥锁。
  */
@@ -42,7 +68,7 @@ export function createToolbarExecutionGuard(options: {
   const dedupWindowMs = Math.max(0, options.dedupWindowMs);
   const maxTokens = options.maxInvocationTokens ?? MAX_INVOCATION_TOKENS;
 
-  const inFlightActions = new Set<string>();
+  const inFlightByScope = new Map<string, Set<string>>();
   const pendingControllerHandoff = new Map<string, symbol>();
   const recentExecutions = new Map<
     string,
@@ -54,12 +80,16 @@ export function createToolbarExecutionGuard(options: {
   function buildInvocationToken(
     actionId: string,
     meta?: ToolbarDispatchMeta,
+    scopeKey?: string | null,
   ): string | null {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const scopeSegment =
+      normalizedScope === GLOBAL_TOOLBAR_SCOPE ? '' : `${normalizedScope}:`;
     if (meta?.invocationId && meta.invocationId.trim().length > 0) {
-      return `inv:${actionId}:${meta.invocationId.trim()}`;
+      return `inv:${scopeSegment}${actionId}:${meta.invocationId.trim()}`;
     }
     if (meta?.eventKey && meta.eventKey.trim().length > 0) {
-      return `evt:${actionId}:${meta.eventKey.trim()}`;
+      return `evt:${scopeSegment}${actionId}:${meta.eventKey.trim()}`;
     }
     return null;
   }
@@ -82,15 +112,19 @@ export function createToolbarExecutionGuard(options: {
     actionId: string,
     invocationToken: string | null,
     timestampMs: number,
+    scopeKey?: string | null,
   ): 'in_flight' | 'deduplicated' | null {
-    if (inFlightActions.has(actionId)) {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    if (inFlightByScope.get(normalizedScope)?.has(actionId) === true) {
       return 'in_flight';
     }
     if (invocationToken !== null && seenInvocationTokens.has(invocationToken)) {
       return 'deduplicated';
     }
     if (dedupWindowMs > 0) {
-      const recent = recentExecutions.get(actionId);
+      const recent = recentExecutions.get(
+        makeScopedActionKey(normalizedScope, actionId),
+      );
       if (
         recent !== undefined &&
         timestampMs - recent.atMs >= 0 &&
@@ -107,42 +141,115 @@ export function createToolbarExecutionGuard(options: {
     invocationToken: string | null,
     timestampMs: number,
     source: ToolbarActionSource,
+    scopeKey?: string | null,
   ): void {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
     if (invocationToken !== null) {
       recordInvocationToken(invocationToken);
     }
-    inFlightActions.add(actionId);
-    recentExecutions.set(actionId, { atMs: timestampMs, source });
+    let scopeSet = inFlightByScope.get(normalizedScope);
+    if (scopeSet === undefined) {
+      scopeSet = new Set<string>();
+      inFlightByScope.set(normalizedScope, scopeSet);
+    }
+    scopeSet.add(actionId);
+    recentExecutions.set(makeScopedActionKey(normalizedScope, actionId), {
+      atMs: timestampMs,
+      source,
+    });
   }
 
-  function markFinished(actionId: string): void {
-    inFlightActions.delete(actionId);
+  function markFinished(actionId: string, scopeKey?: string | null): void {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const scopeSet = inFlightByScope.get(normalizedScope);
+    if (scopeSet === undefined) {
+      return;
+    }
+    scopeSet.delete(actionId);
+    if (scopeSet.size === 0) {
+      inFlightByScope.delete(normalizedScope);
+    }
   }
 
-  function beginHandoff(actionId: string): symbol {
-    const token = Symbol(`toolbar-handoff:${actionId}`);
-    pendingControllerHandoff.set(actionId, token);
+  function beginHandoff(actionId: string, scopeKey?: string | null): symbol {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const scopedKey = makeScopedActionKey(normalizedScope, actionId);
+    const token = Symbol(`toolbar-handoff:${scopedKey}`);
+    pendingControllerHandoff.set(scopedKey, token);
     return token;
   }
 
-  function consumeHandoff(actionId: string): boolean {
-    if (!pendingControllerHandoff.has(actionId)) {
+  function consumeHandoff(actionId: string, scopeKey?: string | null): boolean {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const scopedKey = makeScopedActionKey(normalizedScope, actionId);
+    if (!pendingControllerHandoff.has(scopedKey)) {
       return false;
     }
     // 同步入口立刻消费一次性豁免令牌，不再覆盖整个 await 周期
-    pendingControllerHandoff.delete(actionId);
+    pendingControllerHandoff.delete(scopedKey);
     return true;
   }
 
-  function endHandoff(actionId: string, token: symbol): void {
-    if (pendingControllerHandoff.get(actionId) === token) {
-      pendingControllerHandoff.delete(actionId);
+  function endHandoff(
+    actionId: string,
+    token: symbol,
+    scopeKey?: string | null,
+  ): void {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const scopedKey = makeScopedActionKey(normalizedScope, actionId);
+    if (pendingControllerHandoff.get(scopedKey) === token) {
+      pendingControllerHandoff.delete(scopedKey);
     }
   }
 
-  function clearActiveLocks(): void {
-    inFlightActions.clear();
-    pendingControllerHandoff.clear();
+  function clearActiveLocks(scopeKey?: string | null): void {
+    if (scopeKey === undefined) {
+      inFlightByScope.clear();
+      pendingControllerHandoff.clear();
+      return;
+    }
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    inFlightByScope.delete(normalizedScope);
+    const prefix = `${normalizedScope}::`;
+    for (const key of [...pendingControllerHandoff.keys()]) {
+      if (key.startsWith(prefix)) {
+        pendingControllerHandoff.delete(key);
+      }
+    }
+  }
+
+  function isInFlight(actionId: string, scopeKey?: string | null): boolean {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    return inFlightByScope.get(normalizedScope)?.has(actionId) === true;
+  }
+
+  function getInFlightActionIds(scopeKey?: string | null): string[] {
+    if (scopeKey === undefined) {
+      const merged = new Set<string>();
+      for (const scopeSet of inFlightByScope.values()) {
+        for (const id of scopeSet) {
+          merged.add(id);
+        }
+      }
+      return [...merged];
+    }
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    const result = new Set<string>();
+    const globalSet = inFlightByScope.get(GLOBAL_TOOLBAR_SCOPE);
+    if (globalSet !== undefined) {
+      for (const id of globalSet) {
+        result.add(id);
+      }
+    }
+    if (normalizedScope !== GLOBAL_TOOLBAR_SCOPE) {
+      const repoSet = inFlightByScope.get(normalizedScope);
+      if (repoSet !== undefined) {
+        for (const id of repoSet) {
+          result.add(id);
+        }
+      }
+    }
+    return [...result];
   }
 
   return {
@@ -151,12 +258,8 @@ export function createToolbarExecutionGuard(options: {
     isDuplicate,
     markStarted,
     markFinished,
-    isInFlight(actionId: string): boolean {
-      return inFlightActions.has(actionId);
-    },
-    getInFlightActionIds(): string[] {
-      return [...inFlightActions];
-    },
+    isInFlight,
+    getInFlightActionIds,
     beginHandoff,
     consumeHandoff,
     endHandoff,

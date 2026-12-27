@@ -15,7 +15,10 @@ import {
   buildToolbarButtonDescriptors,
   evaluateToolbarActionEnablement,
 } from './Toolbar.capability';
-import { createToolbarExecutionGuard } from './Toolbar.dedup';
+import {
+  createToolbarExecutionGuard,
+  normalizeToolbarScopeKey,
+} from './Toolbar.dedup';
 import {
   createToolbarHandlerRegistry,
   registerInitialToolbarHandlers,
@@ -84,6 +87,7 @@ export function createToolbarController(
 
   interface DispatchExecutionScope {
     actionId: string;
+    scopeKey: string;
     repoId: string | null | undefined;
     generation: number | undefined;
     seq: number;
@@ -99,12 +103,67 @@ export function createToolbarController(
     return getter ? getter() : undefined;
   }
 
-  function captureDispatchScope(actionId: string): DispatchExecutionScope {
+  /**
+   * 计算指定动作应绑定的防重/在途作用域：
+   * - 显式声明不依赖仓库的全局动作（如 repo.open_quickly / file.open_repo）统一返回 null（归入全局作用域）；
+   * - 仅当控制器配置了 getActiveRepoId（启用多仓作用域隔离）时，仓库级动作才绑定至当前活跃仓库 ID；
+   * - 未配置 getActiveRepoId 的单仓控制器所有入口统一归属全局作用域，避免原生菜单携带 repoId 与键盘/按钮/actionsStore 分裂。
+   */
+  function resolveActionScopeKey(
+    actionId: string,
+    explicitRepoId?: string | null,
+  ): string | null {
+    const actionDef = getActionById(actionId);
+    if (actionDef !== undefined && actionDef.enabledWhen.requiresRepo === false) {
+      return null;
+    }
+    if (explicitRepoId !== undefined) {
+      if (typeof explicitRepoId === 'string') {
+        const trimmed = explicitRepoId.trim();
+        if (trimmed.length > 0) {
+          return trimmed;
+        }
+      }
+      return null;
+    }
+    if (options.getActiveRepoId === undefined) {
+      return null;
+    }
+    const candidateRepoId = getCurrentRepoId();
+    if (typeof candidateRepoId === 'string') {
+      const trimmed = candidateRepoId.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
+      }
+    }
+    return null;
+  }
+
+  /** 读取当前活跃仓库可见的在途动作列表（未配置 getActiveRepoId 时保持单仓全量兼容） */
+  function getVisibleInFlightActionIds(): string[] {
+    if (options.getActiveRepoId !== undefined) {
+      return executionGuard.getInFlightActionIds(getCurrentRepoId() ?? null);
+    }
+    return executionGuard.getInFlightActionIds();
+  }
+
+  function makeScopedSeqKey(scopeKey: string, actionId: string): string {
+    return `${scopeKey}::${actionId}`;
+  }
+
+  function captureDispatchScope(
+    actionId: string,
+    rawScopeKey?: string | null,
+  ): DispatchExecutionScope {
     dispatchSeq += 1;
     const seq = dispatchSeq;
-    latestDispatchSeqByAction.set(actionId, seq);
+    const normalizedScope = normalizeToolbarScopeKey(
+      rawScopeKey !== undefined ? rawScopeKey : resolveActionScopeKey(actionId),
+    );
+    latestDispatchSeqByAction.set(makeScopedSeqKey(normalizedScope, actionId), seq);
     return {
       actionId,
+      scopeKey: normalizedScope,
       repoId: getCurrentRepoId(),
       generation: getCurrentGeneration(),
       seq,
@@ -135,7 +194,11 @@ export function createToolbarController(
     if (scope.startClearEpoch !== clearErrorEpoch) {
       return false;
     }
-    if (latestDispatchSeqByAction.get(scope.actionId) !== scope.seq) {
+    if (
+      latestDispatchSeqByAction.get(
+        makeScopedSeqKey(scope.scopeKey, scope.actionId),
+      ) !== scope.seq
+    ) {
       return false;
     }
     const rawOpId =
@@ -171,10 +234,11 @@ export function createToolbarController(
     initialActions: options.actions ?? actionsStore,
     bindStoreImmediately: options.bindStoreImmediately ?? true,
     executionGuard,
+    resolveScopeKey: (actionId) => resolveActionScopeKey(actionId),
     isDisposed: () => disposed,
     now,
-    onDirectStart: (actionId) => {
-      const scope = captureDispatchScope(actionId);
+    onDirectStart: (actionId, scopeKey) => {
+      const scope = captureDispatchScope(actionId, scopeKey);
       lastError = null;
       lastErrorScope = null;
       return scope;
@@ -249,7 +313,7 @@ export function createToolbarController(
       }
     }
     return {
-      inFlightActionIds: executionGuard.getInFlightActionIds(),
+      inFlightActionIds: getVisibleInFlightActionIds(),
       lastDispatch,
       lastError: visibleLastError,
       dispatchCountByAction: counts,
@@ -303,7 +367,7 @@ export function createToolbarController(
       evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves: getEffectiveDeliveredWaves(),
         deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+        inFlightActionIds: new Set(getVisibleInFlightActionIds()),
         hasHandler: handlerRegistry.hasHandler(actionId),
         enforceFocusScope: evalOpts?.enforceFocusScope ?? true,
         isShortcut: evalOpts?.isShortcut ?? false,
@@ -322,7 +386,7 @@ export function createToolbarController(
     return buildToolbarButtonDescriptors(ctx, {
       deliveredWaves: getEffectiveDeliveredWaves(),
       deliveredActionIds: getEffectiveDeliveredActionIds(),
-      inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+      inFlightActionIds: new Set(getVisibleInFlightActionIds()),
       hasHandler: handlerRegistry.hasHandler,
       platform: descOpts?.platform ?? defaultPlatform,
     });
@@ -344,7 +408,6 @@ export function createToolbarController(
     }
 
     const currentMs = now();
-    const invocationToken = executionGuard.buildInvocationToken(actionId, meta);
 
     // 原生菜单定向窗口标签、活动窗口、跨仓与选择代次前置守卫（10F P0-07）
     if (source === 'native_menu') {
@@ -362,11 +425,19 @@ export function createToolbarController(
       }
     }
 
-    // 优先执行幂等与短窗防双触发守卫（即使因时间窗或 in-flight 被拦截，也必须立即登记 invocationToken）
+    const actionScopeKey = resolveActionScopeKey(actionId);
+    const invocationToken = executionGuard.buildInvocationToken(
+      actionId,
+      meta,
+      actionScopeKey,
+    );
+
+    // 优先执行按仓库作用域隔离的幂等与短窗防双触发守卫（即使因时间窗或 in-flight 被拦截，也必须立即登记 invocationToken）
     const duplicateReason = executionGuard.isDuplicate(
       actionId,
       invocationToken,
       currentMs,
+      actionScopeKey,
     );
     if (duplicateReason !== null) {
       if (invocationToken !== null) {
@@ -392,12 +463,16 @@ export function createToolbarController(
       actionDef.enabledWhen.requiresNonEmptySelection !== true
         ? false
         : true;
+    const scopedInFlightIds = new Set(getVisibleInFlightActionIds());
+    if (executionGuard.isInFlight(actionId, actionScopeKey)) {
+      scopedInFlightIds.add(actionId);
+    }
     const enablement = applyHostCapabilityGuard(
       actionId,
       evaluateToolbarActionEnablement(actionId, ctx, {
         deliveredWaves: getEffectiveDeliveredWaves(),
         deliveredActionIds: getEffectiveDeliveredActionIds(),
-        inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+        inFlightActionIds: scopedInFlightIds,
         hasHandler: handlerRegistry.hasHandler(actionId),
         enforceFocusScope,
         source,
@@ -417,8 +492,14 @@ export function createToolbarController(
       return skippedOutcome;
     }
 
-    const executionScope = captureDispatchScope(actionId);
-    executionGuard.markStarted(actionId, invocationToken, currentMs, source);
+    const executionScope = captureDispatchScope(actionId, actionScopeKey);
+    executionGuard.markStarted(
+      actionId,
+      invocationToken,
+      currentMs,
+      source,
+      actionScopeKey,
+    );
     lastError = null;
     lastErrorScope = null;
     notify();
@@ -427,7 +508,7 @@ export function createToolbarController(
     try {
       // 当底层 actionsStore 已放行该动作波次且有处理器时，直接委托 actionsStore.dispatchAction 同源分发（不引入额外 async 跳数）
       if (linkedActions.canExecute(actionId, ctx)) {
-        const handoffToken = executionGuard.beginHandoff(actionId);
+        const handoffToken = executionGuard.beginHandoff(actionId, actionScopeKey);
         try {
           const storeResult = await linkedActions.dispatchAction(actionId, ctx);
           if (!storeResult.executed) {
@@ -454,7 +535,7 @@ export function createToolbarController(
             return failedOutcome;
           }
         } finally {
-          executionGuard.endHandoff(actionId, handoffToken);
+          executionGuard.endHandoff(actionId, handoffToken, actionScopeKey);
         }
       } else {
         // 11B 扩展动作及仅改说明 Amend 下的提交/AI 动作优先执行核心处理器，否则回退调用 actionsStore 已注册处理器
@@ -474,11 +555,11 @@ export function createToolbarController(
             lastDispatch = noHandlerOutcome;
             return noHandlerOutcome;
           }
-          const handoffToken = executionGuard.beginHandoff(actionId);
+          const handoffToken = executionGuard.beginHandoff(actionId, actionScopeKey);
           try {
             await storeHandler(ctx);
           } finally {
-            executionGuard.endHandoff(actionId, handoffToken);
+            executionGuard.endHandoff(actionId, handoffToken, actionScopeKey);
           }
         }
       }
@@ -509,7 +590,7 @@ export function createToolbarController(
       lastDispatch = errOutcome;
       return errOutcome;
     } finally {
-      executionGuard.markFinished(actionId);
+      executionGuard.markFinished(actionId, actionScopeKey);
       notify();
     }
   }
@@ -528,14 +609,19 @@ export function createToolbarController(
     now,
     hasHandler: handlerRegistry.hasHandler,
     isDuplicateTrigger: (actionId, token, timestampMs) =>
-      executionGuard.isDuplicate(actionId, token, timestampMs),
+      executionGuard.isDuplicate(
+        actionId,
+        token,
+        timestampMs,
+        resolveActionScopeKey(actionId),
+      ),
     evaluateShortcutEnablement: (actionId, ctx) =>
       applyHostCapabilityGuard(
         actionId,
         evaluateToolbarActionEnablement(actionId, ctx, {
           deliveredWaves: getEffectiveDeliveredWaves(),
           deliveredActionIds: getEffectiveDeliveredActionIds(),
-          inFlightActionIds: new Set(executionGuard.getInFlightActionIds()),
+          inFlightActionIds: new Set(getVisibleInFlightActionIds()),
           hasHandler: handlerRegistry.hasHandler(actionId),
           enforceFocusScope: true,
           isShortcut: true,
@@ -601,7 +687,8 @@ export function createToolbarController(
     getDispatchCount(actionId: string): number {
       return dispatchCountByAction.get(actionId) ?? 0;
     },
-    isActionInFlight: (actionId: string) => executionGuard.isInFlight(actionId),
+    isActionInFlight: (actionId: string, repoId?: string | null) =>
+      executionGuard.isInFlight(actionId, resolveActionScopeKey(actionId, repoId)),
     hasHandler: handlerRegistry.hasHandler,
     subscribe(listener: (state: ToolbarControllerState) => void): () => void {
       listeners.add(listener);
@@ -617,6 +704,7 @@ export function createToolbarController(
     triggerFromButton,
     handleKeyDown,
     handleNativeMenuEvent,
+    isNativeMenuBound: () => nativeMenuManager.isBound(),
     bindNativeMenuEvents: (actionIds?: readonly string[]) =>
       nativeMenuManager.bind(actionIds),
     clearError,

@@ -303,7 +303,8 @@
     align-items: center;
     flex-wrap: var(--toolbar-wrap);
     gap: var(--toolbar-group-gap);
-    min-width: 0;
+    min-width: min-content;
+    max-width: 100%;
     margin-left: auto;
     flex-shrink: 1;
   }
@@ -335,7 +336,7 @@
     flex: 0 1 auto;
     flex-wrap: var(--toolbar-wrap);
     gap: var(--toolbar-group-gap);
-    min-width: 0;
+    min-width: min-content;
     max-width: 100%;
   }
 
@@ -354,6 +355,7 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .toolbar-btn:hover:not(:disabled) {

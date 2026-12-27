@@ -65,17 +65,25 @@ export function computeShellLayoutStyle(
   return `--sidebar-ratio: ${sidebarRatio}; --middle-ratio: ${middleRatio}; --right-ratio: ${rightRatio}; --sidebar-width: ${sidebarWidth}px; --right-panel-width: ${rightPanelWidth}px; --working-copy-composer-ratio: ${layout.workingCopyComposerRatio};`;
 }
 
-/** 从 ActivityController 状态快照按当前活跃仓库与最新快照投影工具栏活动徽章摘要 */
+/** 从 ActivityController 状态快照按当前活跃仓库与最新快照投影工具栏活动徽章摘要（透传冲突周期追踪以保持重扫失败时一致） */
 export function buildToolbarActivitySummary(
   activityState: ActivityControllerState,
   context?: ActivitySummaryContext,
 ): ToolbarActivitySummary {
-  const effectiveSummary = context
-    ? computeActivitySummary(activityState.tasks, context)
+  const mergedContext: ActivitySummaryContext | undefined = context
+    ? {
+        ...context,
+        repoConflictTracking:
+          context.repoConflictTracking ?? activityState.repoConflictTracking,
+      }
+    : undefined;
+  const effectiveSummary = mergedContext
+    ? computeActivitySummary(activityState.tasks, mergedContext)
     : activityState.summary;
   return {
     runningCount: effectiveSummary.runningCount,
     conflictCount: effectiveSummary.conflictCount,
+    pendingContinueCount: effectiveSummary.pendingContinueCount ?? 0,
     failedCount: effectiveSummary.failedCount,
     completedCount: effectiveSummary.completedCount,
     cancelledCount: effectiveSummary.cancelledCount,
@@ -83,6 +91,7 @@ export function buildToolbarActivitySummary(
     activeTitle: effectiveSummary.activeTitle,
     hasRunning: effectiveSummary.hasRunning,
     hasConflict: effectiveSummary.hasConflict,
+    hasPendingContinue: effectiveSummary.hasPendingContinue === true,
     hasFailure: effectiveSummary.hasFailure,
   };
 }

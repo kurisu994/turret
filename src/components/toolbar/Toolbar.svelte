@@ -222,9 +222,9 @@
         dockedFeedback.resetOnRepoSwitch();
         if (controller === undefined) {
           fallbackController.clearError();
-        } else {
-          stateTick += 1;
         }
+        // 切仓或选择代次变化时强制刷新控制器快照派生，避免旧仓在途动作残留到新仓工具栏按钮状态
+        stateTick += 1;
       });
     }
   });
@@ -368,12 +368,11 @@
 
   const activeController = $derived<ToolbarController>(controller ?? fallbackController);
 
-  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly / 分支 / 同步动作与原生菜单 IPC 事件，切换 props 或卸载时立即解绑
+  // 订阅控制器状态并在挂载期间绑定 actionsStore、可选 onOpenQuickly / 分支 / 同步动作，切换 props 或卸载时立即解绑
   $effect(() => {
     const target = activeController;
     const targetActions = actions;
     const isOwnedFallback = controller === undefined;
-    const menuActionIds = nativeMenuActionIds;
     const openQuicklyHandler = onOpenQuickly;
     const fetchHandler = onFetchRepo;
     const pullHandler = onPullRepo;
@@ -429,36 +428,58 @@
       readyCallback?.(target);
     });
 
-    let active = true;
-    let unbindMenu: (() => void) | null = null;
-    if (bindNativeMenu && !target.getState().nativeMenuBound) {
-      void target
-        .bindNativeMenuEvents(menuActionIds)
-        .then((release) => {
-          if (!active) {
-            release();
-            return;
-          }
-          unbindMenu = release;
-        })
-        .catch(() => {
-          // 监听注册失败已由 bindNativeMenuEvents 回滚并记录脱敏错误，此处显式消化拒绝防未捕获异常
-        });
-    }
-
     return () => {
-      active = false;
       untrack(() => {
         readyCallback?.(null);
       });
       unsubscribe();
-      unbindMenu?.();
-      unbindMenu = null;
       unbindStore?.();
       unregOpenQuickly?.();
       unregSyncHandlers?.();
       unregNewBranch?.();
       unregCheckoutBranch?.();
+    };
+  });
+
+  // 独立维护原生菜单 IPC 监听生命周期：使用非响应式 isNativeMenuBound() + untrack()，
+  // 彻底与仓库快照和业务回调解耦，确保切仓与高频快照更新不触发重复解绑或事件丢失窗口（R3-P2-08）
+  $effect(() => {
+    const target = activeController;
+    const shouldBind = bindNativeMenu;
+    const menuActionIds = nativeMenuActionIds;
+
+    if (!shouldBind) {
+      return;
+    }
+
+    const alreadyBound = untrack(() =>
+      typeof target.isNativeMenuBound === 'function'
+        ? target.isNativeMenuBound()
+        : target.getState().nativeMenuBound,
+    );
+    if (alreadyBound) {
+      return;
+    }
+
+    let active = true;
+    let unbindMenu: (() => void) | null = null;
+    void target
+      .bindNativeMenuEvents(menuActionIds)
+      .then((release) => {
+        if (!active) {
+          release();
+          return;
+        }
+        unbindMenu = release;
+      })
+      .catch(() => {
+        // 监听注册失败已由 bindNativeMenuEvents 回滚并记录脱敏错误，此处显式消化拒绝防未捕获异常
+      });
+
+    return () => {
+      active = false;
+      unbindMenu?.();
+      unbindMenu = null;
     };
   });
 
@@ -470,6 +491,8 @@
 
   const controllerState = $derived.by<ToolbarControllerState>(() => {
     void stateTick;
+    void (snapshot?.repoId ?? null);
+    void effectiveRepoGeneration;
     return activeController.getState();
   });
 
@@ -689,7 +712,8 @@
   .toolbar-view-nav-slot {
     display: inline-flex;
     align-items: center;
-    min-width: 0;
+    min-width: min-content;
+    max-width: 100%;
     flex: 0 1 auto;
   }
 </style>

@@ -130,6 +130,7 @@ export interface ToolbarRepoSummary {
 export interface ToolbarActivitySummary {
   runningCount: number;
   conflictCount?: number;
+  pendingContinueCount?: number;
   failedCount: number;
   completedCount?: number;
   cancelledCount?: number;
@@ -137,6 +138,7 @@ export interface ToolbarActivitySummary {
   activeTitle: string | null;
   hasRunning: boolean;
   hasConflict?: boolean;
+  hasPendingContinue?: boolean;
   hasFailure: boolean;
 }
 
@@ -268,7 +270,7 @@ export interface ToolbarController {
   getState(): ToolbarControllerState;
   getContext(override?: Partial<ActionRuntimeContext>): ActionRuntimeContext;
   getDispatchCount(actionId: string): number;
-  isActionInFlight(actionId: string): boolean;
+  isActionInFlight(actionId: string, repoId?: string | null): boolean;
   hasHandler(actionId: string): boolean;
   subscribe(listener: (state: ToolbarControllerState) => void): () => void;
   registerActionHandler(actionId: string, handler: LocalActionHandler): () => void;
@@ -308,6 +310,8 @@ export interface ToolbarController {
     envelope: IpcEventEnvelope<unknown>,
     options?: ToolbarNativeMenuEventOptions,
   ): Promise<ToolbarDispatchOutcome | null>;
+  /** 独立的非响应式原生菜单绑定状态查询，避免在 Svelte $effect 中调用 getState() 意外追踪仓库快照（R3-P2-08） */
+  isNativeMenuBound?(): boolean;
   bindNativeMenuEvents(actionIds?: readonly string[]): Promise<() => void>;
   clearError(): void;
   dispose(): void;

@@ -28,9 +28,10 @@ export function createToolbarHandlerRegistry<TScope = unknown>(params: {
   initialActions: ActionsStore;
   bindStoreImmediately: boolean;
   executionGuard: ToolbarExecutionGuard;
+  resolveScopeKey?: (actionId: string) => string | null;
   isDisposed(): boolean;
   now(): number;
-  onDirectStart(actionId: string): TScope;
+  onDirectStart(actionId: string, scopeKey: string | null): TScope;
   onDirectSuccess(actionId: string, outcome: ToolbarDispatchOutcome, scope: TScope): void;
   onDirectError(error: CommandError, outcome: ToolbarDispatchOutcome, scope: TScope): void;
   onStateChange(): void;
@@ -56,24 +57,38 @@ export function createToolbarHandlerRegistry<TScope = unknown>(params: {
     coreHandlers.set(actionId, handler);
 
     // 注册到 actionsStore 的同源包装器：无论从外部 actionsStore.dispatchAction 直接进入，
-    // 还是经本控制器 dispatch 进入，均共用同一去重与 in-flight 保护且仅执行核心业务一次。
+    // 还是经本控制器 dispatch 进入，均共用同一按仓库作用域隔离的去重与 in-flight 保护且仅执行核心业务一次。
     const wrappedForActionsStore: LocalActionHandler = async (ctx) => {
       if (params.isDisposed()) {
         return;
       }
-      if (params.executionGuard.consumeHandoff(actionId)) {
+      const capturedScopeKey = params.resolveScopeKey
+        ? params.resolveScopeKey(actionId)
+        : null;
+      if (params.executionGuard.consumeHandoff(actionId, capturedScopeKey)) {
         await handler(ctx);
         return;
       }
 
       const currentMs = params.now();
-      const dup = params.executionGuard.isDuplicate(actionId, null, currentMs);
+      const dup = params.executionGuard.isDuplicate(
+        actionId,
+        null,
+        currentMs,
+        capturedScopeKey,
+      );
       if (dup !== null) {
         return;
       }
 
-      params.executionGuard.markStarted(actionId, null, currentMs, 'programmatic');
-      const directScope = params.onDirectStart(actionId);
+      params.executionGuard.markStarted(
+        actionId,
+        null,
+        currentMs,
+        'programmatic',
+        capturedScopeKey,
+      );
+      const directScope = params.onDirectStart(actionId, capturedScopeKey);
       params.onStateChange();
 
       try {
@@ -104,7 +119,7 @@ export function createToolbarHandlerRegistry<TScope = unknown>(params: {
         );
         throw err;
       } finally {
-        params.executionGuard.markFinished(actionId);
+        params.executionGuard.markFinished(actionId, capturedScopeKey);
         params.onStateChange();
       }
     };

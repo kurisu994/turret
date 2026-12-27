@@ -52,14 +52,20 @@ export interface ToolbarM11cSyncBridge {
   }): Promise<SyncOperationResponse | null | void>;
 }
 
-/** 创建 11C Fetch / Pull / Push 同步按钮与同源动作控制器的交接桥 */
+/** 创建 11C Fetch / Pull / Push 同步按钮与同源动作控制器的交接桥（按单次调用隔离结果，支持跨仓并发触发） */
 export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
-  let pendingSyncFetchPayload: SyncFetchTriggerPayload | null = null;
-  let lastSyncFetchResult: SyncOperationResponse | null | void = undefined;
-  let pendingSyncPullPayload: SyncPullTriggerPayload | null = null;
-  let lastSyncPullResult: SyncOperationResponse | null | void = undefined;
-  let pendingSyncPushPayload: PushTriggerPayload | null = null;
-  let lastSyncPushResult: SyncOperationResponse | null | void = undefined;
+  let pendingSyncFetchEntry: {
+    payload: SyncFetchTriggerPayload;
+    setResult: (result: SyncOperationResponse | null | void) => void;
+  } | null = null;
+  let pendingSyncPullEntry: {
+    payload: SyncPullTriggerPayload;
+    setResult: (result: SyncOperationResponse | null | void) => void;
+  } | null = null;
+  let pendingSyncPushEntry: {
+    payload: PushTriggerPayload;
+    setResult: (result: SyncOperationResponse | null | void) => void;
+  } | null = null;
 
   function registerOwnedHandlers(params: {
     target: ToolbarController;
@@ -75,10 +81,11 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     const unregFetch =
       params.fetchHandler !== undefined || params.syncFetchHandler !== undefined
         ? params.target.registerActionHandler(TOOLBAR_ACTION_IDS.FETCH, async () => {
-            const payload = pendingSyncFetchPayload;
-            pendingSyncFetchPayload = null;
-            if (payload !== null && params.syncFetchHandler !== undefined) {
-              lastSyncFetchResult = await params.syncFetchHandler(payload);
+            const entry = pendingSyncFetchEntry;
+            pendingSyncFetchEntry = null;
+            if (entry !== null && params.syncFetchHandler !== undefined) {
+              const result = await params.syncFetchHandler(entry.payload);
+              entry.setResult(result);
               return;
             }
             if (params.fetchHandler !== undefined) {
@@ -87,7 +94,7 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
             }
             const snap = params.getSnapshot();
             if (params.syncFetchHandler !== undefined && snap !== null) {
-              lastSyncFetchResult = await params.syncFetchHandler({
+              await params.syncFetchHandler({
                 repoId: snap.repoId,
                 remoteName: null,
                 prune: false,
@@ -101,10 +108,11 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     const unregPull =
       params.pullHandler !== undefined || params.syncPullHandler !== undefined
         ? params.target.registerActionHandler(TOOLBAR_ACTION_IDS.PULL, async () => {
-            const payload = pendingSyncPullPayload;
-            pendingSyncPullPayload = null;
-            if (payload !== null && params.syncPullHandler !== undefined) {
-              lastSyncPullResult = await params.syncPullHandler(payload);
+            const entry = pendingSyncPullEntry;
+            pendingSyncPullEntry = null;
+            if (entry !== null && params.syncPullHandler !== undefined) {
+              const result = await params.syncPullHandler(entry.payload);
+              entry.setResult(result);
               return;
             }
             if (params.pullHandler !== undefined) {
@@ -113,7 +121,7 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
             }
             const snap = params.getSnapshot();
             if (params.syncPullHandler !== undefined && snap !== null) {
-              lastSyncPullResult = await params.syncPullHandler({
+              await params.syncPullHandler({
                 repoId: snap.repoId,
                 remoteName: null,
                 // C-R1-P1-01：普通 Pull 绝不把本地分支短名拼入 branchName，保留无参上游解析以尊重异名跟踪分支
@@ -129,14 +137,15 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     const unregPush =
       params.pushHandler !== undefined || params.syncPushHandler !== undefined
         ? params.target.registerActionHandler(TOOLBAR_ACTION_IDS.PUSH, async () => {
-            const payload = pendingSyncPushPayload;
-            pendingSyncPushPayload = null;
-            if (payload !== null && params.syncPushHandler !== undefined) {
+            const entry = pendingSyncPushEntry;
+            pendingSyncPushEntry = null;
+            if (entry !== null && params.syncPushHandler !== undefined) {
               // C-R1-P0-03：普通 Push 未经用户显式选定远端时必须传递 remoteName: null，统一交由后端解析 pushRemote/pushDefault/remote
-              lastSyncPushResult = await params.syncPushHandler({
-                ...payload,
+              const result = await params.syncPushHandler({
+                ...entry.payload,
                 remoteName: null,
               });
+              entry.setResult(result);
               return;
             }
             if (params.pushHandler !== undefined) {
@@ -145,7 +154,7 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
             }
             const snap = params.getSnapshot();
             if (params.syncPushHandler !== undefined && snap !== null) {
-              lastSyncPushResult = await params.syncPushHandler({
+              await params.syncPushHandler({
                 repoId: snap.repoId,
                 remoteName: null,
                 branchName: null,
@@ -176,12 +185,19 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     if (params.hasExternalController && params.onSyncFetch !== undefined) {
       return await params.onSyncFetch(params.payload);
     }
-    pendingSyncFetchPayload = params.payload;
-    lastSyncFetchResult = undefined;
+    let capturedResult: SyncOperationResponse | null | void = undefined;
+    const entry = {
+      payload: params.payload,
+      setResult: (result: SyncOperationResponse | null | void) => {
+        capturedResult = result;
+      },
+    };
+    pendingSyncFetchEntry = entry;
     try {
       const outcome = await params.activeController.triggerFromButton(
         TOOLBAR_ACTION_IDS.FETCH,
         {
+          targetRepoId: params.payload.repoId,
           contextOverride: params.runtimeContext,
           platform: params.platform,
         },
@@ -193,10 +209,11 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         }
         throw outcome.error;
       }
-      return lastSyncFetchResult;
+      return capturedResult;
     } finally {
-      pendingSyncFetchPayload = null;
-      lastSyncFetchResult = undefined;
+      if (pendingSyncFetchEntry === entry) {
+        pendingSyncFetchEntry = null;
+      }
     }
   }
 
@@ -211,12 +228,19 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     if (params.hasExternalController && params.onSyncPull !== undefined) {
       return await params.onSyncPull(params.payload);
     }
-    pendingSyncPullPayload = params.payload;
-    lastSyncPullResult = undefined;
+    let capturedResult: SyncOperationResponse | null | void = undefined;
+    const entry = {
+      payload: params.payload,
+      setResult: (result: SyncOperationResponse | null | void) => {
+        capturedResult = result;
+      },
+    };
+    pendingSyncPullEntry = entry;
     try {
       const outcome = await params.activeController.triggerFromButton(
         TOOLBAR_ACTION_IDS.PULL,
         {
+          targetRepoId: params.payload.repoId,
           contextOverride: params.runtimeContext,
           platform: params.platform,
         },
@@ -227,10 +251,11 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         }
         throw outcome.error;
       }
-      return lastSyncPullResult;
+      return capturedResult;
     } finally {
-      pendingSyncPullPayload = null;
-      lastSyncPullResult = undefined;
+      if (pendingSyncPullEntry === entry) {
+        pendingSyncPullEntry = null;
+      }
     }
   }
 
@@ -250,12 +275,19 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
     if (params.hasExternalController && params.onSyncPush !== undefined) {
       return await params.onSyncPush(normalizedPayload);
     }
-    pendingSyncPushPayload = normalizedPayload;
-    lastSyncPushResult = undefined;
+    let capturedResult: SyncOperationResponse | null | void = undefined;
+    const entry = {
+      payload: normalizedPayload,
+      setResult: (result: SyncOperationResponse | null | void) => {
+        capturedResult = result;
+      },
+    };
+    pendingSyncPushEntry = entry;
     try {
       const outcome = await params.activeController.triggerFromButton(
         TOOLBAR_ACTION_IDS.PUSH,
         {
+          targetRepoId: normalizedPayload.repoId,
           contextOverride: params.runtimeContext,
           platform: params.platform,
         },
@@ -266,10 +298,11 @@ export function createToolbarM11cSyncBridge(): ToolbarM11cSyncBridge {
         }
         throw outcome.error;
       }
-      return lastSyncPushResult;
+      return capturedResult;
     } finally {
-      pendingSyncPushPayload = null;
-      lastSyncPushResult = undefined;
+      if (pendingSyncPushEntry === entry) {
+        pendingSyncPushEntry = null;
+      }
     }
   }
 

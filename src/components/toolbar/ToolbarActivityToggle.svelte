@@ -20,6 +20,12 @@
   const hasConflict = $derived<boolean>(
     effectiveActivity.hasConflict === true || conflictCount > 0,
   );
+  const pendingContinueCount = $derived<number>(
+    effectiveActivity.pendingContinueCount ?? 0,
+  );
+  const hasPendingContinue = $derived<boolean>(
+    effectiveActivity.hasPendingContinue === true || pendingContinueCount > 0,
+  );
 
   const toggleAccessibleLabel = $derived.by<string>(() => {
     const actionText = activityOpen ? '收起活动输出面板' : '展开活动输出面板';
@@ -31,6 +37,9 @@
     }
     if (hasConflict) {
       return `${actionText}（冲突待解决 ${conflictCount} 项）`;
+    }
+    if (hasPendingContinue) {
+      return `${actionText}（等待继续 ${pendingContinueCount} 项）`;
     }
     return `${actionText}（当前空闲）`;
   });
@@ -50,6 +59,11 @@
         !effectiveActivity.hasFailure &&
         hasConflict &&
         'activity-toggle-btn-conflict',
+      !effectiveActivity.hasRunning &&
+        !effectiveActivity.hasFailure &&
+        !hasConflict &&
+        hasPendingContinue &&
+        'activity-toggle-btn-pending-continue',
     ]}
     data-testid="toolbar-activity-toggle"
     aria-expanded={activityOpen}
@@ -96,6 +110,14 @@
       >
         冲突 {conflictCount}
       </span>
+    {:else if hasPendingContinue}
+      <span
+        class="activity-count-badge activity-count-pending-continue"
+        data-testid="toolbar-activity-pending-continue-badge"
+        aria-live="polite"
+      >
+        待继续 {pendingContinueCount}
+      </span>
     {:else}
       <span class="activity-idle-label" data-testid="toolbar-activity-idle">
         Idle
@@ -127,6 +149,7 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .activity-toggle-btn:hover {
@@ -151,6 +174,10 @@
 
   .activity-toggle-btn-failed {
     border-color: var(--status-error-text);
+  }
+
+  .activity-toggle-btn-pending-continue {
+    border-color: var(--accent-primary);
   }
 
   .activity-icon {
@@ -183,6 +210,11 @@
   .activity-count-failed {
     background: var(--status-error-bg);
     color: var(--status-error-text);
+  }
+
+  .activity-count-pending-continue {
+    background: var(--bg-selected);
+    color: var(--accent-primary);
   }
 
   .activity-idle-label {
