@@ -93,12 +93,28 @@
       ? `${repoTooltip} — 点击快速切换或打开仓库${quickSwitchHint}`
       : `未打开本地仓库 — 点击快速打开最近仓库、书签或浏览本地文件夹${quickSwitchHint}`,
   );
+  const hasStatusBadges = $derived<boolean>(
+    repoSummary.operationLabel !== null || repoSummary.conflictCount > 0,
+  );
+  const hasBothStatusBadges = $derived<boolean>(
+    repoSummary.operationLabel !== null && repoSummary.conflictCount > 0,
+  );
+  const isNormalRepoSummary = $derived<boolean>(
+    repoSummary.hasRepo && !hasStatusBadges,
+  );
 </script>
 
 <div
-  class="toolbar-repo-summary"
+  class={[
+    'toolbar-repo-summary',
+    isNormalRepoSummary && 'toolbar-repo-summary-normal',
+    hasStatusBadges && 'toolbar-repo-summary-with-status',
+    hasBothStatusBadges && 'toolbar-repo-summary-with-both-status',
+  ]}
   data-testid="toolbar-repo-summary"
   data-repo-state={repoSummary.hasRepo ? 'open' : 'empty'}
+  data-has-status-badges={hasStatusBadges ? 'true' : 'false'}
+  data-has-both-status-badges={hasBothStatusBadges ? 'true' : 'false'}
 >
   {#if onTriggerQuickSwitch}
     <button
@@ -278,7 +294,7 @@
         <path d="M8 5v3.25" />
         <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none" />
       </svg>
-      <span>冲突 {repoSummary.conflictCount}</span>
+      <span class="conflict-label">冲突 {repoSummary.conflictCount}</span>
     </span>
   {/if}
 </div>
@@ -300,7 +316,8 @@
     align-items: center;
     gap: var(--space-1);
     min-width: min(var(--toolbar-repo-min-width), 100%);
-    max-width: var(--toolbar-repo-max-width);
+    max-width: min(var(--toolbar-repo-max-width), 100%);
+    /* 保持与外层 --toolbar-summary-min-width 一致的收缩预算：宽松时完整容纳短仓库名，紧张或超长仓名时允许自身省略防溢出 */
     flex: 0 1 auto;
     color: var(--text-primary);
   }
@@ -388,7 +405,8 @@
     border: var(--space-hairline) solid var(--border-subtle);
     min-width: min(var(--toolbar-head-min-width), 100%);
     max-width: var(--toolbar-head-max-width);
-    flex: 0 1 auto;
+    /* 在空间受限时以更高权重先于仓库名收缩，最大化保留短仓库名完整显示 */
+    flex: 0 2 auto;
   }
 
   .repo-head-badge-warning {
@@ -406,7 +424,11 @@
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
     border: var(--space-hairline) solid transparent;
-    flex-shrink: 0;
+    min-width: min(var(--toolbar-op-min-width), 100%);
+    max-width: min(var(--toolbar-op-max-width), 100%);
+    flex: 0 2 auto;
+    overflow: hidden;
+    box-sizing: border-box;
   }
 
   .repo-head-badge-unborn {
@@ -419,7 +441,62 @@
     background: var(--status-error-bg);
     color: var(--status-error-text);
     font-weight: 600;
-    flex-shrink: 0;
+    min-width: min(var(--toolbar-conflict-min-width), 100%);
+    max-width: min(var(--toolbar-conflict-max-width), 100%);
+    flex: 0 1 auto;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+
+  .conflict-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 常规已开仓且无状态徽章时，由生产 CSS 显式绑定父容器与短仓名最小宽度（116 + 4 + 90 = 210px），确保常规短仓名在 1280px 下不被 flex 压断（P2-04） */
+  .toolbar-repo-summary-normal {
+    min-width: min(var(--toolbar-summary-normal-min-width), 100%);
+  }
+
+  .toolbar-repo-summary-normal .repo-identity {
+    min-width: min(var(--toolbar-normal-repo-min-width), 100%);
+  }
+
+  .toolbar-repo-summary-normal .repo-head-badge {
+    min-width: min(var(--toolbar-normal-head-min-width), 100%);
+  }
+
+  /* 当操作徽章或冲突徽章同时出现时，同步对齐父容器与四项子元素最小宽预算，避免 1280px nowrap 下父容器低于四合一需求（P2-04） */
+  .toolbar-repo-summary-with-both-status {
+    min-width: min(var(--toolbar-summary-status-min-width), 100%);
+  }
+
+  .toolbar-repo-summary-with-status .repo-identity {
+    min-width: min(var(--toolbar-status-repo-min-width), 100%);
+  }
+
+  .toolbar-repo-summary-with-status .repo-head-badge {
+    min-width: min(var(--toolbar-status-head-min-width), 100%);
+  }
+
+  /* 1280px 常规宽窗下四项并存时收拢纯装饰图标与常规分支重复前缀，把有效宽度留给仓库名与分支名文字（完整语义保留在 title / aria-label） */
+  @media (max-width: 1320px) {
+    .toolbar-repo-summary-with-both-status .repo-op-badge,
+    .toolbar-repo-summary-with-both-status .repo-conflict-badge {
+      padding: 0 var(--space-1);
+    }
+
+    .toolbar-repo-summary-with-both-status .repo-identity .summary-icon,
+    .toolbar-repo-summary-with-both-status .repo-head-badge .badge-icon,
+    .toolbar-repo-summary-with-both-status
+      .repo-head-badge:not(.repo-head-badge-warning)
+      .badge-prefix,
+    .toolbar-repo-summary-with-both-status .repo-op-badge .badge-prefix,
+    .toolbar-repo-summary-with-both-status .repo-conflict-badge .badge-icon {
+      display: none;
+    }
   }
 
   .badge-icon {

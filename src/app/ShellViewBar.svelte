@@ -266,18 +266,20 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    min-width: 0;
+    /* P2-04：真实消费 --toolbar-pill-min-width 并限制 overflow，确保超长 Ref 胶囊在 1280px 紧凑工具栏中可按 72px 下限收缩省略且不撑开外层 min-content */
+    min-width: min(var(--toolbar-pill-min-width), 100%);
     flex: 0 1 auto;
     max-width: var(--toolbar-pill-max-width);
+    overflow: hidden;
   }
 
   .shell-view-pill {
     display: block;
     flex: 0 1 auto;
-    min-width: 0;
+    min-width: min(var(--toolbar-pill-min-width), 100%);
     height: var(--control-height-sm);
     line-height: calc(var(--control-height-sm) - 2px);
-    max-width: var(--toolbar-pill-max-width);
+    max-width: min(var(--toolbar-pill-max-width), 100%);
     padding: 0 var(--space-1-5);
     border: var(--space-hairline) solid var(--border-subtle);
     border-radius: var(--radius-sm);

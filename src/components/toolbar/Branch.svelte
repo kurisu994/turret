@@ -582,6 +582,13 @@
     color: var(--text-secondary);
   }
 
+  /* 1280px 常规宽窗下收拢分支下拉按钮左侧装饰图标，保护真实冲突脏态 * 与分支名有效文字宽度（P2-04） */
+  @media (max-width: 1320px) {
+    .branch-trigger-icon {
+      display: none;
+    }
+  }
+
   .branch-trigger-caret {
     width: var(--toolbar-badge-icon-size);
     height: var(--toolbar-badge-icon-size);
