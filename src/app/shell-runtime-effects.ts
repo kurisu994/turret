@@ -308,6 +308,7 @@ export function mountShellRuntimeServices(deps: {
     handleWindowClosedLabel: interactions.bookmarkClone.handleWindowClosedLabel,
     handleRepoClosedId: interactions.bookmarkClone.handleRepoClosedId,
     syncStoresAfterSnapshotApplied: repoPipeline.syncStoresAfterSnapshotApplied,
+    handleBroadcastSnapshot: repoPipeline.handleBroadcastSnapshot,
     events: {
       snapshotUpdated: deps.snapshotUpdatedEvent,
       windowClosed: WINDOW_CLOSED_EVENT,

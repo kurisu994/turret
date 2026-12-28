@@ -254,6 +254,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     loadRefsForActiveRepoWithStatus: refsLoader.loadRefsForActiveRepoWithStatus,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
     applyTransactionalRepoAndRefs: repoSnapshot.applyTransactionalRepoAndRefs,
+    handleBroadcastSnapshot: repoSnapshot.handleBroadcastSnapshot,
     handleIncomingSnapshot: repoSnapshot.handleIncomingSnapshot,
     handleRefreshRepo: repoSnapshot.handleRefreshRepo,
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,

@@ -37,10 +37,170 @@ export interface RefsLoaderDeps {
   repoOperationState: RepoOperationState;
 }
 
+/** 仓库会话当前的引用树履行水位状态：供广播复用引用加载判断更新请求接管与恢复状态（P2-1 / P2-B） */
+export interface RefsFulfillmentState {
+  /** 最新一次实际发起引用加载或接纳事务性引用树的单调履行序号 */
+  latestFulfillmentSeq: number;
+  /** 最近一次经完整校验并实际接纳引用树（加载成功或事务接纳）的履行序号 */
+  latestAcceptedSeq: number;
+  /** 当前仍在途的最新引用加载请求对应的履行序号（无在途请求时为 null） */
+  latestInFlightFulfillmentSeq: number | null;
+  /** 当前同仓同代次已缓存的活跃引用树快照 */
+  currentRefs: RefTreeSnapshot | null;
+}
+
+/** 引用树加载器内部协调桥接：供快照控制器复用同版本广播引用加载并核验真实履行状态（P2-1 / P2-2 / P2-B） */
+export interface RefsLoaderBridge {
+  loadRefsForActiveRepoWithStatus: (
+    targetRepoId: string,
+    expectedGen: number,
+    options?: {
+      invalidateHistoryOnRefChange?: boolean;
+      snapshotOverride?: RepoSnapshot;
+      refreshAttemptSeq?: number | null;
+      deferNonFastForwardRefreshConfirm?: boolean;
+    },
+  ) => Promise<RefsLoadResult>;
+  getRefsFulfillmentSeq: (repoId: string, generation: number) => number;
+  getRefsFulfillmentState: (
+    repoId: string,
+    generation: number,
+  ) => RefsFulfillmentState;
+}
+
+const refsLoaderBridgeRegistry = new WeakMap<object, RefsLoaderBridge>();
+
+/** 解析由 createRefsLoader 创建的加载函数对应的内部协调桥接（自定义 mock 返回 undefined） */
+export function resolveRefsLoaderBridge(
+  loadRefsFn: object | undefined,
+): RefsLoaderBridge | undefined {
+  return loadRefsFn !== undefined
+    ? refsLoaderBridgeRegistry.get(loadRefsFn)
+    : undefined;
+}
+
 /** 创建活动仓库引用树加载控制器 */
 export function createRefsLoader(deps: RefsLoaderDeps) {
+  interface RepoRefsFulfillmentTracker {
+    generation: number;
+    latestFulfillmentSeq: number;
+    latestAcceptedSeq: number;
+    inFlightFulfillmentSeqs: Set<number>;
+  }
+
   let refsFetchSeq = 0;
+  let refsFulfillmentSeq = 0;
+  const refsFulfillmentTrackerByRepo = new Map<
+    string,
+    RepoRefsFulfillmentTracker
+  >();
   let lastRepoRefsFingerprint: string | null = null;
+
+  /** 获取或初始化指定仓库会话的引用履行跟踪器（跨代次自动重置） */
+  function getOrCreateFulfillmentTracker(
+    repoId: string,
+    generation: number,
+  ): RepoRefsFulfillmentTracker {
+    const existing = refsFulfillmentTrackerByRepo.get(repoId);
+    if (existing !== undefined && existing.generation === generation) {
+      return existing;
+    }
+    const created: RepoRefsFulfillmentTracker = {
+      generation,
+      latestFulfillmentSeq: 0,
+      latestAcceptedSeq: 0,
+      inFlightFulfillmentSeqs: new Set<number>(),
+    };
+    refsFulfillmentTrackerByRepo.set(repoId, created);
+    return created;
+  }
+
+  /** 记录指定仓库当前选择代次已实际发起引用请求或实际接纳事务性引用树（P2-1 / P2-B） */
+  function recordRefsFulfillment(
+    repoId: string,
+    generation: number,
+    flags?: { inFlight?: boolean; accepted?: boolean },
+  ): number {
+    refsFulfillmentSeq += 1;
+    const seq = refsFulfillmentSeq;
+    const tracker = getOrCreateFulfillmentTracker(repoId, generation);
+    tracker.latestFulfillmentSeq = seq;
+    if (flags?.inFlight === true) {
+      tracker.inFlightFulfillmentSeqs.add(seq);
+    }
+    if (flags?.accepted === true) {
+      tracker.latestAcceptedSeq = Math.max(tracker.latestAcceptedSeq, seq);
+    }
+    return seq;
+  }
+
+  /** 在指定履行序号对应的引用请求成功接纳有效引用树后推进已接纳水位（P2-B） */
+  function markRefsFulfillmentAccepted(
+    repoId: string,
+    generation: number,
+    seq: number,
+  ): void {
+    const tracker = refsFulfillmentTrackerByRepo.get(repoId);
+    if (tracker !== undefined && tracker.generation === generation) {
+      tracker.latestAcceptedSeq = Math.max(tracker.latestAcceptedSeq, seq);
+    }
+  }
+
+  /** 清理指定履行序号对应的引用请求在途标记（无论成功、取代、取消或失败均须释放，P2-B） */
+  function finishInFlightRefsFulfillment(
+    repoId: string,
+    generation: number,
+    seq: number,
+  ): void {
+    const tracker = refsFulfillmentTrackerByRepo.get(repoId);
+    if (tracker !== undefined && tracker.generation === generation) {
+      tracker.inFlightFulfillmentSeqs.delete(seq);
+    }
+  }
+
+  /** 读取指定仓库会话最新一次真实引用请求发起或事务性接纳序号（跨代次自动归零） */
+  function getRefsFulfillmentSeq(repoId: string, generation: number): number {
+    const recorded = refsFulfillmentTrackerByRepo.get(repoId);
+    if (recorded === undefined || recorded.generation !== generation) {
+      return 0;
+    }
+    return recorded.latestFulfillmentSeq;
+  }
+
+  /** 读取指定仓库会话完整的引用树履行状态快照（跨代次自动归零，P2-B） */
+  function getRefsFulfillmentState(
+    repoId: string,
+    generation: number,
+  ): RefsFulfillmentState {
+    const sameSession = deps.isSameActiveRepoSession(repoId, generation);
+    const rawRefs = sameSession ? deps.getRepoRefs() : null;
+    const currentRefs =
+      rawRefs !== null && rawRefs.repoId === repoId ? rawRefs : null;
+    const recorded = refsFulfillmentTrackerByRepo.get(repoId);
+    if (recorded === undefined || recorded.generation !== generation) {
+      return {
+        latestFulfillmentSeq: 0,
+        latestAcceptedSeq: 0,
+        latestInFlightFulfillmentSeq: null,
+        currentRefs,
+      };
+    }
+    let latestInFlightFulfillmentSeq: number | null = null;
+    for (const seq of recorded.inFlightFulfillmentSeqs) {
+      if (
+        latestInFlightFulfillmentSeq === null ||
+        seq > latestInFlightFulfillmentSeq
+      ) {
+        latestInFlightFulfillmentSeq = seq;
+      }
+    }
+    return {
+      latestFulfillmentSeq: recorded.latestFulfillmentSeq,
+      latestAcceptedSeq: recorded.latestAcceptedSeq,
+      latestInFlightFulfillmentSeq,
+      currentRefs,
+    };
+  }
 
   /**
    * 按需拉取当前活动仓库的引用树快照并返回精确状态（P2-01）：
@@ -83,6 +243,9 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       return { status: 'failed', refs: null };
     }
     const reqSeq = ++refsFetchSeq;
+    const fulfillmentSeq = recordRefsFulfillment(targetRepoId, expectedGen, {
+      inFlight: true,
+    });
     try {
       const freshRefs = await repoListRefs({ repoId: targetRepoId });
       if (!deps.isSameActiveRepoSession(targetRepoId, expectedGen)) {
@@ -172,6 +335,7 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
         nextFingerprint !== lastRepoRefsFingerprint;
       lastRepoRefsFingerprint = nextFingerprint;
       deps.setRepoRefs(freshRefs);
+      markRefsFulfillmentAccepted(targetRepoId, expectedGen, fulfillmentSeq);
 
       // C-R1-P1-04：若该仓库处于写后刷新失败恢复阻断态，取得与最新快照一致的权威引用树后解除阻断
       if (
@@ -220,6 +384,8 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       );
       // 引用树查询失败时保留既有有效引用或降级展示，不阻断主工作区或历史列表渲染
       return { status: 'failed', refs: null };
+    } finally {
+      finishInFlightRefsFulfillment(targetRepoId, expectedGen, fulfillmentSeq);
     }
   }
 
@@ -254,6 +420,9 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
     lastRepoRefsFingerprint = computeRefsFingerprint(refs);
     deps.setRepoRefs(refs);
     if (repoStore.activeRepoId === refs.repoId) {
+      recordRefsFulfillment(refs.repoId, repoStore.selectionGeneration, {
+        accepted: true,
+      });
       const effectiveRefsVersion =
         refs.stateVersion > 0 ? refs.stateVersion : repoStore.stateVersion;
       deps.repoOperationState.recordNonFastForwardRefsRefreshed(refs.repoId, {
@@ -262,6 +431,14 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       });
     }
   }
+
+  const bridge: RefsLoaderBridge = {
+    loadRefsForActiveRepoWithStatus,
+    getRefsFulfillmentSeq,
+    getRefsFulfillmentState,
+  };
+  refsLoaderBridgeRegistry.set(loadRefsForActiveRepo, bridge);
+  refsLoaderBridgeRegistry.set(loadRefsForActiveRepoWithStatus, bridge);
 
   return {
     loadRefsForActiveRepo,

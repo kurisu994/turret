@@ -9,6 +9,8 @@ export interface ShellIpcSubscriptionDeps {
   handleWindowClosedLabel: (windowLabel: string) => void;
   handleRepoClosedId: (repoId: string) => void;
   syncStoresAfterSnapshotApplied: (nextSnap: RepoSnapshot, switchedRepo: boolean) => void;
+  /** 可选统一广播消费入口：协同在途重扫识别由同次恢复触发的先到广播（P2-03） */
+  handleBroadcastSnapshot?: (nextSnap: RepoSnapshot) => boolean;
   events: {
     snapshotUpdated: string;
     windowClosed: string;
@@ -91,6 +93,10 @@ export function attachShellIpcSubscriptions(deps: ShellIpcSubscriptionDeps) {
     }
     const nextSnap = extractBroadcastSnapshot(envelope);
     if (!nextSnap) {
+      return;
+    }
+    if (deps.handleBroadcastSnapshot !== undefined) {
+      deps.handleBroadcastSnapshot(nextSnap);
       return;
     }
     if (repoStore.activeRepoId !== nextSnap.repoId) {

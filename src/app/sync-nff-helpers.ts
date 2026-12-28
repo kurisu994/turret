@@ -14,6 +14,7 @@ import type { RepoOperationState } from './repo-operation-state.svelte';
 import {
   resolveRescanRepoSnapshotWithStatus,
   type RepoSnapshotRescanResult,
+  type ReusedRefsLoadResolution,
 } from './repo-snapshot-controller';
 import {
   formatRefreshErrorForSyncOutcome,
@@ -210,6 +211,7 @@ export function startCompensatingRefreshTask(
   };
 
   const runCompensatingRefresh = async (): Promise<void> => {
+    let lastRescanResult: RepoSnapshotRescanResult | null = null;
     try {
       const resolvedRescanWithStatus =
         rescanRepoSnapshotWithStatus ??
@@ -244,6 +246,7 @@ export function startCompensatingRefreshTask(
           };
         }
       }
+      lastRescanResult = rescanResult;
 
       const rescanned = rescanResult.snapshot;
       const stillSameSessionAfterRescan =
@@ -298,8 +301,37 @@ export function startCompensatingRefreshTask(
           expectedRefreshAttemptSeq: refreshAttemptSeq ?? undefined,
         });
 
+      const reusedRefsLoad = rescanResult.reusedRefsLoad ?? null;
       let refsResult: RefsLoadResult;
-      if (loadRefsForActiveRepoWithStatus !== undefined) {
+      let reusedRefsResolution: ReusedRefsLoadResolution = 'original';
+      if (reusedRefsLoad !== null) {
+        // P2-2 / P2-B：同版本广播已直接承担引用树刷新（如快进 Pull 补偿推进 HEAD），复用该次加载结果，绝不竞发 R2 淘汰有效 R1；
+        // 消费前区分「原请求完成」「更新请求接管」与「更新请求已成功恢复」三种情况，避免消费已结束的旧失败 Promise 误报失败
+        if (reusedRefsLoad.isAlreadyRecoveredByNewer(rescanned)) {
+          refsResult = reusedRefsLoad.getSettledResult() ?? {
+            status: 'superseded',
+            refs: null,
+          };
+          reusedRefsResolution = 'recovered_by_newer';
+        } else {
+          refsResult = await reusedRefsLoad.promise;
+          if (
+            isSameActiveRepoSession(targetRepoId, capturedGen) &&
+            refsResult.status !== 'stale_session'
+          ) {
+            reusedRefsResolution = reusedRefsLoad.inspectResolution(
+              rescanned,
+              refsResult,
+            );
+          }
+        }
+      } else if (
+        rescanResult.reusedRefsLoadPromise !== undefined &&
+        rescanResult.reusedRefsLoadPromise !== null
+      ) {
+        // 兼容仅传入 reusedRefsLoadPromise 的调用方
+        refsResult = await rescanResult.reusedRefsLoadPromise;
+      } else if (loadRefsForActiveRepoWithStatus !== undefined) {
         refsResult = await loadRefsForActiveRepoWithStatus(
           targetRepoId,
           capturedGen,
@@ -339,9 +371,44 @@ export function startCompensatingRefreshTask(
 
       const ownershipAfterRefs = inspectRefreshAttemptOwnership();
 
-      // 1. 当前请求被更新的刷新请求取代（含引用加载请求本身被 superseded，或刷新尝试序号已推进 / 拒推记录已失效替换）
+      // 1. 复用的广播引用加载虽先失败或已被取代，但后续更新的引用请求已成功接纳与当前快照一致的引用树（P2-B）
       if (
-        refsResult.status === 'superseded' ||
+        reusedRefsResolution === 'recovered_by_newer' &&
+        ownershipAfterRefs !== 'superseded'
+      ) {
+        const effectiveRecoveredVersion =
+          repoStore.snapshot?.repoId === targetRepoId
+            ? repoStore.snapshot.stateVersion
+            : snapshotAcceptedVersion;
+        repoOperationState.recordNonFastForwardRefsRefreshed(targetRepoId, {
+          selectionGeneration: capturedGen,
+          stateVersion: effectiveRecoveredVersion,
+          expectedOperationId: operationId,
+          expectedRefreshAttemptSeq: refreshAttemptSeq ?? undefined,
+        });
+        repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
+          prev.lastOperationId === operationId &&
+          prev.selectionGeneration === capturedGen
+            ? { ...prev, refreshFailed: false, refreshError: null }
+            : prev,
+        );
+        activityController.appendOutput(refreshTask.taskId, {
+          stream: 'system',
+          text:
+            refsResult.status === 'failed'
+              ? '迟到的补偿引用树刷新失败已被后续引用树刷新恢复结果覆盖，已忽略过期失败。'
+              : '仓库引用树已由后续刷新请求完成恢复，本次补偿刷新无需重复回写。',
+        });
+        activityController.completeTask(refreshTask.taskId, {
+          message: '补偿刷新结束：引用树已由后续刷新请求完成恢复',
+        });
+        return;
+      }
+
+      // 2. 当前请求被更新的刷新请求取代（含非复用引用加载本身被 superseded、复用广播已有更新请求在途接管，或刷新尝试序号已推进 / 拒推记录已失效替换）
+      if (
+        reusedRefsResolution === 'superseded_by_newer' ||
+        (reusedRefsLoad === null && refsResult.status === 'superseded') ||
         ownershipAfterRefs === 'superseded'
       ) {
         activityController.appendOutput(refreshTask.taskId, {
@@ -478,6 +545,10 @@ export function startCompensatingRefreshTask(
         ...normalizedRescanErr,
         message: rescanFailText,
       } satisfies CommandError);
+    } finally {
+      // P2-1：无论补偿任务因拒推记录失效、被取代、取消、失败还是其他原因提前退出，
+      // 只要同仓同代次仍存在未被实际引用请求履行的被延后广播引用树刷新且无其他活跃刷新接棒，立即补发一次
+      lastRescanResult?.flushDeferredBroadcastRefs?.();
     }
   };
 
