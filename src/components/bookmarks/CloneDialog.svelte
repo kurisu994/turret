@@ -45,6 +45,11 @@
     folderId,
     suggestedTargetPath,
     folders = [],
+    isolatedMode = false,
+    isolationStatePending = false,
+    isolationStateFailed = false,
+    isolationErrorMessage = null,
+    onRetryIsolationCheck = undefined,
     onClose,
     onCloned,
     onCloseCoordinatorReady = undefined,
@@ -60,6 +65,9 @@
     initialSuggestedTargetPath: untrack(() => suggestedTargetPath),
     initialFolderId: untrack(() => folderId),
     isOpen: () => open,
+    getIsolatedMode: () => isolatedMode,
+    getIsolationStatePending: () => isolationStatePending,
+    getIsolationStateFailed: () => isolationStateFailed,
     getSuggestedTargetPath: () => suggestedTargetPath,
     getCloneRepo: () => cloneRepo,
     getCancelClone: () => cancelClone,
@@ -171,6 +179,14 @@
     };
   });
 
+  // 同步外部 D0 隔离态变更（例如冷启动 app_bootstrap 在组件构造后返回），自动将认证模式切换为非交互
+  $effect(() => {
+    const nextIsolated = isolatedMode;
+    untrack(() => {
+      controller.setIsolatedMode(nextIsolated);
+    });
+  });
+
   // 监测 open 开关切换：打开时捕获原焦点并重置会话，关闭时作废通道并恢复焦点
   $effect(() => {
     const isNowOpen = open;
@@ -280,6 +296,11 @@
             targetPath={dialogState.targetPath}
             branch={dialogState.branch}
             authMode={dialogState.authMode}
+            {isolatedMode}
+            {isolationStatePending}
+            {isolationStateFailed}
+            {isolationErrorMessage}
+            {onRetryIsolationCheck}
             selectedFolderId={dialogState.selectedFolderId}
             {sortedFolders}
             {showFolderSelector}
@@ -451,6 +472,7 @@
     background: var(--status-error-bg);
     color: var(--status-error-text);
     font-size: var(--font-size-xs);
+    white-space: pre-line;
     word-break: break-word;
   }
 

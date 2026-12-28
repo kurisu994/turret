@@ -96,12 +96,19 @@
   />
 {/if}
 
-<!-- 11D.1 正式接入 CloneDialog（独立分组选择、原生窗口关闭协调在途 Clone 取消等待、成功校验交付身份并按单调序号刷新书签） -->
+<!-- 11D.1 正式接入 CloneDialog（独立分组选择、隔离模式自动禁用前台交互认证、原生窗口关闭协调在途 Clone 取消等待、成功校验交付身份并按单调序号刷新书签） -->
 <CloneDialog
   open={ui.pendingCloneRequest !== null}
   folderId={ui.pendingCloneRequest?.folderId ?? null}
   suggestedTargetPath={ui.pendingCloneRequest?.suggestedTargetPath ?? null}
   folders={ui.bookmarksSnapshot?.folders ?? []}
+  isolatedMode={repoStore.bootstrap?.isolatedMode === true}
+  isolationStatePending={shellDerived.isCloneIsolationStatePending}
+  isolationStateFailed={shellDerived.isCloneIsolationStateFailed}
+  isolationErrorMessage={shellDerived.cloneIsolationErrorMessage}
+  onRetryIsolationCheck={() => {
+    void repoStore.bootstrapApp();
+  }}
   onClose={bookmarkClone.handleCloneDialogClose}
   onCloseCoordinatorReady={(coordinator) => {
     ui.activeCloneCloseCoordinator = coordinator;

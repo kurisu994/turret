@@ -1,12 +1,18 @@
 <script lang="ts">
   // 克隆参数表单子组件：覆盖远程地址、目标目录（保留尾随空格、禁止覆盖提示）、书签分组、分支与认证模式选择
   import type { BookmarkFolder, SyncAuthMode } from '$lib/ipc_m11';
+  import { redactCloneText } from './CloneDialog.logic';
 
   interface CloneDialogFormProps {
     remoteUrl: string;
     targetPath: string;
     branch: string;
     authMode: SyncAuthMode;
+    isolatedMode?: boolean;
+    isolationStatePending?: boolean;
+    isolationStateFailed?: boolean;
+    isolationErrorMessage?: string | null;
+    onRetryIsolationCheck?: () => void | Promise<unknown>;
     selectedFolderId: string;
     sortedFolders: readonly BookmarkFolder[];
     showFolderSelector: boolean;
@@ -33,6 +39,11 @@
     targetPath,
     branch,
     authMode,
+    isolatedMode = false,
+    isolationStatePending = false,
+    isolationStateFailed = false,
+    isolationErrorMessage = null,
+    onRetryIsolationCheck = undefined,
     selectedFolderId,
     sortedFolders,
     showFolderSelector,
@@ -53,6 +64,15 @@
     onSubmit,
     onClose,
   }: CloneDialogFormProps = $props();
+
+  const isolationBlocked = $derived<boolean>(
+    isolationStatePending || isolationStateFailed,
+  );
+  const safeIsolationErrorDetail = $derived<string | null>(
+    isolationErrorMessage !== null && isolationErrorMessage.trim().length > 0
+      ? redactCloneText(isolationErrorMessage.trim())
+      : null,
+  );
 
   function handleFormSubmit(event: SubmitEvent): void {
     event.preventDefault();
@@ -166,20 +186,65 @@
         id={authModeSelectId}
         class="clone-select"
         data-testid="clone-auth-mode-select"
-        value={authMode}
-        disabled={isRunning}
+        data-isolation-pending={isolationStatePending ? 'true' : 'false'}
+        data-isolation-failed={isolationStateFailed ? 'true' : 'false'}
+        value={isolatedMode ? 'nonInteractive' : authMode}
+        disabled={isRunning || isolationBlocked}
         onchange={(event) => onAuthModeChange(event.currentTarget.value)}
       >
         <option
           value="foregroundInteractive"
-          selected={authMode === 'foregroundInteractive'}
+          disabled={isolatedMode || isolationBlocked}
+          selected={!isolatedMode && authMode === 'foregroundInteractive'}
         >
           前台交互认证（允许凭据与 SSH 提示）
         </option>
-        <option value="nonInteractive" selected={authMode === 'nonInteractive'}>
+        <option
+          value="nonInteractive"
+          selected={isolatedMode || authMode === 'nonInteractive'}
+        >
           非交互认证（禁用认证提示）
         </option>
       </select>
+      {#if isolationStatePending}
+        <span
+          class="clone-field-hint clone-isolation-hint"
+          data-testid="clone-isolation-pending-hint"
+          role="status"
+        >
+          正在检测运行环境隔离状态，请等待环境初始化完成后再选择认证模式或开始克隆
+        </span>
+      {:else if isolationStateFailed}
+        <div
+          class="clone-isolation-failed-box"
+          data-testid="clone-isolation-failed-hint"
+          role="alert"
+        >
+          <span class="clone-field-hint clone-isolation-error-text">
+            {safeIsolationErrorDetail !== null
+              ? `运行环境初始化失败，无法确认隔离认证策略，已保持禁用前台交互认证与克隆提交（${safeIsolationErrorDetail}）。`
+              : '运行环境初始化失败，无法确认隔离认证策略，已保持禁用前台交互认证与克隆提交。'}
+          </span>
+          {#if onRetryIsolationCheck !== undefined}
+            <button
+              type="button"
+              class="clone-btn clone-isolation-retry-btn"
+              data-testid="clone-isolation-retry-btn"
+              onclick={() => void onRetryIsolationCheck?.()}
+            >
+              重试环境检测
+            </button>
+          {/if}
+        </div>
+      {:else if isolatedMode}
+        <span
+          class="clone-field-hint clone-isolation-hint"
+          data-testid="clone-isolated-auth-hint"
+          role="note"
+        >
+          隔离验收环境已禁用交互认证，已自动使用非交互模式
+        </span>
+      {/if}
     </div>
   </div>
 
@@ -196,10 +261,14 @@
       type="submit"
       class="clone-btn clone-btn-primary"
       data-testid="clone-submit-btn"
-      disabled={isRunning}
+      disabled={isRunning || isolationBlocked}
       onclick={handleSubmitButtonClick}
     >
-      开始克隆
+      {isolationStatePending
+        ? '等待环境就绪…'
+        : isolationStateFailed
+          ? '环境初始化失败'
+          : '开始克隆'}
     </button>
   </footer>
 </form>
@@ -249,6 +318,28 @@
   .clone-field-hint {
     font-size: var(--font-size-xs);
     color: var(--text-muted);
+  }
+
+  .clone-isolation-hint {
+    color: var(--status-warning-text);
+  }
+
+  .clone-isolation-failed-box {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--status-error-bg);
+  }
+
+  .clone-isolation-error-text {
+    color: var(--status-error-text);
+  }
+
+  .clone-isolation-retry-btn {
+    padding: var(--space-half) var(--space-2);
   }
 
   .clone-input,

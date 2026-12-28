@@ -62,6 +62,9 @@ export interface CloneDialogControllerDeps {
   initialSuggestedTargetPath: string | null;
   initialFolderId: string | null;
   isOpen: () => boolean;
+  getIsolatedMode?: () => boolean;
+  getIsolationStatePending?: () => boolean;
+  getIsolationStateFailed?: () => boolean;
   getSuggestedTargetPath: () => string | null;
   getCloneRepo: () =>
     | ((
@@ -100,6 +103,8 @@ export interface CloneDialogController {
   setPickedBaseDirectory(baseDir: string): void;
   setBranch(nextValue: string): void;
   setAuthMode(nextValue: string): void;
+  /** 同步最新 D0 隔离运行态；启用隔离模式时在空闲态自动切换为非交互认证 */
+  setIsolatedMode(nextIsolated: boolean): void;
   setSelectedFolderId(nextValue: string): void;
   submitClone(): Promise<void>;
   cancelClone(): Promise<void>;
@@ -114,12 +119,22 @@ export interface CloneDialogController {
 export function createCloneDialogController(
   deps: CloneDialogControllerDeps,
 ): CloneDialogController {
+  const isIsolatedMode = (): boolean => deps.getIsolatedMode?.() === true;
+  const isIsolationStatePending = (): boolean =>
+    deps.getIsolationStatePending?.() === true;
+  const isIsolationStateFailed = (): boolean =>
+    deps.getIsolationStateFailed?.() === true;
+  const isIsolationProtectionBlocked = (): boolean =>
+    isIsolationStatePending() || isIsolationStateFailed();
+
   let remoteUrl = '';
   let targetPath = deps.initialSuggestedTargetPath ?? '';
   let pickedBasePath: string | null = null;
   let targetPathEditedByUser = false;
   let branch = '';
-  let authMode: SyncAuthMode = 'foregroundInteractive';
+  let authMode: SyncAuthMode = isIsolatedMode()
+    ? 'nonInteractive'
+    : 'foregroundInteractive';
   let selectedFolderId = deps.initialFolderId?.trim() ?? '';
 
   let status: CloneDialogStatus = 'idle';
@@ -339,7 +354,7 @@ export function createCloneDialogController(
     pickedBasePath = null;
     targetPathEditedByUser = false;
     branch = '';
-    authMode = 'foregroundInteractive';
+    authMode = isIsolatedMode() ? 'nonInteractive' : 'foregroundInteractive';
     selectedFolderId = nextFolderId?.trim() ?? '';
 
     status = 'idle';
@@ -407,11 +422,29 @@ export function createCloneDialogController(
   }
 
   function setAuthMode(nextValue: string): void {
-    if (isSyncAuthMode(nextValue)) {
-      authMode = nextValue;
-      if (errorMessage !== null) {
-        errorMessage = null;
+    if (isIsolationProtectionBlocked()) {
+      return;
+    }
+    if (!isSyncAuthMode(nextValue)) {
+      return;
+    }
+    if (isIsolatedMode() && nextValue === 'foregroundInteractive') {
+      if (authMode !== 'nonInteractive') {
+        authMode = 'nonInteractive';
+        emit();
       }
+      return;
+    }
+    authMode = nextValue;
+    if (errorMessage !== null) {
+      errorMessage = null;
+    }
+    emit();
+  }
+
+  function setIsolatedMode(nextIsolated: boolean): void {
+    if (nextIsolated && !isRunning() && authMode !== 'nonInteractive') {
+      authMode = 'nonInteractive';
       emit();
     }
   }
@@ -421,20 +454,32 @@ export function createCloneDialogController(
     emit();
   }
 
-  /** 校验表单并启动克隆流式任务（进行中禁止重复提交） */
+  /** 校验表单并启动克隆流式任务（进行中、冷启动隔离态未就绪或引导失败时禁止提交） */
   async function submitClone(): Promise<void> {
-    if (disposed || !deps.isOpen() || isRunning()) {
+    if (
+      disposed ||
+      !deps.isOpen() ||
+      isRunning() ||
+      isIsolationProtectionBlocked()
+    ) {
       return;
     }
 
     const opIdFactory = deps.getGenerateOperationId() ?? defaultGenerateOperationId;
     const operationId = opIdFactory();
 
+    const effectiveAuthMode: SyncAuthMode = isIsolatedMode()
+      ? 'nonInteractive'
+      : authMode;
+    if (effectiveAuthMode !== authMode) {
+      authMode = effectiveAuthMode;
+    }
+
     const validationError = validateCloneFormInput({
       remoteUrl,
       targetPath,
       branch,
-      authMode,
+      authMode: effectiveAuthMode,
       operationId,
       checkTargetPath: deps.getCheckTargetPath(),
     });
@@ -449,7 +494,7 @@ export function createCloneDialogController(
       remoteUrl: remoteUrl.trim(),
       targetPath,
       branch: trimmedBranch.length > 0 ? trimmedBranch : null,
-      authMode,
+      authMode: effectiveAuthMode,
       operationId,
     };
 
@@ -664,6 +709,7 @@ export function createCloneDialogController(
     setPickedBaseDirectory,
     setBranch,
     setAuthMode,
+    setIsolatedMode,
     setSelectedFolderId,
     submitClone,
     cancelClone,

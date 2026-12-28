@@ -580,6 +580,15 @@ function createMockAppTransport(
         return asIpcResult<T>(await custom(args, capturedCalls));
       }
 
+      if (command === IPC_COMMANDS.PING) {
+        const req = readRequestArg<{ nonce?: string }>(args);
+        return asIpcResult<T>({
+          pong: 'pong',
+          nonce: typeof req.nonce === 'string' ? req.nonce : '',
+          serverTimestampMs: Date.now(),
+          platform: 'macos',
+        });
+      }
       if (command === IPC_COMMANDS.APP_BOOTSTRAP) {
         return asIpcResult<T>(makeMockBootstrap());
       }

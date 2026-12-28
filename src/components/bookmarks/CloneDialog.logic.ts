@@ -66,6 +66,16 @@ export interface CloneDialogProps {
   suggestedTargetPath: string | null;
   /** 可选书签文件夹列表，用于在 Clone 对话框内明确展示并独立选择归属分组 */
   folders?: readonly BookmarkFolder[];
+  /** 是否处于 D0 隔离验收环境；为 true 时置灰「前台交互认证」并自动使用非交互认证 */
+  isolatedMode?: boolean;
+  /** 是否仍在等待冷启动 app_bootstrap 返回隔离态；为 true 时暂缓认证模式选择与克隆提交 */
+  isolationStatePending?: boolean;
+  /** 冷启动引导失败导致无法确认隔离态；为 true 时保持前台认证与提交保护并展示中文错误与重试入口（P2-01） */
+  isolationStateFailed?: boolean;
+  /** 冷启动引导失败的脱敏原因说明（P2-01） */
+  isolationErrorMessage?: string | null;
+  /** 重试冷启动环境初始化检测的回调（P2-01） */
+  onRetryIsolationCheck?: () => void | Promise<unknown>;
   onClose: () => void;
   onCloned: (result: CloneDialogResult) => void;
   /** 可选回调：向主壳注册原生窗口关闭协调器，确保关闭窗口前必先取消并等待在途 Clone 终态 */
