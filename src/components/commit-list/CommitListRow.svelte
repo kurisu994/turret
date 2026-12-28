@@ -1,5 +1,6 @@
 <script lang="ts">
   // 提交历史单行：左侧精确对齐行高的 SVG 提交图 + 右侧引用徽标、标题、本地确定性头像、作者、短 SHA 与日期
+  import { untrack } from 'svelte';
   import type { CommitSummaryEntry, RefTreeSnapshot } from '$lib/ipc_m11';
   import CommitAuthorAvatar from './CommitAuthorAvatar.svelte';
   import CommitGraphCell from './CommitGraphCell.svelte';
@@ -13,6 +14,8 @@
     type CommitGraphRow,
   } from './commit-graph-layout';
   import {
+    COMMIT_ROW_OVERFLOW_COMPACT_PAD_RIGHT_PX,
+    estimateCommitRefOverflowPillWidthPx,
     formatCommitIsoTimestamp,
     formatCommitTimestamp,
     normalizeCommitOid,
@@ -83,36 +86,6 @@
   let subjectLineEl = $state<HTMLDivElement | null>(null);
   let measuredSubjectLineWidth = $state<number | null>(null);
 
-  // 客户端挂载后优先测量真实 `.commit-subject-line` 容器宽度，使徽章折叠与 CSS 实际百分比基准严格同源（P2-04）
-  $effect(() => {
-    const el = subjectLineEl;
-    if (el === null) {
-      measuredSubjectLineWidth = null;
-      return;
-    }
-    const updateSubjectLineWidth = (): void => {
-      const measured = el.clientWidth;
-      if (
-        typeof measured === 'number' &&
-        Number.isFinite(measured) &&
-        measured > 0
-      ) {
-        measuredSubjectLineWidth = measured;
-      }
-    };
-    updateSubjectLineWidth();
-    if (typeof ResizeObserver === 'undefined') {
-      return;
-    }
-    const observer = new ResizeObserver(() => {
-      updateSubjectLineWidth();
-    });
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-    };
-  });
-
   const effectiveGraphMaxColumnWidth = $derived<number>(
     typeof graphMaxColumnWidth === 'number' &&
       Number.isFinite(graphMaxColumnWidth) &&
@@ -157,6 +130,60 @@
       maxBadgeWidthPx: badgeBudget.maxBadgeWidthPx,
     }),
   );
+  // UI-3 / P2-4：为两位/三位 `+N`（如 +10、+128）确保组容器外框至少容纳完整溢出徽章；
+  // 当多位数溢出徽章超出基础组宽预算（如 280px 八泳道 Merge 下 +128 需 34px > 28px）时，
+  // 激活本行紧凑右侧留白与标题行内间距（不移动图列与左侧对齐），确保按最大标签宽 44px 核算标题保底 >= 96px
+  const overflowBadgeMinWidthPx = $derived<number>(
+    badgePartition.hidden.length > 0
+      ? estimateCommitRefOverflowPillWidthPx(badgePartition.hidden.length)
+      : 0,
+  );
+  const isOverflowCompactRow = $derived<boolean>(
+    overflowBadgeMinWidthPx > badgeBudget.groupBudgetPx,
+  );
+  const effectiveBadgeGroupMaxWidthPx = $derived<number>(
+    Math.max(badgeBudget.groupBudgetPx, overflowBadgeMinWidthPx),
+  );
+
+  // 客户端挂载后优先测量真实 `.commit-subject-line` 容器宽度，使徽章折叠与 CSS 实际百分比基准严格同源（P2-04 / P2-4）
+  $effect(() => {
+    const el = subjectLineEl;
+    if (el === null) {
+      measuredSubjectLineWidth = null;
+      return;
+    }
+    const updateSubjectLineWidth = (): void => {
+      const measured = el.clientWidth;
+      if (
+        typeof measured === 'number' &&
+        Number.isFinite(measured) &&
+        measured > 0
+      ) {
+        // 若当前行已启用多位数溢出紧凑右内边距，还原为标准右内边距下的基准宽，防止 ResizeObserver 往返震荡
+        const isCompactPad = untrack(() => isOverflowCompactRow);
+        const isCompactVp =
+          typeof windowWidth === 'number' &&
+          Number.isFinite(windowWidth) &&
+          windowWidth > 0 &&
+          windowWidth <= COMMIT_GRAPH_COMPACT_BREAKPOINT_PX;
+        const padRightDelta = isCompactPad
+          ? (isCompactVp ? 8 : 12) - COMMIT_ROW_OVERFLOW_COMPACT_PAD_RIGHT_PX
+          : 0;
+        measuredSubjectLineWidth = Math.max(1, measured - padRightDelta);
+      }
+    };
+    updateSubjectLineWidth();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      updateSubjectLineWidth();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
   const displayAuthorName = $derived(
     entry.authorName.trim().length > 0 ? entry.authorName : '未知作者',
   );
@@ -164,7 +191,11 @@
 
 <div
   id={`commit-row-${entry.oid}`}
-  class={['commit-row', isSelected && 'commit-row-selected']}
+  class={[
+    'commit-row',
+    isSelected && 'commit-row-selected',
+    isOverflowCompactRow && 'commit-row-overflow-compact',
+  ]}
   role="option"
   aria-selected={isSelected}
   data-testid="commit-list-row"
@@ -173,6 +204,7 @@
   data-is-head={entry.isHead ? 'true' : 'false'}
   data-is-merge={isMergeCommit ? 'true' : 'false'}
   data-is-root={isRootCommit ? 'true' : 'false'}
+  data-overflow-compact={isOverflowCompactRow ? 'true' : 'false'}
   data-graph-lane={resolvedGraphRow.lane}
   data-graph-node-kind={resolvedGraphRow.nodeKind}
   data-continues-below={resolvedGraphRow.continuesBelow ? 'true' : 'false'}
@@ -204,7 +236,8 @@
           data-testid="commit-ref-badges"
           data-hidden-badge-count={badgePartition.hidden.length}
           data-group-budget-px={badgeBudget.groupBudgetPx}
-          style={`--commit-ref-group-budget-px: ${badgeBudget.groupBudgetPx}px; max-width: min(var(--commit-ref-group-max-width), ${badgeBudget.groupBudgetPx}px);`}
+          data-group-effective-max-width-px={effectiveBadgeGroupMaxWidthPx}
+          style={`--commit-ref-group-budget-px: ${effectiveBadgeGroupMaxWidthPx}px; max-width: min(var(--commit-ref-group-max-width), ${effectiveBadgeGroupMaxWidthPx}px);`}
         >
           {#each badgePartition.visible as badge (`${badge.kind}:${badge.label}`)}
             <span
@@ -339,6 +372,17 @@
     flex-shrink: 0;
   }
 
+  /* P2-4：多位数溢出徽章（如 +128）超出基础组宽预算时，仅收紧行右内边距与标题行内间距，
+     保持提交图列宽与左侧对齐不变，确保按 44px 最大标签宽核算提交标题保底 >= 96px */
+  .commit-row-overflow-compact {
+    padding: 0 var(--commit-row-overflow-compact-pad-right) 0
+      var(--commit-row-pad-left);
+  }
+
+  .commit-row-overflow-compact .commit-subject-line {
+    gap: var(--commit-subject-line-compact-gap);
+  }
+
   .commit-subject {
     font-size: var(--font-size-sm);
     font-weight: 500;
@@ -406,8 +450,15 @@
     text-overflow: ellipsis;
   }
 
+  /* UI-3：溢出计数徽章（如 +10、+128）覆盖基础 .ref-badge 的截断/收缩属性，保持固有内容宽度完整可读且不压成 +… */
   .ref-badge-overflow {
     flex: 0 0 auto;
+    min-width: max-content;
+    max-width: none;
+    padding: 0 var(--space-half);
+    overflow: visible;
+    text-overflow: clip;
+    font-variant-numeric: tabular-nums;
     background: var(--bg-surface);
     color: var(--text-secondary);
     border: var(--space-hairline) solid var(--border-strong);

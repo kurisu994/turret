@@ -235,10 +235,24 @@ export const DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX = 180;
 export const DEFAULT_COMMIT_REF_BADGE_GAP_PX = 4;
 export const DEFAULT_COMMIT_REF_OVERFLOW_PILL_WIDTH_PX = 34;
 export const COMMIT_SUBJECT_LINE_GAP_PX = 4;
+/** 多位数溢出徽章（如 +128）超出基础组宽预算时激活的紧凑行右内边距与标题行间距（与 src/app.css 严格同源，P2-4） */
+export const COMMIT_ROW_OVERFLOW_COMPACT_PAD_RIGHT_PX = 4;
+export const COMMIT_SUBJECT_LINE_COMPACT_GAP_PX = 2;
 export const COMMIT_KIND_TAG_WIDTH_PX = 44;
 export const MIN_COMMIT_REF_READABLE_BADGE_WIDTH_PX = 40;
 export const MIN_COMMIT_REF_GROUP_BUDGET_PX = 28;
 export const MIN_COMMIT_SUBJECT_RESERVE_PX = 96;
+
+/**
+ * 根据隐藏引用数量估算 `+N` 溢出徽章所需外框宽度（UI-3）：
+ * 与 CommitListRow.svelte 中 `.ref-badge-overflow` 的 11px 等宽加粗字宽、左右 2px 内边距（`--space-half`）与 1px 边框同源，
+ * 确保两位（`+10`）与三位数（`+128`）溢出徽章完整展示而不被省略为 `+…` 或被父容器裁断。
+ */
+export function estimateCommitRefOverflowPillWidthPx(hiddenCount: number): number {
+  const safeCount = Math.max(1, Math.floor(hiddenCount));
+  const label = `+${safeCount}`;
+  return Math.max(22, Math.ceil(label.length * 6.8 + 6));
+}
 
 /** 根据等宽字体与内边距保守估算单枚引用徽章宽度，并钳位到单个徽章最大宽度 */
 export function estimateCommitRefBadgeWidthPx(
@@ -406,9 +420,16 @@ export function partitionCommitRefBadges(
     ),
   );
   const gap = Math.max(0, Math.floor(options?.badgeGapPx ?? DEFAULT_COMMIT_REF_BADGE_GAP_PX));
+  // 未显式指定溢出口宽度时，按最大可能位数（含三位及以上 `+128`）与默认 34px 取较大值，防止可见徽章挤压多位 `+N` 徽章
   const overflowPillWidth = Math.max(
     24,
-    Math.floor(options?.overflowPillWidthPx ?? DEFAULT_COMMIT_REF_OVERFLOW_PILL_WIDTH_PX),
+    Math.floor(
+      options?.overflowPillWidthPx ??
+        Math.max(
+          DEFAULT_COMMIT_REF_OVERFLOW_PILL_WIDTH_PX,
+          estimateCommitRefOverflowPillWidthPx(badges.length),
+        ),
+    ),
   );
 
   // 单枚徽章：若自然宽度能直接放下或组宽达到最小可读宽度，保留展示并由绑定 CSS max-width 约束省略；
