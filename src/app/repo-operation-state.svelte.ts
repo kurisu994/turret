@@ -11,13 +11,40 @@ import {
   type SyncActivityState,
 } from './sync-outcome';
 
+/** 非快进拒推伴随写后刷新失败时的补偿刷新生命周期状态（P2-06） */
+export type NonFastForwardRefreshStatus = 'idle' | 'retrying' | 'failed';
+
 /** 分支拒推后绑定的非快进提示记录 */
 export interface RepoNonFastForwardNotice {
   repoId: string;
+  /** 发起拒推操作时锁定的规范工作区路径（P1-01） */
+  worktreePath?: string | null;
+  /** 发起拒推操作时锁定的规范 gitdir 路径（P1-01） */
+  gitDirPath?: string | null;
+  /** 发起拒推操作时的 HEAD 类型（Normal / Detached / Unborn，P1-01） */
+  headKind?: RepoSnapshot['headKind'] | null;
   branchName: string | null;
   headOid: string | null;
   rejected: boolean;
   detail: string | null;
+  /** 产生本条非快进拒推记录的同步操作 ID（供补偿刷新回调按操作身份过滤，P2-06） */
+  operationId?: string | null;
+  /** 产生本条非快进拒推记录时的仓库选择代次（P2-02 / P2-06） */
+  selectionGeneration?: number | null;
+  /** 本次非快进拒推同时伴随写后状态刷新失败时为 true（P2-08） */
+  refreshFailed?: boolean;
+  /** 写后状态刷新失败的脱敏原因说明（P2-08） */
+  refreshError?: string | null;
+  /** 补偿刷新当前状态：idle（无告警或已恢复）/ retrying（正在尝试）/ failed（补偿刷新失败，需手动刷新） */
+  refreshStatus?: NonFastForwardRefreshStatus;
+  /** 伴随刷新失败后，同仓同代次已实际接纳的最新快照刷新版本号（须与引用树双确认才清除告警，P2-01） */
+  confirmedSnapshotStateVersion?: number | null;
+  /** 伴随刷新失败后，同仓同代次已实际接纳的最新引用树刷新版本号（须与快照双确认才清除告警，P2-01） */
+  confirmedRefsStateVersion?: number | null;
+  /** 当前拒推记录下最新一次有效刷新尝试序号（补偿刷新与手动刷新共享单调递增序号，P2-01） */
+  refreshAttemptSeq?: number;
+  /** 刷新告警一经同仓同代次双确认恢复后置为 true，阻断任何迟到补偿失败重新激活告警（P2-01） */
+  refreshRecovered?: boolean;
 }
 
 /** 活跃同步通道绑定 */
@@ -201,12 +228,23 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     pullStrategyByRepoId = { ...pullStrategyByRepoId, [repoId]: strategy };
   }
 
-  /** 按 (repoId, branchName, headOid) 设置或清除非快进拒推状态 */
+  /** 按 (repoId, selectionGeneration, worktreePath, gitDirPath, headKind, branchName, headOid) 设置或清除非快进拒推状态 */
   function setRepoNonFastForwardState(
     repoId: string,
     rejected: boolean,
     detail: string | null = null,
-    sourceContext?: { branchName?: string | null; headOid?: string | null },
+    sourceContext?: {
+      operationId?: string | null;
+      selectionGeneration?: number | null;
+      worktreePath?: string | null;
+      gitDirPath?: string | null;
+      headKind?: RepoSnapshot['headKind'] | null;
+      branchName?: string | null;
+      headOid?: string | null;
+      refreshFailed?: boolean;
+      refreshError?: string | null;
+      refreshStatus?: NonFastForwardRefreshStatus;
+    },
   ): void {
     if (!rejected) {
       if (!(repoId in nffNoticeByRepoId)) {
@@ -218,10 +256,39 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
       return;
     }
     const snap = repoStore.snapshot?.repoId === repoId ? repoStore.snapshot : null;
+    const refreshFailed = sourceContext?.refreshFailed === true;
+    const refreshError =
+      refreshFailed &&
+      typeof sourceContext?.refreshError === 'string' &&
+      sourceContext.refreshError.trim().length > 0
+        ? sourceContext.refreshError.trim()
+        : null;
+    const refreshStatus: NonFastForwardRefreshStatus = refreshFailed
+      ? (sourceContext?.refreshStatus ?? 'retrying')
+      : 'idle';
+    const boundGeneration =
+      sourceContext?.selectionGeneration !== undefined &&
+      sourceContext.selectionGeneration !== null
+        ? sourceContext.selectionGeneration
+        : repoStore.selectionGeneration;
     nffNoticeByRepoId = {
       ...nffNoticeByRepoId,
       [repoId]: {
         repoId,
+        operationId: sourceContext?.operationId ?? null,
+        selectionGeneration: boundGeneration,
+        worktreePath:
+          sourceContext?.worktreePath !== undefined
+            ? sourceContext.worktreePath
+            : (snap?.worktreePath ?? null),
+        gitDirPath:
+          sourceContext?.gitDirPath !== undefined
+            ? sourceContext.gitDirPath
+            : (snap?.gitDirPath ?? null),
+        headKind:
+          sourceContext?.headKind !== undefined
+            ? sourceContext.headKind
+            : (snap?.headKind ?? null),
         branchName:
           sourceContext?.branchName !== undefined
             ? sourceContext.branchName
@@ -232,24 +299,465 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
             : (snap?.headOid ?? null),
         rejected: true,
         detail,
+        refreshFailed,
+        refreshError,
+        refreshStatus,
+        confirmedSnapshotStateVersion: null,
+        confirmedRefsStateVersion: null,
+        refreshAttemptSeq: 0,
+        refreshRecovered: false,
       },
     };
   }
 
-  /** 读取当前快照绑定的有效非快进拒推提示（Pull 成功、切分支或切仓时自动失效） */
-  function getActiveNffEntry(snapshot?: RepoSnapshot | null): RepoNonFastForwardNotice | null {
+  /** 若当前同步活动状态与已恢复的非快进拒推记录属于同一操作与代次，同步清除其刷新失败标记 */
+  function clearSyncActivityRefreshWarningIfMatching(
+    repoId: string,
+    entry: RepoNonFastForwardNotice,
+  ): void {
+    updateRepoSyncActivity(repoId, (prev) => {
+      const sameGeneration =
+        entry.selectionGeneration === undefined ||
+        entry.selectionGeneration === null ||
+        prev.selectionGeneration === entry.selectionGeneration;
+      const sameOperation =
+        entry.operationId === undefined ||
+        entry.operationId === null ||
+        prev.lastOperationId === entry.operationId;
+      if (sameGeneration && sameOperation && prev.refreshFailed) {
+        return { ...prev, refreshFailed: false, refreshError: null };
+      }
+      return prev;
+    });
+  }
+
+  /** 校验当前活跃仓库、选择代次与拒推记录身份是否严格匹配（阻断跨仓或 A→B→A 回切后的旧代次改写，P2-02） */
+  function getMatchingActiveNffEntry(
+    repoId: string,
+    filter: {
+      expectedOperationId?: string | null;
+      expectedSelectionGeneration?: number | null;
+    },
+  ): RepoNonFastForwardNotice | null {
+    if (repoStore.activeRepoId !== repoId) {
+      return null;
+    }
+    const currentGen = repoStore.selectionGeneration;
+    if (
+      filter.expectedSelectionGeneration !== undefined &&
+      filter.expectedSelectionGeneration !== null &&
+      filter.expectedSelectionGeneration !== currentGen
+    ) {
+      return null;
+    }
+    const existing = nffNoticeByRepoId[repoId];
+    if (!existing || !existing.rejected) {
+      return null;
+    }
+    if (
+      existing.selectionGeneration !== undefined &&
+      existing.selectionGeneration !== null &&
+      existing.selectionGeneration !== currentGen
+    ) {
+      return null;
+    }
+    if (
+      filter.expectedOperationId !== undefined &&
+      filter.expectedOperationId !== null &&
+      existing.operationId !== filter.expectedOperationId
+    ) {
+      return null;
+    }
+    if (
+      filter.expectedSelectionGeneration !== undefined &&
+      filter.expectedSelectionGeneration !== null &&
+      existing.selectionGeneration !== filter.expectedSelectionGeneration
+    ) {
+      return null;
+    }
+    return existing;
+  }
+
+  /**
+   * 为当前同仓同代次仍处于未恢复刷新告警状态的非快进拒推记录开启新一轮刷新尝试（P2-01）：
+   * - 补偿刷新与手动刷新共享单调递增序号 `refreshAttemptSeq`，由最新一次有效尝试统一裁决告警状态；
+   * - 开启新尝试时清空旧半边确认，要求新刷新自身完成快照与引用树双确认，杜绝旧未接纳扫描混入确认。
+   */
+  function beginNonFastForwardRefreshAttempt(
+    repoId: string,
+    filter: {
+      selectionGeneration: number;
+      expectedOperationId?: string | null;
+    },
+  ): number | null {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: filter.selectionGeneration,
+      expectedOperationId: filter.expectedOperationId,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      (existing.refreshFailed !== true &&
+        (existing.refreshStatus ?? 'idle') === 'idle')
+    ) {
+      return null;
+    }
+    const nextSeq = (existing.refreshAttemptSeq ?? 0) + 1;
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: {
+        ...existing,
+        refreshAttemptSeq: nextSeq,
+        confirmedSnapshotStateVersion: null,
+        confirmedRefsStateVersion: null,
+      },
+    };
+    return nextSeq;
+  }
+
+  /** 读取指定仓库当前选择代次上活跃非快进拒推记录的刷新尝试序号（无未恢复告警时返回 null，P2-01） */
+  function getNonFastForwardRefreshAttemptSeq(
+    repoId: string,
+    selectionGeneration: number,
+  ): number | null {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: selectionGeneration,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      (existing.refreshFailed !== true &&
+        (existing.refreshStatus ?? 'idle') === 'idle')
+    ) {
+      return null;
+    }
+    return existing.refreshAttemptSeq ?? 0;
+  }
+
+  /** 判断指定刷新尝试序号是否仍归属当前活跃且尚未恢复的非快进拒推刷新告警（P2-01） */
+  function isCurrentNonFastForwardRefreshAttempt(
+    repoId: string,
+    filter: {
+      selectionGeneration: number;
+      expectedOperationId?: string | null;
+      attemptSeq: number;
+    },
+  ): boolean {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: filter.selectionGeneration,
+      expectedOperationId: filter.expectedOperationId,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      (existing.refreshFailed !== true &&
+        (existing.refreshStatus ?? 'idle') === 'idle')
+    ) {
+      return false;
+    }
+    return (existing.refreshAttemptSeq ?? 0) === filter.attemptSeq;
+  }
+
+  /**
+   * 按当前活跃仓库、当前选择代次、操作 ID 与刷新序号精准更新非快进拒推记录上的补偿刷新状态（P2-01 / P2-02 / P2-06）：
+   * - 不仅核对回调代次与旧记录代次，还必须核对当前 repoStore.activeRepoId 与 repoStore.selectionGeneration，
+   *   彻底阻断 A→B→A 切回同名仓后旧代次回调回写；
+   * - 已恢复清除的告警（`refreshRecovered === true` 或 `refreshFailed !== true`）或已被更新刷新序号取代的旧回调，
+   *   严禁重新激活为 `refreshFailed: true` / `'failed'`；
+   * - 补偿刷新成功时移除刷新告警（refreshFailed: false, refreshStatus: 'idle', refreshRecovered: true），保留真正的非快进拒推信息；
+   * - 补偿刷新失败时切换为 refreshStatus: 'failed' 并给出手动刷新提示。
+   */
+  function updateRepoNonFastForwardRefreshState(
+    repoId: string,
+    filter: {
+      expectedOperationId?: string | null;
+      expectedSelectionGeneration?: number | null;
+      expectedRefreshAttemptSeq?: number | null;
+    },
+    patch: {
+      refreshFailed: boolean;
+      refreshError: string | null;
+      refreshStatus: NonFastForwardRefreshStatus;
+    },
+  ): boolean {
+    const existing = getMatchingActiveNffEntry(repoId, filter);
+    if (!existing) {
+      return false;
+    }
+    if (
+      filter.expectedRefreshAttemptSeq !== undefined &&
+      filter.expectedRefreshAttemptSeq !== null &&
+      (existing.refreshAttemptSeq ?? 0) !== filter.expectedRefreshAttemptSeq
+    ) {
+      return false;
+    }
+    const nextRefreshFailed = patch.refreshFailed === true;
+    // P2-01：刷新告警一旦恢复清除或本来不存在告警，绝不允许迟到的补偿失败回调将其重新激活
+    if (
+      nextRefreshFailed &&
+      (existing.refreshRecovered === true || existing.refreshFailed !== true)
+    ) {
+      return false;
+    }
+    const nextRefreshError =
+      nextRefreshFailed &&
+      typeof patch.refreshError === 'string' &&
+      patch.refreshError.trim().length > 0
+        ? patch.refreshError.trim()
+        : null;
+    const nextRefreshStatus: NonFastForwardRefreshStatus = nextRefreshFailed
+      ? patch.refreshStatus === 'idle'
+        ? 'failed'
+        : patch.refreshStatus
+      : 'idle';
+    const updated: RepoNonFastForwardNotice = {
+      ...existing,
+      refreshFailed: nextRefreshFailed,
+      refreshError: nextRefreshError,
+      refreshStatus: nextRefreshStatus,
+      refreshRecovered: !nextRefreshFailed ? true : existing.refreshRecovered,
+      confirmedSnapshotStateVersion:
+        nextRefreshFailed && nextRefreshStatus === 'failed'
+          ? null
+          : nextRefreshFailed
+            ? (existing.confirmedSnapshotStateVersion ?? null)
+            : null,
+      confirmedRefsStateVersion: null,
+    };
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: updated,
+    };
+    if (!nextRefreshFailed) {
+      clearSyncActivityRefreshWarningIfMatching(repoId, updated);
+    }
+    return true;
+  }
+
+  /**
+   * 记录同仓同代次已实际接纳一次有效快照刷新（覆盖同版本手动刷新与版本推进，P2-01）：
+   * - 不会仅因 stateVersion 推进就提前清除刷新告警；
+   * - 仅当引用树刷新也已确认且版本不落后于该快照版本时，双确认达成并清除刷新告警，同时保留真正的非快进拒推提示；
+   * - 若本次快照版本高于之前确认的引用树版本，重置引用树确认戳以要求等待新版本引用树实际接纳；
+   * - 若传入 `expectedRefreshAttemptSeq` 且落后于当前最新刷新尝试序号，拒绝写入。
+   */
+  function recordNonFastForwardSnapshotRefreshed(
+    repoId: string,
+    context: {
+      selectionGeneration: number;
+      stateVersion: number;
+      expectedOperationId?: string | null;
+      expectedRefreshAttemptSeq?: number | null;
+    },
+  ): boolean {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: context.selectionGeneration,
+      expectedOperationId: context.expectedOperationId,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      (existing.refreshFailed !== true &&
+        (existing.refreshStatus ?? 'idle') === 'idle')
+    ) {
+      return false;
+    }
+    if (
+      context.expectedRefreshAttemptSeq !== undefined &&
+      context.expectedRefreshAttemptSeq !== null &&
+      (existing.refreshAttemptSeq ?? 0) !== context.expectedRefreshAttemptSeq
+    ) {
+      return false;
+    }
+    const prevRefsVer = existing.confirmedRefsStateVersion ?? null;
+    const bothConfirmed =
+      prevRefsVer !== null && prevRefsVer >= context.stateVersion;
+    const updated: RepoNonFastForwardNotice = bothConfirmed
+      ? {
+          ...existing,
+          refreshFailed: false,
+          refreshError: null,
+          refreshStatus: 'idle',
+          refreshRecovered: true,
+          confirmedSnapshotStateVersion: context.stateVersion,
+          confirmedRefsStateVersion: prevRefsVer,
+        }
+      : {
+          ...existing,
+          confirmedSnapshotStateVersion: context.stateVersion,
+          confirmedRefsStateVersion: null,
+        };
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: updated,
+    };
+    if (bothConfirmed) {
+      clearSyncActivityRefreshWarningIfMatching(repoId, updated);
+    }
+    return bothConfirmed;
+  }
+
+  /**
+   * 记录同仓同代次已实际接纳一次与快照一致的引用树刷新（P2-01）：
+   * - 仅当快照刷新也已确认且本次引用树版本不落后于已确认快照版本时，双确认达成并清除刷新告警；
+   * - 同版本手动刷新（快照与引用树均实际成功但 stateVersion 不变）可凭双确认正常清除告警；
+   * - 若传入 `expectedRefreshAttemptSeq` 且落后于当前最新刷新尝试序号，拒绝写入。
+   */
+  function recordNonFastForwardRefsRefreshed(
+    repoId: string,
+    context: {
+      selectionGeneration: number;
+      stateVersion: number;
+      expectedOperationId?: string | null;
+      expectedRefreshAttemptSeq?: number | null;
+    },
+  ): boolean {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: context.selectionGeneration,
+      expectedOperationId: context.expectedOperationId,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      (existing.refreshFailed !== true &&
+        (existing.refreshStatus ?? 'idle') === 'idle')
+    ) {
+      return false;
+    }
+    if (
+      context.expectedRefreshAttemptSeq !== undefined &&
+      context.expectedRefreshAttemptSeq !== null &&
+      (existing.refreshAttemptSeq ?? 0) !== context.expectedRefreshAttemptSeq
+    ) {
+      return false;
+    }
+    const prevSnapVer = existing.confirmedSnapshotStateVersion ?? null;
+    const bothConfirmed =
+      prevSnapVer !== null && context.stateVersion >= prevSnapVer;
+    const updated: RepoNonFastForwardNotice = bothConfirmed
+      ? {
+          ...existing,
+          refreshFailed: false,
+          refreshError: null,
+          refreshStatus: 'idle',
+          refreshRecovered: true,
+          confirmedSnapshotStateVersion: prevSnapVer,
+          confirmedRefsStateVersion: context.stateVersion,
+        }
+      : {
+          ...existing,
+          confirmedRefsStateVersion: context.stateVersion,
+        };
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: updated,
+    };
+    if (bothConfirmed) {
+      clearSyncActivityRefreshWarningIfMatching(repoId, updated);
+    }
+    return bothConfirmed;
+  }
+
+  /**
+   * 记录同仓同代次最新引用树加载请求真实失败（排除被更新请求取代与过期会话，P2-01）：
+   * - 清空引用树确认戳，确保告警不会被错误清除；
+   * - 若当前刷新告警处于 retrying（例如原补偿请求被新请求取代而新请求失败），推进至 failed 提示用户手动刷新；
+   * - 已恢复清除的告警或已被更新刷新序号取代的旧回调绝不重新激活告警。
+   */
+  function recordNonFastForwardRefsRefreshFailed(
+    repoId: string,
+    context: {
+      selectionGeneration: number;
+      refreshError?: string | null;
+      expectedOperationId?: string | null;
+      expectedRefreshAttemptSeq?: number | null;
+    },
+  ): boolean {
+    const existing = getMatchingActiveNffEntry(repoId, {
+      expectedSelectionGeneration: context.selectionGeneration,
+      expectedOperationId: context.expectedOperationId,
+    });
+    if (
+      !existing ||
+      existing.refreshRecovered === true ||
+      existing.refreshFailed !== true
+    ) {
+      return false;
+    }
+    if (
+      context.expectedRefreshAttemptSeq !== undefined &&
+      context.expectedRefreshAttemptSeq !== null &&
+      (existing.refreshAttemptSeq ?? 0) !== context.expectedRefreshAttemptSeq
+    ) {
+      return false;
+    }
+    const nextError =
+      typeof context.refreshError === 'string' &&
+      context.refreshError.trim().length > 0
+        ? context.refreshError.trim()
+        : (existing.refreshError ?? null);
+    nffNoticeByRepoId = {
+      ...nffNoticeByRepoId,
+      [repoId]: {
+        ...existing,
+        refreshFailed: true,
+        refreshError: nextError,
+        refreshStatus: 'failed',
+        confirmedRefsStateVersion: null,
+      },
+    };
+    return true;
+  }
+
+  /** 读取当前快照与当前选择代次绑定的有效非快进拒推提示（Pull 成功、切分支、换 HEAD 或跨仓切回换代次时自动失效，P1-01 / P2-02） */
+  function getActiveNffEntry(
+    snapshot?: RepoSnapshot | null,
+    expectedSelectionGeneration?: number,
+  ): RepoNonFastForwardNotice | null {
     const snap = snapshot === undefined ? repoStore.snapshot : snapshot;
     if (snap === null) {
       return null;
     }
+    const activeGen =
+      expectedSelectionGeneration !== undefined
+        ? expectedSelectionGeneration
+        : repoStore.selectionGeneration;
     const entry = nffNoticeByRepoId[snap.repoId];
     if (!entry || !entry.rejected) {
+      return null;
+    }
+    if (
+      entry.selectionGeneration !== undefined &&
+      entry.selectionGeneration !== null &&
+      entry.selectionGeneration !== activeGen
+    ) {
+      return null;
+    }
+    if (
+      entry.worktreePath !== undefined &&
+      entry.worktreePath !== null &&
+      entry.worktreePath !== snap.worktreePath
+    ) {
+      return null;
+    }
+    if (
+      entry.gitDirPath !== undefined &&
+      entry.gitDirPath !== null &&
+      entry.gitDirPath !== snap.gitDirPath
+    ) {
+      return null;
+    }
+    if (
+      entry.headKind !== undefined &&
+      entry.headKind !== null &&
+      entry.headKind !== snap.headKind
+    ) {
       return null;
     }
     if (entry.branchName !== (snap.headBranch ?? null)) {
       return null;
     }
-    if (entry.headOid !== null && snap.headOid !== null && entry.headOid !== snap.headOid) {
+    if (entry.headOid !== (snap.headOid ?? null)) {
       return null;
     }
     return entry;
@@ -360,6 +868,13 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     getPullStrategy,
     setPullStrategy,
     setRepoNonFastForwardState,
+    beginNonFastForwardRefreshAttempt,
+    getNonFastForwardRefreshAttemptSeq,
+    isCurrentNonFastForwardRefreshAttempt,
+    updateRepoNonFastForwardRefreshState,
+    recordNonFastForwardSnapshotRefreshed,
+    recordNonFastForwardRefsRefreshed,
+    recordNonFastForwardRefsRefreshFailed,
     getActiveNffEntry,
     setSyncChannel,
     deleteSyncChannel,

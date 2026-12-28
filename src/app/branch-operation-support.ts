@@ -32,6 +32,10 @@ export interface TransactionalApplyParams {
 export interface LoadRefsOptions {
   invalidateHistoryOnRefChange?: boolean;
   snapshotOverride?: RepoSnapshot;
+  /** 绑定所属的非快进拒推刷新尝试序号，防止迟到引用结果回写更新的刷新尝试（P2-01） */
+  refreshAttemptSeq?: number | null;
+  /** 由补偿刷新任务单一位置确认非快进引用树恢复，避免加载器返回前提前置位导致任务误判被接管（P2-03） */
+  deferNonFastForwardRefreshConfirm?: boolean;
 }
 
 /** 分支写操作控制器显式依赖集合 */

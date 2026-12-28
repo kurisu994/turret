@@ -10,6 +10,7 @@
   } from '$lib/ipc_m11';
   import type { ActionsStore } from '$stores/actions.svelte';
   import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelte';
+  import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
   import Branch from './Branch.svelte';
   import type {
     BranchCheckoutTriggerPayload,
@@ -45,6 +46,9 @@
     pullStrategy?: PullStrategy;
     rejectedNonFastForward: boolean;
     nonFastForwardDetail: string | null;
+    nonFastForwardRefreshFailed?: boolean;
+    nonFastForwardRefreshError?: string | null;
+    nonFastForwardRefreshStatus?: NonFastForwardRefreshStatus;
     actions: ActionsStore;
     runtimeContext: ActionRuntimeContext;
     deliveredWaves?: DeliveredWavesOption;
@@ -99,6 +103,9 @@
     pullStrategy = undefined,
     rejectedNonFastForward,
     nonFastForwardDetail,
+    nonFastForwardRefreshFailed = false,
+    nonFastForwardRefreshError = null,
+    nonFastForwardRefreshStatus = undefined,
     actions,
     runtimeContext,
     deliveredWaves = undefined,
@@ -232,6 +239,9 @@
           pushState={syncState}
           {rejectedNonFastForward}
           {nonFastForwardDetail}
+          {nonFastForwardRefreshFailed}
+          {nonFastForwardRefreshError}
+          {nonFastForwardRefreshStatus}
           {actions}
           focusScope={runtimeContext.focusScope}
           isTextInputFocused={runtimeContext.isTextInputFocused}

@@ -20,6 +20,35 @@ export interface PendingManualRefresh {
   reloadToken: string;
 }
 
+/** 仓库快照重扫的结构化返回结果：显式标明本次快照是否真正被 repoStore.applySnapshot() 接纳（P2-01） */
+export interface RepoSnapshotRescanResult {
+  snapshot: RepoSnapshot;
+  applied: boolean;
+  staleSession: boolean;
+}
+
+type RescanSnapshotFn = (
+  repoId: string,
+  options?: { skipRefsReload?: boolean },
+) => Promise<RepoSnapshot>;
+
+type RescanSnapshotWithStatusFn = (
+  repoId: string,
+  options?: { skipRefsReload?: boolean },
+) => Promise<RepoSnapshotRescanResult>;
+
+const rescanWithStatusRegistry = new WeakMap<
+  RescanSnapshotFn,
+  RescanSnapshotWithStatusFn
+>();
+
+/** 解析真实控制器导出的 rescanRepoSnapshot 对应的结构化接纳状态入口（P2-01） */
+export function resolveRescanRepoSnapshotWithStatus(
+  rescanFn: RescanSnapshotFn,
+): RescanSnapshotWithStatusFn | undefined {
+  return rescanWithStatusRegistry.get(rescanFn);
+}
+
 /** 事务性快照与引用落库入参 */
 export interface TransactionalRepoApplyParams {
   targetRepoId: string;
@@ -40,7 +69,7 @@ export interface RepoSnapshotControllerDeps {
   syncStoresAfterSnapshotApplied: (
     nextSnap: RepoSnapshot,
     switchedRepo: boolean,
-    options?: { skipRefsReload?: boolean },
+    options?: { skipRefsReload?: boolean; refreshFailed?: boolean },
   ) => void;
   bumpHistoryRefreshSeq: () => void;
   getExternalOpenWindowRegistry: () => ExternalOpenWindowRegistry;
@@ -54,6 +83,7 @@ export interface RepoSnapshotControllerDeps {
     options?: {
       invalidateHistoryOnRefChange?: boolean;
       snapshotOverride?: RepoSnapshot;
+      refreshAttemptSeq?: number | null;
     },
   ) => Promise<RefTreeSnapshot | null>;
   nextOperationId: (prefix: string) => string;
@@ -134,6 +164,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     // 若本次未接收降级占位 refs 且调用方已触发刷新失败补偿链路，则跳过重复并发重载
     deps.syncStoresAfterSnapshotApplied(snapshot, false, {
       skipRefsReload: refsAcceptable || hasRefreshFailure,
+      refreshFailed: hasRefreshFailure,
     });
 
     if (refsAcceptable) {
@@ -194,11 +225,15 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     }
   }
 
-  /** 手动刷新当前仓库快照（经 Activity 记录任务、通过 reloadToken 保护并定向刷新历史与引用树） */
+  /** 手动刷新当前仓库快照（经 Activity 记录任务、通过 reloadToken 与刷新尝试序号保护并定向刷新历史与引用树） */
   async function handleRefreshRepo(repoId: string): Promise<RepoSnapshot | undefined> {
     const gen = repoStore.selectionGeneration;
     const reloadToken = repoStore.issueReloadToken(repoId);
     deps.setPendingManualRefresh({ repoId, generation: gen, reloadToken });
+    const refreshAttemptSeq =
+      deps.repoOperationState.beginNonFastForwardRefreshAttempt(repoId, {
+        selectionGeneration: gen,
+      });
 
     const opId = deps.nextOperationId('refresh');
     const task = deps.activityController.startTask({
@@ -222,6 +257,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
           .loadRefsForActiveRepo(repoId, gen, {
             invalidateHistoryOnRefChange: false,
             snapshotOverride: refreshed,
+            refreshAttemptSeq,
           })
           .then((freshRefs) => {
             if (
@@ -247,28 +283,69 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
         deps.setPendingManualRefresh(null);
       }
       const normalized = normalizeCommandError(err);
+      if (
+        refreshAttemptSeq !== null &&
+        deps.isSameActiveRepoSession(repoId, gen)
+      ) {
+        deps.repoOperationState.updateRepoNonFastForwardRefreshState(
+          repoId,
+          {
+            expectedSelectionGeneration: gen,
+            expectedRefreshAttemptSeq: refreshAttemptSeq,
+          },
+          {
+            refreshFailed: true,
+            refreshError: normalized.message,
+            refreshStatus: 'failed',
+          },
+        );
+      }
       deps.activityController.failTask(task.taskId, normalized);
       throw normalized;
     }
   }
 
-  /** 为 Composer 与取消后重扫提供带跨仓代数与挂载态保护的最新快照拉取 */
-  async function rescanRepoSnapshot(repoId: string): Promise<RepoSnapshot> {
+  /** 为补偿刷新提供显式返回 repoStore.applySnapshot() 真实接纳结果的快照重扫入口（P2-01） */
+  async function rescanRepoSnapshotWithStatus(
+    repoId: string,
+    options?: { skipRefsReload?: boolean },
+  ): Promise<RepoSnapshotRescanResult> {
     const capturedGen = repoStore.selectionGeneration;
     const reloadToken = repoStore.issueReloadToken(repoId);
     const refreshed = await deps.invokeRefreshRepoSnapshot(repoId);
-    if (deps.isSameActiveRepoSession(repoId, capturedGen)) {
-      if (
-        repoStore.applySnapshot(refreshed, {
-          generation: capturedGen,
-          reloadToken,
-        })
-      ) {
-        deps.syncStoresAfterSnapshotApplied(refreshed, false);
-      }
+    if (!deps.isSameActiveRepoSession(repoId, capturedGen)) {
+      return {
+        snapshot: refreshed,
+        applied: false,
+        staleSession: true,
+      };
     }
-    return refreshed;
+    const applied = repoStore.applySnapshot(refreshed, {
+      generation: capturedGen,
+      reloadToken,
+    });
+    if (applied) {
+      deps.syncStoresAfterSnapshotApplied(refreshed, false, {
+        skipRefsReload: options?.skipRefsReload,
+      });
+    }
+    return {
+      snapshot: refreshed,
+      applied,
+      staleSession: false,
+    };
   }
+
+  /** 为 Composer、取消后重扫与通用刷新提供带跨仓代数与挂载态保护的最新快照拉取 */
+  async function rescanRepoSnapshot(
+    repoId: string,
+    options?: { skipRefsReload?: boolean },
+  ): Promise<RepoSnapshot> {
+    const result = await rescanRepoSnapshotWithStatus(repoId, options);
+    return result.snapshot;
+  }
+
+  rescanWithStatusRegistry.set(rescanRepoSnapshot, rescanRepoSnapshotWithStatus);
 
   /** 读取并强制触发后端 recover_snapshot 的单仓恢复快照请求（仓库身份设置路径复用） */
   async function recoverSnapshotForRepo(targetRepoId: string): Promise<RepoSnapshot> {
@@ -282,6 +359,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     handleIncomingSnapshot,
     handleRefreshRepo,
     rescanRepoSnapshot,
+    rescanRepoSnapshotWithStatus,
     recoverSnapshotForRepo,
   };
 }

@@ -1,4 +1,6 @@
 import type { CommandError } from '$lib/ipc';
+import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
+import { formatRefreshErrorForSyncOutcome } from '../../app/sync-outcome';
 import { redactActivityText, redactCommandError } from './Activity.redact';
 import { isPushAuthWaitingPhase } from './Push.helpers';
 import type { PushProgressState } from './Push.types';
@@ -9,6 +11,9 @@ export interface PushLocalNonFastForwardRecord {
   branchName: string | null;
   headOid: string | null;
   detail: string | null;
+  refreshFailed?: boolean;
+  refreshError?: string | null;
+  refreshStatus?: NonFastForwardRefreshStatus;
 }
 
 /** Push 控件本地交互产生的反馈状态切片（绑定仓库、选择代次与操作标识，供 Toolbar 外置反馈区严格校验消费） */
@@ -47,6 +52,9 @@ export interface PushDerivedViewState {
   isCancelling: boolean;
   showNonFastForward: boolean;
   effectiveNonFastForwardDetail: string | null;
+  effectiveNonFastForwardRefreshFailed: boolean;
+  effectiveNonFastForwardRefreshError: string | null;
+  effectiveNonFastForwardRefreshStatus: NonFastForwardRefreshStatus;
   effectiveError: CommandError | null;
   effectiveErrorSource: 'local' | 'external' | null;
   effectiveErrorOperationId: string | null;
@@ -61,6 +69,9 @@ export function derivePushViewState(params: {
   pushState: PushProgressState | null;
   rejectedNonFastForward: boolean;
   nonFastForwardDetail: string | null;
+  nonFastForwardRefreshFailed?: boolean;
+  nonFastForwardRefreshError?: string | null;
+  nonFastForwardRefreshStatus?: NonFastForwardRefreshStatus;
   currentNffBinding: PushNffBinding;
   pendingPush: boolean;
   localCancelling: boolean;
@@ -76,6 +87,9 @@ export function derivePushViewState(params: {
     pushState,
     rejectedNonFastForward,
     nonFastForwardDetail,
+    nonFastForwardRefreshFailed = false,
+    nonFastForwardRefreshError = null,
+    nonFastForwardRefreshStatus = undefined,
     currentNffBinding,
     pendingPush,
     localCancelling,
@@ -136,19 +150,62 @@ export function derivePushViewState(params: {
       ? localNonFastForwardRecord
       : null;
 
-  const showNonFastForward =
-    activeLocalNonFastForward !== null ||
-    (rejectedNonFastForward && !dismissedExternalNff);
+  // P1-02 / P2-05 / P2-06：外部控制器已接管并裁决拒推状态时优先消费外部受控结果，
+  // 避免组件本地记录用未清洗的原始刷新文案覆盖控制器或遮蔽补偿刷新收口更新；
+  // 独立非受控组件未接入外部控制器时才回退消费 activeLocalNonFastForward。
+  const hasExternalNonFastForward =
+    rejectedNonFastForward && !dismissedExternalNff;
 
-  const effectiveNonFastForwardDetail =
-    activeLocalNonFastForward !== null && activeLocalNonFastForward.detail !== null
+  const showNonFastForward =
+    hasExternalNonFastForward || activeLocalNonFastForward !== null;
+
+  const effectiveNonFastForwardDetail = hasExternalNonFastForward
+    ? nonFastForwardDetail !== null && nonFastForwardDetail.trim().length > 0
+      ? redactActivityText(nonFastForwardDetail.trim())
+      : activeLocalNonFastForward !== null &&
+          activeLocalNonFastForward.detail !== null
+        ? redactActivityText(activeLocalNonFastForward.detail)
+        : null
+    : activeLocalNonFastForward !== null &&
+        activeLocalNonFastForward.detail !== null
       ? redactActivityText(activeLocalNonFastForward.detail)
-      : rejectedNonFastForward &&
-          !dismissedExternalNff &&
-          nonFastForwardDetail !== null &&
-          nonFastForwardDetail.trim().length > 0
-        ? redactActivityText(nonFastForwardDetail.trim())
+      : null;
+
+  const effectiveNonFastForwardRefreshFailed = showNonFastForward
+    ? hasExternalNonFastForward
+      ? nonFastForwardRefreshFailed === true &&
+        nonFastForwardRefreshStatus !== 'idle'
+      : activeLocalNonFastForward?.refreshFailed === true &&
+        activeLocalNonFastForward.refreshStatus !== 'idle'
+    : false;
+
+  const effectiveNonFastForwardRefreshStatus: NonFastForwardRefreshStatus =
+    !effectiveNonFastForwardRefreshFailed
+      ? 'idle'
+      : hasExternalNonFastForward
+        ? (nonFastForwardRefreshStatus ?? 'retrying')
+        : (activeLocalNonFastForward?.refreshStatus ?? 'retrying');
+
+  const rawNffRefreshError = !effectiveNonFastForwardRefreshFailed
+    ? null
+    : hasExternalNonFastForward
+      ? typeof nonFastForwardRefreshError === 'string' &&
+        nonFastForwardRefreshError.trim().length > 0
+        ? nonFastForwardRefreshError.trim()
+        : null
+      : typeof activeLocalNonFastForward?.refreshError === 'string' &&
+          activeLocalNonFastForward.refreshError.trim().length > 0
+        ? activeLocalNonFastForward.refreshError.trim()
         : null;
+
+  // 无论来源是外部控制器还是独立本地记录，均统一经业务终态清洗并脱敏，杜绝「同步写入已成功」前缀回流（P2-05）
+  const effectiveNonFastForwardRefreshError =
+    effectiveNonFastForwardRefreshFailed && rawNffRefreshError !== null
+      ? formatRefreshErrorForSyncOutcome(
+          redactActivityText(rawNffRefreshError),
+          'rejected_non_fast_forward',
+        )
+      : null;
 
   const externalErrorToken = pushState?.lastErrorToken ?? null;
   const externalErrorOpId =
@@ -202,6 +259,9 @@ export function derivePushViewState(params: {
     isCancelling,
     showNonFastForward,
     effectiveNonFastForwardDetail,
+    effectiveNonFastForwardRefreshFailed,
+    effectiveNonFastForwardRefreshError,
+    effectiveNonFastForwardRefreshStatus,
     effectiveError,
     effectiveErrorSource,
     effectiveErrorOperationId,

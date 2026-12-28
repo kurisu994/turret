@@ -1,6 +1,7 @@
 <script lang="ts">
   // 推送运行进度、AuthWaiting 认证提示、非快进拒推提示与脱敏中文错误横幅（支持内联与主工具栏下方独立停靠两种布局）
   import type { CommandError } from '$lib/ipc';
+  import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
   import { formatPushErrorMessage, formatPushPhaseLabel } from './Push.helpers';
 
   interface PushStatusFeedbackProps {
@@ -14,6 +15,12 @@
     isCancelling: boolean;
     showNonFastForward: boolean;
     effectiveNonFastForwardDetail: string | null;
+    /** 非快进拒推同时伴随写后状态刷新失败时在黄色横幅合并展示刷新告警（P2-08） */
+    nonFastForwardRefreshFailed?: boolean;
+    /** 写后状态刷新失败的脱敏详情（P2-08） */
+    nonFastForwardRefreshError?: string | null;
+    /** 补偿刷新当前状态（idle / retrying / failed，P2-06） */
+    nonFastForwardRefreshStatus?: NonFastForwardRefreshStatus;
     effectiveError: CommandError | null;
     /** 渲染模式：inline 用于独立挂载 Push 控件，docked 用于主工具栏下方独立反馈条，避免挤压单行主工具栏 */
     layout?: 'inline' | 'docked';
@@ -34,6 +41,9 @@
     isCancelling,
     showNonFastForward,
     effectiveNonFastForwardDetail,
+    nonFastForwardRefreshFailed = false,
+    nonFastForwardRefreshError = null,
+    nonFastForwardRefreshStatus = undefined,
     effectiveError,
     layout = 'inline',
     onCancel,
@@ -43,6 +53,38 @@
   }: PushStatusFeedbackProps = $props();
 
   const isDocked = $derived<boolean>(layout === 'docked');
+  const effectiveRefreshStatus = $derived<NonFastForwardRefreshStatus>(
+    !nonFastForwardRefreshFailed
+      ? 'idle'
+      : (nonFastForwardRefreshStatus ?? 'retrying'),
+  );
+  const nffRefreshWarningText = $derived.by<string | null>(() => {
+    if (!nonFastForwardRefreshFailed || effectiveRefreshStatus === 'idle') {
+      return null;
+    }
+    const reason =
+      nonFastForwardRefreshError !== null &&
+      nonFastForwardRefreshError.trim().length > 0
+        ? nonFastForwardRefreshError.trim()
+        : null;
+    if (effectiveRefreshStatus === 'failed') {
+      return reason !== null
+        ? `写后状态刷新及补偿刷新均失败（${reason}），请点击工具栏「刷新」手动核对仓库状态后再操作。`
+        : '写后状态刷新及补偿刷新均失败，请点击工具栏「刷新」手动核对仓库状态后再操作。';
+    }
+    return reason !== null
+      ? `写后状态刷新失败（${reason}），正在尝试补偿刷新，请待状态同步后再操作。`
+      : '写后状态刷新失败，正在尝试补偿刷新，请待状态同步后再操作。';
+  });
+  const nffTooltipText = $derived<string>(
+    [
+      effectiveNonFastForwardDetail ??
+        '远端包含本地尚未同步的提交，推送被非快进拒绝',
+      nffRefreshWarningText,
+    ]
+      .filter((part): part is string => part !== null && part.length > 0)
+      .join('；'),
+  );
 </script>
 
 {#if isRunning}
@@ -105,18 +147,32 @@
 
 {#if showNonFastForward}
   <div
-    class={['push-nff-banner', isDocked && 'push-feedback-docked']}
+    class={[
+      'push-nff-banner',
+      nonFastForwardRefreshFailed && 'push-nff-banner-refresh-warning',
+      isDocked && 'push-feedback-docked',
+    ]}
     role="alert"
     data-testid="push-non-fast-forward-notice"
+    data-refresh-failed={nffRefreshWarningText !== null ? 'true' : 'false'}
+    data-refresh-status={effectiveRefreshStatus}
     data-feedback-layout={layout}
   >
-    <span
-      class="push-nff-text"
-      title={effectiveNonFastForwardDetail ??
-        '远端包含本地尚未同步的提交，推送被非快进拒绝'}
-    >
-      推送被远端拒绝（非快进）：远端分支存在本地未同步的提交，已中止推送且绝不自动强推。请先执行 Pull 整合远端提交后再推送。
-    </span>
+    <div class="push-nff-copy">
+      <span class="push-nff-text" title={nffTooltipText}>
+        推送被远端拒绝（非快进）：远端分支存在本地未同步的提交，已中止推送且绝不自动强推。请先执行 Pull 整合远端提交后再推送。
+      </span>
+      {#if nffRefreshWarningText !== null}
+        <span
+          class="push-nff-refresh-warning"
+          data-testid="push-nff-refresh-warning"
+          data-refresh-status={effectiveRefreshStatus}
+          title={nffRefreshWarningText}
+        >
+          刷新告警：{nffRefreshWarningText}
+        </span>
+      {/if}
+    </div>
     {#if onRequestPull !== undefined}
       <button
         type="button"
@@ -232,10 +288,27 @@
     box-sizing: border-box;
   }
 
+  .push-nff-copy {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-hairline);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
   .push-nff-text,
   .push-error-text {
     flex: 1 1 auto;
     min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .push-nff-refresh-warning {
+    min-width: 0;
+    color: var(--status-error-text);
+    font-weight: 600;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

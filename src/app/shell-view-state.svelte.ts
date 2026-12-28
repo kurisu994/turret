@@ -204,6 +204,52 @@ export class ShellViewState {
     this.activeShellNoticeMeta = structured;
   }
 
+  /**
+   * 仅当当前顶部通知归属指定仓库与会话代次的同步操作时才予以清理（P1-01 / P1-02）：
+   * - 用于有效非快进拒推到达后移除同一仓库/会话残留的上一次 Push 成功、普通 Push 失败或 Pull 成功等旧同步通知；
+   * - 也支持按 operationKinds / levels 仅清理旧绿色 Push 成功通知（如 Push 在途换分支后拒推不再挂到新分支，但旧 Push 成功条仍应撤销）；
+   * - 期间产生的非同步业务通知（如分支、设置、AI、书签通知）或跨仓/跨代次通知一律保留不被误清。
+   */
+  clearSyncNoticeForSession(params: {
+    repoId: string;
+    selectionGeneration: number;
+    excludeOperationId?: string;
+    operationKinds?: readonly ('fetch' | 'pull' | 'push')[];
+    levels?: readonly ShellNoticePayload['level'][];
+  }): boolean {
+    const meta = this.activeShellNoticeMeta;
+    const origin = meta?.origin ?? null;
+    if (
+      meta === null ||
+      origin === null ||
+      origin.domain !== 'sync' ||
+      origin.repoId !== params.repoId ||
+      origin.selectionGeneration !== params.selectionGeneration
+    ) {
+      return false;
+    }
+    if (
+      params.excludeOperationId !== undefined &&
+      origin.operationId === params.excludeOperationId
+    ) {
+      return false;
+    }
+    if (
+      params.operationKinds !== undefined &&
+      !params.operationKinds.includes(origin.operationKind)
+    ) {
+      return false;
+    }
+    if (
+      params.levels !== undefined &&
+      !params.levels.includes(meta.level)
+    ) {
+      return false;
+    }
+    this.setShellNotice(null);
+    return true;
+  }
+
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
   isModalOpen(): boolean {
     return (

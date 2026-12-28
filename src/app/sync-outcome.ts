@@ -822,23 +822,69 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
     return strippedZh.length > 0 ? strippedZh : '后续仓库状态刷新失败';
   }
 
+  /** 未实际调度补偿刷新时的明确跳过原因（P2-03） */
+  export type CompensatingRefreshSkipReason =
+    | 'head_changed'
+    | 'session_changed'
+    | 'stale_snapshot';
+
+  /** 格式化未调度补偿刷新时的跳过原因文案（P2-03） */
+  export function formatCompensatingRefreshSkipClause(
+    reason: CompensatingRefreshSkipReason | null | undefined,
+  ): string {
+    switch (reason) {
+      case 'head_changed':
+        return '因当前分支或 HEAD 已变更，已跳过补偿刷新';
+      case 'session_changed':
+        return '因仓库会话或选择代次已变更，已跳过补偿刷新';
+      case 'stale_snapshot':
+        return '因响应快照已过期，已跳过补偿刷新';
+      default:
+        return '未触发补偿刷新';
+    }
+  }
+
   function buildSyncRefreshSuffix(
     hasRefreshFailure: boolean,
     safeRefreshError: string | null,
     businessOutcome: SyncBusinessOutcomeKind,
-  ): { suffix: string; displayError: string | null } {
+    compensatingRefreshScheduled: boolean,
+    compensatingRefreshSkipReason?: CompensatingRefreshSkipReason | null,
+  ): {
+    suffix: string;
+    displayError: string | null;
+    activityRefreshClause: string;
+  } {
     if (!hasRefreshFailure) {
-      return { suffix: '', displayError: null };
+      return { suffix: '', displayError: null, activityRefreshClause: '' };
     }
     const displayError = formatRefreshErrorForSyncOutcome(
       safeRefreshError,
       businessOutcome,
     );
+    if (!compensatingRefreshScheduled) {
+      const skipClause = formatCompensatingRefreshSkipClause(
+        compensatingRefreshSkipReason,
+      );
+      const suffix =
+        displayError !== null
+          ? `（同时写后状态刷新失败：${displayError}；${skipClause}。）`
+          : `（同时写后状态刷新失败；${skipClause}。）`;
+      return {
+        suffix,
+        displayError,
+        activityRefreshClause: `且写后状态刷新失败；${skipClause}`,
+      };
+    }
     const suffix =
       displayError !== null
         ? `（同时写后状态刷新失败：${displayError}，正在尝试补偿刷新。）`
         : '（同时写后状态刷新失败，正在尝试补偿刷新。）';
-    return { suffix, displayError };
+    return {
+      suffix,
+      displayError,
+      activityRefreshClause: '且写后状态刷新失败，已触发补偿刷新',
+    };
   }
 
   export function classifySyncOperationOutcome(params: {
@@ -846,15 +892,32 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
     title: string;
     response: SyncOperationResponse;
     safeRefreshError: string | null;
+    /** 仅当控制器实际调度补偿刷新时才为 true；未调度时如实记录跳过原因，绝不声称已触发补偿（P2-03） */
+    compensatingRefreshScheduled?: boolean;
+    /** 未调度补偿刷新时的明确原因（P2-03） */
+    compensatingRefreshSkipReason?: CompensatingRefreshSkipReason | null;
   }): SyncOutcomeResolution {
-    const { kind, title, response, safeRefreshError } = params;
+    const {
+      kind,
+      title,
+      response,
+      safeRefreshError,
+      compensatingRefreshScheduled = true,
+      compensatingRefreshSkipReason = null,
+    } = params;
     const hasRefreshFailure = response.refreshFailed === true;
 
     if (response.rejectedNonFastForward) {
-      const { suffix: refreshSuffix, displayError } = buildSyncRefreshSuffix(
+      const {
+        suffix: refreshSuffix,
+        displayError,
+        activityRefreshClause,
+      } = buildSyncRefreshSuffix(
         hasRefreshFailure,
         safeRefreshError,
         'rejected_non_fast_forward',
+        compensatingRefreshScheduled,
+        compensatingRefreshSkipReason,
       );
       const baseNotice =
         '推送被远端拒绝（非快进，远端包含本地尚未同步的新提交）。已按安全策略中止且绝不自动强推，请先执行 Pull 整合后再推送。';
@@ -873,7 +936,7 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           nextStep: null,
         },
         activityMessage: hasRefreshFailure
-          ? `${title} 被远端非快进拒绝（且写后状态刷新失败，已触发补偿刷新）`
+          ? `${title} 被远端非快进拒绝（${activityRefreshClause}）`
           : `${title} 被远端非快进拒绝`,
         markActivityAsFailed: true,
       };
@@ -914,10 +977,16 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           (snapshotHasRealConflicts || diagHasRealConflict);
 
     if (causedConflict) {
-      const { suffix: refreshSuffix, displayError } = buildSyncRefreshSuffix(
+      const {
+        suffix: refreshSuffix,
+        displayError,
+        activityRefreshClause,
+      } = buildSyncRefreshSuffix(
         hasRefreshFailure,
         safeRefreshError,
         'conflict',
+        compensatingRefreshScheduled,
+        compensatingRefreshSkipReason,
       );
       const conflictCount = Math.max(
         response.snapshot.conflictCount,
@@ -943,7 +1012,7 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           errorCode: 'RepoConflict',
         },
         activityMessage: hasRefreshFailure
-          ? `${title} 触发合并/变基冲突（且写后状态刷新失败，已触发补偿刷新）`
+          ? `${title} 触发合并/变基冲突（${activityRefreshClause}）`
           : `${title} 触发合并/变基冲突，已交由状态横幅接管`,
         markActivityAsFailed: true,
       };
@@ -954,10 +1023,16 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
     if (kind === 'pull' && snapshotHasActiveOp) {
       const opKind = response.snapshot.operationKind;
       if (response.hasConflicts === true || diagHasExplicitFailure) {
-        const { suffix: refreshSuffix, displayError } = buildSyncRefreshSuffix(
+        const {
+          suffix: refreshSuffix,
+          displayError,
+          activityRefreshClause,
+        } = buildSyncRefreshSuffix(
           hasRefreshFailure,
           safeRefreshError,
           'failed',
+          compensatingRefreshScheduled,
+          compensatingRefreshSkipReason,
         );
         const baseNotice = `${title} 未能完成整合（当前处于 ${opKind} 状态且无未解决冲突文件），请前往 Working Copy 核对诊断信息后继续或中止操作。`;
         const noticeText = `${baseNotice}${refreshSuffix}`;
@@ -975,15 +1050,21 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
             nextStep: null,
           },
           activityMessage: hasRefreshFailure
-            ? `${title} 未能完成整合（${opKind} 零冲突，且写后状态刷新失败，已触发补偿刷新）`
+            ? `${title} 未能完成整合（${opKind} 零冲突，${activityRefreshClause}）`
             : `${title} 未能完成整合（${opKind} 零冲突，请核对诊断后继续或中止）`,
           markActivityAsFailed: true,
         };
       }
-      const { suffix: refreshSuffix, displayError } = buildSyncRefreshSuffix(
+      const {
+        suffix: refreshSuffix,
+        displayError,
+        activityRefreshClause,
+      } = buildSyncRefreshSuffix(
         hasRefreshFailure,
         safeRefreshError,
         'operation_pending',
+        compensatingRefreshScheduled,
+        compensatingRefreshSkipReason,
       );
       const baseNotice = `${title} 已进入 ${opKind} 状态（当前无未解决冲突文件），已切回 Working Copy 等待继续或中止操作。`;
       const noticeText = `${baseNotice}${refreshSuffix}`;
@@ -1001,7 +1082,7 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           nextStep: null,
         },
         activityMessage: hasRefreshFailure
-          ? `${title} 进入 ${opKind} 待继续状态（且写后状态刷新失败，已触发补偿刷新）`
+          ? `${title} 进入 ${opKind} 待继续状态（${activityRefreshClause}）`
           : `${title} 进入 ${opKind} 待继续状态`,
         markActivityAsFailed: false,
       };
@@ -1019,8 +1100,15 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
         true,
         safeRefreshError,
         'operation_pending',
+        compensatingRefreshScheduled,
+        compensatingRefreshSkipReason,
       );
-      const baseNotice = `${title} 整合未完成且写后状态刷新失败，尚待补偿扫描以确认仓库操作状态。`;
+      const skipClause = formatCompensatingRefreshSkipClause(
+        compensatingRefreshSkipReason,
+      );
+      const baseNotice = compensatingRefreshScheduled
+        ? `${title} 整合未完成且写后状态刷新失败，尚待补偿扫描以确认仓库操作状态。`
+        : `${title} 整合未完成且写后状态刷新失败（${skipClause}）。`;
       const noticeText = `${baseNotice}${refreshSuffix}`;
       return {
         businessOutcome: 'operation_pending',
@@ -1036,7 +1124,9 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           message: noticeText,
           nextStep: null,
         },
-        activityMessage: `${title} 整合未完成且写后状态刷新失败（待补偿扫描确认操作状态）`,
+        activityMessage: compensatingRefreshScheduled
+          ? `${title} 整合未完成且写后状态刷新失败（待补偿扫描确认操作状态）`
+          : `${title} 整合未完成且写后状态刷新失败（${skipClause}）`,
         markActivityAsFailed: true,
       };
     }
@@ -1047,10 +1137,16 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
       response.hasConflicts === true &&
       !snapshotHasRealConflicts
     ) {
-      const { suffix: refreshSuffix, displayError } = buildSyncRefreshSuffix(
+      const {
+        suffix: refreshSuffix,
+        displayError,
+        activityRefreshClause,
+      } = buildSyncRefreshSuffix(
         hasRefreshFailure,
         safeRefreshError,
         'failed',
+        compensatingRefreshScheduled,
+        compensatingRefreshSkipReason,
       );
       const baseNotice = `${title} 未能完成（当前无未解决冲突文件），请核对详细诊断输出后重试。`;
       const noticeText = `${baseNotice}${refreshSuffix}`;
@@ -1068,13 +1164,38 @@ import type { ShellNoticePayload } from './branch-operation-feedback';
           nextStep: null,
         },
         activityMessage: hasRefreshFailure
-          ? `${title} 未能完成（无未解决冲突文件，且写后状态刷新失败，已触发补偿刷新）`
+          ? `${title} 未能完成（无未解决冲突文件，${activityRefreshClause}）`
           : `${title} 未能完成（无未解决冲突文件）`,
         markActivityAsFailed: true,
       };
     }
 
     if (hasRefreshFailure) {
+      if (!compensatingRefreshScheduled) {
+        const skipClause = formatCompensatingRefreshSkipClause(
+          compensatingRefreshSkipReason,
+        );
+        const refreshNotice =
+          safeRefreshError !== null
+            ? `${title} 写入已成功，但状态刷新失败（${safeRefreshError}）；${skipClause}。`
+            : `${title} 写入已成功，但状态刷新失败；${skipClause}。`;
+        return {
+          businessOutcome: 'success',
+          hasRefreshFailure: true,
+          safeRefreshErrorDisplay: safeRefreshError,
+          shouldSwitchToWorkingCopy: false,
+          noticeText: refreshNotice,
+          notice: {
+            level: 'warning',
+            category: 'partial',
+            title: null,
+            message: refreshNotice,
+            nextStep: null,
+          },
+          activityMessage: `${title} 已写入成功（写后刷新失败；${skipClause}）`,
+          markActivityAsFailed: false,
+        };
+      }
       const refreshNotice =
         safeRefreshError !== null
           ? `${title} 写入已成功，但状态刷新失败（${safeRefreshError}），正在尝试补偿刷新。`

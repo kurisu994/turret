@@ -3,6 +3,7 @@
 // 保持 1280px 主工具栏严格单行不挤压，同时完整支持 SSR 同步派生与客户端交互关闭/取消。
 import { untrack } from 'svelte';
 import { normalizeCommandError, type CommandError, type RepoSnapshot } from '$lib/ipc';
+import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
 import { redactCommandError } from './Activity.redact';
 import {
   derivePushViewState,
@@ -28,6 +29,9 @@ export interface ToolbarDockedFeedbackDeps {
   getSyncState: () => SyncProgressState | null;
   getRejectedNonFastForward: () => boolean;
   getNonFastForwardDetail: () => string | null;
+  getNonFastForwardRefreshFailed?: () => boolean;
+  getNonFastForwardRefreshError?: () => string | null;
+  getNonFastForwardRefreshStatus?: () => NonFastForwardRefreshStatus | undefined;
   getOnCancelSync: () =>
     | ((operationId: string | null) => void | boolean | Promise<void | boolean>)
     | undefined;
@@ -208,6 +212,12 @@ export function createToolbarDockedFeedbackState(
           pushState: scopedExternalSyncState,
           rejectedNonFastForward: deps.getRejectedNonFastForward(),
           nonFastForwardDetail: deps.getNonFastForwardDetail(),
+          nonFastForwardRefreshFailed:
+            deps.getNonFastForwardRefreshFailed?.() ?? false,
+          nonFastForwardRefreshError:
+            deps.getNonFastForwardRefreshError?.() ?? null,
+          nonFastForwardRefreshStatus:
+            deps.getNonFastForwardRefreshStatus?.(),
           currentNffBinding,
           pendingPush: scopedLocalPushFeedback.pendingPush,
           localCancelling: scopedLocalPushFeedback.localCancelling,

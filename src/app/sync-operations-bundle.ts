@@ -52,9 +52,12 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     setNotice: (notice) => {
       ui.setShellNotice(notice);
     },
+    clearSyncNoticeForSession: (params) => ui.clearSyncNoticeForSession(params),
     switchToWorkingCopyView: deps.switchToWorkingCopyView,
     loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,
+    loadRefsForActiveRepoWithStatus: repoPipeline.loadRefsForActiveRepoWithStatus,
     rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
+    rescanRepoSnapshotWithStatus: repoPipeline.rescanRepoSnapshotWithStatus,
     applyTransactionalRepoAndRefs: repoPipeline.applyTransactionalRepoAndRefs,
     cancelActiveSyncOperation: syncCancellation.cancelActiveSyncOperation,
   });

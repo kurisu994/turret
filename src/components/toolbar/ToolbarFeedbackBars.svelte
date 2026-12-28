@@ -137,6 +137,9 @@
         isCancelling={pushFeedback.isCancelling}
         showNonFastForward={pushFeedback.showNonFastForward}
         effectiveNonFastForwardDetail={pushFeedback.effectiveNonFastForwardDetail}
+        nonFastForwardRefreshFailed={pushFeedback.effectiveNonFastForwardRefreshFailed}
+        nonFastForwardRefreshError={pushFeedback.effectiveNonFastForwardRefreshError}
+        nonFastForwardRefreshStatus={pushFeedback.effectiveNonFastForwardRefreshStatus}
         effectiveError={pushFeedback.effectiveError}
         onCancel={onCancelPush}
         onRequestPull={onRequestPullAfterNff}

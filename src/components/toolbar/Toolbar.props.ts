@@ -9,6 +9,7 @@ import type {
 } from '$lib/ipc_m11';
 import type { ActionsStore } from '$stores/actions.svelte';
 import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelte';
+import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
 import type {
   BranchCheckoutTriggerPayload,
   BranchCreateTriggerPayload,
@@ -86,6 +87,12 @@ export interface ToolbarProps {
   rejectedNonFastForward?: boolean;
   /** 非快进拒推补充诊断信息 */
   nonFastForwardDetail?: string | null;
+  /** 非快进拒推同时伴随写后状态刷新失败时为 true（P2-08） */
+  nonFastForwardRefreshFailed?: boolean;
+  /** 非快进拒推同时伴随写后状态刷新失败的脱敏说明（P2-08） */
+  nonFastForwardRefreshError?: string | null;
+  /** 非快进拒推伴随写后刷新失败时的补偿刷新状态（idle / retrying / failed，P2-06） */
+  nonFastForwardRefreshStatus?: NonFastForwardRefreshStatus;
   /** 受控新建分支对话框显隐（供 Cmd/Ctrl+B、原生菜单或侧边栏 New Branch from… 触发） */
   branchCreateDialogOpen?: boolean;
   /** 新建分支对话框打开会话令牌（用于拦截切仓或重开后迟到的关闭回调，P1-05） */

@@ -17,8 +17,10 @@ import { generateUniqueOperationId } from './operation-id';
 import {
   classifySyncOperationOutcome,
   createIdleSyncActivityState,
+  formatRefreshErrorForSyncOutcome,
   isSnapshotWithUnresolvedConflicts,
   tagSyncErrorIdentity,
+  type CompensatingRefreshSkipReason,
   type SyncOperationKind,
 } from './sync-outcome';
 import {
@@ -27,11 +29,20 @@ import {
 } from './sync-preflight';
 import { createSyncOperationChannel } from './sync-stream-channel';
 import type { RepoOperationState } from './repo-operation-state.svelte';
-import type { ShellNoticeInput } from './branch-operation-feedback';
+import type {
+  ShellNoticeInput,
+  ShellNoticePayload,
+} from './branch-operation-feedback';
 import type {
   LoadRefsOptions,
   TransactionalApplyParams,
 } from './branch-operation-support';
+import type { RefsLoadResult } from './refs-loader';
+import type { RepoSnapshotRescanResult } from './repo-snapshot-controller';
+import {
+  isPushNonFastForwardApplicable,
+  startCompensatingRefreshTask,
+} from './sync-nff-helpers';
 
 /** 同步操作控制器显式依赖 */
 export interface SyncOperationDeps {
@@ -44,13 +55,33 @@ export interface SyncOperationDeps {
   getActivePullStrategy: () => PullStrategy;
   repoOperationState: RepoOperationState;
   setNotice: (notice: ShellNoticeInput) => void;
+  /** 可选精准清理同仓同会话旧同步通知（支持按操作类型与级别过滤，绝不误清其他业务通知，P1-01 / P1-02） */
+  clearSyncNoticeForSession?: (params: {
+    repoId: string;
+    selectionGeneration: number;
+    excludeOperationId?: string;
+    operationKinds?: readonly SyncOperationKind[];
+    levels?: readonly ShellNoticePayload['level'][];
+  }) => boolean;
   switchToWorkingCopyView: () => void;
   loadRefsForActiveRepo: (
     repoId: string,
     expectedGen: number,
     options?: LoadRefsOptions,
   ) => Promise<RefTreeSnapshot | null>;
-  rescanRepoSnapshot: (repoId: string) => Promise<import('$lib/ipc').RepoSnapshot>;
+  loadRefsForActiveRepoWithStatus?: (
+    repoId: string,
+    expectedGen: number,
+    options?: LoadRefsOptions,
+  ) => Promise<RefsLoadResult>;
+  rescanRepoSnapshot: (
+    repoId: string,
+    options?: { skipRefsReload?: boolean },
+  ) => Promise<import('$lib/ipc').RepoSnapshot>;
+  rescanRepoSnapshotWithStatus?: (
+    repoId: string,
+    options?: { skipRefsReload?: boolean },
+  ) => Promise<RepoSnapshotRescanResult>;
   applyTransactionalRepoAndRefs: (
     params: TransactionalApplyParams,
   ) => { snapshotApplied: boolean; refsApplied: boolean };
@@ -65,6 +96,28 @@ export interface SyncOperationDeps {
 
 function nextOperationId(prefix: string): string {
   return generateUniqueOperationId(prefix);
+}
+
+/** 为同步操作发出的结构化通知附加仓库/会话/操作身份来源，供后续精准清理旧同步通知使用（P1-02） */
+function attachSyncNoticeOrigin(
+  notice: ShellNoticePayload,
+  params: {
+    repoId: string;
+    selectionGeneration: number;
+    operationKind: SyncOperationKind;
+    operationId: string;
+  },
+): ShellNoticePayload {
+  return {
+    ...notice,
+    origin: {
+      domain: 'sync',
+      repoId: params.repoId,
+      selectionGeneration: params.selectionGeneration,
+      operationKind: params.operationKind,
+      operationId: params.operationId,
+    },
+  };
 }
 
 /** 创建远端同步统一执行控制器 */
@@ -301,14 +354,9 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           ? redactActivityText(response.refreshError.trim())
           : null;
 
-      // R2-P1-03 & C-R1-P1-15 & R4-P2-01/02：先裁定业务终态（非快进拒推 / 本次同步冲突 / 成功），再叠加刷新失败告警
-      const outcome = classifySyncOperationOutcome({
-        kind,
-        title: titleMap[kind],
-        response,
-        safeRefreshError,
-      });
-
+      // R2-P1-03 & C-R1-P1-15 & R4-P2-01/02 & P2-03：
+      // 先实时核对当前活跃会话、快照版本单调性与拒推三方归属，确定本次是否真实调度补偿刷新，
+      // 再将真实调度结果传入终态分类器，确保未调度补偿刷新时绝不在 Activity 中声称「已触发补偿刷新」。
       const sameSessionAfterResponse = isSameActiveRepoSession(
         targetRepoId,
         capturedGen,
@@ -329,6 +377,44 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         activityController.isRepoSnapshotStale?.(response.snapshot) === true;
       const isStaleResponseSnapshot = isOlderThanStore || isOlderThanActivity;
 
+      // P1-01 / P1-02：将「快照版本单调性」「旧绿色 Push 成功通知清理」与「Push 非快进拒推是否适用当前分支」分别裁决：
+      // - 必须同时核对发起快照（snap）、写后重扫快照（response.snapshot）与当前前端快照（currentStoreSnap）的仓库路径与 HEAD，
+      //   以及当前活跃会话与选择代次；三方全部对齐时才允许向当前分支挂载黄色拒推横幅与 Pull 快捷入口；
+      // - 执行期间外部切分支/换头导致三方不一致时，原分支拒推绝不挂载到新分支，仅在 Activity 中保留原拒推记录，
+      //   同时按操作类型与级别精准清理同仓同代次残留的旧绿色 Push 成功通知（绝不误清其他业务通知）。
+      const isNffOutcomeApplicable = isPushNonFastForwardApplicable({
+        sameActiveSession: sameSessionAfterResponse,
+        businessOutcome: response.rejectedNonFastForward
+          ? 'rejected_non_fast_forward'
+          : 'success',
+        initiatingSnapshot: snap,
+        responseSnapshot: response.snapshot,
+        currentSnapshot: currentStoreSnap,
+      });
+      const shouldApplyOutcomeEffects = response.rejectedNonFastForward
+        ? isNffOutcomeApplicable
+        : !isStaleResponseSnapshot;
+
+      const willScheduleCompensatingRefresh =
+        hasRefreshFailure && sameSessionAfterResponse && shouldApplyOutcomeEffects;
+      const compensatingRefreshSkipReason: CompensatingRefreshSkipReason | null =
+        hasRefreshFailure && !willScheduleCompensatingRefresh
+          ? !sameSessionAfterResponse
+            ? 'session_changed'
+            : response.rejectedNonFastForward && !isNffOutcomeApplicable
+              ? 'head_changed'
+              : 'stale_snapshot'
+          : null;
+
+      const outcome = classifySyncOperationOutcome({
+        kind,
+        title: titleMap[kind],
+        response,
+        safeRefreshError,
+        compensatingRefreshScheduled: willScheduleCompensatingRefresh,
+        compensatingRefreshSkipReason,
+      });
+
       const resolvedConflictOpKind =
         response.snapshot.operationKind !== 'None'
           ? response.snapshot.operationKind
@@ -348,7 +434,30 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       }
 
       const displayRefreshError =
-        outcome.safeRefreshErrorDisplay ?? safeRefreshError;
+        outcome.safeRefreshErrorDisplay ??
+        formatRefreshErrorForSyncOutcome(safeRefreshError, outcome.businessOutcome);
+
+      /** 启动独立 Activity 补偿刷新任务，并按仓库、当前选择代次、操作 ID 与刷新序号过滤收口（P2-01 / P2-02 / P2-03） */
+      const scheduleCompensatingRefresh = (): void => {
+        startCompensatingRefreshTask({
+          kind,
+          title: titleMap[kind],
+          operationId,
+          targetRepoId,
+          capturedGen,
+          businessOutcome: outcome.businessOutcome,
+          displayRefreshError,
+          activityController,
+          repoOperationState,
+          sanitizeToolbarError,
+          redactActivityText,
+          isSameActiveRepoSession,
+          rescanRepoSnapshot,
+          rescanRepoSnapshotWithStatus: deps.rescanRepoSnapshotWithStatus,
+          loadRefsForActiveRepo,
+          loadRefsForActiveRepoWithStatus: deps.loadRefsForActiveRepoWithStatus,
+        });
+      };
 
       // C-R1-P1-09 & R3-P2-06：在 await 返回后实时重验当前活跃仓、代次与快照单调版本，
       // 切仓或过期旧响应绝不接管新仓视图、改写通知或重新激活冲突；
@@ -373,21 +482,62 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           });
         }
 
-        if (!isStaleResponseSnapshot) {
-          // 同步正常返回非过期终态后清理历史同步错误，防止底栏与横幅残留旧错
+        if (
+          outcome.businessOutcome === 'rejected_non_fast_forward' &&
+          !isNffOutcomeApplicable
+        ) {
+          // P1-01：Push 在途外部切换分支或改变 HEAD 时，拒推不挂到新分支，
+          // 但仍须精准清理残留的旧绿色 Push 成功通知（绝不误清其他业务通知）并在 Activity 留存原操作拒推结果。
+          deps.clearSyncNoticeForSession?.({
+            repoId: targetRepoId,
+            selectionGeneration: capturedGen,
+            excludeOperationId: operationId,
+            operationKinds: ['push'],
+            levels: ['success'],
+          });
+          activityController.appendOutput(task.taskId, {
+            stream: 'stderr',
+            text: `${outcome.noticeText}（执行期间当前分支或 HEAD 已变化，该拒推结果仅保留在活动记录中，未挂载至当前分支。）`,
+          });
+          if (applied.snapshotApplied && hasRefreshFailure) {
+            void loadRefsForActiveRepo(targetRepoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+            });
+          }
+        }
+
+        if (shouldApplyOutcomeEffects) {
+          // 同步正常返回有效终态后清理历史同步错误，防止底栏与横幅残留旧错
           repoStore.clearErrorForSource(targetRepoId, 'sync');
 
           if (outcome.businessOutcome === 'rejected_non_fast_forward') {
+            // P1-02：清除同一仓库/会话残留的旧同步通知（如上一次 Push 成功的绿色通知或普通 Push 失败的红条），
+            // 避免与黄色拒推横幅同时显示互相矛盾；期间产生的非同步业务通知不受影响。
+            deps.clearSyncNoticeForSession?.({
+              repoId: targetRepoId,
+              selectionGeneration: capturedGen,
+              excludeOperationId: operationId,
+            });
+            // P1-01 / P2-05 / P2-06 / P2-08：绑定发起快照路径、HEAD 与当前选择代次，并将清洗后的刷新告警合并透传至黄色拒推横幅
             repoOperationState.setRepoNonFastForwardState(
               targetRepoId,
               true,
               safeDiagnostic.length > 0 ? safeDiagnostic : null,
               {
-                branchName: response.snapshot.headBranch,
-                headOid: response.snapshot.headOid,
+                operationId,
+                selectionGeneration: capturedGen,
+                worktreePath: snap.worktreePath,
+                gitDirPath: snap.gitDirPath,
+                headKind: snap.headKind,
+                branchName: snap.headBranch,
+                headOid: snap.headOid,
+                refreshFailed: hasRefreshFailure,
+                refreshError: hasRefreshFailure ? displayRefreshError : null,
+                refreshStatus: hasRefreshFailure ? 'retrying' : 'idle',
               },
             );
-            deps.setNotice(outcome.notice);
+            // Push 非快进拒推已由独立黄色横幅（PushStatusFeedback，带「先 Pull 整合」出口与可选刷新失败告警）呈现，
+            // 不再额外调用 deps.setNotice 触发重复的红色顶部通知；Activity 输出记录照常保留。
             activityController.appendOutput(task.taskId, {
               stream: 'stderr',
               text: outcome.noticeText,
@@ -395,13 +545,27 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           } else if (outcome.shouldSwitchToWorkingCopy) {
             // C-R1-P1-15 & R3-P2-01：先切回 Working Copy，再透传结构化通知对象，避免主壳由自然语言误判冲突
             switchToWorkingCopyView();
-            deps.setNotice(outcome.notice);
+            deps.setNotice(
+              attachSyncNoticeOrigin(outcome.notice, {
+                repoId: targetRepoId,
+                selectionGeneration: capturedGen,
+                operationKind: kind,
+                operationId,
+              }),
+            );
             activityController.appendOutput(task.taskId, {
               stream: 'stderr',
               text: outcome.noticeText,
             });
           } else {
-            deps.setNotice(outcome.notice);
+            deps.setNotice(
+              attachSyncNoticeOrigin(outcome.notice, {
+                repoId: targetRepoId,
+                selectionGeneration: capturedGen,
+                operationKind: kind,
+                operationId,
+              }),
+            );
           }
 
           if (hasRefreshFailure) {
@@ -413,14 +577,17 @@ export function createSyncOperations(deps: SyncOperationDeps) {
                   : '写后状态刷新失败，正在尝试补偿刷新。',
             });
             if (outcome.needsPostWriteRescanConfirmation === true) {
-              // R4-P2-02：整合未完成且写后重扫失败导致状态未知时，等待补偿重扫结果再决定终态，严禁直接落入 completeTask(exitCode: 0)
+              // R4-P2-02 & P2-02：整合未完成且写后重扫失败导致状态未知时，等待补偿重扫结果再决定终态，
+              // 且重扫返回后必须先核验同仓同选择代次，再同步 Activity 仓库状态。
               try {
                 const rescanned = await rescanRepoSnapshot(targetRepoId);
-                activityController.syncRepoSnapshot?.(rescanned, {
-                  setActive: isSameActiveRepoSession(targetRepoId, capturedGen),
-                });
-                if (isSnapshotWithUnresolvedConflicts(rescanned)) {
-                  confirmedConflictSnapshotAfterRescan = rescanned;
+                if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+                  activityController.syncRepoSnapshot?.(rescanned, {
+                    setActive: true,
+                  });
+                  if (isSnapshotWithUnresolvedConflicts(rescanned)) {
+                    confirmedConflictSnapshotAfterRescan = rescanned;
+                  }
                 }
               } catch {
                 rescanConfirmedFailed = true;
@@ -435,10 +602,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
                 });
               }
             } else {
-              void rescanRepoSnapshot(targetRepoId).catch(() => {});
-              void loadRefsForActiveRepo(targetRepoId, capturedGen, {
-                invalidateHistoryOnRefChange: true,
-              });
+              scheduleCompensatingRefresh();
             }
           }
         }
@@ -446,6 +610,12 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         activityController.syncRepoSnapshot?.(response.snapshot, {
           setActive: false,
         });
+        if (outcome.businessOutcome === 'rejected_non_fast_forward') {
+          activityController.appendOutput(task.taskId, {
+            stream: 'stderr',
+            text: `${outcome.noticeText}（执行期间仓库会话或选择代次已变更，该拒推结果仅保留在活动记录中。）`,
+          });
+        }
       }
 
       if (confirmedConflictSnapshotAfterRescan !== null) {
@@ -459,14 +629,24 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             : `${titleMap[kind]} 补偿扫描确认存在未解决冲突，已交由状态横幅接管。`;
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
           switchToWorkingCopyView();
-          deps.setNotice({
-            level: 'warning',
-            category: 'conflict',
-            title: null,
-            message: conflictMsg,
-            nextStep: null,
-            errorCode: 'RepoConflict',
-          });
+          deps.setNotice(
+            attachSyncNoticeOrigin(
+              {
+                level: 'warning',
+                category: 'conflict',
+                title: null,
+                message: conflictMsg,
+                nextStep: null,
+                errorCode: 'RepoConflict',
+              },
+              {
+                repoId: targetRepoId,
+                selectionGeneration: capturedGen,
+                operationKind: kind,
+                operationId,
+              },
+            ),
+          );
         }
         const conflictErr: CommandError = {
           code: 'RepoConflict',
@@ -552,12 +732,27 @@ export function createSyncOperations(deps: SyncOperationDeps) {
               selectionGeneration: capturedGen,
               kind,
               refreshFailed: hasRefreshFailure,
-              refreshError: safeRefreshError,
+              refreshError: hasRefreshFailure ? displayRefreshError : null,
               lastNotice: outcome.activityMessage,
             }
           : prev,
       );
-      return response;
+      // P1-02 / P2-05：向调用方统一返回经控制器终态裁决与刷新文案清洗后的响应，
+      // 防止已被更新状态取代的拒推或未经清洗的「同步写入已成功」前缀经按钮本地状态复活。
+      const resolvedResponse: SyncOperationResponse =
+        outcome.businessOutcome === 'rejected_non_fast_forward' &&
+        !isNffOutcomeApplicable
+          ? {
+              ...response,
+              rejectedNonFastForward: false,
+              refreshFailed: false,
+              refreshError: null,
+            }
+          : {
+              ...response,
+              refreshError: hasRefreshFailure ? displayRefreshError : null,
+            };
+      return resolvedResponse;
     } catch (err) {
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
 
@@ -575,14 +770,24 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             void loadRefsForActiveRepo(targetRepoId, capturedGen, {
               invalidateHistoryOnRefChange: true,
             });
-            deps.setNotice({
-              level: 'warning',
-              category: 'cancelled',
-              title: null,
-              message: `${titleMap[kind]} 已取消。`,
-              nextStep: null,
-              errorCode: 'Cancelled',
-            });
+            deps.setNotice(
+              attachSyncNoticeOrigin(
+                {
+                  level: 'warning',
+                  category: 'cancelled',
+                  title: null,
+                  message: `${titleMap[kind]} 已取消。`,
+                  nextStep: null,
+                  errorCode: 'Cancelled',
+                },
+                {
+                  repoId: targetRepoId,
+                  selectionGeneration: capturedGen,
+                  operationKind: kind,
+                  operationId,
+                },
+              ),
+            );
           }
         }
         activityController.markCancelled(task.taskId, {
@@ -628,16 +833,26 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           operationId,
           errorToken,
         });
-        deps.setNotice({
-          level: 'error',
-          category: 'error',
-          title: null,
-          message: isExitUnconfirmed
-            ? `${titleMap[kind]} 进程树退出尚未确认 [${normalized.code}]：${normalized.message}`
-            : `${titleMap[kind]} 失败 [${normalized.code}]：${normalized.message}`,
-          nextStep: null,
-          errorCode: normalized.code,
-        });
+        deps.setNotice(
+          attachSyncNoticeOrigin(
+            {
+              level: 'error',
+              category: 'error',
+              title: null,
+              message: isExitUnconfirmed
+                ? `${titleMap[kind]} 进程树退出尚未确认 [${normalized.code}]：${normalized.message}`
+                : `${titleMap[kind]} 失败 [${normalized.code}]：${normalized.message}`,
+              nextStep: null,
+              errorCode: normalized.code,
+            },
+            {
+              repoId: targetRepoId,
+              selectionGeneration: capturedGen,
+              operationKind: kind,
+              operationId,
+            },
+          ),
+        );
       }
       activityController.failTask(task.taskId, normalized);
       // 仅当仍处于发起时的同一仓库与同一选择代次时才写入当前会话可见的 syncActivity.lastError；
@@ -908,12 +1123,16 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     }));
   }
 
-  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口 */
+  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口（先核对当前仓、代次与分支仍匹配有效拒推记录；清理时机延后至 Pull 忙碌检查与上游预检通过后，P1-01 / P2-02 / P2-07） */
   async function handleRequestPullAfterNff(): Promise<void> {
-    const repoId = repoStore.activeRepoId;
-    if (repoId !== null) {
-      repoOperationState.setRepoNonFastForwardState(repoId, false);
+    const activeEntry = repoOperationState.getActiveNffEntry(
+      repoStore.snapshot,
+      repoStore.selectionGeneration,
+    );
+    if (activeEntry === null) {
+      return;
     }
+    // P2-07：绝不在忙碌校验与上游预检前提前清除拒推与刷新告警，复用 executeSyncOperation 通过预检后的清理路径
     await runSyncPull({ strategy: deps.getActivePullStrategy() }).catch(() => {});
   }
 

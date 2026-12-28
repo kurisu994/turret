@@ -69,6 +69,7 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
     switchedRepo: boolean,
     options?: {
       skipRefsReload?: boolean;
+      refreshFailed?: boolean;
     },
   ): void {
     deps.focusStore.syncFromRepoSnapshot(nextSnap, {
@@ -151,7 +152,9 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       draftStore.syncRepoSnapshot(nextSnap);
       actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
 
-      // R1-P1-15 & P2-03：同仓外部 HEAD、分支或状态版本变化时定向失效历史与引用缓存，并清除失效的旧分支非快进提示
+      // R1-P1-15 & P2-01 & P2-03：同仓外部 HEAD 或分支变化时清除旧分支非快进提示；
+      // 同仓 HEAD 未变且本次快照并非降级刷新失败响应时，仅登记「快照刷新已实际接纳」（覆盖同版本手动刷新与版本推进），
+      // 严禁仅凭 stateVersion 推进提前清除拒推刷新告警，须与引用树刷新双确认后方可清除。
       if (headChanged) {
         deps.repoOperationState.setRepoNonFastForwardState(nextSnap.repoId, false);
         deps.bumpHistoryRefreshSeq();
@@ -160,10 +163,21 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
             invalidateHistoryOnRefChange: false,
           });
         }
-      } else if (stateVersionAdvanced && options?.skipRefsReload !== true) {
-        void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
-          invalidateHistoryOnRefChange: true,
-        });
+      } else {
+        if (options?.refreshFailed !== true) {
+          deps.repoOperationState.recordNonFastForwardSnapshotRefreshed(
+            nextSnap.repoId,
+            {
+              selectionGeneration: repoStore.selectionGeneration,
+              stateVersion: nextSnap.stateVersion,
+            },
+          );
+        }
+        if (stateVersionAdvanced && options?.skipRefsReload !== true) {
+          void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
+            invalidateHistoryOnRefChange: true,
+          });
+        }
       }
     }
   }

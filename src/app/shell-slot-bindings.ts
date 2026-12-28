@@ -268,6 +268,15 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get nonFastForwardDetail() {
       return shellDerived.activePushNffDetail;
     },
+    get nonFastForwardRefreshFailed() {
+      return shellDerived.activePushNffRefreshFailed;
+    },
+    get nonFastForwardRefreshError() {
+      return shellDerived.activePushNffRefreshError;
+    },
+    get nonFastForwardRefreshStatus() {
+      return shellDerived.activePushNffRefreshStatus;
+    },
     get branchCreateDialogOpen() {
       return ui.branchCreateDialogOpen;
     },

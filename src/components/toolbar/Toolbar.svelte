@@ -107,6 +107,9 @@
     pullStrategy = undefined,
     rejectedNonFastForward = false,
     nonFastForwardDetail = null,
+    nonFastForwardRefreshFailed = false,
+    nonFastForwardRefreshError = null,
+    nonFastForwardRefreshStatus = undefined,
     branchCreateDialogOpen = undefined,
     branchCreateOpenToken = 0,
     branchDefaultStartPoint = null,
@@ -181,6 +184,9 @@
     getSyncState: () => syncState ?? null,
     getRejectedNonFastForward: () => rejectedNonFastForward,
     getNonFastForwardDetail: () => nonFastForwardDetail,
+    getNonFastForwardRefreshFailed: () => nonFastForwardRefreshFailed,
+    getNonFastForwardRefreshError: () => nonFastForwardRefreshError,
+    getNonFastForwardRefreshStatus: () => nonFastForwardRefreshStatus,
     getOnCancelSync: () => onCancelSync,
     getOnDismissSyncError: () => onDismissSyncError,
   });
@@ -610,6 +616,9 @@
     {pullStrategy}
     {rejectedNonFastForward}
     {nonFastForwardDetail}
+    {nonFastForwardRefreshFailed}
+    {nonFastForwardRefreshError}
+    {nonFastForwardRefreshStatus}
     {actions}
     {runtimeContext}
     deliveredWaves={effectiveDeliveredWaves}

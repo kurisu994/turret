@@ -36,7 +36,11 @@
 <script lang="ts">
   // 工具栏 Push / 显式 Publish 控件实现（严格三态上游守卫 + 非快进拒推指引 + AuthWaiting + 取消与恢复）
   import { onDestroy, untrack } from 'svelte';
-  import { readSyncErrorIdentity } from '../../app/sync-outcome';
+  import {
+    formatRefreshErrorForSyncOutcome,
+    readSyncErrorIdentity,
+  } from '../../app/sync-outcome';
+  import { redactActivityText } from './Activity.redact';
   import PushStatusFeedback from './PushStatusFeedback.svelte';
   import {
     derivePushViewState,
@@ -53,6 +57,9 @@
     pushState = null,
     rejectedNonFastForward = false,
     nonFastForwardDetail = null,
+    nonFastForwardRefreshFailed = false,
+    nonFastForwardRefreshError = null,
+    nonFastForwardRefreshStatus = undefined,
     actions = undefined,
     focusScope = undefined,
     isTextInputFocused = undefined,
@@ -279,6 +286,9 @@
       pushState: scopedPushState,
       rejectedNonFastForward,
       nonFastForwardDetail,
+      nonFastForwardRefreshFailed,
+      nonFastForwardRefreshError,
+      nonFastForwardRefreshStatus,
       currentNffBinding,
       pendingPush,
       localCancelling,
@@ -390,19 +400,37 @@
           return;
         }
         if (result !== undefined && result !== null && result.rejectedNonFastForward) {
-          // 仅当仓库、选择代次、当前分支与 HEAD OID 未发生切换时才绑定并展示本地非快进拒推状态（P2-03 / R2-P1-01）
+          // 若外部控制器已经接管本次非快进拒推，则不再写入本地副本，避免覆盖外部清洗后的刷新文案与补偿刷新收口（P1-02 / P2-05 / P2-06）
           const latestBinding = currentNffBinding;
           if (
+            !rejectedNonFastForward &&
             latestBinding.repoId === capturedRepoId &&
             latestBinding.branchName === capturedBranchName &&
             latestBinding.headOid === capturedHeadOid
           ) {
             const diag = result.diagnosticOutput.trim();
+            const refreshFailed = result.refreshFailed === true;
+            const rawRefreshErr =
+              refreshFailed &&
+              typeof result.refreshError === 'string' &&
+              result.refreshError.trim().length > 0
+                ? result.refreshError.trim()
+                : null;
+            const sanitizedRefreshErr =
+              rawRefreshErr !== null
+                ? formatRefreshErrorForSyncOutcome(
+                    redactActivityText(rawRefreshErr),
+                    'rejected_non_fast_forward',
+                  )
+                : null;
             localNonFastForwardRecord = {
               repoId: capturedRepoId,
               branchName: capturedBranchName,
               headOid: capturedHeadOid,
               detail: diag.length > 0 ? diag : null,
+              refreshFailed,
+              refreshError: sanitizedRefreshErr,
+              refreshStatus: refreshFailed ? 'retrying' : 'idle',
             };
           }
         }
@@ -637,6 +665,9 @@
       isCancelling={viewState.isCancelling}
       showNonFastForward={viewState.showNonFastForward}
       effectiveNonFastForwardDetail={viewState.effectiveNonFastForwardDetail}
+      nonFastForwardRefreshFailed={viewState.effectiveNonFastForwardRefreshFailed}
+      nonFastForwardRefreshError={viewState.effectiveNonFastForwardRefreshError}
+      nonFastForwardRefreshStatus={viewState.effectiveNonFastForwardRefreshStatus}
       effectiveError={viewState.effectiveError}
       onCancel={() => void handleCancelClick()}
       {onRequestPull}

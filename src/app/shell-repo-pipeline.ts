@@ -251,11 +251,13 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
   return {
     isSameActiveRepoSession,
     loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    loadRefsForActiveRepoWithStatus: refsLoader.loadRefsForActiveRepoWithStatus,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
     applyTransactionalRepoAndRefs: repoSnapshot.applyTransactionalRepoAndRefs,
     handleIncomingSnapshot: repoSnapshot.handleIncomingSnapshot,
     handleRefreshRepo: repoSnapshot.handleRefreshRepo,
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
+    rescanRepoSnapshotWithStatus: repoSnapshot.rescanRepoSnapshotWithStatus,
     runRepoOperationExit: repoWrite.runRepoOperationExit,
     runStageOrUnstagePaths: repoWrite.runStageOrUnstagePaths,
     executeRepoCommit: repoWrite.executeRepoCommit,

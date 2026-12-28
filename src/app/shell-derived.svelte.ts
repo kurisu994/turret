@@ -1,5 +1,11 @@
 // 应用壳只读响应式派生投影（Svelte 5 Runes）：集中聚合视图、能力、侧栏、历史、Diff 与 AI 就绪态派生，零写操作与零副作用。
-import type { FileStatusEntry, PullStrategy, RefTreeSnapshot } from '$lib/ipc';
+import {
+  getIpcTransportAdapter,
+  isTauriRuntime,
+  type FileStatusEntry,
+  type PullStrategy,
+  type RefTreeSnapshot,
+} from '$lib/ipc';
 import { draftStore } from '$stores/draft.svelte';
 import {
   detectKeyboardPlatform,
@@ -229,13 +235,64 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   );
 
   const activePushNffEntry = $derived.by(() =>
-    repoOperationState.getActiveNffEntry(repoStore.snapshot),
+    repoOperationState.getActiveNffEntry(
+      repoStore.snapshot,
+      repoStore.selectionGeneration,
+    ),
   );
 
   const activePushRejectedNff = $derived<boolean>(activePushNffEntry !== null);
 
   const activePushNffDetail = $derived<string | null>(
     activePushNffEntry?.detail ?? null,
+  );
+
+  const activePushNffRefreshFailed = $derived<boolean>(
+    activePushNffEntry?.refreshFailed === true,
+  );
+
+  const activePushNffRefreshError = $derived<string | null>(
+    activePushNffEntry?.refreshError ?? null,
+  );
+
+  const activePushNffRefreshStatus = $derived(
+    activePushNffEntry?.refreshFailed === true
+      ? (activePushNffEntry.refreshStatus ?? 'retrying')
+      : ('idle' as const),
+  );
+
+  /**
+   * 冷启动隔离态尚未就绪判断（P2-03）：
+   * - 仅当存在真实 Tauri 或 IPC 适配器且 `bootstrap` 尚未返回（status 为 idle/loading）时为 true；
+   * - 一旦 `bootstrap` 返回（即使旧版本省略 `isolatedMode` 字段），立即解除等待并按非隔离兼容处理；
+   * - 非 Tauri 浏览器预览回退态（`isNonTauriFallback`）不阻塞。
+   */
+  const isCloneIsolationStatePending = $derived<boolean>(
+    repoStore.bootstrap === null &&
+      !repoStore.isNonTauriFallback &&
+      (isTauriRuntime() || getIpcTransportAdapter() !== null) &&
+      (repoStore.bootstrapStatus === 'idle' ||
+        repoStore.bootstrapStatus === 'loading'),
+  );
+
+  /**
+   * 冷启动引导失败保护（P2-01）：
+   * - 当存在真实 Tauri 或 IPC 适配器且 `bootstrapStatus === 'failed'`（ping 握手失败、引导 IPC 拒绝或响应契约非法）时，
+   *   仍无法确认运行环境隔离状态，必须继续阻止前台交互认证与提交，并展示中文错误与重试入口；
+   * - 成功返回但缺少 `isolatedMode` 字段的旧版载荷进入 `ready` 后仍按非隔离兼容开放。
+   */
+  const isCloneIsolationStateFailed = $derived<boolean>(
+    repoStore.bootstrap === null &&
+      !repoStore.isNonTauriFallback &&
+      (isTauriRuntime() || getIpcTransportAdapter() !== null) &&
+      repoStore.bootstrapStatus === 'failed',
+  );
+
+  const cloneIsolationErrorMessage = $derived<string | null>(
+    isCloneIsolationStateFailed
+      ? (repoStore.lastError?.message ??
+          '运行环境初始化失败，无法确认隔离认证策略。')
+      : null,
   );
 
   const activeSyncActivityForCurrentRepo = $derived<SyncActivityState>(
@@ -423,6 +480,24 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     },
     get activePushNffDetail() {
       return activePushNffDetail;
+    },
+    get activePushNffRefreshFailed() {
+      return activePushNffRefreshFailed;
+    },
+    get activePushNffRefreshError() {
+      return activePushNffRefreshError;
+    },
+    get activePushNffRefreshStatus() {
+      return activePushNffRefreshStatus;
+    },
+    get isCloneIsolationStatePending() {
+      return isCloneIsolationStatePending;
+    },
+    get isCloneIsolationStateFailed() {
+      return isCloneIsolationStateFailed;
+    },
+    get cloneIsolationErrorMessage() {
+      return cloneIsolationErrorMessage;
     },
     get activeSyncActivityForCurrentRepo() {
       return activeSyncActivityForCurrentRepo;

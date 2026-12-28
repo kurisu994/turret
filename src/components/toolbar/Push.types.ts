@@ -3,6 +3,7 @@ import type { CommandError, HeadKind, RepoSnapshot } from '$lib/ipc';
 import type { RefTreeSnapshot, SyncAuthMode, SyncOperationResponse } from '$lib/ipc_m11';
 import type { ActionsStore } from '$stores/actions.svelte';
 import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelte';
+import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
 import type { PushLocalFeedbackState } from './Push.viewState';
 import type { SyncFeedbackDismissContext } from './Sync.types';
 
@@ -99,6 +100,12 @@ export interface PushProps {
   rejectedNonFastForward?: boolean;
   /** 非快进拒推时的补充诊断文案（可选） */
   nonFastForwardDetail?: string | null;
+  /** 非快进拒推同时伴随写后状态刷新失败时为 true（P2-08） */
+  nonFastForwardRefreshFailed?: boolean;
+  /** 非快进拒推伴随刷新失败时的脱敏原因说明（P2-08） */
+  nonFastForwardRefreshError?: string | null;
+  /** 非快进拒推伴随写后刷新失败时的补偿刷新状态（idle / retrying / failed，P2-06） */
+  nonFastForwardRefreshStatus?: NonFastForwardRefreshStatus;
   /** 关联的全局或隔离 ActionsStore */
   actions?: ActionsStore;
   /** 当前焦点作用域覆盖 */

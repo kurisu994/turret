@@ -47,6 +47,15 @@ export type BranchFeedbackOperation =
   | 'rebase'
   | 'operation_exit';
 
+/** 主壳通知来源归属元信息（用于精准清理同仓/同会话的旧同步通知，绝不误清其他业务通知） */
+export interface ShellNoticeOrigin {
+  domain: 'sync';
+  repoId: string;
+  selectionGeneration: number;
+  operationKind: 'fetch' | 'pull' | 'push';
+  operationId: string;
+}
+
 /** 结构化主壳通知载荷 */
 export interface ShellNoticePayload {
   /** 可选单调递增唯一标识，用于直接传递结构化通知而免于依赖文本反查（P2-10） */
@@ -57,6 +66,8 @@ export interface ShellNoticePayload {
   nextStep: string | null;
   category?: BranchOutcomeCategory;
   errorCode?: CommandErrorCode | null;
+  /** 可选来源归属元信息（仅需要按会话定向覆盖/清理的通知附加） */
+  origin?: ShellNoticeOrigin | null;
 }
 
 /** ShellNotices 对外兼容入参（同时兼容既有 string | null 与结构化通知对象） */
