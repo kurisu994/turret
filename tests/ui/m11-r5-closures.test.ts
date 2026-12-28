@@ -27,6 +27,14 @@ import { draftStore } from '$stores/draft.svelte';
 import { layoutStore } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import {
+  COMMIT_KIND_TAG_WIDTH_PX,
+  COMMIT_ROW_OVERFLOW_COMPACT_PAD_RIGHT_PX,
+  COMMIT_SUBJECT_LINE_COMPACT_GAP_PX,
+  COMMIT_SUBJECT_LINE_GAP_PX,
+  MIN_COMMIT_SUBJECT_RESERVE_PX,
+  estimateCommitRefOverflowPillWidthPx,
+} from '../../src/components/commit-list/commit-list-refs';
+import {
   compileClientSvelteComponent,
   createInMemorySvelteRenderer,
   flushMicrotasks,
@@ -534,6 +542,338 @@ describe('Turret M1.1 第五轮端到端内存 UI 回归（P2-05 / P2-07）', ()
       if (mounted !== null) {
         unmount(mounted);
       }
+      restoreGlobals();
+    }
+  });
+
+  it('UI-1：App.svelte 端到端验证 Bookmarks 视图下短仓名 clone-small 启用宽松上限，切回 Working Copy / History 恢复紧凑收缩态', async () => {
+    const repoId = 'repo-ui1-clone-small';
+    const snap = makeSnapshot({
+      repoId,
+      worktreePath: '/tmp/clone-small',
+      gitDirPath: '/tmp/clone-small/.git',
+      stateVersion: 10,
+      headBranch: 'main',
+    });
+    const refs = makeRefs(repoId, 10);
+
+    setIpcTransportAdapter({
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        switch (command) {
+          case IPC_COMMANDS.PING: {
+            const nonce = (args?.request as { nonce: string }).nonce;
+            return asIpcResult<T>({
+              pong: 'pong',
+              nonce,
+              serverTimestampMs: 1_735_300_000_000,
+              platform: 'macos',
+            });
+          }
+          case IPC_COMMANDS.APP_BOOTSTRAP:
+            return asIpcResult<T>(makeBootstrap());
+          case IPC_COMMANDS.WINDOW_FOCUS_OR_OPEN_REPO: {
+            const req = args?.request as WindowFocusRequest;
+            return asIpcResult<T>({
+              outcome: 'OpenedNew',
+              windowLabel: req.preferredWindowLabel ?? 'main',
+              repoId: snap.repoId,
+              canonicalWorktreePath: snap.worktreePath,
+              canonicalGitDirPath: snap.gitDirPath,
+              snapshot: structuredClone(snap),
+            } satisfies WindowFocusResponse);
+          }
+          case IPC_COMMANDS.REPO_GET_SNAPSHOT:
+            return asIpcResult<T>(structuredClone(snap));
+          case IPC_COMMANDS.REPO_LIST_REFS:
+            return asIpcResult<T>(refs);
+          case IPC_COMMANDS.REPO_LIST_HISTORY:
+            return asIpcResult<T>({
+              repoId,
+              refName: 'refs/heads/main',
+              entries: [],
+              nextCursor: null,
+              hasMore: false,
+            });
+          case IPC_COMMANDS.BOOKMARKS_LIST:
+            return asIpcResult<T>(makeEmptyBookmarks());
+          case IPC_COMMANDS.LAYOUT_LOAD:
+            return asIpcResult<T>({ ...DEFAULT_MAIN_LAYOUT });
+          case IPC_COMMANDS.LAYOUT_SAVE:
+            return asIpcResult<T>(undefined);
+          case IPC_COMMANDS.ACTION_DISPATCH: {
+            const actionId = typeof args?.actionId === 'string' ? args.actionId : '';
+            if (actionId === 'ai.secret.status') {
+              return asIpcResult<T>({
+                configured: false,
+                confirmedConfigVersion: 0,
+                activeConfigVersion: null,
+                hasBoundEndpoint: false,
+                boundEndpointFingerprint: null,
+                endpointBindingRequired: false,
+              });
+            }
+            return asIpcResult<T>(null);
+          }
+          default:
+            return asIpcResult<T>(null);
+        }
+      },
+    });
+
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    try {
+      const ClientApp = await compileClientSvelteComponent<
+        Record<string, unknown>
+      >('src/App.svelte', host.renderer);
+      mounted = mount(ClientApp, {
+        target: root,
+        renderer: host.renderer,
+        props: { windowLabel: 'main', windowBridge: null },
+      });
+      await flushAsyncTicks(16);
+      await openRepoThroughToolbar(host, root, '/tmp/clone-small');
+
+      const toolbarRoot = host.findByTestId(root, 'toolbar-root')!;
+      const repoSummary = host.findByTestId(root, 'toolbar-repo-summary')!;
+      const repoName = host.findByTestId(root, 'toolbar-repo-name')!;
+
+      // 1. Working Copy 仓库视图保持紧凑上限
+      expect(toolbarRoot.getAttribute('data-active-view')).toBe('working_copy');
+      expect(repoSummary.getAttribute('data-relaxed-width')).toBe('false');
+      expect(host.getTextContent(repoName).trim()).toBe('clone-small');
+      expect(repoName.getAttribute('title')).toContain('clone-small');
+
+      // 2. 切入 Bookmarks 视图 -> 工具栏摘要启用宽松宽度，完整展示短仓名
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-bookmarks')!, 'click');
+      await flushAsyncTicks(8);
+      expect(toolbarRoot.getAttribute('data-active-view')).toBe('bookmarks');
+      expect(repoSummary.getAttribute('data-relaxed-width')).toBe('true');
+      expect(host.getTextContent(repoName).trim()).toBe('clone-small');
+
+      // 3. 切入 History 视图 -> 恢复紧凑收缩态以与长 Ref 胶囊共存
+      host.dispatchEvent(host.findByTestId(root, 'shell-view-tab-history')!, 'click');
+      await flushAsyncTicks(10);
+      expect(toolbarRoot.getAttribute('data-active-view')).toBe('history');
+      expect(repoSummary.getAttribute('data-relaxed-width')).toBe('false');
+      expect(host.findByTestId(root, 'history-active-ref-pill')).not.toBeNull();
+    } finally {
+      if (mounted !== null) {
+        unmount(mounted);
+      }
+      restoreGlobals();
+    }
+  });
+
+  it('UI-3：完整挂载 CommitList 在 280px 中栏下准确渲染两位（+10）与三位数（+128）溢出徽章并保留提交标题空间', async () => {
+    const host = createInMemorySvelteRenderer();
+    const restoreGlobals = host.installDomGlobals();
+    const root = host.createHostRoot();
+    let mounted: Record<string, unknown> | null = null;
+
+    const observedCallbacks = new Set<() => void>();
+    const prevInnerWidth = (globalThis.window as { innerWidth?: number }).innerWidth;
+    const prevResizeObserver = globalThis.ResizeObserver;
+
+    class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+        observedCallbacks.add(cb);
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {
+        observedCallbacks.delete(this.cb);
+      }
+    }
+
+    Object.defineProperty(globalThis.window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 1280,
+    });
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: MockResizeObserver,
+    });
+
+    try {
+      const ClientCommitList = await compileClientSvelteComponent<
+        Record<string, unknown>
+      >('src/components/commit-list/CommitList.svelte', host.renderer);
+
+      const makeOid = (n: number) => n.toString(16).padStart(40, '0');
+      const makeRefsList = (count: number): string[] =>
+        Array.from({ length: count }, (_, i) =>
+          i === 0 ? 'HEAD -> main' : `tag: rel-${i}`,
+        );
+
+      const rootCommit: CommitSummaryEntry = {
+        oid: makeOid(1),
+        shortOid: makeOid(1).slice(0, 7),
+        parentOids: [],
+        subject: 'Root commit',
+        authorName: 'Kurisu',
+        authorEmail: 'kurisu@example.invalid',
+        authorTimestampSec: 1735300000,
+        committerTimestampSec: 1735300000,
+        isHead: false,
+        isMerge: false,
+        isRoot: true,
+        refBadges: [],
+      };
+      const branches: CommitSummaryEntry[] = Array.from({ length: 8 }, (_, i) => ({
+        oid: makeOid(20 + i),
+        shortOid: makeOid(20 + i).slice(0, 7),
+        parentOids: [rootCommit.oid],
+        subject: `Lane ${i} commit`,
+        authorName: 'Kurisu',
+        authorEmail: 'kurisu@example.invalid',
+        authorTimestampSec: 1735300100 + i,
+        committerTimestampSec: 1735300100 + i,
+        isHead: false,
+        isMerge: false,
+        isRoot: false,
+        refBadges: [],
+      }));
+      const mergeTenRefs: CommitSummaryEntry = {
+        oid: makeOid(101),
+        shortOid: makeOid(101).slice(0, 7),
+        parentOids: [branches[0].oid, branches[7].oid],
+        subject: 'Merge ten refs on narrow 280px column',
+        authorName: 'Kurisu',
+        authorEmail: 'kurisu@example.invalid',
+        authorTimestampSec: 1735300500,
+        committerTimestampSec: 1735300500,
+        isHead: true,
+        isMerge: true,
+        isRoot: false,
+        refBadges: makeRefsList(10),
+      };
+      const mergeHundredRefs: CommitSummaryEntry = {
+        oid: makeOid(102),
+        shortOid: makeOid(102).slice(0, 7),
+        parentOids: [branches[1].oid, branches[6].oid],
+        subject: 'Merge 128 refs on narrow 280px column',
+        authorName: 'Kurisu',
+        authorEmail: 'kurisu@example.invalid',
+        authorTimestampSec: 1735300400,
+        committerTimestampSec: 1735300400,
+        isHead: false,
+        isMerge: true,
+        isRoot: false,
+        refBadges: makeRefsList(128),
+      };
+
+      mounted = mount(ClientCommitList, {
+        target: root,
+        renderer: host.renderer,
+        props: {
+          repoId: 'repo-ui3-overflow-digits',
+          entries: [mergeTenRefs, mergeHundredRefs, ...branches, rootCommit],
+          rowHeight: 52,
+          viewportHeight: 560,
+          overscan: 4,
+        },
+      });
+      await flushAsyncTicks(6);
+
+      const viewport = host.findByTestId(root, 'commit-list-viewport')! as TestElementNode & {
+        clientWidth: number;
+      };
+      viewport.clientWidth = 280;
+      for (const cb of observedCallbacks) {
+        cb();
+      }
+      await flushAsyncTicks(8);
+
+      const rows = host.findAllByTestId(root, 'commit-list-row');
+      const overflowBadges = host.findAllByTestId(root, 'commit-ref-overflow-badge');
+      const badgeGroups = host.findAllByTestId(root, 'commit-ref-badges');
+      const svgs = host.findAllByTestId(root, 'commit-graph-svg');
+      expect(overflowBadges).toHaveLength(2);
+      expect(svgs.every((svg) => svg.getAttribute('width') === '78')).toBe(true);
+
+      const texts = overflowBadges.map((el) => host.getTextContent(el).trim());
+      expect(texts).toContain('+10');
+      expect(texts).toContain('+128');
+
+      const rowTen = rows.find(
+        (el) => el.getAttribute('data-commit-oid') === mergeTenRefs.oid,
+      )!;
+      const rowHundred = rows.find(
+        (el) => el.getAttribute('data-commit-oid') === mergeHundredRefs.oid,
+      )!;
+      expect(rowTen.getAttribute('data-overflow-compact')).toBe('false');
+      expect(rowHundred.getAttribute('data-overflow-compact')).toBe('true');
+
+      for (const expectedCount of [10, 128] as const) {
+        const badge = overflowBadges.find(
+          (el) => el.getAttribute('data-overflow-count') === String(expectedCount),
+        )!;
+        expect(badge).toBeDefined();
+        expect(host.getTextContent(badge).trim()).toBe(`+${expectedCount}`);
+        expect(badge.getAttribute('title')).toContain(`tag: rel-${expectedCount - 1}`);
+
+        const group = badgeGroups.find(
+          (el) => el.getAttribute('data-hidden-badge-count') === String(expectedCount),
+        )!;
+        expect(group).toBeDefined();
+        const effectiveMax = Number(
+          group.getAttribute('data-group-effective-max-width-px'),
+        );
+        expect(effectiveMax).toBeGreaterThanOrEqual(
+          estimateCommitRefOverflowPillWidthPx(expectedCount),
+        );
+        if (expectedCount === 10) {
+          expect(effectiveMax).toBe(28);
+          expect(
+            280 -
+              (6 + 12 + 8) -
+              78 -
+              effectiveMax -
+              (COMMIT_SUBJECT_LINE_GAP_PX +
+                COMMIT_KIND_TAG_WIDTH_PX +
+                COMMIT_SUBJECT_LINE_GAP_PX),
+          ).toBeGreaterThanOrEqual(MIN_COMMIT_SUBJECT_RESERVE_PX);
+        } else {
+          // 统一按生产 CSS 允许的最大标签宽 44px（--commit-kind-tag-max-width）与紧凑行留白核算标题保底 >= 96px
+          expect(
+            280 -
+              (6 + COMMIT_ROW_OVERFLOW_COMPACT_PAD_RIGHT_PX + 8) -
+              78 -
+              effectiveMax -
+              (COMMIT_SUBJECT_LINE_COMPACT_GAP_PX +
+                COMMIT_KIND_TAG_WIDTH_PX +
+                COMMIT_SUBJECT_LINE_COMPACT_GAP_PX),
+          ).toBeGreaterThanOrEqual(MIN_COMMIT_SUBJECT_RESERVE_PX);
+        }
+      }
+
+      const subjects = host
+        .findAllByTestId(root, 'commit-row-subject')
+        .map((el) => host.getTextContent(el).trim());
+      expect(subjects).toContain('Merge ten refs on narrow 280px column');
+      expect(subjects).toContain('Merge 128 refs on narrow 280px column');
+    } finally {
+      if (mounted !== null) {
+        unmount(mounted);
+      }
+      Object.defineProperty(globalThis.window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: prevResizeObserver,
+      });
       restoreGlobals();
     }
   });
