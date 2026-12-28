@@ -177,7 +177,7 @@
   .settings-drawer {
     display: flex;
     flex-direction: column;
-    max-height: 45%;
+    max-height: 75%;
     border-bottom: var(--space-hairline) solid var(--border-strong);
     background: var(--bg-panel);
     overflow: hidden;
@@ -192,6 +192,7 @@
     padding: var(--space-1) var(--space-3);
     background: var(--bg-toolbar);
     border-bottom: var(--space-hairline) solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .settings-tabs {
@@ -218,6 +219,8 @@
   }
 
   .settings-drawer-body {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     padding: var(--space-2) var(--space-3);
   }
