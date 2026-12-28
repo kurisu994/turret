@@ -13,10 +13,13 @@ pub(super) const RENAME_EXCL: std::ffi::c_uint = 0x0000_0004;
 pub(super) const PC_CASE_SENSITIVE: std::ffi::c_int = 11;
 pub(super) const O_NONBLOCK_DARWIN: std::ffi::c_int = 0x0004;
 pub(super) const O_NOFOLLOW_DARWIN: std::ffi::c_int = 0x0100;
+pub(super) const O_NOCTTY_DARWIN: std::ffi::c_int = 0x0002_0000;
 pub(super) const O_DIRECTORY_DARWIN: std::ffi::c_int = 0x0010_0000;
 pub(super) const O_CLOEXEC_DARWIN: std::ffi::c_int = 0x0100_0000;
-const F_GETFL_DARWIN: std::ffi::c_int = 3;
-const F_SETFL_DARWIN: std::ffi::c_int = 4;
+pub(super) const F_GETFD_DARWIN: std::ffi::c_int = 1;
+pub(super) const FD_CLOEXEC_DARWIN: std::ffi::c_int = 1;
+pub(super) const F_GETFL_DARWIN: std::ffi::c_int = 3;
+pub(super) const F_SETFL_DARWIN: std::ffi::c_int = 4;
 pub(super) const AT_FDCWD_DARWIN: std::ffi::c_int = -2;
 pub(super) const AT_REMOVEDIR_DARWIN: std::ffi::c_int = 0x0080;
 pub(super) const RENAME_SWAP_DARWIN: std::ffi::c_uint = 0x0000_0002;
@@ -25,6 +28,8 @@ pub(super) const O_CREAT_DARWIN: std::ffi::c_int = 0x0200;
 pub(super) const O_EXCL_DARWIN: std::ffi::c_int = 0x0800;
 pub(super) const ENOENT_DARWIN: i32 = 2;
 pub(super) const EINTR_DARWIN: i32 = 4;
+pub(super) const EIO_DARWIN: i32 = 5;
+pub(super) const EAGAIN_DARWIN: i32 = 35;
 pub(super) const EEXIST_DARWIN: i32 = 17;
 pub(super) const EXDEV_DARWIN: i32 = 18;
 pub(super) const ENOTDIR_DARWIN: i32 = 20;
@@ -33,6 +38,60 @@ pub(super) const EINVAL_DARWIN: i32 = 22;
 pub(super) const ENOTSUP_DARWIN: i32 = 45;
 pub(super) const ELOOP_DARWIN: i32 = 62;
 pub(super) const ESTALE_DARWIN: i32 = 70;
+pub(super) const POLLIN_DARWIN: i16 = 0x0001;
+pub(super) const POLLERR_DARWIN: i16 = 0x0008;
+pub(super) const POLLHUP_DARWIN: i16 = 0x0010;
+pub(super) const POLLNVAL_DARWIN: i16 = 0x0020;
+pub(super) const OPOST_DARWIN: u64 = 0x0001;
+pub(super) const ONLCR_DARWIN: u64 = 0x0002;
+pub(super) const ECHO_DARWIN: u64 = 0x0008;
+pub(super) const ECHONL_DARWIN: u64 = 0x0010;
+pub(super) const ISIG_DARWIN: u64 = 0x0080;
+pub(super) const TCSANOW_DARWIN: std::ffi::c_int = 0;
+pub(super) const TIOCSWINSZ_DARWIN: std::ffi::c_ulong = 0x8008_7467;
+#[cfg(test)]
+pub(super) const TIOCGWINSZ_DARWIN: std::ffi::c_ulong = 0x4008_7468;
+
+/// macOS `<poll.h>` `struct pollfd` 精确 ABI 布局
+#[repr(C)]
+pub(super) struct DarwinPollFd {
+    pub(super) fd: std::ffi::c_int,
+    pub(super) events: i16,
+    pub(super) revents: i16,
+}
+
+/// macOS `<sys/termios.h>` `struct termios` 精确 ABI 布局（固定 72 字节，aarch64/x86_64 零偏差）
+#[repr(C)]
+pub(super) struct DarwinTermios {
+    pub(super) c_iflag: u64,
+    pub(super) c_oflag: u64,
+    pub(super) c_cflag: u64,
+    pub(super) c_lflag: u64,
+    pub(super) c_cc: [u8; 20],
+    pub(super) c_ispeed: u64,
+    pub(super) c_ospeed: u64,
+}
+
+/// macOS `<sys/ttycom.h>` `struct winsize` 精确 ABI 布局（固定 8 字节）
+#[repr(C)]
+pub(super) struct DarwinWinSize {
+    pub(super) ws_row: u16,
+    pub(super) ws_col: u16,
+    pub(super) ws_xpixel: u16,
+    pub(super) ws_ypixel: u16,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DarwinPollFd>() == 8);
+    assert!(std::mem::size_of::<DarwinTermios>() == 72);
+    assert!(std::mem::offset_of!(DarwinTermios, c_oflag) == 8);
+    assert!(std::mem::offset_of!(DarwinTermios, c_lflag) == 24);
+    assert!(std::mem::offset_of!(DarwinTermios, c_cc) == 32);
+    assert!(std::mem::offset_of!(DarwinTermios, c_ispeed) == 56);
+    assert!(std::mem::offset_of!(DarwinTermios, c_ospeed) == 64);
+    assert!(std::mem::size_of::<DarwinWinSize>() == 8);
+    assert!(TIOCSWINSZ_DARWIN == 0x8008_7467);
+};
 
 /// macOS `<sys/proc_info.h>` 中 `struct proc_bsdinfo` 的精确 ABI 布局（固定 136 字节，aarch64/x86_64 零偏差）
 #[repr(C)]
@@ -118,7 +177,32 @@ extern "C" {
         oflag: std::ffi::c_int,
         ...
     ) -> std::ffi::c_int;
-    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    pub(super) fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    pub(super) fn open(
+        path: *const std::ffi::c_char,
+        oflag: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+    pub(super) fn posix_openpt(oflag: std::ffi::c_int) -> std::ffi::c_int;
+    pub(super) fn grantpt(fd: std::ffi::c_int) -> std::ffi::c_int;
+    pub(super) fn unlockpt(fd: std::ffi::c_int) -> std::ffi::c_int;
+    pub(super) fn ptsname_r(
+        fd: std::ffi::c_int,
+        buf: *mut std::ffi::c_char,
+        buflen: usize,
+    ) -> std::ffi::c_int;
+    pub(super) fn poll(
+        fds: *mut DarwinPollFd,
+        nfds: u32,
+        timeout: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    pub(super) fn tcgetattr(fd: std::ffi::c_int, termios_p: *mut DarwinTermios) -> std::ffi::c_int;
+    pub(super) fn tcsetattr(
+        fd: std::ffi::c_int,
+        optional_actions: std::ffi::c_int,
+        termios_p: *const DarwinTermios,
+    ) -> std::ffi::c_int;
+    pub(super) fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
     pub(super) fn readlinkat(
         dirfd: std::ffi::c_int,
         path: *const std::ffi::c_char,

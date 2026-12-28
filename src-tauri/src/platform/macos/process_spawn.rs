@@ -10,6 +10,8 @@ use super::process_identity::{
     current_wall_start_time, probe_pid_alive, record_reap_bound_once, send_signal_pgid,
 };
 use super::process_tree::OsProcessTreeState;
+#[cfg(not(platform_branch_harness))]
+use super::pty::{open_stderr_pty_pair, spawn_pty_stream_consumer};
 
 #[allow(dead_code)]
 pub(crate) struct OsSupervisedStdChild {
@@ -83,6 +85,8 @@ impl OsSupervisedStdChild {
 #[allow(dead_code)]
 pub(crate) struct OsSupervisedAsyncChild {
     child: tokio::process::Child,
+    stderr_pty_master: Option<std::fs::File>,
+    stderr_pty_slave_hold: Option<std::fs::File>,
     reap_bound: std::sync::Arc<std::sync::Mutex<Option<ProcessStartTime>>>,
 }
 
@@ -104,7 +108,67 @@ pub(crate) fn spawn_supervised_async(
         state.attach_pid(pid);
     }
     let reap_bound = state.reap_bound_handle();
-    Ok((OsSupervisedAsyncChild { child, reap_bound }, state))
+    Ok((
+        OsSupervisedAsyncChild {
+            child,
+            stderr_pty_master: None,
+            stderr_pty_slave_hold: None,
+            reap_bound,
+        },
+        state,
+    ))
+}
+
+/// 使用可注入 PTY 分配器启动受监管异步子进程（生产传 `open_stderr_pty_pair`，测试可注入分配失败验证回退管道）
+#[cfg(not(platform_branch_harness))]
+fn spawn_supervised_async_with_pty_opener<O>(
+    cmd: std::process::Command,
+    token: super::super::ProcessTreeToken,
+    open_pty: O,
+) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)>
+where
+    O: FnOnce() -> std::io::Result<(std::fs::File, std::fs::File)>,
+{
+    let Ok((master_file, slave_file)) = open_pty() else {
+        return spawn_supervised_async(cmd, token);
+    };
+    // 经 try_clone（内核 F_DUPFD_CLOEXEC）短暂持有 slave 副本直至 PTY 消费线程完成首次排空，
+    // 防止极短命子进程先退出导致 macOS 内核冲刷未读 stderr 诊断尾部；消费线程启动后立即释放该句柄。
+    let slave_hold = slave_file.try_clone().ok();
+
+    let mut tokio_cmd = tokio::process::Command::from(cmd);
+    tokio_cmd
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(slave_file));
+    let child = tokio_cmd.spawn()?;
+    drop(tokio_cmd);
+
+    let mut state = OsProcessTreeState::new(token);
+    if let Some(pid) = child.id() {
+        state.attach_pid(pid);
+    }
+    let reap_bound = state.reap_bound_handle();
+    Ok((
+        OsSupervisedAsyncChild {
+            child,
+            stderr_pty_master: Some(master_file),
+            stderr_pty_slave_hold: slave_hold,
+            reap_bound,
+        },
+        state,
+    ))
+}
+
+/// 启动受监管异步子进程并仅为 stderr 分配伪终端（PTY），stdout 保持管道；
+/// 若伪终端创建或 termios 配置失败则安全回退至原有管道模式，不影响进程组隔离与退出确认。
+#[cfg(not(platform_branch_harness))]
+pub(crate) fn spawn_supervised_async_with_stderr_pty(
+    cmd: std::process::Command,
+    token: super::super::ProcessTreeToken,
+) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+    spawn_supervised_async_with_pty_opener(cmd, token, open_stderr_pty_pair)
 }
 
 #[cfg(not(platform_branch_harness))]
@@ -133,6 +197,21 @@ impl OsSupervisedAsyncChild {
         sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         monitor: super::super::PipeEofMonitor,
     ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+        if let Some(master_file) = self.stderr_pty_master.take() {
+            let slave_hold = self.stderr_pty_slave_hold.take();
+            return Some(spawn_pty_stream_consumer(
+                master_file,
+                slave_hold,
+                move |chunk| {
+                    let mut guard = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.extend_from_slice(chunk);
+                },
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ));
+        }
         let stream = self.child.stderr.take()?;
         Some(tokio::spawn(read_tokio_stream_into(
             stream,
@@ -167,6 +246,16 @@ impl OsSupervisedAsyncChild {
     where
         F: FnMut(&[u8]) + Send + 'static,
     {
+        if let Some(master_file) = self.stderr_pty_master.take() {
+            let slave_hold = self.stderr_pty_slave_hold.take();
+            return Some(spawn_pty_stream_consumer(
+                master_file,
+                slave_hold,
+                on_chunk,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ));
+        }
         let stream = self.child.stderr.take()?;
         Some(tokio::spawn(read_tokio_stream_with_consumer(
             stream,
@@ -234,4 +323,70 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
 #[cfg(not(platform_branch_harness))]
 pub(crate) async fn is_process_group_alive_async(pid: u32) -> std::io::Result<bool> {
     probe_pgid_alive(pid)
+}
+
+#[cfg(all(test, not(platform_branch_harness)))]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[test]
+    fn macos_pty_allocation_failure_falls_back_cleanly_to_pipe_without_losing_stderr() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("构建 Tokio 测试运行时必须成功");
+        rt.block_on(async {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(
+                "test ! -t 2 && printf 'pipe-stdout-ok\\n' && printf 'pipe-stderr-fallback\\rline2\\nno-nl' >&2",
+            );
+            let token = super::super::super::next_process_tree_token();
+            let (mut child, _state) = spawn_supervised_async_with_pty_opener(cmd, token, || {
+                Err(std::io::Error::other("模拟 PTY 分配或 termios 配置失败"))
+            })
+            .expect("PTY 分配失败时必须安全回退至原有管道启动子进程");
+
+            let monitor = super::super::super::PipeEofMonitor::new(true, true);
+            let stdout_buf = Arc::new(StdMutex::new(Vec::<u8>::new()));
+            let stderr_buf = Arc::new(StdMutex::new(Vec::<u8>::new()));
+            let out_task = child
+                .spawn_stdout_reader(Arc::clone(&stdout_buf), monitor.clone())
+                .expect("回退管道后必须存在 stdout 读取任务");
+            let err_task = child
+                .spawn_stderr_reader(Arc::clone(&stderr_buf), monitor.clone())
+                .expect("回退管道后必须存在 stderr 读取任务");
+
+            let status = child.wait().await.expect("等待回退管道子进程退出必须成功");
+            out_task
+                .await
+                .expect("join stdout 读取任务必须成功")
+                .expect("stdout 读取必须成功");
+            err_task
+                .await
+                .expect("join stderr 读取任务必须成功")
+                .expect("stderr 读取必须成功");
+
+            assert!(status.success(), "回退管道下子进程 test ! -t 2 必须成功");
+            assert!(
+                monitor.all_pipes_eof() && !monitor.has_read_failure(),
+                "回退管道完成后必须观测到双通道真实 EOF 且无读取失败"
+            );
+            assert_eq!(
+                stdout_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_slice(),
+                b"pipe-stdout-ok\n"
+            );
+            assert_eq!(
+                stderr_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_slice(),
+                b"pipe-stderr-fallback\rline2\nno-nl"
+            );
+        });
+    }
 }

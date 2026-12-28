@@ -38,6 +38,14 @@ pub(crate) fn spawn_supervised_async(
     Ok((child, state))
 }
 
+/// Windows 端保持原有管道行为，直接复用受监管异步启动路径
+pub(crate) fn spawn_supervised_async_with_stderr_pty(
+    cmd: std::process::Command,
+    token: super::super::ProcessTreeToken,
+) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+    spawn_supervised_async(cmd, token)
+}
+
 fn spawn_dedicated_file_reader(
     thread_name: &'static str,
     mut file: std::fs::File,

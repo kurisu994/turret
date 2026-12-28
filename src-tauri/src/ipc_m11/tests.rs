@@ -911,3 +911,84 @@ fn branch_create_request_track_upstream_is_backward_compatible_and_camel_case() 
         assert_eq!(err.code, AppErrorCode::InvalidInput);
     }
 }
+
+#[test]
+fn clone_progress_parser_supports_unpacking_objects_streaming_and_strict_validation() {
+    // 1. 单块多行 Unpacking objects 解析（含速度、done.、ANSI CSI 序列与大小写变体）均映射到 ClonePhase::Receiving
+    let single = parse_git_clone_progress_chunk(
+        "Unpacking objects:   1% (1/63)\r\
+         Unpacking objects:  50% (32/63), 12.34 KiB | 5.00 KiB/s\x1b[K\r\
+         UNPACKING OBJECTS: 100% (63/63), 24.56 KiB | 10.00 KiB/s, done.\n",
+    );
+    assert_eq!(single.len(), 3);
+    assert_eq!(single[0].phase, ClonePhase::Receiving);
+    assert_eq!(single[0].percent, Some(1));
+    assert_eq!(single[0].received, Some(1));
+    assert_eq!(single[0].total, Some(63));
+
+    assert_eq!(single[1].phase, ClonePhase::Receiving);
+    assert_eq!(single[1].percent, Some(50));
+    assert_eq!(single[1].received, Some(32));
+    assert_eq!(single[1].total, Some(63));
+
+    assert_eq!(single[2].phase, ClonePhase::Receiving);
+    assert_eq!(single[2].percent, Some(100));
+    assert_eq!(single[2].received, Some(63));
+    assert_eq!(single[2].total, Some(63));
+
+    // 2. 跨块 \r 流式分片重组（模拟 <=100 对象限速克隆从 Compressing 100% 62/62 推进到 Unpacking objects 100% 63/63）
+    let mut acc = CloneProgressStreamAccumulator::new();
+    let mut streamed = Vec::new();
+    let chunks: &[&[u8]] = &[
+        b"remote: Compressing objects: 100% (62/62), done.\nUnpacking obj",
+        b"ects:  15% (10/63)\rUnpacking objects:  60% (38",
+        b"/63), 10.00 KiB | 3.50 KiB/s\rUnpacking objects: 100% (63/63), done.",
+    ];
+    for chunk in chunks {
+        streamed.extend(acc.push_bytes(chunk));
+    }
+    streamed.extend(acc.finish());
+
+    assert_eq!(streamed.len(), 4);
+    assert_eq!(streamed[0].phase, ClonePhase::Compressing);
+    assert_eq!(streamed[0].percent, Some(100));
+    assert_eq!(streamed[0].received, Some(62));
+    assert_eq!(streamed[0].total, Some(62));
+
+    assert_eq!(streamed[1].phase, ClonePhase::Receiving);
+    assert_eq!(streamed[1].percent, Some(15));
+    assert_eq!(streamed[1].received, Some(10));
+    assert_eq!(streamed[1].total, Some(63));
+
+    assert_eq!(streamed[2].phase, ClonePhase::Receiving);
+    assert_eq!(streamed[2].percent, Some(60));
+    assert_eq!(streamed[2].received, Some(38));
+    assert_eq!(streamed[2].total, Some(63));
+
+    assert_eq!(streamed[3].phase, ClonePhase::Receiving);
+    assert_eq!(streamed[3].percent, Some(100));
+    assert_eq!(streamed[3].received, Some(63));
+    assert_eq!(streamed[3].total, Some(63));
+
+    // 3. 未知总量计数行绝不伪造百分比
+    let unknown_total = parse_git_clone_progress_chunk("Unpacking objects: 15\r");
+    assert_eq!(unknown_total.len(), 1);
+    assert_eq!(unknown_total[0].phase, ClonePhase::Receiving);
+    assert_eq!(unknown_total[0].percent, None);
+    assert_eq!(unknown_total[0].received, Some(15));
+    assert_eq!(unknown_total[0].total, None);
+
+    // 4. 沿用严格校验：畸形百分比、total == 0、received > total 与无总量百分比必须全部拒绝
+    for malformed in [
+        "Unpacking objects: -1% (1/63)\r",
+        "Unpacking objects: 101% (63/63)\r",
+        "Unpacking objects: 100% (0/0)\r",
+        "Unpacking objects: 50% (64/63)\r",
+        "Unpacking objects: 50%\r",
+    ] {
+        assert!(
+            parse_git_clone_progress_chunk(malformed).is_empty(),
+            "畸形的 Unpacking objects 进度行必须被严格拒绝: {malformed:?}"
+        );
+    }
+}

@@ -10,6 +10,8 @@ use super::process_identity::{
     current_wall_start_time, probe_pid_alive, record_reap_bound_once, send_signal_pgid,
 };
 use super::process_tree::OsProcessTreeState;
+#[cfg(not(platform_branch_harness))]
+use super::pty::{open_stderr_pty_pair, spawn_pty_stream_consumer};
 
 #[allow(dead_code)]
 pub(crate) struct OsSupervisedStdChild {
@@ -83,6 +85,8 @@ impl OsSupervisedStdChild {
 #[allow(dead_code)]
 pub(crate) struct OsSupervisedAsyncChild {
     child: tokio::process::Child,
+    stderr_pty_master: Option<std::fs::File>,
+    stderr_pty_slave_hold: Option<std::fs::File>,
     reap_bound: std::sync::Arc<std::sync::Mutex<Option<ProcessStartTime>>>,
 }
 
@@ -104,7 +108,65 @@ pub(crate) fn spawn_supervised_async(
         state.attach_pid(pid);
     }
     let reap_bound = state.reap_bound_handle();
-    Ok((OsSupervisedAsyncChild { child, reap_bound }, state))
+    Ok((
+        OsSupervisedAsyncChild {
+            child,
+            stderr_pty_master: None,
+            stderr_pty_slave_hold: None,
+            reap_bound,
+        },
+        state,
+    ))
+}
+
+/// 使用可注入 PTY 分配器启动受监管异步子进程（生产传 `open_stderr_pty_pair`，测试可注入分配失败验证回退管道）
+#[cfg(not(platform_branch_harness))]
+fn spawn_supervised_async_with_pty_opener<O>(
+    cmd: std::process::Command,
+    token: super::super::ProcessTreeToken,
+    open_pty: O,
+) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)>
+where
+    O: FnOnce() -> std::io::Result<(std::fs::File, std::fs::File)>,
+{
+    let Ok((master_file, slave_file)) = open_pty() else {
+        return spawn_supervised_async(cmd, token);
+    };
+    let slave_hold = slave_file.try_clone().ok();
+
+    let mut tokio_cmd = tokio::process::Command::from(cmd);
+    tokio_cmd
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(slave_file));
+    let child = tokio_cmd.spawn()?;
+    drop(tokio_cmd);
+
+    let mut state = OsProcessTreeState::new(token);
+    if let Some(pid) = child.id() {
+        state.attach_pid(pid);
+    }
+    let reap_bound = state.reap_bound_handle();
+    Ok((
+        OsSupervisedAsyncChild {
+            child,
+            stderr_pty_master: Some(master_file),
+            stderr_pty_slave_hold: slave_hold,
+            reap_bound,
+        },
+        state,
+    ))
+}
+
+/// 启动受监管异步子进程并仅为 stderr 分配伪终端（PTY），stdout 保持管道；
+/// 若伪终端创建或 termios 配置失败则安全回退至原有管道模式，不影响进程组隔离与退出确认。
+#[cfg(not(platform_branch_harness))]
+pub(crate) fn spawn_supervised_async_with_stderr_pty(
+    cmd: std::process::Command,
+    token: super::super::ProcessTreeToken,
+) -> std::io::Result<(OsSupervisedAsyncChild, OsProcessTreeState)> {
+    spawn_supervised_async_with_pty_opener(cmd, token, open_stderr_pty_pair)
 }
 
 #[cfg(not(platform_branch_harness))]
@@ -133,6 +195,21 @@ impl OsSupervisedAsyncChild {
         sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         monitor: super::super::PipeEofMonitor,
     ) -> Option<tokio::task::JoinHandle<std::io::Result<()>>> {
+        if let Some(master_file) = self.stderr_pty_master.take() {
+            let slave_hold = self.stderr_pty_slave_hold.take();
+            return Some(spawn_pty_stream_consumer(
+                master_file,
+                slave_hold,
+                move |chunk| {
+                    let mut guard = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.extend_from_slice(chunk);
+                },
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ));
+        }
         let stream = self.child.stderr.take()?;
         Some(tokio::spawn(read_tokio_stream_into(
             stream,
@@ -167,6 +244,16 @@ impl OsSupervisedAsyncChild {
     where
         F: FnMut(&[u8]) + Send + 'static,
     {
+        if let Some(master_file) = self.stderr_pty_master.take() {
+            let slave_hold = self.stderr_pty_slave_hold.take();
+            return Some(spawn_pty_stream_consumer(
+                master_file,
+                slave_hold,
+                on_chunk,
+                monitor.stderr_flag(),
+                monitor.stderr_failed_flag(),
+            ));
+        }
         let stream = self.child.stderr.take()?;
         Some(tokio::spawn(read_tokio_stream_with_consumer(
             stream,

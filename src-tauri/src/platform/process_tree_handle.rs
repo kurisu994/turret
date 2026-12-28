@@ -260,6 +260,24 @@ pub(crate) fn spawn_supervised_async(
     Ok((SupervisedAsyncChild { inner }, tree))
 }
 
+/// 启动受监管异步子进程并在 POSIX 平台仅为 stderr 分配伪终端（PTY），Windows 保持管道；
+/// 严格沿用进程树令牌注入、独立进程组隔离与三态退出确认能力。
+#[cfg(not(platform_branch_harness))]
+pub(crate) fn spawn_supervised_async_with_stderr_pty(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(SupervisedAsyncChild, ProcessTreeHandle)> {
+    let token = next_process_tree_token();
+    cmd.env(PROCESS_TREE_ID_ENV, &token.tree_id);
+    cmd.env(PROCESS_TREE_NONCE_ENV, &token.nonce);
+    prepare_process_group(&mut cmd);
+    let (inner, state) = os_adapter::spawn_supervised_async_with_stderr_pty(cmd, token)?;
+    let tree = ProcessTreeHandle {
+        inner: state,
+        pipe_monitor: PipeEofMonitor::unpiped(),
+    };
+    Ok((SupervisedAsyncChild { inner }, tree))
+}
+
 #[cfg(not(platform_branch_harness))]
 #[allow(dead_code)]
 impl SupervisedAsyncChild {

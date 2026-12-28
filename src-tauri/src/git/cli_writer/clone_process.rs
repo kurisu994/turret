@@ -220,9 +220,10 @@ pub(super) async fn run_clone_git_command(
         cmd.env("PATH", env_state.merged_path_env());
     }
 
-    let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
-        AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
-    })?;
+    let (mut child, mut tree) =
+        platform::spawn_supervised_async_with_stderr_pty(cmd).map_err(|err| {
+            AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
+        })?;
 
     // 子进程已启动：初始退出状态严格为 `StartedExitUnconfirmed`，绝不预设为已退出
     // 退出状态只能由后续终止裁决写入，绝不预设为已退出

@@ -193,7 +193,8 @@ fn parse_clone_progress_metrics(rest: &str) -> Option<(Option<u8>, Option<u64>, 
 /// 解析由 `\r` / `\n` 分隔的 `git clone --progress` stderr 文本块为结构化阶段进度列表
 ///
 /// 支持 `Cloning into`、`Enumerating objects`、`Counting objects`、`Compressing objects`、
-/// `Receiving objects`、`Resolving deltas`、`Checking out files`、`Updating files` 与
+/// `Receiving objects`、`Unpacking objects`（映射至 `ClonePhase::Receiving`）、
+/// `Resolving deltas`、`Checking out files`、`Updating files` 与
 /// `Checking connectivity`；遇到无百分比的未知总量行时绝不伪造百分比（返回 `percent: None`）；
 /// 遇到非法百分比前缀（如 `-1% (1/100)`）、`total == 0`（如 `100% (0/0)`）、`received > total`
 /// 或越界整数时严格拒绝并丢弃该畸形行。
@@ -233,6 +234,7 @@ pub fn parse_git_clone_progress_chunk(chunk: &str) -> Vec<ParsedCloneProgress> {
             ("counting objects:", ClonePhase::Counting),
             ("compressing objects:", ClonePhase::Compressing),
             ("receiving objects:", ClonePhase::Receiving),
+            ("unpacking objects:", ClonePhase::Receiving),
             ("resolving deltas:", ClonePhase::Resolving),
             ("checking out files:", ClonePhase::CheckingOut),
             ("updating files:", ClonePhase::CheckingOut),

@@ -75,7 +75,9 @@ pub use process_termination::{
 };
 pub use process_tree_handle::ProcessTreeHandle;
 #[cfg(not(platform_branch_harness))]
-pub(crate) use process_tree_handle::{spawn_supervised_async, SupervisedAsyncChild};
+pub(crate) use process_tree_handle::{
+    spawn_supervised_async, spawn_supervised_async_with_stderr_pty, SupervisedAsyncChild,
+};
 pub(crate) use process_tree_handle::{spawn_supervised_std, SupervisedStdChild};
 #[cfg(test)]
 use process_tree_identity::verify_process_identity_before_signal;
@@ -270,7 +272,9 @@ pub mod os_adapter {
     pub(crate) use keychain::{keychain_delete_secret, keychain_get_secret, keychain_set_secret};
     pub(crate) use pinned_dir::{open_pinned_directory_nofollow, OsPinnedDirectory};
     #[cfg(not(platform_branch_harness))]
-    pub(crate) use process_async::{spawn_supervised_async, OsSupervisedAsyncChild};
+    pub(crate) use process_async::{
+        spawn_supervised_async, spawn_supervised_async_with_stderr_pty, OsSupervisedAsyncChild,
+    };
     pub(crate) use process_spawn::{spawn_supervised_std, OsSupervisedStdChild};
     pub(super) use process_tree::sample_reap_bound;
     pub(crate) use process_tree::{
@@ -331,6 +335,11 @@ pub mod os_adapter {
     mod process_spawn;
     mod process_tree;
     #[cfg(not(platform_branch_harness))]
+    mod pty;
+    #[cfg(not(platform_branch_harness))]
+    #[path = "../pty_consumer.rs"]
+    mod pty_consumer;
+    #[cfg(not(platform_branch_harness))]
     mod termination_async;
     mod termination_sync;
 
@@ -364,7 +373,8 @@ pub mod os_adapter {
     };
     #[cfg(not(platform_branch_harness))]
     pub(crate) use process_spawn::{
-        is_process_group_alive_async, spawn_supervised_async, terminate_process_tree_step_async,
+        is_process_group_alive_async, spawn_supervised_async,
+        spawn_supervised_async_with_stderr_pty, terminate_process_tree_step_async,
         OsSupervisedAsyncChild,
     };
     pub(crate) use process_tree::OsProcessTreeState;
@@ -419,6 +429,11 @@ pub mod os_adapter {
     mod process_spawn;
     mod process_tree;
     #[cfg(not(platform_branch_harness))]
+    mod pty;
+    #[cfg(not(platform_branch_harness))]
+    #[path = "../pty_consumer.rs"]
+    mod pty_consumer;
+    #[cfg(not(platform_branch_harness))]
     mod termination_async;
     mod termination_sync;
 
@@ -452,7 +467,8 @@ pub mod os_adapter {
     };
     #[cfg(not(platform_branch_harness))]
     pub(crate) use process_spawn::{
-        is_process_group_alive_async, spawn_supervised_async, terminate_process_tree_step_async,
+        is_process_group_alive_async, spawn_supervised_async,
+        spawn_supervised_async_with_stderr_pty, terminate_process_tree_step_async,
         OsSupervisedAsyncChild,
     };
     pub(crate) use process_tree::OsProcessTreeState;
