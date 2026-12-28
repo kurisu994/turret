@@ -210,6 +210,9 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
 
   /** Toolbar.svelte 响应式 Props 适配器 */
   const toolbarProps = {
+    get activeView() {
+      return ui.activeView;
+    },
     get snapshot() {
       return repoStore.snapshot;
     },

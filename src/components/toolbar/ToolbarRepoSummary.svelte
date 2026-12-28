@@ -7,6 +7,8 @@
 
   interface ToolbarRepoSummaryProps {
     repoSummary: ToolbarRepoSummary;
+    /** 书签视图等工具栏右侧宽裕场景下放宽仓库名上限，避免短仓名被压断 */
+    relaxedWidth?: boolean;
     /** 点击仓库摘要胶囊时唤起快速切换面板（Open Quickly）的可选回调 */
     onTriggerQuickSwitch?: () => void;
     /** 快速切换快捷键展示文案（例如 Cmd+Shift+O / Ctrl+O） */
@@ -15,6 +17,7 @@
 
   let {
     repoSummary,
+    relaxedWidth = false,
     onTriggerQuickSwitch = undefined,
     quickSwitchShortcutLabel = undefined,
   }: ToolbarRepoSummaryProps = $props();
@@ -108,11 +111,13 @@
   class={[
     'toolbar-repo-summary',
     isNormalRepoSummary && 'toolbar-repo-summary-normal',
+    relaxedWidth && 'toolbar-repo-summary-relaxed',
     hasStatusBadges && 'toolbar-repo-summary-with-status',
     hasBothStatusBadges && 'toolbar-repo-summary-with-both-status',
   ]}
   data-testid="toolbar-repo-summary"
   data-repo-state={repoSummary.hasRepo ? 'open' : 'empty'}
+  data-relaxed-width={relaxedWidth ? 'true' : 'false'}
   data-has-status-badges={hasStatusBadges ? 'true' : 'false'}
   data-has-both-status-badges={hasBothStatusBadges ? 'true' : 'false'}
 >
@@ -315,8 +320,9 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    min-width: min(var(--toolbar-repo-min-width), 100%);
-    max-width: min(var(--toolbar-repo-max-width), 100%);
+    /* 直接使用确定长度而非 min(..., 100%)，避免不定宽 .toolbar-repo-summary 在 Flex 一阶段固有宽测算中忽略子项下限、二阶段扩张窃宽（UI-1） */
+    min-width: var(--toolbar-repo-min-width);
+    max-width: var(--toolbar-repo-max-width);
     /* 保持与外层 --toolbar-summary-min-width 一致的收缩预算：宽松时完整容纳短仓库名，紧张或超长仓名时允许自身省略防溢出 */
     flex: 0 1 auto;
     color: var(--text-primary);
@@ -403,7 +409,7 @@
     background: var(--bg-surface);
     color: var(--text-primary);
     border: var(--space-hairline) solid var(--border-subtle);
-    min-width: min(var(--toolbar-head-min-width), 100%);
+    min-width: var(--toolbar-head-min-width);
     max-width: var(--toolbar-head-max-width);
     /* 在空间受限时以更高权重先于仓库名收缩，最大化保留短仓库名完整显示 */
     flex: 0 2 auto;
@@ -424,8 +430,8 @@
     background: var(--status-warning-bg);
     color: var(--status-warning-text);
     border: var(--space-hairline) solid transparent;
-    min-width: min(var(--toolbar-op-min-width), 100%);
-    max-width: min(var(--toolbar-op-max-width), 100%);
+    min-width: var(--toolbar-op-min-width);
+    max-width: var(--toolbar-op-max-width);
     flex: 0 2 auto;
     overflow: hidden;
     box-sizing: border-box;
@@ -441,8 +447,8 @@
     background: var(--status-error-bg);
     color: var(--status-error-text);
     font-weight: 600;
-    min-width: min(var(--toolbar-conflict-min-width), 100%);
-    max-width: min(var(--toolbar-conflict-max-width), 100%);
+    min-width: var(--toolbar-conflict-min-width);
+    max-width: var(--toolbar-conflict-max-width);
     flex: 0 1 auto;
     overflow: hidden;
     box-sizing: border-box;
@@ -455,17 +461,25 @@
     white-space: nowrap;
   }
 
-  /* 常规已开仓且无状态徽章时，由生产 CSS 显式绑定父容器与短仓名最小宽度（116 + 4 + 90 = 210px），确保常规短仓名在 1280px 下不被 flex 压断（P2-04） */
+  /* 常规已开仓且无状态徽章时，由生产 CSS 显式绑定父容器与短仓名确定最小宽度（128 + 4 + 82 = 214px），确保短仓名在宽屏与 1280px 下不被压断（UI-1 / P2-04） */
   .toolbar-repo-summary-normal {
     min-width: min(var(--toolbar-summary-normal-min-width), 100%);
   }
 
   .toolbar-repo-summary-normal .repo-identity {
-    min-width: min(var(--toolbar-normal-repo-min-width), 100%);
+    min-width: var(--toolbar-normal-repo-min-width);
   }
 
   .toolbar-repo-summary-normal .repo-head-badge {
-    min-width: min(var(--toolbar-normal-head-min-width), 100%);
+    min-width: var(--toolbar-normal-head-min-width);
+    /* 收紧常规分支徽章左右内边距与内部间距，确保压至 82px 下限时完整展示「分支 main」不截断 */
+    padding: 0 var(--space-1);
+    gap: var(--space-half);
+  }
+
+  /* Bookmarks 视图下工具栏右侧空间充裕（无 Ref/Amend 胶囊），放宽仓库名上限使短仓名与中等仓名完整展示，超长仓名仍保留省略与 title */
+  .toolbar-repo-summary-relaxed .repo-identity {
+    max-width: var(--toolbar-bookmarks-repo-max-width);
   }
 
   /* 当操作徽章或冲突徽章同时出现时，同步对齐父容器与四项子元素最小宽预算，避免 1280px nowrap 下父容器低于四合一需求（P2-04） */
@@ -474,11 +488,11 @@
   }
 
   .toolbar-repo-summary-with-status .repo-identity {
-    min-width: min(var(--toolbar-status-repo-min-width), 100%);
+    min-width: var(--toolbar-status-repo-min-width);
   }
 
   .toolbar-repo-summary-with-status .repo-head-badge {
-    min-width: min(var(--toolbar-status-head-min-width), 100%);
+    min-width: var(--toolbar-status-head-min-width);
   }
 
   /* 1280px 常规宽窗下四项并存时收拢纯装饰图标与常规分支重复前缀，把有效宽度留给仓库名与分支名文字（完整语义保留在 title / aria-label） */

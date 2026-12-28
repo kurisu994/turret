@@ -179,6 +179,8 @@ export interface ToolbarProps {
   onSnapshotUpdated?: (snapshot: RepoSnapshot) => void;
   /** 切换活动输出面板展开/收起回调 */
   onToggleActivity?: (nextOpen: boolean) => void;
+  /** 可选当前主视图标识（Bookmarks 视图下适度放宽工具栏仓库名上限，不改变 Working Copy / History 收缩预算） */
+  activeView?: 'working_copy' | 'history' | 'bookmarks';
   /** 可选嵌入单条主工具栏的主视图切换导航插槽（收拢原独立 ShellViewBar，保持单层主工具栏结构） */
   viewNavigation?: Snippet;
 }

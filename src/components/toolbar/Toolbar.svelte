@@ -150,6 +150,7 @@
     onWindowFocusRepoResult,
     onSnapshotUpdated,
     onToggleActivity,
+    activeView = undefined,
     viewNavigation = undefined,
   }: ToolbarProps = $props();
 
@@ -583,10 +584,12 @@
   data-has-repo={repoSummary.hasRepo ? 'true' : 'false'}
   data-busy={isBusy ? 'true' : 'false'}
   data-focus-scope={runtimeContext.focusScope}
+  data-active-view={activeView ?? undefined}
 >
   <!-- 左区：当前仓库与分支/状态常驻摘要（点击仓库名称唤起快速切换面板） -->
   <ToolbarRepoSummaryView
     {repoSummary}
+    relaxedWidth={activeView === 'bookmarks'}
     quickSwitchShortcutLabel={openQuicklyShortcutLabel}
     onTriggerQuickSwitch={canTriggerQuickSwitch
       ? () => handleButtonClick(TOOLBAR_ACTION_IDS.OPEN_QUICKLY)
