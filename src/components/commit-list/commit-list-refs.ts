@@ -218,6 +218,266 @@ export function parseCommitRefBadges(
   return parsed;
 }
 
+/** 徽章组空间分配结果：保留完整可见的引用徽章，并将放不下的后续引用收敛为 `+N` 入口及完整悬停提示 */
+export interface CommitRefBadgePartition {
+  visible: CommitRefBadge[];
+  hidden: CommitRefBadge[];
+  overflowTitle: string | null;
+}
+
+/** 徽章组默认估算参数（与 app.css 中 11px 等宽徽章、4px 间距及 960px 响应式断点严格同源，P2-04 / P2-05） */
+export const COMMIT_REF_COMPACT_VIEWPORT_BREAKPOINT_PX = 960;
+export const COMMIT_REF_REGULAR_GROUP_RATIO = 0.58;
+export const COMMIT_REF_COMPACT_GROUP_RATIO = 0.42;
+export const COMMIT_REF_COMPACT_BADGE_MAX_WIDTH_PX = 112;
+export const DEFAULT_COMMIT_REF_GROUP_BUDGET_PX = 288;
+export const DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX = 180;
+export const DEFAULT_COMMIT_REF_BADGE_GAP_PX = 4;
+export const DEFAULT_COMMIT_REF_OVERFLOW_PILL_WIDTH_PX = 34;
+export const COMMIT_SUBJECT_LINE_GAP_PX = 4;
+export const COMMIT_KIND_TAG_WIDTH_PX = 44;
+export const MIN_COMMIT_REF_READABLE_BADGE_WIDTH_PX = 40;
+export const MIN_COMMIT_REF_GROUP_BUDGET_PX = 28;
+export const MIN_COMMIT_SUBJECT_RESERVE_PX = 96;
+
+/** 根据等宽字体与内边距保守估算单枚引用徽章宽度，并钳位到单个徽章最大宽度 */
+export function estimateCommitRefBadgeWidthPx(
+  label: string,
+  maxBadgeWidthPx = DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX,
+): number {
+  let textWidth = 0;
+  for (const ch of label) {
+    const code = ch.codePointAt(0) ?? 0;
+    textWidth += code > 0x7f ? 11 : 6.8;
+  }
+  const padded = Math.ceil(textWidth + 10);
+  const safeMax = Math.max(24, Math.floor(maxBadgeWidthPx));
+  return Math.max(24, Math.min(safeMax, padded));
+}
+
+/**
+ * 依据列表行可用宽度（或实测 `.commit-subject-line` 宽度）、窗口宽度（与 CSS `@media (max-width: 960px)` 严格对齐）、
+ * 提交图列宽与是否含 Merge/Root 标签计算引用徽章组可用像素预算：
+ * - 视口 `<= 960px` 时严格采用与 CSS 相同的 `42%` 比例、`112px` 单徽章上限与紧凑行内边距；
+ * - 视口 `> 960px` 时采用 `58%` 比例与 `180px` 单徽章上限，并始终受提交标题保底空间 `MIN_COMMIT_SUBJECT_RESERVE_PX` 约束；
+ * - 由此确保 TS 分区预算严格 `<=` CSS 实际组宽上限，绝不出现 JS 判定全部显示却被 CSS 压缩裁断的不一致（P2-04）。
+ */
+export function resolveCommitRefBadgeGroupBudgetPx(params: {
+  availableRowWidthPx?: number | null;
+  windowWidthPx?: number | null;
+  measuredSubjectLineWidthPx?: number | null;
+  graphColumnWidthPx?: number;
+  hasKindTag?: boolean;
+}): {
+  groupBudgetPx: number;
+  maxBadgeWidthPx: number;
+  isCompactViewport: boolean;
+  groupRatio: number;
+} {
+  const resolvedWindowWidth =
+    typeof params.windowWidthPx === 'number' &&
+    Number.isFinite(params.windowWidthPx) &&
+    params.windowWidthPx > 0
+      ? params.windowWidthPx
+      : typeof window !== 'undefined' &&
+          typeof window.innerWidth === 'number' &&
+          Number.isFinite(window.innerWidth) &&
+          window.innerWidth > 0
+        ? window.innerWidth
+        : null;
+  const isCompactViewport =
+    resolvedWindowWidth !== null &&
+    resolvedWindowWidth <= COMMIT_REF_COMPACT_VIEWPORT_BREAKPOINT_PX;
+  const groupRatio = isCompactViewport
+    ? COMMIT_REF_COMPACT_GROUP_RATIO
+    : COMMIT_REF_REGULAR_GROUP_RATIO;
+  const cssMaxBadgeWidthPx = isCompactViewport
+    ? COMMIT_REF_COMPACT_BADGE_MAX_WIDTH_PX
+    : DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX;
+
+  const measuredSubject =
+    typeof params.measuredSubjectLineWidthPx === 'number' &&
+    Number.isFinite(params.measuredSubjectLineWidthPx) &&
+    params.measuredSubjectLineWidthPx > 0
+      ? params.measuredSubjectLineWidthPx
+      : null;
+  const rowWidth =
+    typeof params.availableRowWidthPx === 'number' &&
+    Number.isFinite(params.availableRowWidthPx) &&
+    params.availableRowWidthPx > 0
+      ? params.availableRowWidthPx
+      : null;
+
+  if (measuredSubject === null && rowWidth === null) {
+    const fallbackBudget = isCompactViewport
+      ? Math.floor(
+          DEFAULT_COMMIT_REF_GROUP_BUDGET_PX *
+            (COMMIT_REF_COMPACT_GROUP_RATIO / COMMIT_REF_REGULAR_GROUP_RATIO),
+        )
+      : DEFAULT_COMMIT_REF_GROUP_BUDGET_PX;
+    return {
+      groupBudgetPx: fallbackBudget,
+      maxBadgeWidthPx: Math.min(cssMaxBadgeWidthPx, fallbackBudget),
+      isCompactViewport,
+      groupRatio,
+    };
+  }
+
+  const graphCol =
+    typeof params.graphColumnWidthPx === 'number' &&
+    Number.isFinite(params.graphColumnWidthPx) &&
+    params.graphColumnWidthPx >= 0
+      ? params.graphColumnWidthPx
+      : 36;
+  // 与 src/app.css 的 --commit-row-pad-left / --commit-row-pad-right / --commit-row-gap 严格同源
+  const rowPadLeft = isCompactViewport ? 4 : 6;
+  const rowPadRight = isCompactViewport ? 8 : 12;
+  const rowGap = isCompactViewport ? 6 : 8;
+  const estimatedFromRow =
+    rowWidth !== null
+      ? Math.max(80, rowWidth - rowPadLeft - rowPadRight - graphCol - rowGap)
+      : null;
+  // 若同时具备实测 `.commit-subject-line` 宽度与行宽推导值，取更保守的较小值：
+  // - 真实浏览器下若存在滚动条或额外缩窄，立即采用更窄的实测宽度；
+  // - 无排版引擎的测试宿主默认虚拟 clientWidth 时不会被虚高值覆盖。
+  const subjectLineWidth =
+    measuredSubject !== null && estimatedFromRow !== null
+      ? Math.max(80, Math.min(measuredSubject, estimatedFromRow))
+      : measuredSubject !== null
+        ? Math.max(80, measuredSubject)
+        : estimatedFromRow!;
+  // P2-05：统一计入 `.commit-subject-line` 内的全部固定间距与 Merge/Root 标签宽度：
+  // - 普通提交：[ref-badge-group] [gap 4px] [subject] -> 固定开销 4px；
+  // - Merge/Root 提交：[ref-badge-group] [gap 4px] [Merge/Root 44px] [gap 4px] [subject] -> 固定开销 52px；
+  // 并在 CommitListRow.svelte 将计算得到的 groupBudgetPx 真正绑定到 CSS max-width，确保标题保住 >= 96px。
+  const fixedSubjectLineOverhead = params.hasKindTag
+    ? COMMIT_SUBJECT_LINE_GAP_PX +
+      COMMIT_KIND_TAG_WIDTH_PX +
+      COMMIT_SUBJECT_LINE_GAP_PX
+    : COMMIT_SUBJECT_LINE_GAP_PX;
+
+  // CSS `.ref-badge-group` 以 `.commit-subject-line` 宽度为百分比基准，并与绑定像素预算取 min()
+  const byCssRatio = Math.floor(subjectLineWidth * groupRatio);
+  const bySubjectReserve = Math.max(
+    MIN_COMMIT_REF_GROUP_BUDGET_PX,
+    subjectLineWidth - fixedSubjectLineOverhead - MIN_COMMIT_SUBJECT_RESERVE_PX,
+  );
+  const groupBudgetPx = Math.max(
+    MIN_COMMIT_REF_GROUP_BUDGET_PX,
+    Math.min(byCssRatio, bySubjectReserve),
+  );
+  return {
+    groupBudgetPx,
+    maxBadgeWidthPx: Math.min(cssMaxBadgeWidthPx, groupBudgetPx),
+    isCompactViewport,
+    groupRatio,
+  };
+}
+
+/**
+ * 按可用组宽切分提交引用徽章（P2-05）：
+ * - 全部徽章在组宽预算内可完整容纳时全部渲染；
+ * - 极窄空间（例如 1280px 窗口、280px 中栏、Merge 或多泳道提交）下，若不足以保留可读徽章正文，
+ *   允许仅展示 `+N` 溢出口并在 `overflowTitle` 中保留全部引用全名，确保提交标题保底可读空间；
+ * - 单枚徽章若组宽达到可读下限，则保留展示并由 `.ref-badge-group` 绑定的 CSS `max-width` 硬限制宽度。
+ */
+export function partitionCommitRefBadges(
+  badges: readonly CommitRefBadge[],
+  options?: {
+    availableGroupWidthPx?: number;
+    maxBadgeWidthPx?: number;
+    badgeGapPx?: number;
+    overflowPillWidthPx?: number;
+  },
+): CommitRefBadgePartition {
+  if (badges.length === 0) {
+    return { visible: [], hidden: [], overflowTitle: null };
+  }
+
+  const groupBudget = Math.max(
+    MIN_COMMIT_REF_GROUP_BUDGET_PX,
+    Math.floor(options?.availableGroupWidthPx ?? DEFAULT_COMMIT_REF_GROUP_BUDGET_PX),
+  );
+  const maxBadgeWidth = Math.min(
+    groupBudget,
+    Math.max(
+      24,
+      Math.floor(options?.maxBadgeWidthPx ?? DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX),
+    ),
+  );
+  const gap = Math.max(0, Math.floor(options?.badgeGapPx ?? DEFAULT_COMMIT_REF_BADGE_GAP_PX));
+  const overflowPillWidth = Math.max(
+    24,
+    Math.floor(options?.overflowPillWidthPx ?? DEFAULT_COMMIT_REF_OVERFLOW_PILL_WIDTH_PX),
+  );
+
+  // 单枚徽章：若自然宽度能直接放下或组宽达到最小可读宽度，保留展示并由绑定 CSS max-width 约束省略；
+  // 极窄空间（如多泳道 Merge 下组宽低于最小可读阈值且自然宽度超出预算）允许折叠为 `+1`。
+  if (badges.length === 1) {
+    const naturalSingleWidth = estimateCommitRefBadgeWidthPx(
+      badges[0].label,
+      DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX,
+    );
+    if (
+      naturalSingleWidth <= groupBudget ||
+      groupBudget >= MIN_COMMIT_REF_READABLE_BADGE_WIDTH_PX
+    ) {
+      return { visible: [badges[0]], hidden: [], overflowTitle: null };
+    }
+    return {
+      visible: [],
+      hidden: [badges[0]],
+      overflowTitle: `共 1 个引用：${badges[0].raw}`,
+    };
+  }
+
+  // 多枚徽章先按自然估算宽度检查能否全部完整容纳（无需折叠）
+  let totalAllWidth = 0;
+  const naturalWidths = badges.map((badge) =>
+    estimateCommitRefBadgeWidthPx(badge.label, DEFAULT_COMMIT_REF_BADGE_MAX_WIDTH_PX),
+  );
+  for (let i = 0; i < naturalWidths.length; i += 1) {
+    totalAllWidth += (i > 0 ? gap : 0) + naturalWidths[i];
+  }
+  if (totalAllWidth <= groupBudget) {
+    return { visible: [...badges], hidden: [], overflowTitle: null };
+  }
+
+  // 空间不足时预留 `+N` 入口宽度；若剩余可见徽章空间低于最小可读宽度，仅展示 `+N` 以避免碎片省略并保住标题宽度
+  const budgetForVisible = groupBudget - overflowPillWidth - gap;
+  if (budgetForVisible < MIN_COMMIT_REF_READABLE_BADGE_WIDTH_PX) {
+    return {
+      visible: [],
+      hidden: [...badges],
+      overflowTitle: `共 ${badges.length} 个引用：${badges.map((badge) => badge.raw).join('、')}`,
+    };
+  }
+
+  const widths = badges.map((badge) =>
+    estimateCommitRefBadgeWidthPx(badge.label, maxBadgeWidth),
+  );
+  const visible: CommitRefBadge[] = [badges[0]];
+  let used = widths[0];
+
+  for (let i = 1; i < badges.length; i += 1) {
+    const nextWidth = used + gap + widths[i];
+    if (nextWidth <= budgetForVisible) {
+      visible.push(badges[i]);
+      used = nextWidth;
+    } else {
+      break;
+    }
+  }
+
+  const hidden = badges.slice(visible.length);
+  const overflowTitle =
+    hidden.length > 0
+      ? `其余 ${hidden.length} 个引用：${hidden.map((badge) => badge.raw).join('、')}`
+      : null;
+
+  return { visible, hidden, overflowTitle };
+}
+
 /** 根据 RefTreeSnapshot 与自定义选项构造去重后的引用筛选列表 */
 export function buildRefFilterOptions(
   refs?: RefTreeSnapshot | null,

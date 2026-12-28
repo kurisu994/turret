@@ -4,7 +4,12 @@
   import CommitAuthorAvatar from './CommitAuthorAvatar.svelte';
   import CommitGraphCell from './CommitGraphCell.svelte';
   import {
+    COMMIT_GRAPH_COMPACT_BREAKPOINT_PX,
+    COMMIT_GRAPH_COMPACT_MAX_COLUMN_WIDTH,
+    COMMIT_GRAPH_MAX_COLUMN_WIDTH,
+    computeCommitGraphGeometry,
     computeCommitGraphLayout,
+    resolveEffectiveCommitGraphMaxColumnWidth,
     type CommitGraphRow,
   } from './commit-graph-layout';
   import {
@@ -12,6 +17,9 @@
     formatCommitTimestamp,
     normalizeCommitOid,
     parseCommitRefBadges,
+    partitionCommitRefBadges,
+    resolveCommitRefBadgeGroupBudgetPx,
+    type CommitRefBadgePartition,
   } from './commit-list-refs';
 
   let {
@@ -24,6 +32,8 @@
     graphRow = undefined,
     graphMaxLanes = undefined,
     graphMaxColumnWidth = undefined,
+    availableRowWidth = undefined,
+    windowWidth = undefined,
     onMouseDown,
     onActivate,
     onListKeyDown,
@@ -37,6 +47,10 @@
     graphRow?: CommitGraphRow;
     graphMaxLanes?: number;
     graphMaxColumnWidth?: number;
+    /** 可选当前提交列表行容器可用宽度（像素），用于精确决定引用徽章折叠与 `+N` 入口 */
+    availableRowWidth?: number | null;
+    /** 可选当前窗口宽度（像素），与 CSS `@media (max-width: 960px)` 断点严格对齐（P2-04） */
+    windowWidth?: number | null;
     onMouseDown: (event: MouseEvent) => void;
     onActivate: (
       entry: CommitSummaryEntry,
@@ -66,6 +80,83 @@
   // 严格以真实拓扑父节点为准，快进单父提交绝不渲染虚假 Merge 徽标
   const isMergeCommit = $derived(resolvedGraphRow.isMerge);
   const isRootCommit = $derived(resolvedGraphRow.isRoot);
+  let subjectLineEl = $state<HTMLDivElement | null>(null);
+  let measuredSubjectLineWidth = $state<number | null>(null);
+
+  // 客户端挂载后优先测量真实 `.commit-subject-line` 容器宽度，使徽章折叠与 CSS 实际百分比基准严格同源（P2-04）
+  $effect(() => {
+    const el = subjectLineEl;
+    if (el === null) {
+      measuredSubjectLineWidth = null;
+      return;
+    }
+    const updateSubjectLineWidth = (): void => {
+      const measured = el.clientWidth;
+      if (
+        typeof measured === 'number' &&
+        Number.isFinite(measured) &&
+        measured > 0
+      ) {
+        measuredSubjectLineWidth = measured;
+      }
+    };
+    updateSubjectLineWidth();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      updateSubjectLineWidth();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  const effectiveGraphMaxColumnWidth = $derived<number>(
+    typeof graphMaxColumnWidth === 'number' &&
+      Number.isFinite(graphMaxColumnWidth) &&
+      graphMaxColumnWidth > 0
+      ? graphMaxColumnWidth
+      : resolveEffectiveCommitGraphMaxColumnWidth({
+          baseMaxColumnWidth:
+            typeof windowWidth === 'number' &&
+            Number.isFinite(windowWidth) &&
+            windowWidth > 0 &&
+            windowWidth <= COMMIT_GRAPH_COMPACT_BREAKPOINT_PX
+              ? COMMIT_GRAPH_COMPACT_MAX_COLUMN_WIDTH
+              : COMMIT_GRAPH_MAX_COLUMN_WIDTH,
+          availableRowWidthPx: availableRowWidth,
+          isCompactViewport:
+            typeof windowWidth === 'number' &&
+            Number.isFinite(windowWidth) &&
+            windowWidth > 0 &&
+            windowWidth <= COMMIT_GRAPH_COMPACT_BREAKPOINT_PX,
+        }),
+  );
+
+  const graphColumnWidthPx = $derived<number>(
+    computeCommitGraphGeometry(
+      effectiveMaxLanes,
+      size,
+      effectiveGraphMaxColumnWidth,
+    ).width,
+  );
+  const badgeBudget = $derived(
+    resolveCommitRefBadgeGroupBudgetPx({
+      availableRowWidthPx: availableRowWidth,
+      windowWidthPx: windowWidth,
+      measuredSubjectLineWidthPx: measuredSubjectLineWidth,
+      graphColumnWidthPx,
+      hasKindTag: isMergeCommit || isRootCommit,
+    }),
+  );
+  const badgePartition = $derived<CommitRefBadgePartition>(
+    partitionCommitRefBadges(badges, {
+      availableGroupWidthPx: badgeBudget.groupBudgetPx,
+      maxBadgeWidthPx: badgeBudget.maxBadgeWidthPx,
+    }),
+  );
   const displayAuthorName = $derived(
     entry.authorName.trim().length > 0 ? entry.authorName : '未知作者',
   );
@@ -94,14 +185,28 @@
     graphRow={resolvedGraphRow}
     rowHeight={size}
     maxLanes={effectiveMaxLanes}
-    maxColumnWidth={graphMaxColumnWidth}
+    maxColumnWidth={effectiveGraphMaxColumnWidth}
   />
 
   <div class="commit-row-main">
-    <div class="commit-subject-line">
+    <div
+      class="commit-subject-line"
+      {@attach (node) => {
+        subjectLineEl = node;
+        return () => {
+          subjectLineEl = null;
+        };
+      }}
+    >
       {#if badges.length > 0}
-        <span class="ref-badge-group" data-testid="commit-ref-badges">
-          {#each badges as badge (`${badge.kind}:${badge.label}`)}
+        <span
+          class="ref-badge-group"
+          data-testid="commit-ref-badges"
+          data-hidden-badge-count={badgePartition.hidden.length}
+          data-group-budget-px={badgeBudget.groupBudgetPx}
+          style={`--commit-ref-group-budget-px: ${badgeBudget.groupBudgetPx}px; max-width: min(var(--commit-ref-group-max-width), ${badgeBudget.groupBudgetPx}px);`}
+        >
+          {#each badgePartition.visible as badge (`${badge.kind}:${badge.label}`)}
             <span
               class={[
                 'ref-badge',
@@ -117,6 +222,17 @@
               {badge.label}
             </span>
           {/each}
+          {#if badgePartition.hidden.length > 0 && badgePartition.overflowTitle !== null}
+            <span
+              class="ref-badge ref-badge-overflow"
+              data-testid="commit-ref-overflow-badge"
+              data-overflow-count={badgePartition.hidden.length}
+              title={badgePartition.overflowTitle}
+              aria-label={badgePartition.overflowTitle}
+            >
+              +{badgePartition.hidden.length}
+            </span>
+          {/if}
         </span>
       {/if}
 
@@ -236,10 +352,15 @@
 
   .commit-kind-tag {
     padding: 0 var(--space-1);
+    max-width: var(--commit-kind-tag-max-width);
     border-radius: var(--radius-sm);
     font-size: var(--font-size-xs);
     font-weight: 600;
     line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-sizing: border-box;
     flex-shrink: 0;
   }
 
@@ -258,8 +379,13 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    flex-shrink: 0;
-    max-width: var(--commit-ref-group-max-width);
+    flex: 0 1 auto;
+    min-width: 0;
+    /* P2-05：将 JS 计算出的组宽预算真正绑定到 CSS max-width，与视口百分比上限共同取较小值，确保提交标题保底宽度落地 */
+    max-width: min(
+      var(--commit-ref-group-max-width),
+      var(--commit-ref-group-budget-px, var(--commit-ref-group-max-width))
+    );
     overflow: hidden;
   }
 
@@ -270,10 +396,21 @@
     font-size: var(--font-size-xs);
     font-weight: 600;
     line-height: 1.25;
-    max-width: var(--commit-ref-badge-max-width);
+    /* 单枚徽章受组宽 100% 共同约束并允许收缩，确保在父容器裁断前先触发自身省略号并保留 title 全名 */
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: min(var(--commit-ref-badge-max-width), 100%);
+    box-sizing: border-box;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .ref-badge-overflow {
+    flex: 0 0 auto;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    border: var(--space-hairline) solid var(--border-strong);
   }
 
   .ref-badge-head {

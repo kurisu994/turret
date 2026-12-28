@@ -14,6 +14,8 @@
     renderedItems,
     graphLayout,
     graphMaxColumnWidth = COMMIT_GRAPH_MAX_COLUMN_WIDTH,
+    availableRowWidth = null,
+    windowWidth = null,
     activeSelectedOid,
     refs,
     activeDescendantId,
@@ -36,6 +38,8 @@
     renderedItems: readonly CommitVirtualWindowItem<CommitSummaryEntry>[];
     graphLayout: CommitGraphLayout;
     graphMaxColumnWidth?: number;
+    availableRowWidth?: number | null;
+    windowWidth?: number | null;
     activeSelectedOid: string | null;
     refs: RefTreeSnapshot | null;
     activeDescendantId: string | undefined;
@@ -97,6 +101,8 @@
         graphRow={graphLayout.rows[vItem.index]}
         graphMaxLanes={graphLayout.maxLanes}
         {graphMaxColumnWidth}
+        {availableRowWidth}
+        {windowWidth}
         onMouseDown={onRowMouseDown}
         onActivate={onSelectEntry}
         onListKeyDown={onListKeyDown}

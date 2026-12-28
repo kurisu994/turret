@@ -27,9 +27,13 @@
     clampHistoryPageLimit,
     deduplicateCommitEntries,
     parseCommitRefBadges,
+    estimateCommitRefBadgeWidthPx,
+    resolveCommitRefBadgeGroupBudgetPx,
+    partitionCommitRefBadges,
     buildRefFilterOptions,
     formatCommitTimestamp,
     formatCommitIsoTimestamp,
+    type CommitRefBadgePartition,
     type FormatCommitTimestampOptions,
   } from './commit-list-refs';
   export {
@@ -56,6 +60,7 @@
     computeCommitGraphLayout,
     parseCssPixelWidth,
     resolveCommitGraphMaxColumnWidth,
+    resolveEffectiveCommitGraphMaxColumnWidth,
     readDocumentCommitGraphMaxColumnWidth,
     detectCommitGraphMaxColumnWidth,
     subscribeCommitGraphMaxColumnWidth,
@@ -119,9 +124,12 @@
     normalizeCommitOid,
   } from './commit-list-refs';
   import {
+    COMMIT_GRAPH_COMPACT_BREAKPOINT_PX,
+    COMMIT_GRAPH_COMPACT_MAX_COLUMN_WIDTH,
     computeCommitGraphLayout,
     detectCommitGraphMaxColumnWidth,
     resolveCommitGraphMaxColumnWidth,
+    resolveEffectiveCommitGraphMaxColumnWidth,
     subscribeCommitGraphMaxColumnWidth,
     type CommitGraphLayout,
   } from './commit-graph-layout';
@@ -189,6 +197,15 @@
   let responsiveGraphMaxColumnWidth = $state<number>(detectCommitGraphMaxColumnWidth());
 
   let scrollContainerEl = $state<HTMLDivElement | null>(null);
+  let viewportClientWidth = $state<number | null>(null);
+  let viewportWindowWidth = $state<number | null>(
+    typeof window !== 'undefined' &&
+      typeof window.innerWidth === 'number' &&
+      Number.isFinite(window.innerWidth) &&
+      window.innerWidth > 0
+      ? window.innerWidth
+      : null,
+  );
   let userScrollTop = $state<number | null>(null);
   let tanstackItems = $state<readonly VirtualItem[] | null>(null);
   let tanstackTotalSize = $state<number | null>(null);
@@ -228,7 +245,15 @@
       ? resolveCommitGraphMaxColumnWidth({
           explicitMaxColumnWidth: graphMaxColumnWidth,
         })
-      : responsiveGraphMaxColumnWidth,
+      : resolveEffectiveCommitGraphMaxColumnWidth({
+          baseMaxColumnWidth: responsiveGraphMaxColumnWidth,
+          availableRowWidthPx: viewportClientWidth,
+          isCompactViewport:
+            responsiveGraphMaxColumnWidth <=
+              COMMIT_GRAPH_COMPACT_MAX_COLUMN_WIDTH ||
+            (viewportWindowWidth !== null &&
+              viewportWindowWidth <= COMMIT_GRAPH_COMPACT_BREAKPOINT_PX),
+        }),
   );
 
   // 监听 <= 960px 窄窗断点变化，实时同步提交图最大列宽（96px / 124px），卸载时自动清理监听
@@ -439,6 +464,50 @@
     resolveActiveCommitDescendantId(activeEntries, activeSelectedOid),
   );
 
+  // 同步宿主视口宽度以与 CSS `@media (max-width: 960px)` 的徽章组 42%/58% 断点保持严格一致（P2-04）
+  $effect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const syncWindowWidth = (): void => {
+      const next = window.innerWidth;
+      if (typeof next === 'number' && Number.isFinite(next) && next > 0) {
+        viewportWindowWidth = next;
+      }
+    };
+    syncWindowWidth();
+    window.addEventListener('resize', syncWindowWidth);
+    return () => {
+      window.removeEventListener('resize', syncWindowWidth);
+    };
+  });
+
+  // 监测提交列表容器实际可用宽度，驱动各行引用徽章组按实际空间精确折叠为完整可见项 + `+N` 入口
+  $effect(() => {
+    const el = scrollContainerEl;
+    if (el === null) {
+      viewportClientWidth = null;
+      return;
+    }
+    const updateWidth = (): void => {
+      const measured = el.clientWidth;
+      if (typeof measured === 'number' && Number.isFinite(measured) && measured > 0) {
+        viewportClientWidth = measured;
+      }
+    };
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      updateWidth();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
   // 浏览器运行时挂载 @tanstack/svelte-virtual；在 SSR/jsdom 受限环境下安全降级到 fallbackWindow
   $effect(() => {
     if (typeof window === 'undefined' || scrollContainerEl === null) {
@@ -633,6 +702,8 @@
         {renderedItems}
         {graphLayout}
         graphMaxColumnWidth={effectiveGraphMaxColumnWidth}
+        availableRowWidth={viewportClientWidth}
+        windowWidth={viewportWindowWidth}
         {activeSelectedOid}
         {refs}
         {activeDescendantId}

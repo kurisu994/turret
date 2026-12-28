@@ -120,6 +120,48 @@ export function resolveCommitGraphMaxColumnWidth(options?: {
   return cssWidth ?? COMMIT_GRAPH_MAX_COLUMN_WIDTH;
 }
 
+/** 常规与窄窗下提交行左侧除提交图与标题区之外的水平固定开销（pad-left + pad-right + gap，与 src/app.css 同源） */
+const COMMIT_ROW_REGULAR_HORIZONTAL_OVERHEAD_PX = 6 + 12 + 8;
+const COMMIT_ROW_COMPACT_HORIZONTAL_OVERHEAD_PX = 4 + 8 + 6;
+/** 窄中栏下必须为提交标题、Merge/Root 标签及 `+N` 引用溢出口预留的最小宽度（P2-05） */
+const COMMIT_SUBJECT_MIN_RESERVE_FOR_GRAPH_PX = 96;
+const COMMIT_KIND_TAG_AND_GAPS_RESERVE_FOR_GRAPH_PX = 4 + 44 + 4;
+const COMMIT_REF_MIN_GROUP_RESERVE_FOR_GRAPH_PX = 28;
+
+/**
+ * 结合当前视口允许的最大提交图列宽与实际中栏可用行宽，计算整列统一的提交图最大列宽（P2-05）：
+ * - 行宽充裕或未知时维持当前视口上限（常规 124px / 窄窗 96px）；
+ * - 中栏被拖窄（例如 280px 最小中栏）时，为提交标题（>= 96px）、Merge/Root 标签（44px + 双 4px 间距）、
+ *   引用徽章溢出口（>= 28px）及行内边距/间距留出硬性保底空间，按整列统一收紧图列最大宽度，
+ *   保持双/四泳道零回退，同时确保八泳道及更多泳道下标题真实保住 >= 96px 且全列左对齐不抖动。
+ */
+export function resolveEffectiveCommitGraphMaxColumnWidth(options: {
+  baseMaxColumnWidth: number;
+  availableRowWidthPx?: number | null;
+  isCompactViewport?: boolean;
+}): number {
+  const baseMax = normalizeMaxColumnWidth(options.baseMaxColumnWidth);
+  const rowWidth = options.availableRowWidthPx;
+  if (
+    typeof rowWidth !== 'number' ||
+    !Number.isFinite(rowWidth) ||
+    rowWidth <= 0
+  ) {
+    return baseMax;
+  }
+  const rowOverhead =
+    options.isCompactViewport === true
+      ? COMMIT_ROW_COMPACT_HORIZONTAL_OVERHEAD_PX
+      : COMMIT_ROW_REGULAR_HORIZONTAL_OVERHEAD_PX;
+  const minReservedOutsideGraph =
+    rowOverhead +
+    COMMIT_SUBJECT_MIN_RESERVE_FOR_GRAPH_PX +
+    COMMIT_KIND_TAG_AND_GAPS_RESERVE_FOR_GRAPH_PX +
+    COMMIT_REF_MIN_GROUP_RESERVE_FOR_GRAPH_PX;
+  const maxGraphForRow = Math.floor(rowWidth - minReservedOutsideGraph);
+  return normalizeMaxColumnWidth(Math.min(baseMax, maxGraphForRow));
+}
+
 /** 安全读取文档根节点生效的 `--commit-graph-col-max-width` 像素值（SSR / 无样式引擎时返回 null） */
 export function readDocumentCommitGraphMaxColumnWidth(): number | null {
   if (

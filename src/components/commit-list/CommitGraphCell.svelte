@@ -71,7 +71,7 @@
   data-unresolved-parent-count={graphRow.unresolvedParentOids.length}
   data-unresolved-parents={unresolvedParentCsv}
   title={graphDescription}
-  style={`width: ${geometry.width}px;`}
+  style={`--commit-graph-effective-max-width: ${geometry.maxColumnWidth}px; width: ${geometry.width}px; max-width: min(var(--commit-graph-col-max-width), ${geometry.maxColumnWidth}px);`}
 >
   <svg
     class="commit-graph-svg"
@@ -272,7 +272,10 @@
     align-self: stretch;
     height: 100%;
     flex-shrink: 0;
-    max-width: var(--commit-graph-col-max-width);
+    max-width: min(
+      var(--commit-graph-col-max-width),
+      var(--commit-graph-effective-max-width, var(--commit-graph-col-max-width))
+    );
     overflow: hidden;
   }
 

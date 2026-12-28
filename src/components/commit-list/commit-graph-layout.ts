@@ -18,6 +18,7 @@ export {
   COMMIT_GRAPH_COMPACT_MEDIA_QUERY,
   parseCssPixelWidth,
   resolveCommitGraphMaxColumnWidth,
+  resolveEffectiveCommitGraphMaxColumnWidth,
   readDocumentCommitGraphMaxColumnWidth,
   detectCommitGraphMaxColumnWidth,
   subscribeCommitGraphMaxColumnWidth,
