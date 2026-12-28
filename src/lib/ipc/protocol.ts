@@ -131,6 +131,8 @@ export interface AppBootstrapResponse {
   diffThresholds: DiffThresholds;
   gitAvailable: boolean;
   gitVersion: string | null;
+  /** 是否处于 D0 隔离模式（由 TURRET_ISOLATED_DATA_DIR 启用；可选字段，兼容旧响应） */
+  isolatedMode?: boolean;
 }
 
 /** Tauri Channel 流式帧（tagged union，Delta 与全部终态同时携带 requestId 与 operationId） */

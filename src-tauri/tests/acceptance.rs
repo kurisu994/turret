@@ -576,10 +576,37 @@ fn contract_ipc_shared_golden_json_roundtrips() {
         LayoutSnapshot::default_main()
     );
     assert_eq!(bootstrap_golden.diff_thresholds, current_diff_thresholds());
+    assert_eq!(bootstrap_golden.isolated_mode, Some(false));
     assert_eq!(
         serde_json::to_value(&bootstrap_golden).unwrap(),
         golden["bootstrap"]
     );
+
+    // 向后兼容：省略 isolatedMode 的旧 bootstrap 载荷应反序列化为 None；显式 null、字符串、数字与对象均须拒绝
+    let mut legacy_bootstrap = golden["bootstrap"].clone();
+    legacy_bootstrap
+        .as_object_mut()
+        .expect("引导金样应为 JSON 对象")
+        .remove("isolatedMode");
+    let decoded_legacy_bootstrap: AppBootstrapResponse =
+        serde_json::from_value(legacy_bootstrap.clone())
+            .expect("缺省 isolatedMode 的旧版引导金样必须向后兼容反序列化");
+    assert_eq!(decoded_legacy_bootstrap.isolated_mode, None);
+    assert_eq!(
+        serde_json::to_value(&decoded_legacy_bootstrap).expect("重序列化旧版引导对象必须成功"),
+        legacy_bootstrap
+    );
+    for bad_isolated_value in [json!(null), json!("true"), json!(1), json!({})] {
+        let mut bad_bootstrap = legacy_bootstrap.clone();
+        bad_bootstrap
+            .as_object_mut()
+            .expect("引导金样应为 JSON 对象")
+            .insert("isolatedMode".to_string(), bad_isolated_value.clone());
+        assert!(
+            serde_json::from_value::<AppBootstrapResponse>(bad_bootstrap).is_err(),
+            "非布尔或显式 null 的 bootstrap.isolatedMode 必须反序列化失败，样本: {bad_isolated_value:?}"
+        );
+    }
 
     // 3. RepoSnapshot (with independent indexStatus/worktreeStatus & separated hasStagedChanges/canCommit)
     let snapshot: RepoSnapshot =

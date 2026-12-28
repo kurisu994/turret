@@ -494,6 +494,15 @@ pub struct PingResponse {
     pub platform: PlatformTarget,
 }
 
+/// 反序列化可选布尔字段：省略字段时由 `#[serde(default)]` 得到 `None`，
+/// 字段显式出现时仅接受布尔值，显式 `null`、字符串、数字或对象一律拒绝（与 TypeScript 生产入口校验严格对齐）。
+fn deserialize_optional_strict_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
 /// 应用启动引导信息
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -507,6 +516,13 @@ pub struct AppBootstrapResponse {
     pub diff_thresholds: DiffThresholds,
     pub git_available: bool,
     pub git_version: Option<String>,
+    /// 是否处于 D0 隔离模式（由 `TURRET_ISOLATED_DATA_DIR` 或环境隔离态启用；可选字段，省略时兼容旧金样，出现时必须为布尔值）
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_strict_bool"
+    )]
+    pub isolated_mode: Option<bool>,
 }
 
 /// Tauri Channel 流式帧联合体

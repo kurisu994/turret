@@ -306,8 +306,10 @@ impl AppError {
     }
 }
 
-async fn probe_git_version_async(target: PlatformTarget) -> (bool, Option<String>) {
-    let env_state = crate::env_fix::EnvFixState::shared().clone();
+async fn probe_git_version_with_env(
+    env_state: crate::env_fix::EnvFixState,
+    target: PlatformTarget,
+) -> (bool, Option<String>) {
     let runner = crate::env_fix::ProcessRunner::new(env_state.clone());
     let std_cmd = build_git_version_probe_command(&env_state, target);
 
@@ -369,10 +371,41 @@ pub fn ping(request: PingRequest) -> Result<PingResponse, AppError> {
     })
 }
 
-/// 可测试的异步引导核心逻辑：显式要求合法的应用数据目录，绝不静默回退到相对路径 `.turret-data`
-pub async fn app_bootstrap_with_data_dir(
+/// 纯组装 `AppBootstrapResponse` 响应体：将隔离态与传入 `EnvFixState`（以及同源 `ProcessRunner`）绑定为单一权威来源
+pub(crate) fn assemble_app_bootstrap_response(
+    resolved_dir: PathBuf,
+    target: PlatformTarget,
+    git_available: bool,
+    git_version: Option<String>,
+    env_state: &crate::env_fix::EnvFixState,
+) -> AppBootstrapResponse {
+    AppBootstrapResponse {
+        app_name: "Turret".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: target,
+        arch: std::env::consts::ARCH.to_string(),
+        app_data_dir: resolved_dir.to_string_lossy().into_owned(),
+        default_layout: LayoutSnapshot::default_main(),
+        diff_thresholds: thresholds::current_diff_thresholds(),
+        git_available,
+        git_version,
+        isolated_mode: Some(env_state.is_d0_isolated()),
+    }
+}
+
+/// 可注入独立 `EnvFixState` 与受控 Git 探测器的引导核心逻辑：
+/// - 生产入口通过共享 `EnvFixState` 与真实异步 Git 探针调用；
+/// - 测试可传入独立 `EnvFixState` 与受控探针，完全隔离宿主登录 Shell 与外部 Git，绝不依赖进程共享状态或执行顺序。
+pub(crate) async fn app_bootstrap_with_env_and_probe<F, Fut>(
     app_data_dir: Result<PathBuf, String>,
-) -> Result<AppBootstrapResponse, AppError> {
+    env_state: &crate::env_fix::EnvFixState,
+    trigger_background_refresh: bool,
+    git_probe: F,
+) -> Result<AppBootstrapResponse, AppError>
+where
+    F: FnOnce(PlatformTarget) -> Fut,
+    Fut: std::future::Future<Output = (bool, Option<String>)>,
+{
     let resolved_dir = app_data_dir.map_err(|err| {
         AppError::io_error(format!(
             "Failed to resolve application data directory: {err}"
@@ -385,22 +418,31 @@ pub async fn app_bootstrap_with_data_dir(
         ));
     }
 
-    crate::env_fix::EnvFixState::shared().ensure_background_refresh(Duration::from_secs(5));
+    if trigger_background_refresh {
+        env_state.ensure_background_refresh(Duration::from_secs(5));
+    }
 
     let target = platform::current_platform();
-    let (git_available, git_version) = probe_git_version_async(target).await;
+    let (git_available, git_version) = git_probe(target).await;
 
-    Ok(AppBootstrapResponse {
-        app_name: "Turret".to_string(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        platform: target,
-        arch: std::env::consts::ARCH.to_string(),
-        app_data_dir: resolved_dir.to_string_lossy().into_owned(),
-        default_layout: LayoutSnapshot::default_main(),
-        diff_thresholds: thresholds::current_diff_thresholds(),
+    Ok(assemble_app_bootstrap_response(
+        resolved_dir,
+        target,
         git_available,
         git_version,
+        env_state,
+    ))
+}
+
+/// 可测试的异步引导核心逻辑：显式要求合法的应用数据目录，绝不静默回退到相对路径 `.turret-data`
+pub async fn app_bootstrap_with_data_dir(
+    app_data_dir: Result<PathBuf, String>,
+) -> Result<AppBootstrapResponse, AppError> {
+    let env_state = crate::env_fix::EnvFixState::shared();
+    app_bootstrap_with_env_and_probe(app_data_dir, env_state, true, |target| {
+        probe_git_version_with_env(env_state.clone(), target)
     })
+    .await
 }
 
 /// 应用冷启动基础环境与默认配置引导命令（异步非阻塞主线程，含超时 Git 探测）

@@ -780,3 +780,118 @@ fn diff_request_and_response_optional_commit_parent_fields_preserve_m10_golden_j
         serde_json::from_value(encoded_res).expect("deserialize legacy DiffResponse");
     assert_eq!(decoded_res, legacy_res);
 }
+
+#[test]
+fn app_bootstrap_response_isolated_mode_is_optional_strict_bool_and_matches_process_runner() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("构建单线程 Tokio 测试运行时必须成功");
+    rt.block_on(async {
+        let temp_root = platform::ExclusiveTempDir::new_or_panic("turret-ipc-bootstrap-iso");
+        let app_data = temp_root.path().join("app-data");
+        let fake_bin = temp_root.path().join("bin");
+        std::fs::create_dir_all(&app_data).expect("创建临时应用数据目录必须成功");
+        std::fs::create_dir_all(&fake_bin).expect("创建受控临时 bin 目录必须成功");
+
+        // 1. 使用完全独立的 EnvFixState 与受控探针（不触碰共享 EnvFixState、不触发宿主登录 Shell 或真实 Git 探针）
+        let non_iso_env = crate::env_fix::EnvFixState::new_with_initial_system_path(
+            fake_bin.as_os_str().to_os_string(),
+        );
+        let non_iso_runner = crate::env_fix::ProcessRunner::new(non_iso_env.clone());
+        let non_isolated = app_bootstrap_with_env_and_probe(
+            Ok(app_data.clone()),
+            &non_iso_env,
+            false,
+            |_| async { (true, Some("git version 2.54.0-stub".to_string())) },
+        )
+        .await
+        .expect("受控非隔离引导必须成功");
+        assert_eq!(
+            non_isolated.isolated_mode,
+            Some(non_iso_runner.is_d0_isolated()),
+            "非隔离引导响应的 isolatedMode 必须与同一 EnvFixState 下 ProcessRunner 的隔离判定严格一致"
+        );
+        assert_eq!(
+            non_isolated.git_version.as_deref(),
+            Some("git version 2.54.0-stub"),
+            "应直接使用受控探针返回结果而非调用宿主真实 Git"
+        );
+
+        // 2. 在独立 EnvFixState 上启用 D0 隔离配置后，响应 isolated_mode 必须与同源 ProcessRunner 均为 true，
+        //    且即使开启后台刷新开关也不触发宿主登录 Shell（EnvFixState 仍停留在 Fallback 状态）
+        let iso_root = temp_root.path().join("iso-root");
+        let iso_cfg = crate::prepare_isolated_runtime_from_value(Some(iso_root.as_os_str()))
+            .expect("准备临时 D0 隔离配置必须成功")
+            .expect("传入临时隔离根路径时必须返回启用后的隔离配置");
+        let iso_env = crate::env_fix::EnvFixState::new_with_initial_system_path(
+            fake_bin.as_os_str().to_os_string(),
+        );
+        iso_env.configure_isolation(iso_cfg.git_env_overrides());
+        let iso_runner = crate::env_fix::ProcessRunner::new(iso_env.clone());
+        assert!(
+            iso_runner.is_d0_isolated(),
+            "已配置隔离态的独立 EnvFixState 构造出的 ProcessRunner 必须处于 D0 隔离模式"
+        );
+
+        let isolated = app_bootstrap_with_env_and_probe(
+            Ok(iso_cfg.app_data_dir.clone()),
+            &iso_env,
+            true,
+            |_| async { (true, Some("git version 2.54.0-isolated-stub".to_string())) },
+        )
+        .await
+        .expect("受控隔离引导必须成功");
+        assert_eq!(
+            isolated.isolated_mode,
+            Some(true),
+            "隔离引导响应必须返回 isolatedMode == Some(true)"
+        );
+        assert_eq!(
+            isolated.isolated_mode,
+            Some(iso_runner.is_d0_isolated()),
+            "隔离引导响应的 isolatedMode 必须与同源 ProcessRunner 一致"
+        );
+        assert_eq!(
+            iso_env.snapshot().status,
+            crate::env_fix::EnvPathStatus::Fallback,
+            "隔离模式下引导绝不得触发真实宿主登录 Shell 刷新"
+        );
+
+        let encoded_iso = serde_json::to_value(&isolated).expect("序列化隔离引导响应必须成功");
+        assert_eq!(encoded_iso["isolatedMode"], serde_json::json!(true));
+
+        // 3. 省略 isolatedMode 的旧 JSON 向后兼容反序列化为 None，且重序列化不写出该字段
+        let mut legacy_val = encoded_iso.clone();
+        legacy_val
+            .as_object_mut()
+            .expect("引导响应 JSON 必须是对象")
+            .remove("isolatedMode");
+        let legacy_decoded: AppBootstrapResponse =
+            serde_json::from_value(legacy_val.clone()).expect("缺省 isolatedMode 的旧响应必须兼容反序列化");
+        assert_eq!(legacy_decoded.isolated_mode, None);
+        assert_eq!(
+            serde_json::to_value(&legacy_decoded).expect("重新序列化旧引导响应必须成功"),
+            legacy_val
+        );
+
+        // 4. 显式 null、字符串、数字、对象与数组均必须被严格拒绝（与 TS 生产入口校验完全一致）
+        for bad_val in [
+            serde_json::Value::Null,
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let mut bad_json = legacy_val.clone();
+            bad_json
+                .as_object_mut()
+                .expect("引导响应 JSON 必须是对象")
+                .insert("isolatedMode".to_string(), bad_val.clone());
+            assert!(
+                serde_json::from_value::<AppBootstrapResponse>(bad_json).is_err(),
+                "非布尔类型或显式 null 的 isolatedMode 必须反序列化失败，样本: {bad_val:?}"
+            );
+        }
+    });
+}

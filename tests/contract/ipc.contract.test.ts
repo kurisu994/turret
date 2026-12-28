@@ -11,6 +11,7 @@ import {
   MIN_SIDEBAR_WIDTH,
   MIN_WINDOW_WIDTH,
   SPLITTER_TOTAL_WIDTH,
+  appBootstrap,
   buildAiConfigClearActionId,
   classifyAiEndpointBindingError,
   extractActiveAiConfigVersion,
@@ -20,6 +21,7 @@ import {
   isCommandError,
   parseAiConfigMutationResponse,
   parseAiSecretStatusResponse,
+  parseAppBootstrapResponse,
   parseOpenInEditorResult,
   repoOpenInEditor,
   resolveLayoutColumnWidths,
@@ -382,6 +384,10 @@ function validateDiffThresholds(raw: unknown, label: string): DiffThresholds {
 
 function validateBootstrap(raw: unknown, label: string): AppBootstrapResponse {
   const obj = expectRecord(raw, label);
+  const isolatedMode =
+    obj.isolatedMode === undefined
+      ? undefined
+      : expectBoolean(obj.isolatedMode, `${label}.isolatedMode`);
   return {
     appName: expectNonEmptyString(obj.appName, `${label}.appName`),
     appVersion: expectNonEmptyString(obj.appVersion, `${label}.appVersion`),
@@ -398,6 +404,7 @@ function validateBootstrap(raw: unknown, label: string): AppBootstrapResponse {
     ),
     gitAvailable: expectBoolean(obj.gitAvailable, `${label}.gitAvailable`),
     gitVersion: expectNullableString(obj.gitVersion, `${label}.gitVersion`),
+    ...(isolatedMode !== undefined ? { isolatedMode } : {}),
   };
 }
 
@@ -1039,12 +1046,41 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     expect(pingRequest.nonce).toBe(pingResponse.nonce);
     expect(pingResponse.pong).toBe('pong');
 
-    const bootstrap = validateBootstrap(
-      rawGolden.bootstrap,
-      'ipc-golden.bootstrap',
+    const bootstrap = parseAppBootstrapResponse(rawGolden.bootstrap);
+    expect(bootstrap).toEqual(
+      validateBootstrap(rawGolden.bootstrap, 'ipc-golden.bootstrap'),
     );
     expect(bootstrap.defaultLayout).toEqual(DEFAULT_MAIN_LAYOUT);
     expect(bootstrap.diffThresholds).toEqual(DEFAULT_DIFF_THRESHOLDS);
+    expect(bootstrap.isolatedMode).toBe(false);
+
+    // AppBootstrapResponse.isolatedMode 生产入口正反向契约校验（向后兼容缺省、布尔 true/false、拒绝显式 null 及非布尔类型）
+    const bootstrapWithIsolatedTrue = parseAppBootstrapResponse({
+      ...expectRecord(rawGolden.bootstrap, 'ipc-golden.bootstrap'),
+      isolatedMode: true,
+    });
+    expect(bootstrapWithIsolatedTrue.isolatedMode).toBe(true);
+
+    const legacyBootstrapRaw: Record<string, unknown> = {
+      ...expectRecord(rawGolden.bootstrap, 'ipc-golden.bootstrap'),
+    };
+    delete legacyBootstrapRaw.isolatedMode;
+    const legacyBootstrap = parseAppBootstrapResponse(legacyBootstrapRaw);
+    expect(legacyBootstrap.isolatedMode).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(legacyBootstrap, 'isolatedMode')).toBe(
+      false,
+    );
+
+    for (const badIsolatedValue of [null, 'true', 1, {}, []]) {
+      expect(
+        () =>
+          parseAppBootstrapResponse({
+            ...legacyBootstrapRaw,
+            isolatedMode: badIsolatedValue,
+          }),
+        `生产解析入口必须拒绝非法 isolatedMode 值：${JSON.stringify(badIsolatedValue)}`,
+      ).toThrow();
+    }
 
     const repoSnapshot = validateRepoSnapshot(
       rawGolden.repoSnapshot,
@@ -1869,5 +1905,60 @@ describe('R2-NEW-P2-02 / P0-07 / P0-10 IPC Contract Extensions', () => {
         opened: 'yes',
       }),
     ).toThrow();
+  });
+
+  it('P2-02：生产 appBootstrap() 入口严格校验 isolatedMode（允许缺省与布尔值，拒绝显式 null 及非布尔类型）', async () => {
+    const rawGolden = expectRecord(
+      loadJsonUnknown('ipc-golden.json'),
+      'ipc-golden.json',
+    );
+    const baseBootstrap = expectRecord(
+      rawGolden.bootstrap,
+      'ipc-golden.bootstrap',
+    );
+
+    const invokeWithPayload = async (payload: unknown): Promise<AppBootstrapResponse> => {
+      setIpcTransportAdapter({
+        async invoke<T>(command: string): Promise<T> {
+          if (command !== IPC_COMMANDS.APP_BOOTSTRAP) {
+            throw new Error(`未预期的 IPC 命令：${command}`);
+          }
+          return payload as T;
+        },
+      });
+      return await appBootstrap();
+    };
+
+    // 1. 显式布尔 true / false 均正常解析
+    const isoTrue = await invokeWithPayload({
+      ...baseBootstrap,
+      isolatedMode: true,
+    });
+    expect(isoTrue.isolatedMode).toBe(true);
+
+    const isoFalse = await invokeWithPayload({
+      ...baseBootstrap,
+      isolatedMode: false,
+    });
+    expect(isoFalse.isolatedMode).toBe(false);
+
+    // 2. 省略 isolatedMode 的旧版响应保持向后兼容，且输出不凭空补写该键
+    const legacyPayload: Record<string, unknown> = { ...baseBootstrap };
+    delete legacyPayload.isolatedMode;
+    const legacyParsed = await invokeWithPayload(legacyPayload);
+    expect(legacyParsed.isolatedMode).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(legacyParsed, 'isolatedMode'),
+    ).toBe(false);
+
+    // 3. 显式 null、字符串、数字、对象与数组均须被生产入口拒绝并抛出 SerializationError
+    for (const badVal of [null, 'true', 1, {}, []]) {
+      await expect(
+        invokeWithPayload({ ...legacyPayload, isolatedMode: badVal }),
+        `生产 appBootstrap() 必须拒绝非法 isolatedMode 值：${JSON.stringify(badVal)}`,
+      ).rejects.toMatchObject({
+        code: 'SerializationError',
+      });
+    }
   });
 });

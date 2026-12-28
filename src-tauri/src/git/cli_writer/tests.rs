@@ -4,6 +4,7 @@ mod branch_track_r3_regressions;
 mod branch_track_r4_regressions;
 mod branch_track_upstream;
 mod branch_track_upstream_edge;
+mod clone_b06_b08_regressions;
 mod identity_guard;
 
 fn build_test_rt() -> tokio::runtime::Runtime {

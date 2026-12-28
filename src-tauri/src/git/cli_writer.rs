@@ -367,12 +367,12 @@ use clone_cleanup::{
 mod clone_command;
 #[cfg(test)]
 use clone_command::{
-    build_clone_git_command, classify_clone_error, CloneGitCommandParams,
-    CloneStderrIncrementalConsumer,
+    build_clone_git_command, classify_clone_error, classify_clone_error_for_mode,
+    CloneGitCommandParams, CloneStderrIncrementalConsumer,
 };
 mod clone_process;
 #[cfg(test)]
-use clone_process::CloneProcessTreeExitState;
+use clone_process::{run_clone_git_command, CloneProcessTreeExitState};
 mod clone_entry;
 pub use clone_entry::{
     cancel_clone, clone_repo, clone_repo_with_test_hooks, wait_for_clone_cancelling,

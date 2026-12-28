@@ -35,6 +35,9 @@ import {
 } from './ipc/channels';
 import type { RawChannelHandle } from './ipc/channels';
 import {
+  parseAppBootstrapResponse,
+} from './ipc/bootstrap';
+import {
   parseOpenInEditorResult,
   validateOpenInEditorRequest,
   type OpenInEditorRequest,
@@ -105,6 +108,7 @@ export {
   parsePickDirectoryResponse,
 } from './ipc/dialog';
 export { getActiveIpcChannelCount } from './ipc/channels';
+export { parseAppBootstrapResponse } from './ipc/bootstrap';
 export type { OpenInEditorRequest, OpenInEditorResult } from './ipc/editor';
 export {
   parseOpenInEditorResult,
@@ -303,9 +307,10 @@ export function ping(request: PingRequest): Promise<PingResponse> {
   return invokeCommand(IPC_COMMANDS.PING, { request });
 }
 
-/** 高层封装：调用 app_bootstrap 获取平台信息与默认阈值 */
-export function appBootstrap(): Promise<AppBootstrapResponse> {
-  return invokeCommand(IPC_COMMANDS.APP_BOOTSTRAP);
+/** 高层封装：调用 app_bootstrap 获取平台信息与默认阈值，并经生产契约校验（含 isolatedMode 严格布尔校验） */
+export async function appBootstrap(): Promise<AppBootstrapResponse> {
+  const raw: unknown = await invokeCommand(IPC_COMMANDS.APP_BOOTSTRAP);
+  return parseAppBootstrapResponse(raw);
 }
 
 /** 高层封装：调用 ai_generate_commit_message 并传入绑定安全 Channel */

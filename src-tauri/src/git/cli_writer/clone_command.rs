@@ -90,11 +90,56 @@ pub(super) fn build_clone_git_command(
     cmd
 }
 
-/// 根据 `git clone` stderr 输出区分认证失败、取消、超时与通用 Git CLI 失败（强制脱敏）
+/// 判断脱敏前的 Git stderr 是否包含明确凭据被拒绝、主机密钥校验失败等真实认证失败诊断（基线分类，优先于前台无终端指引）
+fn is_explicit_credential_rejected_diagnostic(lower: &str) -> bool {
+    lower.contains("authentication failed")
+        || lower.contains("permission denied (publickey")
+        || lower.contains("host key verification failed")
+        || lower.contains("http basic: access denied")
+        || lower.contains("invalid username or password")
+        || lower.contains("invalid username or token")
+}
+
+/// 判断脱敏前的 Git stderr 是否命中基线的无交互提示认证诊断（非交互与前台模式均归类为 `AuthFailed`）
+fn is_baseline_unpromptable_auth_diagnostic(lower: &str) -> bool {
+    lower.contains("terminal prompts disabled")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+}
+
+/// 判断脱敏前的 Git stderr 是否命中仅在有效前台交互模式下扩展的无终端/无 Askpass 诊断；
+/// 非交互模式下独立的 `could not open /dev/tty`、`unable to read askpass response` 等必须保留基线的 `GitCliFailed`，
+/// 避免错误扩大 `AuthFailed` 分类并改动 `retryable` / `details.exitCode`。
+fn is_foreground_extra_unpromptable_auth_diagnostic(lower: &str) -> bool {
+    lower.contains("could not open /dev/tty")
+        || lower.contains("unable to read askpass response")
+        || (lower.contains("no such device or address")
+            && (lower.contains("/dev/tty")
+                || lower.contains("askpass")
+                || lower.contains("username")
+                || lower.contains("password")))
+}
+
+/// 根据 `git clone` stderr 输出区分认证失败、取消、超时与通用 Git CLI 失败（强制脱敏，默认按非前台模式分类以保持既有调用兼容）
+#[cfg(test)]
 pub(super) fn classify_clone_error(
     output: &CommandOutput,
     operation_id: &str,
     termination_detail: Option<&str>,
+) -> AppError {
+    classify_clone_error_for_mode(output, operation_id, termination_detail, false)
+}
+
+/// 根据 `git clone` stderr 输出与实际生效认证模式分类错误（强制脱敏）：
+/// - 非交互模式与 D0 隔离模式严格保持基线分类：仅命中明确凭据拒绝或基线无提示诊断时归类为 `AuthFailed`；
+/// - 仅在非隔离的有效前台交互模式下，才扩展无 tty / 未配置系统 Askpass 诊断匹配并输出可操作中文指引；
+/// - 若前台混合诊断同时包含明确凭据被拒绝（如 `Authentication failed`）与无 Askpass/终端提示，
+///   明确认证失败优先，严禁以「缺少 Askpass」指引掩盖真实凭据拒绝。
+pub(super) fn classify_clone_error_for_mode(
+    output: &CommandOutput,
+    operation_id: &str,
+    termination_detail: Option<&str>,
+    effective_foreground_interactive: bool,
 ) -> AppError {
     if let Some(detail) = termination_detail {
         let mut err = AppError::io_error(format!(
@@ -114,24 +159,29 @@ pub(super) fn classify_clone_error(
     if !output.timed_out {
         let raw_stderr = output.stderr_lossy();
         let lower = raw_stderr.to_ascii_lowercase();
-        let is_auth_failure = lower.contains("authentication failed")
-            || lower.contains("could not read username")
-            || lower.contains("could not read password")
-            || lower.contains("terminal prompts disabled")
-            || lower.contains("permission denied (publickey")
-            || lower.contains("host key verification failed")
-            || lower.contains("http basic: access denied")
-            || lower.contains("invalid username or password")
-            || lower.contains("invalid username or token");
+        let explicit_cred_rejected = is_explicit_credential_rejected_diagnostic(&lower);
+        let baseline_unpromptable = is_baseline_unpromptable_auth_diagnostic(&lower);
+        let foreground_extra_unpromptable = effective_foreground_interactive
+            && is_foreground_extra_unpromptable_auth_diagnostic(&lower);
+        let is_auth_failure =
+            explicit_cred_rejected || baseline_unpromptable || foreground_extra_unpromptable;
         if is_auth_failure {
             let clean_stderr = output.sanitized_stderr();
-            let msg = if clean_stderr.trim().is_empty() {
+            let trimmed_stderr = clean_stderr.trim();
+            let should_show_foreground_guidance = effective_foreground_interactive
+                && !explicit_cred_rejected
+                && (baseline_unpromptable || foreground_extra_unpromptable);
+            let msg = if should_show_foreground_guidance {
+                let guidance = "当前克隆需要远端认证，但图形界面无交互终端且未检测到可用的系统 Askpass 或已保存凭据，无法读取用户名或密码。请配置系统 Askpass / Git Credential Helper（如 macOS 钥匙串或 Git Credential Manager），或在终端提前保存该远端凭据后再试。";
+                if trimmed_stderr.is_empty() {
+                    guidance.to_string()
+                } else {
+                    format!("{guidance}\n原始诊断（已脱敏）：{trimmed_stderr}")
+                }
+            } else if trimmed_stderr.is_empty() {
                 "Remote authentication failed during git clone".to_string()
             } else {
-                format!(
-                    "Remote authentication failed during git clone: {}",
-                    clean_stderr.trim()
-                )
+                format!("Remote authentication failed during git clone: {trimmed_stderr}")
             };
             let mut err = AppError::auth_failed(msg, Some(clean_stderr));
             err.operation_id = Some(operation_id.to_string());

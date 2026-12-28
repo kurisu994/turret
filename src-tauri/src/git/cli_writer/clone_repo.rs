@@ -5,7 +5,9 @@ use super::clone_cleanup::{
     cleanup_clone_staging_dir_async, remove_staging_wrapper_after_delivery_sync,
 };
 use super::clone_cleanup_manifest::capture_verified_interrupted_live_clone_manifest_async;
-use super::clone_command::{build_clone_git_command, classify_clone_error, CloneGitCommandParams};
+use super::clone_command::{
+    build_clone_git_command, classify_clone_error_for_mode, CloneGitCommandParams,
+};
 use super::clone_crypto::run_blocking_hook_propagating_panic;
 use super::clone_finalization::{
     deliver_clone_workspace_async, finish_drifted_clone_registration,
@@ -24,7 +26,7 @@ use super::CLONE_GIT_TIMEOUT;
 use crate::env_fix::ProcessRunner;
 use crate::ipc::{
     validate_clone_request, AppError, CloneCleanupStatus, ClonePhase, CloneRepoRequest,
-    CloneRepoResponse, CloneStreamFrame, CloneTerminalKind,
+    CloneRepoResponse, CloneStreamFrame, CloneTerminalKind, SyncAuthMode,
 };
 use crate::repo_manager::{CloneDeliveryExpectation, RepoManager};
 use std::sync::Arc;
@@ -287,6 +289,8 @@ where
 
     // 5. 构建并运行受监管的 `git clone --progress` 子进程树
     let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(merged_extra_envs.clone());
+    let effective_foreground_interactive =
+        !runner.is_d0_isolated() && request.auth_mode == SyncAuthMode::ForegroundInteractive;
     let cmd = build_clone_git_command(
         &runner,
         &CloneGitCommandParams {
@@ -436,10 +440,11 @@ where
                 });
             }
             CloneFailureOrCancelAdjudication::LockedFailed => {
-                let err = classify_clone_error(
+                let err = classify_clone_error_for_mode(
                     &exec.output,
                     &operation_id,
                     exec.termination_detail.as_deref(),
+                    effective_foreground_interactive,
                 );
                 emitter.emit_failed(err, cleanup_status, retained_temp_path.clone());
                 session_guard.finish(CloneTerminalOutcome {

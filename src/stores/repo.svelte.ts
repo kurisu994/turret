@@ -58,17 +58,22 @@ export interface RepoErrorAttribution {
   rawError?: CommandError | null;
 }
 
+/** 冷启动引导状态：严格区分「尚未完成（idle/loading）」与「已完成（ready，含旧版本缺省 isolatedMode 字段）」 */
+export type AppBootstrapStatus = 'idle' | 'loading' | 'ready' | 'failed' | 'fallback';
+
 /** 创建响应式仓库状态 Store 实例 */
 export function createRepoStore() {
   let activeRepoId = $state<string | null>(null);
   let snapshot = $state<RepoSnapshot | null>(null);
   let diff = $state<DiffResponse | null>(null);
   let bootstrap = $state<AppBootstrapResponse | null>(null);
+  let bootstrapStatus = $state<AppBootstrapStatus>('idle');
   let pingResponse = $state<PingResponse | null>(null);
   let lastError = $state<CommandError | null>(null);
   let isBusy = $state<boolean>(false);
   let isNonTauriFallback = $state<boolean>(false);
   let selectionGeneration = $state<number>(1);
+  let bootstrapSeq = 0;
 
   // 按 repoId 独立记录最高已知版本水位与最新快照缓存，支持切仓后安全回切
   const repoWatermarks = new Map<string, RepoVersionWatermark>();
@@ -360,21 +365,30 @@ export function createRepoStore() {
 
   /** 冷启动探测 IPC 连通性并严格校验 ping nonce/pong，不匹配时拒绝继续引导 */
   async function bootstrapApp(): Promise<AppBootstrapResponse | null> {
+    const seq = ++bootstrapSeq;
     if (!isTauriRuntime() && getIpcTransportAdapter() === null) {
       isNonTauriFallback = true;
+      bootstrap = null;
+      bootstrapStatus = 'fallback';
       lastError = null;
       return null;
     }
 
     isNonTauriFallback = false;
+    bootstrap = null;
+    bootstrapStatus = 'loading';
     isBusy = true;
     lastError = null;
     try {
       const sentNonce = `bootstrap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const res = await ping({ nonce: sentNonce });
+      if (seq !== bootstrapSeq) {
+        return null;
+      }
       if (res.nonce !== sentNonce || res.pong !== 'pong') {
         pingResponse = null;
         bootstrap = null;
+        bootstrapStatus = 'failed';
         lastError = {
           code: 'InvalidInput',
           message: `IPC ping handshake verification failed (expected pong="pong" & nonce="${sentNonce}", received pong="${String(res.pong)}" & nonce="${String(res.nonce)}")`,
@@ -391,13 +405,24 @@ export function createRepoStore() {
 
       pingResponse = res;
       const info = await appBootstrap();
+      if (seq !== bootstrapSeq) {
+        return null;
+      }
       bootstrap = info;
+      bootstrapStatus = 'ready';
       return info;
     } catch (err) {
+      if (seq !== bootstrapSeq) {
+        return null;
+      }
+      bootstrap = null;
+      bootstrapStatus = 'failed';
       lastError = normalizeCommandError(err);
       return null;
     } finally {
-      isBusy = false;
+      if (seq === bootstrapSeq) {
+        isBusy = false;
+      }
     }
   }
 
@@ -467,6 +492,9 @@ export function createRepoStore() {
     },
     get bootstrap() {
       return bootstrap;
+    },
+    get bootstrapStatus() {
+      return bootstrapStatus;
     },
     get pingResponse() {
       return pingResponse;

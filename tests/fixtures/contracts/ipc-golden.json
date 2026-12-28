@@ -55,7 +55,8 @@
       "diffChunkMaxBytes": 131072
     },
     "gitAvailable": true,
-    "gitVersion": "git version 2.54.0"
+    "gitVersion": "git version 2.54.0",
+    "isolatedMode": false
   },
   "repoSnapshot": {
     "repoId": "repo-1",
