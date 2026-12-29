@@ -13,6 +13,7 @@ import type {
   VirtualWindowOptions,
   VirtualWindowItem,
   VirtualWindowSlice,
+  DiffScrollAnchor,
 } from './unifiedDiffFormat';
 
 export function parseHunkIndexFromId(hunkId: string, fallbackIndex: number): number {
@@ -241,24 +242,27 @@ export function buildUnifiedDiffRows(
     });
 
     const baseChunkIndex = isSingleChunkView ? diff.chunkIndex : 0;
-    for (let i = 0; i < group.lines.length; i += 1) {
-      const line = group.lines[i];
-      const lineKey = makeDiffLineKey(group.hunkId, baseChunkIndex, i, line);
-      rows.push({
-        key: `line:${group.hunkIndex}:${baseChunkIndex}:${i}:${lineKey}`,
-        kind: 'code_line',
-        lineKey,
-        hunkId: group.hunkId,
-        hunkIndex: group.hunkIndex,
-        chunkIndex: baseChunkIndex,
-        lineIndexInChunk: i,
-        line,
-      });
-    }
+    const hasMainSliceInOrder =
+      isSingleChunkView && slices.some((slice) => slice.chunkIndex === diff.chunkIndex);
 
-    if (isSingleChunkView) {
+    if (hasMainSliceInOrder) {
+      // 单分片视图严格按 chunkIndex 升序输出，确保非首片（chunkIndex > 0）前置未展开分片排在前面
       for (const slice of slices) {
         if (slice.chunkIndex === diff.chunkIndex) {
+          for (let i = 0; i < group.lines.length; i += 1) {
+            const line = group.lines[i];
+            const lineKey = makeDiffLineKey(group.hunkId, baseChunkIndex, i, line);
+            rows.push({
+              key: `line:${group.hunkIndex}:${baseChunkIndex}:${i}:${lineKey}`,
+              kind: 'code_line',
+              lineKey,
+              hunkId: group.hunkId,
+              hunkIndex: group.hunkIndex,
+              chunkIndex: baseChunkIndex,
+              lineIndexInChunk: i,
+              line,
+            });
+          }
           continue;
         }
         const chunkKey = makeChunkKey(slice.hunkIndex, slice.chunkIndex);
@@ -293,6 +297,62 @@ export function buildUnifiedDiffRows(
             isExpanding: expandingChunkKeys?.has(chunkKey) ?? false,
             error: chunkErrors?.get(chunkKey) ?? null,
           });
+        }
+      }
+    } else {
+      for (let i = 0; i < group.lines.length; i += 1) {
+        const line = group.lines[i];
+        const lineKey = makeDiffLineKey(group.hunkId, baseChunkIndex, i, line);
+        rows.push({
+          key: `line:${group.hunkIndex}:${baseChunkIndex}:${i}:${lineKey}`,
+          kind: 'code_line',
+          lineKey,
+          hunkId: group.hunkId,
+          hunkIndex: group.hunkIndex,
+          chunkIndex: baseChunkIndex,
+          lineIndexInChunk: i,
+          line,
+        });
+      }
+
+      if (isSingleChunkView) {
+        for (const slice of slices) {
+          if (slice.chunkIndex === diff.chunkIndex) {
+            continue;
+          }
+          const chunkKey = makeChunkKey(slice.hunkIndex, slice.chunkIndex);
+          const extraLines = expandedChunks?.get(chunkKey);
+          if (extraLines !== undefined) {
+            for (let i = 0; i < extraLines.length; i += 1) {
+              const line = extraLines[i];
+              const lineKey = makeDiffLineKey(slice.hunkId, slice.chunkIndex, i, line);
+              rows.push({
+                key: `line:${chunkKey}:${i}:${lineKey}`,
+                kind: 'code_line',
+                lineKey,
+                hunkId: slice.hunkId,
+                hunkIndex: slice.hunkIndex,
+                chunkIndex: slice.chunkIndex,
+                lineIndexInChunk: i,
+                line,
+              });
+            }
+          } else {
+            rows.push({
+              key: `chunk-expand:${chunkKey}`,
+              kind: 'chunk_expand',
+              slice,
+              hunkId: slice.hunkId,
+              hunkIndex: slice.hunkIndex,
+              chunkIndex: slice.chunkIndex,
+              totalChunks: slice.totalChunks,
+              offsetLines: slice.offsetLines,
+              lineCount: slice.lineCount,
+              byteSize: slice.byteSize,
+              isExpanding: expandingChunkKeys?.has(chunkKey) ?? false,
+              error: chunkErrors?.get(chunkKey) ?? null,
+            });
+          }
         }
       }
     }
@@ -371,4 +431,117 @@ export function computeVirtualWindow<T>(
     offsetTop: startIndex * rowHeight,
     items,
   };
+}
+
+/** 根据当前 Unified 滚动偏移提取顶部逻辑行锚点（用于切换至 Split 后保留同一逻辑位置） */
+export function captureUnifiedScrollAnchor(
+  rows: readonly UnifiedDiffRow[],
+  scrollTop: number,
+  rowHeight: number = DEFAULT_DIFF_ROW_HEIGHT,
+): DiffScrollAnchor | null {
+  if (rows.length === 0) {
+    return null;
+  }
+  const safeRowHeight =
+    Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : DEFAULT_DIFF_ROW_HEIGHT;
+  const safeScrollTop = Number.isFinite(scrollTop) && scrollTop > 0 ? scrollTop : 0;
+  const rawIndex = Math.floor(safeScrollTop / safeRowHeight);
+  const clampedIndex = Math.min(rows.length - 1, Math.max(0, rawIndex));
+  const offsetWithinRow = Math.min(
+    Math.max(0, safeScrollTop - clampedIndex * safeRowHeight),
+    Math.max(0, safeRowHeight - 1),
+  );
+  const row = rows[clampedIndex];
+
+  if (row.kind === 'hunk_header') {
+    return {
+      kind: 'hunk_header',
+      hunkId: row.hunkId,
+      hunkIndex: row.hunkIndex,
+      unifiedRowIndex: clampedIndex,
+      offsetWithinRow,
+    };
+  }
+  if (row.kind === 'chunk_expand') {
+    return {
+      kind: 'chunk_expand',
+      hunkId: row.hunkId,
+      hunkIndex: row.hunkIndex,
+      chunkIndex: row.chunkIndex,
+      unifiedRowIndex: clampedIndex,
+      offsetWithinRow,
+    };
+  }
+  return {
+    kind: 'code_line',
+    hunkId: row.hunkId,
+    hunkIndex: row.hunkIndex,
+    lineKey: row.lineKey,
+    oldLineNumber: row.line.oldLineNumber,
+    newLineNumber: row.line.newLineNumber,
+    unifiedRowIndex: clampedIndex,
+    offsetWithinRow,
+  };
+}
+
+/** 将跨视图滚动锚点还原为 Unified 视图中的精确滚动像素位置 */
+export function resolveUnifiedScrollTopForAnchor(
+  rows: readonly UnifiedDiffRow[],
+  anchor: DiffScrollAnchor | null | undefined,
+  rowHeight: number = DEFAULT_DIFF_ROW_HEIGHT,
+): number | null {
+  if (!anchor || rows.length === 0) {
+    return null;
+  }
+  const safeRowHeight =
+    Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : DEFAULT_DIFF_ROW_HEIGHT;
+
+  let matchedIndex = -1;
+
+  if (anchor.kind === 'code_line' && anchor.lineKey) {
+    matchedIndex = rows.findIndex(
+      (row) => row.kind === 'code_line' && row.lineKey === anchor.lineKey,
+    );
+  } else if (anchor.kind === 'chunk_expand') {
+    matchedIndex = rows.findIndex(
+      (row) =>
+        row.kind === 'chunk_expand' &&
+        row.hunkIndex === anchor.hunkIndex &&
+        row.chunkIndex === anchor.chunkIndex,
+    );
+  } else if (anchor.kind === 'hunk_header') {
+    matchedIndex = rows.findIndex(
+      (row) => row.kind === 'hunk_header' && row.hunkId === anchor.hunkId,
+    );
+  }
+
+  // 行键未命中时，按旧/新行号在同一 Hunk 内回退匹配
+  if (matchedIndex < 0 && anchor.kind === 'code_line') {
+    matchedIndex = rows.findIndex(
+      (row) =>
+        row.kind === 'code_line' &&
+        row.hunkId === anchor.hunkId &&
+        ((anchor.oldLineNumber !== null &&
+          anchor.oldLineNumber !== undefined &&
+          row.line.oldLineNumber === anchor.oldLineNumber) ||
+          (anchor.newLineNumber !== null &&
+            anchor.newLineNumber !== undefined &&
+            row.line.newLineNumber === anchor.newLineNumber)),
+    );
+  }
+
+  // 最终按原始 Unified 行索引夹紧保底
+  if (matchedIndex < 0 && Number.isFinite(anchor.unifiedRowIndex)) {
+    matchedIndex = Math.min(rows.length - 1, Math.max(0, Math.floor(anchor.unifiedRowIndex)));
+  }
+
+  if (matchedIndex < 0) {
+    return null;
+  }
+
+  const safeOffset =
+    Number.isFinite(anchor.offsetWithinRow) && anchor.offsetWithinRow > 0
+      ? Math.min(anchor.offsetWithinRow, Math.max(0, safeRowHeight - 1))
+      : 0;
+  return matchedIndex * safeRowHeight + safeOffset;
 }

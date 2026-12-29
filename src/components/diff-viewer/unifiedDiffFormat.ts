@@ -93,6 +93,28 @@ export interface VirtualWindowSlice<T> {
   items: VirtualWindowItem<T>[];
 }
 
+/** Unified ↔ Split 视图切换时用于精准保持逻辑滚动位置的锚点 */
+export interface DiffScrollAnchor {
+  /** 锚点对应虚拟行类别 */
+  kind: 'hunk_header' | 'chunk_expand' | 'code_line';
+  /** 所属 Hunk 标识 */
+  hunkId: string;
+  /** 所属 Hunk 序号 */
+  hunkIndex: number;
+  /** 代码行唯一键（kind === 'code_line' 时提供） */
+  lineKey?: string;
+  /** 分片序号（kind === 'chunk_expand' 时提供） */
+  chunkIndex?: number;
+  /** 旧侧行号（回退匹配用） */
+  oldLineNumber?: number | null;
+  /** 新侧行号（回退匹配用） */
+  newLineNumber?: number | null;
+  /** 原 Unified 行列表中的索引（保底回退映射） */
+  unifiedRowIndex: number;
+  /** 视口顶部在锚点行内的像素偏移 */
+  offsetWithinRow: number;
+}
+
 /** 高亮 Token 映射容器类型（同时兼容 Map 与普通字典对象） */
 export type HighlightedLinesSource =
   | ReadonlyMap<string, readonly HighlightedToken[]>
@@ -247,4 +269,105 @@ export function lookupHighlightedTokens(
   return Object.prototype.hasOwnProperty.call(source, lineKey)
     ? source[lineKey]
     : undefined;
+}
+
+/** 最小可滚动容器契约（同时兼容浏览器 HTMLDivElement 与测试内存节点） */
+export interface ScrollTopHost {
+  scrollTop: number;
+}
+
+/** Diff 视图程序化滚动回声守卫状态（12A.3 P1-02） */
+export interface ProgrammaticScrollGuard {
+  /** 待消费的程序化 scroll 回声对应的容器实际接受值（含浏览器夹紧后的值；null 表示无挂起回声） */
+  pendingEchoTop: number | null;
+  /** 正在执行程序化写入 scrollTop 的重入标记 */
+  applying: boolean;
+  /** 本次写入期间是否已在同步重入阶段消费掉回声 */
+  consumedSyncEcho: boolean;
+}
+
+/** 程序化滚动应用结果 */
+export interface ApplyProgrammaticScrollResult {
+  /** 是否执行了有效写入并实际改变了容器 scrollTop */
+  readonly changed: boolean;
+  /** 写入后容器实际接受的 scrollTop（可能已被浏览器夹紧） */
+  readonly acceptedTop: number;
+}
+
+/** 创建新的程序化滚动回声守卫 */
+export function createProgrammaticScrollGuard(): ProgrammaticScrollGuard {
+  return {
+    pendingEchoTop: null,
+    applying: false,
+    consumedSyncEcho: false,
+  };
+}
+
+/** 清空守卫中的待消费回声状态（用于切文件/切基准/容器卸载重绑） */
+export function resetProgrammaticScrollGuard(guard: ProgrammaticScrollGuard): void {
+  guard.pendingEchoTop = null;
+  guard.applying = false;
+  guard.consumedSyncEcho = false;
+}
+
+/**
+ * 向滚动容器执行程序化 scrollTop 写入，并读取写入后容器实际接受的值登记回声匹配：
+ * - 若容器已被浏览器夹紧，记录实际夹紧后的 `acceptedTop`，确保后续异步 scroll 回声不会覆盖原始逻辑锚点；
+ * - 若写入前后容器实际 `scrollTop` 变化不足 0.5px，不挂起冗余回声标记，避免误吞后续真实用户滚动。
+ */
+export function applyProgrammaticScrollTop(
+  guard: ProgrammaticScrollGuard,
+  host: ScrollTopHost,
+  requestedTop: number,
+): ApplyProgrammaticScrollResult {
+  const normalizedTarget =
+    Number.isFinite(requestedTop) && requestedTop > 0 ? requestedTop : 0;
+  const prevTop = Number.isFinite(host.scrollTop) ? host.scrollTop : 0;
+
+  if (Math.abs(prevTop - normalizedTarget) < 0.5) {
+    guard.pendingEchoTop = null;
+    return { changed: false, acceptedTop: prevTop };
+  }
+
+  guard.applying = true;
+  guard.consumedSyncEcho = false;
+  try {
+    host.scrollTop = normalizedTarget;
+  } finally {
+    guard.applying = false;
+  }
+
+  const acceptedTop = Number.isFinite(host.scrollTop) ? host.scrollTop : 0;
+  const changed = Math.abs(acceptedTop - prevTop) >= 0.5;
+  if (changed && !guard.consumedSyncEcho) {
+    guard.pendingEchoTop = acceptedTop;
+  } else {
+    guard.pendingEchoTop = null;
+  }
+
+  return { changed, acceptedTop };
+}
+
+/**
+ * 判断本次 scroll 事件是否为程序化滚动回声：
+ * - 返回 `true` 表示程序化回声，应忽略该事件并保留原始逻辑锚点；
+ * - 返回 `false` 表示真实用户滚动，自动清除旧回声标记。
+ */
+export function consumeProgrammaticScrollEcho(
+  guard: ProgrammaticScrollGuard,
+  observedScrollTop: number,
+): boolean {
+  if (guard.applying) {
+    guard.consumedSyncEcho = true;
+    return true;
+  }
+  if (
+    guard.pendingEchoTop !== null &&
+    Math.abs(observedScrollTop - guard.pendingEchoTop) < 1
+  ) {
+    guard.pendingEchoTop = null;
+    return true;
+  }
+  guard.pendingEchoTop = null;
+  return false;
 }
