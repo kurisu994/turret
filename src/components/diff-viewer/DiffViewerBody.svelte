@@ -1,6 +1,14 @@
+<script module lang="ts">
+  import type { Component } from 'svelte';
+  import type { SplitDiffProps } from './SplitDiff.svelte';
+
+  // 模块级缓存已动态加载的默认 SplitDiff 组件，避免同一会话内再次切换视图产生二次异步等待
+  let cachedSplitDiff: Component<SplitDiffProps> | null = null;
+</script>
+
 <script lang="ts">
-  // Diff 检视器主内容区子组件：按加载/错误/空态与 DiffKind 分发渲染、懒加载媒体/元数据视图及预留 Snippet 槽
-  import { onDestroy, type Component, type Snippet } from 'svelte';
+  // Diff 检视器主内容区子组件：按加载/错误/空态与 DiffKind 分发渲染、懒加载媒体/元数据/Split 视图及预留 Snippet 槽
+  import { onDestroy, type Snippet } from 'svelte';
   import type {
     CommandError,
     DiffBasis,
@@ -15,7 +23,7 @@
   import type { ImageDiffProps } from './ImageDiff.svelte';
   import type { MetadataDiffProps } from './MetadataDiff.svelte';
   import UnifiedDiff from './UnifiedDiff.svelte';
-  import { formatByteSize } from './unifiedDiffFormat';
+  import { formatByteSize, type DiffScrollAnchor } from './unifiedDiffFormat';
   import {
     describeGitFileMode,
     formatImageSideSummary,
@@ -52,6 +60,8 @@
     rowHeight: number;
     overscan: number;
     initialScrollTop: number;
+    scrollAnchor?: DiffScrollAnchor | null;
+    onScrollAnchorChange?: (anchor: DiffScrollAnchor | null) => void;
     onRetryLoad: () => void;
     onSelectBasis?: (nextBasis: DiffBasis) => void;
     onSelectViewMode: (nextMode: DiffViewMode) => void;
@@ -81,17 +91,21 @@
     rowHeight,
     overscan,
     initialScrollTop,
+    scrollAnchor = null,
+    onScrollAnchorChange,
     onRetryLoad,
     onSelectBasis,
     onSelectViewMode,
     onExpandChunk,
   }: DiffViewerBodyProps = $props();
 
-  // 浏览器运行时按需懒加载默认 ImageDiff / MetadataDiff（SSR 阶段保持回退卡片确保 10E.1 兼容）
+  // 浏览器运行时按需懒加载默认 ImageDiff / MetadataDiff / SplitDiff（SSR 阶段保持回退卡片确保 10E.1 兼容）
   let LoadedImageDiff = $state<Component<ImageDiffProps> | null>(null);
   let LoadedMetadataDiff = $state<Component<MetadataDiffProps> | null>(null);
+  let LoadedSplitDiff = $state<Component<SplitDiffProps> | null>(cachedSplitDiff);
   let imageDiffLoading = false;
   let metadataDiffLoading = false;
+  let splitDiffLoading = false;
   let componentAlive = true;
 
   onDestroy(() => {
@@ -104,6 +118,13 @@
     const isPureMeta = currentDiff !== null && isPureMetadataDiff(currentDiff);
     const hasImageSlot = imageSlot !== undefined;
     const hasMetadataSlot = metadataSlot !== undefined;
+    const hasSplitSlot = splitSlot !== undefined;
+    const isSplitTextView =
+      activeViewMode === 'split' &&
+      currentDiff !== null &&
+      kind !== 'Image' &&
+      kind !== 'Binary' &&
+      !isPureMeta;
 
     if (kind === 'Image' && !hasImageSlot && LoadedImageDiff === null && !imageDiffLoading) {
       imageDiffLoading = true;
@@ -134,6 +155,23 @@
         })
         .finally(() => {
           metadataDiffLoading = false;
+        });
+    }
+
+    if (isSplitTextView && !hasSplitSlot && LoadedSplitDiff === null && !splitDiffLoading) {
+      splitDiffLoading = true;
+      void import('./SplitDiff.svelte')
+        .then((mod) => {
+          cachedSplitDiff = mod.default;
+          if (componentAlive) {
+            LoadedSplitDiff = mod.default;
+          }
+        })
+        .catch(() => {
+          // 动态加载失败或受限宿主下保留回退卡片展示，不中断视图渲染
+        })
+        .finally(() => {
+          splitDiffLoading = false;
         });
     }
   });
@@ -304,11 +342,33 @@
       <div class="slot-host" data-testid="diff-slot-split">
         {@render splitSlot(splitSlotContext)}
       </div>
+    {:else if LoadedSplitDiff !== null}
+      <div class="slot-host" data-testid="diff-default-split">
+        <LoadedSplitDiff
+          diff={activeDiff}
+          highlightedLines={controllerState?.highlightedLines}
+          expandedChunks={controllerState?.expandedChunks}
+          expandingChunkKeys={controllerState?.expandingChunkKeys}
+          chunkErrors={controllerState?.chunkErrors}
+          {onExpandChunk}
+          {basisAvailability}
+          onSwitchBasis={isBasisSwitchable ? onSelectBasis : undefined}
+          {viewportHeight}
+          {rowHeight}
+          {overscan}
+          {initialScrollTop}
+          {scrollAnchor}
+          {onScrollAnchorChange}
+          highlightPending={controllerState?.highlightPending ?? false}
+          highlightLanguage={controllerState?.highlightLanguage}
+          ignoreWhitespace={activeIgnoreWhitespace}
+        />
+      </div>
     {:else}
       <article class="fallback-card" data-testid="diff-fallback-split" aria-label="Split Diff 预留视图">
         <h3 class="fallback-title">Split 左右对齐视图槽</h3>
         <p class="fallback-desc">
-          当前未注入 Split 视图实现（计划波次 12A.3 接入左右对齐虚拟滚动组件），可先切回 Unified 视图查看完整文本差异。
+          当前 Split 视图尚未就绪或加载失败，可先切回 Unified 视图查看完整文本差异。
         </p>
         <div class="fallback-actions">
           <button
@@ -336,6 +396,8 @@
       {rowHeight}
       {overscan}
       {initialScrollTop}
+      {scrollAnchor}
+      {onScrollAnchorChange}
       highlightPending={controllerState?.highlightPending ?? false}
       highlightLanguage={controllerState?.highlightLanguage}
       ignoreWhitespace={activeIgnoreWhitespace}

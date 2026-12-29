@@ -9,6 +9,7 @@ import type {
   DiffResponse,
   ImageSideMetadata,
 } from '$lib/ipc';
+import type { DiffBasisAvailability } from './diffBasisModel';
 import type { ImagePreviewReleaser } from './imagePreviewModel';
 import type { HighlightInputLine, HighlightedToken, ShikiHighlightClient, ShikiThemeMode } from './shiki.worker';
 import {
@@ -16,6 +17,7 @@ import {
   formatTruncatedReasonLabel,
   makeChunkKey,
   makeDiffLineKey,
+  type DiffScrollAnchor,
 } from './unifiedDiffFormat';
 
 export type DiffViewMode = 'unified' | 'split';
@@ -107,7 +109,7 @@ export interface ExpectedDiffResponseContext {
   expectedSourceFingerprint?: string | null;
 }
 
-/** 预留给未来 Split 视图槽（12A.3 SplitDiff）的完整上下文载荷 */
+/** Split 视图槽（12A.3 SplitDiff 与外部自定义注入共用）的完整上下文载荷 */
 export interface DiffViewerSplitSlotContext {
   diff: DiffResponse;
   highlightedLines: ReadonlyMap<string, readonly HighlightedToken[]>;
@@ -118,6 +120,18 @@ export interface DiffViewerSplitSlotContext {
   ignoreWhitespace: boolean;
   highlightLanguage: string;
   highlightPending: boolean;
+  /** 可选跨视图逻辑滚动锚点（Unified ↔ Split 切换保留滚动位置） */
+  scrollAnchor?: DiffScrollAnchor | null;
+  /** 可选滚动锚点变更回调 */
+  onScrollAnchorChange?: (anchor: DiffScrollAnchor | null) => void;
+  /** 可选虚拟滚动视口与行高配置 */
+  viewportHeight?: number;
+  rowHeight?: number;
+  overscan?: number;
+  initialScrollTop?: number;
+  /** 可选双基准存在性与切基准回调 */
+  basisAvailability?: DiffBasisAvailability;
+  onSwitchBasis?: (nextBasis: DiffBasis) => void;
 }
 
 /** 文件标题、重命名、权限变更等展示元数据摘要 */

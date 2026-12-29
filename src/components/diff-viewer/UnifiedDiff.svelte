@@ -10,6 +10,7 @@
     VirtualWindowOptions,
     VirtualWindowItem,
     VirtualWindowSlice,
+    DiffScrollAnchor,
     HighlightedLinesSource,
   } from './unifiedDiffFormat';
   import * as __mod_unifiedDiffRows from './unifiedDiffRows';
@@ -27,6 +28,9 @@
   export const lookupHighlightedTokens = __mod_unifiedDiffFormat.lookupHighlightedTokens;
   export const buildUnifiedDiffRows = __mod_unifiedDiffRows.buildUnifiedDiffRows;
   export const computeVirtualWindow = __mod_unifiedDiffRows.computeVirtualWindow;
+  export const captureUnifiedScrollAnchor = __mod_unifiedDiffRows.captureUnifiedScrollAnchor;
+  export const resolveUnifiedScrollTopForAnchor =
+    __mod_unifiedDiffRows.resolveUnifiedScrollTopForAnchor;
   export type {
     UnifiedDiffHunkHeaderRow,
     UnifiedDiffCodeLineRow,
@@ -36,6 +40,7 @@
     VirtualWindowOptions,
     VirtualWindowItem,
     VirtualWindowSlice,
+    DiffScrollAnchor,
     HighlightedLinesSource,
   };
 </script>
@@ -53,6 +58,12 @@
     type DiffBasisAvailability,
     type EmptyDiffBasisGuidance,
   } from './diffBasisModel';
+  import {
+    applyProgrammaticScrollTop,
+    consumeProgrammaticScrollEcho,
+    createProgrammaticScrollGuard,
+    resetProgrammaticScrollGuard,
+  } from './unifiedDiffFormat';
 
   interface UnifiedDiffProps {
     /** 当前渲染的文本 Diff 响应 */
@@ -79,6 +90,10 @@
     overscan?: number;
     /** 初始滚动位置（逻辑像素，便于视口跳转测试与恢复） */
     initialScrollTop?: number;
+    /** 来自 Unified ↔ Split 视图切换的逻辑滚动锚点（存在时优先于 initialScrollTop 还原位置） */
+    scrollAnchor?: DiffScrollAnchor | null;
+    /** 用户在 Unified 视图主动滚动时上报的最新逻辑行锚点 */
+    onScrollAnchorChange?: (anchor: DiffScrollAnchor | null) => void;
     /** 是否正在后台执行 Shiki 语法高亮 */
     highlightPending?: boolean;
     /** 当前识别的高亮语言名称 */
@@ -105,6 +120,8 @@
     rowHeight = DEFAULT_DIFF_ROW_HEIGHT,
     overscan = DEFAULT_DIFF_OVERSCAN,
     initialScrollTop = 0,
+    scrollAnchor = null,
+    onScrollAnchorChange,
     highlightPending = false,
     highlightLanguage,
     ignoreWhitespace = false,
@@ -117,6 +134,7 @@
   let virtualizerReady = $state<boolean>(false);
   let virtualizerRef: SvelteVirtualizer<HTMLDivElement, HTMLDivElement> | null = null;
   let lastDiffIdentity = '';
+  const programmaticScrollGuard = createProgrammaticScrollGuard();
 
   const safeRowHeight = $derived<number>(
     Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : DEFAULT_DIFF_ROW_HEIGHT,
@@ -138,7 +156,15 @@
     }),
   );
 
-  const effectiveScrollTop = $derived<number>(userScrollTop ?? initialScrollTop);
+  const resolvedInitialScrollTop = $derived.by<number>(() => {
+    const anchorTop = resolveUnifiedScrollTopForAnchor(allRows, scrollAnchor, safeRowHeight);
+    if (anchorTop !== null) {
+      return anchorTop;
+    }
+    return Number.isFinite(initialScrollTop) && initialScrollTop > 0 ? initialScrollTop : 0;
+  });
+
+  const effectiveScrollTop = $derived<number>(userScrollTop ?? resolvedInitialScrollTop);
 
   const fallbackWindow = $derived<VirtualWindowSlice<UnifiedDiffRow>>(
     computeVirtualWindow(allRows, {
@@ -210,14 +236,26 @@
 
   // 切换文件/基准/源指纹时重置滚动偏移，避免新文件沿用旧文件的深处滚位
   $effect(() => {
-    const nextIdentity = `${diff.repoId}|${diff.repoPath}|${diff.basis}|${diff.sourceFingerprint}`;
+    const nextIdentity = `${diff.repoId}|${diff.commitOid ?? ''}|${diff.parentOid ?? ''}|${diff.repoPath}|${diff.basis}|${diff.ignoreWhitespace ? 'iw1' : 'iw0'}|${diff.sourceFingerprint}`;
     if (lastDiffIdentity !== '' && lastDiffIdentity !== nextIdentity) {
       userScrollTop = null;
+      resetProgrammaticScrollGuard(programmaticScrollGuard);
+      const targetTop = untrack(() => resolvedInitialScrollTop);
       if (scrollContainerEl !== null) {
-        scrollContainerEl.scrollTop = initialScrollTop;
+        applyProgrammaticScrollTop(programmaticScrollGuard, scrollContainerEl, targetTop);
       }
     }
     lastDiffIdentity = nextIdentity;
+  });
+
+  // 挂载或未主动滚动期间同步还原来自 Split ↔ Unified 的逻辑锚点滚动偏移（读取实际接受值过滤夹紧回声）
+  $effect(() => {
+    const hostEl = scrollContainerEl;
+    if (hostEl === null || userScrollTop !== null) {
+      return;
+    }
+    const targetTop = resolvedInitialScrollTop;
+    applyProgrammaticScrollTop(programmaticScrollGuard, hostEl, targetTop);
   });
 
   // 浏览器运行时挂载 @tanstack/svelte-virtual 驱动真实容器虚拟化，卸载时自动清理订阅
@@ -284,7 +322,12 @@
   });
 
   function handleViewportScroll(event: UIEvent & { currentTarget: HTMLDivElement }): void {
-    userScrollTop = event.currentTarget.scrollTop;
+    const nextTop = event.currentTarget.scrollTop;
+    if (consumeProgrammaticScrollEcho(programmaticScrollGuard, nextTop)) {
+      return;
+    }
+    userScrollTop = nextTop;
+    onScrollAnchorChange?.(captureUnifiedScrollAnchor(allRows, nextTop, safeRowHeight));
   }
 
   function triggerExpandChunk(slice: DiffChunkSlice): void {
@@ -373,13 +416,20 @@
     </div>
   {:else}
     <div
-      {@attach (node) => { scrollContainerEl = node; return () => { scrollContainerEl = null; }; }}
+      {@attach (node) => {
+        scrollContainerEl = node;
+        return () => {
+          scrollContainerEl = null;
+          resetProgrammaticScrollGuard(programmaticScrollGuard);
+        };
+      }}
       class="diff-viewport"
       data-testid="unified-diff-viewport"
       data-total-rows={allRows.length}
       data-rendered-rows={renderedItems.length}
       data-start-index={renderedStartIndex}
       data-end-index={renderedEndIndex}
+      data-scroll-top={effectiveScrollTop}
       style={`height: ${safeViewportHeight}px;`}
       onscroll={handleViewportScroll}
       role="region"

@@ -27,6 +27,7 @@
     DEFAULT_DIFF_OVERSCAN,
     DEFAULT_DIFF_ROW_HEIGHT,
     DEFAULT_DIFF_VIEWPORT_HEIGHT,
+    type DiffScrollAnchor,
   } from './unifiedDiffFormat';
   export const extractDiffPreviewHandles = __mod_diffViewerModel.extractDiffPreviewHandles;
   const defaultDiffReleasePreview = __mod_diffViewerModel.defaultDiffReleasePreview;
@@ -115,6 +116,10 @@
   let localBasisOverride = $state<DiffBasis | null>(null);
   let localIgnoreWhitespaceOverride = $state<boolean | null>(null);
   let localViewModeOverride = $state<DiffViewMode | null>(null);
+
+  // Unified ↔ Split 切换期间保留的逻辑滚动锚点（绑定当前 Diff 身份，切文件/切基准/换指纹自动失效）
+  let savedScrollAnchor = $state<DiffScrollAnchor | null>(null);
+  let savedScrollAnchorIdentity = $state<string>('');
 
   const propSyncState = createDiffViewerPropSyncState();
 
@@ -267,6 +272,44 @@
     diff !== undefined ? diff : (controllerState?.activeDiff ?? null),
   );
 
+  const activeDiffIdentity = $derived<string>(
+    activeDiff === null
+      ? ''
+      : `${activeDiff.repoId}|${activeDiff.commitOid ?? ''}|${activeDiff.parentOid ?? ''}|${activeDiff.repoPath}|${activeDiff.basis}|${activeDiff.ignoreWhitespace ? 'iw1' : 'iw0'}|${activeDiff.sourceFingerprint}`,
+  );
+
+  // 仅在同一份 Diff 身份内复用滚动锚点，切换文件、基准、忽略空白或提交节点时立即清空
+  const activeScrollAnchor = $derived<DiffScrollAnchor | null>(
+    activeDiffIdentity.length > 0 && savedScrollAnchorIdentity === activeDiffIdentity
+      ? savedScrollAnchor
+      : null,
+  );
+
+  $effect(() => {
+    const nextIdentity = activeDiffIdentity;
+    untrack(() => {
+      if (savedScrollAnchorIdentity !== '' && savedScrollAnchorIdentity !== nextIdentity) {
+        savedScrollAnchor = null;
+        savedScrollAnchorIdentity = '';
+      }
+    });
+  });
+
+  // 独立保留原始逻辑锚点：仅在收到子视图确认的真实用户滚动事件时更新，程序化夹紧回声不会进入此处
+  function handleScrollAnchorChange(nextAnchor: DiffScrollAnchor | null): void {
+    const identity = activeDiffIdentity;
+    if (identity.length === 0) {
+      savedScrollAnchor = null;
+      savedScrollAnchorIdentity = '';
+      return;
+    }
+    if (nextAnchor === null) {
+      return;
+    }
+    savedScrollAnchor = nextAnchor;
+    savedScrollAnchorIdentity = identity;
+  }
+
   // 受控 diff 模式（无控制器）下用于与内置 ImageDiff 去重协调单次释放的句柄协调器
   const controlledPreviewHandles = createControlledPreviewHandleCoordinator(() =>
     untrack(() => releasePreview),
@@ -401,6 +444,14 @@
       ignoreWhitespace: activeIgnoreWhitespace,
       highlightLanguage: controllerState?.highlightLanguage ?? '',
       highlightPending: controllerState?.highlightPending ?? false,
+      scrollAnchor: activeScrollAnchor,
+      onScrollAnchorChange: handleScrollAnchorChange,
+      viewportHeight,
+      rowHeight,
+      overscan,
+      initialScrollTop,
+      basisAvailability,
+      onSwitchBasis: isBasisSwitchable ? selectBasis : undefined,
     };
   });
 
@@ -503,6 +554,8 @@
     {rowHeight}
     {overscan}
     {initialScrollTop}
+    scrollAnchor={activeScrollAnchor}
+    onScrollAnchorChange={handleScrollAnchorChange}
     onRetryLoad={retryLoad}
     onSelectBasis={selectBasis}
     onSelectViewMode={selectViewMode}

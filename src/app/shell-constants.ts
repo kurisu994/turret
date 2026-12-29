@@ -26,12 +26,13 @@ export const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '11D.1',
 ]);
 
-/** 主壳放行动作白名单（统一包含 11B 动作、11C branch.new / branch.checkout 与 11D file.clone_repo） */
+/** 主壳放行动作白名单（统一包含 11B 动作、11C branch.new / branch.checkout、11D file.clone_repo 与 12A.3 view.diff_split） */
 export const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
   ...M11B_SHELL_DELIVERED_ACTION_IDS,
   'branch.new',
   'branch.checkout',
   'file.clone_repo',
+  'view.diff_split',
 ]);
 
 /** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout，与工具栏及按钮能力判断完全一致） */
