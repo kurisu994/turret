@@ -2193,4 +2193,3 @@ fn m12_r7_p2_03_posix_replace_precheck_error_cleans_temp_file() {
         b"original-target\n"
     );
 }
-
