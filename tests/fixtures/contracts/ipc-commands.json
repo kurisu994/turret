@@ -180,6 +180,26 @@
       "name": "repo_open_in_editor",
       "implementedInWave": "11B.2",
       "argKeys": ["request"]
+    },
+    {
+      "name": "repo_apply_hunk",
+      "implementedInWave": "12B.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_prepare_discard_files",
+      "implementedInWave": "12A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_discard_files",
+      "implementedInWave": "12A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_append_gitignore",
+      "implementedInWave": "12A.2",
+      "argKeys": ["request"]
     }
   ]
 }

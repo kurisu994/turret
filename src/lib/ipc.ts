@@ -566,5 +566,6 @@ export async function getWindowBoundRepoSnapshot(
   return parseWindowBoundRepoSnapshotResponse(raw);
 }
 
-// 统一重导出 M1.1 冻结契约、常量、运行时守卫与调用辅助
+// 统一重导出 M1.1 与 M1.2 冻结契约、常量、运行时守卫与调用辅助
 export * from './ipc_m11';
+export * from './ipc_m12';

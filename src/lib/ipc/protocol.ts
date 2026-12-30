@@ -56,6 +56,15 @@ import type {
   PushRequest,
   SyncOperationResponse,
 } from './m11-sync';
+import type {
+  AppendGitignoreRequest,
+  AppendGitignoreResponse,
+  ApplyHunkRequest,
+  DiscardFilesRequest,
+  DiscardFilesResponse,
+  PrepareDiscardFilesRequest,
+  PrepareDiscardFilesResponse,
+} from './m12-workspace';
 
 /** 暂存路径请求 DTO */
 export interface StagePathsRequest {
@@ -222,6 +231,11 @@ export const IPC_COMMANDS = {
   REPO_GET_IDENTITY: 'repo_get_identity',
   REPO_SET_IDENTITY: 'repo_set_identity',
   REPO_OPEN_IN_EDITOR: 'repo_open_in_editor',
+  // M1.2 Wave 2A 冻结命令（4 个）
+  REPO_APPLY_HUNK: 'repo_apply_hunk',
+  REPO_PREPARE_DISCARD_FILES: 'repo_prepare_discard_files',
+  REPO_DISCARD_FILES: 'repo_discard_files',
+  REPO_APPEND_GITIGNORE: 'repo_append_gitignore',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -265,6 +279,11 @@ export interface IpcCommandArgs {
   repo_get_identity: { request: RepoIdentityRequest };
   repo_set_identity: { request: RepoIdentityUpdateRequest };
   repo_open_in_editor: { request: OpenInEditorRequest };
+  // M1.2 Wave 2A 冻结命令参数（4 个）
+  repo_apply_hunk: { request: ApplyHunkRequest };
+  repo_prepare_discard_files: { request: PrepareDiscardFilesRequest };
+  repo_discard_files: { request: DiscardFilesRequest };
+  repo_append_gitignore: { request: AppendGitignoreRequest };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -318,6 +337,11 @@ export interface IpcCommandResult {
   repo_get_identity: RepoIdentitySnapshot;
   repo_set_identity: RepoIdentityUpdateResponse;
   repo_open_in_editor: OpenInEditorResult;
+  // M1.2 Wave 2A 冻结命令返回值（4 个）
+  repo_apply_hunk: RepoSnapshot;
+  repo_prepare_discard_files: PrepareDiscardFilesResponse;
+  repo_discard_files: DiscardFilesResponse;
+  repo_append_gitignore: AppendGitignoreResponse;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */

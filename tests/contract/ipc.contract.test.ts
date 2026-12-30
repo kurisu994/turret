@@ -111,7 +111,7 @@ const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
 ];
 const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
 
-// 全量 36 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个）
+// 全量 40 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个 + M1.2 Wave 2A 4 个）
 const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   ping: ['request'],
   app_bootstrap: [],
@@ -149,9 +149,13 @@ const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   repo_get_identity: ['request'],
   repo_set_identity: ['request'],
   repo_open_in_editor: ['request'],
+  repo_apply_hunk: ['request'],
+  repo_prepare_discard_files: ['request'],
+  repo_discard_files: ['request'],
+  repo_append_gitignore: ['request'],
 };
 
-// 全量 36 个注册 IPC 命令的计划实现波次映射
+// 全量 40 个注册 IPC 命令的计划实现波次映射
 const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   ping: '10P',
   app_bootstrap: '10P',
@@ -189,6 +193,10 @@ const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   repo_get_identity: '11D.3',
   repo_set_identity: '11D.3',
   repo_open_in_editor: '11B.2',
+  repo_apply_hunk: '12B.2',
+  repo_prepare_discard_files: '12A.2',
+  repo_discard_files: '12A.2',
+  repo_append_gitignore: '12A.2',
 };
 
 function loadJsonUnknown(fileName: string): unknown {
@@ -820,7 +828,7 @@ function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
 }
 
 describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 36 commands', () => {
+  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 40 commands', () => {
     const rawFixture = expectRecord(
       loadJsonUnknown('ipc-commands.json'),
       'ipc-commands.json',
@@ -832,7 +840,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       rawFixture.commands,
       'ipc-commands.commands',
     );
-    expect(commandsRaw).toHaveLength(36);
+    expect(commandsRaw).toHaveLength(40);
 
     const parsedCommands = commandsRaw.map((entry, idx) => {
       const obj = expectRecord(entry, `commands[${idx}]`);
@@ -850,7 +858,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
     const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
 
-    expect(fixtureNames.size).toBe(36);
+    expect(fixtureNames.size).toBe(40);
     expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
     expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
     expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
