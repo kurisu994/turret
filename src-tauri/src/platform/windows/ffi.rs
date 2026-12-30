@@ -1,5 +1,8 @@
 //! Windows Win32 常量、C ABI 结构体、kernel32 FFI、RAII 句柄与 Job Object 封装
 
+use super::super::filesystem::{
+    build_windows_private_dacl_sddl, verify_windows_private_dacl_sddl,
+};
 use super::super::process_probe::{
     parse_windows_system_directory, query_windows_system_directory_wide_with,
 };
@@ -20,18 +23,39 @@ pub(super) const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 pub(super) const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 pub(super) const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 pub(super) const GENERIC_READ: u32 = 0x8000_0000;
+pub(super) const GENERIC_WRITE: u32 = 0x4000_0000;
 pub(super) const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub(super) const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+pub(super) const CREATE_NEW: u32 = 1;
+pub(super) const CREATE_ALWAYS: u32 = 2;
 pub(super) const OPEN_EXISTING: u32 = 3;
 pub(super) const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+pub(super) const READ_CONTROL: u32 = 0x0002_0000;
+pub(super) const TOKEN_QUERY: u32 = 0x0008;
+pub(super) const TOKEN_USER_CLASS: u32 = 1;
+pub(super) const SDDL_REVISION_1: u32 = 1;
+pub(super) const SE_FILE_OBJECT: u32 = 1;
+pub(super) const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+pub(super) const FIND_STREAM_INFO_STANDARD: u32 = 0;
 pub(super) const WAIT_OBJECT_0: u32 = 0;
 pub(super) const WAIT_TIMEOUT: u32 = 0x0000_0102;
 #[allow(dead_code)]
 pub(super) const INFINITE: u32 = u32::MAX;
-pub(super) const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+#[allow(dead_code)]
+pub(super) const ERROR_INVALID_FUNCTION: i32 = 1;
 pub(super) const ERROR_ACCESS_DENIED: i32 = 5;
+pub(super) const ERROR_HANDLE_EOF: i32 = 38;
+#[allow(dead_code)]
+pub(super) const ERROR_NOT_SUPPORTED: i32 = 50;
+pub(super) const ERROR_INVALID_PARAMETER: i32 = 87;
+pub(super) const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+/// Win32 卷能力标志：目标文件系统支持命名数据流（NTFS 等为 1，FAT32/exFAT 等为 0，P1-R8-08）
+pub(super) const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 
+pub(super) const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub(super) const NO_ERROR: u32 = 0;
 
 #[repr(C)]
 #[derive(Default)]
@@ -223,6 +247,14 @@ extern "system" {
         lp_new_file_name: *const u16,
         dw_flags: u32,
     ) -> i32;
+    pub(super) fn ReplaceFileW(
+        lp_replaced_file_name: *const u16,
+        lp_replacement_file_name: *const u16,
+        lp_backup_file_name: *const u16,
+        dw_replace_flags: u32,
+        lp_exclude: *mut std::ffi::c_void,
+        lp_reserved: *mut std::ffi::c_void,
+    ) -> i32;
     pub(super) fn GetFileInformationByHandle(
         h_file: WinHandle,
         lp_file_information: *mut ByHandleFileInformation,
@@ -235,22 +267,357 @@ extern "system" {
     ) -> u32;
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     pub(super) fn GetFileType(h_file: WinHandle) -> u32;
+    pub(super) fn GetLastError() -> u32;
+    pub(super) fn SetLastError(dw_err_code: u32);
     pub(super) fn SetFileInformationByHandle(
         h_file: WinHandle,
         file_information_class: u32,
         lp_file_information: *const std::ffi::c_void,
         dw_buffer_size: u32,
     ) -> i32;
+    pub(super) fn GetCurrentProcess() -> WinHandle;
+    pub(super) fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    pub(super) fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const SecurityAttributes,
+    ) -> i32;
+    pub(super) fn FindFirstStreamW(
+        lp_file_name: *const u16,
+        info_level: u32,
+        lp_find_stream_data: *mut Win32FindStreamData,
+        dw_flags: u32,
+    ) -> WinHandle;
+    pub(super) fn FindNextStreamW(
+        h_find_stream: WinHandle,
+        lp_find_stream_data: *mut Win32FindStreamData,
+    ) -> i32;
+    pub(super) fn FindClose(h_find_file: WinHandle) -> i32;
+    pub(super) fn GetVolumeInformationByHandleW(
+        h_file: WinHandle,
+        lp_volume_name_buffer: *mut u16,
+        n_volume_name_size: u32,
+        lp_volume_serial_number: *mut u32,
+        lp_maximum_component_length: *mut u32,
+        lp_file_system_flags: *mut u32,
+        lp_file_system_name_buffer: *mut u16,
+        n_file_system_name_size: u32,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub(super) fn OpenProcessToken(
+        process_handle: WinHandle,
+        desired_access: u32,
+        token_handle: *mut WinHandle,
+    ) -> i32;
+    pub(super) fn GetTokenInformation(
+        token_handle: WinHandle,
+        token_information_class: u32,
+        token_information: *mut std::ffi::c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    pub(super) fn ConvertSidToStringSidW(
+        sid: *mut std::ffi::c_void,
+        string_sid: *mut *mut u16,
+    ) -> i32;
+    pub(super) fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    pub(super) fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *mut std::ffi::c_void,
+        requested_string_sd_revision: u32,
+        security_information: u32,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut u32,
+    ) -> i32;
+    pub(super) fn GetSecurityInfo(
+        handle: WinHandle,
+        object_type: u32,
+        security_info: u32,
+        ppsid_owner: *mut *mut std::ffi::c_void,
+        ppsid_group: *mut *mut std::ffi::c_void,
+        pp_dacl: *mut *mut std::ffi::c_void,
+        pp_sacl: *mut *mut std::ffi::c_void,
+        pp_security_descriptor: *mut *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+/// Win32 `WIN32_FIND_STREAM_DATA` 精确 ABI 布局（固定 600 字节，用于枚举 NTFS 命名数据流 ADS，P0-R7-02）
+#[repr(C)]
+pub(super) struct Win32FindStreamData {
+    pub(super) stream_size: i64,
+    pub(super) c_stream_name: [u16; 296],
+}
+
+impl Default for Win32FindStreamData {
+    fn default() -> Self {
+        Self {
+            stream_size: 0,
+            c_stream_name: [0u16; 296],
+        }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Win32FindStreamData>() == 600);
+    assert!(std::mem::offset_of!(Win32FindStreamData, c_stream_name) == 8);
+};
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut std::ffi::c_void,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
+}
+
+/// RAII 托管 Win32 `LocalAlloc` 分配缓冲（如 SDDL / SID / `GetSecurityInfo` 输出），离开作用域自动 `LocalFree`
+pub(super) struct OwnedLocalAlloc(pub(super) *mut std::ffi::c_void);
+
+impl Drop for OwnedLocalAlloc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII 托管 Win32 `FindFirstStreamW` 搜索句柄，离开作用域自动 `FindClose`
+pub(super) struct OwnedFindStreamHandle(pub(super) WinHandle);
+
+impl Drop for OwnedFindStreamHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    String::from_utf16_lossy(slice)
+}
+
+/// 查询当前进程令牌的用户 SID 字符串（形如 `S-1-5-21-...`，供受限 Protected DACL 构造与核验使用，P1-R7-06）
+pub(super) fn query_current_windows_user_sid() -> std::io::Result<String> {
+    let mut token_raw: WinHandle = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+    if ok == 0 || token_raw.is_null() || token_raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = OwnedWinHandle(token_raw);
+
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if (needed as usize) < std::mem::size_of::<TokenUser>() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let word_count = (needed as usize).div_ceil(word_size);
+    let mut aligned_buf: Vec<usize> = vec![0usize; word_count];
+    let byte_cap = u32::try_from(word_count * word_size)
+        .map_err(|_| std::io::Error::other("TOKEN_USER buffer length overflow"))?;
+    let ok_info = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TOKEN_USER_CLASS,
+            aligned_buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            byte_cap,
+            &mut needed,
+        )
+    };
+    if ok_info == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: aligned_buf 按 usize 对齐且长度 >= size_of::<TokenUser>()，已由 GetTokenInformation 成功填充
+    let token_user = unsafe { &*(aligned_buf.as_ptr().cast::<TokenUser>()) };
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) } == 0
+        || sid_ptr.is_null()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sid_guard = OwnedLocalAlloc(sid_ptr.cast::<std::ffi::c_void>());
+    let sid_str = unsafe { wide_ptr_to_string(sid_ptr) };
+    if sid_str.is_empty() {
+        return Err(std::io::Error::other(
+            "ConvertSidToStringSidW returned empty user SID",
+        ));
+    }
+    Ok(sid_str)
+}
+
+/// 持有仅允许当前用户访问且阻断父目录继承（`SE_DACL_PROTECTED`）的 Windows 安全描述符（P1-R7-06）
+pub(super) struct OwnedPrivateWindowsSecurityDescriptor {
+    sd: OwnedLocalAlloc,
+    user_sid: String,
+}
+
+impl OwnedPrivateWindowsSecurityDescriptor {
+    pub(super) fn for_current_user(is_dir: bool) -> std::io::Result<Self> {
+        let user_sid = query_current_windows_user_sid()?;
+        let sddl = build_windows_private_dacl_sddl(&user_sid, is_dir).map_err(|msg| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+        })?;
+        let sddl_wide = os_str_to_wide_nul(std::ffi::OsStr::new(&sddl))?;
+        let mut sd_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            sd: OwnedLocalAlloc(sd_ptr),
+            user_sid,
+        })
+    }
+
+    pub(super) fn user_sid(&self) -> &str {
+        &self.user_sid
+    }
+
+    pub(super) fn security_attributes(&self) -> SecurityAttributes {
+        SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: self.sd.0,
+            b_inherit_handle: 0,
+        }
+    }
+}
+
+/// 在写入第一字节前查询并严格核验已打开 Windows 文件或目录句柄实际生效的 Protected DACL 仅允许当前用户访问（P1-R7-06）
+pub(super) fn verify_windows_handle_private_dacl(
+    handle: WinHandle,
+    expected_user_sid: &str,
+) -> std::io::Result<()> {
+    let mut sd_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd_ptr,
+        )
+    };
+    if status != NO_ERROR || sd_ptr.is_null() {
+        return Err(if status != NO_ERROR {
+            std::io::Error::from_raw_os_error(status as i32)
+        } else {
+            std::io::Error::other("GetSecurityInfo returned null security descriptor")
+        });
+    }
+    let _sd_guard = OwnedLocalAlloc(sd_ptr);
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd_ptr,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sddl_guard = OwnedLocalAlloc(sddl_ptr.cast::<std::ffi::c_void>());
+    let actual_sddl = unsafe { wide_ptr_to_string(sddl_ptr) };
+    verify_windows_private_dacl_sddl(&actual_sddl, expected_user_sid)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+}
+
+/// 通过 Win32 `GetFinalPathNameByHandleW` 直接向内核反查已打开句柄当前对应的最终规范路径（UTF-16 单元序列，不含末尾 NUL）
+pub(super) fn query_final_path_by_handle_wide(handle: WinHandle) -> std::io::Result<Vec<u16>> {
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u16; (needed as usize).saturating_add(1)];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+    };
+    if written == 0 || (written as usize) >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(written as usize);
+    Ok(buf)
+}
+
+/// 基于已打开 Windows 文件句柄查询其所在卷是否支持命名数据流（`FILE_NAMED_STREAMS`）；
+/// 查询失败时返回 `None`，由调用方按 fail-closed 保留原始错误（P1-R8-08）
+pub(super) fn query_volume_supports_named_streams_by_handle(handle: WinHandle) -> Option<bool> {
+    let mut fs_flags: u32 = 0;
+    // SAFETY: handle 为已打开的有效文件句柄，其余可选输出缓冲均为 NULL 且容量为 0，fs_flags 有效可写
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((fs_flags & FILE_NAMED_STREAMS) != 0)
 }
 
 pub(super) const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 pub(super) const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+pub(super) const REPLACEFILE_WRITE_THROUGH: u32 = 0x1;
 pub(super) const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 pub(super) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub(super) const VOLUME_NAME_DOS: u32 = 0x0;
 pub(super) const DELETE_ACCESS: u32 = 0x0001_0000;
 pub(super) const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+pub(super) const FILE_TYPE_UNKNOWN: u32 = 0x0000;
+#[allow(dead_code)]
 pub(super) const FILE_TYPE_DISK: u32 = 0x0001;
 pub(super) const FILE_BASIC_INFO_CLASS: u32 = 0;
 pub(super) const FILE_DISPOSITION_INFO_CLASS: u32 = 4;

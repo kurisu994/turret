@@ -22,6 +22,8 @@ mod action_dispatch;
 mod commit_hook;
 mod focus_open;
 mod isolation;
+#[cfg(test)]
+pub(crate) use isolation::ScopedTestIsolatedRuntimeGuard;
 mod isolation_fs;
 mod layout;
 mod layout_io;
@@ -57,6 +59,8 @@ pub use focus_open::{
     focus_or_open_repo_in_state, focus_or_open_repo_in_state_with_window_creator,
 };
 pub(crate) use isolation::expected_isolated_app_data_dir_identity_for_file;
+#[cfg(test)]
+pub(crate) use isolation::mount_isolated_runtime_to_services;
 pub(super) use isolation::mount_isolated_runtime_to_shared_services;
 pub use isolation::{
     apply_isolation_to_tauri_config, apply_isolation_to_window_configs,
@@ -97,6 +101,9 @@ pub(super) use smoke_report::run_real_tauri_ipc_smoke;
 pub use smoke_report::{execute_ipc_smoke_report, IpcSmokeReport};
 pub use startup::{create_tauri_builder, run};
 pub use state::AppState;
+pub(crate) use state::{
+    ensure_isolated_trash_dir_ready, freeze_explicit_isolated_trash_dir, freeze_isolated_trash_dir,
+};
 pub(super) use window::{
     begin_release_window_resources_session, derive_window_title_for_repo,
     ensure_watcher_started_for_handle, finalize_closed_repo_session, focus_existing_tauri_window,

@@ -2,7 +2,6 @@
 
 use super::RepoGitPaths;
 use crate::env_fix::EnvFixState;
-#[cfg(test)]
 use crate::ipc::AppError;
 use crate::platform;
 use crate::platform::AuthMode;
@@ -48,11 +47,15 @@ pub(super) fn is_state_probe_protected_env_key(key: &OsStr) -> bool {
             | "GIT_OBJECT_DIRECTORY"
             | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
             | "GIT_OPTIONAL_LOCKS"
+            | "GIT_NO_LAZY_FETCH"
             | "GIT_TERMINAL_PROMPT"
             | "GCM_INTERACTIVE"
             | "GIT_ASKPASS"
             | "SSH_ASKPASS"
             | "SSH_ASKPASS_REQUIRE"
+            | "GIT_SSH_COMMAND"
+            | "SSH_AUTH_SOCK"
+            | "GPG_AGENT_INFO"
     )
 }
 
@@ -61,7 +64,38 @@ pub(super) fn build_isolated_readonly_git_command(
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
     args: &[&str],
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
+    // P0-R8-05：独立隔离实例若 Git 隔离环境创建失败或覆盖不完整，启动前立即 fail-closed 拒绝
+    env_state.ensure_git_isolation_ready(extra_envs)?;
+    let d0_isolated = env_state.is_d0_isolated();
+    let empty_hooks_dir = platform::ensure_verified_empty_hooks_dir().map_err(|err| {
+        AppError::io_error(format!(
+            "创建或核验状态只读探针禁用外部 Hook 的隔离空目录失败: {err}"
+        ))
+    })?;
+    let mut hooks_kv = OsString::from("core.hooksPath=");
+    hooks_kv.push(path_for_git_env(&empty_hooks_dir));
+
+    let mut full_args: Vec<OsString> = Vec::with_capacity(args.len() + 14);
+    // P0-R7-05 / P0-R8-04：所有状态只读探针（无论常规或 D0 隔离）一律禁用外部 fsmonitor、Split Index 与外部 Hook（使用经独占创建并验证为空的隔离目录）
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("core.fsmonitor=false"));
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("core.splitIndex=false"));
+    full_args.push(OsString::from("-c"));
+    full_args.push(hooks_kv);
+    if d0_isolated {
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.askPass="));
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("credential.helper="));
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.sshCommand=ssh -o BatchMode=yes"));
+    }
+    for arg in args {
+        full_args.push(OsString::from(arg));
+    }
+
     let policy_spec = platform::build_git_command_spec(
         platform::current_platform(),
         None,
@@ -72,24 +106,44 @@ pub(super) fn build_isolated_readonly_git_command(
     );
     let git_program = env_state.resolve_git_program_os(None);
     let mut cmd = std::process::Command::new(&git_program);
-    cmd.args(args);
+    cmd.args(&full_args);
     cmd.current_dir(&paths.worktree_root);
     platform::strip_inherited_git_env(&mut cmd);
     platform::apply_platform_process_flags(&mut cmd, &policy_spec.policy);
     platform::prepare_process_group(&mut cmd);
+
+    let default_envs = env_state.default_git_env_overrides();
+    for (k, v) in &default_envs {
+        if !is_state_probe_protected_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
     for (k, v) in extra_envs {
         if !is_state_probe_protected_env_key(k) {
             cmd.env(k, v);
         }
     }
+    if d0_isolated {
+        cmd.env_remove("SSH_AUTH_SOCK");
+        cmd.env_remove("GPG_AGENT_INFO");
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GCM_INTERACTIVE", "never");
+        cmd.env("GIT_ASKPASS", "");
+        cmd.env("SSH_ASKPASS", "");
+        cmd.env("SSH_ASKPASS_REQUIRE", "never");
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    // P0-R7-05：与 reader 对齐，禁用 promisor 隐式对象拉取与对象库写入
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.env("GIT_DIR", path_for_git_env(&paths.git_dir));
     cmd.env("GIT_WORK_TREE", path_for_git_env(&paths.worktree_root));
     if paths.common_dir != paths.git_dir {
         cmd.env("GIT_COMMON_DIR", path_for_git_env(&paths.common_dir));
     }
     cmd.env("PATH", env_state.merged_path_env());
-    cmd
+    env_state.ensure_git_isolation_ready_for_command(&cmd)?;
+    Ok(cmd)
 }
 
 #[derive(Default)]
@@ -209,26 +263,46 @@ pub(super) fn spawn_pipe_reader<R: Read + Send + 'static>(
     shared
 }
 
-/// 在统一截止时间前等待流收集器完成或截止到达，严禁无期限阻塞于 `join()`
+/// 在统一截止时间前等待流收集器完成或截止/取消到达，严禁无期限阻塞于 `join()`
 pub(super) fn wait_stream_until_deadline(
     collector: &Arc<(Mutex<StreamCollector>, Condvar)>,
     deadline: Instant,
+) -> (bool, Vec<u8>, Option<String>) {
+    wait_stream_until_deadline_cancellable(collector, deadline, None)
+}
+
+/// 在统一截止时间前等待流收集器完成，支持定期响应取消信号及时中止阻塞（P1-R5-07）
+pub(super) fn wait_stream_until_deadline_cancellable(
+    collector: &Arc<(Mutex<StreamCollector>, Condvar)>,
+    deadline: Instant,
+    cancel: Option<&crate::env_fix::CancellationToken>,
 ) -> (bool, Vec<u8>, Option<String>) {
     let (lock, cvar) = &**collector;
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !guard.done {
+        if cancel.is_some_and(crate::env_fix::CancellationToken::is_cancelled) {
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
         }
         let remaining = deadline.saturating_duration_since(now);
+        let step = if cancel.is_some() {
+            remaining.min(Duration::from_millis(10))
+        } else {
+            remaining
+        };
         let (next_guard, wait_res) = cvar
-            .wait_timeout(guard, remaining)
+            .wait_timeout(guard, step)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard = next_guard;
-        if wait_res.timed_out() && !guard.done {
+        if cancel.is_some_and(crate::env_fix::CancellationToken::is_cancelled) {
+            break;
+        }
+        if wait_res.timed_out() && Instant::now() >= deadline && !guard.done {
             break;
         }
     }

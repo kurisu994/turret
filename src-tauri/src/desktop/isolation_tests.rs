@@ -1145,7 +1145,8 @@ fn d0_isolated_git_write_and_sync_constrain_external_hooks_and_host_auth_helpers
                     OsString::from("ssh -i /host/key"),
                 ),
             ],
-        );
+        )
+        .expect("build isolated write cmd");
         let sync_cmd = crate::git::cli_writer::build_sync_git_command_for_test(
             &iso_runner,
             &ctx,
@@ -1156,7 +1157,8 @@ fn d0_isolated_git_write_and_sync_constrain_external_hooks_and_host_auth_helpers
                 OsString::from("GIT_ASKPASS"),
                 OsString::from("/host/askpass"),
             )],
-        );
+        )
+        .expect("build isolated sync cmd");
 
         for cmd in [&write_cmd, &sync_cmd] {
             let envs: HashMap<OsString, Option<OsString>> = cmd
@@ -1212,7 +1214,8 @@ fn d0_isolated_git_write_and_sync_constrain_external_hooks_and_host_auth_helpers
                 OsString::from("GIT_ASKPASS"),
                 OsString::from("/prod/askpass"),
             )],
-        );
+        )
+        .expect("build prod sync cmd");
         let prod_envs: HashMap<OsString, Option<OsString>> = prod_sync_cmd
             .get_envs()
             .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))

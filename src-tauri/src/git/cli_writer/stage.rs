@@ -130,7 +130,7 @@ pub async fn stage_paths(
                     false,
                     AuthMode::BackgroundNonInteractive,
                     &extra_envs,
-                );
+                )?;
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                     .await?;
@@ -302,7 +302,7 @@ pub async fn unstage_paths(
                     false,
                     AuthMode::BackgroundNonInteractive,
                     &extra_envs,
-                );
+                )?;
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                     .await?;

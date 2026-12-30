@@ -151,6 +151,41 @@ where
         }
     };
 
+    let env_state = options
+        .env_state
+        .take()
+        .unwrap_or_else(|| manager.env_state().clone());
+    // I-R2-P1-06：自动合并 `manager.git_env_overrides()` 与 `options.extra_envs`，确保所有 Clone/验证/清理子进程均继承完整隔离环境
+    let merged_extra_envs =
+        merge_git_env_overrides(manager.git_env_overrides(), &options.extra_envs);
+    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(merged_extra_envs.clone());
+
+    // P1-R9-03：在发送 Preparing 进度和创建 .turret-clone-tmp-* 暂存目录前先执行隔离环境预检，零副作用 fail-closed 拦截
+    if let Err(err) = runner.ensure_git_isolation_ready_with_extra(&merged_extra_envs) {
+        if session_guard.lock_failed_or_cancelled(false)
+            == CloneFailureOrCancelAdjudication::AlreadyCancelled
+        {
+            emitter.emit_cancelled(CloneCleanupStatus::NotNeeded, None);
+            session_guard.finish(CloneTerminalOutcome {
+                cleanup_status: CloneCleanupStatus::NotNeeded,
+                retained_temp_path: None,
+            });
+            return Ok(CloneRepoResponse {
+                operation_id,
+                terminal_kind: CloneTerminalKind::Cancelled,
+                repo_id: None,
+                worktree_path: None,
+                cleanup_status: CloneCleanupStatus::NotNeeded,
+                retained_temp_path: None,
+            });
+        }
+        session_guard.finish(CloneTerminalOutcome {
+            cleanup_status: CloneCleanupStatus::NotNeeded,
+            retained_temp_path: None,
+        });
+        return Err(err);
+    }
+
     emitter.emit_progress(
         ClonePhase::Preparing,
         None,
@@ -241,14 +276,6 @@ where
         staging_ctx.display_staging_path(),
     )));
 
-    let env_state = options
-        .env_state
-        .take()
-        .unwrap_or_else(|| manager.env_state().clone());
-    // I-R2-P1-06：自动合并 `manager.git_env_overrides()` 与 `options.extra_envs`，确保所有 Clone/验证/清理子进程均继承完整隔离环境
-    let merged_extra_envs =
-        merge_git_env_overrides(manager.git_env_overrides(), &options.extra_envs);
-
     if session_guard.is_cancelling_or_cancelled() {
         emitter.emit_progress(
             ClonePhase::CleaningUp,
@@ -288,10 +315,21 @@ where
     }
 
     // 5. 构建并运行受监管的 `git clone --progress` 子进程树
-    let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(merged_extra_envs.clone());
+    #[cfg(test)]
+    if let Some(hook) = options.after_staging_before_build_cmd_hook.take() {
+        let staging_path = staging_ctx.staging_dir.clone();
+        run_blocking_hook_propagating_panic(
+            move || hook(&staging_path),
+            "clone after_staging_before_build_cmd_hook",
+        )
+        .await?;
+    }
     let effective_foreground_interactive =
         !runner.is_d0_isolated() && request.auth_mode == SyncAuthMode::ForegroundInteractive;
-    let cmd = build_clone_git_command(
+    let clone_timeout = options.timeout_override.unwrap_or(CLONE_GIT_TIMEOUT);
+    // P1-R9-03：已创建暂存目录并发送 Preparing 后，命令构造（隔离复核或 D0 空 Hook 目录核验）失败严禁直接 `?` 绕过清理，
+    // 统一并入下方 NotStarted 清理、终态裁定与 Failed/Cancelled 终帧发送分支。
+    let exec_res = match build_clone_git_command(
         &runner,
         &CloneGitCommandParams {
             remote_url: &remote_url,
@@ -302,16 +340,19 @@ where
             extra_clone_args: &options.extra_clone_args,
             extra_envs: &merged_extra_envs,
         },
-    );
-    let clone_timeout = options.timeout_override.unwrap_or(CLONE_GIT_TIMEOUT);
-    let exec_res = run_clone_git_command(
-        &env_state,
-        cmd,
-        Arc::clone(&emitter),
-        &cancel_token,
-        clone_timeout,
-    )
-    .await;
+    ) {
+        Ok(cmd) => {
+            run_clone_git_command(
+                &env_state,
+                cmd,
+                Arc::clone(&emitter),
+                &cancel_token,
+                clone_timeout,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
 
     let mut exec = match exec_res {
         Ok(outcome) => outcome,

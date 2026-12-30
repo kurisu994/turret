@@ -525,6 +525,55 @@ pub async fn dispatch_ipc_smoke_in_state(
             let args: Args = parse_args(payload)?;
             to_json(Box::pin(commands::repo_open_in_editor_in_state(state, args.request)).await?)
         }
+        "repo_apply_hunk" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::ApplyHunkRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_apply_hunk_in_state(state, args.request)).await?)
+        }
+        "repo_prepare_discard_files" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::PrepareDiscardFilesRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_prepare_discard_files_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_discard_files" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::DiscardFilesRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            // P0-07 / P1-N01：严格遵守冻结的 `AppState::resolve_trash_target()` 解析，禁止旁路重新构造覆盖目标
+            to_json(Box::pin(commands::repo_discard_files_in_state(state, args.request)).await?)
+        }
+        "repo_append_gitignore" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::AppendGitignoreRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_append_gitignore_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }
 }

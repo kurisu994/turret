@@ -1,14 +1,15 @@
 //! 实时 Diff 源锚点与暂存条目一致性探测。
 
 use super::{
-    compute_index_fingerprint, lookup_scan_worktree_target_fp, make_stale_state_error,
-    parse_ls_files_stage_z, probe_head_state_readonly, probe_worktree_target_fingerprint,
-    run_readonly_git, verify_live_repo_paths_match_handle_async,
+    compute_index_fingerprint, lookup_diff_verified_worktree_target_fp,
+    lookup_scan_worktree_target_fp, make_stale_state_error, parse_ls_files_stage_z,
+    probe_head_state_readonly, probe_worktree_target_fingerprint_cancellable,
+    run_readonly_git_checked, verify_live_repo_paths_match_handle_async,
     verify_live_repo_paths_match_handle_sync, FixedIndexSnapshot, GitRepoBinding,
     LiveDiffSourceAnchor, LiveDiffTargetAnchor, PostReadHook, RawDiffBasis, StagedIndexEntrySig,
     ValidatedRepoPath, READONLY_GIT_TIMEOUT,
 };
-use crate::env_fix::ProcessRunner;
+use crate::env_fix::{CancellationToken, ProcessRunner};
 use crate::git::state;
 use crate::ipc::AppError;
 use crate::ipc::RepoSnapshot;
@@ -34,12 +35,13 @@ pub(super) fn expected_staged_index_entries(
     sigs
 }
 
-/// 纯只读读取指定路径在实时 `.git/index` 中的规范条目签名（stage、mode 与 blob OID）
+/// 纯只读读取指定路径在实时 `.git/index` 中的规范条目签名（stage、mode 与 blob OID，贯穿取消令牌）
 pub(super) async fn probe_live_staged_index_entries(
     runner: &ProcessRunner,
     binding: &GitRepoBinding,
     path_spec: &OsStr,
     canonical_repo_path: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<StagedIndexEntrySig>, AppError> {
     let args = [
         OsString::from("ls-files"),
@@ -48,15 +50,16 @@ pub(super) async fn probe_live_staged_index_entries(
         OsString::from("--"),
         path_spec.to_os_string(),
     ];
-    let output = run_readonly_git(runner, binding, &[], &args, None, READONLY_GIT_TIMEOUT).await?;
-    if output.cancelled {
-        return Err(AppError::cancelled(
-            None,
-            "Staged index blob OID verification cancelled",
-            None,
-            None,
-        ));
-    }
+    let output = run_readonly_git_checked(
+        runner,
+        binding,
+        &[],
+        &args,
+        cancel,
+        READONLY_GIT_TIMEOUT,
+        "Staged index blob OID verification cancelled",
+    )
+    .await?;
     if !output.success {
         return Err(output.to_git_error(
             &format!(
@@ -89,6 +92,7 @@ pub(super) struct LiveAnchorProbeCtx<'a> {
     pub(super) validated: &'a ValidatedRepoPath,
     pub(super) canonical_repo_path: &'a str,
     pub(super) basis: RawDiffBasis,
+    pub(super) cancel: Option<&'a CancellationToken>,
 }
 
 /// 实时重验规范 git_dir、HEAD 指向、`.git/index` 指纹及目标文件来源（Unstaged 工作区 mtime+len+内容摘要 / Staged Index blob OID）
@@ -110,6 +114,7 @@ pub(super) async fn probe_and_verify_live_source_anchor_internal(
     let versions = ctx.handle.current_versions();
     let rel_for_wt = ctx.validated.rel_path.clone();
     let is_unstaged = ctx.basis == RawDiffBasis::Unstaged;
+    let cancel_owned = ctx.cancel.cloned();
 
     let (live_paths, canon_wt, canon_git, canon_common, live_index_fp, live_wt_fp) =
         tokio::task::spawn_blocking(move || {
@@ -135,7 +140,11 @@ pub(super) async fn probe_and_verify_live_source_anchor_internal(
                 .with_latest_versions(Some(versions.0), Some(versions.1))
             })?;
             let wt_fp = if is_unstaged {
-                Some(probe_worktree_target_fingerprint(&canon_wt, &rel_for_wt))
+                Some(probe_worktree_target_fingerprint_cancellable(
+                    &canon_wt,
+                    &rel_for_wt,
+                    cancel_owned.as_ref(),
+                )?)
             } else {
                 None
             };
@@ -169,8 +178,9 @@ pub(super) async fn probe_and_verify_live_source_anchor_internal(
 
     // 校验实时 HEAD 指向（kind / branch / oid）是否仍与当前快照一致
     let (live_head_kind, live_head_branch, live_head_oid) =
-        match probe_head_state_readonly(ctx.runner, &live_paths, &live_binding, None).await {
+        match probe_head_state_readonly(ctx.runner, &live_paths, &live_binding, ctx.cancel).await {
             Ok(head) => head,
+            Err(err) if err.code == crate::ipc::AppErrorCode::Cancelled => return Err(err),
             Err(err) => {
                 return Err(make_stale_state_error(
                     ctx.handle,
@@ -202,11 +212,15 @@ pub(super) async fn probe_and_verify_live_source_anchor_internal(
                 &live_binding,
                 &ctx.validated.os_path_spec,
                 ctx.canonical_repo_path,
+                ctx.cancel,
             )
             .await
             {
                 Ok(sigs) => sigs,
                 Err(err) => {
+                    if err.code == crate::ipc::AppErrorCode::Cancelled {
+                        return Err(err);
+                    }
                     verify_live_repo_paths_match_handle_async(ctx.handle, &ctx.snapshot.repo_id)
                         .await?;
                     return Err(err);
@@ -225,13 +239,24 @@ pub(super) async fn probe_and_verify_live_source_anchor_internal(
         }
         RawDiffBasis::Unstaged => {
             let wt_fp = live_wt_fp.expect("Unstaged probe always populates worktree fingerprint");
-            if let Some(scan_wt_fp) = lookup_scan_worktree_target_fp(
+            let known_baseline_fp = lookup_scan_worktree_target_fp(
                 ctx.snapshot,
                 ctx.fixed,
                 &canon_wt,
                 &canon_git,
                 ctx.canonical_repo_path,
-            ) {
+            )
+            .or_else(|| {
+                lookup_diff_verified_worktree_target_fp(
+                    ctx.snapshot,
+                    ctx.fixed,
+                    ctx.handle.session_generation(),
+                    &canon_wt,
+                    &canon_git,
+                    ctx.canonical_repo_path,
+                )
+            });
+            if let Some(scan_wt_fp) = known_baseline_fp {
                 if wt_fp != scan_wt_fp {
                     return Err(make_stale_state_error(
                         ctx.handle,

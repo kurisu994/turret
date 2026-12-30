@@ -142,7 +142,7 @@ where
                     auth_mode,
                     false,
                     &extra_envs_owned,
-                );
+                )?;
                 let exec = run_sync_git_command(
                     &ctx.env_state,
                     cmd,

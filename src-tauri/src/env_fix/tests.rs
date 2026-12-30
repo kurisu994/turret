@@ -132,6 +132,7 @@ fn spaced_executable_path_and_spaced_arguments_execute_properly() {
         refresh_started: Arc::new(AtomicBool::new(false)),
         isolated_mode: Arc::new(AtomicBool::new(false)),
         isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
+        isolation_init_error: Arc::new(RwLock::new(None)),
     };
     assert_eq!(
         custom_state.resolve_git_program(None),
@@ -328,7 +329,9 @@ fn auth_modes_and_windows_macos_command_pipeline_preserve_create_no_window() {
     });
     assert!(host_has_prompt);
 
-    let tokio_cmd = runner.build_tokio_command(&bg_spec);
+    let tokio_cmd = runner
+        .build_tokio_command(&bg_spec)
+        .expect("non-isolated build_tokio_command must succeed");
     let tokio_has_path = tokio_cmd
         .as_std()
         .get_envs()
@@ -634,6 +637,7 @@ fn resolve_git_program_skips_non_executable_files_and_picks_later_executable() {
         refresh_started: Arc::new(AtomicBool::new(false)),
         isolated_mode: Arc::new(AtomicBool::new(false)),
         isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
+        isolation_init_error: Arc::new(RwLock::new(None)),
     };
 
     assert_eq!(state.resolve_git_program(None), exec_git.to_string_lossy());
@@ -950,6 +954,7 @@ fn resolve_git_program_os_rejects_0641_owned_non_executable_and_picks_0755() {
         refresh_started: Arc::new(AtomicBool::new(false)),
         isolated_mode: Arc::new(AtomicBool::new(false)),
         isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
+        isolation_init_error: Arc::new(RwLock::new(None)),
     };
 
     assert_eq!(state.resolve_git_program_os(None), git_0755.as_os_str());

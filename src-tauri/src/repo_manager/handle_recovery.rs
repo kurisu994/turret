@@ -202,12 +202,15 @@ impl RepoHandle {
                 scan.snapshot.index_version = next_index_version;
                 scan.fixed_index_snapshot.index_version = next_index_version;
 
+                let published_targets = Arc::new(scan.published_worktree_targets);
                 guard.state_version = next_state_version;
                 guard.index_version = next_index_version;
                 guard.latest_snapshot = scan.snapshot.clone();
                 guard.latest_index_fingerprint = scan.index_fingerprint.clone();
                 guard.latest_fixed_index_snapshot = scan.fixed_index_snapshot;
                 guard.latest_worktree_fingerprint = scan.worktree_fingerprint;
+                guard.latest_published_worktree_targets = Arc::clone(&published_targets);
+                guard.latest_prepared_worktree_targets.clear();
 
                 simple_guard.disarm();
                 (
@@ -215,13 +218,20 @@ impl RepoHandle {
                     next_index_version,
                     guard.publish_epoch,
                     guard.next_read_seq,
-                    Some((scan.index_fingerprint, scan.snapshot)),
+                    Some((scan.index_fingerprint, scan.snapshot, published_targets)),
                 )
             }
         };
 
         let (state_ver, index_ver, epoch, read_seq, maybe_published) = publish_plan;
-        if let Some((fp, snapshot)) = maybe_published {
+        if let Some((fp, snapshot, published_targets)) = maybe_published {
+            crate::git::reader::record_published_scan_worktree_targets(
+                &snapshot,
+                &fp,
+                &self.canonical_worktree_root,
+                &self.canonical_git_dir,
+                (*published_targets).clone(),
+            );
             self.coordinator
                 .sync_watermarks(state_ver, index_ver, epoch, read_seq, Some(&fp));
             self.broadcast_snapshot(snapshot);

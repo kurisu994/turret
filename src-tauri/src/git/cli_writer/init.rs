@@ -93,11 +93,55 @@ fn recover_init_created_dir_sync(
     }
 }
 
+/// 当 `git init` 命令构造/启动失败或执行失败时，对本次新建的空目标目录执行既有安全恢复清理（绝不误删原先已存在目录，P1-R9-03）
+async fn cleanup_created_init_dir_on_failure(
+    target_path: &Path,
+    created_target_identity: Option<platform::FileIdentity>,
+    before_fail_cleanup_hook: Option<ClonePathHook>,
+    mut err: AppError,
+) -> Result<AppError, AppError> {
+    if let Some(hook) = before_fail_cleanup_hook {
+        let target_for_hook = target_path.to_path_buf();
+        run_blocking_hook_propagating_panic(
+            move || hook(&target_for_hook),
+            "init before_fail_cleanup_hook",
+        )
+        .await?;
+    }
+    if let Some(expected_identity) = created_target_identity {
+        let cleanup_target = target_path.to_path_buf();
+        let cleanup_res = tokio::task::spawn_blocking(move || {
+            recover_init_created_dir_sync(&cleanup_target, expected_identity)
+        })
+        .await
+        .unwrap_or_else(|_| InitCleanupResult::Retained {
+            reason: "failed joining init cleanup task",
+            path: sanitize_diagnostic(&normalize_canonical_path_string(target_path)),
+        });
+        match cleanup_res {
+            InitCleanupResult::Removed | InitCleanupResult::AlreadyGone => {}
+            InitCleanupResult::Retained { reason, path } => {
+                err.message = format!(
+                    "{}; retained directory at '{}' ({reason})",
+                    err.message, path
+                );
+                err = err.with_sanitized_details(serde_json::json!({
+                    "retainedPath": path,
+                    "cleanupReason": reason,
+                }));
+            }
+        }
+    }
+    Ok(err)
+}
+
 #[derive(Default)]
 pub(super) struct InitInternalOptions {
     pub(super) env_state: Option<EnvFixState>,
     pub(super) extra_init_args: Vec<OsString>,
     pub(super) before_fail_cleanup_hook: Option<ClonePathHook>,
+    #[cfg(test)]
+    pub(super) after_dir_created_before_run_hook: Option<ClonePathHook>,
 }
 
 /// 在目标路径初始化全新本地 Git 仓库并通过 `RepoManager` 打开登记，返回真实初始快照
@@ -125,6 +169,10 @@ pub(super) async fn init_repo_internal(
         .take()
         .unwrap_or_else(|| manager.env_state().clone());
     let init_extra_envs = manager.git_env_overrides();
+    // P1-R9-03：在创建任何父目录或目标目录前先执行隔离环境预检（覆盖未指定默认分支场景），避免隔离失败后遗留空目录
+    let preflight_runner =
+        ProcessRunner::new(env_state.clone()).with_extra_envs(init_extra_envs.clone());
+    preflight_runner.ensure_git_isolation_ready()?;
 
     let requested_branch = match request.default_branch.as_deref() {
         Some(branch) => {
@@ -200,6 +248,16 @@ pub(super) async fn init_repo_internal(
         AppError::internal_error(format!("Failed joining init_repo directory setup: {err}"))
     })??;
 
+    #[cfg(test)]
+    if let Some(hook) = options.after_dir_created_before_run_hook.take() {
+        let target_for_hook = resolved.target_path.clone();
+        run_blocking_hook_propagating_panic(
+            move || hook(&target_for_hook),
+            "init after_dir_created_before_run_hook",
+        )
+        .await?;
+    }
+
     let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(manager.git_env_overrides());
     let mut init_args = vec![
         OsString::from("-c"),
@@ -228,9 +286,26 @@ pub(super) async fn init_repo_internal(
     );
     init_cmd.env("LC_ALL", "C").env("LANG", "C");
 
-    let mut init_out = runner
+    // P1-R9-03：已新建目标目录后，命令预检/启动失败严禁直接 `?` 绕过本次新建空目录的恢复清理
+    let mut init_out = match runner
         .run_command(init_cmd, None, Some(WRITE_GIT_TIMEOUT))
-        .await?;
+        .await
+    {
+        Ok(out) => out,
+        Err(mut err) => {
+            if err.operation_id.is_none() {
+                err.operation_id = Some(operation_id);
+            }
+            let finalized_err = cleanup_created_init_dir_on_failure(
+                &resolved.target_path,
+                created_target_identity,
+                options.before_fail_cleanup_hook.take(),
+                err,
+            )
+            .await?;
+            return Err(finalized_err);
+        }
+    };
 
     // 兼容不支持 `git init -b` 的极旧 Git 版本：降级为 `git init` + `symbolic-ref HEAD`
     if !init_out.success && requested_branch.is_some() && options.extra_init_args.is_empty() {
@@ -257,9 +332,25 @@ pub(super) async fn init_repo_internal(
                 PathResolutionMode::BuiltinFastPaths,
             );
             fb_cmd.env("LC_ALL", "C").env("LANG", "C");
-            init_out = runner
+            init_out = match runner
                 .run_command(fb_cmd, None, Some(WRITE_GIT_TIMEOUT))
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(mut err) => {
+                    if err.operation_id.is_none() {
+                        err.operation_id = Some(operation_id);
+                    }
+                    let finalized_err = cleanup_created_init_dir_on_failure(
+                        &resolved.target_path,
+                        created_target_identity,
+                        options.before_fail_cleanup_hook.take(),
+                        err,
+                    )
+                    .await?;
+                    return Err(finalized_err);
+                }
+            };
             if init_out.success {
                 if let Some(ref branch) = requested_branch {
                     let sym_ref = format!("refs/heads/{branch}");
@@ -279,51 +370,40 @@ pub(super) async fn init_repo_internal(
                         PathResolutionMode::BuiltinFastPaths,
                     );
                     sym_cmd.env("LC_ALL", "C").env("LANG", "C");
-                    init_out = runner
+                    init_out = match runner
                         .run_command(sym_cmd, None, Some(WRITE_GIT_TIMEOUT))
-                        .await?;
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(mut err) => {
+                            if err.operation_id.is_none() {
+                                err.operation_id = Some(operation_id);
+                            }
+                            let finalized_err = cleanup_created_init_dir_on_failure(
+                                &resolved.target_path,
+                                created_target_identity,
+                                options.before_fail_cleanup_hook.take(),
+                                err,
+                            )
+                            .await?;
+                            return Err(finalized_err);
+                        }
+                    };
                 }
             }
         }
     }
 
     if !init_out.success {
-        if let Some(hook) = options.before_fail_cleanup_hook.take() {
-            let target_for_hook = resolved.target_path.clone();
-            run_blocking_hook_propagating_panic(
-                move || hook(&target_for_hook),
-                "init before_fail_cleanup_hook",
-            )
-            .await?;
-        }
-        let mut err = init_out.to_git_error("git init failed", Some(operation_id));
-        // 仅对本次新建且底层身份未变、确认仍为空的目录执行非递归 `fs::remove_dir`；
-        // 目录已被替换或存在半成品/外来文件时保留现场并明确报告残留路径
-        if let Some(expected_identity) = created_target_identity {
-            let cleanup_target = resolved.target_path.clone();
-            let cleanup_res = tokio::task::spawn_blocking(move || {
-                recover_init_created_dir_sync(&cleanup_target, expected_identity)
-            })
-            .await
-            .unwrap_or_else(|_| InitCleanupResult::Retained {
-                reason: "failed joining init cleanup task",
-                path: sanitize_diagnostic(&normalize_canonical_path_string(&resolved.target_path)),
-            });
-            match cleanup_res {
-                InitCleanupResult::Removed | InitCleanupResult::AlreadyGone => {}
-                InitCleanupResult::Retained { reason, path } => {
-                    err.message = format!(
-                        "{}; retained directory at '{}' ({reason})",
-                        err.message, path
-                    );
-                    err = err.with_sanitized_details(serde_json::json!({
-                        "retainedPath": path,
-                        "cleanupReason": reason,
-                    }));
-                }
-            }
-        }
-        return Err(err);
+        let err = init_out.to_git_error("git init failed", Some(operation_id));
+        let finalized_err = cleanup_created_init_dir_on_failure(
+            &resolved.target_path,
+            created_target_identity,
+            options.before_fail_cleanup_hook.take(),
+            err,
+        )
+        .await?;
+        return Err(finalized_err);
     }
 
     let verify_target = resolved.target_path.clone();

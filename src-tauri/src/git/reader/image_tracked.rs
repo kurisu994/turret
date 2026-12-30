@@ -5,14 +5,14 @@ use super::{
     validate_repo_path_syntax, FixedIndexSnapshot, GitRepoBinding, RawDiffBasis, RawImageSource,
     TrackedRawDiffEntry, ValidatedRepoPath,
 };
-use crate::env_fix::ProcessRunner;
+use crate::env_fix::{CancellationToken, ProcessRunner};
 use crate::ipc::AppError;
 use crate::ipc::FileChangeStatus;
 use crate::ipc::FileStatusEntry;
 use crate::ipc::HeadKind;
 use crate::ipc::RepoSnapshot;
 
-/// 读取已跟踪图片双侧来源所需的上下文参数（P1-10：携带无损 `--raw -z` 记录，绝不反编码展示字符串）
+/// 读取已跟踪图片双侧来源所需的上下文参数（P1-10 / P1-R4-08：携带无损 `--raw -z` 记录与取消令牌）
 pub(super) struct TrackedImageReadCtx<'a> {
     pub(super) runner: &'a ProcessRunner,
     pub(super) binding: &'a GitRepoBinding,
@@ -23,6 +23,7 @@ pub(super) struct TrackedImageReadCtx<'a> {
     pub(super) snapshot_entry: Option<&'a FileStatusEntry>,
     pub(super) raw_entry: Option<&'a TrackedRawDiffEntry>,
     pub(super) basis: RawDiffBasis,
+    pub(super) cancel: Option<&'a CancellationToken>,
 }
 
 pub(super) fn is_regular_git_mode_str(mode: Option<&str>) -> bool {
@@ -56,7 +57,7 @@ pub(super) async fn read_tracked_image_sides(
                                 ctx.binding,
                                 old_oid,
                                 "old",
-                                None,
+                                ctx.cancel,
                             )
                             .await?,
                         )
@@ -89,7 +90,7 @@ pub(super) async fn read_tracked_image_sides(
                     ctx.binding,
                     head_oid,
                     Some(old_path_spec.as_os_str()),
-                    None,
+                    ctx.cancel,
                 )
                 .await?;
                 if let Some(entry) = tree_entries.get(&old_encoded_path) {
@@ -100,7 +101,7 @@ pub(super) async fn read_tracked_image_sides(
                                 ctx.binding,
                                 &entry.oid,
                                 "old",
-                                None,
+                                ctx.cancel,
                             )
                             .await?,
                         )
@@ -125,7 +126,7 @@ pub(super) async fn read_tracked_image_sides(
                                 ctx.binding,
                                 new_oid,
                                 "new",
-                                None,
+                                ctx.cancel,
                             )
                             .await?,
                         )
@@ -143,7 +144,7 @@ pub(super) async fn read_tracked_image_sides(
                             ctx.binding,
                             &entry.blob_oid,
                             "new",
-                            None,
+                            ctx.cancel,
                         )
                         .await?,
                     ),
@@ -161,7 +162,7 @@ pub(super) async fn read_tracked_image_sides(
                         ctx.binding,
                         &entry.blob_oid,
                         "old",
-                        None,
+                        ctx.cancel,
                     )
                     .await?,
                 ),
@@ -177,7 +178,7 @@ pub(super) async fn read_tracked_image_sides(
                                     ctx.binding,
                                     old_oid,
                                     "old",
-                                    None,
+                                    ctx.cancel,
                                 )
                                 .await?,
                             )
@@ -191,8 +192,9 @@ pub(super) async fn read_tracked_image_sides(
 
             let wt_owned = ctx.binding.worktree_root.clone();
             let rel_owned = ctx.validated.rel_path.clone();
+            let cancel_owned = ctx.cancel.cloned();
             let wt_source = tokio::task::spawn_blocking(move || {
-                read_worktree_image_source(&wt_owned, &rel_owned)
+                read_worktree_image_source(&wt_owned, &rel_owned, cancel_owned.as_ref())
             })
             .await
             .map_err(|err| {

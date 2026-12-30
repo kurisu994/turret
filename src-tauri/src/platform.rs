@@ -23,33 +23,45 @@ mod process_tree_handle;
 mod process_tree_identity;
 #[path = "platform/text_path.rs"]
 mod text_path;
+#[path = "platform/trash.rs"]
+mod trash;
+#[path = "platform/win_replace_state.rs"]
+mod win_replace_state;
 
-#[cfg(test)]
-use env::env_keys_match_for_target;
 pub use env::{
-    build_std_command, build_std_command_os, is_command_env_cleared, is_git_env_key,
-    strip_inherited_git_env, strip_unconfigured_inherited_git_env, INHERITED_GIT_ENV_VARS,
+    build_std_command, build_std_command_os, env_keys_match_for_target, is_command_env_cleared,
+    is_git_env_key, strip_inherited_git_env, strip_unconfigured_inherited_git_env,
+    INHERITED_GIT_ENV_VARS,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use filesystem::verify_private_permissions_for_test;
 pub use filesystem::{
-    atomic_replace_file, atomic_replace_pinned_regular_file,
-    create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test, create_private_file_new,
+    apply_and_verify_file_acl, apply_and_verify_file_xattrs, atomic_replace_file,
+    atomic_replace_pinned_regular_file, create_dir_reparse_or_symlink_for_test,
+    create_file_symlink_for_test, create_private_dir_exclusive, create_private_file_new,
     create_special_nonregular_entry_for_test, inspect_regular_file_nofollow, is_dir_case_sensitive,
-    is_executable_file, is_process_alive, is_symlink_or_reparse_point,
+    is_executable_file, is_git_executable_mode, is_process_alive, is_symlink_or_reparse_point,
     open_pinned_directory_nofollow, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
-    prepare_process_group, read_pinned_regular_file_nofollow, read_regular_file_nonblocking,
-    reject_special_non_regular_entry, remove_special_nonregular_entry_for_test,
-    rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
+    prepare_process_group, read_file_acl, read_file_xattrs, read_pinned_regular_file_nofollow,
+    read_regular_file_nonblocking, read_symlink_xattrs_nofollow, reject_special_non_regular_entry,
+    remove_special_nonregular_entry_for_test, rename_dir_no_replace,
+    resolve_restored_file_permissions, resolve_trusted_curl_binary, set_executable_permissions,
     set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
     symlink_file_identity, terminate_process_tree_step, trusted_curl_path_env,
     verify_nonblocking_special_device_rejection_for_test,
     verify_pinned_regular_file_target_for_write, FileIdentity, PinnedChildEntryInfo,
     PinnedDirectoryHandle, RegularFileNoFollowInfo,
 };
+#[cfg(test)]
+pub(crate) use filesystem::{
+    build_windows_private_dacl_sddl, classify_darwin_acl_entry_probe, compute_restored_posix_mode,
+    is_windows_find_stream_empty_or_unsupported, verify_windows_private_dacl_sddl,
+};
 #[cfg(not(platform_branch_harness))]
 pub use filesystem::{is_process_group_alive_async, terminate_process_tree_step_async};
+#[cfg(test)]
+pub use filesystem::set_file_mode;
 pub(crate) use filesystem::{
     os_keychain_delete_secret, os_keychain_get_secret, os_keychain_set_secret, NativeKeychainError,
 };
@@ -60,7 +72,11 @@ pub use policy_types::{
     AuthMode, CancellationPolicy, CommandSpec, EditorLaunchSpec, PathResolutionMode,
     PlatformTarget, ProcessPolicy,
 };
-pub use process_io::ExclusiveTempDir;
+pub use process_io::{
+    ensure_verified_empty_hooks_dir, verify_empty_hooks_dir_safe, ExclusiveTempDir,
+};
+#[cfg(test)]
+pub(crate) use process_io::VerifiedEmptyHooksCache;
 use process_io::PROCESS_TREE_SEQ;
 #[cfg(test)]
 use process_probe::{
@@ -91,6 +107,25 @@ pub use text_path::{
     format_display_path, normalize_git_path, normalize_os_path, normalize_text,
     normalize_windows_editor_target_path, restore_text, GitRawPath, LineEnding, NormalizedPath,
     NormalizedText,
+};
+pub use trash::{
+    move_path_to_trash, move_path_to_trash_with_target,
+    move_pinned_child_to_trash_with_target_and_barrier, TrashMoveDisposition, TrashMoveOutcome,
+    TrashTarget,
+};
+#[allow(unused_imports)]
+pub(crate) use trash::{
+    evaluate_windows_recycle_receipt, evaluate_windows_recycle_receipt_disposition,
+    WindowsRecycleReceipt,
+};
+#[allow(unused_imports)]
+pub(crate) use win_replace_state::{
+    classify_win_file_type, classify_windows_replace_failure,
+    classify_windows_replace_failure_with_placeholder, execute_windows_post_swap_verification,
+    finalize_windows_hunk_replace_after_commit, format_windows_rollback_failure,
+    generate_unpredictable_backup_candidates, select_exclusive_backup_slot, WinFileTypeCheck,
+    WinPathVerifyOutcome, WinReplaceFailureAction, WIN_FILE_TYPE_DISK, WIN_FILE_TYPE_UNKNOWN,
+    WIN_NO_ERROR,
 };
 
 /// Windows 创建标志接收器 trait：由 `std::process::Command` 与记录适配器共用，消除测试与生产脱节假绿
@@ -245,6 +280,7 @@ pub mod os_adapter {
     mod process_spawn;
     mod process_tree;
     mod termination;
+    mod trash;
 
     use super::{
         apply_windows_os_policy_to, build_editor_launch_spec_for_target, EditorLaunchSpec,
@@ -259,10 +295,13 @@ pub mod os_adapter {
         symlink_file_identity, verify_nonblocking_special_device_rejection_for_test,
     };
     pub(crate) use filesystem::{
-        atomic_replace_file, create_private_file_new, is_dir_case_sensitive, is_executable_file,
-        path_buf_from_raw_bytes, rename_dir_no_replace, resolve_trusted_curl_binary,
-        set_executable_permissions, set_private_dir_permissions, set_private_file_permissions,
-        split_os_path_bytes, trusted_curl_path_env,
+        apply_and_verify_file_acl, apply_and_verify_file_xattrs, atomic_replace_file,
+        create_private_dir_exclusive, create_private_file_new, is_dir_case_sensitive,
+        is_executable_file, is_git_executable_mode, path_buf_from_raw_bytes, read_file_acl,
+        read_file_xattrs, read_symlink_xattrs_nofollow, rename_dir_no_replace,
+        resolve_restored_file_permissions, resolve_trusted_curl_binary, set_executable_permissions,
+        set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
+        trusted_curl_path_env,
     };
     #[cfg(test)]
     pub(crate) use filesystem::{
@@ -283,6 +322,10 @@ pub mod os_adapter {
     #[cfg(not(platform_branch_harness))]
     pub(crate) use process_tree::{
         is_process_group_alive_async, terminate_process_tree_step_async,
+    };
+    pub(crate) use trash::{
+        local_calendar_timestamp, move_path_to_system_trash,
+        move_pinned_child_to_system_trash_with_barrier,
     };
 
     /// Windows 平台系统调用适配器
@@ -342,6 +385,7 @@ pub mod os_adapter {
     #[cfg(not(platform_branch_harness))]
     mod termination_async;
     mod termination_sync;
+    mod trash;
 
     use super::{
         apply_posix_os_policy, build_editor_launch_spec_for_target, EditorLaunchSpec,
@@ -349,14 +393,17 @@ pub mod os_adapter {
     };
 
     pub(crate) use filesystem::{
-        atomic_replace_file, create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
-        create_private_file_new, create_special_nonregular_entry_for_test,
-        inspect_regular_file_nofollow, is_dir_case_sensitive, is_executable_file,
+        apply_and_verify_file_acl, apply_and_verify_file_xattrs, atomic_replace_file,
+        create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
+        create_private_dir_exclusive, create_private_file_new,
+        create_special_nonregular_entry_for_test, inspect_regular_file_nofollow,
+        is_dir_case_sensitive, is_executable_file, is_git_executable_mode,
         is_symlink_or_reparse_point, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
-        read_regular_file_nonblocking, remove_special_nonregular_entry_for_test,
-        rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
-        set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
-        symlink_file_identity, trusted_curl_path_env,
+        read_file_acl, read_file_xattrs, read_regular_file_nonblocking,
+        read_symlink_xattrs_nofollow, remove_special_nonregular_entry_for_test,
+        rename_dir_no_replace, resolve_restored_file_permissions, resolve_trusted_curl_binary,
+        set_executable_permissions, set_private_dir_permissions, set_private_file_permissions,
+        split_os_path_bytes, symlink_file_identity, trusted_curl_path_env,
         verify_nonblocking_special_device_rejection_for_test,
     };
     #[cfg(test)]
@@ -378,6 +425,10 @@ pub mod os_adapter {
         OsSupervisedAsyncChild,
     };
     pub(crate) use process_tree::OsProcessTreeState;
+    pub(crate) use trash::{
+        local_calendar_timestamp, move_path_to_system_trash,
+        move_pinned_child_to_system_trash_with_barrier,
+    };
 
     /// macOS 平台系统调用适配器
     pub struct CurrentOsAdapter;
@@ -436,6 +487,7 @@ pub mod os_adapter {
     #[cfg(not(platform_branch_harness))]
     mod termination_async;
     mod termination_sync;
+    mod trash;
 
     use super::{
         apply_posix_os_policy, build_editor_launch_spec_for_target, EditorLaunchSpec,
@@ -443,14 +495,17 @@ pub mod os_adapter {
     };
 
     pub(crate) use filesystem::{
-        atomic_replace_file, create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
-        create_private_file_new, create_special_nonregular_entry_for_test,
-        inspect_regular_file_nofollow, is_dir_case_sensitive, is_executable_file,
+        apply_and_verify_file_acl, apply_and_verify_file_xattrs, atomic_replace_file,
+        create_dir_reparse_or_symlink_for_test, create_file_symlink_for_test,
+        create_private_dir_exclusive, create_private_file_new,
+        create_special_nonregular_entry_for_test, inspect_regular_file_nofollow,
+        is_dir_case_sensitive, is_executable_file, is_git_executable_mode,
         is_symlink_or_reparse_point, open_regular_file_identity_nofollow, path_buf_from_raw_bytes,
-        read_regular_file_nonblocking, remove_special_nonregular_entry_for_test,
-        rename_dir_no_replace, resolve_trusted_curl_binary, set_executable_permissions,
-        set_private_dir_permissions, set_private_file_permissions, split_os_path_bytes,
-        symlink_file_identity, trusted_curl_path_env,
+        read_file_acl, read_file_xattrs, read_regular_file_nonblocking,
+        read_symlink_xattrs_nofollow, remove_special_nonregular_entry_for_test,
+        rename_dir_no_replace, resolve_restored_file_permissions, resolve_trusted_curl_binary,
+        set_executable_permissions, set_private_dir_permissions, set_private_file_permissions,
+        split_os_path_bytes, symlink_file_identity, trusted_curl_path_env,
         verify_nonblocking_special_device_rejection_for_test,
     };
     #[cfg(test)]
@@ -472,6 +527,10 @@ pub mod os_adapter {
         OsSupervisedAsyncChild,
     };
     pub(crate) use process_tree::OsProcessTreeState;
+    pub(crate) use trash::{
+        local_calendar_timestamp, move_path_to_system_trash,
+        move_pinned_child_to_system_trash_with_barrier,
+    };
 
     /// Linux 平台系统调用适配器
     pub struct CurrentOsAdapter;

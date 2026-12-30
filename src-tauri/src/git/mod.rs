@@ -1,6 +1,7 @@
 //! Git 读写引擎模块入口
 
 pub mod cli_writer;
+pub mod patcher;
 pub mod reader;
 pub mod state;
 

@@ -126,7 +126,7 @@ impl Sha256 {
         }
     }
 
-    pub(super) fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let total_bits = self.total_bits;
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;

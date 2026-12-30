@@ -26,7 +26,8 @@ pub fn is_git_env_key(key: &std::ffi::OsStr) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"git_"))
 }
 
-pub(super) fn env_keys_match_for_target(
+/// 按目标平台环境变量键名语义比较两个键是否等价（Windows 大小写不敏感，macOS / Linux 严格区分大小写）
+pub fn env_keys_match_for_target(
     target: PlatformTarget,
     a: &std::ffi::OsStr,
     b: &std::ffi::OsStr,

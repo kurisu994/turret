@@ -2,10 +2,10 @@
 
 use super::{
     build_isolated_readonly_git_command, is_invalid_ref_placeholder, is_safe_ref_name,
-    is_valid_oid_bytes, parse_symbolic_ref_target_bytes, run_std_command_with_timeout,
+    is_valid_oid_bytes, parse_symbolic_ref_target_bytes, run_std_command_with_timeout_cancellable,
     trim_ascii_bytes, RepoGitPaths, GIT_READONLY_PROBE_TIMEOUT, MAX_SYMBOLIC_REF_DEPTH,
 };
-use crate::env_fix::EnvFixState;
+use crate::env_fix::{CancellationToken, EnvFixState};
 use crate::ipc::AppError;
 use crate::ipc::HeadKind;
 use crate::ipc::RepoOperationKind;
@@ -76,10 +76,20 @@ pub(super) fn probe_head_state_with_env(
     probe_head_state_with_env_and_overrides(paths, env_state, &[])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn probe_head_state_with_env_and_overrides(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
+) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
+    probe_head_state_with_env_overrides_and_cancel(paths, env_state, extra_envs, None)
+}
+
+pub(super) fn probe_head_state_with_env_overrides_and_cancel(
+    paths: &RepoGitPaths,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     for special_candidate in [
         paths.common_dir.join("config"),
@@ -91,7 +101,7 @@ pub(super) fn probe_head_state_with_env_and_overrides(
         }
     }
     if has_non_files_ref_backend(paths) {
-        return probe_head_via_git_cli(paths, env_state, extra_envs, false);
+        return probe_head_via_git_cli(paths, env_state, extra_envs, false, cancel);
     }
 
     let head_path = paths.git_dir.join("HEAD");
@@ -111,11 +121,11 @@ pub(super) fn probe_head_state_with_env_and_overrides(
 
     if let Some(target_bytes) = parse_symbolic_ref_target_bytes(trimmed_head) {
         if is_invalid_ref_placeholder(target_bytes) {
-            return probe_head_via_git_cli(paths, env_state, extra_envs, true);
+            return probe_head_via_git_cli(paths, env_state, extra_envs, true, cancel);
         }
         let target = match std::str::from_utf8(target_bytes) {
             Ok(s) => s,
-            Err(_) => return probe_head_via_git_cli(paths, env_state, extra_envs, false),
+            Err(_) => return probe_head_via_git_cli(paths, env_state, extra_envs, false, cancel),
         };
         let head_branch = target
             .strip_prefix("refs/heads/")
@@ -143,25 +153,43 @@ pub(super) fn probe_head_state_with_env_and_overrides(
     )))
 }
 
-/// 当引用存储为 `reftable`、`refs/heads/.invalid` 或非 files 后端时，使用带隔离与超时的只读 Git CLI 解析 HEAD
+/// 当引用存储为 `reftable`、`refs/heads/.invalid` 或非 files 后端时，使用带隔离、取消令牌与超时的只读 Git CLI 解析 HEAD（P1-R7-07）
 pub(super) fn probe_head_via_git_cli(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
     invalid_placeholder_without_backend: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(HeadKind, Option<String>, Option<String>), AppError> {
     let worktree_root = &paths.worktree_root;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("git symbolic-ref in {} cancelled", worktree_root.display()),
+            None,
+            None,
+        ));
+    }
     let sym_cmd = build_isolated_readonly_git_command(
         paths,
         env_state,
         extra_envs,
         &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"],
-    );
-    let sym_out = run_std_command_with_timeout(
+    )?;
+    let sym_out = run_std_command_with_timeout_cancellable(
         sym_cmd,
         GIT_READONLY_PROBE_TIMEOUT,
+        cancel,
         &format!("git symbolic-ref in {}", worktree_root.display()),
     )?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("git symbolic-ref in {} cancelled", worktree_root.display()),
+            None,
+            None,
+        ));
+    }
 
     let (is_symbolic, head_branch) = if sym_out.status.success() {
         let raw_target = trim_ascii_bytes(&sym_out.stdout);
@@ -201,12 +229,21 @@ pub(super) fn probe_head_via_git_cli(
         env_state,
         extra_envs,
         &["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"],
-    );
-    let rev_out = run_std_command_with_timeout(
+    )?;
+    let rev_out = run_std_command_with_timeout_cancellable(
         rev_cmd,
         GIT_READONLY_PROBE_TIMEOUT,
+        cancel,
         &format!("git rev-parse in {}", worktree_root.display()),
     )?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("git rev-parse in {} cancelled", worktree_root.display()),
+            None,
+            None,
+        ));
+    }
 
     let head_oid = if rev_out.status.success() {
         let raw_oid = trim_ascii_bytes(&rev_out.stdout);

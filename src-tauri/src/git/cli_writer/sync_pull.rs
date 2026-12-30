@@ -352,7 +352,7 @@ where
                     auth_mode,
                     true,
                     &extra_envs_owned,
-                );
+                )?;
                 let fetch_exec = run_sync_git_command(
                     &ctx.env_state,
                     fetch_cmd,
@@ -649,7 +649,7 @@ where
                     auth_mode,
                     true,
                     &extra_envs_owned,
-                );
+                )?;
                 let exec = run_sync_git_command(
                     &ctx.env_state,
                     local_cmd,

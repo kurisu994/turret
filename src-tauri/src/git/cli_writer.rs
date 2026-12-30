@@ -213,8 +213,7 @@ mod write_errors;
 use write_errors::classify_commit_error;
 mod process_io;
 mod process_stdin;
-#[cfg(test)]
-use process_stdin::run_command_with_stdin_file;
+pub(crate) use process_stdin::run_command_with_stdin_file;
 mod process_line_sink;
 #[cfg(test)]
 use process_line_sink::run_command_with_line_sink_with_drain_timeout;
@@ -427,7 +426,32 @@ mod identity_update;
 #[cfg(test)]
 use identity_update::set_repo_identity_with_test_hooks;
 
+mod discard;
+mod discard_guard;
+mod discard_index;
+mod discard_prepare;
 mod identity_guard;
+#[cfg(test)]
+use discard::{discard_files_with_hooks, resolve_default_trash_target, DiscardTestHooks};
+pub use discard::{
+    discard_files, discard_files_for_session_with_trash_target, discard_files_with_trash_target,
+    probe_discard_expected_target_sync,
+};
+pub use discard_prepare::{prepare_discard_files, prepare_discard_files_for_session};
+mod gitignore;
+#[cfg(test)]
+use gitignore::{
+    append_gitignore_with_before_replace_hook, append_gitignore_with_hooks, GitignoreTestHooks,
+};
+pub use gitignore::{
+    append_gitignore, append_gitignore_for_session, append_rule_to_gitignore_bytes,
+    build_gitignore_rule,
+};
+mod hunk;
+mod hunk_discard;
+#[cfg(test)]
+use hunk::{apply_hunk_with_before_spawn_hook, apply_hunk_with_publish_io_injector};
+pub use hunk::{apply_hunk, apply_hunk_for_session};
 
 #[cfg(test)]
 mod tests;

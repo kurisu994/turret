@@ -18,7 +18,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 /// 在全平台进程树监管边界内执行带临时文件 stdin 的子进程（支持整树终止、有界排流与退出确认）
-pub(super) async fn run_command_with_stdin_file(
+pub(crate) async fn run_command_with_stdin_file(
     env_state: &EnvFixState,
     mut cmd: std::process::Command,
     stdin_file: fs::File,
@@ -38,6 +38,7 @@ pub(super) async fn run_command_with_stdin_file(
     }
 
     let program_label = cmd.get_program().to_string_lossy().into_owned();
+    env_state.ensure_git_isolation_ready_for_command(&cmd)?;
     platform::strip_unconfigured_inherited_git_env(&mut cmd);
     let is_windows = platform::current_platform() == PlatformTarget::Windows;
     let has_explicit_path = cmd.get_envs().any(|(k, _)| {

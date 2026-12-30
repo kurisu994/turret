@@ -14,8 +14,13 @@ pub struct RepoHandle {
     pub(super) env_state: EnvFixState,
     /// 可选受控 Git 子进程环境变量覆盖（生产默认为空；供隔离测试贯通 HOME / GIT_CONFIG_GLOBAL / 固定时间与身份，P1-10）
     git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
+    /// 若句柄由显式隔离 `RepoManager::with_env_and_data_dir` 打开或经 `mount_isolated_runtime_to_services` 挂载，
+    /// 与所属 `RepoManager` 共享单次冻结的隔离废纸篓策略（含冻结失败错误，P0-07 / P1-N01 / P0-R7-06）
+    isolated_trash_policy: Arc<StdMutex<IsolatedTrashPolicy>>,
     pub(super) coordinator: Arc<RepoCoordinatorEntry>,
-    /// 当前活动打开会话令牌（关仓时先将旧令牌标记 `closed = true`，持写重开复用句柄时签发新代次令牌）
+    /// 当前活动打开会话令牌（关仓时先将旧令牌标记 `closed = true`，持写重开复用句柄时签发新代次令牌）。
+    /// 全局同步锁序严格固定为：`window_bindings -> registry -> coordinator.watermarks -> session -> state`
+    /// （`broadcast_lock` 仅在释放 `state` 后单独获取）；严禁在持有 `state` 锁时获取 `session` 锁（P1-R9-01）。
     session: StdMutex<Arc<RepoSessionToken>>,
     pub(super) state: StdMutex<RepoRuntimeState>,
     /// 独立广播串行锁（记录已广播的最高 `state_version`）：
@@ -48,6 +53,7 @@ impl RepoHandle {
         mut scan: RepoScanResult,
         env_state: EnvFixState,
         git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
+        isolated_trash_policy: Arc<StdMutex<IsolatedTrashPolicy>>,
         coordinator: Arc<RepoCoordinatorEntry>,
         version_listeners: Arc<VersionListenerHub>,
     ) -> (Arc<Self>, bool) {
@@ -87,6 +93,15 @@ impl RepoHandle {
         scan.snapshot.index_version = init_index_version;
         scan.fixed_index_snapshot.index_version = init_index_version;
 
+        let published_targets = Arc::new(scan.published_worktree_targets);
+        crate::git::reader::record_published_scan_worktree_targets(
+            &scan.snapshot,
+            &scan.index_fingerprint,
+            &canonical.worktree_root,
+            &canonical.git_dir,
+            (*published_targets).clone(),
+        );
+
         let (snapshot_tx, _rx) = watch::channel(scan.snapshot.clone());
         let runtime_state = RepoRuntimeState {
             state_version: init_state_version,
@@ -100,6 +115,8 @@ impl RepoHandle {
             latest_index_fingerprint: scan.index_fingerprint.clone(),
             latest_fixed_index_snapshot: scan.fixed_index_snapshot,
             latest_worktree_fingerprint: scan.worktree_fingerprint,
+            latest_published_worktree_targets: published_targets,
+            latest_prepared_worktree_targets: PreparedWorktreeTargetTable::default(),
         };
 
         wm.state_version = init_state_version;
@@ -120,6 +137,7 @@ impl RepoHandle {
             is_linked_worktree: canonical.is_linked_worktree,
             env_state,
             git_env_overrides,
+            isolated_trash_policy,
             coordinator: Arc::clone(&coordinator),
             session: StdMutex::new(session_token),
             state: StdMutex::new(runtime_state),
@@ -163,7 +181,13 @@ impl RepoHandle {
     }
 }
 impl RepoHandle {
+    /// 获取当前句柄 `session` 锁（仅供模块内遵守全局 `session -> state` 统一锁序的临界区使用，P1-R9-01）
+    pub(super) fn lock_session(&self) -> MutexGuard<'_, Arc<RepoSessionToken>> {
+        lock_mutex(&self.session)
+    }
+
     /// 校验给定令牌是否仍为当前句柄的有效活动会话（同一 `repo_id`、同一 `session_generation` 且未关闭）
+    /// 注意：本方法内部会获取 `session` 锁，严禁在持有 `state` 锁时调用（须遵循全局 `session -> state` 锁序，P1-R9-01）。
     pub fn is_session_token_current(&self, token: &RepoSessionToken) -> bool {
         if token.is_closed() || token.repo_id() != self.repo_id {
             return false;
@@ -173,20 +197,27 @@ impl RepoHandle {
     }
 }
 impl RepoHandle {
-    /// 原子标记当前会话为已关闭并返回被关闭的会话令牌（P1-07：关仓时先使会话失效再摘除句柄）
+    /// 原子标记当前会话为已关闭、立即作废本句柄全部 Discard 准备记录并返回被关闭的会话令牌（P1-07 / P1-R8-03，锁序严格为 `session -> state`）
     pub(super) fn mark_session_closed(&self) -> Arc<RepoSessionToken> {
-        let token = Arc::clone(&lock_mutex(&self.session));
+        let session_guard = lock_mutex(&self.session);
+        let token = Arc::clone(&session_guard);
         token.mark_closed();
+        lock_mutex(&self.state)
+            .latest_prepared_worktree_targets
+            .clear();
         token
     }
 }
 impl RepoHandle {
-    /// 持写期间重开复用句柄时签发严格递增代次的新会话令牌（旧令牌保持永久关闭失效）
+    /// 持写期间重开复用句柄时签发严格递增代次的新会话令牌，并立即清空旧会话遗留的全部 Discard 准备记录（P1-R8-03，锁序严格为 `session -> state`）
     pub(super) fn reopen_session(&self) -> Arc<RepoSessionToken> {
-        let mut guard = lock_mutex(&self.session);
-        guard.mark_closed();
+        let mut session_guard = lock_mutex(&self.session);
+        session_guard.mark_closed();
         let next = RepoSessionToken::new(self.repo_id.clone());
-        *guard = Arc::clone(&next);
+        *session_guard = Arc::clone(&next);
+        lock_mutex(&self.state)
+            .latest_prepared_worktree_targets
+            .clear();
         next
     }
 }
@@ -266,6 +297,159 @@ impl RepoHandle {
     pub fn latest_fixed_index_snapshot(&self) -> FixedIndexSnapshot {
         let guard = lock_mutex(&self.state);
         guard.latest_fixed_index_snapshot.clone()
+    }
+}
+impl RepoHandle {
+    /// 获取与当前已发布快照严格同版本绑定的不可变工作区目标指纹表及版本号（P0-04）
+    pub(crate) fn latest_published_worktree_targets(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        Arc<HashMap<String, crate::git::reader::WorktreeTargetFingerprint>>,
+    ) {
+        let guard = lock_mutex(&self.state);
+        (
+            guard.state_version,
+            guard.index_version,
+            Arc::clone(&guard.latest_published_worktree_targets),
+        )
+    }
+
+    /// 获取与当前已发布快照同版本绑定的已发布工作区目标指纹表及按需准备确认基线表（含准备代次凭据，P0-04 / P2-R3-02 / P1-R5-03）
+    pub(crate) fn latest_discard_worktree_targets(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        Arc<HashMap<String, crate::git::reader::WorktreeTargetFingerprint>>,
+        HashMap<String, PreparedWorktreeBaseline>,
+    ) {
+        let guard = lock_mutex(&self.state);
+        (
+            guard.state_version,
+            guard.index_version,
+            Arc::clone(&guard.latest_published_worktree_targets),
+            guard.latest_prepared_worktree_targets.snapshot_map(),
+        )
+    }
+
+    /// 获取当前已发布快照对应的 Index 内容指纹（只读核验用途，不占写锁）
+    pub(crate) fn latest_index_fingerprint(&self) -> IndexFingerprint {
+        let guard = lock_mutex(&self.state);
+        guard.latest_index_fingerprint.clone()
+    }
+
+    /// 在不推进版本号且不覆盖已发布基线的前提下，为当前已发布版本登记按需计算的确认基线并签发唯一不可复用准备代次凭据（P2-R3-02 / P1-R5-03 / P2-R5-03）：
+    /// - 版本已变化或存在在途写操作时返回 `StaleState`；
+    /// - 若路径在已发布表或当前仍在表中的按需记录中已存在且指纹不同，拒绝覆盖并返回 `StaleState`（防绕过盘面变更检测）；
+    /// - 同一路径淘汰后或同版本重新预览时均签发全新 `preparation_token`，旧凭据彻底永久失效，无法复用新登记基线；
+    /// - 达到容量上限时以 O(k log N) 批量 LRU 淘汰最旧预览记录。
+    pub(crate) fn register_prepared_worktree_targets(
+        &self,
+        session_generation: u64,
+        expected_state_version: u64,
+        expected_index_version: u64,
+        entries: HashMap<String, crate::git::reader::WorktreeTargetFingerprint>,
+    ) -> Result<String, AppError> {
+        // P1-R8-03：按统一锁序 `session -> state` 原子核验当前会话活跃且代次精确匹配，防止并发关仓/重开期间写入旧会话准备凭据
+        let session_guard = lock_mutex(&self.session);
+        if !session_guard.is_active() || session_guard.session_generation() != session_generation {
+            drop(session_guard);
+            let (cur_state, cur_index) = self.current_versions();
+            return Err(AppError::stale_state(
+                format!(
+                    "仓库会话 '{}'（代次 {session_generation}）已关闭或已被新会话替代，已拒绝登记 Discard 准备凭据",
+                    self.repo_id
+                ),
+                None,
+                Some(cur_state),
+                Some(cur_index),
+            ));
+        }
+
+        let mut guard = lock_mutex(&self.state);
+        if guard.active_write_epoch.is_some()
+            || guard.state_version != expected_state_version
+            || guard.index_version != expected_index_version
+        {
+            return Err(AppError::stale_state(
+                "仓库状态在准备丢弃确认数据期间发生变化，请刷新后重试",
+                None,
+                Some(guard.state_version),
+                Some(guard.index_version),
+            ));
+        }
+
+        for (path, fp) in &entries {
+            if let Some(published) = guard.latest_published_worktree_targets.get(path) {
+                if published != fp {
+                    return Err(AppError::stale_state(
+                        format!(
+                            "目标路径 '{path}' 已与当前已发布快照不一致，请刷新仓库状态后重新确认"
+                        ),
+                        None,
+                        Some(guard.state_version),
+                        Some(guard.index_version),
+                    ));
+                }
+            }
+            if let Some(existing) = guard.latest_prepared_worktree_targets.get(path) {
+                if existing.session_generation == session_generation && &existing.fingerprint != fp {
+                    return Err(AppError::stale_state(
+                        format!(
+                            "目标路径 '{path}' 自上次确认准备后已发生变化，请刷新仓库状态后重新确认"
+                        ),
+                        None,
+                        Some(guard.state_version),
+                        Some(guard.index_version),
+                    ));
+                }
+            }
+        }
+
+        let prep_gen = NEXT_PREPARED_DISCARD_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let nonce = uuid::Uuid::new_v4().simple();
+        let preparation_token = format!("prep-{nonce}-{session_generation}-{prep_gen}");
+        let published_ref = Arc::clone(&guard.latest_published_worktree_targets);
+        guard.latest_prepared_worktree_targets.insert_with_lru(
+            &published_ref,
+            entries,
+            session_generation,
+            &preparation_token,
+        )?;
+        Ok(preparation_token)
+    }
+
+    /// 仅测试用：覆写单版本按需准备确认基线表容量上限，用于确定性验证 LRU 淘汰与被淘汰旧确认拒写（P1-R4-03）
+    #[cfg(test)]
+    pub(crate) fn set_prepared_worktree_target_cap_for_test(&self, cap: Option<usize>) {
+        let mut guard = lock_mutex(&self.state);
+        guard
+            .latest_prepared_worktree_targets
+            .set_max_entries_override(cap);
+    }
+
+    /// 返回当前句柄共享的显式隔离废纸篓策略快照（P0-07 / P1-N01 / P0-R7-06）
+    pub(crate) fn isolated_trash_policy(&self) -> IsolatedTrashPolicy {
+        lock_mutex(&self.isolated_trash_policy).clone()
+    }
+
+    /// 仅测试用：从已发布工作区目标指纹表移除指定路径，模拟大仓超过 16,384 扫描缓存上限或基线缺失（P2-R3-02 / P0-04）
+    #[cfg(test)]
+    pub(crate) fn remove_published_worktree_target_for_test(&self, path: &str) {
+        let mut guard = lock_mutex(&self.state);
+        let mut cloned = (*guard.latest_published_worktree_targets).clone();
+        cloned.remove(path);
+        guard.latest_published_worktree_targets = Arc::new(cloned);
+    }
+
+    /// 仅测试用：清空当前版本的已发布与按需工作区目标指纹表，模拟大仓扫描上限外或基线缺失场景（P2-R3-02 / P0-04）
+    #[cfg(test)]
+    pub(crate) fn clear_published_worktree_targets_for_test(&self) {
+        let mut guard = lock_mutex(&self.state);
+        guard.latest_published_worktree_targets = Arc::new(HashMap::new());
+        guard.latest_prepared_worktree_targets.clear();
     }
 }
 impl RepoHandle {

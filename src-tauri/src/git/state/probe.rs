@@ -1,11 +1,12 @@
 //! 仓库只读状态探测与允许动作校验。
 
 use super::{
-    canonicalize_repo_identity, probe_head_state_with_env_and_overrides, probe_operation_state,
-    resolve_git_paths, run_readonly_porcelain_status, sample_repo_state_fingerprint,
-    OperationExitAction, RepoGitPaths, RepoStateProbe, StateAction, MAX_STATE_PROBE_RETRIES,
+    canonicalize_repo_identity, probe_head_state_with_env_overrides_and_cancel,
+    probe_operation_state, resolve_git_paths, run_readonly_porcelain_status,
+    sample_repo_state_fingerprint, OperationExitAction, RepoGitPaths, RepoStateProbe, StateAction,
+    MAX_STATE_PROBE_RETRIES,
 };
-use crate::env_fix::EnvFixState;
+use crate::env_fix::{CancellationToken, EnvFixState};
 use crate::ipc::AllowedActions;
 use crate::ipc::AppError;
 use crate::ipc::RepoOperationKind;
@@ -32,10 +33,27 @@ pub fn probe_repo_state_with_env_and_overrides(
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<RepoStateProbe, AppError> {
-    probe_repo_state_with_hook_and_overrides(
+    probe_repo_state_with_hook_overrides_and_cancel(
         repo_path,
         env_state,
         extra_envs,
+        None,
+        |_attempt, _paths| {},
+    )
+}
+
+/// 使用指定 `EnvFixState`、受控隔离环境变量与取消令牌纯只读探测本地 Git 仓库状态（支持操作前状态探测中途取消，P1-R5-07）
+pub fn probe_repo_state_with_env_overrides_and_cancel(
+    repo_path: &Path,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+) -> Result<RepoStateProbe, AppError> {
+    probe_repo_state_with_hook_overrides_and_cancel(
+        repo_path,
+        env_state,
+        extra_envs,
+        cancel,
         |_attempt, _paths| {},
     )
 }
@@ -49,29 +67,72 @@ pub(super) fn probe_repo_state_with_hook<F>(
 where
     F: FnMut(usize, &RepoGitPaths),
 {
-    probe_repo_state_with_hook_and_overrides(repo_path, env_state, &[], after_probe_hook)
+    probe_repo_state_with_hook_overrides_and_cancel(
+        repo_path,
+        env_state,
+        &[],
+        None,
+        after_probe_hook,
+    )
 }
 
-pub(super) fn probe_repo_state_with_hook_and_overrides<F>(
+pub(super) fn probe_repo_state_with_hook_overrides_and_cancel<F>(
     repo_path: &Path,
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
     mut after_probe_hook: F,
 ) -> Result<RepoStateProbe, AppError>
 where
     F: FnMut(usize, &RepoGitPaths),
 {
     for attempt in 0..=MAX_STATE_PROBE_RETRIES {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                format!("Repository state probe cancelled for {}", repo_path.display()),
+                None,
+                None,
+            ));
+        }
         let paths = resolve_git_paths(repo_path)?;
         let before_identity = canonicalize_repo_identity(&paths)?;
         let before_fp = sample_repo_state_fingerprint(&paths)?;
 
-        let head_res = probe_head_state_with_env_and_overrides(&paths, env_state, extra_envs);
+        let head_res =
+            probe_head_state_with_env_overrides_and_cancel(&paths, env_state, extra_envs, cancel);
         let op_res = probe_operation_state(&paths.git_dir);
         let status_res = match (&head_res, &op_res) {
-            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(&paths, env_state, extra_envs)),
+            (Ok(_), Ok(_)) => Some(run_readonly_porcelain_status(
+                &paths, env_state, extra_envs, cancel,
+            )),
             _ => None,
         };
+
+        // P1-R6-12 / P1-R7-07：若底层 HEAD CLI 回退或 git status 已返回错误（含取消确认退出或进程树退出未确认 IoError），
+        // 必须优先原样返回底层错误，绝不用外层 cancel.is_cancelled() 掩盖进程树终止失败诊断！
+        // （无取消时的普通瞬态文件读错误保留给下方 before_fp != after_fp 重试机制处理。）
+        if let Err(ref err) = head_res {
+            if err.code == crate::ipc::AppErrorCode::Cancelled
+                || err
+                    .message
+                    .contains("process-tree termination was incomplete")
+                || cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(head_res.expect_err("head_res checked Err"));
+            }
+        }
+        if let Some(Err(err)) = status_res {
+            return Err(err);
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                format!("Repository state probe cancelled for {}", repo_path.display()),
+                None,
+                None,
+            ));
+        }
 
         after_probe_hook(attempt, &paths);
 
@@ -79,6 +140,14 @@ where
         let after_identity = canonicalize_repo_identity(&after_paths)?;
         if after_paths != paths || after_identity != before_identity {
             if attempt < MAX_STATE_PROBE_RETRIES {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(AppError::cancelled(
+                        None,
+                        format!("Repository state probe cancelled for {}", repo_path.display()),
+                        None,
+                        None,
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -97,6 +166,14 @@ where
         let after_fp = sample_repo_state_fingerprint(&after_paths)?;
         if before_fp != after_fp {
             if attempt < MAX_STATE_PROBE_RETRIES {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(AppError::cancelled(
+                        None,
+                        format!("Repository state probe cancelled for {}", repo_path.display()),
+                        None,
+                        None,
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }

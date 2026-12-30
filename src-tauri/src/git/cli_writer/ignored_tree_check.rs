@@ -70,7 +70,7 @@ fn build_isolated_odb_aux_git_command(
             "Failed joining GIT_ALTERNATE_OBJECT_DIRECTORIES for isolated merge-tree check: {err}"
         ))
     })?;
-    let mut cmd = build_readonly_aux_git_command(runner, ctx, args, extra_envs);
+    let mut cmd = build_readonly_aux_git_command(runner, ctx, args, extra_envs)?;
     cmd.env("GIT_OBJECT_DIRECTORY", path_for_git_env(temp_odb_dir));
     cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined_alternates);
     Ok(cmd)
@@ -122,7 +122,7 @@ async fn scan_tree_oid_against_ignored(
     ];
     let tree_cmd = match isolated_odb_dir {
         Some(odb) => build_isolated_odb_aux_git_command(runner, ctx, odb, &tree_args, extra_envs)?,
-        None => build_readonly_aux_git_command(runner, ctx, &tree_args, extra_envs),
+        None => build_readonly_aux_git_command(runner, ctx, &tree_args, extra_envs)?,
     };
     let tree_out = runner
         .run_command(tree_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -400,7 +400,7 @@ pub(super) async fn verify_ignored_worktree_safe_for_operation(
                 OsString::from("-z"),
                 OsString::from(&range),
             ];
-            let log_cmd = build_readonly_aux_git_command(runner, ctx, &log_args, extra_envs);
+            let log_cmd = build_readonly_aux_git_command(runner, ctx, &log_args, extra_envs)?;
             let log_out = runner
                 .run_command(log_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
                 .await?;
@@ -458,7 +458,7 @@ pub(super) async fn verify_ignored_worktree_safe_for_operation(
                         }
                         rev_args.push(OsString::from(format!("{target_commit_oid}..{head}")));
                         let rev_cmd =
-                            build_readonly_aux_git_command(runner, ctx, &rev_args, extra_envs);
+                            build_readonly_aux_git_command(runner, ctx, &rev_args, extra_envs)?;
                         let rev_out = runner
                             .run_command(rev_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
                             .await?;

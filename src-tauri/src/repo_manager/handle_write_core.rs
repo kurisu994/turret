@@ -202,22 +202,18 @@ impl RepoHandle {
             }
         }
 
-        // 4. 在同一 state 互斥锁临界区内原子完成 needs_recovery 复核、预期版本校验与进入写代际
+        // 4. 严格遵循全局统一锁序 `session -> state`（P1-R9-01）：先锁 `session` 校验会话令牌，再锁 `state` 原子完成
+        //    `needs_recovery` 复核、预期版本校验与进入写代际，严禁在持有 `state` 锁时调用 `is_session_token_current` 形成反向锁序死锁。
         let (mut epoch_guard, base_state, base_index, entered_epoch, entered_read_seq) = {
-            let mut guard = lock_mutex(&self.state);
-            if guard.recovery.needs_recovery {
-                return Err(build_recovery_required_error(
-                    &guard.recovery,
-                    &request.operation_id,
-                    guard.state_version,
-                    guard.index_version,
-                ));
-            }
-            if let Some(tok) = session_token {
-                if !self.is_session_token_current(tok) {
-                    let cur_state = guard.state_version;
-                    let cur_index = guard.index_version;
-                    drop(guard);
+            let session_guard = session_token.map(|_| self.lock_session());
+            if let (Some(tok), Some(current_session)) = (session_token, session_guard.as_ref()) {
+                let token_current = !tok.is_closed()
+                    && tok.repo_id() == self.repo_id
+                    && current_session.is_active()
+                    && current_session.session_generation() == tok.session_generation();
+                if !token_current {
+                    drop(session_guard);
+                    let (cur_state, cur_index) = self.current_versions();
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(AppError::cancelled(
                             Some(request.operation_id),
@@ -238,6 +234,16 @@ impl RepoHandle {
                     ));
                 }
             }
+
+            let mut guard = lock_mutex(&self.state);
+            if guard.recovery.needs_recovery {
+                return Err(build_recovery_required_error(
+                    &guard.recovery,
+                    &request.operation_id,
+                    guard.state_version,
+                    guard.index_version,
+                ));
+            }
             if !cancel.is_some_and(CancellationToken::is_cancelled) {
                 validate_expected_versions(&request, guard.state_version, guard.index_version)?;
             }
@@ -255,6 +261,8 @@ impl RepoHandle {
                 operation_id: request.operation_id.clone(),
                 disarmed: false,
             };
+            drop(guard);
+            drop(session_guard);
             (
                 epoch_guard,
                 base_state,

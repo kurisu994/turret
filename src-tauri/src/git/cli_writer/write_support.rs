@@ -140,6 +140,49 @@ pub(super) async fn probe_state_async(
     })?
 }
 
+/// 支持写前取消令牌的异步仓库状态探测（取消时优先返回带 `operation_id` 的 `Cancelled` 错误，绝不误报 `GitCliFailed`，P1-R5-07）
+pub(super) async fn probe_state_async_cancellable(
+    worktree_root: &Path,
+    env_state: &EnvFixState,
+    extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
+    operation_id: &str,
+) -> Result<RepoStateProbe, AppError> {
+    check_cancelled(cancel, operation_id, "探测仓库实时状态已取消")?;
+    let wt = worktree_root.to_path_buf();
+    let env = env_state.clone();
+    let envs = extra_envs.to_vec();
+    let cancel_owned = cancel.cloned();
+    let op_id = operation_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        state::probe_repo_state_with_env_overrides_and_cancel(&wt, &env, &envs, cancel_owned.as_ref())
+    })
+    .await
+    .map_err(|err| {
+        AppError::internal_error(format!("Failed joining repository state probe: {err}"))
+    })?;
+    // P1-R6-12：先处理底层结果，严禁把进程树退出未确认/终止失败的 IoError 覆盖为普通 Cancelled
+    match res {
+        Err(mut err) => {
+            if err.operation_id.is_none() {
+                err.operation_id = Some(op_id);
+            }
+            Err(err)
+        }
+        Ok(probe) => {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::cancelled(
+                    Some(op_id),
+                    "探测仓库实时状态已取消",
+                    None,
+                    None,
+                ));
+            }
+            Ok(probe)
+        }
+    }
+}
+
 pub(super) async fn compute_index_fingerprint_async(
     git_dir: &Path,
 ) -> Result<IndexFingerprint, AppError> {
@@ -165,9 +208,9 @@ pub(super) fn commit_precondition_matches(
         && baseline.index_fingerprint.content_equals(index_fp)
 }
 
-/// 为 Git CLI 环境变量或参数准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
-pub(super) fn path_for_git_env(path: &Path) -> OsString {
-    if platform::current_platform() == PlatformTarget::Windows {
+/// 按指定目标平台为 Git CLI 环境变量或参数准备跨平台路径（在 Windows 下剥离 `\\?\` 与 `\\?\UNC\` 扩展前缀，避免 Git 路径匹配异常）
+pub(super) fn path_for_git_env_for_target(target: PlatformTarget, path: &Path) -> OsString {
+    if target == PlatformTarget::Windows {
         if let Some(text) = path.to_str() {
             if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
                 return OsString::from(format!(r"\\{rest}"));
@@ -181,6 +224,11 @@ pub(super) fn path_for_git_env(path: &Path) -> OsString {
         }
     }
     path.as_os_str().to_os_string()
+}
+
+/// 为 Git CLI 环境变量或参数准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
+pub(super) fn path_for_git_env(path: &Path) -> OsString {
+    path_for_git_env_for_target(platform::current_platform(), path)
 }
 
 /// 判定环境变量名是否属于写引擎强制锁定的仓库规范身份键（禁止被外部或测试覆盖）
@@ -228,7 +276,7 @@ pub(super) fn build_write_git_command(
     ctx: &WriteContext,
     args: &[OsString],
     non_interactive_editor: bool,
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
     build_write_git_command_with_auth_and_envs(
         runner,
         ctx,
@@ -247,7 +295,7 @@ pub(super) fn build_write_git_command_with_auth(
     args: &[OsString],
     non_interactive_editor: bool,
     auth_mode: AuthMode,
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
     build_write_git_command_with_auth_and_envs(
         runner,
         ctx,
@@ -258,49 +306,66 @@ pub(super) fn build_write_git_command_with_auth(
     )
 }
 
-/// 为 D0 隔离模式解析安全受控的 `core.hooksPath` 路径（P1-08）：
-/// - 若样仓默认 `<common_dir>/hooks` 不存在，或为安全常规目录且内部直接条目均非符号链接/重解析点、规范路径严格位于 `common_dir` 内，
+/// 为 D0 隔离模式解析安全受控的 `core.hooksPath` 路径（P1-08 / P0-R8-04）：
+/// - 若样仓默认 `<common_dir>/hooks` 存在且为安全常规目录（非符号链接/重解析点、规范路径严格位于 `common_dir` 内、直接条目均非符号链接/重解析点），
 ///   则锁定到 `<common_dir>/hooks`（保留样仓内受控默认 Hook，同时覆盖仓库 `.git/config` 或 `[include]` 的外部 `core.hooksPath`）；
-/// - 若 `<common_dir>/hooks` 或其中条目存在符号链接/重解析点逃逸风险，则指向不存在的内部哨兵路径以显式禁用外部 Hook。
-pub(super) fn resolve_d0_safe_hooks_path(common_dir: &Path) -> OsString {
+/// - 若 `<common_dir>/hooks` 不存在，或存在符号链接/重解析点/逃逸/读取异常风险，
+///   严禁回退到未验证的 `<common_dir>/.turret-d0-disabled-hooks`，统一改用经独占创建并实时验证为空的隔离临时目录（创建或验证失败则 fail-closed 返回错误）。
+pub(super) fn resolve_d0_safe_hooks_path(common_dir: &Path) -> Result<OsString, AppError> {
     let default_hooks = common_dir.join("hooks");
-    let default_safe = match fs::symlink_metadata(&default_hooks) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+    let verified_default_canon = match fs::symlink_metadata(&default_hooks) {
         Ok(meta) => {
-            let dir_ok = !meta.file_type().is_symlink()
+            let canon_hooks_opt = if !meta.file_type().is_symlink()
                 && meta.is_dir()
                 && platform::is_symlink_or_reparse_point(&default_hooks)
                     .is_ok_and(|is_link| !is_link)
-                && fs::canonicalize(&default_hooks)
+            {
+                fs::canonicalize(&default_hooks)
                     .ok()
                     .zip(fs::canonicalize(common_dir).ok())
-                    .is_some_and(|(canon_hooks, canon_common)| {
-                        canon_hooks.starts_with(&canon_common)
-                    });
-            if dir_ok {
-                match fs::read_dir(&default_hooks) {
-                    Ok(entries) => entries.into_iter().all(|entry_res| {
-                        entry_res.is_ok_and(|entry| {
-                            let entry_path = entry.path();
-                            fs::symlink_metadata(&entry_path)
-                                .is_ok_and(|m| !m.file_type().is_symlink())
-                                && platform::is_symlink_or_reparse_point(&entry_path)
-                                    .is_ok_and(|is_link| !is_link)
-                        })
-                    }),
-                    Err(_) => false,
+                    .filter(|(canon_hooks, canon_common)| {
+                        canon_hooks.is_absolute() && canon_hooks.starts_with(canon_common)
+                    })
+                    .map(|(canon_hooks, _)| canon_hooks)
+            } else {
+                None
+            };
+            if let Some(canon_hooks) = canon_hooks_opt {
+                match fs::read_dir(&canon_hooks) {
+                    Ok(entries) => {
+                        let all_safe = entries.into_iter().all(|entry_res| {
+                            entry_res.is_ok_and(|entry| {
+                                let entry_path = entry.path();
+                                fs::symlink_metadata(&entry_path)
+                                    .is_ok_and(|m| !m.file_type().is_symlink())
+                                    && platform::is_symlink_or_reparse_point(&entry_path)
+                                        .is_ok_and(|is_link| !is_link)
+                            })
+                        });
+                        if all_safe {
+                            Some(canon_hooks)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
                 }
             } else {
-                false
+                None
             }
         }
-        Err(_) => false,
+        Err(_) => None,
     };
 
-    if default_safe {
-        path_for_git_env(&default_hooks)
+    if let Some(canon_hooks) = verified_default_canon {
+        Ok(path_for_git_env(&canon_hooks))
     } else {
-        path_for_git_env(&common_dir.join(".turret-d0-disabled-hooks"))
+        let empty_hooks_dir = platform::ensure_verified_empty_hooks_dir().map_err(|err| {
+            AppError::io_error(format!(
+                "创建或核验 D0 禁用外部 Hook 的隔离空目录失败（已按 fail-closed 拒绝启动 Git）: {err}"
+            ))
+        })?;
+        Ok(path_for_git_env(&empty_hooks_dir))
     }
 }
 
@@ -339,7 +404,7 @@ pub(super) fn apply_d0_isolation_auth_env_lockdown(cmd: &mut std::process::Comma
     cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
 }
 
-/// 构造绑定已验证仓库规范身份、可选隔离环境变量且可显式指定前后台认证/签名策略的写引擎 Git 命令（C-R1-P1-05 / P1-10 / D0 P1-08）
+/// 构造绑定已验证仓库规范身份、可选隔离环境变量且可显式指定前后台认证/签名策略的写引擎 Git 命令（C-R1-P1-05 / P1-10 / D0 P1-08 / P0-R8-04 / P0-R8-05）
 pub(crate) fn build_write_git_command_with_auth_and_envs(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -347,7 +412,8 @@ pub(crate) fn build_write_git_command_with_auth_and_envs(
     non_interactive_editor: bool,
     auth_mode: AuthMode,
     extra_envs: &[(OsString, OsString)],
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
+    runner.ensure_git_isolation_ready_with_extra(extra_envs)?;
     let d0_isolated = runner.is_d0_isolated();
     let effective_auth = if d0_isolated {
         AuthMode::BackgroundNonInteractive
@@ -357,7 +423,7 @@ pub(crate) fn build_write_git_command_with_auth_and_envs(
     let effective_args_owned = if d0_isolated {
         Some(prepend_d0_isolation_git_config_args(
             args,
-            resolve_d0_safe_hooks_path(&ctx.common_dir),
+            resolve_d0_safe_hooks_path(&ctx.common_dir)?,
         ))
     } else {
         None
@@ -413,29 +479,91 @@ pub(crate) fn build_write_git_command_with_auth_and_envs(
         cmd.env("GIT_EDITOR", "true");
         cmd.env("EDITOR", "true");
     }
-    cmd
+    Ok(cmd)
 }
 
-/// 构造只读辅助 Git 子进程命令：强制带 `--no-optional-locks` 与 `GIT_OPTIONAL_LOCKS=0`，并透传隔离环境变量（P1-10）
+/// 构造绑定指定仓库路径的只读辅助 Git 命令（无论常规或 D0 隔离，一律禁用外部 Hook 与 fsmonitor，并遵循 `GIT_OPTIONAL_LOCKS=0`、`GIT_NO_LAZY_FETCH=1` 约束，P0-R8-04 / P0-R8-05）
+pub(super) fn build_readonly_aux_git_command_for_paths(
+    runner: &ProcessRunner,
+    worktree_root: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    args: &[OsString],
+    extra_envs: &[(OsString, OsString)],
+) -> Result<std::process::Command, AppError> {
+    runner.ensure_git_isolation_ready_with_extra(extra_envs)?;
+    let empty_hooks_dir = platform::ensure_verified_empty_hooks_dir().map_err(|err| {
+        AppError::io_error(format!(
+            "创建或核验只读辅助 Git 命令禁用外部 Hook 的隔离空目录失败: {err}"
+        ))
+    })?;
+    let mut hooks_kv = OsString::from("core.hooksPath=");
+    hooks_kv.push(path_for_git_env(&empty_hooks_dir));
+
+    let d0_isolated = runner.is_d0_isolated();
+    let tail_args = if args.first().map(OsString::as_os_str) == Some(OsStr::new("--no-optional-locks")) {
+        &args[1..]
+    } else {
+        args
+    };
+
+    // 保持 `--no-optional-locks` 位于第 0 位，紧接禁用外部 fsmonitor 与外部 Hook 的全局 `-c` 覆盖
+    let mut full_args = Vec::with_capacity(tail_args.len() + 12);
+    full_args.push(OsString::from("--no-optional-locks"));
+    full_args.push(OsString::from("-c"));
+    full_args.push(OsString::from("core.fsmonitor=false"));
+    full_args.push(OsString::from("-c"));
+    full_args.push(hooks_kv);
+    if d0_isolated {
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.askPass="));
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("credential.helper="));
+        full_args.push(OsString::from("-c"));
+        full_args.push(OsString::from("core.sshCommand=ssh -o BatchMode=yes"));
+    }
+    full_args.extend(tail_args.iter().cloned());
+
+    let arg_refs: Vec<&OsStr> = full_args.iter().map(OsString::as_os_str).collect();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(worktree_root),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    for (k, v) in extra_envs {
+        if !is_protected_repo_identity_env_key(k) && !is_non_interactive_blocked_auth_env_key(k) {
+            cmd.env(k, v);
+        }
+    }
+    if d0_isolated {
+        apply_d0_isolation_auth_env_lockdown(&mut cmd);
+    }
+    cmd.env("GIT_DIR", path_for_git_env(git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(worktree_root));
+    if common_dir != git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(common_dir));
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    // P1-R4-09：禁用部分克隆（promisor remote）隐式懒加载，防止只读预览与辅助探针下载并写入对象库
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    Ok(cmd)
+}
+
+/// 构造只读辅助 Git 子进程命令：强制带 `--no-optional-locks`、`core.fsmonitor=false`、隔离空 `core.hooksPath` 与 `GIT_OPTIONAL_LOCKS=0`，并透传隔离环境变量（P1-10 / P0-R8-04）
 pub(super) fn build_readonly_aux_git_command(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],
     extra_envs: &[(OsString, OsString)],
-) -> std::process::Command {
-    let mut full_args = Vec::with_capacity(args.len() + 1);
-    if args.first().map(OsString::as_os_str) != Some(OsStr::new("--no-optional-locks")) {
-        full_args.push(OsString::from("--no-optional-locks"));
-    }
-    full_args.extend(args.iter().cloned());
-    let mut cmd = build_write_git_command_with_auth_and_envs(
+) -> Result<std::process::Command, AppError> {
+    build_readonly_aux_git_command_for_paths(
         runner,
-        ctx,
-        &full_args,
-        false,
-        AuthMode::BackgroundNonInteractive,
+        &ctx.worktree_root,
+        &ctx.git_dir,
+        &ctx.common_dir,
+        args,
         extra_envs,
-    );
-    cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    cmd
+    )
 }

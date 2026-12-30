@@ -15,6 +15,7 @@ pub(super) const O_NONBLOCK_DARWIN: std::ffi::c_int = 0x0004;
 pub(super) const O_NOFOLLOW_DARWIN: std::ffi::c_int = 0x0100;
 pub(super) const O_NOCTTY_DARWIN: std::ffi::c_int = 0x0002_0000;
 pub(super) const O_DIRECTORY_DARWIN: std::ffi::c_int = 0x0010_0000;
+pub(super) const O_SYMLINK_DARWIN: std::ffi::c_int = 0x0020_0000;
 pub(super) const O_CLOEXEC_DARWIN: std::ffi::c_int = 0x0100_0000;
 pub(super) const F_GETFD_DARWIN: std::ffi::c_int = 1;
 pub(super) const FD_CLOEXEC_DARWIN: std::ffi::c_int = 1;
@@ -29,6 +30,7 @@ pub(super) const O_EXCL_DARWIN: std::ffi::c_int = 0x0800;
 pub(super) const ENOENT_DARWIN: i32 = 2;
 pub(super) const EINTR_DARWIN: i32 = 4;
 pub(super) const EIO_DARWIN: i32 = 5;
+pub(super) const ERANGE_DARWIN: i32 = 34;
 pub(super) const EAGAIN_DARWIN: i32 = 35;
 pub(super) const EEXIST_DARWIN: i32 = 17;
 pub(super) const EXDEV_DARWIN: i32 = 18;
@@ -38,6 +40,9 @@ pub(super) const EINVAL_DARWIN: i32 = 22;
 pub(super) const ENOTSUP_DARWIN: i32 = 45;
 pub(super) const ELOOP_DARWIN: i32 = 62;
 pub(super) const ESTALE_DARWIN: i32 = 70;
+pub(super) const ENOATTR_DARWIN: i32 = 93;
+pub(super) const ACL_TYPE_EXTENDED_DARWIN: std::ffi::c_int = 0x0000_0100;
+pub(super) const ACL_FIRST_ENTRY_DARWIN: std::ffi::c_int = 0;
 pub(super) const POLLIN_DARWIN: i16 = 0x0001;
 pub(super) const POLLERR_DARWIN: i16 = 0x0008;
 pub(super) const POLLHUP_DARWIN: i16 = 0x0010;
@@ -215,6 +220,56 @@ extern "C" {
         path: *const std::ffi::c_char,
         flag: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    pub(super) fn flistxattr(
+        fd: std::ffi::c_int,
+        namebuf: *mut std::ffi::c_char,
+        size: usize,
+        options: std::ffi::c_int,
+    ) -> isize;
+    pub(super) fn fgetxattr(
+        fd: std::ffi::c_int,
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: usize,
+        position: u32,
+        options: std::ffi::c_int,
+    ) -> isize;
+    pub(super) fn fsetxattr(
+        fd: std::ffi::c_int,
+        name: *const std::ffi::c_char,
+        value: *const std::ffi::c_void,
+        size: usize,
+        position: u32,
+        options: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    pub(super) fn fchmod(fd: std::ffi::c_int, mode: u16) -> std::ffi::c_int;
+    pub(super) fn acl_init(count: std::ffi::c_int) -> *mut std::ffi::c_void;
+    pub(super) fn acl_get_fd_np(
+        fd: std::ffi::c_int,
+        acl_type: std::ffi::c_int,
+    ) -> *mut std::ffi::c_void;
+    pub(super) fn acl_set_fd_np(
+        fd: std::ffi::c_int,
+        acl: *mut std::ffi::c_void,
+        acl_type: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    pub(super) fn acl_free(obj_p: *mut std::ffi::c_void) -> std::ffi::c_int;
+    pub(super) fn acl_get_entry(
+        acl: *mut std::ffi::c_void,
+        entry_id: std::ffi::c_int,
+        entry_p: *mut *mut std::ffi::c_void,
+    ) -> std::ffi::c_int;
+    pub(super) fn acl_to_text(
+        acl: *mut std::ffi::c_void,
+        len_p: *mut isize,
+    ) -> *mut std::ffi::c_char;
+    pub(super) fn acl_size(acl: *mut std::ffi::c_void) -> isize;
+    pub(super) fn acl_copy_ext_native(
+        buf_p: *mut std::ffi::c_void,
+        acl: *mut std::ffi::c_void,
+        size: isize,
+    ) -> isize;
+    pub(super) fn acl_copy_int_native(buf_p: *const std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
 /// 清除已确认常规文件描述符上的 `O_NONBLOCK` 标志，确保后续常规读写语义正常

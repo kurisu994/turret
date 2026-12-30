@@ -227,7 +227,7 @@ pub(super) async fn commit_internal(
                 true,
                 AuthMode::ForegroundInteractive,
                 &extra_envs,
-            );
+            )?;
             cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_file_path));
 
             let (output, stream_incomplete_note) = match hook_sink {

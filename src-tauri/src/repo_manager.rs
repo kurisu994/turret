@@ -59,15 +59,18 @@ use bookmark_validation::{
     sanitize_bookmark_store, validate_bookmark_data_dir, validate_non_empty_field,
     validate_non_empty_path_field, validate_optional_folder_id, would_create_folder_cycle,
 };
+pub(crate) use coordinator::PreparedWorktreeBaseline;
 use coordinator::{
-    ActiveWriteCounterGuard, ActiveWriteEpochGuard, RepoCoordinatorEntry, RepoRuntimeState,
-    SimpleEpochGuard, VersionListenerHub,
+    ActiveWriteCounterGuard, ActiveWriteEpochGuard, PreparedWorktreeTargetTable,
+    RepoCoordinatorEntry, RepoRuntimeState, SimpleEpochGuard, VersionListenerHub,
+    NEXT_PREPARED_DISCARD_GENERATION,
 };
 use core_types::{
     lock_mutex, PostScanHook, BOOKMARK_STORE_FILE_NAME, BOOKMARK_STORE_SCHEMA_VERSION,
     BOOKMARK_SUMMARY_GIT_TIMEOUT, BOOKMARK_SUMMARY_MAX_CONCURRENCY, MAX_RECENT_REPOS,
     MAX_SYMBOLIC_REF_DEPTH, NEXT_BOOKMARK_TMP_SEQ,
 };
+pub(crate) use core_types::IsolatedTrashPolicy;
 pub use core_types::{
     CanonicalRepoPaths, ReadCommitOutcome, ReadTicket, ReadonlyContext, RecoveryState,
     RepoSessionToken, RepoSnapshotUpdatedEvent, SessionLaunchPermit, WriteContext, WriteOpOutcome,

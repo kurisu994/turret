@@ -3,6 +3,7 @@
 use super::{
     floor_utf8_char_boundary, OversizedChunkSpan, Sha256, UntrackedDirectOutcome, NO_NEWLINE_TEXT,
 };
+use crate::env_fix::CancellationToken;
 use crate::ipc::AppError;
 use crate::ipc::DiffChunkSlice;
 use crate::thresholds::count_line_chars;
@@ -292,12 +293,24 @@ pub(super) fn flush_oversized_completed_line(
     counters.max_line_chars = counters.max_line_chars.max(counters.current_line_chars);
 }
 
-/// 流式恒定内存扫描超大未跟踪文件（16 MiB ~ 64 MiB）：产出精确 `OversizedChunkSpan` 索引或二进制摘要
+/// 流式恒定内存扫描超大未跟踪文件（16 MiB ~ 64 MiB）：产出精确 `OversizedChunkSpan` 索引或二进制摘要（块间检查取消，P1-R3-06）
 pub(super) fn index_oversized_untracked_file(
     canonical_file: &Path,
     mode: u32,
     expected_max_bytes: u64,
+    cancel: Option<&CancellationToken>,
 ) -> Result<UntrackedDirectOutcome, AppError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!(
+                "流式索引超大未跟踪文件 '{}' 已取消",
+                canonical_file.display()
+            ),
+            None,
+            None,
+        ));
+    }
     let mut file = fs::File::open(canonical_file).map_err(|err| {
         AppError::io_error(format!(
             "Failed to open oversized untracked file {}: {err}",
@@ -323,6 +336,17 @@ pub(super) fn index_oversized_untracked_file(
     let hard_cap = expected_max_bytes.max(MAX_OVERSIZED_UNTRACKED_INDEX_BYTES);
 
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                format!(
+                    "流式索引超大未跟踪文件 '{}' 在读取中途已取消",
+                    canonical_file.display()
+                ),
+                None,
+                None,
+            ));
+        }
         let n = match file.read(&mut read_buf) {
             Ok(0) => break,
             Ok(n) => n,

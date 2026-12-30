@@ -62,7 +62,7 @@ pub(super) async fn read_local_branch_config_all_values_with_cancel(
         OsString::from("--"),
         OsString::from(&config_key),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -181,7 +181,7 @@ async fn set_local_branch_config_value(
         false,
         AuthMode::BackgroundNonInteractive,
         extra_envs,
-    );
+    )?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
         .await?;

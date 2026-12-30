@@ -53,7 +53,7 @@ async fn list_configured_remotes_in_write_lock(
         OsString::from("--no-optional-locks"),
         OsString::from("remote"),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -98,7 +98,7 @@ async fn read_effective_remote_fetch_refspecs(
         OsString::from("--list"),
         OsString::from("--null"),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -137,7 +137,7 @@ async fn root_level_ref_candidate_exists(
         OsString::from("--"),
         OsString::from(raw_name),
     ];
-    let sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs);
+    let sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs)?;
     let sym_out = runner
         .run_command(sym_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;

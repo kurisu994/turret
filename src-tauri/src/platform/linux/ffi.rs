@@ -33,6 +33,8 @@ pub(super) const F_GETFL_LINUX: std::ffi::c_int = 3;
 pub(super) const F_SETFL_LINUX: std::ffi::c_int = 4;
 pub(super) const EIO_LINUX: i32 = 5;
 pub(super) const EAGAIN_LINUX: i32 = 11;
+pub(super) const ERANGE_LINUX: i32 = 34;
+pub(super) const ENODATA_LINUX: i32 = 61;
 pub(super) const POLLIN_LINUX: i16 = 0x0001;
 pub(super) const POLLERR_LINUX: i16 = 0x0008;
 pub(super) const POLLHUP_LINUX: i16 = 0x0010;
@@ -105,6 +107,12 @@ extern "C" {
     pub(super) fn getpgid(pid: std::ffi::c_int) -> std::ffi::c_int;
     pub(super) fn geteuid() -> u32;
     pub(super) fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+    pub(super) fn renameat(
+        olddirfd: std::ffi::c_int,
+        oldpath: *const std::ffi::c_char,
+        newdirfd: std::ffi::c_int,
+        newpath: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
     pub(super) fn renameat2(
         olddirfd: std::ffi::c_int,
         oldpath: *const std::ffi::c_char,
@@ -158,6 +166,36 @@ extern "C" {
         pathname: *const std::ffi::c_char,
         flags: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    pub(super) fn fchmod(fd: std::ffi::c_int, mode: u32) -> std::ffi::c_int;
+    pub(super) fn flistxattr(
+        fd: std::ffi::c_int,
+        list: *mut std::ffi::c_char,
+        size: usize,
+    ) -> isize;
+    pub(super) fn fgetxattr(
+        fd: std::ffi::c_int,
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: usize,
+    ) -> isize;
+    pub(super) fn fsetxattr(
+        fd: std::ffi::c_int,
+        name: *const std::ffi::c_char,
+        value: *const std::ffi::c_void,
+        size: usize,
+        flags: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    pub(super) fn llistxattr(
+        path: *const std::ffi::c_char,
+        list: *mut std::ffi::c_char,
+        size: usize,
+    ) -> isize;
+    pub(super) fn lgetxattr(
+        path: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: usize,
+    ) -> isize;
 }
 
 pub(super) fn clear_fd_nonblock_linux(fd: std::ffi::c_int) -> std::io::Result<()> {

@@ -339,7 +339,7 @@ async fn branch_create_core(
                         true,
                         AuthMode::ForegroundInteractive,
                         &extra_envs,
-                    );
+                    )?;
                     cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_path));
 
                     let output = runner
@@ -426,7 +426,7 @@ async fn branch_create_core(
                         false,
                         AuthMode::BackgroundNonInteractive,
                         &extra_envs,
-                    );
+                    )?;
                     let output = runner
                         .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                         .await?;
@@ -646,7 +646,7 @@ pub async fn branch_rename(
                 false,
                 AuthMode::BackgroundNonInteractive,
                 &extra_envs,
-            );
+            )?;
             let output = runner
                 .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                 .await?;

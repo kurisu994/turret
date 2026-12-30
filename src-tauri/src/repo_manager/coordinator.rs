@@ -154,6 +154,133 @@ impl Drop for ActiveWriteCounterGuard {
     }
 }
 
+/// 单版本按需准备确认基线表默认上限（超出时按有序 BTreeMap LRU 在 O(k log N) 复杂度淘汰最旧预览记录，
+/// 且每条记录绑定不可复用的全局单调准备代次凭据，淘汰或同路径重新预览后旧凭据永久失效，P1-R5-03 / P2-R5-03）
+pub(super) const DEFAULT_MAX_PREPARED_TARGETS_PER_VERSION: usize = 65_536;
+
+/// 全局单调递增的准备确认代次计数器（跨版本/跨清空/跨 LRU 淘汰永不复位，彻底杜绝旧凭据借尸还魂，P1-R5-03）
+pub(super) static NEXT_PREPARED_DISCARD_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 绑定会话代次与准备代次凭据的单个按需确认工作区指纹基线（P1-R5-03 / P1-R8-03）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedWorktreeBaseline {
+    pub(crate) session_generation: u64,
+    pub(crate) preparation_token: String,
+    pub(crate) fingerprint: crate::git::reader::WorktreeTargetFingerprint,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedWorktreeEntry {
+    lru_seq: u64,
+    baseline: PreparedWorktreeBaseline,
+}
+
+/// 可回收生命周期的同版本按需准备确认基线表（支持 O(k log N) 批量 LRU 淘汰与准备代次凭据绑定，P1-R5-03 / P2-R5-03）
+#[derive(Debug, Default)]
+pub(super) struct PreparedWorktreeTargetTable {
+    next_seq: u64,
+    entries: HashMap<String, PreparedWorktreeEntry>,
+    lru_order: std::collections::BTreeMap<u64, String>,
+    #[cfg(test)]
+    max_entries_override: Option<usize>,
+}
+
+impl PreparedWorktreeTargetTable {
+    pub(super) fn effective_cap(&self) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = self.max_entries_override {
+            return cap.max(1);
+        }
+        DEFAULT_MAX_PREPARED_TARGETS_PER_VERSION
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+        self.next_seq = 0;
+    }
+
+    pub(super) fn get(&self, path: &str) -> Option<&PreparedWorktreeBaseline> {
+        self.entries.get(path).map(|entry| &entry.baseline)
+    }
+
+    pub(super) fn snapshot_map(&self) -> HashMap<String, PreparedWorktreeBaseline> {
+        self.entries
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.baseline.clone()))
+            .collect()
+    }
+
+    /// 登记本批次预览准备的全部工作区目标指纹（含已扫描与未扫描目标）并绑定本次全新准备代次凭据（O(k log N)，P1-R5-03 / P1-R6-01 / P2-R5-03）：
+    /// - 无论目标是否已在已发布扫描表中，均统一登记准备代次，确保连续预览或混合批次下旧确认永远无法重放；
+    /// - 同一路径重新预览时更新为全新 `preparation_token` 与最新 LRU 序号，使旧凭据立即永久失效；
+    /// - 若新增条目导致总数超出上限，利用 `lru_order: BTreeMap<u64, String>` 直接 `pop_first()` 批量弹出最旧记录，避免逐项全表扫描。
+    pub(super) fn insert_with_lru(
+        &mut self,
+        _published: &HashMap<String, crate::git::reader::WorktreeTargetFingerprint>,
+        incoming: HashMap<String, crate::git::reader::WorktreeTargetFingerprint>,
+        session_generation: u64,
+        preparation_token: &str,
+    ) -> Result<(), AppError> {
+        let cap = self.effective_cap();
+        if incoming.len() > cap {
+            return Err(AppError::invalid_input(format!(
+                "单次预览的目标数量（{}）超过准备代次表容量上限（{cap}），请缩小本次选择范围后分批操作",
+                incoming.len()
+            )));
+        }
+        if incoming.is_empty() {
+            return Ok(());
+        }
+
+        // 先统计新增条目数，并将本批次中已存在于表中的路径从 `lru_order` 摘除旧序号，
+        // 这样接下来的 `pop_first()` 弹出的全部都是非本批次最旧记录，单次操作严格 O(log N)。
+        let mut incoming_new = 0usize;
+        for path in incoming.keys() {
+            if let Some(existing) = self.entries.get(path) {
+                self.lru_order.remove(&existing.lru_seq);
+            } else {
+                incoming_new += 1;
+            }
+        }
+
+        let evict_count = self
+            .entries
+            .len()
+            .saturating_add(incoming_new)
+            .saturating_sub(cap);
+        for _ in 0..evict_count {
+            let Some((_, oldest_key)) = self.lru_order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+
+        for (path, fp) in incoming {
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
+            self.lru_order.insert(seq, path.clone());
+            self.entries.insert(
+                path,
+                PreparedWorktreeEntry {
+                    lru_seq: seq,
+                    baseline: PreparedWorktreeBaseline {
+                        session_generation,
+                        preparation_token: preparation_token.to_string(),
+                        fingerprint: fp,
+                    },
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_entries_override(&mut self, cap: Option<usize>) {
+        self.max_entries_override = cap;
+    }
+}
+
 /// 仓库运行时可变状态（仅在短期内存互斥锁内读写，绝不跨 `.await` 持有，且严禁持锁调用 `watch::send_replace`）
 #[derive(Debug)]
 pub(super) struct RepoRuntimeState {
@@ -168,6 +295,12 @@ pub(super) struct RepoRuntimeState {
     pub(super) latest_index_fingerprint: IndexFingerprint,
     pub(super) latest_fixed_index_snapshot: FixedIndexSnapshot,
     pub(super) latest_worktree_fingerprint: String,
+    /// 与 `latest_snapshot` 严格同版本原子发布的单文件工作区指纹表（未发布扫描绝不污染，P0-04）
+    pub(super) latest_published_worktree_targets:
+        Arc<HashMap<String, crate::git::reader::WorktreeTargetFingerprint>>,
+    /// 与当前 `(state_version, index_version)` 同版本绑定的可回收按需准备确认基线表（供 `repo_prepare_discard_files`
+    /// 在仓库文件数超过扫描缓存上限时按请求路径登记确认基线；支持 LRU 淘汰，发布新快照时原子清空，P2-R3-02 / P1-R4-03）
+    pub(super) latest_prepared_worktree_targets: PreparedWorktreeTargetTable,
 }
 
 /// 轻量只读预同步 / 恢复扫描代际守卫：仅在异常 Drop 时清理 `active_write_epoch`，不触发递归恢复任务

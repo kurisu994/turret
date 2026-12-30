@@ -6,6 +6,7 @@ mod branch_track_upstream;
 mod branch_track_upstream_edge;
 mod clone_b06_b08_regressions;
 mod identity_guard;
+mod m12_wave2a;
 
 fn build_test_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -1693,7 +1694,8 @@ fn write_entry_rejects_mismatched_repo_id_and_binds_git_identity_env() {
             base_index_version: snap0.index_version,
         };
         let normal_cmd =
-            build_write_git_command(&runner, &normal_ctx, &[OsString::from("status")], false);
+            build_write_git_command(&runner, &normal_ctx, &[OsString::from("status")], false)
+                .expect("build normal write git cmd");
         let expected_gd = path_for_git_env(&normal_ctx.git_dir);
         let expected_wt = path_for_git_env(&normal_ctx.worktree_root);
         assert!(normal_cmd
@@ -1720,7 +1722,8 @@ fn write_entry_rejects_mismatched_repo_id_and_binds_git_identity_env() {
             base_index_version: 1,
         };
         let linked_cmd =
-            build_write_git_command(&runner, &linked_ctx, &[OsString::from("status")], false);
+            build_write_git_command(&runner, &linked_ctx, &[OsString::from("status")], false)
+                .expect("build linked write git cmd");
         let expected_common = path_for_git_env(&linked_ctx.common_dir);
         assert!(linked_cmd.get_envs().any(|(k, v)| {
             k == OsStr::new("GIT_COMMON_DIR") && v == Some(expected_common.as_os_str())
@@ -3475,7 +3478,8 @@ fn clone_repo_succeeds_from_local_bare_remote_and_enforces_locale_and_auth_env()
                 extra_clone_args: &[],
                 extra_envs: &[],
             },
-        );
+        )
+        .expect("build non-interactive clone cmd");
         assert!(non_interactive_cmd
             .get_envs()
             .any(|(k, v)| k == OsStr::new("LC_ALL") && v == Some(OsStr::new("C"))));
@@ -3504,7 +3508,8 @@ fn clone_repo_succeeds_from_local_bare_remote_and_enforces_locale_and_auth_env()
                 extra_clone_args: &[],
                 extra_envs: &[],
             },
-        );
+        )
+        .expect("build interactive clone cmd");
         assert!(interactive_cmd
             .get_envs()
             .any(|(k, v)| k == OsStr::new("LC_ALL") && v == Some(OsStr::new("C"))));
@@ -4363,7 +4368,8 @@ fn commit_amend_hardening_covers_root_merge_rejection_hooks_and_signing_inherita
             &[OsString::from("commit"), OsString::from("--amend")],
             true,
             AuthMode::ForegroundInteractive,
-        );
+        )
+        .expect("build fg commit cmd");
         assert!(fg_cmd
             .get_envs()
             .all(|(k, v)| k != OsStr::new("GIT_TERMINAL_PROMPT") || v != Some(OsStr::new("0"))));
@@ -4522,6 +4528,7 @@ fn init_repo_failure_recovery_protects_foreign_files_and_replaced_dirs() {
                 env_state: Some(env_state.clone()),
                 extra_init_args: vec![OsString::from("--turret-nonexistent-init-flag")],
                 before_fail_cleanup_hook: None,
+                ..Default::default()
             },
         )
         .await
@@ -4548,6 +4555,7 @@ fn init_repo_failure_recovery_protects_foreign_files_and_replaced_dirs() {
                     fs::write(dir.join("precious_foreign.txt"), b"DO NOT DELETE\n")
                         .expect("inject foreign file into init dir");
                 })),
+                ..Default::default()
             },
         )
         .await
@@ -4598,6 +4606,7 @@ fn init_repo_failure_recovery_protects_foreign_files_and_replaced_dirs() {
                         .expect("query replacement dir identity");
                     *lock_std_mutex(&replaced_id_cb) = Some(new_id);
                 })),
+                ..Default::default()
             },
         )
         .await
@@ -4638,6 +4647,7 @@ fn init_repo_failure_recovery_protects_foreign_files_and_replaced_dirs() {
                 env_state: Some(env_state),
                 extra_init_args: vec![OsString::from("--turret-nonexistent-init-flag")],
                 before_fail_cleanup_hook: None,
+                ..Default::default()
             },
         )
         .await
@@ -9531,7 +9541,8 @@ fn c_r1_p1_05_and_p1_10_foreground_auth_preservation_extra_envs_and_readonly_opt
             true,
             AuthMode::ForegroundInteractive,
             &extra,
-        );
+        )
+        .expect("build fg switch cmd");
         let fg_envs: HashMap<OsString, Option<OsString>> = fg_cmd
             .get_envs()
             .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
@@ -9576,7 +9587,8 @@ fn c_r1_p1_05_and_p1_10_foreground_auth_preservation_extra_envs_and_readonly_opt
             &[OsString::from("status")],
             true,
             AuthMode::ForegroundInteractive,
-        );
+        )
+        .expect("build fg wrapper cmd");
         assert!(fg_wrapper
             .get_envs()
             .any(|(k, v)| k == OsStr::new("GIT_EDITOR") && v == Some(OsStr::new("true"))));
@@ -9587,7 +9599,8 @@ fn c_r1_p1_05_and_p1_10_foreground_auth_preservation_extra_envs_and_readonly_opt
             &ctx,
             &[OsString::from("show-ref"), OsString::from("--heads")],
             &extra,
-        );
+        )
+        .expect("build readonly aux cmd");
         let ro_args: Vec<&OsStr> = ro_cmd.get_args().collect();
         assert_eq!(
             ro_args.first().copied(),

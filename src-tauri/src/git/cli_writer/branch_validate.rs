@@ -302,7 +302,7 @@ pub(super) async fn verify_branch_name_with_git(
         OsString::from("--branch"),
         OsString::from(branch_name),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -337,7 +337,7 @@ pub(super) async fn list_local_branch_ref_names(
         OsString::from("show-ref"),
         OsString::from("--heads"),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -388,7 +388,7 @@ pub(super) async fn exact_ref_exists(
         OsString::from("--"),
         OsString::from(full_ref),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;

@@ -8,6 +8,9 @@ pub(super) fn probe_head_ahead_behind_sync(
     git_dir: &Path,
     timeout: Duration,
 ) -> (u32, u32) {
+    if env_state.ensure_git_isolation_ready(extra_envs).is_err() {
+        return (0, 0);
+    }
     let cmd = build_readonly_git_summary_command(
         env_state,
         extra_envs,
@@ -15,7 +18,7 @@ pub(super) fn probe_head_ahead_behind_sync(
         Some(git_dir),
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
     );
-    match run_supervised_std_summary_cmd(cmd, timeout) {
+    match run_supervised_std_summary_cmd(env_state, cmd, timeout) {
         Some(stdout) => parse_ahead_behind_stdout(&stdout),
         None => (0, 0),
     }
@@ -109,7 +112,7 @@ pub(super) fn compute_bookmark_summary_sync(
         Some(&canonical.git_dir),
         &["status", "--porcelain=v1", "-z", "-uall"],
     );
-    let status_stdout = run_supervised_std_summary_cmd(status_cmd, timeout)?;
+    let status_stdout = run_supervised_std_summary_cmd(env_state, status_cmd, timeout)?;
     let dirty = !status_stdout.is_empty();
 
     let (head_ref, is_normal_branch) =
@@ -127,7 +130,7 @@ pub(super) fn compute_bookmark_summary_sync(
                     Some(&canonical.git_dir),
                     &["symbolic-ref", "-q", "HEAD"],
                 );
-                let parsed = run_supervised_std_summary_cmd(sym_cmd, timeout)
+                let parsed = run_supervised_std_summary_cmd(env_state, sym_cmd, timeout)
                     .and_then(|bytes| parse_symbolic_ref_line(&bytes));
                 let has_branch = parsed.is_some();
                 (parsed, has_branch)

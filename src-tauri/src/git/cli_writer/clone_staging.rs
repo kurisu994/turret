@@ -89,6 +89,8 @@ pub(super) struct CloneInternalOptions {
     pub(super) after_final_existence_check_before_rename_hook: Option<ClonePathHook>,
     pub(super) after_verify_start_hook: Option<Box<dyn FnOnce() + Send>>,
     pub(super) fail_marker_write_hook: Option<ClonePathHook>,
+    #[cfg(test)]
+    pub(super) after_staging_before_build_cmd_hook: Option<ClonePathHook>,
     pub(super) timeout_override: Option<Duration>,
 }
 

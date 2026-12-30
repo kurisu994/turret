@@ -24,6 +24,7 @@ mod editor;
 mod editor_path;
 mod folder_dialog;
 mod history;
+mod m12;
 mod network;
 pub(super) mod operations;
 mod repo;
@@ -62,6 +63,10 @@ pub use editor::{
 pub use history::{
     repo_get_amend_baseline_in_state, repo_get_commit_detail_in_state, repo_init_in_state,
     repo_list_history_in_state, repo_list_refs_in_state,
+};
+pub use m12::{
+    repo_append_gitignore_in_state, repo_apply_hunk_in_state, repo_discard_files_in_state,
+    repo_prepare_discard_files_in_state,
 };
 pub use network::{
     repo_fetch_in_state, repo_fetch_with_sink, repo_fetch_with_sink_in_state, repo_pull_in_state,
@@ -354,4 +359,36 @@ pub async fn repo_open_in_editor(
     request: ipc::OpenInEditorRequest,
 ) -> Result<ipc::OpenInEditorResult, ipc::AppError> {
     repo_open_in_editor_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内对单个 Hunk 执行 Stage / Unstage / Discard 局部写入（12B.2 真实实现）
+#[tauri::command]
+pub async fn repo_apply_hunk(
+    request: ipc::ApplyHunkRequest,
+) -> Result<ipc::RepoSnapshot, ipc::AppError> {
+    repo_apply_hunk_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 只读按需采集文件 Discard 的必填确认锚点与已发布版本号（12A.2 / P1-R3-05 真实实现）
+#[tauri::command]
+pub async fn repo_prepare_discard_files(
+    request: ipc::PrepareDiscardFilesRequest,
+) -> Result<ipc::PrepareDiscardFilesResponse, ipc::AppError> {
+    repo_prepare_discard_files_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内安全丢弃工作区文件变更（已跟踪恢复至 Index，未跟踪移入系统废纸篓，12A.2 真实实现）
+#[tauri::command]
+pub async fn repo_discard_files(
+    request: ipc::DiscardFilesRequest,
+) -> Result<ipc::DiscardFilesResponse, ipc::AppError> {
+    repo_discard_files_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内向仓库根目录 `.gitignore` 安全追加忽略规则（12A.2 真实实现）
+#[tauri::command]
+pub async fn repo_append_gitignore(
+    request: ipc::AppendGitignoreRequest,
+) -> Result<ipc::AppendGitignoreResponse, ipc::AppError> {
+    repo_append_gitignore_in_state(&crate::AppState::shared(), request).await
 }

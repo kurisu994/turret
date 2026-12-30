@@ -24,6 +24,19 @@ pub(super) const BOOKMARK_SUMMARY_MAX_CONCURRENCY: usize = 4;
 /// 书签存储原子替换临时文件单调序号
 pub(super) static NEXT_BOOKMARK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 仓库管理器/句柄构造期单次冻结的显式隔离废纸篓策略（P0-07）：
+/// - 仅由显式隔离构造（`with_data_dir` / `with_env_and_data_dir`）置为 `IsolatedDir` 或 `FreezeFailed`；
+/// - 冻结失败错误持久保存并传递到所有 `RepoHandle` 与独立废纸篓入口，杜绝运行期重解析覆盖冻结错误或回退真实系统废纸篓。
+#[derive(Debug, Clone)]
+pub(crate) enum IsolatedTrashPolicy {
+    /// 正式桌面或未显式隔离的管理器（仍遵循进程级 `TURRET_ISOLATED_DATA_DIR` 隔离运行态）
+    NotExplicitlyIsolated,
+    /// 显式隔离构造期冻结成功的 `<data_dir>/trash` 目录
+    IsolatedDir(PathBuf),
+    /// 显式隔离构造期冻结失败的持久错误（fail-closed，拒绝所有废纸篓操作且禁止回落系统废纸篓）
+    FreezeFailed(AppError),
+}
+
 /// 仓库打开会话全局单调递增代次发生器（从 1 开始，确保跨关闭重开与跨独立管理器实例永不碰撞）
 pub(super) static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
 

@@ -215,7 +215,7 @@ pub async fn checkout_ref(
                     true,
                     AuthMode::ForegroundInteractive,
                     &extra_envs,
-                );
+                )?;
                 cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_path));
 
                 let output = runner
@@ -406,7 +406,7 @@ pub async fn merge_branch(
                     true,
                     AuthMode::ForegroundInteractive,
                     &extra_envs,
-                );
+                )?;
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(COMMIT_GIT_TIMEOUT))
                     .await?;
@@ -571,7 +571,7 @@ pub async fn rebase_branch(
                     true,
                     AuthMode::ForegroundInteractive,
                     &extra_envs,
-                );
+                )?;
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(COMMIT_GIT_TIMEOUT))
                     .await?;

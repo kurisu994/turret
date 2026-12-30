@@ -222,14 +222,16 @@ async fn rollback_owned_local_branch_config_value(
         OsString::from(&config_key),
         OsString::from(expected_value),
     ];
-    let cmd = build_write_git_command_with_auth_and_envs(
+    let Ok(cmd) = build_write_git_command_with_auth_and_envs(
         runner,
         ctx,
         &args,
         false,
         AuthMode::BackgroundNonInteractive,
         extra_envs,
-    );
+    ) else {
+        return false;
+    };
     let Ok(output) = runner.run_command(cmd, None, Some(WRITE_GIT_TIMEOUT)).await else {
         return false;
     };
@@ -324,14 +326,23 @@ async fn rollback_unpicked_local_branch_ref_if_safe(
         OsString::from(full_new_ref),
         OsString::from(expected_oid),
     ];
-    let cmd = build_write_git_command_with_auth_and_envs(
+    let cmd = match build_write_git_command_with_auth_and_envs(
         runner,
         ctx,
         &args,
         false,
         AuthMode::BackgroundNonInteractive,
         extra_envs,
-    );
+    ) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return UnpickedBranchRollbackResult {
+                rolled_back: false,
+                block_reason: Some("rollback_command_build_failed".to_string()),
+                probe_error: Some(err.message),
+            };
+        }
+    };
     let ok = runner
         .run_command(cmd, None, Some(WRITE_GIT_TIMEOUT))
         .await

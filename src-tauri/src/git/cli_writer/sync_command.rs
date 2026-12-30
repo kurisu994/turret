@@ -9,7 +9,7 @@ use super::write_support::{
     prepend_d0_isolation_git_config_args, resolve_d0_safe_hooks_path,
 };
 use crate::env_fix::{CommandOutput, ProcessRunner};
-use crate::ipc::SyncAuthMode;
+use crate::ipc::{AppError, SyncAuthMode};
 use crate::platform::{AuthMode, PathResolutionMode};
 use crate::repo_manager::WriteContext;
 use std::ffi::{OsStr, OsString};
@@ -25,7 +25,8 @@ pub(crate) fn build_sync_git_command(
     auth_mode: SyncAuthMode,
     non_interactive_editor: bool,
     extra_envs: &[(OsString, OsString)],
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
+    runner.ensure_git_isolation_ready_with_extra(extra_envs)?;
     let d0_isolated = runner.is_d0_isolated();
     let effective_mode = effective_sync_auth_mode(auth_mode, d0_isolated);
     let platform_auth = match effective_mode {
@@ -52,7 +53,7 @@ pub(crate) fn build_sync_git_command(
     let final_args = if d0_isolated {
         prepend_d0_isolation_git_config_args(
             &full_args,
-            resolve_d0_safe_hooks_path(&ctx.common_dir),
+            resolve_d0_safe_hooks_path(&ctx.common_dir)?,
         )
     } else {
         full_args
@@ -138,7 +139,7 @@ pub(crate) fn build_sync_git_command(
         }
     }
 
-    cmd
+    Ok(cmd)
 }
 
 /// 同步子进程树的退出确认与终止清理状态（R1-P1-09：严禁静默丢弃或提前结算未确认进程树）

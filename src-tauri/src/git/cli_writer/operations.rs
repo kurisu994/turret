@@ -69,7 +69,7 @@ pub async fn create_branch_at_head(
                 OsString::from("--branch"),
                 OsString::from(&branch_name),
             ];
-            let check_cmd = build_readonly_aux_git_command(&runner, &ctx, &check_args, &extra_envs);
+            let check_cmd = build_readonly_aux_git_command(&runner, &ctx, &check_args, &extra_envs)?;
             let check_out = runner
                 .run_command(check_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
                 .await?;
@@ -112,7 +112,7 @@ pub async fn create_branch_at_head(
                 false,
                 AuthMode::BackgroundNonInteractive,
                 &extra_envs,
-            );
+            )?;
             let branch_out = runner
                 .run_command(branch_cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                 .await?;
@@ -207,7 +207,7 @@ pub async fn execute_operation_exit(
                 non_interactive_editor,
                 AuthMode::ForegroundInteractive,
                 &extra_envs,
-            );
+            )?;
             let output = runner
                 .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                 .await?;

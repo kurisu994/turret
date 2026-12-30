@@ -166,6 +166,40 @@ impl RepoHandle {
     }
 }
 impl RepoHandle {
+    /// 仅测试用：带 `post_sync_scan_hook` 的会话绑定写操作入口（用于在进入写代际之前暂停以验证同版本重开旧凭据失效，P2-R9-01）
+    #[cfg(test)]
+    pub(crate) async fn execute_write_for_session_with_post_sync_scan_hook_for_test<
+        T,
+        F,
+        Fut,
+        H,
+    >(
+        &self,
+        request: WriteOpRequest,
+        session_token: &RepoSessionToken,
+        cancel: Option<&CancellationToken>,
+        write_op: F,
+        post_sync_scan_hook: H,
+    ) -> Result<WriteOpOutcome<T>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+        H: FnOnce() + Send + 'static,
+    {
+        self.execute_write_core(
+            request,
+            Some(session_token),
+            cancel,
+            true,
+            false,
+            write_op,
+            |value, snapshot, _rescan_err| async move { Ok((value, snapshot)) },
+            Some(Box::new(post_sync_scan_hook)),
+            None,
+        )
+        .await
+    }
+
     pub(super) async fn execute_write_internal<T, F, Fut>(
         &self,
         request: WriteOpRequest,
@@ -216,6 +250,7 @@ impl RepoHandle {
             scan.snapshot.index_version = next_index_version;
             scan.fixed_index_snapshot.index_version = next_index_version;
 
+            let published_targets = Arc::new(scan.published_worktree_targets);
             guard.state_version = next_state_version;
             guard.index_version = next_index_version;
             guard.publish_epoch = guard.publish_epoch.saturating_add(1);
@@ -226,6 +261,8 @@ impl RepoHandle {
             guard.latest_index_fingerprint = scan.index_fingerprint.clone();
             guard.latest_fixed_index_snapshot = scan.fixed_index_snapshot;
             guard.latest_worktree_fingerprint = scan.worktree_fingerprint;
+            guard.latest_published_worktree_targets = Arc::clone(&published_targets);
+            guard.latest_prepared_worktree_targets.clear();
 
             if let Some(sg) = simple_guard {
                 sg.disarm();
@@ -241,10 +278,19 @@ impl RepoHandle {
                 guard.next_read_seq,
                 scan.index_fingerprint,
                 scan.snapshot,
+                published_targets,
             )
         };
 
-        let (next_state, next_index, next_epoch, next_read_seq, fp, snapshot) = publish_plan;
+        let (next_state, next_index, next_epoch, next_read_seq, fp, snapshot, published_targets) =
+            publish_plan;
+        crate::git::reader::record_published_scan_worktree_targets(
+            &snapshot,
+            &fp,
+            &self.canonical_worktree_root,
+            &self.canonical_git_dir,
+            (*published_targets).clone(),
+        );
         self.coordinator.sync_watermarks(
             next_state,
             next_index,

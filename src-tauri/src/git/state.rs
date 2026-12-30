@@ -9,7 +9,9 @@ mod process;
 mod refs;
 mod types;
 
+#[cfg(test)]
 use command::run_std_command_with_timeout;
+pub(crate) use command::run_std_command_with_timeout_cancellable;
 use fingerprints::{canonicalize_repo_identity, sample_repo_state_fingerprint};
 pub use paths::resolve_git_paths;
 use paths::{
@@ -19,15 +21,16 @@ use paths::{
 use porcelain::run_readonly_porcelain_status;
 pub use probe::{
     compute_allowed_actions, probe_repo_state, probe_repo_state_with_env,
-    probe_repo_state_with_env_and_overrides, validate_state_action,
+    probe_repo_state_with_env_and_overrides, probe_repo_state_with_env_overrides_and_cancel,
+    validate_state_action,
 };
 use process::{
     build_isolated_readonly_git_command, reap_supervised_child_bounded, spawn_pipe_reader,
-    wait_stream_until_deadline, PipeStreamKind,
+    wait_stream_until_deadline, wait_stream_until_deadline_cancellable, PipeStreamKind,
 };
 pub(crate) use refs::find_in_packed_refs_bytes;
 use refs::{
-    probe_head_state_with_env_and_overrides, probe_operation_state, read_loose_ref_bytes_at,
+    probe_head_state_with_env_overrides_and_cancel, probe_operation_state, read_loose_ref_bytes_at,
 };
 pub(crate) use types::PorcelainStatusSummary;
 pub use types::{

@@ -1,10 +1,11 @@
 //! 核心只读快照、指纹与原始 Diff 数据类型。
 
-use super::GitRepoBinding;
+use super::{GitRepoBinding, WorktreeTargetFingerprint};
 use crate::ipc::FileChangeStatus;
 use crate::ipc::FileStatusEntry;
 use crate::ipc::HeadKind;
 use crate::ipc::RepoSnapshot;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -134,6 +135,8 @@ pub struct RepoScanResult {
     pub worktree_fingerprint: String,
     pub status_filter_degraded: bool,
     pub status_degraded_reason: Option<String>,
+    /// 扫描期按 `snapshot.files` 采集的每文件全量工作区指纹与节点身份表（仅在快照正式发布时写入不可变状态，绝不在未发布前覆盖全局缓存，P0-04）
+    pub(crate) published_worktree_targets: HashMap<String, WorktreeTargetFingerprint>,
 }
 
 /// 原始 Diff 基准

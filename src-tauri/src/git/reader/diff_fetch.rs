@@ -1,19 +1,17 @@
 //! 结构化 Diff 参数构造与未跟踪文件直读。
 
 use super::{
-    collect_tracked_path_specs, discover_attributes_filters, hash_regular_file_bounded,
+    collect_tracked_path_specs, discover_attributes_filters, hash_regular_file_full_cancellable,
     index_oversized_untracked_file, open_regular_worktree_file_safely, read_up_to,
     run_readonly_git_with_filter_recovery, select_empty_tree_oid,
     verify_opened_worktree_file_identity, RawDiffBasis, Sha256, TrackedDiffFetchCtx,
     UntrackedDirectOutcome, BINARY_SNIFF_LEN, MAX_OVERSIZED_UNTRACKED_INDEX_BYTES,
     MAX_READONLY_DIFF_FILE_BYTES, READONLY_GIT_TIMEOUT,
 };
-use crate::ipc::AppError;
-use crate::ipc::DiffKind;
-use crate::ipc::DiffLine;
-use crate::ipc::HeadKind;
+use crate::env_fix::CancellationToken;
+use crate::ipc::{AppError, AppErrorCode, DiffKind, DiffLine, HeadKind};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 /// 解析后的单个 Hunk（含稳定 `hunk_id` 与全部行）
@@ -60,14 +58,14 @@ pub(super) async fn fetch_tracked_file_diff_payload(
     basis: RawDiffBasis,
     ignore_whitespace: bool,
 ) -> Result<Vec<u8>, AppError> {
-    // 复用既有属性过滤驱动发现与精准只读 Filter 降级恢复逻辑
+    // 复用既有属性过滤驱动发现与精准只读 Filter 降级恢复逻辑（贯穿取消令牌，P1-R4-08）
     let detected_filters = discover_attributes_filters(
         ctx.runner,
         ctx.paths,
         ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
-        None,
+        ctx.cancel,
     )
     .await?;
 
@@ -91,7 +89,7 @@ pub(super) async fn fetch_tracked_file_diff_payload(
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
         basis,
-        None,
+        ctx.cancel,
         READONLY_GIT_TIMEOUT,
         "git diff",
     )
@@ -116,6 +114,7 @@ pub(super) fn build_structured_diff_args(
     args.push(OsString::from("--no-color"));
     args.push(OsString::from("--no-ext-diff"));
     args.push(OsString::from("--no-textconv"));
+    args.push(OsString::from("--unified=3"));
     args.push(OsString::from("--src-prefix=a/"));
     args.push(OsString::from("--dst-prefix=b/"));
     if basis == RawDiffBasis::Staged {
@@ -134,11 +133,20 @@ pub(super) fn build_structured_diff_args(
     args
 }
 
-/// 纯只读直接读取未跟踪工作区普通文件（支持 <=16 MiB 内存直构、16~64 MiB 流式分片建索引、>64 MiB 有界摘要及任意体积二进制摘要；P1-01 打开后与读后身份复核）
+/// 纯只读直接读取未跟踪工作区普通文件（支持 <=16 MiB 分块可取消直构、16~64 MiB 流式分片建索引、>64 MiB 有界摘要及任意体积二进制摘要；P1-01 / P1-R3-06）
 pub(super) fn read_untracked_structured_diff_direct(
     canonical_worktree_root: &Path,
     rel_path: &Path,
+    cancel: Option<&CancellationToken>,
 ) -> Result<UntrackedDirectOutcome, AppError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("读取未跟踪文件 '{}' 已取消", rel_path.display()),
+            None,
+            None,
+        ));
+    }
     let Some(mut opened) =
         open_regular_worktree_file_safely(canonical_worktree_root, rel_path, true)?
     else {
@@ -149,7 +157,7 @@ pub(super) fn read_untracked_structured_diff_direct(
     let file_len = opened.opened_meta.len();
     let canonical_file = opened.canonical_path.clone();
 
-    // 超出 64 MiB：有界嗅探已打开句柄并产出二进制或超大文本摘要，不再二次按路径打开
+    // 超出 64 MiB：有界嗅探已打开句柄并可取消计算全量摘要，不再调用不可取消哈希
     if file_len > MAX_OVERSIZED_UNTRACKED_INDEX_BYTES {
         let mut head = [0u8; BINARY_SNIFF_LEN];
         let n = read_up_to(&mut opened.file, &mut head).map_err(|err| {
@@ -158,7 +166,12 @@ pub(super) fn read_untracked_structured_diff_direct(
                 canonical_file.display()
             ))
         })?;
-        let bounded_digest = hash_regular_file_bounded(&canonical_file, file_len).ok();
+        let full_digest = match hash_regular_file_full_cancellable(&canonical_file, file_len, cancel)
+        {
+            Ok(d) => Some(d),
+            Err(err) if err.code == AppErrorCode::Cancelled => return Err(err),
+            Err(_) => None,
+        };
         verify_opened_worktree_file_identity(
             &opened.file,
             canonical_worktree_root,
@@ -170,7 +183,7 @@ pub(super) fn read_untracked_structured_diff_direct(
         hasher.update(b"giant-untracked-v1\0");
         hasher.update(&file_len.to_be_bytes());
         hasher.update(&head[..n]);
-        if let Some(digest) = bounded_digest {
+        if let Some(digest) = full_digest {
             hasher.update(&digest);
         }
         let content_hash = hasher.finalize_hex();
@@ -188,9 +201,9 @@ pub(super) fn read_untracked_structured_diff_direct(
         });
     }
 
-    // 16 MiB ~ 64 MiB：流式恒定内存建索引，支持按片 O(1) 磁盘寻址，并在索引后复核句柄未漂移
+    // 16 MiB ~ 64 MiB：流式恒定内存建索引，块间响应取消，并在索引后复核句柄未漂移
     if file_len > MAX_READONLY_DIFF_FILE_BYTES {
-        let outcome = index_oversized_untracked_file(&canonical_file, mode, file_len)?;
+        let outcome = index_oversized_untracked_file(&canonical_file, mode, file_len, cancel)?;
         verify_opened_worktree_file_identity(
             &opened.file,
             canonical_worktree_root,
@@ -201,26 +214,50 @@ pub(super) fn read_untracked_structured_diff_direct(
         return Ok(outcome);
     }
 
+    // <= 16 MiB：有界 64 KiB 分块读取并在块间检查取消信号（P1-R3-06）
     let mut bytes = Vec::with_capacity(file_len.min(64 * 1024) as usize);
-    let mut limited = opened.file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
-    limited.read_to_end(&mut bytes).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to read untracked worktree file {}: {err}",
-            canonical_file.display()
-        ))
-    })?;
-    let file_after = limited.into_inner();
-    if (bytes.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES {
+    let mut buf = [0u8; 64 * 1024];
+    let mut grew_beyond_limit = false;
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                format!("分块读取未跟踪文件 '{}' 已取消", rel_path.display()),
+                None,
+                None,
+            ));
+        }
+        match opened.file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = (bytes.len() as u64).saturating_add(n as u64);
+                if next_len > MAX_READONLY_DIFF_FILE_BYTES {
+                    grew_beyond_limit = true;
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "Failed to read untracked worktree file {}: {err}",
+                    canonical_file.display()
+                )));
+            }
+        }
+    }
+    if grew_beyond_limit {
         // 文件在读取瞬间膨胀超过 16 MiB：转交有界流式索引处理（若继续变化则由读后身份与锚点拦截）
         return index_oversized_untracked_file(
             &canonical_file,
             mode,
             MAX_OVERSIZED_UNTRACKED_INDEX_BYTES,
+            cancel,
         );
     }
 
     verify_opened_worktree_file_identity(
-        &file_after,
+        &opened.file,
         canonical_worktree_root,
         rel_path,
         &canonical_file,

@@ -66,6 +66,7 @@ pub(super) async fn run_command_with_line_sink_with_drain_timeout(
     }
 
     let program_label = cmd.get_program().to_string_lossy().into_owned();
+    env_state.ensure_git_isolation_ready_for_command(&cmd)?;
     platform::strip_unconfigured_inherited_git_env(&mut cmd);
     let is_windows = platform::current_platform() == PlatformTarget::Windows;
     let has_explicit_path = cmd.get_envs().any(|(k, _)| {

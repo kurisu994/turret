@@ -281,7 +281,7 @@ where
                     auth_mode,
                     false,
                     &extra_envs_owned,
-                );
+                )?;
                 // 11C b06：记录 trace2 事件，用于可验证地识别本地 pre-push Hook 拒绝
                 let push_trace2_guard = tokio::task::spawn_blocking(|| {
                     ExclusiveTempDir::new("turret-push-trace2").ok()

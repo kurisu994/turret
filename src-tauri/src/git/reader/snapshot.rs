@@ -5,10 +5,10 @@ use super::{
     canonicalize_path, check_cancelled, compute_fixed_snapshot_id, compute_index_fingerprint,
     compute_worktree_fingerprint_with_targets, parse_ls_files_stage_z,
     parse_porcelain_v1_z_entries, probe_head_state_readonly, probe_operation_state_readonly,
-    record_scan_worktree_targets, resolve_stale_versions_for_repo_hint, run_readonly_git,
+    resolve_stale_versions_for_repo_hint, run_readonly_git,
     run_readonly_git_with_filter_recovery, verify_live_binding_matches_async, FixedIndexSnapshot,
     FrozenRepoIdentity, GitRepoBinding, IndexFingerprint, RawDiffBasis, RepoScanResult,
-    ScanWorktreeRecord, MAX_SCAN_CONSISTENCY_RETRIES, NEXT_SCAN_WORKTREE_SEQ, READONLY_GIT_TIMEOUT,
+    MAX_SCAN_CONSISTENCY_RETRIES, READONLY_GIT_TIMEOUT,
 };
 use crate::env_fix::CancellationToken;
 use crate::env_fix::EnvFixState;
@@ -20,7 +20,6 @@ use crate::ipc::RepoSnapshot;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// 扫描前后用于完整区间一致性复核的仓库身份、HEAD、流程状态与 Index 指纹快照
@@ -112,7 +111,6 @@ pub(crate) async fn scan_repo_snapshot_with_expected_identity_and_envs(
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
         check_cancelled(cancel, "Repository scan cancelled")?;
-        let scan_start_seq = NEXT_SCAN_WORKTREE_SEQ.fetch_add(1, Ordering::SeqCst);
 
         // 1. 扫描前边界：采集规范仓库身份、HEAD、流程状态与 Index 指纹
         let (before_paths, before_anchor) =
@@ -309,20 +307,7 @@ pub(crate) async fn scan_repo_snapshot_with_expected_identity_and_envs(
             &fixed_entries,
         );
 
-        record_scan_worktree_targets(
-            repo_id,
-            ScanWorktreeRecord {
-                start_seq: scan_start_seq,
-                canonical_worktree_root: after_anchor.canonical_worktree_root.clone(),
-                canonical_git_dir: after_anchor.canonical_git_dir.clone(),
-                head_kind: after_anchor.head_kind,
-                head_branch: after_anchor.head_branch.clone(),
-                head_oid: after_anchor.head_oid.clone(),
-                index_fingerprint_hash: after_anchor.index_fingerprint.content_hash.clone(),
-                per_file: scan_per_file_worktree,
-            },
-        );
-
+        // P0-04：绝不在快照正式发布前提前写入全局工作区指纹缓存；随 RepoScanResult 交由 RepoHandle 在真正发布快照时原子绑定
         let snapshot = RepoSnapshot {
             repo_id: repo_id.to_string(),
             worktree_path: worktree_str.clone(),
@@ -370,6 +355,7 @@ pub(crate) async fn scan_repo_snapshot_with_expected_identity_and_envs(
             worktree_fingerprint,
             status_filter_degraded: status_recovered.used_fallback,
             status_degraded_reason: status_recovered.reason,
+            published_worktree_targets: scan_per_file_worktree,
         });
     }
 

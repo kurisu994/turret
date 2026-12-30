@@ -1,6 +1,221 @@
 use super::*;
 
-/// 应用级共享后端状态（聚合环境修复、`RepoManager` 与 `RepoWatcherRegistry`）
+/// `AppState` 构造期冻结的废纸篓投递策略（P0-07：杜绝运行期重复解析 env 与隔离态误进真实系统废纸篓）
+#[derive(Debug, Clone)]
+enum AppTrashPolicy {
+    /// 遵循进程启动阶段单次冻结的隔离运行态；若未启用隔离模式且未配置独立数据目录则走系统废纸篓
+    ProcessDefault,
+    /// 显式隔离 `AppState`（经 `with_data_dir` / `with_env_and_data_dir` 冻结，绝不回落真实系统废纸篓）
+    Isolated(Result<PathBuf, ipc::AppError>),
+}
+
+/// 校验并冻结显式隔离 `data_dir` 对应的隔离废纸篓目录（保留合法尾空格路径，仅拦截空串/纯空白/控制字符与符号链接/非目录，P0-07）
+pub(crate) fn freeze_isolated_trash_dir(
+    data_dir: &std::path::Path,
+) -> Result<PathBuf, ipc::AppError> {
+    if data_dir.as_os_str().is_empty() {
+        return Err(ipc::AppError::invalid_input(
+            "隔离应用数据目录为空，拒绝解析废纸篓目标",
+        ));
+    }
+    if let Some(text) = data_dir.to_str() {
+        if text.trim().is_empty() {
+            return Err(ipc::AppError::invalid_input(
+                "隔离应用数据目录不能为纯空白字符串，拒绝解析废纸篓目标",
+            ));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(ipc::AppError::invalid_input(
+                "隔离应用数据目录包含控制字符，拒绝解析废纸篓目标",
+            ));
+        }
+    } else if data_dir.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ipc::AppError::invalid_input(
+            "隔离应用数据目录包含 NUL 字节，拒绝解析废纸篓目标",
+        ));
+    }
+    // 若目录已存在则立即校验不是符号链接/重解析点或普通文件
+    match std::fs::symlink_metadata(data_dir) {
+        Ok(meta) => {
+            let is_reparse = crate::platform::is_symlink_or_reparse_point(data_dir).map_err(|err| {
+                ipc::AppError::io_error(format!(
+                    "校验隔离应用数据目录 '{}' 属性失败，已拒绝执行: {err}",
+                    data_dir.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "隔离应用数据目录 '{}' 不是合法常规目录，已拒绝执行并禁止回落真实废纸篓",
+                    data_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(ipc::AppError::io_error(format!(
+                "检查隔离应用数据目录 '{}' 失败，已拒绝执行: {err}",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(data_dir.join("trash"))
+}
+
+/// 校验并冻结显式传入的隔离废纸篓目录路径（如 `IsolatedRuntimeConfig.trash_dir`，保留目录本身而非再拼 `/trash`，P0-R7-06）
+pub(crate) fn freeze_explicit_isolated_trash_dir(
+    trash_dir: &std::path::Path,
+) -> Result<PathBuf, ipc::AppError> {
+    if trash_dir.as_os_str().is_empty() {
+        return Err(ipc::AppError::invalid_input(
+            "隔离废纸篓目录为空，拒绝绑定废纸篓目标",
+        ));
+    }
+    if let Some(text) = trash_dir.to_str() {
+        if text.trim().is_empty() {
+            return Err(ipc::AppError::invalid_input(
+                "隔离废纸篓目录不能为纯空白字符串，拒绝绑定废纸篓目标",
+            ));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(ipc::AppError::invalid_input(
+                "隔离废纸篓目录包含控制字符，拒绝绑定废纸篓目标",
+            ));
+        }
+    } else if trash_dir.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ipc::AppError::invalid_input(
+            "隔离废纸篓目录包含 NUL 字节，拒绝绑定废纸篓目标",
+        ));
+    }
+    if let Some(parent) = trash_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    let is_reparse = crate::platform::is_symlink_or_reparse_point(parent)
+                        .map_err(|err| {
+                            ipc::AppError::io_error(format!(
+                                "校验隔离废纸篓父目录 '{}' 属性失败，已拒绝绑定: {err}",
+                                parent.display()
+                            ))
+                        })?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse {
+                        return Err(ipc::AppError::invalid_input(format!(
+                            "隔离废纸篓父目录 '{}' 不是合法常规目录，已拒绝绑定并禁止回落真实废纸篓",
+                            parent.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(ipc::AppError::io_error(format!(
+                        "检查隔离废纸篓父目录 '{}' 失败，已拒绝绑定: {err}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+    }
+    match std::fs::symlink_metadata(trash_dir) {
+        Ok(meta) => {
+            let is_reparse =
+                crate::platform::is_symlink_or_reparse_point(trash_dir).map_err(|err| {
+                    ipc::AppError::io_error(format!(
+                        "校验隔离废纸篓目录 '{}' 属性失败，已拒绝绑定: {err}",
+                        trash_dir.display()
+                    ))
+                })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "隔离废纸篓目录 '{}' 不是合法常规目录，已拒绝绑定并禁止回落真实废纸篓",
+                    trash_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(ipc::AppError::io_error(format!(
+                "检查隔离废纸篓目录 '{}' 失败，已拒绝绑定: {err}",
+                trash_dir.display()
+            )));
+        }
+    }
+    Ok(trash_dir.to_path_buf())
+}
+
+/// 核验并安全准备隔离废纸篓目录（非符号链接常规目录；父目录非法或目标被替换为文件/符号链接时 fail-closed 拒绝）
+pub(crate) fn ensure_isolated_trash_dir_ready(
+    trash_dir: &std::path::Path,
+) -> Result<PathBuf, ipc::AppError> {
+    let parent = trash_dir.parent().ok_or_else(|| {
+        ipc::AppError::invalid_input("隔离废纸篓目录缺少父目录，拒绝执行")
+    })?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            let is_reparse =
+                crate::platform::is_symlink_or_reparse_point(parent).map_err(|err| {
+                    ipc::AppError::io_error(format!(
+                        "校验隔离数据父目录 '{}' 属性失败: {err}",
+                        parent.display()
+                    ))
+                })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "隔离数据父目录 '{}' 不是合法常规目录，已拒绝废纸篓操作",
+                    parent.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent).map_err(|create_err| {
+                ipc::AppError::io_error(format!(
+                    "创建隔离数据目录 '{}' 失败: {create_err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        Err(err) => {
+            return Err(ipc::AppError::io_error(format!(
+                "检查隔离数据父目录 '{}' 失败: {err}",
+                parent.display()
+            )));
+        }
+    }
+
+    match std::fs::symlink_metadata(trash_dir) {
+        Ok(meta) => {
+            let is_reparse =
+                crate::platform::is_symlink_or_reparse_point(trash_dir).map_err(|err| {
+                    ipc::AppError::io_error(format!(
+                        "校验隔离废纸篓目录 '{}' 属性失败: {err}",
+                        trash_dir.display()
+                    ))
+                })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "隔离废纸篓目录 '{}' 不是合法常规目录，已拒绝执行并保留原文件",
+                    trash_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(trash_dir).map_err(|create_err| {
+                ipc::AppError::io_error(format!(
+                    "创建隔离废纸篓目录 '{}' 失败: {create_err}",
+                    trash_dir.display()
+                ))
+            })?;
+        }
+        Err(err) => {
+            return Err(ipc::AppError::io_error(format!(
+                "检查隔离废纸篓目录 '{}' 失败: {err}",
+                trash_dir.display()
+            )));
+        }
+    }
+
+    Ok(trash_dir.to_path_buf())
+}
+
+/// 应用级共享后端状态（聚合环境修复、`RepoManager`、`RepoWatcherRegistry` 与冻结的废纸篓投递策略）
 ///
 /// 注：原生文件系统监听（`notify` crate）因本波次 `src-tauri/Cargo.toml` 冻结暂不新增，
 /// 留待冻结变更审批后再平滑接入；当前生产路径已通过 `RepoWatcherRegistry` 完成
@@ -10,6 +225,7 @@ pub struct AppState {
     pub env_fix: crate::env_fix::EnvFixState,
     pub repo_manager: Arc<crate::repo_manager::RepoManager>,
     pub watcher_registry: Arc<crate::watcher::RepoWatcherRegistry>,
+    trash_policy: AppTrashPolicy,
 }
 
 impl AppState {
@@ -22,6 +238,7 @@ impl AppState {
             env_fix: crate::env_fix::EnvFixState::shared().clone(),
             repo_manager,
             watcher_registry,
+            trash_policy: AppTrashPolicy::ProcessDefault,
         }
     }
 
@@ -34,6 +251,7 @@ impl AppState {
             env_fix,
             repo_manager,
             watcher_registry,
+            trash_policy: AppTrashPolicy::ProcessDefault,
         }
     }
 
@@ -42,21 +260,75 @@ impl AppState {
         Self::with_env_and_data_dir(crate::env_fix::EnvFixState::new(), data_dir)
     }
 
-    /// 构造绑定指定环境状态与独立应用数据目录的隔离 `AppState` 实例（统一挂载独立 `RepoWatcherRegistry`）
+    /// 构造绑定指定环境状态与独立应用数据目录的隔离 `AppState` 实例（统一挂载独立 `RepoWatcherRegistry` 并冻结隔离废纸篓目录）
     pub fn with_env_and_data_dir(
         env_fix: crate::env_fix::EnvFixState,
         data_dir: impl Into<PathBuf>,
     ) -> Self {
+        let data_dir_buf: PathBuf = data_dir.into();
         let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
         let repo_manager = crate::repo_manager::RepoManager::with_env_data_dir_and_watcher_shared(
             env_fix.clone(),
-            data_dir,
+            data_dir_buf,
             Arc::clone(&watcher_registry),
         );
+        // 与 RepoManager 共享构造期单次冻结结果（P0-07：确保冻结失败状态在 AppState 与独立 RepoHandle 入口 100% 同源传递）
+        let frozen_trash = match repo_manager.isolated_trash_policy() {
+            crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(dir) => Ok(dir.clone()),
+            crate::repo_manager::IsolatedTrashPolicy::FreezeFailed(err) => Err(err.clone()),
+            crate::repo_manager::IsolatedTrashPolicy::NotExplicitlyIsolated => Err(
+                ipc::AppError::internal_error("隔离 AppState 缺少冻结的废纸篓策略，已拒绝执行"),
+            ),
+        };
         Self {
             env_fix,
             repo_manager,
             watcher_registry,
+            trash_policy: AppTrashPolicy::Isolated(frozen_trash),
+        }
+    }
+
+    /// 按当前冻结的 `AppState`、`RepoManager` 挂载策略与进程隔离运行态解析显式废纸篓投递目标（P0-07 / P1-N01 / P0-R7-06 / P1-R8-02）：
+    /// - 显式隔离 `AppState`（`with_data_dir` / `with_env_and_data_dir`）强制投递至冻结隔离目录，若后续通过 `mount_isolated_runtime_to_services` 更新了 `RepoManager` 隔离策略，则严格以 `RepoManager` 最新冻结策略为准（失败一律 fail-closed）；
+    /// - 经 `mount_isolated_runtime_to_services` / `mount_isolated_runtime_to_shared_services` 挂载的隔离实例同步冻结在 `repo_manager.isolated_trash_policy()`，严格路由至该实例隔离废纸篓；
+    /// - `ProcessDefault` 若进程启用了显式隔离运行时（`TURRET_ISOLATED_DATA_DIR`）走进程隔离目录；
+    /// - 若当前 `env_fix` 已启用 D0 隔离模式却未绑定任何可信隔离废纸篓目录，按 fail-closed 拒绝，绝不回落真实系统废纸篓；
+    /// - 正式桌面非隔离启动（即使设置了常规应用数据目录 `set_data_dir`）才返回真实系统废纸篓 `TrashTarget::System`。
+    pub fn resolve_trash_target(&self) -> Result<crate::platform::TrashTarget, ipc::AppError> {
+        let process_iso = crate::get_initialized_isolated_runtime()?;
+        let repo_policy = self.repo_manager.isolated_trash_policy();
+        match &self.trash_policy {
+            AppTrashPolicy::Isolated(Err(err)) => Err(err.clone()),
+            AppTrashPolicy::Isolated(Ok(cached_trash_dir)) => match repo_policy {
+                crate::repo_manager::IsolatedTrashPolicy::FreezeFailed(err) => Err(err),
+                crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(mgr_trash_dir) => {
+                    let ready = ensure_isolated_trash_dir_ready(&mgr_trash_dir)?;
+                    Ok(crate::platform::TrashTarget::IsolatedDir(ready))
+                }
+                crate::repo_manager::IsolatedTrashPolicy::NotExplicitlyIsolated => {
+                    let ready = ensure_isolated_trash_dir_ready(cached_trash_dir)?;
+                    Ok(crate::platform::TrashTarget::IsolatedDir(ready))
+                }
+            },
+            AppTrashPolicy::ProcessDefault => match repo_policy {
+                crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(trash_dir) => {
+                    let ready = ensure_isolated_trash_dir_ready(&trash_dir)?;
+                    Ok(crate::platform::TrashTarget::IsolatedDir(ready))
+                }
+                crate::repo_manager::IsolatedTrashPolicy::FreezeFailed(err) => Err(err),
+                crate::repo_manager::IsolatedTrashPolicy::NotExplicitlyIsolated => {
+                    if let Some(iso) = process_iso {
+                        let ready = ensure_isolated_trash_dir_ready(&iso.trash_dir)?;
+                        return Ok(crate::platform::TrashTarget::IsolatedDir(ready));
+                    }
+                    if self.env_fix.is_d0_isolated() {
+                        return Err(ipc::AppError::invalid_input(
+                            "当前隔离实例已启用 D0 隔离模式，但未绑定可信隔离废纸篓目录，已按 fail-closed 拒绝回落真实系统废纸篓",
+                        ));
+                    }
+                    Ok(crate::platform::TrashTarget::System)
+                }
+            },
         }
     }
 

@@ -43,6 +43,8 @@ pub struct IsolatedRuntimeConfig {
     pub cache_dir: PathBuf,
     /// 隔离日志目录 `<root>/logs`（覆盖 Tauri `app_log_dir`）
     pub log_dir: PathBuf,
+    /// 隔离废纸篓目录 `<root>/trash`（D0 隔离模式文件 Discard 专用，启动期单次冻结，绝不触碰真实系统废纸篓，P0-07）
+    pub trash_dir: PathBuf,
 }
 
 impl IsolatedRuntimeConfig {
@@ -155,20 +157,34 @@ static PROCESS_ISOLATED_RUNTIME: IsolatedRuntimeSlot = IsolatedRuntimeSlot::new(
 
 #[cfg(test)]
 std::thread_local! {
-    static TEST_ISOLATED_RUNTIME_OVERRIDE: std::cell::RefCell<Option<Arc<IsolatedRuntimeConfig>>> =
-        const { std::cell::RefCell::new(None) };
+    static TEST_ISOLATED_RUNTIME_OVERRIDE: std::cell::RefCell<
+        Option<Result<Option<Arc<IsolatedRuntimeConfig>>, ipc::AppError>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 /// 测试专用线程局部隔离运行时覆盖守卫（零进程全局竞争、零环境变量污染，离开作用域自动还原）
 #[cfg(test)]
 pub(crate) struct ScopedTestIsolatedRuntimeGuard {
-    previous: Option<Arc<IsolatedRuntimeConfig>>,
+    previous: Option<Result<Option<Arc<IsolatedRuntimeConfig>>, ipc::AppError>>,
 }
 
 #[cfg(test)]
 impl ScopedTestIsolatedRuntimeGuard {
     pub(crate) fn install(iso: Arc<IsolatedRuntimeConfig>) -> Self {
-        let previous = TEST_ISOLATED_RUNTIME_OVERRIDE.with(|cell| cell.borrow_mut().replace(iso));
+        let previous =
+            TEST_ISOLATED_RUNTIME_OVERRIDE.with(|cell| cell.borrow_mut().replace(Ok(Some(iso))));
+        Self { previous }
+    }
+
+    pub(crate) fn install_disabled() -> Self {
+        let previous =
+            TEST_ISOLATED_RUNTIME_OVERRIDE.with(|cell| cell.borrow_mut().replace(Ok(None)));
+        Self { previous }
+    }
+
+    pub(crate) fn install_failed(err: ipc::AppError) -> Self {
+        let previous =
+            TEST_ISOLATED_RUNTIME_OVERRIDE.with(|cell| cell.borrow_mut().replace(Err(err)));
         Self { previous }
     }
 }
@@ -200,7 +216,7 @@ pub fn get_initialized_isolated_runtime(
 ) -> Result<Option<Arc<IsolatedRuntimeConfig>>, ipc::AppError> {
     #[cfg(test)]
     if let Some(overridden) = TEST_ISOLATED_RUNTIME_OVERRIDE.with(|cell| cell.borrow().clone()) {
-        return Ok(Some(overridden));
+        return overridden;
     }
     PROCESS_ISOLATED_RUNTIME.get_initialized_with_env_flag(is_isolated_data_dir_env_set())
 }
@@ -338,6 +354,7 @@ pub fn prepare_isolated_runtime_from_value(
     let webview_dir = ensure_isolated_subdir(&canonical_root.join("webview"), "WebView 数据目录")?;
     let cache_dir = ensure_isolated_subdir(&canonical_root.join("caches"), "应用缓存目录")?;
     let log_dir = ensure_isolated_subdir(&canonical_root.join("logs"), "应用日志目录")?;
+    let trash_dir = ensure_isolated_subdir(&canonical_root.join("trash"), "废纸篓隔离目录")?;
 
     // 4. 强制设置敏感隔离子目录私有权限（P2-05：`keychain` 与 `gnupg` 设为 POSIX 0o700）
     crate::platform::set_private_dir_permissions(&keychain_dir).map_err(|err| {
@@ -383,6 +400,7 @@ pub fn prepare_isolated_runtime_from_value(
     verify_isolated_dir_writable(&app_data_dir, "应用数据目录")?;
     verify_isolated_dir_writable(&keychain_dir, "凭据存储目录")?;
     verify_isolated_dir_writable(&webview_dir, "WebView 数据目录")?;
+    verify_isolated_dir_writable(&trash_dir, "废纸篓隔离目录")?;
 
     Ok(Some(IsolatedRuntimeConfig {
         root_dir: canonical_root,
@@ -397,6 +415,7 @@ pub fn prepare_isolated_runtime_from_value(
         webview_dir,
         cache_dir,
         log_dir,
+        trash_dir,
     }))
 }
 
@@ -477,10 +496,11 @@ pub(crate) fn mount_isolated_runtime_to_services(
     env_fix.configure_isolation(iso.git_env_overrides());
     // 2. 原子挂载隔离文件凭据后端与 `<root>/app-data/ai-secret-metadata.json`（零原生 Keychain 调用）
     keychain.configure_isolated_runtime(&iso.keychain_dir, &iso.app_data_dir)?;
-    // 3. 绑定仓库管理器的隔离书签目录、Git 隔离环境变量与监听注册表
+    // 3. 绑定仓库管理器的隔离书签目录、Git 隔离环境变量、监听注册表与冻结隔离废纸篓目录（P0-R7-06）
     repo_manager.set_watcher_registry(Arc::clone(watcher_registry));
     repo_manager.set_data_dir(&iso.app_data_dir);
     repo_manager.set_git_env_overrides(iso.git_env_overrides());
+    repo_manager.mount_isolated_trash_dir(&iso.trash_dir)?;
     Ok(())
 }
 
@@ -499,6 +519,7 @@ pub(crate) fn mount_isolated_runtime_to_shared_services(
     repo_manager.set_watcher_registry(Arc::clone(crate::watcher::RepoWatcherRegistry::shared()));
     repo_manager.set_data_dir(&iso.app_data_dir);
     repo_manager.set_git_env_overrides(iso.git_env_overrides());
+    repo_manager.mount_isolated_trash_dir(&iso.trash_dir)?;
     Ok(())
 }
 

@@ -278,3 +278,263 @@ pub(super) fn parse_ls_files_stage_z(stdout: &[u8]) -> Result<Vec<FixedIndexEntr
     }
     Ok(entries)
 }
+
+/// Git Index `ce_flags` 关键位掩码（与 Git `read-cache-ll.h` 定义一致，P0-02 / P1-R3-02）
+pub(crate) const CE_VALID_FLAG: u32 = 0x8000;
+pub(crate) const CE_INTENT_TO_ADD_FLAG: u32 = 0x2000_0000;
+pub(crate) const CE_SKIP_WORKTREE_FLAG: u32 = 0x4000_0000;
+/// 影响 Index 条目语义的标志位集合（过滤掉 stat 缓存与 fsmonitor 位）
+pub(crate) const CE_SEMANTIC_FLAGS_MASK: u32 =
+    CE_VALID_FLAG | CE_INTENT_TO_ADD_FLAG | CE_SKIP_WORKTREE_FLAG;
+
+/// `git ls-files --stage --debug -z` 解析后的单条权威 Index 条目（含原始路径字节与完整 `flags` 位掩码）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexDebugEntry {
+    pub(crate) raw_path: Vec<u8>,
+    pub(crate) repo_path: String,
+    pub(crate) stage: u8,
+    pub(crate) mode: u32,
+    pub(crate) blob_oid: String,
+    pub(crate) flags: u32,
+}
+
+impl IndexDebugEntry {
+    pub(crate) fn is_intent_to_add(&self) -> bool {
+        (self.flags & CE_INTENT_TO_ADD_FLAG) != 0
+    }
+
+    pub(crate) fn has_assume_unchanged_or_skip_worktree(&self) -> bool {
+        (self.flags & (CE_VALID_FLAG | CE_SKIP_WORKTREE_FLAG)) != 0
+    }
+}
+
+/// 解析单条 `<mode> <oid> <stage>\t<raw_path>` 头记录
+fn parse_ls_files_stage_header(header: &[u8]) -> Result<(u32, String, u8, Vec<u8>), AppError> {
+    let Some(tab_pos) = header.iter().position(|&b| b == b'\t') else {
+        return Err(AppError::git_error(
+            "解析 git ls-files --stage --debug -z 失败：缺少制表符分隔符",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    };
+    let meta_bytes = &header[..tab_pos];
+    let raw_path = &header[tab_pos + 1..];
+    if raw_path.is_empty() {
+        return Err(AppError::git_error(
+            "解析 git ls-files --stage --debug -z 失败：条目路径为空",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    let meta_str = std::str::from_utf8(meta_bytes).map_err(|_| {
+        AppError::git_error(
+            "解析 git ls-files --stage --debug -z 失败：元信息非 UTF-8",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+    let mut parts = meta_str.split_ascii_whitespace();
+    let (Some(mode_str), Some(oid_str), Some(stage_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(AppError::git_error(
+            format!("解析 git ls-files --stage --debug -z 失败：非法元信息 '{meta_str}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    };
+    let mode = u32::from_str_radix(mode_str, 8).map_err(|_| {
+        AppError::git_error(
+            format!("解析 git ls-files --stage --debug -z 失败：非法八进制模式 '{mode_str}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+    if !is_valid_oid_bytes(oid_str.as_bytes()) {
+        return Err(AppError::git_error(
+            format!("解析 git ls-files --stage --debug -z 失败：非法 OID '{oid_str}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    let stage = stage_str.parse::<u8>().map_err(|_| {
+        AppError::git_error(
+            format!("解析 git ls-files --stage --debug -z 失败：非法 stage '{stage_str}'"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+    if stage > 3 {
+        return Err(AppError::git_error(
+            format!("解析 git ls-files --stage --debug -z 失败：stage 越界 {stage}"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+    Ok((mode, oid_str.to_ascii_lowercase(), stage, raw_path.to_vec()))
+}
+
+/// 从 `git ls-files --stage --debug -z` 的紧随调试行块中提取 `flags: <hex>`，并返回剩余字节（下一条记录的头）；
+/// 找不到或无法解析 `flags` 时按 fail-closed 报错（P0-02）。
+fn consume_ls_files_debug_block(chunk: &[u8]) -> Result<(u32, &[u8]), AppError> {
+    let mut offset = 0usize;
+    let mut parsed_flags: Option<u32> = None;
+
+    while offset < chunk.len() {
+        let rest = &chunk[offset..];
+        if !rest.starts_with(b"  ") {
+            break;
+        }
+        let Some(nl_rel) = rest.iter().position(|&b| b == b'\n') else {
+            return Err(AppError::git_error(
+                "解析 git ls-files --stage --debug -z 失败：调试行被截断且缺少换行符",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+        };
+        let line = &rest[..nl_rel];
+        offset += nl_rel + 1;
+
+        if let Ok(line_str) = std::str::from_utf8(line) {
+            if let Some(idx) = line_str.find("flags:") {
+                let raw_hex = line_str[idx + "flags:".len()..]
+                    .trim_start()
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if raw_hex.is_empty() {
+                    return Err(AppError::git_error(
+                        "解析 git ls-files --stage --debug -z 失败：flags 值为空",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                let val = u32::from_str_radix(raw_hex, 16).map_err(|_| {
+                    AppError::git_error(
+                        format!(
+                            "解析 git ls-files --stage --debug -z 失败：无法解析十六进制 flags '{raw_hex}'"
+                        ),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                })?;
+                parsed_flags = Some(val);
+            }
+        }
+    }
+
+    let flags = parsed_flags.ok_or_else(|| {
+        AppError::git_error(
+            "解析 git ls-files --stage --debug -z 失败：条目缺少可信 flags 字段（fail-closed）",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    })?;
+    Ok((flags, &chunk[offset..]))
+}
+
+/// 无损解析 `git ls-files --stage --debug -z` 输出（支持文件名含换行/制表/非 UTF-8 字节，并严格提取 `flags` 掩码，P0-02 / P1-R3-02）
+pub(crate) fn parse_ls_files_stage_debug_z(
+    stdout: &[u8],
+) -> Result<Vec<IndexDebugEntry>, AppError> {
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunks: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
+    if chunks.len() < 2 {
+        return Err(AppError::git_error(
+            "解析 git ls-files --stage --debug -z 失败：输出缺少 NUL 路径终止符",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let mut entries = Vec::new();
+    let mut header = chunks[0];
+    let mut chunk_idx = 1usize;
+
+    loop {
+        if header.is_empty() {
+            if chunk_idx >= chunks.len() {
+                break;
+            }
+            return Err(AppError::git_error(
+                "解析 git ls-files --stage --debug -z 失败：遇到意外的空记录头",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+        }
+
+        let (mode, blob_oid, stage, raw_path) = parse_ls_files_stage_header(header)?;
+        let Some(&debug_and_next) = chunks.get(chunk_idx) else {
+            return Err(AppError::git_error(
+                "解析 git ls-files --stage --debug -z 失败：条目缺少紧随的调试元信息块",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ));
+        };
+        chunk_idx += 1;
+
+        let (flags, next_header) = consume_ls_files_debug_block(debug_and_next)?;
+        entries.push(IndexDebugEntry {
+            repo_path: encode_repo_path_bytes(&raw_path),
+            raw_path,
+            stage,
+            mode,
+            blob_oid,
+            flags,
+        });
+
+        header = next_header;
+        if header.is_empty() && chunk_idx >= chunks.len() {
+            break;
+        }
+    }
+
+    Ok(entries)
+}

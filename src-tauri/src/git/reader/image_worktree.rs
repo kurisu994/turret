@@ -4,16 +4,26 @@ use super::{
     open_regular_worktree_file_safely, verify_opened_worktree_file_identity, RawImageSource,
     Sha256, IMAGE_HEADER_SNIFF_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_OVERSIZED_IMAGE_HASH_BYTES,
 };
+use crate::env_fix::CancellationToken;
 use crate::ipc::AppError;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 
-/// 纯只读安全读取工作区图片文件（<=10 MiB 全量加载；>10 MiB 恒定内存流式哈希并仅保留 64 KiB 头部；P1-01 打开后与读后身份复核防 TOCTOU）
+/// 纯只读安全读取工作区图片文件（<=10 MiB 分块可取消加载；>10 MiB 恒定内存流式可取消哈希并仅保留 64 KiB 头部；P1-01 / P1-R4-08）
 pub(super) fn read_worktree_image_source(
     canonical_worktree_root: &Path,
     rel_path: &Path,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Option<(u32, RawImageSource)>, AppError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("读取工作区图片文件 '{}' 已取消", rel_path.display()),
+            None,
+            None,
+        ));
+    }
     let Some(mut opened) =
         open_regular_worktree_file_safely(canonical_worktree_root, rel_path, false)?
     else {
@@ -26,17 +36,40 @@ pub(super) fn read_worktree_image_source(
 
     if initial_len <= MAX_IMAGE_PREVIEW_BYTES {
         let mut bytes = Vec::with_capacity(initial_len.min(64 * 1024) as usize);
-        let mut limited = opened.file.take(MAX_IMAGE_PREVIEW_BYTES + 1);
-        limited.read_to_end(&mut bytes).map_err(|err| {
-            AppError::io_error(format!(
-                "Failed to read worktree image file {}: {err}",
-                canonical_file.display()
-            ))
-        })?;
-        let mut inner_file = limited.into_inner();
-        if (bytes.len() as u64) <= MAX_IMAGE_PREVIEW_BYTES {
+        let mut buf = [0u8; 64 * 1024];
+        let mut exceeded = false;
+        loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::cancelled(
+                    None,
+                    format!("读取工作区图片文件 '{}' 已取消", rel_path.display()),
+                    None,
+                    None,
+                ));
+            }
+            match opened.file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let next_len = (bytes.len() as u64).saturating_add(n as u64);
+                    if next_len > MAX_IMAGE_PREVIEW_BYTES {
+                        bytes.extend_from_slice(&buf[..n]);
+                        exceeded = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(AppError::io_error(format!(
+                        "Failed to read worktree image file {}: {err}",
+                        canonical_file.display()
+                    )));
+                }
+            }
+        }
+        if !exceeded && (bytes.len() as u64) <= MAX_IMAGE_PREVIEW_BYTES {
             verify_opened_worktree_file_identity(
-                &inner_file,
+                &opened.file,
                 canonical_worktree_root,
                 rel_path,
                 &canonical_file,
@@ -61,12 +94,20 @@ pub(super) fn read_worktree_image_source(
         let prefix = bytes[..bytes.len().min(IMAGE_HEADER_SNIFF_BYTES)].to_vec();
         let mut total_read = bytes.len() as u64;
         drop(bytes);
-        let mut buf = [0u8; 16 * 1024];
+        let mut stream_buf = [0u8; 64 * 1024];
         while total_read < MAX_OVERSIZED_IMAGE_HASH_BYTES {
-            match inner_file.read(&mut buf) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::cancelled(
+                    None,
+                    format!("流式读取超大工作区图片文件 '{}' 已取消", rel_path.display()),
+                    None,
+                    None,
+                ));
+            }
+            match opened.file.read(&mut stream_buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    hasher.update(&buf[..n]);
+                    hasher.update(&stream_buf[..n]);
                     total_read = total_read.saturating_add(n as u64);
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -89,12 +130,20 @@ pub(super) fn read_worktree_image_source(
         )));
     }
 
-    // > 10 MiB：恒定 16 KiB 缓冲流式计算精确指纹，并仅保留前 64 KiB 解析魔数与尺寸
+    // > 10 MiB：恒定 64 KiB 缓冲流式可取消计算精确指纹，并仅保留前 64 KiB 解析魔数与尺寸
     let mut prefix = Vec::with_capacity(IMAGE_HEADER_SNIFF_BYTES);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     let mut total_read = 0u64;
     while total_read < MAX_OVERSIZED_IMAGE_HASH_BYTES {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::cancelled(
+                None,
+                format!("流式读取超大工作区图片文件 '{}' 已取消", rel_path.display()),
+                None,
+                None,
+            ));
+        }
         match opened.file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {

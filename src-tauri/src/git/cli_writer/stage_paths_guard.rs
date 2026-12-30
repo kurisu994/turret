@@ -89,7 +89,7 @@ pub(super) async fn run_update_index_force_remove(
         false,
         AuthMode::BackgroundNonInteractive,
         extra_envs,
-    );
+    )?;
     let output = run_command_with_stdin_file(
         &ctx.env_state,
         cmd,
@@ -183,12 +183,13 @@ pub(super) fn validate_single_write_path(
             "Repository path cannot contain NUL bytes",
         ));
     }
-    if raw_bytes[0] == b'/' || raw_bytes[0] == b'\\' {
+    let is_windows = platform::current_platform() == platform::PlatformTarget::Windows;
+    if raw_bytes[0] == b'/' || (is_windows && raw_bytes[0] == b'\\') {
         return Err(AppError::invalid_input(
             "Repository path must be relative to the worktree root",
         ));
     }
-    if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+    if is_windows && raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
         return Err(AppError::invalid_input(
             "Repository path cannot contain a drive letter prefix",
         ));
@@ -207,17 +208,19 @@ pub(super) fn validate_single_write_path(
         }
     }
 
-    // 跨平台防御 `\` 分隔符形式的 `..` 穿越与 `.git` 段访问（同时保留 POSIX 正常文件名中的字面反斜杠如 `a\b`）
-    for seg in raw_bytes.split(|&b| b == b'/' || b == b'\\') {
-        if seg == b"." || seg == b".." {
-            return Err(AppError::invalid_input(
-                "Repository path cannot contain parent-directory traversal segment",
-            ));
-        }
-        if seg.eq_ignore_ascii_case(b".git") {
-            return Err(AppError::invalid_input(
-                "Repository path cannot target .git metadata directory",
-            ));
+    // P1-R5-05：仅 Windows 将 `\` 视为路径分隔符并拦截反斜杠穿越与 `.git` 段；POSIX 保留 `\draft.txt`、`cache\..\empty` 等合法文件名
+    if is_windows {
+        for seg in raw_bytes.split(|&b| b == b'/' || b == b'\\') {
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return Err(AppError::invalid_input(
+                    "Repository path cannot contain parent-directory traversal segment",
+                ));
+            }
+            if seg.eq_ignore_ascii_case(b".git") {
+                return Err(AppError::invalid_input(
+                    "Repository path cannot target .git metadata directory",
+                ));
+            }
         }
     }
 
@@ -283,23 +286,39 @@ fn ensure_no_symlink_parent_traversal(
         cursor.push(seg);
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                let is_reparse = platform::is_symlink_or_reparse_point(&cursor).map_err(|err| {
+                    AppError::io_error(format!(
+                        "检查父目录 '{}' 符号链接/重解析点属性失败: {err}",
+                        cursor.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() || is_reparse {
                     return Err(AppError::invalid_input(
                         "Repository path traverses a symbolic link directory",
                     ));
                 }
                 if meta.is_dir() {
-                    if let Ok(canon_dir) = fs::canonicalize(&cursor) {
-                        if !canon_dir.starts_with(canonical_worktree_root) {
-                            return Err(AppError::invalid_input(
-                                "Repository path escapes worktree root",
-                            ));
-                        }
+                    let canon_dir = fs::canonicalize(&cursor).map_err(|err| {
+                        AppError::io_error(format!(
+                            "规范化父目录 '{}' 路径失败: {err}",
+                            cursor.display()
+                        ))
+                    })?;
+                    if !canon_dir.starts_with(canonical_worktree_root) {
+                        return Err(AppError::invalid_input(
+                            "Repository path escapes worktree root",
+                        ));
                     }
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => break,
-            Err(_) => break,
+            Err(err) if err.kind() == ErrorKind::NotADirectory => break,
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "检查父目录 '{}' 状态失败: {err}",
+                    cursor.display()
+                )));
+            }
         }
     }
     Ok(())

@@ -2,10 +2,10 @@
 
 use super::{
     check_cancelled, contains_subslice, discover_attributes_filters,
-    open_regular_worktree_file_safely, run_readonly_git, verify_opened_worktree_file_identity,
-    GitRepoBinding, RawDiffBasis, RawDiffFallback, RawDiffOutput, ValidatedRepoPath,
-    LFS_HEAD_PEEK_BYTES, LFS_POINTER_VERSION_PREFIX, MAX_READONLY_DIFF_FILE_BYTES,
-    READONLY_GIT_TIMEOUT,
+    open_regular_worktree_file_safely, read_open_file_bounded_cancellable, run_readonly_git,
+    verify_opened_worktree_file_identity, GitRepoBinding, RawDiffBasis, RawDiffFallback,
+    RawDiffOutput, ValidatedRepoPath, LFS_HEAD_PEEK_BYTES, LFS_POINTER_VERSION_PREFIX,
+    MAX_READONLY_DIFF_FILE_BYTES, READONLY_GIT_TIMEOUT,
 };
 use crate::env_fix::CancellationToken;
 use crate::env_fix::ProcessRunner;
@@ -14,7 +14,6 @@ use crate::ipc::AppError;
 use crate::ipc::HeadKind;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 
 /// Git 二进制嗅探前缀窗口大小（与 Git `buffer_is_binary` 的 8000 字节约定一致）
@@ -37,6 +36,7 @@ pub(super) fn build_raw_diff_args(
             args.push(OsString::from("--no-color"));
             args.push(OsString::from("--no-ext-diff"));
             args.push(OsString::from("--no-textconv"));
+            args.push(OsString::from("--unified=3"));
             args.push(OsString::from("--binary"));
             if head_kind == HeadKind::Unborn {
                 args.push(OsString::from(empty_tree_oid));
@@ -46,6 +46,7 @@ pub(super) fn build_raw_diff_args(
             args.push(OsString::from("--no-color"));
             args.push(OsString::from("--no-ext-diff"));
             args.push(OsString::from("--no-textconv"));
+            args.push(OsString::from("--unified=3"));
             args.push(OsString::from("--binary"));
         }
     }
@@ -100,12 +101,22 @@ pub(super) enum WorktreeFileForDiff {
     Regular { mode: u32, bytes: Vec<u8> },
 }
 
-/// 安全只读读取工作区仓内普通文件（拒绝符号链接、非普通文件、越界路径与超限体积；读取前后核验描述符身份防 TOCTOU）
+/// 安全只读分块读取工作区仓内普通文件（拒绝符号链接、非普通文件、越界路径与超限体积；块间检查取消并核验描述符身份，P1-01 / P1-R3-06）
 pub(super) fn read_worktree_file_for_diff(
     canonical_worktree_root: &Path,
     rel_path: &Path,
+    cancel: Option<&CancellationToken>,
 ) -> Result<WorktreeFileForDiff, AppError> {
-    let Some(opened) = open_regular_worktree_file_safely(canonical_worktree_root, rel_path, true)?
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("读取工作区文件 '{}' 已取消", rel_path.display()),
+            None,
+            None,
+        ));
+    }
+    let Some(mut opened) =
+        open_regular_worktree_file_safely(canonical_worktree_root, rel_path, true)?
     else {
         return Ok(WorktreeFileForDiff::Missing);
     };
@@ -117,23 +128,17 @@ pub(super) fn read_worktree_file_for_diff(
         )));
     }
 
-    let mut bytes = Vec::with_capacity(file_len.min(64 * 1024) as usize);
-    let mut limited = opened.file.take(MAX_READONLY_DIFF_FILE_BYTES + 1);
-    limited.read_to_end(&mut bytes).map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to read worktree file {}: {err}",
-            opened.canonical_path.display()
-        ))
-    })?;
-    if (bytes.len() as u64) > MAX_READONLY_DIFF_FILE_BYTES {
-        return Err(AppError::invalid_input(format!(
-            "File grew beyond maximum readonly diff size limit ({MAX_READONLY_DIFF_FILE_BYTES} bytes)"
-        )));
-    }
+    let label = rel_path.to_string_lossy();
+    let bytes = read_open_file_bounded_cancellable(
+        &mut opened.file,
+        Some(file_len),
+        MAX_READONLY_DIFF_FILE_BYTES,
+        cancel,
+        &label,
+    )?;
 
-    let file_after = limited.into_inner();
     verify_opened_worktree_file_identity(
-        &file_after,
+        &opened.file,
         canonical_worktree_root,
         rel_path,
         &opened.canonical_path,
@@ -169,8 +174,10 @@ pub(super) async fn read_untracked_file_raw_diff(
 
     let wt_owned = binding.worktree_root.clone();
     let rel_owned = valid_target.rel_path.clone();
-    let wt_file =
-        tokio::task::spawn_blocking(move || read_worktree_file_for_diff(&wt_owned, &rel_owned))
+    let cancel_owned = cancel.cloned();
+    let wt_file = tokio::task::spawn_blocking(move || {
+        read_worktree_file_for_diff(&wt_owned, &rel_owned, cancel_owned.as_ref())
+    })
             .await
             .map_err(|err| {
                 AppError::internal_error(format!("Failed joining untracked file read task: {err}"))

@@ -40,6 +40,8 @@ pub struct EnvFixState {
     pub(super) refresh_started: Arc<AtomicBool>,
     pub(super) isolated_mode: Arc<AtomicBool>,
     pub(super) isolated_git_env_overrides: Arc<RwLock<Vec<(OsString, OsString)>>>,
+    /// 独立隔离实例的 Git 隔离环境创建失败诊断（P0-R8-05：持久化保存，未修复前一切 Git 子进程按 fail-closed 直接拒绝）
+    pub(super) isolation_init_error: Arc<RwLock<Option<String>>>,
 }
 
 pub(super) enum RefreshExtractOutcome {
@@ -115,23 +117,151 @@ impl EnvFixState {
             refresh_started: Arc::new(AtomicBool::new(false)),
             isolated_mode: Arc::new(AtomicBool::new(false)),
             isolated_git_env_overrides: Arc::new(RwLock::new(Vec::new())),
+            isolation_init_error: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// 启用 D0 显式隔离模式：禁用真实登录 Shell（`$SHELL -lc`）后台刷新并绑定进程级默认 Git 隔离环境变量（P1-01 / P1-02）
+    /// 按指定目标平台的环境变量键名语义与“后覆盖前”最终生效顺序校验隔离覆盖是否完整（P0-R8-05 / P0-R9-01）：
+    /// - macOS / Linux 严格区分大小写（拒绝小写 `home`、`git_config_global` 等）；Windows 按大小写不敏感匹配；
+    /// - 同一键多次出现时仅以最后一次生效值为准（先有合法值后被置空必须判定不完整）；
+    /// - `HOME`、`USERPROFILE`、`XDG_CONFIG_HOME`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM` 的最终生效值均须存在且非空。
+    pub fn has_complete_git_isolation_envs_for_target(
+        target: PlatformTarget,
+        envs: &[(OsString, OsString)],
+    ) -> bool {
+        const REQUIRED_KEYS: &[&str] = &[
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ];
+        REQUIRED_KEYS.iter().all(|req| {
+            let req_os = OsStr::new(req);
+            envs.iter()
+                .rev()
+                .find(|(k, _)| platform::env_keys_match_for_target(target, k, req_os))
+                .is_some_and(|(_, v)| !v.is_empty())
+        })
+    }
+
+    /// 校验给定环境变量覆盖集合在当前宿主平台下的最终生效值是否完整包含独立隔离 Git 所需的全部核心键（P0-R8-05 / P0-R9-01）
+    pub fn has_complete_git_isolation_envs(envs: &[(OsString, OsString)]) -> bool {
+        Self::has_complete_git_isolation_envs_for_target(platform::current_platform(), envs)
+    }
+
+    /// 持久记录独立隔离实例的 Git 隔离环境创建失败状态（P0-R8-05，fail-closed）：
+    /// 同时启用 D0 隔离标志并禁止后续任何 Git 探测/子进程在缺失隔离覆盖的情况下继续放行。
+    pub fn mark_isolation_init_failed(&self, reason: impl Into<String>) {
+        self.isolated_mode.store(true, Ordering::Release);
+        self.refresh_started.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .isolation_init_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(reason.into());
+        }
+    }
+
+    /// 读取当前持久记录的 Git 隔离环境初始化失败原因（正常时为 `None`）
+    pub fn isolation_init_error(&self) -> Option<String> {
+        self.isolation_init_error
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 启用 D0 显式隔离模式：禁用真实登录 Shell（`$SHELL -lc`）后台刷新并绑定进程级默认 Git 隔离环境变量（P1-01 / P1-02 / P0-R8-05）
     pub fn configure_isolation(&self, git_env_overrides: Vec<(OsString, OsString)>) {
         self.isolated_mode.store(true, Ordering::Release);
         self.refresh_started.store(true, Ordering::SeqCst);
+        let complete = Self::has_complete_git_isolation_envs(&git_env_overrides);
         let mut guard = self
             .isolated_git_env_overrides
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = git_env_overrides;
+        drop(guard);
+        // 仅当新注入了完整有效的隔离覆盖（如后续显式挂载了合法隔离运行时）时才清除历史初始化失败标记；空/不完整覆盖绝不抹除失败状态
+        if complete {
+            let mut err_guard = self
+                .isolation_init_error
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *err_guard = None;
+        }
     }
 
     /// 判断当前环境状态是否处于 D0 隔离模式（本实例显式启用或进程设置了 `TURRET_ISOLATED_DATA_DIR`）
     pub fn is_d0_isolated(&self) -> bool {
         self.isolated_mode.load(Ordering::Acquire) || crate::desktop::is_isolated_data_dir_env_set()
+    }
+
+    /// 核验当前实例在启动 Git 子进程前的隔离环境完整性（P0-R8-05，fail-closed）：
+    /// - 存在持久初始化失败诊断时立即返回错误；
+    /// - 处于 D0 隔离模式时，绝不只凭 `is_d0_isolated()` 放行，必须核验进程隔离运行时或合并后的有效覆盖已完整包含 `HOME`/`USERPROFILE`/`XDG_CONFIG_HOME`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG_NOSYSTEM`；
+    /// - 非隔离生产实例直接放行。
+    pub fn ensure_git_isolation_ready(
+        &self,
+        extra_envs: &[(OsString, OsString)],
+    ) -> Result<(), AppError> {
+        if let Some(reason) = self.isolation_init_error() {
+            return Err(AppError::io_error(format!(
+                "独立隔离实例的 Git 隔离环境初始化失败，已按 fail-closed 拒绝执行 Git 操作: {reason}"
+            )));
+        }
+        if !self.is_d0_isolated() {
+            return Ok(());
+        }
+        let mut merged = self.default_git_env_overrides();
+        if merged.is_empty() && crate::desktop::is_isolated_data_dir_env_set() {
+            if let Some(iso) = crate::desktop::get_initialized_isolated_runtime()? {
+                merged = iso.git_env_overrides();
+            }
+        }
+        merged.extend(extra_envs.iter().cloned());
+        if !Self::has_complete_git_isolation_envs(&merged) {
+            return Err(AppError::io_error(
+                "当前 D0 隔离实例缺少完整的隔离 Git 环境变量覆盖（HOME/USERPROFILE/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_CONFIG_NOSYSTEM），已按 fail-closed 拒绝启动 Git 子进程",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 在直接执行已构造 `std::process::Command` 前复核命令自身实际携带的隔离环境变量完整性（P0-R8-05 / P0-R9-01）：
+    /// 绝不借实例 `default_git_env_overrides` 代替命令实际环境放行，确保即将 `spawn` 的子进程真正持有完整且非空的隔离覆盖。
+    pub fn ensure_git_isolation_ready_for_command(
+        &self,
+        cmd: &std::process::Command,
+    ) -> Result<(), AppError> {
+        if let Some(reason) = self.isolation_init_error() {
+            return Err(AppError::io_error(format!(
+                "独立隔离实例的 Git 隔离环境初始化失败，已按 fail-closed 拒绝执行 Git 操作: {reason}"
+            )));
+        }
+        if !self.is_d0_isolated() {
+            return Ok(());
+        }
+        let has_local_defaults = !self
+            .isolated_git_env_overrides
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if !has_local_defaults && crate::desktop::is_isolated_data_dir_env_set() {
+            let _ = crate::desktop::get_initialized_isolated_runtime()?;
+        }
+        let cmd_envs: Vec<(OsString, OsString)> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+            .collect();
+        if !Self::has_complete_git_isolation_envs(&cmd_envs) {
+            return Err(AppError::io_error(
+                "当前 D0 隔离实例的 Git 子进程命令缺少完整的隔离环境变量覆盖（HOME/USERPROFILE/XDG_CONFIG_HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_CONFIG_NOSYSTEM），已按 fail-closed 拒绝启动 Git 子进程",
+            ));
+        }
+        Ok(())
     }
 
     /// 读取当前环境状态生效的默认 Git 隔离环境变量覆盖（非隔离模式为空；进程隔离启动时覆盖 `git --version` 等全部子进程）

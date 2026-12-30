@@ -141,7 +141,7 @@ pub(super) async fn collect_ignored_untracked_worktree_paths(
         OsString::from("--exclude-standard"),
         OsString::from("-z"),
     ];
-    let files_cmd = build_readonly_aux_git_command(runner, ctx, &files_args, extra_envs);
+    let files_cmd = build_readonly_aux_git_command(runner, ctx, &files_args, extra_envs)?;
     let files_out = runner
         .run_command(files_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -190,7 +190,7 @@ pub(super) async fn collect_ignored_untracked_worktree_paths(
         OsString::from("--directory"),
         OsString::from("-z"),
     ];
-    let dirs_cmd = build_readonly_aux_git_command(runner, ctx, &dirs_args, extra_envs);
+    let dirs_cmd = build_readonly_aux_git_command(runner, ctx, &dirs_args, extra_envs)?;
     let dirs_out = runner
         .run_command(dirs_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -342,7 +342,7 @@ pub(super) async fn detect_effective_rebase_merges_for_sync(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     bool_cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let bool_out = runner
         .run_command(bool_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -387,7 +387,7 @@ pub(super) async fn detect_effective_rebase_merges_for_sync(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     raw_cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let raw_out = runner
         .run_command(raw_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))

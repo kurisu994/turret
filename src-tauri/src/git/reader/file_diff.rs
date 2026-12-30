@@ -11,8 +11,9 @@ use super::{
     probe_and_verify_live_source_anchor, probe_and_verify_live_source_anchor_internal,
     probe_binary_byte_size_readonly, read_commit_file_diff_with_env_internal,
     read_tracked_image_sides, read_untracked_structured_diff_direct, read_worktree_image_source,
-    try_build_cached_image_diff, validate_and_resolve_repo_path, validate_diff_request_versions,
-    validate_repo_path_syntax, verify_active_repo_session, verify_bound_source_anchor,
+    record_diff_verified_worktree_target, try_build_cached_image_diff,
+    validate_and_resolve_repo_path, validate_diff_request_versions, validate_repo_path_syntax,
+    verify_active_repo_session, verify_bound_source_anchor,
     verify_live_repo_paths_match_handle_async, verify_live_repo_paths_match_handle_sync,
     CachedFileDiff, CachedFileDiffPayload, DiffFingerprintPayload, DiffSessionCacheKey,
     DiffSourceAnchorKey, GitRepoBinding, ImageDiffBuildInput, LiveAnchorProbeCtx,
@@ -144,6 +145,7 @@ pub(super) async fn read_file_diff_with_env_internal(
         validated: &validated,
         canonical_repo_path: &canonical_repo_path,
         basis: raw_basis,
+        cancel: None,
     };
 
     // P1-05 读前实时来源一致性校验：核对规范 git_dir、HEAD、.git/index 指纹与目标文件来源
@@ -247,6 +249,28 @@ pub(super) async fn read_file_diff_with_env_internal(
             ));
         }
         verify_active_repo_session(handle, &session_token, "cached diff read")?;
+        // P1-R4-02：缓存命中且全部校验通过后同样确保按需登记已核验工作区目标指纹
+        if let LiveDiffTargetAnchor::Unstaged(ref wt_fp) = before_anchor.target {
+            if !record_diff_verified_worktree_target(
+                &snapshot,
+                &fixed,
+                session_token.session_generation(),
+                &before_anchor.canonical_worktree_root,
+                &before_anchor.canonical_git_dir,
+                &canonical_repo_path,
+                wt_fp.clone(),
+            ) {
+                return Err(make_stale_state_error(
+                    handle,
+                    format!(
+                        "Worktree target fingerprint drifted for '{}' at version (state={}, index={}); refresh repository snapshot before retrying",
+                        request.repo_path, snapshot.state_version, snapshot.index_version
+                    ),
+                ));
+            }
+        }
+        // P1-R5-10：来源锚点可能因 256 容量淘汰而先于解析缓存失效；缓存命中并完成全部来源/版本/会话核验后必须同步重绑锚点，确保后续 Hunk 写入可用
+        bind_source_anchor(anchor_key, before_anchor);
         // 所有来源、版本与活跃会话复核全部通过后，为本次消费方签发独立图片预览租约（P1-07 / P1-08）
         attach_fresh_image_preview_leases(
             &cached,
@@ -272,7 +296,7 @@ pub(super) async fn read_file_diff_with_env_internal(
             let anchor_cloned = before_anchor.clone();
             let target_git_path_cloned = target_git_path.clone();
             tokio::task::spawn_blocking(move || -> Result<Option<CachedFileDiff>, AppError> {
-                let Some((mode, source)) = read_worktree_image_source(&wt_owned, &rel_owned)?
+                let Some((mode, source)) = read_worktree_image_source(&wt_owned, &rel_owned, None)?
                 else {
                     return Ok(None);
                 };
@@ -308,7 +332,7 @@ pub(super) async fn read_file_diff_with_env_internal(
             let wt_owned = before_anchor.canonical_worktree_root.clone();
             let rel_owned = validated.rel_path.clone();
             let untracked = tokio::task::spawn_blocking(move || {
-                read_untracked_structured_diff_direct(&wt_owned, &rel_owned)
+                read_untracked_structured_diff_direct(&wt_owned, &rel_owned, None)
             })
             .await
             .map_err(|err| {
@@ -369,6 +393,7 @@ pub(super) async fn read_file_diff_with_env_internal(
             snapshot: &snapshot,
             validated: &validated,
             canonical_repo_path: &canonical_repo_path,
+            cancel: None,
         };
 
         // P1-06 / P1-09 / P1-10：在完整拉取文本 git diff 前，先执行极轻量 `--raw -z`（不含 `-w`，保留原始路径字节、mode 与原始 blob OID）
@@ -488,6 +513,7 @@ pub(super) async fn read_file_diff_with_env_internal(
                             snapshot_entry,
                             raw_entry: Some(raw_entry),
                             basis: raw_basis,
+                            cancel: None,
                         };
                         let (old_source, new_source) = read_tracked_image_sides(&image_ctx).await?;
                         let old_path_meta = if raw_entry.status_code == b'A' {
@@ -660,6 +686,27 @@ pub(super) async fn read_file_diff_with_env_internal(
         ));
     }
     verify_active_repo_session(handle, &session_token, "diff read")?;
+
+    // P1-R4-02：读前读后来源、版本与活跃会话均复核通过后，按需登记经正式 Diff 验证的目标工作区指纹（解除 16,384 扫描缓存上限卡死 Hunk 写入）
+    if let LiveDiffTargetAnchor::Unstaged(ref wt_fp) = before_anchor.target {
+        if !record_diff_verified_worktree_target(
+            &snapshot,
+            &fixed,
+            session_token.session_generation(),
+            &before_anchor.canonical_worktree_root,
+            &before_anchor.canonical_git_dir,
+            &canonical_repo_path,
+            wt_fp.clone(),
+        ) {
+            return Err(make_stale_state_error(
+                handle,
+                format!(
+                    "Worktree target fingerprint drifted for '{}' at version (state={}, index={}); refresh repository snapshot before retrying",
+                    request.repo_path, snapshot.state_version, snapshot.index_version
+                ),
+            ));
+        }
+    }
 
     // 读前读后来源、版本与活跃会话均复核通过后，再绑定会话锚点、写入缓存并签发图片预览租约句柄（P1-07 / P1-08）
     bind_source_anchor(anchor_key, before_anchor);

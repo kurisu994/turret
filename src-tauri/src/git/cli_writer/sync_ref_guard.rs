@@ -34,7 +34,7 @@ pub(super) async fn verify_sync_branch_name_with_git(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -77,7 +77,7 @@ pub(super) async fn verify_local_branch_exists_for_push(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -213,7 +213,7 @@ pub(super) async fn normalize_and_validate_pure_fetch_source_ref(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     check_cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let check_out = runner
         .run_command(check_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -255,7 +255,7 @@ pub(super) async fn verify_remote_fetch_refspecs_do_not_target_local_heads(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let out = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))

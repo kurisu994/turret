@@ -5,7 +5,7 @@ use super::{
     select_empty_tree_oid, validate_and_resolve_repo_path, GitRepoBinding, OversizedChunkSpan,
     RawDiffBasis, ValidatedRepoPath, READONLY_GIT_TIMEOUT,
 };
-use crate::env_fix::ProcessRunner;
+use crate::env_fix::{CancellationToken, ProcessRunner};
 use crate::git::state;
 use crate::ipc::AppError;
 use crate::ipc::FileChangeStatus;
@@ -22,6 +22,7 @@ pub(super) struct TrackedDiffFetchCtx<'a> {
     pub(super) snapshot: &'a RepoSnapshot,
     pub(super) validated: &'a ValidatedRepoPath,
     pub(super) canonical_repo_path: &'a str,
+    pub(super) cancel: Option<&'a CancellationToken>,
 }
 
 /// `git diff --raw -z` 解析出的单条原始字节元数据记录（不含正文，完整保留非 UTF-8 路径字节与原始 OID）
@@ -210,7 +211,7 @@ pub(super) async fn fetch_tracked_raw_diff_entries(
         ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
-        None,
+        ctx.cancel,
     )
     .await?;
     let (path_specs, detect_copies) = collect_tracked_path_specs(ctx, basis);
@@ -245,7 +246,7 @@ pub(super) async fn fetch_tracked_raw_diff_entries(
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
         basis,
-        None,
+        ctx.cancel,
         READONLY_GIT_TIMEOUT,
         "git diff --raw",
     )
@@ -265,7 +266,7 @@ pub(super) async fn check_tracked_numstat_changed_unfiltered(
         ctx.binding,
         basis,
         Some(ctx.validated.os_path_spec.as_os_str()),
-        None,
+        ctx.cancel,
     )
     .await?;
     let (path_specs, detect_copies) = collect_tracked_path_specs(ctx, basis);
@@ -299,7 +300,7 @@ pub(super) async fn check_tracked_numstat_changed_unfiltered(
         &detected_filters,
         Some(ctx.validated.os_path_spec.as_os_str()),
         basis,
-        None,
+        ctx.cancel,
         READONLY_GIT_TIMEOUT,
         "git diff --numstat",
     )

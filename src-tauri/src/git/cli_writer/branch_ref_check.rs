@@ -41,7 +41,7 @@ pub(super) async fn probe_local_branch_ref_state_with_cancel(
         OsString::from("--"),
         OsString::from(full_ref),
     ];
-    let sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs);
+    let sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs)?;
     let sym_out = runner
         .run_command(sym_cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -156,7 +156,7 @@ pub(super) async fn read_exact_ref_oid_with_cancel(
         OsString::from("--"),
         OsString::from(full_ref),
     ];
-    let mut cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let mut cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     cmd.env("LC_ALL", "C");
     cmd.env("LANG", "C");
     cmd.env("LANGUAGE", "C");
@@ -309,7 +309,7 @@ pub(super) async fn find_worktree_using_branch_with_cancel(
         OsString::from("list"),
         OsString::from("--porcelain"),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -436,7 +436,7 @@ pub(super) async fn read_branch_upstream_ref_with_cancel(
         OsString::from("--format=%(upstream)"),
         OsString::from(full_ref),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -491,7 +491,7 @@ pub(super) async fn is_commit_ancestor(
         OsString::from(ancestor_oid),
         OsString::from(descendant_rev),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -537,7 +537,7 @@ pub(super) async fn resolve_commit_oid_with_cancel(
         OsString::from("--quiet"),
         OsString::from(spec),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner
         .run_command(cmd, cancel, Some(AUX_GIT_TIMEOUT))
         .await?;

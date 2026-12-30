@@ -4687,3 +4687,116 @@ fn test_head_full_branch_ref_preserves_special_plus_branch_name_without_force_am
     assert!(full_local_branch_ref("refs/heads/main").is_err());
     assert!(full_local_branch_ref("-leading-dash").is_err());
 }
+
+/// P0-R7-05：状态只读探针（`build_isolated_readonly_git_command`）必须始终禁用 `core.fsmonitor=false`、
+/// 禁用 `core.splitIndex=false`、设置 `GIT_NO_LAZY_FETCH=1`，并在 D0 隔离模式下额外阻断 `core.hooksPath` 与宿主认证。
+#[test]
+fn test_r8_p0_05_state_probe_command_enforces_fsmonitor_false_no_lazy_fetch_and_d0_hooks_path() {
+    let repo = init_real_repo("r8_p0_05_state_cmd_policy");
+    let paths = resolve_git_paths(&repo.path).expect("resolve paths");
+
+    // 1. 普通非隔离 EnvFixState 也必须强制 core.fsmonitor=false、core.splitIndex=false 与 GIT_NO_LAZY_FETCH=1
+    let plain_env = EnvFixState::new();
+    let plain_cmd = build_isolated_readonly_git_command(
+        &paths,
+        &plain_env,
+        &[(
+            std::ffi::OsString::from("GIT_NO_LAZY_FETCH"),
+            std::ffi::OsString::from("0"),
+        )],
+        &["--no-optional-locks", "status", "--porcelain=v1", "-z"],
+    )
+    .expect("build plain state probe command");
+    let plain_args: Vec<String> = plain_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        plain_args.iter().any(|a| a == "core.fsmonitor=false"),
+        "state probe MUST disable core.fsmonitor=false, args={plain_args:?}"
+    );
+    assert!(
+        plain_args.iter().any(|a| a == "core.splitIndex=false"),
+        "state probe MUST set core.splitIndex=false, args={plain_args:?}"
+    );
+    let plain_envs: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> =
+        plain_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+    assert_eq!(
+        plain_envs.get(std::ffi::OsStr::new("GIT_NO_LAZY_FETCH")),
+        Some(&Some(std::ffi::OsString::from("1"))),
+        "state probe MUST enforce GIT_NO_LAZY_FETCH=1 even if caller passes 0"
+    );
+    assert_eq!(
+        plain_envs.get(std::ffi::OsStr::new("GIT_OPTIONAL_LOCKS")),
+        Some(&Some(std::ffi::OsString::from("0")))
+    );
+
+    // 2. D0 隔离 EnvFixState 额外强制 core.hooksPath / core.askPass / credential.helper / GIT_SSH_COMMAND
+    let d0_iso_root = crate::platform::ExclusiveTempDir::new_or_panic("r8_p0_05_d0_env");
+    let d0_home = d0_iso_root.path().join("home");
+    let d0_xdg = d0_iso_root.path().join("xdg");
+    let d0_global = d0_iso_root.path().join("global.gitconfig");
+    let d0_system = d0_iso_root.path().join("system.gitconfig");
+    std::fs::create_dir_all(&d0_home).expect("mkdir d0_home");
+    std::fs::create_dir_all(&d0_xdg).expect("mkdir d0_xdg");
+    std::fs::write(&d0_global, b"").expect("write d0_global");
+    std::fs::write(&d0_system, b"").expect("write d0_system");
+    let d0_env = EnvFixState::new();
+    d0_env.configure_isolation(vec![
+        (
+            std::ffi::OsString::from("HOME"),
+            d0_home.as_os_str().to_os_string(),
+        ),
+        (
+            std::ffi::OsString::from("USERPROFILE"),
+            d0_home.as_os_str().to_os_string(),
+        ),
+        (
+            std::ffi::OsString::from("XDG_CONFIG_HOME"),
+            d0_xdg.as_os_str().to_os_string(),
+        ),
+        (
+            std::ffi::OsString::from("GIT_CONFIG_GLOBAL"),
+            d0_global.as_os_str().to_os_string(),
+        ),
+        (
+            std::ffi::OsString::from("GIT_CONFIG_SYSTEM"),
+            d0_system.as_os_str().to_os_string(),
+        ),
+        (
+            std::ffi::OsString::from("GIT_CONFIG_NOSYSTEM"),
+            std::ffi::OsString::from("1"),
+        ),
+    ]);
+    let d0_cmd = build_isolated_readonly_git_command(
+        &paths,
+        &d0_env,
+        &[],
+        &["--no-optional-locks", "symbolic-ref", "-q", "HEAD"],
+    )
+    .expect("build d0 state probe command");
+    let d0_args: Vec<String> = d0_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(d0_args.iter().any(|a| a == "core.fsmonitor=false"));
+    assert!(d0_args.iter().any(|a| a.starts_with("core.hooksPath=")));
+    assert!(d0_args.iter().any(|a| a == "core.askPass="));
+    assert!(d0_args.iter().any(|a| a == "credential.helper="));
+    let d0_envs: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> =
+        d0_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+    assert_eq!(
+        d0_envs.get(std::ffi::OsStr::new("GIT_NO_LAZY_FETCH")),
+        Some(&Some(std::ffi::OsString::from("1")))
+    );
+    assert_eq!(
+        d0_envs.get(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM")),
+        Some(&Some(std::ffi::OsString::from("1")))
+    );
+}

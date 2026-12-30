@@ -1,21 +1,30 @@
 //! 只读 git status 摘要解析。
 
 use super::{
-    build_isolated_readonly_git_command, run_std_command_with_timeout, PorcelainStatusSummary,
-    RepoGitPaths, GIT_READONLY_PROBE_TIMEOUT,
+    build_isolated_readonly_git_command, run_std_command_with_timeout_cancellable,
+    PorcelainStatusSummary, RepoGitPaths, GIT_READONLY_PROBE_TIMEOUT,
 };
-use crate::env_fix::EnvFixState;
+use crate::env_fix::{CancellationToken, EnvFixState};
 use crate::ipc::AppError;
 use crate::platform::GitRawPath;
 use std::ffi::OsString;
 
-/// 执行无锁只读 `git status --porcelain=v1 -z -uall` 获取工作区与暂存区摘要
+/// 执行无锁只读 `git status --porcelain=v1 -z -uall` 获取工作区与暂存区摘要（支持可选取消令牌，P1-R5-07）
 pub(super) fn run_readonly_porcelain_status(
     paths: &RepoGitPaths,
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
+    cancel: Option<&CancellationToken>,
 ) -> Result<PorcelainStatusSummary, AppError> {
     let worktree_root = &paths.worktree_root;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("git status in {} cancelled", worktree_root.display()),
+            None,
+            None,
+        ));
+    }
     let cmd = build_isolated_readonly_git_command(
         paths,
         env_state,
@@ -29,12 +38,22 @@ pub(super) fn run_readonly_porcelain_status(
             "-z",
             "-uall",
         ],
-    );
-    let output = run_std_command_with_timeout(
+    )?;
+    let output = run_std_command_with_timeout_cancellable(
         cmd,
         GIT_READONLY_PROBE_TIMEOUT,
+        cancel,
         &format!("git status in {}", worktree_root.display()),
     )?;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            format!("git status in {} cancelled", worktree_root.display()),
+            None,
+            None,
+        ));
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

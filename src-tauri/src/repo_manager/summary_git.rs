@@ -99,7 +99,9 @@ pub(super) fn build_readonly_git_summary_command(
         policy: template_spec.policy,
     };
     let mut cmd = platform::build_std_command_os(&os_spec);
-    for (k, v) in extra_envs {
+    // P0-R9-01：先注入默认隔离覆盖，再按后覆盖前叠加 extra_envs，确保部分覆盖时同步摘要命令仍携带完整隔离环境
+    let default_envs = env_state.default_git_env_overrides();
+    for (k, v) in default_envs.iter().chain(extra_envs.iter()) {
         if !is_summary_protected_env_key(k) {
             cmd.env(k, v);
         }
@@ -204,11 +206,16 @@ pub(super) fn wait_sync_pipe_until(
     (guard.done, guard.failed, guard.buf.clone())
 }
 
-/// 通过 `crate::platform::spawn_supervised_std` 受监管并带超时执行同步只读 Git 摘要命令（超时自动整树终止）
+/// 通过 `crate::platform::spawn_supervised_std` 受监管并带超时执行同步只读 Git 摘要命令（超时自动整树终止；启动前强制核验最终 Command 隔离完整性，P0-R9-01）
 pub(super) fn run_supervised_std_summary_cmd(
-    cmd: std::process::Command,
+    env_state: &EnvFixState,
+    mut cmd: std::process::Command,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
+    if env_state.ensure_git_isolation_ready_for_command(&cmd).is_err() {
+        return None;
+    }
+    platform::strip_unconfigured_inherited_git_env(&mut cmd);
     let deadline = Instant::now() + timeout;
     let (mut child, mut tree) = platform::spawn_supervised_std(cmd).ok()?;
     let stdout_file = child.take_stdout();
@@ -388,6 +395,7 @@ pub(super) fn verify_real_git_repo_identity_sync(
     expected: &CanonicalRepoPaths,
     timeout: Duration,
 ) -> Result<(), AppError> {
+    env_state.ensure_git_isolation_ready(extra_envs)?;
     let cmd = build_readonly_git_summary_command(
         env_state,
         extra_envs,
@@ -401,7 +409,8 @@ pub(super) fn verify_real_git_repo_identity_sync(
             "--is-inside-work-tree",
         ],
     );
-    let stdout = run_supervised_std_summary_cmd(cmd, timeout).ok_or_else(|| {
+    env_state.ensure_git_isolation_ready_for_command(&cmd)?;
+    let stdout = run_supervised_std_summary_cmd(env_state, cmd, timeout).ok_or_else(|| {
         AppError::invalid_input(format!(
             "Path is not a valid Git repository: {}",
             expected.worktree_root.display()
@@ -417,6 +426,7 @@ pub(super) async fn verify_real_git_repo_identity_async(
     expected: &CanonicalRepoPaths,
     timeout: Duration,
 ) -> Result<(), AppError> {
+    env_state.ensure_git_isolation_ready(extra_envs)?;
     let cmd = build_readonly_git_summary_command(
         env_state,
         extra_envs,
@@ -430,6 +440,7 @@ pub(super) async fn verify_real_git_repo_identity_async(
             "--is-inside-work-tree",
         ],
     );
+    env_state.ensure_git_isolation_ready_for_command(&cmd)?;
     let stdout = run_supervised_async_summary_cmd(env_state, cmd, timeout)
         .await
         .ok_or_else(|| {

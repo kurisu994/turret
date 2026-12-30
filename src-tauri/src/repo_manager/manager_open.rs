@@ -104,6 +104,7 @@ impl RepoManager {
 
             let env_state = self.env_state.clone();
             let git_env_overrides = Arc::clone(&self.git_env_overrides);
+            let isolated_trash_policy = Arc::clone(&self.isolated_trash_policy);
             let version_listeners = Arc::clone(&self.version_listeners);
             let init_repo_id = repo_id.clone();
             let init_canonical = canonical.clone();
@@ -164,6 +165,7 @@ impl RepoManager {
                         scan,
                         env_state,
                         git_env_overrides,
+                        isolated_trash_policy,
                         init_coordinator,
                         version_listeners,
                     );

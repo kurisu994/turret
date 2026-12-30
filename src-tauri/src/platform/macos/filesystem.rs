@@ -1,11 +1,455 @@
 //! macOS 文件权限、路径字节、原子替换、受信任 curl、非阻塞读取与非跟随文件探测
 
+use super::super::filesystem::{classify_darwin_acl_entry_probe, compute_restored_posix_mode};
 use super::super::process_probe::is_unix_mode_world_writable;
 use super::super::text_path::probe_dir_case_sensitivity_readonly;
 use super::ffi::{
-    access, clear_fd_nonblock_darwin, geteuid, mkfifo, pathconf, renamex_np, O_CLOEXEC_DARWIN,
-    O_NOFOLLOW_DARWIN, O_NONBLOCK_DARWIN, PC_CASE_SENSITIVE, RENAME_EXCL, X_OK,
+    access, acl_copy_ext_native, acl_copy_int_native, acl_free, acl_get_entry, acl_get_fd_np,
+    acl_init, acl_set_fd_np, acl_size, acl_to_text, clear_fd_nonblock_darwin, fchmod, fgetxattr,
+    flistxattr, fsetxattr, geteuid, mkfifo, open, pathconf, renamex_np, ACL_FIRST_ENTRY_DARWIN,
+    ACL_TYPE_EXTENDED_DARWIN, ENOATTR_DARWIN, ENOENT_DARWIN, ERANGE_DARWIN, O_CLOEXEC_DARWIN,
+    O_DIRECTORY_DARWIN, O_NOFOLLOW_DARWIN, O_NONBLOCK_DARWIN, O_SYMLINK_DARWIN, PC_CASE_SENSITIVE,
+    RENAME_EXCL, X_OK,
 };
+
+/// 单条扩展属性/资源分支最大允许复制体积（64 MiB，超限时拒绝静默丢失并保留原文件，P0-R4-02）
+const MAX_PRESERVED_XATTR_VALUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 可测试的 `flistxattr` 名称列表读取核心（严格区分“零扩展属性”与任何查询错误；绝不将 `ENOTSUP`/`EINVAL` 静默转为空集合，P1-R5-01）
+fn read_xattr_name_list_with<F>(mut list_call: F) -> std::io::Result<Vec<u8>>
+where
+    F: FnMut(Option<&mut [u8]>) -> std::io::Result<usize>,
+{
+    let mut name_buf: Vec<u8> = Vec::new();
+    for _attempt in 0..4 {
+        let needed = list_call(None)?;
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        name_buf.resize(needed, 0);
+        match list_call(Some(name_buf.as_mut_slice())) {
+            Ok(got) => {
+                name_buf.truncate(got);
+                return Ok(name_buf);
+            }
+            Err(err) if err.raw_os_error() == Some(ERANGE_DARWIN) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other(
+        "多次重试仍无法稳定读取 macOS 扩展属性列表（ERANGE），已拒绝替换以防丢失附属内容",
+    ))
+}
+
+/// 基于已打开的 macOS 常规文件描述符读取全部扩展属性与资源分支（含 `com.apple.ResourceFork`，P0-R4-02 / P1-R5-01）
+///
+/// 安全保证：仅当 `flistxattr` 明确返回 `0` 时表示文件确实没有扩展属性；
+/// 任何错误（包含 `ENOTSUP` / `EINVAL` 等）一律 fail-closed 向上传播，绝不静默视为空集合。
+pub(crate) fn read_file_xattrs(file: &std::fs::File) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    let name_buf = read_xattr_name_list_with(|buf_opt| {
+        // SAFETY: fd 为有效已打开文件描述符，options = 0 包含用户 xattr 与 com.apple.ResourceFork
+        let rc = match buf_opt {
+            None => unsafe { flistxattr(fd, std::ptr::null_mut(), 0, 0) },
+            Some(buf) => unsafe {
+                flistxattr(fd, buf.as_mut_ptr().cast::<std::ffi::c_char>(), buf.len(), 0)
+            },
+        };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    })?;
+    if name_buf.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut attrs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for raw_name in name_buf.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let c_name = std::ffi::CString::new(raw_name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "macOS 扩展属性名包含非法 NUL 字节",
+            )
+        })?;
+        let mut value = Vec::new();
+        let mut fetched = false;
+        for attempt in 0..4 {
+            let needed = unsafe { fgetxattr(fd, c_name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            if needed < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ENOATTR_DARWIN) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "读取 macOS 扩展属性 '{}' 时属性并发消失，已拒绝替换以防丢失附属内容",
+                            String::from_utf8_lossy(raw_name)
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            let val_len = needed as usize;
+            if val_len > MAX_PRESERVED_XATTR_VALUE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "文件扩展属性或资源分支 '{}' 体积（{val_len} 字节）超过安全复制上限，已拒绝替换并保留原文件",
+                        String::from_utf8_lossy(raw_name)
+                    ),
+                ));
+            }
+            if val_len == 0 {
+                value.clear();
+                fetched = true;
+                break;
+            }
+            value.resize(val_len, 0);
+            let got = unsafe {
+                fgetxattr(
+                    fd,
+                    c_name.as_ptr(),
+                    value.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            if got < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERANGE_DARWIN) && attempt < 3 {
+                    continue;
+                }
+                return Err(err);
+            }
+            value.truncate(got as usize);
+            fetched = true;
+            break;
+        }
+        if !fetched {
+            return Err(std::io::Error::other(format!(
+                "多次重试仍无法稳定读取 macOS 扩展属性 '{}'",
+                String::from_utf8_lossy(raw_name)
+            )));
+        }
+        attrs.push((raw_name.to_vec(), value));
+    }
+
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(attrs)
+}
+
+/// 以 macOS `O_SYMLINK` 非跟随打开符号链接自身描述符并读取其自身扩展属性与资源分支（绝不跟随链接目标，查询失败 fail-closed，P0-R7-02）
+pub(crate) fn read_symlink_xattrs_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Symlink path contains NUL byte",
+        )
+    })?;
+    // SAFETY: O_SYMLINK 打开符号链接自身（不传 O_NOFOLLOW，macOS 上同时传会返回 ELOOP），随后通过 fstat 严格确认是符号链接
+    let fd = unsafe { open(c_path.as_ptr(), O_SYMLINK_DARWIN | O_CLOEXEC_DARWIN) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected symlink descriptor when reading symlink xattrs",
+        ));
+    }
+    read_file_xattrs(&file)
+}
+
+/// 将原文件的扩展属性与资源分支逐项复制到新临时文件句柄并读回逐字节核验一致（P0-R4-02）
+pub(crate) fn apply_and_verify_file_xattrs(
+    file: &std::fs::File,
+    expected_xattrs: &[(Vec<u8>, Vec<u8>)],
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    if expected_xattrs.is_empty() {
+        return Ok(());
+    }
+    let fd = file.as_raw_fd();
+    let empty_anchor: u8 = 0;
+
+    for (raw_name, value) in expected_xattrs {
+        let c_name = std::ffi::CString::new(raw_name.as_slice()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "macOS 扩展属性名包含非法 NUL 字节",
+            )
+        })?;
+        let ptr = if value.is_empty() {
+            std::ptr::from_ref(&empty_anchor).cast::<std::ffi::c_void>()
+        } else {
+            value.as_ptr().cast::<std::ffi::c_void>()
+        };
+        // SAFETY: fd 为有效临时文件描述符，c_name 与 ptr/len 有效
+        let rc = unsafe { fsetxattr(fd, c_name.as_ptr(), ptr, value.len(), 0, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "复制 macOS 扩展属性/资源分支 '{}' 到临时文件失败（已拒绝替换并保留原文件）: {err}",
+                    String::from_utf8_lossy(raw_name)
+                ),
+            ));
+        }
+    }
+
+    // 读回新临时文件句柄核验每项原扩展属性与资源分支逐字节一致
+    let actual_xattrs = read_file_xattrs(file)?;
+    for (exp_name, exp_val) in expected_xattrs {
+        let matched = actual_xattrs
+            .iter()
+            .any(|(act_name, act_val)| act_name == exp_name && act_val == exp_val);
+        if !matched {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "新临时文件未能完整保留 macOS 扩展属性/资源分支 '{}'，已拒绝替换并保留原文件",
+                    String::from_utf8_lossy(exp_name)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RAII 托管 Darwin `acl_t` 句柄，离开作用域自动调用 `acl_free`
+struct OwnedDarwinAcl(*mut std::ffi::c_void);
+
+impl Drop for OwnedDarwinAcl {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = acl_free(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// 基于已打开的 macOS 常规文件或目录描述符读取扩展文件级 ACL（`ACL_TYPE_EXTENDED`，P1-R6-06 / P1-R7-04）：
+/// - 仅当 `acl_get_fd_np` 返回 `NULL` 且 `errno == ENOENT`，或 `acl_get_entry` 非零且 `acl_to_text` 确认该 `acl_t` 合法且不含任何条目行时才返回 `Ok(None)`；
+/// - 任何查询错误或异常状态一律 fail-closed 向上传播，绝不静默丢弃或视为空 ACL。
+pub(crate) fn read_file_acl(file: &std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: fd 为有效已打开文件描述符，ACL_TYPE_EXTENDED 为 Darwin 原生扩展 ACL 类型
+    let raw = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED_DARWIN) };
+    if raw.is_null() {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ENOENT_DARWIN) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let acl = OwnedDarwinAcl(raw);
+
+    let mut entry: *mut std::ffi::c_void = std::ptr::null_mut();
+    let has_entry = unsafe { acl_get_entry(acl.0, ACL_FIRST_ENTRY_DARWIN, &mut entry) };
+    if has_entry != 0 {
+        // P1-R7-04：绝不把 `acl_get_entry` 的任意非零返回盲目视为空 ACL，须经 `acl_to_text` 交叉确认其确实是合法空 ACL
+        let mut text_len: isize = 0;
+        let text_ptr = unsafe { acl_to_text(acl.0, &mut text_len) };
+        let parsed_text = if text_ptr.is_null() || text_len < 0 {
+            None
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(text_ptr.cast::<u8>(), text_len as usize) };
+            let owned = String::from_utf8(slice.to_vec()).ok();
+            unsafe {
+                let _ = acl_free(text_ptr.cast::<std::ffi::c_void>());
+            }
+            owned
+        };
+        let has_entries = classify_darwin_acl_entry_probe(has_entry, parsed_text.as_deref())?;
+        if !has_entries {
+            return Ok(None);
+        }
+    }
+
+    let size = unsafe { acl_size(acl.0) };
+    if size <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut ext_buf = vec![0u8; size as usize];
+    let copied = unsafe {
+        acl_copy_ext_native(
+            ext_buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            acl.0,
+            size,
+        )
+    };
+    if copied <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    ext_buf.truncate(copied as usize);
+    Ok(Some(ext_buf))
+}
+
+/// 清除已打开 macOS 文件或目录描述符上可能从父目录继承的全部扩展 ACL，并读回核验确实无扩展 ACL（P1-R7-04 / P1-R7-06）
+pub(crate) fn clear_and_verify_file_acl(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let empty_raw = unsafe { acl_init(0) };
+    if empty_raw.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("初始化空 macOS 扩展 ACL 失败（已拒绝继续写入/替换）: {err}"),
+        ));
+    }
+    let empty_acl = OwnedDarwinAcl(empty_raw);
+    let rc = unsafe { acl_set_fd_np(file.as_raw_fd(), empty_acl.0, ACL_TYPE_EXTENDED_DARWIN) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("清除 macOS 文件继承 ACL 失败（已拒绝扩大访问权限）: {err}"),
+        ));
+    }
+
+    if read_file_acl(file)?.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "清除 macOS 文件继承 ACL 后读回核验仍存在扩展 ACL，已按 fail-closed 拒绝继续",
+        ));
+    }
+    Ok(())
+}
+
+/// 将原文件的 macOS 扩展 ACL 状态（含 `None` 无扩展 ACL 状态）精确同步到新临时文件句柄并读回核验一致（P1-R6-06 / P1-R7-04）
+pub(crate) fn apply_and_verify_file_acl(
+    file: &std::fs::File,
+    expected_acl: Option<&[u8]>,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let Some(expected_bytes) = expected_acl else {
+        return clear_and_verify_file_acl(file);
+    };
+
+    let raw = unsafe { acl_copy_int_native(expected_bytes.as_ptr().cast::<std::ffi::c_void>()) };
+    if raw.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("反序列化 macOS 文件级 ACL 失败（已拒绝替换并保留原文件）: {err}"),
+        ));
+    }
+    let acl = OwnedDarwinAcl(raw);
+    let rc = unsafe { acl_set_fd_np(file.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED_DARWIN) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("写入 macOS 文件级 ACL 到临时文件失败（已拒绝替换并保留原文件）: {err}"),
+        ));
+    }
+
+    let actual_acl = read_file_acl(file)?;
+    if actual_acl.as_deref() != Some(expected_bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "新临时文件读回核验 macOS 文件级 ACL 与原文件不一致，已拒绝替换并保留原文件",
+        ));
+    }
+    Ok(())
+}
+
+/// 按 Git 语义基于原文件权限计算整文件恢复后的最终 POSIX 权限（保留 `0600`/`0640` 等非 Git 位，P1-R7-05）
+pub(crate) fn resolve_restored_file_permissions(
+    orig_perms: &std::fs::Permissions,
+    index_is_executable: bool,
+    core_filemode: bool,
+) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    let next_mode = compute_restored_posix_mode(orig_perms.mode(), index_is_executable, core_filemode);
+    std::fs::Permissions::from_mode(next_mode)
+}
+
+/// 经已打开文件描述符强制设为 `mode` 并清除一切从共享父目录继承的扩展 ACL，确认私有权限已生效（写入第一字节前调用，P1-R7-06）
+pub(crate) fn enforce_private_fd_isolation(
+    file: &std::fs::File,
+    expected_mode: u16,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let rc = unsafe { fchmod(file.as_raw_fd(), expected_mode) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    clear_and_verify_file_acl(file)?;
+    let meta = file.metadata()?;
+    let actual_mode = (meta.mode() & 0o777) as u16;
+    if actual_mode != expected_mode {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "新建私有临时对象权限核验失败（期望 0o{expected_mode:o}，实际 0o{actual_mode:o}），已拒绝继续写入"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 以私有权限 `0o700` 原子独占创建隔离临时目录，并在返回前立即清除任何从共享父目录继承的扩展 ACL（P1-R6-08 / P1-R7-06）
+pub(crate) fn create_private_dir_exclusive(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::io::FromRawFd;
+
+    std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    let harden_res: std::io::Result<()> = (|| {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory path contains NUL byte",
+            )
+        })?;
+        let fd = unsafe {
+            open(
+                c_path.as_ptr(),
+                O_DIRECTORY_DARWIN | O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        enforce_private_fd_isolation(&dir_file, 0o700)?;
+        Ok(())
+    })();
+    if let Err(err) = harden_res {
+        return Err(match std::fs::remove_dir(path) {
+            Ok(()) => err,
+            Err(clean_err) => std::io::Error::new(
+                err.kind(),
+                format!(
+                    "{err}（同时清理新建私有目录 '{}' 失败，残留路径已保留: {clean_err}）",
+                    path.display()
+                ),
+            ),
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn set_file_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -47,17 +491,32 @@ pub(crate) fn set_private_file_permissions(path: &std::path::Path) -> std::io::R
     set_file_mode(path, 0o600)
 }
 
-/// 以私有权限（macOS `0o600`）与非跟随语义独占创建常规新文件（绝不覆盖已有文件或跟随符号链接）
+/// 以私有权限（macOS `0o600`）与非跟随语义独占创建常规新文件，并在写入第一字节前清除一切共享父目录继承 ACL；
+/// 创建成功后若权限隔离或校验失败，立即清理空文件并保留清理失败诊断（P1-R7-06 / P2-R7-03）
 pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW_DARWIN | O_CLOEXEC_DARWIN)
         .open(path)?;
-    set_file_mode(path, 0o600)?;
+    if let Err(err) = enforce_private_fd_isolation(&file, 0o600) {
+        drop(file);
+        return Err(match std::fs::remove_file(path) {
+            Ok(()) => err,
+            Err(clean_err) if clean_err.kind() == std::io::ErrorKind::NotFound => err,
+            Err(clean_err) => std::io::Error::new(
+                err.kind(),
+                format!(
+                    "{err}（同时清理新建空临时文件 '{}' 失败，残留路径已保留: {clean_err}）",
+                    path.display()
+                ),
+            ),
+        });
+    }
     Ok(file)
 }
 
@@ -99,6 +558,12 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
         return false;
     };
     unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+}
+
+/// 按 Git `create_ce_mode` 规范依据已打开常规文件的 POSIX 元数据所有者执行位（`0o100`）判定是否记录为 `100755`（P1-R3-07）
+pub(crate) fn is_git_executable_mode(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.file_type().is_file() && (meta.mode() & 0o100) != 0
 }
 
 pub(crate) fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
@@ -535,4 +1000,55 @@ pub(crate) fn is_dir_case_sensitive(dir: &std::path::Path) -> bool {
         }
     }
     probe_dir_case_sensitivity_readonly(dir, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ffi::{EINVAL_DARWIN, ENOTSUP_DARWIN};
+    use super::*;
+
+    #[test]
+    fn macos_flistxattr_fail_closed_on_einval_and_enotsup_while_allowing_zero_attrs() {
+        // 1. 确实没有扩展属性（返回 0）-> 正常允许返回空列表
+        let empty = read_xattr_name_list_with(|buf| {
+            assert!(buf.is_none());
+            Ok(0)
+        })
+        .expect("zero xattrs must succeed");
+        assert!(empty.is_empty());
+
+        // 2. 初次查询返回 ENOTSUP / EINVAL -> 必须传播错误，绝不静默视为空集合（P1-R5-01）
+        for errno in [ENOTSUP_DARWIN, EINVAL_DARWIN] {
+            let err = read_xattr_name_list_with(|_| Err(std::io::Error::from_raw_os_error(errno)))
+                .expect_err("initial flistxattr error must fail closed");
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+
+        // 3. 已取得非零列表长度后第二次实际读取返回 EINVAL / ENOTSUP -> 同样必须传播错误
+        for errno in [ENOTSUP_DARWIN, EINVAL_DARWIN] {
+            let mut calls = 0usize;
+            let err = read_xattr_name_list_with(|buf| {
+                calls += 1;
+                if buf.is_none() {
+                    Ok(16)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                }
+            })
+            .expect_err("second flistxattr error after non-zero size must fail closed");
+            assert_eq!(calls, 2);
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+
+        // 4. 连续 ERANGE 重试耗尽 -> 必须报错而非返回截断/空列表
+        let err_erange = read_xattr_name_list_with(|buf| {
+            if buf.is_none() {
+                Ok(8)
+            } else {
+                Err(std::io::Error::from_raw_os_error(ERANGE_DARWIN))
+            }
+        })
+        .expect_err("exhausted ERANGE retries must fail closed");
+        assert!(err_erange.to_string().contains("ERANGE"));
+    }
 }

@@ -292,7 +292,7 @@ pub(super) async fn branch_delete_internal(
                     false,
                     AuthMode::BackgroundNonInteractive,
                     &extra_envs,
-                );
+                )?;
                 let output = runner
                     .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
                     .await?;
@@ -368,17 +368,18 @@ pub(super) async fn branch_delete_internal(
                     OsString::from("--remove-section"),
                     OsString::from(format!("branch.{branch_name}")),
                 ];
-                let cleanup_cmd = build_write_git_command_with_auth_and_envs(
+                if let Ok(cleanup_cmd) = build_write_git_command_with_auth_and_envs(
                     &runner,
                     &ctx,
                     &cleanup_args,
                     false,
                     AuthMode::BackgroundNonInteractive,
                     &extra_envs,
-                );
-                let _ = runner
-                    .run_command(cleanup_cmd, None, Some(AUX_GIT_TIMEOUT))
-                    .await;
+                ) {
+                    let _ = runner
+                        .run_command(cleanup_cmd, None, Some(AUX_GIT_TIMEOUT))
+                        .await;
+                }
                 Ok::<(), AppError>(())
             },
             move |(), snapshot, rescan_err| async move {

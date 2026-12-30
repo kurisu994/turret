@@ -14,6 +14,10 @@ pub struct RepoManager {
     pub(super) version_listeners: Arc<VersionListenerHub>,
     /// 显式配置的书签持久化目录（`None` 表示未显式配置；独立测试与 Tauri 生产入口通过构造或 `set_data_dir` 注入）
     data_dir: StdMutex<Option<PathBuf>>,
+    /// 由显式隔离构造（`with_env_and_data_dir` / `with_data_dir`）或 `mount_isolated_runtime_to_services` 单次冻结的隔离废纸篓策略；
+    /// 正式桌面启动通过 `new`/`shared` + `set_data_dir` 配置应用数据目录时此项保持 `NotExplicitlyIsolated`，
+    /// 冻结结果通过 `Arc<StdMutex<_>>` 与全部 `RepoHandle` 同源共享，冻结失败错误持久保留且不可降级（P0-07 / P1-N01 / P0-R7-06）。
+    pub(super) isolated_trash_policy: Arc<StdMutex<IsolatedTrashPolicy>>,
     /// 未显式配置时按需缓存的默认数据目录（与 `data_dir` 分离，确保 `has_configured_data_dir()` 语义精确）
     fallback_data_dir: StdMutex<Option<PathBuf>>,
     /// 可选绑定的专属 `WatcherManager`（独立 `AppState` 注入自身实例以彻底隔离，未绑定时按精确代次回退 `shared()`）
@@ -41,22 +45,40 @@ impl RepoManager {
     }
 }
 impl RepoManager {
-    /// 为隔离应用数据目录实例建立独立于 `data_dir` 之外的默认 Git 隔离环境，阻断首次扫描前的宿主 `HOME`/`~/.gitconfig` 继承（RES-R1-P1-04）
-    fn build_default_isolated_git_env() -> (
-        Option<Arc<crate::platform::ExclusiveTempDir>>,
-        Vec<(OsString, OsString)>,
-    ) {
-        let Ok(iso_dir) = crate::platform::ExclusiveTempDir::new("turret-state-git-iso") else {
-            return (None, Vec::new());
-        };
+    /// 为隔离应用数据目录实例建立独立于 `data_dir` 之外的默认 Git 隔离环境，阻断首次扫描前的宿主 `HOME`/`~/.gitconfig` 继承（RES-R1-P1-04 / P0-R8-05）：
+    /// 临时目录、home/xdg 子目录与 global/system 配置文件中任一步骤创建失败均返回错误，绝不静默忽略或以空覆盖继续放行。
+    fn build_default_isolated_git_env_with_factory<F>(
+        create_temp_dir: F,
+    ) -> Result<(Arc<crate::platform::ExclusiveTempDir>, Vec<(OsString, OsString)>), String>
+    where
+        F: FnOnce(&str) -> std::io::Result<crate::platform::ExclusiveTempDir>,
+    {
+        let iso_dir = create_temp_dir("turret-state-git-iso")
+            .map_err(|err| format!("创建隔离 Git 环境根目录失败: {err}"))?;
         let home_dir = iso_dir.path().join("home");
         let xdg_dir = iso_dir.path().join("xdg");
         let global_cfg = iso_dir.path().join("global.gitconfig");
         let system_cfg = iso_dir.path().join("system.gitconfig");
-        let _ = fs::create_dir_all(&home_dir);
-        let _ = fs::create_dir_all(&xdg_dir);
-        let _ = fs::write(&global_cfg, b"");
-        let _ = fs::write(&system_cfg, b"");
+        fs::create_dir_all(&home_dir)
+            .map_err(|err| format!("创建隔离 HOME 目录 '{}' 失败: {err}", home_dir.display()))?;
+        fs::create_dir_all(&xdg_dir).map_err(|err| {
+            format!(
+                "创建隔离 XDG_CONFIG_HOME 目录 '{}' 失败: {err}",
+                xdg_dir.display()
+            )
+        })?;
+        fs::write(&global_cfg, b"").map_err(|err| {
+            format!(
+                "创建隔离 GIT_CONFIG_GLOBAL 文件 '{}' 失败: {err}",
+                global_cfg.display()
+            )
+        })?;
+        fs::write(&system_cfg, b"").map_err(|err| {
+            format!(
+                "创建隔离 GIT_CONFIG_SYSTEM 文件 '{}' 失败: {err}",
+                system_cfg.display()
+            )
+        })?;
         let envs = vec![
             (OsString::from("HOME"), home_dir.as_os_str().to_os_string()),
             (
@@ -79,7 +101,7 @@ impl RepoManager {
             (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
             (OsString::from("GCM_INTERACTIVE"), OsString::from("never")),
         ];
-        (Some(Arc::new(iso_dir)), envs)
+        Ok((Arc::new(iso_dir), envs))
     }
 }
 impl RepoManager {
@@ -93,6 +115,9 @@ impl RepoManager {
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
             data_dir: StdMutex::new(None),
+            isolated_trash_policy: Arc::new(StdMutex::new(
+                IsolatedTrashPolicy::NotExplicitlyIsolated,
+            )),
             fallback_data_dir: StdMutex::new(None),
             watcher_registry: StdMutex::new(None),
             bookmark_lock: Arc::new(StdMutex::new(())),
@@ -115,17 +140,77 @@ impl RepoManager {
     }
 }
 impl RepoManager {
-    /// 使用指定 `EnvFixState` 与独占应用数据目录构造隔离的仓库管理器实例（P0-06 & RES-R1-P1-04：默认预注入隔离 Git 环境变量）
+    /// 使用指定 `EnvFixState` 与独占应用数据目录构造隔离的仓库管理器实例（P0-06 & RES-R1-P1-04 & P0-07 & P0-R7-05 & P0-R8-05）：
+    /// 默认预注入完整隔离 Git 环境变量、启用 D0 隔离并单次冻结隔离废纸篓策略；
+    /// 若传入的 `env_state` 尚未具备完整隔离覆盖且新建隔离环境失败，持久标记初始化失败并 fail-closed 拒绝后续一切 Git 操作。
     pub fn with_env_and_data_dir(env_state: EnvFixState, data_dir: impl Into<PathBuf>) -> Self {
-        let (iso_dir, default_envs) = Self::build_default_isolated_git_env();
+        Self::with_env_and_data_dir_with_iso_factory(
+            env_state,
+            data_dir,
+            crate::platform::ExclusiveTempDir::new,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_env_and_data_dir_with_iso_factory_for_test<F>(
+        env_state: EnvFixState,
+        data_dir: impl Into<PathBuf>,
+        create_temp_dir: F,
+    ) -> Self
+    where
+        F: FnOnce(&str) -> std::io::Result<crate::platform::ExclusiveTempDir>,
+    {
+        Self::with_env_and_data_dir_with_iso_factory(env_state, data_dir, create_temp_dir)
+    }
+
+    fn with_env_and_data_dir_with_iso_factory<F>(
+        env_state: EnvFixState,
+        data_dir: impl Into<PathBuf>,
+        create_temp_dir: F,
+    ) -> Self
+    where
+        F: FnOnce(&str) -> std::io::Result<crate::platform::ExclusiveTempDir>,
+    {
+        let data_dir = data_dir.into();
+        let isolated_trash_policy = match crate::desktop::freeze_isolated_trash_dir(&data_dir) {
+            Ok(trash_dir) => IsolatedTrashPolicy::IsolatedDir(trash_dir),
+            Err(err) => IsolatedTrashPolicy::FreezeFailed(err),
+        };
+
+        // P0-R8-05：先检查传入 env_state 是否已完整具备隔离覆盖（例如进程级 TURRET_ISOLATED_DATA_DIR 已初始化或调用方已显式配置完整覆盖）；
+        // 严禁仅凭 is_d0_isolated() 为真或以空覆盖放行。
+        let existing_envs = env_state.default_git_env_overrides();
+        let has_valid_existing = env_state.isolation_init_error().is_none()
+            && env_state.is_d0_isolated()
+            && EnvFixState::has_complete_git_isolation_envs(&existing_envs);
+
+        let (iso_dir, effective_envs) = if env_state.isolation_init_error().is_some() {
+            (None, Vec::new())
+        } else if has_valid_existing {
+            (None, existing_envs)
+        } else {
+            match Self::build_default_isolated_git_env_with_factory(create_temp_dir) {
+                Ok((dir, default_envs)) => {
+                    env_state.configure_isolation(default_envs.clone());
+                    (Some(dir), default_envs)
+                }
+                Err(err_msg) => {
+                    // 持久记录初始化失败状态，后续任何 Git 探测/子进程均按 fail-closed 直接报错，绝不以空覆盖冒充已隔离
+                    env_state.mark_isolation_init_failed(err_msg);
+                    (None, Vec::new())
+                }
+            }
+        };
+
         Self {
             env_state,
-            git_env_overrides: Arc::new(StdMutex::new(default_envs)),
+            git_env_overrides: Arc::new(StdMutex::new(effective_envs)),
             _default_isolated_git_env_dir: iso_dir,
             registry: StdMutex::new(HashMap::new()),
             coordinators: StdMutex::new(HashMap::new()),
             version_listeners: Arc::new(VersionListenerHub::default()),
-            data_dir: StdMutex::new(Some(data_dir.into())),
+            data_dir: StdMutex::new(Some(data_dir)),
+            isolated_trash_policy: Arc::new(StdMutex::new(isolated_trash_policy)),
             fallback_data_dir: StdMutex::new(None),
             watcher_registry: StdMutex::new(None),
             bookmark_lock: Arc::new(StdMutex::new(())),
@@ -180,6 +265,30 @@ impl RepoManager {
     /// 获取当前管理器持有的 `EnvFixState` 引用（供受控读写与克隆子进程复用统一环境解析状态）
     pub fn env_state(&self) -> &EnvFixState {
         &self.env_state
+    }
+
+    /// 返回当前管理器冻结的显式隔离废纸篓策略快照（P0-07 / P0-R7-06）
+    pub(crate) fn isolated_trash_policy(&self) -> IsolatedTrashPolicy {
+        lock_mutex(&self.isolated_trash_policy).clone()
+    }
+
+    /// 供隔离服务挂载（`mount_isolated_runtime_to_services` / `mount_isolated_runtime_to_shared_services`）
+    /// 同步校验并冻结该实例专属的隔离废纸篓目录；冻结失败错误持久记录且绝不降级（P0-R7-06）
+    pub(crate) fn mount_isolated_trash_dir(&self, trash_dir: &Path) -> Result<(), AppError> {
+        let mut guard = lock_mutex(&self.isolated_trash_policy);
+        if let IsolatedTrashPolicy::FreezeFailed(ref existing_err) = *guard {
+            return Err(existing_err.clone());
+        }
+        match crate::desktop::freeze_explicit_isolated_trash_dir(trash_dir) {
+            Ok(frozen) => {
+                *guard = IsolatedTrashPolicy::IsolatedDir(frozen);
+                Ok(())
+            }
+            Err(err) => {
+                *guard = IsolatedTrashPolicy::FreezeFailed(err.clone());
+                Err(err)
+            }
+        }
     }
 }
 impl RepoManager {

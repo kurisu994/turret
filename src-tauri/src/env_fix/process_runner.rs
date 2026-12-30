@@ -20,6 +20,24 @@ impl ProcessRunner {
         self.env_state.is_d0_isolated()
     }
 
+    /// 核验当前执行器在构造或执行 Git 子进程前隔离环境已完整建立（P0-R8-05，fail-closed）
+    pub fn ensure_git_isolation_ready(&self) -> Result<(), AppError> {
+        self.env_state.ensure_git_isolation_ready(&self.extra_envs)
+    }
+
+    /// 核验当前执行器结合单次附加环境变量覆盖后隔离环境已完整建立（P0-R8-05，fail-closed）
+    pub fn ensure_git_isolation_ready_with_extra(
+        &self,
+        extra_envs: &[(OsString, OsString)],
+    ) -> Result<(), AppError> {
+        if extra_envs.is_empty() {
+            return self.ensure_git_isolation_ready();
+        }
+        let mut combined = self.extra_envs.clone();
+        combined.extend(extra_envs.iter().cloned());
+        self.env_state.ensure_git_isolation_ready(&combined)
+    }
+
     /// 测试专用：对已有 `std::process::Command` 执行与 `run_command` 同源的隔离环境补齐与继承 `GIT_*` 剥离，便于精确断言 `git --version` 探针环境
     #[cfg(test)]
     pub(crate) fn prepare_command_envs_for_test(
@@ -31,12 +49,17 @@ impl ProcessRunner {
         Ok(())
     }
 
-    /// 按跨平台环境变量名匹配规则将缺失的受控隔离变量补齐到命令（保留命令上已显式设置的非移除键值，P1-01）
+    /// 按跨平台环境变量名匹配规则将缺失的受控隔离变量补齐到命令（保留命令上已显式设置的非移除键值，并强制执行 P0-R8-05 隔离完整性闸门）
     fn apply_missing_isolation_envs(
         &self,
         cmd: &mut std::process::Command,
         non_interactive: bool,
     ) -> Result<(), AppError> {
+        if let Some(reason) = self.env_state.isolation_init_error() {
+            return Err(AppError::io_error(format!(
+                "独立隔离实例的 Git 隔离环境初始化失败，已按 fail-closed 拒绝执行 Git 操作: {reason}"
+            )));
+        }
         let mut default_iso_envs = self.env_state.default_git_env_overrides();
         if default_iso_envs.is_empty() && crate::desktop::is_isolated_data_dir_env_set() {
             // 进程设置了隔离环境变量但隔离运行时尚未初始化时 fail-closed 拒绝，绝不放行未隔离 Git 子进程
@@ -45,39 +68,49 @@ impl ProcessRunner {
             }
         }
         if self.extra_envs.is_empty() && default_iso_envs.is_empty() {
+            // D0 隔离模式下绝不允许凭空覆盖放行，必须核验命令上本身已完整覆盖隔离变量
+            self.env_state.ensure_git_isolation_ready_for_command(cmd)?;
             return Ok(());
         }
 
-        let is_windows = platform::current_platform() == PlatformTarget::Windows;
+        let target = platform::current_platform();
         let mut explicit_keys: Vec<OsString> = cmd
             .get_envs()
             .filter_map(|(k, v)| v.map(|_| k.to_os_string()))
             .collect();
-        let has_explicit_key = |keys: &[OsString], target: &OsStr| -> bool {
-            keys.iter().any(|existing| {
-                if is_windows {
-                    existing
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(target.as_encoded_bytes())
-                } else {
-                    existing.as_encoded_bytes() == target.as_encoded_bytes()
-                }
-            })
+        let has_explicit_key = |keys: &[OsString], key: &OsStr| -> bool {
+            keys.iter()
+                .any(|existing| platform::env_keys_match_for_target(target, existing, key))
         };
 
-        for (key, value) in self.extra_envs.iter().chain(default_iso_envs.iter()) {
+        // 按实际生效优先级合并：默认隔离覆盖在前，附加 extra_envs 在后（后覆盖前，按当前平台大小写语义去重）
+        let mut effective_overrides: Vec<(OsString, OsString)> = Vec::new();
+        for (key, value) in default_iso_envs.iter().chain(self.extra_envs.iter()) {
             if is_protected_runner_env_key(key) {
                 continue;
             }
             if non_interactive && is_runner_non_interactive_blocked_key(key) {
                 continue;
             }
+            if let Some(slot) = effective_overrides
+                .iter_mut()
+                .find(|(existing_k, _)| platform::env_keys_match_for_target(target, existing_k, key))
+            {
+                slot.0 = key.clone();
+                slot.1 = value.clone();
+            } else {
+                effective_overrides.push((key.clone(), value.clone()));
+            }
+        }
+
+        for (key, value) in &effective_overrides {
             if has_explicit_key(&explicit_keys, key) {
                 continue;
             }
             cmd.env(key, value);
             explicit_keys.push(key.clone());
         }
+        self.env_state.ensure_git_isolation_ready_for_command(cmd)?;
         Ok(())
     }
 
@@ -130,36 +163,25 @@ impl ProcessRunner {
         platform::prepare_process_group(&mut std_cmd);
         let non_interactive = matches!(auth_mode, AuthMode::BackgroundNonInteractive);
         let default_iso_envs = self.env_state.default_git_env_overrides();
-        let is_windows = platform::current_platform() == PlatformTarget::Windows;
-        let mut applied_keys: Vec<OsString> = Vec::new();
-        for (key, value) in self.extra_envs.iter().chain(default_iso_envs.iter()) {
+        // P0-R9-01：先写入默认隔离覆盖，再按顺序叠加 extra_envs（附加覆盖优先且同列表内后覆盖前）
+        for (key, value) in default_iso_envs.iter().chain(self.extra_envs.iter()) {
             if is_protected_runner_env_key(key) {
                 continue;
             }
             if non_interactive && is_runner_non_interactive_blocked_key(key) {
                 continue;
             }
-            let already_set = applied_keys.iter().any(|existing| {
-                if is_windows {
-                    existing
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(key.as_encoded_bytes())
-                } else {
-                    existing.as_encoded_bytes() == key.as_encoded_bytes()
-                }
-            });
-            if already_set {
-                continue;
-            }
             std_cmd.env(key, value);
-            applied_keys.push(key.clone());
         }
         std_cmd.env("PATH", self.env_state.merged_path_env());
         std_cmd
     }
 
-    /// 将 `CommandSpec` 组装为绑定合并 `PATH` 与独立进程组的 `tokio::process::Command`
-    pub fn build_tokio_command(&self, spec: &CommandSpec) -> tokio::process::Command {
+    /// 将 `CommandSpec` 组装为绑定合并 `PATH` 与独立进程组的 `tokio::process::Command`（严格传播隔离环境校验错误，绝不静默放行，P0-R8-05）
+    pub fn build_tokio_command(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<tokio::process::Command, AppError> {
         let os_spec = platform::OsCommandSpec {
             program: OsString::from(&spec.program),
             args: spec.args.iter().map(OsString::from).collect(),
@@ -168,10 +190,10 @@ impl ProcessRunner {
         };
         let mut std_cmd = platform::build_std_command_os(&os_spec);
         platform::prepare_process_group(&mut std_cmd);
-        let _ = self.apply_missing_isolation_envs(
+        self.apply_missing_isolation_envs(
             &mut std_cmd,
             matches!(spec.policy.auth_mode, AuthMode::BackgroundNonInteractive),
-        );
+        )?;
         std_cmd.env("PATH", self.env_state.merged_path_env());
 
         let mut cmd = tokio::process::Command::from(std_cmd);
@@ -179,7 +201,7 @@ impl ProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        cmd
+        Ok(cmd)
     }
 
     /// 直接执行已构建的 `std::process::Command`（强制经过继承 `GIT_*` 清理与进程树监管边界）

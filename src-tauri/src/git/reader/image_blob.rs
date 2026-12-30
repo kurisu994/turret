@@ -113,7 +113,7 @@ pub(super) async fn read_git_blob_image_source_required(
         Some(binding),
         &[],
         &cat_args,
-    );
+    )?;
     let mut tree = platform::ProcessTreeHandle::prepare(&mut std_cmd);
     let pipe_monitor = platform::PipeEofMonitor::new(true, false);
     tree.set_pipe_eof_monitor(pipe_monitor.clone());

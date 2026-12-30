@@ -212,7 +212,9 @@ pub(super) fn open_regular_worktree_file_safely(
         ));
     }
 
-    let mode = if platform::is_executable_file(&canonical_after) {
+    // P1-R3-07 / P1-N02：直接按已打开文件句柄的 POSIX 元数据所有者执行位（0o100）判定可执行模式，
+    // 不调用 access(X_OK) 避免受组/其他执行位或特权账户影响；Windows 固定为 0o100644
+    let mode = if platform::is_git_executable_mode(&fd_meta) {
         0o100755
     } else {
         0o100644

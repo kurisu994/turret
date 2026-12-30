@@ -15,10 +15,11 @@ fn is_safe_rename_pair_path(raw_bytes: &[u8]) -> bool {
     if raw_bytes.is_empty() || raw_bytes.contains(&0) {
         return false;
     }
-    if raw_bytes[0] == b'/' || raw_bytes[0] == b'\\' {
+    let is_windows = crate::platform::current_platform() == crate::platform::PlatformTarget::Windows;
+    if raw_bytes[0] == b'/' || (is_windows && raw_bytes[0] == b'\\') {
         return false;
     }
-    if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+    if is_windows && raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
         return false;
     }
     for seg in raw_bytes.split(|&b| b == b'/') {
@@ -26,9 +27,11 @@ fn is_safe_rename_pair_path(raw_bytes: &[u8]) -> bool {
             return false;
         }
     }
-    for seg in raw_bytes.split(|&b| b == b'/' || b == b'\\') {
-        if seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
-            return false;
+    if is_windows {
+        for seg in raw_bytes.split(|&b| b == b'/' || b == b'\\') {
+            if seg.is_empty() || seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
+                return false;
+            }
         }
     }
     true

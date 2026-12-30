@@ -29,7 +29,7 @@ pub(super) async fn read_git_config_value_for_sync(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
@@ -85,7 +85,7 @@ async fn list_configured_remotes_for_sync(
         SyncAuthMode::NonInteractive,
         true,
         extra_envs,
-    );
+    )?;
     cmd.env("GIT_OPTIONAL_LOCKS", "0");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))

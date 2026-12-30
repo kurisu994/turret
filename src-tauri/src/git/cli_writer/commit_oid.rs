@@ -202,7 +202,7 @@ pub(super) async fn read_commit_object_parents(
         OsString::from("commit"),
         OsString::from(commit_oid),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
     if !output.success {
         return Err(output.to_git_error("git cat-file commit", Some(ctx.operation_id.clone())));
@@ -226,7 +226,7 @@ async fn resolve_commit_oid_verified(
         OsString::from("--verify"),
         OsString::from(spec),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs);
+    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let output = runner.run_command(cmd, None, Some(AUX_GIT_TIMEOUT)).await?;
     if !output.success {
         return Ok(None);

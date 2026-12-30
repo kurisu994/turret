@@ -39,18 +39,19 @@ pub(super) fn validate_repo_path_syntax(
             "Repository path cannot contain NUL bytes",
         ));
     }
-    if raw_bytes[0] == b'/' || raw_bytes.starts_with(b"\\\\") {
+    let is_windows = platform::current_platform() == platform::PlatformTarget::Windows;
+    if raw_bytes[0] == b'/' || (is_windows && raw_bytes[0] == b'\\') {
         return Err(AppError::invalid_input(
             "Repository path must be relative to the worktree root",
         ));
     }
-    if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+    if is_windows && raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
         return Err(AppError::invalid_input(
             "Repository path cannot contain a drive letter prefix",
         ));
     }
 
-    // 校验按 `/` 或 `\` 拆分的路径段（拒绝空段、`.`、`..`，并在跨平台下阻断 `..\` 穿越）
+    // 校验按 `/` 拆分的路径段；仅 Windows 将 `\` 视为路径分隔符（P1-R5-05：POSIX 允许 `\draft.txt`、`cache\..\empty`）
     for seg in raw_bytes.split(|&b| b == b'/') {
         if seg.is_empty() || seg == b"." || seg == b".." {
             return Err(AppError::invalid_input(
@@ -58,9 +59,10 @@ pub(super) fn validate_repo_path_syntax(
             ));
         }
     }
-    if raw_bytes
-        .split(|&b| b == b'/' || b == b'\\')
-        .any(|seg| seg == b"..")
+    if is_windows
+        && raw_bytes
+            .split(|&b| b == b'/' || b == b'\\')
+            .any(|seg| seg.is_empty() || seg == b"." || seg == b"..")
     {
         return Err(AppError::invalid_input(
             "Repository path cannot contain parent-directory traversal segment",
@@ -248,12 +250,19 @@ pub(super) fn format_repo_and_display_path(bytes: &[u8]) -> (String, String) {
     (repo_path, display_path)
 }
 
-/// 拒绝指向 Git 管理目录（`.git` 或任意 `.git/...` 子路径，大小写不敏感）的 Diff 请求
+/// 拒绝指向 Git 管理目录（`.git` 或任意 `.git/...` 子路径，大小写不敏感；仅 Windows 将 `\` 视为路径分隔符）的 Diff 请求
 pub(super) fn ensure_not_git_admin_path(raw_bytes: &[u8]) -> Result<(), AppError> {
-    if raw_bytes
-        .split(|&b| b == b'/' || b == b'\\')
-        .any(|seg| seg.eq_ignore_ascii_case(b".git"))
-    {
+    let is_windows = platform::current_platform() == platform::PlatformTarget::Windows;
+    let is_admin = if is_windows {
+        raw_bytes
+            .split(|&b| b == b'/' || b == b'\\')
+            .any(|seg| seg.eq_ignore_ascii_case(b".git"))
+    } else {
+        raw_bytes
+            .split(|&b| b == b'/')
+            .any(|seg| seg.eq_ignore_ascii_case(b".git"))
+    };
+    if is_admin {
         return Err(AppError::invalid_input(
             "Refusing to read diff for Git administrative directory path (.git)",
         ));

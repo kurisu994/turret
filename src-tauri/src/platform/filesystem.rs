@@ -47,12 +47,13 @@ impl PinnedDirectoryHandle {
         self.inner.path()
     }
 
-    fn validate_child_name(name: &str) -> std::io::Result<()> {
+    fn validate_child_name_for_target(name: &str, target: PlatformTarget) -> std::io::Result<()> {
+        let forbids_backslash = target == PlatformTarget::Windows;
         if name.is_empty()
             || name == "."
             || name == ".."
             || name.contains('/')
-            || name.contains('\\')
+            || (forbids_backslash && name.contains('\\'))
             || name.contains('\0')
         {
             return Err(std::io::Error::new(
@@ -61,6 +62,10 @@ impl PinnedDirectoryHandle {
             ));
         }
         Ok(())
+    }
+
+    fn validate_child_name(name: &str) -> std::io::Result<()> {
+        Self::validate_child_name_for_target(name, current_platform())
     }
 
     fn validate_child_name_os(name: &std::ffi::OsStr) -> std::io::Result<()> {
@@ -80,8 +85,11 @@ impl PinnedDirectoryHandle {
                 ));
             }
         }
+        // P1-R4-06：按当前平台区分真实路径分隔符与普通文件名字符（POSIX 允许 `\` 作为字面文件名字符，Windows 拒绝 `\`）
+        let forbids_backslash = current_platform() == PlatformTarget::Windows;
         let lossy = name.to_string_lossy();
-        if lossy.contains('/') || lossy.contains('\\') || lossy.contains('\0') {
+        if lossy.contains('/') || (forbids_backslash && lossy.contains('\\')) || lossy.contains('\0')
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Pinned directory child entry name must not contain path separators or NUL",
@@ -122,6 +130,200 @@ impl PinnedDirectoryHandle {
         Self::validate_child_name_os(name)?;
         self.inner
             .open_child_regular_file_nofollow_os(name, allow_delete_share)
+    }
+
+    /// 锚定在当前已钉住目录上独占新建常规子文件（`O_CREAT|O_EXCL|O_NOFOLLOW` / `CREATE_NEW`，不经绝对路径解析，P1-07）
+    pub fn create_child_file_exclusive_nofollow(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(RegularFileNoFollowInfo, std::fs::File)> {
+        Self::validate_child_name(name)?;
+        self.inner.create_child_file_exclusive_nofollow(name)
+    }
+
+    /// 仅测试用：注入创建后首次元数据查询失败以覆盖空临时文件自动清理与残留诊断（P2-R7-03）
+    #[cfg(test)]
+    pub(crate) fn create_child_file_exclusive_nofollow_with_probe_for_test<FMeta>(
+        &self,
+        name: &str,
+        probe_metadata: FMeta,
+    ) -> std::io::Result<(RegularFileNoFollowInfo, std::fs::File)>
+    where
+        FMeta: FnOnce(&std::fs::File) -> std::io::Result<std::fs::Metadata>,
+    {
+        Self::validate_child_name(name)?;
+        self.inner
+            .create_child_file_exclusive_nofollow_with_probe(name, probe_metadata)
+    }
+
+    /// 锚定在当前已钉住目录上接管已打开的临时文件句柄并安全清理（POSIX swap-guard，Windows 句柄直删，P1-07 / P2-N02）
+    pub fn dispose_open_child_file_handle(
+        &self,
+        name: &str,
+        expected_identity: FileIdentity,
+        file: std::fs::File,
+    ) -> std::io::Result<bool> {
+        Self::validate_child_name(name)?;
+        self.inner
+            .dispose_open_child_file_handle(name, expected_identity, file)
+    }
+
+    /// 锚定在当前已钉住目录上，将已完成落盘与附属属性复制校验的独占临时文件原子替换已有常规目标文件（不将整文件载入内存，支持大文件，P0-R5-02）
+    pub fn replace_existing_child_with_verified_temp_nofollow(
+        &self,
+        tmp_name: &str,
+        tmp_identity: FileIdentity,
+        tmp_file: std::fs::File,
+        target_name: &std::ffi::OsStr,
+        expected_target_identity: FileIdentity,
+    ) -> std::io::Result<()> {
+        Self::validate_child_name(tmp_name)?;
+        Self::validate_child_name_os(target_name)?;
+        self.inner.replace_existing_child_with_verified_temp_nofollow(
+            tmp_name,
+            tmp_identity,
+            tmp_file,
+            target_name,
+            expected_target_identity,
+        )
+    }
+
+    /// 仅测试用：分别注入 `tmp_file.metadata()` 与 `target_file.metadata()` 的普通读取错误，验证清理守卫与诊断（P2-R6-03 / P2-R7-01）
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_existing_child_with_verified_temp_nofollow_with_probes_for_test<
+        FTmp,
+        FTarget,
+    >(
+        &self,
+        tmp_name: &str,
+        tmp_identity: FileIdentity,
+        tmp_file: std::fs::File,
+        target_name: &std::ffi::OsStr,
+        expected_target_identity: FileIdentity,
+        probe_tmp_meta: FTmp,
+        probe_target_meta: FTarget,
+    ) -> std::io::Result<()>
+    where
+        FTmp: FnOnce(&std::fs::File) -> std::io::Result<std::fs::Metadata>,
+        FTarget: FnOnce(&std::fs::File) -> std::io::Result<std::fs::Metadata>,
+    {
+        Self::validate_child_name(tmp_name)?;
+        Self::validate_child_name_os(target_name)?;
+        self.inner
+            .replace_existing_child_with_verified_temp_nofollow_with_probes(
+                tmp_name,
+                tmp_identity,
+                tmp_file,
+                target_name,
+                expected_target_identity,
+                probe_tmp_meta,
+                probe_target_meta,
+            )
+    }
+
+    /// 锚定在当前已钉住目录上，将已完成落盘的独占临时文件以禁止覆盖模式原子发布为新目标文件（用于已删除文本文件反向创建，P1-R6-03）
+    pub fn publish_new_child_from_verified_temp_no_replace_nofollow(
+        &self,
+        tmp_name: &str,
+        tmp_identity: FileIdentity,
+        tmp_file: std::fs::File,
+        target_name: &std::ffi::OsStr,
+    ) -> std::io::Result<()> {
+        Self::validate_child_name(tmp_name)?;
+        Self::validate_child_name_os(target_name)?;
+        self.inner
+            .publish_new_child_from_verified_temp_no_replace_nofollow(
+                tmp_name,
+                tmp_identity,
+                tmp_file,
+                target_name,
+            )
+    }
+
+    /// 锚定在当前已钉住目录上执行 Compare-And-Swap 原子临时文件发布（全程持有并重验临时文件字节与身份、保护并发新建与并发修改，P0-06 / P0-N03 / P1-07）
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_verified_temp_child_cas_with_barrier<FBeforeCommit>(
+        &self,
+        tmp_name: &str,
+        tmp_identity: FileIdentity,
+        tmp_file: std::fs::File,
+        expected_new_bytes: &[u8],
+        target_name: &str,
+        expected_old_target: Option<(FileIdentity, &[u8])>,
+        before_atomic_commit: FBeforeCommit,
+    ) -> std::io::Result<()>
+    where
+        FBeforeCommit: FnOnce() -> std::io::Result<()>,
+    {
+        Self::validate_child_name(tmp_name)?;
+        Self::validate_child_name(target_name)?;
+        self.inner.commit_verified_temp_child_cas_with_barrier(
+            tmp_name,
+            tmp_identity,
+            tmp_file,
+            expected_new_bytes,
+            target_name,
+            expected_old_target,
+            before_atomic_commit,
+        )
+    }
+
+    /// 锚定在当前已钉住目录句柄上核验父目录身份与直接子项类型和节点身份（绝不跟随符号链接，P0-05 / P0-R3-01）
+    pub fn verify_pinned_child_identity_nofollow(
+        &self,
+        child_name: &std::ffi::OsStr,
+        expected_child_identity: FileIdentity,
+        expect_dir: bool,
+        expect_symlink: bool,
+    ) -> std::io::Result<()> {
+        Self::validate_child_name_os(child_name)?;
+        self.inner.verify_pinned_child_identity_nofollow(
+            child_name,
+            expected_child_identity,
+            expect_dir,
+            expect_symlink,
+        )
+    }
+
+    /// 锚定在当前已钉住目录上核验子项身份后，经目录句柄相对原子无覆盖移动至目标已钉住目录（绝不按绝对路径重新解析父目录，P0-05）
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_verified_child_to_pinned_dir_no_replace_with_barrier<FBeforeMove>(
+        &self,
+        child_name: &std::ffi::OsStr,
+        expected_child_identity: FileIdentity,
+        expect_dir: bool,
+        expect_symlink: bool,
+        dst_dir: &PinnedDirectoryHandle,
+        dst_name: &std::ffi::OsStr,
+        before_move_commit: FBeforeMove,
+    ) -> std::io::Result<()>
+    where
+        FBeforeMove: FnOnce() -> std::io::Result<()>,
+    {
+        Self::validate_child_name_os(child_name)?;
+        Self::validate_child_name_os(dst_name)?;
+        self.inner
+            .rename_verified_child_to_pinned_dir_no_replace_with_barrier(
+                child_name,
+                expected_child_identity,
+                expect_dir,
+                expect_symlink,
+                &dst_dir.inner,
+                dst_name,
+                before_move_commit,
+            )
+    }
+
+    /// 锚定在当前已钉住目录上仅当子文件底层节点身份匹配时执行相对安全删除（POSIX 走 swap-guard，Windows 走句柄直删，P1-07）
+    pub fn unlink_child_if_identity_matches(
+        &self,
+        name: &str,
+        expected_identity: FileIdentity,
+    ) -> std::io::Result<bool> {
+        Self::validate_child_name(name)?;
+        self.inner
+            .unlink_child_if_identity_matches(name, expected_identity)
     }
 
     /// 锚定在当前已钉住目录上核对对象节点身份、类型、硬链接上限、长度与内容摘要后执行受约束删除（强制提供 `expected_identity`，绝不允许传 `None`）：
@@ -283,6 +485,12 @@ pub async fn is_process_group_alive_async(pid: u32) -> std::io::Result<bool> {
         return Ok(false);
     }
     os_adapter::is_process_group_alive_async(pid).await
+}
+
+/// 设置文件八进制权限位（POSIX 调用 `set_permissions(mode)`，Windows 为空操作；供跨平台权限回归测试使用）
+#[cfg(test)]
+pub fn set_file_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    os_adapter::set_file_mode(path, mode)
 }
 
 /// 为脚本或可执行文件设置可执行权限（POSIX 设为 `0o755`，Windows 为空操作）
@@ -510,6 +718,225 @@ pub fn atomic_replace_pinned_regular_file(
 /// 检查路径是否为真实可执行普通文件（POSIX 校验 `is_file() && access(X_OK) == 0`，Windows 校验 `is_file()`）
 pub fn is_executable_file(path: &std::path::Path) -> bool {
     os_adapter::is_executable_file(path)
+}
+
+/// 按 Git 规范依据已打开常规文件的元数据判定是否应写入 `100755` 可执行模式（POSIX 检查所有者执行位 `0o100`，Windows 恒为 `false`，P1-R3-07）
+pub fn is_git_executable_mode(meta: &std::fs::Metadata) -> bool {
+    os_adapter::is_git_executable_mode(meta)
+}
+
+/// 基于已打开常规文件句柄读取需要跨替换保留的扩展属性与资源分支（macOS 含 `com.apple.ResourceFork`，Linux 含 `user.*`，Windows 含 NTFS 命名数据流 ADS，P0-R4-02 / P0-R7-02）
+pub fn read_file_xattrs(file: &std::fs::File) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    os_adapter::read_file_xattrs(file)
+}
+
+/// 非跟随读取符号链接自身的扩展属性与资源分支（绝不跟随链接目标，查询失败 fail-closed，P0-R7-02）
+pub fn read_symlink_xattrs_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    os_adapter::read_symlink_xattrs_nofollow(path)
+}
+
+/// 将扩展属性、资源分支或 Windows NTFS 命名数据流逐项写入新常规文件句柄并读回逐字节核验一致（P0-R4-02 / P0-R7-02）
+pub fn apply_and_verify_file_xattrs(
+    file: &std::fs::File,
+    expected_xattrs: &[(Vec<u8>, Vec<u8>)],
+) -> std::io::Result<()> {
+    os_adapter::apply_and_verify_file_xattrs(file, expected_xattrs)
+}
+
+/// 基于已打开常规文件句柄读取需要跨替换保留的文件级扩展 ACL（macOS 经 `acl_get_fd_np(ACL_TYPE_EXTENDED)` fail-closed 读取，P1-R6-06 / P1-R7-04）
+pub fn read_file_acl(file: &std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    os_adapter::read_file_acl(file)
+}
+
+/// 将文件级扩展 ACL 精确同步到新常规文件句柄并读回核验一致：
+/// - `Some(expected)`：写入并读回确认与原 ACL 逐字节一致；
+/// - `None`：在 macOS 显式清除可能从父目录继承的额外 ACL 并读回确认无扩展 ACL（绝不扩大读取权限，P1-R6-06 / P1-R7-04）。
+pub fn apply_and_verify_file_acl(
+    file: &std::fs::File,
+    expected_acl: Option<&[u8]>,
+) -> std::io::Result<()> {
+    os_adapter::apply_and_verify_file_acl(file, expected_acl)
+}
+
+/// 计算整文件恢复后应保留的目标权限：保留原文件的非 Git 权限位（如 `0600` / `0640`），仅按 Index 模式与 `core.filemode` 处理执行位（P1-R7-05）
+pub fn resolve_restored_file_permissions(
+    orig_perms: &std::fs::Permissions,
+    index_is_executable: bool,
+    core_filemode: bool,
+) -> std::fs::Permissions {
+    os_adapter::resolve_restored_file_permissions(orig_perms, index_is_executable, core_filemode)
+}
+
+/// 跨平台纯函数：按 Git 语义计算 POSIX 文件恢复后的目标八进制权限位（P1-R7-05 / P1-R8-05）：
+/// - `core.filemode=false` 时原样保留 `orig_mode`；
+/// - 所有者执行位（`0o100`）已与 Index 目标模式一致时，完整保留 `orig_mode`（不改动组及其他用户的既有执行位，如 `0740` 保持 `0740`、`0711` 保持 `0711`）；
+/// - Index 为 `100755` 且所有者无执行位时，仅补齐所有者执行位（如 `0640 -> 0740`、`0600 -> 0700`），绝不依据读权限隐式扩展组/其他用户执行位；
+/// - Index 为 `100644` 且所有者有执行位时，清除执行位（如 `0755 -> 0644`），保留全部读写位与特殊位（setuid/setgid/sticky）。
+pub(crate) fn compute_restored_posix_mode(
+    orig_mode: u32,
+    index_is_executable: bool,
+    core_filemode: bool,
+) -> u32 {
+    if !core_filemode {
+        return orig_mode;
+    }
+    let owner_exec = (orig_mode & 0o100) != 0;
+    if owner_exec == index_is_executable {
+        return orig_mode;
+    }
+    let special_bits = orig_mode & !0o777;
+    let rwx_bits = orig_mode & 0o777;
+    let next_rwx = if index_is_executable {
+        // Index 为 `100755` 且所有者原本无执行位：仅补所有者执行位，不隐式放宽组/其他用户权限
+        rwx_bits | 0o100
+    } else {
+        // Index 为 `100644` 且所有者原本有执行位：清除执行位，保留全部读写位（如 `0755 -> 0644`、`0600` 保持 `0600`）
+        rwx_bits & 0o666
+    };
+    special_bits | next_rwx
+}
+
+/// 跨平台纯函数：判定 Windows `FindFirstStreamW` 失败错误码结合卷 `FILE_NAMED_STREAMS` 能力后，
+/// 是否可安全归类为“无命名数据流”（返回 `true` 视为空集合，`false` 必须按真实查询错误 fail-closed 返回，P1-R8-08）：
+/// - `ERROR_INVALID_FUNCTION (1)`、`ERROR_HANDLE_EOF (38)`、`ERROR_NOT_SUPPORTED (50)`：沿用既有语义，视为空集合；
+/// - `ERROR_INVALID_PARAMETER (87)`：仅在明确查得目标卷不支持命名流（`Some(false)`，如 FAT32/exFAT）时视为空集合；
+///   若卷支持命名流（`Some(true)`）或卷能力无法确认（`None`），仍按查询错误 fail-closed 拒绝；
+/// - 其他错误码或缺失错误码：一律 fail-closed 拒绝。
+#[allow(dead_code)]
+pub(crate) fn is_windows_find_stream_empty_or_unsupported(
+    raw_os_error: Option<i32>,
+    volume_supports_named_streams: Option<bool>,
+) -> bool {
+    const WIN_ERROR_INVALID_FUNCTION: i32 = 1;
+    const WIN_ERROR_HANDLE_EOF: i32 = 38;
+    const WIN_ERROR_NOT_SUPPORTED: i32 = 50;
+    const WIN_ERROR_INVALID_PARAMETER: i32 = 87;
+
+    match raw_os_error {
+        Some(WIN_ERROR_INVALID_FUNCTION | WIN_ERROR_HANDLE_EOF | WIN_ERROR_NOT_SUPPORTED) => true,
+        Some(WIN_ERROR_INVALID_PARAMETER) => volume_supports_named_streams == Some(false),
+        _ => false,
+    }
+}
+
+/// 跨平台纯函数：校验 macOS `acl_get_entry` 非零返回后经 `acl_to_text` 得到的文本是否确认为合法的空 ACL（P1-R7-04，fail-closed）
+pub(crate) fn classify_darwin_acl_entry_probe(
+    get_entry_rc: i32,
+    acl_text: Option<&str>,
+) -> std::io::Result<bool> {
+    if get_entry_rc == 0 {
+        return Ok(true);
+    }
+    let Some(text) = acl_text else {
+        return Err(std::io::Error::other(
+            "查询 macOS 文件级 ACL 条目返回错误且无法序列化 ACL 文本，已按 fail-closed 拒绝视为空 ACL",
+        ));
+    };
+    let mut non_empty_lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = non_empty_lines.next();
+    let second = non_empty_lines.next();
+    if first.is_some_and(|hdr| hdr.starts_with("!#acl")) && second.is_none() {
+        Ok(false)
+    } else {
+        Err(std::io::Error::other(
+            "macOS acl_get_entry 返回非零但 ACL 文本包含非空条目或格式异常，已按 fail-closed 拒绝视为空 ACL",
+        ))
+    }
+}
+
+/// 跨平台纯函数：构造仅允许当前 Windows 用户 SID 访问且阻断父目录继承的 Protected DACL SDDL 字符串（P1-R7-06）
+#[allow(dead_code)]
+pub(crate) fn build_windows_private_dacl_sddl(user_sid: &str, is_dir: bool) -> Result<String, String> {
+    let trimmed = user_sid.trim();
+    if !trimmed.starts_with("S-1-")
+        || trimmed.len() < 7
+        || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        return Err(format!("无效的 Windows 用户 SID 格式: '{trimmed}'"));
+    }
+    if is_dir {
+        Ok(format!("D:P(A;OICI;FA;;;{trimmed})"))
+    } else {
+        Ok(format!("D:P(A;;FA;;;{trimmed})"))
+    }
+}
+
+/// 跨平台纯函数：严格核验 Windows 句柄查询回来的 SDDL DACL 字符串确实开启了 `P`（`SE_DACL_PROTECTED` 禁止继承）
+/// 且仅授予预期当前用户 SID 访问权限，绝不含 `WD`/`AU`/`BU` 等共享主体或空 DACL（P1-R7-06）
+#[allow(dead_code)]
+pub(crate) fn verify_windows_private_dacl_sddl(
+    actual_sddl: &str,
+    expected_user_sid: &str,
+) -> Result<(), String> {
+    let trimmed = actual_sddl.trim();
+    let Some(rest) = trimmed.strip_prefix("D:") else {
+        return Err(format!("Windows 安全描述符缺少 DACL 段落: '{trimmed}'"));
+    };
+    let Some(first_ace_idx) = rest.find('(') else {
+        return Err(format!(
+            "Windows 安全描述符 DACL 缺少显式当前用户 ACE（可能为空 DACL 或无效）: '{trimmed}'"
+        ));
+    };
+    let flags = &rest[..first_ace_idx];
+    if !flags.contains('P') {
+        return Err(format!(
+            "Windows 临时对象 DACL 未开启 SE_DACL_PROTECTED（P），仍可能继承共享目录访问权限: '{trimmed}'"
+        ));
+    }
+    let aces_part = &rest[first_ace_idx..];
+    let mut cursor = aces_part;
+    let mut found_user_allow = false;
+    while !cursor.is_empty() {
+        let Some(after_open) = cursor.strip_prefix('(') else {
+            return Err(format!("Windows DACL SDDL 格式异常: '{trimmed}'"));
+        };
+        let Some(close_idx) = after_open.find(')') else {
+            return Err(format!("Windows DACL SDDL 括号不闭合: '{trimmed}'"));
+        };
+        let ace_body = &after_open[..close_idx];
+        cursor = &after_open[close_idx + 1..];
+
+        let fields: Vec<&str> = ace_body.split(';').collect();
+        if fields.len() != 6 {
+            return Err(format!("Windows ACE 段字段数异常: '({ace_body})'"));
+        }
+        let ace_type = fields[0];
+        let ace_flags = fields[1];
+        let trustee = fields[5];
+        if ace_flags.contains("ID") {
+            return Err(format!(
+                "Windows 临时对象仍携带继承自父目录的 ACE（ID）: '({ace_body})'"
+            ));
+        }
+        if ace_type != "A" {
+            return Err(format!(
+                "Windows 临时对象存在非预期类型的 ACE: '({ace_body})'"
+            ));
+        }
+        if trustee != expected_user_sid && trustee != "OW" {
+            return Err(format!(
+                "Windows 临时对象授予了当前用户之外主体（'{trustee}'）的访问权限: '{trimmed}'"
+            ));
+        }
+        found_user_allow = true;
+    }
+    if !found_user_allow {
+        return Err(format!(
+            "Windows 临时对象未包含当前用户访问条目: '{trimmed}'"
+        ));
+    }
+    Ok(())
+}
+
+/// 以私有权限（POSIX `0o700`）原子独占创建隔离临时目录（P1-R6-08）
+#[allow(dead_code)]
+pub fn create_private_dir_exclusive(path: &std::path::Path) -> std::io::Result<()> {
+    os_adapter::create_private_dir_exclusive(path)
 }
 
 /// 无损切分操作系统 `PATH` 原始字节序列（POSIX 按 `b':'` 保留非 UTF-8 路径，Windows 按 `split_paths`）

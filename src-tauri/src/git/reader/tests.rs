@@ -3225,7 +3225,8 @@ fn readonly_git_command_explicitly_binds_repo_identity_and_strips_interfering_gi
         Some(&normal_binding),
         &[],
         &[OsString::from("status")],
-    );
+    )
+    .expect("build normal readonly git command");
     let envs_normal: HashMap<OsString, Option<OsString>> = cmd_normal
         .get_envs()
         .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
@@ -3264,7 +3265,8 @@ fn readonly_git_command_explicitly_binds_repo_identity_and_strips_interfering_gi
         Some(&linked_binding),
         &[],
         &[OsString::from("status")],
-    );
+    )
+    .expect("build linked readonly git command");
     let envs_linked: HashMap<OsString, Option<OsString>> = cmd_linked
         .get_envs()
         .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))

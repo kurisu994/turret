@@ -1,13 +1,60 @@
 //! Windows 非阻塞常规文件读取、符号链接/重解析点检测、非跟随文件句柄探测与测试辅助
 
 use super::super::text_path::strip_windows_verbatim_prefix_for_cmd;
+use super::super::win_replace_state::{classify_win_file_type, WinFileTypeCheck};
 use super::ffi::{
     os_str_to_wide_nul, ByHandleFileInformation, CreateFileW, GetFileInformationByHandle,
-    GetFileType, OwnedWinHandle, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    GetFileType, GetLastError, OwnedWinHandle, SetLastError, WinHandle, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, GENERIC_READ, INVALID_HANDLE_VALUE, OPEN_EXISTING,
+    FILE_TYPE_UNKNOWN, GENERIC_READ, INVALID_HANDLE_VALUE, NO_ERROR, OPEN_EXISTING,
 };
 use std::os::windows::io::FromRawHandle;
+
+/// 非跟随打开 Windows 常规文件时的结构化错误分类（严格区分不存在、非磁盘/重解析点与真实系统 I/O 错误，P1-R5-06）
+pub(super) enum WinRegularFileOpenError {
+    NotFound,
+    NotRegularOrReparse(String),
+    Io(std::io::Error),
+}
+
+impl WinRegularFileOpenError {
+    pub(super) fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::NotFound => {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "Target file not found")
+            }
+            Self::NotRegularOrReparse(msg) => {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+            }
+            Self::Io(err) => err,
+        }
+    }
+}
+
+/// 严格按 Microsoft `GetFileType` 规范核验句柄为磁盘文件，结合 `GetLastError` 将系统查询错误保留为 `Io` 而非误判为非磁盘类型（P1-R5-06）
+pub(super) fn ensure_disk_file_handle(handle: WinHandle) -> Result<(), WinRegularFileOpenError> {
+    // SAFETY: 清零线程最后错误码后再调用 GetFileType，避免前序成功调用残留错误码造成误判
+    unsafe { SetLastError(NO_ERROR) };
+    let file_type = unsafe { GetFileType(handle) };
+    let last_error = if file_type == FILE_TYPE_UNKNOWN {
+        unsafe { GetLastError() }
+    } else {
+        NO_ERROR
+    };
+    match classify_win_file_type(file_type, last_error) {
+        WinFileTypeCheck::Disk => Ok(()),
+        WinFileTypeCheck::QueryIoError(code) => {
+            let os_err = std::io::Error::from_raw_os_error(code as i32);
+            Err(WinRegularFileOpenError::Io(std::io::Error::other(format!(
+                "Win32 GetFileType query failed (os error {code}): {os_err}"
+            ))))
+        }
+        WinFileTypeCheck::NonDisk(ft) => Err(WinRegularFileOpenError::NotRegularOrReparse(
+            format!("Refusing non-disk Windows handle (file_type={ft}) when expecting regular file"),
+        )),
+    }
+}
 
 #[allow(dead_code)]
 pub(crate) fn read_regular_file_nonblocking(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -22,14 +69,7 @@ pub(crate) fn read_regular_file_nonblocking(path: &std::path::Path) -> std::io::
         ));
     }
     let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
-    // SAFETY: file.as_raw_handle() 为刚刚成功打开的有效 Windows 文件句柄（RawHandle 即 WinHandle）
-    let file_type = unsafe { GetFileType(file.as_raw_handle()) };
-    if file_type != FILE_TYPE_DISK {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Opened Windows handle is not a disk regular file",
-        ));
-    }
+    ensure_disk_file_handle(file.as_raw_handle()).map_err(WinRegularFileOpenError::into_io_error)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
     Ok(buf)
@@ -183,41 +223,40 @@ pub(crate) fn is_symlink_or_reparse_point(path: &std::path::Path) -> std::io::Re
         || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 }
 
-/// 以不跟随任何重解析点的方式内核级打开常规文件句柄并返回 `(RegularFileNoFollowInfo, File)`：
-/// - `allow_delete_share = false`：仅授予 `FILE_SHARE_READ`（不含 `FILE_SHARE_WRITE | FILE_SHARE_DELETE`），用于原子校验并读取字节；
-/// - `allow_delete_share = true`：仅授予 `FILE_SHARE_READ | FILE_SHARE_DELETE`（不含 `FILE_SHARE_WRITE`），阻止外部原地修改同时允许 Git 原子替换。
-pub(super) fn open_regular_file_handle_nofollow(
+/// 以不跟随任何重解析点的方式内核级打开常规文件句柄并保留精确错误分类（严格区分不存在、非磁盘/重解析点与真实系统 I/O 错误，P1-R5-06）
+pub(super) fn open_regular_file_handle_nofollow_classified(
     path: &std::path::Path,
     allow_delete_share: bool,
-) -> std::io::Result<(super::super::RegularFileNoFollowInfo, std::fs::File)> {
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+) -> Result<(super::super::RegularFileNoFollowInfo, std::fs::File), WinRegularFileOpenError> {
     if path.as_os_str().is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Path must not be empty when verifying regular file identity",
+        return Err(WinRegularFileOpenError::NotRegularOrReparse(
+            "Path must not be empty when verifying regular file identity".to_string(),
         ));
     }
     // 打开句柄前先执行非跟随元数据检查，防止打开重解析点、目录或命名管道端点
     {
         use std::os::windows::fs::MetadataExt;
-        let pre_meta = std::fs::symlink_metadata(path)?;
+        let pre_meta = std::fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                WinRegularFileOpenError::NotFound
+            } else {
+                WinRegularFileOpenError::Io(err)
+            }
+        })?;
         if pre_meta.file_type().is_symlink()
             || (pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Refusing Windows reparse point when expecting regular file",
+            return Err(WinRegularFileOpenError::NotRegularOrReparse(
+                "Refusing Windows reparse point when expecting regular file".to_string(),
             ));
         }
         if !pre_meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Refusing non-regular file when expecting regular file",
+            return Err(WinRegularFileOpenError::NotRegularOrReparse(
+                "Refusing non-regular file when expecting regular file".to_string(),
             ));
         }
     }
-    let path_wide = os_str_to_wide_nul(path.as_os_str())?;
+    let path_wide = os_str_to_wide_nul(path.as_os_str()).map_err(WinRegularFileOpenError::Io)?;
     let share_mode = if allow_delete_share {
         FILE_SHARE_READ | FILE_SHARE_DELETE
     } else {
@@ -237,32 +276,30 @@ pub(super) fn open_regular_file_handle_nofollow(
         )
     };
     if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+        let err = std::io::Error::last_os_error();
+        return Err(if err.kind() == std::io::ErrorKind::NotFound {
+            WinRegularFileOpenError::NotFound
+        } else {
+            WinRegularFileOpenError::Io(err)
+        });
     }
     let handle = OwnedWinHandle(raw_handle);
-    // SAFETY: handle 为有效打开句柄，拒绝管道/字符设备等非磁盘文件类型
-    if unsafe { GetFileType(handle.raw()) } != FILE_TYPE_DISK {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Refusing non-disk Windows handle (pipe/device) when expecting regular file",
-        ));
-    }
+    // P1-R5-06：结合 GetLastError 严格区分非磁盘句柄与系统查询 I/O 错误
+    ensure_disk_file_handle(handle.raw())?;
     let mut info = ByHandleFileInformation::default();
     // SAFETY: handle 为有效内核文件句柄，info 具备精确 Win32 ABI 布局
     let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
     if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(WinRegularFileOpenError::Io(std::io::Error::last_os_error()));
     }
     if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Refusing Windows reparse point when expecting regular file",
+        return Err(WinRegularFileOpenError::NotRegularOrReparse(
+            "Refusing Windows reparse point when expecting regular file".to_string(),
         ));
     }
     if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Refusing directory when expecting regular file",
+        return Err(WinRegularFileOpenError::NotRegularOrReparse(
+            "Refusing directory when expecting regular file".to_string(),
         ));
     }
     let file_id_low = (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
@@ -280,12 +317,21 @@ pub(super) fn open_regular_file_handle_nofollow(
     Ok((file_info, file))
 }
 
+/// 以不跟随任何重解析点的方式内核级打开常规文件句柄并返回 `(RegularFileNoFollowInfo, File)`：
+/// - `allow_delete_share = false`：仅授予 `FILE_SHARE_READ`（不含 `FILE_SHARE_WRITE | FILE_SHARE_DELETE`），用于原子校验并读取字节；
+/// - `allow_delete_share = true`：仅授予 `FILE_SHARE_READ | FILE_SHARE_DELETE`（不含 `FILE_SHARE_WRITE`），阻止外部原地修改同时允许 Git 原子替换。
+pub(super) fn open_regular_file_handle_nofollow(
+    path: &std::path::Path,
+    allow_delete_share: bool,
+) -> std::io::Result<(super::super::RegularFileNoFollowInfo, std::fs::File)> {
+    open_regular_file_handle_nofollow_classified(path, allow_delete_share)
+        .map_err(WinRegularFileOpenError::into_io_error)
+}
+
 /// 以不跟随任何重解析点的方式内核级打开常规文件句柄并核验文件属性、硬链接数与节点身份（拒绝目录、符号链接与全部重解析点）
 pub(crate) fn inspect_regular_file_nofollow(
     path: &std::path::Path,
 ) -> std::io::Result<super::super::RegularFileNoFollowInfo> {
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     if path.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -340,13 +386,8 @@ pub(crate) fn inspect_regular_file_nofollow(
         return Err(std::io::Error::last_os_error());
     }
     let handle = OwnedWinHandle(raw_handle);
-    // SAFETY: handle 为有效打开句柄，拒绝管道/设备等非磁盘文件
-    if unsafe { GetFileType(handle.raw()) } != FILE_TYPE_DISK {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Refusing non-disk Windows handle when inspecting regular file",
-        ));
-    }
+    // P1-R5-06：结合 GetLastError 严格区分系统查询错误与非磁盘设备
+    ensure_disk_file_handle(handle.raw()).map_err(WinRegularFileOpenError::into_io_error)?;
     let mut info = ByHandleFileInformation::default();
     // SAFETY: handle 为有效内核文件句柄，info 具备精确 Win32 ABI 布局
     let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };

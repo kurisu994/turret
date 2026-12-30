@@ -1,12 +1,316 @@
 //! Linux 文件权限、路径字节、原子替换、受信任 curl、非阻塞读取与非跟随文件探测
 
+use super::super::filesystem::compute_restored_posix_mode;
 use super::super::process_probe::is_unix_mode_world_writable;
 use super::super::text_path::probe_dir_case_sensitivity_readonly;
 use super::ffi::{
-    access, clear_fd_nonblock_linux, geteuid, linux_open_dir_nofollow_flags, mkfifo, openat,
-    renameat2, AT_FDCWD, EINVAL, ELOOP_LINUX, ENOSYS, EOPNOTSUPP, O_CLOEXEC_LINUX,
+    access, clear_fd_nonblock_linux, fchmod, fgetxattr, flistxattr, fsetxattr, geteuid, lgetxattr,
+    linux_open_dir_nofollow_flags, llistxattr, mkfifo, openat, renameat2, AT_FDCWD, EINVAL,
+    ELOOP_LINUX, ENODATA_LINUX, ENOSYS, EOPNOTSUPP, ERANGE_LINUX, O_CLOEXEC_LINUX,
     O_NONBLOCK_LINUX, RENAME_NOREPLACE, X_OK,
 };
+
+const MAX_PRESERVED_XATTR_VALUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 基于已打开的 Linux 常规文件描述符读取需要继承的用户命名空间扩展属性（`user.*`，P0-R4-02）
+pub(crate) fn read_file_xattrs(file: &std::fs::File) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    let mut name_buf: Vec<u8> = Vec::new();
+    let mut listed = false;
+    for _attempt in 0..4 {
+        let needed = unsafe { flistxattr(fd, std::ptr::null_mut(), 0) };
+        if needed < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err);
+        }
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        name_buf.resize(needed as usize, 0);
+        let got = unsafe {
+            flistxattr(
+                fd,
+                name_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                name_buf.len(),
+            )
+        };
+        if got < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERANGE_LINUX) {
+                continue;
+            }
+            return Err(err);
+        }
+        name_buf.truncate(got as usize);
+        listed = true;
+        break;
+    }
+    if !listed {
+        return Err(std::io::Error::other(
+            "多次重试仍无法稳定读取 Linux 扩展属性列表（ERANGE），已拒绝替换以防丢失附属内容",
+        ));
+    }
+
+    let mut attrs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for raw_name in name_buf
+        .split(|&b| b == 0)
+        .filter(|n| n.starts_with(b"user."))
+    {
+        let c_name = std::ffi::CString::new(raw_name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Linux 扩展属性名包含非法 NUL 字节",
+            )
+        })?;
+        let mut value = Vec::new();
+        let mut fetched = false;
+        for attempt in 0..4 {
+            let needed = unsafe { fgetxattr(fd, c_name.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ENODATA_LINUX) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "读取 Linux 扩展属性 '{}' 时属性并发消失，已拒绝替换以防丢失附属内容",
+                            String::from_utf8_lossy(raw_name)
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            let val_len = needed as usize;
+            if val_len > MAX_PRESERVED_XATTR_VALUE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "文件扩展属性 '{}' 体积（{val_len} 字节）超过安全复制上限，已拒绝替换并保留原文件",
+                        String::from_utf8_lossy(raw_name)
+                    ),
+                ));
+            }
+            if val_len == 0 {
+                value.clear();
+                fetched = true;
+                break;
+            }
+            value.resize(val_len, 0);
+            let got = unsafe {
+                fgetxattr(
+                    fd,
+                    c_name.as_ptr(),
+                    value.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    value.len(),
+                )
+            };
+            if got < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERANGE_LINUX) && attempt < 3 {
+                    continue;
+                }
+                return Err(err);
+            }
+            value.truncate(got as usize);
+            fetched = true;
+            break;
+        }
+        if !fetched {
+            return Err(std::io::Error::other(format!(
+                "多次重试仍无法稳定读取 Linux 扩展属性 '{}'",
+                String::from_utf8_lossy(raw_name)
+            )));
+        }
+        attrs.push((raw_name.to_vec(), value));
+    }
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(attrs)
+}
+
+/// 非跟随读取 Linux 符号链接自身的用户扩展属性（`llistxattr`/`lgetxattr`，绝不跟随链接目标，P0-R7-02）
+pub(crate) fn read_symlink_xattrs_nofollow(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected symlink path when reading Linux symlink xattrs",
+        ));
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Symlink path contains NUL byte",
+        )
+    })?;
+    let mut name_buf: Vec<u8> = Vec::new();
+    let mut listed = false;
+    for _attempt in 0..4 {
+        let needed = unsafe { llistxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err);
+        }
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        name_buf.resize(needed as usize, 0);
+        let got = unsafe {
+            llistxattr(
+                c_path.as_ptr(),
+                name_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                name_buf.len(),
+            )
+        };
+        if got < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERANGE_LINUX) {
+                continue;
+            }
+            return Err(err);
+        }
+        name_buf.truncate(got as usize);
+        listed = true;
+        break;
+    }
+    if !listed {
+        return Err(std::io::Error::other(
+            "多次重试仍无法稳定读取 Linux 符号链接扩展属性列表（ERANGE）",
+        ));
+    }
+
+    let mut attrs = Vec::new();
+    for raw_name in name_buf
+        .split(|&b| b == 0)
+        .filter(|n| n.starts_with(b"user."))
+    {
+        let c_name = std::ffi::CString::new(raw_name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Linux 扩展属性名包含非法 NUL 字节",
+            )
+        })?;
+        let needed = unsafe { lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let val_len = needed as usize;
+        if val_len > MAX_PRESERVED_XATTR_VALUE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "符号链接扩展属性体积超过安全上限",
+            ));
+        }
+        let mut value = vec![0u8; val_len];
+        if val_len > 0 {
+            let got = unsafe {
+                lgetxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    value.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    value.len(),
+                )
+            };
+            if got < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            value.truncate(got as usize);
+        }
+        attrs.push((raw_name.to_vec(), value));
+    }
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(attrs)
+}
+
+/// 将 Linux `user.*` 扩展属性复制到新临时文件句柄并读回逐字节核验一致（P0-R4-02）
+pub(crate) fn apply_and_verify_file_xattrs(
+    file: &std::fs::File,
+    expected_xattrs: &[(Vec<u8>, Vec<u8>)],
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    if expected_xattrs.is_empty() {
+        return Ok(());
+    }
+    let fd = file.as_raw_fd();
+    let empty_anchor: u8 = 0;
+
+    for (raw_name, value) in expected_xattrs {
+        let c_name = std::ffi::CString::new(raw_name.as_slice()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Linux 扩展属性名包含非法 NUL 字节",
+            )
+        })?;
+        let ptr = if value.is_empty() {
+            std::ptr::from_ref(&empty_anchor).cast::<std::ffi::c_void>()
+        } else {
+            value.as_ptr().cast::<std::ffi::c_void>()
+        };
+        let rc = unsafe { fsetxattr(fd, c_name.as_ptr(), ptr, value.len(), 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "复制 Linux 用户扩展属性 '{}' 到临时文件失败（已拒绝替换并保留原文件）: {err}",
+                    String::from_utf8_lossy(raw_name)
+                ),
+            ));
+        }
+    }
+
+    let actual_xattrs = read_file_xattrs(file)?;
+    for (exp_name, exp_val) in expected_xattrs {
+        let matched = actual_xattrs
+            .iter()
+            .any(|(act_name, act_val)| act_name == exp_name && act_val == exp_val);
+        if !matched {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "新临时文件未能完整保留 Linux 用户扩展属性 '{}'，已拒绝替换并保留原文件",
+                    String::from_utf8_lossy(exp_name)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Linux 文件级扩展 ACL 占位实现（与跨平台接口对齐）
+pub(crate) fn read_file_acl(_file: &std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
+/// Linux 文件级扩展 ACL 占位实现（与跨平台接口对齐）
+pub(crate) fn apply_and_verify_file_acl(
+    _file: &std::fs::File,
+    _expected_acl: Option<&[u8]>,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 按 Git 语义基于原文件权限计算整文件恢复后的最终 POSIX 权限（保留 `0600`/`0640` 等非 Git 位，P1-R7-05）
+pub(crate) fn resolve_restored_file_permissions(
+    orig_perms: &std::fs::Permissions,
+    index_is_executable: bool,
+    core_filemode: bool,
+) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    let next_mode = compute_restored_posix_mode(orig_perms.mode(), index_is_executable, core_filemode);
+    std::fs::Permissions::from_mode(next_mode)
+}
+
+/// 以私有权限 `0o700` 原子独占创建隔离临时目录（杜绝默认 umask 创建窗口，P1-R6-08）
+pub(crate) fn create_private_dir_exclusive(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
 
 pub(crate) fn set_file_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -48,18 +352,35 @@ pub(crate) fn set_private_file_permissions(path: &std::path::Path) -> std::io::R
     set_file_mode(path, 0o600)
 }
 
-/// 以私有权限（Linux `0o600`）与非跟随语义独占创建常规新文件（绝不覆盖已有文件或跟随符号链接）
+/// 以私有权限（Linux `0o600`）与非跟随语义独占创建常规新文件（绝不覆盖已有文件或跟随符号链接；创建后校验失败自动清理空文件，P2-R7-03）
 pub(crate) fn create_private_file_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
 
     let (_, o_nofollow) = linux_open_dir_nofollow_flags();
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(o_nofollow | O_CLOEXEC_LINUX)
         .open(path)?;
-    set_file_mode(path, 0o600)?;
+    let rc = unsafe { fchmod(file.as_raw_fd(), 0o600) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        drop(file);
+        return Err(match std::fs::remove_file(path) {
+            Ok(()) => err,
+            Err(clean_err) if clean_err.kind() == std::io::ErrorKind::NotFound => err,
+            Err(clean_err) => std::io::Error::new(
+                err.kind(),
+                format!(
+                    "{err}（同时清理新建空临时文件 '{}' 失败，残留路径已保留: {clean_err}）",
+                    path.display()
+                ),
+            ),
+        });
+    }
     Ok(file)
 }
 
@@ -101,6 +422,12 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
         return false;
     };
     unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+}
+
+/// 按 Git `create_ce_mode` 规范依据已打开常规文件的 POSIX 元数据所有者执行位（`0o100`）判定是否记录为 `100755`（P1-R3-07）
+pub(crate) fn is_git_executable_mode(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.file_type().is_file() && (meta.mode() & 0o100) != 0
 }
 
 pub(crate) fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {

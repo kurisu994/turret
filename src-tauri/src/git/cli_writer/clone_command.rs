@@ -8,7 +8,7 @@ use super::write_support::{
 use super::MAX_CLONE_UNBROKEN_PROGRESS_LINE_BYTES;
 use crate::env_fix::{CommandOutput, ProcessRunner};
 use crate::ipc::{AppError, CloneProgressStreamAccumulator, SyncAuthMode};
-use crate::platform::{AuthMode, PathResolutionMode};
+use crate::platform::{self, AuthMode, PathResolutionMode};
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -26,11 +26,12 @@ pub(super) struct CloneGitCommandParams<'a> {
     pub(super) extra_envs: &'a [(OsString, OsString)],
 }
 
-/// 构造 `git clone --progress` 命令（强制 `LC_ALL=C`/`LANG=C`，并按 `SyncAuthMode` 与 D0 隔离开关精确配置前后台认证与 Hook 策略）
+/// 构造 `git clone --progress` 命令（强制 `LC_ALL=C`/`LANG=C`，并按 `SyncAuthMode` 与 D0 隔离开关精确配置前后台认证与 Hook 策略，P0-R8-04 / P0-R8-05）
 pub(super) fn build_clone_git_command(
     runner: &ProcessRunner,
     params: &CloneGitCommandParams<'_>,
-) -> std::process::Command {
+) -> Result<std::process::Command, AppError> {
+    runner.ensure_git_isolation_ready_with_extra(params.extra_envs)?;
     let d0_isolated = runner.is_d0_isolated();
     let platform_auth = if d0_isolated {
         AuthMode::BackgroundNonInteractive
@@ -61,10 +62,12 @@ pub(super) fn build_clone_git_command(
     args.push(path_for_git_env(params.clone_work_dir));
 
     let final_args = if d0_isolated {
-        prepend_d0_isolation_git_config_args(
-            &args,
-            path_for_git_env(&params.staging_dir.join(".turret-d0-disabled-hooks")),
-        )
+        let empty_hooks_dir = platform::ensure_verified_empty_hooks_dir().map_err(|err| {
+            AppError::io_error(format!(
+                "创建或核验 D0 Clone 禁用外部 Hook 的隔离空目录失败: {err}"
+            ))
+        })?;
+        prepend_d0_isolation_git_config_args(&args, path_for_git_env(&empty_hooks_dir))
     } else {
         args
     };
@@ -87,7 +90,7 @@ pub(super) fn build_clone_git_command(
     if d0_isolated {
         apply_d0_isolation_auth_env_lockdown(&mut cmd);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// 判断脱敏前的 Git stderr 是否包含明确凭据被拒绝、主机密钥校验失败等真实认证失败诊断（基线分类，优先于前台无终端指引）

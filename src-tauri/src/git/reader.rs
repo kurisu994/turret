@@ -24,6 +24,9 @@ mod fixed_diff;
 mod history;
 mod history_cursor;
 mod history_meta;
+mod hunk_anchor;
+mod hunk_conversion;
+mod hunk_source;
 mod image_blob;
 mod image_diff;
 mod image_format;
@@ -69,18 +72,28 @@ use binding::{
     verify_live_binding_matches_async, verify_live_handle_paths_and_binding,
     verify_live_repo_paths_match_handle_async, verify_live_repo_paths_match_handle_sync,
 };
+#[cfg(test)]
+pub(crate) use caches::{
+    clear_diff_source_anchors_for_repo_for_test, clear_diff_source_anchors_only_for_repo_for_test,
+    clear_diff_verified_worktree_targets_only_for_repo_for_test, ScopedScanWorktreeCapGuard,
+};
+pub(crate) use caches::{
+    compute_file_xattrs_digest, compute_symlink_xattrs_digest_nofollow,
+    compute_xattrs_digest_from_list, empty_xattrs_digest, lookup_diff_verified_worktree_target_fp,
+    lookup_scan_worktree_target_fp, probe_worktree_target_fingerprint_cancellable,
+    record_published_scan_worktree_targets, WorktreeTargetFingerprint,
+};
 use caches::{
-    bind_source_anchor, evict_diff_caches_for_path, get_cached_file_diff, insert_cached_file_diff,
-    lock_std_mutex, lookup_scan_worktree_target_fp, probe_worktree_target_fingerprint,
-    record_scan_worktree_targets, verify_bound_source_anchor, BuiltHunkChunks, CachedFileDiff,
-    CachedFileDiffPayload, CachedImageSide, DiffSessionCacheKey, DiffSourceAnchorKey,
-    LiveDiffSourceAnchor, LiveDiffTargetAnchor, OversizedChunkSpan, ScanWorktreeRecord,
-    StagedIndexEntrySig, WorktreeTargetFingerprint, MAX_SCAN_WORKTREE_TRACKED_FILES,
-    NEXT_CACHE_ACCESS_SEQ, NEXT_SCAN_WORKTREE_SEQ,
+    bind_source_anchor, effective_scan_worktree_tracked_files_cap, evict_diff_caches_for_path,
+    get_cached_file_diff, insert_cached_file_diff, lock_std_mutex,
+    record_diff_verified_worktree_target, verify_bound_source_anchor,
+    verify_bound_source_anchor_required, BuiltHunkChunks, CachedFileDiff, CachedFileDiffPayload,
+    CachedImageSide, DiffSessionCacheKey, DiffSourceAnchorKey, LiveDiffSourceAnchor,
+    LiveDiffTargetAnchor, OversizedChunkSpan, StagedIndexEntrySig, NEXT_CACHE_ACCESS_SEQ,
 };
 use commands::{
     build_readonly_git_command, run_readonly_git, run_readonly_git_c_locale,
-    run_readonly_git_no_repo, GitRepoBinding,
+    run_readonly_git_checked, run_readonly_git_no_repo, GitRepoBinding,
 };
 use commit_diff::read_commit_file_diff_with_env_internal;
 use commit_meta::{fetch_commit_tree_raw_entries, read_commit_detail_meta_readonly};
@@ -108,9 +121,17 @@ use file_diff::read_file_diff_with_env_internal;
 use filter_config::{collect_all_filter_configs, FilterDriverConfig};
 use filter_recovery::{is_valid_filter_name, run_readonly_git_with_filter_recovery};
 pub use fingerprint::compute_index_fingerprint;
+#[cfg(test)]
+pub(crate) use fingerprint::{
+    hash_open_file_full_cancellable_with_chunk_hook,
+    read_open_file_bounded_cancellable_with_chunk_hook,
+};
+pub(crate) use fingerprint::{
+    hash_open_file_full_cancellable, read_open_file_bounded_cancellable,
+};
 use fingerprint::{
     compute_fixed_snapshot_id, compute_worktree_fingerprint_with_targets,
-    hash_regular_file_bounded, read_up_to,
+    hash_regular_file_full_cancellable, read_up_to,
 };
 use fixed_diff::{
     read_raw_diff_for_fixed_snapshot_internal, read_raw_diff_for_fixed_snapshot_with_envs_internal,
@@ -126,6 +147,13 @@ use history_meta::{
     read_commit_parent_oids_readonly, read_remote_symref_names_readonly,
     resolve_commit_oid_readonly, select_commit_parent_base, split_commit_message_raw,
     validate_git_rev_arg, validate_handle_repo_id, validate_non_empty_token,
+};
+pub(crate) use hunk_anchor::{
+    verify_hunk_write_source_anchor_unchanged, HunkWriteSourceAnchor, HunkWriteTargetAnchor,
+    RawWorktreeFileAnchor,
+};
+pub(crate) use hunk_source::{
+    read_live_hunk_diff_source_for_write, LiveHunkDiffSource, LiveHunkSourceCheckInput,
 };
 use image_blob::read_git_blob_image_source_required;
 use image_diff::{
@@ -158,7 +186,7 @@ use lfs::{
 };
 use live_anchor::{
     probe_and_verify_live_source_anchor, probe_and_verify_live_source_anchor_internal,
-    LiveAnchorProbeCtx,
+    probe_live_staged_index_entries, LiveAnchorProbeCtx,
 };
 use object::{
     read_git_blob_by_oid_for_fixed_snapshot, read_git_blob_prefix_if_small, read_git_object_size,
@@ -200,6 +228,7 @@ use snapshot::RepoConsistencyAnchor;
 pub(crate) use snapshot::{
     scan_repo_snapshot_with_expected_identity, scan_repo_snapshot_with_expected_identity_and_envs,
 };
+pub(crate) use status::{parse_ls_files_stage_debug_z, IndexDebugEntry, CE_SEMANTIC_FLAGS_MASK};
 use status::{parse_ls_files_stage_z, parse_porcelain_v1_z_entries};
 use svg_audit::parse_and_audit_svg;
 use svg_parse::{

@@ -1,9 +1,11 @@
 //! 扫描工作区与 Diff 会话缓存及锚点绑定。
 
 use super::{
-    ensure_no_symlink_parent_traversal, hash_regular_file_bounded, FixedIndexSnapshot,
-    ImagePreviewBlob, RawDiffBasis,
+    ensure_no_symlink_parent_traversal, hash_open_file_full_cancellable, FixedIndexSnapshot,
+    ImagePreviewBlob, IndexFingerprint, RawDiffBasis, Sha256,
 };
+use crate::env_fix::CancellationToken;
+use crate::ipc::AppError;
 use crate::ipc::DiffChunkSlice;
 use crate::ipc::DiffKind;
 use crate::ipc::DiffLine;
@@ -11,6 +13,7 @@ use crate::ipc::DiffTruncatedReason;
 use crate::ipc::HeadKind;
 use crate::ipc::ImageSideMetadata;
 use crate::ipc::RepoSnapshot;
+use crate::platform::{self, FileIdentity};
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -29,6 +32,66 @@ pub(super) const MAX_SCAN_WORKTREE_REPOS: usize = 64;
 
 pub(super) const MAX_SCAN_WORKTREE_TRACKED_FILES: usize = 16_384;
 
+/// 正式 Diff 读取按需验证并登记的工作区目标指纹缓存上限（LRU 淘汰，解除 Hunk 写入受 16,384 扫描上限卡死问题，P1-R4-02）
+pub(super) const MAX_DIFF_VERIFIED_WORKTREE_TARGETS: usize = 1_024;
+
+#[cfg(test)]
+static TEST_SCAN_WORKTREE_CAP_BY_ROOT: OnceLock<StdMutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+
+/// 返回指定仓库生效的扫描期工作区指纹表上限（生产恒为 `16_384`；测试仅对绑定了自身规范根目录的仓库覆写，绝不污染并行测试，P2-R5-02）
+pub(super) fn effective_scan_worktree_tracked_files_cap(canonical_worktree_root: &Path) -> usize {
+    #[cfg(test)]
+    {
+        if let Some(map_lock) = TEST_SCAN_WORKTREE_CAP_BY_ROOT.get() {
+            let map = lock_std_mutex(map_lock);
+            if let Some(&override_cap) = map.get(canonical_worktree_root) {
+                if override_cap > 0 {
+                    return override_cap;
+                }
+            }
+        }
+    }
+    let _ = canonical_worktree_root;
+    MAX_SCAN_WORKTREE_TRACKED_FILES
+}
+
+/// 测试用仓库作用域 RAII 守卫：仅对指定测试仓库规范工作区路径覆写扫描指纹表上限，析构时自动移除，避免进程级全局污染（P1-R4-02 / P2-R5-02）
+#[cfg(test)]
+pub(crate) struct ScopedScanWorktreeCapGuard {
+    canonical_root: PathBuf,
+    previous: Option<usize>,
+}
+
+#[cfg(test)]
+impl ScopedScanWorktreeCapGuard {
+    pub(crate) fn for_repo(worktree_root: &Path, cap: usize) -> Self {
+        let canonical_root =
+            fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let map_lock = TEST_SCAN_WORKTREE_CAP_BY_ROOT.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut map = lock_std_mutex(map_lock);
+        let previous = map.insert(canonical_root.clone(), cap);
+        Self {
+            canonical_root,
+            previous,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedScanWorktreeCapGuard {
+    fn drop(&mut self) {
+        if let Some(map_lock) = TEST_SCAN_WORKTREE_CAP_BY_ROOT.get() {
+            let mut map = lock_std_mutex(map_lock);
+            if let Some(prev) = self.previous {
+                map.insert(self.canonical_root.clone(), prev);
+            } else {
+                map.remove(&self.canonical_root);
+            }
+        }
+    }
+}
+
 pub(super) const MAX_DIFF_SOURCE_ANCHORS: usize = 256;
 
 pub(super) const MAX_CACHED_FILE_DIFFS: usize = 16;
@@ -37,17 +100,24 @@ pub(super) const MAX_CACHED_FILE_DIFF_SINGLE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) const MAX_CACHED_FILE_DIFF_TOTAL_BYTES: usize = 24 * 1024 * 1024;
 
-/// 单个工作区目标路径的实时磁盘指纹（用于 P1-05 读前/读后及跨分片来源一致性校验）
+/// 单个工作区目标路径的实时磁盘指纹（含文件可执行位、底层节点身份、符号链接身份、全量 SHA-256 及 macOS/Linux 扩展属性与资源分支摘要，P0-04 / P1-02 / P1-R3-07 / P0-R6-05）
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WorktreeTargetFingerprint {
+pub(crate) enum WorktreeTargetFingerprint {
     Missing,
     Regular {
         len: u64,
         modified_nanos: Option<u128>,
+        executable: bool,
+        identity: Option<FileIdentity>,
         content_digest: Option<[u8; 32]>,
+        /// 文件扩展属性与 macOS 资源分支的确定性 SHA-256 摘要（`Some(empty)` 表示确认无 xattr，`None` 表示查询失败，P0-R6-05）
+        xattrs_digest: Option<[u8; 32]>,
     },
     Symlink {
+        identity: Option<FileIdentity>,
         target_bytes: Option<Vec<u8>>,
+        /// 符号链接自身扩展属性与资源分支的确定性 SHA-256 摘要（`Some(empty)` 表示无 xattr，`None` 表示查询失败，P0-R7-02）
+        xattrs_digest: Option<[u8; 32]>,
     },
     Dir,
     Other,
@@ -55,9 +125,43 @@ pub(super) enum WorktreeTargetFingerprint {
     IoError,
 }
 
-/// 扫描期单仓库工作区文件磁盘指纹记录（供 P1-05 检测未刷新前的外部工作区修改）
+/// 根据已排序的 `(name, value)` 扩展属性列表计算确定性 SHA-256 摘要（P0-R6-05）
+pub(crate) fn compute_xattrs_digest_from_list(xattrs: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"turret-xattrs-v1\0");
+    hasher.update(&(xattrs.len() as u64).to_be_bytes());
+    for (name, value) in xattrs {
+        hasher.update(&(name.len() as u64).to_be_bytes());
+        hasher.update(name);
+        hasher.update(b"\0");
+        hasher.update(&(value.len() as u64).to_be_bytes());
+        hasher.update(value);
+        hasher.update(b"\0");
+    }
+    hasher.finalize()
+}
+
+/// 空扩展属性/资源分支列表对应的固定 SHA-256 摘要（用于零开销判断常规文件是否具备独立附属内容，P0-R6-05）
+pub(crate) fn empty_xattrs_digest() -> [u8; 32] {
+    compute_xattrs_digest_from_list(&[])
+}
+
+/// 通过已打开常规文件句柄计算全部扩展属性、macOS 资源分支或 Windows NTFS 命名数据流的确定性 SHA-256 摘要（P0-R6-05 / P0-R7-02）
+pub(crate) fn compute_file_xattrs_digest(file: &fs::File) -> std::io::Result<[u8; 32]> {
+    let attrs = platform::read_file_xattrs(file)?;
+    Ok(compute_xattrs_digest_from_list(&attrs))
+}
+
+/// 非跟随计算符号链接自身扩展属性与资源分支的确定性 SHA-256 摘要（绝不跟随链接目标，P0-R7-02）
+pub(crate) fn compute_symlink_xattrs_digest_nofollow(path: &Path) -> std::io::Result<[u8; 32]> {
+    let attrs = platform::read_symlink_xattrs_nofollow(path)?;
+    Ok(compute_xattrs_digest_from_list(&attrs))
+}
+
+/// 严格绑定已发布 `(state_version, index_version)` 的工作区指纹表（仅在快照正式发布时更新，未发布扫描绝不写入，P0-04）
 pub(super) struct ScanWorktreeRecord {
-    pub(super) start_seq: u64,
+    pub(super) state_version: u64,
+    pub(super) index_version: u64,
     pub(super) canonical_worktree_root: PathBuf,
     pub(super) canonical_git_dir: PathBuf,
     pub(super) head_kind: HeadKind,
@@ -69,7 +173,7 @@ pub(super) struct ScanWorktreeRecord {
 
 /// Staged 基准下目标路径在 Index 中的规范条目签名（stage、mode 与 blob OID）
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct StagedIndexEntrySig {
+pub(crate) struct StagedIndexEntrySig {
     pub(super) stage: u8,
     pub(super) mode: u32,
     pub(super) blob_oid: String,
@@ -196,12 +300,36 @@ pub(super) struct DiffSessionCacheStore {
     total_bytes: usize,
 }
 
-pub(super) static NEXT_SCAN_WORKTREE_SEQ: AtomicU64 = AtomicU64::new(1);
-
 pub(super) static NEXT_CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) static SCAN_WORKTREE_CACHE: OnceLock<StdMutex<HashMap<String, ScanWorktreeRecord>>> =
     OnceLock::new();
+
+/// 正式 Diff 读取成功时按需登记的目标工作区指纹键（绑定仓库、会话代次、版本与规范路径，P1-R4-02）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct DiffVerifiedTargetKey {
+    pub(super) repo_id: String,
+    pub(super) session_generation: u64,
+    pub(super) state_version: u64,
+    pub(super) index_version: u64,
+    pub(super) canonical_repo_path: String,
+}
+
+/// 正式 Diff 读取成功时按需登记的已核验目标工作区指纹条目（绑定规范仓库路径、HEAD 与 Index 摘要，P1-R4-02）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiffVerifiedTargetRecord {
+    pub(super) canonical_worktree_root: PathBuf,
+    pub(super) canonical_git_dir: PathBuf,
+    pub(super) head_kind: HeadKind,
+    pub(super) head_branch: Option<String>,
+    pub(super) head_oid: Option<String>,
+    pub(super) index_fingerprint_hash: String,
+    pub(super) target_fp: WorktreeTargetFingerprint,
+}
+
+pub(super) static DIFF_VERIFIED_WORKTREE_TARGETS: OnceLock<
+    StdMutex<HashMap<DiffVerifiedTargetKey, (u64, DiffVerifiedTargetRecord)>>,
+> = OnceLock::new();
 
 pub(super) static DIFF_SOURCE_ANCHOR_CACHE: OnceLock<
     StdMutex<HashMap<DiffSourceAnchorKey, (u64, LiveDiffSourceAnchor)>>,
@@ -216,28 +344,43 @@ pub(super) fn lock_std_mutex<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-/// 纯只读探测工作区单个相对路径的磁盘指纹（不跟随符号链接、检查父目录越界、含 len/mtime/有界 SHA-256）
-pub(super) fn probe_worktree_target_fingerprint(
+/// 纯只读探测工作区单个相对路径的磁盘指纹（不跟随符号链接、检查父目录越界、含 len/mtime/节点身份与全量 SHA-256，支持取消）
+pub(crate) fn probe_worktree_target_fingerprint_cancellable(
     canonical_worktree_root: &Path,
     rel_path: &Path,
-) -> WorktreeTargetFingerprint {
+    cancel: Option<&CancellationToken>,
+) -> Result<WorktreeTargetFingerprint, AppError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            "Worktree target fingerprint probe cancelled",
+            None,
+            None,
+        ));
+    }
     if ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path).is_err() {
-        return WorktreeTargetFingerprint::Escaped;
+        return Ok(WorktreeTargetFingerprint::Escaped);
     }
     let full_path = canonical_worktree_root.join(rel_path);
     match fs::symlink_metadata(&full_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
+                let identity = platform::symlink_file_identity(&full_path).ok();
                 let target_bytes = fs::read_link(&full_path)
                     .ok()
                     .map(|target| target.into_os_string().into_encoded_bytes());
-                WorktreeTargetFingerprint::Symlink { target_bytes }
+                let xattrs_digest = compute_symlink_xattrs_digest_nofollow(&full_path).ok();
+                Ok(WorktreeTargetFingerprint::Symlink {
+                    identity,
+                    target_bytes,
+                    xattrs_digest,
+                })
             } else if meta.is_file() {
                 let Ok(canon_file) = fs::canonicalize(&full_path) else {
-                    return WorktreeTargetFingerprint::IoError;
+                    return Ok(WorktreeTargetFingerprint::IoError);
                 };
                 if !canon_file.starts_with(canonical_worktree_root) {
-                    return WorktreeTargetFingerprint::Escaped;
+                    return Ok(WorktreeTargetFingerprint::Escaped);
                 }
                 let len = meta.len();
                 let modified_nanos = meta
@@ -245,44 +388,88 @@ pub(super) fn probe_worktree_target_fingerprint(
                     .ok()
                     .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos());
-                let content_digest = hash_regular_file_bounded(&canon_file, len).ok();
-                WorktreeTargetFingerprint::Regular {
+                let executable = platform::is_git_executable_mode(&meta);
+                let identity = platform::symlink_file_identity(&full_path).ok();
+                let (content_digest, xattrs_digest) = match fs::File::open(&canon_file) {
+                    Ok(mut opened) => {
+                        let label = canon_file.to_string_lossy();
+                        let xattrs = compute_file_xattrs_digest(&opened).ok();
+                        let content = match hash_open_file_full_cancellable(
+                            &mut opened,
+                            len,
+                            cancel,
+                            &label,
+                        ) {
+                            Ok(d) => Some(d),
+                            Err(err) if err.code == crate::ipc::AppErrorCode::Cancelled => {
+                                return Err(err);
+                            }
+                            Err(_) => None,
+                        };
+                        (content, xattrs)
+                    }
+                    Err(_) => (None, None),
+                };
+                Ok(WorktreeTargetFingerprint::Regular {
                     len,
                     modified_nanos,
+                    executable,
+                    identity,
                     content_digest,
-                }
+                    xattrs_digest,
+                })
             } else if meta.is_dir() {
-                WorktreeTargetFingerprint::Dir
+                Ok(WorktreeTargetFingerprint::Dir)
             } else {
-                WorktreeTargetFingerprint::Other
+                Ok(WorktreeTargetFingerprint::Other)
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => WorktreeTargetFingerprint::Missing,
-        Err(_) => WorktreeTargetFingerprint::IoError,
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(WorktreeTargetFingerprint::Missing),
+        Err(_) => Ok(WorktreeTargetFingerprint::IoError),
     }
 }
 
-pub(super) fn record_scan_worktree_targets(repo_id: &str, record: ScanWorktreeRecord) {
+/// 仅在 `RepoHandle` 正式发布一个新版本快照时，记录与该 `(state_version, index_version)` 不可变绑定的工作区指纹表（P0-04）
+pub(crate) fn record_published_scan_worktree_targets(
+    snapshot: &RepoSnapshot,
+    index_fp: &IndexFingerprint,
+    canonical_worktree_root: &Path,
+    canonical_git_dir: &Path,
+    per_file: HashMap<String, WorktreeTargetFingerprint>,
+) {
     let cache = SCAN_WORKTREE_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = lock_std_mutex(cache);
-    if let Some(existing) = map.get(repo_id) {
-        if existing.start_seq > record.start_seq {
+    if let Some(existing) = map.get(&snapshot.repo_id) {
+        if existing.state_version > snapshot.state_version {
             return;
         }
     }
-    if !map.contains_key(repo_id) && map.len() >= MAX_SCAN_WORKTREE_REPOS {
+    if !map.contains_key(&snapshot.repo_id) && map.len() >= MAX_SCAN_WORKTREE_REPOS {
         if let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, val)| val.start_seq)
+            .min_by_key(|(_, val)| val.state_version)
             .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_key);
         }
     }
-    map.insert(repo_id.to_string(), record);
+    map.insert(
+        snapshot.repo_id.clone(),
+        ScanWorktreeRecord {
+            state_version: snapshot.state_version,
+            index_version: snapshot.index_version,
+            canonical_worktree_root: canonical_worktree_root.to_path_buf(),
+            canonical_git_dir: canonical_git_dir.to_path_buf(),
+            head_kind: snapshot.head_kind,
+            head_branch: snapshot.head_branch.clone(),
+            head_oid: snapshot.head_oid.clone(),
+            index_fingerprint_hash: index_fp.content_hash.clone(),
+            per_file,
+        },
+    );
 }
 
-pub(super) fn lookup_scan_worktree_target_fp(
+pub(crate) fn lookup_scan_worktree_target_fp(
     snapshot: &RepoSnapshot,
     fixed: &FixedIndexSnapshot,
     canonical_worktree_root: &Path,
@@ -292,16 +479,106 @@ pub(super) fn lookup_scan_worktree_target_fp(
     let cache = SCAN_WORKTREE_CACHE.get()?;
     let map = lock_std_mutex(cache);
     let record = map.get(&snapshot.repo_id)?;
-    let same_scan_basis = record.canonical_worktree_root == canonical_worktree_root
+    let same_published_snapshot = record.state_version == snapshot.state_version
+        && record.index_version == snapshot.index_version
+        && record.canonical_worktree_root == canonical_worktree_root
         && record.canonical_git_dir == canonical_git_dir
         && record.head_kind == snapshot.head_kind
         && record.head_branch == snapshot.head_branch
         && record.head_oid == snapshot.head_oid
         && record.index_fingerprint_hash == fixed.index_fingerprint.content_hash;
-    if !same_scan_basis {
+    if !same_published_snapshot {
         return None;
     }
     record.per_file.get(canonical_repo_path).cloned()
+}
+
+/// 在正式 Diff 读取全部来源/版本/会话校验通过后，按需登记经过验证的目标工作区指纹（绑定仓库、会话与版本，LRU 淘汰，P1-R4-02）：
+/// - 若同仓库同会话同版本下已登记过同一路径但指纹不一致，拒绝覆盖并返回 `false`（防止同版本盘面漂移被静默接受）。
+pub(super) fn record_diff_verified_worktree_target(
+    snapshot: &RepoSnapshot,
+    fixed: &FixedIndexSnapshot,
+    session_generation: u64,
+    canonical_worktree_root: &Path,
+    canonical_git_dir: &Path,
+    canonical_repo_path: &str,
+    target_fp: WorktreeTargetFingerprint,
+) -> bool {
+    let cache = DIFF_VERIFIED_WORKTREE_TARGETS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = lock_std_mutex(cache);
+    // 清理同仓库旧会话或旧版本记录，避免过期数据占用配额
+    map.retain(|k, _| {
+        k.repo_id != snapshot.repo_id
+            || (k.session_generation == session_generation
+                && k.state_version >= snapshot.state_version)
+    });
+    let key = DiffVerifiedTargetKey {
+        repo_id: snapshot.repo_id.clone(),
+        session_generation,
+        state_version: snapshot.state_version,
+        index_version: snapshot.index_version,
+        canonical_repo_path: canonical_repo_path.to_string(),
+    };
+    let record = DiffVerifiedTargetRecord {
+        canonical_worktree_root: canonical_worktree_root.to_path_buf(),
+        canonical_git_dir: canonical_git_dir.to_path_buf(),
+        head_kind: snapshot.head_kind,
+        head_branch: snapshot.head_branch.clone(),
+        head_oid: snapshot.head_oid.clone(),
+        index_fingerprint_hash: fixed.index_fingerprint.content_hash.clone(),
+        target_fp,
+    };
+    if let Some((seq, existing)) = map.get_mut(&key) {
+        if existing != &record {
+            return false;
+        }
+        *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if map.len() >= MAX_DIFF_VERIFIED_WORKTREE_TARGETS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    let seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    map.insert(key, (seq, record));
+    true
+}
+
+/// 按仓库、会话代次、版本及规范仓库/HEAD/Index 摘要查询经正式 Diff 读取按需登记的目标工作区指纹（P1-R4-02）
+pub(crate) fn lookup_diff_verified_worktree_target_fp(
+    snapshot: &RepoSnapshot,
+    fixed: &FixedIndexSnapshot,
+    session_generation: u64,
+    canonical_worktree_root: &Path,
+    canonical_git_dir: &Path,
+    canonical_repo_path: &str,
+) -> Option<WorktreeTargetFingerprint> {
+    let cache = DIFF_VERIFIED_WORKTREE_TARGETS.get()?;
+    let mut map = lock_std_mutex(cache);
+    let key = DiffVerifiedTargetKey {
+        repo_id: snapshot.repo_id.clone(),
+        session_generation,
+        state_version: snapshot.state_version,
+        index_version: snapshot.index_version,
+        canonical_repo_path: canonical_repo_path.to_string(),
+    };
+    let (seq, record) = map.get_mut(&key)?;
+    let same_context = record.canonical_worktree_root == canonical_worktree_root
+        && record.canonical_git_dir == canonical_git_dir
+        && record.head_kind == snapshot.head_kind
+        && record.head_branch == snapshot.head_branch
+        && record.head_oid == snapshot.head_oid
+        && record.index_fingerprint_hash == fixed.index_fingerprint.content_hash;
+    if !same_context {
+        return None;
+    }
+    *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    Some(record.target_fp.clone())
 }
 
 pub(super) fn verify_bound_source_anchor(
@@ -319,6 +596,56 @@ pub(super) fn verify_bound_source_anchor(
         *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
     }
     true
+}
+
+/// 写时强制核验已绑定的 Diff 来源锚点：缺失锚点或锚点不一致一律返回 `false`（绝不静默放行，P0-04 / P1-02）
+pub(super) fn verify_bound_source_anchor_required(
+    key: &DiffSourceAnchorKey,
+    live_anchor: &LiveDiffSourceAnchor,
+) -> bool {
+    let Some(cache) = DIFF_SOURCE_ANCHOR_CACHE.get() else {
+        return false;
+    };
+    let mut map = lock_std_mutex(cache);
+    let Some((seq, bound)) = map.get_mut(key) else {
+        return false;
+    };
+    if bound != live_anchor {
+        return false;
+    }
+    *seq = NEXT_CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 仅测试用：按 `repo_id` 清除 Diff 来源锚点与按需验证指纹缓存，验证缺失确认锚点时写入口 fail-closed 拒绝（P0-04 / P1-02）
+#[cfg(test)]
+pub(crate) fn clear_diff_source_anchors_for_repo_for_test(repo_id: &str) {
+    if let Some(cache) = DIFF_SOURCE_ANCHOR_CACHE.get() {
+        let mut map = lock_std_mutex(cache);
+        map.retain(|k, _| k.repo_id != repo_id);
+    }
+    if let Some(cache) = DIFF_VERIFIED_WORKTREE_TARGETS.get() {
+        let mut map = lock_std_mutex(cache);
+        map.retain(|k, _| k.repo_id != repo_id);
+    }
+}
+
+/// 仅测试用：仅清除指定仓库的按需验证工作区目标指纹表，保留 Diff 来源锚点表（用于 P2-R5-01 精准验证缺失按需指纹分支）
+#[cfg(test)]
+pub(crate) fn clear_diff_verified_worktree_targets_only_for_repo_for_test(repo_id: &str) {
+    if let Some(cache) = DIFF_VERIFIED_WORKTREE_TARGETS.get() {
+        let mut map = lock_std_mutex(cache);
+        map.retain(|k, _| k.repo_id != repo_id);
+    }
+}
+
+/// 仅测试用：仅淘汰指定仓库的 Diff 来源锚点表而保留解析会话缓存，用于模拟 256+ 超预算 Diff 淘汰锚点后缓存仍命中的场景（P1-R5-10）
+#[cfg(test)]
+pub(crate) fn clear_diff_source_anchors_only_for_repo_for_test(repo_id: &str) {
+    if let Some(cache) = DIFF_SOURCE_ANCHOR_CACHE.get() {
+        let mut map = lock_std_mutex(cache);
+        map.retain(|k, _| k.repo_id != repo_id);
+    }
 }
 
 pub(super) fn bind_source_anchor(key: DiffSourceAnchorKey, anchor: LiveDiffSourceAnchor) {

@@ -219,8 +219,9 @@ pub(super) async fn reconstruct_fixed_single_unstaged_diff(
 
     let wt_root_owned = binding.worktree_root.clone();
     let rel_owned = valid_target.rel_path.clone();
+    let cancel_owned = cancel.cloned();
     let wt_state = tokio::task::spawn_blocking(move || {
-        read_worktree_file_for_diff(&wt_root_owned, &rel_owned)
+        read_worktree_file_for_diff(&wt_root_owned, &rel_owned, cancel_owned.as_ref())
     })
     .await
     .map_err(|err| {
