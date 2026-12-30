@@ -940,7 +940,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
 }
 
 #[test]
-fn wave_11p_ipc_command_registry_bidirectional_diff_36_commands() {
+fn wave_11p_ipc_command_registry_bidirectional_diff_40_commands() {
     let manifest_path = contracts_fixture_path("ipc-commands.json");
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed reading {}: {err}", manifest_path.display()));
@@ -950,13 +950,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_36_commands() {
     assert_eq!(manifest.version, "v11P-1");
     assert_eq!(
         manifest.commands.len(),
-        36,
-        "ipc-commands.json must declare strictly 36 commands"
+        40,
+        "ipc-commands.json must declare strictly 40 commands"
     );
     assert_eq!(
         REGISTERED_IPC_COMMANDS.len(),
-        36,
-        "REGISTERED_IPC_COMMANDS must register strictly 36 commands"
+        40,
+        "REGISTERED_IPC_COMMANDS must register strictly 40 commands"
     );
 
     let mut manifest_set = BTreeSet::new();
@@ -1003,6 +1003,9 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_36_commands() {
     };
     assert_eq!(find_args("repo_close"), &["repoId"]);
     assert_eq!(find_args("repo_open_in_editor"), &["request"]);
+    assert_eq!(find_args("repo_apply_hunk"), &["request"]);
+    assert_eq!(find_args("repo_discard_files"), &["request"]);
+    assert_eq!(find_args("repo_append_gitignore"), &["request"]);
     assert!(find_args("bookmarks_list").is_empty());
     for stream_cmd in ["repo_clone", "repo_fetch", "repo_pull", "repo_push"] {
         assert_eq!(

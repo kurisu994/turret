@@ -114,12 +114,12 @@ fn create_isolated_git_repo(tmp: &ExclusiveTempDir, name: &str) -> (PathBuf, Pat
 }
 
 #[test]
-fn f2b_ipc_registry_contains_36_commands_with_zero_bidirectional_diff() {
+fn f2b_ipc_registry_contains_40_commands_with_zero_bidirectional_diff() {
     let doc: serde_json::Value =
         serde_json::from_str(IPC_COMMANDS_FIXTURE).expect("解析 ipc-commands.json 失败");
     let commands = doc["commands"].as_array().expect("commands 必须为数组");
-    assert_eq!(commands.len(), 36);
-    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 36);
+    assert_eq!(commands.len(), 40);
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 40);
 
     let fixture_names: BTreeSet<&str> = commands
         .iter()
