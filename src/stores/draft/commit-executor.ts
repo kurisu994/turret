@@ -29,8 +29,45 @@ import {
   type DraftCommitResult,
   type PendingLatestVersions,
   type SnapshotApplier,
+  type SnapshotRefreshOutcome,
   type SnapshotRefresher,
 } from './types';
+
+/** 解析快照刷新器返回值（兼容裸 RepoSnapshot、null 与结构化 SnapshotRefreshOutcome，R5-P1-02） */
+function unwrapCommitRefreshOutcome(
+  raw: RepoSnapshot | SnapshotRefreshOutcome | null | undefined,
+): {
+  readonly accepted: boolean;
+  readonly snapshot: RepoSnapshot | null;
+  readonly alreadyHandledByController: boolean;
+} {
+  if (raw === null || raw === undefined) {
+    return {
+      accepted: false,
+      snapshot: null,
+      alreadyHandledByController: false,
+    };
+  }
+  if ('snapshot' in raw && 'applied' in raw) {
+    if (raw.staleSession === true || raw.applied !== true) {
+      return {
+        accepted: false,
+        snapshot: null,
+        alreadyHandledByController: true,
+      };
+    }
+    return {
+      accepted: true,
+      snapshot: raw.snapshot,
+      alreadyHandledByController: raw.alreadyHandledByController === true,
+    };
+  }
+  return {
+    accepted: true,
+    snapshot: raw,
+    alreadyHandledByController: false,
+  };
+}
 
 /** 提交执行事务所需的最小状态读写与外部协调端口 */
 export interface CommitExecutionPort {
@@ -345,7 +382,7 @@ export async function executeCommitTransaction(
       if (refresher !== null) {
         port.setRefreshInFlight(true);
         try {
-          const fetched = await refresher(capturedRepoId);
+          const rawFetched = await refresher(capturedRepoId);
           if (
             capturedGeneration !== port.getRepoSwitchGeneration() ||
             port.getRepoId() !== capturedRepoId
@@ -361,7 +398,10 @@ export async function executeCommitTransaction(
             return settledResult;
           }
 
-          if (fetched.repoId === capturedRepoId) {
+          const unwrapped = unwrapCommitRefreshOutcome(rawFetched);
+          const fetched = unwrapped.accepted ? unwrapped.snapshot : null;
+
+          if (fetched !== null && fetched.repoId === capturedRepoId) {
             refreshedSnap = fetched;
             const snapAdvanced =
               fetched.stateVersion > params.stateVersion ||
@@ -399,9 +439,12 @@ export async function executeCommitTransaction(
               );
             }
 
-            const applier =
-              options?.onSnapshotRefreshed ?? port.defaultOnSnapshotRefreshed;
-            applier?.(fetched);
+            // R5-P1-02：已由主壳重扫控制器直接裁决并应用的快照不再重复触发 onSnapshotRefreshed
+            if (!unwrapped.alreadyHandledByController) {
+              const applier =
+                options?.onSnapshotRefreshed ?? port.defaultOnSnapshotRefreshed;
+              applier?.(fetched);
+            }
           }
         } catch {
           if (

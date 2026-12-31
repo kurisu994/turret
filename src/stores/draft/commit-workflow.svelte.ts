@@ -29,8 +29,45 @@ import type {
   DraftCommitResult,
   PendingLatestVersions,
   SnapshotApplier,
+  SnapshotRefreshOutcome,
   SnapshotRefresher,
 } from './types';
+
+/** 解析快照刷新器返回值（兼容裸 RepoSnapshot、null 与结构化 SnapshotRefreshOutcome，R5-P1-02） */
+function unwrapSnapshotRefreshOutcome(
+  raw: RepoSnapshot | SnapshotRefreshOutcome | null | undefined,
+): {
+  readonly accepted: boolean;
+  readonly snapshot: RepoSnapshot | null;
+  readonly alreadyHandledByController: boolean;
+} {
+  if (raw === null || raw === undefined) {
+    return {
+      accepted: false,
+      snapshot: null,
+      alreadyHandledByController: false,
+    };
+  }
+  if ('snapshot' in raw && 'applied' in raw) {
+    if (raw.staleSession === true || raw.applied !== true) {
+      return {
+        accepted: false,
+        snapshot: null,
+        alreadyHandledByController: true,
+      };
+    }
+    return {
+      accepted: true,
+      snapshot: raw.snapshot,
+      alreadyHandledByController: raw.alreadyHandledByController === true,
+    };
+  }
+  return {
+    accepted: true,
+    snapshot: raw,
+    alreadyHandledByController: false,
+  };
+}
 
 /** 单个仓库在提交流程层维护的隔离诊断与刷新审阅槽 */
 interface CommitRepoSlot {
@@ -330,17 +367,24 @@ export function createCommitWorkflow(host: CommitWorkflowHostPort) {
     const capturedGeneration = host.getRepoSwitchGeneration();
     refreshInFlight = true;
     try {
-      const latestSnap = await effectiveRefresher(capturedRepoId);
+      const rawResult = await effectiveRefresher(capturedRepoId);
+      const unwrapped = unwrapSnapshotRefreshOutcome(rawResult);
       if (
+        !unwrapped.accepted ||
+        unwrapped.snapshot === null ||
         capturedGeneration !== host.getRepoSwitchGeneration() ||
         host.getRepoId() !== capturedRepoId ||
-        latestSnap.repoId !== capturedRepoId
+        unwrapped.snapshot.repoId !== capturedRepoId
       ) {
         return null;
       }
+      const latestSnap = unwrapped.snapshot;
       applyRefreshedSnapshot(latestSnap);
-      const applier = onApplied ?? host.defaultOnSnapshotRefreshed;
-      applier?.(latestSnap);
+      // R5-P1-02：已由主壳重扫控制器完成裁决与应用的快照绝不重复交给上层 onSnapshotRefreshed 二次应用
+      if (!unwrapped.alreadyHandledByController) {
+        const applier = onApplied ?? host.defaultOnSnapshotRefreshed;
+        applier?.(latestSnap);
+      }
       return latestSnap;
     } catch {
       return null;

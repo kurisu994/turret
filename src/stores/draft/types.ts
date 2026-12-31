@@ -99,8 +99,21 @@ export interface PendingLatestVersions {
 /** 可注入的提交命令执行器（默认直连后端 `repo_commit`） */
 export type CommitExecutor = (request: CommitRequest) => Promise<RepoSnapshot>;
 
-/** 可注入的最新仓库快照拉取器（默认直连后端 `repo_get_snapshot`） */
-export type SnapshotRefresher = (repoId: string) => Promise<RepoSnapshot>;
+/** 结构化快照刷新结果：允许主壳重扫控制器显式回报接纳裁决，防止未获接纳或已由控制器处理的快照被重复应用（R5-P1-02） */
+export interface SnapshotRefreshOutcome {
+  readonly snapshot: RepoSnapshot;
+  /** 本次重扫快照是否已获主壳接纳（false 表示已拒收，绝不作为已刷新快照回传上层） */
+  readonly applied: boolean;
+  /** 本次重扫是否属于过期会话 */
+  readonly staleSession?: boolean;
+  /** 快照是否已由重扫控制器直接完成主壳应用（为 true 时不再重复触发 onSnapshotRefreshed） */
+  readonly alreadyHandledByController?: boolean;
+}
+
+/** 可注入的最新仓库快照拉取器（默认直连后端 `repo_get_snapshot`，亦支持返回结构化裁决结果） */
+export type SnapshotRefresher = (
+  repoId: string,
+) => Promise<RepoSnapshot | SnapshotRefreshOutcome | null>;
 
 /** 接收刷新后最新快照的上层应用回调 */
 export type SnapshotApplier = (snapshot: RepoSnapshot) => void | boolean;

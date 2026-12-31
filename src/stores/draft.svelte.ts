@@ -27,6 +27,7 @@ export type {
   DraftCommitParams,
   PendingLatestVersions,
   CommitExecutor,
+  SnapshotRefreshOutcome,
   SnapshotRefresher,
   SnapshotApplier,
   DraftCommitStartContext,

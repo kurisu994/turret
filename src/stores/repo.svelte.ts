@@ -73,6 +73,8 @@ export function createRepoStore() {
   let isBusy = $state<boolean>(false);
   let isNonTauriFallback = $state<boolean>(false);
   let selectionGeneration = $state<number>(1);
+  /** 同仓同会话已由 applySnapshot 真实接纳的快照单调统计计数（仅作普通快照接纳观测，不参与工作副本恢复锁解锁裁决，R4-P1-02） */
+  let acceptedSnapshotSeq = $state<number>(0);
   let bootstrapSeq = 0;
 
   // 按 repoId 独立记录最高已知版本水位与最新快照缓存，支持切仓后安全回切
@@ -151,6 +153,7 @@ export function createRepoStore() {
 
     activeRepoId = next.repoId;
     snapshot = next;
+    acceptedSnapshotSeq += 1;
     repoWatermarks.set(next.repoId, {
       stateVersion: next.stateVersion,
       indexVersion: next.indexVersion,
@@ -306,6 +309,7 @@ export function createRepoStore() {
     }
 
     selectionGeneration += 1;
+    acceptedSnapshotSeq = 0;
     activeDiffRequest = null;
     pendingReloadToken = null;
     pendingReloadRepoId = null;
@@ -467,6 +471,7 @@ export function createRepoStore() {
   /** 重置仓库状态与全部在途请求代数（不清理应用级 bootstrap 元数据） */
   function reset(): void {
     selectionGeneration += 1;
+    acceptedSnapshotSeq = 0;
     activeRepoId = null;
     snapshot = null;
     diff = null;
@@ -528,6 +533,9 @@ export function createRepoStore() {
     },
     get selectionGeneration() {
       return selectionGeneration;
+    },
+    get acceptedSnapshotSeq() {
+      return acceptedSnapshotSeq;
     },
     get activeDiffRequest() {
       return activeDiffRequest;
