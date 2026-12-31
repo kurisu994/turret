@@ -40,6 +40,8 @@
     onRowKeyDown: (event: KeyboardEvent, row: FileListVisibleRow) => void;
     /** 行获得焦点时同步 focusedRowId 回调 */
     onRowFocus: (rowId: string) => void;
+    /** 文件行右键上下文菜单回调（拦截浏览器默认右键菜单并弹出自定义菜单） */
+    onFileContextMenu?: (row: FileListVisibleFileRow, event: MouseEvent) => void;
   }
 
   let {
@@ -56,6 +58,7 @@
     onOpenConflictInEditor,
     onRowKeyDown,
     onRowFocus,
+    onFileContextMenu,
   }: FileListRowProps = $props();
 </script>
 
@@ -169,6 +172,10 @@
     data-conflicted={row.conflicted ? 'true' : 'false'}
     data-pending={row.rowPending ? 'true' : 'false'}
     onclick={() => onSelectFile(row)}
+    oncontextmenu={(event) => {
+      event.preventDefault();
+      onFileContextMenu?.(row, event);
+    }}
     onkeydown={(event) => onRowKeyDown(event, row)}
     onfocus={() => onRowFocus(row.id)}
   >

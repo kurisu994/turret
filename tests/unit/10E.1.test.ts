@@ -790,6 +790,9 @@ async function compileClientDiffViewerForMount(
   const diffViewerPropSyncModule: unknown = await import(
     '../../src/components/diff-viewer/diffViewerPropSync'
   );
+  const hunkActionsModelModule: unknown = await import(
+    '../../src/components/diff-viewer/hunkActionsModel'
+  );
 
   const sharedDeps: Record<string, unknown> = {
     [CUSTOM_RENDERER_SPEC]: { default: renderer },
@@ -805,6 +808,7 @@ async function compileClientDiffViewerForMount(
     './diffViewerController': DiffViewerControllerModule,
     './diffPreviewHandles': diffPreviewHandlesModule,
     './diffViewerPropSync': diffViewerPropSyncModule,
+    './hunkActionsModel': hunkActionsModelModule,
   };
 
   const resolveDep = (deps: Record<string, unknown>, specifier: string): unknown => {
@@ -838,14 +842,26 @@ async function compileClientDiffViewerForMount(
     return factory((spec) => resolveDep(deps, spec));
   };
 
+  const clientHunkActions = compileLocalClientComponent(
+    'HunkActions.svelte',
+    sharedDeps,
+  );
+  const clientHunkDiscardDialog = compileLocalClientComponent(
+    'HunkDiscardDialog.svelte',
+    sharedDeps,
+  );
+  const unifiedDeps: Record<string, unknown> = {
+    ...sharedDeps,
+    './HunkActions.svelte': { default: clientHunkActions },
+  };
   const unifiedFactory = new Function(
     '__require',
     rewriteCompiledClientModuleToFactory(unifiedCompiled.js.code),
   ) as (req: (spec: string) => unknown) => unknown;
-  const clientUnifiedDiff = unifiedFactory((spec) => resolveDep(sharedDeps, spec));
+  const clientUnifiedDiff = unifiedFactory((spec) => resolveDep(unifiedDeps, spec));
 
   const bodyDeps: Record<string, unknown> = {
-    ...sharedDeps,
+    ...unifiedDeps,
     './UnifiedDiff.svelte': {
       ...UnifiedDiffModule,
       default: clientUnifiedDiff,
@@ -878,6 +894,7 @@ async function compileClientDiffViewerForMount(
     ...bodyDeps,
     './DiffViewerToolbar.svelte': { default: clientDiffViewerToolbar },
     './DiffViewerBody.svelte': { default: clientDiffViewerBody },
+    './HunkDiscardDialog.svelte': { default: clientHunkDiscardDialog },
   };
 
   const viewerFactory = new Function(

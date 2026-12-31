@@ -167,15 +167,23 @@ export function createComposerActionRunner(
       const capturedRepoGen = capturedStore.repoGeneration;
       const capturedSeq = submitAttemptSeq;
 
-      const latestSnap = await capturedStore.refreshLatestSnapshot(
+      // R5-P1-02：统一经 refreshLatestSnapshot 的 onApplied 回调通知上层，
+      // 避免把已由重扫控制器裁决（尤其是未获接纳或已处理）的快照再次交给 handleIncomingSnapshot 重复应用
+      await capturedStore.refreshLatestSnapshot(
         ctx.getRefreshSnapshot(),
+        (latestSnap) => {
+          if (
+            isSameCallbackContext(
+              capturedStore,
+              capturedRepoId,
+              capturedRepoGen,
+              capturedSeq,
+            )
+          ) {
+            ctx.getOnSnapshotRefreshed()?.(latestSnap);
+          }
+        },
       );
-      if (
-        latestSnap !== null &&
-        isSameCallbackContext(capturedStore, capturedRepoId, capturedRepoGen, capturedSeq)
-      ) {
-        ctx.getOnSnapshotRefreshed()?.(latestSnap);
-      }
     },
 
     async toggleAmend(
