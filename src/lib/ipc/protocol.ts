@@ -65,6 +65,27 @@ import type {
   PrepareDiscardFilesRequest,
   PrepareDiscardFilesResponse,
 } from './m12-workspace';
+import type {
+  StashApplyRequest,
+  StashDetailRequest,
+  StashDetailResponse,
+  StashDropRequest,
+  StashListRequest,
+  StashListResponse,
+  StashMutationResponse,
+  StashPopRequest,
+  StashSaveRequest,
+  StashSaveResponse,
+} from './m12-stash';
+import type {
+  ForcePushWithLeaseRequest,
+  ResetCommitRequest,
+  ResetCommitResponse,
+  RevertAbortRequest,
+  RevertCommitRequest,
+  RevertCommitResponse,
+  RevertContinueRequest,
+} from './m12-history';
 
 /** 暂存路径请求 DTO */
 export interface StagePathsRequest {
@@ -236,6 +257,18 @@ export const IPC_COMMANDS = {
   REPO_PREPARE_DISCARD_FILES: 'repo_prepare_discard_files',
   REPO_DISCARD_FILES: 'repo_discard_files',
   REPO_APPEND_GITIGNORE: 'repo_append_gitignore',
+  // M1.2 Wave 3A 冻结命令（11 个：Stash 读写 + Revert/Reset + 显式租约安全强推）
+  REPO_LIST_STASHES: 'repo_list_stashes',
+  REPO_GET_STASH_DETAIL: 'repo_get_stash_detail',
+  REPO_STASH_SAVE: 'repo_stash_save',
+  REPO_STASH_APPLY: 'repo_stash_apply',
+  REPO_STASH_POP: 'repo_stash_pop',
+  REPO_STASH_DROP: 'repo_stash_drop',
+  REPO_REVERT_COMMIT: 'repo_revert_commit',
+  REPO_REVERT_CONTINUE: 'repo_revert_continue',
+  REPO_REVERT_ABORT: 'repo_revert_abort',
+  REPO_RESET_COMMIT: 'repo_reset_commit',
+  REPO_FORCE_PUSH_WITH_LEASE: 'repo_force_push_with_lease',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -284,6 +317,18 @@ export interface IpcCommandArgs {
   repo_prepare_discard_files: { request: PrepareDiscardFilesRequest };
   repo_discard_files: { request: DiscardFilesRequest };
   repo_append_gitignore: { request: AppendGitignoreRequest };
+  // M1.2 Wave 3A 冻结命令参数（11 个）
+  repo_list_stashes: { request: StashListRequest };
+  repo_get_stash_detail: { request: StashDetailRequest };
+  repo_stash_save: { request: StashSaveRequest };
+  repo_stash_apply: { request: StashApplyRequest };
+  repo_stash_pop: { request: StashPopRequest };
+  repo_stash_drop: { request: StashDropRequest };
+  repo_revert_commit: { request: RevertCommitRequest };
+  repo_revert_continue: { request: RevertContinueRequest };
+  repo_revert_abort: { request: RevertAbortRequest };
+  repo_reset_commit: { request: ResetCommitRequest };
+  repo_force_push_with_lease: { request: ForcePushWithLeaseRequest; onEvent: unknown };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -342,6 +387,18 @@ export interface IpcCommandResult {
   repo_prepare_discard_files: PrepareDiscardFilesResponse;
   repo_discard_files: DiscardFilesResponse;
   repo_append_gitignore: AppendGitignoreResponse;
+  // M1.2 Wave 3A 冻结命令返回值（11 个）
+  repo_list_stashes: StashListResponse;
+  repo_get_stash_detail: StashDetailResponse;
+  repo_stash_save: StashSaveResponse;
+  repo_stash_apply: StashMutationResponse;
+  repo_stash_pop: StashMutationResponse;
+  repo_stash_drop: StashMutationResponse;
+  repo_revert_commit: RevertCommitResponse;
+  repo_revert_continue: RevertCommitResponse;
+  repo_revert_abort: RevertCommitResponse;
+  repo_reset_commit: ResetCommitResponse;
+  repo_force_push_with_lease: SyncOperationResponse;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */

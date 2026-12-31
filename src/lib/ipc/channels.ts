@@ -7,7 +7,11 @@ import type {
   IpcStreamFrame,
   OperationIpcChannel,
 } from './protocol';
-import { hasOperationIdControlChar } from './validation';
+import {
+  hasBomChar,
+  hasOperationIdControlChar,
+  isBlankUnicodeOrBom,
+} from './validation';
 
 /** 解绑底层流式通道后用于吞掉晚到回调的空处理器 */
 export const NOOP_CHANNEL_HANDLER = (): void => {};
@@ -227,8 +231,9 @@ export async function buildOperationIpcChannel<
 ): Promise<OperationIpcChannel<TFrame>> {
   if (
     typeof boundOperationId !== 'string' ||
-    boundOperationId.trim().length === 0 ||
-    hasOperationIdControlChar(boundOperationId)
+    isBlankUnicodeOrBom(boundOperationId) ||
+    hasOperationIdControlChar(boundOperationId) ||
+    hasBomChar(boundOperationId)
   ) {
     const err: CommandError = {
       code: 'InvalidInput',

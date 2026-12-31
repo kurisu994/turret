@@ -21,8 +21,35 @@ export const MIN_EXPECTED_STATE_VERSION = 1;
 /** 匹配任意 Unicode 控制字符（General Category Cc：C0 0x00..=0x1F、DEL 0x7F 及 C1 U+0080..=U+009F，与 Rust `char::is_control()` 严格等价） */
 const UNICODE_CONTROL_CHAR_PATTERN = /\p{Cc}/u;
 
-/** 匹配任意 Unicode 空白字符或零宽不换行空格/BOM（与 Rust `branch_validate` 严格一致，R2-P2-01 / R3-P1-06） */
+/** 匹配任意 Unicode 空白字符或零宽不换行空格/BOM（与 Rust `char::is_whitespace() || ch == '\u{FEFF}'` 严格逐码点等价，R2-P2-01 / W3A-R2-P1-11） */
 const UNICODE_WHITESPACE_PATTERN = /[\p{White_Space}\uFEFF]/u;
+
+/** 匹配全由 Unicode 空白字符或 BOM 构成的串（或空串） */
+const ONLY_UNICODE_WHITESPACE_OR_BOM_PATTERN = /^[\p{White_Space}\uFEFF]*$/u;
+
+/** 匹配存在前导或尾随 Unicode 空白字符或 BOM 的串 */
+const EDGE_UNICODE_WHITESPACE_OR_BOM_PATTERN =
+  /^[\p{White_Space}\uFEFF]|[\p{White_Space}\uFEFF]$/u;
+
+/** 匹配零宽不换行空格/BOM（U+FEFF） */
+const UNICODE_BOM_PATTERN = /\uFEFF/u;
+
+/** 检查字符串是否包含零宽 BOM（U+FEFF） */
+export function hasBomChar(value: string): boolean {
+  return UNICODE_BOM_PATTERN.test(value);
+}
+
+/** 检查字符串是否为空或全由 Unicode 空白字符/BOM 组成（与 Rust `trim_matches(is_unicode_whitespace_or_bom).is_empty()` 严格等价） */
+export function isBlankUnicodeOrBom(value: string): boolean {
+  return ONLY_UNICODE_WHITESPACE_OR_BOM_PATTERN.test(value);
+}
+
+/** 检查字符串是否包含前导或尾随 Unicode 空白字符/BOM（与 Rust `raw != raw.trim_matches(is_unicode_whitespace_or_bom)` 严格等价） */
+export function hasLeadingOrTrailingUnicodeWhitespaceOrBom(
+  value: string,
+): boolean {
+  return EDGE_UNICODE_WHITESPACE_OR_BOM_PATTERN.test(value);
+}
 
 /** 检查单操作通道标识是否包含 Unicode 控制字符（含 C0/DEL/C1） */
 export function hasOperationIdControlChar(value: string): boolean {

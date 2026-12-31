@@ -116,9 +116,9 @@ afterEach(() => {
 });
 
 describe('10P IPC Registry, Error Normalization, Layout Ratios & Safe Channel Adapter', () => {
-  it('preserves all 13 M1.0 IPC commands and registers 40 unique commands in total', () => {
+  it('preserves all 13 M1.0 IPC commands and registers 51 unique commands in total', () => {
     const entries = Object.entries(IPC_COMMANDS);
-    expect(entries).toHaveLength(40);
+    expect(entries).toHaveLength(51);
     expect(IPC_COMMANDS).toMatchObject({
       PING: 'ping',
       APP_BOOTSTRAP: 'app_bootstrap',
@@ -134,7 +134,7 @@ describe('10P IPC Registry, Error Normalization, Layout Ratios & Safe Channel Ad
       LAYOUT_LOAD: 'layout_load',
       ACTION_DISPATCH: 'action_dispatch',
     });
-    expect(new Set(Object.values(IPC_COMMANDS)).size).toBe(40);
+    expect(new Set(Object.values(IPC_COMMANDS)).size).toBe(51);
   });
 
   it('resolves layout ratios to clamped pixel widths with exact viewport total at 1280px and 900px', () => {

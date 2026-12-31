@@ -200,6 +200,61 @@
       "name": "repo_append_gitignore",
       "implementedInWave": "12A.2",
       "argKeys": ["request"]
+    },
+    {
+      "name": "repo_list_stashes",
+      "implementedInWave": "12A.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_get_stash_detail",
+      "implementedInWave": "12A.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_stash_save",
+      "implementedInWave": "12B.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_stash_apply",
+      "implementedInWave": "12B.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_stash_pop",
+      "implementedInWave": "12B.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_stash_drop",
+      "implementedInWave": "12B.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_revert_commit",
+      "implementedInWave": "12C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_revert_continue",
+      "implementedInWave": "12C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_revert_abort",
+      "implementedInWave": "12C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_reset_commit",
+      "implementedInWave": "12C.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_force_push_with_lease",
+      "implementedInWave": "12C.1",
+      "argKeys": ["request", "onEvent"]
     }
   ]
 }

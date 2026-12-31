@@ -111,7 +111,7 @@ const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
 ];
 const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
 
-// 全量 40 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个 + M1.2 Wave 2A 4 个）
+// 全量 51 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个 + M1.2 Wave 2A 4 个 + Wave 3A 11 个）
 const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   ping: ['request'],
   app_bootstrap: [],
@@ -153,9 +153,20 @@ const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   repo_prepare_discard_files: ['request'],
   repo_discard_files: ['request'],
   repo_append_gitignore: ['request'],
+  repo_list_stashes: ['request'],
+  repo_get_stash_detail: ['request'],
+  repo_stash_save: ['request'],
+  repo_stash_apply: ['request'],
+  repo_stash_pop: ['request'],
+  repo_stash_drop: ['request'],
+  repo_revert_commit: ['request'],
+  repo_revert_continue: ['request'],
+  repo_revert_abort: ['request'],
+  repo_reset_commit: ['request'],
+  repo_force_push_with_lease: ['request', 'onEvent'],
 };
 
-// 全量 40 个注册 IPC 命令的计划实现波次映射
+// 全量 51 个注册 IPC 命令的计划实现波次映射
 const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   ping: '10P',
   app_bootstrap: '10P',
@@ -197,6 +208,17 @@ const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   repo_prepare_discard_files: '12A.2',
   repo_discard_files: '12A.2',
   repo_append_gitignore: '12A.2',
+  repo_list_stashes: '12A.1',
+  repo_get_stash_detail: '12A.1',
+  repo_stash_save: '12B.2',
+  repo_stash_apply: '12B.2',
+  repo_stash_pop: '12B.2',
+  repo_stash_drop: '12B.2',
+  repo_revert_commit: '12C.1',
+  repo_revert_continue: '12C.1',
+  repo_revert_abort: '12C.1',
+  repo_reset_commit: '12C.1',
+  repo_force_push_with_lease: '12C.1',
 };
 
 function loadJsonUnknown(fileName: string): unknown {
@@ -828,7 +850,7 @@ function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
 }
 
 describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 40 commands', () => {
+  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 51 commands', () => {
     const rawFixture = expectRecord(
       loadJsonUnknown('ipc-commands.json'),
       'ipc-commands.json',
@@ -840,7 +862,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       rawFixture.commands,
       'ipc-commands.commands',
     );
-    expect(commandsRaw).toHaveLength(40);
+    expect(commandsRaw).toHaveLength(51);
 
     const parsedCommands = commandsRaw.map((entry, idx) => {
       const obj = expectRecord(entry, `commands[${idx}]`);
@@ -858,7 +880,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
     const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
 
-    expect(fixtureNames.size).toBe(40);
+    expect(fixtureNames.size).toBe(51);
     expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
     expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
     expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);

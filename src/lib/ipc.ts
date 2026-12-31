@@ -196,12 +196,13 @@ export async function invokeCommandWithGuard<K extends IpcCommandName>(
   options?: InvokeGuardOptions,
 ): Promise<IpcCommandResult[K]> {
   const rawArgs = args as Record<string, unknown> | undefined;
-  if (customTransportAdapter !== null) {
+  const adapter = customTransportAdapter;
+  if (adapter !== null) {
     if (options?.beforeInvoke && !options.beforeInvoke()) {
       throw createAbortedBeforeInvokeError(command);
     }
     try {
-      return await customTransportAdapter.invoke<IpcCommandResult[K]>(command, rawArgs);
+      return await adapter.invoke<IpcCommandResult[K]>(command, rawArgs);
     } catch (err) {
       throw normalizeCommandError(err);
     }

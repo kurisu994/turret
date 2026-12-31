@@ -477,7 +477,7 @@ function validateAndDecodeRepoPathField(
   return decoded;
 }
 
-function validateRepoPathField(
+export function validateRepoPathField(
   value: unknown,
   fieldName: string,
   errors: string[],
