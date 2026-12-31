@@ -1,4 +1,6 @@
 import {
+  ensureTauriInvokeReady,
+  isTauriInvokeReady,
   normalizeCommandError,
   repoFetch,
   repoPull,
@@ -51,6 +53,14 @@ export interface SyncOperationDeps {
   redactActivityText: (text: string) => string;
   isSameActiveRepoSession: (repoId: string, capturedGen: number) => boolean;
   isAnyOperationBusy: () => boolean;
+  /** 可选精准远端同步阻断态查询（含忙碌、恢复锁与工作副本危险确认模态；被阻断时拒绝 Fetch / Pull / Push 与拒推后 Pull，保留 Refresh 可用，R3-P1-05） */
+  isSyncWriteBlocked?: () => boolean;
+  /** 可选工作副本危险确认模态打开态查询（供通道初始化完成后的二次核验独立检测，不把当前任务自身忙碌态或 branch-op-dialog 误判为阻断，R4-P1-03） */
+  isWorkingCopyDiscardModalOpen?: () => boolean;
+  /** 可选兼容工作区写能力阻断态查询（仅在未提供 isSyncWriteBlocked 时回退使用） */
+  isWorkingCopyWriteBlocked?: () => boolean;
+  /** 可选同步流式通道构造器（缺省使用生产 createSyncOperationChannel，便于可控屏障测试通道初始化竞态，R4-P1-03） */
+  createSyncChannel?: typeof createSyncOperationChannel;
   getActiveRepoRefs: () => RefTreeSnapshot | null;
   getActivePullStrategy: () => PullStrategy;
   repoOperationState: RepoOperationState;
@@ -135,13 +145,29 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     repoOperationState,
   } = deps;
 
+  /** 统一复核远端同步阻断状态（含主壳恢复锁、前端工作副本恢复锁与工作副本危险确认模态打开态，R3-P1-05） */
+  function isSyncWriteBlockedForRepo(
+    targetRepoId: string,
+    capturedGen: number,
+  ): boolean {
+    const syncBlocked =
+      deps.isSyncWriteBlocked !== undefined
+        ? deps.isSyncWriteBlocked()
+        : deps.isWorkingCopyWriteBlocked?.() === true;
+    return (
+      syncBlocked ||
+      repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen)
+    );
+  }
+
   /**
-   * 生产远程同步统一执行入口（11B/11C R2 收口：P0-03 / P1-01 / P1-08 / P1-09 / P1-13 / P1-14 / P1-15 / P2-02 / P2-03 / P2-04）：
+   * 生产远程同步统一执行入口（11B/11C R2 收口：P0-03 / P1-01 / P1-08 / P1-09 / P1-13 / P1-14 / P1-15 / P2-02 / P2-03 / P2-04 / R3-P1-05）：
    * - 普通 Fetch 严格默认 `prune: false`（遵循用户 Git 配置）；
    * - 普通 Pull 保留 `remoteName: null, branchName: null` 无参上游解析，完整尊重异名跟踪分支；
    * - 普通 Push 未经用户明确选定远端时传 `remoteName: null`，与菜单 Push 完全一致；Detached HEAD 提前拦截并给出说明；
    * - Push/Publish 写前再次核验当前快照与 refs 一致性，不一致时禁止推导 `publish: true`；
    * - 忙碌状态按 `repoId` 隔离，每一次 `await` 恢复后重验仓库与代次，切仓迟到结果绝不污染新仓；
+   * - 恢复锁或确认模态框生效期间一律阻断 Fetch / Pull / Push（保留 Refresh 可用且绝不清除已有拒推提示）；
    * - 冲突接管严格先 `switchToWorkingCopyView()` 再设置 `activeShellNotice`，避免清空通知。
    */
   async function executeSyncOperation(
@@ -155,6 +181,13 @@ export function createSyncOperations(deps: SyncOperationDeps) {
 
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    if (isSyncWriteBlockedForRepo(targetRepoId, capturedGen)) {
+      return null;
+    }
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const preflight = resolveSyncPreflight(
       kind,
       snap,
@@ -238,8 +271,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       select: true,
     });
 
-    // 启动新一轮同步时清理同仓残留的同步错误，避免旧错误干扰本次执行与状态展示
-    repoStore.clearErrorForSource(targetRepoId, 'sync');
+    const previousSyncActivity =
+      repoOperationState.getStoredSyncActivity(targetRepoId);
     repoOperationState.setSyncTaskBinding(targetRepoId, {
       operationId,
       taskId: task.taskId,
@@ -264,15 +297,13 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       lastNotice: null,
     }));
 
-    if (kind === 'push' || kind === 'pull') {
-      repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
-    }
-
     let channel: OperationIpcChannel<SyncStreamFrame> | null = null;
+    let abortedBeforeInvokeReason: string | null = null;
+    const createChannel = deps.createSyncChannel ?? createSyncOperationChannel;
     repoOperationState.setInFlightSyncOp(targetRepoId, operationId);
     try {
       // R2-P2-01：将事件通道初始化与清理绑定纳入同一 try/catch/finally，避免通道初始化抛错残留永久忙碌态
-      channel = await createSyncOperationChannel(
+      channel = await createChannel(
         {
           activityController,
           repoOperationState,
@@ -285,11 +316,66 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           taskId: task.taskId,
         },
       );
-      repoOperationState.setSyncChannel(targetRepoId, { operationId, channel });
+
+      // R5-P1-04：若 Tauri 原生 invoke 尚未就绪则先完成预加载（已就绪时零额外微任务），彻底消除核验与原生 invoke 之间的 await import 微窗口
+      if (!isTauriInvokeReady()) {
+        await ensureTauriInvokeReady();
+      }
+
+      // R4-P1-03 / R5-P1-04：最终同步门禁核验（须同仓同会话、无恢复锁、未打开工作副本危险确认模态且无其他在途写/分支/同步操作）
+      const getFinalSyncBlockReason = (): string | null =>
+        !isSameActiveRepoSession(targetRepoId, capturedGen)
+          ? '当前仓库会话或选择代次已变更，已取消发起远端同步。'
+          : repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen)
+            ? '当前仓库已进入写后待恢复状态，已阻止发起远端同步。'
+            : deps.isWorkingCopyDiscardModalOpen?.() === true
+              ? '当前工作副本危险确认对话框已打开，已阻止发起远端同步。'
+              : repoOperationState.hasOtherInFlightOp(targetRepoId, operationId)
+                ? '当前仓库存在其他在途写操作，已阻止发起远端同步。'
+                : null;
+
+      const abortBeforeSyncInvoke = (reason: string): null => {
+        channel?.close();
+        channel = null;
+        activityController.markCancelled(task.taskId, {
+          message: reason,
+        });
+        repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
+          prev.operationId === operationId
+            ? previousSyncActivity !== undefined && !previousSyncActivity.active
+              ? { ...previousSyncActivity }
+              : createIdleSyncActivityState()
+            : prev,
+        );
+        return null;
+      };
+
+      const initialPostChannelBlockReason = getFinalSyncBlockReason();
+      if (initialPostChannelBlockReason !== null) {
+        return abortBeforeSyncInvoke(initialPostChannelBlockReason);
+      }
+
       const boundChannel = channel;
-      activityController.bindTaskCleanup(task.taskId, () => {
-        boundChannel.close();
-      });
+      const beforeInvoke = (): boolean => {
+        const blockReason = getFinalSyncBlockReason();
+        if (blockReason !== null) {
+          abortedBeforeInvokeReason = blockReason;
+          return false;
+        }
+        // R5-P1-04：仅在紧贴底层 invoke() 的同一同步调用栈内确认门禁通过后，绑定通道清理并清除原 NFF 提示与旧同步错误（零 await 间隔）
+        repoOperationState.setSyncChannel(targetRepoId, {
+          operationId,
+          channel: boundChannel,
+        });
+        activityController.bindTaskCleanup(task.taskId, () => {
+          boundChannel.close();
+        });
+        repoStore.clearErrorForSource(targetRepoId, 'sync');
+        if (kind === 'push' || kind === 'pull') {
+          repoOperationState.setRepoNonFastForwardState(targetRepoId, false);
+        }
+        return true;
+      };
 
       let response: SyncOperationResponse;
       if (kind === 'fetch') {
@@ -303,7 +389,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             operationId,
             expectedStateVersion: snap.stateVersion,
           },
-          channel,
+          boundChannel,
+          { beforeInvoke },
         );
       } else if (kind === 'pull') {
         response = await repoPull(
@@ -317,7 +404,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             operationId,
             expectedStateVersion: snap.stateVersion,
           },
-          channel,
+          boundChannel,
+          { beforeInvoke },
         );
       } else {
         // C-R1-P0-03：普通 Push 未经用户显式选定远端时必须传 remoteName: null，交由后端按 pushRemote/pushDefault/remote 解析
@@ -336,7 +424,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             operationId,
             expectedStateVersion: snap.stateVersion,
           },
-          channel,
+          boundChannel,
+          { beforeInvoke },
         );
       }
 
@@ -475,6 +564,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           refs: response.refs,
           refreshFailed: hasRefreshFailure,
           invalidateHistory: true,
+          initiatedLockSeq,
         });
         if (applied.snapshotApplied) {
           activityController.syncRepoSnapshot?.(response.snapshot, {
@@ -754,6 +844,21 @@ export function createSyncOperations(deps: SyncOperationDeps) {
             };
       return resolvedResponse;
     } catch (err) {
+      if (abortedBeforeInvokeReason !== null) {
+        channel?.close();
+        channel = null;
+        activityController.markCancelled(task.taskId, {
+          message: abortedBeforeInvokeReason,
+        });
+        repoOperationState.updateRepoSyncActivity(targetRepoId, (prev) =>
+          prev.operationId === operationId
+            ? previousSyncActivity !== undefined && !previousSyncActivity.active
+              ? { ...previousSyncActivity }
+              : createIdleSyncActivityState()
+            : prev,
+        );
+        return null;
+      }
       const normalized = sanitizeToolbarError(normalizeCommandError(err));
 
       if (normalized.code === 'Cancelled') {
@@ -1123,13 +1228,22 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     }));
   }
 
-  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口（先核对当前仓、代次与分支仍匹配有效拒推记录；清理时机延后至 Pull 忙碌检查与上游预检通过后，P1-01 / P2-02 / P2-07） */
+  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口（先核对当前仓、代次、分支与写阻断状态；被阻断时零 IPC 且完整保留原拒推提示，P1-01 / P2-02 / P2-07 / R3-P1-05） */
   async function handleRequestPullAfterNff(): Promise<void> {
-    const activeEntry = repoOperationState.getActiveNffEntry(
-      repoStore.snapshot,
-      repoStore.selectionGeneration,
-    );
+    const snap = repoStore.snapshot;
+    if (snap === null) {
+      return;
+    }
+    const activeGen = repoStore.selectionGeneration;
+    const activeEntry = repoOperationState.getActiveNffEntry(snap, activeGen);
     if (activeEntry === null) {
+      return;
+    }
+    if (
+      isSyncWriteBlockedForRepo(snap.repoId, activeGen) ||
+      repoOperationState.isRepoBusyNow(snap.repoId) ||
+      deps.isAnyOperationBusy()
+    ) {
       return;
     }
     // P2-07：绝不在忙碌校验与上游预检前提前清除拒推与刷新告警，复用 executeSyncOperation 通过预检后的清理路径

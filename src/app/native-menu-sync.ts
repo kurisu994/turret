@@ -36,6 +36,18 @@ export interface NativeMenuSyncInput {
   canPushNow: boolean;
   canNewBranchNow: boolean;
   canCheckoutBranchNow: boolean;
+  /** 是否有模态确认框打开（打开期间阻断全部背景写菜单项，R2-P1-07） */
+  isModalOpen?: boolean;
+  /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断全部工作区写菜单项并保留 Refresh 可用，R2-P1-07） */
+  needsRecovery?: boolean;
+  /** 精准远端同步阻断态（仅受忙碌、恢复锁与工作副本危险确认模态约束，避免 branch-op-dialog 误伤同步菜单项，R3-P1-05） */
+  isSyncWriteBlocked?: boolean;
+  canStageNow?: boolean;
+  canUnstageNow?: boolean;
+  canContinueOperationNow?: boolean;
+  canSkipOperationNow?: boolean;
+  canAbortOperationNow?: boolean;
+  canAmendToggleNow?: boolean;
   isCheckedFallback: (actionId: string) => boolean;
 }
 
@@ -45,6 +57,11 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
   serialized: string;
 } {
   const snap = input.snapshot;
+  const writeBlocked = input.isModalOpen === true || input.needsRecovery === true;
+  const syncBlocked =
+    input.isSyncWriteBlocked !== undefined
+      ? input.isSyncWriteBlocked === true || input.needsRecovery === true
+      : writeBlocked;
   const ctx = {
     focusScope: input.focusScope,
     isTextInputFocused: input.isTextInputFocused,
@@ -57,6 +74,33 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
     isBusy: input.isBusy,
     allowMessageOnlyAmend: input.allowMessageOnlyAmend,
   };
+
+  const canStage =
+    (input.canStageNow ?? (snap !== null && snap.allowedActions.canStage)) &&
+    !writeBlocked;
+  const canUnstage =
+    (input.canUnstageNow ?? (snap !== null && snap.allowedActions.canUnstage)) &&
+    !writeBlocked;
+  const canContinueOperation =
+    (input.canContinueOperationNow ??
+      (snap !== null && snap.allowedActions.canContinueOperation)) &&
+    !writeBlocked;
+  const canSkipOperation =
+    (input.canSkipOperationNow ??
+      (snap !== null &&
+        snap.operationKind !== 'Merging' &&
+        snap.allowedActions.canSkipOperation)) &&
+    !writeBlocked;
+  const canAbortOperation =
+    (input.canAbortOperationNow ??
+      (snap !== null && snap.allowedActions.canAbortOperation)) &&
+    !writeBlocked;
+  const canAmendToggle =
+    (input.canAmendToggleNow ??
+      (snap !== null &&
+        !input.isBusy &&
+        (input.amendActive || input.canAmendCurrentRepo))) &&
+    !writeBlocked;
 
   const rawItems = buildNativeMenuSyncItems(ctx, {
     actionIds: input.actionIds,
@@ -80,30 +124,32 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
           return input.isCheckedFallback(id);
       }
     },
-    canCommit: input.canCommitNow && !input.amendBaselineLoading,
-    canStage: snap !== null && snap.allowedActions.canStage,
-    canUnstage: snap !== null && snap.allowedActions.canUnstage,
-    canContinueOperation: snap !== null && snap.allowedActions.canContinueOperation,
-    canSkipOperation:
-      snap !== null &&
-      snap.operationKind !== 'Merging' &&
-      snap.allowedActions.canSkipOperation,
-    canAbortOperation: snap !== null && snap.allowedActions.canAbortOperation,
-    canAiGenerate: input.canAiGenerateNow,
-    canAmendToggle:
-      snap !== null && !input.isBusy && (input.amendActive || input.canAmendCurrentRepo),
-    canFetch: input.canFetchNow,
-    canPull: input.canPullNow,
-    canPush: input.canPushNow,
+    canCommit: input.canCommitNow && !input.amendBaselineLoading && !writeBlocked,
+    canStage,
+    canUnstage,
+    canContinueOperation,
+    canSkipOperation,
+    canAbortOperation,
+    canAiGenerate: input.canAiGenerateNow && !writeBlocked,
+    canAmendToggle,
+    canFetch: input.canFetchNow && !syncBlocked,
+    canPull: input.canPullNow && !syncBlocked,
+    canPush: input.canPushNow && !syncBlocked,
   });
 
-  // 与工具栏 Branch.svelte 完全对齐 branch.new / branch.checkout 启用态
+  // 与工具栏 Branch.svelte 完全对齐 branch.new / branch.checkout 启用态，同时确保恢复锁/模态期间保留 repo.refresh 可用
   const items = rawItems.map((item) => {
     if (item.id === 'branch.new') {
-      return { ...item, enabled: item.enabled && input.canNewBranchNow };
+      return {
+        ...item,
+        enabled: item.enabled && input.canNewBranchNow && !writeBlocked,
+      };
     }
     if (item.id === 'branch.checkout') {
-      return { ...item, enabled: item.enabled && input.canCheckoutBranchNow };
+      return {
+        ...item,
+        enabled: item.enabled && input.canCheckoutBranchNow && !writeBlocked,
+      };
     }
     return item;
   });

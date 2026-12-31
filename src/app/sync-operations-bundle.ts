@@ -12,6 +12,7 @@ import type { ShellRepoPipeline } from './shell-repo-pipeline';
 import type { ShellViewState } from './shell-view-state.svelte';
 import { createSyncCancellation } from './sync-cancellation';
 import { createSyncOperations } from './sync-operations';
+import type { createSyncOperationChannel } from './sync-stream-channel';
 
 /** 远端同步操作域装配显式依赖 */
 export interface ShellSyncOperationsDeps {
@@ -27,6 +28,8 @@ export interface ShellSyncOperationsDeps {
     operationId: string,
     repoId: string | null,
   ) => Promise<void>;
+  /** 可选同步通道构造器（缺省使用生产默认实现，供通道初始化竞态测试注入屏障） */
+  createSyncChannel?: typeof createSyncOperationChannel;
 }
 
 /** 装配同步取消、同步执行控制器与 Toolbar Sync/Push 回调适配 */
@@ -46,6 +49,9 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     redactActivityText: deps.redactActivityText,
     isSameActiveRepoSession: repoPipeline.isSameActiveRepoSession,
     isAnyOperationBusy: () => derived.isAnyOperationBusy,
+    isSyncWriteBlocked: () => derived.isSyncWriteBlocked,
+    isWorkingCopyDiscardModalOpen: () => derived.isWorkingCopyDiscardModalOpen,
+    createSyncChannel: deps.createSyncChannel,
     getActiveRepoRefs: () => derived.activeRepoRefs,
     getActivePullStrategy: () => derived.activePullStrategy,
     repoOperationState: deps.repoOperationState,

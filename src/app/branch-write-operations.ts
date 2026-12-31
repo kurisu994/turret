@@ -68,6 +68,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const operationId = nextOperationId('branch-create');
     const task = activityController.startTask({
       operationId,
@@ -99,6 +103,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         snapshot: response.snapshot,
         refs: response.refs,
         invalidateHistory: true,
+        initiatedLockSeq,
       });
 
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
@@ -237,6 +242,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const operationId = nextOperationId('branch-checkout');
     const displayRef = normalizedRef.startsWith('refs/heads/')
       ? normalizedRef.slice('refs/heads/'.length)
@@ -273,6 +282,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         snapshot: response.snapshot,
         refs: response.refs,
         invalidateHistory: true,
+        initiatedLockSeq,
       });
       const sameSessionAfterApply =
         applied.snapshotApplied &&
@@ -416,6 +426,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const operationId = nextOperationId('branch-rename');
     const task = activityController.startTask({
       operationId,
@@ -444,6 +458,7 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         snapshot: response.snapshot,
         refs: response.refs,
         invalidateHistory: true,
+        initiatedLockSeq,
       });
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.clearErrorForSource(targetRepoId, 'branch_rename');

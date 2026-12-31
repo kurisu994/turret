@@ -209,17 +209,125 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   );
 
   const activeRepoNeedsRecovery = $derived<boolean>(
-    repoOperationState.isRepoNeedsRecovery(repoStore.activeRepoId),
+    repoOperationState.isRepoNeedsRecovery(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
   );
 
   const activeRepoRecoveryReason = $derived<string | null>(
-    repoOperationState.getRecoveryReason(repoStore.activeRepoId),
+    repoOperationState.getRecoveryReason(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 当前仓库会话生效的工作副本恢复锁是否仍要求等待 Diff 视图确认新批次落定（R5-P1-01 / R5-P1-03） */
+  const activeRepoRequiresDiffConfirmation = $derived<boolean>(
+    repoOperationState.isWorkingCopyDiffConfirmationRequired(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 当前仓库会话生效的工作副本恢复锁单调代次（供 DiffViewer 继承与锁升级同步，R5-P1-01 / R5-P1-03） */
+  const activeRepoWorkingCopyRecoveryLockSeq = $derived<number>(
+    repoOperationState.getWorkingCopyRecoveryLockSeq(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 同仓同会话已通过锁代次校验的有效恢复刷新成功代次（与普通快照接纳计数彻底分离，R4-P1-02） */
+  const activeRepoRefreshSuccessSeq = $derived<number>(
+    repoOperationState.getRepoRefreshSuccessSeq(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 同仓同会话最新显式手动刷新尝试代次（发起瞬间即推进，与快照接纳成功代次彻底分离，R6-P1-03 路径 A） */
+  const activeRepoRefreshAttemptSeq = $derived<number>(
+    repoOperationState.getRepoRefreshAttemptSeq(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 同仓同会话最近一次已接纳刷新的不可拆分原子绑定（绑定 lockSeq / refreshSeq / refreshAttemptSeq，供 DiffViewer 严格同批次消费，R10-P1-01） */
+  const activeRepoAcceptedRefreshBinding = $derived(
+    repoOperationState.getRepoAcceptedRefreshBinding(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 同仓同会话最近一次已接纳刷新对应的尝试代次（与 activeRepoRefreshSuccessSeq 成对产生，严禁与最新尝试代次混用，R10-P1-01） */
+  const activeRepoAcceptedRefreshAttemptSeq = $derived<number>(
+    activeRepoAcceptedRefreshBinding?.refreshAttemptSeq ?? 0,
   );
 
   const isAnyOperationBusy = $derived<boolean>(
     repoStore.activeRepoId !== null
       ? activeRepoInFlightBusy || repoStore.isBusy
       : repoStore.isBusy,
+  );
+
+  /** 统一模态状态：任一确认框或模态层打开期间禁止无关背景工作区写入（R2-P1-07） */
+  const isModalOpen = $derived<boolean>(ui.isModalOpen());
+
+  /** 工作副本危险确认模态状态：仅在 Hunk/文件丢弃确认框打开期间生效，避免误伤分支重命名等对话框下的工具栏同步 */
+  const isWorkingCopyDiscardModalOpen = $derived<boolean>(
+    ui.isWorkingCopyDiscardModalOpen(),
+  );
+
+  /** 统一工作区写能力总阻断开关（综合忙碌态、前后端恢复锁与模态打开态；保留 Refresh 可用，R2-P1-07） */
+  const isWorkingCopyWriteBlocked = $derived<boolean>(
+    isAnyOperationBusy || activeRepoNeedsRecovery || isModalOpen,
+  );
+
+  /** 远端同步操作精准阻断开关（仅受忙碌态、恢复锁与工作副本危险确认模态约束，不被 branch-op-dialog 误伤） */
+  const isSyncWriteBlocked = $derived<boolean>(
+    isAnyOperationBusy ||
+      activeRepoNeedsRecovery ||
+      isWorkingCopyDiscardModalOpen,
+  );
+
+  const canStageWorkingCopyNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.allowedActions.canStage &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canUnstageWorkingCopyNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.allowedActions.canUnstage &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canContinueOperationNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.allowedActions.canContinueOperation &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canSkipOperationNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.operationKind !== 'Merging' &&
+      repoStore.snapshot.allowedActions.canSkipOperation &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canAbortOperationNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.allowedActions.canAbortOperation &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canAmendToggleNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      !isWorkingCopyWriteBlocked &&
+      (draftStore.amend || draftStore.canAmendCurrentRepo),
   );
 
   /** 当前活跃仓库会话正在通过外部编辑器打开的冲突文件路径（供 StatusBanner 与 FileList 共享在途态与跨入口防重入） */
@@ -309,6 +417,7 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
       upstreamStatus,
       isAnyOperationBusy,
       activeRepoNeedsRecovery,
+      isSyncWriteBlocked,
     }),
   );
 
@@ -352,18 +461,19 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   );
 
   const canCommitNow = $derived<boolean>(
-    isRepoCommitReady(draftStore, repoStore.snapshot),
+    !isWorkingCopyWriteBlocked && isRepoCommitReady(draftStore, repoStore.snapshot),
   );
 
   const canAiGenerateNow = $derived<boolean>(
-    computeCanAiGenerateNow({
-      snapshot: repoStore.snapshot,
-      aiConfigured: aiReadiness.configured,
-      amend: draftStore.amend,
-      amendBaselineLoading: draftStore.amendBaselineLoading,
-      isAmendBaselineReadyFor: (snap) => draftStore.isAmendBaselineReadyFor(snap),
-      canAmendMessageOnlyNow: draftStore.canAmendMessageOnlyNow,
-    }),
+    !isWorkingCopyWriteBlocked &&
+      computeCanAiGenerateNow({
+        snapshot: repoStore.snapshot,
+        aiConfigured: aiReadiness.configured,
+        amend: draftStore.amend,
+        amendBaselineLoading: draftStore.amendBaselineLoading,
+        isAmendBaselineReadyFor: (snap) => draftStore.isAmendBaselineReadyFor(snap),
+        canAmendMessageOnlyNow: draftStore.canAmendMessageOnlyNow,
+      }),
   );
 
   const sidebarBranches = $derived.by<SidebarBranchInput[]>(() =>
@@ -466,8 +576,56 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     get activeRepoRecoveryReason() {
       return activeRepoRecoveryReason;
     },
+    get activeRepoRequiresDiffConfirmation() {
+      return activeRepoRequiresDiffConfirmation;
+    },
+    get activeRepoWorkingCopyRecoveryLockSeq() {
+      return activeRepoWorkingCopyRecoveryLockSeq;
+    },
+    get activeRepoRefreshSuccessSeq() {
+      return activeRepoRefreshSuccessSeq;
+    },
+    get activeRepoRefreshAttemptSeq() {
+      return activeRepoRefreshAttemptSeq;
+    },
+    get activeRepoAcceptedRefreshBinding() {
+      return activeRepoAcceptedRefreshBinding;
+    },
+    get activeRepoAcceptedRefreshAttemptSeq() {
+      return activeRepoAcceptedRefreshAttemptSeq;
+    },
     get isAnyOperationBusy() {
       return isAnyOperationBusy;
+    },
+    get isModalOpen() {
+      return isModalOpen;
+    },
+    get isWorkingCopyDiscardModalOpen() {
+      return isWorkingCopyDiscardModalOpen;
+    },
+    get isWorkingCopyWriteBlocked() {
+      return isWorkingCopyWriteBlocked;
+    },
+    get isSyncWriteBlocked() {
+      return isSyncWriteBlocked;
+    },
+    get canStageWorkingCopyNow() {
+      return canStageWorkingCopyNow;
+    },
+    get canUnstageWorkingCopyNow() {
+      return canUnstageWorkingCopyNow;
+    },
+    get canContinueOperationNow() {
+      return canContinueOperationNow;
+    },
+    get canSkipOperationNow() {
+      return canSkipOperationNow;
+    },
+    get canAbortOperationNow() {
+      return canAbortOperationNow;
+    },
+    get canAmendToggleNow() {
+      return canAmendToggleNow;
     },
     get activePendingEditorPath() {
       return activePendingEditorPath;

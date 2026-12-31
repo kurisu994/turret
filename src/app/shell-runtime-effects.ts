@@ -129,6 +129,15 @@ export function createNativeMenuSynchronizer(
       canPushNow: derived.canPushNow,
       canNewBranchNow: derived.canNewBranchNow,
       canCheckoutBranchNow: derived.canCheckoutBranchNow,
+      isModalOpen: derived.isModalOpen,
+      needsRecovery: derived.activeRepoNeedsRecovery,
+      isSyncWriteBlocked: derived.isSyncWriteBlocked,
+      canStageNow: derived.canStageWorkingCopyNow,
+      canUnstageNow: derived.canUnstageWorkingCopyNow,
+      canContinueOperationNow: derived.canContinueOperationNow,
+      canSkipOperationNow: derived.canSkipOperationNow,
+      canAbortOperationNow: derived.canAbortOperationNow,
+      canAmendToggleNow: derived.canAmendToggleNow,
       isCheckedFallback: (id) => actionsStore.isChecked(id),
     });
     if (built.serialized === lastMenuSyncSerialized) {
@@ -163,12 +172,26 @@ export function runRepoSwitchCleanupEffect(
   const activeId = repoStore.activeRepoId;
   const activeGen = repoStore.selectionGeneration;
   untrack(() => {
+    const prevRepoId = ui.lastObservedBusyRepoId;
+    const prevGen = ui.lastObservedSelectionGeneration;
     const repoChanged =
-      ui.lastObservedBusyRepoId !== undefined &&
-      activeId !== ui.lastObservedBusyRepoId;
+      prevRepoId !== undefined &&
+      activeId !== prevRepoId;
     const generationChanged =
-      ui.lastObservedSelectionGeneration !== undefined &&
-      activeGen !== ui.lastObservedSelectionGeneration;
+      prevGen !== undefined &&
+      activeGen !== prevGen;
+    if (
+      (repoChanged || generationChanged) &&
+      prevRepoId !== undefined &&
+      prevRepoId !== null
+    ) {
+      // R5-P1-01 / R6-P1-03 / R10-P1-01：仅在真正切仓或会话代次变更时清理已离开旧会话遗留的工作副本恢复锁（含 Diff 确认要求）；同仓切视图绝不清理
+      repoOperationState.clearRepoNeedsRecovery(prevRepoId, {
+        scope: 'working_copy',
+        generation: prevGen,
+        sessionCleanup: true,
+      });
+    }
     if (repoChanged) {
       repoOperationState.syncRepoStoreBusyForActiveRepo();
     }
@@ -193,6 +216,8 @@ export function runRepoSwitchCleanupEffect(
       createDialogScopeMismatch
     ) {
       ui.resetBranchCreateDialogState();
+      ui.hunkDiscardDialogOpen = false;
+      ui.fileDiscardDialogOpen = false;
     }
   });
 }

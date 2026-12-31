@@ -20,6 +20,7 @@ import {
   type ShellNoticeInput,
 } from './branch-operation-feedback';
 import type { RepoOperationState } from './repo-operation-state.svelte';
+import { extractRecoveryDetailsFromError } from './sync-outcome';
 
 /** 仓库写操作控制器显式依赖 */
 export interface RepoWriteOperationsDeps {
@@ -36,8 +37,19 @@ export interface RepoWriteOperationsDeps {
   nextOperationId: (prefix: string) => string;
   /** 可选命令错误脱敏函数（缺省回退至 redactCommandError，确保凭据与敏感信息绝不泄漏） */
   sanitizeToolbarError?: (error: CommandError) => CommandError;
-  /** 可选主壳结构化通知回调（用于 Continue / Skip / Abort 完成后向用户反馈真实结果） */
+  /** 可选主壳结构化通知回调（用于 Continue / Skip / Abort 及 Stage/Unstage 写后恢复反馈） */
   setNotice?: (notice: ShellNoticeInput) => void;
+  /** 可选写后重扫失败后的补偿刷新回调（R2-P1-04：非菜单入口触发 Stage/Unstage 时自动补偿刷新） */
+  refreshRepoAfterRecovery?: (context: {
+    readonly repoId: string;
+    readonly selectionGeneration?: number;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly superseded?: boolean;
+    readonly error?: CommandError;
+  }>;
+  /** 可选模态对话框打开态查询（R2-P1-07：模态打开期间阻断无关背景写请求） */
+  isModalOpen?: () => boolean;
 }
 
 /** 创建仓库写操作控制器 */
@@ -52,6 +64,39 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
   } = deps;
   const sanitizeError = deps.sanitizeToolbarError ?? redactCommandError;
 
+  /** 最终写入口统一兜底校验：模态确认框打开或仓库处于恢复锁期间一律拒绝无关背景写操作（R2-P1-07） */
+  function assertRepoWriteAllowed(
+    targetRepoId: string,
+    capturedGen: number,
+  ): void {
+    if (repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen)) {
+      const reason =
+        repoOperationState.getRecoveryReason(targetRepoId, capturedGen) ??
+        '当前仓库处于写后待恢复状态，请先刷新核对仓库状态后再执行写操作。';
+      const blockedErr: CommandError = {
+        code: 'StaleState',
+        message: reason,
+        retryable: true,
+        details: {
+          needsRecovery: true,
+          blockedByRecoveryLock: true,
+        },
+      };
+      throw blockedErr;
+    }
+    if (deps.isModalOpen?.() === true) {
+      const modalBlockedErr: CommandError = {
+        code: 'InvalidInput',
+        message: '当前有确认对话框或模态面板处于打开状态，已阻止背景工作区写操作。',
+        retryable: false,
+        details: {
+          blockedByModal: true,
+        },
+      };
+      throw modalBlockedErr;
+    }
+  }
+
   /** 执行进行中仓库操作出口（Continue / Skip / Abort）：接入后端真实 execute_operation_exit、按仓隔离忙碌态与真实结果反馈 */
   async function runRepoOperationExit(
     action: RepoOperationExitActionKind,
@@ -60,6 +105,9 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     if (!snap || snap.operationKind === 'None') {
       return;
     }
+    const targetRepoId = snap.repoId;
+    const capturedGen = repoStore.selectionGeneration;
+    assertRepoWriteAllowed(targetRepoId, capturedGen);
     const hasUnresolvedConflicts =
       snap.conflictCount > 0 || snap.conflictedPaths.length > 0;
     if (
@@ -78,9 +126,7 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
       return;
     }
 
-    const targetRepoId = snap.repoId;
     const previousOperationKind = snap.operationKind;
-    const capturedGen = repoStore.selectionGeneration;
     const operationId = deps.nextOperationId(`operation-${action}`);
     const labelMap: Record<RepoOperationExitActionKind, string> = {
       continue: 'Continue Operation',
@@ -291,10 +337,32 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     }
   }
 
-  /** 执行暂存或取消暂存操作：按 operationId 接入 Activity 真实后端取消闭环，取消或失败后完成仓库重扫再落定终态 */
+  /** 识别暂存/取消暂存结构化恢复详情（含 needsRecovery / writeSucceeded / rescanError / refreshFailed，R2-P1-04） */
+  function inspectStageRecoveryDetails(error: CommandError): {
+    readonly needsRecovery: boolean;
+    readonly writeSucceeded: boolean;
+    readonly refreshFailed: boolean;
+    readonly rescanError: string | null;
+  } {
+    const base = extractRecoveryDetailsFromError(error);
+    const refreshFailed =
+      error.details !== null &&
+      typeof error.details === 'object' &&
+      Reflect.get(error.details, 'refreshFailed') === true;
+    return {
+      needsRecovery:
+        base.needsRecovery || base.rescanError !== null || refreshFailed,
+      writeSucceeded: base.writeSucceeded,
+      refreshFailed,
+      rescanError: base.rescanError,
+    };
+  }
+
+  /** 执行暂存或取消暂存操作：按 operationId 接入 Activity 真实后端取消闭环、结构化写后恢复分类与按仓恢复阻断（R2-P1-04） */
   async function runStageOrUnstagePaths(
     kind: 'stage' | 'unstage',
     paths: string[],
+    options?: { readonly callerHandlesRecoveryRefresh?: boolean },
   ): Promise<void> {
     const snap = repoStore.snapshot;
     if (!snap || paths.length === 0) {
@@ -302,6 +370,12 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    assertRepoWriteAllowed(targetRepoId, capturedGen);
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
+    const actionLabel = kind === 'stage' ? '暂存' : '取消暂存';
     const operationId = deps.nextOperationId(kind);
     const task = activityController.startTask({
       operationId,
@@ -334,16 +408,95 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
         repoStore.applySnapshot(nextSnap, { generation: capturedGen });
       if (sameSession) {
         syncStoresAfterSnapshotApplied(nextSnap, false);
+        repoOperationState.clearRepoNeedsRecovery(targetRepoId, {
+          scope: 'working_copy',
+          generation: capturedGen,
+          minLockSeq: initiatedLockSeq,
+        });
       }
       activityController.syncRepoSnapshot?.(nextSnap, {
         setActive: sameSession,
       });
       activityController.completeTask(task.taskId, {
-        message: `${kind === 'stage' ? '暂存' : '取消暂存'}完成 (state v${nextSnap.stateVersion})`,
+        message: `${actionLabel}完成 (state v${nextSnap.stateVersion})`,
       });
     } catch (err) {
-      const normalized = normalizeCommandError(err);
-      if (normalized.code === 'Cancelled') {
+      const normalized = sanitizeError(normalizeCommandError(err));
+      const recovery = inspectStageRecoveryDetails(normalized);
+      if (recovery.needsRecovery) {
+        const rescanDetail = recovery.rescanError ?? normalized.message;
+        const recoveryReason =
+          recovery.writeSucceeded || recovery.refreshFailed
+            ? `${actionLabel}已完成，但写后重扫刷新仓库状态失败：${rescanDetail}`
+            : `${actionLabel}后仓库重扫失败（结果不确定，需刷新恢复）：${rescanDetail}`;
+        repoOperationState.markRepoNeedsRecovery(targetRepoId, recoveryReason, {
+          scope: 'working_copy',
+          generation: capturedGen,
+        });
+
+        const baseDetails =
+          normalized.details !== null && typeof normalized.details === 'object'
+            ? normalized.details
+            : {};
+        const activityError: CommandError = {
+          ...normalized,
+          message:
+            recovery.writeSucceeded || recovery.refreshFailed
+              ? `${actionLabel}已完成，但写后重扫刷新仓库状态失败（需刷新恢复）：${rescanDetail}`
+              : `${actionLabel}结果不确定，写后重扫刷新失败（需刷新恢复）：${normalized.message}`,
+          details: {
+            ...baseDetails,
+            needsRecovery: true,
+            writeSucceeded: recovery.writeSucceeded,
+            refreshFailed: recovery.refreshFailed || recovery.writeSucceeded,
+            rescanError: recovery.rescanError,
+          },
+        };
+        activityController.failTask(task.taskId, activityError);
+
+        if (
+          options?.callerHandlesRecoveryRefresh !== true &&
+          isSameActiveRepoSession(targetRepoId, capturedGen)
+        ) {
+          deps.setNotice?.({
+            level: recovery.writeSucceeded || recovery.refreshFailed ? 'warning' : 'error',
+            title:
+              recovery.writeSucceeded || recovery.refreshFailed
+                ? `${actionLabel}已完成，但仓库状态刷新失败`
+                : `${actionLabel}结果不确定（需刷新恢复）`,
+            message: recoveryReason,
+            nextStep: '正在尝试补偿刷新，恢复完成前已暂停后续写操作。',
+            errorCode: normalized.code,
+          });
+          if (deps.refreshRepoAfterRecovery) {
+            const refreshRes = await deps.refreshRepoAfterRecovery({
+              repoId: targetRepoId,
+              selectionGeneration: capturedGen,
+            });
+            if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
+              if (refreshRes.ok) {
+                deps.setNotice?.({
+                  level: 'warning',
+                  title: `${actionLabel}后仓库状态已刷新恢复`,
+                  message: `${recoveryReason}。已完成补偿刷新，请核对最新文件列表。`,
+                  nextStep: null,
+                  errorCode: normalized.code,
+                });
+              } else if (refreshRes.superseded !== true) {
+                const refreshErrMsg =
+                  refreshRes.error?.message ?? '自动补偿刷新失败';
+                deps.setNotice?.({
+                  level: 'error',
+                  title: `${actionLabel}后自动恢复刷新失败`,
+                  message: `${recoveryReason}。自动补偿刷新失败（${refreshErrMsg}），请先手动刷新核对仓库状态。`,
+                  nextStep: '请手动点击 Refresh 刷新并核对仓库状态，恢复完成前已暂停后续写操作。',
+                  errorCode: refreshRes.error?.code ?? normalized.code,
+                });
+              }
+            }
+          }
+        }
+      } else if (normalized.code === 'Cancelled') {
         let rescannedVersion: number | null = normalized.latestStateVersion ?? null;
         if (isSameActiveRepoSession(targetRepoId, capturedGen)) {
           try {
@@ -368,6 +521,7 @@ export function createRepoWriteOperations(deps: RepoWriteOperationsDeps) {
   /** 执行生产提交流程：将 repo_commit 的 operationId 绑定至 Activity 真实取消路径，按仓隔离忙碌态 */
   async function executeRepoCommit(request: CommitRequest): Promise<RepoSnapshot> {
     const capturedGen = repoStore.selectionGeneration;
+    assertRepoWriteAllowed(request.repoId, capturedGen);
     const task = activityController.startTask({
       operationId: request.operationId,
       repoId: request.repoId,

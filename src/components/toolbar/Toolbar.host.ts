@@ -16,7 +16,29 @@ import {
   shouldAcceptAsyncRepoSnapshot,
 } from './Toolbar.types';
 
-/** 宿主级附加能力守卫：将 Pull 冲突/Detached、Push/NewBranch Unborn 等额外禁用态同步至菜单与快捷键 */
+/** 模态确认框打开或仓库处于恢复锁期间一律禁止触发的工作区/分支写动作集合（明确不包含 repo.refresh，R2-P1-07） */
+const TOOLBAR_WRITE_BLOCKED_ACTION_IDS: ReadonlySet<string> = new Set([
+  'working_copy.stage_all',
+  'working_copy.unstage_all',
+  'working_copy.toggle_stage_selected',
+  'repo.commit',
+  'composer.ai_generate',
+  'repo.amend_toggle',
+  'repo.operation_continue',
+  'repo.operation_skip',
+  'repo.operation_abort',
+  TOOLBAR_ACTION_IDS.NEW_BRANCH,
+  TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH,
+]);
+
+/** 受恢复锁与工作副本危险确认模态阻断的远端同步动作集合（R3-P1-05） */
+const TOOLBAR_SYNC_ACTION_IDS: ReadonlySet<string> = new Set([
+  TOOLBAR_ACTION_IDS.FETCH,
+  TOOLBAR_ACTION_IDS.PULL,
+  TOOLBAR_ACTION_IDS.PUSH,
+]);
+
+/** 宿主级附加能力守卫：将 Pull 冲突/Detached、Push/NewBranch Unborn 及模态/恢复锁禁写同步至按钮、菜单与快捷键（R2-P1-07 / R3-P1-05） */
 export function isToolbarActionAllowedByHost(
   actionId: string,
   params: {
@@ -26,9 +48,31 @@ export function isToolbarActionAllowedByHost(
     canPush?: boolean;
     canNewBranch?: boolean;
     canCheckoutBranch?: boolean;
+    isModalOpen?: boolean;
+    needsRecovery?: boolean;
+    isWorkingCopyWriteBlocked?: boolean;
+    isSyncWriteBlocked?: boolean;
   },
 ): boolean {
   const { snapshot } = params;
+  // 恢复期间始终保留手动 Refresh 能力
+  if (actionId === TOOLBAR_ACTION_IDS.REFRESH) {
+    return true;
+  }
+  const writeBlocked =
+    params.isWorkingCopyWriteBlocked === true ||
+    params.isModalOpen === true ||
+    params.needsRecovery === true;
+  const syncBlocked =
+    params.isSyncWriteBlocked !== undefined
+      ? params.isSyncWriteBlocked === true || params.needsRecovery === true
+      : writeBlocked;
+  if (syncBlocked && TOOLBAR_SYNC_ACTION_IDS.has(actionId)) {
+    return false;
+  }
+  if (writeBlocked && TOOLBAR_WRITE_BLOCKED_ACTION_IDS.has(actionId)) {
+    return false;
+  }
   if (actionId === TOOLBAR_ACTION_IDS.FETCH) {
     return params.canFetch !== false;
   }

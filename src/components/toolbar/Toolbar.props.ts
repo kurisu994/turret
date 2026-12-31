@@ -113,6 +113,14 @@ export interface ToolbarProps {
   canPush?: boolean;
   canNewBranch?: boolean;
   canCheckoutBranch?: boolean;
+  /** 外部模态对话框是否处于打开态（打开期间通过宿主能力守卫拒绝背景写操作，R2-P1-07） */
+  isModalOpen?: boolean;
+  /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断写动作并保留 Refresh 可用，R2-P1-07） */
+  needsRecovery?: boolean;
+  /** 统一工作区写能力阻断标记（与原生菜单同步及动作注册保持 100% 同源，R2-P1-07） */
+  isWorkingCopyWriteBlocked?: boolean;
+  /** 精准远端同步阻断标记（仅受忙碌、恢复锁与工作副本危险确认模态约束，避免分支重命名弹窗误伤 Fetch，R3-P1-05） */
+  isSyncWriteBlocked?: boolean;
   /** 活动输出面板当前展开状态 */
   activityOpen?: boolean;
   /** 活动输出面板 DOM ID（供 aria-controls 绑定） */

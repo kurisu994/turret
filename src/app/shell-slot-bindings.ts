@@ -13,6 +13,12 @@ import { draftStore } from '$stores/draft.svelte';
 import type { FocusStore } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
+import type {
+  HunkActionFeedback,
+  HunkRefreshContext,
+  HunkRefreshReason,
+} from '../components/diff-viewer/hunkActionsModel';
+import type { FileMenuFeedback } from '../components/working-copy/fileMenuModel';
 import type { ToolbarController } from '../components/toolbar/Toolbar.types';
 import { normalizeOptionalCommitOid } from './branch-input';
 import type { ShellBranchOperations } from './branch-operations-bundle';
@@ -157,9 +163,13 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     ui.settingsOpen = true;
   };
   const onStagePaths = (paths: string[]): Promise<void> =>
-    repoPipeline.runStageOrUnstagePaths('stage', paths);
+    repoPipeline.runStageOrUnstagePaths('stage', paths, {
+      callerHandlesRecoveryRefresh: true,
+    });
   const onUnstagePaths = (paths: string[]): Promise<void> =>
-    repoPipeline.runStageOrUnstagePaths('unstage', paths);
+    repoPipeline.runStageOrUnstagePaths('unstage', paths, {
+      callerHandlesRecoveryRefresh: true,
+    });
   /** 在系统外部编辑器中打开冲突文件：共享按仓在途态严格防跨入口并发重入，切仓/关仓后自动忽略过期结果与错误 */
   const onOpenInEditor = async (repoPath: string): Promise<void> => {
     const targetRepoId = repoStore.snapshot?.repoId ?? repoStore.activeRepoId;
@@ -206,6 +216,208 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   };
   const onBasisChange = (nextBasis: DiffBasis): void => {
     ui.diffBasis = nextBasis;
+  };
+  const onHunkFeedback = (feedback: HunkActionFeedback): void => {
+    // 仅接受归属当前活动仓库与当前会话代次的 Hunk 反馈，防跨仓污染（P1-W2B-04）
+    if (
+      feedback.repoId !== undefined &&
+      feedback.repoId !== null &&
+      feedback.repoId !== repoStore.activeRepoId
+    ) {
+      return;
+    }
+    if (
+      typeof feedback.selectionGeneration === 'number' &&
+      feedback.selectionGeneration !== repoStore.selectionGeneration
+    ) {
+      return;
+    }
+    ui.setShellNotice({
+      level: feedback.level,
+      title: feedback.title,
+      message: feedback.message,
+      nextStep: null,
+      errorCode: feedback.errorCode ?? null,
+    });
+  };
+  const onRefreshAfterHunk = async (
+    reason: HunkRefreshReason,
+    context?: HunkRefreshContext,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly superseded?: boolean;
+    readonly error?: CommandError;
+  }> => {
+    if (
+      reason === 'stale' ||
+      reason === 'failed' ||
+      reason === 'recovery'
+    ) {
+      // R6-P1-01：Hunk 异常/过期补偿刷新失败或快照未接纳时，主壳直接绑定 requiresDiffConfirmation: true，不依赖 DiffViewer 存活
+      const outcome = await repoPipeline.refreshRepoForM12({
+        repoId: context?.repoId,
+        selectionGeneration: context?.selectionGeneration,
+        requiresDiffConfirmation: true,
+      });
+      return outcome.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            superseded: outcome.superseded,
+            error: outcome.error,
+          };
+    }
+    return { ok: true };
+  };
+  const onHunkModalOpenChange = (open: boolean): void => {
+    ui.hunkDiscardDialogOpen = open;
+  };
+  const onFileMenuFeedback = (feedback: FileMenuFeedback): void => {
+    // 仅接受归属当前活动仓库与当前会话代次的文件菜单反馈，防卸载或 A→B→A 回切后迟到污染（P1-W2B-05 / R2-P1-02）
+    if (
+      feedback.repoId !== undefined &&
+      feedback.repoId !== null &&
+      feedback.repoId !== repoStore.activeRepoId
+    ) {
+      return;
+    }
+    if (
+      typeof feedback.selectionGeneration === 'number' &&
+      feedback.selectionGeneration !== repoStore.selectionGeneration
+    ) {
+      return;
+    }
+    ui.setShellNotice({
+      level: feedback.level,
+      title: feedback.title,
+      message: feedback.message,
+      nextStep: feedback.nextStep ?? null,
+      errorCode: feedback.errorCode ?? null,
+    });
+  };
+  const onRequestFileMenuRefresh = async (context?: {
+    readonly repoId: string;
+    readonly selectionGeneration?: number;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly superseded?: boolean;
+    readonly error?: CommandError;
+  }> => {
+    const outcome = await repoPipeline.refreshRepoForM12(context);
+    return outcome.ok
+      ? { ok: true }
+      : {
+          ok: false,
+          superseded: outcome.superseded,
+          error: outcome.error,
+        };
+  };
+  const onDiscardModalOpenChange = (open: boolean): void => {
+    ui.fileDiscardDialogOpen = open;
+  };
+  /** FileList 专属恢复锁同步回调：仅拥有快照级恢复解锁权限，严禁越权声明 diffConfirmed: true，并同步校验最新 refreshAttemptSeq（R6-P1-02 / R9-P1-01） */
+  const onFileListRecoveryBlockChange = (state: {
+    readonly repoId: string;
+    readonly selectionGeneration?: number;
+    readonly blocked: boolean;
+    readonly reason: string | null;
+    readonly lockSeq?: number;
+    readonly confirmedRefreshSeq?: number;
+    readonly confirmedRefreshAttemptSeq?: number;
+  }): number | void => {
+    if (
+      state.repoId.trim().length === 0 ||
+      state.repoId !== repoStore.activeRepoId
+    ) {
+      return;
+    }
+    if (
+      typeof state.selectionGeneration === 'number' &&
+      state.selectionGeneration !== repoStore.selectionGeneration
+    ) {
+      return;
+    }
+    const targetGen = state.selectionGeneration ?? repoStore.selectionGeneration;
+    if (state.blocked) {
+      return repoOperationState.markRepoNeedsRecovery(
+        state.repoId,
+        state.reason ?? '自动补偿刷新失败，请手动刷新核对仓库状态后再继续写操作。',
+        {
+          scope: 'working_copy',
+          generation: targetGen,
+          requiresDiffConfirmation: false,
+        },
+      );
+    }
+    if (typeof state.lockSeq !== 'number' || state.lockSeq <= 0) {
+      return;
+    }
+    // R6-P1-02 / R9-P1-01：FileList 仅能确认快照恢复，绝不传入 diffConfirmed: true，并透传最新确认代次防止过期自动补偿越权清锁
+    repoOperationState.clearRepoNeedsRecovery(state.repoId, {
+      scope: 'working_copy',
+      generation: targetGen,
+      lockSeq: state.lockSeq,
+      diffConfirmed: false,
+      confirmedRefreshSeq: state.confirmedRefreshSeq,
+      confirmedRefreshAttemptSeq: state.confirmedRefreshAttemptSeq,
+      requireSnapshotRefreshConfirmed: true,
+    });
+  };
+
+  /** DiffViewer 专属恢复锁同步回调：仅在真实确认 Diff accepted 或 selection_cleared 后才允许提交 diffConfirmed: true 与对应 confirmedRefreshSeq / confirmedRefreshAttemptSeq 解锁（R4-P1-01 / R5-P1-01 / R5-P1-03 / R6-P1-02 / R6-P1-03） */
+  const onDiffViewerRecoveryBlockChange = (state: {
+    readonly repoId: string;
+    readonly selectionGeneration?: number;
+    readonly blocked: boolean;
+    readonly reason: string | null;
+    readonly lockSeq?: number;
+    readonly requiresDiffConfirmation?: boolean;
+    readonly diffConfirmed?: boolean;
+    readonly confirmedRefreshSeq?: number;
+    readonly confirmedRefreshAttemptSeq?: number;
+    readonly releaseDiffConfirmationWait?: boolean;
+  }): number | void => {
+    if (
+      state.repoId.trim().length === 0 ||
+      state.repoId !== repoStore.activeRepoId
+    ) {
+      return;
+    }
+    if (
+      typeof state.selectionGeneration === 'number' &&
+      state.selectionGeneration !== repoStore.selectionGeneration
+    ) {
+      return;
+    }
+    const targetGen = state.selectionGeneration ?? repoStore.selectionGeneration;
+    // R5-P1-01：同仓切换视图导致 DiffViewer 卸载时严禁清除或降级 requiresDiffConfirmation
+    if (state.releaseDiffConfirmationWait === true) {
+      return;
+    }
+    if (state.blocked) {
+      return repoOperationState.markRepoNeedsRecovery(
+        state.repoId,
+        state.reason ?? '自动补偿刷新失败，请手动刷新核对仓库状态后再继续写操作。',
+        {
+          scope: 'working_copy',
+          generation: targetGen,
+          requiresDiffConfirmation: state.requiresDiffConfirmation === true,
+        },
+      );
+    }
+    // R4-P1-02 路径 B / R5-P1-03 / R6-P1-02 / R6-P1-03：组件解锁必须携带最新专属 lockSeq 令牌、diffConfirmed: true 与不早于当前最新 refreshSuccessSeq / refreshAttemptSeq 的确认代次
+    if (typeof state.lockSeq !== 'number' || state.lockSeq <= 0) {
+      return;
+    }
+    repoOperationState.clearRepoNeedsRecovery(state.repoId, {
+      scope: 'working_copy',
+      generation: targetGen,
+      lockSeq: state.lockSeq,
+      diffConfirmed: state.diffConfirmed === true,
+      confirmedRefreshSeq: state.confirmedRefreshSeq,
+      confirmedRefreshAttemptSeq: state.confirmedRefreshAttemptSeq,
+      requireSnapshotRefreshConfirmed: true,
+    });
   };
 
   /** Toolbar.svelte 响应式 Props 适配器 */
@@ -316,6 +528,18 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get canCheckoutBranch() {
       return shellDerived.canCheckoutBranchNow;
     },
+    get isModalOpen() {
+      return shellDerived.isModalOpen;
+    },
+    get needsRecovery() {
+      return shellDerived.activeRepoNeedsRecovery;
+    },
+    get isWorkingCopyWriteBlocked() {
+      return shellDerived.isWorkingCopyWriteBlocked;
+    },
+    get isSyncWriteBlocked() {
+      return shellDerived.isSyncWriteBlocked;
+    },
     get activityOpen() {
       return ui.activityOpen;
     },
@@ -422,7 +646,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
       return repoStore.lastError;
     },
     get isBusy() {
-      return shellDerived.isAnyOperationBusy;
+      return shellDerived.isWorkingCopyWriteBlocked;
     },
     get pendingEditorPath() {
       return shellDerived.activePendingEditorPath;
@@ -451,7 +675,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     },
     allowAmendWithoutStaged: true,
     get isBusy() {
-      return shellDerived.isAnyOperationBusy;
+      return shellDerived.isWorkingCopyWriteBlocked;
     },
     get platform() {
       return shellDerived.keyboardPlatform;
@@ -460,6 +684,17 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     disableLocalShortcutListener: true,
     onGenerateStart: repoPipeline.handleAiGenerateStart,
     onOpenAiSettings,
+  };
+
+  /** Composer 专用重扫适配器：直接复用主壳结构化裁决结果，拒绝未获接纳快照且不再二次回流至 handleIncomingSnapshot（R5-P1-02） */
+  const refreshSnapshotForComposer = async (repoId: string) => {
+    const result = await repoPipeline.rescanRepoSnapshotWithStatus(repoId);
+    return {
+      snapshot: result.snapshot,
+      applied: result.applied,
+      staleSession: result.staleSession,
+      alreadyHandledByController: true,
+    };
   };
 
   /** Working Copy 提交说明表单 Props 适配器 */
@@ -472,12 +707,11 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
       return shellDerived.activeRepoRefs;
     },
     get isBusy() {
-      return shellDerived.isAnyOperationBusy;
+      return shellDerived.isWorkingCopyWriteBlocked;
     },
     commitExecutor: repoPipeline.executeRepoCommit,
-    refreshSnapshot: repoPipeline.rescanRepoSnapshot,
+    refreshSnapshot: refreshSnapshotForComposer,
     onCommitSuccess: repoPipeline.handleCommitSuccess,
-    onSnapshotRefreshed: repoPipeline.handleIncomingSnapshot,
     onAmendChange: repoPipeline.handleComposerAmendChange,
   };
 
@@ -485,6 +719,9 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   const fileListProps = {
     get repoId() {
       return repoStore.activeRepoId;
+    },
+    get selectionGeneration() {
+      return repoStore.selectionGeneration;
     },
     get files() {
       return repoStore.snapshot?.files ?? [];
@@ -494,6 +731,36 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     },
     get isBusy() {
       return shellDerived.isAnyOperationBusy;
+    },
+    get needsRecovery() {
+      return shellDerived.activeRepoNeedsRecovery;
+    },
+    get recoveryReason() {
+      return shellDerived.activeRepoRecoveryReason;
+    },
+    get refreshSuccessGeneration() {
+      return shellDerived.activeRepoRefreshSuccessSeq;
+    },
+    get refreshAttemptGeneration() {
+      return shellDerived.activeRepoRefreshAttemptSeq;
+    },
+    get externalModalOpen() {
+      return (
+        ui.hunkDiscardDialogOpen ||
+        ui.openQuicklyOpen ||
+        ui.pendingCloneRequest !== null ||
+        ui.branchCreateDialogOpen ||
+        ui.branchOpDialog !== null
+      );
+    },
+    get worktreePath() {
+      return repoStore.snapshot?.worktreePath ?? null;
+    },
+    get stateVersion() {
+      return repoStore.snapshot?.stateVersion ?? 1;
+    },
+    get indexVersion() {
+      return repoStore.snapshot?.indexVersion ?? 1;
     },
     get pendingEditorPath() {
       return shellDerived.activePendingEditorPath;
@@ -508,6 +775,13 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onStageAll: onStagePaths,
     onUnstageAll: onUnstagePaths,
     onOpenInEditor,
+    onPrepareDiscardFiles: repoPipeline.prepareDiscardFiles,
+    onDiscardFiles: repoPipeline.discardFiles,
+    onAppendGitignore: repoPipeline.appendGitignore,
+    onRequestRefresh: onRequestFileMenuRefresh,
+    onFileMenuFeedback,
+    onDiscardModalOpenChange,
+    onRecoveryBlockChange: onFileListRecoveryBlockChange,
   };
 
   /** Working Copy 右栏 DiffViewer Props 适配器 */
@@ -536,9 +810,55 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get releasePreview() {
       return shellDerived.effectiveReleasePreview;
     },
+    enableHunkActions: true,
+    get hunkActionsBusy() {
+      return (
+        shellDerived.isAnyOperationBusy ||
+        ui.fileDiscardDialogOpen ||
+        ui.openQuicklyOpen ||
+        ui.pendingCloneRequest !== null ||
+        ui.branchCreateDialogOpen ||
+        ui.branchOpDialog !== null
+      );
+    },
+    get selectionGeneration() {
+      return repoStore.selectionGeneration;
+    },
+    get hunkRecoveryBlocked() {
+      return shellDerived.activeRepoNeedsRecovery;
+    },
+    get hunkRecoveryReason() {
+      return shellDerived.activeRepoRecoveryReason;
+    },
+    get hunkRecoveryRepoId() {
+      return repoStore.activeRepoId;
+    },
+    get hunkDiffConfirmationRequired() {
+      return shellDerived.activeRepoRequiresDiffConfirmation;
+    },
+    get hunkRecoveryLockSeq() {
+      return shellDerived.activeRepoWorkingCopyRecoveryLockSeq;
+    },
+    get refreshSuccessGeneration() {
+      return shellDerived.activeRepoRefreshSuccessSeq;
+    },
+    get refreshAttemptGeneration() {
+      return shellDerived.activeRepoRefreshAttemptSeq;
+    },
+    get acceptedRefreshAttemptGeneration() {
+      return shellDerived.activeRepoAcceptedRefreshAttemptSeq;
+    },
+    get acceptedRefreshBinding() {
+      return shellDerived.activeRepoAcceptedRefreshBinding;
+    },
     onBasisChange,
     onViewModeChange: handleDiffViewModeChange,
     onIgnoreWhitespaceChange: handleIgnoreWhitespaceChange,
+    onApplyHunk: repoPipeline.applyHunk,
+    onRefreshAfterHunk,
+    onHunkFeedback,
+    onHunkModalOpenChange,
+    onRecoveryBlockChange: onDiffViewerRecoveryBlockChange,
   };
 
   return {

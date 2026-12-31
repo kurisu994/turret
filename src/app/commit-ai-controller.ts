@@ -7,6 +7,7 @@ import { settingsStore } from '$stores/settings.svelte';
 import type { AppAiConfigController } from './ai-config';
 import type { AiActivityCoordinator } from './ai-activity-coordinator';
 import { isRepoCommitReady } from './commit-readiness';
+import { resolveRescanRepoSnapshotWithStatus } from './repo-snapshot-controller';
 
 /** 提交与 AI 生成控制器显式依赖 */
 export interface CommitAiControllerDeps {
@@ -94,6 +95,9 @@ export function createCommitAiController(deps: CommitAiControllerDeps) {
     if (!isRepoCommitReady(draftStore, snap)) {
       return;
     }
+    const rescanWithStatus = resolveRescanRepoSnapshotWithStatus(
+      deps.rescanRepoSnapshot,
+    );
     const res = await draftStore.commit(
       {
         repoId: snap.repoId,
@@ -103,8 +107,20 @@ export function createCommitAiController(deps: CommitAiControllerDeps) {
       },
       deps.executeRepoCommit,
       {
-        refreshSnapshot: deps.rescanRepoSnapshot,
-        onSnapshotRefreshed: deps.handleIncomingSnapshot,
+        refreshSnapshot: rescanWithStatus
+          ? async (repoId) => {
+              const outcome = await rescanWithStatus(repoId);
+              return {
+                snapshot: outcome.snapshot,
+                applied: outcome.applied,
+                staleSession: outcome.staleSession,
+                alreadyHandledByController: true,
+              };
+            }
+          : deps.rescanRepoSnapshot,
+        onSnapshotRefreshed: rescanWithStatus
+          ? undefined
+          : deps.handleIncomingSnapshot,
       },
     );
     if (res.ok && res.snapshot !== null) {

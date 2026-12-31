@@ -122,6 +122,10 @@
     canPush = undefined,
     canNewBranch = undefined,
     canCheckoutBranch = undefined,
+    isModalOpen = false,
+    needsRecovery = false,
+    isWorkingCopyWriteBlocked = false,
+    isSyncWriteBlocked = undefined,
     activityOpen = false,
     activityControlsId = 'turret-activity-panel',
     activitySummary = null,
@@ -322,6 +326,10 @@
         canPush,
         canNewBranch,
         canCheckoutBranch,
+        isModalOpen,
+        needsRecovery,
+        isWorkingCopyWriteBlocked,
+        isSyncWriteBlocked,
       }),
     isErrorOperationIdValid: (actionId, errorOperationId) => {
       if (
@@ -543,8 +551,45 @@
     ),
   );
 
+  // R3-P1-05：恢复锁、工作副本危险确认模态（hunkDiscardDialogOpen / fileDiscardDialogOpen）或兼容写阻断生效期间，
+  // 同步禁用 Fetch / Pull / Push 及拒推横幅「先 Pull 整合」按钮，同时保持 Refresh 可用；
+  // 显式传入 isSyncWriteBlocked 时按精准同步门禁裁决，避免 branch-op-dialog 误伤工具栏 Fetch。
+  const effectiveSyncWriteBlocked = $derived<boolean>(
+    isSyncWriteBlocked !== undefined
+      ? isSyncWriteBlocked || needsRecovery
+      : isWorkingCopyWriteBlocked || isModalOpen || needsRecovery,
+  );
+
+  const effectiveCanFetch = $derived<boolean | undefined>(
+    effectiveSyncWriteBlocked ? false : canFetch,
+  );
+
+  const effectiveCanPull = $derived<boolean | undefined>(
+    effectiveSyncWriteBlocked ? false : canPull,
+  );
+
+  const effectiveCanPush = $derived<boolean | undefined>(
+    effectiveSyncWriteBlocked ? false : canPush,
+  );
+
   const pushCanOverrideForChild = $derived<boolean | undefined>(
-    resolvePushCanOverrideForChild(canPush, snapshot),
+    resolvePushCanOverrideForChild(effectiveCanPush, snapshot),
+  );
+
+  const pullAfterNffDisabled = $derived<boolean>(
+    effectiveSyncWriteBlocked || isBusy,
+  );
+
+  const pullAfterNffDisabledReason = $derived<string | null>(
+    needsRecovery
+      ? '仓库处于写后待恢复状态，请先点击刷新核对后再执行 Pull 整合'
+      : effectiveSyncWriteBlocked
+        ? isModalOpen
+          ? '当前有确认对话框或模态面板处于打开状态，已暂停 Pull 整合'
+          : '当前有仓库写操作进行中或写入口已锁定，请稍候'
+        : isBusy
+          ? '当前有仓库写操作进行中或写入口已锁定，请稍候'
+          : null,
   );
 
   const openQuicklyShortcutLabel = $derived<string>(
@@ -635,8 +680,8 @@
     {branchDefaultName}
     {branchDefaultTrackUpstream}
     {branchDefaultUpstreamLabel}
-    {canFetch}
-    {canPull}
+    canFetch={effectiveCanFetch}
+    canPull={effectiveCanPull}
     {pushCanOverrideForChild}
     {platform}
     onButtonClick={handleButtonClick}
@@ -693,6 +738,8 @@
   lastError={controllerState.lastError}
   syncFeedback={dockedFeedback.syncFeedback}
   pushFeedback={dockedFeedback.pushFeedback}
+  {pullAfterNffDisabled}
+  {pullAfterNffDisabledReason}
   onDraftInput={(next) => {
     repoPathDraft = next;
   }}

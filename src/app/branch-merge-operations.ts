@@ -76,6 +76,10 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
     }
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const beforeHeadOid = snap.headOid;
     const targetHeadLabel = formatHeadIdentityLabel({
       headBranch: snap.headBranch,
@@ -138,6 +142,7 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
         snapshot: response.snapshot,
         refs: response.refs,
         invalidateHistory: true,
+        initiatedLockSeq,
       });
       const sameSessionAfterApply =
         applied.snapshotApplied &&

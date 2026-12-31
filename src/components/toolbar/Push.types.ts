@@ -122,6 +122,10 @@ export interface PushProps {
   isBusy?: boolean;
   /** 可选外层附加禁用开关：覆盖 Push 能力 */
   canPush?: boolean;
+  /** 可选外层附加禁用开关：恢复锁/确认模态期间同步禁用行内拒推提示的「先 Pull 整合」按钮（R3-P1-05） */
+  pullAfterNffDisabled?: boolean;
+  /** 禁用行内「先 Pull 整合」按钮时的中文原因提示 */
+  pullAfterNffDisabledReason?: string | null;
   /** 可选外层附加取消能力开关（默认 true） */
   canCancel?: boolean;
   /** 是否在控件行内渲染进度、非快进拒推与错误反馈条（默认 true；主工具栏传 false 将反馈移至独立反馈区防单行挤压） */

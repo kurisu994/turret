@@ -106,6 +106,8 @@ export class ShellViewState {
   branchDefaultTrackUpstream = $state<boolean>(false);
   branchDefaultUpstreamLabel = $state<string | null>(null);
   branchOpDialog = $state<BranchOpDialogState | null>(null);
+  hunkDiscardDialogOpen = $state<boolean>(false);
+  fileDiscardDialogOpen = $state<boolean>(false);
 
   // ── AI 后端配置同步单调确认版本号与恢复阻断态 ──
   aiConfigState = $state<AppAiConfigState>(createInitialAiConfigState());
@@ -250,13 +252,20 @@ export class ShellViewState {
     return true;
   }
 
+  /** 判断当前是否存在工作副本危险确认模态（Hunk 丢弃或文件丢弃确认框）处于打开态 */
+  isWorkingCopyDiscardModalOpen(): boolean {
+    return this.hunkDiscardDialogOpen || this.fileDiscardDialogOpen;
+  }
+
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
   isModalOpen(): boolean {
     return (
       this.openQuicklyOpen ||
       this.pendingCloneRequest !== null ||
       this.branchCreateDialogOpen ||
-      this.branchOpDialog !== null
+      this.branchOpDialog !== null ||
+      this.hunkDiscardDialogOpen ||
+      this.fileDiscardDialogOpen
     );
   }
 

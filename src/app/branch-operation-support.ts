@@ -26,6 +26,8 @@ export interface TransactionalApplyParams {
   refs: RefTreeSnapshot;
   refreshFailed?: boolean;
   invalidateHistory?: boolean;
+  /** 发起本次事务操作前捕获的工作副本恢复锁代次（防止建锁前发起的迟到事务解除后建恢复锁，R4-P1-02 路径 C） */
+  initiatedLockSeq?: number;
 }
 
 /** 引用树刷新选项 */

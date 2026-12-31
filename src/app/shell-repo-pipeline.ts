@@ -19,6 +19,7 @@ import { createRefsLoader } from './refs-loader';
 import type { ShellDerivedState } from './shell-derived.svelte';
 import type { ShellViewState } from './shell-view-state.svelte';
 import { createSnapshotSyncController } from './snapshot-sync-controller';
+import { createWorkingCopyM12Operations } from './working-copy-m12-operations';
 
 /** 仓库快照与写入管线显式依赖 */
 export interface ShellRepoPipelineDeps {
@@ -139,6 +140,27 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     invokeRefreshRepoSnapshot: deps.invokeRefreshRepoSnapshot,
   });
 
+  const workingCopyM12 = createWorkingCopyM12Operations({
+    activityController,
+    repoOperationState,
+    invokeCancelBackendOperation: deps.invokeCancelBackendOperation,
+    isSameActiveRepoSession,
+    rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
+    rescanRepoSnapshotWithStatus: repoSnapshot.rescanRepoSnapshotWithStatus,
+    syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    getActiveModalState: () => ({
+      anyModalOpen: ui.isModalOpen(),
+      hunkDiscardDialogOpen: ui.hunkDiscardDialogOpen,
+      fileDiscardDialogOpen: ui.fileDiscardDialogOpen,
+      otherModalOpen:
+        ui.openQuicklyOpen ||
+        ui.pendingCloneRequest !== null ||
+        ui.branchCreateDialogOpen ||
+        ui.branchOpDialog !== null,
+    }),
+  });
+
   const repoWrite = createRepoWriteOperations({
     activityController,
     repoOperationState,
@@ -151,6 +173,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     setNotice: (notice) => {
       ui.setShellNotice(notice);
     },
+    refreshRepoAfterRecovery: (ctx) => workingCopyM12.refreshRepoForM12(ctx),
+    isModalOpen: () => ui.isModalOpen(),
   });
 
   const commitAi = createCommitAiController({
@@ -170,7 +194,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     },
   });
 
-  /** 刷新并恢复指定仓库在写后刷新失败后的状态与引用树（C-R1-P1-04） */
+  /** 刷新并恢复指定仓库在写后刷新失败后的状态与引用树（C-R1-P1-04 / R6-P1-04 / R6-P1-03 路径 A） */
   async function recoverRepoAfterBranchRefreshFailure(
     repoId: string,
   ): Promise<boolean> {
@@ -178,11 +202,24 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     if (!isSameActiveRepoSession(repoId, capturedGen)) {
       return false;
     }
+    // R6-P1-03 路径 A：恢复横幅发起刷新恢复的同步时刻立即推进刷新尝试代次，瞬间作废早于本次尝试的旧自动补偿 Diff 确认资格
+    const initiatedRefreshAttemptSeq =
+      repoOperationState.beginRepoRefreshAttempt(repoId, capturedGen);
     try {
-      const refreshedSnap = await repoSnapshot.rescanRepoSnapshot(repoId);
-      if (!isSameActiveRepoSession(repoId, capturedGen)) {
+      const rescanResult = await repoSnapshot.rescanRepoSnapshotWithStatus(
+        repoId,
+        { initiatedRefreshAttemptSeq },
+      );
+      // R6-P1-04：快照未被当前会话真正接纳或会话已变更时立即中止恢复流程，绝不凭未接纳快照解除任何恢复锁
+      if (
+        rescanResult.staleSession ||
+        !rescanResult.applied ||
+        !rescanResult.snapshot ||
+        !isSameActiveRepoSession(repoId, capturedGen)
+      ) {
         return false;
       }
+      const refreshedSnap = rescanResult.snapshot;
       const freshRefs = await refsLoader.loadRefsForActiveRepo(
         repoId,
         capturedGen,
@@ -196,16 +233,21 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         isSameActiveRepoSession(repoId, capturedGen) &&
         isRefTreeConsistentWithSnapshot(refreshedSnap, freshRefs)
       ) {
-        repoOperationState.clearRepoNeedsRecovery(repoId);
-        repoStore.setError(null);
-        ui.setShellNotice({
-          level: 'success',
-          category: 'success',
-          title: '仓库状态已恢复',
-          message: `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`,
-          nextStep: null,
+        // R6-P1-04：引用树加载成功仅允许解除分支级恢复锁，绝不越权执行 scope: 'all' 清除工作副本锁
+        repoOperationState.clearRepoNeedsRecovery(repoId, {
+          scope: 'branch',
         });
-        return true;
+        if (!repoOperationState.isRepoNeedsRecovery(repoId, capturedGen)) {
+          repoStore.setError(null);
+          ui.setShellNotice({
+            level: 'success',
+            category: 'success',
+            title: '仓库状态已恢复',
+            message: `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行分支操作。`,
+            nextStep: null,
+          });
+          return true;
+        }
       }
       return false;
     } catch (err) {
@@ -227,12 +269,18 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
 
   /** 单仓身份设置触发仓库恢复重扫：经由冻结 repo_get_snapshot 触发 recover_snapshot 并同步最新快照（RES-R1-P1-01） */
   async function handleRepoIdentityRecover(targetRepoId: string): Promise<void> {
+    const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const recovered = await repoSnapshot.recoverSnapshotForRepo(targetRepoId);
     if (!ui.isShellMounted || repoStore.activeRepoId !== targetRepoId) {
       return;
     }
     repoSnapshot.handleIncomingSnapshot(recovered, {
       verifiedCurrentWindowOwner: true,
+      initiatedLockSeq,
     });
   }
 
@@ -262,6 +310,12 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     runRepoOperationExit: repoWrite.runRepoOperationExit,
     runStageOrUnstagePaths: repoWrite.runStageOrUnstagePaths,
     executeRepoCommit: repoWrite.executeRepoCommit,
+    applyHunk: workingCopyM12.applyHunk,
+    prepareDiscardFiles: workingCopyM12.prepareDiscardFiles,
+    discardFiles: workingCopyM12.discardFiles,
+    appendGitignore: workingCopyM12.appendGitignore,
+    refreshRepoForM12: workingCopyM12.refreshRepoForM12,
+    refreshActiveRepoForM12: workingCopyM12.refreshActiveRepoForM12,
     handleComposerAmendChange: commitAi.handleComposerAmendChange,
     handleToggleAmendAction: commitAi.handleToggleAmendAction,
     handleCommitSuccess: commitAi.handleCommitSuccess,

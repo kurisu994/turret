@@ -82,6 +82,10 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
 
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
+      targetRepoId,
+      capturedGen,
+    );
     const operationId = nextOperationId('branch-delete');
     const task = activityController.startTask({
       operationId,
@@ -111,6 +115,7 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
         snapshot: response.snapshot,
         refs: response.refs,
         invalidateHistory: true,
+        initiatedLockSeq,
       });
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.clearErrorForSource(targetRepoId, 'branch_delete');

@@ -112,25 +112,37 @@ export function deriveActiveRepoLabel(
   return activeRepoId;
 }
 
-/** 统一计算 Fetch / Pull / Push / New Branch / Checkout 能力判定（工具栏、原生菜单与快捷键同源） */
+/** 统一计算 Fetch / Pull / Push / New Branch / Checkout 能力判定（工具栏、原生菜单与快捷键同源，R3-P1-05） */
 export function computeSyncAndBranchCapabilities(params: {
   snapshot: RepoSnapshot | null;
   upstreamStatus: RepoUpstreamStatus;
   isAnyOperationBusy: boolean;
   activeRepoNeedsRecovery: boolean;
+  /** 精准远端同步阻断态（含忙碌态、恢复锁与工作副本危险确认模态；优先于 isWorkingCopyWriteBlocked） */
+  isSyncWriteBlocked?: boolean;
+  isWorkingCopyWriteBlocked?: boolean;
 }): ShellSyncAndBranchCapabilities {
   const {
     snapshot: snap,
     upstreamStatus,
     isAnyOperationBusy,
     activeRepoNeedsRecovery,
+    isSyncWriteBlocked,
+    isWorkingCopyWriteBlocked = false,
   } = params;
 
-  const canFetchNow = snap !== null && !isAnyOperationBusy;
+  const extraSyncBlocked =
+    isSyncWriteBlocked !== undefined
+      ? isSyncWriteBlocked
+      : isWorkingCopyWriteBlocked;
+  const syncBlocked =
+    isAnyOperationBusy || activeRepoNeedsRecovery || extraSyncBlocked;
+
+  const canFetchNow = snap !== null && !syncBlocked;
 
   const canPullNow =
     snap !== null &&
-    !isAnyOperationBusy &&
+    !syncBlocked &&
     upstreamStatus === 'configured' &&
     snap.operationKind === 'None' &&
     snap.conflictCount === 0 &&
@@ -139,7 +151,7 @@ export function computeSyncAndBranchCapabilities(params: {
   // P2-04：Detached HEAD 下普通 Push 必然被后端拒绝，提前在主壳与原生菜单同步禁用
   const canPushNow =
     snap !== null &&
-    !isAnyOperationBusy &&
+    !syncBlocked &&
     snap.headKind !== 'Unborn' &&
     snap.headKind !== 'Detached' &&
     snap.headOid !== null;

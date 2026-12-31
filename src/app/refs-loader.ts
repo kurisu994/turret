@@ -337,13 +337,15 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       deps.setRepoRefs(freshRefs);
       markRefsFulfillmentAccepted(targetRepoId, expectedGen, fulfillmentSeq);
 
-      // C-R1-P1-04：若该仓库处于写后刷新失败恢复阻断态，取得与最新快照一致的权威引用树后解除阻断
+      // C-R1-P1-04 / R3-P1-04：引用树响应仅可解除分支级恢复阻断（scope: 'branch'），严禁越权清除工作副本恢复锁
       if (
         deps.repoOperationState.isRepoNeedsRecovery(targetRepoId) &&
         (referenceSnap === null ||
           isRefTreeConsistentWithSnapshot(referenceSnap, freshRefs))
       ) {
-        deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId);
+        deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId, {
+          scope: 'branch',
+        });
       }
 
       // P2-01 / P2-03：仅在引用树经完整校验并实际接纳后，按绑定刷新尝试序号登记引用树刷新成功（与快照刷新双确认后才清除拒推刷新告警）；

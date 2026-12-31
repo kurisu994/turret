@@ -14,6 +14,10 @@
     syncFeedback?: SyncDerivedViewState | null;
     /** 11C 外置推送状态反馈视图模型（Push 进度、AuthWaiting、非快进拒推、错误） */
     pushFeedback?: PushDerivedViewState | null;
+    /** 恢复锁/确认模态/写阻断期间同步禁用非快进拒推条内的「先 Pull 整合」按钮（R3-P1-05） */
+    pullAfterNffDisabled?: boolean;
+    /** 禁用「先 Pull 整合」按钮时的中文原因提示 */
+    pullAfterNffDisabledReason?: string | null;
     onDraftInput: (nextValue: string) => void;
     onPromptSubmit: (event: SubmitEvent) => void;
     onPromptCancel: () => void;
@@ -32,6 +36,8 @@
     lastError,
     syncFeedback = null,
     pushFeedback = null,
+    pullAfterNffDisabled = false,
+    pullAfterNffDisabledReason = null,
     onDraftInput,
     onPromptSubmit,
     onPromptCancel,
@@ -141,6 +147,8 @@
         nonFastForwardRefreshError={pushFeedback.effectiveNonFastForwardRefreshError}
         nonFastForwardRefreshStatus={pushFeedback.effectiveNonFastForwardRefreshStatus}
         effectiveError={pushFeedback.effectiveError}
+        pullDisabled={pullAfterNffDisabled}
+        pullDisabledReason={pullAfterNffDisabledReason}
         onCancel={onCancelPush}
         onRequestPull={onRequestPullAfterNff}
         onDismissNonFastForward={onDismissPushNff}

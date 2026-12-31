@@ -67,6 +67,14 @@ export interface InFlightEditorLaunch {
   token: number;
 }
 
+/** 同一次已接纳刷新产生的不可拆分原子确认记录（绑定会话代次、锁代次、快照接纳序号与对应尝试代次，R10-P1-01） */
+export interface AcceptedRepoRefreshBinding {
+  readonly generation: number;
+  readonly lockSeq: number;
+  readonly refreshSeq: number;
+  readonly refreshAttemptSeq: number;
+}
+
 /** 仓库操作状态控制器选项 */
 export interface RepoOperationStateOptions {
   /** 同步焦点 Store 的忙碌态（由应用壳注入 appFocusStore.setBusy） */
@@ -80,6 +88,37 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   let inFlightBranchOpByRepo = $state<Record<string, string>>({});
   let inFlightWriteOpByRepo = $state<Record<string, string>>({});
   let branchRecoveryRequiredByRepo = $state<Record<string, string>>({});
+  /** 工作副本级恢复阻断（按仓+会话代次+锁代次+Diff 确认需求+快照确认水位+原子已接纳刷新三元组跟踪，严禁凭普通快照接纳计数或跨批次拼接解锁，R4-P1-01 / R4-P1-02 / R5-P1-01 / R5-P1-03 / R10-P1-01） */
+  let workingCopyRecoveryByRepo = $state<
+    Record<
+      string,
+      {
+        readonly reason: string;
+        readonly generation: number | null;
+        readonly lockSeq: number;
+        readonly requiresDiffConfirmation: boolean;
+        readonly snapshotRefreshConfirmedForLockSeq: number;
+        readonly acceptedRefreshBinding: {
+          readonly lockSeq: number;
+          readonly refreshSeq: number;
+          readonly refreshAttemptSeq: number;
+        } | null;
+      }
+    >
+  >({});
+  let workingCopyRecoveryLockSeq = 0;
+  /** 按仓、同会话已接纳的显式刷新成功代次（用于同版本刷新解除恢复锁，R2-P1-06） */
+  let refreshSuccessSeqByRepo = $state<
+    Record<string, { readonly generation: number; readonly seq: number }>
+  >({});
+  /** 按仓、同会话最近一次已接纳刷新的不可拆分原子绑定（同步记录 lockSeq / refreshSeq / refreshAttemptSeq，R10-P1-01） */
+  let acceptedRefreshBindingByRepo = $state<
+    Record<string, AcceptedRepoRefreshBinding>
+  >({});
+  /** 按仓、同会话显式发起的手动刷新尝试单调代次（发起瞬间即推进，用于作废早于本次尝试的旧自动补偿 Diff 确认资格，与 refreshSuccessSeq 彻底分离，R6-P1-03 路径 A） */
+  let refreshAttemptSeqByRepo = $state<
+    Record<string, { readonly generation: number; readonly seq: number }>
+  >({});
   let pullStrategyByRepoId = $state<Record<string, PullStrategy>>({});
   let nffNoticeByRepoId = $state<Record<string, RepoNonFastForwardNotice>>({});
   let inFlightEditorByRepo = $state<Record<string, InFlightEditorLaunch>>({});
@@ -103,14 +142,286 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     return activeRepoId !== null && isRepoBusyNow(activeRepoId);
   }
 
-  /** 判断指定仓库是否存在写后刷新失败导致的分支恢复阻断 */
-  function isRepoNeedsRecovery(repoId: string | null): boolean {
-    return repoId !== null && repoId in branchRecoveryRequiredByRepo;
+  /** 判断指定仓库是否存在除本次同步任务自身之外的其他在途写/分支/同步操作（R4-P1-03 二次核验专用） */
+  function hasOtherInFlightOp(
+    repoId: string,
+    ownSyncOperationId: string,
+  ): boolean {
+    const activeSync = inFlightSyncOpByRepo[repoId];
+    return (
+      (activeSync !== undefined && activeSync !== ownSyncOperationId) ||
+      repoId in inFlightBranchOpByRepo ||
+      repoId in inFlightWriteOpByRepo
+    );
   }
 
-  /** 读取指定仓库的分支恢复阻断原因 */
-  function getRecoveryReason(repoId: string | null): string | null {
-    return repoId !== null ? (branchRecoveryRequiredByRepo[repoId] ?? null) : null;
+  /** 判断指定仓库当前的工作副本级恢复锁是否仍然有效（严格校验仓库与会话代次，严禁仅凭 acceptedSnapshotSeq 隐式失效，R4-P1-02） */
+  function getActiveWorkingCopyRecoveryEntry(
+    repoId: string | null,
+    generation?: number,
+  ): {
+    readonly reason: string;
+    readonly generation: number | null;
+    readonly lockSeq: number;
+    readonly requiresDiffConfirmation: boolean;
+    readonly snapshotRefreshConfirmedForLockSeq: number;
+    readonly acceptedRefreshBinding: {
+      readonly lockSeq: number;
+      readonly refreshSeq: number;
+      readonly refreshAttemptSeq: number;
+    } | null;
+  } | null {
+    if (repoId === null) {
+      return null;
+    }
+    const entry = workingCopyRecoveryByRepo[repoId];
+    if (entry === undefined) {
+      return null;
+    }
+    const effectiveGen =
+      generation !== undefined
+        ? generation
+        : repoStore.activeRepoId === repoId
+          ? repoStore.selectionGeneration
+          : undefined;
+    if (
+      effectiveGen !== undefined &&
+      entry.generation !== null &&
+      entry.generation !== effectiveGen
+    ) {
+      return null;
+    }
+    return entry;
+  }
+
+  /** 读取指定仓库当前生效的工作副本恢复锁代次（无有效锁返回 0，供刷新发起前捕获以拦截建锁前迟到响应，R3-P1-04 / R5-P1-01 / R5-P1-03） */
+  function getWorkingCopyRecoveryLockSeq(
+    repoId: string | null,
+    generation?: number,
+  ): number {
+    return getActiveWorkingCopyRecoveryEntry(repoId, generation)?.lockSeq ?? 0;
+  }
+
+  /** 判断指定仓库当前会话生效的工作副本恢复锁是否仍要求等待 Diff 视图确认新批次 Diff 落定（R5-P1-01 / R5-P1-03） */
+  function isWorkingCopyDiffConfirmationRequired(
+    repoId: string | null,
+    generation?: number,
+  ): boolean {
+    return (
+      getActiveWorkingCopyRecoveryEntry(repoId, generation)
+        ?.requiresDiffConfirmation === true
+    );
+  }
+
+  /** 判断指定仓库是否存在写后刷新失败导致的恢复阻断（合并分支恢复锁与工作副本恢复锁） */
+  function isRepoNeedsRecovery(
+    repoId: string | null,
+    generation?: number,
+  ): boolean {
+    if (repoId === null) {
+      return false;
+    }
+    return (
+      repoId in branchRecoveryRequiredByRepo ||
+      getActiveWorkingCopyRecoveryEntry(repoId, generation) !== null
+    );
+  }
+
+  /** 读取指定仓库的恢复阻断原因 */
+  function getRecoveryReason(
+    repoId: string | null,
+    generation?: number,
+  ): string | null {
+    if (repoId === null) {
+      return null;
+    }
+    return (
+      branchRecoveryRequiredByRepo[repoId] ??
+      getActiveWorkingCopyRecoveryEntry(repoId, generation)?.reason ??
+      null
+    );
+  }
+
+  /**
+   * 记录指定仓库当前会话同步发起了一次新的显式手动刷新尝试（R6-P1-03 路径 A / R10-P1-01）：
+   * - 在工具栏 Refresh 或恢复横幅刷新发起的同步时刻立即推进，瞬间作废所有早于此次尝试的旧自动补偿与旧批次快照/Diff 确认资格；
+   * - 与 `refreshSuccessSeq` 彻底分离，绝不可被当作快照已接纳或恢复成功的证据；
+   * - 若该次手动刷新最终失败或被拒收，`refreshSuccessSeq` 不推进，恢复锁继续保留。
+   */
+  function beginRepoRefreshAttempt(
+    repoId: string,
+    generation: number,
+  ): number {
+    const prev = refreshAttemptSeqByRepo[repoId];
+    const nextSeq =
+      prev !== undefined && prev.generation === generation ? prev.seq + 1 : 1;
+    refreshAttemptSeqByRepo = {
+      ...refreshAttemptSeqByRepo,
+      [repoId]: { generation, seq: nextSeq },
+    };
+    // R10-P1-01：新手动刷新尝试发起瞬间立即作废当前工作副本恢复锁上此前批次的快照/Diff 确认资格，保留恢复锁不解除
+    const existingWc = workingCopyRecoveryByRepo[repoId];
+    if (
+      existingWc !== undefined &&
+      (existingWc.generation === null || existingWc.generation === generation) &&
+      (existingWc.snapshotRefreshConfirmedForLockSeq !== 0 ||
+        existingWc.acceptedRefreshBinding !== null)
+    ) {
+      workingCopyRecoveryByRepo = {
+        ...workingCopyRecoveryByRepo,
+        [repoId]: {
+          ...existingWc,
+          snapshotRefreshConfirmedForLockSeq: 0,
+          acceptedRefreshBinding: null,
+        },
+      };
+    }
+    return nextSeq;
+  }
+
+  /** 读取指定仓库当前会话最新的显式手动刷新尝试代次（切仓或新代次自动归零，R6-P1-03 路径 A） */
+  function getRepoRefreshAttemptSeq(
+    repoId: string | null,
+    generation: number,
+  ): number {
+    if (repoId === null) {
+      return 0;
+    }
+    const entry = refreshAttemptSeqByRepo[repoId];
+    if (entry === undefined || entry.generation !== generation) {
+      return 0;
+    }
+    return entry.seq;
+  }
+
+  /** 读取指定仓库当前会话最近一次已接纳刷新的不可拆分原子绑定（切仓或新代次返回 null，R10-P1-01） */
+  function getRepoAcceptedRefreshBinding(
+    repoId: string | null,
+    generation: number,
+  ): AcceptedRepoRefreshBinding | null {
+    if (repoId === null) {
+      return null;
+    }
+    const entry = acceptedRefreshBindingByRepo[repoId];
+    if (entry === undefined || entry.generation !== generation) {
+      return null;
+    }
+    return entry;
+  }
+
+  /** 读取指定仓库当前会话最近一次已接纳刷新所对应的尝试代次（无已接纳记录或切仓/新代次返回 0，R10-P1-01） */
+  function getRepoAcceptedRefreshAttemptSeq(
+    repoId: string | null,
+    generation: number,
+  ): number {
+    return (
+      getRepoAcceptedRefreshBinding(repoId, generation)?.refreshAttemptSeq ?? 0
+    );
+  }
+
+  /**
+   * 记录指定仓库当前会话已完成一次显式刷新并被主壳接纳（同版本亦推进代次，R2-P1-06 / R3-P1-04 / R4-P1-01 / R4-P1-02 / R6-P1-03 / R10-P1-01）：
+   * - 若当前存在同会话生效的工作副本恢复锁且 `minLockSeq < existingWc.lockSeq`（建锁前发起的迟到响应），严禁解锁或推进刷新代次；
+   * - 若当前存在同会话生效的工作副本恢复锁且 `minRefreshAttemptSeq !== latestAttemptSeq`（早于或错配于最新在途手动刷新尝试的旧快照），严禁推进刷新代次或提前解锁；
+   * - 将该次接纳产生的 `{ generation, lockSeq, refreshSeq, refreshAttemptSeq }` 作为不可拆分的原子记录同时写入会话状态与工作副本恢复锁；
+   * - 若当前工作副本恢复锁要求等待 Diff 视图确认新批次 Diff 落定（`requiresDiffConfirmation === true`），仅推进刷新代次并刷新锁上原子绑定触发 Diff 重拉，
+   *   绝不提前清除恢复锁，须待 DiffViewer 确认 `accepted` 或 `selection_cleared` 后凭精确匹配三元组解锁。
+   */
+  function recordRepoRefreshAccepted(
+    repoId: string,
+    generation: number,
+    options?: {
+      readonly minLockSeq?: number;
+      readonly minRefreshAttemptSeq?: number;
+    },
+  ): number {
+    const existingWc = workingCopyRecoveryByRepo[repoId];
+    const wcMatchesSession =
+      existingWc !== undefined &&
+      (existingWc.generation === null || existingWc.generation === generation);
+    if (
+      wcMatchesSession &&
+      options?.minLockSeq !== undefined &&
+      options.minLockSeq < existingWc.lockSeq
+    ) {
+      return getRepoRefreshSuccessSeq(repoId, generation);
+    }
+    const latestAttemptSeq = getRepoRefreshAttemptSeq(repoId, generation);
+    if (wcMatchesSession) {
+      if (options?.minRefreshAttemptSeq !== undefined) {
+        if (
+          !Number.isSafeInteger(options.minRefreshAttemptSeq) ||
+          options.minRefreshAttemptSeq < 0 ||
+          options.minRefreshAttemptSeq !== latestAttemptSeq
+        ) {
+          return getRepoRefreshSuccessSeq(repoId, generation);
+        }
+      } else if (latestAttemptSeq > 0) {
+        return getRepoRefreshSuccessSeq(repoId, generation);
+      }
+    }
+
+    const prev = refreshSuccessSeqByRepo[repoId];
+    const nextSeq =
+      prev !== undefined && prev.generation === generation ? prev.seq + 1 : 1;
+    const acceptedAttemptSeq =
+      options?.minRefreshAttemptSeq !== undefined &&
+      Number.isSafeInteger(options.minRefreshAttemptSeq) &&
+      options.minRefreshAttemptSeq >= 0
+        ? Math.min(options.minRefreshAttemptSeq, latestAttemptSeq)
+        : latestAttemptSeq;
+    const boundLockSeq = wcMatchesSession ? existingWc.lockSeq : 0;
+    const atomicBinding: AcceptedRepoRefreshBinding = {
+      generation,
+      lockSeq: boundLockSeq,
+      refreshSeq: nextSeq,
+      refreshAttemptSeq: acceptedAttemptSeq,
+    };
+
+    refreshSuccessSeqByRepo = {
+      ...refreshSuccessSeqByRepo,
+      [repoId]: { generation, seq: nextSeq },
+    };
+    acceptedRefreshBindingByRepo = {
+      ...acceptedRefreshBindingByRepo,
+      [repoId]: atomicBinding,
+    };
+    if (wcMatchesSession) {
+      if (!existingWc.requiresDiffConfirmation) {
+        const nextWc = { ...workingCopyRecoveryByRepo };
+        delete nextWc[repoId];
+        workingCopyRecoveryByRepo = nextWc;
+      } else {
+        workingCopyRecoveryByRepo = {
+          ...workingCopyRecoveryByRepo,
+          [repoId]: {
+            ...existingWc,
+            snapshotRefreshConfirmedForLockSeq: existingWc.lockSeq,
+            acceptedRefreshBinding: {
+              lockSeq: existingWc.lockSeq,
+              refreshSeq: nextSeq,
+              refreshAttemptSeq: acceptedAttemptSeq,
+            },
+          },
+        };
+      }
+    }
+    return nextSeq;
+  }
+
+  /** 读取指定仓库当前会话已接纳的显式刷新成功代次（切仓或新代次自动归零，R2-P1-06） */
+  function getRepoRefreshSuccessSeq(
+    repoId: string | null,
+    generation: number,
+  ): number {
+    if (repoId === null) {
+      return 0;
+    }
+    const entry = refreshSuccessSeqByRepo[repoId];
+    if (entry === undefined || entry.generation !== generation) {
+      return 0;
+    }
+    return entry.seq;
   }
 
   /** 将当前活跃仓库的按仓忙碌状态同步到 repoStore.isBusy 与焦点 Store，切仓与收口时立即释放旧仓阻塞 */
@@ -202,22 +513,272 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     return syncActivityByRepo[repoId];
   }
 
-  /** 按仓库登记写后状态刷新失败的恢复阻断，恢复前阻止重复分支写入 */
-  function markRepoNeedsRecovery(repoId: string, reason: string): void {
+  /** 按仓库登记写后状态刷新失败的恢复阻断（支持 branch 分支锁与 working_copy 工作副本锁，返回工作副本锁专属 lockSeq 令牌，R4-P1-01 / R4-P1-02 / R5-P1-03） */
+  function markRepoNeedsRecovery(
+    repoId: string,
+    reason: string,
+    options?: {
+      readonly scope?: 'branch' | 'working_copy';
+      readonly generation?: number | null;
+      /** 是否需要等待 Diff 视图确认新批次 Diff 落定后才能解除本锁（R4-P1-01） */
+      readonly requiresDiffConfirmation?: boolean;
+    },
+  ): number {
+    if (options?.scope === 'working_copy') {
+      const boundGeneration =
+        options.generation !== undefined
+          ? options.generation
+          : repoStore.activeRepoId === repoId
+            ? repoStore.selectionGeneration
+            : null;
+      const existing = workingCopyRecoveryByRepo[repoId];
+      const sameSessionExisting =
+        existing !== undefined &&
+        (existing.generation === null ||
+          boundGeneration === null ||
+          existing.generation === boundGeneration)
+          ? existing
+          : null;
+      const mergedGeneration =
+        boundGeneration ?? sameSessionExisting?.generation ?? null;
+      // R5-P1-03：同仓同会话已有未满足的工作副本恢复锁时，必须合并保留既有的 requiresDiffConfirmation，绝不因后发普通 Stage 失败覆盖丢失
+      const mergedRequiresDiffConfirmation =
+        sameSessionExisting?.requiresDiffConfirmation === true ||
+        options.requiresDiffConfirmation === true;
+      workingCopyRecoveryLockSeq += 1;
+      const lockSeq = workingCopyRecoveryLockSeq;
+      workingCopyRecoveryByRepo = {
+        ...workingCopyRecoveryByRepo,
+        [repoId]: {
+          reason,
+          generation: mergedGeneration,
+          lockSeq,
+          requiresDiffConfirmation: mergedRequiresDiffConfirmation,
+          snapshotRefreshConfirmedForLockSeq: 0,
+          acceptedRefreshBinding: null,
+        },
+      };
+      return lockSeq;
+    }
     branchRecoveryRequiredByRepo = {
       ...branchRecoveryRequiredByRepo,
       [repoId]: reason,
     };
+    return 0;
   }
 
-  /** 清除指定仓库的分支恢复阻断标记 */
-  function clearRepoNeedsRecovery(repoId: string): void {
-    if (!(repoId in branchRecoveryRequiredByRepo)) {
+  /**
+   * 仅解除指定工作副本恢复锁上的「等待 Diff 确认」标记（如 DiffViewer 卸载时调用），
+   * 锁本身完整保留，避免组件销毁后出现无法通过手动刷新解除的死锁（R4-P1-01）。
+   */
+  function releaseWorkingCopyDiffConfirmationWait(
+    repoId: string,
+    options?: {
+      readonly generation?: number;
+      readonly lockSeq?: number;
+    },
+  ): void {
+    const existing = workingCopyRecoveryByRepo[repoId];
+    if (existing === undefined || !existing.requiresDiffConfirmation) {
       return;
     }
-    const next = { ...branchRecoveryRequiredByRepo };
-    delete next[repoId];
-    branchRecoveryRequiredByRepo = next;
+    if (
+      options?.generation !== undefined &&
+      existing.generation !== null &&
+      existing.generation !== options.generation
+    ) {
+      return;
+    }
+    if (
+      options?.lockSeq !== undefined &&
+      existing.lockSeq !== options.lockSeq
+    ) {
+      return;
+    }
+    workingCopyRecoveryByRepo = {
+      ...workingCopyRecoveryByRepo,
+      [repoId]: {
+        ...existing,
+        requiresDiffConfirmation: false,
+      },
+    };
+  }
+
+  /**
+   * 清除指定仓库的恢复阻断标记（缺省同时清除分支与工作副本恢复锁；R3-P1-04 / R4-P1-01 / R4-P1-02 / R5-P1-03 / R6-P1-03 / R9-P1-01 / R10-P1-01）：
+   * - 清除工作副本恢复锁时，若显式指定 `generation`、`lockSeq`（精确令牌匹配）或 `minLockSeq` 且与当前锁不匹配，拒绝误清；
+   * - 切仓或会话代次变更清理旧会话遗留锁须显式声明 `sessionCleanup: true`，且仅在目标会话确已非当前活跃会话时放行；
+   * - 无论普通工作副本恢复锁（`requiresDiffConfirmation === false`）还是 Diff 确认锁（`requiresDiffConfirmation === true`），
+   *   均统一校验 `confirmedRefreshAttemptSeq === latestRefreshAttemptSeq`（存在更新的在途手动刷新尝试或代次不匹配一律拒清）；
+   * - Diff 确认锁、声明 `requireSnapshotRefreshConfirmed: true` 或携带锁令牌与刷新确认代次的清锁请求，
+   *   必须额外校验当前仓库会话与工作副本锁均存在与 `latestRefreshAttemptSeq` 精确匹配的同一原子已接纳刷新三元组
+   *   `{ lockSeq, refreshSeq, refreshAttemptSeq }`，彻底拒清任何跨批次混合代次（如 `(1, 2)`）。
+   */
+  function clearRepoNeedsRecovery(
+    repoId: string,
+    options?: {
+      readonly scope?: 'branch' | 'working_copy' | 'all';
+      readonly generation?: number;
+      readonly minLockSeq?: number;
+      readonly lockSeq?: number;
+      readonly diffConfirmed?: boolean;
+      readonly confirmedRefreshSeq?: number;
+      readonly confirmedRefreshAttemptSeq?: number;
+      readonly requireSnapshotRefreshConfirmed?: boolean;
+      readonly sessionCleanup?: boolean;
+    },
+  ): boolean {
+    const scope = options?.scope ?? 'all';
+    let cleared = false;
+    if (
+      (scope === 'all' || scope === 'branch') &&
+      repoId in branchRecoveryRequiredByRepo
+    ) {
+      const next = { ...branchRecoveryRequiredByRepo };
+      delete next[repoId];
+      branchRecoveryRequiredByRepo = next;
+      cleared = true;
+    }
+    if (
+      (scope === 'all' || scope === 'working_copy') &&
+      repoId in workingCopyRecoveryByRepo
+    ) {
+      const existing = workingCopyRecoveryByRepo[repoId];
+      if (
+        options?.generation !== undefined &&
+        existing.generation !== null &&
+        existing.generation !== options.generation
+      ) {
+        return cleared;
+      }
+      if (
+        options?.lockSeq !== undefined &&
+        existing.lockSeq !== options.lockSeq
+      ) {
+        return cleared;
+      }
+      if (
+        options?.minLockSeq !== undefined &&
+        options.minLockSeq < existing.lockSeq
+      ) {
+        return cleared;
+      }
+      // R10-P1-01：仅允许切仓或会话代次变更清理已经离开的旧会话遗留锁，严禁清理当前活跃会话的工作副本锁
+      if (options?.sessionCleanup === true) {
+        const isAlreadyInactiveSession =
+          repoStore.activeRepoId !== repoId ||
+          (existing.generation !== null &&
+            repoStore.selectionGeneration !== existing.generation) ||
+          (options.generation !== undefined &&
+            repoStore.selectionGeneration !== options.generation);
+        if (!isAlreadyInactiveSession) {
+          return cleared;
+        }
+        const nextWc = { ...workingCopyRecoveryByRepo };
+        delete nextWc[repoId];
+        workingCopyRecoveryByRepo = nextWc;
+        cleared = true;
+        return cleared;
+      }
+      const effectiveGen =
+        options?.generation ??
+        existing.generation ??
+        (repoStore.activeRepoId === repoId
+          ? repoStore.selectionGeneration
+          : undefined);
+      const latestRefreshAttemptSeq =
+        effectiveGen !== undefined
+          ? getRepoRefreshAttemptSeq(repoId, effectiveGen)
+          : 0;
+      if (options?.confirmedRefreshAttemptSeq !== undefined) {
+        if (
+          typeof options.confirmedRefreshAttemptSeq !== 'number' ||
+          !Number.isSafeInteger(options.confirmedRefreshAttemptSeq) ||
+          options.confirmedRefreshAttemptSeq < 0 ||
+          options.confirmedRefreshAttemptSeq !== latestRefreshAttemptSeq
+        ) {
+          return cleared;
+        }
+      } else if (latestRefreshAttemptSeq > 0) {
+        return cleared;
+      }
+      const effectiveConfirmedAttemptSeq =
+        options?.confirmedRefreshAttemptSeq ?? 0;
+      const latestRefreshSeq =
+        effectiveGen !== undefined
+          ? getRepoRefreshSuccessSeq(repoId, effectiveGen)
+          : 0;
+      if (options?.confirmedRefreshSeq !== undefined) {
+        if (
+          typeof options.confirmedRefreshSeq !== 'number' ||
+          !Number.isSafeInteger(options.confirmedRefreshSeq) ||
+          options.confirmedRefreshSeq < 0 ||
+          options.confirmedRefreshSeq !== latestRefreshSeq
+        ) {
+          return cleared;
+        }
+      }
+      if (existing.requiresDiffConfirmation) {
+        if (
+          options?.diffConfirmed !== true ||
+          options?.confirmedRefreshSeq === undefined
+        ) {
+          return cleared;
+        }
+      }
+      const requiresAtomicAcceptedMatch =
+        existing.requiresDiffConfirmation ||
+        options?.requireSnapshotRefreshConfirmed === true ||
+        (options?.lockSeq !== undefined &&
+          (options?.confirmedRefreshSeq !== undefined ||
+            options?.confirmedRefreshAttemptSeq !== undefined));
+      if (requiresAtomicAcceptedMatch) {
+        if (
+          existing.snapshotRefreshConfirmedForLockSeq < existing.lockSeq ||
+          existing.acceptedRefreshBinding === null
+        ) {
+          return cleared;
+        }
+        const sessionAccepted =
+          effectiveGen !== undefined
+            ? getRepoAcceptedRefreshBinding(repoId, effectiveGen)
+            : null;
+        if (sessionAccepted === null) {
+          return cleared;
+        }
+        const lockAccepted = existing.acceptedRefreshBinding;
+        // R10-P1-01：严格校验工作副本锁、会话最新已接纳原子绑定与入参三元组完全一致且匹配最新尝试代次
+        if (
+          lockAccepted.lockSeq !== existing.lockSeq ||
+          sessionAccepted.lockSeq !== existing.lockSeq ||
+          lockAccepted.refreshSeq !== sessionAccepted.refreshSeq ||
+          lockAccepted.refreshAttemptSeq !==
+            sessionAccepted.refreshAttemptSeq ||
+          sessionAccepted.refreshSeq !== latestRefreshSeq ||
+          sessionAccepted.refreshAttemptSeq !== latestRefreshAttemptSeq ||
+          effectiveConfirmedAttemptSeq !== sessionAccepted.refreshAttemptSeq
+        ) {
+          return cleared;
+        }
+        if (
+          options?.confirmedRefreshSeq !== undefined &&
+          options.confirmedRefreshSeq !== sessionAccepted.refreshSeq
+        ) {
+          return cleared;
+        }
+        if (
+          options?.lockSeq !== undefined &&
+          options.lockSeq !== sessionAccepted.lockSeq
+        ) {
+          return cleared;
+        }
+      }
+      const nextWc = { ...workingCopyRecoveryByRepo };
+      delete nextWc[repoId];
+      workingCopyRecoveryByRepo = nextWc;
+      cleared = true;
+    }
+    return cleared;
   }
 
   function getPullStrategy(repoId: string | null): PullStrategy {
@@ -850,8 +1411,11 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   return {
     isRepoBusyNow,
     isActiveRepoInFlightBusy,
+    hasOtherInFlightOp,
     isRepoNeedsRecovery,
     getRecoveryReason,
+    getWorkingCopyRecoveryLockSeq,
+    isWorkingCopyDiffConfirmationRequired,
     syncRepoStoreBusyForActiveRepo,
     setInFlightSyncOp,
     clearInFlightSyncOp,
@@ -864,7 +1428,14 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     getStoredSyncActivity,
     getRawSyncLastError,
     markRepoNeedsRecovery,
+    releaseWorkingCopyDiffConfirmationWait,
     clearRepoNeedsRecovery,
+    beginRepoRefreshAttempt,
+    getRepoRefreshAttemptSeq,
+    getRepoAcceptedRefreshBinding,
+    getRepoAcceptedRefreshAttemptSeq,
+    recordRepoRefreshAccepted,
+    getRepoRefreshSuccessSeq,
     getPullStrategy,
     setPullStrategy,
     setRepoNonFastForwardState,

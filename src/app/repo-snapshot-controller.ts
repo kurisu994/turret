@@ -27,6 +27,10 @@ export interface PendingManualRefresh {
   repoId: string;
   generation: number;
   reloadToken: string;
+  /** 发起手动刷新时观测到的工作副本恢复锁代次（防止建锁前迟到响应解锁建锁后新建的恢复锁，R3-P1-04） */
+  initiatedLockSeq?: number;
+  /** 发起手动刷新时同步分配的仓库刷新尝试代次（瞬间作废旧自动补偿确认资格并绑定本次快照接纳校验，R6-P1-03 路径 A） */
+  initiatedRefreshAttemptSeq?: number;
 }
 
 /** 复用广播引用树加载结果消费前的履行状态裁决（P2-B） */
@@ -72,7 +76,10 @@ type RescanSnapshotFn = (
 
 type RescanSnapshotWithStatusFn = (
   repoId: string,
-  options?: { skipRefsReload?: boolean },
+  options?: {
+    skipRefsReload?: boolean;
+    initiatedRefreshAttemptSeq?: number;
+  },
 ) => Promise<RepoSnapshotRescanResult>;
 
 const rescanWithStatusRegistry = new WeakMap<
@@ -95,6 +102,8 @@ export interface TransactionalRepoApplyParams {
   refs: RefTreeSnapshot;
   refreshFailed?: boolean;
   invalidateHistory?: boolean;
+  /** 发起本次事务操作前捕获的工作副本恢复锁代次（防止建锁前发起的迟到事务解除后建恢复锁，R4-P1-02 路径 C） */
+  initiatedLockSeq?: number;
 }
 
 /** 仓库快照控制器显式依赖 */
@@ -192,6 +201,11 @@ function buildSnapshotVersionKey(
 export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
   const activeInFlightRescans = new Set<InFlightRescanEntry>();
   const activeInFlightManualRefreshes = new Set<InFlightManualRefreshEntry>();
+  /** 将每次手动刷新返回的快照引用与该次刷新自身的发起锁代次/令牌精确绑定，防止并发手动刷新互相覆盖 initiatedLockSeq（R4-P1-02 路径 A） */
+  const manualRefreshMetaBySnapshot = new WeakMap<
+    RepoSnapshot,
+    PendingManualRefresh
+  >();
   const deferredBroadcastRefsByRepo = new Map<
     string,
     DeferredBroadcastRefsRecord
@@ -651,8 +665,18 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       return { snapshotApplied: false, refsApplied: false };
     }
 
+    const currentLockSeq =
+      deps.repoOperationState.getWorkingCopyRecoveryLockSeq(
+        targetRepoId,
+        capturedGen,
+      );
+    // R4-P1-02 路径 C：仅当事务发起时捕获的锁代次不落后于当前工作副本恢复锁时，才允许签发同版本 reloadToken 或解除工作副本恢复锁
+    const effectiveInitiatedLockSeq = params.initiatedLockSeq ?? 0;
+    const canClearWorkingCopyLock = effectiveInitiatedLockSeq >= currentLockSeq;
+
     const reloadToken =
       !hasRefreshFailure &&
+      canClearWorkingCopyLock &&
       snapshot.stateVersion === repoStore.stateVersion &&
       snapshot.indexVersion === repoStore.indexVersion
         ? repoStore.issueReloadToken(targetRepoId)
@@ -692,9 +716,23 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       deps.acceptTransactionalRefs(refs);
       void draftStore.syncRepoRefs(refs).catch(() => {});
       if (deps.repoOperationState.isRepoNeedsRecovery(targetRepoId)) {
-        deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId);
+        deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId, {
+          scope: 'all',
+          generation: capturedGen,
+          minLockSeq: effectiveInitiatedLockSeq,
+        });
       }
+      deps.repoOperationState.recordRepoRefreshAccepted(
+        targetRepoId,
+        capturedGen,
+        { minLockSeq: effectiveInitiatedLockSeq },
+      );
     } else if (!hasRefreshFailure) {
+      deps.repoOperationState.recordRepoRefreshAccepted(
+        targetRepoId,
+        capturedGen,
+        { minLockSeq: effectiveInitiatedLockSeq },
+      );
       // 非刷新失败事务若未接纳有效引用树且跨 Store 同步未发起引用加载，按需幂等补发被延后的广播引用树刷新
       flushDeferredBroadcastRefsIfOrphaned(targetRepoId, capturedGen);
     }
@@ -709,7 +747,11 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
   /** 应用经 Toolbar 或外部刷新返回的仓库快照（5.3 节防跨窗错配兜底 + 跨仓切换递增代数 + 同仓 reloadToken 保护） */
   function handleIncomingSnapshot(
     nextSnap: RepoSnapshot,
-    options?: { verifiedCurrentWindowOwner?: boolean },
+    options?: {
+      verifiedCurrentWindowOwner?: boolean;
+      initiatedLockSeq?: number;
+      initiatedRefreshAttemptSeq?: number;
+    },
   ): void {
     const currentRepoId = repoStore.activeRepoId;
     if (currentRepoId !== nextSnap.repoId) {
@@ -735,17 +777,49 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
 
     const gen = repoStore.selectionGeneration;
     let reloadToken: string | undefined = undefined;
+    const currentLockSeq =
+      deps.repoOperationState.getWorkingCopyRecoveryLockSeq(
+        nextSnap.repoId,
+        gen,
+      );
+    const boundManualMeta = manualRefreshMetaBySnapshot.get(nextSnap);
+    if (boundManualMeta !== undefined) {
+      manualRefreshMetaBySnapshot.delete(nextSnap);
+    }
     const pending = deps.getPendingManualRefresh();
-    if (
-      pending !== null &&
-      pending.repoId === nextSnap.repoId &&
-      pending.generation === gen
-    ) {
-      reloadToken = pending.reloadToken;
-      deps.setPendingManualRefresh(null);
+    // R5-P1-02：手动刷新令牌（reloadToken / initiatedLockSeq）只允许由精确绑定到该响应快照的 WeakMap 元数据消费，
+    // 彻底禁止无元数据快照（如旧普通重扫或 Composer 回传）回落借用公共 pendingManualRefresh。
+    const matchedManualMeta =
+      boundManualMeta !== undefined &&
+      boundManualMeta.repoId === nextSnap.repoId &&
+      boundManualMeta.generation === gen
+        ? boundManualMeta
+        : null;
+
+    const effectiveInitiatedLockSeq =
+      options?.initiatedLockSeq ?? matchedManualMeta?.initiatedLockSeq ?? 0;
+    const effectiveInitiatedRefreshAttemptSeq =
+      options?.initiatedRefreshAttemptSeq ??
+      matchedManualMeta?.initiatedRefreshAttemptSeq;
+
+    if (matchedManualMeta !== null) {
+      // 仅建锁之后发起的手动刷新允许凭一次性 reloadToken 接纳同版本快照解锁，阻断建锁前迟到旧刷新提前解锁（R3-P1-04 / R4-P1-02）
+      if (effectiveInitiatedLockSeq >= currentLockSeq) {
+        reloadToken = matchedManualMeta.reloadToken;
+      }
+      if (
+        pending !== null &&
+        pending.reloadToken === matchedManualMeta.reloadToken
+      ) {
+        deps.setPendingManualRefresh(null);
+      }
     }
     if (repoStore.applySnapshot(nextSnap, { generation: gen, reloadToken })) {
       markInFlightRescansSuperseded(nextSnap.repoId);
+      deps.repoOperationState.recordRepoRefreshAccepted(nextSnap.repoId, gen, {
+        minLockSeq: effectiveInitiatedLockSeq,
+        minRefreshAttemptSeq: effectiveInitiatedRefreshAttemptSeq,
+      });
       deps.syncStoresAfterSnapshotApplied(nextSnap, false);
       flushDeferredBroadcastRefsIfOrphaned(nextSnap.repoId, gen);
     }
@@ -761,7 +835,18 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     };
     activeInFlightManualRefreshes.add(manualEntry);
     const reloadToken = repoStore.issueReloadToken(repoId);
-    deps.setPendingManualRefresh({ repoId, generation: gen, reloadToken });
+    const initiatedLockSeq =
+      deps.repoOperationState.getWorkingCopyRecoveryLockSeq(repoId, gen);
+    // R6-P1-03 路径 A：手动刷新发起的同步时刻立即推进刷新尝试代次，瞬间作废早于本次尝试的旧自动补偿 Diff 确认资格
+    const initiatedRefreshAttemptSeq =
+      deps.repoOperationState.beginRepoRefreshAttempt(repoId, gen);
+    deps.setPendingManualRefresh({
+      repoId,
+      generation: gen,
+      reloadToken,
+      initiatedLockSeq,
+      initiatedRefreshAttemptSeq,
+    });
     const refreshAttemptSeq =
       deps.repoOperationState.beginNonFastForwardRefreshAttempt(repoId, {
         selectionGeneration: gen,
@@ -779,6 +864,13 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
 
     try {
       const refreshed = await deps.invokeRefreshRepoSnapshot(repoId);
+      manualRefreshMetaBySnapshot.set(refreshed, {
+        repoId,
+        generation: gen,
+        reloadToken,
+        initiatedLockSeq,
+        initiatedRefreshAttemptSeq,
+      });
       deps.activityController.completeTask(task.taskId, {
         message: `刷新完成 (state v${refreshed.stateVersion})`,
       });
@@ -849,9 +941,20 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
   /** 为补偿刷新提供显式返回 repoStore.applySnapshot() 真实接纳结果的快照重扫入口（P2-01 / P2-03 / P2-1 / P2-2 / P2-3） */
   async function rescanRepoSnapshotWithStatus(
     repoId: string,
-    options?: { skipRefsReload?: boolean },
+    options?: {
+      skipRefsReload?: boolean;
+      initiatedRefreshAttemptSeq?: number;
+    },
   ): Promise<RepoSnapshotRescanResult> {
     const capturedGen = repoStore.selectionGeneration;
+    const initiatedLockSeq =
+      deps.repoOperationState.getWorkingCopyRecoveryLockSeq(
+        repoId,
+        capturedGen,
+      );
+    const initiatedRefreshAttemptSeq =
+      options?.initiatedRefreshAttemptSeq ??
+      deps.repoOperationState.getRepoRefreshAttemptSeq(repoId, capturedGen);
     const prevSnap =
       repoStore.snapshot?.repoId === repoId ? repoStore.snapshot : null;
     const prevStateVersion = prevSnap?.stateVersion ?? null;
@@ -897,11 +1000,22 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       };
     }
 
+    const currentLockSeq =
+      deps.repoOperationState.getWorkingCopyRecoveryLockSeq(
+        repoId,
+        capturedGen,
+      );
+    const effectiveReloadToken =
+      initiatedLockSeq >= currentLockSeq ? reloadToken : undefined;
     const applied = repoStore.applySnapshot(refreshed, {
       generation: capturedGen,
-      reloadToken,
+      reloadToken: effectiveReloadToken,
     });
     if (applied) {
+      deps.repoOperationState.recordRepoRefreshAccepted(repoId, capturedGen, {
+        minLockSeq: initiatedLockSeq,
+        minRefreshAttemptSeq: initiatedRefreshAttemptSeq,
+      });
       deps.syncStoresAfterSnapshotApplied(refreshed, false, {
         skipRefsReload: options?.skipRefsReload,
       });
@@ -953,6 +1067,10 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       entry.broadcastAcceptedVersions.has(versionKey) &&
       matchesCurrentStoreSnapshot
     ) {
+      deps.repoOperationState.recordRepoRefreshAccepted(repoId, capturedGen, {
+        minLockSeq: initiatedLockSeq,
+        minRefreshAttemptSeq: initiatedRefreshAttemptSeq,
+      });
       const reusedRefsLoad = entry.broadcastRefsLoads.get(versionKey) ?? null;
       if (options?.skipRefsReload !== true && reusedRefsLoad === null) {
         // P2-A：普通重扫命中同版本广播兜底且无复用引用请求时，同样执行幂等补发检查避免漏刷

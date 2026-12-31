@@ -383,12 +383,26 @@ export function createToolbarController(
     },
   ): ToolbarButtonDescriptor[] {
     const ctx = getContext(descOpts?.contextOverride);
-    return buildToolbarButtonDescriptors(ctx, {
+    const descriptors = buildToolbarButtonDescriptors(ctx, {
       deliveredWaves: getEffectiveDeliveredWaves(),
       deliveredActionIds: getEffectiveDeliveredActionIds(),
       inFlightActionIds: new Set(getVisibleInFlightActionIds()),
       hasHandler: handlerRegistry.hasHandler,
       platform: descOpts?.platform ?? defaultPlatform,
+    });
+    if (options.isActionAllowedByHost === undefined) {
+      return descriptors;
+    }
+    return descriptors.map((item) => {
+      if (item.enabled && !options.isActionAllowedByHost!(item.actionId)) {
+        return {
+          ...item,
+          enabled: false,
+          disabledReason: 'capability_disabled',
+          disabledHint: '当前仓库状态下不可执行此操作',
+        };
+      }
+      return item;
     });
   }
 

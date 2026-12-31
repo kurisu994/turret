@@ -43,6 +43,10 @@ export interface KeyboardFocusControllerDeps {
   getAllowMessageOnlyAmendNow: () => boolean;
   getHasUpstream: () => boolean;
   getIsAnyOperationBusy: () => boolean;
+  /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断工作区写快捷键但保留 Refresh，R2-P1-07） */
+  getIsRepoNeedsRecovery?: () => boolean;
+  /** 统一工作区写能力阻断态查询（R2-P1-07） */
+  getIsWorkingCopyWriteBlocked?: () => boolean;
   getCanFetchNow: () => boolean;
   getCanPullNow: () => boolean;
   getCanPushNow: () => boolean;
@@ -91,24 +95,33 @@ function buildRuntimeActionContext(
   isTextInput: boolean,
   deps: Pick<
     KeyboardFocusControllerDeps,
+    | 'isModalOpen'
     | 'getSelectedFileEntry'
     | 'getHasUpstream'
     | 'getIsAnyOperationBusy'
+    | 'getIsRepoNeedsRecovery'
+    | 'getIsWorkingCopyWriteBlocked'
     | 'getAllowMessageOnlyAmendNow'
   >,
 ) {
   const snap = repoStore.snapshot;
+  // R2-P1-07：模态打开或仓库处于前端/后端恢复锁时，收口工作区写能力前提但不置 isBusy，从而保留 repo.refresh 可用
+  const writeBlocked =
+    deps.isModalOpen() ||
+    deps.getIsRepoNeedsRecovery?.() === true ||
+    deps.getIsWorkingCopyWriteBlocked?.() === true;
   return {
     focusScope: scope,
     isTextInputFocused: isTextInput,
     hasRepo: repoStore.hasRepo,
-    hasSelection: deps.getSelectedFileEntry() !== null,
-    hasStagedChanges: repoStore.hasStagedChanges,
-    hasUnstagedChanges: snap !== null && snap.allowedActions.canStage,
-    hasActiveOperation: repoStore.hasActiveOperation,
+    hasSelection: !writeBlocked && deps.getSelectedFileEntry() !== null,
+    hasStagedChanges: !writeBlocked && repoStore.hasStagedChanges,
+    hasUnstagedChanges:
+      !writeBlocked && snap !== null && snap.allowedActions.canStage,
+    hasActiveOperation: !writeBlocked && repoStore.hasActiveOperation,
     hasUpstream: deps.getHasUpstream(),
     isBusy: deps.getIsAnyOperationBusy(),
-    allowMessageOnlyAmend: deps.getAllowMessageOnlyAmendNow(),
+    allowMessageOnlyAmend: !writeBlocked && deps.getAllowMessageOnlyAmendNow(),
   };
 }
 
@@ -242,13 +255,22 @@ export function createKeyboardFocusController(deps: KeyboardFocusControllerDeps)
     }
 
     const activeView = deps.getActiveView();
+    const writeBlocked =
+      deps.isModalOpen() ||
+      deps.getIsRepoNeedsRecovery?.() === true ||
+      deps.getIsWorkingCopyWriteBlocked?.() === true;
     const inCommitScope =
       activeView === 'working_copy' &&
       (scope === 'working_copy' || scope === 'composer');
 
-    // Cmd/Ctrl+Shift+M：切换 Amend Last Commit（working_copy / composer 作用域）
+    // Cmd/Ctrl+Shift+M：切换 Amend Last Commit（working_copy / composer 作用域；恢复锁与模态期间禁用，R2-P1-07）
     if (event.shiftKey && (lowerKey === 'm' || event.code === 'KeyM')) {
-      if (!inCommitScope || !repoStore.hasRepo || deps.getIsAnyOperationBusy()) {
+      if (
+        !inCommitScope ||
+        !repoStore.hasRepo ||
+        deps.getIsAnyOperationBusy() ||
+        writeBlocked
+      ) {
         return false;
       }
       event.preventDefault();
@@ -256,8 +278,9 @@ export function createKeyboardFocusController(deps: KeyboardFocusControllerDeps)
       return true;
     }
 
-    // 仅改说明 Amend（无新增暂存变更）下放行 Cmd/Ctrl+Enter 提交与 Cmd/Ctrl+Shift+G AI 生成（严格校验基准就绪）
+    // 仅改说明 Amend（无新增暂存变更）下放行 Cmd/Ctrl+Enter 提交与 Cmd/Ctrl+Shift+G AI 生成（严格校验基准就绪与未处于恢复/模态阻断）
     const canMessageOnlyAmend =
+      !writeBlocked &&
       inCommitScope &&
       repoStore.hasRepo &&
       !repoStore.hasStagedChanges &&

@@ -27,6 +27,12 @@ export interface ShellActionRegistrationDeps {
   setShellNotice: (notice: string | null) => void;
   getSelectedFileEntry: () => FileStatusEntry | null;
   getIsAnyOperationBusy: () => boolean;
+  /** 当前是否存在打开的模态对话框（打开期间阻断注册写动作，R2-P1-07） */
+  isModalOpen?: () => boolean;
+  /** 统一工作区写能力阻断开关（含忙碌、恢复锁与模态态，R2-P1-07） */
+  isWorkingCopyWriteBlocked?: () => boolean;
+  /** 精准远端同步阻断开关（仅受忙碌、恢复锁与工作副本危险确认模态约束，R3-P1-05） */
+  isSyncWriteBlocked?: () => boolean;
   getActivePullStrategy: () => PullStrategy;
   getStageablePaths: (files: readonly FileStatusEntry[]) => readonly string[];
   getUnstageablePaths: (files: readonly FileStatusEntry[]) => readonly string[];
@@ -92,8 +98,14 @@ export function buildShellActionState(deps: ShellActionRegistrationDeps): Produc
 }
 
 export function buildShellActionEffects(deps: ShellActionRegistrationDeps): ProductionShellActionEffects {
+  const isWriteBlocked = (): boolean =>
+    deps.isWorkingCopyWriteBlocked?.() === true || deps.isModalOpen?.() === true;
+
   return {
     onStageAll: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       const snap = repoStore.snapshot;
       if (!snap) {
         return;
@@ -104,6 +116,9 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
       }
     },
     onUnstageAll: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       const snap = repoStore.snapshot;
       if (!snap) {
         return;
@@ -114,6 +129,9 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
       }
     },
     onToggleStageSelected: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       const snap = repoStore.snapshot;
       const entry = deps.getSelectedFileEntry();
       if (!snap || !entry || deps.getIsAnyOperationBusy()) {
@@ -132,15 +150,27 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
       await deps.runStageOrUnstagePaths(intent, paths);
     },
     onCommit: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       await deps.handleCommitAction();
     },
     onOperationContinue: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       await deps.runRepoOperationExit('continue');
     },
     onOperationSkip: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       await deps.runRepoOperationExit('skip');
     },
     onOperationAbort: async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       await deps.runRepoOperationExit('abort');
     },
     onMinimizeWindow: async () => {
@@ -156,6 +186,12 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
 }
 
 export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps): () => void {
+  const isWriteBlocked = (): boolean =>
+    deps.isWorkingCopyWriteBlocked?.() === true || deps.isModalOpen?.() === true;
+  const isSyncBlocked = (): boolean =>
+    deps.isSyncWriteBlocked !== undefined
+      ? deps.isSyncWriteBlocked()
+      : isWriteBlocked();
   // 注册 M1.1 11B/11C 视图切换、Amend 切换、分支动作与生产同步动作处理器（若 ToolbarController 已注册带防重包装的同源处理器则不覆盖）
   const unregisters: Array<() => void> = [];
   unregisters.push(
@@ -170,12 +206,18 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   );
   unregisters.push(
     actionsStore.registerHandler('repo.amend_toggle', async () => {
+      if (isWriteBlocked()) {
+        return;
+      }
       await deps.handleToggleAmendAction();
     }),
   );
   unregisters.push(
     !actionsStore.hasHandler('remote.fetch')
       ? actionsStore.registerHandler('remote.fetch', async () => {
+          if (isSyncBlocked()) {
+            return;
+          }
           await deps.runSyncFetch();
         })
       : () => {},
@@ -183,6 +225,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   unregisters.push(
     !actionsStore.hasHandler('remote.pull')
       ? actionsStore.registerHandler('remote.pull', async () => {
+          if (isSyncBlocked()) {
+            return;
+          }
           await deps.runSyncPull({ strategy: deps.getActivePullStrategy() });
         })
       : () => {},
@@ -190,6 +235,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   unregisters.push(
     !actionsStore.hasHandler('remote.push')
       ? actionsStore.registerHandler('remote.push', async () => {
+          if (isSyncBlocked()) {
+            return;
+          }
           await deps.runSyncPush();
         })
       : () => {},
@@ -197,6 +245,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   unregisters.push(
     !actionsStore.hasHandler('branch.new')
       ? actionsStore.registerHandler('branch.new', () => {
+          if (isWriteBlocked()) {
+            return;
+          }
           deps.openNewBranchDialog(null);
         })
       : () => {},
@@ -204,6 +255,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   unregisters.push(
     !actionsStore.hasHandler('branch.checkout')
       ? actionsStore.registerHandler('branch.checkout', () => {
+          if (isWriteBlocked()) {
+            return;
+          }
           deps.openCheckoutBranchDialog();
         })
       : () => {},

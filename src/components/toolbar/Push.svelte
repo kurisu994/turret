@@ -68,6 +68,8 @@
     deliveredActionIds = undefined,
     isBusy = false,
     canPush = undefined,
+    pullAfterNffDisabled = false,
+    pullAfterNffDisabledReason = null,
     canCancel = true,
     inlineFeedback = true,
     onLocalFeedbackChange = undefined,
@@ -669,6 +671,8 @@
       nonFastForwardRefreshError={viewState.effectiveNonFastForwardRefreshError}
       nonFastForwardRefreshStatus={viewState.effectiveNonFastForwardRefreshStatus}
       effectiveError={viewState.effectiveError}
+      pullDisabled={pullAfterNffDisabled || isBusy}
+      pullDisabledReason={pullAfterNffDisabledReason}
       onCancel={() => void handleCancelClick()}
       {onRequestPull}
       onDismissNonFastForward={handleDismissNonFastForward}

@@ -24,6 +24,10 @@
     effectiveError: CommandError | null;
     /** 渲染模式：inline 用于独立挂载 Push 控件，docked 用于主工具栏下方独立反馈条，避免挤压单行主工具栏 */
     layout?: 'inline' | 'docked';
+    /** 是否禁用非快进拒推横幅内的「先 Pull 整合」按钮（恢复锁/确认模态/写阻断期间同步禁用，R3-P1-05） */
+    pullDisabled?: boolean;
+    /** 禁用「先 Pull 整合」按钮时的中文原因提示 */
+    pullDisabledReason?: string | null;
     onCancel: () => void;
     onRequestPull?: () => void | Promise<void>;
     onDismissNonFastForward: () => void;
@@ -46,6 +50,8 @@
     nonFastForwardRefreshStatus = undefined,
     effectiveError,
     layout = 'inline',
+    pullDisabled = false,
+    pullDisabledReason = null,
     onCancel,
     onRequestPull = undefined,
     onDismissNonFastForward,
@@ -178,9 +184,20 @@
         type="button"
         class="push-nff-action-btn"
         data-testid="push-pull-first-btn"
-        title="先执行 Pull 整合远端提交"
-        aria-label="先执行 Pull 整合远端提交"
-        onclick={() => void onRequestPull?.()}
+        disabled={pullDisabled}
+        aria-disabled={pullDisabled ? 'true' : undefined}
+        title={pullDisabled && pullDisabledReason
+          ? pullDisabledReason
+          : '先执行 Pull 整合远端提交'}
+        aria-label={pullDisabled && pullDisabledReason
+          ? `先执行 Pull 整合远端提交 — ${pullDisabledReason}`
+          : '先执行 Pull 整合远端提交'}
+        onclick={() => {
+          if (pullDisabled) {
+            return;
+          }
+          void onRequestPull?.();
+        }}
       >
         先 Pull 整合
       </button>
@@ -367,12 +384,13 @@
   }
 
   .push-cancel-btn:hover:not(:disabled),
-  .push-nff-action-btn:hover,
+  .push-nff-action-btn:hover:not(:disabled),
   .push-dismiss-btn:hover {
     background: var(--bg-surface-hover);
   }
 
-  .push-cancel-btn:disabled {
+  .push-cancel-btn:disabled,
+  .push-nff-action-btn:disabled {
     opacity: 0.55;
     cursor: not-allowed;
   }

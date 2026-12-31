@@ -36,6 +36,13 @@
   --status-warning-text: #92400e;
   --status-error-bg: #fee2e2;
   --status-error-text: #991b1b;
+  --btn-danger-bg: #b91c1c;
+  --btn-danger-hover-bg: #991b1b;
+  --btn-danger-border: #991b1b;
+  --btn-danger-hover-border: #7f1d1d;
+  --btn-danger-text: #ffffff;
+  --btn-danger-disabled-bg: #b91c1c;
+  --btn-danger-disabled-text: #ffffff;
   --status-success-bg: #dcfce7;
   --status-success-text: #166534;
 
@@ -243,6 +250,10 @@
   --details-large-diff-accent: #b45309;
   --details-hint-pill-bg: #eef2ff;
   --details-hint-pill-text: #3730a3;
+  --split-hunk-header-gap: var(--space-2);
+  --split-hunk-header-pad-x: var(--space-2);
+  --split-hunk-meta-display: inline;
+  --split-hunk-hint-display: inline-flex;
 
   /* UI-5 工作区文件列表、双基准 Diff 与提交表单语义 Token（三段主题与 900px 窄窗严格对称） */
   --wc-toolbar-pad-x: 12px;
@@ -512,6 +523,13 @@
     --status-warning-text: #fcd34d;
     --status-error-bg: rgba(153, 27, 27, 0.32);
     --status-error-text: #fca5a5;
+    --btn-danger-bg: #b91c1c;
+    --btn-danger-hover-bg: #dc2626;
+    --btn-danger-border: #ef4444;
+    --btn-danger-hover-border: #f87171;
+    --btn-danger-text: #ffffff;
+    --btn-danger-disabled-bg: #991b1b;
+    --btn-danger-disabled-text: #fecaca;
     --status-success-bg: rgba(22, 101, 52, 0.3);
     --status-success-text: #86efac;
 
@@ -688,6 +706,13 @@
   --status-warning-text: #fcd34d;
   --status-error-bg: rgba(153, 27, 27, 0.32);
   --status-error-text: #fca5a5;
+  --btn-danger-bg: #b91c1c;
+  --btn-danger-hover-bg: #dc2626;
+  --btn-danger-border: #ef4444;
+  --btn-danger-hover-border: #f87171;
+  --btn-danger-text: #ffffff;
+  --btn-danger-disabled-bg: #991b1b;
+  --btn-danger-disabled-text: #fecaca;
   --status-success-bg: rgba(22, 101, 52, 0.3);
   --status-success-text: #86efac;
 
@@ -892,6 +917,21 @@ textarea,
     --sidebar-detached-trigger-basis: 100%;
     --sidebar-detached-pill-pad-x: var(--space-half);
     --sidebar-detached-card-pad-end: var(--space-1);
+  }
+}
+
+/* Split Diff 窄栏（含 260px 最小右栏）容器查询：隐藏次要元信息与提示徽标，优先保证 Hunk 操作按钮区不被裁切（P2-W2B-07） */
+@container split-diff-viewport (max-width: 420px) {
+  [data-testid="diff-hunk-header"] {
+    --split-hunk-header-gap: var(--space-1);
+    --split-hunk-header-pad-x: var(--space-1);
+    --split-hunk-meta-display: none;
+  }
+}
+
+@container split-diff-viewport (max-width: 340px) {
+  [data-testid="diff-hunk-header"] {
+    --split-hunk-hint-display: none;
   }
 }
 
