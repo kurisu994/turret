@@ -50,6 +50,7 @@ import * as diffBasisModelModule from '../../src/components/diff-viewer/diffBasi
 import * as diffViewerControllerModule from '../../src/components/diff-viewer/diffViewerController';
 import * as diffPreviewHandlesModule from '../../src/components/diff-viewer/diffPreviewHandles';
 import * as diffViewerPropSyncModule from '../../src/components/diff-viewer/diffViewerPropSync';
+import * as hunkActionsModelModule from '../../src/components/diff-viewer/hunkActionsModel';
 import * as shikiWorkerModule from '../../src/components/diff-viewer/shiki.worker';
 import {
   applyProgrammaticScrollTop,
@@ -360,6 +361,7 @@ async function compileDiffViewerWithDynamicSplitLoader(
     './diffViewerController': diffViewerControllerModule,
     './diffPreviewHandles': diffPreviewHandlesModule,
     './diffViewerPropSync': diffViewerPropSyncModule,
+    './hunkActionsModel': hunkActionsModelModule,
   };
 
   const compileLocal = (
@@ -401,12 +403,18 @@ async function compileDiffViewerWithDynamicSplitLoader(
     );
   };
 
-  const clientUnified = compileLocal('UnifiedDiff.svelte', baseDeps);
-  const clientSplit = compileLocal('SplitDiff.svelte', baseDeps);
+  const clientHunkActions = compileLocal('HunkActions.svelte', baseDeps);
+  const clientHunkDiscardDialog = compileLocal('HunkDiscardDialog.svelte', baseDeps);
+  const diffDeps: Record<string, unknown> = {
+    ...baseDeps,
+    './HunkActions.svelte': { default: clientHunkActions },
+  };
+  const clientUnified = compileLocal('UnifiedDiff.svelte', diffDeps);
+  const clientSplit = compileLocal('SplitDiff.svelte', diffDeps);
   const clientToolbar = compileLocal('DiffViewerToolbar.svelte', baseDeps);
 
   const bodyDeps: Record<string, unknown> = {
-    ...baseDeps,
+    ...diffDeps,
     './UnifiedDiff.svelte': {
       ...UnifiedDiffModule,
       default: clientUnified,
@@ -429,6 +437,7 @@ async function compileDiffViewerWithDynamicSplitLoader(
     ...bodyDeps,
     './DiffViewerToolbar.svelte': { default: clientToolbar },
     './DiffViewerBody.svelte': { default: clientBody },
+    './HunkDiscardDialog.svelte': { default: clientHunkDiscardDialog },
   };
   const clientViewer = compileLocal('DiffViewer.svelte', viewerDeps);
   return clientViewer as Component<Record<string, unknown>, Record<string, never>>;

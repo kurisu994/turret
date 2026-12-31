@@ -18,6 +18,8 @@ import {
 } from './diffViewerModel';
 import type {
   DiffFetcher,
+  DiffLoadRecoveryBinding,
+  DiffLoadSettlement,
   DiffResponseValidationFailureReason,
   DiffResponseValidationResult,
   DiffSelectionTarget,
@@ -54,9 +56,21 @@ export function createDiffViewerController(
   let loading = false;
   let error: CommandError | null = null;
   let selectionGeneration = 1;
+  let acceptedDiffGeneration = 0;
   let requestCounter = 0;
   let activePending: ExpectedDiffResponseContext | null = null;
+  let activePendingRecoveryBinding: DiffLoadRecoveryBinding | null = null;
   let activeLoadPromise: Promise<DiffResponse | null> | null = null;
+  let activeLoadSettlementPromise: Promise<DiffLoadSettlement> | null = null;
+  let lastLoadSettlement: DiffLoadSettlement = {
+    status: 'empty',
+    requestId: null,
+    acceptedDiffGeneration: null,
+    diff: null,
+    error: null,
+    droppedReason: null,
+    recoveryBinding: null,
+  };
   let droppedStaleCount = 0;
   let lastDroppedReason: DiffResponseValidationFailureReason | null = null;
   let disposed = false;
@@ -124,6 +138,8 @@ export function createDiffViewerController(
       error,
       activeRequestId: activePending?.requestId ?? null,
       selectionGeneration,
+      acceptedDiffGeneration,
+      activeRecoveryBinding: activePendingRecoveryBinding,
       droppedStaleCount,
       lastDroppedReason,
       expandedChunks: chunkSnapshot.expandedChunks,
@@ -155,24 +171,140 @@ export function createDiffViewerController(
   function invalidateActiveSelection(): void {
     selectionGeneration += 1;
     activePending = null;
+    activePendingRecoveryBinding = null;
     activeLoadPromise = null;
+    activeLoadSettlementPromise = null;
     previewHandles.releaseReplacedDiffHandles(activeDiff, null);
     activeDiff = null;
     error = null;
     loading = false;
+    lastLoadSettlement = {
+      status: 'empty',
+      requestId: null,
+      acceptedDiffGeneration: null,
+      diff: null,
+      error: null,
+      droppedReason: null,
+      recoveryBinding: null,
+    };
     resetContentCaches(null);
   }
 
-  async function loadDiff(): Promise<DiffResponse | null> {
+  /** 读取当前控制器静态落定终态（无在途加载时使用，保留最近一次真实拒收/失败终态绝不伪装为 accepted，R3-P1-02） */
+  function buildCurrentSettlement(): DiffLoadSettlement {
+    if (disposed) {
+      return {
+        status: 'disposed',
+        requestId: null,
+        acceptedDiffGeneration: null,
+        diff: null,
+        error: null,
+        droppedReason: null,
+      };
+    }
+    if (error !== null) {
+      return {
+        status: 'error',
+        requestId: lastLoadSettlement.requestId,
+        acceptedDiffGeneration: null,
+        diff: null,
+        error,
+        droppedReason: null,
+      };
+    }
+    if (target === null && activeDiff === null) {
+      return {
+        status: 'empty',
+        requestId: null,
+        acceptedDiffGeneration: null,
+        diff: null,
+        error: null,
+        droppedReason: null,
+      };
+    }
+    if (
+      lastLoadSettlement.status === 'dropped' ||
+      lastLoadSettlement.status === 'error'
+    ) {
+      return lastLoadSettlement;
+    }
+    if (activeDiff !== null) {
+      return {
+        status: 'accepted',
+        requestId: lastLoadSettlement.requestId ?? (activeDiff.requestId || null),
+        acceptedDiffGeneration,
+        diff: activeDiff,
+        error: null,
+        droppedReason: null,
+        recoveryBinding: lastLoadSettlement.recoveryBinding ?? null,
+      };
+    }
+    return {
+      status: 'dropped',
+      requestId: lastLoadSettlement.requestId,
+      acceptedDiffGeneration: null,
+      diff: null,
+      error: null,
+      droppedReason: lastDroppedReason,
+      recoveryBinding: lastLoadSettlement.recoveryBinding ?? null,
+    };
+  }
+
+  /** 等待当前及期间新发起的在途 Diff 加载真正落定（R2-P1-03 / R3-P1-02） */
+  async function waitForActiveLoad(): Promise<DiffLoadSettlement> {
+    while (!disposed && activeLoadSettlementPromise !== null) {
+      const pending = activeLoadSettlementPromise;
+      const settled = await pending;
+      if (disposed) {
+        return {
+          status: 'disposed',
+          requestId: null,
+          acceptedDiffGeneration: null,
+          diff: null,
+          error: null,
+          droppedReason: null,
+        };
+      }
+      if (activeLoadSettlementPromise === null) {
+        // 若该次加载已被更新的请求取代且当前仍无后续加载，则按当前实时落定终态裁决
+        if (settled.status === 'superseded') {
+          return buildCurrentSettlement();
+        }
+        return settled;
+      }
+    }
+    return buildCurrentSettlement();
+  }
+
+  /** 发起一次新 Diff 加载并返回本次请求的真实落定终态（含 requestId、恢复绑定、终态类型与拒收原因，R3-P1-02 / R3-P1-03 / R6-P1-03） */
+  async function loadDiffWithSettlement(loadOptions?: {
+    readonly recoveryBinding?: DiffLoadRecoveryBinding | null;
+  }): Promise<DiffLoadSettlement> {
+    const recoveryBinding: DiffLoadRecoveryBinding | null =
+      loadOptions?.recoveryBinding != null
+        ? Object.freeze({ ...loadOptions.recoveryBinding })
+        : null;
     if (disposed || target === null) {
       previewHandles.releaseReplacedDiffHandles(activeDiff, null);
       activeDiff = null;
       loading = false;
       error = null;
       activePending = null;
+      activePendingRecoveryBinding = null;
       activeLoadPromise = null;
+      activeLoadSettlementPromise = null;
+      const terminal: DiffLoadSettlement = {
+        status: disposed ? 'disposed' : 'empty',
+        requestId: null,
+        acceptedDiffGeneration: null,
+        diff: null,
+        error: null,
+        droppedReason: null,
+        recoveryBinding,
+      };
+      lastLoadSettlement = terminal;
       emitChange();
-      return null;
+      return terminal;
     }
 
     const capturedGeneration = selectionGeneration;
@@ -191,6 +323,7 @@ export function createDiffViewerController(
       expectedSourceFingerprint: null,
     };
     activePending = expected;
+    activePendingRecoveryBinding = recoveryBinding;
     loading = true;
     error = null;
 
@@ -204,8 +337,9 @@ export function createDiffViewerController(
       requestId: expected.requestId,
     };
 
+    let settlementPromise: Promise<DiffLoadSettlement> | null = null;
     let loadPromise: Promise<DiffResponse | null> | null = null;
-    loadPromise = (async (): Promise<DiffResponse | null> => {
+    settlementPromise = (async (): Promise<DiffLoadSettlement> => {
       try {
         const response = await fetcher(requestPayload);
 
@@ -220,25 +354,63 @@ export function createDiffViewerController(
           droppedStaleCount += 1;
           lastDroppedReason = 'request_id_mismatch';
           emitChange();
-          return null;
+          return {
+            status: disposed ? 'disposed' : 'superseded',
+            requestId,
+            acceptedDiffGeneration: null,
+            diff: null,
+            error: null,
+            droppedReason: 'request_id_mismatch',
+            recoveryBinding,
+          };
         }
 
-        // 竞态检查 2：响应字段与当前选中目标/请求上下文严格一致，否则释放该响应携带句柄后拒收
+        // 竞态检查 2：响应字段与当前选中目标/请求上下文严格一致，否则释放该响应携带句柄后拒收并记录真实 dropped 终态（R3-P1-02）
         const validation = validateDiffResponse(response, expected);
         if (!validation.valid) {
           previewHandles.releaseRejectedDiffHandles(response, activeDiff);
           droppedStaleCount += 1;
           lastDroppedReason = validation.reason;
           loading = false;
+          if (activePending?.requestId === requestId) {
+            activePending = null;
+            activePendingRecoveryBinding = null;
+          }
+          const droppedSettlement: DiffLoadSettlement = {
+            status: 'dropped',
+            requestId,
+            acceptedDiffGeneration: null,
+            diff: null,
+            error: null,
+            droppedReason: validation.reason,
+            recoveryBinding,
+          };
+          lastLoadSettlement = droppedSettlement;
           emitChange();
-          return null;
+          return droppedSettlement;
         }
 
         previewHandles.releaseReplacedDiffHandles(activeDiff, response);
         activeDiff = response;
+        acceptedDiffGeneration += 1;
+        const nextAcceptedGen = acceptedDiffGeneration;
         previewHandles.trackAcceptedDiffHandles(response);
         loading = false;
         error = null;
+        if (activePending?.requestId === requestId) {
+          activePending = null;
+          activePendingRecoveryBinding = null;
+        }
+        const acceptedSettlement: DiffLoadSettlement = {
+          status: 'accepted',
+          requestId,
+          acceptedDiffGeneration: nextAcceptedGen,
+          diff: response,
+          error: null,
+          droppedReason: null,
+          recoveryBinding,
+        };
+        lastLoadSettlement = acceptedSettlement;
         resetContentCaches(makeHighlightContextKey(response, theme));
         emitChange();
 
@@ -246,7 +418,7 @@ export function createDiffViewerController(
           void highlightScheduler.scheduleFullDiffHighlight(response, capturedGeneration);
         }
 
-        return response;
+        return acceptedSettlement;
       } catch (err) {
         if (
           disposed ||
@@ -257,22 +429,56 @@ export function createDiffViewerController(
           droppedStaleCount += 1;
           lastDroppedReason = 'request_id_mismatch';
           emitChange();
-          return null;
+          return {
+            status: disposed ? 'disposed' : 'superseded',
+            requestId,
+            acceptedDiffGeneration: null,
+            diff: null,
+            error: null,
+            droppedReason: 'request_id_mismatch',
+            recoveryBinding,
+          };
         }
         loading = false;
         error = normalizeCommandError(err);
+        if (activePending?.requestId === requestId) {
+          activePending = null;
+          activePendingRecoveryBinding = null;
+        }
+        const errorSettlement: DiffLoadSettlement = {
+          status: 'error',
+          requestId,
+          acceptedDiffGeneration: null,
+          diff: null,
+          error,
+          droppedReason: null,
+          recoveryBinding,
+        };
+        lastLoadSettlement = errorSettlement;
         emitChange();
-        return null;
+        return errorSettlement;
       } finally {
         if (activeLoadPromise === loadPromise) {
           activeLoadPromise = null;
         }
+        if (activeLoadSettlementPromise === settlementPromise) {
+          activeLoadSettlementPromise = null;
+        }
       }
     })();
 
+    loadPromise = settlementPromise.then((settled) =>
+      settled.status === 'accepted' ? settled.diff : null,
+    );
+    activeLoadSettlementPromise = settlementPromise;
     activeLoadPromise = loadPromise;
     emitChange();
-    return await loadPromise;
+    return await settlementPromise;
+  }
+
+  async function loadDiff(): Promise<DiffResponse | null> {
+    const settled = await loadDiffWithSettlement();
+    return settled.status === 'accepted' ? settled.diff : null;
   }
 
   async function setTarget(
@@ -308,12 +514,14 @@ export function createDiffViewerController(
       return activeDiff;
     }
 
-    // 3. 首个同目标请求仍在 pending（activeDiff === null）期间复用在途 Promise，严禁作废重发（P0-01）
+    // 3. 首个同目标请求仍在 pending（activeDiff === null）期间复用在途 Promise，严禁作废重发（P0-01）；
+    //    若调用方因恢复确认显式指定 autoFetch: false 且当前在途为未绑定恢复批次的建锁前普通请求，则作废旧普通请求避免误复用（R6-P1-03）
     if (
       sameTarget &&
       loading &&
       activeLoadPromise !== null &&
       activePending !== null &&
+      !(setOptions.autoFetch === false && activePendingRecoveryBinding === null) &&
       activePending.repoId === nextTarget.repoId &&
       activePending.repoPath === nextTarget.repoPath &&
       activePending.basis === nextBasis &&
@@ -424,9 +632,20 @@ export function createDiffViewerController(
 
     previewHandles.releaseReplacedDiffHandles(activeDiff, response);
     activeDiff = response;
+    acceptedDiffGeneration += 1;
+    const nextAcceptedGen = acceptedDiffGeneration;
     previewHandles.trackAcceptedDiffHandles(response);
     loading = false;
     error = null;
+    lastLoadSettlement = {
+      status: 'accepted',
+      requestId: response.requestId || null,
+      acceptedDiffGeneration: nextAcceptedGen,
+      diff: response,
+      error: null,
+      droppedReason: null,
+      recoveryBinding: null,
+    };
     resetContentCaches(makeHighlightContextKey(response, theme));
     emitChange();
     return validation;
@@ -446,7 +665,9 @@ export function createDiffViewerController(
     disposed = true;
     selectionGeneration += 1;
     activePending = null;
+    activePendingRecoveryBinding = null;
     activeLoadPromise = null;
+    activeLoadSettlementPromise = null;
     previewHandles.releaseAllUnclaimedHandles(activeDiff);
     activeDiff = null;
     listeners.clear();
@@ -462,6 +683,9 @@ export function createDiffViewerController(
     setViewMode,
     setTheme,
     loadDiff,
+    loadDiffWithSettlement,
+    getLastLoadSettlement: buildCurrentSettlement,
+    waitForActiveLoad,
     expandChunk,
     applyExternalResponse,
     markPreviewHandlesHandedOff: previewHandles.markPreviewHandlesHandedOff,

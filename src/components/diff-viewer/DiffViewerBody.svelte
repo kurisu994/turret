@@ -14,7 +14,9 @@
     DiffBasis,
     DiffChunkSlice,
     DiffResponse,
+    HunkAction,
   } from '$lib/ipc';
+  import type { HunkHeaderTarget } from './hunkActionsModel';
   import type {
     ImagePreviewReleaser,
     ImagePreviewResolver,
@@ -66,6 +68,14 @@
     onSelectBasis?: (nextBasis: DiffBasis) => void;
     onSelectViewMode: (nextMode: DiffViewMode) => void;
     onExpandChunk: (slice: DiffChunkSlice) => Promise<void>;
+    hunkActionsEnabled?: boolean;
+    hunkActionBusy?: boolean;
+    pendingHunkKey?: string | null;
+    hunkAllowedActions?: readonly HunkAction[];
+    hunkUntrackedDiscardHint?: string | null;
+    hunkDisabledReason?: string | null;
+    hunkIdentityKey?: string;
+    onRequestHunkAction?: (target: HunkHeaderTarget, action: HunkAction) => void;
   }
 
   let {
@@ -97,6 +107,14 @@
     onSelectBasis,
     onSelectViewMode,
     onExpandChunk,
+    hunkActionsEnabled = false,
+    hunkActionBusy = false,
+    pendingHunkKey = null,
+    hunkAllowedActions = undefined,
+    hunkUntrackedDiscardHint = null,
+    hunkDisabledReason = null,
+    hunkIdentityKey = undefined,
+    onRequestHunkAction,
   }: DiffViewerBodyProps = $props();
 
   // 浏览器运行时按需懒加载默认 ImageDiff / MetadataDiff / SplitDiff（SSR 阶段保持回退卡片确保 10E.1 兼容）
@@ -362,6 +380,14 @@
           highlightPending={controllerState?.highlightPending ?? false}
           highlightLanguage={controllerState?.highlightLanguage}
           ignoreWhitespace={activeIgnoreWhitespace}
+          {hunkActionsEnabled}
+          {hunkActionBusy}
+          {pendingHunkKey}
+          {hunkAllowedActions}
+          {hunkUntrackedDiscardHint}
+          {hunkDisabledReason}
+          {hunkIdentityKey}
+          {onRequestHunkAction}
         />
       </div>
     {:else}
@@ -401,6 +427,14 @@
       highlightPending={controllerState?.highlightPending ?? false}
       highlightLanguage={controllerState?.highlightLanguage}
       ignoreWhitespace={activeIgnoreWhitespace}
+      {hunkActionsEnabled}
+      {hunkActionBusy}
+      {pendingHunkKey}
+      {hunkAllowedActions}
+      {hunkUntrackedDiscardHint}
+      {hunkDisabledReason}
+      {hunkIdentityKey}
+      {onRequestHunkAction}
     />
   {/if}
 </div>

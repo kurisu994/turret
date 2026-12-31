@@ -31,8 +31,10 @@
     DiffChunkSlice,
     DiffLine,
     DiffResponse,
+    HunkAction,
   } from '$lib/ipc';
   import type { DiffBasisAvailability } from './diffBasisModel';
+  import type { HunkHeaderTarget } from './hunkActionsModel';
   import type { DiffScrollAnchor, HighlightedLinesSource } from './unifiedDiffFormat';
 
   export const createPlaceholderCell = __mod_alignedRows.createPlaceholderCell;
@@ -92,6 +94,22 @@
     highlightLanguage?: string;
     /** 当前是否启用忽略空白显示模式 */
     ignoreWhitespace?: boolean;
+    /** 是否在 Hunk 头部渲染局部写入按钮（仅工作副本可写上下文开启，空占位行绝不渲染） */
+    hunkActionsEnabled?: boolean;
+    /** 当前是否处于 Hunk 写入或仓库忙碌态 */
+    hunkActionBusy?: boolean;
+    /** 当前正在执行的 Hunk 键（`${hunkIndex}:${action}`） */
+    pendingHunkKey?: string | null;
+    /** 当前文件真实允许执行的 Hunk 动作列表（如未跟踪文件仅允许 Stage） */
+    hunkAllowedActions?: readonly HunkAction[];
+    /** 未跟踪文件改用文件右键移入废纸篓的中文引导提示 */
+    hunkUntrackedDiscardHint?: string | null;
+    /** 可选额外禁用原因（如写后待恢复阻断） */
+    hunkDisabledReason?: string | null;
+    /** 当前展示 Diff 绑定的完整身份键（含仓库代次、文件代次、路径、指纹与双版本，用于重挂载与旧监听作废，R2-P1-01） */
+    hunkIdentityKey?: string;
+    /** 触发 Hunk 局部写入回调 */
+    onRequestHunkAction?: (target: HunkHeaderTarget, action: HunkAction) => void;
   }
 
   export type {
@@ -120,7 +138,7 @@
   // - 左右各自独立控制长行横向滚动，不折行破坏等高行高；
   // - 空占位单元格仅作对齐补齐，无行号、不可选中、无任何操作控件；
   // - 支持 Unified ↔ Split 逻辑滚动锚点还原、大 Diff 分片按需展开与双基准空态引导。
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     createVirtualizer,
     type SvelteVirtualizer,
@@ -163,6 +181,7 @@
   } from './unifiedDiffFormat';
   import type { HighlightedToken } from './shiki.worker';
   import { computeVirtualWindow } from './unifiedDiffRows';
+  import HunkActions from './HunkActions.svelte';
 
   /** 长行判定阈值（超过该字符数时启用横向同步滚动条提示） */
   const LONG_LINE_CHAR_THRESHOLD = 80;
@@ -192,7 +211,22 @@
     highlightPending = false,
     highlightLanguage,
     ignoreWhitespace = false,
+    hunkActionsEnabled = false,
+    hunkActionBusy = false,
+    pendingHunkKey = null,
+    hunkAllowedActions = undefined,
+    hunkUntrackedDiscardHint = null,
+    hunkDisabledReason = null,
+    hunkIdentityKey = undefined,
+    onRequestHunkAction,
   }: SplitDiffProps = $props();
+
+  let componentAlive = true;
+  let liveHunkIdentityKey = '';
+  onDestroy(() => {
+    componentAlive = false;
+    liveHunkIdentityKey = '';
+  });
 
   let rootEl = $state<HTMLDivElement | null>(null);
   let scrollContainerEl = $state<HTMLDivElement | null>(null);
@@ -1237,6 +1271,81 @@
     void onExpandChunk(slice);
   }
 
+  function resolvePendingActionForHunk(hunkIndex: number): HunkAction | null {
+    if (pendingHunkKey === null) {
+      return null;
+    }
+    if (pendingHunkKey === `${hunkIndex}:Stage`) {
+      return 'Stage';
+    }
+    if (pendingHunkKey === `${hunkIndex}:Unstage`) {
+      return 'Unstage';
+    }
+    if (pendingHunkKey === `${hunkIndex}:Discard`) {
+      return 'Discard';
+    }
+    return null;
+  }
+
+  const effectiveHunkIdentityKey = $derived<string>(
+    hunkIdentityKey !== undefined && hunkIdentityKey.length > 0
+      ? hunkIdentityKey
+      : `${diff.repoId}|${diff.repoPath}|${diff.basis}|${effectiveIgnoreWhitespace ? 'iw1' : 'iw0'}|${diff.sourceFingerprint}|${diff.stateVersion}|${diff.indexVersion}`,
+  );
+
+  $effect.pre(() => {
+    liveHunkIdentityKey = effectiveHunkIdentityKey;
+  });
+
+  /**
+   * 为单个 Split Hunk 头部创建冻结完整 Diff 身份快照的触发回调（R2-P1-01）：
+   * - 创建时即冻结 repoId/repoPath/basis/sourceFingerprint/双版本与回调引用；
+   * - 执行时严禁重读当前最新 diff 去拼装请求，仅比对冻结身份与实时身份是否完全一致。
+   */
+  function createFrozenHunkTrigger(
+    row: AlignedHunkHeaderRow,
+    capturedDiff: DiffResponse,
+    capturedHandler: ((target: HunkHeaderTarget, action: HunkAction) => void) | undefined,
+    capturedIdentityKey: string,
+  ): (action: HunkAction) => void {
+    const frozenTarget: HunkHeaderTarget = Object.freeze({
+      hunkId: row.hunkId,
+      hunkIndex: row.hunkIndex,
+      title: row.title,
+      lineCount: row.lineCount,
+      byteSize: row.byteSize,
+      boundRepoId: capturedDiff.repoId,
+      boundRepoPath: capturedDiff.repoPath,
+      boundBasis: capturedDiff.basis,
+      boundSourceFingerprint: capturedDiff.sourceFingerprint,
+      boundExpectedStateVersion: capturedDiff.stateVersion,
+      boundExpectedIndexVersion: capturedDiff.indexVersion,
+    });
+    return (action: HunkAction): void => {
+      if (!componentAlive || !capturedHandler) {
+        return;
+      }
+      if (liveHunkIdentityKey !== '' && liveHunkIdentityKey !== capturedIdentityKey) {
+        return;
+      }
+      if (
+        !hunkActionsEnabled ||
+        diff.basis === 'Commit' ||
+        effectiveHunkIdentityKey !== capturedIdentityKey ||
+        onRequestHunkAction !== capturedHandler ||
+        diff.repoId !== capturedDiff.repoId ||
+        diff.repoPath !== capturedDiff.repoPath ||
+        diff.basis !== capturedDiff.basis ||
+        diff.sourceFingerprint !== capturedDiff.sourceFingerprint ||
+        diff.stateVersion !== capturedDiff.stateVersion ||
+        diff.indexVersion !== capturedDiff.indexVersion
+      ) {
+        return;
+      }
+      capturedHandler(frozenTarget, action);
+    };
+  }
+
   function getCodeCellClass(cell: AlignedCodeCell): string {
     switch (cell.line.kind) {
       case 'Addition':
@@ -1490,28 +1599,55 @@
                 data-hunk-id={vItem.row.hunkId}
                 data-hunk-index={vItem.row.hunkIndex}
               >
-                <span class="hunk-title">{vItem.row.title}</span>
+                <span class="hunk-title" title={vItem.row.title}>{vItem.row.title}</span>
                 <span class="hunk-meta">
                   {vItem.row.lineCount} 行 · {formatByteSize(vItem.row.byteSize)}
                   {#if vItem.row.totalChunks > 1}
                     · 分片 {vItem.row.loadedChunks}/{vItem.row.totalChunks}
                   {/if}
                 </span>
-                {#if vItem.row.firstUnloadedSlice !== null && onExpandChunk}
-                  <button
-                    type="button"
-                    class="diff-inline-btn"
-                    data-testid={`diff-hunk-expand-btn-${vItem.row.hunkIndex}`}
-                    disabled={vItem.row.isExpanding}
-                    aria-busy={vItem.row.isExpanding ? 'true' : undefined}
-                    onclick={() => {
-                      if (vItem.row.kind === 'hunk_header' && vItem.row.firstUnloadedSlice !== null) {
-                        triggerExpandChunk(vItem.row.firstUnloadedSlice);
-                      }
-                    }}
-                  >
-                    {vItem.row.isExpanding ? '展开中...' : '展开此块'}
-                  </button>
+                {#if (hunkActionsEnabled && onRequestHunkAction && diff.basis !== 'Commit') || (vItem.row.firstUnloadedSlice !== null && onExpandChunk)}
+                  <div class="hunk-header-trailing">
+                    {#if hunkActionsEnabled && onRequestHunkAction && diff.basis !== 'Commit'}
+                      {#key `${effectiveHunkIdentityKey}|${vItem.row.hunkId}|${vItem.row.hunkIndex}`}
+                        <HunkActions
+                          basis={diff.basis}
+                          hunkId={vItem.row.hunkId}
+                          hunkIndex={vItem.row.hunkIndex}
+                          hunkTitle={vItem.row.title}
+                          identityKey={`${effectiveHunkIdentityKey}|${vItem.row.hunkId}|${vItem.row.hunkIndex}`}
+                          ignoreWhitespace={effectiveIgnoreWhitespace}
+                          busy={hunkActionBusy}
+                          pendingAction={resolvePendingActionForHunk(vItem.row.hunkIndex)}
+                          allowedActions={hunkAllowedActions}
+                          untrackedDiscardHint={hunkUntrackedDiscardHint}
+                          disabledReason={hunkDisabledReason}
+                          onTriggerAction={createFrozenHunkTrigger(
+                            vItem.row,
+                            diff,
+                            onRequestHunkAction,
+                            effectiveHunkIdentityKey,
+                          )}
+                        />
+                      {/key}
+                    {/if}
+                    {#if vItem.row.firstUnloadedSlice !== null && onExpandChunk}
+                      <button
+                        type="button"
+                        class="diff-inline-btn"
+                        data-testid={`diff-hunk-expand-btn-${vItem.row.hunkIndex}`}
+                        disabled={vItem.row.isExpanding}
+                        aria-busy={vItem.row.isExpanding ? 'true' : undefined}
+                        onclick={() => {
+                          if (vItem.row.kind === 'hunk_header' && vItem.row.firstUnloadedSlice !== null) {
+                            triggerExpandChunk(vItem.row.firstUnloadedSlice);
+                          }
+                        }}
+                      >
+                        {vItem.row.isExpanding ? '展开中...' : '展开此块'}
+                      </button>
+                    {/if}
+                  </div>
                 {/if}
               </div>
             {:else if vItem.row.kind === 'chunk_expand'}
@@ -1758,6 +1894,8 @@
     min-width: 0;
     background: var(--bg-panel);
     overscroll-behavior: none;
+    container-type: inline-size;
+    container-name: split-diff-viewport;
   }
 
   .split-virtual-canvas {
@@ -1776,9 +1914,10 @@
   .diff-hunk-header {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--split-hunk-header-gap, var(--space-2));
     height: 100%;
-    padding: 0 var(--space-2);
+    min-width: 0;
+    padding: 0 var(--split-hunk-header-pad-x, var(--space-2));
     background: var(--bg-surface);
     color: var(--text-secondary);
     border-top: var(--space-hairline) solid var(--border-subtle);
@@ -1791,14 +1930,31 @@
   }
 
   .hunk-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-weight: 600;
     color: var(--text-primary);
     white-space: nowrap;
   }
 
   .hunk-meta {
+    display: var(--split-hunk-meta-display, inline);
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--text-muted);
     white-space: nowrap;
+  }
+
+  .hunk-header-trailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    margin-left: auto;
+    flex-shrink: 0;
   }
 
   .diff-chunk-expand {

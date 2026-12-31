@@ -1,6 +1,17 @@
 // DiffViewer 组件外部 Props 类型、受控/非受控同步状态机与视图态派生纯逻辑（P0-01 / P1-12）
 import type { Snippet } from 'svelte';
-import type { DiffBasis, DiffChunkSlice, DiffResponse, FileStatusEntry } from '$lib/ipc';
+import type {
+  DiffBasis,
+  DiffChunkSlice,
+  DiffResponse,
+  FileStatusEntry,
+} from '$lib/ipc';
+import type {
+  HunkActionFeedback,
+  HunkApplyExecutor,
+  HunkRefreshContext,
+  HunkRefreshReason,
+} from './hunkActionsModel';
 import type {
   ImagePreviewReleaser,
   ImagePreviewResolver,
@@ -74,6 +85,75 @@ export interface DiffViewerProps {
   binarySlot?: Snippet<[DiffResponse]>;
   /** 预留给 12A.3 SplitDiff.svelte 的 Svelte 5 Snippet 渲染槽 */
   splitSlot?: Snippet<[import('./diffViewerModel').DiffViewerSplitSlotContext]>;
+  /** 显式控制工作副本 Hunk 局部写入能力（`undefined` 时按 `Boolean(onApplyHunk)` 推断；显式传入 `false` 时强制禁写；Commit 基准始终禁写） */
+  enableHunkActions?: boolean;
+  /** 外部仓库全局忙碌态（与内部 Hunk 在途状态叠加禁用按钮防重复提交） */
+  hunkActionsBusy?: boolean;
+  /** 外部仓库选择会话代次（用于切仓/A→B→A 切回后严格隔离旧回调、在途态与迟到反馈） */
+  selectionGeneration?: number;
+  /** 当前仓库是否处于写后重扫失败待恢复阻断态（恢复前阻止盲目重复提交 Hunk 写入） */
+  hunkRecoveryBlocked?: boolean;
+  /** 当前仓库待恢复阻断原因说明 */
+  hunkRecoveryReason?: string | null;
+  /** 主壳当前活跃仓库标识（供重挂载且目标文件已消失时仍能准确关联按仓恢复会话，R5-P1-01） */
+  hunkRecoveryRepoId?: string | null;
+  /** 主壳按仓会话是否仍要求等待 Diff 视图确认新批次落定（供同仓切换视图重挂载继承，R5-P1-01 / R5-P1-03） */
+  hunkDiffConfirmationRequired?: boolean;
+  /** 主壳当前生效的工作副本恢复锁单调代次（供同仓重挂载继承及后发写失败合并升级同步，R5-P1-01 / R5-P1-03） */
+  hunkRecoveryLockSeq?: number;
+  /** 同仓同会话已接纳的显式刷新成功代次（即使返回同版本快照也能解除本地恢复锁，R2-P1-06） */
+  refreshSuccessGeneration?: number;
+  /** 同仓同会话最新显式手动刷新尝试代次（发起瞬间即推进，用于作废早于本次尝试的旧自动补偿 Diff 确认资格，绝不代表快照已接纳，R6-P1-03 路径 A） */
+  refreshAttemptGeneration?: number;
+  /** 同仓同会话最近一次已接纳刷新所对应的尝试代次（与 refreshSuccessGeneration 成对原子产生，严禁与实时 refreshAttemptGeneration 跨批次拼接，R10-P1-01） */
+  acceptedRefreshAttemptGeneration?: number;
+  /** 同仓同会话最近一次已接纳刷新的不可拆分原子三元组绑定（传入时作为唯一权威来源，R10-P1-01） */
+  acceptedRefreshBinding?: {
+    readonly generation: number;
+    readonly lockSeq: number;
+    readonly refreshSeq: number;
+    readonly refreshAttemptSeq: number;
+  } | null;
+  /** 前端补偿刷新失败建立/解除本地恢复锁时通知主壳同步按仓恢复状态（建锁返回专属 lockSeq 令牌，解锁须原样回传并显式声明 diffConfirmed、confirmedRefreshSeq 与 confirmedRefreshAttemptSeq，R2-P1-06 / R2-P1-07 / R4-P1-01 / R4-P1-02 / R6-P1-02 / R6-P1-03） */
+  onRecoveryBlockChange?: (state: {
+    readonly repoId: string;
+    readonly selectionGeneration?: number;
+    readonly blocked: boolean;
+    readonly reason: string | null;
+    readonly lockSeq?: number;
+    readonly requiresDiffConfirmation?: boolean;
+    readonly diffConfirmed?: boolean;
+    readonly confirmedRefreshSeq?: number;
+    readonly confirmedRefreshAttemptSeq?: number;
+    readonly releaseDiffConfirmationWait?: boolean;
+  }) => number | void;
+  /** Hunk 局部写入执行回调（未传且 enableHunkActions=true 时默认调用 repoApplyHunk） */
+  onApplyHunk?: HunkApplyExecutor;
+  /** Hunk 写入成功、过期、失败或需恢复后的外部仓库/Diff 刷新回调（返回 false 或 `{ ok: false }` 或抛错均表示刷新失败） */
+  onRefreshAfterHunk?: (
+    reason: HunkRefreshReason,
+    context?: HunkRefreshContext,
+  ) =>
+    | void
+    | boolean
+    | {
+        readonly ok: boolean;
+        readonly superseded?: boolean;
+        readonly error?: { readonly message?: string } | string | null;
+      }
+    | Promise<
+        | boolean
+        | {
+            readonly ok: boolean;
+            readonly superseded?: boolean;
+            readonly error?: { readonly message?: string } | string | null;
+          }
+        | void
+      >;
+  /** Hunk 局部写入结果或拦截反馈回调（供主壳同步到顶部通知条） */
+  onHunkFeedback?: (feedback: HunkActionFeedback) => void;
+  /** Discard Hunk 二次确认弹框开关状态变更回调（供主壳抑制全局快捷键） */
+  onHunkModalOpenChange?: (open: boolean) => void;
 }
 
 /** 非受控单向 prop 上次同步游标（仅外部 prop 真正变化时才覆盖内部状态，P1-12） */
@@ -107,6 +187,8 @@ export function syncDiffViewerTargetAndOptions(params: {
   nextIgnoreWhitespaceProp: boolean | undefined;
   basisControlled: boolean;
   iwControlled: boolean;
+  /** 处于显式恢复刷新触发态时延后自动拉取，由恢复确认流程发起带锁与刷新批次元数据的唯一请求（R6-P1-03） */
+  deferTargetAutoFetch?: boolean;
   onSetLocalBasis: (value: DiffBasis) => void;
   onSetLocalIgnoreWhitespace: (value: boolean) => void;
 }): void {
@@ -162,6 +244,7 @@ export function syncDiffViewerTargetAndOptions(params: {
     void current.setTarget(nextTarget, {
       basis: shouldSyncBasis ? nextBasisProp : undefined,
       ignoreWhitespace: shouldSyncIw ? nextIgnoreWhitespaceProp : undefined,
+      autoFetch: params.deferTargetAutoFetch === true ? false : undefined,
     });
     return;
   }

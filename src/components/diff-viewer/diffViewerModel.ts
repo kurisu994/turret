@@ -7,9 +7,11 @@ import type {
   DiffLine,
   DiffRequest,
   DiffResponse,
+  HunkAction,
   ImageSideMetadata,
 } from '$lib/ipc';
 import type { DiffBasisAvailability } from './diffBasisModel';
+import type { HunkHeaderTarget } from './hunkActionsModel';
 import type { ImagePreviewReleaser } from './imagePreviewModel';
 import type { HighlightInputLine, HighlightedToken, ShikiHighlightClient, ShikiThemeMode } from './shiki.worker';
 import {
@@ -132,6 +134,16 @@ export interface DiffViewerSplitSlotContext {
   /** 可选双基准存在性与切基准回调 */
   basisAvailability?: DiffBasisAvailability;
   onSwitchBasis?: (nextBasis: DiffBasis) => void;
+  /** 可选 Hunk 局部写入上下文（12B.3） */
+  hunkActionsEnabled?: boolean;
+  hunkActionBusy?: boolean;
+  pendingHunkKey?: string | null;
+  hunkAllowedActions?: readonly HunkAction[];
+  hunkUntrackedDiscardHint?: string | null;
+  hunkDisabledReason?: string | null;
+  /** 当前展示 Diff 绑定的完整身份键（含仓库代次、文件代次、路径、指纹与双版本，用于重挂载与旧监听作废） */
+  hunkIdentityKey?: string;
+  onRequestHunkAction?: (target: HunkHeaderTarget, action: HunkAction) => void;
 }
 
 /** 文件标题、重命名、权限变更等展示元数据摘要 */
@@ -157,6 +169,10 @@ export interface DiffViewerState {
   error: CommandError | null;
   activeRequestId: string | null;
   selectionGeneration: number;
+  /** 控制器每次真正校验通过并接纳新 Diff 批次时单调递增（区分同版本同指纹新旧加载批次，R3-P1-03） */
+  acceptedDiffGeneration?: number;
+  /** 当前在途 Diff 请求绑定的恢复锁与刷新批次元数据（非恢复期请求或无在途请求时为 null，R6-P1-03） */
+  activeRecoveryBinding?: DiffLoadRecoveryBinding | null;
   droppedStaleCount: number;
   lastDroppedReason: DiffResponseValidationFailureReason | null;
   expandedChunks: ReadonlyMap<string, readonly DiffLine[]>;
@@ -182,6 +198,51 @@ export interface DiffViewerControllerOptions {
   onChange?: (state: DiffViewerState) => void;
 }
 
+/** 恢复期 Diff 请求绑定的仓库会话、锁代次、显式刷新尝试代次与快照接纳批次元数据（R6-P1-03） */
+export interface DiffLoadRecoveryBinding {
+  readonly repoId: string;
+  readonly selectionGeneration: number | null;
+  readonly lockSeq: number;
+  readonly refreshSeq: number;
+  readonly refreshAttemptSeq: number;
+  readonly confirmSeq: number;
+}
+
+/** 严格比对两份恢复期 Diff 请求绑定是否完全一致（R6-P1-03） */
+export function isSameDiffLoadRecoveryBinding(
+  a: DiffLoadRecoveryBinding | null | undefined,
+  b: DiffLoadRecoveryBinding | null | undefined,
+): boolean {
+  if (a == null || b == null) {
+    return false;
+  }
+  return (
+    a.repoId === b.repoId &&
+    a.selectionGeneration === b.selectionGeneration &&
+    a.lockSeq === b.lockSeq &&
+    a.refreshSeq === b.refreshSeq &&
+    a.refreshAttemptSeq === b.refreshAttemptSeq &&
+    a.confirmSeq === b.confirmSeq
+  );
+}
+
+/** Diff 控制器单次加载请求的明确落定终态（包含请求 ID、接纳代次、恢复绑定与丢弃原因，供补偿刷新严格核验，R2-P1-03 / R3-P1-02 / R6-P1-03） */
+export interface DiffLoadSettlement {
+  readonly status:
+    | 'accepted'
+    | 'empty'
+    | 'error'
+    | 'dropped'
+    | 'superseded'
+    | 'disposed';
+  readonly requestId: string | null;
+  readonly acceptedDiffGeneration: number | null;
+  readonly diff: DiffResponse | null;
+  readonly error: CommandError | null;
+  readonly droppedReason: DiffResponseValidationFailureReason | null;
+  readonly recoveryBinding?: DiffLoadRecoveryBinding | null;
+}
+
 /** DiffViewer 状态控制器接口 */
 export interface DiffViewerController {
   getState(): DiffViewerState;
@@ -195,6 +256,14 @@ export interface DiffViewerController {
   setViewMode(viewMode: DiffViewMode): void;
   setTheme(theme: ShikiThemeMode): Promise<void>;
   loadDiff(): Promise<DiffResponse | null>;
+  /** 触发一次新 Diff 加载并返回本次请求的明确落定终态（可绑定恢复锁代次与刷新批次，R3-P1-02 / R6-P1-03） */
+  loadDiffWithSettlement?(options?: {
+    readonly recoveryBinding?: DiffLoadRecoveryBinding | null;
+  }): Promise<DiffLoadSettlement>;
+  /** 同步读取控制器最近一次已落定加载的终态快照（无在途加载时避免额外微任务跳数，R3-P1-02） */
+  getLastLoadSettlement?(): DiffLoadSettlement;
+  /** 等待当前在途 Diff 加载（含期间切到新目标触发的最新加载）落定并返回明确终态（R2-P1-03 / R3-P1-02） */
+  waitForActiveLoad?(): Promise<DiffLoadSettlement>;
   expandChunk(slice: DiffChunkSlice): Promise<DiffResponse | null>;
   applyExternalResponse(
     response: DiffResponse,

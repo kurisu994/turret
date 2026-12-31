@@ -47,7 +47,7 @@
 
 <script lang="ts">
   // Unified Diff 虚拟化渲染组件：支持等高虚拟滚动、Hunk 头、旧/新双行号、语法高亮 Token、大体积摘要与按块展开
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     createVirtualizer,
     type SvelteVirtualizer,
@@ -64,6 +64,9 @@
     createProgrammaticScrollGuard,
     resetProgrammaticScrollGuard,
   } from './unifiedDiffFormat';
+  import type { HunkAction } from '$lib/ipc';
+  import type { HunkHeaderTarget } from './hunkActionsModel';
+  import HunkActions from './HunkActions.svelte';
 
   interface UnifiedDiffProps {
     /** 当前渲染的文本 Diff 响应 */
@@ -100,6 +103,22 @@
     highlightLanguage?: string;
     /** 当前是否启用忽略空白显示模式 */
     ignoreWhitespace?: boolean;
+    /** 是否在 Hunk 头部渲染局部写入按钮（仅工作副本可写上下文开启） */
+    hunkActionsEnabled?: boolean;
+    /** 当前是否处于 Hunk 写入或仓库忙碌态 */
+    hunkActionBusy?: boolean;
+    /** 当前正在执行的 Hunk 键（`${hunkIndex}:${action}`） */
+    pendingHunkKey?: string | null;
+    /** 当前文件真实允许执行的 Hunk 动作列表（如未跟踪文件仅允许 Stage） */
+    hunkAllowedActions?: readonly HunkAction[];
+    /** 未跟踪文件改用文件右键移入废纸篓的中文引导提示 */
+    hunkUntrackedDiscardHint?: string | null;
+    /** 可选额外禁用原因（如写后待恢复阻断） */
+    hunkDisabledReason?: string | null;
+    /** 当前展示 Diff 绑定的完整身份键（含仓库代次、文件代次、路径、指纹与双版本，用于重挂载与旧监听作废，R2-P1-01） */
+    hunkIdentityKey?: string;
+    /** 触发 Hunk 局部写入回调 */
+    onRequestHunkAction?: (target: HunkHeaderTarget, action: HunkAction) => void;
   }
 
   let {
@@ -125,7 +144,22 @@
     highlightPending = false,
     highlightLanguage,
     ignoreWhitespace = false,
+    hunkActionsEnabled = false,
+    hunkActionBusy = false,
+    pendingHunkKey = null,
+    hunkAllowedActions = undefined,
+    hunkUntrackedDiscardHint = null,
+    hunkDisabledReason = null,
+    hunkIdentityKey = undefined,
+    onRequestHunkAction,
   }: UnifiedDiffProps = $props();
+
+  let componentAlive = true;
+  let liveHunkIdentityKey = '';
+  onDestroy(() => {
+    componentAlive = false;
+    liveHunkIdentityKey = '';
+  });
 
   let scrollContainerEl = $state<HTMLDivElement | null>(null);
   let userScrollTop = $state<number | null>(null);
@@ -336,6 +370,81 @@
     }
     void onExpandChunk(slice);
   }
+
+  function resolvePendingActionForHunk(hunkIndex: number): HunkAction | null {
+    if (pendingHunkKey === null) {
+      return null;
+    }
+    if (pendingHunkKey === `${hunkIndex}:Stage`) {
+      return 'Stage';
+    }
+    if (pendingHunkKey === `${hunkIndex}:Unstage`) {
+      return 'Unstage';
+    }
+    if (pendingHunkKey === `${hunkIndex}:Discard`) {
+      return 'Discard';
+    }
+    return null;
+  }
+
+  const effectiveHunkIdentityKey = $derived<string>(
+    hunkIdentityKey !== undefined && hunkIdentityKey.length > 0
+      ? hunkIdentityKey
+      : `${diff.repoId}|${diff.repoPath}|${diff.basis}|${effectiveIgnoreWhitespace ? 'iw1' : 'iw0'}|${diff.sourceFingerprint}|${diff.stateVersion}|${diff.indexVersion}`,
+  );
+
+  $effect.pre(() => {
+    liveHunkIdentityKey = effectiveHunkIdentityKey;
+  });
+
+  /**
+   * 为单个 Hunk 头部创建冻结完整 Diff 身份快照的触发回调（R2-P1-01）：
+   * - 创建时即冻结 repoId/repoPath/basis/sourceFingerprint/双版本与回调引用；
+   * - 执行时严禁重读当前最新 diff 去拼装请求，仅比对冻结身份与实时身份是否完全一致。
+   */
+  function createFrozenHunkTrigger(
+    row: UnifiedDiffHunkHeaderRow,
+    capturedDiff: DiffResponse,
+    capturedHandler: ((target: HunkHeaderTarget, action: HunkAction) => void) | undefined,
+    capturedIdentityKey: string,
+  ): (action: HunkAction) => void {
+    const frozenTarget: HunkHeaderTarget = Object.freeze({
+      hunkId: row.hunkId,
+      hunkIndex: row.hunkIndex,
+      title: row.title,
+      lineCount: row.lineCount,
+      byteSize: row.byteSize,
+      boundRepoId: capturedDiff.repoId,
+      boundRepoPath: capturedDiff.repoPath,
+      boundBasis: capturedDiff.basis,
+      boundSourceFingerprint: capturedDiff.sourceFingerprint,
+      boundExpectedStateVersion: capturedDiff.stateVersion,
+      boundExpectedIndexVersion: capturedDiff.indexVersion,
+    });
+    return (action: HunkAction): void => {
+      if (!componentAlive || !capturedHandler) {
+        return;
+      }
+      if (liveHunkIdentityKey !== '' && liveHunkIdentityKey !== capturedIdentityKey) {
+        return;
+      }
+      if (
+        !hunkActionsEnabled ||
+        diff.basis === 'Commit' ||
+        effectiveHunkIdentityKey !== capturedIdentityKey ||
+        onRequestHunkAction !== capturedHandler ||
+        diff.repoId !== capturedDiff.repoId ||
+        diff.repoPath !== capturedDiff.repoPath ||
+        diff.basis !== capturedDiff.basis ||
+        diff.sourceFingerprint !== capturedDiff.sourceFingerprint ||
+        diff.stateVersion !== capturedDiff.stateVersion ||
+        diff.indexVersion !== capturedDiff.indexVersion
+      ) {
+        return;
+      }
+      capturedHandler(frozenTarget, action);
+    };
+  }
 </script>
 
 <div
@@ -450,28 +559,55 @@
                 data-hunk-id={row.hunkId}
                 data-hunk-index={row.hunkIndex}
               >
-                <span class="hunk-title">{row.title}</span>
+                <span class="hunk-title" title={row.title}>{row.title}</span>
                 <span class="hunk-meta">
                   {row.lineCount} 行 · {formatByteSize(row.byteSize)}
                   {#if row.totalChunks > 1}
                     · 分片 {row.loadedChunks}/{row.totalChunks}
                   {/if}
                 </span>
-                {#if row.firstUnloadedSlice !== null && onExpandChunk}
-                  <button
-                    type="button"
-                    class="diff-inline-btn"
-                    data-testid={`diff-hunk-expand-btn-${row.hunkIndex}`}
-                    disabled={row.isExpanding}
-                    aria-busy={row.isExpanding ? 'true' : undefined}
-                    onclick={() => {
-                      if (row.firstUnloadedSlice !== null) {
-                        triggerExpandChunk(row.firstUnloadedSlice);
-                      }
-                    }}
-                  >
-                    {row.isExpanding ? '展开中...' : '展开此块'}
-                  </button>
+                {#if (hunkActionsEnabled && onRequestHunkAction && diff.basis !== 'Commit') || (row.firstUnloadedSlice !== null && onExpandChunk)}
+                  <div class="hunk-header-trailing">
+                    {#if hunkActionsEnabled && onRequestHunkAction && diff.basis !== 'Commit'}
+                      {#key `${effectiveHunkIdentityKey}|${row.hunkId}|${row.hunkIndex}`}
+                        <HunkActions
+                          basis={diff.basis}
+                          hunkId={row.hunkId}
+                          hunkIndex={row.hunkIndex}
+                          hunkTitle={row.title}
+                          identityKey={`${effectiveHunkIdentityKey}|${row.hunkId}|${row.hunkIndex}`}
+                          ignoreWhitespace={effectiveIgnoreWhitespace}
+                          busy={hunkActionBusy}
+                          pendingAction={resolvePendingActionForHunk(row.hunkIndex)}
+                          allowedActions={hunkAllowedActions}
+                          untrackedDiscardHint={hunkUntrackedDiscardHint}
+                          disabledReason={hunkDisabledReason}
+                          onTriggerAction={createFrozenHunkTrigger(
+                            row,
+                            diff,
+                            onRequestHunkAction,
+                            effectiveHunkIdentityKey,
+                          )}
+                        />
+                      {/key}
+                    {/if}
+                    {#if row.firstUnloadedSlice !== null && onExpandChunk}
+                      <button
+                        type="button"
+                        class="diff-inline-btn"
+                        data-testid={`diff-hunk-expand-btn-${row.hunkIndex}`}
+                        disabled={row.isExpanding}
+                        aria-busy={row.isExpanding ? 'true' : undefined}
+                        onclick={() => {
+                          if (row.firstUnloadedSlice !== null) {
+                            triggerExpandChunk(row.firstUnloadedSlice);
+                          }
+                        }}
+                      >
+                        {row.isExpanding ? '展开中...' : '展开此块'}
+                      </button>
+                    {/if}
+                  </div>
                 {/if}
               </div>
             {:else if row.kind === 'chunk_expand'}
@@ -696,6 +832,10 @@
   }
 
   .hunk-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-weight: 600;
     color: var(--text-primary);
     white-space: nowrap;
@@ -704,6 +844,14 @@
   .hunk-meta {
     color: var(--text-muted);
     white-space: nowrap;
+  }
+
+  .hunk-header-trailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    margin-left: auto;
+    flex-shrink: 0;
   }
 
   .diff-chunk-expand {
