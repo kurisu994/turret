@@ -117,6 +117,62 @@ export {
 export type { RepoOperationExitActionKind } from './ipc/validation';
 
 let customTransportAdapter: IpcTransportAdapter | null = null;
+type TauriCoreInvokeFn = typeof import('@tauri-apps/api/core').invoke;
+let cachedTauriInvoke: TauriCoreInvokeFn | null = null;
+let tauriInvokeLoadPromise: Promise<TauriCoreInvokeFn> | null = null;
+
+/** 可选 IPC 调用前同步门禁选项：在全部异步准备完成后、紧贴底层 invoke() 的同一同步调用栈内执行最终核验（R5-P1-04） */
+export interface InvokeGuardOptions {
+  /** 返回 true 表示允许立即在同一同步栈内触发底层 invoke()；返回 false 表示中止发送并抛出预取消错误（0 原生 IPC） */
+  readonly beforeInvoke?: () => boolean;
+}
+
+function createAbortedBeforeInvokeError(command: IpcCommandName): CommandError {
+  return {
+    code: 'Cancelled',
+    message: `IPC 命令 "${command}" 在发送前未通过最终同步门禁核验，已中止调用。`,
+    retryable: false,
+    details: {
+      command,
+      abortedBeforeInvoke: true,
+    },
+  };
+}
+
+/** 同步判断底层 IPC 调用器是否已就绪（自定义适配器、非 Tauri 运行时或已缓存 Tauri invoke 均无需额外 await，R5-P1-04） */
+export function isTauriInvokeReady(): boolean {
+  return (
+    customTransportAdapter !== null ||
+    !isTauriRuntime() ||
+    cachedTauriInvoke !== null
+  );
+}
+
+/** 预加载并缓存 Tauri 运行时 `@tauri-apps/api/core` 的 `invoke` 函数，避免最终门禁核验后再次产生 `await import` 异步微窗口（R5-P1-04） */
+export async function ensureTauriInvokeReady(): Promise<boolean> {
+  if (customTransportAdapter !== null) {
+    return true;
+  }
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  if (cachedTauriInvoke !== null) {
+    return true;
+  }
+  if (tauriInvokeLoadPromise === null) {
+    tauriInvokeLoadPromise = import('@tauri-apps/api/core')
+      .then((mod) => {
+        cachedTauriInvoke = mod.invoke;
+        return mod.invoke;
+      })
+      .catch((err) => {
+        tauriInvokeLoadPromise = null;
+        throw err;
+      });
+  }
+  await tauriInvokeLoadPromise;
+  return cachedTauriInvoke !== null;
+}
 
 /** 注入自定义 IPC 传输适配器，传 null 恢复默认行为 */
 export function setIpcTransportAdapter(adapter: IpcTransportAdapter | null): void {
@@ -133,24 +189,53 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-/** 执行类型安全的 Tauri IPC 命令调用 */
-export async function invokeCommand<K extends IpcCommandName>(
+/** 执行带可选同步前置门禁的类型安全 Tauri IPC 命令调用（保证 beforeInvoke 与原生 invoke 处于同一同步调用栈、零 await 间隔，R5-P1-04） */
+export async function invokeCommandWithGuard<K extends IpcCommandName>(
   command: K,
-  ...rest: IpcCommandArgs[K] extends undefined ? [args?: undefined] : [args: IpcCommandArgs[K]]
+  args: IpcCommandArgs[K],
+  options?: InvokeGuardOptions,
 ): Promise<IpcCommandResult[K]> {
-  const args = rest[0] as Record<string, unknown> | undefined;
+  const rawArgs = args as Record<string, unknown> | undefined;
   if (customTransportAdapter !== null) {
+    if (options?.beforeInvoke && !options.beforeInvoke()) {
+      throw createAbortedBeforeInvokeError(command);
+    }
     try {
-      return await customTransportAdapter.invoke<IpcCommandResult[K]>(command, args);
+      return await customTransportAdapter.invoke<IpcCommandResult[K]>(command, rawArgs);
     } catch (err) {
       throw normalizeCommandError(err);
     }
   }
 
   if (isTauriRuntime()) {
+    let invokeFn: TauriCoreInvokeFn;
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      return await invoke<IpcCommandResult[K]>(command, args);
+      if (cachedTauriInvoke !== null) {
+        invokeFn = cachedTauriInvoke;
+      } else {
+        if (tauriInvokeLoadPromise === null) {
+          tauriInvokeLoadPromise = import('@tauri-apps/api/core')
+            .then((mod) => {
+              cachedTauriInvoke = mod.invoke;
+              return mod.invoke;
+            })
+            .catch((err) => {
+              tauriInvokeLoadPromise = null;
+              throw err;
+            });
+        }
+        invokeFn = await tauriInvokeLoadPromise;
+      }
+    } catch (err) {
+      throw normalizeCommandError(err);
+    }
+
+    // 所有异步模块准备已完成，此处与下方原生 invokeFn() 处于同一同步调用栈（零 await 间隔）
+    if (options?.beforeInvoke && !options.beforeInvoke()) {
+      throw createAbortedBeforeInvokeError(command);
+    }
+    try {
+      return await invokeFn<IpcCommandResult[K]>(command, rawArgs);
     } catch (err) {
       throw normalizeCommandError(err);
     }
@@ -163,6 +248,17 @@ export async function invokeCommand<K extends IpcCommandName>(
     details: { command, runtime: 'non-tauri' },
   };
   throw fallbackError;
+}
+
+/** 执行类型安全的 Tauri IPC 命令调用 */
+export function invokeCommand<K extends IpcCommandName>(
+  command: K,
+  ...rest: IpcCommandArgs[K] extends undefined ? [args?: undefined] : [args: IpcCommandArgs[K]]
+): Promise<IpcCommandResult[K]> {
+  return invokeCommandWithGuard(
+    command,
+    rest[0] as IpcCommandArgs[K],
+  );
 }
 
 /**
@@ -263,8 +359,9 @@ export async function listenCurrentWindowIpcEvent<T = unknown>(
 async function createTauriRawChannel<T>(
   deliver: (message: T) => void,
 ): Promise<RawChannelHandle> {
-  const { Channel } = await import('@tauri-apps/api/core');
-  const channel = new Channel<T>(deliver);
+  const coreMod = await import('@tauri-apps/api/core');
+  cachedTauriInvoke = coreMod.invoke;
+  const channel = new coreMod.Channel<T>(deliver);
   return {
     rawChannel: channel,
     detach: () => {

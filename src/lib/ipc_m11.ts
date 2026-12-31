@@ -1,8 +1,8 @@
 // M1.1 跨边界 IPC 类型契约、冻结常量、运行时守卫与类型安全调用辅助
 
-import type { IpcChannelLike } from './ipc';
+import type { InvokeGuardOptions, IpcChannelLike } from './ipc';
 // 仅在函数体内引用 IPC_COMMANDS 与 invokeCommand，保留与原入口 ./ipc 的两入口值引用环
-import { IPC_COMMANDS, invokeCommand } from './ipc';
+import { IPC_COMMANDS, invokeCommand, invokeCommandWithGuard } from './ipc';
 import type {
   BookmarkMutationRequest, BookmarkStoreSnapshot,
 } from './ipc/m11-bookmarks';
@@ -300,52 +300,67 @@ export async function repoCloneCancel(
   return await invokeCommand(IPC_COMMANDS.REPO_CLONE_CANCEL, { request });
 }
 
-/** 执行远程 Fetch 并通过强制有效的 Channel 接收进度与认证状态帧 */
+/** 执行远程 Fetch 并通过强制有效的 Channel 接收进度与认证状态帧（支持在紧贴底层 invoke 前执行同步门禁，R5-P1-04） */
 export async function repoFetch(
   request: FetchRequest,
   onEvent: IpcChannelLike<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
 ): Promise<SyncOperationResponse> {
   assertM11Validation(validateFetchRequest(request), IPC_COMMANDS.REPO_FETCH);
   const channelArg = validateAndUnwrapEventChannel(
     onEvent,
     IPC_COMMANDS.REPO_FETCH,
   );
-  return await invokeCommand(IPC_COMMANDS.REPO_FETCH, {
-    request,
-    onEvent: channelArg,
-  });
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_FETCH,
+    {
+      request,
+      onEvent: channelArg,
+    },
+    options,
+  );
 }
 
-/** 执行远程 Pull 并通过强制有效的 Channel 接收进度与认证状态帧 */
+/** 执行远程 Pull 并通过强制有效的 Channel 接收进度与认证状态帧（支持在紧贴底层 invoke 前执行同步门禁，R5-P1-04） */
 export async function repoPull(
   request: PullRequest,
   onEvent: IpcChannelLike<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
 ): Promise<SyncOperationResponse> {
   assertM11Validation(validatePullRequest(request), IPC_COMMANDS.REPO_PULL);
   const channelArg = validateAndUnwrapEventChannel(
     onEvent,
     IPC_COMMANDS.REPO_PULL,
   );
-  return await invokeCommand(IPC_COMMANDS.REPO_PULL, {
-    request,
-    onEvent: channelArg,
-  });
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_PULL,
+    {
+      request,
+      onEvent: channelArg,
+    },
+    options,
+  );
 }
 
-/** 执行远程 Push 并通过强制有效的 Channel 接收进度与认证状态帧 */
+/** 执行远程 Push 并通过强制有效的 Channel 接收进度与认证状态帧（支持在紧贴底层 invoke 前执行同步门禁，R5-P1-04） */
 export async function repoPush(
   request: PushRequest,
   onEvent: IpcChannelLike<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
 ): Promise<SyncOperationResponse> {
   assertM11Validation(validatePushRequest(request), IPC_COMMANDS.REPO_PUSH);
   const channelArg = validateAndUnwrapEventChannel(
     onEvent,
     IPC_COMMANDS.REPO_PUSH,
   );
-  return await invokeCommand(IPC_COMMANDS.REPO_PUSH, {
-    request,
-    onEvent: channelArg,
-  });
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_PUSH,
+    {
+      request,
+      onEvent: channelArg,
+    },
+    options,
+  );
 }
 
 /** 创建本地分支（可选创建后检出） */
