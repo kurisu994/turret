@@ -49,7 +49,7 @@ mod tokens;
 mod url;
 
 use headers::redact_auth_schemes;
-use keys::is_sensitive_key_name;
+pub(crate) use keys::is_sensitive_key_name;
 use kv::redact_kv_secrets;
 use tokens::redact_token_prefixes;
 use url::redact_url_credentials;

@@ -174,9 +174,12 @@ impl SyncProcessCleanupOutcome {
     }
 }
 
-/// 同步子进程受监管执行结果（显式区分根进程退出状态与整树退出确认/清理状态）
+/// 同步子进程受监管执行结果（显式区分是否已实际启动子进程、根进程退出状态、整树退出确认/清理状态及 stdout 截断与完整性状态）
 pub(super) struct SyncGitExecOutcome {
     pub(super) output: CommandOutput,
+    pub(super) spawned: bool,
     pub(super) root_succeeded: bool,
     pub(super) cleanup_outcome: SyncProcessCleanupOutcome,
+    pub(super) stdout_truncated: bool,
+    pub(super) stdout_stream_incomplete: bool,
 }

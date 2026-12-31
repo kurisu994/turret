@@ -157,6 +157,94 @@ pub(super) fn parse_trace2_hook_failure_evidence(raw: &[u8]) -> HookFailureEvide
     }
 }
 
+/// 面向 `git revert` / `git revert --continue` 等 sequencer 命令的 trace2 阻塞型 Hook 失败解析：
+/// 同时追踪顶层 sequencer 进程（0 级 `/`）与其直接派生的内部 `git commit` 子进程（1 级 `/`），
+/// 避免漏检 `git revert -> git commit -> prepare-commit-msg/commit-msg` 链路上的 Hook 拒绝，同时忽略更深层 Hook 内部嵌套命令。
+pub(super) fn parse_trace2_sequencer_hook_failure_evidence(raw: &[u8]) -> HookFailureEvidence {
+    let mut root_sid: Option<String> = None;
+    let mut saw_any_root_event = false;
+    let mut hook_children: HashMap<(String, i64), Option<String>> = HashMap::new();
+    let mut failed_hook: Option<(Option<String>, Option<i32>)> = None;
+
+    for line in raw.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(event) = val.get("event").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(sid) = val.get("sid").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+
+        if root_sid.is_none() && !sid.contains('/') {
+            root_sid = Some(sid.to_string());
+        }
+        let Some(root) = root_sid.as_deref() else {
+            continue;
+        };
+        let is_root = sid == root;
+        let is_direct_child = !is_root
+            && sid
+                .strip_prefix(root)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|child_part| !child_part.is_empty() && !child_part.contains('/'));
+        if !is_root && !is_direct_child {
+            continue;
+        }
+        if is_root {
+            saw_any_root_event = true;
+        }
+
+        match event {
+            "child_start" => {
+                let Some(child_id) = val.get("child_id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                let child_class = val.get("child_class").and_then(serde_json::Value::as_str);
+                let argv: Vec<&str> = val
+                    .get("argv")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                if let Some(hook_name) = classify_trace2_commit_hook(child_class, &argv) {
+                    hook_children.insert((sid.to_string(), child_id), hook_name);
+                }
+            }
+            "child_exit" => {
+                let Some(child_id) = val.get("child_id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                if let Some(hook_name) = hook_children.get(&(sid.to_string(), child_id)) {
+                    let code_i64 = val.get("code").and_then(serde_json::Value::as_i64);
+                    if code_i64 != Some(0) {
+                        failed_hook = Some((
+                            hook_name.clone(),
+                            code_i64.and_then(|c| i32::try_from(c).ok()),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((hook_name, exit_code)) = failed_hook {
+        HookFailureEvidence::VerifiedTrace2 {
+            hook_name,
+            exit_code,
+        }
+    } else if saw_any_root_event {
+        HookFailureEvidence::Trace2NoHookFailure
+    } else {
+        HookFailureEvidence::Unavailable
+    }
+}
+
 pub(super) async fn read_trace2_hook_failure_evidence_async(
     trace2_path: &Path,
 ) -> HookFailureEvidence {

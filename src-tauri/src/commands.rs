@@ -66,7 +66,12 @@ pub use history::{
 };
 pub use m12::{
     repo_append_gitignore_in_state, repo_apply_hunk_in_state, repo_discard_files_in_state,
-    repo_prepare_discard_files_in_state,
+    repo_force_push_with_lease_in_state, repo_force_push_with_lease_with_sink,
+    repo_force_push_with_lease_with_sink_in_state, repo_get_stash_detail_in_state,
+    repo_list_stashes_in_state, repo_prepare_discard_files_in_state, repo_reset_commit_in_state,
+    repo_revert_abort_in_state, repo_revert_commit_in_state, repo_revert_continue_in_state,
+    repo_stash_apply_in_state, repo_stash_drop_in_state, repo_stash_pop_in_state,
+    repo_stash_save_in_state,
 };
 pub use network::{
     repo_fetch_in_state, repo_fetch_with_sink, repo_fetch_with_sink_in_state, repo_pull_in_state,
@@ -391,4 +396,93 @@ pub async fn repo_append_gitignore(
     request: ipc::AppendGitignoreRequest,
 ) -> Result<ipc::AppendGitignoreResponse, ipc::AppError> {
     repo_append_gitignore_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 纯只读列出当前仓库全部 Stash 条目（12A.1 真实实现）
+#[tauri::command]
+pub async fn repo_list_stashes(
+    request: ipc::StashListRequest,
+) -> Result<ipc::StashListResponse, ipc::AppError> {
+    repo_list_stashes_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 按稳定 `expectedStashOid` 纯只读获取指定 Stash 的元数据、变更文件列表与 Diff 预览（12A.1 真实实现）
+#[tauri::command]
+pub async fn repo_get_stash_detail(
+    request: ipc::StashDetailRequest,
+) -> Result<ipc::StashDetailResponse, ipc::AppError> {
+    repo_get_stash_detail_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内创建 Stash（支持可选自定义备注、`-u` 与 `--keep-index`，12B.2 真实实现）
+#[tauri::command]
+pub async fn repo_stash_save(
+    request: ipc::StashSaveRequest,
+) -> Result<ipc::StashSaveResponse, ipc::AppError> {
+    repo_stash_save_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内按稳定 `expectedStashOid` 应用 Stash 并保留原条目（12B.2 真实实现）
+#[tauri::command]
+pub async fn repo_stash_apply(
+    request: ipc::StashApplyRequest,
+) -> Result<ipc::StashMutationResponse, ipc::AppError> {
+    repo_stash_apply_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内按稳定 `expectedStashOid` 弹出 Stash，仅在干净无冲突成功后删除该精确条目（12B.2 真实实现）
+#[tauri::command]
+pub async fn repo_stash_pop(
+    request: ipc::StashPopRequest,
+) -> Result<ipc::StashMutationResponse, ipc::AppError> {
+    repo_stash_pop_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内按稳定 `expectedStashOid` 重新匹配当前 reflog 后精确删除对应 Stash（12B.2 真实实现）
+#[tauri::command]
+pub async fn repo_stash_drop(
+    request: ipc::StashDropRequest,
+) -> Result<ipc::StashMutationResponse, ipc::AppError> {
+    repo_stash_drop_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内对指定历史提交执行 Revert（支持合并提交 mainline 与 noCommit，12C.1 真实实现）
+#[tauri::command]
+pub async fn repo_revert_commit(
+    request: ipc::RevertCommitRequest,
+) -> Result<ipc::RevertCommitResponse, ipc::AppError> {
+    repo_revert_commit_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内继续进行中的 Revert（非交互 `GIT_EDITOR=true`，12C.1 真实实现）
+#[tauri::command]
+pub async fn repo_revert_continue(
+    request: ipc::RevertContinueRequest,
+) -> Result<ipc::RevertCommitResponse, ipc::AppError> {
+    repo_revert_continue_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内中止进行中的 Revert 并恢复清晰状态（12C.1 真实实现）
+#[tauri::command]
+pub async fn repo_revert_abort(
+    request: ipc::RevertAbortRequest,
+) -> Result<ipc::RevertCommitResponse, ipc::AppError> {
+    repo_revert_abort_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内按 Soft / Mixed / Hard 模式重置当前分支至目标提交（12C.1 真实实现）
+#[tauri::command]
+pub async fn repo_reset_commit(
+    request: ipc::ResetCommitRequest,
+) -> Result<ipc::ResetCommitResponse, ipc::AppError> {
+    repo_reset_commit_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内执行显式预期 OID 租约安全强推（固定 `--force-with-lease=<ref>:<expected_oid>`）并通过 Channel 实时推送同步帧（12C.1 真实实现）
+#[tauri::command]
+pub async fn repo_force_push_with_lease(
+    request: ipc::ForcePushWithLeaseRequest,
+    on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
+    repo_force_push_with_lease_in_state(&crate::AppState::shared(), request, on_event).await
 }

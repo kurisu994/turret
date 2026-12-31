@@ -23,9 +23,41 @@ use std::time::Duration;
 /// 当前仍处于后台持续监管重试清理的未确认同步进程树计数（供诊断与单元测试验证监管责任保留）
 static UNCONFIRMED_SYNC_PROCESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// 测试专用：累计进入后台未确认进程树监管链路的次数（单调递增，避免并发回收时序抖动）
+#[cfg(test)]
+static RETAINED_UNCONFIRMED_SYNC_PROCESS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// 测试专用：在真实完成进程树终止后注入的退出未确认/终止失败结果（W3A-R3-P1-10）
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SyncExecTerminationFault {
+    ExitUnconfirmed(String),
+    TerminationFailed(String),
+}
+
+/// stdout 原始字节块实时观察者类型别名
+pub(super) type SyncStdoutChunkObserver = Box<dyn FnMut(&[u8]) + Send>;
+
+/// 同步 Git 子进程执行的可选实时观测与测试故障注入参数
+#[derive(Default)]
+pub(super) struct SyncExecOptions {
+    /// stdout 原始字节块实时观察者（严格在 64 KiB 诊断尾部裁剪之前接收全部原始块，W3A-R3-P1-06）
+    pub(super) on_stdout_chunk: Option<SyncStdoutChunkObserver>,
+    /// 测试专用：真实终止测试子进程后替换清理确认状态以验证监管回收链路（W3A-R3-P1-10）
+    #[cfg(test)]
+    pub(super) termination_fault: Option<SyncExecTerminationFault>,
+}
+
 /// 返回当前仍由后台持续监管的未确认同步进程树数量
 pub fn unconfirmed_sync_process_tree_count() -> usize {
     UNCONFIRMED_SYNC_PROCESS_COUNT.load(Ordering::Acquire)
+}
+
+/// 测试专用：返回累计进入未确认进程树监管链路的次数
+#[cfg(test)]
+pub(crate) fn retained_unconfirmed_sync_process_total_for_test() -> usize {
+    RETAINED_UNCONFIRMED_SYNC_PROCESS_TOTAL.load(Ordering::Acquire)
 }
 
 /// 保留未能确认退出的 `ProcessTreeHandle` 监管责任：
@@ -35,6 +67,8 @@ fn retain_unconfirmed_sync_process_tree(
     mut tree: platform::ProcessTreeHandle,
     root_exited_early: bool,
 ) {
+    #[cfg(test)]
+    RETAINED_UNCONFIRMED_SYNC_PROCESS_TOTAL.fetch_add(1, Ordering::AcqRel);
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         UNCONFIRMED_SYNC_PROCESS_COUNT.fetch_add(1, Ordering::AcqRel);
         rt.spawn(async move {
@@ -75,12 +109,71 @@ fn retain_unconfirmed_sync_process_tree(
 /// - 全程使用 `std::pin::pin!` + `std::future::poll_fn`（零 `tokio::select!`）。
 pub(super) async fn run_sync_git_command(
     env_state: &EnvFixState,
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     emitter: Arc<SyncFrameEmitter>,
     auth_mode: SyncAuthMode,
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<SyncGitExecOutcome, AppError> {
+    run_sync_git_command_with_pre_spawn(
+        env_state,
+        cmd,
+        emitter,
+        auth_mode,
+        cancel,
+        timeout,
+        || Ok(()),
+    )
+    .await
+}
+
+/// 支持在紧邻 `spawn_supervised_async` 前执行零 `.await` 同步守卫（并可返回跨越 spawn 边界的 `SessionLaunchPermit`）的同步子进程执行器
+pub(super) async fn run_sync_git_command_with_pre_spawn<F, P>(
+    env_state: &EnvFixState,
+    cmd: std::process::Command,
+    emitter: Arc<SyncFrameEmitter>,
+    auth_mode: SyncAuthMode,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    pre_spawn_check: F,
+) -> Result<SyncGitExecOutcome, AppError>
+where
+    F: FnOnce() -> Result<P, AppError>,
+{
+    run_sync_git_command_with_options(
+        env_state,
+        cmd,
+        emitter,
+        auth_mode,
+        cancel,
+        timeout,
+        pre_spawn_check,
+        SyncExecOptions::default(),
+    )
+    .await
+}
+
+/// 支持紧邻 spawn 前零 `.await` 同步守卫、未裁剪 stdout 原始字节块实时观察者与测试终止故障注入的同步子进程执行器（W3A-R3-P1-06 / W3A-R3-P1-10）
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_sync_git_command_with_options<F, P>(
+    env_state: &EnvFixState,
+    mut cmd: std::process::Command,
+    emitter: Arc<SyncFrameEmitter>,
+    auth_mode: SyncAuthMode,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    pre_spawn_check: F,
+    options: SyncExecOptions,
+) -> Result<SyncGitExecOutcome, AppError>
+where
+    F: FnOnce() -> Result<P, AppError>,
+{
+    let SyncExecOptions {
+        mut on_stdout_chunk,
+        #[cfg(test)]
+        mut termination_fault,
+    } = options;
+
     if cancel.is_cancelled() {
         return Ok(SyncGitExecOutcome {
             output: CommandOutput {
@@ -92,8 +185,11 @@ pub(super) async fn run_sync_git_command(
                 timed_out: false,
                 stream_drain_timed_out: false,
             },
+            spawned: false,
             root_succeeded: false,
             cleanup_outcome: SyncProcessCleanupOutcome::ConfirmedExited,
+            stdout_truncated: false,
+            stdout_stream_incomplete: false,
         });
     }
 
@@ -112,7 +208,49 @@ pub(super) async fn run_sync_git_command(
         cmd.env("PATH", env_state.merged_path_env());
     }
 
-    let (mut child, mut tree) = platform::spawn_supervised_async(cmd).map_err(|err| {
+    if cancel.is_cancelled() {
+        return Ok(SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: true,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            },
+            spawned: false,
+            root_succeeded: false,
+            cleanup_outcome: SyncProcessCleanupOutcome::ConfirmedExited,
+            stdout_truncated: false,
+            stdout_stream_incomplete: false,
+        });
+    }
+    let launch_permit = pre_spawn_check()?;
+    // W3A-R2-P1-14：在同步守卫完成后、持有会话启动许可期间原子复核取消并获取取消启动门控，杜绝 pre_spawn_check 期间取消后仍 spawn
+    let Some(cancel_permit) = cancel.try_acquire_spawn_permit() else {
+        drop(launch_permit);
+        return Ok(SyncGitExecOutcome {
+            output: CommandOutput {
+                status_code: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cancelled: true,
+                timed_out: false,
+                stream_drain_timed_out: false,
+            },
+            spawned: false,
+            root_succeeded: false,
+            cleanup_outcome: SyncProcessCleanupOutcome::ConfirmedExited,
+            stdout_truncated: false,
+            stdout_stream_incomplete: false,
+        });
+    };
+    let spawn_res = platform::spawn_supervised_async(cmd);
+    drop(cancel_permit);
+    drop(launch_permit);
+    let (mut child, mut tree) = spawn_res.map_err(|err| {
         AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
     })?;
 
@@ -133,6 +271,10 @@ pub(super) async fn run_sync_git_command(
     let out_tail_ref = Arc::clone(&stdout_tail);
     let mut stdout_task = child.spawn_stdout_consumer(
         move |chunk| {
+            // W3A-R3-P1-06：先于 64 KiB 尾部裁剪将完整原始字节块喂给流式观察者
+            if let Some(observer) = on_stdout_chunk.as_mut() {
+                observer(chunk);
+            }
             lock_std_mutex(&out_tail_ref).push_bytes(chunk);
         },
         pipe_monitor.clone(),
@@ -263,7 +405,7 @@ pub(super) async fn run_sync_git_command(
         extract_closed.store(true, Ordering::SeqCst);
         let root_exited_early = status_opt.is_some();
         if let Some(tree) = guard.tree.as_mut() {
-            let term_outcome = tree
+            let real_term_outcome = tree
                 .terminate_tree_async(
                     root_exited_early,
                     PROCESS_TERM_GRACE,
@@ -277,6 +419,21 @@ pub(super) async fn run_sync_git_command(
                     },
                 )
                 .await;
+            // W3A-R3-P1-10：先真实终止并清理测试子进程确保零失控残留，再按测试注入故障进入真实未确认监管回收链路
+            #[cfg(test)]
+            let term_outcome = match termination_fault.take() {
+                Some(SyncExecTerminationFault::ExitUnconfirmed(detail)) => {
+                    let _ = real_term_outcome;
+                    platform::TerminationOutcome::ExitUnconfirmed(detail)
+                }
+                Some(SyncExecTerminationFault::TerminationFailed(detail)) => {
+                    let _ = real_term_outcome;
+                    platform::TerminationOutcome::TerminationFailed(detail)
+                }
+                None => real_term_outcome,
+            };
+            #[cfg(not(test))]
+            let term_outcome = real_term_outcome;
             match term_outcome {
                 platform::TerminationOutcome::ConfirmedExited => {
                     if status_opt.is_none() {
@@ -436,6 +593,18 @@ pub(super) async fn run_sync_git_command(
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(fault) = termination_fault.take() {
+            guard.completed_cleanly = false;
+            cleanup_outcome = match fault {
+                SyncExecTerminationFault::ExitUnconfirmed(detail) => {
+                    SyncProcessCleanupOutcome::ExitUnconfirmed(detail)
+                }
+                SyncExecTerminationFault::TerminationFailed(detail) => {
+                    SyncProcessCleanupOutcome::TerminationFailed(detail)
+                }
+            };
+        }
         if cleanup_outcome.is_unconfirmed() {
             if let Some(retained_tree) = guard.tree.take() {
                 retain_unconfirmed_sync_process_tree(retained_tree, true);
@@ -457,7 +626,14 @@ pub(super) async fn run_sync_git_command(
         };
     }
 
-    let stdout_bytes = lock_std_mutex(&stdout_tail).take_bytes();
+    let (stdout_bytes, stdout_truncated) = {
+        let mut tail = lock_std_mutex(&stdout_tail);
+        let truncated = tail.is_truncated();
+        (tail.take_bytes(), truncated)
+    };
+    let stdout_stream_incomplete = !pipe_monitor.is_stdout_eof()
+        || pipe_monitor.has_read_failure()
+        || stream_drain_timed_out;
     let stderr_bytes = lock_std_mutex(&stderr_consumer).finish_and_take_tail();
     extract_closed.store(true, Ordering::SeqCst);
 
@@ -473,7 +649,10 @@ pub(super) async fn run_sync_git_command(
             timed_out,
             stream_drain_timed_out,
         },
+        spawned: true,
         root_succeeded,
         cleanup_outcome,
+        stdout_truncated,
+        stdout_stream_incomplete,
     })
 }

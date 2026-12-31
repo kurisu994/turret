@@ -1,5 +1,125 @@
 use super::*;
 
+/// 仅测试用：单条数据目录访问记录（操作标签，目标路径）
+#[cfg(test)]
+type TestDataDirAccessEntry = (String, PathBuf);
+
+/// 仅测试用：实例数据目录访问日志弱引用
+#[cfg(test)]
+type TestDataDirAccessLogWeak = std::sync::Weak<StdMutex<Vec<TestDataDirAccessEntry>>>;
+
+/// 仅测试用：诱饵目录读写命中快照 `(read_hits, write_hits)`
+#[cfg(test)]
+pub(crate) type TestDecoyHitPair = (Vec<TestDataDirAccessEntry>, Vec<TestDataDirAccessEntry>);
+
+/// 仅测试用：已注册诱饵应用数据目录监测条目（记录原始/规范路径与读写命中证据，W3A-R3-P1-12）
+#[cfg(test)]
+#[derive(Debug)]
+struct TestDecoyDirEntry {
+    raw_dir: PathBuf,
+    canonical_dir: PathBuf,
+    read_hits: Vec<TestDataDirAccessEntry>,
+    write_hits: Vec<TestDataDirAccessEntry>,
+}
+
+/// 仅测试用：全局测试诱饵目录监测表与 `bookmark_lock -> 实例访问日志` 弱引用映射（零平台条件编译）
+#[cfg(test)]
+#[derive(Default)]
+struct TestDataDirAuditRegistry {
+    next_decoy_id: u64,
+    decoys: HashMap<u64, TestDecoyDirEntry>,
+    bookmark_lock_logs: HashMap<usize, TestDataDirAccessLogWeak>,
+}
+
+#[cfg(test)]
+fn shared_test_data_dir_audit_registry() -> &'static StdMutex<TestDataDirAuditRegistry> {
+    static REGISTRY: OnceLock<StdMutex<TestDataDirAuditRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(TestDataDirAuditRegistry::default()))
+}
+
+#[cfg(test)]
+fn test_path_is_within_or_equal(candidate: &std::path::Path, base: &std::path::Path) -> bool {
+    candidate == base || candidate.starts_with(base)
+}
+
+#[cfg(test)]
+fn test_normalize_audit_path(path: &std::path::Path) -> PathBuf {
+    if let Ok(canon) = normalize_path_lexical_and_canonical(path) {
+        return canon;
+    }
+    if !path.is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let joined = cwd.join(path);
+            if let Ok(canon) = normalize_path_lexical_and_canonical(&joined) {
+                return canon;
+            }
+            return joined;
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+fn test_path_matches_decoy_dir(
+    target_raw: &std::path::Path,
+    target_canon: &std::path::Path,
+    decoy_raw: &std::path::Path,
+    decoy_canon: &std::path::Path,
+) -> bool {
+    if test_path_is_within_or_equal(target_canon, decoy_canon)
+        || test_path_is_within_or_equal(target_raw, decoy_raw)
+    {
+        return true;
+    }
+    if crate::platform::current_platform() == crate::platform::PlatformTarget::Windows {
+        let normalize_win = |p: &std::path::Path| {
+            let s = p.to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| s.strip_prefix(r"\\?\").map(ToString::to_string))
+                .unwrap_or_else(|| s.into_owned());
+            crate::platform::normalize_os_path(&stripped, crate::platform::PlatformTarget::Windows)
+                .git_path
+                .to_ascii_lowercase()
+        };
+        let t = normalize_win(target_canon);
+        let d = normalize_win(decoy_canon);
+        let d_prefix = if d.ends_with('/') {
+            d.clone()
+        } else {
+            format!("{d}/")
+        };
+        return t == d || t.starts_with(&d_prefix);
+    }
+    false
+}
+
+#[cfg(test)]
+fn record_decoy_hits_locked(
+    registry: &mut TestDataDirAuditRegistry,
+    op_label: &str,
+    target_raw: &std::path::Path,
+    target_canon: &std::path::Path,
+    is_write: bool,
+) {
+    for entry in registry.decoys.values_mut() {
+        if test_path_matches_decoy_dir(
+            target_raw,
+            target_canon,
+            &entry.raw_dir,
+            &entry.canonical_dir,
+        ) {
+            let hit = (op_label.to_string(), target_canon.to_path_buf());
+            if is_write {
+                entry.write_hits.push(hit);
+            } else {
+                entry.read_hits.push(hit);
+            }
+        }
+    }
+}
+
 /// `AppState` 构造期冻结的废纸篓投递策略（P0-07：杜绝运行期重复解析 env 与隔离态误进真实系统废纸篓）
 #[derive(Debug, Clone)]
 enum AppTrashPolicy {
@@ -226,6 +346,9 @@ pub struct AppState {
     pub repo_manager: Arc<crate::repo_manager::RepoManager>,
     pub watcher_registry: Arc<crate::watcher::RepoWatcherRegistry>,
     trash_policy: AppTrashPolicy,
+    /// 仅测试用：与所属 `RepoManager` 共享的持久化应用数据目录访问审计日志（W3A-R3-P1-12）
+    #[cfg(test)]
+    data_dir_access_log: Arc<StdMutex<Vec<(String, PathBuf)>>>,
 }
 
 impl AppState {
@@ -234,11 +357,15 @@ impl AppState {
         let repo_manager = Arc::clone(crate::repo_manager::RepoManager::shared());
         let watcher_registry = Arc::clone(crate::watcher::RepoWatcherRegistry::shared());
         repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
+        #[cfg(test)]
+        let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         Self {
             env_fix: crate::env_fix::EnvFixState::shared().clone(),
             repo_manager,
             watcher_registry,
             trash_policy: AppTrashPolicy::ProcessDefault,
+            #[cfg(test)]
+            data_dir_access_log,
         }
     }
 
@@ -247,11 +374,15 @@ impl AppState {
         let repo_manager = crate::repo_manager::RepoManager::new_shared(env_fix.clone());
         let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
         repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
+        #[cfg(test)]
+        let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         Self {
             env_fix,
             repo_manager,
             watcher_registry,
             trash_policy: AppTrashPolicy::ProcessDefault,
+            #[cfg(test)]
+            data_dir_access_log,
         }
     }
 
@@ -272,6 +403,8 @@ impl AppState {
             data_dir_buf,
             Arc::clone(&watcher_registry),
         );
+        #[cfg(test)]
+        let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         // 与 RepoManager 共享构造期单次冻结结果（P0-07：确保冻结失败状态在 AppState 与独立 RepoHandle 入口 100% 同源传递）
         let frozen_trash = match repo_manager.isolated_trash_policy() {
             crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(dir) => Ok(dir.clone()),
@@ -285,7 +418,182 @@ impl AppState {
             repo_manager,
             watcher_registry,
             trash_policy: AppTrashPolicy::Isolated(frozen_trash),
+            #[cfg(test)]
+            data_dir_access_log,
         }
+    }
+
+    /// 解析当前 `AppState` 绑定的应用数据目录，供同实例布局读写入口使用（未绑定目录且未初始化隔离运行时按 fail-closed 拒绝）
+    fn resolve_state_layout_data_dir(&self) -> Result<PathBuf, ipc::AppError> {
+        if let Some(configured) = self.repo_manager.configured_data_dir() {
+            return Ok(configured);
+        }
+        if let Some(iso) = get_initialized_isolated_runtime()? {
+            return Ok(iso.app_data_dir.clone());
+        }
+        Err(ipc::AppError::io_error(
+            "当前 AppState 未绑定应用数据目录，已拒绝读取或写入布局文件",
+        ))
+    }
+
+    /// 在当前 `AppState` 绑定的应用数据目录上加载指定窗口与仓库的布局快照（W3A-R3-P1-12）
+    pub fn layout_load_in_state(
+        &self,
+        repo_id: Option<String>,
+        window_kind: ipc::WindowKind,
+    ) -> Result<ipc::LayoutSnapshot, ipc::AppError> {
+        let dir = self.resolve_state_layout_data_dir()?;
+        super::layout_io::layout_load_in_state_with_dir(self, &dir, repo_id, window_kind)
+    }
+
+    /// 在当前 `AppState` 绑定的应用数据目录上原子保存布局快照（W3A-R3-P1-12）
+    pub fn layout_save_in_state(&self, layout: ipc::LayoutSnapshot) -> Result<(), ipc::AppError> {
+        let dir = self.resolve_state_layout_data_dir()?;
+        super::layout_io::layout_save_in_state_with_dir(self, &dir, layout)
+    }
+
+    /// 在当前 `AppState` 同一个实例上执行共享双向 IPC 冒烟校验并返回结构化报告（W3A-R3-P1-12）
+    pub async fn execute_ipc_smoke_report_in_state(
+        &self,
+        app_data_dir: Result<PathBuf, String>,
+        main_window_label: Option<String>,
+        mode: &str,
+    ) -> Result<IpcSmokeReport, ipc::AppError> {
+        super::smoke_report::execute_ipc_smoke_report_in_state(
+            self,
+            app_data_dir,
+            main_window_label,
+            mode,
+        )
+        .await
+    }
+
+    /// 仅测试用：将本次持久化应用数据目录/文件访问记入当前实例访问日志并触发全局诱饵监测（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn record_test_data_dir_access(
+        &self,
+        op_label: &str,
+        target_path: &std::path::Path,
+        is_write: bool,
+    ) {
+        Self::record_test_data_dir_access_for_log(
+            &self.data_dir_access_log,
+            op_label,
+            target_path,
+            is_write,
+        );
+    }
+
+    /// 仅测试用：获取当前 `AppState`（含共享 `RepoManager`）累积的数据目录访问日志快照（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn data_dir_access_log_snapshot(&self) -> Vec<(String, PathBuf)> {
+        lock_mutex(&self.data_dir_access_log).clone()
+    }
+
+    /// 仅测试用：仅登记全局诱饵目录监测（用于不携带 `AppState` 的纯目录读写入口，W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn record_test_data_dir_access_global(
+        op_label: &str,
+        target_path: &std::path::Path,
+        is_write: bool,
+    ) {
+        let target_canon = test_normalize_audit_path(target_path);
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        record_decoy_hits_locked(&mut reg, op_label, target_path, &target_canon, is_write);
+    }
+
+    /// 仅测试用：向指定实例访问日志登记本次访问并同步检查全局诱饵目录监测表（严格不嵌套持锁，W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn record_test_data_dir_access_for_log(
+        log: &Arc<StdMutex<Vec<(String, PathBuf)>>>,
+        op_label: &str,
+        target_path: &std::path::Path,
+        is_write: bool,
+    ) {
+        let target_canon = test_normalize_audit_path(target_path);
+        {
+            let mut log_guard = lock_mutex(log);
+            log_guard.push((op_label.to_string(), target_canon.clone()));
+        }
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        record_decoy_hits_locked(&mut reg, op_label, target_path, &target_canon, is_write);
+    }
+
+    /// 仅测试用：将 `RepoManager::bookmark_lock` 地址与实例访问日志弱引用关联，使后台阻塞书签读写也能回写同实例日志（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn register_test_bookmark_lock_log(
+        lock_key: usize,
+        log: std::sync::Weak<StdMutex<Vec<(String, PathBuf)>>>,
+    ) {
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        reg.bookmark_lock_logs.insert(lock_key, log);
+    }
+
+    /// 仅测试用：在 `RepoManager` 析构时清理对应的 `bookmark_lock` 访问日志弱引用（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn unregister_test_bookmark_lock_log(lock_key: usize) {
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        reg.bookmark_lock_logs.remove(&lock_key);
+    }
+
+    /// 仅测试用：通过书签锁地址定位所属实例访问日志并同步登记全局诱饵监测（严守不嵌套持锁，W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn record_test_bookmark_access_by_lock(
+        lock_key: Option<usize>,
+        op_label: &str,
+        target_path: &std::path::Path,
+        is_write: bool,
+    ) {
+        let target_canon = test_normalize_audit_path(target_path);
+        let maybe_log = {
+            let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+            record_decoy_hits_locked(&mut reg, op_label, target_path, &target_canon, is_write);
+            lock_key.and_then(|key| {
+                reg.bookmark_lock_logs
+                    .get(&key)
+                    .and_then(std::sync::Weak::upgrade)
+            })
+        };
+        if let Some(log) = maybe_log {
+            let mut log_guard = lock_mutex(&log);
+            log_guard.push((op_label.to_string(), target_canon));
+        }
+    }
+
+    /// 仅测试用：注册一个测试诱饵应用数据目录，返回供核验与注销使用的唯一监测令牌（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn register_test_decoy_dir(decoy_dir: &std::path::Path) -> u64 {
+        let canonical_dir = test_normalize_audit_path(decoy_dir);
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        reg.next_decoy_id = reg.next_decoy_id.saturating_add(1).max(1);
+        let id = reg.next_decoy_id;
+        reg.decoys.insert(
+            id,
+            TestDecoyDirEntry {
+                raw_dir: decoy_dir.to_path_buf(),
+                canonical_dir,
+                read_hits: Vec::new(),
+                write_hits: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// 仅测试用：注销已注册的测试诱饵应用数据目录监测（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn unregister_test_decoy_dir(token_id: u64) {
+        let mut reg = lock_mutex(shared_test_data_dir_audit_registry());
+        reg.decoys.remove(&token_id);
+    }
+
+    /// 仅测试用：快照指定诱饵目录令牌累积的 `(read_hits, write_hits)` 证据列表（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn snapshot_test_decoy_hits(token_id: u64) -> TestDecoyHitPair {
+        let reg = lock_mutex(shared_test_data_dir_audit_registry());
+        reg.decoys
+            .get(&token_id)
+            .map(|entry| (entry.read_hits.clone(), entry.write_hits.clone()))
+            .unwrap_or_default()
     }
 
     /// 按当前冻结的 `AppState`、`RepoManager` 挂载策略与进程隔离运行态解析显式废纸篓投递目标（P0-07 / P1-N01 / P0-R7-06 / P1-R8-02）：
@@ -302,22 +610,38 @@ impl AppState {
             AppTrashPolicy::Isolated(Ok(cached_trash_dir)) => match repo_policy {
                 crate::repo_manager::IsolatedTrashPolicy::FreezeFailed(err) => Err(err),
                 crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(mgr_trash_dir) => {
+                    #[cfg(test)]
+                    self.record_test_data_dir_access("resolve_trash_target", &mgr_trash_dir, false);
                     let ready = ensure_isolated_trash_dir_ready(&mgr_trash_dir)?;
                     Ok(crate::platform::TrashTarget::IsolatedDir(ready))
                 }
                 crate::repo_manager::IsolatedTrashPolicy::NotExplicitlyIsolated => {
+                    #[cfg(test)]
+                    self.record_test_data_dir_access(
+                        "resolve_trash_target",
+                        cached_trash_dir,
+                        false,
+                    );
                     let ready = ensure_isolated_trash_dir_ready(cached_trash_dir)?;
                     Ok(crate::platform::TrashTarget::IsolatedDir(ready))
                 }
             },
             AppTrashPolicy::ProcessDefault => match repo_policy {
                 crate::repo_manager::IsolatedTrashPolicy::IsolatedDir(trash_dir) => {
+                    #[cfg(test)]
+                    self.record_test_data_dir_access("resolve_trash_target", &trash_dir, false);
                     let ready = ensure_isolated_trash_dir_ready(&trash_dir)?;
                     Ok(crate::platform::TrashTarget::IsolatedDir(ready))
                 }
                 crate::repo_manager::IsolatedTrashPolicy::FreezeFailed(err) => Err(err),
                 crate::repo_manager::IsolatedTrashPolicy::NotExplicitlyIsolated => {
                     if let Some(iso) = process_iso {
+                        #[cfg(test)]
+                        self.record_test_data_dir_access(
+                            "resolve_trash_target",
+                            &iso.trash_dir,
+                            false,
+                        );
                         let ready = ensure_isolated_trash_dir_ready(&iso.trash_dir)?;
                         return Ok(crate::platform::TrashTarget::IsolatedDir(ready));
                     }

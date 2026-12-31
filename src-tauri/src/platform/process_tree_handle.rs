@@ -113,6 +113,11 @@ impl ProcessTreeHandle {
         self.pipe_monitor = monitor;
     }
 
+    /// 绑定“是否已实际发送终止信号”观测标志，用于精确区分发信号前的自然退出与发信号后的受控终止（W3A-R3-P1-02）
+    pub fn set_signal_sent_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.inner.set_signal_sent_flag(flag);
+    }
+
     /// 返回当前关联的输出管道 EOF 观测器引用
     pub fn pipe_eof_monitor(&self) -> &PipeEofMonitor {
         &self.pipe_monitor

@@ -16,21 +16,44 @@ pub struct IpcSmokeReport {
     pub passed: bool,
 }
 
-/// 执行共享双向 IPC 冒烟校验并返回结构化报告
-pub async fn execute_ipc_smoke_report(
+impl IpcSmokeReport {
+    /// 在显式传入的同一个 `AppState` 上执行完整双向 IPC 冒烟报告（W3A-R3-P1-12）
+    pub async fn execute_in_state(
+        smoke_state: &AppState,
+        app_data_dir: Result<PathBuf, String>,
+        main_window_label: Option<String>,
+        mode: &str,
+    ) -> Result<Self, ipc::AppError> {
+        execute_ipc_smoke_report_in_state(smoke_state, app_data_dir, main_window_label, mode).await
+    }
+}
+
+/// 在显式传入的同一个 `AppState` 实例上执行共享双向 IPC 冒烟校验并返回结构化报告（W3A-R3-P1-12）：
+/// - 先校验 `app_data_dir` 与 `smoke_state` 绑定目录严格一致；
+/// - 全程复用同一个 `smoke_state` 执行基础 IPC、真实 `bookmarks_list_in_state`、真实 `layout_load_in_state` 与全部 11 个 Wave 3A 命令往返。
+pub async fn execute_ipc_smoke_report_in_state(
+    smoke_state: &AppState,
     app_data_dir: Result<PathBuf, String>,
     main_window_label: Option<String>,
     mode: &str,
 ) -> Result<IpcSmokeReport, ipc::AppError> {
     use crate::ipc::{
         AiCommitMode, AiGenerateCommitRequest, AppBootstrapResponse, AppError, AppErrorCode,
-        CommitRequest, PingResponse, MIN_WINDOW_WIDTH,
+        CommitRequest, PingResponse, WindowKind, MIN_WINDOW_WIDTH,
     };
 
-    let ping_val = dispatch_ipc_smoke(
+    let resolved_dir = app_data_dir.map_err(|err| {
+        AppError::io_error(format!(
+            "Failed to resolve application data directory in smoke: {err}"
+        ))
+    })?;
+    super::smoke::resolve_consistent_smoke_data_dir(smoke_state, Some(resolved_dir.clone()))?;
+
+    let ping_val = dispatch_ipc_smoke_in_state(
+        smoke_state,
         "ping",
         serde_json::json!({ "request": { "nonce": "tauri-smoke-10p" } }),
-        None,
+        Some(resolved_dir.clone()),
     )
     .await?;
     let ping: PingResponse = serde_json::from_value(ping_val)
@@ -41,19 +64,42 @@ pub async fn execute_ipc_smoke_report(
         ));
     }
 
-    let resolved_dir = app_data_dir.map_err(|err| {
-        AppError::io_error(format!(
-            "Failed to resolve application data directory in smoke: {err}"
-        ))
-    })?;
-    let bootstrap_val =
-        dispatch_ipc_smoke("app_bootstrap", serde_json::json!({}), Some(resolved_dir)).await?;
+    let bootstrap_val = dispatch_ipc_smoke_in_state(
+        smoke_state,
+        "app_bootstrap",
+        serde_json::json!({}),
+        Some(resolved_dir.clone()),
+    )
+    .await?;
     let bootstrap: AppBootstrapResponse = serde_json::from_value(bootstrap_val).map_err(|err| {
         AppError::serialization_error(format!("Invalid bootstrap response: {err}"))
     })?;
     if bootstrap.app_name != "Turret" || !bootstrap.default_layout.has_valid_column_ratios() {
         return Err(AppError::internal_error(
             "Bootstrap smoke response failed appName or column ratio verification",
+        ));
+    }
+
+    // W3A-R3-P1-12：在同一个 `smoke_state` 实例上真实执行书签与布局读取，验证均严格落到 `resolved_dir` 并登记在同实例审计日志中
+    let smoke_bookmarks = commands::bookmarks_list_in_state(smoke_state).await?;
+    if smoke_bookmarks.schema_version == 0 {
+        return Err(AppError::internal_error(
+            "Smoke bookmarks_list_in_state returned invalid schemaVersion 0",
+        ));
+    }
+    let smoke_layout = if smoke_state.repo_manager.configured_data_dir().is_some() {
+        smoke_state.layout_load_in_state(None, WindowKind::Main)?
+    } else {
+        super::layout_io::layout_load_in_state_with_dir(
+            smoke_state,
+            &resolved_dir,
+            None,
+            WindowKind::Main,
+        )?
+    };
+    if !smoke_layout.has_valid_column_ratios() {
+        return Err(AppError::internal_error(
+            "Smoke layout_load_in_state returned invalid layout column ratios",
         ));
     }
 
@@ -81,10 +127,11 @@ pub async fn execute_ipc_smoke_report(
         expected_state_version: 1,
         expected_index_version: 1,
     };
-    let repo_commit_err = match dispatch_ipc_smoke(
+    let repo_commit_err = match dispatch_ipc_smoke_in_state(
+        smoke_state,
         "repo_commit",
         serde_json::json!({ "request": commit_req }),
-        None,
+        Some(resolved_dir.clone()),
     )
     .await
     {
@@ -111,10 +158,11 @@ pub async fn execute_ipc_smoke_report(
         expected_base_url: None,
         expected_model: None,
     };
-    let ai_err = match dispatch_ipc_smoke(
+    let ai_err = match dispatch_ipc_smoke_in_state(
+        smoke_state,
         "ai_generate_commit_message",
         serde_json::json!({ "request": ai_req, "onEvent": { "kind": "channel" } }),
-        None,
+        Some(resolved_dir.clone()),
     )
     .await
     {
@@ -127,6 +175,159 @@ pub async fn execute_ipc_smoke_report(
     };
     if ai_err.code != AppErrorCode::InvalidInput {
         return Err(ai_err);
+    }
+
+    // W3A-P2-02：对 Wave 3A 新增全部 11 个命令执行实际双向 IPC 冒烟分发往返校验（覆盖合法契约序列化与未注册仓 InvalidInput 精准拦截）
+    let sample_oid_a = "a".repeat(40);
+    let sample_oid_b = "b".repeat(40);
+    let wave3a_smoke_cases: [(&str, serde_json::Value); 11] = [
+        (
+            "repo_list_stashes",
+            serde_json::json!({ "request": { "repoId": "smoke-repo" } }),
+        ),
+        (
+            "repo_get_stash_detail",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "expectedStashOid": sample_oid_a,
+                }
+            }),
+        ),
+        (
+            "repo_stash_save",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "includeUntracked": false,
+                    "keepIndex": false,
+                    "operationId": "smoke-w3a-stash-save",
+                    "expectedStateVersion": 1,
+                    "expectedIndexVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_stash_apply",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "expectedStashOid": sample_oid_a,
+                    "restoreIndex": false,
+                    "operationId": "smoke-w3a-stash-apply",
+                    "expectedStateVersion": 1,
+                    "expectedIndexVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_stash_pop",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "expectedStashOid": sample_oid_a,
+                    "restoreIndex": false,
+                    "operationId": "smoke-w3a-stash-pop",
+                    "expectedStateVersion": 1,
+                    "expectedIndexVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_stash_drop",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "expectedStashOid": sample_oid_a,
+                    "operationId": "smoke-w3a-stash-drop",
+                    "expectedStateVersion": 1,
+                    "expectedIndexVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_revert_commit",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "targetCommitOid": sample_oid_a,
+                    "expectedHeadOid": sample_oid_b,
+                    "noCommit": false,
+                    "operationId": "smoke-w3a-revert",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_revert_continue",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "operationId": "smoke-w3a-revert-cont",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_revert_abort",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "operationId": "smoke-w3a-revert-abort",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_reset_commit",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "targetCommitOid": sample_oid_a,
+                    "mode": "Mixed",
+                    "expectedHeadOid": sample_oid_b,
+                    "operationId": "smoke-w3a-reset",
+                    "expectedStateVersion": 1,
+                    "expectedIndexVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_force_push_with_lease",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "remoteName": "origin",
+                    "expectedPushUrl": "file:///tmp/smoke-remote.git",
+                    "localBranch": "main",
+                    "expectedLocalOid": sample_oid_a,
+                    "remoteRef": "refs/heads/main",
+                    "expectedRemoteOid": sample_oid_b,
+                    "authMode": "nonInteractive",
+                    "operationId": "smoke-w3a-fpush",
+                    "expectedStateVersion": 1,
+                },
+                "onEvent": { "kind": "channel", "id": "smoke-w3a-ch" }
+            }),
+        ),
+    ];
+    for (cmd_name, cmd_payload) in wave3a_smoke_cases {
+        match dispatch_ipc_smoke_in_state(
+            smoke_state,
+            cmd_name,
+            cmd_payload,
+            Some(resolved_dir.clone()),
+        )
+        .await
+        {
+            Ok(_) => {
+                return Err(AppError::internal_error(format!(
+                    "{cmd_name} unexpectedly succeeded for unregistered smoke repo"
+                )));
+            }
+            Err(err) if err.code == AppErrorCode::InvalidInput => {}
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(IpcSmokeReport {
@@ -142,8 +343,24 @@ pub async fn execute_ipc_smoke_report(
         layout_900px,
         repo_commit_error_code: repo_commit_err.code,
         ai_generate_error_code: ai_err.code,
-        passed: REGISTERED_IPC_COMMANDS.len() == 40,
+        passed: REGISTERED_IPC_COMMANDS.len() == 51,
     })
+}
+
+/// 执行共享双向 IPC 冒烟校验并返回结构化报告（按 `app_data_dir` 构造并复用唯一隔离 `smoke_state` 委托执行）
+pub async fn execute_ipc_smoke_report(
+    app_data_dir: Result<PathBuf, String>,
+    main_window_label: Option<String>,
+    mode: &str,
+) -> Result<IpcSmokeReport, ipc::AppError> {
+    let resolved_dir = app_data_dir.map_err(|err| {
+        ipc::AppError::io_error(format!(
+            "Failed to resolve application data directory in smoke: {err}"
+        ))
+    })?;
+    // W3A-R2-P1-15 / W3A-R3-P1-12：全程复用同一个显式绑定隔离 `resolved_dir` 的 `AppState`，绝不回退 `AppState::shared()`
+    let smoke_state = super::smoke::resolve_or_create_smoke_app_state(&resolved_dir);
+    execute_ipc_smoke_report_in_state(&smoke_state, Ok(resolved_dir), main_window_label, mode).await
 }
 
 pub(crate) async fn run_real_tauri_ipc_smoke(app_handle: tauri::AppHandle) {

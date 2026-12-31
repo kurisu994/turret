@@ -234,7 +234,7 @@ pub(super) async fn normalize_and_validate_pure_fetch_source_ref(
     Ok(full_source_ref)
 }
 
-/// 核验 `remote.<remote>.fetch` 配置不存在写入本地 `refs/heads/*` 的危险目标映射（防止 `git fetch` 附带修改非预期本地分支）
+/// 核验 `remote.<remote>.fetch` 配置不存在写入本地 `refs/heads/*` 或非远端追踪引用的危险目标映射（防止 Fetch / Push 附带修改非预期本地分支）
 pub(super) async fn verify_remote_fetch_refspecs_do_not_target_local_heads(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -245,7 +245,9 @@ pub(super) async fn verify_remote_fetch_refspecs_do_not_target_local_heads(
     let args = [
         OsString::from("--no-optional-locks"),
         OsString::from("config"),
+        OsString::from("--null"),
         OsString::from("--get-all"),
+        OsString::from("--"),
         OsString::from(&key),
     ];
     let mut cmd = build_sync_git_command(
@@ -269,15 +271,39 @@ pub(super) async fn verify_remote_fetch_refspecs_do_not_target_local_heads(
         ));
     }
     if !out.success {
-        return Ok(());
+        // 仅当键明确不存在（exit 1 且 stderr 为空）时放行；配置文件损坏、超时或异常一律 fail-closed 拒写！
+        if out.status_code == Some(1) && out.stderr_lossy().trim().is_empty() {
+            return Ok(());
+        }
+        return Err(AppError::invalid_input(format!(
+            "无法安全读取远端 '{remote}' 的 fetch refspec 配置，已按安全策略拒绝写入"
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "unreadable_remote_fetch_refspec",
+            "remoteName": remote,
+        })));
     }
-    for line in out.stdout_lossy().lines() {
-        let spec = line.trim();
+    for raw_spec in out.stdout.split(|&b| b == 0) {
+        if raw_spec.is_empty() {
+            continue;
+        }
+        let spec = String::from_utf8_lossy(raw_spec).trim().to_string();
+        if spec.is_empty() || spec.starts_with('^') {
+            continue;
+        }
         if let Some((_, dst)) = spec.split_once(':') {
             let dst_norm = dst.trim();
-            if dst_norm == "refs/heads" || dst_norm.starts_with("refs/heads/") {
+            if dst_norm.is_empty() {
+                continue;
+            }
+            let targets_local_or_unqualified = dst_norm == "HEAD"
+                || dst_norm == "refs/heads"
+                || dst_norm.starts_with("refs/heads/")
+                || dst_norm == "refs/*"
+                || !dst_norm.starts_with("refs/");
+            if targets_local_or_unqualified {
                 return Err(AppError::invalid_input(format!(
-                    "远端 '{remote}' 的 fetch refspec 包含写入本地分支 refs/heads/* 的目标映射，已拒绝执行 Pull"
+                    "远端 '{remote}' 的 fetch refspec 包含可能写入本地分支或非安全目标的映射（'{dst_norm}'），已拒绝执行同步"
                 ))
                 .with_sanitized_details(serde_json::json!({
                     "reason": "unsafe_remote_fetch_refspec",

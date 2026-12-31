@@ -97,7 +97,17 @@ pub(super) fn build_rescan_failure_error(
             } else {
                 primary.code
             };
-            let retryable = primary.retryable || rescan_err.retryable;
+            let primary_forbids_retry = primary
+                .details
+                .as_ref()
+                .and_then(|d| d.get("autoRetryAllowed"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            let retryable = if primary_forbids_retry {
+                false
+            } else {
+                primary.retryable || rescan_err.retryable
+            };
             // C-R1-P1-04：若主错误（如 post-checkout Hook 失败）已证实写入成功，双重错误不得将其覆写为 false
             let write_succeeded = primary
                 .details
@@ -107,6 +117,7 @@ pub(super) fn build_rescan_failure_error(
                 .unwrap_or(false);
             let mut details = serde_json::json!({
                 "needsRecovery": true,
+                "rescanSucceeded": false,
                 "writeSucceeded": write_succeeded,
                 "operationId": effective_op_id,
                 "primaryError": primary.message,
@@ -116,7 +127,7 @@ pub(super) fn build_rescan_failure_error(
                 "rescanErrorCode": rescan_code_str,
                 "rescanDetails": rescan_err.details,
             });
-            // 保留单仓身份写后回读/重扫失败时的逐项落盘明细到顶层 details，避免被双重错误包装遮蔽
+            // 保留单仓身份写后回读/重扫失败与已启动子进程异常退出（W3A-R3-P1-08）时的关键风险字段到顶层 details，避免被双重错误遮蔽
             if let (Some(dst), Some(src)) = (
                 details.as_object_mut(),
                 primary
@@ -145,9 +156,29 @@ pub(super) fn build_rescan_failure_error(
                             dst.insert(key.to_string(), val.clone());
                         }
                     }
-                } else if !dst.contains_key("reason") {
-                    if let Some(reason_val) = src.get("reason") {
-                        dst.insert("reason".to_string(), reason_val.clone());
+                } else {
+                    for key in [
+                        "reason",
+                        "completedAction",
+                        "writeStarted",
+                        "processSpawned",
+                        "writeOutcomeUncertain",
+                        "writeOutcomeStatus",
+                        "autoRetryAllowed",
+                        "timedOut",
+                        "streamDrainTimedOut",
+                        "terminatedBySignal",
+                        "processFailureKind",
+                        "exitUnconfirmed",
+                        "stashPreserved",
+                        "preservationUncertain",
+                        "postProbeError",
+                    ] {
+                        if !dst.contains_key(key) {
+                            if let Some(val) = src.get(key) {
+                                dst.insert(key.to_string(), val.clone());
+                            }
+                        }
                     }
                 }
             }

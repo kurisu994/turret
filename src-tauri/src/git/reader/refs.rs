@@ -18,7 +18,7 @@ use crate::ipc::RefAheadBehind;
 use crate::ipc::RefEntry;
 use crate::ipc::RefKind;
 use crate::ipc::RefTreeSnapshot;
-use crate::repo_manager::RepoHandle;
+use crate::repo_manager::{RepoHandle, RepoSessionToken};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -109,27 +109,58 @@ pub async fn list_refs_with_env(
     request: ListRefsRequest,
     env_state: &EnvFixState,
 ) -> Result<RefTreeSnapshot, AppError> {
-    list_refs_with_env_internal(handle, request, env_state, None).await
+    let session_token = handle.session_token();
+    list_refs_for_session_with_env_internal(handle, &session_token, request, env_state, None).await
 }
 
+/// 在调用方传入的不可变 `RepoSessionToken` 约束下纯只读列出完整引用树快照（W3A-R2-P1-08）：
+/// 全程不重新从 `handle` 获取会话令牌，并在最后一次异步复核完成后零 await 核验同一代次。
+pub async fn list_refs_for_session_with_env(
+    handle: &RepoHandle,
+    session_token: &RepoSessionToken,
+    request: ListRefsRequest,
+    env_state: &EnvFixState,
+) -> Result<RefTreeSnapshot, AppError> {
+    list_refs_for_session_with_env_internal(handle, session_token, request, env_state, None).await
+}
+
+#[cfg(test)]
 pub(super) async fn list_refs_with_env_internal(
     handle: &RepoHandle,
     request: ListRefsRequest,
     env_state: &EnvFixState,
     mid_read_hook: Option<MidReadAttemptHook>,
 ) -> Result<RefTreeSnapshot, AppError> {
-    validate_handle_repo_id(handle, &request.repo_id)?;
     let session_token = handle.session_token();
-    verify_active_repo_session(handle, &session_token, "list_refs")?;
+    list_refs_for_session_with_env_internal(
+        handle,
+        &session_token,
+        request,
+        env_state,
+        mid_read_hook,
+    )
+    .await
+}
+
+pub(crate) async fn list_refs_for_session_with_env_internal(
+    handle: &RepoHandle,
+    session_token: &RepoSessionToken,
+    request: ListRefsRequest,
+    env_state: &EnvFixState,
+    mid_read_hook: Option<MidReadAttemptHook>,
+) -> Result<RefTreeSnapshot, AppError> {
+    validate_handle_repo_id(handle, &request.repo_id)?;
+    verify_active_repo_session(handle, session_token, "list_refs")?;
 
     let runner = ProcessRunner::new(env_state.clone()).with_extra_envs(handle.git_env_overrides());
 
     for attempt in 0..=MAX_SCAN_CONSISTENCY_RETRIES {
-        verify_active_repo_session(handle, &session_token, "list_refs")?;
+        verify_active_repo_session(handle, session_token, "list_refs")?;
 
         // 0. 读取前同步权威快照，避免将旧 state_version 与外部已推进的新 HEAD/脏态混装
         let snapshot = handle.refresh_snapshot(None).await?;
         let (live_paths, binding) = verify_live_handle_paths_and_binding(handle).await?;
+        verify_active_repo_session(handle, session_token, "list_refs")?;
 
         // 1. 探测实时 HEAD 与句柄版本号并核对与当前权威快照一致（兼容 Normal / Unborn / Detached）
         let before_head = probe_head_state_readonly(&runner, &live_paths, &binding, None).await?;
@@ -371,12 +402,13 @@ pub(super) async fn list_refs_with_env_internal(
                 })?;
         }
 
-        // 5. 返回前复核会话存活、实时路径身份、HEAD 指向、分支目标 OID 与版本号全程一致，漂移时安全重读或返回 StaleState
-        verify_active_repo_session(handle, &session_token, "list_refs")?;
+        // 5. 返回前复核实时路径身份、HEAD 指向、分支目标 OID、版本号，并在最后一次 await 之后零 await 复核不可变原会话令牌代次（W3A-R2-P1-08）
+        verify_active_repo_session(handle, session_token, "list_refs")?;
         let (after_paths, after_binding) = verify_live_handle_paths_and_binding(handle).await?;
         let after_head =
             probe_head_state_readonly(&runner, &after_paths, &after_binding, None).await?;
         let after_versions = handle.current_versions();
+        verify_active_repo_session(handle, session_token, "list_refs")?;
 
         if !head_branch_ref_matched
             || after_binding != binding

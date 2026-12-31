@@ -20,12 +20,21 @@ impl Drop for OwnedBookmarkTempFileGuard {
     }
 }
 
-/// 从磁盘读取书签存储文件（P0-05）：
+/// 从磁盘读取书签存储文件（P0-05 / W3A-R3-P1-12）：
 /// - 仅文件不存在（`ErrorKind::NotFound`）时初始化空存储；
 /// - 真实 I/O 错误、JSON 损坏、结构不合法、未知 `schema_version` 均区分返回明确错误并完整保留磁盘原文件，绝不静默返回空存储。
 pub(super) fn read_bookmark_store_file(
     store_path: &Path,
+    lock_key: Option<usize>,
+    op_label: &str,
 ) -> Result<BookmarkStoreSnapshot, AppError> {
+    #[cfg(test)]
+    crate::desktop::AppState::record_test_bookmark_access_by_lock(
+        lock_key, op_label, store_path, false,
+    );
+    #[cfg(not(test))]
+    let _ = (lock_key, op_label);
+
     let bytes = match crate::desktop::expected_isolated_app_data_dir_identity_for_file(store_path)?
     {
         Some(expected_dir_identity) => {
@@ -187,8 +196,9 @@ pub(super) fn load_bookmark_store_on_disk(
 ) -> Result<BookmarkStoreSnapshot, AppError> {
     let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
     let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let lock_key = Some(bookmark_lock as *const StdMutex<()> as usize);
     let _lock = lock_mutex(bookmark_lock);
-    match read_bookmark_store_file(&store_path) {
+    match read_bookmark_store_file(&store_path, lock_key, "bookmarks_list") {
         Ok(store) => {
             clear_bookmark_error_slot(last_error_slot);
             Ok(store)
@@ -210,8 +220,9 @@ pub(super) fn record_recent_repo_on_disk(
 ) -> Result<(), AppError> {
     let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
     let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let lock_key = Some(bookmark_lock as *const StdMutex<()> as usize);
     let _lock = lock_mutex(bookmark_lock);
-    let mut store = match read_bookmark_store_file(&store_path) {
+    let mut store = match read_bookmark_store_file(&store_path, lock_key, "bookmarks_list") {
         Ok(store) => store,
         Err(err) => {
             store_bookmark_error(last_error_slot, &err);
@@ -248,7 +259,7 @@ pub(super) fn record_recent_repo_on_disk(
         store.recents.truncate(MAX_RECENT_REPOS);
     }
 
-    match write_bookmark_store_file(&store_path, &store) {
+    match write_bookmark_store_file(&store_path, &store, lock_key, "bookmarks_save") {
         Ok(()) => {
             clear_bookmark_error_slot(last_error_slot);
             Ok(())
@@ -398,8 +409,9 @@ pub(super) fn mutate_bookmark_store_on_disk(
 ) -> Result<BookmarkStoreSnapshot, AppError> {
     let validated_dir = validate_bookmark_data_dir(raw_dir, open_handles)?;
     let store_path = validated_dir.join(BOOKMARK_STORE_FILE_NAME);
+    let lock_key = Some(bookmark_lock as *const StdMutex<()> as usize);
     let _lock = lock_mutex(bookmark_lock);
-    let mut store = match read_bookmark_store_file(&store_path) {
+    let mut store = match read_bookmark_store_file(&store_path, lock_key, "bookmarks_list") {
         Ok(store) => store,
         Err(err) => {
             store_bookmark_error(last_error_slot, &err);
@@ -408,7 +420,7 @@ pub(super) fn mutate_bookmark_store_on_disk(
     };
     apply_bookmark_mutation_to_store(&mut store, request, prepared_add)?;
     sanitize_bookmark_store(&mut store);
-    match write_bookmark_store_file(&store_path, &store) {
+    match write_bookmark_store_file(&store_path, &store, lock_key, "bookmarks_save") {
         Ok(()) => {
             clear_bookmark_error_slot(last_error_slot);
             Ok(store)
@@ -424,7 +436,16 @@ pub(super) fn mutate_bookmark_store_on_disk(
 pub(super) fn write_bookmark_store_file(
     store_path: &Path,
     store: &BookmarkStoreSnapshot,
+    lock_key: Option<usize>,
+    op_label: &str,
 ) -> Result<(), AppError> {
+    #[cfg(test)]
+    crate::desktop::AppState::record_test_bookmark_access_by_lock(
+        lock_key, op_label, store_path, true,
+    );
+    #[cfg(not(test))]
+    let _ = (lock_key, op_label);
+
     let parent = store_path
         .parent()
         .ok_or_else(|| AppError::io_error("Bookmark store path has no parent directory"))?;

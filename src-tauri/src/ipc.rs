@@ -487,6 +487,7 @@ pub use contract::RepoSnapshot;
 pub use contract::StagePathsRequest;
 pub use contract::UnstagePathsRequest;
 pub use contract::WindowKind;
+pub(crate) use sanitize::is_sensitive_key_name;
 pub use sanitize::sanitize_diagnostic;
 pub use sanitize::sanitize_json_value;
 

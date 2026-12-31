@@ -69,7 +69,7 @@ pub(super) async fn read_git_config_value_for_sync(
 }
 
 /// 纯只读查询仓库已配置的全部远端列表
-async fn list_configured_remotes_for_sync(
+pub(super) async fn list_configured_remotes_for_sync(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     extra_envs: &[(OsString, OsString)],

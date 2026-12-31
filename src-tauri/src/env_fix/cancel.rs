@@ -1,9 +1,20 @@
 use super::*;
+use std::sync::{Mutex as StdMutex, MutexGuard};
 
 #[derive(Debug)]
 struct CancellationInner {
     cancelled: AtomicBool,
+    /// 取消触发与子进程实际 `spawn` 之间的短期互斥门控（仅跨越同步 `spawn` 瞬间持有，绝不跨 `.await`，W3A-R2-P1-14）
+    spawn_gate: StdMutex<bool>,
     notify: Notify,
+}
+
+/// 写命令实际拉起子进程期间持有的短期取消门控许可（W3A-R2-P1-14）：
+/// 锁序严格位于 `SessionLaunchPermit` 之后，持有期间 `cancel()` 将等待同步 `spawn` 结束再返回，
+/// 确保 `cancel()` 一旦先行落锁则绝不再启动新子进程。
+#[derive(Debug)]
+pub struct CancelSpawnPermit<'a> {
+    _guard: MutexGuard<'a, bool>,
 }
 
 /// 幂等、可克隆的异步取消令牌（支持多监听者无丢唤醒等待）
@@ -24,14 +35,23 @@ impl CancellationToken {
         Self {
             inner: Arc::new(CancellationInner {
                 cancelled: AtomicBool::new(false),
+                spawn_gate: StdMutex::new(false),
                 notify: Notify::new(),
             }),
         }
     }
 
-    /// 触发取消并唤醒全部等待任务（幂等）
+    /// 触发取消并唤醒全部等待任务（幂等；与 `try_acquire_spawn_permit` 互斥以闭合取消-spawn 空档）
     pub fn cancel(&self) {
-        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+        let already_cancelled = {
+            let mut guard = match self.inner.spawn_gate.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = true;
+            self.inner.cancelled.swap(true, Ordering::SeqCst)
+        };
+        if !already_cancelled {
             self.inner.notify.notify_waiters();
         }
     }
@@ -39,6 +59,18 @@ impl CancellationToken {
     /// 查询取消标志是否已触发
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 原子申请“当前尚未取消”的同步子进程启动许可（仅覆盖同步 `spawn` 瞬间，绝不跨 `.await` 持有，W3A-R2-P1-14）
+    pub fn try_acquire_spawn_permit(&self) -> Option<CancelSpawnPermit<'_>> {
+        let guard = match self.inner.spawn_gate.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard || self.is_cancelled() {
+            return None;
+        }
+        Some(CancelSpawnPermit { _guard: guard })
     }
 
     /// 异步等待取消信号触发（先启用通知节点再检查原子标志，防止并发唤醒丢失）
@@ -100,7 +132,7 @@ impl CommandOutput {
         let stderr = self.sanitized_stderr();
         let stderr_opt = (!stderr.is_empty()).then_some(stderr);
 
-        if self.timed_out {
+        if self.timed_out || self.stream_drain_timed_out {
             let detail = if self.stream_drain_timed_out {
                 format!("{context}: command stream drain timed out")
             } else {
@@ -118,6 +150,7 @@ impl CommandOutput {
 
         let message = match &stderr_opt {
             Some(detail) => format!("{context}: {detail}"),
+            None if self.status_code.is_none() => format!("{context}: terminated by signal"),
             None => format!("{context} (exit code {:?})", self.status_code),
         };
         AppError::git_error(

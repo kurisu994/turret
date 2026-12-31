@@ -8,10 +8,33 @@ pub fn layout_save_in_dir(
     layout_save_in_dir_with_writer(app_data_dir, layout, atomic_write_layout_store)
 }
 
+/// 在指定 `AppState` 与应用数据目录内原子持久化布局快照并同步记录同实例数据目录访问审计（W3A-R3-P1-12）
+pub(super) fn layout_save_in_state_with_dir(
+    state: &AppState,
+    app_data_dir: &std::path::Path,
+    layout: ipc::LayoutSnapshot,
+) -> Result<(), ipc::AppError> {
+    layout_save_in_dir_with_writer_and_state(app_data_dir, layout, Some(state), |path, bytes| {
+        super::layout::atomic_write_layout_store_with_state(path, bytes, state)
+    })
+}
+
 /// 可注入磁盘写函数的布局保存核心实现（供生产原子替换与单测确定性模拟普通 I/O 失败共用同一校验路径）
 pub(crate) fn layout_save_in_dir_with_writer<W>(
     app_data_dir: &std::path::Path,
+    layout: ipc::LayoutSnapshot,
+    write_store: W,
+) -> Result<(), ipc::AppError>
+where
+    W: FnOnce(&std::path::Path, &[u8]) -> Result<(), ipc::AppError>,
+{
+    layout_save_in_dir_with_writer_and_state(app_data_dir, layout, None, write_store)
+}
+
+fn layout_save_in_dir_with_writer_and_state<W>(
+    app_data_dir: &std::path::Path,
     mut layout: ipc::LayoutSnapshot,
+    state_opt: Option<&AppState>,
     write_store: W,
 ) -> Result<(), ipc::AppError>
 where
@@ -37,7 +60,11 @@ where
 
     let _guard = lock_mutex(shared_layout_store_lock());
     let store_path = validated_dir.join(LAYOUT_STORE_FILE_NAME);
-    let mut store = match read_layout_store_file(&store_path)? {
+    let read_outcome = match state_opt {
+        Some(state) => super::layout::read_layout_store_file_with_state(&store_path, state)?,
+        None => read_layout_store_file(&store_path)?,
+    };
+    let mut store = match read_outcome {
         ReadLayoutStoreOutcome::Loaded(existing) => existing,
         ReadLayoutStoreOutcome::NotFound | ReadLayoutStoreOutcome::CorruptJson => LayoutStoreFile {
             version: LAYOUT_STORE_SCHEMA_VERSION,
@@ -248,13 +275,36 @@ pub fn layout_load_in_dir(
     repo_id: Option<String>,
     window_kind: ipc::WindowKind,
 ) -> Result<ipc::LayoutSnapshot, ipc::AppError> {
+    layout_load_in_dir_with_state(app_data_dir, repo_id, window_kind, None)
+}
+
+/// 在指定 `AppState` 与应用数据目录上加载布局快照并同步记录同实例数据目录访问审计（W3A-R3-P1-12）
+pub(super) fn layout_load_in_state_with_dir(
+    state: &AppState,
+    app_data_dir: &std::path::Path,
+    repo_id: Option<String>,
+    window_kind: ipc::WindowKind,
+) -> Result<ipc::LayoutSnapshot, ipc::AppError> {
+    layout_load_in_dir_with_state(app_data_dir, repo_id, window_kind, Some(state))
+}
+
+fn layout_load_in_dir_with_state(
+    app_data_dir: &std::path::Path,
+    repo_id: Option<String>,
+    window_kind: ipc::WindowKind,
+    state_opt: Option<&AppState>,
+) -> Result<ipc::LayoutSnapshot, ipc::AppError> {
     let validated_dir = validate_layout_app_data_dir(app_data_dir)?;
     let normalized_repo_id = normalize_layout_repo_id(repo_id.as_deref());
     let storage_key = layout_storage_key(window_kind, normalized_repo_id.as_deref());
 
     let _guard = lock_mutex(shared_layout_store_lock());
     let store_path = validated_dir.join(LAYOUT_STORE_FILE_NAME);
-    let store = match read_layout_store_file(&store_path)? {
+    let read_outcome = match state_opt {
+        Some(state) => super::layout::read_layout_store_file_with_state(&store_path, state)?,
+        None => read_layout_store_file(&store_path)?,
+    };
+    let store = match read_outcome {
         ReadLayoutStoreOutcome::Loaded(existing) => existing,
         ReadLayoutStoreOutcome::NotFound | ReadLayoutStoreOutcome::CorruptJson => {
             return Ok(default_layout_for(normalized_repo_id, window_kind));

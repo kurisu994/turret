@@ -233,10 +233,30 @@ pub(super) async fn fetch_commit_tree_raw_entries(
     base_oid: &str,
     commit_oid: &str,
 ) -> Result<Vec<TrackedRawDiffEntry>, AppError> {
+    fetch_commit_tree_raw_entries_with_renames(runner, binding, base_oid, commit_oid, true).await
+}
+
+/// 纯只读执行 `git diff-tree -r --no-renames -z --no-commit-id --raw --no-abbrev <base_oid> <commit_oid>`（按原始路径与模式/OID 精确对比两棵树）
+pub(super) async fn fetch_commit_tree_raw_entries_no_renames(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    base_oid: &str,
+    commit_oid: &str,
+) -> Result<Vec<TrackedRawDiffEntry>, AppError> {
+    fetch_commit_tree_raw_entries_with_renames(runner, binding, base_oid, commit_oid, false).await
+}
+
+async fn fetch_commit_tree_raw_entries_with_renames(
+    runner: &ProcessRunner,
+    binding: &GitRepoBinding,
+    base_oid: &str,
+    commit_oid: &str,
+    detect_renames: bool,
+) -> Result<Vec<TrackedRawDiffEntry>, AppError> {
     let args = [
         OsString::from("diff-tree"),
         OsString::from("-r"),
-        OsString::from("-M"),
+        OsString::from(if detect_renames { "-M" } else { "--no-renames" }),
         OsString::from("-z"),
         OsString::from("--no-commit-id"),
         OsString::from("--raw"),

@@ -19,8 +19,16 @@ mod process_runner;
 mod runner;
 mod state;
 
+pub use cancel::CancelSpawnPermit;
 pub use cancel::CancellationToken;
 pub use cancel::CommandOutput;
+pub use process_runner::BoundedStdoutCommandOutput;
+pub use process_runner::FirstObservedExit;
+pub use process_runner::TerminationInitiator;
+#[cfg(test)]
+pub(crate) use process_runner::{
+    set_next_post_spawn_fault_for_test, ProcessRunnerPostSpawnFault,
+};
 use paths::builtin_system_paths;
 use paths::current_process_paths;
 use paths::extract_login_shell_paths_with_runner;

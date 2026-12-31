@@ -345,14 +345,23 @@ pub(crate) enum ReadLayoutStoreOutcome {
     CorruptJson,
 }
 
-/// 读取布局存储文件：
+/// 读取布局存储文件（带可选 `AppState` 同实例访问审计，W3A-R3-P1-12）：
 /// - D0 隔离模式下经固定目录句柄与非跟随单硬链接校验（P0-01 防逃逸）；
 /// - 非隔离生产模式下 100% 沿用基线 `std::fs::read`（P2-01）；
 ///
 /// 仅文件缺失视为空存储，其余 I/O 错误必须保留原文件并直接返回错误。
-pub(crate) fn read_layout_store_file(
+fn read_layout_store_file_inner(
     store_path: &std::path::Path,
+    state_opt: Option<&AppState>,
 ) -> Result<ReadLayoutStoreOutcome, ipc::AppError> {
+    #[cfg(test)]
+    match state_opt {
+        Some(state) => state.record_test_data_dir_access("layout_load", store_path, false),
+        None => AppState::record_test_data_dir_access_global("layout_load", store_path, false),
+    }
+    #[cfg(not(test))]
+    let _ = state_opt;
+
     let bytes = match expected_isolated_app_data_dir_identity_for_file(store_path)? {
         Some(expected_dir_identity) => {
             match crate::platform::read_pinned_regular_file_nofollow(
@@ -389,6 +398,21 @@ pub(crate) fn read_layout_store_file(
     }
 }
 
+/// 读取布局存储文件（纯目录入口，自动登记全局测试诱饵监测）
+pub(crate) fn read_layout_store_file(
+    store_path: &std::path::Path,
+) -> Result<ReadLayoutStoreOutcome, ipc::AppError> {
+    read_layout_store_file_inner(store_path, None)
+}
+
+/// 读取布局存储文件并同步登记到给定 `AppState` 同实例访问审计日志与全局测试诱饵监测（W3A-R3-P1-12）
+pub(super) fn read_layout_store_file_with_state(
+    store_path: &std::path::Path,
+    state: &AppState,
+) -> Result<ReadLayoutStoreOutcome, ipc::AppError> {
+    read_layout_store_file_inner(store_path, Some(state))
+}
+
 /// 临时文件独占清理守卫：仅在本次调用成功 `create_new` 后才负责清理
 pub(crate) struct OwnedTempFileGuard {
     path: PathBuf,
@@ -409,10 +433,19 @@ impl Drop for OwnedTempFileGuard {
     }
 }
 
-pub(crate) fn atomic_write_layout_store(
+fn atomic_write_layout_store_inner(
     target_path: &std::path::Path,
     bytes: &[u8],
+    state_opt: Option<&AppState>,
 ) -> Result<(), ipc::AppError> {
+    #[cfg(test)]
+    match state_opt {
+        Some(state) => state.record_test_data_dir_access("layout_save", target_path, true),
+        None => AppState::record_test_data_dir_access_global("layout_save", target_path, true),
+    }
+    #[cfg(not(test))]
+    let _ = state_opt;
+
     let parent = target_path
         .parent()
         .ok_or_else(|| ipc::AppError::io_error("布局存储路径缺少父目录"))?;
@@ -497,4 +530,19 @@ pub(crate) fn atomic_write_layout_store(
     })?;
     tmp_guard.disarm();
     Ok(())
+}
+
+pub(crate) fn atomic_write_layout_store(
+    target_path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), ipc::AppError> {
+    atomic_write_layout_store_inner(target_path, bytes, None)
+}
+
+pub(super) fn atomic_write_layout_store_with_state(
+    target_path: &std::path::Path,
+    bytes: &[u8],
+    state: &AppState,
+) -> Result<(), ipc::AppError> {
+    atomic_write_layout_store_inner(target_path, bytes, Some(state))
 }

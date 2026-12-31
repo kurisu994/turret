@@ -144,6 +144,7 @@ impl OsProcessTreeState {
             }
         }
 
+        self.mark_signal_sent();
         let term_err = self
             .signal_tree(pid, SIGTERM, root_exited_early, &mut root_observed_matched)
             .err();
@@ -230,6 +231,7 @@ impl OsProcessTreeState {
             }
         }
 
+        self.mark_signal_sent();
         if let Err(kill_err) =
             self.signal_tree(pid, SIGKILL, root_exited_early, &mut root_observed_matched)
         {

@@ -1,5 +1,37 @@
 use super::*;
 
+/// 仅测试用：轻量一次性同步回调槽（`take()` 立即释锁后同步执行，零生产开销，不干扰被测互斥锁序，W3A-R3-P1-11）
+#[cfg(test)]
+struct TestOnceHookSlot(StdMutex<Option<Box<dyn FnOnce() + Send + 'static>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestOnceHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let armed = lock_mutex(&self.0).is_some();
+        f.debug_struct("TestOnceHookSlot")
+            .field("armed", &armed)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl TestOnceHookSlot {
+    fn new() -> Self {
+        Self(StdMutex::new(None))
+    }
+
+    fn set(&self, hook: Box<dyn FnOnce() + Send + 'static>) {
+        *lock_mutex(&self.0) = Some(hook);
+    }
+
+    fn take_and_run(&self) {
+        let hook = lock_mutex(&self.0).take();
+        if let Some(callback) = hook {
+            callback();
+        }
+    }
+}
+
 /// 单个物理仓库（按规范 `canonical_git_dir` 唯一标识）的并发协调句柄
 #[derive(Debug)]
 pub struct RepoHandle {
@@ -28,6 +60,12 @@ pub struct RepoHandle {
     broadcast_lock: StdMutex<u64>,
     snapshot_tx: watch::Sender<RepoSnapshot>,
     version_listeners: Arc<VersionListenerHub>,
+    /// 仅测试用：`mark_session_closed` 已持 `session` 锁、即将调用 `token.mark_closed()` 争抢 `launch_gate` 之前触发（W3A-R3-P1-11）
+    #[cfg(test)]
+    before_close_launch_gate_hook: TestOnceHookSlot,
+    /// 仅测试用：`try_acquire_current_session_launch_permit` 通过 `token.is_closed()` 快速预检、即将获取 `session` 锁之前触发（W3A-R3-P1-11）
+    #[cfg(test)]
+    before_acquire_session_lock_hook: TestOnceHookSlot,
 }
 
 impl Drop for RepoHandle {
@@ -144,6 +182,10 @@ impl RepoHandle {
             broadcast_lock: StdMutex::new(init_state_version),
             snapshot_tx,
             version_listeners,
+            #[cfg(test)]
+            before_close_launch_gate_hook: TestOnceHookSlot::new(),
+            #[cfg(test)]
+            before_acquire_session_lock_hook: TestOnceHookSlot::new(),
         });
         wm.live_handle = Arc::downgrade(&handle);
         (handle, false)
@@ -187,7 +229,7 @@ impl RepoHandle {
     }
 
     /// 校验给定令牌是否仍为当前句柄的有效活动会话（同一 `repo_id`、同一 `session_generation` 且未关闭）
-    /// 注意：本方法内部会获取 `session` 锁，严禁在持有 `state` 锁时调用（须遵循全局 `session -> state` 锁序，P1-R9-01）。
+    /// 注意：本方法内部会获取 `session` 锁，严禁在持有 `state` 或 `launch_gate` 锁时调用（须遵循全局 `session -> {launch_gate, state}` 锁序，W3A-R2-P1-13）。
     pub fn is_session_token_current(&self, token: &RepoSessionToken) -> bool {
         if token.is_closed() || token.repo_id() != self.repo_id {
             return false;
@@ -195,12 +237,61 @@ impl RepoHandle {
         let current = lock_mutex(&self.session);
         current.is_active() && current.session_generation() == token.session_generation()
     }
+
+    /// 按全局统一锁序 `session -> launch_gate` 原子核验给定会话令牌仍为当前活跃会话并获取短期写进程启动许可（W3A-R2-P1-13）：
+    /// - 先锁 `session` 核对代次与活跃态，在仍持 `session` 锁时调用 `token.try_acquire_launch_permit()`，随后释放 `session` 锁返回许可；
+    /// - 与 `mark_session_closed()` / `reopen_session()` 的 `session -> launch_gate -> state` 锁序严格同向，彻底根除反向取锁死锁；
+    /// - 持有返回的 `SessionLaunchPermit` 期间，严禁再获取 `session` 或 `state` 锁。
+    pub fn try_acquire_current_session_launch_permit<'a>(
+        &self,
+        token: &'a RepoSessionToken,
+    ) -> Option<SessionLaunchPermit<'a>> {
+        if token.is_closed() || token.repo_id() != self.repo_id {
+            return None;
+        }
+        #[cfg(test)]
+        self.before_acquire_session_lock_hook.take_and_run();
+        let current = lock_mutex(&self.session);
+        if !current.is_active() || current.session_generation() != token.session_generation() {
+            return None;
+        }
+        let permit = token.try_acquire_launch_permit()?;
+        drop(current);
+        Some(permit)
+    }
+
+    /// 仅测试用：安装一次性钩子，在 `mark_session_closed` 已持有 `session` 锁、即将调用 `token.mark_closed()` 争抢 `launch_gate` 之前触发（W3A-R3-P1-11）
+    #[cfg(test)]
+    pub(crate) fn set_before_close_launch_gate_hook_for_test<F>(&self, hook: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.before_close_launch_gate_hook.set(Box::new(hook));
+    }
+
+    /// 仅测试用：安装一次性钩子，在 `try_acquire_current_session_launch_permit` 通过 `token.is_closed()` 快速预检、即将获取 `session` 锁之前触发（W3A-R3-P1-11）
+    #[cfg(test)]
+    pub(crate) fn set_before_acquire_session_lock_hook_for_test<F>(&self, hook: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.before_acquire_session_lock_hook.set(Box::new(hook));
+    }
+
+    /// 仅测试用：持有当前句柄 `session` 锁期间执行回调，用于构造确定性双向屏障验证无锁序反转死锁（W3A-R2-P1-13）
+    #[cfg(test)]
+    pub(crate) fn with_session_lock_held_for_test<F: FnOnce()>(&self, f: F) {
+        let _guard = lock_mutex(&self.session);
+        f();
+    }
 }
 impl RepoHandle {
     /// 原子标记当前会话为已关闭、立即作废本句柄全部 Discard 准备记录并返回被关闭的会话令牌（P1-07 / P1-R8-03，锁序严格为 `session -> state`）
     pub(super) fn mark_session_closed(&self) -> Arc<RepoSessionToken> {
         let session_guard = lock_mutex(&self.session);
         let token = Arc::clone(&session_guard);
+        #[cfg(test)]
+        self.before_close_launch_gate_hook.take_and_run();
         token.mark_closed();
         lock_mutex(&self.state)
             .latest_prepared_worktree_targets

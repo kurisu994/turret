@@ -53,7 +53,18 @@ macro_rules! with_ipc_commands {
             commands::repo_apply_hunk => repo_apply_hunk,
             commands::repo_prepare_discard_files => repo_prepare_discard_files,
             commands::repo_discard_files => repo_discard_files,
-            commands::repo_append_gitignore => repo_append_gitignore
+            commands::repo_append_gitignore => repo_append_gitignore,
+            commands::repo_list_stashes => repo_list_stashes,
+            commands::repo_get_stash_detail => repo_get_stash_detail,
+            commands::repo_stash_save => repo_stash_save,
+            commands::repo_stash_apply => repo_stash_apply,
+            commands::repo_stash_pop => repo_stash_pop,
+            commands::repo_stash_drop => repo_stash_drop,
+            commands::repo_revert_commit => repo_revert_commit,
+            commands::repo_revert_continue => repo_revert_continue,
+            commands::repo_revert_abort => repo_revert_abort,
+            commands::repo_reset_commit => repo_reset_commit,
+            commands::repo_force_push_with_lease => repo_force_push_with_lease
         }
     };
 }
@@ -77,7 +88,7 @@ pub mod commands;
 mod desktop;
 mod tauri_commands;
 
-// 按函数名显式重导出全部 40 个已注册命令及测试辅助入口以保持 crate root 调用兼容，避免通配重导出命令宏引发冲突
+// 按函数名显式重导出全部 51 个已注册命令及测试辅助入口以保持 crate root 调用兼容，避免通配重导出命令宏引发冲突
 pub use commands::{
     action_dispatch, ai_cancel_generation, ai_generate_commit_message,
     ai_generate_commit_message_production_with_keychain,
@@ -87,12 +98,15 @@ pub use commands::{
     repo_append_gitignore, repo_apply_hunk, repo_branch_create, repo_branch_delete,
     repo_branch_rename, repo_checkout_ref, repo_clone, repo_clone_cancel, repo_clone_with_sink,
     repo_close, repo_commit, repo_commit_with_hook_sink, repo_discard_files, repo_fetch,
-    repo_fetch_with_sink, repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff,
-    repo_get_identity, repo_get_snapshot, repo_init, repo_list_history, repo_list_refs,
-    repo_merge_branch, repo_open, repo_open_in_editor, repo_open_in_editor_in_state,
-    repo_open_in_editor_with_launcher, repo_prepare_discard_files, repo_pull, repo_pull_with_sink,
-    repo_push, repo_push_with_sink, repo_rebase_branch, repo_set_identity, repo_stage_paths,
-    repo_unstage_paths, window_focus_or_open_repo, EditorLaunchOutcome,
+    repo_fetch_with_sink, repo_force_push_with_lease, repo_force_push_with_lease_with_sink,
+    repo_get_amend_baseline, repo_get_commit_detail, repo_get_diff, repo_get_identity,
+    repo_get_snapshot, repo_get_stash_detail, repo_init, repo_list_history, repo_list_refs,
+    repo_list_stashes, repo_merge_branch, repo_open, repo_open_in_editor,
+    repo_open_in_editor_in_state, repo_open_in_editor_with_launcher, repo_prepare_discard_files,
+    repo_pull, repo_pull_with_sink, repo_push, repo_push_with_sink, repo_rebase_branch,
+    repo_reset_commit, repo_revert_abort, repo_revert_commit, repo_revert_continue,
+    repo_set_identity, repo_stage_paths, repo_stash_apply, repo_stash_drop, repo_stash_pop,
+    repo_stash_save, repo_unstage_paths, window_focus_or_open_repo, EditorLaunchOutcome,
 };
 pub use repo_manager::{RepoSnapshotUpdatedEvent, REPO_SNAPSHOT_UPDATED_EVENT};
 pub use watcher::RepoWatcherRegistry;

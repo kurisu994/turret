@@ -452,6 +452,69 @@ mod hunk_discard;
 #[cfg(test)]
 use hunk::{apply_hunk_with_before_spawn_hook, apply_hunk_with_publish_io_injector};
 pub use hunk::{apply_hunk, apply_hunk_for_session};
+mod wave3a_worktree_guard;
+mod wave3a_gitlink_guard;
+mod wave3a_merge_sim;
+mod wave3a_support;
+mod stash_reflog;
+mod stash_save_evidence;
+mod stash_save;
+mod stash_apply_sim;
+mod stash_sparse_guard;
+mod stash_apply_guard;
+mod stash_apply;
+mod stash;
+pub use stash::{
+    stash_apply, stash_apply_for_session, stash_drop, stash_drop_for_session, stash_pop,
+    stash_pop_for_session, stash_save, stash_save_for_session,
+};
+#[cfg(test)]
+use stash::{
+    stash_apply_with_hooks, stash_drop_with_before_lock_hook, stash_drop_with_hooks,
+    stash_pop_with_before_drop_lock_hook, stash_pop_with_hooks, stash_save_with_after_push_hook,
+    stash_save_with_hooks, StashApplyPopTestHooks, StashDropTestHooks, StashSaveTestHooks,
+};
+mod history_revert_continue_guard;
+mod history_revert_guard;
+mod history_revert;
+mod history_reset_filter_check;
+mod history_reset_guard;
+mod history_reset;
+mod history_ops;
+pub use history_ops::{
+    reset_commit, reset_commit_for_session, revert_abort, revert_abort_for_session, revert_commit,
+    revert_commit_for_session, revert_continue, revert_continue_for_session,
+};
+#[cfg(test)]
+use history_ops::{
+    reset_commit_with_before_spawn_hook, reset_commit_with_hooks, revert_abort_with_hooks,
+    revert_commit_with_before_spawn_hook, revert_commit_with_hooks, revert_continue_with_hooks,
+    ResetTestHooks, RevertTestHooks,
+};
+mod sync_force_push_target;
+#[cfg(test)]
+pub(crate) use sync_force_push_target::{
+    find_conflicting_url_rewrite_rule, is_lockable_explicit_push_target,
+    parse_unique_lossless_push_url, UrlRewriteRule,
+};
+mod sync_force_push_tracking;
+#[cfg(test)]
+pub(crate) use sync_force_push_tracking::map_fetch_refspec_to_local_tracking_ref;
+mod sync_force_push_guard;
+#[cfg(test)]
+pub(crate) use sync_force_push_guard::{
+    evaluate_force_push_porcelain, ForcePushPorcelainVerdict,
+};
+mod sync_force_push;
+#[cfg(test)]
+pub(crate) use sync_force_push::{
+    build_safe_force_push_with_lease_git_args, force_push_with_lease_with_hooks,
+    parse_force_push_lease_porcelain_rejected, ForcePushTestHooks,
+};
+pub use sync_force_push::{
+    force_push_with_lease, force_push_with_lease_for_session_with_env,
+    force_push_with_lease_with_env,
+};
 
 #[cfg(test)]
 mod tests;

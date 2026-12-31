@@ -7,6 +7,7 @@ mod branch_track_upstream_edge;
 mod clone_b06_b08_regressions;
 mod identity_guard;
 mod m12_wave2a;
+mod m12_wave3a;
 
 fn build_test_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -15,7 +16,7 @@ fn build_test_rt() -> tokio::runtime::Runtime {
         .expect("build current-thread tokio runtime")
 }
 
-/// 判断测试 Git 命令参数是否属于只读查询子命令（自动附加 `GIT_OPTIONAL_LOCKS=0`，RES-R1-P2-03）
+/// 判断测试 Git 命令参数是否属于只读查询子命令（自动附加 `--no-optional-locks` 与 `GIT_OPTIONAL_LOCKS=0`，RES-R1-P2-03 / W3A-R2-P1-15）
 fn is_readonly_test_git_subcommand(args: &[&str]) -> bool {
     let mut idx = 0usize;
     while idx < args.len() {
@@ -31,6 +32,7 @@ fn is_readonly_test_git_subcommand(args: &[&str]) -> bool {
             idx += 1;
             continue;
         }
+        let rest = &args[idx + 1..];
         return matches!(
             tok,
             "rev-parse"
@@ -40,15 +42,43 @@ fn is_readonly_test_git_subcommand(args: &[&str]) -> bool {
                 | "log"
                 | "status"
                 | "diff"
+                | "diff-tree"
                 | "cat-file"
                 | "for-each-ref"
                 | "ls-tree"
                 | "merge-base"
-                | "worktree"
-        ) || (tok == "config"
-            && args[idx + 1..]
-                .iter()
-                .any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l" | "--get-regexp")));
+                | "fsck"
+                | "rev-list"
+                | "check-attr"
+                | "check-ignore"
+                | "check-ref-format"
+                | "describe"
+                | "ls-remote"
+                | "show"
+                | "var"
+        ) || (tok == "worktree" && rest.first() == Some(&"list"))
+            || (tok == "stash" && matches!(rest.first(), Some(&"list" | &"show")))
+            || (tok == "remote"
+                && (rest.is_empty()
+                    || rest
+                        .iter()
+                        .all(|a| matches!(*a, "-v" | "--verbose"))
+                    || matches!(rest.first(), Some(&"get-url" | &"show"))))
+            || (tok == "tag"
+                && (rest.is_empty()
+                    || rest.iter().any(|a| matches!(*a, "-l" | "--list"))))
+            || (tok == "branch"
+                && (rest.is_empty()
+                    || rest.iter().any(|a| {
+                        matches!(*a, "-l" | "--list" | "--show-current" | "-a" | "-r" | "-v")
+                    })))
+            || (tok == "config"
+                && rest.iter().any(|a| {
+                    matches!(
+                        *a,
+                        "--get" | "--get-all" | "--list" | "-l" | "--get-regexp" | "--get-urlmatch"
+                    )
+                }));
     }
     false
 }
@@ -6852,8 +6882,11 @@ fn r1_p1_09_sync_error_classification_never_masks_unconfirmed_process_tree_exit(
             timed_out: false,
             stream_drain_timed_out: false,
         },
+        spawned: true,
         root_succeeded: false,
         cleanup_outcome: SyncProcessCleanupOutcome::TerminationFailed("killpg EPERM".to_string()),
+        stdout_truncated: false,
+        stdout_stream_incomplete: false,
     };
     let err_1 = classify_sync_error(
         &cancelled_term_failed,
@@ -6887,10 +6920,13 @@ fn r1_p1_09_sync_error_classification_never_masks_unconfirmed_process_tree_exit(
             timed_out: true,
             stream_drain_timed_out: false,
         },
+        spawned: true,
         root_succeeded: false,
         cleanup_outcome: SyncProcessCleanupOutcome::ExitUnconfirmed(
             "descendant pid 9999 remained alive".to_string(),
         ),
+        stdout_truncated: false,
+        stdout_stream_incomplete: false,
     };
     let err_2 = classify_sync_error(
         &timed_out_unconfirmed,
@@ -6917,10 +6953,13 @@ fn r1_p1_09_sync_error_classification_never_masks_unconfirmed_process_tree_exit(
             timed_out: false,
             stream_drain_timed_out: false,
         },
+        spawned: true,
         root_succeeded: true,
         cleanup_outcome: SyncProcessCleanupOutcome::ExitUnconfirmed(
             "detached helper still alive after root exit".to_string(),
         ),
+        stdout_truncated: false,
+        stdout_stream_incomplete: false,
     };
     let err_3 = classify_sync_error(
         &normal_exit_unconfirmed,
@@ -6954,8 +6993,10 @@ fn r1_p1_10_sync_response_assembly_aligns_versions_and_reports_refresh_failure_w
         let emitter_err = SyncFrameEmitter::new("op-p110-refresh-fail".to_string(), move |f| {
             lock_std_mutex(&frames_err_cb).push(f);
         });
+        let session_token = handle.session_token();
         let (resp_err, aligned_err_snap) = assemble_sync_response_in_write_lock(
             &handle,
+            &session_token,
             "op-p110-refresh-fail".to_string(),
             snap.clone(),
             Some(AppError::io_error("post-write disk rescan failed")),
@@ -6964,7 +7005,8 @@ fn r1_p1_10_sync_response_assembly_aligns_versions_and_reports_refresh_failure_w
             "push ok".to_string(),
             &emitter_err,
         )
-        .await;
+        .await
+        .expect("refresh failure on active session must preserve write success");
         assert!(resp_err.refresh_failed);
         assert!(resp_err
             .refresh_error
@@ -6991,6 +7033,7 @@ fn r1_p1_10_sync_response_assembly_aligns_versions_and_reports_refresh_failure_w
         });
         let (resp_ok, aligned_ok_snap) = assemble_sync_response_in_write_lock(
             &handle,
+            &session_token,
             "op-p110-refresh-ok".to_string(),
             snap,
             None,
@@ -6999,7 +7042,8 @@ fn r1_p1_10_sync_response_assembly_aligns_versions_and_reports_refresh_failure_w
             String::new(),
             &emitter_ok,
         )
-        .await;
+        .await
+        .expect("normal sync assembly on active session must succeed");
         assert!(!resp_ok.refresh_failed);
         assert!(resp_ok.refresh_error.is_none());
         assert_eq!(

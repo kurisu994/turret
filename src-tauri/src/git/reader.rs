@@ -51,6 +51,8 @@ mod reconstruct;
 mod refs;
 mod sha256;
 mod snapshot;
+mod stash;
+mod stash_diff;
 mod status;
 mod svg_audit;
 mod svg_parse;
@@ -79,8 +81,10 @@ pub(crate) use caches::{
 };
 pub(crate) use caches::{
     compute_file_xattrs_digest, compute_symlink_xattrs_digest_nofollow,
-    compute_xattrs_digest_from_list, empty_xattrs_digest, lookup_diff_verified_worktree_target_fp,
-    lookup_scan_worktree_target_fp, probe_worktree_target_fingerprint_cancellable,
+    compute_xattrs_digest_from_list, empty_xattrs_digest, is_worktree_fingerprint_verifiable,
+    lookup_diff_verified_worktree_target_fp, lookup_scan_worktree_target_fp,
+    probe_worktree_target_fingerprint_cancellable,
+    probe_worktree_target_fingerprint_single_read_with_consumer,
     record_published_scan_worktree_targets, WorktreeTargetFingerprint,
 };
 use caches::{
@@ -221,14 +225,34 @@ pub use raw_diff::{
 };
 use reconstruct::{reconstruct_fixed_single_unstaged_diff, reconstruct_fixed_staged_diff};
 use refs::MidReadAttemptHook;
-pub use refs::{list_refs, list_refs_with_env};
+pub use refs::{list_refs, list_refs_for_session_with_env, list_refs_with_env};
+#[cfg(test)]
+pub(crate) use refs::list_refs_for_session_with_env_internal;
 pub(crate) use sha256::Sha256;
 pub use snapshot::scan_repo_snapshot;
+pub use stash::{
+    get_stash_detail, get_stash_detail_for_session_with_env, get_stash_detail_with_env,
+    list_stashes, list_stashes_for_session_with_env, list_stashes_with_env,
+};
+#[cfg(test)]
+pub(crate) use stash::{
+    get_stash_detail_for_session_with_hook_for_test, list_stashes_for_session_with_hook_for_test,
+};
+pub(crate) use stash::{
+    inspect_stash_index_only_paths_readonly, parse_stash_reflog_selector,
+    read_single_stash_entry_summary_for_session, StashExpectedIndexEntry,
+    StashSecondParentInspection,
+};
+#[cfg(test)]
+pub(crate) use stash_diff::extract_exact_target_diff_sections;
 use snapshot::RepoConsistencyAnchor;
 pub(crate) use snapshot::{
     scan_repo_snapshot_with_expected_identity, scan_repo_snapshot_with_expected_identity_and_envs,
 };
-pub(crate) use status::{parse_ls_files_stage_debug_z, IndexDebugEntry, CE_SEMANTIC_FLAGS_MASK};
+pub(crate) use status::{
+    parse_ls_files_stage_debug_z, IndexDebugEntry, CE_SEMANTIC_FLAGS_MASK, CE_SKIP_WORKTREE_FLAG,
+    CE_VALID_FLAG,
+};
 use status::{parse_ls_files_stage_z, parse_porcelain_v1_z_entries};
 use svg_audit::parse_and_audit_svg;
 use svg_parse::{

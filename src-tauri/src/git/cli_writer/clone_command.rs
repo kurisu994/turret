@@ -205,7 +205,6 @@ pub(super) struct BoundedByteTail {
     buf: VecDeque<u8>,
     #[allow(dead_code)]
     pub(super) total_bytes_seen: u64,
-    #[allow(dead_code)]
     truncated: bool,
 }
 
@@ -254,7 +253,6 @@ impl BoundedByteTail {
         self.total_bytes_seen
     }
 
-    #[cfg(test)]
     pub(super) fn is_truncated(&self) -> bool {
         self.truncated
     }

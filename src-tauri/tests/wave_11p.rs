@@ -940,7 +940,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
 }
 
 #[test]
-fn wave_11p_ipc_command_registry_bidirectional_diff_40_commands() {
+fn wave_11p_ipc_command_registry_bidirectional_diff_51_commands() {
     let manifest_path = contracts_fixture_path("ipc-commands.json");
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed reading {}: {err}", manifest_path.display()));
@@ -950,13 +950,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_40_commands() {
     assert_eq!(manifest.version, "v11P-1");
     assert_eq!(
         manifest.commands.len(),
-        40,
-        "ipc-commands.json must declare strictly 40 commands"
+        51,
+        "ipc-commands.json must declare strictly 51 commands"
     );
     assert_eq!(
         REGISTERED_IPC_COMMANDS.len(),
-        40,
-        "REGISTERED_IPC_COMMANDS must register strictly 40 commands"
+        51,
+        "REGISTERED_IPC_COMMANDS must register strictly 51 commands"
     );
 
     let mut manifest_set = BTreeSet::new();
@@ -1006,8 +1006,28 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_40_commands() {
     assert_eq!(find_args("repo_apply_hunk"), &["request"]);
     assert_eq!(find_args("repo_discard_files"), &["request"]);
     assert_eq!(find_args("repo_append_gitignore"), &["request"]);
+    for wave3a_cmd in [
+        "repo_list_stashes",
+        "repo_get_stash_detail",
+        "repo_stash_save",
+        "repo_stash_apply",
+        "repo_stash_pop",
+        "repo_stash_drop",
+        "repo_revert_commit",
+        "repo_revert_continue",
+        "repo_revert_abort",
+        "repo_reset_commit",
+    ] {
+        assert_eq!(find_args(wave3a_cmd), &["request"]);
+    }
     assert!(find_args("bookmarks_list").is_empty());
-    for stream_cmd in ["repo_clone", "repo_fetch", "repo_pull", "repo_push"] {
+    for stream_cmd in [
+        "repo_clone",
+        "repo_fetch",
+        "repo_pull",
+        "repo_push",
+        "repo_force_push_with_lease",
+    ] {
         assert_eq!(
             find_args(stream_cmd),
             &["request", "onEvent"],

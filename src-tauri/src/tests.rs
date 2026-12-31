@@ -41,12 +41,12 @@ fn run_test_git(cwd: &Path, args: &[&str]) {
 }
 
 #[test]
-fn tauri_builder_compiles_with_all_40_registered_commands() {
-    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 40);
+fn tauri_builder_compiles_with_all_51_registered_commands() {
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 51);
     let unique: HashSet<&str> = REGISTERED_IPC_COMMANDS.iter().copied().collect();
     assert_eq!(
         unique.len(),
-        40,
+        51,
         "REGISTERED_IPC_COMMANDS must not contain duplicates"
     );
     for expected in [
@@ -90,12 +90,27 @@ fn tauri_builder_compiles_with_all_40_registered_commands() {
         "repo_prepare_discard_files",
         "repo_discard_files",
         "repo_append_gitignore",
+        "repo_list_stashes",
+        "repo_get_stash_detail",
+        "repo_stash_save",
+        "repo_stash_apply",
+        "repo_stash_pop",
+        "repo_stash_drop",
+        "repo_revert_commit",
+        "repo_revert_continue",
+        "repo_revert_abort",
+        "repo_reset_commit",
+        "repo_force_push_with_lease",
     ] {
         assert!(
             unique.contains(expected),
             "Missing expected IPC command '{expected}' in REGISTERED_IPC_COMMANDS"
         );
     }
+    assert!(
+        !unique.iter().any(|cmd| cmd.contains("cherry_pick")),
+        "Cherry-pick command must NOT be registered in M1.2 Wave 3A"
+    );
     let _builder = create_tauri_builder();
 }
 

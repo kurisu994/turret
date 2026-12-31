@@ -164,6 +164,7 @@ impl OsProcessTreeState {
         };
 
         if self.job_assigned {
+            self.mark_signal_sent();
             let mut ops = WindowsSyncOps { state: self };
             if let Some(outcome) =
                 super::super::start_windows_termination_step(&mut ops, pid, policy)
@@ -266,6 +267,7 @@ impl OsProcessTreeState {
             return outcome;
         }
 
+        self.mark_signal_sent();
         let fallback_res = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             terminate_process_tree_step_async(pid, true),

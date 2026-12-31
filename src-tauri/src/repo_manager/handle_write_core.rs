@@ -382,6 +382,33 @@ impl RepoHandle {
                     Ok(value) => {
                         let (final_value, final_snapshot) =
                             post_publish(value, latest_snapshot, None).await?;
+                        // W3A-R3-P1-05：最终交付前兜底复核不可变会话令牌，绝不向已关闭/已换代会话返回过期成功快照
+                        if let Some(tok) = session_token {
+                            if tok.is_closed() || !self.is_session_token_current(tok) {
+                                let (cur_state, cur_index) = self.current_versions();
+                                return Err(AppError::stale_state(
+                                    format!(
+                                        "写操作 '{}' 已完成，但仓库会话 '{}'（代次 {}）在交付响应前已关闭，已拒绝返回过期仓库快照",
+                                        request.operation_id,
+                                        self.repo_id,
+                                        tok.session_generation()
+                                    ),
+                                    Some(request.operation_id),
+                                    Some(cur_state),
+                                    Some(cur_index),
+                                )
+                                .with_sanitized_details(serde_json::json!({
+                                    "reason": "session_closed_after_write_completed",
+                                    "sessionClosed": true,
+                                    "staleSessionToken": true,
+                                    "sessionGeneration": tok.session_generation(),
+                                    "writeCompleted": true,
+                                    "autoRetryAllowed": false,
+                                    "snapshotStateVersion": final_snapshot.state_version,
+                                    "snapshotIndexVersion": final_snapshot.index_version,
+                                })));
+                            }
+                        }
                         Ok(WriteOpOutcome {
                             value: final_value,
                             snapshot: final_snapshot,
@@ -390,6 +417,39 @@ impl RepoHandle {
                     Err(mut err) => {
                         if err.operation_id.is_none() {
                             err.operation_id = Some(request.operation_id);
+                        }
+                        // W3A-R3-P1-08：若主写因已启动子进程异常退出返回结果不确定性，同时权威重扫已成功，则补充明确的重扫成功状态
+                        let is_uncertain = err
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("writeOutcomeUncertain"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if is_uncertain {
+                            let obj = match err
+                                .details
+                                .as_mut()
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                Some(existing) => existing,
+                                None => {
+                                    err.details = Some(serde_json::json!({}));
+                                    err.details
+                                        .as_mut()
+                                        .and_then(serde_json::Value::as_object_mut)
+                                        .expect("initialized json object")
+                                }
+                            };
+                            obj.entry("rescanSucceeded".to_string())
+                                .or_insert(serde_json::Value::Bool(true));
+                            obj.entry("needsRecovery".to_string())
+                                .or_insert(serde_json::Value::Bool(false));
+                            obj.entry("rescanHeadOid".to_string())
+                                .or_insert_with(|| serde_json::json!(latest_snapshot.head_oid));
+                            obj.entry("rescanOperationKind".to_string())
+                                .or_insert_with(|| serde_json::json!(latest_snapshot.operation_kind));
+                            obj.entry("rescanConflictCount".to_string())
+                                .or_insert_with(|| serde_json::json!(latest_snapshot.conflict_count));
                         }
                         Err(err.with_latest_versions(Some(latest_state), Some(latest_index)))
                     }
@@ -407,13 +467,43 @@ impl RepoHandle {
                     Ok(value) if allow_rescan_error_in_post_publish => {
                         let fallback_snapshot = self.latest_snapshot();
                         let rescan_code_str = format!("{:?}", rescan_err.code);
-                        let rescan_msg = rescan_err.message.clone();
+                        let rescan_msg = sanitize_diagnostic(&rescan_err.message);
                         let rescan_details = rescan_err.details.clone();
                         match post_publish(value, fallback_snapshot, Some(rescan_err)).await {
-                            Ok((final_value, final_snapshot)) => Ok(WriteOpOutcome {
-                                value: final_value,
-                                snapshot: final_snapshot,
-                            }),
+                            Ok((final_value, final_snapshot)) => {
+                                if let Some(tok) = session_token {
+                                    if tok.is_closed() || !self.is_session_token_current(tok) {
+                                        let (cur_state, cur_index) = self.current_versions();
+                                        return Err(AppError::stale_state(
+                                            format!(
+                                                "写操作 '{}' 已完成（且写后重扫失败），但仓库会话 '{}'（代次 {}）在交付前已关闭，已拒绝返回过期仓库快照",
+                                                request.operation_id,
+                                                self.repo_id,
+                                                tok.session_generation()
+                                            ),
+                                            Some(request.operation_id),
+                                            Some(cur_state),
+                                            Some(cur_index),
+                                        )
+                                        .with_sanitized_details(serde_json::json!({
+                                            "reason": "session_closed_after_write_completed",
+                                            "sessionClosed": true,
+                                            "staleSessionToken": true,
+                                            "sessionGeneration": tok.session_generation(),
+                                            "writeCompleted": true,
+                                            "refreshFailed": true,
+                                            "needsRecovery": self.needs_recovery(),
+                                            "rescanError": rescan_msg,
+                                            "rescanErrorCode": rescan_code_str,
+                                            "autoRetryAllowed": false,
+                                        })));
+                                    }
+                                }
+                                Ok(WriteOpOutcome {
+                                    value: final_value,
+                                    snapshot: final_snapshot,
+                                })
+                            }
                             Err(mut post_err) => {
                                 // I-R2-P1-03 / D-R2-P1-04：post_publish 返回错误时必须完整保留重扫恢复标记、最新版本号与重扫错误诊断，绝不吞掉恢复上下文
                                 if post_err.operation_id.is_none() {

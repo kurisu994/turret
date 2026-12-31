@@ -13,6 +13,7 @@ pub(crate) struct OsProcessTreeState {
     pub(super) job: Option<WindowsJobHandle>,
     pub(super) job_assigned: bool,
     pub(super) root_pid: Option<u32>,
+    pub(super) signal_sent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub(super) struct WindowsSyncOps<'a> {
@@ -84,6 +85,7 @@ impl OsProcessTreeState {
             job: WindowsJobHandle::create_kill_on_close().ok(),
             job_assigned: false,
             root_pid: None,
+            signal_sent: None,
         }
     }
 
@@ -92,6 +94,23 @@ impl OsProcessTreeState {
             job: Some(job),
             job_assigned: true,
             root_pid: Some(pid),
+            signal_sent: None,
+        }
+    }
+
+    /// 绑定终止信号发射观测标志（W3A-R3-P1-02）
+    pub(crate) fn set_signal_sent_flag(
+        &mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.signal_sent = Some(flag);
+    }
+
+    /// 在实际触发 Job Object / taskkill 终止前标记已发终止信号
+    #[allow(dead_code)]
+    pub(super) fn mark_signal_sent(&self) {
+        if let Some(flag) = self.signal_sent.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 

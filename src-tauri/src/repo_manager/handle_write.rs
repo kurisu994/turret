@@ -166,6 +166,44 @@ impl RepoHandle {
     }
 }
 impl RepoHandle {
+    /// 仅测试用：支持注入 `post_rescan_hook` 的会话绑定写操作入口（用于在真实写路径中确定性触发写后强制重扫失败，W3A-R2-P1-06）
+    #[cfg(test)]
+    pub(crate) async fn execute_write_for_session_with_post_publish_and_rescan_hook_for_test<
+        T,
+        R,
+        F,
+        Fut,
+        P,
+        PFut,
+    >(
+        &self,
+        request: WriteOpRequest,
+        session_token: &RepoSessionToken,
+        cancel: Option<&CancellationToken>,
+        write_op: F,
+        post_publish: P,
+        post_rescan_hook: Option<PostScanHook>,
+    ) -> Result<WriteOpOutcome<R>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+        P: FnOnce(T, RepoSnapshot, Option<AppError>) -> PFut,
+        PFut: Future<Output = Result<(R, RepoSnapshot), AppError>>,
+    {
+        self.execute_write_core(
+            request,
+            Some(session_token),
+            cancel,
+            true,
+            true,
+            write_op,
+            post_publish,
+            None,
+            post_rescan_hook,
+        )
+        .await
+    }
+
     /// 仅测试用：带 `post_sync_scan_hook` 的会话绑定写操作入口（用于在进入写代际之前暂停以验证同版本重开旧凭据失效，P2-R9-01）
     #[cfg(test)]
     pub(crate) async fn execute_write_for_session_with_post_sync_scan_hook_for_test<

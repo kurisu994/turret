@@ -40,17 +40,69 @@ pub(crate) fn resolve_or_create_smoke_app_state(app_data_dir: &std::path::Path) 
     state
 }
 
-/// 非 GUI 双向 IPC 冒烟分发入口（P0-06）：提供 `app_data_dir` 时构造并复用同一隔离 `AppState`，绝不混用 `AppState::shared()`
+/// 非 GUI 双向 IPC 冒烟分发入口（P0-06 / W3A-R2-P1-15）：
+/// - 提供 `app_data_dir` 时构造并复用同一隔离 `AppState`，绝不混用 `AppState::shared()`；
+/// - 处于 D0 隔离环境变量模式且未传 `app_data_dir` 时，自动回落到已初始化的隔离运行时目录，绝不静默落回真实应用数据目录。
 pub async fn dispatch_ipc_smoke(
     command: &str,
     payload: serde_json::Value,
     app_data_dir: Option<PathBuf>,
 ) -> Result<serde_json::Value, ipc::AppError> {
-    let state = match app_data_dir.as_deref() {
+    let effective_dir = match app_data_dir {
+        Some(dir) => Some(dir),
+        None if is_isolated_data_dir_env_set() => {
+            get_initialized_isolated_runtime()?.map(|iso| iso.app_data_dir.clone())
+        }
+        None => None,
+    };
+    let state = match effective_dir.as_deref() {
         Some(dir) => resolve_or_create_smoke_app_state(dir),
         None => AppState::shared(),
     };
-    dispatch_ipc_smoke_in_state(&state, command, payload, app_data_dir).await
+    dispatch_ipc_smoke_in_state(&state, command, payload, effective_dir).await
+}
+
+/// 校验冒烟入参 `app_data_dir` 与 `AppState` 已绑定目录的一致性（W3A-R3-P1-12）：
+/// 当二者同时存在但规范路径不一致时按 fail-closed 返回 `InvalidInput`，防止混用跨目录状态与诱饵目录。
+pub(super) fn resolve_consistent_smoke_data_dir(
+    state: &AppState,
+    app_data_dir: Option<PathBuf>,
+) -> Result<Option<PathBuf>, ipc::AppError> {
+    let configured = state.repo_manager.configured_data_dir();
+    match (app_data_dir, configured) {
+        (Some(arg_dir), Some(cfg_dir)) => {
+            if arg_dir == cfg_dir {
+                return Ok(Some(arg_dir));
+            }
+            let arg_canon = normalize_path_lexical_and_canonical(&arg_dir).map_err(|err| {
+                ipc::AppError::invalid_input(format!(
+                    "冒烟请求传入的 app_data_dir ('{}') 与 AppState 绑定目录 ('{}') 无法规范对齐: {}",
+                    arg_dir.display(),
+                    cfg_dir.display(),
+                    err.message
+                ))
+            })?;
+            let cfg_canon = normalize_path_lexical_and_canonical(&cfg_dir).map_err(|err| {
+                ipc::AppError::invalid_input(format!(
+                    "AppState 绑定应用数据目录 ('{}') 无法与冒烟入参 ('{}') 规范对齐: {}",
+                    cfg_dir.display(),
+                    arg_dir.display(),
+                    err.message
+                ))
+            })?;
+            if arg_canon != cfg_canon {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "冒烟请求传入的 app_data_dir ('{}') 与 AppState 已绑定应用数据目录 ('{}') 不一致，已按 fail-closed 拒绝执行",
+                    arg_canon.display(),
+                    cfg_canon.display()
+                )));
+            }
+            Ok(Some(arg_dir))
+        }
+        (Some(arg_dir), None) => Ok(Some(arg_dir)),
+        (None, Some(cfg_dir)) => Ok(Some(cfg_dir)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// 在显式注入的 `AppState` 上执行非 GUI 双向 IPC 冒烟分发（所有命令与书签均走同一状态实例与异步入口）
@@ -66,7 +118,7 @@ pub async fn dispatch_ipc_smoke_in_state(
         WindowKind,
     };
 
-    let effective_data_dir = app_data_dir.or_else(|| state.repo_manager.configured_data_dir());
+    let effective_data_dir = resolve_consistent_smoke_data_dir(state, app_data_dir)?;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -221,6 +273,10 @@ pub async fn dispatch_ipc_smoke_in_state(
             let dir_result = effective_data_dir.ok_or_else(|| {
                 "Application data directory is unavailable in smoke context".to_string()
             });
+            #[cfg(test)]
+            if let Ok(ref dir) = dir_result {
+                state.record_test_data_dir_access("app_bootstrap", dir, false);
+            }
             let response = app_bootstrap_with_data_dir(dir_result).await?;
             to_json(response)
         }
@@ -266,7 +322,7 @@ pub async fn dispatch_ipc_smoke_in_state(
             let dir = effective_data_dir.ok_or_else(|| {
                 AppError::io_error("Application data directory is unavailable in smoke context")
             })?;
-            layout_save_in_dir(&dir, args.layout)?;
+            super::layout_io::layout_save_in_state_with_dir(state, &dir, args.layout)?;
             Ok(serde_json::Value::Null)
         }
         "layout_load" => {
@@ -274,7 +330,12 @@ pub async fn dispatch_ipc_smoke_in_state(
             let dir = effective_data_dir.ok_or_else(|| {
                 AppError::io_error("Application data directory is unavailable in smoke context")
             })?;
-            let loaded = layout_load_in_dir(&dir, args.repo_id, args.window_kind)?;
+            let loaded = super::layout_io::layout_load_in_state_with_dir(
+                state,
+                &dir,
+                args.repo_id,
+                args.window_kind,
+            )?;
             to_json(loaded)
         }
         "action_dispatch" => {
@@ -570,6 +631,129 @@ pub async fn dispatch_ipc_smoke_in_state(
                 Box::pin(commands::repo_append_gitignore_in_state(
                     state,
                     args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_list_stashes" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashListRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_list_stashes_in_state(state, args.request)).await?)
+        }
+        "repo_get_stash_detail" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashDetailRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_get_stash_detail_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_stash_save" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashSaveRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_stash_save_in_state(state, args.request)).await?)
+        }
+        "repo_stash_apply" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashApplyRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_stash_apply_in_state(state, args.request)).await?)
+        }
+        "repo_stash_pop" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashPopRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_stash_pop_in_state(state, args.request)).await?)
+        }
+        "repo_stash_drop" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::StashDropRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_stash_drop_in_state(state, args.request)).await?)
+        }
+        "repo_revert_commit" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RevertCommitRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_revert_commit_in_state(state, args.request)).await?)
+        }
+        "repo_revert_continue" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RevertContinueRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_revert_continue_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_revert_abort" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RevertAbortRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_revert_abort_in_state(state, args.request)).await?)
+        }
+        "repo_reset_commit" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::ResetCommitRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_reset_commit_in_state(state, args.request)).await?)
+        }
+        "repo_force_push_with_lease" => {
+            validate_smoke_on_event_payload("repo_force_push_with_lease", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::ForcePushWithLeaseRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_force_push_with_lease_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(
+                Box::pin(commands::repo_force_push_with_lease_in_state(
+                    state,
+                    args.request,
+                    channel,
                 ))
                 .await?,
             )

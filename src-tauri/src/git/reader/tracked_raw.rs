@@ -41,6 +41,11 @@ pub(super) struct TrackedRawDiffEntry {
 }
 
 impl TrackedRawDiffEntry {
+    /// 判断当前原始差异条目是否为文件类型变更（例如普通文件 `100644` 与符号链接 `120000` 互转）
+    pub(super) fn is_type_change(&self) -> bool {
+        self.status_code == b'T'
+    }
+
     pub(super) fn fingerprint_seed(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(b"raw-meta-v1\0");

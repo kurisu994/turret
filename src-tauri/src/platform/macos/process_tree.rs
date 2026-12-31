@@ -18,6 +18,7 @@ pub(crate) struct OsProcessTreeState {
     pub(super) reap_bound: std::sync::Arc<std::sync::Mutex<Option<ProcessStartTime>>>,
     pub(super) token: super::super::ProcessTreeToken,
     pub(super) tracked_pids: std::collections::BTreeMap<u32, ProcessStartTime>,
+    pub(super) signal_sent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl OsProcessTreeState {
@@ -30,6 +31,22 @@ impl OsProcessTreeState {
             reap_bound: std::sync::Arc::new(std::sync::Mutex::new(None)),
             token,
             tracked_pids: std::collections::BTreeMap::new(),
+            signal_sent: None,
+        }
+    }
+
+    /// 绑定终止信号发射观测标志（W3A-R3-P1-02）
+    pub(crate) fn set_signal_sent_flag(
+        &mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.signal_sent = Some(flag);
+    }
+
+    /// 在真正向进程树发射 SIGTERM/SIGKILL 前置位已发信号标志
+    pub(super) fn mark_signal_sent(&self) {
+        if let Some(flag) = self.signal_sent.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 

@@ -429,6 +429,187 @@ pub(crate) fn probe_worktree_target_fingerprint_cancellable(
     }
 }
 
+/// 判定工作区目标指纹是否为可可靠证明内容一致的已验证状态（W3A-R2-P0-04）：
+/// 拒绝 `IoError`、`Escaped`、`Other`、缺失节点身份或内容摘要的 `Regular`、以及缺失目标字节的 `Symlink`，严防两个不可验证状态相等被误放行。
+pub(crate) fn is_worktree_fingerprint_verifiable(
+    fp: &WorktreeTargetFingerprint,
+    allow_missing: bool,
+) -> bool {
+    match fp {
+        WorktreeTargetFingerprint::Missing => allow_missing,
+        WorktreeTargetFingerprint::Regular {
+            identity: Some(_),
+            content_digest: Some(_),
+            ..
+        } => true,
+        WorktreeTargetFingerprint::Symlink {
+            identity: Some(_),
+            target_bytes: Some(_),
+            ..
+        } => true,
+        WorktreeTargetFingerprint::Regular { .. }
+        | WorktreeTargetFingerprint::Symlink { .. }
+        | WorktreeTargetFingerprint::Dir
+        | WorktreeTargetFingerprint::Other
+        | WorktreeTargetFingerprint::Escaped
+        | WorktreeTargetFingerprint::IoError => false,
+    }
+}
+
+/// 单次读取工作区常规文件或符号链接，同时向 `on_bytes` 流式吐出原始字节并构造与 `probe_worktree_target_fingerprint_cancellable`
+/// 严格同源的可验证 `WorktreeTargetFingerprint`（彻底消灭“字节校验”与“指纹生成”两次读取之间的竞态窗口，W3A-R2-P0-04）。
+pub(crate) fn probe_worktree_target_fingerprint_single_read_with_consumer<F>(
+    canonical_worktree_root: &Path,
+    rel_path: &Path,
+    cancel: Option<&CancellationToken>,
+    mut on_bytes: F,
+) -> Result<WorktreeTargetFingerprint, AppError>
+where
+    F: FnMut(&[u8]),
+{
+    use std::io::Read;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AppError::cancelled(
+            None,
+            "单次读取工作区目标文件指纹已取消",
+            None,
+            None,
+        ));
+    }
+    if ensure_no_symlink_parent_traversal(canonical_worktree_root, rel_path).is_err() {
+        return Ok(WorktreeTargetFingerprint::Escaped);
+    }
+    let full_path = canonical_worktree_root.join(rel_path);
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(WorktreeTargetFingerprint::Missing);
+        }
+        Err(_) => return Ok(WorktreeTargetFingerprint::IoError),
+    };
+
+    if meta.file_type().is_symlink() {
+        let Ok(identity) = platform::symlink_file_identity(&full_path) else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        let Ok(target) = fs::read_link(&full_path) else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        let target_bytes = target.into_os_string().into_encoded_bytes();
+        on_bytes(&target_bytes);
+        let xattrs_digest = compute_symlink_xattrs_digest_nofollow(&full_path).ok();
+        return Ok(WorktreeTargetFingerprint::Symlink {
+            identity: Some(identity),
+            target_bytes: Some(target_bytes),
+            xattrs_digest,
+        });
+    }
+
+    if meta.is_file() {
+        let Ok(canon_file) = fs::canonicalize(&full_path) else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        if !canon_file.starts_with(canonical_worktree_root) {
+            return Ok(WorktreeTargetFingerprint::Escaped);
+        }
+        let Ok(path_identity) = platform::symlink_file_identity(&full_path) else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        let mut opened = match fs::File::open(&canon_file) {
+            Ok(f) => f,
+            Err(_) => return Ok(WorktreeTargetFingerprint::IoError),
+        };
+        let Ok(fd_meta) = opened.metadata() else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        if !fd_meta.is_file() || fd_meta.len() != meta.len() || fd_meta.modified().ok() != meta.modified().ok() {
+            return Err(AppError::stale_state(
+                format!(
+                    "工作区文件 '{}' 在校验读取瞬间发生变更，请刷新后重试",
+                    rel_path.display()
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+        let expected_len = fd_meta.len();
+        let modified_nanos = fd_meta
+            .modified()
+            .ok()
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let executable = platform::is_git_executable_mode(&fd_meta);
+        let xattrs_digest = compute_file_xattrs_digest(&opened).ok();
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_read = 0u64;
+        loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::cancelled(
+                    None,
+                    "单次读取工作区目标文件指纹已取消",
+                    None,
+                    None,
+                ));
+            }
+            match opened.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    on_bytes(&buf[..n]);
+                    total_read = total_read.saturating_add(n as u64);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(WorktreeTargetFingerprint::IoError),
+            }
+        }
+        if total_read != expected_len {
+            return Err(AppError::stale_state(
+                format!(
+                    "工作区文件 '{}' 在单次校验读取期间长度发生变化（预期 {expected_len} 字节，实际 {total_read} 字节），请刷新后重试",
+                    rel_path.display()
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+        // 读毕再次核对路径节点身份与原节点一致，彻底防读取期间原子替换文件
+        let Ok(post_identity) = platform::symlink_file_identity(&full_path) else {
+            return Ok(WorktreeTargetFingerprint::IoError);
+        };
+        if post_identity != path_identity {
+            return Err(AppError::stale_state(
+                format!(
+                    "工作区文件 '{}' 在单次校验读取期间被替换为其他物理文件，请刷新后重试",
+                    rel_path.display()
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+
+        return Ok(WorktreeTargetFingerprint::Regular {
+            len: expected_len,
+            modified_nanos,
+            executable,
+            identity: Some(path_identity),
+            content_digest: Some(hasher.finalize()),
+            xattrs_digest,
+        });
+    }
+
+    if meta.is_dir() {
+        Ok(WorktreeTargetFingerprint::Dir)
+    } else {
+        Ok(WorktreeTargetFingerprint::Other)
+    }
+}
+
 /// 仅在 `RepoHandle` 正式发布一个新版本快照时，记录与该 `(state_version, index_version)` 不可变绑定的工作区指纹表（P0-04）
 pub(crate) fn record_published_scan_worktree_targets(
     snapshot: &RepoSnapshot,

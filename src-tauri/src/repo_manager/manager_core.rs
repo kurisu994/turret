@@ -30,6 +30,18 @@ pub struct RepoManager {
     bookmark_summary_timeout: StdMutex<Duration>,
     /// 多仓窗口绑定表、并发打开保留位表与 Clone 待交付核验表（单一锁，严守 `window_bindings -> registry` 锁序）
     pub(super) window_bindings: StdMutex<WindowBindingState>,
+    /// 仅测试用：与所属 `AppState` 共享的持久化应用数据目录访问审计日志（W3A-R3-P1-12）
+    #[cfg(test)]
+    data_dir_access_log: Arc<StdMutex<Vec<(String, PathBuf)>>>,
+}
+
+#[cfg(test)]
+impl Drop for RepoManager {
+    fn drop(&mut self) {
+        crate::desktop::AppState::unregister_test_bookmark_lock_log(
+            Arc::as_ptr(&self.bookmark_lock) as usize,
+        );
+    }
 }
 
 impl Default for RepoManager {
@@ -107,6 +119,16 @@ impl RepoManager {
 impl RepoManager {
     /// 使用指定 `EnvFixState` 构造独立的仓库管理器实例（未显式配置书签数据目录，`record_recent_repo` 不写入宿主目录）
     pub fn new(env_state: EnvFixState) -> Self {
+        let bookmark_lock = Arc::new(StdMutex::new(()));
+        #[cfg(test)]
+        let data_dir_access_log = {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            crate::desktop::AppState::register_test_bookmark_lock_log(
+                Arc::as_ptr(&bookmark_lock) as usize,
+                Arc::downgrade(&log),
+            );
+            log
+        };
         Self {
             env_state,
             git_env_overrides: Arc::new(StdMutex::new(Vec::new())),
@@ -120,10 +142,12 @@ impl RepoManager {
             )),
             fallback_data_dir: StdMutex::new(None),
             watcher_registry: StdMutex::new(None),
-            bookmark_lock: Arc::new(StdMutex::new(())),
+            bookmark_lock,
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            #[cfg(test)]
+            data_dir_access_log,
         }
     }
 }
@@ -202,6 +226,17 @@ impl RepoManager {
             }
         };
 
+        let bookmark_lock = Arc::new(StdMutex::new(()));
+        #[cfg(test)]
+        let data_dir_access_log = {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            crate::desktop::AppState::register_test_bookmark_lock_log(
+                Arc::as_ptr(&bookmark_lock) as usize,
+                Arc::downgrade(&log),
+            );
+            log
+        };
+
         Self {
             env_state,
             git_env_overrides: Arc::new(StdMutex::new(effective_envs)),
@@ -213,10 +248,12 @@ impl RepoManager {
             isolated_trash_policy: Arc::new(StdMutex::new(isolated_trash_policy)),
             fallback_data_dir: StdMutex::new(None),
             watcher_registry: StdMutex::new(None),
-            bookmark_lock: Arc::new(StdMutex::new(())),
+            bookmark_lock,
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            #[cfg(test)]
+            data_dir_access_log,
         }
     }
 }
@@ -364,7 +401,8 @@ impl RepoManager {
 impl RepoManager {
     /// 获取当前生效的书签持久化应用数据目录（优先返回显式配置目录；隔离模式下复用冻结的隔离目录，绝不回退宿主默认目录）
     pub fn data_dir(&self) -> PathBuf {
-        if let Some(configured) = lock_mutex(&self.data_dir).clone() {
+        let configured = self.configured_data_dir();
+        if let Some(configured) = configured {
             return configured;
         }
         if let Ok(Some(iso)) = crate::desktop::get_initialized_isolated_runtime() {
@@ -379,16 +417,36 @@ impl RepoManager {
         resolved
     }
 
+    /// 仅测试用：返回与所属 `AppState` 共享的持久化数据目录访问审计日志句柄（W3A-R3-P1-12）
+    #[cfg(test)]
+    pub(crate) fn test_data_dir_access_log_handle(&self) -> Arc<StdMutex<Vec<(String, PathBuf)>>> {
+        Arc::clone(&self.data_dir_access_log)
+    }
+
     /// 按 fail-closed 语义解析书签读写使用的应用数据目录：
     /// 隔离环境变量已设置但尚未配置目录且隔离运行时尚未初始化时直接返回错误，杜绝回退默认宿主书签目录（P1-06）。
+    /// 注意（W3A-R6-P1-02）：先通过独立语句释放 `self.data_dir` 互斥锁守卫再执行回退逻辑，避免 Rust 2021 `if let` 临时守卫延续至 `else` 分支调用 `self.data_dir()` 引发自锁。
     pub(super) fn resolve_bookmark_data_dir(&self) -> Result<PathBuf, AppError> {
-        if let Some(configured) = lock_mutex(&self.data_dir).clone() {
-            return Ok(configured);
-        }
-        if let Some(iso) = crate::desktop::get_initialized_isolated_runtime()? {
-            return Ok(iso.app_data_dir.clone());
-        }
-        Ok(self.data_dir())
+        let configured = self.configured_data_dir();
+        let resolved = if let Some(configured) = configured {
+            configured
+        } else if let Some(iso) = crate::desktop::get_initialized_isolated_runtime()? {
+            iso.app_data_dir.clone()
+        } else {
+            self.data_dir()
+        };
+        #[cfg(test)]
+        crate::desktop::AppState::record_test_data_dir_access_for_log(
+            &self.data_dir_access_log,
+            "resolve_bookmark_data_dir",
+            &resolved,
+            false,
+        );
+        Ok(resolved)
+    }
+    #[cfg(test)]
+    pub(crate) fn resolve_bookmark_data_dir_for_test(&self) -> Result<PathBuf, AppError> {
+        self.resolve_bookmark_data_dir()
     }
 }
 impl RepoManager {

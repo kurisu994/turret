@@ -7,7 +7,7 @@ pub(super) fn is_key_ident_byte(byte: u8) -> bool {
 }
 
 /// 判定完整键名（支持下划线环境变量名、连字符 HTTP 自定义认证头与驼峰 JSON 字段名）是否属于敏感凭据键
-pub(super) fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
+pub(crate) fn is_sensitive_key_name(raw_key: &[u8]) -> bool {
     const EXACT_KEYS: &[&str] = &[
         "access_token",
         "accesstoken",

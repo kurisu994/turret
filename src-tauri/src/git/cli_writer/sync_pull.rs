@@ -175,6 +175,7 @@ where
     let finalizer_for_write = session_guard.finalizer();
     let finalizer_for_post = session_guard.finalizer();
     let op_id_for_post = operation_id.clone();
+    let session_token_for_post = Arc::clone(&session_token);
 
     let write_res = handle
         .execute_write_for_session_with_post_publish(
@@ -714,6 +715,7 @@ where
                 finalizer_for_post.mark_finalizing();
                 let assembled = assemble_sync_response_in_write_lock(
                     handle,
+                    &session_token_for_post,
                     op_id_for_post,
                     snapshot,
                     rescan_err,
@@ -722,7 +724,7 @@ where
                     pull_exec.diagnostic_output,
                     &emitter_for_post,
                 )
-                .await;
+                .await?;
                 Ok(assembled)
             },
         )

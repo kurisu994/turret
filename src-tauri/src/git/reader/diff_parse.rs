@@ -286,9 +286,9 @@ pub(super) fn parse_diff_section_raw(
                 continue;
             }
 
-            if line.starts_with("diff --git ") {
+            if line_bytes.starts_with(b"diff --git ") {
                 section.has_diff_header = true;
-                if diff_git_header_targets_path(&line, target_path) {
+                if diff_git_header_targets_path_bytes(line_bytes, target_path.as_bytes()) {
                     section.diff_header_matches_target = true;
                 }
             } else if let Some(mode) = line.strip_prefix("old mode ") {
@@ -462,25 +462,189 @@ pub(super) fn parse_diff_section_raw(
     section
 }
 
-/// 判断 `diff --git a/... b/...` 头行目标侧是否命中目标相对路径
-pub(super) fn diff_git_header_targets_path(header_line: &str, target_path: &str) -> bool {
-    let suffix = format!(" b/{target_path}");
-    if header_line.ends_with(&suffix) {
-        return true;
+/// 按原始字节反解 Git C 风格双引号转义路径（完整保留非 UTF-8 八进制字节与 `\n`/`\t` 等控制字符，W3A-R2-P1-03）
+pub(super) fn unquote_git_diff_path_bytes(raw: &[u8]) -> Vec<u8> {
+    if raw.len() < 2 || raw[0] != b'"' || raw[raw.len() - 1] != b'"' {
+        return raw.to_vec();
     }
-    if let Some(b_quote_start) = header_line.rfind(" \"b/") {
-        let candidate = unquote_git_diff_path(&header_line[b_quote_start + 1..]);
-        if candidate.strip_prefix("b/") == Some(target_path) {
-            return true;
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 1;
+            match inner[i] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 1;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 1;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 1;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 1;
+                }
+                b'0'..=b'3'
+                    if i + 2 < inner.len()
+                        && (b'0'..=b'7').contains(&inner[i + 1])
+                        && (b'0'..=b'7').contains(&inner[i + 2]) =>
+                {
+                    let val = ((inner[i] - b'0') << 6)
+                        | ((inner[i + 1] - b'0') << 3)
+                        | (inner[i + 2] - b'0');
+                    out.push(val);
+                    i += 3;
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
         }
     }
-    if let Some(last_quote_start) = header_line.rfind(" \"") {
-        let candidate = unquote_git_diff_path(&header_line[last_quote_start + 1..]);
-        if candidate.strip_prefix("b/") == Some(target_path) {
-            return true;
+    out
+}
+
+/// 从 `bytes` 起始位置扫描单个 C 风格引号 token（含首尾 `"`），返回消耗的字节长度
+fn scan_c_quoted_token_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = i.saturating_add(2);
+            continue;
         }
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 按原始字节精确解析 `diff --git <a_tok> <b_tok>` 两侧路径（剥离 `a/`、`b/` 前缀，W3A-R2-P1-03）：
+/// - 杜绝 `ends_with(" b/{target}")` 导致的 `item/x b/item` 后缀误匹配污染；
+/// - 仅在可唯一无歧义拆分时返回 `Some((old_bytes, new_bytes))`，双侧无引号且不对称时返回 `None` 交由显式路径头或对象身份确认。
+pub(super) fn parse_diff_git_header_paths_raw(header_line: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let rest = header_line.strip_prefix(b"diff --git ")?;
+    if rest.is_empty() {
+        return None;
+    }
+
+    // 情况 1：左侧为 C 引号 token（如 `"a/foo\nbar" b/bar` 或 `"a/foo" "b/bar"`）
+    if rest[0] == b'"' {
+        let a_end = scan_c_quoted_token_end(rest)?;
+        if rest.get(a_end) != Some(&b' ') {
+            return None;
+        }
+        let a_unquoted = unquote_git_diff_path_bytes(&rest[..a_end]);
+        let old_p = a_unquoted.strip_prefix(b"a/")?.to_vec();
+        let b_slice = &rest[a_end + 1..];
+        let b_unquoted = if b_slice.first() == Some(&b'"') {
+            let b_end = scan_c_quoted_token_end(b_slice)?;
+            if b_end != b_slice.len() {
+                return None;
+            }
+            unquote_git_diff_path_bytes(b_slice)
+        } else {
+            b_slice.to_vec()
+        };
+        let new_p = b_unquoted.strip_prefix(b"b/")?.to_vec();
+        return Some((old_p, new_p));
+    }
+
+    // 情况 2：右侧为 C 引号 token（如 `a/plain "b/foo\nbar"`）
+    if rest.ends_with(b"\"") {
+        // 查找以 ` "b/` 起始的右侧引号 token，验证其严格消耗到行尾
+        for idx in 0..rest.len() {
+            if rest[idx..].starts_with(b" \"") {
+                let b_slice = &rest[idx + 1..];
+                if let Some(b_end) = scan_c_quoted_token_end(b_slice) {
+                    if b_end == b_slice.len() {
+                        let a_slice = &rest[..idx];
+                        let old_p = a_slice.strip_prefix(b"a/")?.to_vec();
+                        let b_unquoted = unquote_git_diff_path_bytes(b_slice);
+                        let new_p = b_unquoted.strip_prefix(b"b/")?.to_vec();
+                        return Some((old_p, new_p));
+                    }
+                }
+            }
+        }
+    }
+
+    // 情况 3：双侧均未加引号且对称（`a/<P> b/<P>`）：长度满足 `2 * len(P) + 5`，绝对唯一，支持含空格与 `" b/"` 的任意文件名！
+    if rest.starts_with(b"a/") && rest.len() >= 5 && (rest.len() - 5) % 2 == 0 {
+        let p_len = (rest.len() - 5) / 2;
+        if &rest[2 + p_len..5 + p_len] == b" b/" && rest[2..2 + p_len] == rest[5 + p_len..] {
+            let p = rest[2..2 + p_len].to_vec();
+            return Some((p.clone(), p));
+        }
+    }
+
+    None
+}
+
+/// 按原始字节解析 `--- ` / `+++ ` 路径（剥离尾随原始 `\t` 时间戳分隔符，`/dev/null` 返回 `None`）
+pub(super) fn parse_minus_plus_path_bytes(raw: &[u8], expected_prefix: &[u8]) -> Option<Vec<u8>> {
+    let token = raw.split(|&b| b == b'\t').next().unwrap_or(raw);
+    if token == b"/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_git_diff_path_bytes(token);
+    if unquoted == b"/dev/null" {
+        return None;
+    }
+    Some(
+        unquoted
+            .strip_prefix(expected_prefix)
+            .unwrap_or(&unquoted)
+            .to_vec(),
+    )
+}
+
+/// 判断 `diff --git a/... b/...` 头行目标侧是否精确命中目标相对路径原始字节（绝不使用宽松后缀匹配，W3A-R2-P1-03）
+pub(super) fn diff_git_header_targets_path_bytes(header_line: &[u8], target_path: &[u8]) -> bool {
+    if let Some((_old_p, new_p)) = parse_diff_git_header_paths_raw(header_line) {
+        return new_p == target_path;
     }
     false
+}
+
+/// 判断 `diff --git a/... b/...` 头行目标侧是否精确命中目标相对路径
+#[allow(dead_code)]
+pub(super) fn diff_git_header_targets_path(header_line: &str, target_path: &str) -> bool {
+    diff_git_header_targets_path_bytes(header_line.as_bytes(), target_path.as_bytes())
 }
 
 /// 解析标准 Unified Diff Hunk 头 `@@ -old_start[,old_count] +new_start[,new_count] @@`
