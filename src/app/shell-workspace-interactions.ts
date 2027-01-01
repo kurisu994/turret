@@ -157,6 +157,12 @@ export function createShellWorkspaceInteractions(
     switchToWorkingCopyView: viewNav.switchToWorkingCopyView,
     switchToBookmarksView: viewNav.switchToBookmarksView,
     switchToHistoryView: viewNav.switchToHistoryView,
+    switchToStashesView: viewNav.switchToStashesView,
+    openStashSaveDialog: () => {
+      if (!derived.isWorkingCopyWriteBlocked) {
+        ui.openStashSaveDialog();
+      }
+    },
     openNewBranchDialog: branchOps.openNewBranchDialog,
     openCheckoutBranchDialog: branchOps.openCheckoutBranchDialog,
     handleToggleAmendAction: repoPipeline.handleToggleAmendAction,
@@ -202,11 +208,22 @@ export function createShellWorkspaceInteractions(
       getUnstageablePaths: deps.getUnstageablePaths,
       switchToWorkingCopyView: viewNav.switchToWorkingCopyView,
       switchToHistoryView: () => viewNav.switchToHistoryView(),
+      switchToStashesView: viewNav.switchToStashesView,
       switchToBookmarksView: viewNav.switchToBookmarksView,
+      openStashSaveDialog: () => {
+        if (!derived.isWorkingCopyWriteBlocked) {
+          ui.stashSaveDialogOpen = true;
+        }
+      },
       handleToggleAmendAction: repoPipeline.handleToggleAmendAction,
       handleCommitAction: repoPipeline.handleCommitAction,
       runStageOrUnstagePaths: repoPipeline.runStageOrUnstagePaths,
       runRepoOperationExit: repoPipeline.runRepoOperationExit,
+      runRevertContinue: () =>
+        repoPipeline.historyOps.revertContinue().catch(() => undefined),
+      requestRevertAbortConfirm: () => {
+        ui.openRevertAbortDialog();
+      },
       runSyncFetch: syncOps.runSyncFetch,
       runSyncPull: syncOps.runSyncPull,
       runSyncPush: syncOps.runSyncPush,

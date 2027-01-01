@@ -22,6 +22,7 @@ import type {
   ShellNoticeLevel,
   ShellNoticePayload,
 } from './branch-operation-feedback';
+import type { ShellActiveView } from './shell-constants';
 import {
   applyWindowFocusToExternalRegistry,
   pruneExternalRegistryWithBookmarks,
@@ -94,7 +95,7 @@ export interface CloneCloseCoordinator {
 export interface BookmarkCloneWorkflowDeps {
   isShellMounted: () => boolean;
   getWindowLabel: () => string;
-  getActiveView: () => 'working_copy' | 'history' | 'bookmarks';
+  getActiveView: () => ShellActiveView;
   getExternalOpenWindowRegistry: () => ExternalOpenWindowRegistry;
   setExternalOpenWindowRegistry: (next: ExternalOpenWindowRegistry) => void;
   setBookmarksSnapshot: (next: BookmarkStoreSnapshot | null) => void;

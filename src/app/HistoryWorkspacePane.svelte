@@ -1,5 +1,6 @@
 <script lang="ts">
   // 历史与提交详情视图装配：无外层包裹容器，直接向 .workspace-columns 输出中栏 CommitList、垂直分隔线与右栏 CommitDetails（含 ImageDiff/MetadataDiff 插槽）。
+  import type { CommitSummaryEntry } from '$lib/ipc_m11';
   import type { FocusStore } from '$stores/focus.svelte';
   import { repoStore } from '$stores/repo.svelte';
   import CommitDetails from '../components/commit-list/CommitDetails.svelte';
@@ -7,6 +8,7 @@
   import type { DiffViewMode } from '../components/diff-viewer/DiffViewer.svelte';
   import ImageDiff from '../components/diff-viewer/ImageDiff.svelte';
   import MetadataDiff from '../components/diff-viewer/MetadataDiff.svelte';
+  import type { ShellBranchOperations } from './branch-operations-bundle';
   import type { NativeLayoutController } from './native-layout-controller';
   import type { ShellDerivedState } from './shell-derived.svelte';
   import type { ShellViewState } from './shell-view-state.svelte';
@@ -18,6 +20,7 @@
     focus,
     nativeLayout,
     viewNav,
+    branchOps = undefined,
     onViewModeChange,
     onIgnoreWhitespaceChange,
   }: {
@@ -26,9 +29,58 @@
     focus: FocusStore;
     nativeLayout: NativeLayoutController;
     viewNav: ShellNavigation;
+    branchOps?: ShellBranchOperations;
     onViewModeChange: (nextMode: DiffViewMode) => void;
     onIgnoreWhitespaceChange: (nextIgnore: boolean) => void;
   } = $props();
+
+  function handleCopyCommitSha(entry: CommitSummaryEntry, copied: boolean): void {
+    ui.setShellNotice(
+      copied
+        ? {
+            level: 'success',
+            title: '已复制提交哈希',
+            message: `已将提交完整哈希 ${entry.oid} 复制到剪贴板。`,
+            nextStep: null,
+          }
+        : {
+            level: 'error',
+            title: '复制提交哈希失败',
+            message: '无法写入系统剪贴板，请检查剪贴板权限后重试。',
+            nextStep: null,
+          },
+    );
+  }
+
+  function handleCheckoutCommit(entry: CommitSummaryEntry): void {
+    if (!branchOps || shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    void branchOps.executeCheckoutRef(entry.oid, { rethrowError: false });
+  }
+
+  function handleNewBranchFromCommit(entry: CommitSummaryEntry): void {
+    if (!branchOps || shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    branchOps.openNewBranchDialog(entry.oid, {
+      startPointKind: 'commit_oid',
+    });
+  }
+
+  function handleRequestRevertCommit(entry: CommitSummaryEntry): void {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openRevertDialog(entry);
+  }
+
+  function handleRequestResetCommit(entry: CommitSummaryEntry): void {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openResetDialog(entry);
+  }
 </script>
 
 <!-- 历史视图中栏：接入 CommitList 虚拟分页历史列表与 ref 筛选（使用 refreshSeq 定向刷新，保留有效提交选择，R1-P1-12 & R1-P1-15） -->
@@ -50,6 +102,17 @@
       {focus}
       onSelectCommit={viewNav.handleSelectHistoryCommit}
       onRefChange={viewNav.handleHistoryRefChange}
+      headKind={repoStore.snapshot?.headKind}
+      operationKind={repoStore.snapshot?.operationKind ?? 'None'}
+      isWriteBlocked={shellDerived.isWorkingCopyWriteBlocked}
+      writeBlockedReason={shellDerived.activeRepoRecoveryReason}
+      needsRecovery={shellDerived.activeRepoNeedsRecovery}
+      recoveryReason={shellDerived.activeRepoRecoveryReason}
+      onCopyCommitSha={handleCopyCommitSha}
+      onCheckoutCommit={branchOps ? handleCheckoutCommit : undefined}
+      onNewBranchFromCommit={branchOps ? handleNewBranchFromCommit : undefined}
+      onRequestRevertCommit={handleRequestRevertCommit}
+      onRequestResetCommit={handleRequestResetCommit}
     />
   </div>
 </main>

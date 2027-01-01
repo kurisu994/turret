@@ -5,8 +5,7 @@ import { actionsStore } from '$stores/actions.svelte';
 import { draftStore, resolveDomFocusContext } from '$stores/draft.svelte';
 import type { FocusStore, KeyboardPlatform } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
-
-type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
+import type { ShellActiveView } from './shell-constants';
 
 /** 工具栏键盘路由所需的最小控制器接口 */
 export interface ShellToolbarKeyboardController {
@@ -62,6 +61,8 @@ export interface KeyboardFocusControllerDeps {
   switchToWorkingCopyView: () => void;
   switchToBookmarksView: () => void;
   switchToHistoryView: () => void;
+  switchToStashesView?: () => void;
+  openStashSaveDialog?: () => void;
   openNewBranchDialog: (startPoint?: string | null) => void;
   openCheckoutBranchDialog: () => void;
   handleToggleAmendAction: () => Promise<void>;
@@ -209,6 +210,31 @@ export function createKeyboardFocusController(deps: KeyboardFocusControllerDeps)
       }
       event.preventDefault();
       deps.switchToHistoryView();
+      return true;
+    }
+
+    // Cmd/Ctrl+3：切换 Stashes 视图（disabled_in_text_input，需已打开仓库）
+    if (!event.shiftKey && (lowerKey === '3' || event.code === 'Digit3')) {
+      if (isTextInput || !repoStore.hasRepo || !deps.switchToStashesView) {
+        return false;
+      }
+      event.preventDefault();
+      deps.switchToStashesView();
+      return true;
+    }
+
+    // Cmd/Ctrl+Shift+S：打开保存 Stash 对话框（disabled_in_text_input，恢复锁与模态期间禁用）
+    if (event.shiftKey && (lowerKey === 's' || event.code === 'KeyS')) {
+      const blocked =
+        deps.isModalOpen() ||
+        deps.getIsRepoNeedsRecovery?.() === true ||
+        deps.getIsWorkingCopyWriteBlocked?.() === true ||
+        deps.getIsAnyOperationBusy();
+      if (isTextInput || !repoStore.hasRepo || blocked || !deps.openStashSaveDialog) {
+        return false;
+      }
+      event.preventDefault();
+      deps.openStashSaveDialog();
       return true;
     }
 

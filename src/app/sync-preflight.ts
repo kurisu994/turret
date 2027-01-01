@@ -18,6 +18,8 @@ export interface SyncOperationOptions {
   strategy?: PullStrategy;
   setUpstream?: boolean;
   publish?: boolean;
+  /** 允许在强推远端不确定态恢复锁期间执行只读 Fetch 核对目标远端（W3B-R1-P1-05） */
+  allowDuringForcePushRecovery?: boolean;
 }
 
 /** 同步预检显式依赖 */

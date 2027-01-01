@@ -7,9 +7,8 @@ import type {
   SidebarTagInput,
 } from '$stores/focus.svelte';
 import { redactActivityText } from '../components/toolbar/Activity.redact';
+import type { ShellActiveView } from './shell-constants';
 import type { ExternalOpenWindowRegistry } from './window-registry';
-
-type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
 
 /** 合并本窗口与外部窗口的仓库打开映射 */
 export function mergeOpenWindowsByRepoId(
@@ -117,6 +116,9 @@ export function resolveSidebarSelectedId(
 ): string | null {
   if (activeView === 'working_copy') {
     return 'workspace:working_copy';
+  }
+  if (activeView === 'stashes') {
+    return 'workspace:stashes';
   }
   if (activeView === 'bookmarks') {
     return null;

@@ -119,6 +119,7 @@
   import ShellOverlays from './app/ShellOverlays.svelte';
   import ShellStatusBar from './app/ShellStatusBar.svelte';
   import ShellViewBar from './app/ShellViewBar.svelte';
+  import StashWorkspacePane from './app/StashWorkspacePane.svelte';
   import type { AppProps } from './app/app-props';
   import { createProductionImagePreviewResolver } from './app/image-preview';
   import {
@@ -173,6 +174,23 @@
   });
   const { ui, shellDerived, nativeLayout, repoPipeline, viewNav, branchOps, interactions, slotBindings } = shell;
 
+  // W3B-R2-P1-01：仅对不包含当前活动弹窗的背景容器施加 inert / aria-hidden，防止嵌套弹窗本身被祖先 inert 锁死
+  const toolbarSlotInert = $derived<boolean>(
+    shellDerived.isModalOpen && !ui.branchCreateDialogOpen,
+  );
+  const workspaceColumnsInert = $derived<boolean>(
+    shellDerived.isModalOpen &&
+      !ui.stashDropDialogOpen &&
+      !ui.fileDiscardDialogOpen &&
+      !ui.hunkDiscardDialogOpen,
+  );
+  const workingCopyCenterInert = $derived<boolean>(
+    shellDerived.isModalOpen && !ui.fileDiscardDialogOpen,
+  );
+  const workingCopyRightInert = $derived<boolean>(
+    shellDerived.isModalOpen && !ui.hunkDiscardDialogOpen,
+  );
+
   // 订阅 ActivityController 状态变更以驱动工具栏活动徽章与抽屉同步
   $effect(() => {
     const unsubscribe = activityController.subscribe(() => {
@@ -191,6 +209,7 @@
       if (snap !== null) {
         activityController.syncRepoSnapshot?.(snap, {
           setActive: snap.repoId === activeRepoId,
+          selectionGeneration: activeSelectionGeneration,
         });
       }
     });
@@ -273,8 +292,13 @@
   data-ai-config-confirmed={shellDerived.aiConfigConfirmed ? 'true' : 'false'}
   data-ai-recovery-blocked={shellDerived.aiRecoveryBlocked ? 'true' : 'false'}
 >
-  <!-- 单条主工具栏：统一承载仓库与当前分支摘要、主视图切换、仓库/分支/同步动作组与活动入口 -->
-  <div class="turret-toolbar-slot" data-testid="toolbar-slot">
+  <!-- 单条主工具栏：统一承载仓库与当前分支摘要、主视图切换、仓库/分支/同步动作组与活动入口（仅当不包含当前活动弹窗时施加 inert，W3B-R2-P1-01） -->
+  <div
+    class="turret-toolbar-slot"
+    data-testid="toolbar-slot"
+    inert={toolbarSlotInert ? true : undefined}
+    aria-hidden={toolbarSlotInert ? 'true' : undefined}
+  >
     <Toolbar {...slotBindings.toolbarProps}>
       {#snippet viewNavigation()}
         <ShellViewBar
@@ -298,14 +322,18 @@
     aiConfigController={shell.aiConfigController}
     {repoPipeline}
     {branchOps}
+    syncOps={shell.syncOps}
+    {viewNav}
     bookmarkClone={interactions.bookmarkClone}
   />
 
-  <!-- Tower 经典三栏主体区 -->
+  <!-- Tower 经典三栏主体区（仅当不包含当前嵌套活动弹窗时整体施加 inert，否则仅隔离不含当前弹窗的兄弟栏，W3B-R2-P1-01） -->
   <div
     class="workspace-columns"
     data-testid="workspace-columns"
     data-sidebar-visible={ui.sidebarVisible ? 'true' : 'false'}
+    inert={workspaceColumnsInert ? true : undefined}
+    aria-hidden={workspaceColumnsInert ? 'true' : undefined}
     {@attach (node) => { ui.workspaceColumnsEl = node; return () => { ui.workspaceColumnsEl = null; }; }}
   >
     {#if ui.sidebarVisible && (repoStore.hasRepo || ui.activeView !== 'bookmarks')}
@@ -315,6 +343,8 @@
         data-testid="sidebar-slot"
         data-focus-scope="sidebar"
         data-sidebar-sections={TOWER_SIDEBAR_SECTIONS.join(',')}
+        inert={shellDerived.isModalOpen ? true : undefined}
+        aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
       >
         <Sidebar {...slotBindings.sidebarProps} />
       </div>
@@ -333,6 +363,8 @@
           aria-valuemin={shellDerived.leftCenterAria.valueMin}
           aria-valuemax={shellDerived.leftCenterAria.valueMax}
           tabindex="0"
+          inert={shellDerived.isModalOpen ? true : undefined}
+          aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
           onpointerdown={(event) => nativeLayout.handleVerticalSplitterPointerDown('left-center', event)}
           onkeydown={(event) => nativeLayout.handleVerticalSplitterKeyDown('left-center', event)}
           ondblclick={nativeLayout.handleVerticalSplitterDoubleClick}
@@ -349,12 +381,33 @@
         focus={shell.appFocusStore}
         {nativeLayout}
         {viewNav}
+        {branchOps}
         onViewModeChange={slotBindings.handleDiffViewModeChange}
         onIgnoreWhitespaceChange={slotBindings.handleIgnoreWhitespaceChange}
       />
+    {:else if ui.activeView === 'stashes'}
+      <StashWorkspacePane
+        {ui}
+        {shellDerived}
+        focus={shell.appFocusStore}
+        {nativeLayout}
+        {viewNav}
+        stashOps={repoPipeline.stashOps}
+        onOpenSaveDialog={() => {
+          if (!shellDerived.isWorkingCopyWriteBlocked) {
+            ui.openStashSaveDialog();
+          }
+        }}
+      />
     {:else}
       <!-- 中栏：Working Copy 垂直分栏（默认视图） -->
-      <main class="center-column" data-testid="center-slot" data-focus-scope="working_copy">
+      <main
+        class="center-column"
+        data-testid="center-slot"
+        data-focus-scope="working_copy"
+        inert={workingCopyCenterInert ? true : undefined}
+        aria-hidden={workingCopyCenterInert ? 'true' : undefined}
+      >
         <div class="working-copy-split" data-testid="working-copy-split">
           <WorkingCopySplit
             ratio={shellDerived.activeLayout.workingCopyComposerRatio}
@@ -366,7 +419,13 @@
             onCancelDrag={nativeLayout.handleWorkingCopyCancelDrag}
           >
             {#snippet banner()}
-              <section class="status-banner-slot" data-testid="status-banner-slot" aria-label="仓库状态横幅">
+              <section
+                class="status-banner-slot"
+                data-testid="status-banner-slot"
+                aria-label="仓库状态横幅"
+                inert={shellDerived.isModalOpen ? true : undefined}
+                aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
+              >
                 {#if repoStore.snapshot || repoStore.lastError}
                   <StatusBanner {...slotBindings.statusBannerProps} />
                 {:else}
@@ -381,6 +440,8 @@
                 data-testid="composer-slot"
                 data-focus-scope="composer"
                 aria-label="提交信息与 AI 生成面板"
+                inert={shellDerived.isModalOpen ? true : undefined}
+                aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
               >
                 <div class="composer-ai-slot">
                   <AiControls {...slotBindings.aiControlsProps} />
@@ -421,6 +482,8 @@
         aria-valuemin={shellDerived.centerRightAria.valueMin}
         aria-valuemax={shellDerived.centerRightAria.valueMax}
         tabindex="0"
+        inert={shellDerived.isModalOpen ? true : undefined}
+        aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
         onpointerdown={(event) => nativeLayout.handleVerticalSplitterPointerDown('center-right', event)}
         onkeydown={(event) => nativeLayout.handleVerticalSplitterKeyDown('center-right', event)}
         ondblclick={nativeLayout.handleVerticalSplitterDoubleClick}
@@ -432,6 +495,8 @@
         data-testid="right-slot"
         data-focus-scope="diff_viewer"
         aria-label="Diff 与详情检视区"
+        inert={workingCopyRightInert ? true : undefined}
+        aria-hidden={workingCopyRightInert ? 'true' : undefined}
       >
         <div class="diff-viewer-slot" data-testid="diff-viewer-slot">
           <div class="diff-viewer-surface">
@@ -462,7 +527,13 @@
   </div>
 
   <!-- 非模态活动输出与取消抽屉 -->
-  <section class="activity-slot" data-testid="activity-slot" aria-live="polite">
+  <section
+    class="activity-slot"
+    data-testid="activity-slot"
+    aria-live="polite"
+    inert={shellDerived.isModalOpen ? true : undefined}
+    aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
+  >
     <Activity
       controller={activityController}
       open={ui.activityOpen}
@@ -476,7 +547,12 @@
   </section>
 
   <!-- 底部状态栏与明暗主题切换器 -->
-  <footer class="turret-statusbar" data-testid="statusbar-slot">
+  <footer
+    class="turret-statusbar"
+    data-testid="statusbar-slot"
+    inert={shellDerived.isModalOpen ? true : undefined}
+    aria-hidden={shellDerived.isModalOpen ? 'true' : undefined}
+  >
     <ShellStatusBar
       {ui}
       {shellDerived}

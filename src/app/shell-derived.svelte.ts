@@ -208,6 +208,14 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     repoOperationState.isActiveRepoInFlightBusy(repoStore.activeRepoId),
   );
 
+  /** 当前活跃仓库会话是否存在显式手动刷新或恢复刷新在途（供恢复横幅按钮同步忙碌态，独立于写/同步忙碌态，W3B-R1-P1-05） */
+  const activeRepoManualRefreshBusy = $derived<boolean>(
+    repoOperationState.isManualRefreshInFlight(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
   const activeRepoNeedsRecovery = $derived<boolean>(
     repoOperationState.isRepoNeedsRecovery(
       repoStore.activeRepoId,
@@ -217,6 +225,22 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
 
   const activeRepoRecoveryReason = $derived<string | null>(
     repoOperationState.getRecoveryReason(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 当前活跃仓库在恢复锁期间是否允许执行只读 Fetch 核验远端实际状态（仅强推远端不确定态为 true，W3B-R1-P1-05） */
+  const activeRepoCanVerifyRemoteFetch = $derived<boolean>(
+    repoOperationState.canVerifyRemoteWithFetchDuringRecovery(
+      repoStore.activeRepoId,
+      repoStore.selectionGeneration,
+    ),
+  );
+
+  /** 当前活跃仓库远端不确定态恢复锁建议核验的目标远端名 */
+  const activeRepoRecoveryVerificationRemoteName = $derived<string | null>(
+    repoOperationState.getRecoveryVerificationRemoteName(
       repoStore.activeRepoId,
       repoStore.selectionGeneration,
     ),
@@ -281,16 +305,21 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     ui.isWorkingCopyDiscardModalOpen(),
   );
 
+  /** 远端同步阻断模态状态：包含工作副本丢弃弹窗及全部 Wave 3B 高危模态（Stash / Revert / Reset / Abort / Force-Push，W3B-R2-P1-02） */
+  const isSyncBlockingModalOpen = $derived<boolean>(
+    ui.isSyncBlockingModalOpen(),
+  );
+
   /** 统一工作区写能力总阻断开关（综合忙碌态、前后端恢复锁与模态打开态；保留 Refresh 可用，R2-P1-07） */
   const isWorkingCopyWriteBlocked = $derived<boolean>(
     isAnyOperationBusy || activeRepoNeedsRecovery || isModalOpen,
   );
 
-  /** 远端同步操作精准阻断开关（仅受忙碌态、恢复锁与工作副本危险确认模态约束，不被 branch-op-dialog 误伤） */
+  /** 远端同步操作精准阻断开关（覆盖忙碌态、恢复锁、工作副本丢弃模态与全部 Wave 3B 高危模态，避免 branch-op-dialog 误伤，R3-P1-05 / W3B-R2-P1-02） */
   const isSyncWriteBlocked = $derived<boolean>(
     isAnyOperationBusy ||
       activeRepoNeedsRecovery ||
-      isWorkingCopyDiscardModalOpen,
+      isSyncBlockingModalOpen,
   );
 
   const canStageWorkingCopyNow = $derived<boolean>(
@@ -417,7 +446,9 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
       upstreamStatus,
       isAnyOperationBusy,
       activeRepoNeedsRecovery,
+      allowFetchDuringRecovery: activeRepoCanVerifyRemoteFetch,
       isSyncWriteBlocked,
+      isWorkingCopyDiscardModalOpen: isSyncBlockingModalOpen,
     }),
   );
 
@@ -576,6 +607,12 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     get activeRepoRecoveryReason() {
       return activeRepoRecoveryReason;
     },
+    get activeRepoCanVerifyRemoteFetch() {
+      return activeRepoCanVerifyRemoteFetch;
+    },
+    get activeRepoRecoveryVerificationRemoteName() {
+      return activeRepoRecoveryVerificationRemoteName;
+    },
     get activeRepoRequiresDiffConfirmation() {
       return activeRepoRequiresDiffConfirmation;
     },
@@ -597,11 +634,17 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     get isAnyOperationBusy() {
       return isAnyOperationBusy;
     },
+    get activeRepoManualRefreshBusy() {
+      return activeRepoManualRefreshBusy;
+    },
     get isModalOpen() {
       return isModalOpen;
     },
     get isWorkingCopyDiscardModalOpen() {
       return isWorkingCopyDiscardModalOpen;
+    },
+    get isSyncBlockingModalOpen() {
+      return isSyncBlockingModalOpen;
     },
     get isWorkingCopyWriteBlocked() {
       return isWorkingCopyWriteBlocked;

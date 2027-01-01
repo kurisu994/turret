@@ -13,10 +13,8 @@ import {
 } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import { resolveFullRefNameForEntry } from './ref-tree';
+import type { ShellActiveView, ThemeMode } from './shell-constants';
 import { resolveSidebarItemRefName } from './shell-projections';
-
-type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
-type ThemeMode = 'auto' | 'light' | 'dark';
 
 /** 将应用壳主题模式同步写入文档根节点 data-theme（auto 时移除属性以跟随系统偏好） */
 export function syncDocumentThemeDataset(mode: ThemeMode): void {
@@ -111,6 +109,18 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
     }
   }
 
+  /** 切换至 Stashes 贮藏管理视图（12B.4） */
+  function switchToStashesView(): void {
+    const activeRepoId = repoStore.activeRepoId;
+    if (activeRepoId === null) {
+      deps.setNotice('请先打开本地仓库再查看 Stash 列表。');
+      return;
+    }
+    deps.setActiveView('stashes');
+    deps.setNotice(null);
+    actionsStore.setChecked('view.stashes', true);
+  }
+
   /** 切换至 Bookmarks 书签管理视图 */
   function switchToBookmarksView(): void {
     deps.setActiveView('bookmarks');
@@ -181,6 +191,10 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
       switchToHistoryView(null);
       return;
     }
+    if (item.id === 'workspace:stashes') {
+      switchToStashesView();
+      return;
+    }
     if (
       item.kind === 'branch' ||
       item.kind === 'remote_branch' ||
@@ -203,6 +217,7 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
   return {
     switchToWorkingCopyView,
     switchToHistoryView,
+    switchToStashesView,
     switchToBookmarksView,
     handleSelectHistoryCommit,
     handleHistoryRefChange,

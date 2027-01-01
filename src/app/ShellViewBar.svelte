@@ -1,7 +1,7 @@
 <script lang="ts">
-  // 主视图分段切换控件：Working Copy / History / Bookmarks 与当前历史引用/Amend 元信息徽标。
+  // 主视图分段切换控件：Working Copy / History / Bookmarks 与当前历史引用/Amend/Stashes 元信息徽标。
   // 支持嵌入单条主工具栏（embedded=true）及独立渲染，保留完整 ARIA tablist 键盘交互与既有 data-testid。
-  type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
+  import type { ShellActiveView } from './shell-constants';
 
   let {
     activeView,
@@ -27,9 +27,11 @@
   let historyBtnEl = $state<HTMLButtonElement | null>(null);
   let bookmarksBtnEl = $state<HTMLButtonElement | null>(null);
 
-  /** 计算 Roving tabindex 唯一可停靠页签（无仓库时若 History 不可用则回退至 Working Copy） */
+  /** 计算 Roving tabindex 唯一可停靠页签（无仓库或处于侧栏 Stashes 视图时回退至 Working Copy） */
   const activeTabStopView = $derived<ShellActiveView>(
-    activeView === 'history' && !hasRepo ? 'working_copy' : activeView,
+    activeView === 'stashes' || (activeView === 'history' && !hasRepo)
+      ? 'working_copy'
+      : activeView,
   );
 
   /** 在 tablist 中响应左右方向键与 Home/End，循环切换并聚焦可用视图标签 */
@@ -163,7 +165,7 @@
     </button>
   </div>
 
-  {#if (activeView === 'history' && hasRepo) || (activeView === 'working_copy' && amendActive)}
+  {#if (activeView === 'history' && hasRepo) || (activeView === 'stashes' && hasRepo) || (activeView === 'working_copy' && amendActive)}
     <div class="shell-view-meta">
       {#if activeView === 'history' && hasRepo}
         <span
@@ -173,6 +175,15 @@
           aria-label={`当前浏览的历史引用：${activeHistoryRefLabel}`}
         >
           Ref: {activeHistoryRefLabel}
+        </span>
+      {:else if activeView === 'stashes' && hasRepo}
+        <span
+          class="shell-view-pill shell-view-pill-accent"
+          data-testid="shell-stashes-indicator"
+          title="当前处于贮藏列表视图（Stashes）"
+          aria-label="当前处于贮藏列表视图（Stashes）"
+        >
+          Stashes
         </span>
       {:else if activeView === 'working_copy' && amendActive}
         <span

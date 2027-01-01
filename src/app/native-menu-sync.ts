@@ -5,6 +5,7 @@ import {
   type NativeMenuSyncPayload,
 } from '$lib/actions';
 import type { RepoSnapshot } from '$lib/ipc';
+import type { ShellActiveView } from './shell-constants';
 
 /** 原生菜单同步输入（由主壳响应式效果读取并传入，保证依赖完整追踪） */
 export interface NativeMenuSyncInput {
@@ -22,7 +23,7 @@ export interface NativeMenuSyncInput {
   hasUnstagedChanges: boolean;
   hasActiveOperation: boolean;
   hasUpstream: boolean;
-  activeView: 'working_copy' | 'history' | 'bookmarks';
+  activeView: ShellActiveView;
   diffViewMode: 'unified' | 'split';
   ignoreWhitespace: boolean;
   sidebarVisible: boolean;
@@ -110,6 +111,8 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
           return input.activeView === 'working_copy';
         case 'view.history':
           return input.activeView === 'history';
+        case 'view.stashes':
+          return input.activeView === 'stashes';
         case 'repo.amend_toggle':
           return input.amendActive;
         case 'view.diff_unified':
@@ -149,6 +152,12 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
       return {
         ...item,
         enabled: item.enabled && input.canCheckoutBranchNow && !writeBlocked,
+      };
+    }
+    if (item.id === 'repo.stash_save') {
+      return {
+        ...item,
+        enabled: item.enabled && snap !== null && !input.isBusy && !writeBlocked,
       };
     }
     return item;

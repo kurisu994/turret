@@ -1,6 +1,7 @@
 // 应用壳响应式视图状态容器（Svelte 5 Runes）：仅保管壳层 UI、对话框、历史选区与 AI 配置同步状态，不含业务控制逻辑或 IPC 副作用。
 import type {
   BookmarkStoreSnapshot,
+  CommitSummaryEntry,
   DiffBasis,
   RefTreeSnapshot,
 } from '$lib/ipc';
@@ -21,6 +22,10 @@ import {
   type ShellNoticeInput,
   type ShellNoticePayload,
 } from './branch-operation-feedback';
+import {
+  captureRevertAbortBaseline,
+  type RevertAbortConfirmationBaseline,
+} from './history-operations';
 import type { PendingManualRefresh } from './repo-snapshot-controller';
 import type { AppliedRepoMeta } from './snapshot-sync-controller';
 import type {
@@ -109,12 +114,28 @@ export class ShellViewState {
   hunkDiscardDialogOpen = $state<boolean>(false);
   fileDiscardDialogOpen = $state<boolean>(false);
 
+  // ── M1.2 Wave 3B（Stash / Revert / Reset / Force-Push with Lease）视图与对话框态 ──
+  stashRefreshSeq = $state<number>(0);
+  stashSaveDialogOpen = $state<boolean>(false);
+  stashSaveOpenToken = $state<number>(0);
+  stashDropDialogOpen = $state<boolean>(false);
+  revertDialogTarget = $state<CommitSummaryEntry | null>(null);
+  revertDialogOpenToken = $state<number>(0);
+  resetDialogTarget = $state<CommitSummaryEntry | null>(null);
+  resetDialogOpenToken = $state<number>(0);
+  revertAbortDialogOpen = $state<boolean>(false);
+  revertAbortOpenToken = $state<number>(0);
+  revertAbortBaseline = $state<RevertAbortConfirmationBaseline | null>(null);
+  forcePushDialogOpen = $state<boolean>(false);
+  forcePushOpenToken = $state<number>(0);
+
   // ── AI 后端配置同步单调确认版本号与恢复阻断态 ──
   aiConfigState = $state<AppAiConfigState>(createInitialAiConfigState());
 
   // ── 非响应式瞬态运行句柄（不驱动模板重渲染） ──
   isShellMounted = false;
   private shellNoticeSeq = 0;
+  private wave3DialogTokenSeq = 0;
   lastAppliedRepoMeta: AppliedRepoMeta | null = null;
   activeToolbarController: ToolbarController | null = null;
   activeCloneCloseCoordinator: CloneCloseCoordinator | null = null;
@@ -252,9 +273,157 @@ export class ShellViewState {
     return true;
   }
 
+  /** 打开 Save Stash 对话框并分配唯一打开令牌，隔离迟到关闭回调（W3B-R1-P1-08） */
+  openStashSaveDialog(): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.stashSaveOpenToken = nextToken;
+    this.stashSaveDialogOpen = true;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭 Save Stash 对话框（旧令牌迟到回调静默忽略） */
+  closeStashSaveDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.stashSaveOpenToken) {
+      return;
+    }
+    this.stashSaveOpenToken = ++this.wave3DialogTokenSeq;
+    this.stashSaveDialogOpen = false;
+  }
+
+  /** 打开 Revert 对话框并分配唯一打开令牌 */
+  openRevertDialog(entry: CommitSummaryEntry): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.revertDialogOpenToken = nextToken;
+    this.revertDialogTarget = entry;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭 Revert 对话框 */
+  closeRevertDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.revertDialogOpenToken) {
+      return;
+    }
+    this.revertDialogOpenToken = ++this.wave3DialogTokenSeq;
+    this.revertDialogTarget = null;
+  }
+
+  /** 打开 Reset 对话框并分配唯一打开令牌 */
+  openResetDialog(entry: CommitSummaryEntry): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.resetDialogOpenToken = nextToken;
+    this.resetDialogTarget = entry;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭 Reset 对话框 */
+  closeResetDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.resetDialogOpenToken) {
+      return;
+    }
+    this.resetDialogOpenToken = ++this.wave3DialogTokenSeq;
+    this.resetDialogTarget = null;
+  }
+
+  /** 打开中止 Revert 确认框并冻结当前进行中的 Revert 流程身份与快照基线（不在 Reverting 时拒绝打开，W3B-R2-P1-03） */
+  openRevertAbortDialog(
+    explicitBaseline?: RevertAbortConfirmationBaseline | null,
+  ): number {
+    const resolvedBaseline =
+      explicitBaseline !== undefined
+        ? explicitBaseline
+        : captureRevertAbortBaseline(
+            repoStore.snapshot,
+            repoStore.selectionGeneration,
+          );
+    if (resolvedBaseline === null) {
+      return 0;
+    }
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.revertAbortOpenToken = nextToken;
+    this.revertAbortBaseline = resolvedBaseline;
+    this.revertAbortDialogOpen = true;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭中止 Revert 确认框并清空冻结基线 */
+  closeRevertAbortDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.revertAbortOpenToken) {
+      return;
+    }
+    this.revertAbortOpenToken = ++this.wave3DialogTokenSeq;
+    this.revertAbortDialogOpen = false;
+    this.revertAbortBaseline = null;
+  }
+
+  /** 打开安全 Force-Push with Lease 对话框并分配唯一打开令牌 */
+  openForcePushDialog(): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.forcePushOpenToken = nextToken;
+    this.forcePushDialogOpen = true;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭安全 Force-Push with Lease 对话框 */
+  closeForcePushDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.forcePushOpenToken) {
+      return;
+    }
+    this.forcePushOpenToken = ++this.wave3DialogTokenSeq;
+    this.forcePushDialogOpen = false;
+  }
+
+  /** 切仓或会话代次变更时统一清理 Wave 3B 全部弹窗状态并推进打开令牌（无脏状态时短路零写入，纯写入不读响应式 getter 防效应自依赖） */
+  resetWave3Dialogs(): void {
+    const hasDirtyWave3Dialog =
+      this.stashSaveDialogOpen ||
+      this.stashDropDialogOpen ||
+      this.revertDialogTarget !== null ||
+      this.resetDialogTarget !== null ||
+      this.revertAbortDialogOpen ||
+      this.revertAbortBaseline !== null ||
+      this.forcePushDialogOpen;
+    if (!hasDirtyWave3Dialog) {
+      return;
+    }
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.stashSaveOpenToken = nextToken;
+    this.stashSaveDialogOpen = false;
+    this.stashDropDialogOpen = false;
+    this.revertDialogOpenToken = nextToken;
+    this.revertDialogTarget = null;
+    this.resetDialogOpenToken = nextToken;
+    this.resetDialogTarget = null;
+    this.revertAbortOpenToken = nextToken;
+    this.revertAbortDialogOpen = false;
+    this.revertAbortBaseline = null;
+    this.forcePushOpenToken = nextToken;
+    this.forcePushDialogOpen = false;
+  }
+
   /** 判断当前是否存在工作副本危险确认模态（Hunk 丢弃或文件丢弃确认框）处于打开态 */
   isWorkingCopyDiscardModalOpen(): boolean {
     return this.hunkDiscardDialogOpen || this.fileDiscardDialogOpen;
+  }
+
+  /** 判断当前是否存在 Wave 3B 高危确认模态（Stash / Revert / Reset / Abort / Force-Push）处于打开态（W3B-R2-P1-02） */
+  isWave3DangerousModalOpen(): boolean {
+    return (
+      this.stashSaveDialogOpen ||
+      this.stashDropDialogOpen ||
+      this.revertDialogTarget !== null ||
+      this.resetDialogTarget !== null ||
+      this.revertAbortDialogOpen ||
+      this.forcePushDialogOpen
+    );
+  }
+
+  /** 判断当前是否存在阻断普通远端同步（Fetch / Pull / Push）的危险确认模态（含工作副本丢弃、Wave 3B 高危模态与 New Branch 模态，W3B-R2-P1-01 / W3B-R2-P1-02） */
+  isSyncBlockingModalOpen(): boolean {
+    return (
+      this.isWorkingCopyDiscardModalOpen() ||
+      this.isWave3DangerousModalOpen() ||
+      this.branchCreateDialogOpen
+    );
   }
 
   /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
@@ -265,7 +434,13 @@ export class ShellViewState {
       this.branchCreateDialogOpen ||
       this.branchOpDialog !== null ||
       this.hunkDiscardDialogOpen ||
-      this.fileDiscardDialogOpen
+      this.fileDiscardDialogOpen ||
+      this.stashSaveDialogOpen ||
+      this.stashDropDialogOpen ||
+      this.revertDialogTarget !== null ||
+      this.resetDialogTarget !== null ||
+      this.revertAbortDialogOpen ||
+      this.forcePushDialogOpen
     );
   }
 

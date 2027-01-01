@@ -91,6 +91,22 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
   const onNewBranchAction = (): void => {
     branchOps.openNewBranchDialog(null);
   };
+  const onStashSaveAction = (): void => {
+    if (!repoStore.hasRepo || shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openStashSaveDialog();
+  };
+  const onOpenForcePushDialog = (): void => {
+    if (
+      !repoStore.hasRepo ||
+      shellDerived.isSyncWriteBlocked ||
+      shellDerived.activeRepoNeedsRecovery
+    ) {
+      return;
+    }
+    ui.openForcePushDialog();
+  };
   const onCancelSync = (opId?: string | null): Promise<boolean> =>
     syncOps.cancelActiveSyncOperation(opId);
   const onControllerReady = (ctrl: ToolbarController | null): void => {
@@ -128,12 +144,30 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
       startPointKind: 'commit_oid',
     });
   };
-  const onContinueOperation = (): Promise<void> =>
-    repoPipeline.runRepoOperationExit('continue');
+  const onContinueOperation = (): Promise<void> => {
+    if (shellDerived.isWorkingCopyWriteBlocked || shellDerived.isModalOpen) {
+      return Promise.resolve();
+    }
+    if (repoStore.snapshot?.operationKind === 'Reverting') {
+      return repoPipeline.historyOps
+        .revertContinue()
+        .then(() => undefined)
+        .catch(() => undefined);
+    }
+    return repoPipeline.runRepoOperationExit('continue');
+  };
   const onSkipOperation = (): Promise<void> =>
     repoPipeline.runRepoOperationExit('skip');
-  const onAbortOperation = (): Promise<void> =>
-    repoPipeline.runRepoOperationExit('abort');
+  const onAbortOperation = (): Promise<void> => {
+    if (shellDerived.isWorkingCopyWriteBlocked || shellDerived.isModalOpen) {
+      return Promise.resolve();
+    }
+    if (repoStore.snapshot?.operationKind === 'Reverting') {
+      ui.openRevertAbortDialog();
+      return Promise.resolve();
+    }
+    return repoPipeline.runRepoOperationExit('abort');
+  };
   /** 统一清理底栏与状态横幅的当前错误：同步清理 repoStore.lastError 与当前仓库 syncActivity.lastError */
   const onDismissStatusError = (): void => {
     const repoId = repoStore.activeRepoId;
@@ -534,6 +568,9 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get needsRecovery() {
       return shellDerived.activeRepoNeedsRecovery;
     },
+    get allowFetchDuringRecovery() {
+      return shellDerived.activeRepoCanVerifyRemoteFetch;
+    },
     get isWorkingCopyWriteBlocked() {
       return shellDerived.isWorkingCopyWriteBlocked;
     },
@@ -554,6 +591,26 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onPushRepo,
     onNewBranchAction,
     onCheckoutBranchAction: branchOps.openCheckoutBranchDialog,
+    onStashSaveAction,
+    onOpenForcePushDialog,
+    get canForcePushWithLease() {
+      return (
+        repoStore.snapshot !== null &&
+        repoStore.snapshot.headKind === 'Normal' &&
+        repoStore.snapshot.headOid !== null &&
+        !shellDerived.isSyncWriteBlocked &&
+        !shellDerived.activeRepoNeedsRecovery
+      );
+    },
+    get forcePushDisabledReason() {
+      if (shellDerived.activeRepoNeedsRecovery) {
+        return (
+          shellDerived.activeRepoRecoveryReason ??
+          '仓库处于写后待恢复状态，请先刷新恢复后再执行安全强制推送'
+        );
+      }
+      return null;
+    },
     onSyncFetch: syncOps.handleToolbarSyncFetch,
     onSyncPull: syncOps.handleToolbarSyncPull,
     onPullStrategyChange: syncOps.handlePullStrategyChange,
@@ -750,7 +807,13 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
         ui.openQuicklyOpen ||
         ui.pendingCloneRequest !== null ||
         ui.branchCreateDialogOpen ||
-        ui.branchOpDialog !== null
+        ui.branchOpDialog !== null ||
+        ui.stashSaveDialogOpen ||
+        ui.stashDropDialogOpen ||
+        ui.revertDialogTarget !== null ||
+        ui.resetDialogTarget !== null ||
+        ui.revertAbortDialogOpen ||
+        ui.forcePushDialogOpen
       );
     },
     get worktreePath() {
@@ -818,7 +881,13 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
         ui.openQuicklyOpen ||
         ui.pendingCloneRequest !== null ||
         ui.branchCreateDialogOpen ||
-        ui.branchOpDialog !== null
+        ui.branchOpDialog !== null ||
+        ui.stashSaveDialogOpen ||
+        ui.stashDropDialogOpen ||
+        ui.revertDialogTarget !== null ||
+        ui.resetDialogTarget !== null ||
+        ui.revertAbortDialogOpen ||
+        ui.forcePushDialogOpen
       );
     },
     get selectionGeneration() {

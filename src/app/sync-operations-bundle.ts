@@ -6,6 +6,7 @@ import type {
   SyncPullTriggerPayload,
 } from '../components/toolbar/Sync.types';
 import type { ActivityController } from './activity-types';
+import { createForcePushOperations } from './force-push-operations';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 import type { ShellDerivedState } from './shell-derived.svelte';
 import type { ShellRepoPipeline } from './shell-repo-pipeline';
@@ -50,7 +51,9 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     isSameActiveRepoSession: repoPipeline.isSameActiveRepoSession,
     isAnyOperationBusy: () => derived.isAnyOperationBusy,
     isSyncWriteBlocked: () => derived.isSyncWriteBlocked,
+    isModalOpen: () => derived.isModalOpen,
     isWorkingCopyDiscardModalOpen: () => derived.isWorkingCopyDiscardModalOpen,
+    isSyncBlockingModalOpen: () => derived.isSyncBlockingModalOpen,
     createSyncChannel: deps.createSyncChannel,
     getActiveRepoRefs: () => derived.activeRepoRefs,
     getActivePullStrategy: () => derived.activePullStrategy,
@@ -68,13 +71,44 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     cancelActiveSyncOperation: syncCancellation.cancelActiveSyncOperation,
   });
 
-  /** Sync.svelte Fetch 按钮触发回调（严格透传 payload.prune === false） */
+  // W3B-R2-P1-02：安全强推自身在 ForcePushLeaseDialog 内授权提交，仅受忙碌态、恢复锁与除安全强推弹窗之外的其他高危模态阻断
+  const isOtherDangerousModalBlockingForcePush = (): boolean =>
+    ui.isWorkingCopyDiscardModalOpen() ||
+    (ui.isWave3DangerousModalOpen() && !ui.forcePushDialogOpen);
+
+  const forcePushOps = createForcePushOperations({
+    activityController: deps.activityController,
+    repoOperationState: deps.repoOperationState,
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    redactActivityText: deps.redactActivityText,
+    isSameActiveRepoSession: repoPipeline.isSameActiveRepoSession,
+    isAnyOperationBusy: () => derived.isAnyOperationBusy,
+    isSyncWriteBlocked: () =>
+      derived.isAnyOperationBusy ||
+      derived.activeRepoNeedsRecovery ||
+      isOtherDangerousModalBlockingForcePush(),
+    isWorkingCopyDiscardModalOpen: isOtherDangerousModalBlockingForcePush,
+    createSyncChannel: deps.createSyncChannel,
+    setNotice: (notice) => {
+      ui.setShellNotice(notice);
+    },
+    loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,
+    rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
+    applyTransactionalRepoAndRefs: repoPipeline.applyTransactionalRepoAndRefs,
+    cancelActiveSyncOperation: syncCancellation.cancelActiveSyncOperation,
+  });
+
+  /** Sync.svelte Fetch 按钮触发回调（严格透传 payload.prune === false；强推不确定态恢复期优先核验原强推目标远端，W3B-R1-P1-05） */
   async function handleToolbarSyncFetch(
     payload: SyncFetchTriggerPayload,
   ): Promise<SyncOperationResponse | null> {
+    const verificationRemote = derived.activeRepoCanVerifyRemoteFetch
+      ? derived.activeRepoRecoveryVerificationRemoteName
+      : null;
     return await syncOps.runSyncFetch({
-      remoteName: payload.remoteName,
+      remoteName: verificationRemote ?? payload.remoteName,
       prune: payload.prune,
+      allowDuringForcePushRecovery: derived.activeRepoCanVerifyRemoteFetch,
     });
   }
 
@@ -107,6 +141,7 @@ export function createShellSyncOperations(deps: ShellSyncOperationsDeps) {
     runSyncFetch: syncOps.runSyncFetch,
     runSyncPull: syncOps.runSyncPull,
     runSyncPush: syncOps.runSyncPush,
+    executeForcePushWithLease: forcePushOps.executeForcePushWithLease,
     handlePullStrategyChange: syncOps.handlePullStrategyChange,
     handleDismissSyncError: syncOps.handleDismissSyncError,
     handleRequestPullAfterNff: syncOps.handleRequestPullAfterNff,

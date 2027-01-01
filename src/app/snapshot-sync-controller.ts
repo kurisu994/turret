@@ -4,6 +4,7 @@ import { actionsStore } from '$stores/actions.svelte';
 import { draftStore } from '$stores/draft.svelte';
 import type { FocusStore } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
+import type { ShellActiveView } from './shell-constants';
 import { resolveFileAndDiffBasisAfterSnapshot } from './file-selection';
 import type { RepoOperationState } from './repo-operation-state.svelte';
 import {
@@ -20,8 +21,6 @@ export interface AppliedRepoMeta {
   stateVersion: number;
 }
 
-type ShellActiveView = 'working_copy' | 'history' | 'bookmarks';
-
 /** 快照落库同步显式依赖 */
 export interface SnapshotSyncControllerDeps {
   focusStore: FocusStore;
@@ -37,6 +36,7 @@ export interface SnapshotSyncControllerDeps {
   cancelVerticalDrag: () => void;
   resetRefsForRepoSwitch: () => void;
   bumpHistoryRefreshSeq: () => void;
+  bumpStashRefreshSeq?: () => void;
   setHistoryRefName: (ref: string | null) => void;
   setSelectedCommitOid: (oid: string | null) => void;
   resetBranchCreateDialogState: () => void;
@@ -125,6 +125,7 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       deps.setHistoryRefName(null);
       deps.setSelectedCommitOid(null);
       deps.bumpHistoryRefreshSeq();
+      deps.bumpStashRefreshSeq?.();
       deps.resetBranchCreateDialogState();
       deps.setBranchOpDialog(null);
       if (deps.getActiveView() === 'bookmarks') {
@@ -158,6 +159,7 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       if (headChanged) {
         deps.repoOperationState.setRepoNonFastForwardState(nextSnap.repoId, false);
         deps.bumpHistoryRefreshSeq();
+        deps.bumpStashRefreshSeq?.();
         if (options?.skipRefsReload !== true) {
           void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
             invalidateHistoryOnRefChange: false,

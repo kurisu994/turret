@@ -53,10 +53,14 @@ export interface SyncOperationDeps {
   redactActivityText: (text: string) => string;
   isSameActiveRepoSession: (repoId: string, capturedGen: number) => boolean;
   isAnyOperationBusy: () => boolean;
-  /** 可选精准远端同步阻断态查询（含忙碌、恢复锁与工作副本危险确认模态；被阻断时拒绝 Fetch / Pull / Push 与拒推后 Pull，保留 Refresh 可用，R3-P1-05） */
+  /** 可选精准远端同步阻断态查询（含忙碌、恢复锁、工作副本危险确认模态与 Wave 3B 高危模态；被阻断时拒绝 Fetch / Pull / Push 与拒推后 Pull，保留 Refresh 可用，R3-P1-05 / W3B-R2-P1-02） */
   isSyncWriteBlocked?: () => boolean;
   /** 可选工作副本危险确认模态打开态查询（供通道初始化完成后的二次核验独立检测，不把当前任务自身忙碌态或 branch-op-dialog 误判为阻断，R4-P1-03） */
   isWorkingCopyDiscardModalOpen?: () => boolean;
+  /** 可选任意模态对话框打开态查询（用于背景快捷同步入口如「先 Pull 整合」的最终模态守卫，W3B-R2-P1-01） */
+  isModalOpen?: () => boolean;
+  /** 可选同步阻断性危险模态打开态查询（含工作副本丢弃模态、Wave 3B 高危模态与 New Branch 模态，W3B-R2-P1-01 / W3B-R2-P1-02） */
+  isSyncBlockingModalOpen?: () => boolean;
   /** 可选兼容工作区写能力阻断态查询（仅在未提供 isSyncWriteBlocked 时回退使用） */
   isWorkingCopyWriteBlocked?: () => boolean;
   /** 可选同步流式通道构造器（缺省使用生产 createSyncOperationChannel，便于可控屏障测试通道初始化竞态，R4-P1-03） */
@@ -145,17 +149,48 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     repoOperationState,
   } = deps;
 
-  /** 统一复核远端同步阻断状态（含主壳恢复锁、前端工作副本恢复锁与工作副本危险确认模态打开态，R3-P1-05） */
+  /** 统一复核远端同步阻断状态（含主壳恢复锁、前端工作副本恢复锁、工作副本危险确认模态与全部 Wave 3B 高危模态；仅强推不确定态下对原强推目标远端的只读 Fetch 开放核验，R3-P1-05 / W3B-R1-P1-05 / W3B-R2-P1-02） */
   function isSyncWriteBlockedForRepo(
+    kind: SyncOperationKind,
     targetRepoId: string,
     capturedGen: number,
+    options?: SyncOperationOptions,
   ): boolean {
+    const blockingModalOpen =
+      deps.isSyncBlockingModalOpen?.() === true ||
+      deps.isWorkingCopyDiscardModalOpen?.() === true;
+    const canFetchVerifyDuringRecovery =
+      kind === 'fetch' &&
+      repoOperationState.canVerifyRemoteWithFetchDuringRecovery(
+        targetRepoId,
+        capturedGen,
+      );
+    if (canFetchVerifyDuringRecovery) {
+      const lockedRemote = repoOperationState.getRecoveryVerificationRemoteName(
+        targetRepoId,
+        capturedGen,
+      );
+      // W3B-R1-P1-05：恢复锁记录了原强推目标远端时，显式请求其他错误远端的 Fetch 绝不可借用恢复核验通道绕过恢复锁
+      if (
+        options?.explicitRemote === true &&
+        lockedRemote !== null &&
+        options.remoteName !== lockedRemote
+      ) {
+        return true;
+      }
+      return (
+        deps.isAnyOperationBusy() ||
+        repoOperationState.isRepoBusyNow(targetRepoId) ||
+        blockingModalOpen
+      );
+    }
     const syncBlocked =
       deps.isSyncWriteBlocked !== undefined
         ? deps.isSyncWriteBlocked()
         : deps.isWorkingCopyWriteBlocked?.() === true;
     return (
       syncBlocked ||
+      blockingModalOpen ||
       repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen)
     );
   }
@@ -181,13 +216,39 @@ export function createSyncOperations(deps: SyncOperationDeps) {
 
     const targetRepoId = snap.repoId;
     const capturedGen = repoStore.selectionGeneration;
-    if (isSyncWriteBlockedForRepo(targetRepoId, capturedGen)) {
+    if (isSyncWriteBlockedForRepo(kind, targetRepoId, capturedGen, options)) {
       return null;
     }
     const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
       targetRepoId,
       capturedGen,
     );
+    const isForcePushRecoveryVerificationFetch =
+      kind === 'fetch' &&
+      repoOperationState.canVerifyRemoteWithFetchDuringRecovery(
+        targetRepoId,
+        capturedGen,
+      );
+    const lockedVerificationRemote = isForcePushRecoveryVerificationFetch
+      ? repoOperationState.getRecoveryVerificationRemoteName(
+          targetRepoId,
+          capturedGen,
+        )
+      : null;
+    // W3B-R1-P1-05：处于强推不确定态恢复锁时，核验 Fetch 必须以原强推目标远端为最高优先级，
+    // 绝不被工具栏上游远端（如 origin）或弹窗中修改过的远端名覆盖；仅当实际 Fetch 目标与锁目标严格一致时才授予恢复批次资格。
+    const effectiveFetchRemote = isForcePushRecoveryVerificationFetch
+      ? options?.explicitRemote === true
+        ? (options.remoteName ?? null)
+        : (lockedVerificationRemote ?? options?.remoteName ?? null)
+      : (options?.remoteName ?? null);
+    const isMatchingVerificationFetch =
+      isForcePushRecoveryVerificationFetch &&
+      (lockedVerificationRemote === null ||
+        effectiveFetchRemote === lockedVerificationRemote);
+    const initiatedRefreshAttemptSeq = isMatchingVerificationFetch
+      ? repoOperationState.beginRepoRefreshAttempt(targetRepoId, capturedGen)
+      : undefined;
     const preflight = resolveSyncPreflight(
       kind,
       snap,
@@ -322,14 +383,31 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         await ensureTauriInvokeReady();
       }
 
-      // R4-P1-03 / R5-P1-04：最终同步门禁核验（须同仓同会话、无恢复锁、未打开工作副本危险确认模态且无其他在途写/分支/同步操作）
+      // R4-P1-03 / R5-P1-04 / W3B-R1-P1-05 / W3B-R2-P1-02：最终同步门禁核验（强推不确定态下的核验 Fetch 仅允许原锁代次且匹配目标远端继续执行；任意同步阻断危险模态打开期间一律拦截）
       const getFinalSyncBlockReason = (): string | null =>
         !isSameActiveRepoSession(targetRepoId, capturedGen)
           ? '当前仓库会话或选择代次已变更，已取消发起远端同步。'
-          : repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen)
+          : repoOperationState.isRepoNeedsRecovery(targetRepoId, capturedGen) &&
+              !(
+                isMatchingVerificationFetch &&
+                repoOperationState.canVerifyRemoteWithFetchDuringRecovery(
+                  targetRepoId,
+                  capturedGen,
+                ) &&
+                repoOperationState.getWorkingCopyRecoveryLockSeq(
+                  targetRepoId,
+                  capturedGen,
+                ) === initiatedLockSeq &&
+                (lockedVerificationRemote === null ||
+                  repoOperationState.getRecoveryVerificationRemoteName(
+                    targetRepoId,
+                    capturedGen,
+                  ) === effectiveFetchRemote)
+              )
             ? '当前仓库已进入写后待恢复状态，已阻止发起远端同步。'
-            : deps.isWorkingCopyDiscardModalOpen?.() === true
-              ? '当前工作副本危险确认对话框已打开，已阻止发起远端同步。'
+            : deps.isSyncBlockingModalOpen?.() === true ||
+                deps.isWorkingCopyDiscardModalOpen?.() === true
+              ? '当前高危确认对话框已打开，已阻止发起远端同步。'
               : repoOperationState.hasOtherInFlightOp(targetRepoId, operationId)
                 ? '当前仓库存在其他在途写操作，已阻止发起远端同步。'
                 : null;
@@ -382,7 +460,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
         response = await repoFetch(
           {
             repoId: targetRepoId,
-            remoteName: options?.remoteName ?? null,
+            remoteName: effectiveFetchRemote,
             // R2-P0-01：普通 Fetch 严禁默认强制 prune: true，遵循用户 Git 配置
             prune: options?.prune === true,
             authMode: 'foregroundInteractive',
@@ -556,7 +634,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       let rescanConfirmedFailed = false;
 
       if (sameSessionAfterResponse) {
-        // R2-P1-06 & C-R1-P1-14：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用
+        // R2-P1-06 & C-R1-P1-14 & W3B-R1-P1-05：快照与引用树作为同一事务结果消费，刷新失败占位树绝不覆盖有效引用；
+        // 仅当强推不确定态下的核验 Fetch 远端与锁记录严格一致时，才透传 initiatedRefreshAttemptSeq 与 verifiedRemoteName 进行原子解锁
         const applied = applyTransactionalRepoAndRefs({
           targetRepoId,
           capturedGen,
@@ -565,10 +644,13 @@ export function createSyncOperations(deps: SyncOperationDeps) {
           refreshFailed: hasRefreshFailure,
           invalidateHistory: true,
           initiatedLockSeq,
+          initiatedRefreshAttemptSeq,
+          ...(kind === 'fetch' ? { verifiedRemoteName: effectiveFetchRemote } : {}),
         });
         if (applied.snapshotApplied) {
           activityController.syncRepoSnapshot?.(response.snapshot, {
             setActive: true,
+            selectionGeneration: capturedGen,
           });
         }
 
@@ -699,6 +781,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       } else {
         activityController.syncRepoSnapshot?.(response.snapshot, {
           setActive: false,
+          selectionGeneration: capturedGen,
         });
         if (outcome.businessOutcome === 'rejected_non_fast_forward') {
           activityController.appendOutput(task.taskId, {
@@ -1007,11 +1090,15 @@ export function createSyncOperations(deps: SyncOperationDeps) {
   /** 执行远端 Fetch（供工具栏 Sync 控件、原生菜单与快捷键同源调用；默认 prune: false，修复 R2-P0-01） */
   async function runSyncFetch(options?: {
     remoteName?: string | null;
+    explicitRemote?: boolean;
     prune?: boolean;
+    allowDuringForcePushRecovery?: boolean;
   }): Promise<SyncOperationResponse | null> {
     return await executeSyncOperation('fetch', {
       remoteName: options?.remoteName ?? null,
+      explicitRemote: options?.explicitRemote === true,
       prune: options?.prune === true,
+      allowDuringForcePushRecovery: options?.allowDuringForcePushRecovery === true,
     });
   }
 
@@ -1228,7 +1315,7 @@ export function createSyncOperations(deps: SyncOperationDeps) {
     }));
   }
 
-  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口（先核对当前仓、代次、分支与写阻断状态；被阻断时零 IPC 且完整保留原拒推提示，P1-01 / P2-02 / P2-07 / R3-P1-05） */
+  /** 非快进拒推提示内点击「先 Pull 整合」的快捷入口（先核对当前仓、代次、分支、模态打开态与写阻断状态；被阻断时零 IPC 且完整保留原拒推提示，P1-01 / P2-02 / P2-07 / R3-P1-05 / W3B-R2-P1-01） */
   async function handleRequestPullAfterNff(): Promise<void> {
     const snap = repoStore.snapshot;
     if (snap === null) {
@@ -1240,7 +1327,8 @@ export function createSyncOperations(deps: SyncOperationDeps) {
       return;
     }
     if (
-      isSyncWriteBlockedForRepo(snap.repoId, activeGen) ||
+      deps.isModalOpen?.() === true ||
+      isSyncWriteBlockedForRepo('pull', snap.repoId, activeGen) ||
       repoOperationState.isRepoBusyNow(snap.repoId) ||
       deps.isAnyOperationBusy()
     ) {

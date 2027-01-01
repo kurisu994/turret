@@ -112,23 +112,29 @@ export function deriveActiveRepoLabel(
   return activeRepoId;
 }
 
-/** 统一计算 Fetch / Pull / Push / New Branch / Checkout 能力判定（工具栏、原生菜单与快捷键同源，R3-P1-05） */
+/** 统一计算 Fetch / Pull / Push / New Branch / Checkout 能力判定（工具栏、原生菜单与快捷键同源，R3-P1-05 / W3B-R1-P1-05） */
 export function computeSyncAndBranchCapabilities(params: {
   snapshot: RepoSnapshot | null;
   upstreamStatus: RepoUpstreamStatus;
   isAnyOperationBusy: boolean;
   activeRepoNeedsRecovery: boolean;
+  /** 当前恢复锁是否仅开放只读 Fetch 核验远端实际状态（强推远端不确定态专用，绝不放行 Pull/Push/本地写入） */
+  allowFetchDuringRecovery?: boolean;
   /** 精准远端同步阻断态（含忙碌态、恢复锁与工作副本危险确认模态；优先于 isWorkingCopyWriteBlocked） */
   isSyncWriteBlocked?: boolean;
   isWorkingCopyWriteBlocked?: boolean;
+  /** 工作副本危险确认模态是否处于打开态（打开期间即使远端核验恢复锁也不开放 Fetch） */
+  isWorkingCopyDiscardModalOpen?: boolean;
 }): ShellSyncAndBranchCapabilities {
   const {
     snapshot: snap,
     upstreamStatus,
     isAnyOperationBusy,
     activeRepoNeedsRecovery,
+    allowFetchDuringRecovery = false,
     isSyncWriteBlocked,
     isWorkingCopyWriteBlocked = false,
+    isWorkingCopyDiscardModalOpen = false,
   } = params;
 
   const extraSyncBlocked =
@@ -138,7 +144,13 @@ export function computeSyncAndBranchCapabilities(params: {
   const syncBlocked =
     isAnyOperationBusy || activeRepoNeedsRecovery || extraSyncBlocked;
 
-  const canFetchNow = snap !== null && !syncBlocked;
+  const canFetchNow =
+    snap !== null &&
+    (!syncBlocked ||
+      (allowFetchDuringRecovery &&
+        activeRepoNeedsRecovery &&
+        !isAnyOperationBusy &&
+        !isWorkingCopyDiscardModalOpen));
 
   const canPullNow =
     snap !== null &&

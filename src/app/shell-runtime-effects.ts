@@ -216,6 +216,7 @@ export function runRepoSwitchCleanupEffect(
       createDialogScopeMismatch
     ) {
       ui.resetBranchCreateDialogState();
+      ui.resetWave3Dialogs();
       ui.hunkDiscardDialogOpen = false;
       ui.fileDiscardDialogOpen = false;
     }

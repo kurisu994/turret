@@ -38,11 +38,15 @@ export interface ShellActionRegistrationDeps {
   getUnstageablePaths: (files: readonly FileStatusEntry[]) => readonly string[];
   switchToWorkingCopyView: () => void;
   switchToHistoryView: () => void;
+  switchToStashesView?: () => void;
   switchToBookmarksView: () => void;
+  openStashSaveDialog?: () => void;
   handleToggleAmendAction: () => Promise<void>;
   handleCommitAction: () => Promise<void>;
   runStageOrUnstagePaths: (kind: 'stage' | 'unstage', paths: string[]) => Promise<void>;
   runRepoOperationExit: (action: 'continue' | 'skip' | 'abort') => Promise<void>;
+  runRevertContinue?: () => Promise<unknown>;
+  requestRevertAbortConfirm?: () => void;
   runSyncFetch: () => Promise<unknown>;
   runSyncPull: (options?: { strategy?: PullStrategy }) => Promise<unknown>;
   runSyncPush: () => Promise<unknown>;
@@ -159,6 +163,13 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
       if (isWriteBlocked()) {
         return;
       }
+      if (
+        repoStore.snapshot?.operationKind === 'Reverting' &&
+        deps.runRevertContinue !== undefined
+      ) {
+        await deps.runRevertContinue();
+        return;
+      }
       await deps.runRepoOperationExit('continue');
     },
     onOperationSkip: async () => {
@@ -169,6 +180,13 @@ export function buildShellActionEffects(deps: ShellActionRegistrationDeps): Prod
     },
     onOperationAbort: async () => {
       if (isWriteBlocked()) {
+        return;
+      }
+      if (
+        repoStore.snapshot?.operationKind === 'Reverting' &&
+        deps.requestRevertAbortConfirm !== undefined
+      ) {
+        deps.requestRevertAbortConfirm();
         return;
       }
       await deps.runRepoOperationExit('abort');
@@ -199,6 +217,27 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
       deps.switchToHistoryView();
     }),
   );
+  if (deps.switchToStashesView !== undefined) {
+    const switchStashes = deps.switchToStashesView;
+    unregisters.push(
+      actionsStore.registerHandler('view.stashes', () => {
+        switchStashes();
+      }),
+    );
+  }
+  if (deps.openStashSaveDialog !== undefined) {
+    const openSaveStash = deps.openStashSaveDialog;
+    unregisters.push(
+      !actionsStore.hasHandler('repo.stash_save')
+        ? actionsStore.registerHandler('repo.stash_save', () => {
+            if (isWriteBlocked()) {
+              return;
+            }
+            openSaveStash();
+          })
+        : () => {},
+    );
+  }
   unregisters.push(
     actionsStore.registerHandler('window.bookmarks', () => {
       deps.switchToBookmarksView();
