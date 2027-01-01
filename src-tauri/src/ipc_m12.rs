@@ -1,4 +1,4 @@
-//! M1.2（Wave 2A & Wave 3A）前后端冻结 IPC 契约数据结构与参数校验入口
+//! M1.2（Wave 2A & Wave 3A & Wave 4A）前后端冻结 IPC 契约数据结构与参数校验入口
 
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +9,11 @@ use crate::ipc_m11::{MAX_JS_SAFE_INT, MIN_EXPECTED_STATE_VERSION};
 
 mod contract;
 mod contract_history;
+mod contract_remotes_tags;
 mod contract_stash;
 mod validation;
 mod validation_wave3a;
+mod validation_wave4a;
 
 pub use contract::AppendGitignoreRequest;
 pub use contract::AppendGitignoreResponse;
@@ -35,6 +37,36 @@ pub use contract_history::RevertAbortRequest;
 pub use contract_history::RevertCommitRequest;
 pub use contract_history::RevertCommitResponse;
 pub use contract_history::RevertContinueRequest;
+pub use contract_remotes_tags::PrepareTagDeleteRemoteRequest;
+pub use contract_remotes_tags::PrepareTagDeleteRemoteResponse;
+pub use contract_remotes_tags::RemoteAddRequest;
+pub use contract_remotes_tags::RemoteDeleteRequest;
+pub use contract_remotes_tags::RemoteEntry;
+pub use contract_remotes_tags::RemoteListRequest;
+pub use contract_remotes_tags::RemoteListResponse;
+pub use contract_remotes_tags::RemoteMutationResponse;
+pub use contract_remotes_tags::RemotePruneRequest;
+pub use contract_remotes_tags::RemotePruneResponse;
+pub use contract_remotes_tags::RemoteRenameRequest;
+pub use contract_remotes_tags::RemoteSetUrlRequest;
+pub use contract_remotes_tags::RemoteUrlEntry;
+pub use contract_remotes_tags::TagCreateRequest;
+pub use contract_remotes_tags::TagCreateResponse;
+pub use contract_remotes_tags::TagDeleteLocalRequest;
+pub use contract_remotes_tags::TagDeleteLocalResponse;
+pub use contract_remotes_tags::TagDeleteRemoteRequest;
+pub use contract_remotes_tags::TagDeleteRemoteResponse;
+pub use contract_remotes_tags::TagEntry;
+pub use contract_remotes_tags::TagKind;
+pub use contract_remotes_tags::TagListRequest;
+pub use contract_remotes_tags::TagListResponse;
+pub use contract_remotes_tags::TagPushExpectedRef;
+pub use contract_remotes_tags::TagPushMode;
+pub use contract_remotes_tags::TagPushRefResult;
+pub use contract_remotes_tags::TagPushRefStatus;
+pub use contract_remotes_tags::TagPushRequest;
+pub use contract_remotes_tags::TagPushResponse;
+pub use contract_remotes_tags::TagSignatureStatus;
 pub use contract_stash::StashApplyRequest;
 pub use contract_stash::StashDetailRequest;
 pub use contract_stash::StashDetailResponse;
@@ -72,8 +104,25 @@ pub use validation_wave3a::validate_stash_drop_request;
 pub use validation_wave3a::validate_stash_list_request;
 pub use validation_wave3a::validate_stash_pop_request;
 pub use validation_wave3a::validate_stash_save_request;
+pub use validation_wave4a::validate_prepare_tag_delete_remote_request;
+pub use validation_wave4a::validate_remote_add_request;
+pub use validation_wave4a::validate_remote_delete_request;
+pub use validation_wave4a::validate_remote_list_request;
+pub use validation_wave4a::validate_remote_name;
+pub use validation_wave4a::validate_remote_prune_request;
+pub use validation_wave4a::validate_remote_rename_request;
+pub use validation_wave4a::validate_remote_set_url_request;
+pub use validation_wave4a::validate_remote_url;
+pub use validation_wave4a::validate_tag_create_request;
+pub use validation_wave4a::validate_tag_delete_local_request;
+pub use validation_wave4a::validate_tag_delete_remote_request;
+pub use validation_wave4a::validate_tag_list_request;
+pub use validation_wave4a::validate_tag_name;
+pub use validation_wave4a::validate_tag_push_request;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_wave3a;
+#[cfg(test)]
+mod tests_wave4a;
