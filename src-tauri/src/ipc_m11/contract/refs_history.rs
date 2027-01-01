@@ -121,6 +121,9 @@ pub struct CheckoutRefRequest {
     pub intent: RefSelectionIntent,
     pub operation_id: String,
     pub expected_state_version: u64,
+    /// 可选的确认目标提交 OID（40/64 位十六进制非全零）；提供时写锁内复核解析提交 OID 严格一致，防止确认后标签/引用重指（W4A-R1-P1-08）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_oid: Option<String>,
 }
 
 /// 合并指定源分支请求

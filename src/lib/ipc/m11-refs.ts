@@ -101,6 +101,8 @@ export interface CheckoutRefRequest {
   intent: RefSelectionIntent;
   operationId: string;
   expectedStateVersion: number;
+  /** 可选的确认目标提交 OID（40/64 位十六进制非全零）；提供时写锁内复核解析提交 OID 严格一致 */
+  expectedTargetOid?: string | null;
 }
 
 /** 合并分支请求 */
@@ -172,6 +174,35 @@ export function validateCheckoutRefRequest(
     'expectedStateVersion',
     errors,
   );
+  const isTagRef =
+    typeof request.targetRef === 'string' &&
+    request.targetRef.startsWith('refs/tags/');
+  if (
+    isTagRef &&
+    (request.expectedTargetOid === undefined ||
+      request.expectedTargetOid === null)
+  ) {
+    errors.push(
+      '检出标签必须提供确认时最终解引用的 expectedTargetOid，以防标签改指后检出非预期提交。',
+    );
+  }
+  if (
+    request.expectedTargetOid !== undefined &&
+    request.expectedTargetOid !== null
+  ) {
+    const rawOid = request.expectedTargetOid;
+    if (
+      typeof rawOid !== 'string' ||
+      rawOid.length === 0 ||
+      hasWhitespaceOrControlChar(rawOid) ||
+      !BARE_COMMIT_OID_PATTERN.test(rawOid) ||
+      /^0+$/.test(rawOid)
+    ) {
+      errors.push(
+        'expectedTargetOid 必须为 40 位或 64 位非全零十六进制完整提交 OID。',
+      );
+    }
+  }
 
   return { ok: errors.length === 0, errors };
 }

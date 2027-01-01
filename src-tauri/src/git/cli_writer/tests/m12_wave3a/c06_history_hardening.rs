@@ -534,6 +534,7 @@ fn c06_p1_07_09_revert_hook_error_vs_conflict_post_commit_oid_detached_reset_and
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-detached-co".to_string(),
                 expected_state_version: rev_ok.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await

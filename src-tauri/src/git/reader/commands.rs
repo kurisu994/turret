@@ -37,20 +37,29 @@ pub(super) const READONLY_GIT_GLOBAL_ARGS: &[&str] = &[
 
 /// 已确认的规范仓库身份绑定（用于将只读 Git 子进程显式锁定至 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR`）
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GitRepoBinding {
-    pub(super) worktree_root: PathBuf,
-    pub(super) git_dir: PathBuf,
-    pub(super) common_dir: PathBuf,
-    pub(super) is_linked_worktree: bool,
+pub(crate) struct GitRepoBinding {
+    pub(crate) worktree_root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
+    pub(crate) is_linked_worktree: bool,
 }
 
 impl GitRepoBinding {
-    pub(super) fn from_handle(handle: &RepoHandle) -> Self {
+    pub(crate) fn from_handle(handle: &RepoHandle) -> Self {
         Self {
             worktree_root: handle.worktree_root().to_path_buf(),
             git_dir: handle.git_dir().to_path_buf(),
             common_dir: handle.common_dir().to_path_buf(),
             is_linked_worktree: handle.is_linked_worktree(),
+        }
+    }
+
+    pub(crate) fn from_write_context(ctx: &crate::repo_manager::WriteContext) -> Self {
+        Self {
+            worktree_root: ctx.worktree_root.clone(),
+            git_dir: ctx.git_dir.clone(),
+            common_dir: ctx.common_dir.clone(),
+            is_linked_worktree: ctx.is_linked_worktree,
         }
     }
 

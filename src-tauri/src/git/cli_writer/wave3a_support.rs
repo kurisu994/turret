@@ -17,14 +17,17 @@ pub(super) use super::wave3a_worktree_guard::{
     git_rel_bytes_to_worktree_path, is_nested_git_repo_dir_sync, probe_frozen_path_presence_sync,
     verify_frozen_path_presences_sync, DiskEntryKind, FrozenPathPresence,
 };
+use super::branch_ref_check::read_exact_ref_oid;
 use super::write_support::{build_readonly_aux_git_command, path_for_git_env};
+use super::AUX_GIT_TIMEOUT;
 use crate::env_fix::{CommandOutput, ProcessRunner};
 use crate::git::state;
-use crate::ipc::{sanitize_json_value, AppError, HeadKind, RepoSnapshot};
+use crate::ipc::{AppError, HeadKind, RepoSnapshot, sanitize_json_value};
 use crate::repo_manager::{
     derive_repo_id, resolve_canonical_repo_paths, RepoHandle, RepoSessionToken,
     SessionLaunchPermit, WriteContext,
 };
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -556,6 +559,145 @@ pub(super) fn probe_disk_head_exact_sync(
             head_path.display()
         )))
     }
+}
+
+/// 纯只读精准引用状态（兼容 `files` 与 `reftable` 双引用后端，严格保留禁止解引用语义，W4A-R4-P1-01）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DirectRefOidState {
+    /// 引用不存在
+    Missing,
+    /// 引用本身是符号引用（携带直接单跳目标，绝不解引用视作直接对象 OID）
+    Symbolic(String),
+    /// 直接对象引用（40/64 位小写十六进制 OID）
+    Direct(String),
+}
+
+/// 经标准只读 Git 命令读取单个完整引用的精确状态（先 `symbolic-ref -q --no-recurse` 拦截符号引用，再 `show-ref --verify` 读取 OID，
+/// 均设 `GIT_OPTIONAL_LOCKS=0`、`LC_ALL=C`，天然兼容 `files` 与 `reftable` 并严格禁止解引用，W4A-R4-P1-01）
+pub(super) async fn read_direct_ref_oid_no_deref_readonly(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    full_ref: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<DirectRefOidState, AppError> {
+    let sym_args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("symbolic-ref"),
+        OsString::from("-q"),
+        OsString::from("--no-recurse"),
+        OsString::from("--"),
+        OsString::from(full_ref),
+    ];
+    let mut sym_cmd = build_readonly_aux_git_command(runner, ctx, &sym_args, extra_envs)?;
+    sym_cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    sym_cmd.env("LC_ALL", "C");
+    sym_cmd.env("LANG", "C");
+    sym_cmd.env("LANGUAGE", "C");
+    let sym_out = runner
+        .run_command(sym_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if sym_out.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "复核引用状态已取消",
+            None,
+            None,
+        ));
+    }
+    if sym_out.success {
+        let raw_target = sym_out.stdout_lossy();
+        let target = raw_target
+            .strip_suffix('\n')
+            .unwrap_or(&raw_target)
+            .strip_suffix('\r')
+            .unwrap_or(raw_target.strip_suffix('\n').unwrap_or(&raw_target))
+            .to_string();
+        return Ok(DirectRefOidState::Symbolic(target));
+    }
+    if !(sym_out.status_code == Some(1) && sym_out.stderr_lossy().trim().is_empty()) {
+        return Err(AppError::git_error(
+            format!("只读复核引用 '{full_ref}' 是否为符号引用失败"),
+            sym_out.status_code,
+            Some(sym_out.sanitized_stderr()),
+            Some(ctx.operation_id.clone()),
+            None,
+            None,
+        ));
+    }
+
+    match read_exact_ref_oid(runner, ctx, full_ref, extra_envs).await? {
+        Some(oid) => Ok(DirectRefOidState::Direct(oid)),
+        None => Ok(DirectRefOidState::Missing),
+    }
+}
+
+/// 单次经标准只读 `git --no-optional-locks for-each-ref` 读取当前仓库全部 `refs/tags/*` 的非解引用精确状态映射
+/// （天然兼容 `files` 与 `reftable`，以原始字节 `Vec<u8>` 为引用名键绝不经 `from_utf8_lossy` 混淆非 UTF-8 标签名，
+/// 遇 `%(symref)` 非空记录为 `Symbolic` 而绝不解引用视作直接标签 OID，W4A-R4-P1-01 / W4A-R5-P1-02）
+pub(super) async fn read_direct_tag_oids_no_deref_map_readonly(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<BTreeMap<Vec<u8>, DirectRefOidState>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(refname)%00%(objectname)%00%(symref)"),
+        OsString::from("refs/tags"),
+    ];
+    let mut cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANG", "C");
+    cmd.env("LANGUAGE", "C");
+    let out = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if out.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "复核本地标签引用快照已取消",
+            None,
+            None,
+        ));
+    }
+    if !out.success {
+        return Err(AppError::git_error(
+            "只读复核本地标签引用快照失败",
+            out.status_code,
+            Some(out.sanitized_stderr()),
+            Some(ctx.operation_id.clone()),
+            None,
+            None,
+        ));
+    }
+
+    let mut map: BTreeMap<Vec<u8>, DirectRefOidState> = BTreeMap::new();
+    for raw_line in out.stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.splitn(3, |&b| b == 0);
+        let (Some(ref_b), Some(oid_b), Some(sym_b)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if !ref_b.starts_with(b"refs/tags/") {
+            continue;
+        }
+        let sym_raw = sym_b.strip_suffix(b"\r").unwrap_or(sym_b);
+        if !sym_raw.is_empty() {
+            let symref = String::from_utf8_lossy(sym_raw).into_owned();
+            map.insert(ref_b.to_vec(), DirectRefOidState::Symbolic(symref));
+            continue;
+        }
+        let oid = String::from_utf8_lossy(oid_b).trim().to_ascii_lowercase();
+        if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            map.insert(ref_b.to_vec(), DirectRefOidState::Direct(oid));
+        }
+    }
+    Ok(map)
 }
 
 /// 纯磁盘同步按 loose ref -> packed-refs（原始字节精确解析）顺序解析引用 OID（支持间接 symbolic ref 最多 8 层防环）

@@ -148,7 +148,16 @@ function buildHeadVsBrowsingNote(params: {
   return `本次仅作用于当前检出的 HEAD（${headCode}），与侧栏当前选中浏览的引用相互独立。`;
 }
 
-/** 判定 Checkout 目标引用类别（本地分支 / 远端分支 / 标签 / 已是当前 HEAD / 自定义提交或引用） */
+/** 规范化非全零完整提交 OID（拒绝 40/64 位全零占位 OID，供标签检出目标绑定使用，W4A-R1-P1-08） */
+function normalizeNonZeroCommitOid(rawOid: string | null | undefined): string | null {
+  const normalized = normalizeOptionalCommitOid(rawOid);
+  if (normalized === null || /^0+$/.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+/** 判定 Checkout 目标引用类别（本地分支 / 远端分支 / 标签 / 已是当前 HEAD / 自定义提交或引用）；短名解析严格保留同名本地分支优先语义并附带确认目标 OID（W4A-R1-P1-08） */
 export function classifyCheckoutTargetRef(params: {
   targetRef: string;
   checkoutOptions: readonly CheckoutDialogOption[];
@@ -159,17 +168,45 @@ export function classifyCheckoutTargetRef(params: {
   category: 'empty' | 'already_head' | 'local' | 'remote' | 'tag' | 'commit_or_custom';
   displayName: string;
   fullRef: string;
+  targetOid: string | null;
 } {
   const trimmed = params.targetRef.trim();
   if (trimmed.length === 0) {
-    return { category: 'empty', displayName: '（尚未选择目标）', fullRef: '' };
+    return {
+      category: 'empty',
+      displayName: '（尚未选择目标）',
+      fullRef: '',
+      targetOid: null,
+    };
   }
 
-  const matched = params.checkoutOptions.find(
-    (opt) =>
-      opt.value === trimmed ||
-      formatReadableRefLabel(opt.value) === trimmed,
-  );
+  // 优先精确匹配完整引用名（refs/heads/...、refs/remotes/...、refs/tags/...）；
+  // 短名匹配严格按「本地分支 > 远端分支 > 标签 > 其他」顺序解析，确保同名本地分支始终优先于同名标签
+  const exactMatched = params.checkoutOptions.find((opt) => opt.value === trimmed);
+  const matched =
+    exactMatched ??
+    (trimmed.startsWith('refs/')
+      ? undefined
+      : (params.checkoutOptions.find(
+          (opt) =>
+            opt.group === '本地分支' &&
+            formatReadableRefLabel(opt.value) === trimmed,
+        ) ??
+        params.checkoutOptions.find(
+          (opt) =>
+            opt.group === '远端分支' &&
+            formatReadableRefLabel(opt.value) === trimmed,
+        ) ??
+        params.checkoutOptions.find(
+          (opt) =>
+            opt.group === '标签' &&
+            (formatReadableRefLabel(opt.value) === trimmed ||
+              (trimmed.startsWith('tags/') && opt.value === `refs/${trimmed}`)),
+        ) ??
+        params.checkoutOptions.find(
+          (opt) => formatReadableRefLabel(opt.value) === trimmed,
+        )));
+
   const normalizedHeadBranch = formatReadableRefLabel(params.headBranch);
   const normalizedTargetOid = normalizeOptionalCommitOid(trimmed);
   const normalizedHeadOid = normalizeOptionalCommitOid(params.headOid);
@@ -187,20 +224,21 @@ export function classifyCheckoutTargetRef(params: {
 
   const displayName = formatReadableRefLabel(matched?.value ?? trimmed);
   const fullRef = matched?.value ?? trimmed;
+  const targetOid = normalizeNonZeroCommitOid(matched?.targetOid);
 
   if (isAlreadyHead) {
-    return { category: 'already_head', displayName, fullRef };
+    return { category: 'already_head', displayName, fullRef, targetOid };
   }
   if (trimmed.startsWith('refs/remotes/') || matched?.group === '远端分支') {
-    return { category: 'remote', displayName, fullRef };
+    return { category: 'remote', displayName, fullRef, targetOid };
   }
   if (trimmed.startsWith('refs/tags/') || matched?.group === '标签') {
-    return { category: 'tag', displayName, fullRef };
+    return { category: 'tag', displayName, fullRef, targetOid };
   }
   if (trimmed.startsWith('refs/heads/') || matched?.group === '本地分支') {
-    return { category: 'local', displayName, fullRef };
+    return { category: 'local', displayName, fullRef, targetOid };
   }
-  return { category: 'commit_or_custom', displayName, fullRef };
+  return { category: 'commit_or_custom', displayName, fullRef, targetOid };
 }
 
 /** 为 BranchOpDialog（Rename / Delete / Merge / Rebase / Checkout）构建结构化确认摘要 */

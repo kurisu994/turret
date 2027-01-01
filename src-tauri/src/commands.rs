@@ -25,6 +25,7 @@ mod editor_path;
 mod folder_dialog;
 mod history;
 mod m12;
+mod m12_remotes_tags;
 mod network;
 pub(super) mod operations;
 mod repo;
@@ -72,6 +73,18 @@ pub use m12::{
     repo_revert_abort_in_state, repo_revert_commit_in_state, repo_revert_continue_in_state,
     repo_stash_apply_in_state, repo_stash_drop_in_state, repo_stash_pop_in_state,
     repo_stash_save_in_state,
+};
+#[cfg(test)]
+pub(crate) use m12_remotes_tags::repo_prepare_tag_delete_remote_in_state_with_hooks;
+pub use m12_remotes_tags::{
+    repo_list_remotes_in_state, repo_list_tags_in_state,
+    repo_prepare_tag_delete_remote_in_state, repo_remote_add_in_state,
+    repo_remote_delete_in_state, repo_remote_prune_in_state, repo_remote_prune_with_sink,
+    repo_remote_prune_with_sink_in_state, repo_remote_rename_in_state,
+    repo_remote_set_url_in_state, repo_tag_create_in_state, repo_tag_delete_local_in_state,
+    repo_tag_delete_remote_in_state, repo_tag_delete_remote_with_sink,
+    repo_tag_delete_remote_with_sink_in_state, repo_tag_push_in_state, repo_tag_push_with_sink,
+    repo_tag_push_with_sink_in_state,
 };
 pub use network::{
     repo_fetch_in_state, repo_fetch_with_sink, repo_fetch_with_sink_in_state, repo_pull_in_state,
@@ -485,4 +498,103 @@ pub async fn repo_force_push_with_lease(
     on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
 ) -> Result<ipc::SyncOperationResponse, ipc::AppError> {
     repo_force_push_with_lease_in_state(&crate::AppState::shared(), request, on_event).await
+}
+
+/// 纯只读列出当前仓库已配置的全部远端、Fetch/Push URL（继承与多值）及关联分支（12D.2 真实实现）
+#[tauri::command]
+pub async fn repo_list_remotes(
+    request: ipc::RemoteListRequest,
+) -> Result<ipc::RemoteListResponse, ipc::AppError> {
+    repo_list_remotes_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内新增远端（支持可选显式初始 Push URL，拒绝重名覆盖，12D.1 真实实现）
+#[tauri::command]
+pub async fn repo_remote_add(
+    request: ipc::RemoteAddRequest,
+) -> Result<ipc::RemoteMutationResponse, ipc::AppError> {
+    repo_remote_add_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内分别编辑远端 Fetch/Push URL 或恢复 Push URL 继承（12D.1 真实实现）
+#[tauri::command]
+pub async fn repo_remote_set_url(
+    request: ipc::RemoteSetUrlRequest,
+) -> Result<ipc::RemoteMutationResponse, ipc::AppError> {
+    repo_remote_set_url_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内重命名远端并同步配置、`refs/remotes/*` 与本地 upstream（12D.1 真实实现）
+#[tauri::command]
+pub async fn repo_remote_rename(
+    request: ipc::RemoteRenameRequest,
+) -> Result<ipc::RemoteMutationResponse, ipc::AppError> {
+    repo_remote_rename_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内删除本地远端配置与追踪引用（绝不触碰远端实体与其他远端，12D.1 真实实现）
+#[tauri::command]
+pub async fn repo_remote_delete(
+    request: ipc::RemoteDeleteRequest,
+) -> Result<ipc::RemoteMutationResponse, ipc::AppError> {
+    repo_remote_delete_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内清理指定远端失效远端追踪分支并通过 Channel 实时推送同步帧（严禁删标签或碰其他远端，12D.1 / Q12 真实实现）
+#[tauri::command]
+pub async fn repo_remote_prune(
+    request: ipc::RemotePruneRequest,
+    on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+) -> Result<ipc::RemotePruneResponse, ipc::AppError> {
+    repo_remote_prune_in_state(&crate::AppState::shared(), request, on_event).await
+}
+
+/// 纯只读列出当前仓库 `refs/tags/*` 全部标签完整元数据与可选签名核验状态（12D.2 真实实现）
+#[tauri::command]
+pub async fn repo_list_tags(
+    request: ipc::TagListRequest,
+) -> Result<ipc::TagListResponse, ipc::AppError> {
+    repo_list_tags_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内创建轻量、附注或 GPG/SSH 签名附注标签（支持目标变旧保护，严禁重名覆盖，12E.1 真实实现）
+#[tauri::command]
+pub async fn repo_tag_create(
+    request: ipc::TagCreateRequest,
+) -> Result<ipc::TagCreateResponse, ipc::AppError> {
+    repo_tag_create_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内删除本地标签（支持可选对象 OID 原子比较删除，绝不碰远端或同名分支，12E.1 真实实现）
+#[tauri::command]
+pub async fn repo_tag_delete_local(
+    request: ipc::TagDeleteLocalRequest,
+) -> Result<ipc::TagDeleteLocalResponse, ipc::AppError> {
+    repo_tag_delete_local_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内推送单个指定标签或全部本地标签到指定远端（逐 ref 汇报，绝不夹带分支或自动强推，12E.1 真实实现）
+#[tauri::command]
+pub async fn repo_tag_push(
+    request: ipc::TagPushRequest,
+    on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+) -> Result<ipc::TagPushResponse, ipc::AppError> {
+    repo_tag_push_in_state(&crate::AppState::shared(), request, on_event).await
+}
+
+/// 纯只读探测指定远端唯一推送端点与远端标签对象 OID（保持 `repo_list_tags` 离线，为远端删标签提供确认锚点，12E.1 / W4A-R2-P1-05）
+#[tauri::command]
+pub async fn repo_prepare_tag_delete_remote(
+    request: ipc::PrepareTagDeleteRemoteRequest,
+) -> Result<ipc::PrepareTagDeleteRemoteResponse, ipc::AppError> {
+    repo_prepare_tag_delete_remote_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内删除指定远端上的指定标签（严格 `:refs/tags/<name>`，绝不删本地标签或误删同名分支，12E.1 真实实现）
+#[tauri::command]
+pub async fn repo_tag_delete_remote(
+    request: ipc::TagDeleteRemoteRequest,
+    on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
+) -> Result<ipc::TagDeleteRemoteResponse, ipc::AppError> {
+    repo_tag_delete_remote_in_state(&crate::AppState::shared(), request, on_event).await
 }

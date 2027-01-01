@@ -49,6 +49,7 @@ mod probe;
 mod raw_diff;
 mod reconstruct;
 mod refs;
+mod remotes;
 mod sha256;
 mod snapshot;
 mod stash;
@@ -57,6 +58,7 @@ mod status;
 mod svg_audit;
 mod svg_parse;
 mod svg_rules;
+mod tags;
 mod tracked_raw;
 mod types;
 mod upstream;
@@ -68,11 +70,12 @@ use amend_policy::{
     probe_can_amend_message_only_live, probe_remote_upstream_for_branch, RemoteUpstreamProbe,
 };
 use attributes::{discover_attributes_filters, read_regular_file_bounded_within_root};
+pub(crate) use binding::verify_live_handle_paths_and_binding;
 use binding::{
     canonicalize_path, check_cancelled, make_stale_state_error,
     resolve_stale_versions_for_repo_hint, verify_active_repo_session,
-    verify_live_binding_matches_async, verify_live_handle_paths_and_binding,
-    verify_live_repo_paths_match_handle_async, verify_live_repo_paths_match_handle_sync,
+    verify_live_binding_matches_async, verify_live_repo_paths_match_handle_async,
+    verify_live_repo_paths_match_handle_sync,
 };
 #[cfg(test)]
 pub(crate) use caches::{
@@ -97,8 +100,9 @@ use caches::{
 };
 use commands::{
     build_readonly_git_command, run_readonly_git, run_readonly_git_c_locale,
-    run_readonly_git_checked, run_readonly_git_no_repo, GitRepoBinding,
+    run_readonly_git_checked, run_readonly_git_no_repo,
 };
+pub(crate) use commands::GitRepoBinding;
 use commit_diff::read_commit_file_diff_with_env_internal;
 use commit_meta::{fetch_commit_tree_raw_entries, read_commit_detail_meta_readonly};
 pub use commit_meta::{get_commit_detail, get_commit_detail_with_env};
@@ -228,12 +232,28 @@ use refs::MidReadAttemptHook;
 pub use refs::{list_refs, list_refs_for_session_with_env, list_refs_with_env};
 #[cfg(test)]
 pub(crate) use refs::list_refs_for_session_with_env_internal;
+pub(crate) use remotes::{
+    apply_git_url_rewrite_bytes, compute_expected_inherited_push_url_bytes,
+    read_detailed_remotes_snapshot_readonly_for_binding, read_remotes_snapshot_readonly_for_binding,
+    sanitize_remote_url_for_display, DetailedRemoteSnapshot, DetailedRemoteUrlEntry,
+    DetailedRemotesSnapshot, RawRemoteUrlConfigSlot, RawUrlRewriteRule,
+};
+pub use remotes::{list_remotes, list_remotes_for_session_with_env, list_remotes_with_env};
 pub(crate) use sha256::Sha256;
 pub use snapshot::scan_repo_snapshot;
 pub use stash::{
     get_stash_detail, get_stash_detail_for_session_with_env, get_stash_detail_with_env,
     list_stashes, list_stashes_for_session_with_env, list_stashes_with_env,
 };
+#[cfg(test)]
+pub(crate) use tags::classify_verify_tag_output;
+pub(crate) use tags::is_unwritable_non_utf8_tag_identity;
+#[cfg(test)]
+pub(crate) use tags::{list_tags_for_session_with_hooks, TagListTestHooks};
+pub(crate) use tags::read_tags_readonly_for_binding;
+#[cfg(test)]
+pub(crate) use tags::resolve_frozen_tag_final_target;
+pub use tags::{list_tags, list_tags_for_session_with_env, list_tags_with_env};
 #[cfg(test)]
 pub(crate) use stash::{
     get_stash_detail_for_session_with_hook_for_test, list_stashes_for_session_with_hook_for_test,

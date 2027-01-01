@@ -70,7 +70,7 @@ export interface ShellViewNavigationDeps {
   ) => Promise<unknown>;
   executeCheckoutRef: (
     ref: string,
-    options?: { rethrowError?: boolean },
+    options?: { rethrowError?: boolean; expectedTargetOid?: string | null },
   ) => Promise<BranchOperationResponse | null>;
   getSelectedFilePath: () => string | null;
   setSelectedFilePath: (path: string | null) => void;
@@ -145,7 +145,7 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
     switchToHistoryView(event.refName === 'HEAD' ? null : event.refName);
   }
 
-  /** 侧边栏分支/远端/标签双击或右键「Checkout」（intent: 'Checkout'）：显式调用 repoCheckoutRef（传入完整引用） */
+  /** 侧边栏分支/远端/标签双击或右键「Checkout」（intent: 'Checkout'）：显式调用 repoCheckoutRef（标签强绑定确认时最终解引用目标 OID，W4A-R1-P1-08） */
   function handleSidebarCheckoutRef(event: SidebarBranchSelectionEvent): void {
     if (event.intent !== 'Checkout') {
       return;
@@ -154,7 +154,18 @@ export function createShellViewNavigation(deps: ShellViewNavigationDeps) {
       event.refName.trim().startsWith('refs/')
         ? event.refName.trim()
         : resolveFullRefNameForEntry(event.entry);
-    void deps.executeCheckoutRef(fullRef, { rethrowError: false });
+    const isTagCheckout =
+      event.entry.kind === 'Tag' || fullRef.startsWith('refs/tags/');
+    const expectedTargetOid =
+      isTagCheckout && event.entry.targetOid.trim().length > 0
+        ? event.entry.targetOid.trim()
+        : undefined;
+    void deps.executeCheckoutRef(
+      fullRef,
+      expectedTargetOid !== undefined
+        ? { rethrowError: false, expectedTargetOid }
+        : { rethrowError: false },
+    );
   }
 
   /** 工具栏 Branch.svelte 下拉切换本地分支回调 */

@@ -56,6 +56,48 @@ import {
   validateRevertCommitRequest,
   validateRevertContinueRequest,
 } from './ipc/m12-history';
+import type {
+  RemoteAddRequest,
+  RemoteDeleteRequest,
+  RemoteListRequest,
+  RemoteListResponse,
+  RemoteMutationResponse,
+  RemotePruneRequest,
+  RemotePruneResponse,
+  RemoteRenameRequest,
+  RemoteSetUrlRequest,
+} from './ipc/m12-remotes';
+import {
+  validateRemoteAddRequest,
+  validateRemoteDeleteRequest,
+  validateRemoteListRequest,
+  validateRemotePruneRequest,
+  validateRemoteRenameRequest,
+  validateRemoteSetUrlRequest,
+} from './ipc/m12-remotes';
+import type {
+  PrepareTagDeleteRemoteRequest,
+  PrepareTagDeleteRemoteResponse,
+  TagCreateRequest,
+  TagCreateResponse,
+  TagDeleteLocalRequest,
+  TagDeleteLocalResponse,
+  TagDeleteRemoteRequest,
+  TagDeleteRemoteResponse,
+  TagListRequest,
+  TagListResponse,
+  TagPushMode,
+  TagPushRequest,
+  TagPushResponse,
+} from './ipc/m12-tags';
+import {
+  validatePrepareTagDeleteRemoteRequest,
+  validateTagCreateRequest,
+  validateTagDeleteLocalRequest,
+  validateTagDeleteRemoteRequest,
+  validateTagListRequest,
+  validateTagPushRequest,
+} from './ipc/m12-tags';
 import {
   assertM11Validation,
   createInvalidInputError,
@@ -149,6 +191,68 @@ export {
   validateRevertCommitRequest,
   validateRevertContinueRequest,
 } from './ipc/m12-history';
+
+export type {
+  RemoteAddRequest,
+  RemoteDeleteRequest,
+  RemoteEntry,
+  RemoteListRequest,
+  RemoteListResponse,
+  RemoteMutationResponse,
+  RemotePruneRequest,
+  RemotePruneResponse,
+  RemoteRenameRequest,
+  RemoteSetUrlRequest,
+  RemoteUrlEntry,
+} from './ipc/m12-remotes';
+export {
+  validateRemoteAddRequest,
+  validateRemoteDeleteRequest,
+  validateRemoteListRequest,
+  validateRemoteNameField,
+  validateRemotePruneRequest,
+  validateRemoteRenameRequest,
+  validateRemoteSetUrlRequest,
+  validateRemoteUrlField,
+  validateSha256HexField,
+} from './ipc/m12-remotes';
+
+export type {
+  PrepareTagDeleteRemoteRequest,
+  PrepareTagDeleteRemoteResponse,
+  TagCreateRequest,
+  TagCreateResponse,
+  TagDeleteLocalRequest,
+  TagDeleteLocalResponse,
+  TagDeleteRemoteRequest,
+  TagDeleteRemoteResponse,
+  TagEntry,
+  TagKind,
+  TagListRequest,
+  TagListResponse,
+  TagPushExpectedRef,
+  TagPushMode,
+  TagPushRefResult,
+  TagPushRefStatus,
+  TagPushRequest,
+  TagPushResponse,
+  TagSignatureStatus,
+} from './ipc/m12-tags';
+export {
+  TAG_KINDS,
+  TAG_PUSH_REF_STATUSES,
+  TAG_SIGNATURE_STATUSES,
+  isTagKind,
+  isTagPushRefStatus,
+  isTagSignatureStatus,
+  validatePrepareTagDeleteRemoteRequest,
+  validateTagCreateRequest,
+  validateTagDeleteLocalRequest,
+  validateTagDeleteRemoteRequest,
+  validateTagListRequest,
+  validateTagNameField,
+  validateTagPushRequest,
+} from './ipc/m12-tags';
 
 /** 首次解包后冻结的底层通道句柄快照（用于在外部 beforeInvoke 回调后复查底层通道未被替换或解绑） */
 interface UnwrappedForcePushChannel {
@@ -602,6 +706,378 @@ export async function repoForcePushWithLease(
   };
   return await invokeCommandWithGuard(
     IPC_COMMANDS.REPO_FORCE_PUSH_WITH_LEASE,
+    {
+      request: frozenRequest,
+      onEvent: unwrappedChannel.rawChannel,
+    },
+    guardedOptions,
+  );
+}
+
+// ============================================================================
+// Wave 4A：Remotes（12D.1 / 12D.2）与 Tags（12D.2 / 12E.1）读写及同步封装
+// ============================================================================
+
+/** 只读列出当前仓库已配置的全部远端、Fetch/Push URL 与关联分支（12D.2） */
+export async function repoListRemotes(
+  request: RemoteListRequest,
+): Promise<RemoteListResponse> {
+  assertM11Validation(
+    validateRemoteListRequest(request),
+    IPC_COMMANDS.REPO_LIST_REMOTES,
+  );
+  const frozen = freezeConfirmedRequest<RemoteListRequest>({
+    repoId: request.repoId,
+  });
+  return await invokeCommand(IPC_COMMANDS.REPO_LIST_REMOTES, {
+    request: frozen,
+  });
+}
+
+/** 新增远端（支持可选初始 Push URL，12D.1） */
+export async function repoRemoteAdd(
+  request: RemoteAddRequest,
+): Promise<RemoteMutationResponse> {
+  assertM11Validation(
+    validateRemoteAddRequest(request),
+    IPC_COMMANDS.REPO_REMOTE_ADD,
+  );
+  const snapshot: RemoteAddRequest = {
+    repoId: request.repoId,
+    name: request.name,
+    fetchUrl: request.fetchUrl,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  };
+  if (request.pushUrl !== undefined) {
+    snapshot.pushUrl = request.pushUrl;
+  }
+  const frozen = freezeConfirmedRequest(snapshot);
+  return await invokeCommand(IPC_COMMANDS.REPO_REMOTE_ADD, {
+    request: frozen,
+  });
+}
+
+/** 分别编辑远端 Fetch/Push URL 或恢复 Push URL 继承（12D.1） */
+export async function repoRemoteSetUrl(
+  request: RemoteSetUrlRequest,
+): Promise<RemoteMutationResponse> {
+  assertM11Validation(
+    validateRemoteSetUrlRequest(request),
+    IPC_COMMANDS.REPO_REMOTE_SET_URL,
+  );
+  const snapshot: RemoteSetUrlRequest = {
+    repoId: request.repoId,
+    name: request.name,
+    resetPushUrlToInherited: request.resetPushUrlToInherited ?? false,
+    expectedConfigFingerprint: request.expectedConfigFingerprint,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  };
+  if (request.fetchUrl !== undefined) {
+    snapshot.fetchUrl = request.fetchUrl;
+  }
+  if (request.pushUrl !== undefined) {
+    snapshot.pushUrl = request.pushUrl;
+  }
+  if (request.targetFetchUrlEntryId !== undefined) {
+    snapshot.targetFetchUrlEntryId = request.targetFetchUrlEntryId;
+  }
+  if (request.targetPushUrlEntryId !== undefined) {
+    snapshot.targetPushUrlEntryId = request.targetPushUrlEntryId;
+  }
+  if (request.expectedFetchUrl !== undefined) {
+    snapshot.expectedFetchUrl = request.expectedFetchUrl;
+  }
+  if (request.expectedPushUrl !== undefined) {
+    snapshot.expectedPushUrl = request.expectedPushUrl;
+  }
+  const frozen = freezeConfirmedRequest(snapshot);
+  return await invokeCommand(IPC_COMMANDS.REPO_REMOTE_SET_URL, {
+    request: frozen,
+  });
+}
+
+/** 重命名远端并同步配置与追踪引用（12D.1） */
+export async function repoRemoteRename(
+  request: RemoteRenameRequest,
+): Promise<RemoteMutationResponse> {
+  assertM11Validation(
+    validateRemoteRenameRequest(request),
+    IPC_COMMANDS.REPO_REMOTE_RENAME,
+  );
+  const frozen = freezeConfirmedRequest<RemoteRenameRequest>({
+    repoId: request.repoId,
+    oldName: request.oldName,
+    newName: request.newName,
+    expectedConfigFingerprint: request.expectedConfigFingerprint,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  return await invokeCommand(IPC_COMMANDS.REPO_REMOTE_RENAME, {
+    request: frozen,
+  });
+}
+
+/** 删除本地远端配置与追踪引用（不动远端实体及其他远端，12D.1） */
+export async function repoRemoteDelete(
+  request: RemoteDeleteRequest,
+): Promise<RemoteMutationResponse> {
+  assertM11Validation(
+    validateRemoteDeleteRequest(request),
+    IPC_COMMANDS.REPO_REMOTE_DELETE,
+  );
+  const frozen = freezeConfirmedRequest<RemoteDeleteRequest>({
+    repoId: request.repoId,
+    name: request.name,
+    expectedConfigFingerprint: request.expectedConfigFingerprint,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  return await invokeCommand(IPC_COMMANDS.REPO_REMOTE_DELETE, {
+    request: frozen,
+  });
+}
+
+/** 清理指定远端失效追踪分支并通过绑定操作身份的 `OperationIpcChannel` 接收流式同步帧（12D.1 / Q12） */
+export async function repoRemotePrune(
+  request: RemotePruneRequest,
+  onEvent: OperationIpcChannel<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
+): Promise<RemotePruneResponse> {
+  assertM11Validation(
+    validateRemotePruneRequest(request),
+    IPC_COMMANDS.REPO_REMOTE_PRUNE,
+  );
+  const frozenRequest = freezeConfirmedRequest<RemotePruneRequest>({
+    repoId: request.repoId,
+    name: request.name,
+    expectedConfigFingerprint: request.expectedConfigFingerprint,
+    authMode: request.authMode,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  const unwrappedChannel = validateAndUnwrapM12ForcePushChannel(
+    onEvent,
+    frozenRequest.operationId,
+    IPC_COMMANDS.REPO_REMOTE_PRUNE,
+  );
+  const userBeforeInvoke = options?.beforeInvoke;
+  const guardedOptions: InvokeGuardOptions = {
+    beforeInvoke: () => {
+      if (userBeforeInvoke && !userBeforeInvoke()) {
+        return false;
+      }
+      return isOperationChannelActiveFor(
+        onEvent,
+        frozenRequest.operationId,
+        unwrappedChannel.rawChannel,
+        unwrappedChannel.initialOnMessage,
+      );
+    },
+  };
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_REMOTE_PRUNE,
+    {
+      request: frozenRequest,
+      onEvent: unwrappedChannel.rawChannel,
+    },
+    guardedOptions,
+  );
+}
+
+/** 只读列出当前仓库 `refs/tags/*` 全部标签元数据与可选签名核验结果（12D.2） */
+export async function repoListTags(
+  request: TagListRequest,
+): Promise<TagListResponse> {
+  assertM11Validation(
+    validateTagListRequest(request),
+    IPC_COMMANDS.REPO_LIST_TAGS,
+  );
+  const frozen = freezeConfirmedRequest<TagListRequest>({
+    repoId: request.repoId,
+    verifySignatures: request.verifySignatures ?? false,
+  });
+  return await invokeCommand(IPC_COMMANDS.REPO_LIST_TAGS, {
+    request: frozen,
+  });
+}
+
+/** 创建轻量、附注或 GPG/SSH 签名附注标签（12E.1） */
+export async function repoTagCreate(
+  request: TagCreateRequest,
+): Promise<TagCreateResponse> {
+  assertM11Validation(
+    validateTagCreateRequest(request),
+    IPC_COMMANDS.REPO_TAG_CREATE,
+  );
+  const snapshot: TagCreateRequest = {
+    repoId: request.repoId,
+    name: request.name,
+    targetRef: request.targetRef,
+    expectedTargetOid: request.expectedTargetOid,
+    kind: request.kind,
+    sign: request.sign ?? false,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  };
+  if (request.message !== undefined) {
+    snapshot.message = request.message;
+  }
+  if (request.signingKey !== undefined) {
+    snapshot.signingKey = request.signingKey;
+  }
+  const frozen = freezeConfirmedRequest(snapshot);
+  return await invokeCommand(IPC_COMMANDS.REPO_TAG_CREATE, {
+    request: frozen,
+  });
+}
+
+/** 删除本地标签（严格仅删本地 `refs/tags/<name>`，绝不触碰远端或同名分支，12E.1） */
+export async function repoTagDeleteLocal(
+  request: TagDeleteLocalRequest,
+): Promise<TagDeleteLocalResponse> {
+  assertM11Validation(
+    validateTagDeleteLocalRequest(request),
+    IPC_COMMANDS.REPO_TAG_DELETE_LOCAL,
+  );
+  const frozen = freezeConfirmedRequest<TagDeleteLocalRequest>({
+    repoId: request.repoId,
+    name: request.name,
+    expectedObjectOid: request.expectedObjectOid,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  return await invokeCommand(IPC_COMMANDS.REPO_TAG_DELETE_LOCAL, {
+    request: frozen,
+  });
+}
+
+/** 推送单个指定标签或全部本地标签到指定远端并接收流式同步帧（12E.1） */
+export async function repoTagPush(
+  request: TagPushRequest,
+  onEvent: OperationIpcChannel<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
+): Promise<TagPushResponse> {
+  assertM11Validation(
+    validateTagPushRequest(request),
+    IPC_COMMANDS.REPO_TAG_PUSH,
+  );
+  const frozenMode: TagPushMode =
+    request.mode.kind === 'single'
+      ? Object.freeze({ kind: 'single', tagName: request.mode.tagName })
+      : Object.freeze({ kind: 'all' });
+  const frozenExpectedTags = Object.freeze(
+    request.expectedTags.map((item) =>
+      Object.freeze({
+        tagName: item.tagName,
+        objectOid: item.objectOid,
+      }),
+    ),
+  );
+  const frozenRequest = freezeConfirmedRequest<TagPushRequest>({
+    repoId: request.repoId,
+    remoteName: request.remoteName,
+    expectedPushUrl: request.expectedPushUrl,
+    mode: frozenMode,
+    expectedTags: [...frozenExpectedTags],
+    authMode: request.authMode,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  const unwrappedChannel = validateAndUnwrapM12ForcePushChannel(
+    onEvent,
+    frozenRequest.operationId,
+    IPC_COMMANDS.REPO_TAG_PUSH,
+  );
+  const userBeforeInvoke = options?.beforeInvoke;
+  const guardedOptions: InvokeGuardOptions = {
+    beforeInvoke: () => {
+      if (userBeforeInvoke && !userBeforeInvoke()) {
+        return false;
+      }
+      return isOperationChannelActiveFor(
+        onEvent,
+        frozenRequest.operationId,
+        unwrappedChannel.rawChannel,
+        unwrappedChannel.initialOnMessage,
+      );
+    },
+  };
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_TAG_PUSH,
+    {
+      request: frozenRequest,
+      onEvent: unwrappedChannel.rawChannel,
+    },
+    guardedOptions,
+  );
+}
+
+/** 纯只读准备删除远端标签所需的唯一推送端点与远端标签对象 OID（保持 `repo_list_tags` 离线，12E.1 / W4A-R2-P1-05） */
+export async function repoPrepareTagDeleteRemote(
+  request: PrepareTagDeleteRemoteRequest,
+): Promise<PrepareTagDeleteRemoteResponse> {
+  assertM11Validation(
+    validatePrepareTagDeleteRemoteRequest(request),
+    IPC_COMMANDS.REPO_PREPARE_TAG_DELETE_REMOTE,
+  );
+  const snapshot: PrepareTagDeleteRemoteRequest = {
+    repoId: request.repoId,
+    remoteName: request.remoteName,
+    tagName: request.tagName,
+    operationId: request.operationId,
+  };
+  if (request.authMode !== undefined) {
+    snapshot.authMode = request.authMode;
+  }
+  const frozen = freezeConfirmedRequest(snapshot);
+  return await invokeCommand(IPC_COMMANDS.REPO_PREPARE_TAG_DELETE_REMOTE, {
+    request: frozen,
+  });
+}
+
+/** 删除指定远端上的指定标签并接收流式同步帧（严格 `:refs/tags/<name>`，12E.1） */
+export async function repoTagDeleteRemote(
+  request: TagDeleteRemoteRequest,
+  onEvent: OperationIpcChannel<SyncStreamFrame>,
+  options?: InvokeGuardOptions,
+): Promise<TagDeleteRemoteResponse> {
+  assertM11Validation(
+    validateTagDeleteRemoteRequest(request),
+    IPC_COMMANDS.REPO_TAG_DELETE_REMOTE,
+  );
+  const frozenRequest = freezeConfirmedRequest<TagDeleteRemoteRequest>({
+    repoId: request.repoId,
+    remoteName: request.remoteName,
+    expectedPushUrl: request.expectedPushUrl,
+    tagName: request.tagName,
+    expectedRemoteObjectOid: request.expectedRemoteObjectOid,
+    authMode: request.authMode,
+    operationId: request.operationId,
+    expectedStateVersion: request.expectedStateVersion,
+  });
+  const unwrappedChannel = validateAndUnwrapM12ForcePushChannel(
+    onEvent,
+    frozenRequest.operationId,
+    IPC_COMMANDS.REPO_TAG_DELETE_REMOTE,
+  );
+  const userBeforeInvoke = options?.beforeInvoke;
+  const guardedOptions: InvokeGuardOptions = {
+    beforeInvoke: () => {
+      if (userBeforeInvoke && !userBeforeInvoke()) {
+        return false;
+      }
+      return isOperationChannelActiveFor(
+        onEvent,
+        frozenRequest.operationId,
+        unwrappedChannel.rawChannel,
+        unwrappedChannel.initialOnMessage,
+      );
+    },
+  };
+  return await invokeCommandWithGuard(
+    IPC_COMMANDS.REPO_TAG_DELETE_REMOTE,
     {
       request: frozenRequest,
       onEvent: unwrappedChannel.rawChannel,

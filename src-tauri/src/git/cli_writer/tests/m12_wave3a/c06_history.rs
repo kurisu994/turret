@@ -41,6 +41,7 @@ fn c06_history_checkout_detached_and_create_branch_from_commit_oid() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-c06-checkout-oid".to_string(),
                 expected_state_version: snap0.state_version,
+                expected_target_oid: None,
             },
         )
         .await

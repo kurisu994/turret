@@ -940,7 +940,7 @@ fn wave_11p_golden_json_lossless_roundtrip_and_contract_helpers() {
 }
 
 #[test]
-fn wave_11p_ipc_command_registry_bidirectional_diff_51_commands() {
+fn wave_11p_ipc_command_registry_bidirectional_diff_62_commands() {
     let manifest_path = contracts_fixture_path("ipc-commands.json");
     let raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed reading {}: {err}", manifest_path.display()));
@@ -950,13 +950,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_51_commands() {
     assert_eq!(manifest.version, "v11P-1");
     assert_eq!(
         manifest.commands.len(),
-        51,
-        "ipc-commands.json must declare strictly 51 commands"
+        63,
+        "ipc-commands.json must declare strictly 63 commands"
     );
     assert_eq!(
         REGISTERED_IPC_COMMANDS.len(),
-        51,
-        "REGISTERED_IPC_COMMANDS must register strictly 51 commands"
+        63,
+        "REGISTERED_IPC_COMMANDS must register strictly 63 commands"
     );
 
     let mut manifest_set = BTreeSet::new();
@@ -1454,6 +1454,7 @@ fn wave_11p_stub_commands_and_repo_close_contract() {
             intent: RefSelectionIntent::Checkout,
             operation_id: "op-checkout-11p".to_string(),
             expected_state_version: 1,
+            expected_target_oid: None,
         })
         .await
         .expect_err("repo_checkout_ref with unregistered repo_id must return InvalidInput");
@@ -1715,6 +1716,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-co-bad-ver".to_string(),
                 expected_state_version: bad_version,
+                expected_target_oid: None,
             })
             .expect_err("invalid checkout expected_state_version must fail")
             .code,
@@ -1856,6 +1858,7 @@ fn wave_11p_r2_contract_hardening_and_smoke_regressions() {
         intent: RefSelectionIntent::BrowseHistory,
         operation_id: "op-browse-checkout".to_string(),
         expected_state_version: 1,
+        expected_target_oid: None,
     };
     assert_eq!(
         validate_checkout_ref_request(&bad_browse_checkout)

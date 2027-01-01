@@ -88,6 +88,7 @@ use identity_verify::{
 pub use manager_core::RepoManager;
 use paths::snapshot_content_equals;
 pub use paths::{derive_repo_id, resolve_canonical_repo_paths};
+pub(crate) use paths::sha256_hex;
 pub use pending_open::PendingWindowOpen;
 use summary_compute::{compute_bookmark_summary_async, compute_bookmark_summary_sync};
 use summary_git::{
@@ -105,8 +106,6 @@ use window_state::{
 
 #[cfg(test)]
 use bookmark_validation::is_app_data_dir_writable;
-#[cfg(test)]
-use paths::sha256_hex;
 
 #[cfg(test)]
 mod tests;

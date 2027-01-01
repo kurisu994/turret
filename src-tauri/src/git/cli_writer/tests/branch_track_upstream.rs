@@ -889,6 +889,7 @@ fn f1_direct_checkout_ref_on_remote_branch_still_enters_detached_head() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-f1-direct-checkout-remote".to_string(),
                 expected_state_version: snap0.state_version,
+                expected_target_oid: None,
             },
             None,
         )

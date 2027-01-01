@@ -8,6 +8,7 @@ mod clone_b06_b08_regressions;
 mod identity_guard;
 mod m12_wave2a;
 mod m12_wave3a;
+mod m12_wave4a;
 
 fn build_test_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -7452,6 +7453,7 @@ fn wave_11c1_branch_create_rename_delete_match_native_git_and_enforce_guards() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-back-main".to_string(),
                 expected_state_version: snap_unmerged.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7732,6 +7734,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::BrowseHistory,
                 operation_id: "op-11c1-co-browse".to_string(),
                 expected_state_version: snap0.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7758,6 +7761,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-local".to_string(),
                 expected_state_version: snap0.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7780,6 +7784,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-remote".to_string(),
                 expected_state_version: co_local.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7801,6 +7806,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-annot-tag".to_string(),
                 expected_state_version: co_remote.snapshot.state_version,
+                expected_target_oid: Some(main_oid.clone()),
             },
             None,
         )
@@ -7820,6 +7826,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-light-tag".to_string(),
                 expected_state_version: co_annot_tag.snapshot.state_version,
+                expected_target_oid: Some(main_oid.clone()),
             },
             None,
         )
@@ -7840,6 +7847,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-oid".to_string(),
                 expected_state_version: co_light_tag.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7860,6 +7868,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-main-short".to_string(),
                 expected_state_version: co_commit.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7884,6 +7893,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-carry".to_string(),
                 expected_state_version: snap_disjoint.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7914,6 +7924,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-dirty-block".to_string(),
                 expected_state_version: snap_dirty_conflict.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7941,6 +7952,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-back-main-2".to_string(),
                 expected_state_version: snap_restored.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -7963,6 +7975,7 @@ fn wave_11c1_checkout_refs_dirty_worktree_and_browse_intent() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-untracked-block".to_string(),
                 expected_state_version: snap_untracked.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -8203,6 +8216,7 @@ fn wave_11c1_rebase_handles_normal_conflict_rescan_and_abort_recovery() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c1-co-conflict-rb".to_string(),
                 expected_state_version: rb_ok.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -8361,6 +8375,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                     intent: RefSelectionIntent::Checkout,
                     operation_id: "op-11c1-stale-checkout".to_string(),
                     expected_state_version: stale_ver,
+                    expected_target_oid: None,
                 },
                 None,
             )
@@ -8503,6 +8518,7 @@ fn wave_11c1_rejects_stale_versions_dash_injection_external_lock_and_pre_cancel(
                     intent: RefSelectionIntent::Checkout,
                     operation_id: "op-11c1-dash-checkout".to_string(),
                     expected_state_version: live_ver,
+                    expected_target_oid: None,
                 },
                 None,
             )
@@ -8636,6 +8652,7 @@ fn c_r1_p0_01_checkout_create_and_merge_protect_ignored_files_with_no_overwrite_
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-cr1-p001-co".to_string(),
                 expected_state_version: snap0.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -9240,6 +9257,7 @@ fn c_r1_p1_02_and_p1_03_ambiguous_branch_tag_frozen_oid_rename_full_ref_and_merg
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-cr1-p102-co-branch".to_string(),
                 expected_state_version: created_from_branch.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -9260,6 +9278,7 @@ fn c_r1_p1_02_and_p1_03_ambiguous_branch_tag_frozen_oid_rename_full_ref_and_merg
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-cr1-p102-co-tag".to_string(),
                 expected_state_version: co_branch.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -9297,6 +9316,7 @@ fn c_r1_p1_02_and_p1_03_ambiguous_branch_tag_frozen_oid_rename_full_ref_and_merg
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-cr1-p103-back-main".to_string(),
                 expected_state_version: renamed.snapshot.state_version,
+                expected_target_oid: None,
             },
             None,
         )
@@ -9448,6 +9468,7 @@ fn c_r1_p1_04_post_write_rescan_failure_and_post_checkout_hook_failure_preserve_
                     intent: RefSelectionIntent::Checkout,
                     operation_id: "op-cr1-p104-co-hook".to_string(),
                     expected_state_version: snap0.state_version,
+                    expected_target_oid: None,
                 },
                 None,
             )

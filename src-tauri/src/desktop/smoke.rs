@@ -105,8 +105,94 @@ pub(super) fn resolve_consistent_smoke_data_dir(
     }
 }
 
+fn parse_args<T: serde::de::DeserializeOwned>(
+    payload: serde_json::Value,
+) -> Result<T, ipc::AppError> {
+    serde_json::from_value(payload)
+        .map_err(|err| ipc::AppError::serialization_error(format!("Invalid IPC payload: {err}")))
+}
+
+fn to_json<T: serde::Serialize>(val: T) -> Result<serde_json::Value, ipc::AppError> {
+    serde_json::to_value(val)
+        .map_err(|err| ipc::AppError::serialization_error(format!("Failed to serialize IPC: {err}")))
+}
+
+/// 严格校验流式命令 `onEvent` 通道参数：必须存在且为非空无控制字符字符串或非空对象通道标识
+fn validate_smoke_on_event_payload(
+    command: &str,
+    payload: &serde_json::Value,
+) -> Result<(), ipc::AppError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ipc::AppError::invalid_input(format!(
+            "{command} 参数载体必须为 JSON 对象"
+        )));
+    };
+    let Some(on_event) = obj.get("onEvent") else {
+        return Err(ipc::AppError::invalid_input(format!(
+            "{command} 缺少必填流式通道参数 onEvent"
+        )));
+    };
+    match on_event {
+        serde_json::Value::String(raw) => {
+            if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "{command} 的 onEvent 字符串通道标识不能为空、纯空白或包含控制字符"
+                )));
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return Err(ipc::AppError::invalid_input(format!(
+                    "{command} 的 onEvent 对象通道标识不能为空对象"
+                )));
+            }
+            for key in ["id", "channelId"] {
+                if let Some(val) = map.get(key) {
+                    match val {
+                        serde_json::Value::Null => {
+                            return Err(ipc::AppError::invalid_input(format!(
+                                "{command} 的 onEvent.{key} 不能为 null"
+                            )));
+                        }
+                        serde_json::Value::String(s)
+                            if s.trim().is_empty() || s.chars().any(char::is_control) =>
+                        {
+                            return Err(ipc::AppError::invalid_input(format!(
+                                "{command} 的 onEvent.{key} 不能为空、纯空白或包含控制字符"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ipc::AppError::invalid_input(format!(
+            "{command} 的 onEvent 必须为非空字符串通道标识或非空对象通道标识"
+        ))),
+    }
+}
+
 /// 在显式注入的 `AppState` 上执行非 GUI 双向 IPC 冒烟分发（所有命令与书签均走同一状态实例与异步入口）
+///
+/// 通过堆装箱避免 63 命令大型状态机在调试构建测试线程上触发栈溢出。
 pub async fn dispatch_ipc_smoke_in_state(
+    state: &AppState,
+    command: &str,
+    payload: serde_json::Value,
+    app_data_dir: Option<PathBuf>,
+) -> Result<serde_json::Value, ipc::AppError> {
+    Box::pin(dispatch_ipc_smoke_in_state_inner(
+        state,
+        command,
+        payload,
+        app_data_dir,
+    ))
+    .await
+}
+
+async fn dispatch_ipc_smoke_in_state_inner(
     state: &AppState,
     command: &str,
     payload: serde_json::Value,
@@ -193,75 +279,6 @@ pub async fn dispatch_ipc_smoke_in_state(
     struct ActionDispatchArgs {
         action_id: String,
         repo_id: Option<String>,
-    }
-
-    fn parse_args<T: serde::de::DeserializeOwned>(
-        payload: serde_json::Value,
-    ) -> Result<T, AppError> {
-        serde_json::from_value(payload)
-            .map_err(|err| AppError::serialization_error(format!("Invalid IPC payload: {err}")))
-    }
-
-    fn to_json<T: serde::Serialize>(val: T) -> Result<serde_json::Value, AppError> {
-        serde_json::to_value(val)
-            .map_err(|err| AppError::serialization_error(format!("Failed to serialize IPC: {err}")))
-    }
-
-    /// 严格校验流式命令 `onEvent` 通道参数：必须存在且为非空无控制字符字符串或非空对象通道标识
-    fn validate_smoke_on_event_payload(
-        command: &str,
-        payload: &serde_json::Value,
-    ) -> Result<(), AppError> {
-        let Some(obj) = payload.as_object() else {
-            return Err(AppError::invalid_input(format!(
-                "{command} 参数载体必须为 JSON 对象"
-            )));
-        };
-        let Some(on_event) = obj.get("onEvent") else {
-            return Err(AppError::invalid_input(format!(
-                "{command} 缺少必填流式通道参数 onEvent"
-            )));
-        };
-        match on_event {
-            serde_json::Value::String(raw) => {
-                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
-                    return Err(AppError::invalid_input(format!(
-                        "{command} 的 onEvent 字符串通道标识不能为空、纯空白或包含控制字符"
-                    )));
-                }
-                Ok(())
-            }
-            serde_json::Value::Object(map) => {
-                if map.is_empty() {
-                    return Err(AppError::invalid_input(format!(
-                        "{command} 的 onEvent 对象通道标识不能为空对象"
-                    )));
-                }
-                for key in ["id", "channelId"] {
-                    if let Some(val) = map.get(key) {
-                        match val {
-                            serde_json::Value::Null => {
-                                return Err(AppError::invalid_input(format!(
-                                    "{command} 的 onEvent.{key} 不能为 null"
-                                )));
-                            }
-                            serde_json::Value::String(s)
-                                if s.trim().is_empty() || s.chars().any(char::is_control) =>
-                            {
-                                return Err(AppError::invalid_input(format!(
-                                    "{command} 的 onEvent.{key} 不能为空、纯空白或包含控制字符"
-                                )));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(AppError::invalid_input(format!(
-                "{command} 的 onEvent 必须为非空字符串通道标识或非空对象通道标识"
-            ))),
-        }
     }
 
     match command {
@@ -751,6 +768,188 @@ pub async fn dispatch_ipc_smoke_in_state(
             let channel = tauri::ipc::Channel::new(|_| Ok(()));
             to_json(
                 Box::pin(commands::repo_force_push_with_lease_in_state(
+                    state,
+                    args.request,
+                    channel,
+                ))
+                .await?,
+            )
+        }
+        "repo_list_remotes"
+        | "repo_remote_add"
+        | "repo_remote_set_url"
+        | "repo_remote_rename"
+        | "repo_remote_delete"
+        | "repo_remote_prune"
+        | "repo_list_tags"
+        | "repo_tag_create"
+        | "repo_tag_delete_local"
+        | "repo_tag_push"
+        | "repo_prepare_tag_delete_remote"
+        | "repo_tag_delete_remote" => {
+            Box::pin(dispatch_ipc_smoke_wave4a_in_state(state, command, payload)).await
+        }
+        unknown => Err(AppError::not_implemented(unknown, "unregistered")),
+    }
+}
+
+/// Wave 4A（Remotes & Tags）12 个命令的独立冒烟分发子路由（避免单函数栈帧在 debug 模式下膨胀）
+async fn dispatch_ipc_smoke_wave4a_in_state(
+    state: &AppState,
+    command: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, ipc::AppError> {
+    use crate::ipc::AppError;
+    match command {
+        "repo_list_remotes" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemoteListRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_list_remotes_in_state(state, args.request)).await?)
+        }
+        "repo_remote_add" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemoteAddRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_remote_add_in_state(state, args.request)).await?)
+        }
+        "repo_remote_set_url" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemoteSetUrlRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_remote_set_url_in_state(state, args.request)).await?)
+        }
+        "repo_remote_rename" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemoteRenameRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_remote_rename_in_state(state, args.request)).await?)
+        }
+        "repo_remote_delete" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemoteDeleteRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_remote_delete_in_state(state, args.request)).await?)
+        }
+        "repo_remote_prune" => {
+            validate_smoke_on_event_payload("repo_remote_prune", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::RemotePruneRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_remote_prune_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(
+                Box::pin(commands::repo_remote_prune_in_state(
+                    state,
+                    args.request,
+                    channel,
+                ))
+                .await?,
+            )
+        }
+        "repo_list_tags" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::TagListRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_list_tags_in_state(state, args.request)).await?)
+        }
+        "repo_tag_create" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::TagCreateRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_tag_create_in_state(state, args.request)).await?)
+        }
+        "repo_tag_delete_local" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::TagDeleteLocalRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_tag_delete_local_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_tag_push" => {
+            validate_smoke_on_event_payload("repo_tag_push", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::TagPushRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_tag_push_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(
+                Box::pin(commands::repo_tag_push_in_state(
+                    state,
+                    args.request,
+                    channel,
+                ))
+                .await?,
+            )
+        }
+        "repo_prepare_tag_delete_remote" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::PrepareTagDeleteRemoteRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(
+                Box::pin(commands::repo_prepare_tag_delete_remote_in_state(
+                    state,
+                    args.request,
+                ))
+                .await?,
+            )
+        }
+        "repo_tag_delete_remote" => {
+            validate_smoke_on_event_payload("repo_tag_delete_remote", &payload)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::TagDeleteRemoteRequest,
+                on_event: serde_json::Value,
+            }
+            let args: Args = parse_args(payload)?;
+            let _ = args.on_event;
+            ipc::validate_tag_delete_remote_request(&args.request)?;
+            let channel = tauri::ipc::Channel::new(|_| Ok(()));
+            to_json(
+                Box::pin(commands::repo_tag_delete_remote_in_state(
                     state,
                     args.request,
                     channel,

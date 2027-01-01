@@ -68,6 +68,8 @@ export interface CheckoutDialogOption {
   label: string;
   isHead: boolean;
   group: string;
+  /** 可选目标提交 OID（标签检出确认时绑定解引用后的最终提交 OID，W4A-R1-P1-08） */
+  targetOid?: string | null;
 }
 
 /** 重命名对话框实时校验结论 */
@@ -88,6 +90,7 @@ export function buildCheckoutDialogOptions(
         label: b.isHead ? `${b.shortName} (当前 HEAD)` : b.shortName,
         isHead: b.isHead,
         group: '本地分支',
+        targetOid: b.targetOid,
       });
     }
     for (const r of refs.remoteBranches) {
@@ -96,6 +99,7 @@ export function buildCheckoutDialogOptions(
         label: `${r.shortName} [远端]`,
         isHead: false,
         group: '远端分支',
+        targetOid: r.targetOid,
       });
     }
     for (const t of refs.tags) {
@@ -104,6 +108,7 @@ export function buildCheckoutDialogOptions(
         label: `${t.shortName} [标签]`,
         isHead: false,
         group: '标签',
+        targetOid: t.targetOid,
       });
     }
   }

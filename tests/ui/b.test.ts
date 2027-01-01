@@ -2596,9 +2596,14 @@ describe('M1.1 UI Acceptance Suite (b01–b07 + Multi-Repo Isolation + Unified A
       flushSync();
       host.dispatchEvent(host.findByTestId(root, 'branch-op-dialog-form')!, 'submit');
       await flushAsyncTicks(12);
-      expect(checkoutCalls.some((c) => c.targetRef === 'v1.1.0' && c.intent === 'Checkout')).toBe(
-        true,
-      );
+      expect(
+        checkoutCalls.some(
+          (c) =>
+            c.targetRef === 'refs/tags/v1.1.0' &&
+            c.intent === 'Checkout' &&
+            c.expectedTargetOid === makeOid(30),
+        ),
+      ).toBe(true);
     } finally {
       if (mounted !== null) {
         await unmount(mounted);

@@ -1,5 +1,6 @@
 //! 引用树列表与稳定读取。
 
+use super::tags::resolve_frozen_tag_final_target;
 use super::{
     compute_rev_list_ahead_behind, is_valid_oid_bytes, make_stale_state_error,
     parse_porcelain_v1_z_entries, parse_upstream_track_c_locale, probe_head_state_readonly,
@@ -24,7 +25,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 单条 `git for-each-ref` 原始解析记录
+/// 单条 `git for-each-ref` 原始解析记录（含对象类型与一层剥离类型以支持多层嵌套标签统一解引用，W4A-R1-P1-14）
 pub(super) struct RawForEachRefRecord {
     full_name: String,
     object_oid: String,
@@ -32,6 +33,8 @@ pub(super) struct RawForEachRefRecord {
     symref: String,
     upstream: String,
     upstream_track: String,
+    object_type: String,
+    peeled_type: String,
 }
 
 /// 解析 `git for-each-ref` 的 `%00` 分隔字段记录列表
@@ -53,7 +56,11 @@ pub(super) fn parse_for_each_ref_records(
             Some(_f_head),
             Some(f_upstream),
             Some(f_track),
+            Some(f_obj_type),
+            Some(f_peeled_type),
         ) = (
+            fields.next(),
+            fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
@@ -79,6 +86,10 @@ pub(super) fn parse_for_each_ref_records(
         let symref = String::from_utf8_lossy(f_symref).into_owned();
         let upstream = String::from_utf8_lossy(f_upstream).into_owned();
         let upstream_track = String::from_utf8_lossy(f_track).into_owned();
+        let object_type =
+            String::from_utf8_lossy(trim_ascii_bytes(f_obj_type)).to_ascii_lowercase();
+        let peeled_type =
+            String::from_utf8_lossy(trim_ascii_bytes(f_peeled_type)).to_ascii_lowercase();
 
         records.push(RawForEachRefRecord {
             full_name,
@@ -87,6 +98,8 @@ pub(super) fn parse_for_each_ref_records(
             symref,
             upstream,
             upstream_track,
+            object_type,
+            peeled_type,
         });
     }
     Ok(records)
@@ -242,7 +255,7 @@ pub(crate) async fn list_refs_for_session_with_env_internal(
             OsString::from("for-each-ref"),
             OsString::from("--sort=refname"),
             OsString::from(
-                "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00%(upstream)%00%(upstream:track)",
+                "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00%(upstream)%00%(upstream:track)%00%(objecttype)%00%(*objecttype)",
             ),
             OsString::from("refs/heads"),
             OsString::from("refs/remotes"),
@@ -288,15 +301,8 @@ pub(crate) async fn list_refs_for_session_with_env_internal(
         let mut head_branch_ref_matched = head_kind != HeadKind::Normal;
 
         for rec in raw_records {
-            // 对附注标签使用解引用后的目标提交 OID（`%(*objectname)`），确保与提交历史 OID 一致
-            let target_oid =
-                if !rec.peeled_oid.is_empty() && is_valid_oid_bytes(rec.peeled_oid.as_bytes()) {
-                    rec.peeled_oid.clone()
-                } else {
-                    rec.object_oid.clone()
-                };
-
             if let Some(short) = rec.full_name.strip_prefix("refs/heads/") {
+                let target_oid = rec.object_oid.clone();
                 // C-R2-P0-01：过滤 `refs/heads/*` 下的本地符号引用别名，禁止其冒充普通本地分支进入普通删除与切换操作
                 if !rec.symref.is_empty() {
                     continue;
@@ -357,6 +363,7 @@ pub(crate) async fn list_refs_for_session_with_env_internal(
                 if !rec.symref.is_empty() {
                     continue;
                 }
+                let target_oid = rec.object_oid.clone();
                 let short_name = short.to_string();
                 let (remote_name, trackable_branch_name) = resolve_remote_tracking_metadata_for_ref(
                     &rec.full_name,
@@ -376,6 +383,25 @@ pub(crate) async fn list_refs_for_session_with_env_internal(
                     trackable_branch_name,
                 });
             } else if let Some(short) = rec.full_name.strip_prefix("refs/tags/") {
+                // W4A-R1-P1-14：与 `repo_list_tags` 严格共用冻结附注标签的完整解引用逻辑，
+                // 彻底消除多层嵌套附注标签（A -> B -> C）在两个读取接口间的差异，且深度解析失败绝不回退中间标签对象
+                let target_oid = if rec.object_type == "tag" {
+                    let (final_oid, _final_type) = resolve_frozen_tag_final_target(
+                        &runner,
+                        &binding,
+                        short,
+                        &rec.object_oid,
+                        &rec.peeled_oid,
+                        &rec.peeled_type,
+                    )
+                    .await?;
+                    final_oid
+                } else {
+                    if !is_valid_oid_bytes(rec.object_oid.as_bytes()) {
+                        continue;
+                    }
+                    rec.object_oid.clone()
+                };
                 let short_name = short.to_string();
                 tags.push(RefEntry {
                     full_name: rec.full_name,

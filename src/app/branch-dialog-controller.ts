@@ -73,7 +73,7 @@ export interface BranchDialogControllerDeps {
   }) => Promise<{ ok: boolean; conflictTakeover: boolean; partialHandled?: boolean }>;
   executeCheckoutRef: (
     ref: string,
-    options?: { rethrowError?: boolean },
+    options?: { rethrowError?: boolean; expectedTargetOid?: string | null },
   ) => Promise<BranchOperationResponse | null>;
 }
 
@@ -601,6 +601,40 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
     if (checkoutClassification.category === 'already_head') {
       return;
     }
+
+    // W4A-R1-P1-08：弹窗检出标签时必须绑定完整标签引用名（refs/tags/<name>）与快照中的最终解引用 targetOid；
+    // 若当前快照缺失该标签或目标提交 OID，拒绝直接发起写入并要求刷新仓库后再确认。
+    let checkoutSubmitRef = target;
+    let checkoutSubmitExpectedTargetOid: string | undefined;
+    if (checkoutClassification.category === 'tag') {
+      if (checkoutClassification.targetOid === null) {
+        const missingOidError: CommandError = {
+          code: 'StaleState',
+          message: `当前引用快照中缺少标签 "${checkoutClassification.displayName}" 的确认目标提交 OID，请先刷新仓库引用后再检出。`,
+          retryable: true,
+          details: {
+            reason: 'checkout_tag_target_oid_missing',
+            targetRef: checkoutClassification.fullRef,
+          },
+        };
+        deps.setBranchOpDialog({
+          ...dialog,
+          submitting: false,
+          error: missingOidError,
+          errorFeedback: resolveDialogErrorFeedback(
+            'checkout',
+            missingOidError,
+            missingOidError,
+          ),
+        });
+        return;
+      }
+      checkoutSubmitRef = checkoutClassification.fullRef.startsWith('refs/tags/')
+        ? checkoutClassification.fullRef
+        : `refs/tags/${checkoutClassification.displayName}`;
+      checkoutSubmitExpectedTargetOid = checkoutClassification.targetOid;
+    }
+
     deps.setBranchOpDialog({
       ...dialog,
       submitting: true,
@@ -608,7 +642,15 @@ export function createBranchDialogController(deps: BranchDialogControllerDeps) {
       errorFeedback: null,
     });
     try {
-      const result = await deps.executeCheckoutRef(target, { rethrowError: true });
+      const result = await deps.executeCheckoutRef(
+        checkoutSubmitRef,
+        checkoutSubmitExpectedTargetOid !== undefined
+          ? {
+              rethrowError: true,
+              expectedTargetOid: checkoutSubmitExpectedTargetOid,
+            }
+          : { rethrowError: true },
+      );
       if (result === null) {
         // P2-1：并发忙碌跳过或后端取消返回 null 时保留弹窗与用户输入（partialOutcome 已由内部关闭）
         const current = deps.getBranchOpDialog();

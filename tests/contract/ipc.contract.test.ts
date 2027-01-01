@@ -111,7 +111,7 @@ const DIFF_LINE_KINDS: readonly DiffLineKind[] = [
 ];
 const AI_COMMIT_MODES: readonly AiCommitMode[] = ['normal', 'amend'];
 
-// 全量 51 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个 + M1.2 Wave 2A 4 个 + Wave 3A 11 个）
+// 全量 63 个注册 IPC 命令的精确 wire 参数键映射（M1.0 13 个 + M1.1 23 个 + M1.2 Wave 2A 4 个 + Wave 3A 11 个 + Wave 4A 12 个）
 const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   ping: ['request'],
   app_bootstrap: [],
@@ -164,9 +164,21 @@ const EXPECTED_COMMAND_ARG_KEYS: Readonly<Record<string, readonly string[]>> = {
   repo_revert_abort: ['request'],
   repo_reset_commit: ['request'],
   repo_force_push_with_lease: ['request', 'onEvent'],
+  repo_list_remotes: ['request'],
+  repo_remote_add: ['request'],
+  repo_remote_set_url: ['request'],
+  repo_remote_rename: ['request'],
+  repo_remote_delete: ['request'],
+  repo_remote_prune: ['request', 'onEvent'],
+  repo_list_tags: ['request'],
+  repo_tag_create: ['request'],
+  repo_tag_delete_local: ['request'],
+  repo_tag_push: ['request', 'onEvent'],
+  repo_prepare_tag_delete_remote: ['request'],
+  repo_tag_delete_remote: ['request', 'onEvent'],
 };
 
-// 全量 51 个注册 IPC 命令的计划实现波次映射
+// 全量 63 个注册 IPC 命令的计划实现波次映射
 const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   ping: '10P',
   app_bootstrap: '10P',
@@ -219,6 +231,18 @@ const EXPECTED_COMMAND_WAVES: Readonly<Record<string, string>> = {
   repo_revert_abort: '12C.1',
   repo_reset_commit: '12C.1',
   repo_force_push_with_lease: '12C.1',
+  repo_list_remotes: '12D.2',
+  repo_remote_add: '12D.1',
+  repo_remote_set_url: '12D.1',
+  repo_remote_rename: '12D.1',
+  repo_remote_delete: '12D.1',
+  repo_remote_prune: '12D.1',
+  repo_list_tags: '12D.2',
+  repo_tag_create: '12E.1',
+  repo_tag_delete_local: '12E.1',
+  repo_tag_push: '12E.1',
+  repo_prepare_tag_delete_remote: '12E.1',
+  repo_tag_delete_remote: '12E.1',
 };
 
 function loadJsonUnknown(fileName: string): unknown {
@@ -850,7 +874,7 @@ function evaluateChunkLimitsTs(lines: number, bytes: number): boolean {
 }
 
 describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
-  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 51 commands', () => {
+  it('matches ipc-commands.json with zero bidirectional diff, exact argKeys and waves for all 63 commands', () => {
     const rawFixture = expectRecord(
       loadJsonUnknown('ipc-commands.json'),
       'ipc-commands.json',
@@ -862,7 +886,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       rawFixture.commands,
       'ipc-commands.commands',
     );
-    expect(commandsRaw).toHaveLength(51);
+    expect(commandsRaw).toHaveLength(63);
 
     const parsedCommands = commandsRaw.map((entry, idx) => {
       const obj = expectRecord(entry, `commands[${idx}]`);
@@ -880,7 +904,7 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
     const tsNames = new Set<string>(Object.values(IPC_COMMANDS));
     const expectedNames = new Set<string>(Object.keys(EXPECTED_COMMAND_ARG_KEYS));
 
-    expect(fixtureNames.size).toBe(51);
+    expect(fixtureNames.size).toBe(63);
     expect([...tsNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
     expect([...fixtureNames].filter((n) => !tsNames.has(n))).toEqual([]);
     expect([...expectedNames].filter((n) => !fixtureNames.has(n))).toEqual([]);
@@ -914,6 +938,10 @@ describe('10P Shared Contract Fixtures Parity (Rust <-> TypeScript)', () => {
       IPC_COMMANDS.REPO_FETCH,
       IPC_COMMANDS.REPO_PULL,
       IPC_COMMANDS.REPO_PUSH,
+      IPC_COMMANDS.REPO_FORCE_PUSH_WITH_LEASE,
+      IPC_COMMANDS.REPO_REMOTE_PRUNE,
+      IPC_COMMANDS.REPO_TAG_PUSH,
+      IPC_COMMANDS.REPO_TAG_DELETE_REMOTE,
     ]) {
       const streamCmd = parsedCommands.find((cmd) => cmd.name === streamCommandName);
       expect(streamCmd?.argKeys, `${streamCommandName} must carry request+onEvent`).toEqual([

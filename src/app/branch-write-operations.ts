@@ -214,10 +214,10 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
   }
 
 
-  /** 执行显式检出引用（严格携带完整引用与 intent: 'Checkout'，绝不自动强制丢弃脏工作区改动） */
+  /** 执行显式检出引用（严格携带完整引用与 intent: 'Checkout'，标签检出绑定确认时最终解引用的 expectedTargetOid，绝不自动强制丢弃脏工作区改动） */
   async function executeCheckoutRef(
     targetRef: string,
-    options?: { rethrowError?: boolean },
+    options?: { rethrowError?: boolean; expectedTargetOid?: string | null },
   ): Promise<BranchOperationResponse | null> {
     const snap = repoStore.snapshot;
     const normalizedRef = targetRef.trim();
@@ -268,12 +268,20 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
 
     repoOperationState.setInFlightBranchOp(targetRepoId, operationId);
     try {
+      const normalizedExpectedTargetOid =
+        typeof options?.expectedTargetOid === 'string' &&
+        options.expectedTargetOid.trim().length > 0
+          ? options.expectedTargetOid.trim()
+          : undefined;
       const response = await repoCheckoutRef({
         repoId: targetRepoId,
         targetRef: normalizedRef,
         intent: 'Checkout',
         operationId,
         expectedStateVersion: snap.stateVersion,
+        ...(normalizedExpectedTargetOid !== undefined
+          ? { expectedTargetOid: normalizedExpectedTargetOid }
+          : {}),
       });
 
       const applied = applyTransactionalRepoAndRefs({

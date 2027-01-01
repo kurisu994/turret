@@ -23,7 +23,7 @@ export interface ShellNavigationWiringDeps {
   repoPipeline: ShellRepoPipeline;
   executeCheckoutRef: (
     ref: string,
-    options?: { rethrowError?: boolean },
+    options?: { rethrowError?: boolean; expectedTargetOid?: string | null },
   ) => Promise<BranchOperationResponse | null>;
   isStagedStatus: (status: FileStatusEntry['indexStatus']) => boolean;
   isUnstagedStatus: (status: FileStatusEntry['worktreeStatus']) => boolean;

@@ -16,6 +16,11 @@ use super::ignored_worktree::{
     collect_ignored_untracked_worktree_paths, detect_effective_rebase_merges_for_sync,
 };
 use super::sync_remote::read_git_config_value_for_sync;
+use super::wave3a_support::{
+    acquire_wave3a_spawn_permit, build_cancelled_write_error, enrich_spawned_abnormal_output_error,
+    enrich_spawned_process_failure_error, is_abnormal_spawned_write_output,
+    verify_handle_live_identity_async,
+};
 use super::write_support::{
     build_write_git_command_with_auth_and_envs, check_cancelled, ensure_no_external_index_lock,
     path_for_git_env, probe_state_async, verify_request_repo_id,
@@ -25,13 +30,15 @@ use super::{COMMIT_GIT_TIMEOUT, WRITE_GIT_TIMEOUT};
 use crate::env_fix::{CancellationToken, ProcessRunner};
 use crate::git::state;
 use crate::ipc::{
-    validate_checkout_ref_request, validate_plain_branch_name, AppError, BranchOperationResponse,
-    CheckoutRefRequest, HeadKind, MergeBranchRequest, RebaseBranchRequest, RefSelectionIntent,
-    RepoOperationKind,
+    sanitize_diagnostic, validate_checkout_ref_request, validate_plain_branch_name, AppError,
+    BranchOperationResponse, CheckoutRefRequest, HeadKind, MergeBranchRequest, RebaseBranchRequest,
+    RefSelectionIntent, RepoOperationKind,
 };
 use crate::platform::AuthMode;
 use crate::repo_manager::{RepoHandle, WriteOpRequest};
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// 检出目标解析结果（区分附着本地分支与分离头检出远端分支/标签/提交）
 enum ResolvedCheckoutTarget {
@@ -44,11 +51,32 @@ enum ResolvedCheckoutTarget {
 
 /// 在单仓串行写队列内显式检出目标引用（仅允许 `RefSelectionIntent::Checkout`，拒绝 `BrowseHistory`；
 /// 本地分支使用 `git switch --no-overwrite-ignore -- <short>` 彻底消歧同名标签，远端/标签/提交冻结 OID 并使用 `git checkout --no-overwrite-ignore --detach <oid> --`；
+/// 标签检出强制要求绑定确认时最终解引用的 `expectedTargetOid`（W4A-R1-P1-08），启动边界持有 `acquire_wave3a_spawn_permit`（W4A-R1-P1-16）；
 /// 主动检出保留前台认证交互并准确分类 `post-checkout` Hook 失败，绝不使用 `--force`）
 pub async fn checkout_ref(
     handle: &RepoHandle,
     request: CheckoutRefRequest,
     cancel: Option<&CancellationToken>,
+) -> Result<BranchOperationResponse, AppError> {
+    checkout_ref_internal(handle, request, cancel, None).await
+}
+
+/// 测试专用入口：支持在 `checkout_ref` 创建 Trace2 后、紧邻子进程 spawn 前注入受控窗口（验证 W4A-R1-P1-16）
+#[cfg(test)]
+pub(crate) async fn checkout_ref_with_before_spawn_hook(
+    handle: &RepoHandle,
+    request: CheckoutRefRequest,
+    cancel: Option<&CancellationToken>,
+    before_spawn_hook: Box<dyn FnOnce() + Send>,
+) -> Result<BranchOperationResponse, AppError> {
+    checkout_ref_internal(handle, request, cancel, Some(before_spawn_hook)).await
+}
+
+async fn checkout_ref_internal(
+    handle: &RepoHandle,
+    request: CheckoutRefRequest,
+    cancel: Option<&CancellationToken>,
+    before_spawn_hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<BranchOperationResponse, AppError> {
     validate_checkout_ref_request(&request)?;
     if request.intent != RefSelectionIntent::Checkout {
@@ -61,8 +89,14 @@ pub async fn checkout_ref(
     let operation_id = request.operation_id.trim().to_string();
     let session_token =
         capture_active_branch_session(handle, &request.repo_id, &operation_id, "检出引用")?;
+    let session_token_for_write = Arc::clone(&session_token);
+    let handle_ref = handle;
 
     let target_ref = request.target_ref;
+    let expected_target_oid = request
+        .expected_target_oid
+        .as_deref()
+        .map(str::to_ascii_lowercase);
     let extra_envs = handle.git_env_overrides();
     let write_req = WriteOpRequest::new(operation_id.clone())
         .with_expected_versions(Some(request.expected_state_version), None);
@@ -79,7 +113,7 @@ pub async fn checkout_ref(
                     "git checkout cancelled",
                 )?;
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
-                verify_write_context_identity_async(&ctx).await?;
+                verify_handle_live_identity_async(handle_ref, &ctx).await?;
 
                 let probe =
                     probe_state_async(&ctx.worktree_root, &ctx.env_state, &ctx.git_env_overrides)
@@ -114,6 +148,11 @@ pub async fn checkout_ref(
                             target_oid,
                         }
                     } else if target_ref.starts_with("refs/") {
+                        if target_ref.starts_with("refs/tags/") && expected_target_oid.is_none() {
+                            return Err(AppError::invalid_input(
+                                "检出标签必须提供确认时最终解引用的 expectedTargetOid",
+                            ));
+                        }
                         if !exact_ref_exists(&runner, &ctx, &target_ref, &extra_envs).await? {
                             return Err(AppError::invalid_input(format!(
                                 "目标引用 '{target_ref}' 不存在"
@@ -142,6 +181,32 @@ pub async fn checkout_ref(
                                 target_oid,
                             }
                         } else {
+                            // W4A-R1-P1-08：若短名（含 `tags/<name>` 简写）命中标签 `refs/tags/...` 且无同名本地分支，
+                            // 禁止省略 `expectedTargetOid` 绕过目标提交绑定
+                            let maybe_direct_tag_ref = format!("refs/tags/{target_ref}");
+                            let maybe_tags_shorthand_ref = target_ref
+                                .strip_prefix("tags/")
+                                .filter(|rest| !rest.is_empty())
+                                .map(|rest| format!("refs/tags/{rest}"));
+                            let hits_tag = exact_ref_exists(
+                                &runner,
+                                &ctx,
+                                &maybe_direct_tag_ref,
+                                &extra_envs,
+                            )
+                            .await?
+                                || match maybe_tags_shorthand_ref.as_deref() {
+                                    Some(shorthand_ref) => {
+                                        exact_ref_exists(&runner, &ctx, shorthand_ref, &extra_envs)
+                                            .await?
+                                    }
+                                    None => false,
+                                };
+                            if hits_tag && expected_target_oid.is_none() {
+                                return Err(AppError::invalid_input(format!(
+                                    "检出标签 '{target_ref}' 必须携带确认时最终解引用的 expectedTargetOid，以防标签改指后检出非预期提交"
+                                )));
+                            }
                             let oid = resolve_commit_oid_cancellable(
                                 &runner,
                                 &ctx,
@@ -158,7 +223,32 @@ pub async fn checkout_ref(
                         }
                     };
 
-                verify_write_context_identity_async(&ctx).await?;
+                // W4A-R1-P1-08：若调用方绑定了确认快照提交 OID（检出标签必传），写锁内复核解析结果严格一致，漂移即返回 StaleState
+                if let Some(ref exp_oid) = expected_target_oid {
+                    let resolved_commit_oid = match &resolved_target {
+                        ResolvedCheckoutTarget::LocalBranch { target_oid, .. } => {
+                            target_oid.as_str()
+                        }
+                        ResolvedCheckoutTarget::DetachedCommit(oid) => oid.as_str(),
+                    };
+                    if !resolved_commit_oid.eq_ignore_ascii_case(exp_oid) {
+                        return Err(AppError::stale_state(
+                            format!(
+                                "待检出目标指向的提交已漂移（预期 {exp_oid}，实际 {resolved_commit_oid}），已拒绝检出，请刷新后重试"
+                            ),
+                            Some(ctx.operation_id.clone()),
+                            Some(ctx.base_state_version),
+                            Some(ctx.base_index_version),
+                        )
+                        .with_sanitized_details(serde_json::json!({
+                            "reason": "checkout_target_oid_drifted",
+                            "expectedTargetOid": exp_oid,
+                            "actualTargetOid": resolved_commit_oid,
+                        })));
+                    }
+                }
+
+                verify_handle_live_identity_async(handle_ref, &ctx).await?;
                 ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
 
                 // 本地分支用 `git switch --no-overwrite-ignore -- <short>` 彻底消歧同名标签；
@@ -197,7 +287,8 @@ pub async fn checkout_ref(
                             OsString::from("checkout"),
                             OsString::from("--no-overwrite-ignore"),
                             OsString::from("--detach"),
-                            OsString::from(oid),
+                            // 使用 `<oid>^{commit}` 防止极罕见的 40 位十六进制同名本地分支与目标提交 OID 产生歧义
+                            OsString::from(format!("{oid}^{{commit}}")),
                             OsString::from("--"),
                         ],
                         "git checkout",
@@ -218,14 +309,68 @@ pub async fn checkout_ref(
                 )?;
                 cmd.env("GIT_TRACE2_EVENT", path_for_git_env(&trace2_path));
 
+                if let Some(hook) = before_spawn_hook {
+                    tokio::task::spawn_blocking(hook).await.map_err(|err| {
+                        AppError::internal_error(format!(
+                            "执行 checkout_ref 启动前测试钩子失败: {err}"
+                        ))
+                    })?;
+                }
+
+                // W4A-R1-P1-16：紧邻子进程 spawn 边界零 `.await` 复核取消、物理仓库身份、外部 `index.lock` 并持有 `SessionLaunchPermit`
+                let spawned = AtomicBool::new(false);
                 let output = runner
-                    .run_command(cmd, ctx.cancel.as_ref(), Some(WRITE_GIT_TIMEOUT))
-                    .await?;
+                    .run_command_tracking_spawn_with_post_spawn(
+                        cmd,
+                        ctx.cancel.as_ref(),
+                        Some(WRITE_GIT_TIMEOUT),
+                        Some(&spawned),
+                        || {
+                            check_cancelled(
+                                ctx.cancel.as_ref(),
+                                &ctx.operation_id,
+                                &format!("{op_label} cancelled"),
+                            )?;
+                            ensure_no_external_index_lock(&ctx.git_dir, &ctx.operation_id)?;
+                            acquire_wave3a_spawn_permit(
+                                handle_ref,
+                                &session_token_for_write,
+                                &ctx,
+                                op_label,
+                            )
+                        },
+                        || {},
+                    )
+                    .await
+                    .map_err(|err| {
+                        enrich_spawned_process_failure_error(
+                            err,
+                            &ctx.operation_id,
+                            op_label,
+                            "checkout_ref",
+                            spawned.load(Ordering::Acquire),
+                            None,
+                        )
+                    })?;
+
+                let did_spawn = spawned.load(Ordering::Acquire);
                 if output.cancelled {
-                    return Err(AppError::cancelled(
-                        Some(ctx.operation_id),
-                        format!("{op_label} cancelled"),
-                        None,
+                    return Err(build_cancelled_write_error(
+                        &ctx.operation_id,
+                        op_label,
+                        did_spawn,
+                    ));
+                }
+                if is_abnormal_spawned_write_output(&output) {
+                    let diag = sanitize_diagnostic(output.stderr_lossy().trim());
+                    return Err(enrich_spawned_abnormal_output_error(
+                        &output,
+                        &ctx.operation_id,
+                        op_label,
+                        op_label,
+                        "checkout_ref",
+                        did_spawn,
+                        (!diag.is_empty()).then_some(diag),
                         None,
                     ));
                 }

@@ -331,12 +331,21 @@ pub fn validate_push_request(req: &PushRequest) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 校验检出目标引用请求参数（仅允许 `RefSelectionIntent::Checkout`，拒绝 `BrowseHistory`，并校验必填字段与版本边界）
+/// 校验检出目标引用请求参数（仅允许 `RefSelectionIntent::Checkout`，拒绝 `BrowseHistory`；
+/// 检出标签 `refs/tags/...` 强制要求携带确认时最终解引用的 `expectedTargetOid`，保留普通分支检出兼容性，W4A-R1-P1-08）
 pub fn validate_checkout_ref_request(req: &CheckoutRefRequest) -> Result<(), AppError> {
     validate_required_token("repoId", &req.repo_id)?;
     validate_optional_git_arg_name("targetRef", Some(req.target_ref.as_str()))?;
     validate_required_token("operationId", &req.operation_id)?;
     validate_expected_state_version("expectedStateVersion", req.expected_state_version)?;
+    if req.target_ref.starts_with("refs/tags/") && req.expected_target_oid.is_none() {
+        return Err(AppError::invalid_input(
+            "检出标签必须提供确认时最终解引用的 expectedTargetOid，以防标签改指后检出非预期提交",
+        ));
+    }
+    if let Some(ref expected_oid) = req.expected_target_oid {
+        crate::ipc_m12::validate_required_commit_oid("expectedTargetOid", expected_oid)?;
+    }
     if req.intent != RefSelectionIntent::Checkout {
         return Err(AppError::invalid_input(
             "检出写命令 intent 仅允许 Checkout，禁止传入只读浏览意图 BrowseHistory",

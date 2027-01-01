@@ -43,10 +43,10 @@ pub(super) struct ForcePushConfigLockSnapshot {
 
 /// 强推最终生效配置覆盖集合（保证只读探测 `remote get-url --push --all` 与最终 `git push` 100% 共享完全一致的配置参数与环境，W3A-R4-P0-05 / P1-04）
 #[derive(Debug, Clone)]
-pub(super) struct ForcePushConfigOverrides {
-    pub(super) cli_config_args: Vec<OsString>,
-    pub(super) remove_git_config_parameters: bool,
-    pub(super) env_overrides: Vec<(OsString, OsString)>,
+pub(crate) struct ForcePushConfigOverrides {
+    pub(crate) cli_config_args: Vec<OsString>,
+    pub(crate) remove_git_config_parameters: bool,
+    pub(crate) env_overrides: Vec<(OsString, OsString)>,
 }
 
 impl ForcePushConfigOverrides {
@@ -61,14 +61,89 @@ impl ForcePushConfigOverrides {
     }
 }
 
-/// 构造安全强推最终配置覆盖（`-c` 参数与 `GIT_CONFIG_COUNT` 环境变量）：
-/// - `clear_existing_pushurl == false`：仓库未配置既有 `remote.<remote>.pushurl` 时仅注入单条 `remote.<remote>.pushurl=<locked_push_url>`，
-///   不依赖 Git 2.46+ 的空值清空行为，全面兼容 Git < 2.46；
-/// - `clear_existing_pushurl == true`：仓库已配置既有 `remote.<remote>.pushurl` 时注入清空项 + 锁定项，随后经同参只读探测实证是否获得唯一目标地址（W3A-R4-P1-04）。
+/// 唯一推送端点锁定策略（完整兼容 Git 2.40–2.45 与 Git 2.46+，W4A-R2-P1-03）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushUrlLockStrategy {
+    /// 远端未配置既有显式 `pushurl`（继承态）：注入单条 `remote.<name>.pushurl=<locked>`，在 Git 2.40+ 全版本唯一生效
+    InjectExplicit,
+    /// 远端存在既有显式 `pushurl` 且 Git >= 2.46：注入空值重置项 + 锁定项（依赖 Git 2.46+ 空 pushurl 重置语义）
+    ClearAndInject,
+    /// 远端存在唯一合法显式 `pushurl` 且 Git 2.40–2.45（不支持空 pushurl 重置语义）：
+    /// 严禁追加空 `pushurl=` 或重复 `pushurl`，改由全源 `config_lock`（写前 + pre-spawn 零 await 复核）与同参 `get-url --push --all` 实证唯一性
+    ReuseVerifiedExisting,
+}
+
+/// 按实测 Git 版本与远端是否已有显式 `pushurl` 选择跨版本兼容的单端点锁定策略（W4A-R2-P1-03）
+pub(crate) fn select_push_url_lock_strategy(
+    git_version: Option<(u32, u32)>,
+    has_explicit_pushurl: bool,
+) -> PushUrlLockStrategy {
+    if !has_explicit_pushurl {
+        PushUrlLockStrategy::InjectExplicit
+    } else if git_version.is_some_and(|ver| ver >= (2, 46)) {
+        PushUrlLockStrategy::ClearAndInject
+    } else {
+        PushUrlLockStrategy::ReuseVerifiedExisting
+    }
+}
+
+/// 写锁内只读探测当前生效 Git 的 `(major, minor)` 版本（用于 Git 2.40–2.45 单显式 pushurl 兼容锁定策略，W4A-R2-P1-03）
+pub(super) async fn probe_git_version_in_write_lock(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<Option<(u32, u32)>, AppError> {
+    let args = [
+        OsString::from("--no-optional-locks"),
+        OsString::from("--version"),
+    ];
+    let mut cmd = build_sync_git_command(
+        runner,
+        ctx,
+        &args,
+        SyncAuthMode::NonInteractive,
+        true,
+        extra_envs,
+    )?;
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    let out = runner
+        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .await?;
+    if out.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "探测当前 Git 版本已取消",
+            None,
+            None,
+        ));
+    }
+    if !out.success {
+        return Ok(None);
+    }
+    Ok(super::sync_force_push_guard::parse_git_version_major_minor(
+        &out.stdout_lossy(),
+    ))
+}
+
+/// 构造安全强推最终配置覆盖（兼容旧签名，默认按 Git 2.46+ 清空语义调用）
 pub(super) fn build_force_push_config_overrides(
     remote: &str,
     locked_push_url: &str,
     clear_existing_pushurl: bool,
+) -> ForcePushConfigOverrides {
+    let strategy = if clear_existing_pushurl {
+        PushUrlLockStrategy::ClearAndInject
+    } else {
+        PushUrlLockStrategy::InjectExplicit
+    };
+    build_force_push_config_overrides_with_strategy(remote, locked_push_url, strategy)
+}
+
+/// 按显式策略构造推送唯一端点配置覆盖（支持 Git 2.40–2.45 `ReuseVerifiedExisting`，W4A-R2-P1-03）
+pub(crate) fn build_force_push_config_overrides_with_strategy(
+    remote: &str,
+    locked_push_url: &str,
+    strategy: PushUrlLockStrategy,
 ) -> ForcePushConfigOverrides {
     let mut cli_config_args = Vec::with_capacity(12);
     cli_config_args.push(OsString::from("-c"));
@@ -81,14 +156,26 @@ pub(super) fn build_force_push_config_overrides(
     if !remote.contains('=') {
         cli_config_args.push(OsString::from("-c"));
         cli_config_args.push(OsString::from(format!("remote.{remote}.mirror=false")));
-        if clear_existing_pushurl {
-            cli_config_args.push(OsString::from("-c"));
-            cli_config_args.push(OsString::from(format!("remote.{remote}.pushurl=")));
+        match strategy {
+            PushUrlLockStrategy::InjectExplicit => {
+                cli_config_args.push(OsString::from("-c"));
+                cli_config_args.push(OsString::from(format!(
+                    "remote.{remote}.pushurl={locked_push_url}"
+                )));
+            }
+            PushUrlLockStrategy::ClearAndInject => {
+                cli_config_args.push(OsString::from("-c"));
+                cli_config_args.push(OsString::from(format!("remote.{remote}.pushurl=")));
+                cli_config_args.push(OsString::from("-c"));
+                cli_config_args.push(OsString::from(format!(
+                    "remote.{remote}.pushurl={locked_push_url}"
+                )));
+            }
+            PushUrlLockStrategy::ReuseVerifiedExisting => {
+                // Git 2.40–2.45 兼容路径：远端已校验为唯一显式 pushurl，绝不注入空值重置或重复 pushurl，
+                // 保持由 `config_lock` 与同参 `verify_effective_locked_push_url_with_overrides` 保证唯一性
+            }
         }
-        cli_config_args.push(OsString::from("-c"));
-        cli_config_args.push(OsString::from(format!(
-            "remote.{remote}.pushurl={locked_push_url}"
-        )));
         ForcePushConfigOverrides {
             cli_config_args,
             remove_git_config_parameters: false,
@@ -99,13 +186,22 @@ pub(super) fn build_force_push_config_overrides(
             format!("remote.{remote}.mirror"),
             "false".to_string(),
         )];
-        if clear_existing_pushurl {
-            pairs.push((format!("remote.{remote}.pushurl"), String::new()));
+        match strategy {
+            PushUrlLockStrategy::InjectExplicit => {
+                pairs.push((
+                    format!("remote.{remote}.pushurl"),
+                    locked_push_url.to_string(),
+                ));
+            }
+            PushUrlLockStrategy::ClearAndInject => {
+                pairs.push((format!("remote.{remote}.pushurl"), String::new()));
+                pairs.push((
+                    format!("remote.{remote}.pushurl"),
+                    locked_push_url.to_string(),
+                ));
+            }
+            PushUrlLockStrategy::ReuseVerifiedExisting => {}
         }
-        pairs.push((
-            format!("remote.{remote}.pushurl"),
-            locked_push_url.to_string(),
-        ));
         let mut env_overrides = Vec::with_capacity(1 + pairs.len() * 2);
         env_overrides.push((
             OsString::from("GIT_CONFIG_COUNT"),

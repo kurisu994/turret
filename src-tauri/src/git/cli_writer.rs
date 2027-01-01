@@ -214,6 +214,8 @@ use write_errors::classify_commit_error;
 mod process_io;
 mod process_stdin;
 pub(crate) use process_stdin::run_command_with_stdin_file;
+#[cfg(test)]
+pub(crate) use process_stdin::run_command_with_stdin_file_with_pre_spawn;
 mod process_line_sink;
 #[cfg(test)]
 use process_line_sink::run_command_with_line_sink_with_drain_timeout;
@@ -267,6 +269,8 @@ pub use branch_delete::branch_delete;
 use branch_delete::branch_delete_internal;
 mod branch_integration;
 pub use branch_integration::{checkout_ref, merge_branch, rebase_branch};
+#[cfg(test)]
+pub(crate) use branch_integration::checkout_ref_with_before_spawn_hook;
 mod sync_registry;
 pub use sync_registry::SyncCancelSignalOutcome;
 #[cfg(test)]
@@ -286,6 +290,8 @@ mod sync_command;
 use sync_command::{SyncGitExecOutcome, SyncProcessCleanupOutcome};
 mod sync_exec;
 pub use sync_exec::unconfirmed_sync_process_tree_count;
+#[cfg(test)]
+pub(crate) use sync_exec::SyncExecTerminationFault;
 mod sync_error;
 #[cfg(test)]
 use sync_error::{
@@ -494,13 +500,15 @@ use history_ops::{
 mod sync_force_push_target;
 #[cfg(test)]
 pub(crate) use sync_force_push_target::{
-    find_conflicting_url_rewrite_rule, is_lockable_explicit_push_target,
-    parse_unique_lossless_push_url, UrlRewriteRule,
+    build_force_push_config_overrides_with_strategy, find_conflicting_url_rewrite_rule,
+    is_lockable_explicit_push_target, parse_unique_lossless_push_url,
+    select_push_url_lock_strategy, PushUrlLockStrategy, UrlRewriteRule,
 };
 mod sync_force_push_tracking;
 #[cfg(test)]
 pub(crate) use sync_force_push_tracking::map_fetch_refspec_to_local_tracking_ref;
 mod sync_force_push_guard;
+pub(crate) use sync_force_push_guard::parse_git_version_major_minor;
 #[cfg(test)]
 pub(crate) use sync_force_push_guard::{
     evaluate_force_push_porcelain, ForcePushPorcelainVerdict,
@@ -514,6 +522,63 @@ pub(crate) use sync_force_push::{
 pub use sync_force_push::{
     force_push_with_lease, force_push_with_lease_for_session_with_env,
     force_push_with_lease_with_env,
+};
+mod remotes;
+#[cfg(test)]
+pub(crate) use remotes::{
+    remote_add_for_session_with_hooks, remote_set_url_for_session_with_hooks, RemoteWriteTestHooks,
+};
+pub use remotes::{
+    remote_add, remote_add_for_session, remote_delete, remote_delete_for_session, remote_rename,
+    remote_rename_for_session, remote_set_url, remote_set_url_for_session,
+};
+mod remotes_guard;
+#[cfg(test)]
+pub(crate) use branch_remote_refspec::normalize_fetch_refspec_dst;
+mod remotes_prune;
+#[cfg(test)]
+pub(crate) use remotes_prune::{remote_prune_for_session_with_hooks, RemotePruneTestHooks};
+pub use remotes_prune::{remote_prune, remote_prune_for_session_with_env, remote_prune_with_env};
+mod tags_local;
+#[cfg(test)]
+pub(crate) use tags_local::{
+    tag_create_for_session_with_hooks, tag_delete_local_for_session_with_hooks,
+    TagLocalWriteTestHooks,
+};
+pub use tags_local::{
+    tag_create, tag_create_for_session, tag_delete_local, tag_delete_local_for_session,
+};
+mod tags_porcelain;
+#[cfg(test)]
+pub(crate) use tags_porcelain::{
+    evaluate_tag_delete_remote_porcelain, parse_tag_push_porcelain, reconcile_tag_push_porcelain,
+    TagDeleteRemotePorcelainVerdict, TagPorcelainStreamParser,
+};
+mod tags_remote_guard;
+#[cfg(test)]
+pub(crate) use tags_remote_guard::{
+    estimate_command_arg_utf16_len, estimate_git_command_base_utf16_len,
+    map_fetch_refspec_to_local_tracking_ref_for_tag, partition_strings_by_command_line_budget,
+    SAFE_GIT_COMMAND_LINE_BUDGET_UTF16, WINDOWS_CREATE_PROCESS_MAX_CHARS,
+};
+mod tags_remote_prepare;
+pub(crate) use tags_remote_prepare::git_version_supports_reliable_no_lazy_fetch;
+#[cfg(test)]
+pub(crate) use tags_remote_prepare::{
+    prepare_tag_delete_remote_for_session_with_hooks, PrepareTagDeleteRemoteTestHooks,
+};
+pub use tags_remote_prepare::{
+    prepare_tag_delete_remote, prepare_tag_delete_remote_for_session_with_env,
+};
+mod tags_remote;
+#[cfg(test)]
+pub(crate) use tags_remote::{
+    build_safe_tag_push_git_args, tag_delete_remote_for_session_with_hooks,
+    tag_push_for_session_with_hooks, TagRemoteSyncTestHooks,
+};
+pub use tags_remote::{
+    tag_delete_remote, tag_delete_remote_for_session_with_env, tag_delete_remote_with_env,
+    tag_push, tag_push_for_session_with_env, tag_push_with_env,
 };
 
 #[cfg(test)]

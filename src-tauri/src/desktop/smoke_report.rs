@@ -330,6 +330,13 @@ pub async fn execute_ipc_smoke_report_in_state(
         }
     }
 
+    // Wave 4A：对 Remotes 与 Tags 新增全部 12 个命令执行实际双向 IPC 冒烟分发往返校验（堆装箱防调试栈溢出）
+    Box::pin(verify_wave4a_smoke_commands_in_state(
+        smoke_state,
+        &resolved_dir,
+    ))
+    .await?;
+
     Ok(IpcSmokeReport {
         mode: mode.to_string(),
         registered_command_count: REGISTERED_IPC_COMMANDS.len(),
@@ -343,8 +350,182 @@ pub async fn execute_ipc_smoke_report_in_state(
         layout_900px,
         repo_commit_error_code: repo_commit_err.code,
         ai_generate_error_code: ai_err.code,
-        passed: REGISTERED_IPC_COMMANDS.len() == 51,
+        passed: REGISTERED_IPC_COMMANDS.len() == 63,
     })
+}
+
+async fn verify_wave4a_smoke_commands_in_state(
+    smoke_state: &AppState,
+    resolved_dir: &std::path::Path,
+) -> Result<(), ipc::AppError> {
+    use crate::ipc::{AppError, AppErrorCode};
+
+    let wave4a_smoke_cases: [(&str, serde_json::Value); 12] = [
+        (
+            "repo_list_remotes",
+            serde_json::json!({ "request": { "repoId": "smoke-repo" } }),
+        ),
+        (
+            "repo_remote_add",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "upstream",
+                    "fetchUrl": "file:///tmp/smoke-upstream.git",
+                    "operationId": "smoke-w4a-rem-add",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_remote_set_url",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "origin",
+                    "fetchUrl": "file:///tmp/smoke-fetch.git",
+                    "expectedConfigFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "operationId": "smoke-w4a-rem-set",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_remote_rename",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "oldName": "origin",
+                    "newName": "primary",
+                    "expectedConfigFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "operationId": "smoke-w4a-rem-ren",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_remote_delete",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "upstream",
+                    "expectedConfigFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "operationId": "smoke-w4a-rem-del",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_remote_prune",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "origin",
+                    "expectedConfigFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "authMode": "nonInteractive",
+                    "operationId": "smoke-w4a-rem-prune",
+                    "expectedStateVersion": 1,
+                },
+                "onEvent": { "kind": "channel", "id": "smoke-w4a-prune-ch" }
+            }),
+        ),
+        (
+            "repo_list_tags",
+            serde_json::json!({ "request": { "repoId": "smoke-repo", "verifySignatures": false } }),
+        ),
+        (
+            "repo_tag_create",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "v1.0.0",
+                    "targetRef": "HEAD",
+                    "expectedTargetOid": "1111111111111111111111111111111111111111",
+                    "kind": "Lightweight",
+                    "sign": false,
+                    "operationId": "smoke-w4a-tag-create",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_tag_delete_local",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "name": "v1.0.0",
+                    "expectedObjectOid": "1111111111111111111111111111111111111111",
+                    "operationId": "smoke-w4a-tag-del-local",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+        (
+            "repo_tag_push",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "remoteName": "origin",
+                    "expectedPushUrl": "file:///tmp/smoke-origin.git",
+                    "mode": { "kind": "single", "tagName": "v1.0.0" },
+                    "expectedTags": [
+                        { "tagName": "v1.0.0", "objectOid": "1111111111111111111111111111111111111111" }
+                    ],
+                    "authMode": "nonInteractive",
+                    "operationId": "smoke-w4a-tag-push",
+                    "expectedStateVersion": 1,
+                },
+                "onEvent": { "kind": "channel", "id": "smoke-w4a-push-ch" }
+            }),
+        ),
+        (
+            "repo_prepare_tag_delete_remote",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "remoteName": "origin",
+                    "tagName": "v1.0.0",
+                    "operationId": "smoke-w4a-prep-del-rem",
+                    "authMode": "nonInteractive",
+                }
+            }),
+        ),
+        (
+            "repo_tag_delete_remote",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "remoteName": "origin",
+                    "expectedPushUrl": "file:///tmp/smoke-origin.git",
+                    "tagName": "v1.0.0",
+                    "expectedRemoteObjectOid": "1111111111111111111111111111111111111111",
+                    "authMode": "nonInteractive",
+                    "operationId": "smoke-w4a-tag-del-rem",
+                    "expectedStateVersion": 1,
+                },
+                "onEvent": { "kind": "channel", "id": "smoke-w4a-delrem-ch" }
+            }),
+        ),
+    ];
+    for (cmd_name, cmd_payload) in wave4a_smoke_cases {
+        match dispatch_ipc_smoke_in_state(
+            smoke_state,
+            cmd_name,
+            cmd_payload,
+            Some(resolved_dir.to_path_buf()),
+        )
+        .await
+        {
+            Ok(_) => {
+                return Err(AppError::internal_error(format!(
+                    "{cmd_name} unexpectedly succeeded for unregistered smoke repo"
+                )));
+            }
+            Err(err) if err.code == AppErrorCode::InvalidInput => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// 执行共享双向 IPC 冒烟校验并返回结构化报告（按 `app_data_dir` 构造并复用唯一隔离 `smoke_state` 委托执行）

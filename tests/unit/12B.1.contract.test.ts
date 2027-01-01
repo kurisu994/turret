@@ -47,7 +47,7 @@ describe('12B.1 M1.2 Wave 2A IPC Contract & Frontend Wrappers', () => {
       }>;
     };
 
-    expect(raw.commands).toHaveLength(51);
+    expect(raw.commands).toHaveLength(63);
     const byName = new Map(raw.commands.map((c) => [c.name, c]));
 
     expect(IPC_COMMANDS.REPO_APPLY_HUNK).toBe('repo_apply_hunk');

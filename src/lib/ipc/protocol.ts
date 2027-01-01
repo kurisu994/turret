@@ -86,6 +86,31 @@ import type {
   RevertCommitResponse,
   RevertContinueRequest,
 } from './m12-history';
+import type {
+  RemoteAddRequest,
+  RemoteDeleteRequest,
+  RemoteListRequest,
+  RemoteListResponse,
+  RemoteMutationResponse,
+  RemotePruneRequest,
+  RemotePruneResponse,
+  RemoteRenameRequest,
+  RemoteSetUrlRequest,
+} from './m12-remotes';
+import type {
+  PrepareTagDeleteRemoteRequest,
+  PrepareTagDeleteRemoteResponse,
+  TagCreateRequest,
+  TagCreateResponse,
+  TagDeleteLocalRequest,
+  TagDeleteLocalResponse,
+  TagDeleteRemoteRequest,
+  TagDeleteRemoteResponse,
+  TagListRequest,
+  TagListResponse,
+  TagPushRequest,
+  TagPushResponse,
+} from './m12-tags';
 
 /** 暂存路径请求 DTO */
 export interface StagePathsRequest {
@@ -269,6 +294,19 @@ export const IPC_COMMANDS = {
   REPO_REVERT_ABORT: 'repo_revert_abort',
   REPO_RESET_COMMIT: 'repo_reset_commit',
   REPO_FORCE_PUSH_WITH_LEASE: 'repo_force_push_with_lease',
+  // M1.2 Wave 4A 冻结命令（12 个：Remotes 读写与 Prune + Tags 元数据与本地/远端管理及删除准备探针）
+  REPO_LIST_REMOTES: 'repo_list_remotes',
+  REPO_REMOTE_ADD: 'repo_remote_add',
+  REPO_REMOTE_SET_URL: 'repo_remote_set_url',
+  REPO_REMOTE_RENAME: 'repo_remote_rename',
+  REPO_REMOTE_DELETE: 'repo_remote_delete',
+  REPO_REMOTE_PRUNE: 'repo_remote_prune',
+  REPO_LIST_TAGS: 'repo_list_tags',
+  REPO_TAG_CREATE: 'repo_tag_create',
+  REPO_TAG_DELETE_LOCAL: 'repo_tag_delete_local',
+  REPO_TAG_PUSH: 'repo_tag_push',
+  REPO_PREPARE_TAG_DELETE_REMOTE: 'repo_prepare_tag_delete_remote',
+  REPO_TAG_DELETE_REMOTE: 'repo_tag_delete_remote',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -329,6 +367,19 @@ export interface IpcCommandArgs {
   repo_revert_abort: { request: RevertAbortRequest };
   repo_reset_commit: { request: ResetCommitRequest };
   repo_force_push_with_lease: { request: ForcePushWithLeaseRequest; onEvent: unknown };
+  // M1.2 Wave 4A 冻结命令参数（12 个）
+  repo_list_remotes: { request: RemoteListRequest };
+  repo_remote_add: { request: RemoteAddRequest };
+  repo_remote_set_url: { request: RemoteSetUrlRequest };
+  repo_remote_rename: { request: RemoteRenameRequest };
+  repo_remote_delete: { request: RemoteDeleteRequest };
+  repo_remote_prune: { request: RemotePruneRequest; onEvent: unknown };
+  repo_list_tags: { request: TagListRequest };
+  repo_tag_create: { request: TagCreateRequest };
+  repo_tag_delete_local: { request: TagDeleteLocalRequest };
+  repo_tag_push: { request: TagPushRequest; onEvent: unknown };
+  repo_prepare_tag_delete_remote: { request: PrepareTagDeleteRemoteRequest };
+  repo_tag_delete_remote: { request: TagDeleteRemoteRequest; onEvent: unknown };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -399,6 +450,19 @@ export interface IpcCommandResult {
   repo_revert_abort: RevertCommitResponse;
   repo_reset_commit: ResetCommitResponse;
   repo_force_push_with_lease: SyncOperationResponse;
+  // M1.2 Wave 4A 冻结命令返回值（12 个）
+  repo_list_remotes: RemoteListResponse;
+  repo_remote_add: RemoteMutationResponse;
+  repo_remote_set_url: RemoteMutationResponse;
+  repo_remote_rename: RemoteMutationResponse;
+  repo_remote_delete: RemoteMutationResponse;
+  repo_remote_prune: RemotePruneResponse;
+  repo_list_tags: TagListResponse;
+  repo_tag_create: TagCreateResponse;
+  repo_tag_delete_local: TagDeleteLocalResponse;
+  repo_tag_push: TagPushResponse;
+  repo_prepare_tag_delete_remote: PrepareTagDeleteRemoteResponse;
+  repo_tag_delete_remote: TagDeleteRemoteResponse;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */

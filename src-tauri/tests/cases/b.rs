@@ -2251,6 +2251,7 @@ fn b02_refs_tree_nested_branches_tags_ahead_behind_browse_vs_checkout_and_fetch(
                 intent: RefSelectionIntent::BrowseHistory,
                 operation_id: "op-11c-b02-reject-browse".to_string(),
                 expected_state_version: fetch_2.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -2275,6 +2276,7 @@ fn b02_refs_tree_nested_branches_tags_ahead_behind_browse_vs_checkout_and_fetch(
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11c-b02-checkout-nested".to_string(),
                 expected_state_version: fetch_2.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -5648,6 +5650,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-co-main".to_string(),
                             expected_state_version: latest_before_main.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -5736,6 +5739,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-co-tag".to_string(),
                             expected_state_version: safe_deleted.snapshot.state_version,
+                            expected_target_oid: Some(base_oid.clone()),
                         },
                     )
                     .await
@@ -5794,6 +5798,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-dirty-main".to_string(),
                             expected_state_version: snap_t.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -5818,6 +5823,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-co-dirty-reject".to_string(),
                             expected_state_version: snap_dirty.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -5926,6 +5932,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-ff-main".to_string(),
                             expected_state_version: snap_ff_co.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -5983,6 +5990,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-noff-main".to_string(),
                             expected_state_version: snap_noff_co.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -6092,6 +6100,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-mc-main".to_string(),
                             expected_state_version: snap_mc_co.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -6272,6 +6281,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-rb-main".to_string(),
                             expected_state_version: snap_rb_1.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -6290,6 +6300,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-rb-back-feat".to_string(),
                             expected_state_version: snap_rb_2.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -6400,6 +6411,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-rb-conf-main".to_string(),
                             expected_state_version: snap_rb_c1.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -6421,6 +6433,7 @@ fn b07_branch_crud_checkout_merge_rebase_dirty_guard_and_conflict_recovery() {
                             intent: RefSelectionIntent::Checkout,
                             operation_id: "op-11c-b07-rb-conf-back".to_string(),
                             expected_state_version: snap_rb_c2.state_version,
+                            expected_target_oid: None,
                         },
                     )
                     .await
@@ -7042,6 +7055,7 @@ fn regression_11c_r2_p0_01_ignore_file_overwrite_guard() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-r2-p0-01-checkout".to_string(),
                 expected_state_version: snap.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -7758,6 +7772,7 @@ fn regression_11c_r2_p1_02_ambiguous_same_name_branch_and_tag() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-r2-p1-02-checkout".to_string(),
                 expected_state_version: created.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -7778,6 +7793,7 @@ fn regression_11c_r2_p1_02_ambiguous_same_name_branch_and_tag() {
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-r2-p1-02-back-main".to_string(),
                 expected_state_version: checked_out.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -8020,6 +8036,7 @@ fn regression_11c_r2_p1_04_post_checkout_hook_failure_and_refresh_recovery_block
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-r2-p1-04-post-checkout-hook".to_string(),
                 expected_state_version: snap.state_version,
+                expected_target_oid: None,
             },
         )
         .await

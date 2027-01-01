@@ -255,6 +255,66 @@
       "name": "repo_force_push_with_lease",
       "implementedInWave": "12C.1",
       "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_list_remotes",
+      "implementedInWave": "12D.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_remote_add",
+      "implementedInWave": "12D.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_remote_set_url",
+      "implementedInWave": "12D.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_remote_rename",
+      "implementedInWave": "12D.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_remote_delete",
+      "implementedInWave": "12D.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_remote_prune",
+      "implementedInWave": "12D.1",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_list_tags",
+      "implementedInWave": "12D.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_tag_create",
+      "implementedInWave": "12E.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_tag_delete_local",
+      "implementedInWave": "12E.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_tag_push",
+      "implementedInWave": "12E.1",
+      "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_prepare_tag_delete_remote",
+      "implementedInWave": "12E.1",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_tag_delete_remote",
+      "implementedInWave": "12E.1",
+      "argKeys": ["request", "onEvent"]
     }
   ]
 }

@@ -373,6 +373,7 @@ fn validators_enforce_publish_auth_checkout_intent_commit_diff_and_integer_bound
         intent: RefSelectionIntent::BrowseHistory,
         operation_id: "op-co-bad".to_string(),
         expected_state_version: 1,
+        expected_target_oid: None,
     };
     assert_eq!(
         validate_checkout_ref_request(&checkout_browse)

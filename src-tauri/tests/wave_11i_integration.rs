@@ -3367,6 +3367,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11i-co-browse".to_string(),
                 expected_state_version: push_a_main.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -3382,6 +3383,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11i-co-main".to_string(),
                 expected_state_version: co_browse.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
@@ -3582,6 +3584,7 @@ fn wave_11i_e2e_clone_interrupt_then_complete_dual_identity_branch_amend_publish
                 intent: RefSelectionIntent::Checkout,
                 operation_id: "op-11i-back-main".to_string(),
                 expected_state_version: published.snapshot.state_version,
+                expected_target_oid: None,
             },
         )
         .await
