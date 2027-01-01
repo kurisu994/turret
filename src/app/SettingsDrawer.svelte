@@ -15,6 +15,7 @@
     settingsStore,
     repoId,
     activeRepoLabel,
+    inert = false,
     onSelectTab,
     onRequestClose,
     onNotice,
@@ -32,6 +33,8 @@
     settingsStore: SettingsStore;
     repoId: string | null;
     activeRepoLabel: string | null;
+    /** 任意模态对话框打开期间对背景设置抽屉施加交互隔离（W3B-R2-P1-01） */
+    inert?: boolean;
     onSelectTab: (tab: 'ai' | 'general' | 'identity') => void;
     onRequestClose: () => void;
     onNotice: (notice: string | null) => void;
@@ -48,6 +51,8 @@
   class="settings-drawer"
   data-testid="settings-drawer"
   aria-label="应用与 AI 设置面板"
+  inert={inert ? true : undefined}
+  aria-hidden={inert ? 'true' : undefined}
 >
   <div class="settings-drawer-header">
     <div class="settings-tabs" role="tablist" aria-label="设置分类">

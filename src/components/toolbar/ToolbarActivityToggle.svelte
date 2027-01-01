@@ -6,6 +6,8 @@
     activityOpen: boolean;
     activityControlsId: string;
     effectiveActivity: ToolbarActivitySummary;
+    /** 同栏弹窗（如新建分支对话框）打开期间隔离背景交互 */
+    inert?: boolean;
     onToggle: () => void;
   }
 
@@ -13,6 +15,7 @@
     activityOpen,
     activityControlsId,
     effectiveActivity,
+    inert = false,
     onToggle,
   }: ToolbarActivityToggleProps = $props();
 
@@ -45,7 +48,11 @@
   });
 </script>
 
-<div class="toolbar-activity-area">
+<div
+  class="toolbar-activity-area"
+  inert={inert ? true : undefined}
+  aria-hidden={inert ? 'true' : undefined}
+>
   <button
     type="button"
     class={[

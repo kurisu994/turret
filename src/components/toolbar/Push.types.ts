@@ -144,4 +144,10 @@ export interface PushProps {
   onRequestPull?: () => void | Promise<void>;
   /** 关闭错误或非快进提示时的回调（携带当前反馈条归属上下文以防误清其他仓库或非同源错误） */
   onDismissError?: (context?: SyncFeedbackDismissContext) => void;
+  /** 可选打开独立「安全强制推送（Force-Push with Lease）」高危确认对话框入口（12C.3） */
+  onOpenForcePushDialog?: () => void;
+  /** 是否允许打开安全强制推送入口（受恢复锁/忙碌/分离头状态约束） */
+  canForcePushWithLease?: boolean;
+  /** 禁用安全强制推送入口时的中文说明 */
+  forcePushDisabledReason?: string | null;
 }

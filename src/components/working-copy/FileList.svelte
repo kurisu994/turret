@@ -2169,6 +2169,8 @@
   data-view-mode={activeViewMode}
   data-file-count={files.length}
   aria-label="变更文件列表"
+  inert={pendingDiscardConfirm !== null ? true : undefined}
+  aria-hidden={pendingDiscardConfirm !== null ? 'true' : undefined}
   onfocusin={handleListFocusIn}
 >
   <FileListToolbar
@@ -2288,20 +2290,20 @@
       />
     {/key}
   {/if}
-
-  {#if pendingDiscardConfirm !== null}
-    {#key pendingDiscardConfirm.confirmToken ?? ''}
-      <FileDiscardDialog
-        pending={pendingDiscardConfirm}
-        submitting={isDiscardConfirmSubmitting}
-        onCancel={handleCancelDiscardDialog}
-        onConfirm={(confirmToken, boundPending) => {
-          void handleConfirmDiscardDialog(confirmToken, boundPending);
-        }}
-      />
-    {/key}
-  {/if}
 </section>
+
+{#if pendingDiscardConfirm !== null}
+  {#key pendingDiscardConfirm.confirmToken ?? ''}
+    <FileDiscardDialog
+      pending={pendingDiscardConfirm}
+      submitting={isDiscardConfirmSubmitting}
+      onCancel={handleCancelDiscardDialog}
+      onConfirm={(confirmToken, boundPending) => {
+        void handleConfirmDiscardDialog(confirmToken, boundPending);
+      }}
+    />
+  {/key}
+{/if}
 
 <style>
   .working-copy-file-list {

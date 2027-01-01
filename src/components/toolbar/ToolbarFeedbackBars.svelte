@@ -18,6 +18,8 @@
     pullAfterNffDisabled?: boolean;
     /** 禁用「先 Pull 整合」按钮时的中文原因提示 */
     pullAfterNffDisabledReason?: string | null;
+    /** 工具栏内嵌套模态对话框（如 New Branch）打开期间对反馈区施加交互隔离（W3B-R2-P1-01） */
+    inert?: boolean;
     onDraftInput: (nextValue: string) => void;
     onPromptSubmit: (event: SubmitEvent) => void;
     onPromptCancel: () => void;
@@ -38,6 +40,7 @@
     pushFeedback = null,
     pullAfterNffDisabled = false,
     pullAfterNffDisabledReason = null,
+    inert = false,
     onDraftInput,
     onPromptSubmit,
     onPromptCancel,
@@ -71,6 +74,8 @@
   <form
     class="toolbar-path-prompt"
     data-testid="toolbar-open-repo-prompt"
+    inert={inert ? true : undefined}
+    aria-hidden={inert ? 'true' : undefined}
     onsubmit={onPromptSubmit}
   >
     <input
@@ -111,6 +116,8 @@
     role="region"
     aria-label="同步与推送状态反馈"
     data-testid="toolbar-sync-feedback-bar"
+    inert={inert ? true : undefined}
+    aria-hidden={inert ? 'true' : undefined}
   >
     {#if syncFeedback !== null && hasSyncStatusFeedback}
       <SyncStatusFeedback
@@ -164,6 +171,8 @@
     role="alert"
     data-testid="toolbar-error-banner"
     data-error-code={lastError.code}
+    inert={inert ? true : undefined}
+    aria-hidden={inert ? 'true' : undefined}
   >
     <span>[{lastError.code}] {lastError.message}</span>
     <button

@@ -2870,6 +2870,8 @@
   data-ignore-whitespace={activeIgnoreWhitespace ? 'true' : 'false'}
   data-diff-kind={activeDiff?.kind ?? 'none'}
   aria-label="文件 Diff 检视器"
+  inert={pendingHunkDiscard !== null ? true : undefined}
+  aria-hidden={pendingHunkDiscard !== null ? 'true' : undefined}
 >
   <DiffViewerToolbar
     {headerMeta}
@@ -2971,18 +2973,18 @@
     hunkIdentityKey={currentBoundHunkIdentityKey}
     onRequestHunkAction={boundRequestHunkAction}
   />
-
-  {#if pendingHunkDiscard !== null}
-    {#key pendingHunkDiscard.confirmToken}
-      <HunkDiscardDialog
-        pending={pendingHunkDiscard}
-        submitting={currentSessionInFlightHunk !== null}
-        onCancel={handleCancelHunkDiscard}
-        onConfirm={handleConfirmHunkDiscard}
-      />
-    {/key}
-  {/if}
 </section>
+
+{#if pendingHunkDiscard !== null}
+  {#key pendingHunkDiscard.confirmToken}
+    <HunkDiscardDialog
+      pending={pendingHunkDiscard}
+      submitting={currentSessionInFlightHunk !== null}
+      onCancel={handleCancelHunkDiscard}
+      onConfirm={handleConfirmHunkDiscard}
+    />
+  {/key}
+{/if}
 
 <style>
   .diff-viewer-root {

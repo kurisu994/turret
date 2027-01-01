@@ -117,6 +117,8 @@ export interface ToolbarProps {
   isModalOpen?: boolean;
   /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断写动作并保留 Refresh 可用，R2-P1-07） */
   needsRecovery?: boolean;
+  /** 恢复锁期间是否仅允许只读 Fetch 核验远端实际状态（强推远端不确定态专用，绝不放行 Pull/Push/本地写入，W3B-R1-P1-05） */
+  allowFetchDuringRecovery?: boolean;
   /** 统一工作区写能力阻断标记（与原生菜单同步及动作注册保持 100% 同源，R2-P1-07） */
   isWorkingCopyWriteBlocked?: boolean;
   /** 精准远端同步阻断标记（仅受忙碌、恢复锁与工作副本危险确认模态约束，避免分支重命名弹窗误伤 Fetch，R3-P1-05） */
@@ -149,6 +151,14 @@ export interface ToolbarProps {
   onNewBranchAction?: () => void | Promise<void>;
   /** 原生菜单/快捷键触发 branch.checkout 动作处理器 */
   onCheckoutBranchAction?: () => void | Promise<void>;
+  /** 工具栏/原生菜单/快捷键触发 repo.stash_save 打开 Save Stash 对话框处理器（12B.4） */
+  onStashSaveAction?: () => void | Promise<void>;
+  /** 12C.3 工具栏 Push 下拉「安全强制推送（Force-Push with Lease）」打开对话框回调 */
+  onOpenForcePushDialog?: () => void;
+  /** 12C.3 外层能力覆盖：是否允许打开安全强制推送对话框 */
+  canForcePushWithLease?: boolean;
+  /** 12C.3 禁用安全强制推送入口时的中文说明 */
+  forcePushDisabledReason?: string | null;
   /** 11C Sync 控件 Fetch 回调（普通 Fetch 恒传 prune: false） */
   onSyncFetch?: (
     payload: SyncFetchTriggerPayload,
@@ -188,7 +198,7 @@ export interface ToolbarProps {
   /** 切换活动输出面板展开/收起回调 */
   onToggleActivity?: (nextOpen: boolean) => void;
   /** 可选当前主视图标识（Bookmarks 视图下适度放宽工具栏仓库名上限，不改变 Working Copy / History 收缩预算） */
-  activeView?: 'working_copy' | 'history' | 'bookmarks';
+  activeView?: 'working_copy' | 'history' | 'stashes' | 'bookmarks';
   /** 可选嵌入单条主工具栏的主视图切换导航插槽（收拢原独立 ShellViewBar，保持单层主工具栏结构） */
   viewNavigation?: Snippet;
 }

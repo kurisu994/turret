@@ -14,6 +14,7 @@
     classifyBranchCommandError,
     type ShellNoticePayload,
   } from '../../app/branch-operation-feedback';
+  import { handleModalTabCycle } from '../shared/modal-focus-trap';
   import { redactCommandError } from './Activity.redact';
   import {
     BRANCH_ACTION_IDS,
@@ -90,6 +91,7 @@
   let trackingUpstreamLabel = $state<string | null>(null);
   let submittingCreate = $state<boolean>(false);
   let submitError = $state<CommandError | null>(null);
+  let dialogEl = $state<HTMLDivElement | null>(null);
   let nameInputEl = $state<HTMLInputElement | null>(null);
 
   const session = createBranchCreateDialogSession();
@@ -216,24 +218,34 @@
     }
   });
 
-  // 对话框打开期间兜底监听 Escape 取消关闭（提交在途时阻止误关）
+  // 对话框打开期间统一监听 Tab/Shift+Tab 双向焦点循环与 Escape 取消关闭（提交在途时仍锁定焦点循环并阻止误关，W3B-R2-P1-01）
   $effect(() => {
-    if (!open || typeof window === 'undefined') {
+    if (
+      !open ||
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
       return undefined;
     }
-    const handleDialogEscape = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || submittingCreate) {
+    const handleDialogKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (event.key === 'Tab') {
+        handleModalTabCycle(event, dialogEl);
         return;
       }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        closeDialog(true);
+        if (!submittingCreate) {
+          closeDialog(true);
+        }
       }
     };
-    window.addEventListener('keydown', handleDialogEscape);
+    window.addEventListener('keydown', handleDialogKeyDown, true);
     return () => {
-      window.removeEventListener('keydown', handleDialogEscape);
+      window.removeEventListener('keydown', handleDialogKeyDown, true);
     };
   });
 
@@ -351,6 +363,12 @@
     ></button>
 
     <div
+      {@attach (node) => {
+        dialogEl = node;
+        return () => {
+          dialogEl = null;
+        };
+      }}
       class="branch-dialog"
       role="dialog"
       aria-modal="true"

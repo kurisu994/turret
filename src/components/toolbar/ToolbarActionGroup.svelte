@@ -77,6 +77,9 @@
     onSyncPush: (
       payload: PushTriggerPayload,
     ) => Promise<SyncOperationResponse | null | void>;
+    onOpenForcePushDialog?: () => void;
+    canForcePushWithLease?: boolean;
+    forcePushDisabledReason?: string | null;
     onCancelSync?: (operationId: string | null) => void | boolean | Promise<void | boolean>;
     onDismissSyncError?: (context?: SyncFeedbackDismissContext) => void;
     onRequestPullAfterNff?: () => void | Promise<void>;
@@ -128,6 +131,9 @@
     onSyncPull,
     onPullStrategyChange = undefined,
     onSyncPush,
+    onOpenForcePushDialog = undefined,
+    canForcePushWithLease = undefined,
+    forcePushDisabledReason = null,
     onCancelSync = undefined,
     onDismissSyncError = undefined,
     onRequestPullAfterNff = undefined,
@@ -137,11 +143,21 @@
     onSyncLocalFeedbackChange = undefined,
     onPushLocalFeedbackChange = undefined,
   }: ToolbarActionGroupProps = $props();
+
+  const isolateToolbarSiblings = $derived<boolean>(
+    branchCreateDialogOpen === true,
+  );
 </script>
 
 <div class="toolbar-action-group" role="toolbar" aria-label="仓库操作工具栏">
   {#if useM11cControls}
-    <div class="toolbar-btn-cluster" role="group" aria-label="仓库与刷新操作">
+    <div
+      class="toolbar-btn-cluster"
+      role="group"
+      aria-label="仓库与刷新操作"
+      inert={isolateToolbarSiblings ? true : undefined}
+      aria-hidden={isolateToolbarSiblings ? 'true' : undefined}
+    >
       {#each leadingButtonDescriptors as btn (btn.actionId)}
         <button
           type="button"
@@ -205,58 +221,67 @@
 
         <span class="toolbar-sub-divider" aria-hidden="true"></span>
 
-        <Sync
-          {snapshot}
-          {selectionGeneration}
-          {refs}
-          {upstreamStatus}
-          {syncState}
-          {pullStrategy}
-          {actions}
-          focusScope={runtimeContext.focusScope}
-          isTextInputFocused={runtimeContext.isTextInputFocused}
-          {deliveredWaves}
-          {deliveredActionIds}
-          {isBusy}
-          {canFetch}
-          {canPull}
-          inlineFeedback={false}
-          onLocalFeedbackChange={onSyncLocalFeedbackChange}
-          trackingSummaryMode="compact"
-          {platform}
-          onFetch={onSyncFetch}
-          onPull={onSyncPull}
-          {onPullStrategyChange}
-          onCancel={onCancelSync}
-          onDismissError={onDismissSyncError}
-        />
+        <div
+          class="toolbar-sync-push-cluster"
+          inert={isolateToolbarSiblings ? true : undefined}
+          aria-hidden={isolateToolbarSiblings ? 'true' : undefined}
+        >
+          <Sync
+            {snapshot}
+            {selectionGeneration}
+            {refs}
+            {upstreamStatus}
+            {syncState}
+            {pullStrategy}
+            {actions}
+            focusScope={runtimeContext.focusScope}
+            isTextInputFocused={runtimeContext.isTextInputFocused}
+            {deliveredWaves}
+            {deliveredActionIds}
+            {isBusy}
+            {canFetch}
+            {canPull}
+            inlineFeedback={false}
+            onLocalFeedbackChange={onSyncLocalFeedbackChange}
+            trackingSummaryMode="compact"
+            {platform}
+            onFetch={onSyncFetch}
+            onPull={onSyncPull}
+            {onPullStrategyChange}
+            onCancel={onCancelSync}
+            onDismissError={onDismissSyncError}
+          />
 
-        <Push
-          {snapshot}
-          {selectionGeneration}
-          {refs}
-          {upstreamStatus}
-          pushState={syncState}
-          {rejectedNonFastForward}
-          {nonFastForwardDetail}
-          {nonFastForwardRefreshFailed}
-          {nonFastForwardRefreshError}
-          {nonFastForwardRefreshStatus}
-          {actions}
-          focusScope={runtimeContext.focusScope}
-          isTextInputFocused={runtimeContext.isTextInputFocused}
-          {deliveredWaves}
-          {deliveredActionIds}
-          {isBusy}
-          canPush={pushCanOverrideForChild}
-          inlineFeedback={false}
-          onLocalFeedbackChange={onPushLocalFeedbackChange}
-          {platform}
-          onPush={onSyncPush}
-          onCancel={onCancelSync}
-          onRequestPull={onRequestPullAfterNff}
-          onDismissError={onDismissSyncError}
-        />
+          <Push
+            {snapshot}
+            {selectionGeneration}
+            {refs}
+            {upstreamStatus}
+            pushState={syncState}
+            {rejectedNonFastForward}
+            {nonFastForwardDetail}
+            {nonFastForwardRefreshFailed}
+            {nonFastForwardRefreshError}
+            {nonFastForwardRefreshStatus}
+            {actions}
+            focusScope={runtimeContext.focusScope}
+            isTextInputFocused={runtimeContext.isTextInputFocused}
+            {deliveredWaves}
+            {deliveredActionIds}
+            {isBusy}
+            canPush={pushCanOverrideForChild}
+            inlineFeedback={false}
+            onLocalFeedbackChange={onPushLocalFeedbackChange}
+            {platform}
+            onPush={onSyncPush}
+            {onOpenForcePushDialog}
+            {canForcePushWithLease}
+            {forcePushDisabledReason}
+            onCancel={onCancelSync}
+            onRequestPull={onRequestPullAfterNff}
+            onDismissError={onDismissSyncError}
+          />
+        </div>
       </div>
     {/key}
 
@@ -272,6 +297,8 @@
         aria-busy={btn.inFlight ? 'true' : undefined}
         aria-label={btn.title}
         title={btn.title}
+        inert={isolateToolbarSiblings ? true : undefined}
+        aria-hidden={isolateToolbarSiblings ? 'true' : undefined}
         onclick={() => onButtonClick(btn.actionId)}
       >
         <span class="toolbar-btn-label">{btn.label}</span>
@@ -296,6 +323,8 @@
         aria-busy={btn.inFlight ? 'true' : undefined}
         aria-label={btn.title}
         title={btn.title}
+        inert={isolateToolbarSiblings ? true : undefined}
+        aria-hidden={isolateToolbarSiblings ? 'true' : undefined}
         onclick={() => onButtonClick(btn.actionId)}
       >
         <span class="toolbar-btn-label">{btn.label}</span>
@@ -348,6 +377,14 @@
     gap: var(--toolbar-group-gap);
     min-width: min-content;
     max-width: 100%;
+  }
+
+  .toolbar-sync-push-cluster {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    gap: var(--toolbar-group-gap);
+    min-width: max-content;
   }
 
   .toolbar-btn {

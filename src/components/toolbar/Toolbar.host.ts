@@ -29,6 +29,7 @@ const TOOLBAR_WRITE_BLOCKED_ACTION_IDS: ReadonlySet<string> = new Set([
   'repo.operation_abort',
   TOOLBAR_ACTION_IDS.NEW_BRANCH,
   TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH,
+  TOOLBAR_ACTION_IDS.STASH_SAVE,
 ]);
 
 /** 受恢复锁与工作副本危险确认模态阻断的远端同步动作集合（R3-P1-05） */
@@ -50,6 +51,7 @@ export function isToolbarActionAllowedByHost(
     canCheckoutBranch?: boolean;
     isModalOpen?: boolean;
     needsRecovery?: boolean;
+    allowFetchDuringRecovery?: boolean;
     isWorkingCopyWriteBlocked?: boolean;
     isSyncWriteBlocked?: boolean;
   },
@@ -67,6 +69,16 @@ export function isToolbarActionAllowedByHost(
     params.isSyncWriteBlocked !== undefined
       ? params.isSyncWriteBlocked === true || params.needsRecovery === true
       : writeBlocked;
+  // W3B-R1-P1-05：强推远端不确定态恢复锁下允许只读 Fetch 核验远端，前提是无模态阻断且外层 canFetch 允许
+  if (
+    actionId === TOOLBAR_ACTION_IDS.FETCH &&
+    params.allowFetchDuringRecovery === true &&
+    params.needsRecovery === true &&
+    params.isModalOpen !== true &&
+    params.canFetch !== false
+  ) {
+    return true;
+  }
   if (syncBlocked && TOOLBAR_SYNC_ACTION_IDS.has(actionId)) {
     return false;
   }

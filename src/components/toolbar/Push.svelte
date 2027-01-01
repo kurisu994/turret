@@ -36,6 +36,11 @@
 <script lang="ts">
   // 工具栏 Push / 显式 Publish 控件实现（严格三态上游守卫 + 非快进拒推指引 + AuthWaiting + 取消与恢复）
   import { onDestroy, untrack } from 'svelte';
+  import { isEventTargetInside } from './Sync.capability';
+  import {
+    evaluateForcePushEntryCapability,
+    type ForcePushEntryCapability,
+  } from './force-push-model';
   import {
     formatRefreshErrorForSyncOutcome,
     readSyncErrorIdentity,
@@ -78,7 +83,14 @@
     onCancel = undefined,
     onRequestPull = undefined,
     onDismissError = undefined,
+    onOpenForcePushDialog = undefined,
+    canForcePushWithLease = undefined,
+    forcePushDisabledReason = null,
   }: PushProps = $props();
+
+  let optionsMenuOpen = $state<boolean>(false);
+  let optionsDropdownRootEl = $state<HTMLDivElement | null>(null);
+  let optionsToggleBtnEl = $state<HTMLButtonElement | null>(null);
 
   const resolvedActions = $derived<ActionsStore>(actions ?? actionsStore);
   const shouldSyncWithActionsStore = $derived<boolean>(
@@ -173,8 +185,54 @@
         dismissedExternalErrorRef = null;
         dismissedExternalErrorToken = null;
         dismissedExternalNff = false;
+        optionsMenuOpen = false;
       });
     }
+  });
+
+  const forcePushEntryCapability = $derived.by<ForcePushEntryCapability>(() => {
+    const base = evaluateForcePushEntryCapability({
+      snapshot,
+      isBusy: isBusy || viewState.anyExternalSyncActive || pendingPush,
+    });
+    if (canForcePushWithLease === false) {
+      return {
+        enabled: false,
+        disabledReason:
+          forcePushDisabledReason ??
+          base.disabledReason ??
+          '当前状态不允许发起安全强制推送',
+      };
+    }
+    return base;
+  });
+
+  // Push 高级选项下拉展开时监听 Escape 与外部点击自动关闭
+  $effect(() => {
+    if (!optionsMenuOpen || typeof window === 'undefined') {
+      return undefined;
+    }
+    const handleWindowKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        optionsMenuOpen = false;
+        optionsToggleBtnEl?.focus?.();
+      }
+    };
+    const handleWindowPointerDown = (event: Event): void => {
+      if (!isEventTargetInside(optionsDropdownRootEl, event.target)) {
+        optionsMenuOpen = false;
+      }
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('pointerdown', handleWindowPointerDown);
+    window.addEventListener('click', handleWindowPointerDown);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+      window.removeEventListener('pointerdown', handleWindowPointerDown);
+      window.removeEventListener('click', handleWindowPointerDown);
+    };
   });
 
   // 过滤不属于当前仓库或属于旧选择代次的外部推送状态：A→B→A 回切后绝不保留旧代次进度、取消按钮或错误
@@ -609,51 +667,137 @@
   data-upstream-status={upstreamInfo.upstreamStatus}
   data-push-active={viewState.isRunning ? 'true' : 'false'}
 >
-  <button
-    type="button"
-    class={[
-      'push-btn',
-      upstreamInfo.isPublishMode && 'push-btn-publish',
-    ]}
-    data-testid="toolbar-push-btn"
-    data-action-id={PUSH_ACTION_IDS.PUSH}
-    data-push-mode={upstreamInfo.isPublishMode ? 'publish' : 'push'}
-    data-upstream-status={upstreamInfo.upstreamStatus}
-    disabled={!pushCapability.enabled}
-    aria-disabled={!pushCapability.enabled ? 'true' : undefined}
-    aria-busy={viewState.isRunning ? 'true' : undefined}
-    aria-label={pushAccessibleTitle}
-    title={pushAccessibleTitle}
-    onclick={() => void handlePushClick()}
+  <div
+    class={['push-split-group', onOpenForcePushDialog !== undefined && 'push-split-group-has-menu']}
+    {@attach (node) => {
+      optionsDropdownRootEl = node;
+      return () => {
+        optionsDropdownRootEl = null;
+      };
+    }}
   >
-    <svg
-      class="push-btn-icon"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.5"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
+    <button
+      type="button"
+      class={[
+        'push-btn',
+        upstreamInfo.isPublishMode && 'push-btn-publish',
+        onOpenForcePushDialog !== undefined && 'push-btn-split-main',
+      ]}
+      data-testid="toolbar-push-btn"
+      data-action-id={PUSH_ACTION_IDS.PUSH}
+      data-push-mode={upstreamInfo.isPublishMode ? 'publish' : 'push'}
+      data-upstream-status={upstreamInfo.upstreamStatus}
+      disabled={!pushCapability.enabled}
+      aria-disabled={!pushCapability.enabled ? 'true' : undefined}
+      aria-busy={viewState.isRunning ? 'true' : undefined}
+      aria-label={pushAccessibleTitle}
+      title={pushAccessibleTitle}
+      onclick={() => void handlePushClick()}
     >
-      <path d="M8 13.5v-9" />
-      <path d="M4.75 7.75 8 4.5l3.25 3.25" />
-    </svg>
-    <span class="push-btn-label" data-testid="push-btn-label">
-      {upstreamInfo.isPublishMode ? 'Publish' : 'Push'}
-    </span>
-    {#if upstreamInfo.ahead > 0}
-      <span
-        class="push-ahead-badge"
-        data-testid="push-ahead-badge"
-        data-ahead-count={upstreamInfo.ahead}
-        aria-label={`待推送 ${upstreamInfo.ahead} 个提交`}
-        title={`待推送 ${upstreamInfo.ahead} 个提交`}
+      <svg
+        class="push-btn-icon"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
       >
-        ↑{aheadDisplayText}
+        <path d="M8 13.5v-9" />
+        <path d="M4.75 7.75 8 4.5l3.25 3.25" />
+      </svg>
+      <span class="push-btn-label" data-testid="push-btn-label">
+        {upstreamInfo.isPublishMode ? 'Publish' : 'Push'}
       </span>
+      {#if upstreamInfo.ahead > 0}
+        <span
+          class="push-ahead-badge"
+          data-testid="push-ahead-badge"
+          data-ahead-count={upstreamInfo.ahead}
+          aria-label={`待推送 ${upstreamInfo.ahead} 个提交`}
+          title={`待推送 ${upstreamInfo.ahead} 个提交`}
+        >
+          ↑{aheadDisplayText}
+        </span>
+      {/if}
+    </button>
+
+    {#if onOpenForcePushDialog !== undefined}
+      <button
+        {@attach (node) => {
+          optionsToggleBtnEl = node;
+          return () => {
+            optionsToggleBtnEl = null;
+          };
+        }}
+        type="button"
+        class={[
+          'push-btn',
+          'push-options-toggle-btn',
+          optionsMenuOpen && 'push-options-toggle-active',
+        ]}
+        data-testid="push-options-toggle"
+        aria-label="更多推送选项（安全强制推送）"
+        aria-haspopup="menu"
+        aria-expanded={optionsMenuOpen}
+        disabled={snapshot === null || viewState.isRunning}
+        title="更多推送选项（包含安全强制推送 Force-Push with Lease）"
+        onclick={() => {
+          optionsMenuOpen = !optionsMenuOpen;
+        }}
+      >
+        <svg
+          class="push-caret-icon"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+        </svg>
+      </button>
+
+      {#if optionsMenuOpen}
+        <div
+          class="push-options-menu"
+          role="menu"
+          aria-label="高级推送选项"
+          data-testid="push-options-menu"
+        >
+          <div class="push-options-menu-header">高级推送选项（独立于普通 Push）</div>
+          <button
+            type="button"
+            role="menuitem"
+            class="push-options-item push-options-item-danger"
+            data-testid="push-force-with-lease-menu-item"
+            disabled={!forcePushEntryCapability.enabled}
+            aria-disabled={!forcePushEntryCapability.enabled ? 'true' : undefined}
+            title={forcePushEntryCapability.disabledReason ?? '使用显式远端 OID 租约执行安全强制推送'}
+            onclick={() => {
+              if (!forcePushEntryCapability.enabled) {
+                return;
+              }
+              optionsMenuOpen = false;
+              onOpenForcePushDialog();
+            }}
+          >
+            <span class="push-options-item-title">
+              安全强制推送（Force-Push with Lease）…
+            </span>
+            <span class="push-options-item-desc">
+              {forcePushEntryCapability.enabled
+                ? '需显式核对预期远端 OID 并二次确认，绝不降级为裸 --force'
+                : (forcePushEntryCapability.disabledReason ?? '当前不可用')}
+            </span>
+          </button>
+        </div>
+      {/if}
     {/if}
-  </button>
+  </div>
 
   {#if inlineFeedback}
     <PushStatusFeedback
@@ -765,5 +909,108 @@
     font-weight: 600;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .push-split-group {
+    position: relative;
+    display: inline-flex;
+    align-items: stretch;
+    flex-shrink: 0;
+  }
+
+  .push-btn-split-main {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .push-options-toggle-btn {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    border-left: none;
+    padding: var(--space-1) var(--space-1);
+  }
+
+  .push-options-toggle-active {
+    background: var(--bg-selected);
+    border-color: var(--accent-primary);
+  }
+
+  .push-caret-icon {
+    width: var(--toolbar-badge-icon-size);
+    height: var(--toolbar-badge-icon-size);
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .push-options-menu {
+    position: absolute;
+    top: calc(100% + var(--space-1));
+    right: 0;
+    z-index: 44;
+    min-width: 268px;
+    padding: var(--space-1);
+    border: var(--space-hairline) solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-half);
+  }
+
+  .push-options-menu-header {
+    padding: var(--space-half) var(--space-2);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .push-options-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-half);
+    width: 100%;
+    padding: var(--space-1-5) var(--space-2);
+    border: var(--space-hairline) solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+
+  .push-options-item-danger:not(:disabled) {
+    color: var(--status-error-text);
+  }
+
+  .push-options-item-danger:hover:not(:disabled) {
+    background: var(--status-error-bg);
+    border-color: var(--branch-risk-high-border);
+  }
+
+  .push-options-item:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .push-options-item:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  .push-options-item-title {
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .push-options-item-desc {
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    line-height: var(--line-height-base);
+    white-space: normal;
   }
 </style>

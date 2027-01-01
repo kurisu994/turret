@@ -349,6 +349,8 @@
   data-has-repo={currentSummary.hasRepo ? 'true' : 'false'}
   data-dirty={currentSummary.dirty ? 'true' : 'false'}
   data-dropdown-open={dropdownOpen ? 'true' : 'false'}
+  inert={isDialogOpen ? true : undefined}
+  aria-hidden={isDialogOpen ? 'true' : undefined}
   {@attach (node) => {
     dropdownRootEl = node;
     return () => {

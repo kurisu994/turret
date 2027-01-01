@@ -124,6 +124,7 @@
     canCheckoutBranch = undefined,
     isModalOpen = false,
     needsRecovery = false,
+    allowFetchDuringRecovery = false,
     isWorkingCopyWriteBlocked = false,
     isSyncWriteBlocked = undefined,
     activityOpen = false,
@@ -140,6 +141,10 @@
     onPushRepo,
     onNewBranchAction,
     onCheckoutBranchAction,
+    onStashSaveAction,
+    onOpenForcePushDialog,
+    canForcePushWithLease = undefined,
+    forcePushDisabledReason = null,
     onSyncFetch,
     onSyncPull,
     onPullStrategyChange,
@@ -328,6 +333,7 @@
         canCheckoutBranch,
         isModalOpen,
         needsRecovery,
+        allowFetchDuringRecovery,
         isWorkingCopyWriteBlocked,
         isSyncWriteBlocked,
       }),
@@ -397,6 +403,7 @@
     const syncPushHandler = onSyncPush;
     const newBranchHandler = onNewBranchAction;
     const checkoutBranchHandler = onCheckoutBranchAction;
+    const stashSaveHandler = onStashSaveAction;
     const readyCallback = onControllerReady;
 
     const unsubscribe = target.subscribe(() => {
@@ -435,6 +442,12 @@
             await checkoutBranchHandler();
           })
         : null;
+    const unregStashSave =
+      isOwnedFallback && stashSaveHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.STASH_SAVE, async () => {
+            await stashSaveHandler();
+          })
+        : null;
     const unbindStore = isOwnedFallback
       ? target.bindActionsStore(targetActions)
       : null;
@@ -453,6 +466,7 @@
       unregSyncHandlers?.();
       unregNewBranch?.();
       unregCheckoutBranch?.();
+      unregStashSave?.();
     };
   });
 
@@ -513,11 +527,26 @@
 
   const buttonDescriptors = $derived.by<ToolbarButtonDescriptor[]>(() => {
     void stateTick;
+    const hostGuardParams = {
+      snapshot,
+      canFetch,
+      canPull,
+      canPush,
+      canNewBranch,
+      canCheckoutBranch,
+      isModalOpen,
+      needsRecovery,
+      allowFetchDuringRecovery,
+      isWorkingCopyWriteBlocked,
+      isSyncWriteBlocked,
+    };
     return buildToolbarButtonDescriptors(runtimeContext, {
       deliveredWaves: effectiveDeliveredWaves,
       deliveredActionIds,
       inFlightActionIds: new Set(controllerState.inFlightActionIds),
       hasHandler: (actionId) => activeController.hasHandler(actionId),
+      isActionAllowedByHost: (actionId) =>
+        isToolbarActionAllowedByHost(actionId, hostGuardParams),
       platform,
     });
   });
@@ -551,9 +580,9 @@
     ),
   );
 
-  // R3-P1-05：恢复锁、工作副本危险确认模态（hunkDiscardDialogOpen / fileDiscardDialogOpen）或兼容写阻断生效期间，
-  // 同步禁用 Fetch / Pull / Push 及拒推横幅「先 Pull 整合」按钮，同时保持 Refresh 可用；
-  // 显式传入 isSyncWriteBlocked 时按精准同步门禁裁决，避免 branch-op-dialog 误伤工具栏 Fetch。
+  // R3-P1-05 / W3B-R1-P1-05：恢复锁、工作副本危险确认模态（hunkDiscardDialogOpen / fileDiscardDialogOpen）或兼容写阻断生效期间，
+  // 同步禁用 Pull / Push 及拒推横幅「先 Pull 整合」按钮，同时保持 Refresh 可用；
+  // 仅在强推远端不确定态恢复锁（allowFetchDuringRecovery === true）且无模态/忙碌阻断时保持只读 Fetch 可用供远端核验。
   const effectiveSyncWriteBlocked = $derived<boolean>(
     isSyncWriteBlocked !== undefined
       ? isSyncWriteBlocked || needsRecovery
@@ -561,7 +590,11 @@
   );
 
   const effectiveCanFetch = $derived<boolean | undefined>(
-    effectiveSyncWriteBlocked ? false : canFetch,
+    allowFetchDuringRecovery && needsRecovery && !isModalOpen && !isBusy
+      ? canFetch
+      : effectiveSyncWriteBlocked
+        ? false
+        : canFetch,
   );
 
   const effectiveCanPull = $derived<boolean | undefined>(
@@ -572,24 +605,38 @@
     effectiveSyncWriteBlocked ? false : canPush,
   );
 
+  const effectiveCanForcePushWithLease = $derived<boolean | undefined>(
+    effectiveSyncWriteBlocked || needsRecovery
+      ? false
+      : canForcePushWithLease,
+  );
+
+  const effectiveForcePushDisabledReason = $derived<string | null>(
+    needsRecovery
+      ? '仓库处于写后待恢复状态，请先点击刷新核对后再执行安全强制推送'
+      : effectiveSyncWriteBlocked
+        ? '当前有同步/写操作进行中或危险确认框已打开，已暂停安全强制推送'
+        : forcePushDisabledReason,
+  );
+
   const pushCanOverrideForChild = $derived<boolean | undefined>(
     resolvePushCanOverrideForChild(effectiveCanPush, snapshot),
   );
 
   const pullAfterNffDisabled = $derived<boolean>(
-    effectiveSyncWriteBlocked || isBusy,
+    effectiveSyncWriteBlocked || isModalOpen || isBusy,
   );
 
   const pullAfterNffDisabledReason = $derived<string | null>(
     needsRecovery
       ? '仓库处于写后待恢复状态，请先点击刷新核对后再执行 Pull 整合'
-      : effectiveSyncWriteBlocked
-        ? isModalOpen
-          ? '当前有确认对话框或模态面板处于打开状态，已暂停 Pull 整合'
-          : '当前有仓库写操作进行中或写入口已锁定，请稍候'
-        : isBusy
+      : isModalOpen
+        ? '当前有确认对话框或模态面板处于打开状态，已暂停 Pull 整合'
+        : effectiveSyncWriteBlocked
           ? '当前有仓库写操作进行中或写入口已锁定，请稍候'
-          : null,
+          : isBusy
+            ? '当前有仓库写操作进行中或写入口已锁定，请稍候'
+            : null,
   );
 
   const openQuicklyShortcutLabel = $derived<string>(
@@ -636,6 +683,7 @@
     {repoSummary}
     relaxedWidth={activeView === 'bookmarks'}
     quickSwitchShortcutLabel={openQuicklyShortcutLabel}
+    inert={branchCreateDialogOpen === true}
     onTriggerQuickSwitch={canTriggerQuickSwitch
       ? () => handleButtonClick(TOOLBAR_ACTION_IDS.OPEN_QUICKLY)
       : undefined}
@@ -644,7 +692,12 @@
   <!-- 中左区：收拢至主工具栏内的主视图切换（Working Copy / History / Bookmarks） -->
   {#if viewNavigation}
     <span class="toolbar-divider" aria-hidden="true"></span>
-    <div class="toolbar-view-nav-slot" data-testid="toolbar-view-nav-slot">
+    <div
+      class="toolbar-view-nav-slot"
+      data-testid="toolbar-view-nav-slot"
+      inert={branchCreateDialogOpen === true ? true : undefined}
+      aria-hidden={branchCreateDialogOpen === true ? 'true' : undefined}
+    >
       {@render viewNavigation()}
     </div>
   {/if}
@@ -713,6 +766,9 @@
         runtimeContext,
         platform,
       })}
+    {onOpenForcePushDialog}
+    canForcePushWithLease={effectiveCanForcePushWithLease}
+    forcePushDisabledReason={effectiveForcePushDisabledReason}
     {onCancelSync}
     {onDismissSyncError}
     {onRequestPullAfterNff}
@@ -728,6 +784,7 @@
     {activityOpen}
     {activityControlsId}
     {effectiveActivity}
+    inert={branchCreateDialogOpen === true}
     onToggle={() => onToggleActivity?.(!activityOpen)}
   />
 </header>
@@ -740,6 +797,7 @@
   pushFeedback={dockedFeedback.pushFeedback}
   {pullAfterNffDisabled}
   {pullAfterNffDisabledReason}
+  inert={branchCreateDialogOpen === true}
   onDraftInput={(next) => {
     repoPathDraft = next;
   }}

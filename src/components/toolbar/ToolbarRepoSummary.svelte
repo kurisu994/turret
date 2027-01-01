@@ -13,6 +13,8 @@
     onTriggerQuickSwitch?: () => void;
     /** 快速切换快捷键展示文案（例如 Cmd+Shift+O / Ctrl+O） */
     quickSwitchShortcutLabel?: string;
+    /** 同栏弹窗（如新建分支对话框）打开期间隔离背景交互 */
+    inert?: boolean;
   }
 
   let {
@@ -20,6 +22,7 @@
     relaxedWidth = false,
     onTriggerQuickSwitch = undefined,
     quickSwitchShortcutLabel = undefined,
+    inert = false,
   }: ToolbarRepoSummaryProps = $props();
 
   /** 依据 HEAD 类型生成非颜色依赖的中文语义前缀 */
@@ -115,6 +118,8 @@
     hasStatusBadges && 'toolbar-repo-summary-with-status',
     hasBothStatusBadges && 'toolbar-repo-summary-with-both-status',
   ]}
+  inert={inert ? true : undefined}
+  aria-hidden={inert ? 'true' : undefined}
   data-testid="toolbar-repo-summary"
   data-repo-state={repoSummary.hasRepo ? 'open' : 'empty'}
   data-relaxed-width={relaxedWidth ? 'true' : 'false'}

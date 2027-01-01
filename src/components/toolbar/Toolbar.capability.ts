@@ -224,6 +224,7 @@ export function buildToolbarButtonDescriptors(
     deliveredActionIds?: ReadonlySet<string> | readonly string[];
     inFlightActionIds?: ReadonlySet<string>;
     hasHandler?: (actionId: string) => boolean;
+    isActionAllowedByHost?: (actionId: string) => boolean;
     platform?: KeyboardPlatform;
     actionIds?: readonly string[];
   },
@@ -237,7 +238,7 @@ export function buildToolbarButtonDescriptors(
     if (!action) {
       continue;
     }
-    const evalResult = evaluateToolbarActionEnablement(actionId, ctx, {
+    let evalResult = evaluateToolbarActionEnablement(actionId, ctx, {
       deliveredWaves: options?.deliveredWaves,
       deliveredActionIds: options?.deliveredActionIds,
       inFlightActionIds: options?.inFlightActionIds,
@@ -245,6 +246,17 @@ export function buildToolbarButtonDescriptors(
       enforceFocusScope: true,
       isShortcut: false,
     });
+    if (
+      evalResult.enabled &&
+      options?.isActionAllowedByHost &&
+      !options.isActionAllowedByHost(actionId)
+    ) {
+      evalResult = {
+        enabled: false,
+        implemented: evalResult.implemented,
+        reason: 'capability_disabled',
+      };
+    }
     const shortcutLabel = formatToolbarShortcutLabel(action, platform);
     const disabledHint = describeToolbarDisableReason(action, evalResult.reason);
     const baseTitle = shortcutLabel
