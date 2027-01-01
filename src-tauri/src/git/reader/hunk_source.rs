@@ -27,6 +27,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 /// 写前队列内重验单文件原始 Diff 来源的结果分类
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LiveHunkDiffSource {
     /// 目标文件在当前基准下已不存在或无任何差异
     MissingOrEmpty,

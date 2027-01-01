@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(batch_a.len(), 32);
         assert_eq!(batch_b.len(), 32);
         let mut uniq = std::collections::HashSet::new();
-        for name in batch_a.into_iter().chain(batch_b.into_iter()) {
+        for name in batch_a.into_iter().chain(batch_b) {
             assert!(
                 name.starts_with(".turret-hunk-bak-") && name.ends_with(".tmp"),
                 "unexpected candidate format: {name}"

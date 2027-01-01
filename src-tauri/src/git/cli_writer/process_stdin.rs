@@ -13,6 +13,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::future::Future;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
@@ -20,11 +21,38 @@ use std::time::Duration;
 /// 在全平台进程树监管边界内执行带临时文件 stdin 的子进程（支持整树终止、有界排流与退出确认）
 pub(crate) async fn run_command_with_stdin_file(
     env_state: &EnvFixState,
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     stdin_file: fs::File,
     cancel: Option<&CancellationToken>,
     timeout: Option<Duration>,
 ) -> Result<CommandOutput, AppError> {
+    run_command_with_stdin_file_with_pre_spawn(
+        env_state,
+        cmd,
+        stdin_file,
+        cancel,
+        timeout,
+        None,
+        || Ok(()),
+    )
+    .await
+}
+
+/// 在全平台进程树监管边界内执行带临时文件 stdin 的子进程，并在紧邻 `spawn` 前同步执行 `pre_spawn_check`（W4A-R1-P1-16）：
+/// - 严格遵循 `SessionLaunchPermit -> CancelSpawnPermit` 锁序跨越 `spawn` 边界，杜绝探针与启动之间被并发关仓、换代、外部锁或取消穿透；
+/// - 可选 `spawned_flag` 在子进程实际启动成功瞬间置为 `true`，便于上层准确区分启动前取消与启动后取消。
+pub(crate) async fn run_command_with_stdin_file_with_pre_spawn<F, P>(
+    env_state: &EnvFixState,
+    mut cmd: std::process::Command,
+    stdin_file: fs::File,
+    cancel: Option<&CancellationToken>,
+    timeout: Option<Duration>,
+    spawned_flag: Option<&AtomicBool>,
+    pre_spawn_check: F,
+) -> Result<CommandOutput, AppError>
+where
+    F: FnOnce() -> Result<P, AppError>,
+{
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Ok(CommandOutput {
             status_code: None,
@@ -60,9 +88,47 @@ pub(crate) async fn run_command_with_stdin_file(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = tokio_cmd.spawn().map_err(|err| {
+    // 紧邻 spawn 前零 `.await` 复核：先获取外部会话/锁启动许可，再原子获取取消启动许可，跨越 spawn 后释放
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(CommandOutput {
+            status_code: None,
+            success: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            cancelled: true,
+            timed_out: false,
+            stream_drain_timed_out: false,
+        });
+    }
+    let launch_permit = pre_spawn_check()?;
+    let cancel_permit = match cancel {
+        Some(tok) => match tok.try_acquire_spawn_permit() {
+            Some(p) => Some(p),
+            None => {
+                drop(launch_permit);
+                return Ok(CommandOutput {
+                    status_code: None,
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    cancelled: true,
+                    timed_out: false,
+                    stream_drain_timed_out: false,
+                });
+            }
+        },
+        None => None,
+    };
+    let spawn_result = tokio_cmd.spawn();
+    drop(cancel_permit);
+    drop(launch_permit);
+
+    let mut child = spawn_result.map_err(|err| {
         AppError::io_error(format!("Failed to spawn process '{program_label}': {err}"))
     })?;
+    if let Some(flag) = spawned_flag {
+        flag.store(true, Ordering::Release);
+    }
     if let Some(pid) = child.id() {
         tree.attach_pid(pid);
     }

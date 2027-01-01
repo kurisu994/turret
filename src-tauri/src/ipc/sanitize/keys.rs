@@ -260,6 +260,86 @@ pub(super) fn is_full_line_sensitive_header_key(raw_key: &[u8]) -> bool {
         || raw_key.eq_ignore_ascii_case(b"set_cookie")
 }
 
+/// 将 URL 编码字符串中的 ASCII `%XX` 百分号序列轻量解码（用于识别 `access%5Ftoken` 或 `%3A` 等编码绕过）
+pub(crate) fn percent_decode_ascii_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 判定 URL 查询参数/片段键名是否属于敏感认证参数（与 `is_sensitive_key_name` 同源，
+/// 并统一覆盖 `auth`/`sig`/`signature`/`pwd`/`pass`/`pat`/`jwt`/`sas`/`oauth` 等 URL 专用认证键，
+/// 供列表脱敏、请求校验与同步诊断输出共享同一套规则）
+pub(crate) fn is_sensitive_url_query_key(raw_key: &str) -> bool {
+    let decoded = percent_decode_ascii_lossy(raw_key.trim());
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    if is_sensitive_key_name(trimmed.as_bytes()) {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    const URL_EXACT_AUTH_KEYS: &[&str] = &[
+        "auth",
+        "authn",
+        "authz",
+        "sig",
+        "signature",
+        "pwd",
+        "pass",
+        "pat",
+        "jwt",
+        "bearer",
+        "access_key",
+        "accesskey",
+        "access-key",
+        "sas",
+        "oauth",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+    ];
+    if URL_EXACT_AUTH_KEYS.contains(&lowered.as_str()) {
+        return true;
+    }
+    const URL_AUTH_SUFFIXES: &[&str] = &[
+        "sig",
+        "signature",
+        "auth",
+        "authn",
+        "authz",
+        "pwd",
+        "pass",
+        "pat",
+        "jwt",
+    ];
+    for &suffix in URL_AUTH_SUFFIXES {
+        if let Some(prefix) = lowered.strip_suffix(suffix) {
+            if !prefix.is_empty() && (prefix.ends_with('_') || prefix.ends_with('-')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 判定是否为敏感 HTTP 请求/响应头（覆盖 `Authorization`/`Proxy-Authorization`/`Cookie`/`Set-Cookie`/`X-*` 及连字符敏感头）
 pub(super) fn is_sensitive_http_header_key(raw_key: &[u8]) -> bool {
     if is_full_line_sensitive_header_key(raw_key) {

@@ -809,12 +809,11 @@ fn inspect_untracked_stage_conversion_attrs(
                     unsupported.get_or_insert_with(|| "ident".to_string());
                 }
             }
-            b"working-tree-encoding" => {
-                if !value.is_empty() && value != b"unspecified" && value != b"unset" {
-                    let val_str = String::from_utf8_lossy(value);
-                    unsupported
-                        .get_or_insert_with(|| format!("working-tree-encoding={val_str}"));
-                }
+            b"working-tree-encoding"
+                if !value.is_empty() && value != b"unspecified" && value != b"unset" =>
+            {
+                let val_str = String::from_utf8_lossy(value);
+                unsupported.get_or_insert_with(|| format!("working-tree-encoding={val_str}"));
             }
             _ => {}
         }

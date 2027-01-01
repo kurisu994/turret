@@ -56,12 +56,18 @@ impl RepoManager {
         SHARED.get_or_init(|| Arc::new(RepoManager::new(EnvFixState::shared().clone())))
     }
 }
+/// 默认隔离 Git 环境的临时目录句柄与环境变量集合
+type IsolatedGitEnvSetup = (
+    Arc<crate::platform::ExclusiveTempDir>,
+    Vec<(OsString, OsString)>,
+);
+
 impl RepoManager {
     /// 为隔离应用数据目录实例建立独立于 `data_dir` 之外的默认 Git 隔离环境，阻断首次扫描前的宿主 `HOME`/`~/.gitconfig` 继承（RES-R1-P1-04 / P0-R8-05）：
     /// 临时目录、home/xdg 子目录与 global/system 配置文件中任一步骤创建失败均返回错误，绝不静默忽略或以空覆盖继续放行。
     fn build_default_isolated_git_env_with_factory<F>(
         create_temp_dir: F,
-    ) -> Result<(Arc<crate::platform::ExclusiveTempDir>, Vec<(OsString, OsString)>), String>
+    ) -> Result<IsolatedGitEnvSetup, String>
     where
         F: FnOnce(&str) -> std::io::Result<crate::platform::ExclusiveTempDir>,
     {

@@ -1241,19 +1241,17 @@ pub(super) async fn verify_tracked_discard_conversion_roundtrip_safe(
     }
     if parsed.ambiguous_unset_filter
         && has_configured_filter_driver(runner, binding, "unset", cancel).await?
-    {
-        if probe_literal_filter_unset_active(
+        && probe_literal_filter_unset_active(
             runner,
             binding,
             validated.os_path_spec.as_os_str(),
             cancel,
         )
         .await?
-        {
-            return Err(AppError::invalid_input(
-                "已跟踪文件显式配置了字面属性 filter=unset 且仓库定义了同名过滤驱动（filter.unset.*），过滤器可能改变行坐标映射并导致未选内容丢失，已拒绝局部撤销并完整保留原文件，请改用文件级恢复或手动编辑",
-            ));
-        }
+    {
+        return Err(AppError::invalid_input(
+            "已跟踪文件显式配置了字面属性 filter=unset 且仓库定义了同名过滤驱动（filter.unset.*），过滤器可能改变行坐标映射并导致未选内容丢失，已拒绝局部撤销并完整保留原文件，请改用文件级恢复或手动编辑",
+        ));
     }
 
     if let TextAttrValue::Other(ref unknown_text) = parsed.text {

@@ -55,6 +55,7 @@ fn make_stash_apply_unverifiable_output_error(
 }
 
 /// 将 `pre_apply_index_entries` 以 `git update-index -z --index-info` 写入隔离 Index 文件（绝不触碰真实 `.git/index`）
+#[allow(clippy::too_many_arguments)]
 async fn populate_isolated_index_from_entries(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -197,7 +198,7 @@ pub(super) async fn simulate_stash_apply_merge_targets_readonly(
         if detail == "cancelled" {
             return Err(AppError::cancelled(
                 Some(ctx.operation_id.clone()),
-                &format!("推演{op_label}合并落点已取消"),
+                format!("推演{op_label}合并落点已取消"),
                 None,
                 None,
             ));
@@ -225,7 +226,7 @@ pub(super) async fn simulate_stash_apply_merge_targets_readonly(
     if write_tree_out.cancelled {
         return Err(AppError::cancelled(
             Some(ctx.operation_id.clone()),
-            &format!("推演{op_label}基准树已取消"),
+            format!("推演{op_label}基准树已取消"),
             None,
             None,
         ));
@@ -298,7 +299,7 @@ pub(super) async fn simulate_stash_apply_merge_targets_readonly(
     if merge_out.cancelled {
         return Err(AppError::cancelled(
             Some(ctx.operation_id.clone()),
-            &format!("推演{op_label}合并落点已取消"),
+            format!("推演{op_label}合并落点已取消"),
             None,
             None,
         ));
@@ -368,7 +369,7 @@ pub(super) async fn simulate_stash_apply_merge_targets_readonly(
     if diff_out.cancelled {
         return Err(AppError::cancelled(
             Some(ctx.operation_id.clone()),
-            &format!("扫描{op_label}模拟合并差异已取消"),
+            format!("扫描{op_label}模拟合并差异已取消"),
             None,
             None,
         ));

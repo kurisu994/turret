@@ -13,14 +13,15 @@ use crate::ipc::{AppError, SyncAuthMode};
 use crate::platform::{AuthMode, PathResolutionMode};
 use crate::repo_manager::WriteContext;
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
-/// 构造远程同步（Fetch / Pull / Push）Git 子进程命令：
-/// - 绑定经校验的仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 可选 `GIT_COMMON_DIR`）与 `LC_ALL=C`；
-/// - 非隔离生产模式 `ForegroundInteractive`：保留系统 `SSH_AUTH_SOCK`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GCM_*` 等凭据助手，严禁强塞 `GIT_TERMINAL_PROMPT=0`；
-/// - `NonInteractive` 或 D0 隔离模式：强制阻断宿主 Askpass/SSH 认证助手；D0 隔离模式额外约束 `core.hooksPath`、`credential.helper` 与 `core.fsmonitor`（P1-08）。
-pub(crate) fn build_sync_git_command(
+/// 构造远程同步或只读远端探测 Git 子进程命令（基于显式仓库路径，无写锁依赖，W4A-R2-P1-05）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sync_git_command_for_paths(
     runner: &ProcessRunner,
-    ctx: &WriteContext,
+    worktree_root: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
     args: &[OsString],
     auth_mode: SyncAuthMode,
     non_interactive_editor: bool,
@@ -53,7 +54,7 @@ pub(crate) fn build_sync_git_command(
     let final_args = if d0_isolated {
         prepend_d0_isolation_git_config_args(
             &full_args,
-            resolve_d0_safe_hooks_path(&ctx.common_dir)?,
+            resolve_d0_safe_hooks_path(common_dir)?,
         )
     } else {
         full_args
@@ -63,14 +64,14 @@ pub(crate) fn build_sync_git_command(
     let mut cmd = runner.build_git_std_command(
         None,
         &arg_refs,
-        Some(&ctx.worktree_root),
+        Some(worktree_root),
         platform_auth,
         PathResolutionMode::BuiltinFastPaths,
     );
-    cmd.env("GIT_DIR", path_for_git_env(&ctx.git_dir));
-    cmd.env("GIT_WORK_TREE", path_for_git_env(&ctx.worktree_root));
-    if ctx.common_dir != ctx.git_dir {
-        cmd.env("GIT_COMMON_DIR", path_for_git_env(&ctx.common_dir));
+    cmd.env("GIT_DIR", path_for_git_env(git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(worktree_root));
+    if common_dir != git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(common_dir));
     }
     cmd.env("LC_ALL", "C").env("LANG", "C");
     if non_interactive_editor {
@@ -140,6 +141,30 @@ pub(crate) fn build_sync_git_command(
     }
 
     Ok(cmd)
+}
+
+/// 构造远程同步（Fetch / Pull / Push）Git 子进程命令：
+/// - 绑定经校验的仓库规范身份（`GIT_DIR` / `GIT_WORK_TREE` / 可选 `GIT_COMMON_DIR`）与 `LC_ALL=C`；
+/// - 非隔离生产模式 `ForegroundInteractive`：保留系统 `SSH_AUTH_SOCK`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GCM_*` 等凭据助手，严禁强塞 `GIT_TERMINAL_PROMPT=0`；
+/// - `NonInteractive` 或 D0 隔离模式：强制阻断宿主 Askpass/SSH 认证助手；D0 隔离模式额外约束 `core.hooksPath`、`credential.helper` 与 `core.fsmonitor`（P1-08）。
+pub(crate) fn build_sync_git_command(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    args: &[OsString],
+    auth_mode: SyncAuthMode,
+    non_interactive_editor: bool,
+    extra_envs: &[(OsString, OsString)],
+) -> Result<std::process::Command, AppError> {
+    build_sync_git_command_for_paths(
+        runner,
+        &ctx.worktree_root,
+        &ctx.git_dir,
+        &ctx.common_dir,
+        args,
+        auth_mode,
+        non_interactive_editor,
+        extra_envs,
+    )
 }
 
 /// 同步子进程树的退出确认与终止清理状态（R1-P1-09：严禁静默丢弃或提前结算未确认进程树）

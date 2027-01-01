@@ -344,11 +344,14 @@ fn read_pinned_gitignore_snapshot(
     }
 }
 
+/// 目录及其常规成员的底层节点身份扫描结果
+type DirectoryIdentityScan = (Vec<FileIdentity>, Vec<(Vec<u8>, FileIdentity)>);
+
 /// 递归收集目录自身、全部常规子目录以及目录内常规文件/符号链接成员的底层节点身份（供 P1-N03 / P1-R4-05 物理节点碰撞校验）
 fn collect_directory_identities_nofollow(
     dir_path: &Path,
     dir_raw_bytes: &[u8],
-) -> Result<(Vec<FileIdentity>, Vec<(Vec<u8>, FileIdentity)>), AppError> {
+) -> Result<DirectoryIdentityScan, AppError> {
     let root_id = platform::symlink_file_identity(dir_path).map_err(|err| {
         AppError::io_error(format!(
             "读取目录 '{}' 底层节点身份失败: {err}",

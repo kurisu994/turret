@@ -479,7 +479,7 @@ function isExplicitLocalFsPath(raw: string): boolean {
 }
 
 /** 判定推送地址是否在 URL authority、SCP userinfo 或查询字符串/片段中嵌入了敏感认证/用户信息（与 Rust `push_url_contains_embedded_credentials` 严格对称，W3A-R6-P1-03） */
-function pushUrlContainsEmbeddedCredentials(raw: string): boolean {
+export function pushUrlContainsEmbeddedCredentials(raw: string): boolean {
   const schemeSep = raw.indexOf('://');
   if (schemeSep >= 0) {
     const scheme = raw.slice(0, schemeSep);
@@ -554,7 +554,7 @@ function pushUrlContainsEmbeddedCredentials(raw: string): boolean {
 }
 
 /** 校验必填已确认远端推送地址（与 Rust `validate_required_push_url` 严格逐码点对称，W3A-R2-P1-11 / W3A-R6-P1-03） */
-function validateRequiredPushUrlField(
+export function validateRequiredPushUrlField(
   value: unknown,
   fieldName: string,
   errors: string[],

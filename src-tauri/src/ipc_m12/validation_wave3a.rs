@@ -111,87 +111,7 @@ fn validate_required_remote_name(field_name: &str, raw: &str) -> Result<(), AppE
     Ok(())
 }
 
-/// 将 URL 编码字符串中的 ASCII `%XX` 百分号序列轻量解码（用于识别 `access%5Ftoken` 或 `%3A` 等编码绕过）
-fn percent_decode_ascii_lossy(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let decoded = ((h << 4) | l) as u8;
-                out.push(decoded);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// 判定 URL 查询参数/片段键名是否属于敏感认证参数（与 `ipc::sanitize::keys::is_sensitive_key_name` 同源，
-/// 并补充 URL 查询串常见认证键如 `auth`/`sig`/`signature`/`pwd`/`pass`/`pat`/`jwt`/`sas`/`access_key`，与前端严格对称，W3A-R6-P1-03）
-fn is_sensitive_url_query_key(raw_key: &str) -> bool {
-    let decoded = percent_decode_ascii_lossy(raw_key.trim());
-    let trimmed = decoded.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return false;
-    }
-    if crate::ipc::is_sensitive_key_name(trimmed.as_bytes()) {
-        return true;
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    const URL_EXACT_AUTH_KEYS: &[&str] = &[
-        "auth",
-        "authn",
-        "authz",
-        "sig",
-        "signature",
-        "pwd",
-        "pass",
-        "pat",
-        "jwt",
-        "bearer",
-        "access_key",
-        "accesskey",
-        "access-key",
-        "sas",
-        "oauth",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-goog-signature",
-        "x-goog-credential",
-    ];
-    if URL_EXACT_AUTH_KEYS.contains(&lowered.as_str()) {
-        return true;
-    }
-    const URL_AUTH_SUFFIXES: &[&str] = &[
-        "sig",
-        "signature",
-        "auth",
-        "authn",
-        "authz",
-        "pwd",
-        "pass",
-        "pat",
-        "jwt",
-    ];
-    for &suffix in URL_AUTH_SUFFIXES {
-        if let Some(prefix) = lowered.strip_suffix(suffix) {
-            if !prefix.is_empty() && (prefix.ends_with('_') || prefix.ends_with('-')) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// 检查 URL 查询字符串（`?...`）或片段（`#...`）中是否包含敏感认证参数键值对（W3A-R6-P1-03）
+/// 检查 URL 查询字符串（`?...`）或片段（`#...`）中是否包含敏感认证参数键值对（复用 `ipc::is_sensitive_url_query_key` 同源规则）
 fn url_query_or_fragment_contains_sensitive_params(raw: &str) -> bool {
     let Some(start) = raw.find(['?', '#']) else {
         return false;
@@ -199,7 +119,7 @@ fn url_query_or_fragment_contains_sensitive_params(raw: &str) -> bool {
     let tail = &raw[start + 1..];
     for part in tail.split(['&', ';', '?', '#']) {
         if let Some((key, _val)) = part.split_once('=') {
-            if is_sensitive_url_query_key(key) {
+            if crate::ipc::is_sensitive_url_query_key(key) {
                 return true;
             }
         }
@@ -233,7 +153,7 @@ fn is_explicit_local_fs_path(raw: &str) -> bool {
 ///   保留 `ssh://git@host/repo.git` 正常无密码 SSH 路径；
 /// - 对无 `://` 的 SCP 风格地址：当 `@` 之前的 userinfo 包含 `:`（如 `alice:secret@host:repo.git` 或 `DOMAIN\alice:secret@host:repo.git`）时拒绝，
 ///   保留无密码 SCP 地址（`git@github.com:org/repo.git`）与本地路径；
-/// - 对所有含查询字符串或片段的地址：凡包含已被脱敏规则或 URL 认证规则认定为敏感的键（如 `access_token`、`token`、`api_key`、`password`、`auth`、`sig` 等）一律拒绝。
+/// - 对所有含查询字符串或片段的地址：凡包含已被脱敏规则或 URL 认证规则认定为敏感的键（如 `access_token`、`token`、`api_key`、`password`、`auth`、`sig`、`sas` 等）一律拒绝。
 pub fn push_url_contains_embedded_credentials(raw: &str) -> bool {
     if let Some((scheme, after_scheme)) = raw.split_once("://") {
         let effective_scheme = scheme.rsplit_once("::").map_or(scheme, |(_, inner)| inner);
@@ -250,7 +170,9 @@ pub fn push_url_contains_embedded_credentials(raw: &str) -> bool {
                 if matches!(scheme_lower.as_str(), "http" | "https" | "ftp" | "ftps") {
                     return true;
                 }
-                if userinfo.contains(':') || percent_decode_ascii_lossy(userinfo).contains(':') {
+                if userinfo.contains(':')
+                    || crate::ipc::percent_decode_ascii_lossy(userinfo).contains(':')
+                {
                     return true;
                 }
             }
@@ -273,7 +195,8 @@ pub fn push_url_contains_embedded_credentials(raw: &str) -> bool {
         let after_at = &before_delim[at_pos + 1..];
         let userinfo = &before_delim[..at_pos];
         if after_at.contains(':')
-            && (userinfo.contains(':') || percent_decode_ascii_lossy(userinfo).contains(':'))
+            && (userinfo.contains(':')
+                || crate::ipc::percent_decode_ascii_lossy(userinfo).contains(':'))
         {
             return true;
         }
@@ -282,57 +205,9 @@ pub fn push_url_contains_embedded_credentials(raw: &str) -> bool {
     url_query_or_fragment_contains_sensitive_params(raw)
 }
 
-/// 面向错误消息与结构化详情的推送地址脱敏（同步遮蔽 URL authority 凭据、SCP 密码与所有敏感查询参数值，W3A-R6-P1-03）
+/// 面向错误消息、列表展示与结构化详情的推送地址脱敏（与 `ipc::sanitize_diagnostic` 共享唯一真值实现，W4A-R1-P1-05）
 pub(crate) fn redact_push_url_for_error(raw: &str) -> String {
-    let mut base = raw.to_string();
-    // 1. 脱敏查询字符串与片段中的敏感参数值（覆盖 `auth`/`sig` 等 URL 专用认证键）
-    if let Some(q_pos) = base.find(['?', '#']) {
-        let prefix = &base[..q_pos];
-        let suffix = &base[q_pos..];
-        let mut rebuilt = String::with_capacity(base.len() + 16);
-        rebuilt.push_str(prefix);
-        let mut seg_start = 0usize;
-        let bytes = suffix.as_bytes();
-        while seg_start < bytes.len() {
-            if matches!(bytes[seg_start], b'?' | b'#' | b'&' | b';') {
-                rebuilt.push(bytes[seg_start] as char);
-                seg_start += 1;
-                continue;
-            }
-            let mut seg_end = seg_start;
-            while seg_end < bytes.len() && !matches!(bytes[seg_end], b'?' | b'#' | b'&' | b';') {
-                seg_end += 1;
-            }
-            let part = &suffix[seg_start..seg_end];
-            if let Some((k, _v)) = part.split_once('=') {
-                if is_sensitive_url_query_key(k) {
-                    rebuilt.push_str(k);
-                    rebuilt.push_str("=[REDACTED]");
-                } else {
-                    rebuilt.push_str(part);
-                }
-            } else {
-                rebuilt.push_str(part);
-            }
-            seg_start = seg_end;
-        }
-        base = rebuilt;
-    }
-    // 2. 脱敏无 `://` SCP 风格嵌入密码（如 `alice:secret@host:org/repo.git`）
-    if !base.contains("://") && !is_explicit_local_fs_path(&base) {
-        let before_delim_end = base.find(['/', '?', '#']).unwrap_or(base.len());
-        let before_delim = &base[..before_delim_end];
-        if let Some(at_pos) = before_delim.rfind('@') {
-            let userinfo = &before_delim[..at_pos];
-            let after_at = &before_delim[at_pos + 1..];
-            if after_at.contains(':')
-                && (userinfo.contains(':') || percent_decode_ascii_lossy(userinfo).contains(':'))
-            {
-                base = format!("***:***@{}", &base[at_pos + 1..]);
-            }
-        }
-    }
-    crate::ipc::sanitize_diagnostic(&base)
+    crate::ipc::sanitize_diagnostic(raw)
 }
 
 /// 校验必填的已确认远端推送地址（非空、无首尾 Unicode 空白/BOM、不含控制字符或零宽 BOM，

@@ -226,7 +226,7 @@ async fn compute_worktree_paths_mode_and_oids_readonly(
             .filter(|l| !l.is_empty())
             .collect();
         if oids.len() == chunk.len() {
-            for ((raw, _, mode), oid) in chunk.iter().zip(oids.into_iter()) {
+            for ((raw, _, mode), oid) in chunk.iter().zip(oids) {
                 if is_valid_hex_oid(&oid) {
                     result.insert(raw.clone(), (mode.clone(), oid));
                 }

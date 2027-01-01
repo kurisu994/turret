@@ -19,7 +19,7 @@ use crate::ipc::{
 };
 
 /// 捕获不可变仓库会话令牌并原子注册取消令牌，注册后立即复核会话活跃性以消除关仓与注册之间的竞态窗口（P1-09）
-fn bind_session_and_register_operation_with_kind(
+pub(super) fn bind_session_and_register_operation_with_kind(
     handle: &crate::repo_manager::RepoHandle,
     operation_id: &str,
     repo_id: &str,
@@ -79,7 +79,7 @@ fn bind_session_and_register_operation_with_kind(
     Ok((session_token, cancel_token, op_guard))
 }
 
-fn bind_session_and_register_operation(
+pub(super) fn bind_session_and_register_operation(
     handle: &crate::repo_manager::RepoHandle,
     operation_id: &str,
     repo_id: &str,
@@ -95,7 +95,7 @@ fn bind_session_and_register_operation(
 }
 
 /// 校验只读请求的活跃仓库会话令牌
-fn ensure_active_readonly_session(
+pub(super) fn ensure_active_readonly_session(
     handle: &crate::repo_manager::RepoHandle,
     repo_id: &str,
     op_label: &str,
@@ -222,16 +222,16 @@ pub async fn repo_get_stash_detail_in_state(
 }
 
 /// 本地写操作交付收口元信息（将操作标识与展示标签聚合传递，保持签名精简）
-struct M12WriteDeliveryMeta<'a> {
-    operation_id: &'a str,
-    completed_action: &'a str,
-    op_label: &'a str,
+pub(super) struct M12WriteDeliveryMeta<'a> {
+    pub(super) operation_id: &'a str,
+    pub(super) completed_action: &'a str,
+    pub(super) op_label: &'a str,
 }
 
 /// 本地写操作统一收口门禁（W3A-R3-P1-05）：
 /// 在向 IPC 调用方交付 `Ok(resp)` 前最终复核不可变 `RepoSessionToken`；
 /// 若会话已关闭或已被新会话替换，则不通知 watcher、不返回过期成功快照，而是在 `StaleState` 详情中保留确定写入结论。
-fn finalize_m12_write_result_for_session<T>(
+pub(super) fn finalize_m12_write_result_for_session<T>(
     state: &crate::AppState,
     handle: &crate::repo_manager::RepoHandle,
     session_token: &crate::repo_manager::RepoSessionToken,

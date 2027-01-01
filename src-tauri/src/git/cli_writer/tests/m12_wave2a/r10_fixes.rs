@@ -800,27 +800,29 @@ fn m12_r10_p1_03_clone_and_init_cleanup_on_isolation_preflight_or_command_build_
             "Clone 命令构造失败后暂存目录 '{}' 必须被彻底清理",
             created_staging.display()
         );
-        let captured_frames = frames_2.lock().expect("lock frames_2");
-        assert!(
-            captured_frames.iter().any(|f| matches!(
-                f,
-                CloneStreamFrame::Progress {
-                    phase: ClonePhase::CleaningUp,
-                    ..
-                }
-            )),
-            "Clone 命令构造失败清理期间必须发出 CleaningUp 进度帧，frames={captured_frames:?}"
-        );
-        assert!(
-            matches!(
-                captured_frames.last(),
-                Some(CloneStreamFrame::Failed {
-                    cleanup_status: CloneCleanupStatus::Cleaned,
-                    ..
-                })
-            ),
-            "Clone 必须以唯一 Failed(Cleaned) 终帧收尾，frames={captured_frames:?}"
-        );
+        {
+            let captured_frames = frames_2.lock().expect("lock frames_2");
+            assert!(
+                captured_frames.iter().any(|f| matches!(
+                    f,
+                    CloneStreamFrame::Progress {
+                        phase: ClonePhase::CleaningUp,
+                        ..
+                    }
+                )),
+                "Clone 命令构造失败清理期间必须发出 CleaningUp 进度帧，frames={captured_frames:?}"
+            );
+            assert!(
+                matches!(
+                    captured_frames.last(),
+                    Some(CloneStreamFrame::Failed {
+                        cleanup_status: CloneCleanupStatus::Cleaned,
+                        ..
+                    })
+                ),
+                "Clone 必须以唯一 Failed(Cleaned) 终帧收尾，frames={captured_frames:?}"
+            );
+        }
 
         // 3. Init 前置预检：未指定默认分支、目标目录原不存在、隔离初始化已失败 -> 拒绝且绝不遗留新建空目录
         let init_parent_1 = ExclusiveTempDir::new_or_panic("turret-m12-r10-p1-03-init-pre");

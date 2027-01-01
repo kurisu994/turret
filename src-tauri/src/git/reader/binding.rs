@@ -244,7 +244,7 @@ pub(super) fn verify_active_repo_session(
 }
 
 /// 异步复核实时仓库规范身份与 `RepoHandle` 一致并返回实时 `RepoGitPaths` 与 `GitRepoBinding`
-pub(super) async fn verify_live_handle_paths_and_binding(
+pub(crate) async fn verify_live_handle_paths_and_binding(
     handle: &RepoHandle,
 ) -> Result<(state::RepoGitPaths, GitRepoBinding), AppError> {
     let expected_wt = handle.worktree_root().to_path_buf();

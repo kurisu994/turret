@@ -1060,7 +1060,9 @@ fn m12_r6_p1_05_posix_backslash_filenames_complete_formal_ipc_roundtrip() {
         .await
         .expect("POSIX formal IPC discard must succeed for \\draft.txt and u/cache\\..\\empty");
         assert!(!discard_resp.partial_failure);
-        assert!(!repo.path().join("\\draft.txt").exists());
+        #[allow(clippy::join_absolute_paths)]
+        let deleted_backslash_path = repo.path().join("\\draft.txt");
+        assert!(!deleted_backslash_path.exists());
         assert!(!repo.path().join("u").exists());
 
         // 2. 正式 IPC AppendGitignore 对 `\keep-ignore.txt` 同样成功

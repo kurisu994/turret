@@ -1,5 +1,13 @@
 use super::*;
 
+/// 与当前已发布快照版本绑定的工作区目标指纹表与按需确认基线表快照
+pub(crate) type DiscardWorktreeTargetsSnapshot = (
+    u64,
+    u64,
+    Arc<HashMap<String, crate::git::reader::WorktreeTargetFingerprint>>,
+    HashMap<String, PreparedWorktreeBaseline>,
+);
+
 /// 仅测试用：轻量一次性同步回调槽（`take()` 立即释锁后同步执行，零生产开销，不干扰被测互斥锁序，W3A-R3-P1-11）
 #[cfg(test)]
 struct TestOnceHookSlot(StdMutex<Option<Box<dyn FnOnce() + Send + 'static>>>);
@@ -408,14 +416,7 @@ impl RepoHandle {
     }
 
     /// 获取与当前已发布快照同版本绑定的已发布工作区目标指纹表及按需准备确认基线表（含准备代次凭据，P0-04 / P2-R3-02 / P1-R5-03）
-    pub(crate) fn latest_discard_worktree_targets(
-        &self,
-    ) -> (
-        u64,
-        u64,
-        Arc<HashMap<String, crate::git::reader::WorktreeTargetFingerprint>>,
-        HashMap<String, PreparedWorktreeBaseline>,
-    ) {
+    pub(crate) fn latest_discard_worktree_targets(&self) -> DiscardWorktreeTargetsSnapshot {
         let guard = lock_mutex(&self.state);
         (
             guard.state_version,

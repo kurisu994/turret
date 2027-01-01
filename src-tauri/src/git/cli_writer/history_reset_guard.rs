@@ -583,8 +583,14 @@ pub(super) async fn verify_and_capture_hard_reset_baselines(
             })));
         }
 
-        let dirty_items: Vec<(Vec<u8>, String, PathBuf, Option<WorktreeTargetFingerprint>, bool)> =
-            snapshot_dirty_worktree
+        type DirtyWorktreeCheckItem = (
+            Vec<u8>,
+            String,
+            PathBuf,
+            Option<WorktreeTargetFingerprint>,
+            bool,
+        );
+        let dirty_items: Vec<DirtyWorktreeCheckItem> = snapshot_dirty_worktree
                 .iter()
                 .map(|(repo_path, &allow_missing)| {
                     let expected_fp = published_targets.get(repo_path).cloned();
@@ -748,15 +754,13 @@ pub(super) async fn verify_and_capture_hard_reset_baselines(
             item: HardResetWorktreeCheckItem,
         }
 
+        type CleanIndexCheckPartition = (
+            Vec<(Vec<u8>, HardResetWorktreeCheckItem)>,
+            Vec<CrlfCandidate>,
+            Vec<CleanFilterCandidate>,
+        );
         let (verified_clean, crlf_candidates, clean_filter_candidates) = tokio::task::spawn_blocking(
-            move || -> Result<
-                (
-                    Vec<(Vec<u8>, HardResetWorktreeCheckItem)>,
-                    Vec<CrlfCandidate>,
-                    Vec<CleanFilterCandidate>,
-                ),
-                AppError,
-            > {
+            move || -> Result<CleanIndexCheckPartition, AppError> {
                 let mut verified = Vec::with_capacity(clean_index_items.len());
                 let mut crlf_cands = Vec::new();
                 let mut filter_cands = Vec::new();

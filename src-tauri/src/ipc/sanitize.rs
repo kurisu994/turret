@@ -49,7 +49,9 @@ mod tokens;
 mod url;
 
 use headers::redact_auth_schemes;
-pub(crate) use keys::is_sensitive_key_name;
+pub(crate) use keys::{
+    is_sensitive_key_name, is_sensitive_url_query_key, percent_decode_ascii_lossy,
+};
 use kv::redact_kv_secrets;
 use tokens::redact_token_prefixes;
 use url::redact_url_credentials;

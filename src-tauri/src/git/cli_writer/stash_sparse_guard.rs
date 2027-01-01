@@ -28,6 +28,7 @@ use std::fs;
 use std::io::ErrorKind;
 
 /// 核验单条常规文件在磁盘上的实际内容（兼容 CRLF / clean filter）与权限位是否匹配预期 `(mode, oid)`
+#[allow(clippy::too_many_arguments)]
 async fn verify_disk_regular_file_matches_expected_readonly(
     runner: &ProcessRunner,
     ctx: &WriteContext,

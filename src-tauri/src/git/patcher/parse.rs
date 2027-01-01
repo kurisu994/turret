@@ -59,7 +59,7 @@ pub fn format_git_patch_path(prefix: &[u8], raw_path_bytes: &[u8]) -> Vec<u8> {
             0x08 => out.extend_from_slice(b"\\b"),
             0x0c => out.extend_from_slice(b"\\f"),
             0x0b => out.extend_from_slice(b"\\v"),
-            b if b < 0x20 || b >= 0x7f => {
+            b if !(0x20..0x7f).contains(&b) => {
                 out.push(b'\\');
                 out.push(b'0' + ((b >> 6) & 7));
                 out.push(b'0' + ((b >> 3) & 7));

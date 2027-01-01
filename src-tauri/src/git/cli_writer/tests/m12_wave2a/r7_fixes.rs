@@ -2132,12 +2132,7 @@ fn m12_r7_p2_03_posix_replace_precheck_error_cleans_temp_file() {
             tmp_file_3,
             std::ffi::OsStr::new("target.txt"),
             real_target_id,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected tmp_file.metadata() error",
-                ))
-            },
+            |_| Err(std::io::Error::other("injected tmp_file.metadata() error")),
             std::fs::File::metadata,
         )
         .expect_err("injected tmp_file.metadata() error must fail");
@@ -2171,12 +2166,7 @@ fn m12_r7_p2_03_posix_replace_precheck_error_cleans_temp_file() {
             std::ffi::OsStr::new("target.txt"),
             real_target_id,
             std::fs::File::metadata,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected target_file.metadata() error",
-                ))
-            },
+            |_| Err(std::io::Error::other("injected target_file.metadata() error")),
         )
         .expect_err("injected target_file.metadata() error must fail");
     assert_eq!(err_target_meta.kind(), std::io::ErrorKind::Other);

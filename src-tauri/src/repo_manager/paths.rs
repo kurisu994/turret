@@ -158,7 +158,7 @@ pub(super) fn snapshot_content_equals(a: &RepoSnapshot, b: &RepoSnapshot) -> boo
 }
 
 /// 纯 Rust 标准库实现的 FIPS 180-4 SHA-256 哈希（输出 64 位小写十六进制字符串）
-pub(super) fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,

@@ -388,7 +388,8 @@ pub(super) async fn exact_ref_exists(
         OsString::from("--"),
         OsString::from(full_ref),
     ];
-    let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
+    let mut cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
+    cmd.env("LC_ALL", "C").env("LANG", "C").env("LANGUAGE", "C");
     let output = runner
         .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
         .await?;
@@ -403,7 +404,13 @@ pub(super) async fn exact_ref_exists(
     if output.success {
         return Ok(true);
     }
-    if output.status_code == Some(1) {
+    let stderr = output.stderr_lossy();
+    if super::branch_ref_check::is_show_ref_verify_confirmed_absent(
+        output.status_code,
+        &stderr,
+        full_ref,
+    ) || output.status_code == Some(1)
+    {
         return Ok(false);
     }
     Err(classify_git_write_error(
