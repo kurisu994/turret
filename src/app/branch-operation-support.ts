@@ -28,6 +28,10 @@ export interface TransactionalApplyParams {
   invalidateHistory?: boolean;
   /** 发起本次事务操作前捕获的工作副本恢复锁代次（防止建锁前发起的迟到事务解除后建恢复锁，R4-P1-02 路径 C） */
   initiatedLockSeq?: number;
+  /** 发起本次核验刷新事务时同步推进的刷新尝试代次（用于强推不确定态下 Fetch 核验双确认原子解锁，W3B-R1-P1-05） */
+  initiatedRefreshAttemptSeq?: number;
+  /** 本次核验 Fetch 实际请求的远端别名（仅用于与强推恢复锁绑定的原强推目标远端比对，W3B-R1-P1-05） */
+  verifiedRemoteName?: string | null;
 }
 
 /** 引用树刷新选项 */
@@ -38,6 +42,13 @@ export interface LoadRefsOptions {
   refreshAttemptSeq?: number | null;
   /** 由补偿刷新任务单一位置确认非快进引用树恢复，避免加载器返回前提前置位导致任务误判被接管（P2-03） */
   deferNonFastForwardRefreshConfirm?: boolean;
+  /** 绑定同一手动刷新恢复尝试与明确快照身份 `(stateVersion, headOid)` 的工作副本引用树恢复确认上下文（禁止后续无关广播继承，W3B-R1-P1-05） */
+  workingCopyRefsRecovery?: {
+    readonly lockSeq: number;
+    readonly refreshAttemptSeq: number;
+    readonly expectedStateVersion: number;
+    readonly expectedHeadOid: string | null;
+  } | null;
 }
 
 /** 分支写操作控制器显式依赖集合 */

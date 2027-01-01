@@ -226,7 +226,7 @@ export interface ActivityController {
   ): void;
   syncRepoSnapshot?(
     snapshot: RepoSnapshot | null,
-    options?: { setActive?: boolean },
+    options?: { setActive?: boolean; selectionGeneration?: number | null },
   ): void;
   /** 判断给定快照是否严格落后于控制器中该仓库已记录的最新版本水位（R3-P2-06） */
   isRepoSnapshotStale?(snapshot: RepoSnapshot): boolean;

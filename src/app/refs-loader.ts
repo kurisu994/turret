@@ -59,6 +59,12 @@ export interface RefsLoaderBridge {
       snapshotOverride?: RepoSnapshot;
       refreshAttemptSeq?: number | null;
       deferNonFastForwardRefreshConfirm?: boolean;
+      workingCopyRefsRecovery?: {
+        readonly lockSeq: number;
+        readonly refreshAttemptSeq: number;
+        readonly expectedStateVersion: number;
+        readonly expectedHeadOid: string | null;
+      } | null;
     },
   ) => Promise<RefsLoadResult>;
   getRefsFulfillmentSeq: (repoId: string, generation: number) => number;
@@ -217,11 +223,31 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       snapshotOverride?: RepoSnapshot;
       refreshAttemptSeq?: number | null;
       deferNonFastForwardRefreshConfirm?: boolean;
+      workingCopyRefsRecovery?: {
+        readonly lockSeq: number;
+        readonly refreshAttemptSeq: number;
+        readonly expectedStateVersion: number;
+        readonly expectedHeadOid: string | null;
+      } | null;
     },
   ): Promise<RefsLoadResult> {
     if (!deps.isSameActiveRepoSession(targetRepoId, expectedGen)) {
       return { status: 'stale_session', refs: null };
     }
+
+    // W3B-R1-P1-05：恢复确认资格严格限定为本次显式携带 `(lockSeq, refreshAttemptSeq, expectedStateVersion, expectedHeadOid)` 的手动刷新请求，
+    // 绝不允许后续无关普通广播触发的引用树加载隐式继承旧批次的恢复确认资格。
+    const effectiveRefsRecovery =
+      options?.workingCopyRefsRecovery !== undefined &&
+      options.workingCopyRefsRecovery !== null &&
+      options.workingCopyRefsRecovery.lockSeq > 0 &&
+      Number.isSafeInteger(
+        options.workingCopyRefsRecovery.expectedStateVersion,
+      ) &&
+      options.workingCopyRefsRecovery.expectedStateVersion >= 0
+        ? options.workingCopyRefsRecovery
+        : null;
+
     const capturedRefreshAttemptSeq =
       options?.refreshAttemptSeq !== undefined
         ? options.refreshAttemptSeq
@@ -337,15 +363,55 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       deps.setRepoRefs(freshRefs);
       markRefsFulfillmentAccepted(targetRepoId, expectedGen, fulfillmentSeq);
 
-      // C-R1-P1-04 / R3-P1-04：引用树响应仅可解除分支级恢复阻断（scope: 'branch'），严禁越权清除工作副本恢复锁
-      if (
-        deps.repoOperationState.isRepoNeedsRecovery(targetRepoId) &&
-        (referenceSnap === null ||
-          isRefTreeConsistentWithSnapshot(referenceSnap, freshRefs))
-      ) {
-        deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId, {
-          scope: 'branch',
-        });
+      // C-R1-P1-04 / R3-P1-04 / W3B-R1-P1-05：引用树接纳且与当前快照一致时解除分支恢复锁；
+      // 仅当本次请求显式携带的工作副本恢复上下文与参考快照、引用树及当前 store 水位在 `(stateVersion, headOid)` 上严格匹配时，
+      // 才原子确认该批次引用树恢复以参与解锁双阶段恢复锁。
+      const refsConsistentWithSnap =
+        referenceSnap === null ||
+        isRefTreeConsistentWithSnapshot(referenceSnap, freshRefs);
+      if (refsConsistentWithSnap) {
+        if (deps.repoOperationState.isRepoNeedsRecovery(targetRepoId)) {
+          deps.repoOperationState.clearRepoNeedsRecovery(targetRepoId, {
+            scope: 'branch',
+          });
+        }
+        if (effectiveRefsRecovery !== null && referenceSnap !== null) {
+          const activeStoreSnap =
+            repoStore.snapshot?.repoId === targetRepoId
+              ? repoStore.snapshot
+              : null;
+          const storeAdvancedBeyondExpected =
+            activeStoreSnap !== null &&
+            (activeStoreSnap.stateVersion >
+              effectiveRefsRecovery.expectedStateVersion ||
+              (activeStoreSnap.stateVersion ===
+                effectiveRefsRecovery.expectedStateVersion &&
+                activeStoreSnap.headOid !==
+                  effectiveRefsRecovery.expectedHeadOid));
+          const refsMatchRecoveryBatch =
+            !storeAdvancedBeyondExpected &&
+            referenceSnap.stateVersion ===
+              effectiveRefsRecovery.expectedStateVersion &&
+            referenceSnap.headOid === effectiveRefsRecovery.expectedHeadOid &&
+            (freshRefs.stateVersion === 0 ||
+              freshRefs.stateVersion ===
+                effectiveRefsRecovery.expectedStateVersion) &&
+            freshRefs.headOid === effectiveRefsRecovery.expectedHeadOid;
+          if (refsMatchRecoveryBatch) {
+            deps.repoOperationState.recordRepoRefsRecoveryAccepted(
+              targetRepoId,
+              expectedGen,
+              {
+                minLockSeq: effectiveRefsRecovery.lockSeq,
+                confirmedRefreshAttemptSeq:
+                  effectiveRefsRecovery.refreshAttemptSeq,
+                expectedStateVersion:
+                  effectiveRefsRecovery.expectedStateVersion,
+                expectedHeadOid: effectiveRefsRecovery.expectedHeadOid,
+              },
+            );
+          }
+        }
       }
 
       // P2-01 / P2-03：仅在引用树经完整校验并实际接纳后，按绑定刷新尝试序号登记引用树刷新成功（与快照刷新双确认后才清除拒推刷新告警）；
@@ -400,6 +466,12 @@ export function createRefsLoader(deps: RefsLoaderDeps) {
       snapshotOverride?: RepoSnapshot;
       refreshAttemptSeq?: number | null;
       deferNonFastForwardRefreshConfirm?: boolean;
+      workingCopyRefsRecovery?: {
+        readonly lockSeq: number;
+        readonly refreshAttemptSeq: number;
+        readonly expectedStateVersion: number;
+        readonly expectedHeadOid: string | null;
+      } | null;
     },
   ): Promise<RefTreeSnapshot | null> {
     const result = await loadRefsForActiveRepoWithStatus(

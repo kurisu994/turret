@@ -93,10 +93,10 @@ export interface ActivityController {
     input: { stream: 'stdout' | 'stderr' | 'system'; text: string },
   ): boolean;
   bindTaskCleanup(taskId: string, cleanup: () => void): () => void;
-  /** 同步某仓库的最新快照状态，用于按仓与最新快照独立收敛当前待解决冲突计数（P2-01） */
+  /** 同步某仓库的最新快照状态，用于按仓与最新快照独立收敛当前待解决冲突计数（P2-01 / W3B-R1-P1-08） */
   syncRepoSnapshot?: (
     snapshot: RepoSnapshot | null,
-    options?: { setActive?: boolean },
+    options?: { setActive?: boolean; selectionGeneration?: number | null },
   ) => void;
   /** 切换当前活跃仓库 ID 及可选选择代次，确保旧仓历史冲突不串入且旧代次同步任务不可取消（P2-01 / r2d） */
   setActiveRepo?: (

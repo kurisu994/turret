@@ -623,8 +623,14 @@ export function createActivityController(
       return false;
     }
     if (entry.operationType === 'operation_exit' && entry.repoId !== null) {
+      const isStaleExitSession =
+        entry.selectionGeneration !== null &&
+        hasActiveSelectionGenerationScope &&
+        activeSelectionGeneration !== null &&
+        activeRepoId === entry.repoId &&
+        entry.selectionGeneration !== activeSelectionGeneration;
       const prev = repoConflictTracking.get(entry.repoId);
-      if (prev !== undefined && !prev.hasUnresolvedConflicts) {
+      if (!isStaleExitSession && prev !== undefined && !prev.hasUnresolvedConflicts) {
         repoConflictTracking.set(entry.repoId, {
           ...prev,
           pendingRescanConflict: false,
@@ -680,7 +686,7 @@ export function createActivityController(
 
   function syncRepoSnapshot(
     snapshot: RepoSnapshot | null,
-    syncOptions?: { setActive?: boolean },
+    syncOptions?: { setActive?: boolean; selectionGeneration?: number | null },
   ): void {
     if (disposed) {
       return;
@@ -695,6 +701,17 @@ export function createActivityController(
         changed = true;
       }
     } else {
+      // W3B-R1-P1-08：若快照显式归属同仓旧选择代次，绝不覆写当前重开会话的活跃冲突状态与版本水位
+      if (
+        typeof syncOptions?.selectionGeneration === 'number' &&
+        Number.isFinite(syncOptions.selectionGeneration) &&
+        hasActiveSelectionGenerationScope &&
+        activeSelectionGeneration !== null &&
+        activeRepoId === snapshot.repoId &&
+        syncOptions.selectionGeneration !== activeSelectionGeneration
+      ) {
+        return;
+      }
       const prev = repoConflictTracking.get(snapshot.repoId);
 
       // R3-P2-06：严格按仓库与快照版本号拒收过期旧快照，防止乱序迟到快照使缓存版本和状态回退
@@ -906,10 +923,18 @@ export function createActivityController(
     });
     entry.conflictOperationKind = inferredOpKind;
 
-    // R3-P2-06：已确认过期的旧快照冲突终态（如先收到 v12 干净快照、后收到旧操作 v10 冲突响应）
-    // 仅将对应历史任务落定为终态并归入恢复边界，严禁重新激活当前冲突计数或置位 pendingRescanConflict。
+    // R3-P2-06 / W3B-R1-P1-08：已确认过期的旧快照冲突终态，或归属同仓已离开旧选择代次的迟到冲突任务
+    // 仅将对应历史任务落定为终态并归入恢复边界，严禁更新当前重开会话的活跃冲突计数、冲突跟踪或 pendingRescanConflict。
+    const isStaleSessionOutcome =
+      entry.repoId !== null &&
+      entry.selectionGeneration !== null &&
+      hasActiveSelectionGenerationScope &&
+      activeSelectionGeneration !== null &&
+      activeRepoId === entry.repoId &&
+      entry.selectionGeneration !== activeSelectionGeneration;
     const isStaleConflictOutcome =
       opts?.stale === true ||
+      isStaleSessionOutcome ||
       isConflictVersionStaleAgainstTracking(
         entry.repoId,
         opts?.snapshotStateVersion,

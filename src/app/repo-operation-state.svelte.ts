@@ -67,12 +67,60 @@ export interface InFlightEditorLaunch {
   token: number;
 }
 
-/** 同一次已接纳刷新产生的不可拆分原子确认记录（绑定会话代次、锁代次、快照接纳序号与对应尝试代次，R10-P1-01） */
+/** 同一次已接纳刷新产生的不可拆分原子确认记录（绑定会话代次、锁代次、快照接纳序号、尝试代次及快照身份，R10-P1-01 / W3B-R1-P1-05） */
 export interface AcceptedRepoRefreshBinding {
   readonly generation: number;
   readonly lockSeq: number;
   readonly refreshSeq: number;
   readonly refreshAttemptSeq: number;
+  /** 本批次已接纳快照的版本号与 HEAD OID（用于与引用树严格同批次配对，防止跨版本广播错误解锁） */
+  readonly stateVersion?: number | null;
+  readonly headOid?: string | null;
+}
+
+/** 恢复确认绑定的快照身份（用于阻止不同刷新批次的快照与引用树跨版本拼接解锁，W3B-R1-P1-05） */
+interface RecoverySnapshotIdentity {
+  readonly hasIdentity: boolean;
+  readonly stateVersion: number | null;
+  readonly headOid: string | null;
+}
+
+const UNBOUND_RECOVERY_SNAPSHOT_IDENTITY: RecoverySnapshotIdentity = {
+  hasIdentity: false,
+  stateVersion: null,
+  headOid: null,
+};
+
+/** 构造恢复确认绑定的快照身份；仅当显式传入 stateVersion 时启用严格 `(stateVersion, headOid)` 配对 */
+function buildRecoverySnapshotIdentity(
+  stateVersion?: number | null,
+  headOid?: string | null,
+): RecoverySnapshotIdentity {
+  if (stateVersion === undefined) {
+    return UNBOUND_RECOVERY_SNAPSHOT_IDENTITY;
+  }
+  return {
+    hasIdentity: true,
+    stateVersion: stateVersion ?? null,
+    headOid: headOid ?? null,
+  };
+}
+
+/** 校验两阶段恢复确认是否绑定到同一 `(stateVersion, headOid)` 批次（任一方携带快照身份时双方均须严格一致，W3B-R1-P1-05） */
+function matchesRecoverySnapshotIdentity(
+  left: RecoverySnapshotIdentity,
+  right: RecoverySnapshotIdentity,
+): boolean {
+  if (!left.hasIdentity && !right.hasIdentity) {
+    return true;
+  }
+  if (!left.hasIdentity || !right.hasIdentity) {
+    return false;
+  }
+  return (
+    left.stateVersion === right.stateVersion &&
+    left.headOid === right.headOid
+  );
 }
 
 /** 仓库操作状态控制器选项 */
@@ -88,7 +136,7 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   let inFlightBranchOpByRepo = $state<Record<string, string>>({});
   let inFlightWriteOpByRepo = $state<Record<string, string>>({});
   let branchRecoveryRequiredByRepo = $state<Record<string, string>>({});
-  /** 工作副本级恢复阻断（按仓+会话代次+锁代次+Diff 确认需求+快照确认水位+原子已接纳刷新三元组跟踪，严禁凭普通快照接纳计数或跨批次拼接解锁，R4-P1-01 / R4-P1-02 / R5-P1-01 / R5-P1-03 / R10-P1-01） */
+  /** 工作副本级恢复阻断（按仓+会话代次+锁代次+Diff/引用树确认需求+快照/引用确认水位+原子已接纳刷新三元组跟踪，严禁凭普通快照接纳计数或跨批次拼接解锁，R4-P1-01 / R4-P1-02 / R5-P1-01 / R5-P1-03 / R10-P1-01 / W3B-R1-P1-05） */
   let workingCopyRecoveryByRepo = $state<
     Record<
       string,
@@ -96,12 +144,24 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
         readonly reason: string;
         readonly generation: number | null;
         readonly lockSeq: number;
+        /** 建锁瞬间的手动刷新尝试代次；要求手动刷新确认时必须严格大于该水位，彻底阻断自动补偿重扫解锁 */
+        readonly createdAtRefreshAttemptSeq: number;
         readonly requiresDiffConfirmation: boolean;
+        /** 是否要求引用树也在同批次手动刷新/Fetch 核验中成功恢复后才允许解锁（如 Force-Push 远端不确定态） */
+        readonly requiresRefsConfirmation: boolean;
+        /** 仅在远端不确定态（如 Force-Push）下允许只读 Fetch 核验远端实际状态，绝不开放 Pull/Push/本地写入 */
+        readonly allowRemoteFetchVerification: boolean;
+        /** 建议核验的目标远端别名 */
+        readonly verificationRemoteName: string | null;
         readonly snapshotRefreshConfirmedForLockSeq: number;
+        readonly refsRefreshConfirmedForLockSeq: number;
+        readonly refsConfirmedAttemptSeq: number;
+        readonly refsConfirmedSnapshotIdentity: RecoverySnapshotIdentity | null;
         readonly acceptedRefreshBinding: {
           readonly lockSeq: number;
           readonly refreshSeq: number;
           readonly refreshAttemptSeq: number;
+          readonly snapshotIdentity: RecoverySnapshotIdentity;
         } | null;
       }
     >
@@ -123,6 +183,14 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
   let nffNoticeByRepoId = $state<Record<string, RepoNonFastForwardNotice>>({});
   let inFlightEditorByRepo = $state<Record<string, InFlightEditorLaunch>>({});
   let nextEditorLaunchToken = 0;
+  /** 按仓与会话代次跟踪显式手动刷新/恢复刷新的在途令牌（独立于写/同步忙碌态 isRepoBusyNow，供恢复横幅同步呈现忙碌，W3B-R1-P1-05） */
+  let inFlightManualRefreshByRepo = $state<
+    Record<
+      string,
+      ReadonlyArray<{ readonly generation: number; readonly token: number }>
+    >
+  >({});
+  let nextManualRefreshToken = 0;
 
   const activeSyncChannelByRepo = new Map<string, SyncChannelBinding>();
   const activeSyncTaskIdByRepo = new Map<string, SyncTaskBinding>();
@@ -163,12 +231,20 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     readonly reason: string;
     readonly generation: number | null;
     readonly lockSeq: number;
+    readonly createdAtRefreshAttemptSeq: number;
     readonly requiresDiffConfirmation: boolean;
+    readonly requiresRefsConfirmation: boolean;
+    readonly allowRemoteFetchVerification: boolean;
+    readonly verificationRemoteName: string | null;
     readonly snapshotRefreshConfirmedForLockSeq: number;
+    readonly refsRefreshConfirmedForLockSeq: number;
+    readonly refsConfirmedAttemptSeq: number;
+    readonly refsConfirmedSnapshotIdentity: RecoverySnapshotIdentity | null;
     readonly acceptedRefreshBinding: {
       readonly lockSeq: number;
       readonly refreshSeq: number;
       readonly refreshAttemptSeq: number;
+      readonly snapshotIdentity: RecoverySnapshotIdentity;
     } | null;
   } | null {
     if (repoId === null) {
@@ -210,6 +286,42 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     return (
       getActiveWorkingCopyRecoveryEntry(repoId, generation)
         ?.requiresDiffConfirmation === true
+    );
+  }
+
+  /** 判断指定仓库当前会话生效的工作副本恢复锁是否仍要求等待引用树同批次核验恢复（W3B-R1-P1-05） */
+  function isWorkingCopyRefsConfirmationRequired(
+    repoId: string | null,
+    generation?: number,
+  ): boolean {
+    return (
+      getActiveWorkingCopyRecoveryEntry(repoId, generation)
+        ?.requiresRefsConfirmation === true
+    );
+  }
+
+  /** 判断指定仓库在当前恢复锁下是否允许执行目标远端只读 Fetch 核验（仅强推远端不确定态开放，绝不放行 Pull/Push/本地写入） */
+  function canVerifyRemoteWithFetchDuringRecovery(
+    repoId: string | null,
+    generation?: number,
+  ): boolean {
+    if (repoId === null || repoId in branchRecoveryRequiredByRepo) {
+      return false;
+    }
+    return (
+      getActiveWorkingCopyRecoveryEntry(repoId, generation)
+        ?.allowRemoteFetchVerification === true
+    );
+  }
+
+  /** 读取当前远端不确定态恢复锁建议核验的目标远端名 */
+  function getRecoveryVerificationRemoteName(
+    repoId: string | null,
+    generation?: number,
+  ): string | null {
+    return (
+      getActiveWorkingCopyRecoveryEntry(repoId, generation)
+        ?.verificationRemoteName ?? null
     );
   }
 
@@ -259,12 +371,15 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
       ...refreshAttemptSeqByRepo,
       [repoId]: { generation, seq: nextSeq },
     };
-    // R10-P1-01：新手动刷新尝试发起瞬间立即作废当前工作副本恢复锁上此前批次的快照/Diff 确认资格，保留恢复锁不解除
+    // R10-P1-01 / W3B-R1-P1-05：新手动刷新尝试发起瞬间立即作废当前工作副本恢复锁上此前批次的快照/引用/Diff 确认资格，保留恢复锁不解除
     const existingWc = workingCopyRecoveryByRepo[repoId];
     if (
       existingWc !== undefined &&
       (existingWc.generation === null || existingWc.generation === generation) &&
       (existingWc.snapshotRefreshConfirmedForLockSeq !== 0 ||
+        existingWc.refsRefreshConfirmedForLockSeq !== 0 ||
+        existingWc.refsConfirmedAttemptSeq !== 0 ||
+        existingWc.refsConfirmedSnapshotIdentity !== null ||
         existingWc.acceptedRefreshBinding !== null)
     ) {
       workingCopyRecoveryByRepo = {
@@ -272,6 +387,9 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
         [repoId]: {
           ...existingWc,
           snapshotRefreshConfirmedForLockSeq: 0,
+          refsRefreshConfirmedForLockSeq: 0,
+          refsConfirmedAttemptSeq: 0,
+          refsConfirmedSnapshotIdentity: null,
           acceptedRefreshBinding: null,
         },
       };
@@ -333,12 +451,30 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     options?: {
       readonly minLockSeq?: number;
       readonly minRefreshAttemptSeq?: number;
+      /** 标记为自动补偿重扫（绝不可具备解除需要手动恢复确认的恢复锁资格，W3B-R1-P1-05） */
+      readonly autoCompensating?: boolean;
+      /** 若由 Fetch 核验触发，传入本次实际请求的远端别名以核对是否与恢复锁绑定的原强推远端一致（W3B-R1-P1-05） */
+      readonly verifiedRemoteName?: string | null;
+      /** 本批次已接纳快照的版本号与 HEAD OID，用于与引用树恢复确认做严格同批次配对（W3B-R1-P1-05） */
+      readonly acceptedStateVersion?: number | null;
+      readonly acceptedHeadOid?: string | null;
     },
   ): number {
     const existingWc = workingCopyRecoveryByRepo[repoId];
     const wcMatchesSession =
       existingWc !== undefined &&
       (existingWc.generation === null || existingWc.generation === generation);
+    if (wcMatchesSession && options?.autoCompensating === true) {
+      return getRepoRefreshSuccessSeq(repoId, generation);
+    }
+    if (
+      wcMatchesSession &&
+      options?.verifiedRemoteName !== undefined &&
+      existingWc.verificationRemoteName !== null &&
+      options.verifiedRemoteName !== existingWc.verificationRemoteName
+    ) {
+      return getRepoRefreshSuccessSeq(repoId, generation);
+    }
     if (
       wcMatchesSession &&
       options?.minLockSeq !== undefined &&
@@ -359,6 +495,14 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
       } else if (latestAttemptSeq > 0) {
         return getRepoRefreshSuccessSeq(repoId, generation);
       }
+      // W3B-R1-P1-05：要求引用树/远端核验的恢复锁，必须由建锁之后新发起的手动刷新/核验尝试确认，绝不允许建锁前尝试水位或自动补偿重扫解锁
+      if (
+        existingWc.requiresRefsConfirmation &&
+        (options?.minRefreshAttemptSeq === undefined ||
+          options.minRefreshAttemptSeq <= existingWc.createdAtRefreshAttemptSeq)
+      ) {
+        return getRepoRefreshSuccessSeq(repoId, generation);
+      }
     }
 
     const prev = refreshSuccessSeqByRepo[repoId];
@@ -371,11 +515,21 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
         ? Math.min(options.minRefreshAttemptSeq, latestAttemptSeq)
         : latestAttemptSeq;
     const boundLockSeq = wcMatchesSession ? existingWc.lockSeq : 0;
+    const snapshotIdentity = buildRecoverySnapshotIdentity(
+      options?.acceptedStateVersion,
+      options?.acceptedHeadOid,
+    );
     const atomicBinding: AcceptedRepoRefreshBinding = {
       generation,
       lockSeq: boundLockSeq,
       refreshSeq: nextSeq,
       refreshAttemptSeq: acceptedAttemptSeq,
+      ...(snapshotIdentity.hasIdentity
+        ? {
+            stateVersion: snapshotIdentity.stateVersion,
+            headOid: snapshotIdentity.headOid,
+          }
+        : {}),
     };
 
     refreshSuccessSeqByRepo = {
@@ -387,26 +541,159 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
       [repoId]: atomicBinding,
     };
     if (wcMatchesSession) {
-      if (!existingWc.requiresDiffConfirmation) {
+      const refsAlreadyConfirmedForSameAttempt =
+        !existingWc.requiresRefsConfirmation ||
+        (existingWc.refsRefreshConfirmedForLockSeq === existingWc.lockSeq &&
+          existingWc.refsConfirmedAttemptSeq === acceptedAttemptSeq &&
+          acceptedAttemptSeq > existingWc.createdAtRefreshAttemptSeq &&
+          matchesRecoverySnapshotIdentity(
+            snapshotIdentity,
+            existingWc.refsConfirmedSnapshotIdentity ??
+              UNBOUND_RECOVERY_SNAPSHOT_IDENTITY,
+          ));
+      if (
+        !existingWc.requiresDiffConfirmation &&
+        refsAlreadyConfirmedForSameAttempt
+      ) {
         const nextWc = { ...workingCopyRecoveryByRepo };
         delete nextWc[repoId];
         workingCopyRecoveryByRepo = nextWc;
       } else {
+        const refsConfirmedMatchesCurrentSnapshot =
+          existingWc.refsRefreshConfirmedForLockSeq === existingWc.lockSeq &&
+          existingWc.refsConfirmedAttemptSeq === acceptedAttemptSeq &&
+          matchesRecoverySnapshotIdentity(
+            snapshotIdentity,
+            existingWc.refsConfirmedSnapshotIdentity ??
+              UNBOUND_RECOVERY_SNAPSHOT_IDENTITY,
+          );
         workingCopyRecoveryByRepo = {
           ...workingCopyRecoveryByRepo,
           [repoId]: {
             ...existingWc,
             snapshotRefreshConfirmedForLockSeq: existingWc.lockSeq,
+            // 若既有暂存的引用树确认不属于当前快照身份，立即作废防止跨批次错配
+            refsRefreshConfirmedForLockSeq: refsConfirmedMatchesCurrentSnapshot
+              ? existingWc.refsRefreshConfirmedForLockSeq
+              : 0,
+            refsConfirmedAttemptSeq: refsConfirmedMatchesCurrentSnapshot
+              ? existingWc.refsConfirmedAttemptSeq
+              : 0,
+            refsConfirmedSnapshotIdentity: refsConfirmedMatchesCurrentSnapshot
+              ? existingWc.refsConfirmedSnapshotIdentity
+              : null,
             acceptedRefreshBinding: {
               lockSeq: existingWc.lockSeq,
               refreshSeq: nextSeq,
               refreshAttemptSeq: acceptedAttemptSeq,
+              snapshotIdentity,
             },
           },
         };
       }
     }
     return nextSeq;
+  }
+
+  /**
+   * 原子确认指定仓库会话在当前锁代次与最新手动刷新/Fetch 核验尝试下的引用树已成功恢复（W3B-R1-P1-05）：
+   * - 严格校验仓库、会话代次、锁代次与 `confirmedRefreshAttemptSeq === latestAttemptSeq > createdAtRefreshAttemptSeq`；
+   * - 若同批次本地快照也已完成接纳确认（且无需等待 Diff 确认），当场原子解除恢复锁并返回 `true`；
+   * - 若同批次本地快照尚未落盘，仅登记本批次引用树确认戳，待同批次快照接纳汇合后再原子解锁。
+   */
+  function recordRepoRefsRecoveryAccepted(
+    repoId: string,
+    generation: number,
+    options?: {
+      readonly lockSeq?: number;
+      readonly minLockSeq?: number;
+      readonly confirmedRefreshAttemptSeq?: number;
+      /** 若由 Fetch 核验触发，传入本次实际 Fetch 的远端别名；必须与恢复锁记录的原强推远端严格一致才允许解锁（W3B-R1-P1-05） */
+      readonly verifiedRemoteName?: string | null;
+      /** 本次引用树恢复确认绑定的目标快照版本号与 HEAD OID，必须与已接纳本地快照严格一致（W3B-R1-P1-05） */
+      readonly expectedStateVersion?: number | null;
+      readonly expectedHeadOid?: string | null;
+    },
+  ): boolean {
+    const existing = workingCopyRecoveryByRepo[repoId];
+    if (existing === undefined) {
+      return false;
+    }
+    if (existing.generation !== null && existing.generation !== generation) {
+      return false;
+    }
+    if (options?.lockSeq !== undefined && existing.lockSeq !== options.lockSeq) {
+      return false;
+    }
+    if (
+      options?.minLockSeq !== undefined &&
+      options.minLockSeq < existing.lockSeq
+    ) {
+      return false;
+    }
+    if (
+      options?.verifiedRemoteName !== undefined &&
+      existing.verificationRemoteName !== null &&
+      options.verifiedRemoteName !== existing.verificationRemoteName
+    ) {
+      return false;
+    }
+    const latestAttemptSeq = getRepoRefreshAttemptSeq(repoId, generation);
+    const attemptSeq = options?.confirmedRefreshAttemptSeq;
+    if (
+      typeof attemptSeq !== 'number' ||
+      !Number.isSafeInteger(attemptSeq) ||
+      attemptSeq <= existing.createdAtRefreshAttemptSeq ||
+      attemptSeq !== latestAttemptSeq
+    ) {
+      return false;
+    }
+
+    const refsSnapshotIdentity = buildRecoverySnapshotIdentity(
+      options?.expectedStateVersion,
+      options?.expectedHeadOid,
+    );
+    const sessionAccepted = getRepoAcceptedRefreshBinding(repoId, generation);
+    const lockAccepted = existing.acceptedRefreshBinding;
+    const snapshotConfirmedForSameAttempt =
+      existing.snapshotRefreshConfirmedForLockSeq === existing.lockSeq &&
+      lockAccepted !== null &&
+      sessionAccepted !== null &&
+      lockAccepted.lockSeq === existing.lockSeq &&
+      sessionAccepted.lockSeq === existing.lockSeq &&
+      lockAccepted.refreshSeq === sessionAccepted.refreshSeq &&
+      lockAccepted.refreshAttemptSeq === attemptSeq &&
+      sessionAccepted.refreshAttemptSeq === attemptSeq;
+
+    // W3B-R1-P1-05：同尝试代次的本地快照已经落盘时，引用树恢复确认的 `(stateVersion, headOid)` 必须与之严格一致，
+    // 绝不允许后续无关版本广播（如 v63）冒用旧批次（v62）的确认序号解锁或覆盖引用树确认戳。
+    if (snapshotConfirmedForSameAttempt) {
+      if (
+        !matchesRecoverySnapshotIdentity(
+          lockAccepted.snapshotIdentity,
+          refsSnapshotIdentity,
+        )
+      ) {
+        return false;
+      }
+      if (!existing.requiresDiffConfirmation) {
+        const nextWc = { ...workingCopyRecoveryByRepo };
+        delete nextWc[repoId];
+        workingCopyRecoveryByRepo = nextWc;
+        return true;
+      }
+    }
+
+    workingCopyRecoveryByRepo = {
+      ...workingCopyRecoveryByRepo,
+      [repoId]: {
+        ...existing,
+        refsRefreshConfirmedForLockSeq: existing.lockSeq,
+        refsConfirmedAttemptSeq: attemptSeq,
+        refsConfirmedSnapshotIdentity: refsSnapshotIdentity,
+      },
+    };
+    return false;
   }
 
   /** 读取指定仓库当前会话已接纳的显式刷新成功代次（切仓或新代次自动归零，R2-P1-06） */
@@ -513,7 +800,7 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     return syncActivityByRepo[repoId];
   }
 
-  /** 按仓库登记写后状态刷新失败的恢复阻断（支持 branch 分支锁与 working_copy 工作副本锁，返回工作副本锁专属 lockSeq 令牌，R4-P1-01 / R4-P1-02 / R5-P1-03） */
+  /** 按仓库登记写后状态刷新失败的恢复阻断（支持 branch 分支锁与 working_copy 工作副本锁，防旧会话覆盖新会话有效锁，返回工作副本锁专属 lockSeq 令牌，R4-P1-01 / R4-P1-02 / R5-P1-03 / W3B-R1-P1-05 / W3B-R1-P1-08） */
   function markRepoNeedsRecovery(
     repoId: string,
     reason: string,
@@ -522,6 +809,12 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
       readonly generation?: number | null;
       /** 是否需要等待 Diff 视图确认新批次 Diff 落定后才能解除本锁（R4-P1-01） */
       readonly requiresDiffConfirmation?: boolean;
+      /** 是否需要等待引用树也在同批次手动刷新/Fetch 核验中恢复成功才允许解锁（W3B-R1-P1-05） */
+      readonly requiresRefsConfirmation?: boolean;
+      /** 是否允许在恢复锁生效期间执行只读 Fetch 核验远端实际状态（仅强推远端不确定态启用） */
+      readonly allowRemoteFetchVerification?: boolean;
+      /** 建议执行远端 Fetch 核验的目标远端名 */
+      readonly verificationRemoteName?: string | null;
     },
   ): number {
     if (options?.scope === 'working_copy') {
@@ -532,6 +825,22 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
             ? repoStore.selectionGeneration
             : null;
       const existing = workingCopyRecoveryByRepo[repoId];
+      // W3B-R1-P1-08：若显式携带旧会话代次，而当前活跃同仓已推进到新代次或已有更新代次锁，严禁覆盖新会话恢复锁
+      if (boundGeneration !== null) {
+        if (
+          repoStore.activeRepoId === repoId &&
+          repoStore.selectionGeneration !== boundGeneration
+        ) {
+          return 0;
+        }
+        if (
+          existing !== undefined &&
+          existing.generation !== null &&
+          existing.generation > boundGeneration
+        ) {
+          return 0;
+        }
+      }
       const sameSessionExisting =
         existing !== undefined &&
         (existing.generation === null ||
@@ -541,10 +850,25 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
           : null;
       const mergedGeneration =
         boundGeneration ?? sameSessionExisting?.generation ?? null;
-      // R5-P1-03：同仓同会话已有未满足的工作副本恢复锁时，必须合并保留既有的 requiresDiffConfirmation，绝不因后发普通 Stage 失败覆盖丢失
+      // R5-P1-03 / W3B-R1-P1-05：同仓同会话已有未满足的工作副本恢复锁时，必须合并保留既有的 Diff / 引用树确认要求，绝不降级冲掉
       const mergedRequiresDiffConfirmation =
         sameSessionExisting?.requiresDiffConfirmation === true ||
         options.requiresDiffConfirmation === true;
+      const mergedRequiresRefsConfirmation =
+        sameSessionExisting?.requiresRefsConfirmation === true ||
+        options.requiresRefsConfirmation === true;
+      const mergedAllowRemoteFetchVerification =
+        options.allowRemoteFetchVerification === true ||
+        sameSessionExisting?.allowRemoteFetchVerification === true;
+      const mergedVerificationRemoteName =
+        typeof options.verificationRemoteName === 'string' &&
+        options.verificationRemoteName.length > 0
+          ? options.verificationRemoteName
+          : (sameSessionExisting?.verificationRemoteName ?? null);
+      const createdAtRefreshAttemptSeq =
+        mergedGeneration !== null
+          ? getRepoRefreshAttemptSeq(repoId, mergedGeneration)
+          : 0;
       workingCopyRecoveryLockSeq += 1;
       const lockSeq = workingCopyRecoveryLockSeq;
       workingCopyRecoveryByRepo = {
@@ -553,12 +877,27 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
           reason,
           generation: mergedGeneration,
           lockSeq,
+          createdAtRefreshAttemptSeq,
           requiresDiffConfirmation: mergedRequiresDiffConfirmation,
+          requiresRefsConfirmation: mergedRequiresRefsConfirmation,
+          allowRemoteFetchVerification: mergedAllowRemoteFetchVerification,
+          verificationRemoteName: mergedVerificationRemoteName,
           snapshotRefreshConfirmedForLockSeq: 0,
+          refsRefreshConfirmedForLockSeq: 0,
+          refsConfirmedAttemptSeq: 0,
+          refsConfirmedSnapshotIdentity: null,
           acceptedRefreshBinding: null,
         },
       };
       return lockSeq;
+    }
+    if (
+      options?.generation !== undefined &&
+      options.generation !== null &&
+      repoStore.activeRepoId === repoId &&
+      repoStore.selectionGeneration !== options.generation
+    ) {
+      return 0;
     }
     branchRecoveryRequiredByRepo = {
       ...branchRecoveryRequiredByRepo,
@@ -722,6 +1061,22 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
         if (
           options?.diffConfirmed !== true ||
           options?.confirmedRefreshSeq === undefined
+        ) {
+          return cleared;
+        }
+      }
+      if (existing.requiresRefsConfirmation) {
+        const lockAcceptedForRefs = existing.acceptedRefreshBinding;
+        if (
+          existing.refsRefreshConfirmedForLockSeq < existing.lockSeq ||
+          existing.refsConfirmedAttemptSeq !== latestRefreshAttemptSeq ||
+          existing.refsConfirmedAttemptSeq <= existing.createdAtRefreshAttemptSeq ||
+          (lockAcceptedForRefs !== null &&
+            !matchesRecoverySnapshotIdentity(
+              lockAcceptedForRefs.snapshotIdentity,
+              existing.refsConfirmedSnapshotIdentity ??
+                UNBOUND_RECOVERY_SNAPSHOT_IDENTITY,
+            ))
         ) {
           return cleared;
         }
@@ -1399,6 +1754,59 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     return entry.path;
   }
 
+  /** 登记指定仓库会话的在途显式手动刷新/恢复刷新令牌（用于工具栏与恢复横幅共享在途忙碌态，按仓与代次隔离，W3B-R1-P1-05） */
+  function beginInFlightManualRefresh(
+    repoId: string,
+    generation: number,
+  ): number {
+    const token = ++nextManualRefreshToken;
+    const prev = (inFlightManualRefreshByRepo[repoId] ?? []).filter(
+      (item) => item.generation === generation,
+    );
+    inFlightManualRefreshByRepo = {
+      ...inFlightManualRefreshByRepo,
+      [repoId]: [...prev, { generation, token }],
+    };
+    return token;
+  }
+
+  /** 按令牌精准释放已结束的在途手动刷新/恢复刷新记录（无论成功、失败或被取代均幂等清理，绝不误清其他在途尝试） */
+  function endInFlightManualRefresh(repoId: string, token: number): void {
+    const existing = inFlightManualRefreshByRepo[repoId];
+    if (existing === undefined) {
+      return;
+    }
+    const remaining = existing.filter((item) => item.token !== token);
+    if (remaining.length === existing.length) {
+      return;
+    }
+    if (remaining.length === 0) {
+      const next = { ...inFlightManualRefreshByRepo };
+      delete next[repoId];
+      inFlightManualRefreshByRepo = next;
+      return;
+    }
+    inFlightManualRefreshByRepo = {
+      ...inFlightManualRefreshByRepo,
+      [repoId]: remaining,
+    };
+  }
+
+  /** 查询指定仓库当前会话是否存在在途显式手动刷新/恢复刷新（切仓或代次变更后立即归零，W3B-R1-P1-05） */
+  function isManualRefreshInFlight(
+    repoId: string | null,
+    generation: number,
+  ): boolean {
+    if (repoId === null) {
+      return false;
+    }
+    const list = inFlightManualRefreshByRepo[repoId];
+    if (list === undefined || list.length === 0) {
+      return false;
+    }
+    return list.some((item) => item.generation === generation);
+  }
+
   /** 关闭并清空所有仓库的活跃同步通道（卸载清理） */
   function closeAllSyncChannels(): void {
     for (const entry of activeSyncChannelByRepo.values()) {
@@ -1416,6 +1824,9 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     getRecoveryReason,
     getWorkingCopyRecoveryLockSeq,
     isWorkingCopyDiffConfirmationRequired,
+    isWorkingCopyRefsConfirmationRequired,
+    canVerifyRemoteWithFetchDuringRecovery,
+    getRecoveryVerificationRemoteName,
     syncRepoStoreBusyForActiveRepo,
     setInFlightSyncOp,
     clearInFlightSyncOp,
@@ -1435,6 +1846,7 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     getRepoAcceptedRefreshBinding,
     getRepoAcceptedRefreshAttemptSeq,
     recordRepoRefreshAccepted,
+    recordRepoRefsRecoveryAccepted,
     getRepoRefreshSuccessSeq,
     getPullStrategy,
     setPullStrategy,
@@ -1455,6 +1867,9 @@ export function createRepoOperationState(options?: RepoOperationStateOptions) {
     tryBeginEditorLaunch,
     finishEditorLaunch,
     getPendingEditorPath,
+    beginInFlightManualRefresh,
+    endInFlightManualRefresh,
+    isManualRefreshInFlight,
     closeAllSyncChannels,
   };
 }
