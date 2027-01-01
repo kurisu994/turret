@@ -32,6 +32,7 @@
     onListKeyDown,
     onRowMouseDown,
     onSelectEntry,
+    onRowContextMenu = undefined,
     onLoadMore,
   }: {
     activeEntries: readonly CommitSummaryEntry[];
@@ -60,6 +61,11 @@
       index: number,
       reveal: boolean,
       ensureFocus?: boolean,
+    ) => void;
+    onRowContextMenu?: (
+      entry: CommitSummaryEntry,
+      index: number,
+      event: MouseEvent,
     ) => void;
     onLoadMore: () => void;
   } = $props();
@@ -105,6 +111,7 @@
         {windowWidth}
         onMouseDown={onRowMouseDown}
         onActivate={onSelectEntry}
+        onContextMenu={onRowContextMenu}
         onListKeyDown={onListKeyDown}
       />
     {/each}

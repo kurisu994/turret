@@ -1,6 +1,10 @@
 
 // 提交历史列表公共类型与默认参数契约（纯类型/常量模块，不依赖组件）
-import type { CommandError } from '$lib/ipc';
+import type {
+  CommandError,
+  HeadKind,
+  RepoOperationKind,
+} from '$lib/ipc';
 import type {
   CommitHistoryCursor,
   CommitHistoryPage,
@@ -198,4 +202,26 @@ export interface CommitListProps {
   onSelectCommit?: (entry: CommitSummaryEntry | null) => void;
   /** 引用筛选切换回调 */
   onRefChange?: (refName: string | null) => void;
+  /** 当前仓库 HEAD 类型（用于右键菜单写能力判断） */
+  headKind?: HeadKind;
+  /** 当前仓库进行中操作类型（用于右键菜单写能力判断） */
+  operationKind?: RepoOperationKind;
+  /** 仓库是否正处于忙碌/写操作阻断状态 */
+  isWriteBlocked?: boolean;
+  /** 写操作阻断原因提示 */
+  writeBlockedReason?: string | null;
+  /** 仓库是否处于 Wave 2B 恢复锁阻断状态 */
+  needsRecovery?: boolean;
+  /** 恢复锁阻断原因提示 */
+  recoveryReason?: string | null;
+  /** 复制提交完整 SHA 后的回调 */
+  onCopyCommitSha?: (entry: CommitSummaryEntry, copied: boolean) => void;
+  /** 右键菜单触发检出提交回调 */
+  onCheckoutCommit?: (entry: CommitSummaryEntry) => void;
+  /** 右键菜单触发从此提交新建分支回调 */
+  onNewBranchFromCommit?: (entry: CommitSummaryEntry) => void;
+  /** 右键菜单触发打开 Revert 对话框回调 */
+  onRequestRevertCommit?: (entry: CommitSummaryEntry) => void;
+  /** 右键菜单触发打开 Reset 对话框回调 */
+  onRequestResetCommit?: (entry: CommitSummaryEntry) => void;
 }

@@ -39,6 +39,7 @@
     windowWidth = undefined,
     onMouseDown,
     onActivate,
+    onContextMenu = undefined,
     onListKeyDown,
   }: {
     entry: CommitSummaryEntry;
@@ -60,6 +61,11 @@
       index: number,
       reveal: boolean,
       ensureFocus?: boolean,
+    ) => void;
+    onContextMenu?: (
+      entry: CommitSummaryEntry,
+      index: number,
+      event: MouseEvent,
     ) => void;
     onListKeyDown: (event: KeyboardEvent) => void;
   } = $props();
@@ -211,6 +217,13 @@
   style={`transform: translateY(${top}px); height: ${size}px;`}
   onmousedown={onMouseDown}
   onclick={() => onActivate(entry, virtualIndex, false, true)}
+  oncontextmenu={(event) => {
+    if (onContextMenu) {
+      event.preventDefault();
+      event.stopPropagation();
+      onContextMenu(entry, virtualIndex, event);
+    }
+  }}
   onkeydown={onListKeyDown}
 >
   <CommitGraphCell

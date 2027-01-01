@@ -91,15 +91,43 @@
     type CommitAuthorAvatarModel,
   } from './commit-author-avatar';
   export { createCommitListController } from './commit-list-controller';
+  export {
+    buildHistoryContextMenuItems,
+    computeHistoryMenuPosition,
+    computeHistoryMenuPositionStyle,
+    copyCommitShaToClipboard,
+    generateHistoryMenuToken,
+    handleHistoryMenuKeyDown,
+    isEventInsideHistoryMenu,
+    type HistoryClipboardWriter,
+    type HistoryContextMenuActionId,
+    type HistoryContextMenuGroup,
+    type HistoryContextMenuItem,
+    type HistoryContextMenuState,
+    type HistoryMenuInvocationContext,
+    type HistoryMenuPosition,
+    type HistoryMenuPositionOptions,
+  } from './history-menu-model';
 </script>
 
 <script lang="ts">
-  // 历史提交虚拟滚动列表组件：游标分页、OID 去重、ref 筛选、上下键连选自动滚动与跨仓隔离
-  import { untrack } from 'svelte';
+  // 历史提交虚拟滚动列表组件：游标分页、OID 去重、ref 筛选、上下键连选自动滚动、右键菜单与跨仓隔离
+  import { tick, untrack } from 'svelte';
   import CommitListToolbar from './CommitListToolbar.svelte';
   import CommitListViewport from './CommitListViewport.svelte';
   import CommitListEmptyState from './CommitListEmptyState.svelte';
   import CommitListErrorBar from './CommitListErrorBar.svelte';
+  import HistoryMenu from './HistoryMenu.svelte';
+  import {
+    buildHistoryContextMenuItems,
+    copyCommitShaToClipboard,
+    generateHistoryMenuToken,
+    handleHistoryMenuKeyDown,
+    isEventInsideHistoryMenu,
+    type HistoryContextMenuItem,
+    type HistoryContextMenuState,
+    type HistoryMenuInvocationContext,
+  } from './history-menu-model';
   import {
     type SvelteVirtualizer,
     type VirtualItem,
@@ -187,7 +215,21 @@
     focus = undefined,
     onSelectCommit = undefined,
     onRefChange = undefined,
+    headKind = undefined,
+    operationKind = 'None',
+    isWriteBlocked = false,
+    writeBlockedReason = null,
+    needsRecovery = false,
+    recoveryReason = null,
+    onCopyCommitSha = undefined,
+    onCheckoutCommit = undefined,
+    onNewBranchFromCommit = undefined,
+    onRequestRevertCommit = undefined,
+    onRequestResetCommit = undefined,
   }: CommitListProps = $props();
+
+  let contextMenu = $state<HistoryContextMenuState | null>(null);
+  let menuElement = $state<HTMLDivElement | null>(null);
 
   let ownedController = $state<CommitListController | null>(null);
   let controllerVersion = $state<number>(0);
@@ -464,6 +506,54 @@
     resolveActiveCommitDescendantId(activeEntries, activeSelectedOid),
   );
 
+  const contextMenuItems = $derived<readonly HistoryContextMenuItem[]>(
+    contextMenu === null
+      ? []
+      : buildHistoryContextMenuItems({
+          entry: contextMenu.entry,
+          hasActiveRepo: effectiveRepoId !== null,
+          headKind,
+          operationKind,
+          isWriteBlocked,
+          writeBlockedReason,
+          needsRecovery,
+          recoveryReason,
+          hasCheckoutHandler: onCheckoutCommit !== undefined,
+          hasNewBranchHandler: onNewBranchFromCommit !== undefined,
+          hasRevertHandler: onRequestRevertCommit !== undefined,
+          hasResetHandler: onRequestResetCommit !== undefined,
+        }),
+  );
+
+  // 切换仓库或切换 ref 时立即关闭残留的历史右键菜单，防止跨仓错派
+  $effect(() => {
+    void effectiveRepoId;
+    void activeRefName;
+    untrack(() => {
+      if (contextMenu !== null) {
+        contextMenu = null;
+      }
+    });
+  });
+
+  // 菜单打开时监听外部点击自动关闭
+  $effect(() => {
+    if (contextMenu === null || typeof window === 'undefined') {
+      return;
+    }
+    const handlePointerDown = (event: Event): void => {
+      if (!isEventInsideHistoryMenu(event, menuElement)) {
+        contextMenu = null;
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('mousedown', handlePointerDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('mousedown', handlePointerDown, true);
+    };
+  });
+
   // 同步宿主视口宽度以与 CSS `@media (max-width: 960px)` 的徽章组 42%/58% 断点保持严格一致（P2-04）
   $effect(() => {
     if (typeof window === 'undefined') {
@@ -637,7 +727,136 @@
     });
   }
 
+  function closeHistoryMenu(restoreFocus = false): void {
+    contextMenu = null;
+    if (restoreFocus) {
+      focusCommitListboxContainer(scrollContainerEl);
+    }
+  }
+
+  function openHistoryMenuForEntry(
+    entry: CommitSummaryEntry,
+    rowIndex: number,
+    clientX: number,
+    clientY: number,
+  ): void {
+    handleSelectEntry(entry, rowIndex, false, false);
+    contextMenu = {
+      menuToken: generateHistoryMenuToken(),
+      repoId: effectiveRepoId,
+      entry,
+      rowIndex,
+      clientX,
+      clientY,
+    };
+    void tick().then(() => {
+      const firstEnabled = menuElement?.querySelector<HTMLButtonElement>(
+        'button[role="menuitem"]:not(:disabled)',
+      );
+      if (firstEnabled) {
+        firstEnabled.focus?.();
+      } else {
+        menuElement?.focus?.();
+      }
+    });
+  }
+
+  function handleRowContextMenu(
+    entry: CommitSummaryEntry,
+    rowIndex: number,
+    event: MouseEvent,
+  ): void {
+    openHistoryMenuForEntry(
+      entry,
+      rowIndex,
+      typeof event.clientX === 'number' ? event.clientX : 0,
+      typeof event.clientY === 'number' ? event.clientY : 0,
+    );
+  }
+
+  function dispatchHistoryMenuAction(
+    item: HistoryContextMenuItem,
+    invocation?: HistoryMenuInvocationContext,
+  ): void {
+    const activeMenu = invocation?.contextMenu ?? contextMenu;
+    if (activeMenu === null || item.disabled) {
+      return;
+    }
+    if (
+      contextMenu !== null &&
+      invocation !== undefined &&
+      invocation.menuToken !== contextMenu.menuToken
+    ) {
+      return;
+    }
+    const targetEntry = activeMenu.entry;
+    closeHistoryMenu(false);
+
+    switch (item.id) {
+      case 'copy_sha':
+        void copyCommitShaToClipboard(targetEntry.oid).then((copied) => {
+          onCopyCommitSha?.(targetEntry, copied);
+        });
+        break;
+      case 'checkout_commit':
+        onCheckoutCommit?.(targetEntry);
+        break;
+      case 'new_branch_from_commit':
+        onNewBranchFromCommit?.(targetEntry);
+        break;
+      case 'revert_commit':
+        onRequestRevertCommit?.(targetEntry);
+        break;
+      case 'reset_to_commit':
+        onRequestResetCommit?.(targetEntry);
+        break;
+      case 'new_tag_from_commit':
+        break;
+    }
+  }
+
+  function handleHistoryMenuKeyDownEvent(
+    event: KeyboardEvent,
+    invocation?: HistoryMenuInvocationContext,
+  ): void {
+    if (
+      contextMenu === null ||
+      (invocation !== undefined &&
+        invocation.menuToken !== contextMenu.menuToken)
+    ) {
+      return;
+    }
+    handleHistoryMenuKeyDown({
+      event,
+      items: contextMenuItems,
+      menuElement,
+      onClose: (restoreFocus) => closeHistoryMenu(restoreFocus),
+      onDispatch: (item) => dispatchHistoryMenuAction(item, invocation),
+    });
+  }
+
   function handleListKeyDown(event: KeyboardEvent): void {
+    if (
+      event.key === 'ContextMenu' ||
+      (event.key === 'F10' && event.shiftKey)
+    ) {
+      if (activeEntries.length > 0) {
+        const selectedIdx =
+          activeSelectedOid !== null
+            ? activeEntries.findIndex(
+                (item) => normalizeCommitOid(item.oid) === activeSelectedOid,
+              )
+            : 0;
+        const targetIdx = selectedIdx >= 0 ? selectedIdx : 0;
+        const targetEntry = activeEntries[targetIdx];
+        if (targetEntry !== undefined) {
+          event.preventDefault();
+          event.stopPropagation();
+          openHistoryMenuForEntry(targetEntry, targetIdx, 0, 0);
+          return;
+        }
+      }
+    }
     applyCommitListKeyDown({
       event,
       entries: activeEntries,
@@ -722,7 +941,20 @@
         onListKeyDown={handleListKeyDown}
         onRowMouseDown={handleRowMouseDown}
         onSelectEntry={handleSelectEntry}
+        onRowContextMenu={handleRowContextMenu}
         onLoadMore={() => { if (activeController !== null) { void activeController.loadMore(); } }}
+      />
+    {/if}
+
+    {#if contextMenu !== null}
+      <HistoryMenu
+        {contextMenu}
+        items={contextMenuItems}
+        onAction={dispatchHistoryMenuAction}
+        onKeyDown={handleHistoryMenuKeyDownEvent}
+        onMenuElementChange={(el) => {
+          menuElement = el;
+        }}
       />
     {/if}
   </div>
@@ -745,6 +977,7 @@
   }
 
   .commit-list-body {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 1;
