@@ -195,7 +195,7 @@ describe('12D/12E M1.2 Wave 4A Remotes & Tags IPC Contract & Thin Wrappers', () 
       }>;
     };
 
-    expect(raw.commands).toHaveLength(63);
+    expect(raw.commands).toHaveLength(66);
     const byName = new Map(raw.commands.map((c) => [c.name, c]));
 
     expect(

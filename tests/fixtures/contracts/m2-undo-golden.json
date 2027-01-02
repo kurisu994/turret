@@ -1,0 +1,177 @@
+{
+  "version": "v20P-1",
+  "undoStateRequest": {
+    "repoId": "repo-turret-m2"
+  },
+  "undoStateResponseActive": {
+    "repoId": "repo-turret-m2",
+    "canUndo": true,
+    "stackDepth": 2,
+    "maxStackDepth": 50,
+    "topEntry": {
+      "entryId": "undo-entry-001",
+      "repoId": "repo-turret-m2",
+      "actionKind": "Commit",
+      "summary": "提交「feat: 初始化撤销栈」",
+      "createdAtMs": 1730000100000,
+      "affectedPaths": [],
+      "affectedRefs": ["HEAD", "refs/heads/main"]
+    }
+  },
+  "undoStateResponseSkipped": {
+    "repoId": "repo-turret-m2",
+    "canUndo": false,
+    "stackDepth": 0,
+    "maxStackDepth": 50,
+    "lastSkippedReason": "文件「assets/big.bin」体积超过撤销栈单文件备份上限，已跳过本次撤销记录"
+  },
+  "undoPreviewRequest": {
+    "repoId": "repo-turret-m2",
+    "expectedEntryId": "undo-entry-001"
+  },
+  "undoPreviewResponseClean": {
+    "repoId": "repo-turret-m2",
+    "entryId": "undo-entry-001",
+    "actionKind": "Commit",
+    "summary": "提交「feat: 初始化撤销栈」",
+    "createdAtMs": 1730000100000,
+    "scopeItems": [
+      {
+        "kind": "Head",
+        "target": "HEAD",
+        "restoreTargetValue": "refs/heads/main -> 1111111111111111111111111111111111111111",
+        "currentValue": "refs/heads/main -> 2222222222222222222222222222222222222222",
+        "description": "将 HEAD 与分支 refs/heads/main 恢复至提交前状态"
+      },
+      {
+        "kind": "Index",
+        "target": "index",
+        "restoreTargetValue": "3 条暂存项",
+        "currentValue": "3 条暂存项",
+        "description": "通过隔离临时索引原子恢复提交前的暂存区内容"
+      }
+    ],
+    "hasExternalChanges": false,
+    "externalChanges": [],
+    "canExecute": true,
+    "requiresOverwriteConfirmation": false,
+    "revalidationToken": "undo-reval-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "observedStateVersion": 4,
+    "observedIndexVersion": 2
+  },
+  "undoPreviewResponseWithExternalChanges": {
+    "repoId": "repo-turret-m2",
+    "entryId": "undo-entry-002",
+    "actionKind": "FileDiscard",
+    "summary": "丢弃文件「src/app.ts」的更改",
+    "createdAtMs": 1730000200000,
+    "scopeItems": [
+      {
+        "kind": "WorktreeFile",
+        "target": "src/app.ts",
+        "restoreTargetValue": "常规文件（128 字节，权限 0644）",
+        "currentValue": "常规文件（144 字节，权限 0644）",
+        "description": "恢复工作区文件「src/app.ts」至丢弃前内容与权限"
+      }
+    ],
+    "hasExternalChanges": true,
+    "externalChanges": [
+      {
+        "kind": "WorktreeFileModified",
+        "target": "src/app.ts",
+        "expectedPostWriteValue": "常规文件（96 字节，权限 0644）",
+        "actualCurrentValue": "常规文件（144 字节，权限 0644）",
+        "description": "文件「src/app.ts」在丢弃完成后已被外部再次修改，继续撤销将覆盖当前内容"
+      }
+    ],
+    "canExecute": true,
+    "requiresOverwriteConfirmation": true,
+    "revalidationToken": "undo-reval-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "observedStateVersion": 7,
+    "observedIndexVersion": 3
+  },
+  "undoPreviewResponseBlocked": {
+    "repoId": "repo-turret-m2",
+    "entryId": "undo-entry-003",
+    "actionKind": "Commit",
+    "summary": "提交「feat: 业务提交」",
+    "createdAtMs": 1730000300000,
+    "scopeItems": [
+      {
+        "kind": "Head",
+        "target": "HEAD",
+        "restoreTargetValue": "main @ 11111111",
+        "currentValue": "main @ 33333333",
+        "description": "将 HEAD 恢复至 main @ 11111111"
+      }
+    ],
+    "hasExternalChanges": true,
+    "externalChanges": [
+      {
+        "kind": "RepoOperationActive",
+        "target": "仓库状态",
+        "expectedPostWriteValue": "无进行中操作",
+        "actualCurrentValue": "Merging（冲突数 1，标记：MERGE_HEAD）",
+        "description": "仓库当前处于进行中操作或冲突状态，为保护活动操作现场已拒绝通用撤销"
+      }
+    ],
+    "canExecute": false,
+    "blockingReason": "仓库当前处于进行中操作或冲突状态，为保护活动操作现场已拒绝通用撤销",
+    "requiresOverwriteConfirmation": false,
+    "revalidationToken": "undo-reval-111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+    "observedStateVersion": 9,
+    "observedIndexVersion": 4
+  },
+  "executeUndoRequest": {
+    "repoId": "repo-turret-m2",
+    "entryId": "undo-entry-001",
+    "revalidationToken": "undo-reval-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "allowOverwriteExternalChanges": false,
+    "operationId": "op-undo-golden-1",
+    "expectedStateVersion": 4,
+    "expectedIndexVersion": 2
+  },
+  "executeUndoResponse": {
+    "operationId": "op-undo-golden-1",
+    "undoneEntryId": "undo-entry-001",
+    "actionKind": "Commit",
+    "summary": "提交「feat: 初始化撤销栈」",
+    "overwroteExternalChanges": false,
+    "snapshot": {
+      "repoId": "repo-turret-m2",
+      "worktreePath": "/Users/dev/turret",
+      "gitDirPath": "/Users/dev/turret/.git",
+      "stateVersion": 5,
+      "indexVersion": 3,
+      "headKind": "Normal",
+      "headBranch": "main",
+      "headOid": "1111111111111111111111111111111111111111",
+      "operationKind": "None",
+      "operationStep": null,
+      "operationTotal": null,
+      "conflictCount": 0,
+      "conflictedPaths": [],
+      "files": [],
+      "allowedActions": {
+        "hasStagedChanges": true,
+        "canCommit": true,
+        "canStage": false,
+        "canUnstage": true,
+        "canContinueOperation": false,
+        "canSkipOperation": false,
+        "canAbortOperation": false,
+        "canCreateBranchAtHead": true
+      }
+    },
+    "remainingUndoCount": 1,
+    "nextUndoEntry": {
+      "entryId": "undo-entry-000",
+      "repoId": "repo-turret-m2",
+      "actionKind": "DeleteBranch",
+      "summary": "删除分支「feature/old」",
+      "createdAtMs": 1730000000000,
+      "affectedPaths": [],
+      "affectedRefs": ["refs/heads/feature/old"]
+    }
+  }
+}

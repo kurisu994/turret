@@ -130,7 +130,7 @@ describe('12C.1 M1.2 Wave 3A IPC Contract & Thin Wrappers', () => {
       }>;
     };
 
-    expect(raw.commands).toHaveLength(63);
+    expect(raw.commands).toHaveLength(66);
     const byName = new Map(raw.commands.map((c) => [c.name, c]));
 
     // 绝对排除任何 Cherry-pick 发起命令

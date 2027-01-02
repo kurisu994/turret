@@ -111,6 +111,14 @@ import type {
   TagPushRequest,
   TagPushResponse,
 } from './m12-tags';
+import type {
+  ExecuteUndoRequest,
+  ExecuteUndoResponse,
+  UndoPreviewRequest,
+  UndoPreviewResponse,
+  UndoStateRequest,
+  UndoStateResponse,
+} from './m2-undo';
 
 /** 暂存路径请求 DTO */
 export interface StagePathsRequest {
@@ -307,6 +315,10 @@ export const IPC_COMMANDS = {
   REPO_TAG_PUSH: 'repo_tag_push',
   REPO_PREPARE_TAG_DELETE_REMOTE: 'repo_prepare_tag_delete_remote',
   REPO_TAG_DELETE_REMOTE: 'repo_tag_delete_remote',
+  // M2 Wave 1A 冻结命令（3 个：仓库级内存撤销栈查询、预览与执行）
+  REPO_GET_UNDO_STATE: 'repo_get_undo_state',
+  REPO_PREVIEW_UNDO: 'repo_preview_undo',
+  REPO_EXECUTE_UNDO: 'repo_execute_undo',
 } as const;
 
 export type IpcCommandName = (typeof IPC_COMMANDS)[keyof typeof IPC_COMMANDS];
@@ -380,6 +392,10 @@ export interface IpcCommandArgs {
   repo_tag_push: { request: TagPushRequest; onEvent: unknown };
   repo_prepare_tag_delete_remote: { request: PrepareTagDeleteRemoteRequest };
   repo_tag_delete_remote: { request: TagDeleteRemoteRequest; onEvent: unknown };
+  // M2 Wave 1A 冻结命令参数（3 个）
+  repo_get_undo_state: { request: UndoStateRequest };
+  repo_preview_undo: { request: UndoPreviewRequest };
+  repo_execute_undo: { request: ExecuteUndoRequest };
 }
 
 /** 与 Rust `serde_json::Value` 同构的 JSON 载荷类型 */
@@ -463,6 +479,10 @@ export interface IpcCommandResult {
   repo_tag_push: TagPushResponse;
   repo_prepare_tag_delete_remote: PrepareTagDeleteRemoteResponse;
   repo_tag_delete_remote: TagDeleteRemoteResponse;
+  // M2 Wave 1A 冻结命令返回值（3 个）
+  repo_get_undo_state: UndoStateResponse;
+  repo_preview_undo: UndoPreviewResponse;
+  repo_execute_undo: ExecuteUndoResponse;
 }
 
 /** 可替换的 IPC 传输适配器（用于单测或集成桩注入） */

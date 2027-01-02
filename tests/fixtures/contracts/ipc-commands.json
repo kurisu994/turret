@@ -315,6 +315,21 @@
       "name": "repo_tag_delete_remote",
       "implementedInWave": "12E.1",
       "argKeys": ["request", "onEvent"]
+    },
+    {
+      "name": "repo_get_undo_state",
+      "implementedInWave": "20A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_preview_undo",
+      "implementedInWave": "20A.2",
+      "argKeys": ["request"]
+    },
+    {
+      "name": "repo_execute_undo",
+      "implementedInWave": "20B.1",
+      "argKeys": ["request"]
     }
   ]
 }
